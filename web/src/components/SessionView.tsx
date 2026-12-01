@@ -31,6 +31,7 @@ import type {
   AskUserQuestionDraftAnswer,
   HeicConversionStatus,
   Notice,
+  PermissionPromptDraft,
   TaskOverrides,
   TaskPromptsMessage,
 } from "../protocol";
@@ -96,6 +97,16 @@ interface Props {
     draft: AskUserQuestionDraftAnswer[],
   ) => void;
   onAskUserResponse: (tid: number, toolUseId: string, content: string) => void;
+  onPermissionDraftEdit: (
+    tid: number,
+    toolUseId: string,
+    draft: PermissionPromptDraft,
+  ) => void;
+  onPermissionDraftSave: (
+    tid: number,
+    toolUseId: string,
+    draft: PermissionPromptDraft,
+  ) => void;
   onPermissionPromptCancelTimeout: (tid: number, toolUseId: string) => void;
   onPermissionPromptResponse: (
     tid: number,
@@ -185,6 +196,8 @@ function SessionViewInner({
   onAskUserDraftSave,
   onAskUserResponse,
   onPermissionPromptResponse,
+  onPermissionDraftEdit,
+  onPermissionDraftSave,
   onPermissionPromptCancelTimeout,
   theme,
   onToggleTheme,
@@ -749,6 +762,13 @@ function SessionViewInner({
       ) : permission ? (
         <PermissionPromptForm
           key={permission.toolUseId}
+          draft={permission.draft}
+          onDraftEdit={(draft) => {
+            onPermissionDraftEdit(tid, permission.toolUseId, draft);
+          }}
+          onDraftSave={(draft) => {
+            onPermissionDraftSave(tid, permission.toolUseId, draft);
+          }}
           insertTextRef={insertTextRef}
           toolName={permission.toolName}
           tool_server={permission.tool_server}

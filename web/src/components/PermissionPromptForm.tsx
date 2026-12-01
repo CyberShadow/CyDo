@@ -1,6 +1,8 @@
 import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 
+import type { PermissionPromptDraft } from "../protocol";
+import { usePromptDraftSave } from "../usePromptDraftSave";
 import { toolInputView, ToolCallLabel } from "./ToolCall";
 
 interface Props {
@@ -15,6 +17,9 @@ interface Props {
   /** Answered: awaiting the agent taking the answer. */
   sending?: boolean;
   insertTextRef?: RefObject<((text: string) => void) | null>;
+  draft: PermissionPromptDraft;
+  onDraftEdit: (draft: PermissionPromptDraft) => void;
+  onDraftSave: (draft: PermissionPromptDraft) => void;
   onCancelTimeout: () => void;
   onAllow: () => void;
   onDeny: (message?: string) => void;
@@ -53,24 +58,38 @@ export function PermissionPromptForm({
   expiresAt,
   sending,
   insertTextRef,
+  draft,
+  onDraftEdit,
+  onDraftSave,
   onCancelTimeout,
   onAllow,
   onDeny,
 }: Props) {
   const view = toolInputView(toolName, tool_server, driver, input, {});
-  const [showDenyReason, setShowDenyReason] = useState(false);
-  const [denyReason, setDenyReason] = useState("");
+  const save = usePromptDraftSave(draft, onDraftSave);
+  const focusOnOpen = useRef(false);
+
+  const editReason = (reason: string) => {
+    const next = { ...draft, reason };
+    onDraftEdit(next);
+    save.later(next);
+  };
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useLayoutEffect(() => {
-    if (!insertTextRef || !showDenyReason || sending) return;
+    if (focusOnOpen.current) {
+      textareaRef.current!.focus();
+      focusOnOpen.current = false;
+    }
+
+    if (!insertTextRef || !draft.reasonOpen || sending) return;
     insertTextRef.current = (quoted) => {
       const textarea = textareaRef.current!;
       const previous = textarea.value;
       const value = previous ? `${previous.trimEnd()}\n\n${quoted}` : quoted;
       textarea.value = value;
-      setDenyReason(value);
+      editReason(value);
       textarea.focus();
       textarea.setSelectionRange(value.length, value.length);
       textarea.scrollTop = textarea.scrollHeight;
@@ -78,7 +97,7 @@ export function PermissionPromptForm({
     return () => {
       insertTextRef.current = null;
     };
-  }, [insertTextRef, showDenyReason, sending]);
+  });
 
   return (
     <div class={`permission-prompt-form${sending ? " sending" : ""}`}>
@@ -104,7 +123,10 @@ export function PermissionPromptForm({
                 class="permission-prompt-cancel-timeout"
                 title="Cancel the automatic denial and wait for your answer"
                 aria-label="Cancel the automatic denial and wait for your answer"
-                onClick={onCancelTimeout}
+                onClick={() => {
+                  save.flush();
+                  onCancelTimeout();
+                }}
               >
                 ×
               </button>
@@ -116,23 +138,23 @@ export function PermissionPromptForm({
       <div class="permission-prompt-input">{view.body}</div>
       {reason && <div class="permission-prompt-reason">{reason}</div>}
       <div class="permission-prompt-actions">
-        {showDenyReason ? (
+        {draft.reasonOpen ? (
           <>
             <textarea
               ref={textareaRef}
               class="text-input permission-deny-reason"
               placeholder="Reason (optional)"
-              value={denyReason}
+              value={draft.reason}
               onInput={(e) => {
-                setDenyReason((e.target as HTMLTextAreaElement).value);
+                editReason(e.currentTarget.value);
               }}
-              autoFocus
               disabled={sending}
             />
             <button
               class="btn permission-deny-btn"
               onClick={() => {
-                onDeny(denyReason || undefined);
+                save.cancel();
+                onDeny(draft.reason || undefined);
               }}
               disabled={sending}
             >
@@ -143,7 +165,10 @@ export function PermissionPromptForm({
           <button
             class="btn permission-deny-btn"
             onClick={() => {
-              setShowDenyReason(true);
+              const next = { ...draft, reasonOpen: true };
+              focusOnOpen.current = true;
+              onDraftEdit(next);
+              save.now(next);
             }}
             disabled={sending}
           >
@@ -152,7 +177,10 @@ export function PermissionPromptForm({
         )}
         <button
           class="btn permission-allow-btn"
-          onClick={onAllow}
+          onClick={() => {
+            save.cancel();
+            onAllow();
+          }}
           disabled={sending}
         >
           Allow

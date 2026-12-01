@@ -19,7 +19,7 @@ import ae.utils.statequeue : LockingStateQueue, StateQueue;
 import cydo.agent.contract : FileRevertPreview;
 import cydo.agent.session : BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
-import cydo.protocol : AskUserQuestionDraftAnswer, BrowserSubmissionRejectionKind, ContentBlock, ItemStartedEvent, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
+import cydo.protocol : AskUserQuestionDraftAnswer, BrowserSubmissionRejectionKind, ContentBlock, ItemStartedEvent, PermissionPromptDraft, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.domain.storage.persistence : LoadedHistory, noSourceLine;
@@ -2477,6 +2477,7 @@ struct PendingPermission
 	PermissionPrompt prompt; // empty toolUseId when none
 	/// When CyDo stops waiting and denies the call; SysTime.init: never.
 	SysTime deadline;
+	PermissionPromptDraft draft;
 }
 
 struct PermissionPromptMessage
@@ -2493,6 +2494,7 @@ struct PermissionPromptMessage
 	/// When CyDo denies the call unanswered, in Unix milliseconds; absent
 	/// when it waits indefinitely.
 	@JSONOptional long expires_at;
+	PermissionPromptDraft draft;
 
 	static PermissionPromptMessage of(int tid, const PendingPermission pending)
 	{
@@ -2507,7 +2509,8 @@ struct PermissionPromptMessage
 		return PermissionPromptMessage("permission_prompt", tid, prompt.toolUseId,
 			prompt.toolName, name, server, source, prompt.input, prompt.reason,
 			pending.deadline == SysTime.init ? 0
-				: (pending.deadline - SysTime(unixTimeToStdTime(0))).total!"msecs");
+				: (pending.deadline - SysTime(unixTimeToStdTime(0))).total!"msecs",
+			pending.draft);
 	}
 }
 

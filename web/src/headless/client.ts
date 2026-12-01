@@ -3,6 +3,7 @@ import type {
   AgnosticEvent,
   AskUserQuestionDraftAnswer,
   AskUserQuestionSubmittedAnswer,
+  PermissionPromptDraft,
   ControlMessage,
 } from "../protocol";
 import { canonicalUserTextFromDisplayMessage } from "../userText";
@@ -303,6 +304,18 @@ export class HarnessClient {
       tid,
       tool_use_id: this.tasks.get(tid)!.pendingAskUser!.toolUseId,
       content: JSON.stringify({ answers }),
+    });
+  }
+
+  setPermissionDraft(tid: number, draft: PermissionPromptDraft) {
+    const task = this.tasks.get(tid)!;
+    const pending = task.pendingPermission!;
+    this.tasks.set(tid, { ...task, pendingPermission: { ...pending, draft } });
+    this.send({
+      type: "set_permission_draft",
+      tid,
+      tool_use_id: pending.toolUseId,
+      draft,
     });
   }
 

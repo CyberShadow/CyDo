@@ -107,6 +107,7 @@ function makeRichState(): TaskState {
     serverDraft: "server draft",
     pendingAskUser: { toolUseId: "ask-1", questions: [], draft: [] },
     pendingPermission: {
+      draft: { reasonOpen: false, reason: "" },
       toolUseId: "perm-1",
       toolName: "Read",
       input: { file_path: "/tmp/project/a.txt" },

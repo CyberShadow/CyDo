@@ -3,6 +3,8 @@ import { applyPromptControl, applyPromptDraftUpdate } from "./promptControls";
 import type {
   AskUserDraftUpdatedMessage,
   AskUserQuestionControlMessage,
+  PermissionDraftUpdatedMessage,
+  PermissionPromptControlMessage,
 } from "./protocol";
 import { makeTaskState } from "./types";
 
@@ -61,4 +63,67 @@ it("replaces a locally edited Ask draft with the same-id prompt snapshot", () =>
   expect(
     applyPromptControl(locallyEdited, prompt).pendingAskUser?.draft,
   ).toEqual(prompt.draft);
+});
+
+const permissionPrompt: PermissionPromptControlMessage = {
+  type: "permission_prompt",
+  tid: prompt.tid,
+  tool_use_id: "permission-current",
+  tool_name: "Bash",
+  name: "Bash",
+  input: { command: "ls" },
+  draft: { reasonOpen: false, reason: "" },
+};
+
+const permissionUpdate: PermissionDraftUpdatedMessage = {
+  type: "permission_draft_updated",
+  tid: permissionPrompt.tid,
+  tool_use_id: permissionPrompt.tool_use_id,
+  old_draft: { ...permissionPrompt.draft },
+  new_draft: { reasonOpen: true, reason: "Remote edit" },
+};
+
+const pendingPermission = applyPromptControl(base, permissionPrompt);
+const locallyEditedPermission = applyPromptControl(base, {
+  ...permissionPrompt,
+  draft: { reasonOpen: true, reason: "Local edit" },
+});
+
+it("applies a permission draft update when the pending id and previous draft match", () => {
+  expect(
+    applyPromptDraftUpdate(pendingPermission, permissionUpdate)
+      .pendingPermission?.draft,
+  ).toEqual(permissionUpdate.new_draft);
+});
+
+it.each([
+  { reasonOpen: true, reason: "" },
+  { reasonOpen: false, reason: "Local edit" },
+])("preserves a permission draft with a local edit %o", (draft) => {
+  const task = applyPromptControl(base, { ...permissionPrompt, draft });
+  expect(applyPromptDraftUpdate(task, permissionUpdate)).toEqual(task);
+});
+
+it("ignores a permission draft update for another prompt id", () => {
+  expect(
+    applyPromptDraftUpdate(pendingPermission, {
+      ...permissionUpdate,
+      tool_use_id: "permission-stale",
+    }),
+  ).toEqual(pendingPermission);
+});
+
+it("ignores permission draft updates after the prompt has cleared", () => {
+  const cleared = applyPromptControl(pendingPermission, {
+    ...permissionPrompt,
+    tool_use_id: "",
+  });
+  expect(applyPromptDraftUpdate(cleared, permissionUpdate)).toEqual(cleared);
+});
+
+it("replaces a locally edited permission draft with the same-id prompt snapshot", () => {
+  expect(
+    applyPromptControl(locallyEditedPermission, permissionPrompt)
+      .pendingPermission?.draft,
+  ).toEqual(permissionPrompt.draft);
 });

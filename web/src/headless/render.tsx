@@ -171,6 +171,8 @@ function taskMarkup(client: RenderClient, tid: number) {
       onAskUserDraftEdit={unexpectedInteraction}
       onAskUserDraftSave={unexpectedInteraction}
       onAskUserResponse={unexpectedInteraction}
+      onPermissionDraftEdit={unexpectedInteraction}
+      onPermissionDraftSave={unexpectedInteraction}
       onPermissionPromptResponse={unexpectedInteraction}
       onPermissionPromptCancelTimeout={unexpectedInteraction}
       onEditMessage={unexpectedInteraction}

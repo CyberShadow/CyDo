@@ -281,6 +281,9 @@ string generateAll() pure
 	out_ ~= generateStruct!AskUserQuestionDraftAnswer() ~ "\n";
 	out_ ~= generateStruct!SetAskUserDraftRequest() ~ "\n";
 	out_ ~= generateStruct!AskUserDraftUpdatedMessage() ~ "\n";
+	out_ ~= generateStruct!PermissionPromptDraft() ~ "\n";
+	out_ ~= generateStruct!SetPermissionDraftRequest() ~ "\n";
+	out_ ~= generateStruct!PermissionDraftUpdatedMessage() ~ "\n";
 	out_ ~= generateStruct!TaskOverrides() ~ "\n";
 	out_ ~= generateStruct!TaskSettingsDefaults() ~ "\n";
 	out_ ~= generateStruct!TaskSettingsMessage() ~ "\n";

@@ -2,6 +2,7 @@ import type {
   AskUserDraftUpdatedMessage,
   AskUserQuestionControlMessage,
   PermissionPromptControlMessage,
+  PermissionDraftUpdatedMessage,
 } from "./protocol";
 import { askUserDraftEquals } from "./promptDrafts";
 import type { TaskState } from "./types";
@@ -34,6 +35,7 @@ export function applyPromptControl(
           input: message.input,
           reason: message.reason,
           expiresAt: message.expires_at,
+          draft: message.draft,
         }
       : null,
   };
@@ -41,8 +43,22 @@ export function applyPromptControl(
 
 export function applyPromptDraftUpdate(
   task: TaskState,
-  message: AskUserDraftUpdatedMessage,
+  message: AskUserDraftUpdatedMessage | PermissionDraftUpdatedMessage,
 ): TaskState {
+  if (message.type === "permission_draft_updated") {
+    const pending = task.pendingPermission;
+    if (
+      pending?.toolUseId !== message.tool_use_id ||
+      pending.draft.reasonOpen !== message.old_draft.reasonOpen ||
+      pending.draft.reason !== message.old_draft.reason
+    )
+      return task;
+    return {
+      ...task,
+      pendingPermission: { ...pending, draft: message.new_draft },
+    };
+  }
+
   const pending = task.pendingAskUser;
   if (
     pending?.toolUseId !== message.tool_use_id ||

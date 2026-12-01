@@ -92,6 +92,8 @@ function session(
         onAskUserDraftEdit={() => {}}
         onAskUserDraftSave={() => {}}
         onAskUserResponse={() => {}}
+        onPermissionDraftEdit={() => {}}
+        onPermissionDraftSave={() => {}}
         onPermissionPromptResponse={() => {}}
         onPermissionPromptCancelTimeout={() => {}}
         theme="dark"
@@ -547,6 +549,7 @@ it.each([
   {
     prompt: {
       pendingPermission: {
+        draft: { reasonOpen: false, reason: "" },
         toolUseId: "permission",
         toolName: "Bash",
         input: { command: "ls" },

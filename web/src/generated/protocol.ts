@@ -251,6 +251,26 @@ export interface AskUserDraftUpdatedMessage {
   new_draft: AskUserQuestionDraftAnswer[];
 }
 
+export interface PermissionPromptDraft {
+  reasonOpen: boolean;
+  reason: string;
+}
+
+export interface SetPermissionDraftRequest {
+  type: "set_permission_draft";
+  tid: number;
+  tool_use_id: string;
+  draft: PermissionPromptDraft;
+}
+
+export interface PermissionDraftUpdatedMessage {
+  type: "permission_draft_updated";
+  tid: number;
+  tool_use_id: string;
+  old_draft: PermissionPromptDraft;
+  new_draft: PermissionPromptDraft;
+}
+
 export interface TaskOverrides {
   model_class?: string | null;
   effort?: string | null;
@@ -636,4 +656,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "eb2f7761f8f0eda5";
+export const PROTOCOL_FINGERPRINT = "b6709b15fe1b700d";

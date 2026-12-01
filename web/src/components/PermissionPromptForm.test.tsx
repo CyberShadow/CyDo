@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
-import { createRef } from "preact";
+import { createRef, type ComponentProps } from "preact";
+import { useState } from "preact/hooks";
 import { act } from "preact/test-utils";
 import { actPoll, ownedRoots } from "../test-support/preactAct";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import type { PermissionPromptDraft } from "../protocol";
 import styles from "../styles.css?raw";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
@@ -13,6 +15,13 @@ import { ToolCall } from "./ToolCall";
 beforeAll(() => {
   configureTreeSitterAssets(installedTreeSitterBytes);
 });
+
+const emptyDraft = { reasonOpen: false, reason: "" };
+const draftProps = {
+  draft: emptyDraft,
+  onDraftEdit: () => {},
+  onDraftSave: () => {},
+};
 
 describe("PermissionPromptForm", () => {
   it("formats the time left before the prompt is denied", () => {
@@ -26,6 +35,7 @@ describe("PermissionPromptForm", () => {
     const render = (expiresAt?: number) =>
       renderToString(
         <PermissionPromptForm
+          {...draftProps}
           toolName="Bash"
           driver="claude"
           input={{ command: "ls" }}
@@ -49,6 +59,7 @@ it("preserves line breaks in the permission prompt reason", () => {
     <>
       <style>{styles.replace(/^@import .*;$/gm, "")}</style>
       <PermissionPromptForm
+        {...draftProps}
         toolName="Read"
         driver="claude"
         input={{ file_path: "/sample/read.txt" }}
@@ -70,6 +81,7 @@ it("renders an example:Read prompt generically and identifies the MCP server", (
   const root = roots.create();
   roots.render(
     <PermissionPromptForm
+      {...draftProps}
       toolName="Read"
       tool_server="example"
       driver="claude"
@@ -98,6 +110,7 @@ it("shows the Claude Read path in the prompt details and the extra field in the 
   const root = roots.create();
   roots.render(
     <PermissionPromptForm
+      {...draftProps}
       toolName="Read"
       driver="claude"
       input={{ file_path: "/sample/read.txt", extra: "sample value" }}
@@ -127,6 +140,7 @@ it("shows the same pending CreateTask subtitle in the prompt and transcript", ()
   };
   roots.render(
     <PermissionPromptForm
+      {...draftProps}
       toolName="CreateTask"
       tool_server="cydo"
       driver="claude"
@@ -177,6 +191,7 @@ it("renders an unsandboxed shell prompt with its description, command, cwd, and 
   const cwd = "/tmp/cydo-test-workspace";
   roots.render(
     <PermissionPromptForm
+      {...draftProps}
       toolName="UnsandboxedCommand"
       tool_server="cydo"
       driver="claude"
@@ -212,6 +227,7 @@ it("lets the user cancel the timeout only while the timed prompt accepts input",
   const render = (expiresAt?: number, sending = false) => {
     roots.render(
       <PermissionPromptForm
+        {...draftProps}
         toolName="Bash"
         driver="claude"
         input={{ command: "ls" }}
@@ -242,42 +258,86 @@ it("lets the user cancel the timeout only while the timed prompt accepts input",
   expect(onCancelTimeout).toHaveBeenCalledTimes(1);
 });
 
-function renderPermissionQuoteForm() {
+function renderPermissionDraftForm(
+  props: Pick<
+    Partial<ComponentProps<typeof PermissionPromptForm>>,
+    "draft" | "expiresAt" | "sending"
+  > = {},
+) {
   const root = roots.create();
   const insertTextRef = createRef<(text: string) => void>();
   const onDeny = vi.fn();
-  const render = (sending = false) => {
-    roots.render(
+  const onDraftSave = vi.fn<(draft: PermissionPromptDraft) => void>();
+  const onCancelTimeout = vi.fn();
+
+  function Form({
+    sending,
+    expiresAt,
+    snapshot,
+  }: {
+    sending: boolean;
+    expiresAt?: number;
+    snapshot?: PermissionPromptDraft;
+  }) {
+    const [draft, setDraft] = useState(props.draft ?? emptyDraft);
+    return (
       <PermissionPromptForm
-        toolName="Bash"
+        toolName="Read"
         driver="claude"
-        input={{ command: "ls" }}
-        sending={sending}
+        input={{ file_path: "/sample/read.txt" }}
         onAllow={() => {}}
         onDeny={onDeny}
-        onCancelTimeout={() => {}}
+        onCancelTimeout={onCancelTimeout}
+        onDraftSave={onDraftSave}
         insertTextRef={insertTextRef}
-      />,
-      root,
+        expiresAt={expiresAt}
+        draft={snapshot ?? draft}
+        onDraftEdit={setDraft}
+        sending={sending}
+      />
     );
+  }
+
+  const render = (
+    sending = false,
+    overrides: { expiresAt?: number; snapshot?: PermissionPromptDraft } = {
+      expiresAt: props.expiresAt,
+    },
+  ) => {
+    roots.render(<Form sending={sending} {...overrides} />, root);
   };
-  render();
+  render(props.sending);
   const deny = () =>
     act(() => {
       root.querySelector<HTMLButtonElement>(".permission-deny-btn")!.click();
     });
-  return { root, insertTextRef, onDeny, render, deny };
+  const typeReason = (reason: string) =>
+    act(() => {
+      const textarea = root.querySelector("textarea")!;
+      textarea.value = reason;
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+  return {
+    root,
+    insertTextRef,
+    onDeny,
+    onDraftSave,
+    onCancelTimeout,
+    render,
+    deny,
+    typeReason,
+  };
 }
 
 it("registers the reason inserter when Deny is opened", async () => {
-  const { insertTextRef, deny } = renderPermissionQuoteForm();
+  const { insertTextRef, deny } = renderPermissionDraftForm();
   expect(insertTextRef.current).toBeNull();
   await deny();
   expect(insertTextRef.current).toBeTypeOf("function");
 });
 
 it("appends the exact quote to the submitted denial reason", async () => {
-  const { root, insertTextRef, onDeny, deny } = renderPermissionQuoteForm();
+  const { root, insertTextRef, onDeny, deny } = renderPermissionDraftForm();
   await deny();
   const reason = root.querySelector("textarea")!;
   await act(() => {
@@ -295,9 +355,134 @@ it("appends the exact quote to the submitted denial reason", async () => {
 });
 
 it("unregisters the reason inserter while sending", async () => {
-  const { insertTextRef, render, deny } = renderPermissionQuoteForm();
+  const { insertTextRef, render, deny } = renderPermissionDraftForm();
   await deny();
   expect(insertTextRef.current).toBeTypeOf("function");
   render(true);
   expect(insertTextRef.current).toBeNull();
+});
+
+it("immediately saves and focuses the reason box when Deny opens it", async () => {
+  const { root, deny, onDraftSave } = renderPermissionDraftForm();
+  expect(root.querySelector("textarea")).toBeNull();
+
+  await deny();
+
+  expect(onDraftSave).toHaveBeenCalledExactlyOnceWith({
+    reasonOpen: true,
+    reason: "",
+  });
+  expect(root.querySelector("textarea")).toBe(document.activeElement);
+});
+
+it("debounces denial reason edits into one save", async () => {
+  vi.useFakeTimers();
+  try {
+    const { typeReason, onDraftSave } = renderPermissionDraftForm({
+      draft: { reasonOpen: true, reason: "" },
+    });
+    await typeReason("Review");
+    vi.advanceTimersByTime(300);
+    await typeReason("Review the path");
+    vi.advanceTimersByTime(499);
+    expect(onDraftSave).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(1);
+    expect(onDraftSave).toHaveBeenCalledExactlyOnceWith({
+      reasonOpen: true,
+      reason: "Review the path",
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("cancels the queued reason save when a snapshot replaces the displayed draft", async () => {
+  vi.useFakeTimers();
+  try {
+    const { typeReason, render, root, onDraftSave } = renderPermissionDraftForm(
+      {
+        draft: { reasonOpen: true, reason: "" },
+      },
+    );
+    await typeReason("Superseded");
+    expect(root.querySelector("textarea")?.value).toBe("Superseded");
+
+    render(false, { snapshot: { reasonOpen: true, reason: "Restored" } });
+
+    expect(root.querySelector("textarea")?.value).toBe("Restored");
+    await act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(onDraftSave).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("saves a pending denial reason before cancelling the timeout", async () => {
+  const { root, typeReason, onDraftSave, onCancelTimeout } =
+    renderPermissionDraftForm({
+      draft: { reasonOpen: true, reason: "" },
+      expiresAt: Date.now() + 60_000,
+    });
+  await typeReason("Review the path");
+  expect(onDraftSave).not.toHaveBeenCalled();
+
+  await act(() => {
+    root
+      .querySelector<HTMLButtonElement>(".permission-prompt-cancel-timeout")!
+      .click();
+  });
+
+  expect(onDraftSave).toHaveBeenCalledExactlyOnceWith({
+    reasonOpen: true,
+    reason: "Review the path",
+  });
+  expect(onCancelTimeout).toHaveBeenCalledTimes(1);
+  expect(onDraftSave).toHaveBeenCalledBefore(onCancelTimeout);
+});
+
+it("submits the denial reason and cancels its pending save", async () => {
+  vi.useFakeTimers();
+  try {
+    const { deny, onDeny, onDraftSave, typeReason } = renderPermissionDraftForm(
+      {
+        draft: { reasonOpen: true, reason: "" },
+      },
+    );
+    await typeReason("Review the path");
+    await deny();
+    expect(onDeny).toHaveBeenCalledExactlyOnceWith("Review the path");
+
+    vi.advanceTimersByTime(500);
+    expect(onDraftSave).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("shows a restored denial reason without taking focus", () => {
+  const focusRoot = roots.create();
+  roots.render(<button type="button">Keep focus</button>, focusRoot);
+  const button = focusRoot.querySelector("button")!;
+  button.focus();
+
+  const { root } = renderPermissionDraftForm({
+    draft: { reasonOpen: true, reason: "Review the path" },
+  });
+
+  expect(root.querySelector("textarea")?.value).toBe("Review the path");
+  expect(document.activeElement).toBe(button);
+});
+
+it("keeps the submitted denial reason visible and disabled while sending", () => {
+  const { root } = renderPermissionDraftForm({
+    draft: { reasonOpen: true, reason: "Review the path" },
+    sending: true,
+  });
+
+  const reason = root.querySelector("textarea")!;
+  expect(reason.value).toBe("Review the path");
+  expect(reason.disabled).toBe(true);
 });

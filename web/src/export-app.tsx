@@ -92,6 +92,8 @@ export function ExportApp() {
                 onAskUserDraftEdit={noop}
                 onAskUserDraftSave={noop}
                 onAskUserResponse={noop}
+                onPermissionDraftEdit={noop}
+                onPermissionDraftSave={noop}
                 onPermissionPromptResponse={noop}
                 onPermissionPromptCancelTimeout={noop}
                 theme={theme}

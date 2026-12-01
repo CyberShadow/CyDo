@@ -28,6 +28,7 @@ const state = vi.hoisted(() => ({
   toggleTheme: vi.fn(),
   agentUsage: {} as TaskManager["agentUsage"],
   sendPermissionPromptResponse: vi.fn(),
+  editPermissionDraft: vi.fn<TaskManager["editPermissionDraft"]>(),
   draftView: null as TaskManager["draftView"],
   activeTaskId: null as string | null,
   activeWorkspace: null as string | null,
@@ -181,6 +182,8 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         editAskUserDraft: vi.fn(),
         saveAskUserDraft: vi.fn(),
         sendAskUserResponse: vi.fn(),
+        editPermissionDraft: state.editPermissionDraft,
+        savePermissionDraft: vi.fn(),
         sendPermissionPromptResponse: state.sendPermissionPromptResponse,
         sendPermissionPromptCancelTimeout: vi.fn(),
         editMessage: vi.fn(),
@@ -511,6 +514,7 @@ describe("permission prompt responses", () => {
       ...makeTaskState(tid, true, false, "Permission task", true),
       status: "active" as const,
       pendingPermission: {
+        draft: { reasonOpen: false, reason: "" },
         toolUseId,
         toolName: "Bash",
         input: { command: "echo example" },
@@ -533,6 +537,7 @@ describe("permission prompt responses", () => {
         ...makeTaskState(tid, true, false, "Permission task", true),
         status: "active" as const,
         submittedPermission: {
+          draft: { reasonOpen: false, reason: "" },
           toolUseId,
           toolName: hasBlock ? "Bash" : "UnsandboxedCommand",
           input: { command: "echo example" },
@@ -579,6 +584,17 @@ describe("permission prompt responses", () => {
       container.querySelector<HTMLButtonElement>(".permission-deny-btn")!;
     await act(() => {
       denyButton().click();
+    });
+    const [editedTid, editedToolUseId, draft] =
+      state.editPermissionDraft.mock.lastCall!;
+    expect([editedTid, editedToolUseId]).toEqual([tid, toolUseId]);
+    const task = [...state.tasks.values()][0]!;
+    state.tasks.set(task.uuid, {
+      ...task,
+      pendingPermission: { ...task.pendingPermission!, draft },
+    });
+    await act(() => {
+      render(h(App, {}), container);
     });
     await act(() => {
       denyButton().click();

@@ -44,7 +44,7 @@ import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, LaunchedTask, ToolsBackend,
 	ToolCallEnricher, ValidatedTask;
-import cydo.protocol : AnswerResult, AskUserQuestionDraftAnswer, BatchResultEnvelope, ContentBlock, CydoItemEnrichedEvent, ItemEnrichmentSpawnedChild, QuestionResult, TaskOverrides, decomposeToolName;
+import cydo.protocol : AnswerResult, AskUserQuestionDraftAnswer, BatchResultEnvelope, ContentBlock, CydoItemEnrichedEvent, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, decomposeToolName;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
 import cydo.workflow.mailbox : Mailbox, MailboxEvent;
@@ -323,6 +323,7 @@ private:
 		Duration timeout;
 		SysTime deadline;
 		Promise!PermissionDecision promise;
+		PermissionPromptDraft draft;
 	}
 	QueuedPermissionPrompt[][int] permissionPromptQueues_;
 	/// Only the visible prompt of each task can have a timer.
@@ -1549,6 +1550,22 @@ public:
 		host_.broadcastTaskUpdate(tid);
 	}
 
+	Nullable!PermissionPromptDraft replacePermissionDraft(int tid, string toolUseId,
+		PermissionPromptDraft draft)
+	{
+		auto queue = tid in permissionPromptQueues_;
+		if (queue is null || (*queue)[0].prompt.toolUseId != toolUseId)
+		{
+			warningf("Ignoring stale permission draft for task %s, tool use %s", tid, toolUseId);
+			return typeof(return).init;
+		}
+
+		auto head = &(*queue)[0];
+		auto oldDraft = head.draft;
+		head.draft = draft;
+		return typeof(return)(oldDraft);
+	}
+
 	void handlePermissionPromptTimeoutCancel(WsMessage json)
 	{
 		enforce(json.tool_use_id.length > 0, "Permission timeout cancellation requires tool_use_id");
@@ -1567,7 +1584,7 @@ public:
 		cancelPermissionPromptTimeout(tid);
 		auto head = &(*queue)[0];
 		head.deadline = SysTime.init;
-		host_.sendPermissionPrompt(tid, PendingPermission(head.prompt, head.deadline));
+		host_.sendPermissionPrompt(tid, PendingPermission(head.prompt, head.deadline, head.draft));
 	}
 
 	void handlePermissionPromptResponse(WsMessage json)
@@ -1661,7 +1678,7 @@ public:
 		{
 			auto head = (*queue)[0];
 			send(toJson(PermissionPromptMessage.of(tid,
-				PendingPermission(head.prompt, head.deadline))));
+				PendingPermission(head.prompt, head.deadline, head.draft))));
 		}
 	}
 
@@ -2489,7 +2506,7 @@ private:
 					"Permission denied: nobody answered the permission prompt within %s")(timeout)));
 			}, timeout);
 		}
-		host_.sendPermissionPrompt(tid, PendingPermission(head.prompt, head.deadline));
+		host_.sendPermissionPrompt(tid, PendingPermission(head.prompt, head.deadline, head.draft));
 
 		td.needsAttention = true;
 		host_.persistNeedsAttention(tid, true);
@@ -6858,6 +6875,7 @@ private final class PermissionQueueTest
 	const(PermissionPrompt)[] prompts;
 	string policy = "ask";
 	SysTime[] deadlines;
+	PermissionPromptDraft[] drafts;
 	int clears;
 	string[string] decisions;
 
@@ -6879,6 +6897,7 @@ private final class PermissionQueueTest
 			shown ~= pending.prompt.toolUseId;
 			prompts ~= pending.prompt;
 			deadlines ~= pending.deadline;
+			drafts ~= pending.draft;
 		};
 		host.clearPermissionPrompt = (int id) {
 			assert(id == tid);
@@ -7070,6 +7089,38 @@ unittest // Cancelling the timeout republishes the pending prompt without a dead
 	assert(replayed.length == 1);
 	assert(replayed[0].tool_use_id == "first");
 	assert(replayed[0].expires_at == 0);
+}
+
+unittest // Permission drafts belong to the visible prompt and survive resending it.
+{
+	import ae.net.asockets : socketManager;
+	import core.time : msecs;
+
+	auto t = new PermissionQueueTest(50.msecs);
+	auto draft = jsonParse!PermissionPromptDraft(`{"reasonOpen":true,"reason":""}`);
+	assert(t.backend.replacePermissionDraft(t.tid, "second", draft).isNull);
+	auto previous = t.backend.replacePermissionDraft(t.tid, "first", draft);
+	assert(!previous.isNull);
+	assert(previous.get == PermissionPromptDraft.init);
+
+	t.cancelTimeout("first");
+	assert(t.shown == ["first", "first"]);
+	assert(t.drafts[1] == draft);
+
+	PermissionPromptMessage[] replayed;
+	t.backend.replayPendingClientPrompts(t.tid, (string payload) {
+		replayed ~= jsonParse!PermissionPromptMessage(payload);
+	});
+	assert(replayed.length == 1);
+	assert(replayed[0].tool_use_id == "first");
+	assert(replayed[0].draft == draft);
+	assert(replayed[0].draft.reason !is null && replayed[0].draft.reason.length == 0);
+
+	t.respond("first");
+	assert(t.shown == ["first", "first", "second"]);
+	assert(t.drafts[2] == PermissionPromptDraft.init);
+	t.respond("second");
+	socketManager.loop();
 }
 
 unittest // The cancelled prompt stays pending and the next prompt still times out.

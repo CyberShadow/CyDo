@@ -46,6 +46,7 @@ export const controlDisposition = {
   ask_user_question: "task",
   ask_user_draft_updated: "task",
   permission_prompt: "task",
+  permission_draft_updated: "task",
   task_deleted: "task",
   "cydo/submission_rejected": "task",
   "cydo/submission_duplicate": "global", // Settles the browser outbox without updating task state.
@@ -258,6 +259,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
     case "permission_prompt":
       return applyPromptControl(task, msg);
     case "ask_user_draft_updated":
+    case "permission_draft_updated":
       return applyPromptDraftUpdate(task, msg);
     case "task_history_start":
       return beginTaskHistoryReplay(task, msg.total);

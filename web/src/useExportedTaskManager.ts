@@ -259,6 +259,8 @@ export function useExportedTaskManager(): TaskManager {
     editAskUserDraft: noop,
     saveAskUserDraft: noop,
     sendAskUserResponse: noop,
+    editPermissionDraft: noop,
+    savePermissionDraft: noop,
     sendPermissionPromptResponse: noop,
     sendPermissionPromptCancelTimeout: noop,
     editMessage: noop,

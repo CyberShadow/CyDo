@@ -223,6 +223,7 @@ it.each<{
   {
     frame: {
       type: "permission_prompt",
+      draft: { reasonOpen: false, reason: "" },
       tid,
       tool_use_id: "permission",
       tool_name: "Bash",
@@ -233,6 +234,7 @@ it.each<{
     field: "pendingPermission",
     expected: {
       toolUseId: "permission",
+      draft: { reasonOpen: false, reason: "" },
       toolName: "Bash",
       input: { command: "pwd" },
       reason: "Requires approval",

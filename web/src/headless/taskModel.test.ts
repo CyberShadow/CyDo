@@ -182,6 +182,7 @@ it("tracks permission and Ask User forms until their control frames clear them",
   } as const;
   const permission = {
     type: "permission_prompt",
+    draft: { reasonOpen: false, reason: "" },
     tid: 1,
     tool_use_id: "permission",
     tool_name: "Bash",

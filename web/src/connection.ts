@@ -2,12 +2,14 @@ import type {
   RequestHistory,
   SetAskUserDraftRequest,
   SetDraftRequest,
+  SetPermissionDraftRequest,
 } from "./generated/protocol";
 import type {
   AgnosticEvent,
   AskUserQuestionDraftAnswer,
   ControlMessage,
   ContentBlock,
+  PermissionPromptDraft,
   TaskOverrides,
 } from "./protocol";
 import { dispatchServerFrame, ServerFrameGate } from "./frameDispatch";
@@ -476,6 +478,20 @@ export class Connection {
         content,
       }),
     );
+  }
+
+  setPermissionDraft(
+    tid: number,
+    toolUseId: string,
+    draft: PermissionPromptDraft,
+  ) {
+    const request: SetPermissionDraftRequest = {
+      type: "set_permission_draft",
+      tid,
+      tool_use_id: toolUseId,
+      draft,
+    };
+    this.send(JSON.stringify(request));
   }
 
   sendPermissionPromptCancelTimeout(tid: number, toolUseId: string) {

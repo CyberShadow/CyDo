@@ -88,7 +88,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	effectiveDefaultAgentName, isConfiguredAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : Agent;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, RequestHistory, TaskWriteResultMessage;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, RequestHistory, TaskWriteResultMessage;
 import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent,
@@ -789,7 +789,7 @@ class App
 			clearPermissionPrompt: (int tid) {
 				clientHub.sendToSubscribed(tid, Data(toJson(
 					PermissionPromptMessage("permission_prompt", tid,
-						"", "", "", null, null, JSONFragment("{}"))).representation));
+						"", "", "", null, null, JSONFragment("{}"), draft: PermissionPromptDraft.init)).representation));
 			},
 			broadcastTaskCreated: (TaskCreatedMessage message) {
 				clientHub.broadcast(toJson(message));
@@ -1744,6 +1744,7 @@ class App
 			case "delete_task":       handleDeleteTaskMsg(json); break;
 			case "ask_user_response": workflowTools.handleAskUserResponse(json); break;
 			case "set_ask_user_draft": handleSetAskUserDraftMsg(ws, json); break;
+			case "set_permission_draft": handleSetPermissionDraftMsg(ws, json); break;
 			case "permission_prompt_response": workflowTools.handlePermissionPromptResponse(json); break;
 			case "permission_prompt_cancel_timeout": workflowTools.handlePermissionPromptTimeoutCancel(json); break;
 			case "approve_retry":     handleApproveRetryMsg(json); break;
@@ -3508,6 +3509,15 @@ class App
 		if (!oldDraft.isNull)
 			clientHub.sendToSubscribedExcept(json.tid, ws, Data(toJson(AskUserDraftUpdatedMessage(
 				"ask_user_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)).representation));
+	}
+
+	private void handleSetPermissionDraftMsg(WebSocketAdapter ws, WsMessage json)
+	{
+		auto draft = parsePromptDraft!PermissionPromptDraft(json.draft);
+		auto oldDraft = workflowTools.replacePermissionDraft(json.tid, json.tool_use_id, draft);
+		if (!oldDraft.isNull)
+			clientHub.sendToSubscribedExcept(json.tid, ws, Data(toJson(PermissionDraftUpdatedMessage(
+				"permission_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)).representation));
 	}
 
 	private void handleDeleteTaskMsg(WsMessage json)
@@ -8513,6 +8523,33 @@ unittest // Reject malformed answer drafts before passing them to the workflow.
 		draft: JSONFragment(`[{"selectedOptions":[],"other":false,"customText":""}]`)));
 	app.handleSetAskUserDraftMsg(null, WsMessage(tid: 42, tool_use_id: "ask",
 		draft: JSONFragment(`[{"selectedOptions":[""],"other":false,"customText":""}]`)));
+}
+
+unittest // Reject malformed permission drafts before passing them to the workflow.
+{
+	import std.exception : assertThrown;
+
+	auto app = new App;
+	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost.init);
+	foreach (draft; [
+		`null`,
+		`{"reasonOpen":true,"reason":null}`,
+		`{"reasonOpen":null,"reason":""}`,
+		`{"reasonOpen":true,"reason":[null]}`,
+		`{"reason":""}`,
+		`{"reasonOpen":true}`,
+		`[]`,
+		`{"reasonOpen":1,"reason":""}`,
+		`{"reasonOpen":true,"reason":false}`,
+		`{"reasonOpen":true,"reason":"","extra":true}`,
+		`{"reasonOpen":true,"reason":"","reason":""}`,
+	])
+	{
+		assertThrown(app.handleSetPermissionDraftMsg(null,
+			WsMessage(tid: 42, tool_use_id: "permission", draft: JSONFragment(draft))));
+	}
+	app.handleSetPermissionDraftMsg(null, WsMessage(tid: 42, tool_use_id: "permission",
+		draft: JSONFragment(`{"reasonOpen":true,"reason":""}`)));
 }
 
 unittest
@@ -15909,7 +15946,7 @@ unittest
 	foreach (command; ["create_task", "message", "resume", "interrupt", "unsend_message",
 		"background_tool_call", "close_stdin", "kill", "dismiss_attention", "fork_task", "undo_task",
 		"edit_message", "edit_raw_event", "set_archived", "set_draft", "delete_task",
-		"ask_user_response", "set_ask_user_draft", "permission_prompt_response", "permission_prompt_cancel_timeout",
+		"ask_user_response", "set_ask_user_draft", "set_permission_draft", "permission_prompt_response", "permission_prompt_cancel_timeout",
 		"approve_retry", "refresh_workspaces",
 		"set_task_title", "set_task_type", "set_entry_point", "set_agent_name", "request_task_types"])
 	{

@@ -10,6 +10,8 @@
 export type {
   AskUserQuestionDraftAnswer,
   AskUserDraftUpdatedMessage,
+  PermissionDraftUpdatedMessage,
+  PermissionPromptDraft,
   HeicConversionStatus,
   ServerStatusMessage,
   BrowserSubmissionRejectionKind,
@@ -486,6 +488,7 @@ export interface PermissionPromptControlMessage {
   reason?: string;
   /** When CyDo denies the call unanswered (Unix ms); absent: never. */
   expires_at?: number;
+  draft: import("./generated/protocol").PermissionPromptDraft;
 }
 export interface DraftUpdatedMessage {
   type: "draft_updated";
@@ -560,6 +563,7 @@ export type ControlMessage =
   | AskUserQuestionControlMessage
   | import("./generated/protocol").AskUserDraftUpdatedMessage
   | PermissionPromptControlMessage
+  | import("./generated/protocol").PermissionDraftUpdatedMessage
   | DraftUpdatedMessage
   | import("./generated/protocol").TaskWriteResultMessage
   | ServerStatusMessage

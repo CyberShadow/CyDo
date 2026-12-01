@@ -658,10 +658,55 @@ describe("task event batches", () => {
 
   const permissionToolId = "awaiting-permission";
 
+  it("ignores permission draft updates after CAS misses and prompt changes", async () => {
+    const draft = { reasonOpen: true, reason: "" };
+    const update = {
+      type: "permission_draft_updated",
+      tid,
+      tool_use_id: permissionToolId,
+      old_draft: draft,
+      new_draft: { ...draft, reason: "Remote" },
+    } as const;
+
+    const withoutPrompt = currentTask();
+    await flush(() => {
+      connection.onControlMessage(update);
+    });
+    expect(currentTask()).toBe(withoutPrompt);
+
+    await flush(() => {
+      connection.onControlMessage({
+        type: "permission_prompt",
+        tid,
+        tool_use_id: permissionToolId,
+        tool_name: "Bash",
+        name: "Bash",
+        input: { command: "echo test" },
+        draft,
+      });
+    });
+    const pending = currentTask();
+    await flush(() => {
+      connection.onControlMessage({ ...update, tool_use_id: "stale" });
+    });
+    expect(currentTask()).toBe(pending);
+
+    await act(() => {
+      manager.editPermissionDraft(tid, permissionToolId, {
+        ...draft,
+        reason: "Local",
+      });
+    });
+    const edited = currentTask();
+    await flush(() => connection.onControlMessage(update));
+    expect(currentTask()).toBe(edited);
+  });
+
   async function submitPermission() {
     await flush(() => {
       connection.onControlMessage({
         type: "permission_prompt",
+        draft: { reasonOpen: false, reason: "" },
         tid,
         tool_use_id: permissionToolId,
         tool_name: "Bash",
@@ -723,6 +768,8 @@ describe("task event batches", () => {
           onAskUserDraftEdit: noop,
           onAskUserDraftSave: noop,
           onAskUserResponse: noop,
+          onPermissionDraftEdit: noop,
+          onPermissionDraftSave: noop,
           onPermissionPromptResponse: noop,
           onPermissionPromptCancelTimeout: noop,
           theme: "dark",

@@ -46,6 +46,7 @@ import type {
   ContentBlock,
   AskUserQuestionDraftAnswer,
   DraftUpdatedMessage,
+  PermissionPromptDraft,
   Notice,
   TaskListEntry,
   UiConfig,
@@ -321,6 +322,16 @@ export interface TaskManager {
     tid: number,
     toolUseId: string,
     content: string,
+  ) => void;
+  editPermissionDraft: (
+    tid: number,
+    toolUseId: string,
+    draft: PermissionPromptDraft,
+  ) => void;
+  savePermissionDraft: (
+    tid: number,
+    toolUseId: string,
+    draft: PermissionPromptDraft,
   ) => void;
   sendPermissionPromptCancelTimeout: (tid: number, toolUseId: string) => void;
   sendPermissionPromptResponse: (
@@ -2462,6 +2473,7 @@ export function useTaskManager(
         }
         case "ask_user_question":
         case "ask_user_draft_updated":
+        case "permission_draft_updated":
         case "permission_prompt": {
           const t = findByTid(msg.tid);
           if (!t) break;
@@ -3532,6 +3544,26 @@ export function useTaskManager(
     [commitTask],
   );
 
+  const editPermissionDraft = useCallback(
+    (tid: number, toolUseId: string, draft: PermissionPromptDraft) => {
+      const task = findByTid(tid);
+      if (task?.pendingPermission?.toolUseId !== toolUseId)
+        throw new Error("Cannot edit a draft for a stale permission prompt");
+      commitTask(task.uuid, {
+        ...task,
+        pendingPermission: { ...task.pendingPermission, draft },
+      });
+    },
+    [commitTask],
+  );
+
+  const savePermissionDraft = useCallback(
+    (tid: number, toolUseId: string, draft: PermissionPromptDraft) => {
+      connRef.current?.setPermissionDraft(tid, toolUseId, draft);
+    },
+    [],
+  );
+
   const sendPermissionPromptCancelTimeout = useCallback(
     (tid: number, toolUseId: string) => {
       connRef.current?.sendPermissionPromptCancelTimeout(tid, toolUseId);
@@ -3836,6 +3868,8 @@ export function useTaskManager(
     saveAskUserDraft,
     sendAskUserResponse,
     sendPermissionPromptResponse,
+    editPermissionDraft,
+    savePermissionDraft,
     sendPermissionPromptCancelTimeout,
     editMessage,
     sendSuggestionFeedback,

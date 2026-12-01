@@ -137,6 +137,7 @@ export function dispatchServerFrame(
     raw.type === "ask_user_question" ||
     raw.type === "ask_user_draft_updated" ||
     raw.type === "permission_prompt" ||
+    raw.type === "permission_draft_updated" ||
     raw.type === "draft_updated" ||
     raw.type === "server_status" ||
     raw.type === "task_deleted" ||

@@ -6,6 +6,7 @@
 import type {
   AssistantContentBlock,
   AskUserQuestionDraftAnswer,
+  PermissionPromptDraft,
   AskUserQuestionItem,
   ModelUsageInfo,
   ItemDenier,
@@ -327,6 +328,7 @@ export type UndoPending =
     });
 
 export interface PermissionPromptState {
+  draft: PermissionPromptDraft;
   toolUseId: string;
   toolName: string;
   tool_server?: string;
