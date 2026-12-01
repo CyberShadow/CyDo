@@ -83,7 +83,7 @@ function subjectRequests() {
     );
 }
 
-it("abbreviates a full hash label while its commit subject is loading", async () => {
+it("keeps a full hash label abbreviated after resolving its commit subject", async () => {
   let resolveSubject!: (response: Response) => void;
   fetchMock.mockReturnValueOnce(
     new Promise<Response>((resolve) => {
@@ -111,14 +111,11 @@ it("abbreviates a full hash label while its commit subject is loading", async ()
     }),
   );
   await waitForTitle(element, `${hash} · Fix it`);
-  expect(label.textContent).toBe(`${abbrev} · Fix it`);
+  expect(label.textContent).toBe(abbrev);
   expect(label.querySelector(":scope > code")?.textContent).toBe(abbrev);
-  expect(
-    label.querySelector(":scope > .git-commit-chip-subject")?.textContent,
-  ).toBe(" · Fix it");
 });
 
-it("keeps authored labels outside the generated subject width cap", async () => {
+it("shows the short hash before a formatted authored label", async () => {
   const description =
     "An authored commit description longer than thirty-two characters";
   fetchMock.mockResolvedValueOnce(
@@ -131,20 +128,21 @@ it("keeps authored labels outside the generated subject width cap", async () => 
   const root = await mount(`[**${description}**](x-git-object:${hash})`);
   const element = chip(root);
   await intersect(element);
-  await waitForTitle(element, `${hash} · Fix it`);
+  await waitForTitle(element, `${hash} · Fix it\n${description}`);
   const label = element.querySelector(".task-link-title")!;
   expect(label.querySelector("strong")?.textContent).toBe(description);
-  expect(element.querySelector(".git-commit-chip-subject")).toBeNull();
-  expect(
-    label.matches(".task-link-title:has(> .git-commit-chip-subject)"),
-  ).toBe(false);
+  expect(label.textContent).toBe(`9c1cb40 ${description}`);
+  expect(label.firstElementChild?.matches("code")).toBe(true);
+  expect(label.firstElementChild?.textContent).toBe("9c1cb40");
 });
 
 it.each([
-  ["9c1cb40d", "Fix it", "9c1cb40 · Fix it"],
-  ["the fix", "Fix it", "the fix"],
+  ["9c1cb40d", "Fix it", "9c1cb40"],
+  ["the fix", "Fix it", "9c1cb40 the fix"],
+  ["9", "Fix it", "9c1cb40 9"],
+  ["9c1c", "Fix it", "9c1cb40"],
   ["9c1cb40d", "", "9c1cb40"],
-  ["", undefined, "9c1cb40"],
+  ["", "Fix it", "9c1cb40"],
 ] as const)(
   "presents label %j with subject %j",
   async (label, subject, text) => {
@@ -156,7 +154,11 @@ it.each([
     const root = await mount(`[${label}](x-git-object:9c1cb40d)`);
     const element = chip(root);
     await intersect(element);
-    await waitForTitle(element, subject ? `${hash} · ${subject}` : hash);
+    const tooltip = subject ? `${hash} · ${subject}` : hash;
+    await waitForTitle(
+      element,
+      text.includes(" ") ? `${tooltip}\n${label}` : tooltip,
+    );
     expect(element.querySelector(".task-link-title")?.textContent).toBe(text);
     expect(element.querySelector("button[aria-expanded=false]")).not.toBeNull();
   },
@@ -225,19 +227,19 @@ it("batches one message independently and reuses its results when text is append
   expect(subjectRequests()).toEqual([]);
 
   await intersect(chip(first));
-  await waitForTitle(chip(first), hash);
+  await waitForTitle(chip(first), `${hash}\none`);
   expect(subjectRequests()).toEqual([
     ["abcd", "beef", "cafe"].map((hash) => ({ hash, repositories: ["/w"] })),
   ]);
-  expect(chip(second).title).toBe("x-git-object:abcd");
+  expect(chip(second).title).toBe("x-git-object:abcd\nother");
 
   await renderMessage(first, source + " appended");
-  expect(chip(first).title).toBe(hash);
+  expect(chip(first).title).toBe(`${hash}\none`);
   expect(observed.has(chip(first))).toBe(false);
   expect(subjectRequests()).toHaveLength(1);
 
   await intersect(chip(second));
-  await waitForTitle(chip(second), `${hash} · Other message`);
+  await waitForTitle(chip(second), `${hash} · Other message\nother`);
   expect(subjectRequests()).toHaveLength(2);
   expect(subjectRequests()[1]).toEqual([
     { hash: "abcd", repositories: ["/w"] },
@@ -315,11 +317,15 @@ it("batches deduplicated parent and message references separately from the messa
         status: "resolved",
         hash,
         repository: view.repository,
+        subject: "Earlier change",
       })),
     }),
   );
   await intersect(chip(card));
-  await waitForTitle(chip(card), parent);
+  await waitForTitle(chip(card), `${parent} · Earlier change`);
+  expect(chip(card).querySelector(".task-link-title")?.textContent).toBe(
+    parent.slice(0, 7),
+  );
   expect(subjectRequests()).toEqual([
     [parent, other].map((hash) => ({ hash, repositories: [view.repository] })),
   ]);
@@ -333,7 +339,7 @@ it("batches deduplicated parent and message references separately from the messa
     }),
   );
   await intersect(chip(root));
-  await waitForTitle(chip(root), hash);
+  await waitForTitle(chip(root), `${hash}\nchange`);
   expect(subjectRequests()).toEqual([
     [parent, other].map((hash) => ({ hash, repositories: [view.repository] })),
     ["9c1cb40d", "1234"].map((hash) => ({ hash, repositories: ["/w"] })),

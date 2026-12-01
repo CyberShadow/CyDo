@@ -1,6 +1,7 @@
 import { useRef } from "preact/hooks";
 import type { ComponentChildren } from "preact";
 import type { GitCommitReference } from "../../generated/protocol";
+import { isGitObjectHash } from "../../lib/gitObjectUri";
 import { LinkControls } from "../file-preview/LinkControls";
 import { isPlainLinkClick, ownsLinkClick } from "../file-preview/linkClick";
 import { useGitSubject } from "./GitSubjectBatch";
@@ -14,7 +15,7 @@ export function GitCommitChip({
   showToggle = true,
 }: {
   reference: GitCommitReference;
-  written: { text: string | null; node?: ComponentChildren };
+  written: { text: string; node?: ComponentChildren };
   title?: string;
   expanded: boolean;
   toggle: () => void;
@@ -25,11 +26,9 @@ export function GitCommitChip({
   const resolvedHash =
     subject.kind === "resolved" ? subject.hash : reference.hash;
   const abbrev = resolvedHash.slice(0, 7);
-  const writtenLabel = written.node ?? (written.text || abbrev);
   const hashLabel =
     written.text === "" ||
-    (written.text !== null &&
-      /^[0-9a-f]+$/i.test(written.text) &&
+    (isGitObjectHash(written.text) &&
       resolvedHash.startsWith(written.text.toLowerCase()));
   const unresolved = subject.kind === "unresolved";
   const canToggle = showToggle && !unresolved;
@@ -39,6 +38,12 @@ export function GitCommitChip({
       : hashLabel
         ? reference.hash
         : (title ?? reference.hash);
+  const chipTitle = unresolved
+    ? subject.reason
+    : !hashLabel &&
+        (subject.kind !== "resolved" || written.text !== subject.subject)
+      ? `${resolvedTitle}\n${written.text}`
+      : resolvedTitle;
   function toggleChip(event: MouseEvent) {
     if (isPlainLinkClick(event) && ownsLinkClick(event)) toggle();
   }
@@ -47,7 +52,7 @@ export function GitCommitChip({
     <span
       ref={element}
       class={`task-link task-link-chip git-commit-chip${unresolved ? " local-file-link-inert" : ""}`}
-      title={unresolved ? subject.reason : resolvedTitle}
+      title={chipTitle}
       onClick={canToggle ? toggleChip : undefined}
     >
       <span
@@ -57,16 +62,8 @@ export function GitCommitChip({
             : "task-link-title"
         }
       >
-        {hashLabel ? (
-          <>
-            <code>{abbrev}</code>
-            {subject.kind === "resolved" && subject.subject && (
-              <span class="git-commit-chip-subject"> · {subject.subject}</span>
-            )}
-          </>
-        ) : (
-          writtenLabel
-        )}
+        <code>{abbrev}</code>
+        {!hashLabel && <> {written.node ?? written.text}</>}
       </span>
       {canToggle && (
         <LinkControls

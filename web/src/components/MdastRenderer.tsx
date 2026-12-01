@@ -992,6 +992,15 @@ function AnnotatedInlineLink({ node }: { node: FileLinkNode }) {
   );
 }
 
+function linkLabelText(node: RootContent | PhrasingContent): string {
+  if (node.type === "text" || node.type === "inlineCode") return node.value;
+  if (node.type === "image" || node.type === "imageReference") {
+    return node.alt ?? "";
+  }
+  if (node.type === "break") return "\n";
+  return isParent(node) ? node.children.map(linkLabelText).join("") : "";
+}
+
 function InlineLink({ node }: { node: FileLinkNode }) {
   const source = useContext(FlowMetadataContext).markdown.get(node);
   const markdown = useAnnotation(source);
@@ -1104,15 +1113,6 @@ function InlineLink({ node }: { node: FileLinkNode }) {
     );
   }
   if (link.kind === "git-commit") {
-    const [child] = node.type === "link" ? node.children : [];
-    const written =
-      node.type === "image"
-        ? { text: node.alt ?? "" }
-        : node.children.length === 0
-          ? { text: "" }
-          : node.children.length === 1 && child?.type === "text"
-            ? { text: child.value }
-            : { text: null, node: label };
     return (
       <span
         class="markdown-task-reference git-commit-reference"
@@ -1120,7 +1120,7 @@ function InlineLink({ node }: { node: FileLinkNode }) {
       >
         <GitCommitChip
           reference={{ hash: link.hash, repositories: link.repositories }}
-          written={written}
+          written={{ text: linkLabelText(node), node: label }}
           title={node.title ?? node.url}
           expanded={link.expanded}
           toggle={link.toggle}

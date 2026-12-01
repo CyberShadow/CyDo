@@ -5083,6 +5083,7 @@ a.task-link:hover {
 
 .markdown-task-reference > .task-link {
   display: inline-flex;
+  max-width: min(60ch, 100%);
   vertical-align: middle;
   padding: 1px 5px;
   font-size: inherit;
@@ -5096,10 +5097,6 @@ a.task-link:hover {
   background: color-mix(in srgb, var(--accent) 12%, var(--bg-tertiary));
   box-shadow: inset 0 0 0 1px
     color-mix(in srgb, var(--accent) 30%, var(--border));
-}
-
-.git-commit-chip-subject {
-  color: var(--text-dim);
 }
 
 .git-commit-chip > .local-file-link-controls {

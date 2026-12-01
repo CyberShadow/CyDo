@@ -2,13 +2,17 @@ type GitObjectUri =
   | { hash: string; repositories: string[] }
   | { reason: string };
 
+export function isGitObjectHash(hash: string): boolean {
+  return /^(?:[0-9a-f]{4,40}|[0-9a-f]{64})$/i.test(hash);
+}
+
 export function parseGitObjectUri(rest: string): GitObjectUri {
   if (rest.includes("#")) {
     return { reason: "file paths inside commits are not supported yet" };
   }
   const queryStart = rest.indexOf("?");
   const hash = queryStart === -1 ? rest : rest.slice(0, queryStart);
-  if (!/^(?:[0-9a-f]{4,40}|[0-9a-f]{64})$/i.test(hash)) {
+  if (!isGitObjectHash(hash)) {
     return {
       reason: `invalid commit hash \`${hash}\`: expected 4–40 or 64 hex digits`,
     };

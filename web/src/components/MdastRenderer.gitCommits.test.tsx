@@ -201,7 +201,7 @@ it.each(["text", "button"] as const)(
     const label = root.querySelector<HTMLElement>(
       ".git-commit-reference .task-link-title",
     )!;
-    expect(label.textContent).toBe("the fix");
+    expect(label.textContent).toBe("9c1cb40 the fix");
     const control = target === "text" ? label : toggle(root);
     await click(control);
     expect(toggle(root).getAttribute("aria-expanded")).toBe("true");
@@ -566,7 +566,9 @@ it("preserves web navigation and detaches the toggle for a nested commit embed",
   const root = await mount("[![c](x-git-object:abcd)](https://h)");
   const anchor = root.querySelector<HTMLAnchorElement>("p a")!;
   expect(anchor.href).toBe("https://h/");
-  expect(anchor.querySelector(".git-commit-reference")?.textContent).toBe("c");
+  expect(anchor.querySelector(".git-commit-reference")?.textContent).toBe(
+    "abcd c",
+  );
   expect(anchor.querySelector("button")).toBeNull();
   const detached = toggle(anchor.nextElementSibling!);
   expect(detached.getAttribute("aria-expanded")).toBe("true");

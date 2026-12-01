@@ -18,12 +18,15 @@ test(
     const abbrev = hash.slice(0, 7);
 
     await enterSession(page);
-    await sendMessage(page, `reply with "[${hash}](x-git-object:${hash})"`);
+    const description = "initial workspace snapshot";
+    await sendMessage(page, `reply with "[${description}](x-git-object:${hash})"`);
 
-    const reply = assistantText(page, abbrev);
-    const chip = reply.locator(".git-commit-chip .task-link-title");
+    const reply = assistantText(page, description);
+    const reference = reply.locator(".git-commit-chip");
+    const chip = reference.locator(".task-link-title");
     await expect(chip).toBeVisible();
-    await expect(chip).toHaveText(`${abbrev} · init`);
+    await expect(chip).toHaveText(`${abbrev} ${description}`);
+    await expect(reference).toHaveAttribute("title", `${hash} · init\n${description}`);
 
     const card = reply.locator(".git-commit-card");
     await expect(card).toHaveCount(0);
