@@ -8,6 +8,7 @@ export function ExpandableRow({
   description,
   label,
   labelHref,
+  annotation,
   summary,
   controls,
   copyPath,
@@ -16,6 +17,7 @@ export function ExpandableRow({
   description: string;
   label: ComponentChildren;
   labelHref?: string;
+  annotation?: ComponentChildren;
   summary?: ComponentChildren;
   controls?: ComponentChildren;
   copyPath?: string;
@@ -61,6 +63,7 @@ export function ExpandableRow({
             </a>
           )}
           {copyPath !== undefined && <CopyButton text={copyPath} />}
+          {annotation}
         </span>
         <span class="expandable-row-summary">{summary}</span>
         <span class="local-file-link-controls">

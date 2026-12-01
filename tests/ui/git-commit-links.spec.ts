@@ -37,15 +37,18 @@ test(
     await expect(card).toHaveCount(0);
     await chip.click();
     await expect(card.getByText("init", { exact: true })).toBeVisible();
-    const commitHash = card.locator(".git-commit-metadata code").first();
+    const commitHash = card.locator(".git-commit-metadata .git-commit-hash").first();
     await expect(commitHash).toHaveText(abbrev);
     await expect(commitHash).toHaveAttribute("title", hash);
 
     const files = card.locator(".git-commit-files");
-    await expect(files.getByText("README.md", { exact: true })).toBeVisible();
-    const diffLine = files.locator(".diff-added");
+    const file = files.locator(".expandable-row").filter({
+      has: page.getByText("README.md", { exact: true }),
+    });
+    await expect(file.getByText("README.md", { exact: true })).toBeVisible();
+    const diffLine = file.locator(".diff-added");
     await expect(diffLine).toHaveCount(0);
-    await files
+    await file
       .getByRole("button", { name: "Expand README.md", exact: true })
       .click();
     await expect(diffLine).toBeVisible();

@@ -224,27 +224,15 @@ function ChangedFile({
           ? undefined
           : resolvePosixPath(view.repository, file.path)
       }
-      summary={
-        <>
-          {file.binary ? (
-            "binary"
-          ) : (
-            <>
-              <span class="diffstat-added">+{file.added}</span>{" "}
-              <span class="diffstat-removed">−{file.deleted}</span>
-            </>
-          )}
-        </>
-      }
+      summary={file.binary ? "binary" : `+${file.added} −${file.deleted}`}
       label={
         <>
           <span class="tool-subtitle-tag">{changeLetters[file.status]}</span>
-          <code>
-            {file.old_path === undefined
-              ? file.path
-              : `${file.old_path} → ${file.path}`}
-          </code>
+          <code>{file.path}</code>
         </>
+      }
+      annotation={
+        file.old_path !== undefined && <code>{` ← ${file.old_path}`}</code>
       }
     >
       {!file.path_lossy && (

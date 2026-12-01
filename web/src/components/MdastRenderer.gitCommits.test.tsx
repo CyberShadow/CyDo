@@ -255,8 +255,15 @@ it("renders changed-file summaries", async () => {
       (tag) => tag.textContent,
     ),
   ).toEqual(["A", "M", "D", "R", "C", "T"]);
-  expect(listing.textContent).toContain("old name.ts → renamed.ts");
-  expect(listing.textContent).toContain("source.ts → copy.ts");
+  expect(
+    [...listing.querySelectorAll("code + .btn-copy + code")].map((source) => [
+      source.previousElementSibling?.previousElementSibling?.textContent,
+      source.textContent,
+    ]),
+  ).toEqual([
+    ["renamed.ts", " ← old name.ts"],
+    ["copy.ts", " ← source.ts"],
+  ]);
   expect(listing.textContent).toMatch(/\+3\s*−1/);
   expect(listing.textContent).toMatch(/image\.png\s*binary/);
   expect(listing.textContent).toContain("… and 2 more");

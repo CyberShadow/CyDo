@@ -2014,17 +2014,22 @@ button.task-bar-title {
   color: var(--text-dim);
 }
 
-.markdown a:not(.task-link, .local-file-link-label) {
+.markdown :is(a.local-file-link-label, .expandable-row-label > a) {
+  text-decoration: none;
+}
+
+.markdown a:not(.task-link, .local-file-link-label, .expandable-row-label > a) {
   color: var(--info);
   text-decoration: none;
 }
 
-.markdown a:not(.task-link, .local-file-link-label):hover {
+.markdown
+  a:not(.task-link, .local-file-link-label, .expandable-row-label > a):hover {
   text-decoration: underline;
 }
 
 .markdown
-  :is(.local-file-link-label, .local-file-link.local-file-link-inert)
+  :where(.local-file-link-label, .local-file-link.local-file-link-inert)
   code {
   padding: 0;
   background: none;
@@ -2107,53 +2112,15 @@ button.task-bar-title {
   margin-bottom: 0;
 }
 
-.directory-listing {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  width: fit-content;
-  max-width: 100%;
-  background: var(--bg-secondary);
-}
-
-:where([data-theme="light"]) .directory-listing {
-  background: var(--bg);
-  border: 1px solid var(--border);
-}
-
-.local-file-expansion:has(
-  > .local-file-expansion-body > div > .directory-listing
-) {
-  width: fit-content;
-  max-width: 100%;
-  background: var(--bg-secondary);
-}
-
-.local-file-expansion:has(
-    > .local-file-expansion-body > div > .directory-listing
-  )
-  > .local-file-expansion-caption {
-  contain: inline-size;
-  contain-intrinsic-inline-size: 8rem;
-}
-
-:where([data-theme="light"])
-  .local-file-expansion:has(
-    > .local-file-expansion-body > div > .directory-listing
-  ) {
-  background: var(--bg);
-}
-
-.local-file-expansion-body > div > .directory-listing {
-  width: 100%;
-  border: 0;
-  background: none;
-}
-
 .expandable-row-header {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) max-content 60px;
+  grid-template-columns: minmax(0, 1fr) max-content 46px;
+  align-items: center;
   min-height: 26px;
+  margin-bottom: 3px;
   padding: 2px 6px;
+  background: var(--bg-secondary);
+  box-shadow: inset 0 0 0 1px var(--border);
 }
 
 .expandable-row-header:has(button[aria-expanded]) {
@@ -2162,13 +2129,13 @@ button.task-bar-title {
 
 .expandable-row-header:hover,
 .expandable-row-header:focus-within {
-  background: var(--overlay-light);
+  background: var(--bg-tertiary);
 }
 
 .expandable-row-label {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
   white-space: break-spaces;
   overflow-wrap: anywhere;
@@ -2178,6 +2145,12 @@ button.task-bar-title {
 .markdown .expandable-row-label > a {
   color: inherit;
   text-decoration: none;
+}
+
+.expandable-row-label > .tool-subtitle-tag {
+  flex: 0 0 18px;
+  padding-inline: 0;
+  text-align: center;
 }
 
 .expandable-row-summary {
@@ -2196,36 +2169,33 @@ button.task-bar-title {
 
 .expandable-row-header > .local-file-link-controls {
   display: grid;
-  grid-template-columns: 18px 20px 18px;
+  grid-template-columns: repeat(2, 22px);
   align-items: center;
   margin: 0;
 }
 
-.expandable-row-header .btn-copy {
-  grid-column: 2;
+@media (hover: none), (pointer: coarse) {
+  .expandable-row-label > .btn-copy {
+    opacity: 1;
+  }
 }
 
 .expandable-row-frame {
   margin: 0 6px 4px;
 }
 
-.directory-listing > .expandable-row {
-  display: contents;
-}
-
 .expandable-row-frame:has(
   > .local-file-expansion-body > div > .directory-listing
 ) {
-  margin: 0 0 0 12px;
-  border-width: 0 0 0 1px;
-  background: none;
+  margin: 4px 0 5px 12px;
+  border: 0;
 }
 
 .expandable-row-frame:has(
     > .local-file-expansion-body > div > .directory-listing
   )
   > .local-file-expansion-body {
-  padding: 0 0 0 5px;
+  padding: 0;
 }
 
 .directory-listing .code-pre-wrap > .btn-copy:focus-visible {
@@ -2233,7 +2203,6 @@ button.task-bar-title {
 }
 
 .directory-listing > div:last-child:not(.expandable-row) {
-  grid-column: 1;
   padding: 4px 6px;
   color: var(--text-dim);
 }

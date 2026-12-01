@@ -151,27 +151,68 @@ describe("Markdown directory links", () => {
     ).toEqual(["false", "false", "false"]);
   });
 
-  it("fetches a subdirectory on expansion and renders its listing inside the parent", async () => {
+  it("places two levels of directory listings and a file preview beneath their owning rows", async () => {
     const { directory } = await expandDirectory();
-    fetchMock.mockResolvedValueOnce(
-      directoryResponse({
-        entries: [{ name: "nested.txt", kind: "file" }],
-        total: 1,
-      }),
-    );
+    fetchMock
+      .mockResolvedValueOnce(
+        directoryResponse({
+          entries: [{ name: "inner", kind: "directory" }],
+          total: 1,
+        }),
+      )
+      .mockResolvedValueOnce(
+        directoryResponse({
+          entries: [{ name: "nested.txt", kind: "file" }],
+          total: 1,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response("Contents of the nested file", {
+          headers: { "Content-Type": "text/plain" },
+        }),
+      );
 
-    await click(button(directory, "Expand /x/d/zebra")!);
+    async function expandRow(listing: Element, path: string) {
+      const toggle = button(listing, `Expand ${path}`)!;
+      const header = toggle.closest(".expandable-row-header")!;
+      expect(header.parentElement?.parentElement).toBe(listing);
+      await click(toggle);
+      const panel = header.nextElementSibling;
+      expect(panel, `expansion beneath the row for ${path}`).not.toBeNull();
+      return panel!;
+    }
+
+    const zebraPanel = await expandRow(directory, "/x/d/zebra");
     await actPoll({
-      description: "the nested directory listing",
+      description: "the zebra directory listing beneath its row",
+      steps: 100,
+      ready: () => zebraPanel.querySelector(".directory-listing") !== null,
+    });
+    const zebraListing = zebraPanel.querySelector(".directory-listing")!;
+
+    const innerPanel = await expandRow(zebraListing, "/x/d/zebra/inner");
+    await actPoll({
+      description: "the inner directory listing beneath its row",
+      steps: 100,
+      ready: () => innerPanel.querySelector(".directory-listing") !== null,
+    });
+    const innerListing = innerPanel.querySelector(".directory-listing")!;
+
+    const filePanel = await expandRow(
+      innerListing,
+      "/x/d/zebra/inner/nested.txt",
+    );
+    await actPoll({
+      description: "the nested file preview beneath its row",
       steps: 100,
       ready: () =>
-        directory
-          .querySelector(".directory-listing")
-          ?.textContent.includes("nested.txt") === true,
+        filePanel.textContent.includes("Contents of the nested file"),
     });
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       "/api/live-file?tid=7&path=%2Fx%2Fd",
       "/api/live-file?tid=7&path=%2Fx%2Fd%2Fzebra",
+      "/api/live-file?tid=7&path=%2Fx%2Fd%2Fzebra%2Finner",
+      "/api/live-file?tid=7&path=%2Fx%2Fd%2Fzebra%2Finner%2Fnested.txt",
     ]);
   });
 
@@ -193,8 +234,24 @@ describe("Markdown directory links", () => {
     const preview = directory.querySelector(".expandable-row-frame");
     expect(preview?.querySelector("figcaption")).toBeNull();
     expect(
-      preview?.previousElementSibling?.querySelector(".btn-copy"),
+      preview?.previousElementSibling?.querySelector(
+        ".expandable-row-label > a + .btn-copy",
+      ),
     ).not.toBeNull();
+    const annotatedRows = Array.from(
+      directory.querySelectorAll(
+        ".expandable-row-label > .directory-entry-target",
+      ),
+      (target) => {
+        const copy = target.previousElementSibling!;
+        expect(copy.matches(".btn-copy")).toBe(true);
+        return [copy.previousElementSibling?.textContent, target.textContent];
+      },
+    );
+    expect(annotatedRows).toEqual([
+      ["alias/", " → zebra"],
+      ["broken", " → missing"],
+    ]);
     expect(preview?.textContent).toContain("Contents of the hidden file");
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       "/api/live-file?tid=7&path=%2Fx%2Fd",

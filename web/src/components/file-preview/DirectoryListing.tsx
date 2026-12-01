@@ -43,25 +43,25 @@ export function DirectoryListing({
                 : undefined
             }
             label={
-              <span>
-                <span
-                  class={[
-                    isDirectory && "directory-entry-name",
-                    entry.name.startsWith(".") && "directory-entry-hidden",
-                  ]
-                    .filter(Boolean)
-                    .join(" ")}
-                >
-                  {entry.name}
-                  {isDirectory && "/"}
-                </span>
-                {entry.symlink_target !== undefined && (
-                  <span class="directory-entry-target">
-                    {" → "}
-                    {entry.symlink_target}
-                  </span>
-                )}
+              <span
+                class={[
+                  isDirectory && "directory-entry-name",
+                  entry.name.startsWith(".") && "directory-entry-hidden",
+                ]
+                  .filter(Boolean)
+                  .join(" ")}
+              >
+                {entry.name}
+                {isDirectory && "/"}
               </span>
+            }
+            annotation={
+              entry.symlink_target !== undefined && (
+                <span class="directory-entry-target">
+                  {" → "}
+                  {entry.symlink_target}
+                </span>
+              )
             }
             controls={
               isFile &&
