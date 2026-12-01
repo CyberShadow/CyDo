@@ -13596,6 +13596,92 @@ version (unittest) private void verifyClaudeAttachmentDiagnostics(bool mirror)
 	assert(td.history.length == 1);
 }
 
+@("Claude context waits for its stored owner and follows it on the wire")
+unittest
+{
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.protocol.context_order : ContextTarget;
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto tid = fixture.tid;
+	auto td = &fixture.app.tasks[tid];
+	auto path = buildPath(projectScratch.path, "cydo-app-context-owner-order.jsonl");
+	write(path, "");
+	scope(exit) remove(path);
+	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
+	auto agent = fixture.app.agentsByName["claude"];
+	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(
+		HistoryAccess(agent, NativeHistoryProfile(agent.driver, projectScratch.path), "attachment-session", path)));
+	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
+	fixture.app.clientHub.subscribe(fixture.socket, tid);
+
+	enum prompt = `{"type":"user","uuid":"prompt","message":{"content":"Run the hook"}}`;
+	enum first = `{"type":"attachment","uuid":"first","parentUuid":"prompt","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
+	enum second = `{"type":"attachment","uuid":"second","parentUuid":"first","timestamp":"2026-11-25T15:44:37.686Z","attachment":{"type":"hook_success"}}`;
+	auto replay = agent.createHistoryReplay();
+	auto owner = replay.translateHistoryLine(prompt, 1)[0];
+	write(path, prompt ~ "\n" ~ first ~ "\n");
+	fixture.app.jsonlTracker.ingestMirrorRows(tid, [prompt, first]);
+	assert(td.history.length == 0 && fixture.submissionMessages.length == 0);
+	fixture.app.historyPipeline.appendAndBroadcastTaskEvent(tid, owner);
+	write(path, prompt ~ "\n" ~ first ~ "\n" ~ second ~ "\n");
+	fixture.app.jsonlTracker.ingestMirrorRows(tid, [second]);
+
+	@JSONPartial static struct Record
+	{
+		string type;
+		string uuid;
+		@JSONOptional ContextTarget owner;
+	}
+	string[] indexed;
+	foreach (payload; fixture.submissionMessages)
+		if (!jsonParse!TestPublicationProbe(payload).type.length)
+			indexed ~= payload;
+	assert(td.history.length == 3 && indexed.length == 3);
+	foreach (i, uuid; ["prompt", "first", "second"])
+	{
+		auto wire = parseRawTaskEnvelope(indexed[i]);
+		auto stored = parseRawTaskEnvelope(cast(string) td.history[i].toGC());
+		auto record = jsonParse!Record(wire.event);
+		assert(record.uuid == uuid && jsonParse!Record(stored.event) == record);
+		if (i > 0)
+			assert(record.type == "agent/context" && record.owner.id == "prompt" && wire.event == stored.event);
+	}
+}
+
+version (unittest) private void publishClaudeFixtureOwners(GatedSubmissionFixture fixture, string[] rows)
+{
+	import cydo.protocol.context_order : ContextOrder;
+	import cydo.protocol : TurnStopEvent;
+	@JSONPartial static struct OwnerProbe
+	{
+		string type;
+		@JSONOptional string item_type, item_id, uuid;
+	}
+	auto replay = fixture.app.agentsByName["claude"].createHistoryReplay();
+	void publish(TranslatedEvent[] events)
+	{
+		foreach (event; events)
+		{
+			auto probe = jsonParse!OwnerProbe(event.translated);
+			if (!ContextOrder.target(probe.type, probe.item_type, probe.item_id, probe.uuid).id.length)
+				continue;
+			if (probe.type == "turn/stop")
+			{
+				auto stop = jsonParse!TurnStopEvent(event.translated);
+				stop.api_block_count = cast(int) parseJSON(event.raw)["message"]["content"].array.length;
+				event.translated = toJson(stop);
+			}
+			fixture.app.historyPipeline.appendAndBroadcastTaskEvent(fixture.tid, event);
+		}
+	}
+	foreach (i, row; rows)
+		publish(replay.translateHistoryLine(row, cast(int) i + 1));
+	publish(replay.finishHistoryReplay());
+}
+
 @("Claude exit reattaches the context chain across a lineage change")
 unittest
 {
@@ -13625,9 +13711,10 @@ unittest
 		scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 		td.history.reset(Watermark.none());
 		auto mirrorScratch = fixture.attachClaudeMirror(tid, path, resuming);
+		publishClaudeFixtureOwners(fixture, [prompt]);
 		write(path, prompt ~ "\n" ~ mirrored ~ "\n");
 		fixture.app.jsonlTracker.ingestMirrorRows(tid, [mirrored]);
-		assert(td.history.length == 1);
+		assert(td.history.length == 2);
 
 		auto generation = td.history.generation;
 		fixture.app.emitTaskReload(tid, TaskReloadReason.continuation);
@@ -13635,7 +13722,7 @@ unittest
 		write(path, prompt ~ "\n" ~ mirrored ~ "\n" ~ unmirrored ~ "\n");
 		fixture.app.jsonlTracker.finalReconcileJsonlIfPresent(tid);
 		fixture.app.jsonlTracker.finalReconcileJsonlIfPresent(tid);
-		assert(td.history.length == 2);
+		assert(td.history.length == 3);
 
 		auto live = collectClaudeContext(fixture);
 		fixture.app.jsonlTracker.invalidateLineage(tid);
@@ -13683,6 +13770,7 @@ unittest
 		auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
 		write(path, nativeRewind);
 		fixture.app.jsonlTracker.ingestMirrorRows(tid, rows[catchUpEnd .. $]);
+		publishClaudeFixtureOwners(fixture, rows[split .. $]);
 
 		auto live = collectClaudeContext(fixture);
 		fixture.app.jsonlTracker.invalidateLineage(tid);
@@ -13757,6 +13845,7 @@ version (unittest) private void verifyClaudeRewindCatchUp(bool withPrefix)
 		fixture.app.jsonlTracker.finalReconcileJsonlIfPresent(tid);
 	}
 
+	publishClaudeFixtureOwners(fixture, rows[marker + 1 .. $]);
 	string[] survivingOwners;
 	foreach (context; collectClaudeContext(fixture))
 	{
@@ -13799,6 +13888,7 @@ unittest
 	fixture.app.jsonlTracker.finalReconcileJsonlIfPresent(tid);
 	write(path, unread ~ "\n" ~ prior ~ "\n" ~ child ~ "\n");
 	fixture.app.jsonlTracker.ingestMirrorRows(tid, [prior, child]);
+	publishClaudeFixtureOwners(fixture, [prior]);
 
 	auto live = collectClaudeContext(fixture);
 	assert(live.length == 2);
@@ -13829,8 +13919,9 @@ unittest
 	scope(exit) remove(path);
 	scope(exit) fixture.app.jsonlTracker.stopJsonlWatch(tid);
 	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
+	publishClaudeFixtureOwners(fixture, [prompt]);
 	auto replay = fixture.app.agentsByName["claude"].createHistoryReplay();
-	assert(td.history.length == 1);
+	assert(td.history.length == 2);
 	auto envelope = cast(string) td.history[0].toGC();
 	assert(extractEventFromEnvelope(envelope) == replay.translateHistoryLine(malformed, 1)[0].translated);
 	fixture.app.jsonlTracker.ingestMirrorRows(tid, [

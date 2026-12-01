@@ -23,6 +23,7 @@ import cydo.agent.session : BackgroundWork, AgentSession, AgentSubmissionReceipt
 import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.protocol : AskUserQuestionDraftAnswer, BrowserSubmissionRejectionKind, ContentBlock, ItemStartedEvent, PermissionPromptDraft, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
+import cydo.protocol.context_order : ContextOrder;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.domain.storage.persistence : LoadedHistory, noSourceLine;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
@@ -241,6 +242,7 @@ Watermark watermarkFromPath(string path)
 struct HistoryStore
 {
 	private ulong generation_;
+	package(cydo) ContextOrder contextOrder;
 	@property ulong generation() const { return generation_; }
 	private ulong lineage_;
 	@property ulong lineage() const { return lineage_; }
@@ -465,6 +467,7 @@ public:
 			receipts ~= state_ == State.loaded ? history_[index] : pendingEvents_[index];
 		bufferedReceiptIndices_ = null;
 		generation_++;
+		contextOrder = ContextOrder.init;
         history_ = DataVec();
         rawSource_ = null;
         sourceLine_ = null;

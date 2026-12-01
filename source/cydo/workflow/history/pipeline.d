@@ -30,6 +30,7 @@ import cydo.protocol : ContentBlock, ItemStartedEvent, TaskEventEnvelope,
 	UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent, HistoryBoundary,
 	HistoryBoundaryKind, extractContentText, translatedEventAs;
 import cydo.runtime.config : AgentDriver;
+import cydo.protocol.context_order : ContextOrder;
 import cydo.domain.storage.persistence : LoadedHistory;
 import cydo.domain.tasks.model : ErrorMessage, PendingSubmission, QueueOperationProbe, HistoryStore, TaskData, TaskStatus, TaskHistoryEndMessage,
 	TaskHistoryStartMessage, HistoryOperationsMessage, Watermark, buildSyntheticUserEvent,
@@ -1038,6 +1039,8 @@ class HistoryEventPipeline
 		if (td is null)
 			return 0;
 		auto event = translatedEventAs!LiveEventProbe(ev.translated);
+		if (event.type == "agent/context" && !td.history.contextOrder.accept(ev, td.history.isLoaded))
+			return cast(size_t) -1;
 		if (event.type == "session/init" && td.history.isDriverServed
 			&& td.history.anyEvent(envelope => envelopeHasSessionInit(envelope)))
 			return cast(size_t) -1;
@@ -1071,6 +1074,8 @@ class HistoryEventPipeline
 
 		if (seq != cast(size_t) -1)
 		{
+			if (event.type == "agent/context")
+				td.history.contextOrder.notePublished(event.uuid);
 			if (!merged)
 				registerVisibleTurnAnchor(td, seq, event, ev.raw);
 			host_.sendToSubscribed(tid, Data(
@@ -1091,6 +1096,14 @@ class HistoryEventPipeline
 			if (event.type == "turn/result" && !event.is_sidechain
 				&& event.parent_tool_use_id.length == 0 && host_.liveTurnEnded)
 				host_.liveTurnEnded(tid);
+		}
+		if (generation == td.history.generation)
+		{
+			td.history.contextOrder.establish(
+				ContextOrder.target(event.type, event.item_type, event.item_id, event.uuid));
+			if (td.history.isLoaded)
+				foreach (ready; td.history.contextOrder.takeReady())
+					appendAndBroadcastTaskEvent(tid, ready);
 		}
 		return seq;
 	}
@@ -1269,6 +1282,7 @@ private:
 		@JSONOptional bool is_steering;
 		@JSONOptional bool pending;
 		@JSONOptional string uuid;
+		@JSONOptional string item_id;
 	}
 
 	private static void registerVisibleTurnAnchor(P)(TaskData* td, size_t seq,
@@ -1332,8 +1346,15 @@ private:
 					return;
 				auto probe = view.event;
 				registerVisibleTurnAnchor(td, i, probe, td.history.rawAt(i));
+				if (probe.type == "agent/context")
+					td.history.contextOrder.notePublished(probe.uuid);
+				else
+					td.history.contextOrder.establish(
+						ContextOrder.target(probe.type, probe.item_type, probe.item_id, probe.uuid));
 			});
 		}
+		foreach (event; td.history.contextOrder.takeReady())
+			appendAndBroadcastTaskEvent(tid, event);
 	}
 
 	private void cacheSessionStatus(TaskData* td, string status, string translated, long ts)
@@ -2115,6 +2136,7 @@ unittest
 {
 	import std.exception : assertThrown;
 	import cydo.runtime.config : AgentDriver;
+import cydo.protocol.context_order : ContextOrder;
 
 	assertThrown!ClaudeHistoryError(HistoryEventPipeline.validateReplayNativeIdentity(
 		AgentDriver.claude, "canonical-uuid", PersistedHistoryBoundary("persisted-uuid")));
@@ -4635,7 +4657,7 @@ unittest
 			{
 				assert(contextIndex < context.length, where ~ ": unexpected context event");
 				auto expected = context[contextIndex++].array;
-				assert(expected[0].integer == i && expected[1].integer == line
+				assert(expected[1].integer == line
 					&& expected[2] == envelope, where ~ ": context differs: " ~ raw);
 			}
 			else if (expectedDisplayDigest.length)

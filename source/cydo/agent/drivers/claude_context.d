@@ -71,34 +71,28 @@ private struct ValidContextRow
 
 private alias ContextClassification = SumType!(ValidContextRow, TranslatedEvent);
 
-/// The generation-scoped live publication state is independent of replay
-/// translation and of the active rows in the current fold.
-package(cydo) struct ClaudeContextEmissionLedger
+/// Deduplicates context parse diagnostics independently of held records.
+package(cydo) struct ClaudeContextDiagnosticLedger
 {
-	private bool[string] records, diagnostics;
+	private bool[string] diagnostics;
 
 	TranslatedEvent[] take(TranslatedEvent[] events, string rowUuid, bool deliverUuidless)
 	{
-		@JSONPartial static struct Identity { string type; @JSONOptional string uuid; }
+		@JSONPartial static struct Identity { string type; }
 		size_t count;
 		foreach (ref event; events)
 		{
-			auto identity = translatedEventAs!Identity(event.translated);
-			if (identity.type == "agent/context")
+			if (translatedEventAs!Identity(event.translated).type != "agent/context")
 			{
-				if (identity.uuid in records)
+				if (rowUuid.length)
+				{
+					if (rowUuid in diagnostics)
+						continue;
+					diagnostics[rowUuid] = true;
+				}
+				else if (!deliverUuidless)
 					continue;
-				records[identity.uuid] = true;
 			}
-			else if (rowUuid.length)
-			{
-				if (rowUuid in diagnostics)
-					continue;
-				diagnostics[rowUuid] = true;
-			}
-			else if (!deliverUuidless)
-				continue;
-
 			events[count++] = event;
 		}
 		return events[0 .. count];

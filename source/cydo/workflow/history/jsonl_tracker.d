@@ -23,7 +23,7 @@ import ae.sys.inotify : INotify;
 import ae.sys.timing : setTimeout, TimerTask;
 
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
-import cydo.agent.drivers.claude_context : ClaudeContextChains, ClaudeContextEmissionLedger;
+import cydo.agent.drivers.claude_context : ClaudeContextChains, ClaudeContextDiagnosticLedger;
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, ClaudeIdentityReservations, isClaudeRootUser;
 import cydo.agent.drivers.claude_queue : ClaudeHistoryRowEligibility;
 import cydo.agent.contract : Agent, PersistedHistoryBoundary,
@@ -108,7 +108,7 @@ struct JsonlTracker
 		ClaudeIdentityReservations identities;
 		private ClaudeCodeAgent.HistoryMessageSequence messages;
 		private ClaudeContextChains chains;
-		private ClaudeContextEmissionLedger contextLedger;
+		private ClaudeContextDiagnosticLedger contextDiagnostics;
 		private ClaudeHistoryRowEligibility mirrorContextEligibility;
 		private bool[string] inactiveContextUuids;
 		// From here, mirror rows were appended after the attach read.
@@ -738,7 +738,7 @@ struct JsonlTracker
 			ClaudeHistoryRowEligibility replayEligibility;
 			foreach (ref input; rows[0 .. prefixLength])
 				if (includeClaudeContextRow(replayEligibility, input, (input.line in replayInactive) !is null))
-					seed.contextLedger.take(seed.chains.translate(input.row, input.probe, input.line),
+					seed.contextDiagnostics.take(seed.chains.translate(input.row, input.probe, input.line),
 						input.probe.uuid, false);
 		}
 		auto feed = &claudeFeeds[tid];
@@ -759,6 +759,7 @@ struct JsonlTracker
 		const(ClassifiedRow)[] prefix, const bool[int] inactive, bool reserveIdentities,
 		ref ClaudeHistoryRowEligibility eligibility)
 	{
+		getTask(tid).history.contextOrder.clearHolds();
 		feed.chains = ClaudeContextChains.init;
 		foreach (ref input; prefix)
 		{
@@ -940,11 +941,26 @@ struct JsonlTracker
 	private void publishClaudeContextRow(int tid, ref ClaudeTranscriptFeed feed,
 		const ref ClassifiedRow input, bool delivered = true)
 	{
+		import ae.utils.json : JSONOptional, JSONPartial, jsonParse;
 		assert(feed.attached);
 		assert(feed.historyGeneration == getTask(tid).history.generation,
 			"Claude transcript feed belongs to a different history generation");
-		auto events = feed.contextLedger.take(feed.chains.translate(input.row, input.probe, input.line),
+		auto events = feed.contextDiagnostics.take(feed.chains.translate(input.row, input.probe, input.line),
 			input.probe.uuid, delivered);
+		@JSONPartial static struct Identity
+		{
+			string type;
+			@JSONOptional string uuid;
+		}
+		auto order = &getTask(tid).history.contextOrder;
+		size_t count;
+		foreach (ref event; events)
+		{
+			auto identity = jsonParse!Identity(event.translated);
+			if (identity.type != "agent/context" || !order.isPublished(identity.uuid))
+				events[count++] = event;
+		}
+		events = events[0 .. count];
 		if (onClaudeTranscriptRow !is null && (delivered || events.length))
 			onClaudeTranscriptRow(tid, input.row, events);
 	}
@@ -3640,7 +3656,10 @@ unittest
 		tracker.resolveTaskHistory = (int) => TaskHistoryResolution.access(
 			HistoryAccess(agent, tracker.liveContexts[1].profile, "session", path));
 		string[] delivered;
-		tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { delivered ~= row; };
+		tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[] events) {
+			delivered ~= row;
+			recordTestContextPublication(task, events);
+		};
 		startTestClaudeFeed(tracker, 1, path);
 		write(path, prompt ~ "\n" ~ first ~ "\n" ~ second ~ "\n");
 		tracker.ingestMirrorRows(1, [prompt, first]);
@@ -3678,6 +3697,7 @@ unittest
 		string contextEvent;
 		tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[] events) {
 			delivered ~= row;
+			recordTestContextPublication(task, events);
 			foreach (event; events)
 				contextEvent = event.translated;
 		};
@@ -3724,6 +3744,7 @@ unittest
 		scope(exit) remove(path);
 		TaskData task = TaskData(1, "", "");
 		task.history.reset(Watermark.atBytes(content.length));
+		task.history.contextOrder.notePublished("at1");
 		JsonlTracker tracker;
 		tracker.getTask = (int) => &task;
 		tracker.historyGeneration = (int) => task.history.generation;
@@ -3731,6 +3752,7 @@ unittest
 		setTestLiveContext(tracker, 1, agent);
 		string[] events;
 		tracker.onClaudeTranscriptRow = (int, string, TranslatedEvent[] translated) {
+			recordTestContextPublication(task, translated);
 			foreach (event; translated)
 				events ~= event.translated;
 		};
@@ -3780,6 +3802,23 @@ unittest
 	task.history.reset(Watermark.none());
 	assertThrown!AssertError(tracker.ingestMirrorRows(1,
 		[`{"type":"user","uuid":"prompt","message":{"content":"prompt"}}`]));
+}
+
+version (unittest)
+private void recordTestContextPublication(ref TaskData task, TranslatedEvent[] events)
+{
+	import ae.utils.json : JSONOptional, JSONPartial, jsonParse;
+	@JSONPartial static struct Identity
+	{
+		string type;
+		@JSONOptional string uuid;
+	}
+	foreach (event; events)
+	{
+		auto body = jsonParse!Identity(event.translated);
+		if (body.type == "agent/context")
+			task.history.contextOrder.notePublished(body.uuid);
+	}
 }
 
 version (unittest)
@@ -3884,7 +3923,7 @@ version (unittest)
 	private ClaudeRewindRun runClaudeRewind(const(string)[] rows, size_t split,
 		ClaudeRewindCompletion completion, bool reconcileAfterDelivery = true,
 		bool diskAhead = false, bool splitMarkers = true, bool everyPrefix = false,
-		bool freshAttach = false, size_t initialDiskEnd = 0)
+		bool freshAttach = false, size_t initialDiskEnd = 0, string missingOwner = null)
 	{
 		import std.array : join;
 		import std.file : remove, tempDir, write;
@@ -3928,7 +3967,38 @@ version (unittest)
 			run.published ~= claudeContextKeys(event);
 		};
 		auto pipeline = new HistoryEventPipeline(host);
-		tracker.onClaudeTranscriptRow = (int tid, string, TranslatedEvent[] events) {
+		import cydo.protocol.context_order : ContextOrder, ContextTarget;
+		TranslatedEvent[][string] fixtureOutput;
+		foreach (row; rows)
+		{
+			if (!row.length)
+				continue;
+			auto replay = agent.createHistoryReplay();
+			fixtureOutput[row] = replay.translateHistoryLine(row, 1) ~ replay.finishHistoryReplay();
+		}
+		bool[ContextTarget] simulatedStdout;
+		void publishOwners(string row)
+		{
+			foreach (event; fixtureOutput.get(row, null))
+			{
+				auto body = parseJSON(event.translated);
+				auto type = body["type"].str;
+				auto itemType = "item_type" in body.object;
+				auto itemId = "item_id" in body.object;
+				auto uuid = "uuid" in body.object;
+				auto target = ContextOrder.target(type, itemType ? itemType.str : null,
+					itemId ? itemId.str : null, uuid ? uuid.str : null);
+				if (!target.id.length || target.id == missingOwner || target in simulatedStdout)
+					continue;
+				simulatedStdout[target] = true;
+				pipeline.appendAndBroadcastTaskEvent(1, event);
+			}
+		}
+		if (freshAttach)
+			foreach (row; rows[0 .. split])
+				publishOwners(row);
+		tracker.onClaudeTranscriptRow = (int tid, string row, TranslatedEvent[] events) {
+			publishOwners(row);
 			foreach (event; events)
 				pipeline.appendAndBroadcastTaskEvent(tid, event);
 		};
@@ -4134,6 +4204,27 @@ unittest
 		ClaudeContextKey("child", "message", "u3", "u3")]);
 	assert(run.published == [ClaudeContextKey("orphan", "message", "u2", "u2"), run.replayed[1]],
 		"the retained attachment must appear once and its child must follow replay");
+}
+
+@("A-T4 Claude rebinds unpublished context on a new rewind verdict")
+unittest
+{
+	auto run = runClaudeRewind(rewindOwnerRows, 2, ClaudeRewindCompletion.mirror,
+		true, false, true, false, false, 0, "u2");
+	assert(run.publicationsAtSplit == 0);
+	assert(run.publicationsAtMarker == 0);
+	assert(run.published == [ClaudeContextKey("orphan", "message", "u3", "u3"),
+		ClaudeContextKey("child", "message", "u3", "u3")]);
+	size_t ownerIndex = size_t.max, contextIndex = size_t.max;
+	foreach (i, event; run.broadcastEvents)
+		if (auto uuid = "uuid" in event.object)
+		{
+			if (uuid.str == "u3")
+				ownerIndex = i;
+			if (uuid.str == "orphan")
+				contextIndex = i;
+		}
+	assert(ownerIndex < contextIndex && contextIndex < run.broadcastEvents.length);
 }
 
 version (unittest)

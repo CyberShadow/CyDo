@@ -12,6 +12,7 @@ import ae.utils.json : JSONFragment, JSONPartial, jsonParse, toJson;
 
 import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows, readCompleteJsonl;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, TaskEventEnvelope, TranslatedEvent;
+import cydo.protocol.context_order : ContextOrder;
 import cydo.agent.contract : InterruptedToolCallRepair;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, createForkTask, noSourceLine;
 import cydo.workflow.history.native_history : HistoryAccess;
@@ -89,10 +90,11 @@ package(cydo) LoadedHistory loadTaskHistoryContent(int tid, string content,
 	TranslatedEvent[] delegate() finishReplay = null)
 {
 	LoadedHistory result;
+	ContextOrder contextOrder;
 	int lineNum = 0;
 	void appendTranslated(TranslatedEvent[] translated, int sourceLine)
 	{
-		foreach (t; translated)
+		foreach (t; contextOrder.order(translated))
 		{
 			auto injected = toJson(TaskEventEnvelope(tid, t.ts.stdTime,
 				JSONFragment(t.translated)));
@@ -120,6 +122,53 @@ package(cydo) LoadedHistory loadTaskHistoryContent(int tid, string content,
 		appendTranslated(flushed, noSourceLine);
 	}
 	return move(result);
+}
+
+@("Stored Claude capture context follows its owner and setup anchor")
+unittest
+{
+	import ae.utils.array : as;
+	import ae.utils.json : JSONOptional;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.agent.drivers.claude_transcript_fixtures : manualCompaction, mirrorCombined, nativeRewind;
+	import cydo.domain.tasks.model : extractEventFromEnvelope;
+	import cydo.protocol.context_order : ContextTarget;
+
+	@JSONPartial static struct Probe
+	{
+		string type;
+		@JSONOptional string item_type, item_id, uuid, setup_anchor;
+		@JSONOptional ContextTarget owner;
+	}
+	foreach (capture; [manualCompaction, mirrorCombined, nativeRewind])
+	{
+		auto driver = new ClaudeCodeAgent;
+		auto replay = driver.createHistoryReplay();
+		auto inactive = driver.inactiveHistoryLines(capture);
+		auto loaded = loadTaskHistoryContent(1, capture,
+			(string row, int line) => line in inactive ? null : replay.translateHistoryLine(row, line),
+			replay.finishHistoryReplay);
+		bool[ContextTarget] established;
+		int records;
+		foreach (ref frame; loaded.history)
+			frame.enter((scope const(ubyte)[] bytes) {
+				auto probe = jsonParse!Probe(extractEventFromEnvelope(bytes.as!(char[])));
+				if (probe.type == "agent/context")
+				{
+					assert(probe.owner in established, probe.uuid);
+					assert(!probe.setup_anchor.length ||
+						ContextTarget("message", probe.setup_anchor) in established, probe.uuid);
+					++records;
+				}
+				else
+				{
+					auto target = ContextOrder.target(probe.type, probe.item_type, probe.item_id, probe.uuid);
+					if (target.id.length)
+						established[ContextTarget(target.kind, target.id.idup)] = true;
+				}
+			});
+		assert(records > 0);
+	}
 }
 
 version (unittest) package(cydo) enum translateTestHistoryRow = delegate TranslatedEvent[](string line, int)
