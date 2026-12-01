@@ -1,6 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useState } from "preact/hooks";
-import { PathDisplay } from "../PathDisplay";
+import { CopyButton } from "../CopyButton";
 import { ExpandToggle } from "./ExpandToggle";
 import { isPlainLinkClick } from "./linkClick";
 
@@ -10,7 +10,7 @@ export function ExpandableRow({
   labelHref,
   summary,
   controls,
-  caption,
+  copyPath,
   children,
 }: {
   description: string;
@@ -18,7 +18,7 @@ export function ExpandableRow({
   labelHref?: string;
   summary?: ComponentChildren;
   controls?: ComponentChildren;
-  caption?: string;
+  copyPath?: string;
   children?: ComponentChildren;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -60,6 +60,7 @@ export function ExpandableRow({
               {label}
             </a>
           )}
+          {copyPath !== undefined && <CopyButton text={copyPath} />}
         </span>
         <span class="expandable-row-summary">{summary}</span>
         <span class="local-file-link-controls">
@@ -75,11 +76,6 @@ export function ExpandableRow({
       </div>
       {expanded && children && (
         <figure class="local-file-expansion expandable-row-frame">
-          {caption !== undefined && (
-            <figcaption class="local-file-expansion-caption" title={caption}>
-              <PathDisplay path={caption} />
-            </figcaption>
-          )}
           <div class="local-file-expansion-body">{children}</div>
         </figure>
       )}

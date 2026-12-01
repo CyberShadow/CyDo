@@ -25,7 +25,7 @@ export function DirectoryListing({
           <ExpandableRow
             key={entry.name_lossy ? index : entryPath}
             description={entryPath}
-            caption={entryPath}
+            copyPath={entry.name_lossy ? undefined : entryPath}
             labelHref={
               isFile && !entry.name_lossy
                 ? fileTabUrl(access.tid, entryPath)

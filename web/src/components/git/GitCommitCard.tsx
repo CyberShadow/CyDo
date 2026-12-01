@@ -6,6 +6,7 @@ import type {
   GitPerson,
 } from "../../generated/protocol";
 import { splitMessageHashes } from "../../lib/gitMessage";
+import { resolvePosixPath } from "../../lib/localFileLinks";
 import { useVisibleFetch } from "../../useVisibleFetch";
 import { CopyButton } from "../CopyButton";
 import { useLocalFileAccess } from "../LocalFileContext";
@@ -214,6 +215,11 @@ function ChangedFile({
   return (
     <ExpandableRow
       description={file.path}
+      copyPath={
+        file.path_lossy
+          ? undefined
+          : resolvePosixPath(view.repository, file.path)
+      }
       summary={
         <>
           {file.binary ? (

@@ -1662,6 +1662,8 @@ button.task-bar-title {
 }
 
 .tool-path-wrap .btn-copy.copied,
+.expandable-row-header:hover .btn-copy,
+.expandable-row-header:focus-within .btn-copy,
 .tool-header:hover .tool-path-wrap .btn-copy,
 .tool-input-field .tool-path-wrap:hover .btn-copy,
 .tool-input-field .tool-path-wrap:focus-within .btn-copy,
@@ -2114,7 +2116,7 @@ button.task-bar-title {
 
 .expandable-row-header {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) max-content 38px;
+  grid-template-columns: minmax(0, 1fr) max-content 60px;
   min-height: 26px;
   padding: 2px 6px;
 }
@@ -2158,7 +2160,14 @@ button.task-bar-title {
 }
 
 .expandable-row-header > .local-file-link-controls {
+  display: grid;
+  grid-template-columns: 18px 20px 18px;
+  align-items: center;
   margin: 0;
+}
+
+.expandable-row-header .btn-copy {
+  grid-column: 2;
 }
 
 .expandable-row-frame {

@@ -191,10 +191,10 @@ describe("Markdown directory links", () => {
         directory.textContent.includes("Contents of the hidden file"),
     });
     const preview = directory.querySelector(".expandable-row-frame");
+    expect(preview?.querySelector("figcaption")).toBeNull();
     expect(
-      preview?.querySelector("figcaption .tool-subtitle-path")?.textContent,
-    ).toBe("/x/d/.hidden.txt");
-    expect(preview?.querySelector("figcaption .btn-copy")).not.toBeNull();
+      preview?.previousElementSibling?.querySelector(".btn-copy"),
+    ).not.toBeNull();
     expect(preview?.textContent).toContain("Contents of the hidden file");
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       "/api/live-file?tid=7&path=%2Fx%2Fd",
@@ -206,7 +206,7 @@ describe("Markdown directory links", () => {
     const { root, directory } = await expandDirectory();
     const fileViewerLabel = "Open /x/d/.hidden.txt in the file viewer";
     expect(
-      Array.from(directory.querySelectorAll("button"), (control) =>
+      Array.from(directory.querySelectorAll("button[aria-label]"), (control) =>
         control.getAttribute("aria-label"),
       ).sort(),
     ).toEqual([
