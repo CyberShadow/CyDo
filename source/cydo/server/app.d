@@ -249,6 +249,14 @@ private struct TaskListScope
 	string projectPath;
 }
 
+private bool countsAsTaskListChild(TaskListScope parent, TaskListScope child)
+{
+	return child.parentTid == parent.tid
+		&& parent.projectPath.length > 0
+		&& child.workspace == parent.workspace
+		&& child.projectPath == parent.projectPath;
+}
+
 private size_t[int] countTaskListChildren(TaskListScope[] scopes)
 {
 	size_t[int] indexByTid;
@@ -268,9 +276,7 @@ private size_t[int] countTaskListChildren(TaskListScope[] scopes)
 		if (parentIndex is null)
 			continue;
 		auto parent = scopes[*parentIndex];
-		if (parent.projectPath.length > 0
-			&& child.workspace == parent.workspace
-			&& child.projectPath == parent.projectPath)
+		if (countsAsTaskListChild(parent, child))
 			childCounts[parent.tid]++;
 	}
 	return childCounts;
@@ -5466,6 +5472,24 @@ class App
 		return a is null ? "" : to!string(a.driver);
 	}
 
+	/// The count `countTaskListChildren` yields for one task, without
+	/// indexing every task.
+	private size_t countTaskListChildrenOf(int parentTid)
+	{
+		auto parentData = parentTid in tasks;
+		assert(parentData !is null, "Child count requested for missing task");
+		if (parentData.projectPath.length == 0)
+			return 0;
+		auto parent = TaskListScope(parentTid, parentData.parentTid,
+			parentData.workspace, parentData.projectPath);
+		size_t count;
+		foreach (tid, ref td; tasks)
+			if (countsAsTaskListChild(parent,
+				TaskListScope(tid, td.parentTid, td.workspace, td.projectPath)))
+				count++;
+		return count;
+	}
+
 	private TaskListScope[] captureTaskListScopes()
 	{
 		TaskListScope[] scopes;
@@ -5497,14 +5521,12 @@ class App
 	{
 		import ae.utils.json : toJson;
 
-		auto scopes = captureTaskListScopes();
-		auto childCounts = countTaskListChildren(scopes);
 		auto td = tid in tasks;
 		assert(td !is null, "Task update requested for missing task");
 		string killScope;
 		auto canKill = taskSessionRunner.taskCanKill(tid, killScope);
 		clientHub.broadcast(toJson(TaskUpdatedMessage("task_updated",
-			buildTaskEntry(*td, childCounts[tid], taskAlive(tid), canKill,
+			buildTaskEntry(*td, countTaskListChildrenOf(tid), taskAlive(tid), canKill,
 				driverForTask(tid), taskSessionRunner.usageProfileForTask(tid), killScope))));
 	}
 
@@ -6623,6 +6645,11 @@ unittest
 	addTask(5, 1, "other", "/repo");
 	addTask(6, 0, "main", "");
 	addTask(7, 6, "main", "");
+
+	auto bulkCounts = countTaskListChildren(app.captureTaskListScopes());
+	foreach (tid; [1, 2, 3, 4, 5, 6, 7])
+		assert(app.countTaskListChildrenOf(tid) == bulkCounts[tid],
+			"Single-task and bulk child counts agree");
 
 	auto ws = new SubmissionCaptureWebSocket;
 	scope(exit)
