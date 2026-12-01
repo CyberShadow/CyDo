@@ -113,7 +113,7 @@ test(
     await expect(
       page.locator(".system-message", { hasText: /Unknown message type/i }),
     ).toHaveCount(0);
-    await expect(page.locator(".input-textarea:visible").first()).toHaveValue("");
+    await expect(page.locator(".input-textarea:visible")).toHaveCount(0);
 
     // Reload deterministically re-synthesizes and replays the diagnostic; it
     // is not persisted in agent JSONL or a CyDo event journal.
@@ -136,6 +136,6 @@ test(
     await expect(
       page.locator(".system-message", { hasText: /Unknown message type/i }),
     ).toHaveCount(0);
-    await expect(page.locator(".input-textarea:visible").first()).toHaveValue("");
+    await expect(page.locator(".input-textarea:visible")).toHaveCount(0);
   },
 );

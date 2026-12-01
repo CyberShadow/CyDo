@@ -1,3 +1,4 @@
+import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
 /** @vitest-environment jsdom */
 
 import { makeTaskState, type TaskState } from "../types";
@@ -130,6 +131,48 @@ describe("computeStatusClass", () => {
 });
 
 describe("Sidebar archive click guard", () => {
+  const roots = ownedRoots();
+
+  it("leaves Alt-click unconsumed when the row loses manage", () => {
+    const root = roots.create();
+    const onArchive = vi.fn();
+    const click = () => {
+      const event = new MouseEvent("click", {
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      root.querySelector('[data-tid="7"]')!.dispatchEvent(event);
+      return event.defaultPrevented;
+    };
+    const renderRow = (canManage: boolean) => {
+      const state = {
+        ...makeTaskState(7),
+        capabilities: { ...testTaskCapabilities, manage: canManage },
+      };
+      roots.render(
+        withTaskLinks(
+        h(Sidebar, {
+
+
+          readInputDraft: () => "",
+          tasksLoading: false,
+          activeTaskId: null,
+          onSelectTask: vi.fn(),
+          getTaskHref: () => "#task-7",
+          onArchive,
+        }), { tasks: new Map([[state.uuid, state]]) }),
+        root,
+      );
+    };
+    renderRow(true);
+    expect(click()).toBe(true);
+    expect(onArchive).toHaveBeenCalledExactlyOnceWith(7);
+    renderRow(false);
+    expect(click()).toBe(false);
+    expect(onArchive).toHaveBeenCalledTimes(1);
+  });
+
   it("allows Alt-click archive when task is not archiving", () => {
     expect(shouldHandleSidebarAltArchive(true, true, false)).toBe(true);
   });

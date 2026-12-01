@@ -306,7 +306,7 @@ const SidebarItem = memo(function SidebarItem({
       onClick={(e: MouseEvent) => {
         if (
           selectId === undefined &&
-          shouldHandleSidebarAltArchive(e.altKey, !!onArchive, archiving)
+          shouldHandleSidebarAltArchive(e.altKey, !!onArchive && !!row?.canManage, archiving)
         ) {
           e.preventDefault();
           onArchive?.(parseInt(id, 10));
@@ -759,7 +759,7 @@ export const Sidebar = memo(function Sidebar({
                 href={getTaskHref(item.selectId ?? item.id, item.routeTask)}
                 selectId={item.selectId}
                 onSelect={handleSelect}
-                onArchive={handleArchive}
+                onArchive={onArchive ? handleArchive : undefined}
               />
             );
           })}

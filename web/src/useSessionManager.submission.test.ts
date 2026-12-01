@@ -9246,6 +9246,27 @@ describe("submission acknowledgement routing", () => {
     });
   });
 
+  it("settles a settings write the capability gate refuses as an error", async () => {
+    const draft = await prepareEditableDraft();
+    const connection = testState.connection!;
+    await act(() => {
+      draft.onAgentChange("other");
+    });
+    expect((await renderManager()).draftView).toMatchObject({ errors: [] });
+    const writeId = requireWriteId(connection.setDraftSelection.mock.lastCall![2]);
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid: 71,
+        correlation_id: writeId,
+        error: "This task does not support set_draft_selection",
+      });
+    });
+    expect((await renderManager()).draftView).toMatchObject({
+      errors: [{ message: "This task does not support set_draft_selection" }],
+    });
+  });
+
   it("rejects a task write receipt with no registered owner", async () => {
     await renderManager();
     await act(() => {
@@ -9611,6 +9632,359 @@ describe("submission acknowledgement routing", () => {
     expect(copiedEntries.get(1_000)).toBeLessThanOrEqual(
       12 * Math.max(copiedEntries.get(100)!, 100),
     );
+  });
+
+  it("settles an accepted current-epoch send after revocation", async () => {
+    const tid = 903;
+    testState.route.tid = String(tid);
+    const { connection } = await seedOrdinaryTask(tid, "");
+    await act(() => {
+      connection.onStatusChange?.("disconnected");
+    });
+    await act(() => {
+      connection.onStatusChange?.("connected");
+      connection.onControlMessage?.(serverStatus());
+      connection.onControlMessage?.(workspaceCatalog());
+      connection.onControlMessage?.(tasksList([activeSnapshot(tid)]));
+    });
+
+    await renderManager();
+    await act(() => {
+      replyWithEmptyHistory(connection, tid);
+    });
+    const task = manager!.getByTid(tid)!;
+    expect(task.capabilities?.send).toBe(true);
+    const text = "accepted before revocation";
+    const content = [{ type: "text", text }];
+    testState.uuid = "accepted-before-revocation";
+    await act(() => {
+      manager!.send(task.uuid, text);
+    });
+    expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      content,
+      testState.uuid,
+    );
+
+    // Revoke Send while this epoch's accepted send is still in flight.
+    const snapshot = activeSnapshot(tid);
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: {
+          ...snapshot,
+          capabilities: { ...snapshot.capabilities, send: false, draft: false },
+        },
+      });
+    });
+    expect((await renderManager()).getByTid(tid)?.capabilities).toMatchObject({
+      send: false,
+      draft: false,
+    });
+    expect(testState.outboxEntries).toMatchObject([
+      { nonce: testState.uuid, content },
+    ]);
+
+    await act(() => {
+      connection.onUnconfirmedUserMessage?.(
+        tid,
+        {
+          type: "item/started",
+          item_id: "native-user",
+          item_type: "user_message",
+          content,
+        },
+        testState.uuid,
+        undefined,
+        false,
+        0,
+        undefined,
+        null,
+      );
+    });
+    expect(connection.sendMessage).toHaveBeenCalledTimes(1);
+    expect(testState.outboxEntries).toEqual([]);
+    expect(manager!.ordinaryDraftStore.read(task.uuid) ?? "").toBe("");
+  });
+
+  it("settles an accepted previous-epoch send after reconnect with Send revoked", async () => {
+    const tid = 903;
+    testState.route.tid = String(tid);
+    const { connection, task } = await seedOrdinaryTask(tid, "");
+    const text = "accepted before disconnect";
+    const content = [{ type: "text", text }];
+    const nonce = "accepted-before-disconnect";
+    testState.uuid = nonce;
+    await act(() => {
+      manager!.send(task.uuid, text);
+    });
+    expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      content,
+      nonce,
+    );
+
+    await act(() => {
+      connection.onStatusChange?.("disconnected");
+    });
+    connection.requestHistory.mockClear();
+    const snapshot = activeSnapshot(tid);
+    await act(() => {
+      connection.onStatusChange?.("connected");
+      connection.onControlMessage?.(serverStatus());
+      connection.onControlMessage?.(workspaceCatalog());
+      connection.onControlMessage?.(
+        tasksList([
+          {
+            ...snapshot,
+            alive: false,
+            isProcessing: false,
+            capabilities: {
+              ...snapshot.capabilities,
+              send: false,
+              draft: false,
+            },
+          },
+        ]),
+      );
+    });
+    await renderManager();
+    const reopened = manager!.getByTid(tid)!;
+    expect(reopened.capabilities).toMatchObject({ send: false, draft: false });
+    expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      "",
+      500,
+      0,
+    );
+    expect(connection.sendMessage.mock.calls).toEqual([
+      [tid, content, nonce],
+      [tid, content, nonce],
+    ]);
+    expect(testState.outboxEntries).toMatchObject([{ nonce, content }]);
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_history_start",
+        tid,
+        total: 1,
+        window_start: 0,
+        history_length: 1,
+        user_before_window: false,
+      });
+      connection.onUnconfirmedUserMessage?.(
+        tid,
+        {
+          type: "item/started",
+          item_id: "accepted-native-user",
+          item_type: "user_message",
+          content,
+        },
+        nonce,
+        undefined,
+        false,
+        0,
+        undefined,
+        null,
+      );
+      connection.onControlMessage?.({ type: "task_history_end", tid });
+    });
+    expect(testState.outboxEntries).toEqual([]);
+    expect(manager!.ordinaryDraftStore.read(reopened.uuid) ?? "").toBe("");
+  });
+
+  describe("recovery of rejected queued sends", () => {
+    const tid = 903;
+    const text = "preserve this text";
+    const nonce = "send-revoked";
+    const content = [{ type: "text", text }];
+    const snapshot = activeSnapshot(tid);
+
+    async function replayRejectedSend(canSaveDraft: boolean) {
+      testState.route.tid = String(tid);
+      const { connection, task } = await seedOrdinaryTask(tid, "");
+      testState.uuid = nonce;
+      await act(() => {
+        manager!.send(task.uuid, text);
+        connection.onStatusChange?.("disconnected");
+      });
+      const revoked = {
+        ...snapshot,
+        capabilities: {
+          ...snapshot.capabilities,
+          send: false,
+          draft: canSaveDraft,
+        },
+      };
+      await act(() => {
+        connection.onStatusChange?.("connected");
+        connection.onControlMessage?.(serverStatus());
+        connection.onControlMessage?.(workspaceCatalog());
+        connection.onControlMessage?.(tasksList([revoked]));
+      });
+      expect(connection.sendMessage.mock.calls).toEqual([
+        [tid, content, nonce],
+        [tid, content, nonce],
+      ]);
+      expect(testState.outboxEntries).toMatchObject([{ tid, nonce, content }]);
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "cydo/submission_rejected",
+          tid,
+          correlation_id: nonce,
+          kind: "delivery_failed",
+          reason: "This task does not support message",
+        });
+      });
+      return { connection, revoked };
+    }
+
+    it("recovers a queued send rejected by the server after reconnect", async () => {
+      const { connection } = await replayRejectedSend(true);
+
+      expect(manager!.serverError).toEqual({
+        tid,
+        message: "This task does not support message",
+      });
+      expect(
+        manager!.ordinaryDraftStore.read(manager!.getByTid(tid)!.uuid),
+      ).toBe(text);
+      expect(testState.outboxEntries).toMatchObject([
+        { tid, nonce, content: [], recoveredDraft: text },
+      ]);
+      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        text,
+        "recovery",
+        expect.any(String),
+      );
+    });
+
+    it("restores the rejected queued text after reload with Send and Draft revoked", async () => {
+      const { connection, revoked } = await replayRejectedSend(false);
+      const recovery = [{ tid, nonce, content: [], recoveredDraft: text }];
+      expect(connection.saveDraft).not.toHaveBeenCalled();
+      expect(testState.outboxEntries).toMatchObject(recovery);
+
+      // Reload the manager while preserving the browser's durable outbox.
+      await act(() => {
+        render(null, root);
+      });
+      await renderManager();
+      const reloadedConnection = testState.connection!;
+      expect(reloadedConnection).not.toBe(connection);
+      await act(() => {
+        reloadedConnection.onControlMessage?.(serverStatus());
+        reloadedConnection.onControlMessage?.(workspaceCatalog());
+        reloadedConnection.onControlMessage?.(tasksList([revoked]));
+      });
+
+      expect(reloadedConnection.sendMessage).not.toHaveBeenCalled();
+      expect(reloadedConnection.saveDraft).not.toHaveBeenCalled();
+      expect(testState.outboxEntries).toMatchObject(recovery);
+      expect(
+        manager!.ordinaryDraftStore.read(manager!.getByTid(tid)!.uuid),
+      ).toBe(text);
+    });
+
+    it("restores unsaved first-send text into a revoked pending editor after reload", async () => {
+      const view = await prepareEditableDraft();
+      const connection = testState.connection!;
+      const pendingTid = 71;
+      const revoked = {
+        ...persistedSnapshot(pendingTid, view.text),
+        capabilities: { ...testTaskCapabilities, send: false, draft: false },
+      };
+      connection.saveDraft.mockClear();
+      testState.uuid = nonce;
+      await act(() => {
+        view.onTextChange(text);
+      });
+      const edited = manager!.draftView as DraftViewSnapshot;
+      await act(() => {
+        edited.onSubmit(text, []);
+      });
+      const refusedWrite = requireWriteId(
+        connection.saveDraft.mock.lastCall![3],
+      );
+      await act(() => {
+        connection.onControlMessage?.({ type: "task_updated", task: revoked });
+        connection.onControlMessage?.({
+          type: "task_write_result",
+          tid: pendingTid,
+          correlation_id: refusedWrite,
+          error: "This task does not support set_draft",
+        });
+        connection.onControlMessage?.({
+          type: "cydo/submission_rejected",
+          tid: pendingTid,
+          correlation_id: nonce,
+          kind: "delivery_failed",
+          reason: "This task does not support message",
+        });
+      });
+      const recovery = [
+        { tid: pendingTid, nonce, content: [], recoveredDraft: text },
+      ];
+      expect(testState.outboxEntries).toMatchObject(recovery);
+      expect(connection.saveDraft).toHaveBeenCalledTimes(1);
+
+      await act(() => {
+        render(null, root);
+      });
+      await renderManager();
+      const reloaded = testState.connection!;
+      await act(() => {
+        reloaded.onControlMessage?.(workspaceCatalog());
+        reloaded.onControlMessage?.(tasksList([revoked]));
+      });
+      expect(manager!.draftView).toMatchObject({ text, remoteTid: pendingTid });
+      expect(reloaded.saveDraft).not.toHaveBeenCalled();
+      expect(testState.outboxEntries).toMatchObject(recovery);
+    });
+
+    it("keeps a rejected recovery draft durable until a correlated write succeeds", async () => {
+      const { connection, revoked } = await replayRejectedSend(true);
+      const recovery = [{ tid, nonce, content: [], recoveredDraft: text }];
+      const firstWrite = requireWriteId(connection.saveDraft.mock.lastCall![3]);
+      expect(testState.outboxEntries).toMatchObject(recovery);
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_write_result",
+          tid,
+          correlation_id: firstWrite,
+          error: "This task does not support set_draft",
+        });
+      });
+      expect(testState.outboxEntries).toMatchObject(recovery);
+
+      connection.saveDraft.mockClear();
+      connection.sendMessage.mockClear();
+      await act(() => connection.onStatusChange?.("disconnected"));
+      await act(() => {
+        connection.onStatusChange?.("connected");
+        connection.onControlMessage?.(serverStatus());
+        connection.onControlMessage?.(workspaceCatalog());
+        connection.onControlMessage?.(tasksList([revoked]));
+      });
+      const retryWrite = requireWriteId(connection.saveDraft.mock.lastCall![3]);
+      expect(retryWrite).not.toBe(firstWrite);
+      expect(connection.sendMessage).not.toHaveBeenCalled();
+      expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        text,
+        "recovery-replay",
+        retryWrite,
+      );
+      expect(testState.outboxEntries).toMatchObject(recovery);
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_write_result",
+          tid,
+          correlation_id: retryWrite,
+        });
+      });
+      expect(testState.outboxEntries).toEqual([]);
+    });
   });
 
   describe("protocol mismatch and outbox replay", () => {
@@ -11481,6 +11855,114 @@ describe("submission acknowledgement routing", () => {
     expect((await renderManager()).draftView).toMatchObject({
       text: "B",
       remoteTid: 92,
+    });
+  });
+
+  it("disables an open persisted draft when its capabilities are revoked", async () => {
+    await bootstrapProject();
+    const connection = testState.connection!;
+    const task = persistedSnapshot(91, "original draft");
+    await act(() =>
+      connection.onControlMessage?.({ type: "task_updated", task }),
+    );
+    testState.route.tid = "91";
+    const open = (await renderManager()).draftView;
+    if (open?.kind !== "resolved") throw new Error("Draft did not open");
+    expect(open.disabled).toBe(false);
+    expect(open.metadataReady).toBe(true);
+    expect(open.submitReady).toBe(true);
+
+    await act(() =>
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: {
+          ...task,
+          capabilities: {
+            ...task.capabilities,
+            draft: false,
+            configure: false,
+            send: false,
+          },
+        },
+      }),
+    );
+    const revoked = (await renderManager()).draftView;
+    expect(revoked).toMatchObject({
+      editorId: open.editorId,
+      text: "original draft",
+      textLocked: true,
+      metadataReady: false,
+      submitReady: false,
+    });
+  });
+
+  it("settles a revoked draft save after the earlier in-flight save", async () => {
+    await bootstrapProject();
+    const connection = testState.connection!;
+    const task = persistedSnapshot(91, "original draft");
+    await act(() =>
+      connection.onControlMessage?.({ type: "task_updated", task }),
+    );
+    testState.route.tid = "91";
+    const open = (await renderManager()).draftView;
+    if (open?.kind !== "resolved") throw new Error("Draft did not open");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    await act(() => {
+      open.onTextChange("edit A");
+      vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
+    });
+    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+      task.tid,
+      "edit A",
+      "controlled-edit",
+      fieldWriteId(),
+    );
+    const firstWrite = requireWriteId(connection.saveDraft.mock.lastCall![3]);
+
+    const editing = (await renderManager()).draftView as DraftViewSnapshot;
+    await act(() => {
+      editing.onTextChange("edit B");
+    });
+    expect(connection.saveDraft).toHaveBeenCalledTimes(1);
+    await act(() =>
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: { ...task, capabilities: { ...task.capabilities, draft: false } },
+      }),
+    );
+
+    await act(() => {
+      vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
+    });
+    expect(connection.saveDraft).toHaveBeenCalledTimes(2);
+    expect(manager!.serverError).toBeNull();
+
+    await act(() =>
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid: task.tid,
+        correlation_id: firstWrite,
+      }),
+    );
+    expect(connection.saveDraft).toHaveBeenCalledTimes(2);
+    await act(() =>
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid: task.tid,
+        correlation_id: requireWriteId(connection.saveDraft.mock.lastCall![3]),
+        error: "This task does not support set_draft",
+      }),
+    );
+    expect((await renderManager()).draftView).toMatchObject({
+      editorId: open.editorId,
+      remoteTid: task.tid,
+      text: "edit B",
+      textLocked: true,
+    });
+    expect(manager!.serverError).toEqual({
+      tid: task.tid,
+      message: "This task does not support set_draft",
     });
   });
 

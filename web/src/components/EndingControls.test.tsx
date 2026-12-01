@@ -25,6 +25,7 @@ describe("task lifecycle controls", () => {
       withTaskLinks(
         <OverlayProvider>
           <SystemBanner
+            onCloseStdin={() => {}}
             {...state}
             connectionStatus="connected"
             tasksLoading={false}

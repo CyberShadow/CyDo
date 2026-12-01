@@ -154,6 +154,7 @@ export function sidebarRow(task: TaskState) {
     hasPendingQuestion: task.hasPendingQuestion,
     archiving: task.archiving,
     hasOrdinaryDraft: hasOrdinaryDraft(task),
+    canManage: !!task.capabilities?.manage,
   };
 }
 
@@ -197,6 +198,7 @@ export function paneIdentity(task: TaskState) {
 
 export function draftBannerMetadata(task: TaskState) {
   return {
+    canManage: !!task.capabilities?.manage,
     agentName: task.agentName,
     agentBound: task.agentBound,
     firstSubmissionAccepted: task.firstSubmissionAccepted,
@@ -215,7 +217,8 @@ export function draftBannerMetadata(task: TaskState) {
 
 export const taskUsageModel = (task: TaskState) => task.usageModel;
 export const taskUsageProfile = (task: TaskState) => task.usageProfile;
-export const taskNeedsAttention = (task: TaskState) => task.needsAttention;
+export const taskNeedsAttention = (task: TaskState) =>
+  task.needsAttention && !!task.capabilities?.manage;
 export const taskTitle = (task: TaskState) => task.title;
 
 export const taskIndexKeys = {
@@ -292,7 +295,11 @@ export function sessionChrome(task: TaskState) {
     alive: task.alive,
     archived: task.archived,
     archiving: task.archiving,
-    canKill: task.canKill,
+    canKill: task.canKill && !!task.capabilities?.stop,
+    canConfigure: !!task.capabilities?.configure,
+    canManage: !!task.capabilities?.manage,
+    canResume: !!task.capabilities?.resume,
+    canStop: !!task.capabilities?.stop,
     createdAt: task.createdAt,
     driver: task.configuredDriver,
     endRequested: task.endRequested,
@@ -316,7 +323,7 @@ export function sessionChrome(task: TaskState) {
     totalCost: task.totalCost,
     trackedFiles: task.trackedFiles,
     undoResult: task.undoResult,
-    undoApplying: task.undoPending?.kind === "applying",
+    undoApplying: !!task.capabilities?.undo && task.undoPending?.kind === "applying",
     workspace: task.workspace,
     hasMessages: task.messages.length > 0,
   };
@@ -355,15 +362,27 @@ export function transcriptFrame(task: TaskState) {
     undoPending: task.undoPending,
     status: task.status,
     historyBusy: historyBusy(task),
-    supportsToolCallBackgrounding:
-      task.sessionInfo?.supports_tool_call_backgrounding,
+    supportsToolCallBackgrounding: !!task.capabilities?.background_tool_call,
+    canFork: !!task.capabilities?.fork,
+    canUndo: !!task.capabilities?.undo,
+    canEditMessage: !!task.capabilities?.edit_message,
+    canEditRawEvent: !!task.capabilities?.edit_raw_event,
+    canUnsend: !!task.capabilities?.unsend,
+    canApproveRetry: !!task.capabilities?.approve_retry,
   };
 }
 
 export function composer(task: TaskState) {
-  const ask = task.pendingAskUser;
-  const permission = task.pendingPermission ?? permissionAwaitingAgent(task);
+  const caps = task.capabilities;
+  const ask = caps?.respond ? task.pendingAskUser : undefined;
+  const permission = caps?.respond
+    ? (task.pendingPermission ?? permissionAwaitingAgent(task))
+    : undefined;
   return {
+    canCompose: !!caps?.send && caps.draft,
+    canInterrupt: !!caps?.interrupt,
+    canManage: !!caps?.manage,
+    canPromote: !!caps?.promote,
     alive: task.alive,
     driver: task.driver,
     ending: task.ending,

@@ -75,11 +75,12 @@ function EditableRawJson({
   const [editText, setEditText] = useState("");
   const [preHeight, setPreHeight] = useState<number | undefined>(undefined);
   const preRef = useRef<HTMLPreElement>(null);
-  const { tokens, pending } = useHighlight(editing ? null : text, "json");
+  const save = editing ? onEditRaw : undefined;
+  const { tokens, pending } = useHighlight(save ? null : text, "json");
 
   return (
     <div class="code-pre-wrap">
-      {!editing && (
+      {!save && (
         <>
           <CopyButton text={text} />
           {onEditRaw != null && (
@@ -105,7 +106,7 @@ function EditableRawJson({
           </pre>
         </>
       )}
-      {editing && (
+      {save && (
         <>
           <textarea
             class="text-input edit-textarea raw-edit-textarea"
@@ -118,7 +119,7 @@ function EditableRawJson({
               if (e.key === "Escape") setEditing(false);
               else if (e.key === "Enter" && e.ctrlKey) {
                 e.preventDefault();
-                onEditRaw!(seq, editText);
+                save(seq, editText);
                 setEditing(false);
               }
             }}
@@ -136,7 +137,7 @@ function EditableRawJson({
             <button
               class="btn"
               onClick={() => {
-                onEditRaw!(seq, editText);
+                save(seq, editText);
                 setEditing(false);
               }}
             >

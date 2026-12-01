@@ -2,10 +2,21 @@ import { reduceFixtureTaskEvent as reduceTaskEvent } from "../testing/isolatedEv
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 import { applyTaskControl, enqueueHistoryRequest } from "../taskFrames";
-import { makeTaskState, type Block, type TaskState } from "../types";
+import {
+  makeTaskState as makeBaseTaskState,
+  type Block,
+  type TaskState,
+} from "../types";
 import type { HarnessClient } from "./client";
 import { closeSnapshots } from "./snapshot";
 import { follow, messageListView, taskView, welcomeView } from "./render";
+import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
+
+function makeTaskState(
+  ...args: Parameters<typeof makeBaseTaskState>
+): ReturnType<typeof makeBaseTaskState> {
+  return { ...makeBaseTaskState(...args), capabilities: testTaskCapabilities };
+}
 
 const waitFor: HarnessClient["waitFor"] = async (label, find) => {
   const result = await find();

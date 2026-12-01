@@ -247,6 +247,7 @@ describe("task bar", () => {
           resumable: true,
           onResume: vi.fn(),
           onSetArchived: vi.fn(),
+          onCloseStdin: vi.fn(),
         }),
         root,
       );

@@ -1,6 +1,7 @@
 import type { DraftSaveTrigger } from "./connection";
 import {
   observeField,
+  rebaseField,
   dirty,
   fieldSync,
   sendField,
@@ -363,6 +364,7 @@ export type DraftEvent =
       editorId: EditorId;
       project: ProjectIdentity;
       snapshot: PersistedSnapshot;
+      recoveredText?: string;
     }
   | {
       type: "write-result";
@@ -1597,6 +1599,7 @@ function openPersisted(
     editorId,
     project,
     snapshot,
+    recoveredText,
   }: Extract<DraftEvent, { type: "open-persisted" }>,
 ): DraftResult {
   assertPersistedSnapshot(snapshot);
@@ -1610,7 +1613,7 @@ function openPersisted(
     attachmentCount: snapshot.attachmentCount,
     observed: { ...form, agent: snapshot.agent, overrides: snapshot.overrides },
     sync: syncForm(form),
-    desired: { kind: "editing", ...form },
+    desired: { kind: "editing", ...form, text: recoveredText ?? form.text },
     remote: { kind: "present", tid: snapshot.tid, status: "pending" },
   });
   return resolveEditorDefaults(
@@ -1925,8 +1928,15 @@ function fieldResult(
       next.observed = { ...current.observed, text: sync.base };
     return flushFields(replaceEditor(state, editorId, next), editorId);
   }
-  if (field === "text")
-    throw new Error("A controlled draft write failed: " + error);
+  if (field === "text") {
+    next.sync.text = rebaseField(sync, current.observed.text);
+    return {
+      state: replaceEditor(state, editorId, next),
+      effects: current.desired.kind === "editing"
+        ? [{ type: "show-error", editorId, tid: current.remote.tid, message: error }]
+        : [],
+    };
+  }
   if (!isPresentEditing(current))
     throw new Error("Settings rejection requires an editing draft");
   return rejectedWrite(

@@ -4,6 +4,7 @@ import { serverEndpoints } from "../serverEndpoints";
 import { createDraftImageUploads } from "../draftImageUploads";
 import { BROWSE_ONLY_REASON } from "../browseOnly";
 import { OverlayProvider } from "../overlay";
+import { testTaskCapabilities } from "../testFixtures/taskCapabilities";
 import type { ComponentProps } from "preact";
 import { act } from "preact/test-utils";
 import { mockMultiRangeSelection } from "../test-support/multiRangeSelection";
@@ -75,7 +76,7 @@ function session(
     Omit<ComponentProps<typeof SessionView>, "exportMode" | "draftImageUploads">
   > = {},
 ) {
-  const task = { ...makeTaskState(7), ...state };
+  const task = { ...makeTaskState(7), capabilities: testTaskCapabilities, ...state };
   return withTaskLinks(
     <OverlayProvider>
       <SessionView
@@ -309,41 +310,128 @@ it("allows only file undo in a browse-only task", () => {
   }
 });
 
-it("disables approving a retry in a live browse-only task", () => {
+it("requires the unsend capability to remove a live Claude message from the queue", async () => {
   const root = roots.create();
-  const itemId = "denied-read";
-  roots.render(
-    session(
-      {
-        alive: true,
-        historyLoaded: true,
-        browseOnly: true,
-        messages: [
-          {
-            id: "denied-message",
-            type: "assistant",
-            content: [],
-            blockIds: [itemId],
-            streaming: false,
-          },
-        ],
-        blocks: new Map([
-          [
-            itemId,
+  const onUnsend = vi.fn();
+  const nonce = "queued-prompt";
+  const display = (unsend: boolean) => {
+    roots.render(
+      session(
+        {
+          alive: true,
+          historyLoaded: true,
+          driver: "claude",
+          capabilities: { ...testTaskCapabilities, unsend },
+          messages: [
             {
-              itemId,
-              type: "tool_use",
-              name: "Read",
-              driver: "claude",
-              text: "",
-              input: { file_path: "/sample/read.txt" },
-              completed: true,
-              creationOrder: 0,
-              denial: { by: "classifier" },
+              id: nonce,
+              type: "user",
+              content: [{ type: "text", text: "Queued prompt" }],
+              nonce,
+              isProvisional: true,
+              ackState: 3,
             },
           ],
-        ]),
+        },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        { onUnsend },
+      ),
+      root,
+    );
+  };
+  const remove = () =>
+    root.querySelector<HTMLButtonElement>(
+      'button[aria-label="Un-send this queued message, restoring it to the composer"]',
+    );
+
+  display(false);
+  expect(root.textContent).toContain("Queued prompt");
+  expect(remove()).toBeNull();
+
+  display(true);
+  await act(() => {
+    remove()!.click();
+  });
+  expect(onUnsend).toHaveBeenCalledExactlyOnceWith(7, nonce);
+});
+
+const deniedReadId = "denied-read";
+const deniedReadTask: Partial<TaskState> = {
+  alive: true,
+  historyLoaded: true,
+  driver: "claude",
+  messages: [
+    {
+      id: "denied-message",
+      type: "assistant",
+      content: [],
+      blockIds: [deniedReadId],
+      streaming: false,
+    },
+  ],
+  blocks: new Map([
+    [
+      deniedReadId,
+      {
+        itemId: deniedReadId,
+        type: "tool_use",
+        name: "Read",
+        driver: "claude",
+        text: "",
+        input: { file_path: "/sample/read.txt" },
+        completed: true,
+        creationOrder: 0,
+        denial: { by: "classifier" },
       },
+    ],
+  ]),
+};
+
+it("requires the approve_retry capability to retry a denied tool call", async () => {
+  const root = roots.create();
+  const onApproveRetry = vi.fn();
+  const display = (approve_retry: boolean) => {
+    roots.render(
+      session(
+        {
+          ...deniedReadTask,
+          capabilities: { ...testTaskCapabilities, approve_retry },
+        },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        { onApproveRetry },
+      ),
+      root,
+    );
+  };
+  const approve = () =>
+    [...root.querySelectorAll("button")].find(
+      (button) => button.textContent === "Approve & retry",
+    );
+
+  display(false);
+  expect(root.querySelector(".tool-denial")).not.toBeNull();
+  expect(approve()).toBeUndefined();
+
+  display(true);
+  await act(() => {
+    approve()!.click();
+  });
+  expect(onApproveRetry).toHaveBeenCalledExactlyOnceWith(7, "Read", {
+    file_path: "/sample/read.txt",
+  });
+});
+
+it("disables approving a retry in a live browse-only task", () => {
+  const root = roots.create();
+  roots.render(
+    session(
+      { ...deniedReadTask, browseOnly: true },
       false,
       undefined,
       undefined,
@@ -575,22 +663,27 @@ it.each([
 );
 
 it.each([
-  { alive: true, capability: {}, count: 0 },
+  { alive: true, background_tool_call: false, count: 0 },
   {
     alive: false,
-    capability: { supports_tool_call_backgrounding: true },
+    background_tool_call: true,
     count: 0,
   },
   {
     alive: true,
-    capability: { supports_tool_call_backgrounding: true },
+    background_tool_call: true,
     count: 1,
   },
 ])(
-  "shows $count Background controls with alive=$alive and capability=$capability",
-  ({ alive, capability, count }) => {
+  "shows $count Background controls with alive=$alive and capability=$background_tool_call",
+  ({ alive, background_tool_call, count }) => {
     let task = reduceMessage(
-      { ...makeTaskState(7), alive, historyLoaded: true },
+      {
+        ...makeTaskState(7),
+        alive,
+        historyLoaded: true,
+        capabilities: { ...testTaskCapabilities, background_tool_call },
+      },
       {
         type: "session/init",
         session_id: "sid",
@@ -601,7 +694,6 @@ it.each([
         permission_mode: "default",
         agent: "claude",
         supports_file_revert: false,
-        ...capability,
       },
     );
     task = reduceMessage(
@@ -651,7 +743,7 @@ it("omits the creator label and chip when a session has no creator", () => {
   ).toBeNull();
 });
 
-it("keeps raw inspection but hides history mutations on import offers", () => {
+it("keeps raw inspection when history mutations are unavailable", () => {
   const state: Partial<TaskState> = {
     historyLoaded: true,
     messages: [
@@ -676,13 +768,47 @@ it("keeps raw inspection but hides history mutations on import offers", () => {
     },
   };
   const imported = renderToString(session({ ...state, status: "completed" }));
-  const offer = renderToString(session({ ...state, status: "importable" }));
-
-  for (const action of ["fork-btn", "undo-btn", "Edit message"]) {
-    expect(imported).toContain(action);
-    expect(offer).not.toContain(action);
+  for (const status of ["completed", "importable"] as const) {
+    const readOnly = renderToString(
+      session({
+        ...state,
+        status,
+        capabilities: {
+          ...testTaskCapabilities,
+          promote: status === "importable",
+          fork: false,
+          undo: false,
+          edit_message: false,
+          edit_raw_event: false,
+          send: false,
+        },
+      }),
+    );
+    for (const action of ["fork-btn", "undo-btn", "Edit message"]) {
+      expect(imported).toContain(action);
+      expect(readOnly).not.toContain(action);
+    }
+    expect(readOnly).toContain("View source");
   }
-  expect(offer).toContain("View source");
+});
+
+it("hides the composer and stop actions when the task lacks capabilities", () => {
+  const root = document.createElement("div");
+  const state = { historyLoaded: true, alive: true, canKill: true };
+  root.innerHTML = renderToString(session(state));
+  expect(root.querySelector("textarea")).not.toBeNull();
+  expect(root.querySelector(".btn-banner-stop")).not.toBeNull();
+  expect(root.querySelector(".btn-banner-end")).not.toBeNull();
+
+  root.innerHTML = renderToString(
+    session({
+      ...state,
+      capabilities: { ...testTaskCapabilities, send: false, stop: false },
+    }),
+  );
+  expect(root.querySelector("textarea")).toBeNull();
+  expect(root.querySelector(".btn-banner-stop")).toBeNull();
+  expect(root.querySelector(".btn-banner-end")).toBeNull();
 });
 
 it.each([
@@ -2175,12 +2301,25 @@ describe("existing task details", () => {
       defaults = settings.defaults,
     ) => {
       roots.render(
-        session({ status }, false, undefined, undefined, undefined, {
-          settingsAgent,
-          settings: { ...settings, defaults },
-          requestTaskSettings,
-          onExistingOverridesChange: vi.fn(),
-        }),
+        session(
+          {
+            status,
+            capabilities:
+              status === "importable"
+                ? { ...testTaskCapabilities, configure: false, promote: true }
+                : testTaskCapabilities,
+          },
+          false,
+          undefined,
+          undefined,
+          undefined,
+          {
+            settingsAgent,
+            settings: { ...settings, defaults },
+            requestTaskSettings,
+            onExistingOverridesChange: vi.fn(),
+          },
+        ),
         root,
       );
     };

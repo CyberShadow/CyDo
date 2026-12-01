@@ -509,7 +509,7 @@ function AppContent() {
   const handleDraftArchive = useCallback(() => {
     if (draftTid === null) return;
     const task = store.getByTid(draftTid);
-    if (task) setArchived(draftTid, !task.archived);
+    if (task?.capabilities?.manage) setArchived(draftTid, !task.archived);
   }, [draftTid, store, setArchived]);
 
   // Resolve active project path for attention scoping
@@ -633,10 +633,10 @@ function AppContent() {
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "A") {
-        e.preventDefault();
         const active =
           activeTid === null ? undefined : store.getByTid(activeTid);
-        if (active && active.tid !== null) {
+        if (active?.capabilities?.manage && active.tid !== null) {
+          e.preventDefault();
           setArchived(active.tid, !active.archived);
         }
       }
@@ -651,10 +651,10 @@ function AppContent() {
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "E") {
-        e.preventDefault();
         const active =
           activeTid === null ? undefined : store.getByTid(activeTid);
-        if (active?.alive) {
+        if (active?.alive && !active.ending && active.capabilities?.stop) {
+          e.preventDefault();
           closeStdin(active.uuid);
         }
       }
@@ -760,7 +760,7 @@ function AppContent() {
   const handleSidebarArchive = useCallback(
     (tid: number) => {
       const task = getByTid(tid);
-      if (task) setArchived(tid, !task.archived);
+      if (task?.capabilities?.manage) setArchived(tid, !task.archived);
     },
     [getByTid, setArchived],
   );
@@ -901,7 +901,7 @@ function AppContent() {
                         archived={draftTask?.archived}
                         archiving={draftTask?.archiving}
                         onSetArchived={
-                          draftTask ? handleDraftArchive : undefined
+                          draftTask?.canManage ? handleDraftArchive : undefined
                         }
                         connectionStatus={connectionStatus}
                         tasksLoading={tasksLoading}

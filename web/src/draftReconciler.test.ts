@@ -2138,9 +2138,18 @@ it.each([false, true])(
       expect(trace.dispatch(refused)).toEqual([]);
       expect(getEditor(trace.state, editorId).sync.text.pending).toEqual([]);
     } else {
-      expect(() => trace.dispatch(refused)).toThrow(
-        "A controlled draft write failed",
-      );
+      expect(trace.dispatch(refused)).toEqual([
+        {
+          type: "show-error",
+          editorId,
+          tid: 71,
+          message: refused.error,
+        },
+      ]);
+      expect(getEditor(trace.state, editorId)).toMatchObject({
+        desired: { text: "after" },
+        sync: { text: { base: "before", pending: [] } },
+      });
     }
   },
 );

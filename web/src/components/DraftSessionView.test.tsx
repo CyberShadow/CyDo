@@ -273,6 +273,7 @@ describe("DraftSessionView draft availability", () => {
       title: "",
       overrides: {},
       settingsLocked: false,
+      titleLocked: false,
       errors: [],
       serverSettings: {
         title: "",
@@ -529,6 +530,7 @@ describe("DraftSessionView draft availability", () => {
     title: "",
     overrides: { prompt_template: "Edited prompt" },
     settingsLocked: false,
+    titleLocked: false,
     errors: [],
     serverSettings: {
       entryPoint: "implement",
@@ -965,6 +967,7 @@ describe("DraftSessionView draft availability", () => {
       title: "",
       overrides: {},
       settingsLocked: false,
+      titleLocked: false,
       errors: [],
       serverSettings: {
         title: "",

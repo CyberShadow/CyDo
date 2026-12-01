@@ -63,6 +63,7 @@ import type {
   DraftUpdatedMessage,
   PermissionPromptDraft,
   Notice,
+  TaskCreatedMessage,
   TaskListEntry,
   UiConfig,
   HistoryUiConfig,
@@ -248,6 +249,7 @@ export interface DraftViewSnapshot extends DraftViewBase {
   overrides: TaskOverrides;
   settingsLocked: boolean;
   selectionLocked?: boolean;
+  titleLocked?: boolean;
   errors: readonly TaskSettingsError[];
   notice?: string;
   settingsErrorVersion?: number;
@@ -487,6 +489,8 @@ function makeDraftViewSnapshot(
   editorId: EditorId,
   projectName: string,
   composerDisabled: boolean,
+  textAllowed: boolean,
+  manageAllowed: boolean,
   metadataReady: boolean,
   submitReady: boolean,
   composerResetToken: number,
@@ -520,9 +524,11 @@ function makeDraftViewSnapshot(
     ...editorSettingsView(editor),
     kind: "resolved",
     title: form.title,
+    titleLocked: !manageAllowed,
     overrides,
     serverSettings: editor.observed,
     onTitleChange: (title) => {
+      if (disabled || !manageAllowed) return;
       dispatch({
         type: "change-title",
         editorId,
@@ -530,6 +536,7 @@ function makeDraftViewSnapshot(
       });
     },
     onOverridesChange: (overrides, field) => {
+      if (disabled || !metadataReady) return;
       dispatch({
         type: "change-overrides",
         editorId,
@@ -556,6 +563,7 @@ function makeDraftViewSnapshot(
       editor.desired.kind === "editing" && editor.desired.send !== undefined,
     textLocked:
       disabled ||
+      !textAllowed ||
       (editor.desired.kind === "editing" && editor.desired.send !== undefined),
     metadataReady,
     submitReady,
@@ -563,6 +571,7 @@ function makeDraftViewSnapshot(
     onTextChange: (text) => {
       if (
         disabled ||
+        !textAllowed ||
         (editor.desired.kind === "editing" && editor.desired.send)
       )
         return;
@@ -1593,6 +1602,8 @@ export function useTaskManager(
   const saveDraft = useCallback(
     (tid: number, draft: string, trigger: DraftSaveTrigger) => {
       const recoveryNonce = bindDraftRecovery(tid, draft);
+      const task = findByTid(tid);
+      if (!task?.capabilities?.draft) return false;
       let sent: boolean | undefined;
       if (recoveryNonce !== undefined) {
         const id = crypto.randomUUID();
@@ -1605,8 +1616,6 @@ export function useTaskManager(
       } else {
         sent = connRef.current?.saveDraft(tid, draft, trigger);
       }
-      const task = findByTid(tid);
-      if (!task) return sent ?? false;
       let updated: TaskState | null = null;
       if (!draft && task.serverDraft !== undefined) {
         updated = { ...task, serverDraft: undefined };
@@ -1948,6 +1957,7 @@ export function useTaskManager(
       parentTid: number | undefined,
       relationType: string | undefined,
       agentName: string,
+      capabilities: TaskCreatedMessage["capabilities"],
       desired: Exclude<
         ReturnType<typeof getEditor>["desired"],
         { kind: "none" }
@@ -1986,6 +1996,7 @@ export function useTaskManager(
       const task: TaskState = {
         ...base,
         agentName,
+        capabilities,
         everLoaded: submitting,
       };
       bindTaskUuid(tid, task.uuid);
@@ -2343,14 +2354,8 @@ export function useTaskManager(
         if (receipt?.kind === "task_unavailable") {
           if (existing) outbox.remove(nonce);
         } else {
-          const mayBeCancelled =
-            receipt === undefined ||
-            receipt.kind === "session_ended" ||
-            receipt.kind === "history_cancelled";
           const draft =
-            mayBeCancelled && observed.text !== desired.text
-              ? desired.text
-              : undefined;
+            observed.text !== desired.text ? desired.text : undefined;
           if (existing || desired.images.length > 0 || draft !== undefined) {
             stageSubmissionRecovery(
               existing ?? {
@@ -2418,7 +2423,11 @@ export function useTaskManager(
           if (!owner || owner.tid !== msg.tid)
             throw new Error(`Unknown task write result: ${msg.correlation_id}`);
           writeOwnersRef.current.delete(msg.correlation_id);
-          if ("recoveryNonce" in owner && owner.recoveryNonce !== undefined)
+          if (
+            msg.error === undefined &&
+            "recoveryNonce" in owner &&
+            owner.recoveryNonce !== undefined
+          )
             outbox.acknowledgeDraft(msg.tid, owner.recoveryNonce);
           switch (owner.kind) {
             case "recovered-draft":
@@ -2583,6 +2592,7 @@ export function useTaskManager(
                 parentTid,
                 relationType,
                 msg.agent_name,
+                msg.capabilities,
                 desired,
               );
             }
@@ -3856,6 +3866,9 @@ export function useTaskManager(
         ...snapshot,
         attachmentCount: persisted.length + pending.length,
       },
+      recoveredText: outbox
+        .byTid(snapshot.tid)
+        .find((entry) => entry.recoveredDraft !== undefined)?.recoveredDraft,
     };
   }, [selectedDraft, taskAttachmentView]);
 
@@ -4539,7 +4552,7 @@ export function useTaskManager(
 
   const draftComposer = useMemo<DraftComposer | null>(() => {
     if (!draftRoute) return null;
-    const { subscribe } = draftStore;
+
     if (draftRoute.kind === "unresolved") {
       const view: UnresolvedDraftView = {
         ...draftRoute,
@@ -4555,14 +4568,47 @@ export function useTaskManager(
       return { subscribe: subscribeNothing, getSnapshot: () => view };
     }
     const { editorId, projectName } = draftRoute;
+    const subscribeTask =
+      draftRoute.remoteTid === null
+        ? subscribeNothing
+        : store.subscribeTid(draftRoute.remoteTid);
     let previousState: DraftState | undefined;
+    let previousTextAllowed = false;
+    let previousManageAllowed = false;
+    let previousConfigureAllowed = false;
+    let previousSendAllowed = false;
     let view: DraftViewSnapshot | null = null;
     return {
-      subscribe,
+      subscribe: (listener) => {
+        const unsubscribeDraft = draftStore.subscribe(listener);
+        const unsubscribeTask = subscribeTask(listener);
+        return () => {
+          unsubscribeDraft();
+          unsubscribeTask();
+        };
+      },
       getSnapshot: () => {
         let state = draftStore.state;
-        if (state === previousState) return view;
+        const caps = draftRoute.remoteTid === null
+          ? undefined
+          : store.getByTid(draftRoute.remoteTid)?.capabilities;
+        const local = draftRoute.remoteTid === null;
+        const textAllowed = local || !!caps?.draft;
+        const manageAllowed = local || !!caps?.manage;
+        const configureAllowed = local || !!caps?.configure;
+        const sendAllowed = local || !!caps?.send;
+        if (
+          state === previousState &&
+          textAllowed === previousTextAllowed &&
+          manageAllowed === previousManageAllowed &&
+          configureAllowed === previousConfigureAllowed &&
+          sendAllowed === previousSendAllowed
+        ) return view;
         previousState = state;
+        previousTextAllowed = textAllowed;
+        previousManageAllowed = manageAllowed;
+        previousConfigureAllowed = configureAllowed;
+        previousSendAllowed = sendAllowed;
         // A qualifying route can render before its layout effect opens it.
         if (openPersistedEvent && !state.editors[editorId])
           state = reduceDraft(state, openPersistedEvent).state;
@@ -4576,8 +4622,10 @@ export function useTaskManager(
           editorId,
           projectName,
           !connected,
-          editorMetadataReady(state, editorId),
-          editorSubmittable(state, editorId),
+          textAllowed,
+          manageAllowed,
+          configureAllowed && editorMetadataReady(state, editorId),
+          sendAllowed && editorSubmittable(state, editorId),
           composerResetEpochRef.current,
           editDraftText,
           removeDraftAttachment,
@@ -4605,6 +4653,7 @@ export function useTaskManager(
     openPersistedEvent,
     removeDraftAttachment,
     submitDraft,
+    store,
     taskPrompts,
   ]);
 

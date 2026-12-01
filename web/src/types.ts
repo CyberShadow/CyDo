@@ -20,6 +20,7 @@ import type {
   TurnEndReason,
   ResultMessage,
   TaskOverrides,
+  TaskCapabilities,
   UndoCountUnit,
   ImportUnavailableReason,
 } from "./protocol";
@@ -384,6 +385,7 @@ export type HistoryRequestKind = "replace" | "expand";
 export type RecoveredDraft = { readonly seq: number; readonly text: string };
 
 export interface TaskState {
+  capabilities?: TaskCapabilities;
   usageProfile?: string;
   usageModel?: string;
   uuid: string;

@@ -368,7 +368,7 @@ export const SystemBanner = memo(function SystemBanner({
               Ending when it finishes…
             </span>
           )}
-          {alive && !ending && (
+          {alive && !ending && onCloseStdin && (
             <button
               class="btn-banner-end"
               onClick={onCloseStdin}
@@ -381,16 +381,17 @@ export const SystemBanner = memo(function SystemBanner({
               {endRequested ? "End now" : "End"}
             </button>
           )}
-          {canResumeTask({ alive: alive === true, resumable }) && onResume && (
-            <button
-              class="btn-banner-resume"
-              onClick={onResume}
-              disabled={resumeDisabledReason !== undefined}
-              title={resumeDisabledReason ?? "Resume session"}
-            >
-              Resume
-            </button>
-          )}
+          {canResumeTask({ alive: alive === true, resumable }) &&
+            (onResume || resumeDisabledReason !== undefined) && (
+              <button
+                class="btn-banner-resume"
+                onClick={onResume}
+                disabled={resumeDisabledReason !== undefined}
+                title={resumeDisabledReason ?? "Resume session"}
+              >
+                Resume
+              </button>
+            )}
           {secondaryAction && (
             <span class="task-bar-desktop">{secondaryAction}</span>
           )}

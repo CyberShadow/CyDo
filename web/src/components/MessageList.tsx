@@ -935,7 +935,7 @@ const MessageView = memo(
               />
             )}
         </div>
-        {editing ? (
+        {editing && onEdit ? (
           <div class="message user-message editing">
             <textarea
               class="text-input edit-textarea"

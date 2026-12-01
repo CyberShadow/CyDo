@@ -326,15 +326,15 @@ function SessionViewInner({
   );
 
   const pendingOutbox = usePendingOutbox(tid);
-  const canMutateHistory = task.status !== "importable";
+  const canConfigure = task.canConfigure;
   const [settingsOpen, setSettingsOpen] = useState(initiallyOpenSettings);
   const orphan =
-    canMutateHistory && requestTaskSettings !== undefined && !settingsAgent;
+    canConfigure && requestTaskSettings !== undefined && !settingsAgent;
   useEffect(() => {
     if (
       settingsOpen &&
       isActive &&
-      canMutateHistory &&
+      canConfigure &&
       settingsAgent &&
       task.tid !== null
     )
@@ -342,7 +342,7 @@ function SessionViewInner({
   }, [
     settingsOpen,
     isActive,
-    canMutateHistory,
+    canConfigure,
     requestTaskSettings,
     settingsAgent,
     settings?.catalogRevision,
@@ -463,11 +463,11 @@ function SessionViewInner({
       if (!insertText) {
         const current = store.getTask(uuid);
         if (
-          current &&
+          current?.capabilities?.respond &&
           (current.pendingPermission || permissionAwaitingAgent(current))
         ) {
           addToast?.("info", "Click Deny to add a reason, then quote into it");
-        } else if (current?.pendingAskUser) {
+        } else if (current?.capabilities?.respond && current.pendingAskUser) {
           addToast?.("info", 'Open an "Other" answer to quote into it');
         } else {
           return false;
@@ -533,7 +533,7 @@ function SessionViewInner({
     onExistingAgentChange !== undefined &&
     (!boundPoolName || Boolean(task.driver));
   const showSettings =
-    canMutateHistory && settingsAgent && settings && onExistingOverridesChange;
+    canConfigure && settingsAgent && settings && onExistingOverridesChange;
 
   const savedAgent = task.agentName ?? task.sessionInfo?.agent_name;
   const savedSelection = useMemo(
@@ -563,7 +563,7 @@ function SessionViewInner({
   );
   const fallbackAgentPicker = useMemo(
     () =>
-      canMutateHistory &&
+      canConfigure &&
       showAgentPicker &&
       !showSettings &&
       (!agentPolicyReady || recoverAgent || task.driver) &&
@@ -602,7 +602,7 @@ function SessionViewInner({
         </section>
       ) : undefined,
     [
-      canMutateHistory,
+      canConfigure,
       showAgentPicker,
       agentPolicyReady,
       recoverAgent,
@@ -818,10 +818,10 @@ function SessionViewInner({
         theme={theme}
         onToggleTheme={onToggleTheme}
         onKill={handleKill}
-        onCloseStdin={handleCloseStdin}
+        onCloseStdin={task.canStop ? handleCloseStdin : undefined}
         titleSavePending={titleSavePending}
         onSetTitle={
-          onSetTaskTitle && !exportMode && canMutateHistory && !orphan
+          onSetTaskTitle && !exportMode && task.canManage
             ? handleSetTitle
             : undefined
         }
@@ -831,11 +831,17 @@ function SessionViewInner({
         archiving={task.archiving}
         onSetArchived={
           // Show stopped-task actions with the rebuilt transcript at task_history_end.
-          onSetArchived && task.historyLoaded ? handleSetArchived : undefined
+          onSetArchived && task.historyLoaded && task.canManage
+            ? handleSetArchived
+            : undefined
         }
         resumable={task.resumable}
-        resumeDisabledReason={task.browseOnly ? BROWSE_ONLY_REASON : undefined}
-        onResume={task.historyLoaded ? handleResume : undefined}
+        resumeDisabledReason={
+          task.historyLoaded && task.browseOnly ? BROWSE_ONLY_REASON : undefined
+        }
+        onResume={
+          task.historyLoaded && task.canResume ? handleResume : undefined
+        }
         compact={compact}
         onCompact={
           onCompactTask && !exportMode
@@ -1082,7 +1088,6 @@ const TranscriptHost = memo(function TranscriptHost({
 }: TranscriptHostProps) {
   const pane = useContext(PaneContext);
   const task = useTaskProjection(uuid, transcriptFrame)!;
-  const canMutateHistory = task.status !== "importable";
   return (
     <MessageList
       containerRef={containerRef}
@@ -1119,24 +1124,26 @@ const TranscriptHost = memo(function TranscriptHost({
         task.alive,
       )}
       browseOnlyReason={task.browseOnly ? BROWSE_ONLY_REASON : undefined}
-      onFork={canMutateHistory ? onFork : undefined}
-      onUndo={canMutateHistory ? onUndo : undefined}
+      onFork={task.canFork ? onFork : undefined}
+      onUndo={task.canUndo ? onUndo : undefined}
       // Hide the preview in the switch commit, before dismissal clears it.
-      undoPending={isActive && canMutateHistory ? task.undoPending : null}
+      undoPending={isActive && task.canUndo ? task.undoPending : null}
       onUndoConfirm={onUndoConfirm}
       onUndoDismiss={onUndoDismiss}
-      onUnsend={task.alive && task.driver === "claude" ? onUnsend : undefined}
+      onUnsend={task.alive && task.canUnsend ? onUnsend : undefined}
       onBackgroundToolCall={
         task.alive && task.supportsToolCallBackgrounding
           ? onBackgroundToolCall
           : undefined
       }
-      onApproveRetry={task.alive ? onApproveRetry : undefined}
+      onApproveRetry={
+        task.alive && task.canApproveRetry ? onApproveRetry : undefined
+      }
       onEditMessage={
-        canMutateHistory && !task.alive ? onEditMessage : undefined
+        task.canEditMessage && !task.alive ? onEditMessage : undefined
       }
       onEditRawEvent={
-        canMutateHistory && !task.alive ? onEditRawEvent : undefined
+        task.canEditRawEvent && !task.alive ? onEditRawEvent : undefined
       }
       onViewFile={openFileViewer}
       itemEnrichments={task.itemEnrichments}
@@ -1301,9 +1308,9 @@ const ComposerArea = memo(function ComposerArea({
       )
         return;
       const text = e.clipboardData?.getData("text");
-      if (!text) return;
+      if (!text || !pasteTextRef.current) return;
       e.preventDefault();
-      pasteTextRef.current?.(text);
+      pasteTextRef.current(text);
     };
     document.addEventListener("paste", handler);
     return () => {
@@ -1319,7 +1326,7 @@ const ComposerArea = memo(function ComposerArea({
         <button
           ref={resumeRef}
           class="btn btn-resume"
-          disabled={!importAllowed}
+          disabled={!importAllowed || !task.canPromote}
           onClick={handlePromote}
         >
           Import Session
@@ -1383,7 +1390,7 @@ const ComposerArea = memo(function ComposerArea({
         questions={task.askQuestions!}
         insertTextRef={insertTextRef}
       />
-    ) : exportMode || browseOnlyReason ? null : (
+    ) : exportMode || browseOnlyReason || !task.canCompose ? null : (
       <>
         {task.resumable && task.error && (
           <div key="resumable-error" class="resume-bar">
@@ -1397,9 +1404,13 @@ const ComposerArea = memo(function ComposerArea({
           getHeicConversion={getHeicConversion}
           key="input-box"
           onSend={handleSend}
-          onInterrupt={() => {
-            onInterrupt(task.uuid);
-          }}
+          onInterrupt={
+            task.canInterrupt
+              ? () => {
+                  onInterrupt(task.uuid);
+                }
+              : undefined
+          }
           isProcessing={task.isProcessing}
           ending={task.ending}
           disabled={connectionStatus !== "connected"}
@@ -1424,10 +1435,11 @@ const ComposerArea = memo(function ComposerArea({
             })
           }
           onSuggestionFeedback={
-            onSuggestionFeedback &&
-            ((traceId, note) => {
-              onSuggestionFeedback(tid, traceId, note);
-            })
+            task.canManage && onSuggestionFeedback
+              ? (traceId, note) => {
+                  onSuggestionFeedback(tid, traceId, note);
+                }
+              : undefined
           }
         />
       </>
@@ -1663,7 +1675,8 @@ export function DraftSessionView({
     draftView.metadataReady &&
     (draftView.remoteTid === null || savedTypeAllowedAgents !== undefined);
   const configurationDisabled =
-    disabled ||
+    draftView.disabled ||
+    draftView.waiting ||
     !draftView.metadataReady ||
     (draftView.kind === "resolved" && draftView.selectionLocked);
 
@@ -1889,8 +1902,8 @@ export function DraftSessionView({
                 ? "Waiting for task settings to load"
                 : undefined
           }
-          overridesLocked={settings.settingsLocked}
-          titleLocked={draftView.waiting}
+          overridesLocked={settings.settingsLocked || !draftView.metadataReady}
+          titleLocked={draftView.waiting || settings.titleLocked}
           onTitleChange={settings.onTitleChange}
           onOverridesChange={settings.onOverridesChange}
         />
@@ -2026,7 +2039,7 @@ export function DraftSessionView({
             inputRef={inputRef}
             insertTextRef={insertTextRef}
             pasteTextRef={pasteTextRef}
-            onEscape={focusPicker}
+            onEscape={configurationDisabled ? undefined : focusPicker}
           />
         </div>
       </div>

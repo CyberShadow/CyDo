@@ -183,6 +183,7 @@ export function taskStateFromEntry(
       agentBound: entry.agent_bound,
       firstSubmissionAccepted: entry.first_submission_accepted ?? false,
       endRequested: entry.end_requested ?? false,
+      capabilities: entry.capabilities,
       usageProfile,
       effectiveCwd: entry.effective_cwd || undefined,
       usageModel,
@@ -205,6 +206,7 @@ export function taskStateFromEntry(
     existing.historyLoaded;
   return {
     ...existing,
+    capabilities: entry.capabilities,
     alive: entry.alive,
     resumable: entry.resumable,
     browseOnly,
@@ -255,7 +257,7 @@ export function taskStateFromEntry(
 }
 
 export function taskStateFromCreated(msg: TaskCreatedMessage): TaskState {
-  return makeTaskState(
+  const task = makeTaskState(
     msg.tid,
     false,
     false,
@@ -267,6 +269,7 @@ export function taskStateFromCreated(msg: TaskCreatedMessage): TaskState {
     msg.relation_type || undefined,
     "pending",
   );
+  return { ...task, capabilities: msg.capabilities };
 }
 
 export function appendRecoveredDraft(task: TaskState, text: string): TaskState {

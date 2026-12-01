@@ -41,7 +41,7 @@ const supportsFieldSizing = CSS.supports("field-sizing", "content");
 interface CommonProps {
   heicConversion: HeicConversionStatus;
   getHeicConversion: () => HeicConversionStatus;
-  onInterrupt: () => void;
+  onInterrupt?: () => void;
   isProcessing: boolean;
   ending?: boolean;
   disabled: boolean;
@@ -870,6 +870,7 @@ function OrdinaryInputBox({
 
   const handleKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Enter" && !event.shiftKey) {
+      if (disabled || ending) return;
       event.preventDefault();
       send();
     } else if (event.key === "Escape" && onEscape) {
@@ -999,7 +1000,7 @@ function OrdinaryInputBox({
         heicAvailable={heicConversion.available}
         onFiles={addFiles}
       />
-      {isProcessing && (
+      {isProcessing && onInterrupt && (
         <button key="stop" class="btn btn-stop" onClick={onInterrupt}>
           Stop
         </button>
@@ -1151,6 +1152,7 @@ function ControlledInputBox({
 
   const handleKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Enter" && !event.shiftKey) {
+      if (disabled || submitDisabled || ending) return;
       event.preventDefault();
       submit();
     } else if (event.key === "Escape" && onEscape) {
@@ -1219,7 +1221,7 @@ function ControlledInputBox({
         heicAvailable={heicConversion.available}
         onFiles={addFiles}
       />
-      {isProcessing && (
+      {isProcessing && onInterrupt && (
         <button key="stop" class="btn btn-stop" onClick={onInterrupt}>
           Stop
         </button>

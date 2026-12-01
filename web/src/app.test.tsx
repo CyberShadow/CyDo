@@ -30,7 +30,7 @@ import type {
   DraftViewSnapshot,
   TaskManager,
 } from "./useSessionManager";
-import { makeTaskState, type TaskState, type UndoPending } from "./types";
+import { makeTaskState as makeBaseTaskState, type TaskState, type UndoPending } from "./types";
 import { createOrdinaryDraftStore } from "./ordinaryDraftStore";
 
 import type { ScopeContext } from "./taskScope";
@@ -44,6 +44,7 @@ const state = vi.hoisted(() => ({
   toggleTheme: vi.fn(),
   agentUsage: {} as TaskManager["agentUsage"],
   sendPermissionPromptResponse: vi.fn(),
+  setArchived: vi.fn(),
   editPermissionDraft: vi.fn<TaskManager["editPermissionDraft"]>(),
   draftView: null as DraftView | null,
   activeTaskId: null as string | null,
@@ -226,7 +227,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         undoDismiss,
         dismissAttention: vi.fn(),
         acknowledgeRecoveredDrafts: vi.fn(),
-        setArchived: vi.fn(),
+        setArchived: state.setArchived,
         taskSettings: new Map(),
         taskPrompts: {},
         requestTaskSettings: () => {},
@@ -428,6 +429,12 @@ vi.mock("./useErrorOverlay", () => ({
 
 import { App } from "./app";
 
+function makeTaskState(
+  ...args: Parameters<typeof makeBaseTaskState>
+): ReturnType<typeof makeBaseTaskState> {
+  return { ...makeBaseTaskState(...args), capabilities: testTaskCapabilities };
+}
+
 beforeEach(() => {
   liveManager.enabled = false;
   liveManager.manager = null;
@@ -464,6 +471,7 @@ beforeEach(() => {
   state.navigateHome.mockClear();
   state.hasNewTaskRow = true;
   state.sendPermissionPromptResponse.mockClear();
+  state.setArchived.mockClear();
   state.getByTid.mockReset();
   state.getByTid.mockImplementation((tid: number) =>
     Array.from(state.tasks.values()).find((task) => task.tid === tid),
@@ -506,6 +514,7 @@ function makeDraftView(): DraftViewSnapshot {
     title: "",
     overrides: {},
     settingsLocked: false,
+    titleLocked: false,
     errors: [],
     serverSettings: { title: "", overrides: {}, entryPoint: null, agent: null },
     onTitleChange: vi.fn(),
@@ -697,6 +706,7 @@ describe("permission prompt responses", () => {
 
   async function renderPrompt() {
     const task = {
+      capabilities: testTaskCapabilities,
       ...makeTaskState(tid, true, false, "Permission task", true),
       status: "active" as const,
       pendingPermission: {
@@ -720,6 +730,7 @@ describe("permission prompt responses", () => {
     "keeps a submitted permission prompt only when its tool block exists (%s)",
     (hasBlock) => {
       const task = {
+        capabilities: testTaskCapabilities,
         ...makeTaskState(tid, true, false, "Permission task", true),
         status: "active" as const,
         submittedPermission: {
@@ -1065,7 +1076,7 @@ describe("server command errors", () => {
     },
   );
 
-  it("keeps the numeric-route draft editable with Submit disabled by the catalog", async () => {
+  function setupNumericRouteDraft(manage: boolean) {
     const pending = {
       ...makeTaskState(
         95,
@@ -1076,6 +1087,7 @@ describe("server command errors", () => {
         "workspace",
         "/project",
       ),
+      capabilities: { ...testTaskCapabilities, manage },
       uuid: "pending-draft",
       status: "pending" as const,
       serverDraft: "controlled draft",
@@ -1102,6 +1114,7 @@ describe("server command errors", () => {
       title: "",
       overrides: {},
       settingsLocked: false,
+      titleLocked: false,
       errors: [],
       serverSettings: {
         title: "",
@@ -1132,7 +1145,33 @@ describe("server command errors", () => {
       onAgentChange: vi.fn(),
       onSubmit: vi.fn(),
     } satisfies DraftViewSnapshot;
+  }
 
+  it.each([false, true])(
+    "gates the persisted draft Archive action when manage is %s",
+    async (manage) => {
+      setupNumericRouteDraft(manage);
+      const container = roots.create();
+      await act(() => {
+        render(h(App, {}), container);
+      });
+      const archive = container.querySelector<HTMLButtonElement>(
+        ".btn-banner-archive",
+      );
+      if (manage) {
+        expect(archive?.textContent).toBe("Archive");
+        await act(() => {
+          archive!.click();
+        });
+        expect(state.setArchived).toHaveBeenCalledExactlyOnceWith(95, true);
+      } else {
+        expect(archive).toBeNull();
+      }
+    },
+  );
+
+  it("keeps the numeric-route draft editable with Submit disabled by the catalog", async () => {
+    setupNumericRouteDraft(true);
     const container = roots.create();
     await act(() => {
       render(h(App, {}), container);
@@ -1152,6 +1191,7 @@ describe("server command errors", () => {
   it("does not hydrate an ordinary composer from a submitted controlled peer update", async () => {
     const controlledSubmit = vi.fn();
     const controlledTask = {
+      capabilities: testTaskCapabilities,
       ...makeTaskState(
         71,
         false,
@@ -1176,6 +1216,7 @@ describe("server command errors", () => {
       title: "",
       overrides: {},
       settingsLocked: false,
+      titleLocked: false,
       errors: [],
       serverSettings: {
         title: "",
@@ -1220,6 +1261,7 @@ describe("server command errors", () => {
     expect(controlledSubmit).toHaveBeenCalledWith("peer B", []);
 
     const ordinaryTask = {
+      capabilities: testTaskCapabilities,
       ...makeTaskState(
         71,
         true,
@@ -1254,6 +1296,7 @@ describe("server command errors", () => {
 
   it("shows numeric loading while a known pending task is not renderable", () => {
     const pending = {
+      capabilities: testTaskCapabilities,
       ...makeTaskState(
         72,
         false,
@@ -1315,6 +1358,7 @@ describe("server command errors", () => {
       title: "",
       overrides: {},
       settingsLocked: false,
+      titleLocked: false,
       errors: [],
       serverSettings: {
         title: "",
@@ -1379,6 +1423,7 @@ describe("server command errors", () => {
       });
 
       const pending = {
+        capabilities: testTaskCapabilities,
         ...makeTaskState(
           71,
           false,
@@ -1475,6 +1520,7 @@ describe("server command errors", () => {
       title: "",
       overrides: {},
       settingsLocked: false,
+      titleLocked: false,
       errors: [],
       serverSettings: {
         title: "",
@@ -1634,6 +1680,7 @@ describe("server command errors", () => {
       title: "",
       overrides: {},
       settingsLocked: false,
+      titleLocked: false,
       errors: [],
       serverSettings: {
         title: "",
@@ -1665,6 +1712,7 @@ describe("server command errors", () => {
       onSubmit: vi.fn(),
     } satisfies DraftViewSnapshot;
     const realTaskB = {
+      capabilities: testTaskCapabilities,
       ...makeTaskState(
         72,
         true,
@@ -1680,6 +1728,7 @@ describe("server command errors", () => {
       uuid: "real-task-b",
     };
     const pendingTaskB = {
+      capabilities: testTaskCapabilities,
       ...makeTaskState(
         72,
         false,
@@ -1846,6 +1895,7 @@ describe("server command errors", () => {
       title: "",
       overrides: {},
       settingsLocked: false,
+      titleLocked: false,
       errors: [],
       serverSettings: {
         title: "",
@@ -2104,6 +2154,7 @@ describe("server command errors", () => {
       textarea.dispatchEvent(event);
     };
     const persistedA = {
+      capabilities: testTaskCapabilities,
       ...makeTaskState(
         71,
         false,
@@ -2120,6 +2171,7 @@ describe("server command errors", () => {
       agentName: "agent A",
     };
     const persistedB = {
+      capabilities: testTaskCapabilities,
       ...makeTaskState(
         72,
         false,
@@ -2140,6 +2192,7 @@ describe("server command errors", () => {
       title: "",
       overrides: {},
       settingsLocked: false,
+      titleLocked: false,
       errors: [],
       serverSettings: {
         title: "",
@@ -2460,6 +2513,7 @@ describe("project routes", () => {
     const offer: TaskListEntry = {
       ...stoppedTask,
       status: "importable",
+      capabilities: { ...testTaskCapabilities, promote: true },
       workspace: "",
       project_path: projectPath,
       import_workspaces: [],
@@ -3683,6 +3737,7 @@ describe("completion-aware task loading", () => {
 
   it("passes live partial loading to Sidebar and both session view paths", () => {
     const active = {
+      capabilities: testTaskCapabilities,
       ...makeTaskState(41, false, false, "Known task"),
       status: "completed" as const,
     };
@@ -3736,6 +3791,7 @@ describe("completion-aware task loading", () => {
 
   it("shows the task layout without a connection overlay when disconnected", () => {
     const active = {
+      capabilities: testTaskCapabilities,
       ...makeTaskState(42, false, false, "Disconnected task"),
       status: "completed" as const,
     };
@@ -4569,6 +4625,7 @@ describe("completion-aware task loading", () => {
     expect(componentProps.sessionView).toHaveLength(0);
 
     const appeared = {
+      capabilities: testTaskCapabilities,
       ...makeTaskState(tid, false, false, "Late task"),
       status: "completed" as const,
     };
