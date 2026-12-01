@@ -22,7 +22,11 @@ import {
   type VNode,
 } from "preact";
 import { useContext, useEffect, useRef, useState } from "preact/hooks";
-import { useHighlight, renderHighlightedSource } from "../highlight";
+import {
+  highlightClass,
+  useHighlight,
+  renderHighlightedSource,
+} from "../highlight";
 import { useCurrentTheme } from "../useTheme";
 import { CopyButton } from "./CopyButton";
 import { TaskLink } from "./TaskLink";
@@ -1345,12 +1349,14 @@ function CodeBlock({
   markdown?: string;
 }): VNode {
   const displayCode = codeBlockText(code);
-  const tokens = useHighlight(displayCode, lang);
+  const { tokens, pending } = useHighlight(displayCode, lang);
   return (
     <div class="code-pre-wrap" data-markdown={markdown}>
       <CopyButton text={displayCode} />
       <pre class={lang ? `language-${lang}` : undefined}>
-        <code>{renderHighlightedSource(displayCode, tokens)}</code>
+        <code class={highlightClass(pending)}>
+          {renderHighlightedSource(displayCode, tokens)}
+        </code>
       </pre>
     </div>
   );

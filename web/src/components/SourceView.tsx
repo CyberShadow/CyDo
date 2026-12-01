@@ -8,7 +8,11 @@ import {
 } from "preact/hooks";
 import type { DisplayMessage } from "../types";
 import type { AgnosticEvent } from "../protocol";
-import { useHighlight, renderHighlightedSource } from "../highlight";
+import {
+  highlightClass,
+  useHighlight,
+  renderHighlightedSource,
+} from "../highlight";
 import { CopyButton } from "./CopyButton";
 import { MessageBox } from "./MessageBox";
 import editIcon from "../icons/edit.svg?raw";
@@ -24,11 +28,13 @@ function jsonReplacer(_key: string, value: unknown) {
 }
 
 function HighlightedJson({ text }: { text: string }) {
-  const tokens = useHighlight(text, "json");
+  const { tokens, pending } = useHighlight(text, "json");
   return (
     <div class="code-pre-wrap">
       <CopyButton text={text} />
-      <pre>{renderHighlightedSource(text, tokens)}</pre>
+      <pre class={highlightClass(pending)}>
+        {renderHighlightedSource(text, tokens)}
+      </pre>
     </div>
   );
 }
@@ -66,7 +72,7 @@ function EditableRawJson({
   const [editText, setEditText] = useState("");
   const [preHeight, setPreHeight] = useState<number | undefined>(undefined);
   const preRef = useRef<HTMLPreElement>(null);
-  const tokens = useHighlight(editing ? null : text, "json");
+  const { tokens, pending } = useHighlight(editing ? null : text, "json");
 
   return (
     <div class="code-pre-wrap">
@@ -91,7 +97,9 @@ function EditableRawJson({
               />
             </button>
           )}
-          <pre ref={preRef}>{renderHighlightedSource(text, tokens)}</pre>
+          <pre class={highlightClass(pending)} ref={preRef}>
+            {renderHighlightedSource(text, tokens)}
+          </pre>
         </>
       )}
       {editing && (

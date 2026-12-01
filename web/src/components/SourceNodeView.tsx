@@ -7,6 +7,8 @@ import {
 } from "../lib/sourceTreeRenderPlan";
 import {
   HighlightGateContext,
+  highlightClass,
+  type Highlight,
   highlightedSourceRows,
   tokenize,
   useHighlight,
@@ -24,19 +26,36 @@ import { SourceRenderedToggle } from "./file-preview/SourceRenderedToggle";
 
 type InlinePiece = Extract<SourceRenderPiece, { kind: "inline" }>;
 
-function useInlineHighlights(blocks: RenderBlock[]) {
+function isInlineCode({ highlightSource: { language } }: InlinePiece): boolean {
+  return (
+    !!language &&
+    language !== "text" &&
+    language !== "plain" &&
+    language !== "terminal-output" &&
+    language !== "process-output"
+  );
+}
+
+function useInlineHighlights(
+  blocks: RenderBlock[],
+  externallyManagedRoot: SourceNode | undefined,
+) {
   const gate = useContext(HighlightGateContext);
   const sources = useMemo(
     () => [
       ...new Set(
         blocks.flatMap((block) =>
           block.kind === "inline"
-            ? block.pieces.map((piece) => piece.highlightSource)
+            ? block.pieces.flatMap(({ highlightSource }) =>
+                highlightSource === externallyManagedRoot
+                  ? []
+                  : [highlightSource],
+              )
             : [],
         ),
       ),
     ],
-    [blocks],
+    [blocks, externallyManagedRoot],
   );
   const theme = useCurrentTheme() === "light" ? "github-light" : "github-dark";
   const [highlighted, setHighlighted] = useState<{
@@ -116,14 +135,26 @@ function renderInlineTokens(piece: InlinePiece, tokens: ThemedToken[]) {
 function SourceInlineEmbedView({
   piece,
   tokens,
+  dim,
 }: {
   piece: InlinePiece;
   tokens: ThemedToken[] | null | undefined;
+  dim: boolean;
 }) {
   const content = tokens ? renderInlineTokens(piece, tokens) : piece.text;
-  if (!piece.projectedInline) return <>{content}</>;
+  const className = highlightClass(dim);
+  if (!piece.projectedInline)
+    return className ? (
+      <span class={className}>{content}</span>
+    ) : (
+      <>{content}</>
+    );
   return (
-    <span data-testid="source-projected-inline" data-language={piece.language}>
+    <span
+      class={className}
+      data-testid="source-projected-inline"
+      data-language={piece.language}
+    >
       {content}
     </span>
   );
@@ -141,7 +172,7 @@ function SourceRichEmbedView({
   blockClass?: string;
 }) {
   const sourceText = piece.sourceText + terminator;
-  const sourceTokens = useHighlight(
+  const { tokens: sourceTokens, pending } = useHighlight(
     piece.mode === "rich-markdown" ? sourceText : null,
     piece.mode === "rich-markdown" ? "markdown" : null,
   );
@@ -161,7 +192,10 @@ function SourceRichEmbedView({
         <SourceRenderedToggle
           defaultSource={false}
           sourceView={
-            <CodePre class={preClass} copyText={sourceText}>
+            <CodePre
+              class={highlightClass(pending, preClass)}
+              copyText={sourceText}
+            >
               {renderHighlightedSource(sourceText, sourceTokens)}
             </CodePre>
           }
@@ -263,16 +297,33 @@ export function SourceNodeView({
   root,
   copyText,
   preClass = "write-content",
+  externalRootHighlight,
 }: {
   root: SourceNode;
   copyText: string;
   preClass?: string;
+  externalRootHighlight?: Highlight;
 }) {
   const blocks = useMemo(
     () => toRenderBlocks(buildSourceRenderPieces(root)),
     [root],
   );
-  const inlineHighlights = useInlineHighlights(blocks);
+  const inlineHighlights = useInlineHighlights(
+    blocks,
+    externalRootHighlight ? root : undefined,
+  );
+  const rootTokenRows = externalRootHighlight?.tokens;
+  const rootTokens = useMemo(() => {
+    if (!rootTokenRows) return null;
+    highlightedSourceRows(root.text, rootTokenRows);
+    return rootTokenRows.flat();
+  }, [root.text, rootTokenRows]);
+
+  function isPending(piece: InlinePiece): boolean {
+    if (externalRootHighlight && piece.highlightSource === root)
+      return externalRootHighlight.pending;
+    return inlineHighlights === null && isInlineCode(piece);
+  }
 
   return (
     <div
@@ -282,18 +333,30 @@ export function SourceNodeView({
       <CopyButton text={copyText} />
       {blocks.map((block, index) => {
         const blockClass = sourceTreeBlockClass(index, blocks.length);
-        return block.kind === "inline" ? (
-          <pre key={block.id} class={`${preClass} ${blockClass}`}>
-            {block.pieces.map((piece) => (
-              <SourceInlineEmbedView
-                key={piece.id}
-                piece={piece}
-                tokens={inlineHighlights?.get(piece.highlightSource)}
-              />
-            ))}
-            {block.terminator}
-          </pre>
-        ) : (
+        if (block.kind === "inline") {
+          const allPending = block.pieces.every(isPending);
+          return (
+            <pre
+              key={block.id}
+              class={highlightClass(allPending, `${preClass} ${blockClass}`)}
+            >
+              {block.pieces.map((piece) => (
+                <SourceInlineEmbedView
+                  key={piece.id}
+                  piece={piece}
+                  tokens={
+                    externalRootHighlight && piece.highlightSource === root
+                      ? rootTokens
+                      : inlineHighlights?.get(piece.highlightSource)
+                  }
+                  dim={!allPending && isPending(piece)}
+                />
+              ))}
+              {block.terminator}
+            </pre>
+          );
+        }
+        return (
           <SourceRichEmbedView
             key={block.id}
             piece={block.piece}

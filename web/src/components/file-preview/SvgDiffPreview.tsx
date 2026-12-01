@@ -1,5 +1,9 @@
 import { useMemo } from "preact/hooks";
-import { useHighlight, renderHighlightedSource } from "../../highlight";
+import {
+  highlightClass,
+  useHighlight,
+  renderHighlightedSource,
+} from "../../highlight";
 import { DiffView } from "../diff/DiffView";
 import { CodePre } from "../CopyButton";
 import { SvgPreview } from "./FileContentPreview";
@@ -32,14 +36,20 @@ export function SvgDiffPreview({
     );
   }, [originalFile, oldText, newText]);
 
-  const patchTokens = useHighlight(sourceText ?? "", "diff");
+  const { tokens: patchTokens, pending } = useHighlight(
+    sourceText ?? "",
+    "diff",
+  );
 
   return (
     <SourceRenderedToggle
       defaultSource={defaultSource}
       sourceView={
         sourceText != null ? (
-          <CodePre class="write-content" copyText={sourceText}>
+          <CodePre
+            class={highlightClass(pending, "write-content")}
+            copyText={sourceText}
+          >
             {renderHighlightedSource(sourceText, patchTokens)}
           </CodePre>
         ) : (

@@ -26,6 +26,8 @@ import type {
 } from "../types";
 import { qualifiedToolKey, toolIs } from "../toolIdentity";
 import {
+  highlightClass,
+  type Highlight,
   useHighlight,
   useHighlightRows,
   renderHighlightedSource,
@@ -325,11 +327,14 @@ function EditInput({
 
 function ExecInput({ script }: { script: string }) {
   const tree = useSourceTree("codex-code-mode", script)?.tree ?? null;
-  const tokens = useHighlight(tree === null ? script : null, "javascript");
+  const { tokens, pending } = useHighlight(
+    tree === null ? script : null,
+    "javascript",
+  );
   return tree !== null ? (
     renderSourceTreeCommand(tree)
   ) : (
-    <CodePre class="write-content" copyText={script}>
+    <CodePre class={highlightClass(pending, "write-content")} copyText={script}>
       {renderHighlightedSource(script, tokens)}
     </CodePre>
   );
@@ -344,9 +349,16 @@ function ShellCommandInput({
 }) {
   const semantic = useShellSemantic(semanticCommand);
   const parsedSourceTree = useSourceTree("bash", displayCommand);
-  const tokens = useHighlight(displayCommand, "bash");
+  const rootHighlight = useHighlight(displayCommand, "bash");
   if (parsedSourceTree) {
-    const rendered = renderSourceTreeCommand(parsedSourceTree.tree);
+    if (parsedSourceTree.tree.text !== displayCommand)
+      throw new Error(
+        "Bash source tree text does not match the highlighted command",
+      );
+    const rendered = renderSourceTreeCommand(
+      parsedSourceTree.tree,
+      rootHighlight,
+    );
     if (semantic?.ok && semantic.value.kind === "write") {
       return (
         <div class="semantic-shell-command" data-testid="semantic-shell-write">
@@ -366,11 +378,11 @@ function ShellCommandInput({
 
   return (
     <CodePre
-      class="write-content"
+      class={highlightClass(rootHighlight.pending, "write-content")}
       copyText={displayCommand}
       testId="shell-command-raw"
     >
-      {renderHighlightedSource(displayCommand, tokens)}
+      {renderHighlightedSource(displayCommand, rootHighlight.tokens)}
     </CodePre>
   );
 }
@@ -383,8 +395,17 @@ function hasWrapperSourceTree(root: SourceNode): boolean {
   );
 }
 
-function renderSourceTreeCommand(root: SourceNode): h.JSX.Element {
-  const sourceTreeView = <SourceNodeView root={root} copyText={root.text} />;
+function renderSourceTreeCommand(
+  root: SourceNode,
+  externalRootHighlight?: Highlight,
+): h.JSX.Element {
+  const sourceTreeView = (
+    <SourceNodeView
+      root={root}
+      copyText={root.text}
+      externalRootHighlight={externalRootHighlight}
+    />
+  );
   return hasWrapperSourceTree(root) ? (
     <div data-testid="semantic-shell-wrapper-input">{sourceTreeView}</div>
   ) : (
@@ -415,13 +436,13 @@ function ReadResult({
   const codeOnly = parsed
     .map(({ code, terminator }) => code + terminator)
     .join("");
-  const tokens = useHighlightRows(
+  const { tokens, pending } = useHighlightRows(
     parsed.map(({ code }) => code),
     lang,
   );
 
   const sourceView = (
-    <CodePre class="tool-result" copyText={codeOnly}>
+    <CodePre class={highlightClass(pending, "tool-result")} copyText={codeOnly}>
       {parsed.map(({ prefix, code, terminator }, i) => (
         <Fragment key={i}>
           {prefix && <span class="line-number">{prefix}</span>}
@@ -1928,11 +1949,15 @@ function SmartResultPre({
       }
     })();
   const highlightLang = format === "svg" ? "xml" : isJson ? "json" : null;
-  const tokens = useHighlight(content, highlightLang);
+  const { tokens, pending } = useHighlight(content, highlightLang);
 
   if (!format) {
     return (
-      <ResultPre content={content} isError={isError}>
+      <ResultPre
+        content={content}
+        isError={isError}
+        class={highlightClass(pending)}
+      >
         {tokens
           ? renderHighlightedSource(content, tokens)
           : hasAnsi(content)
@@ -1946,7 +1971,11 @@ function SmartResultPre({
     <SourceRenderedToggle
       defaultSource={true}
       sourceView={
-        <ResultPre content={content} isError={isError}>
+        <ResultPre
+          content={content}
+          isError={isError}
+          class={highlightClass(pending)}
+        >
           {renderHighlightedSource(content, tokens)}
         </ResultPre>
       }

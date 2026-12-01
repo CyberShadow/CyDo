@@ -1,5 +1,89 @@
+// @vitest-environment jsdom
+import { h } from "preact";
 import { describe, expect, it } from "vitest";
-import { pairRemovedAddedLines } from "./DiffView";
+import { HighlightGateContext } from "../../highlight";
+import { actStep, ownedRoots } from "../../test-support/preactAct";
+import { DiffView, HunkDiffView, pairRemovedAddedLines } from "./DiffView";
+
+const roots = ownedRoots();
+// The first pair gets word-level annotations and the dissimilar pair uses
+// plain code rows.
+const removed = ["const count = 1;", "foo();"];
+const added = ["const count = 2;", "bar[]"];
+const filePath = "a.ts";
+
+it.each([
+  {
+    name: "file diff",
+    view: () =>
+      h(DiffView, {
+        filePath,
+        oldStr: removed.join("\n") + "\n",
+        newStr: added.join("\n") + "\n",
+      }),
+    gutters: [[], [], [], []],
+  },
+  {
+    name: "hunk diff",
+    view: () =>
+      h(HunkDiffView, {
+        filePath,
+        hunks: [
+          {
+            oldStart: 4,
+            oldLines: removed.length,
+            newStart: 7,
+            newLines: added.length,
+            lines: [
+              ...removed.map((line) => "-" + line),
+              ...added.map((line) => "+" + line),
+            ],
+          },
+        ],
+      }),
+    gutters: [
+      ["4", ""],
+      ["5", ""],
+      ["", "7"],
+      ["", "8"],
+    ],
+  },
+])("dims only code in a pending $name", async ({ view, gutters }) => {
+  const root = roots.create();
+  await actStep(() => {
+    roots.render(
+      h(HighlightGateContext.Provider, { value: false }, view()),
+      root,
+    );
+  });
+
+  const rows = [...root.querySelectorAll(".diff-removed, .diff-added")];
+  const expected = [
+    ...removed.map((code) => ({ code, marker: "- " })),
+    ...added.map((code) => ({ code, marker: "+ " })),
+  ];
+  expect(rows).toHaveLength(expected.length);
+  rows.forEach((row, index) => {
+    const { code, marker } = expected[index]!;
+    expect(row.querySelector(".syntax-code")?.textContent).toBe(code);
+
+    const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
+    const markers: Node[] = [];
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.textContent === marker) markers.push(node);
+    }
+    expect(markers).toHaveLength(1);
+    expect(markers[0]!.parentElement!.closest(".syntax-code")).toBeNull();
+
+    const rowGutters = [...row.querySelectorAll(".diff-gutter")];
+    expect(rowGutters.map((gutter) => gutter.textContent)).toEqual(
+      gutters[index],
+    );
+    for (const gutter of rowGutters) {
+      expect(gutter.closest(".syntax-code")).toBeNull();
+    }
+  });
+});
 
 describe("pairRemovedAddedLines", () => {
   it("returns empty array for empty inputs", () => {

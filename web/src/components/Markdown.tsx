@@ -5,7 +5,11 @@ import { useMemo, useRef, useState } from "preact/hooks";
 import { createIncremarkParser } from "@incremark/core";
 import type { BlockRange } from "../lib/rawHtml";
 import { CydoMarkedAstBuilder } from "../lib/markdownParser";
-import { useHighlight, renderHighlightedSource } from "../highlight";
+import {
+  highlightClass,
+  useHighlight,
+  renderHighlightedSource,
+} from "../highlight";
 import { MdastRenderer, StaticMarkdownContext } from "./MdastRenderer";
 import { CodePre } from "./CopyButton";
 import sourceOnIcon from "../icons/source-on.svg?raw";
@@ -70,7 +74,7 @@ export const Markdown: FunctionComponent<Props> = memo(
       }
       return { ast: update.ast, blockRanges };
     }, [parser, source, staticRendering]);
-    const tokens = useHighlight(showRaw ? text : null, "markdown");
+    const { tokens, pending } = useHighlight(showRaw ? text : null, "markdown");
     if (!text) return null;
 
     if (staticRendering) {
@@ -119,7 +123,10 @@ export const Markdown: FunctionComponent<Props> = memo(
           />
         </button>
         {showRaw ? (
-          <CodePre class="markdown-source" copyText={text}>
+          <CodePre
+            class={highlightClass(pending, "markdown-source")}
+            copyText={text}
+          >
             <code>{renderHighlightedSource(text, tokens)}</code>
           </CodePre>
         ) : (

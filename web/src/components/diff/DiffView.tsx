@@ -1,7 +1,8 @@
-import { h, Fragment } from "preact";
+import { h, Fragment, type ComponentChildren } from "preact";
 import { diffLines, diffWordsWithSpace, type Change } from "diff";
 import type { ThemedToken } from "../../highlight";
 import {
+  highlightClass,
   useHighlightRows,
   langFromPath,
   renderHighlightedRow,
@@ -10,6 +11,10 @@ import {
 } from "../../highlight";
 import { splitOutputRows } from "../../lib/outputPlan";
 import type { PatchHunk } from "../../lib/patches";
+
+function renderDiffCode(pending: boolean, content: ComponentChildren) {
+  return <span class={highlightClass(pending, "diff-code")}>{content}</span>;
+}
 
 interface AnnotatedSpan extends Pick<ThemedToken, "color" | "fontStyle"> {
   content: string;
@@ -147,8 +152,14 @@ export function DiffView({
   filePath?: string;
 }) {
   const lang = filePath ? langFromPath(filePath) : null;
-  const oldTokens = useHighlightRows(splitChangeLines(oldStr), lang);
-  const newTokens = useHighlightRows(splitChangeLines(newStr), lang);
+  const { tokens: oldTokens, pending: oldPending } = useHighlightRows(
+    splitChangeLines(oldStr),
+    lang,
+  );
+  const { tokens: newTokens, pending: newPending } = useHighlightRows(
+    splitChangeLines(newStr),
+    lang,
+  );
 
   const changes = diffLines(oldStr, newStr);
 
@@ -167,7 +178,10 @@ export function DiffView({
         elements.push(
           <div key={`c${lineIndex}`} class="diff-context">
             {"  "}
-            {renderHighlightedRow(oldTokens, lineIndex, lines[i]!)}
+            {renderDiffCode(
+              oldPending,
+              renderHighlightedRow(oldTokens, lineIndex, lines[i]!),
+            )}
           </div>,
         );
       }
@@ -191,14 +205,20 @@ export function DiffView({
             elements.push(
               <div key={`r${lineIndex}`} class="diff-removed">
                 {"- "}
-                {renderAnnotatedSpans(spans, "removed")}
+                {renderDiffCode(
+                  oldPending,
+                  renderAnnotatedSpans(spans, "removed"),
+                )}
               </div>,
             );
           } else {
             elements.push(
               <div key={`r${lineIndex}`} class="diff-removed">
                 {"- "}
-                {renderHighlightedRow(oldTokens, lineIndex, lines[i]!)}
+                {renderDiffCode(
+                  oldPending,
+                  renderHighlightedRow(oldTokens, lineIndex, lines[i]!),
+                )}
               </div>,
             );
           }
@@ -215,14 +235,20 @@ export function DiffView({
             elements.push(
               <div key={`a${lineIndex}`} class="diff-added">
                 {"+ "}
-                {renderAnnotatedSpans(spans, "added")}
+                {renderDiffCode(
+                  newPending,
+                  renderAnnotatedSpans(spans, "added"),
+                )}
               </div>,
             );
           } else {
             elements.push(
               <div key={`a${lineIndex}`} class="diff-added">
                 {"+ "}
-                {renderHighlightedRow(newTokens, lineIndex, addedLines[i]!)}
+                {renderDiffCode(
+                  newPending,
+                  renderHighlightedRow(newTokens, lineIndex, addedLines[i]!),
+                )}
               </div>,
             );
           }
@@ -237,7 +263,10 @@ export function DiffView({
           elements.push(
             <div key={`r${lineIndex}`} class="diff-removed">
               {"- "}
-              {renderHighlightedRow(oldTokens, lineIndex, lines[i]!)}
+              {renderDiffCode(
+                oldPending,
+                renderHighlightedRow(oldTokens, lineIndex, lines[i]!),
+              )}
             </div>,
           );
         }
@@ -248,7 +277,10 @@ export function DiffView({
         elements.push(
           <div key={`a${lineIndex}`} class="diff-added">
             {"+ "}
-            {renderHighlightedRow(newTokens, lineIndex, lines[i]!)}
+            {renderDiffCode(
+              newPending,
+              renderHighlightedRow(newTokens, lineIndex, lines[i]!),
+            )}
           </div>,
         );
       }
@@ -298,8 +330,14 @@ export function HunkDiffView({
     }
   }
 
-  const oldTokens = useHighlightRows(oldLinesList, lang);
-  const newTokens = useHighlightRows(newLinesList, lang);
+  const { tokens: oldTokens, pending: oldPending } = useHighlightRows(
+    oldLinesList,
+    lang,
+  );
+  const { tokens: newTokens, pending: newPending } = useHighlightRows(
+    newLinesList,
+    lang,
+  );
 
   const elements: h.JSX.Element[] = [];
   let rowKey = 0;
@@ -337,7 +375,10 @@ export function HunkDiffView({
               {newNum}
             </span>
             {"  "}
-            {renderHighlightedRow(oldTokens, oldIndex, content)}
+            {renderDiffCode(
+              oldPending,
+              renderHighlightedRow(oldTokens, oldIndex, content),
+            )}
           </div>,
         );
         lineIndex++;
@@ -386,7 +427,10 @@ export function HunkDiffView({
                 </span>
                 <span class="diff-gutter" style={{ minWidth: gutterWidth }} />
                 {"- "}
-                {renderAnnotatedSpans(spans, "removed")}
+                {renderDiffCode(
+                  oldPending,
+                  renderAnnotatedSpans(spans, "removed"),
+                )}
               </div>,
             );
           } else {
@@ -397,7 +441,14 @@ export function HunkDiffView({
                 </span>
                 <span class="diff-gutter" style={{ minWidth: gutterWidth }} />
                 {"- "}
-                {renderHighlightedRow(oldTokens, oldIndex, removedContents[i]!)}
+                {renderDiffCode(
+                  oldPending,
+                  renderHighlightedRow(
+                    oldTokens,
+                    oldIndex,
+                    removedContents[i]!,
+                  ),
+                )}
               </div>,
             );
           }
@@ -419,7 +470,10 @@ export function HunkDiffView({
                   {newNum}
                 </span>
                 {"+ "}
-                {renderAnnotatedSpans(spans, "added")}
+                {renderDiffCode(
+                  newPending,
+                  renderAnnotatedSpans(spans, "added"),
+                )}
               </div>,
             );
           } else {
@@ -430,7 +484,10 @@ export function HunkDiffView({
                   {newNum}
                 </span>
                 {"+ "}
-                {renderHighlightedRow(newTokens, newIndex, addedContents[i]!)}
+                {renderDiffCode(
+                  newPending,
+                  renderHighlightedRow(newTokens, newIndex, addedContents[i]!),
+                )}
               </div>,
             );
           }
@@ -446,7 +503,10 @@ export function HunkDiffView({
               {newNum}
             </span>
             {"+ "}
-            {renderHighlightedRow(newTokens, newIndex, content)}
+            {renderDiffCode(
+              newPending,
+              renderHighlightedRow(newTokens, newIndex, content),
+            )}
           </div>,
         );
         lineIndex++;

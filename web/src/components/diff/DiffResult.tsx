@@ -1,4 +1,8 @@
-import { useHighlight, renderHighlightedSource } from "../../highlight";
+import {
+  highlightClass,
+  useHighlight,
+  renderHighlightedSource,
+} from "../../highlight";
 import {
   parseApplyPatchSections,
   parsePatchHunksFromText,
@@ -14,7 +18,7 @@ function extractStructuredDiffText(content: string): string {
 }
 
 export function DiffResult({ content }: { content: string }) {
-  const tokens = useHighlight(content, "diff");
+  const { tokens, pending } = useHighlight(content, "diff");
   const structuredContent = extractStructuredDiffText(content);
   const sections = parseApplyPatchSections(structuredContent);
 
@@ -53,7 +57,7 @@ export function DiffResult({ content }: { content: string }) {
   }
 
   return (
-    <ResultPre content={content}>
+    <ResultPre content={content} class={highlightClass(pending)}>
       {renderHighlightedSource(content, tokens)}
     </ResultPre>
   );

@@ -61,10 +61,19 @@ export async function tokenize(
   return result.tokens;
 }
 
+export interface Highlight {
+  tokens: ThemedToken[][] | null;
+  pending: boolean;
+}
+
+export function highlightClass(pending: boolean, base = ""): string {
+  return pending ? (base ? `${base} syntax-code` : "syntax-code") : base;
+}
+
 export function useHighlight(
   code: string | null | undefined,
   lang: string | null | undefined,
-): ThemedToken[][] | null {
+): Highlight {
   const gate = useContext(HighlightGateContext);
   const appTheme = useCurrentTheme();
   const shikiTheme: ShikiTheme =
@@ -76,15 +85,15 @@ export function useHighlight(
     tokens: ThemedToken[][] | null;
   } | null>(null);
 
-  const matches =
-    highlighted?.code === code &&
-    highlighted?.lang === lang &&
-    highlighted?.theme === shikiTheme;
+  const sameStyle =
+    highlighted !== null &&
+    highlighted.lang === lang &&
+    highlighted.theme === shikiTheme;
+  const matches = sameStyle && highlighted.code === code;
 
   useEffect(() => {
     if (!gate || !code || !lang || matches) return;
     let cancelled = false;
-    setHighlighted(null);
     void tokenize(code, lang, shikiTheme).then((tokens) => {
       if (!cancelled) setHighlighted({ code, lang, theme: shikiTheme, tokens });
     });
@@ -93,7 +102,50 @@ export function useHighlight(
     };
   }, [code, lang, shikiTheme, gate, matches]);
 
-  return matches ? highlighted.tokens : null;
+  if (matches) return { tokens: highlighted.tokens, pending: false };
+  return {
+    tokens:
+      code && sameStyle && highlighted.tokens
+        ? provisionalTokens(code, highlighted.tokens)
+        : null,
+    pending: Boolean(code && lang),
+  };
+}
+
+function provisionalTokens(
+  code: string,
+  previous: ThemedToken[][],
+): ThemedToken[][] | null {
+  let canReuse = true;
+  let reusedRows = 0;
+  let offset = 0;
+  const tokens = sourceRows(code).map(({ text, terminator }, index) => {
+    const row = previous[index];
+    const rowOffset = offset;
+    offset += text.length + terminator.length;
+    // A changed row can change the grammar state of every row after it.
+    if (canReuse && row && (row.length === 0 || row[0]!.offset === rowOffset)) {
+      const previousText = row.map((token) => token.content).join("");
+      if (previousText === text) {
+        reusedRows++;
+        return row;
+      }
+      if (previousText && text.startsWith(previousText)) {
+        canReuse = false;
+        reusedRows++;
+        return [
+          ...row,
+          {
+            content: text.slice(previousText.length),
+            offset: rowOffset + previousText.length,
+          },
+        ];
+      }
+    }
+    canReuse = false;
+    return [{ content: text, offset: rowOffset }];
+  });
+  return reusedRows > 0 ? tokens : null;
 }
 
 export function tokenStyle({
@@ -147,19 +199,24 @@ function assertHighlightRowCount(
 export function useHighlightRows(
   rows: readonly string[],
   lang: string | null,
-): ThemedToken[][] | null {
+): Highlight {
   // This buffer is for tokenization only. CRLF keeps a payload CR intact.
-  const tokens = useHighlight(rows.join("\r\n"), lang);
-  if (tokens) assertHighlightRowCount(rows.length, tokens);
-  return tokens;
+  const highlight = useHighlight(rows.join("\r\n"), lang);
+  if (highlight.tokens) assertHighlightRowCount(rows.length, highlight.tokens);
+  return highlight;
 }
 
-export function highlightedSourceRows(source: string, tokens: ThemedToken[][]) {
+function sourceRows(source: string) {
   const rows = Array.from(splitOutputRows(source));
   // Shiki includes an empty last row for empty or newline-terminated source.
   if (source === "" || source.endsWith("\n")) {
     rows.push({ text: "", terminator: "" });
   }
+  return rows;
+}
+
+export function highlightedSourceRows(source: string, tokens: ThemedToken[][]) {
+  const rows = sourceRows(source);
   assertHighlightRowCount(rows.length, tokens);
   rows.forEach(({ text }, index) => highlightRowAt(tokens, index, text));
   return rows;

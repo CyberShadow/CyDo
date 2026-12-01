@@ -111,10 +111,10 @@ describe("useHighlight", () => {
     const { useHighlight } = await importHighlight();
     const container = document.createElement("div");
     document.body.appendChild(container);
-    let tokens: ReturnType<typeof useHighlight> = null;
+    let tokens: ReturnType<typeof useHighlight>["tokens"] = null;
 
     function Probe({ code, lang }: { code: string; lang: string }) {
-      tokens = useHighlight(code, lang);
+      tokens = useHighlight(code, lang).tokens;
       return null;
     }
 
@@ -192,10 +192,10 @@ describe("useHighlight", () => {
     const { useHighlight } = await importHighlight();
     const container = document.createElement("div");
     document.body.appendChild(container);
-    const renders: Array<ReturnType<typeof useHighlight>> = [];
+    const renders: Array<ReturnType<typeof useHighlight>["tokens"]> = [];
 
     function Probe() {
-      const tokens = useHighlight("unmounted code", "typescript");
+      const tokens = useHighlight("unmounted code", "typescript").tokens;
       renders.push(tokens);
       return null;
     }

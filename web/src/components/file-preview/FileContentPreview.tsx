@@ -1,5 +1,6 @@
 import type { JSX } from "preact";
 import {
+  highlightClass,
   useHighlight,
   renderHighlightedSource,
   langFromPath,
@@ -59,10 +60,13 @@ export function FileContentPreview({
   const lang = filePath ? langFromPath(filePath) : null;
   const sourceText = sourceContent ?? content;
   const sourceLang = format === "markdown" ? "markdown" : lang;
-  const codeTokens = useHighlight(sourceText, sourceLang);
+  const { tokens: codeTokens, pending } = useHighlight(sourceText, sourceLang);
 
   const sourceView = (
-    <CodePre class="write-content" copyText={sourceText}>
+    <CodePre
+      class={highlightClass(pending, "write-content")}
+      copyText={sourceText}
+    >
       {renderHighlightedSource(sourceText, codeTokens)}
     </CodePre>
   );

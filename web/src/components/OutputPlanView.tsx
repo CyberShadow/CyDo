@@ -1,6 +1,7 @@
 import { h, Fragment } from "preact";
 import { useMemo } from "preact/hooks";
 import {
+  highlightClass,
   useHighlight,
   useHighlightRows,
   renderHighlightedSource,
@@ -47,9 +48,10 @@ function NlNumberedRows({
       return { ...row, terminator };
     },
   );
-  const tokens = useHighlightRows(
+  const codeLanguage = outputCodeLanguage(format.format.language);
+  const { tokens, pending } = useHighlightRows(
     rows.map((row) => row.text),
-    outputCodeLanguage(format.format.language),
+    codeLanguage,
   );
   return (
     <>
@@ -62,7 +64,13 @@ function NlNumberedRows({
             >
               {prefix}
             </span>
-            {renderHighlightedRow(tokens, i, rowText)}
+            {codeLanguage ? (
+              <span class={highlightClass(pending)}>
+                {renderHighlightedRow(tokens, i, rowText)}
+              </span>
+            ) : (
+              rowText
+            )}
             {terminator}
           </Fragment>
         );
@@ -78,8 +86,15 @@ function HighlightedInlineRow({
   text: string;
   language: string;
 }): h.JSX.Element {
-  const tokens = useHighlightRows([text], outputCodeLanguage(language));
-  return <>{renderHighlightedRow(tokens, 0, text)}</>;
+  const codeLanguage = outputCodeLanguage(language);
+  const { tokens, pending } = useHighlightRows([text], codeLanguage);
+  return codeLanguage ? (
+    <span class={highlightClass(pending)}>
+      {renderHighlightedRow(tokens, 0, text)}
+    </span>
+  ) : (
+    <>{text}</>
+  );
 }
 
 function InlineFormatted({
@@ -92,9 +107,7 @@ function InlineFormatted({
   linePrefixTestId?: string;
 }): h.JSX.Element {
   if (format.kind === "content") {
-    return (
-      <HighlightedInlineRow key={text} text={text} language={format.language} />
-    );
+    return <HighlightedInlineRow text={text} language={format.language} />;
   }
 
   if (format.kind === "line-number-prefixed") {
@@ -207,7 +220,7 @@ function StructuredContent({
 }): h.JSX.Element {
   const codeLanguage =
     format.kind === "content" ? outputCodeLanguage(format.language) : null;
-  const highlightedCode = useHighlight(
+  const { tokens: highlightedCode, pending } = useHighlight(
     codeLanguage ? text : null,
     codeLanguage,
   );
@@ -252,7 +265,7 @@ function StructuredContent({
     }
 
     return (
-      <CodePre class="tool-result" copyText={text}>
+      <CodePre class={highlightClass(pending, "tool-result")} copyText={text}>
         {renderHighlightedSource(text, highlightedCode)}
       </CodePre>
     );

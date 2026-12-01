@@ -1,5 +1,9 @@
 import type { ComponentChildren } from "preact";
-import { useHighlight, renderHighlightedSource } from "../../highlight";
+import {
+  highlightClass,
+  useHighlight,
+  renderHighlightedSource,
+} from "../../highlight";
 import { CodePre } from "../CopyButton";
 import { SourceRenderedToggle } from "../file-preview/SourceRenderedToggle";
 
@@ -14,12 +18,15 @@ export function DiffWithToggle({
   rawLanguage?: string | null;
   defaultSource?: boolean;
 }) {
-  const tokens = useHighlight(rawText, rawLanguage);
+  const { tokens, pending } = useHighlight(rawText, rawLanguage);
   return (
     <SourceRenderedToggle
       defaultSource={defaultSource}
       sourceView={
-        <CodePre class="write-content" copyText={rawText}>
+        <CodePre
+          class={highlightClass(pending, "write-content")}
+          copyText={rawText}
+        >
           {renderHighlightedSource(rawText, tokens)}
         </CodePre>
       }

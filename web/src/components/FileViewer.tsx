@@ -7,6 +7,7 @@ import { applyPatch, structuredPatch } from "diff";
 import closeIcon from "../icons/close.svg?raw";
 import type { Block, FileEdit, TrackedFile } from "../types";
 import {
+  highlightClass,
   useHighlightRows,
   langFromPath,
   renderHighlightedRow,
@@ -614,9 +615,10 @@ function FragmentSourceView({
     text === null
       ? source.fragments
       : [{ startLine: 1, lines: text.split(/\r?\n/) }];
-  const tokenLines = useHighlightRows(
+  const lang = langFromPath(filePath);
+  const { tokens: tokenLines, pending } = useHighlightRows(
     fragments.flatMap((fragment) => fragment.lines),
-    langFromPath(filePath),
+    lang,
   );
 
   // Compute max line number for gutter width
@@ -649,7 +651,10 @@ function FragmentSourceView({
       const lineNum = frag.startLine + li;
       const idx = tokenIdx++;
       elements.push(
-        <div key={`${fi}-${lineNum}`} class="source-line">
+        <div
+          key={`${fi}-${lineNum}`}
+          class={highlightClass(pending, "source-line")}
+        >
           <span class="source-gutter" style={{ minWidth: gutterWidth }}>
             {lineNum}
           </span>

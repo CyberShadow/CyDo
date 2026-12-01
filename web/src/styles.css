@@ -3558,6 +3558,10 @@ button.task-bar-title {
   opacity: 0.6;
 }
 
+.syntax-code {
+  color: var(--syntax-text);
+}
+
 /* Write tool content preview */
 .write-content {
   margin: 0;

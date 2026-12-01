@@ -1,6 +1,7 @@
 import type { ComponentChildren } from "preact";
 import viewFileIcon from "../icons/view-file.svg?raw";
 import {
+  highlightClass,
   langFromPath,
   renderHighlightedSource,
   useHighlight,
@@ -73,18 +74,24 @@ function hasSufficientPatchContextForRenderedPreview(
 
 function ChangePatchFallback({ change }: { change: NormalizedFileChange }) {
   const patchText = change.patchText ?? "";
-  const tokens = useHighlight(patchText, "diff");
+  const { tokens, pending } = useHighlight(patchText, "diff");
   return (
-    <CodePre class="write-content" copyText={patchText}>
+    <CodePre
+      class={highlightClass(pending, "write-content")}
+      copyText={patchText}
+    >
       {renderHighlightedSource(patchText, tokens)}
     </CodePre>
   );
 }
 
 function ApplyPatchFallback({ patchText }: { patchText: string }) {
-  const patchTokens = useHighlight(patchText, "diff");
+  const { tokens: patchTokens, pending } = useHighlight(patchText, "diff");
   return (
-    <CodePre class="write-content" copyText={patchText}>
+    <CodePre
+      class={highlightClass(pending, "write-content")}
+      copyText={patchText}
+    >
       {renderHighlightedSource(patchText, patchTokens)}
     </CodePre>
   );
@@ -164,7 +171,10 @@ export function FileChangeRow({
     : path
       ? langFromPath(path)
       : null;
-  const contentTokens = useHighlight(contentText, contentLang);
+  const { tokens: contentTokens, pending: contentPending } = useHighlight(
+    contentText,
+    contentLang,
+  );
   const shouldSuppressContentFallback =
     preservePatchSource && typeof change.patchText === "string";
 
@@ -291,7 +301,10 @@ export function FileChangeRow({
         !canRenderPatchMarkdown &&
         !canRenderPatchSvg &&
         !shouldSuppressContentFallback && (
-          <CodePre class="write-content" copyText={change.content}>
+          <CodePre
+            class={highlightClass(contentPending, "write-content")}
+            copyText={change.content}
+          >
             {renderHighlightedSource(change.content, contentTokens)}
           </CodePre>
         )}
