@@ -167,6 +167,7 @@ struct WorkflowToolsHost
 
 	PermissionSettings delegate(string agentName, string workspaceName) permissionSettings;
 	void delegate(void delegate() cb) onNextTick;
+	void delegate(int tid, string toolUseId) notifyPermissionPromptTimeoutCancelled;
 }
 
 unittest
@@ -1563,6 +1564,8 @@ public:
 		auto head = &(*queue)[0];
 		auto oldDraft = head.draft;
 		head.draft = draft;
+		if (draft.reason.length > 0)
+			stopPermissionPromptTimer(tid, *head);
 		return typeof(return)(oldDraft);
 	}
 
@@ -1578,13 +1581,17 @@ public:
 			return;
 		}
 
+		stopPermissionPromptTimer(tid, (*queue)[0]);
+	}
+
+	private void stopPermissionPromptTimer(int tid, ref QueuedPermissionPrompt head)
+	{
 		if (tid !in permissionPromptTimeouts_)
 			return;
 
 		cancelPermissionPromptTimeout(tid);
-		auto head = &(*queue)[0];
 		head.deadline = SysTime.init;
-		host_.sendPermissionPrompt(tid, PendingPermission(head.prompt, head.deadline, head.draft));
+		host_.notifyPermissionPromptTimeoutCancelled(tid, head.prompt.toolUseId);
 	}
 
 	void handlePermissionPromptResponse(WsMessage json)
@@ -6876,6 +6883,7 @@ private final class PermissionQueueTest
 	string policy = "ask";
 	SysTime[] deadlines;
 	PermissionPromptDraft[] drafts;
+	string[] cancelledTimers;
 	int clears;
 	string[string] decisions;
 
@@ -6898,6 +6906,10 @@ private final class PermissionQueueTest
 			prompts ~= pending.prompt;
 			deadlines ~= pending.deadline;
 			drafts ~= pending.draft;
+		};
+		host.notifyPermissionPromptTimeoutCancelled = (int id, string toolUseId) {
+			assert(id == tid);
+			cancelledTimers ~= toolUseId;
 		};
 		host.clearPermissionPrompt = (int id) {
 			assert(id == tid);
@@ -7071,7 +7083,7 @@ unittest // Each prompt gets its full timeout once visible.
 	}
 }
 
-unittest // Cancelling the timeout republishes the pending prompt without a deadline.
+unittest // Cancelling the timeout notifies subscribers once and clears the replayed deadline.
 {
 	import core.time : msecs;
 
@@ -7079,8 +7091,8 @@ unittest // Cancelling the timeout republishes the pending prompt without a dead
 	assert(t.deadlines[0] != SysTime.init);
 	t.cancelTimeout("first");
 	t.cancelTimeout("first");
-	assert(t.shown == ["first", "first"]);
-	assert(t.deadlines[1] == SysTime.init);
+	assert(t.shown == ["first"]);
+	assert(t.cancelledTimers == ["first"]);
 
 	PermissionPromptMessage[] replayed;
 	t.backend.replayPendingClientPrompts(t.tid, (string payload) {
@@ -7091,7 +7103,7 @@ unittest // Cancelling the timeout republishes the pending prompt without a dead
 	assert(replayed[0].expires_at == 0);
 }
 
-unittest // Permission drafts belong to the visible prompt and survive resending it.
+unittest // Permission drafts belong to the visible prompt and survive replay.
 {
 	import ae.net.asockets : socketManager;
 	import core.time : msecs;
@@ -7104,8 +7116,8 @@ unittest // Permission drafts belong to the visible prompt and survive resending
 	assert(previous.get == PermissionPromptDraft.init);
 
 	t.cancelTimeout("first");
-	assert(t.shown == ["first", "first"]);
-	assert(t.drafts[1] == draft);
+	assert(t.shown == ["first"]);
+	assert(t.cancelledTimers == ["first"]);
 
 	PermissionPromptMessage[] replayed;
 	t.backend.replayPendingClientPrompts(t.tid, (string payload) {
@@ -7117,8 +7129,44 @@ unittest // Permission drafts belong to the visible prompt and survive resending
 	assert(replayed[0].draft.reason !is null && replayed[0].draft.reason.length == 0);
 
 	t.respond("first");
-	assert(t.shown == ["first", "first", "second"]);
-	assert(t.drafts[2] == PermissionPromptDraft.init);
+	assert(t.shown == ["first", "second"]);
+	assert(t.drafts[1] == PermissionPromptDraft.init);
+	t.respond("second");
+	socketManager.loop();
+}
+
+unittest // Saving a deny reason stops only the visible prompt's timer.
+{
+	import ae.net.asockets : socketManager;
+	import core.time : msecs;
+
+	auto t = new PermissionQueueTest(50.msecs);
+	auto noReason = PermissionPromptDraft(true, "");
+	auto reason = PermissionPromptDraft(true, "Review the output path");
+	assert(t.backend.replacePermissionDraft(t.tid, "second", reason).isNull);
+	assert(!t.backend.replacePermissionDraft(t.tid, "first", noReason).isNull);
+	assert(t.shown == ["first"]);
+	assert(t.tid in t.backend.permissionPromptTimeouts_);
+
+	auto previous = t.backend.replacePermissionDraft(t.tid, "first", reason);
+	assert(previous.get == noReason);
+	assert(t.shown == ["first"]);
+	assert(t.cancelledTimers == ["first"]);
+	assert(t.tid !in t.backend.permissionPromptTimeouts_);
+
+	PermissionPromptMessage[] replayed;
+	t.backend.replayPendingClientPrompts(t.tid, (string payload) {
+		replayed ~= jsonParse!PermissionPromptMessage(payload);
+	});
+	assert(replayed.length == 1);
+	assert(replayed[0].tool_use_id == "first");
+	assert(replayed[0].expires_at == 0 && replayed[0].draft == reason);
+	t.backend.replacePermissionDraft(t.tid, "first", reason);
+	assert(t.shown == ["first"]);
+	assert(t.cancelledTimers == ["first"]);
+	t.respond("first");
+	assert(t.shown == ["first", "second"]);
+	assert(t.deadlines[1] != SysTime.init);
 	t.respond("second");
 	socketManager.loop();
 }
@@ -7135,12 +7183,13 @@ unittest // The cancelled prompt stays pending and the next prompt still times o
 	setTimeout(() {}, timeout * 2);
 	socketManager.loop();
 	assert(t.decisions.length == 0);
-	assert(t.shown == ["first", "first"]);
+	assert(t.shown == ["first"]);
+	assert(t.cancelledTimers == ["first"]);
 	assert(t.clears == 0);
 
 	t.respond("first");
-	assert(t.shown == ["first", "first", "second"]);
-	assert(t.deadlines[2] != SysTime.init);
+	assert(t.shown == ["first", "second"]);
+	assert(t.deadlines[1] != SysTime.init);
 	socketManager.loop();
 	assert(t.decisions["first"] == makePermissionAllowJson(`{"command":"echo first"}`));
 	assert(t.decisions["second"].canFind("nobody answered the permission prompt"));

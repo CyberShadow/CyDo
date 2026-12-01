@@ -123,10 +123,7 @@ export function PermissionPromptForm({
                 class="permission-prompt-cancel-timeout"
                 title="Cancel the automatic denial and wait for your answer"
                 aria-label="Cancel the automatic denial and wait for your answer"
-                onClick={() => {
-                  save.flush();
-                  onCancelTimeout();
-                }}
+                onClick={onCancelTimeout}
               >
                 ×
               </button>

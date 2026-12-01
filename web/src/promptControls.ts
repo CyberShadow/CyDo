@@ -3,15 +3,29 @@ import type {
   AskUserQuestionControlMessage,
   PermissionPromptControlMessage,
   PermissionDraftUpdatedMessage,
+  PermissionPromptTimeoutCancelledMessage,
 } from "./protocol";
 import { askUserDraftEquals } from "./promptDrafts";
 import type { TaskState } from "./types";
 
 export function applyPromptControl(
   task: TaskState,
-  message: AskUserQuestionControlMessage | PermissionPromptControlMessage,
+  message:
+    | AskUserQuestionControlMessage
+    | PermissionPromptControlMessage
+    | PermissionPromptTimeoutCancelledMessage,
 ): TaskState {
   const { tool_use_id } = message;
+  if (message.type === "permission_prompt_timeout_cancelled") {
+    const pending = task.pendingPermission;
+    if (pending?.toolUseId !== tool_use_id || pending.expiresAt === undefined)
+      return task;
+    return {
+      ...task,
+      pendingPermission: { ...pending, expiresAt: undefined },
+    };
+  }
+
   // Empty IDs clear resolved prompts.
   if (message.type === "ask_user_question")
     return {

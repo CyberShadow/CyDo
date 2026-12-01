@@ -2474,6 +2474,7 @@ export function useTaskManager(
         case "ask_user_question":
         case "ask_user_draft_updated":
         case "permission_draft_updated":
+        case "permission_prompt_timeout_cancelled":
         case "permission_prompt": {
           const t = findByTid(msg.tid);
           if (!t) break;

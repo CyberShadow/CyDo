@@ -698,7 +698,9 @@ describe("task event batches", () => {
       });
     });
     const edited = currentTask();
-    await flush(() => connection.onControlMessage(update));
+    await flush(() => {
+      connection.onControlMessage(update);
+    });
     expect(currentTask()).toBe(edited);
   });
 
@@ -779,6 +781,47 @@ describe("task event batches", () => {
       }),
     );
   }
+
+  it("clears the permission countdown while preserving a dirty local draft", async () => {
+    const oldDraft = { reasonOpen: true, reason: "" };
+    await flush(() => {
+      connection.onControlMessage({
+        type: "permission_prompt",
+        tid,
+        tool_use_id: permissionToolId,
+        tool_name: "Bash",
+        name: "Bash",
+        input: { command: "echo test" },
+        expires_at: Date.now() + 60_000,
+        draft: oldDraft,
+      });
+    });
+    const localDraft = { ...oldDraft, reason: "Local text" };
+    await act(() => {
+      manager.editPermissionDraft(tid, permissionToolId, localDraft);
+    });
+    expect(renderSession()).toContain("permission-prompt-timeout");
+
+    await flush(() => {
+      connection.onControlMessage({
+        type: "permission_prompt_timeout_cancelled",
+        tid,
+        tool_use_id: permissionToolId,
+      });
+      connection.onControlMessage({
+        type: "permission_draft_updated",
+        tid,
+        tool_use_id: permissionToolId,
+        old_draft: oldDraft,
+        new_draft: { ...oldDraft, reason: "Remote text" },
+      });
+    });
+
+    expect(currentTask().pendingPermission?.draft).toEqual(localDraft);
+    const html = renderSession();
+    expect(html).not.toContain("permission-prompt-timeout");
+    expect(html).toContain("Local text");
+  });
 
   it("shows the submitted permission as soon as its block replays", async () => {
     const submitted = await submitPermission();

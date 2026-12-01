@@ -88,7 +88,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	effectiveDefaultAgentName, isConfiguredAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : Agent;
-import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, RequestHistory, TaskWriteResultMessage;
+import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage;
 import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent,
@@ -785,6 +785,10 @@ class App
 			sendPermissionPrompt: (int tid, const PendingPermission pending) {
 				clientHub.sendToSubscribed(tid, Data(toJson(
 					PermissionPromptMessage.of(tid, pending)).representation));
+			},
+			notifyPermissionPromptTimeoutCancelled: (int tid, string toolUseId) {
+				clientHub.sendToSubscribed(tid, Data(toJson(PermissionPromptTimeoutCancelledMessage(
+					"permission_prompt_timeout_cancelled", tid, toolUseId)).representation));
 			},
 			clearPermissionPrompt: (int tid) {
 				clientHub.sendToSubscribed(tid, Data(toJson(

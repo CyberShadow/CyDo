@@ -271,6 +271,12 @@ export interface PermissionDraftUpdatedMessage {
   new_draft: PermissionPromptDraft;
 }
 
+export interface PermissionPromptTimeoutCancelledMessage {
+  type: "permission_prompt_timeout_cancelled";
+  tid: number;
+  tool_use_id: string;
+}
+
 export interface TaskOverrides {
   model_class?: string | null;
   effort?: string | null;
@@ -656,4 +662,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "b6709b15fe1b700d";
+export const PROTOCOL_FINGERPRINT = "6875dc3d2ae10bab";

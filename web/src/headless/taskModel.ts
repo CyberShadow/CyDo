@@ -123,6 +123,7 @@ export class TaskModel {
       case "ask_user_question":
       case "ask_user_draft_updated":
       case "permission_draft_updated":
+      case "permission_prompt_timeout_cancelled":
       case "permission_prompt": {
         const task = this.tasks.get(msg.tid);
         if (task) this.tasks.set(msg.tid, applyTaskControl(task, msg));

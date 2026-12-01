@@ -420,27 +420,46 @@ it("cancels the queued reason save when a snapshot replaces the displayed draft"
   }
 });
 
-it("saves a pending denial reason before cancelling the timeout", async () => {
-  const { root, typeReason, onDraftSave, onCancelTimeout } =
-    renderPermissionDraftForm({
+it("keeps the editor tab's pending text when another tab cancels the timeout", async () => {
+  vi.useFakeTimers();
+  try {
+    const props = {
       draft: { reasonOpen: true, reason: "" },
       expiresAt: Date.now() + 60_000,
+    };
+    const editor = renderPermissionDraftForm(props);
+    const other = renderPermissionDraftForm(props);
+    other.onCancelTimeout.mockImplementation(() => {
+      // The cancellation notification changes only the deadline in each tab.
+      editor.render(false, {});
+      other.render(false, {});
     });
-  await typeReason("Review the path");
-  expect(onDraftSave).not.toHaveBeenCalled();
 
-  await act(() => {
-    root
-      .querySelector<HTMLButtonElement>(".permission-prompt-cancel-timeout")!
-      .click();
-  });
+    await editor.typeReason("Review the path");
+    await act(() => {
+      other.root
+        .querySelector<HTMLButtonElement>(".permission-prompt-cancel-timeout")!
+        .click();
+    });
 
-  expect(onDraftSave).toHaveBeenCalledExactlyOnceWith({
-    reasonOpen: true,
-    reason: "Review the path",
-  });
-  expect(onCancelTimeout).toHaveBeenCalledTimes(1);
-  expect(onDraftSave).toHaveBeenCalledBefore(onCancelTimeout);
+    expect(other.onCancelTimeout).toHaveBeenCalledTimes(1);
+    expect(editor.root.querySelector(".permission-prompt-timeout")).toBeNull();
+    expect(editor.root.querySelector("textarea")?.value).toBe(
+      "Review the path",
+    );
+    expect(editor.onDraftSave).not.toHaveBeenCalled();
+
+    await act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(editor.onDraftSave).toHaveBeenCalledExactlyOnceWith({
+      reasonOpen: true,
+      reason: "Review the path",
+    });
+    expect(other.onDraftSave).not.toHaveBeenCalled();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("submits the denial reason and cancels its pending save", async () => {

@@ -12,6 +12,7 @@ export type {
   AskUserDraftUpdatedMessage,
   PermissionDraftUpdatedMessage,
   PermissionPromptDraft,
+  PermissionPromptTimeoutCancelledMessage,
   HeicConversionStatus,
   ServerStatusMessage,
   BrowserSubmissionRejectionKind,
@@ -563,6 +564,7 @@ export type ControlMessage =
   | AskUserQuestionControlMessage
   | import("./generated/protocol").AskUserDraftUpdatedMessage
   | PermissionPromptControlMessage
+  | import("./generated/protocol").PermissionPromptTimeoutCancelledMessage
   | import("./generated/protocol").PermissionDraftUpdatedMessage
   | DraftUpdatedMessage
   | import("./generated/protocol").TaskWriteResultMessage

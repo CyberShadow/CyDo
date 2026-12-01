@@ -245,7 +245,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 5;
+enum protocolRevision = 6;
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }
 
@@ -1200,6 +1200,13 @@ struct PermissionDraftUpdatedMessage
 	string tool_use_id;
 	PermissionPromptDraft old_draft;
 	PermissionPromptDraft new_draft;
+}
+
+struct PermissionPromptTimeoutCancelledMessage
+{
+	string type = "permission_prompt_timeout_cancelled";
+	int tid;
+	string tool_use_id;
 }
 
 /// Envelope wrapping a translated event with its task ID.

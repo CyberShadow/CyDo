@@ -47,6 +47,7 @@ export const controlDisposition = {
   ask_user_draft_updated: "task",
   permission_prompt: "task",
   permission_draft_updated: "task",
+  permission_prompt_timeout_cancelled: "task",
   task_deleted: "task",
   "cydo/submission_rejected": "task",
   "cydo/submission_duplicate": "global", // Settles the browser outbox without updating task state.
@@ -257,6 +258,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       return msg.output ? { ...task, undoResult: msg.output } : task;
     case "ask_user_question":
     case "permission_prompt":
+    case "permission_prompt_timeout_cancelled":
       return applyPromptControl(task, msg);
     case "ask_user_draft_updated":
     case "permission_draft_updated":
