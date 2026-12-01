@@ -291,6 +291,7 @@ struct DirectoryEntry
 	DirectoryEntryKind kind;
 	@JSONOptional string symlink_target;
 	@JSONOptional bool name_lossy;
+	@JSONOptional Nullable!ulong size;
 }
 
 struct DirectoryListing

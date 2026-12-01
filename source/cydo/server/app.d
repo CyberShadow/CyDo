@@ -16648,7 +16648,7 @@ unittest // Live-file lookup reads through the task's existing launch.
 	assert(directoryResult.mediaType == "application/json");
 	auto listing = jsonParse!DirectoryListing(cast(string) directoryResult.bytes);
 	assert(listing.total == 1);
-	assert(listing.entries == [DirectoryEntry("readme.md", DirectoryEntryKind.file)]);
+	assert(listing.entries == [DirectoryEntry("readme.md", DirectoryEntryKind.file, null, false, Nullable!ulong(5))]);
 
 	void injectSandboxOutput(string output)
 	{

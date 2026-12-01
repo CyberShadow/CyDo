@@ -8,6 +8,7 @@ import std.exception : assumeUnique, enforce, errnoEnforce;
 import std.format : format;
 import std.path : extension, isAbsolute;
 import std.string : toStringz;
+import std.typecons : Nullable;
 import std.uni : toLower;
 import std.utf : validate, UTFException;
 
@@ -89,6 +90,7 @@ private DirectoryListing listDirectory(int fd)
 		string name;
 		Kind kind;
 		bool symlink;
+		Nullable!ulong size;
 	}
 
 	Candidate[] candidates;
@@ -131,7 +133,10 @@ private DirectoryListing listDirectory(int fd)
 				kind = Kind.broken_symlink;
 			}
 		}
-		candidates ~= Candidate(name.idup, kind, symlink);
+		Nullable!ulong size;
+		if (kind == Kind.file && (symlink || entry.d_type == DT_UNKNOWN))
+			size = cast(ulong) info.st_size;
+		candidates ~= Candidate(name.idup, kind, symlink, size);
 	}
 
 	candidates.sort!((a, b) {
@@ -163,7 +168,19 @@ private DirectoryListing listDirectory(int fd)
 				targetBuffer.length *= 2;
 			}
 		}
-		listing.entries[i] = DirectoryEntry(name, candidate.kind, target, name != candidate.name);
+		if (candidate.kind == Kind.file && candidate.size.isNull)
+		{
+			// A readable directory can list names even without search permission.
+			stat_t info;
+			if (fstatat(fd, candidate.name.toStringz, &info, AT_SYMLINK_NOFOLLOW) == 0)
+			{
+				if (S_ISREG(info.st_mode))
+					candidate.size = cast(ulong) info.st_size;
+			}
+			else
+				errnoEnforce(errno.among(EACCES, ENOENT), "fstatat");
+		}
+		listing.entries[i] = DirectoryEntry(name, candidate.kind, target, name != candidate.name, candidate.size);
 	}
 	return listing;
 }
@@ -353,8 +370,10 @@ unittest // Directory listings sort directories first and preserve entry kinds.
 	scope (exit) rmdirRecurse(temp);
 	mkdir(buildPath(temp, "b"));
 	mkdir(buildPath(temp, "A"));
-	foreach (name; ["z.txt", "a.txt", ".hidden"])
-		write(buildPath(temp, name), "");
+	write(buildPath(temp, ".hidden"), "");
+	write(buildPath(temp, "a.txt"), "hello");
+	write(buildPath(temp, "z.txt"), "goodbye");
+	symlink("a.txt", buildPath(temp, "alias"));
 	symlink("A", buildPath(temp, "link"));
 	symlink("missing", buildPath(temp, "broken"));
 	auto fifo = buildPath(temp, "fifo");
@@ -364,16 +383,17 @@ unittest // Directory listings sort directories first and preserve entry kinds.
 	auto entry = readShowableEntry(temp);
 	assert(entry.kind == ShownEntryKind.directory);
 	auto listing = jsonParse!DirectoryListing(cast(string) entry.payload);
-	assert(listing.total == 8);
+	assert(listing.total == 9);
 	assert(listing.entries == [
 		DirectoryEntry("A", Kind.directory),
 		DirectoryEntry("b", Kind.directory),
 		DirectoryEntry("link", Kind.directory, "A"),
-		DirectoryEntry(".hidden", Kind.file),
-		DirectoryEntry("a.txt", Kind.file),
+		DirectoryEntry(".hidden", Kind.file, null, false, Nullable!ulong(0)),
+		DirectoryEntry("a.txt", Kind.file, null, false, Nullable!ulong(5)),
+		DirectoryEntry("alias", Kind.file, "a.txt", false, Nullable!ulong(5)),
 		DirectoryEntry("broken", Kind.broken_symlink, "missing"),
 		DirectoryEntry("fifo", Kind.other),
-		DirectoryEntry("z.txt", Kind.file),
+		DirectoryEntry("z.txt", Kind.file, null, false, Nullable!ulong(7)),
 	]);
 }
 
@@ -426,6 +446,30 @@ unittest // A symlink into a directory without search permission is listed as br
 	]);
 }
 
+unittest // A readable directory without search permission lists files without sizes.
+{
+	import core.sys.posix.sys.stat : chmod, S_IRUSR, S_IRWXU;
+	import core.sys.posix.unistd : geteuid;
+	import std.file : mkdir, rmdirRecurse, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	// Root bypasses the permission check that would return EACCES.
+	if (geteuid() == 0)
+		return;
+
+	auto temp = buildPath(tempDir(), "cydo-list-no-search-" ~ randomUUID().toString());
+	mkdir(temp);
+	scope (exit) rmdirRecurse(temp);
+	write(buildPath(temp, "child.txt"), "hello");
+	errnoEnforce(chmod(temp.toStringz, S_IRUSR) == 0, temp);
+	scope (exit) errnoEnforce(chmod(temp.toStringz, S_IRWXU) == 0, temp);
+
+	auto listing = jsonParse!DirectoryListing(cast(string) readShowableEntry(temp).payload);
+	assert(listing.total == 1);
+	assert(listing.entries == [DirectoryEntry("child.txt", DirectoryEntryKind.file)]);
+}
+
 unittest // A truncated listing reports the number of entries before truncation.
 {
 	import std.file : mkdir, rmdirRecurse, tempDir, write;
@@ -459,7 +503,7 @@ unittest // Invalid filename bytes survive the JSON round trip as a lossy displa
 	auto listing = jsonParse!DirectoryListing(cast(string) readShowableEntry(temp).payload);
 	assert(listing.total == 1);
 	assert(listing.entries == [
-		DirectoryEntry("bad-\uFFFD.txt", DirectoryEntryKind.file, null, true),
+		DirectoryEntry("bad-\uFFFD.txt", DirectoryEntryKind.file, null, true, Nullable!ulong(0)),
 	]);
 }
 

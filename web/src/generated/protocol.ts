@@ -137,6 +137,7 @@ export interface DirectoryEntry {
   kind: DirectoryEntryKind;
   symlink_target?: string;
   name_lossy?: boolean;
+  size?: number | null;
 }
 
 export interface DirectoryListing {
@@ -662,4 +663,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "6875dc3d2ae10bab";
+export const PROTOCOL_FINGERPRINT = "267c34eb32c1fdf8";
