@@ -1,3 +1,4 @@
+import { applyTaskControl, reduceTaskEvent } from "./taskFrames";
 import { describe, expect, it } from "vitest";
 import { reduceMessage } from "./sessionReducer";
 import {
@@ -193,6 +194,7 @@ describe("history replay reset", () => {
     const before = reduceMessage(
       {
         ...makeTaskState(1, true, true),
+        driver: "claude",
         messages: [
           {
             id: "user-1",
@@ -216,22 +218,43 @@ describe("history replay reset", () => {
         body: "The session is unavailable.",
       }),
     );
-    const preReloadDrafts = snapshotUserDrafts(before);
-    const reset = resetTaskForHistoryReplay({ ...before, preReloadDrafts }, 1);
-    const replayed = reduceMessage(
-      reset,
-      asEvent({
+    const pending: DisplayMessage = {
+      id: "agent-acked",
+      type: "user",
+      content: [{ type: "text", text: "optimistic input" }],
+      ackState: 2,
+      nonce: "accepted-nonce",
+      pending: true,
+    };
+    const reloading = applyTaskControl(
+      { ...before, messages: [...before.messages, pending] },
+      { type: "task_reload", tid: 1, reason: "history_unavailable" },
+    );
+    expect(reloading.messages).toEqual([before.messages[1]]);
+    const request = {
+      ...reloading,
+      pendingHistoryReplies: 1,
+    };
+    const start = {
+      type: "task_history_start" as const,
+      tid: 1,
+      total: 1,
+      window_start: 0,
+      history_length: 1,
+      user_before_window: false,
+    };
+    const reset = applyTaskControl(request, start);
+    expect(reset.messages).toEqual([before.messages[1]]);
+    const replayed = applyTaskControl(
+      reduceTaskEvent(reset, {
         type: "cydo/task_diagnostic",
         severity: "error",
         subject: "Failed to load session history",
         body: "The session is unavailable.",
       }),
+      { type: "task_history_end", tid: 1 },
     );
 
-    expect(preReloadDrafts).toEqual([
-      { text: "unreplayed input", identities: [] },
-    ]);
-    expect(reset.messages).toEqual([before.messages[1]]);
     expect(
       replayed.messages.filter((message) => message.type === "diagnostic"),
     ).toHaveLength(1);
@@ -246,7 +269,7 @@ describe("history replay reset", () => {
         subject: "Failed to load session history",
       },
     });
-    expect(reconcileInputDraft(replayed)).toBe("unreplayed input");
+    expect(replayed.inputDraft).toBe("optimistic input");
   });
 
   describe("Claude draft recovery", () => {
@@ -263,7 +286,7 @@ describe("history replay reset", () => {
       const before: TaskState = {
         ...makeTaskState(1, true, true),
         driver: "claude",
-        messages: live,
+        messages: live.map((message) => ({ ...message, pending: true })),
       };
       return reconcileInputDraft({
         ...before,
@@ -429,15 +452,52 @@ describe("history replay reset", () => {
       { isProvisional: true },
       { echoPending: true },
       { ackState: 3 as const },
-    ])("rejects a send missing its submission identity (%o)", (status) => {
+    ])("completes reload with an identity-less send (%o)", (status) => {
       const send = {
         ...user("pending", "draft"),
         rawSource: { type: "item/started", item_type: "user_message" },
         ...status,
       };
-      expect(() => replayDrafts([send], [])).toThrow(
-        "Claude reload draft is missing its submission identity",
+      const before = {
+        ...makeTaskState(1, true, true),
+        driver: "claude",
+        messages: [send],
+      };
+      const reloading = applyTaskControl(before, {
+        type: "task_reload",
+        tid: 1,
+        reason: "exit",
+      });
+      const start = {
+        type: "task_history_start" as const,
+        tid: 1,
+        total: 1,
+        window_start: 0,
+        history_length: 1,
+        user_before_window: false,
+      };
+      const replay = applyTaskControl(
+        {
+          ...reloading,
+          pendingHistoryReplies: 1,
+        },
+        start,
       );
+      const content = [{ type: "text" as const, text: "Replayed prompt" }];
+      const loaded = applyTaskControl(
+        reduceTaskEvent(replay, {
+          type: "item/started",
+          item_id: "replayed",
+          item_type: "user_message",
+          uuid: "replayed",
+          content,
+          is_replay: true,
+        }),
+        { type: "task_history_end", tid: 1 },
+      );
+      expect(loaded.historyLoaded).toBe(true);
+      expect(loaded.messages).toMatchObject([{ content }]);
+      expect(loaded.inputDraft).toBeUndefined();
     });
   });
 
@@ -448,12 +508,14 @@ describe("history replay reset", () => {
       messages: [
         {
           id: "interruption",
+          pending: true,
           type: "user" as const,
           nativeSubmissionUuid: "removed-u2",
           content: [{ type: "text" as const, text: interruptionText }],
         },
         {
           id: "real-steer",
+          pending: true,
           type: "user" as const,
           uuid: "real-u3",
           content: [{ type: "text" as const, text: interruptionText }],
@@ -462,7 +524,7 @@ describe("history replay reset", () => {
     };
 
     const preReloadDrafts = excludeReloadDraftUuid(
-      snapshotUserDrafts(before),
+      snapshotUserDrafts({ ...before, driver: "claude" }),
       "removed-u2",
     );
 
@@ -503,67 +565,17 @@ describe("history replay reset", () => {
     ]);
   });
 
-  it.each(["codex", "copilot"])(
-    "keeps text-multiset draft recovery for %s",
-    (driver) => {
-      const duplicateText = "same user text";
-      const before = {
-        ...makeTaskState(1, true, true),
-        driver,
-        messages: [
-          {
-            id: "first-duplicate",
-            type: "user" as const,
-            uuid: "first-u1",
-            content: [{ type: "text" as const, text: duplicateText }],
-          },
-          {
-            id: "second-duplicate",
-            type: "user" as const,
-            uuid: "second-u2",
-            content: [{ type: "text" as const, text: duplicateText }],
-          },
-          {
-            id: "other",
-            type: "user" as const,
-            uuid: "other-u3",
-            content: [{ type: "text" as const, text: "other text" }],
-          },
-        ],
-      };
-
-      const preReloadDrafts = snapshotUserDrafts(before);
-      const replayed = {
-        ...before,
-        messages: [
-          {
-            id: "replayed-duplicate",
-            type: "user" as const,
-            uuid: "replayed-u1",
-            content: [{ type: "text" as const, text: duplicateText }],
-          },
-          {
-            id: "replayed-other",
-            type: "user" as const,
-            uuid: "replayed-u3",
-            content: [{ type: "text" as const, text: "other text" }],
-          },
-        ],
-        preReloadDrafts,
-      };
-
-      expect(reconcileInputDraft(replayed)).toBe(duplicateText);
-    },
-  );
-
   it("does not recover a child user message as a draft after its matching root replays", () => {
     const root = {
       id: "root-user",
+      uuid: "root-identity",
+      pending: true,
       type: "user" as const,
       content: [{ type: "text" as const, text: "same user text" }],
     };
     const before = {
       ...makeTaskState(1, true, true),
+      driver: "claude",
       messages: [
         root,
         { ...root, id: "child-user", parentToolUseId: "agent-1" },
@@ -578,15 +590,18 @@ describe("history replay reset", () => {
     expect(reconcileInputDraft(replayed)).toBeUndefined();
   });
 
-  it("preserves a root user draft when only a child with matching text replays", () => {
+  it("preserves a root user draft when only a child with the same identity replays", () => {
     const text = "same user text";
     const root = {
       id: "root-user",
+      uuid: "root-identity",
+      pending: true,
       type: "user" as const,
       content: [{ type: "text" as const, text }],
     };
     const before = {
       ...makeTaskState(1, true, true),
+      driver: "claude",
       messages: [root],
     };
     const replayed = {
@@ -729,7 +744,9 @@ describe("history replay reset", () => {
       turnWorking: false,
       totalCost: undefined,
     });
-    expect(reset.messages).toEqual([]);
+    expect(reset.messages).toEqual(
+      before.messages.filter((row) => row.ackState === 4),
+    );
     expect(reset.replacementEvents.size).toBe(0);
     expect(reset.blocks.size).toBe(0);
     expect(reset.itemIdMap.size).toBe(0);
@@ -878,45 +895,51 @@ describe("history replay reset", () => {
     ).toHaveLength(1);
   });
 
-  it("drops local pending user messages when replay without a nonce matches", () => {
-    const initial = {
-      ...makeTaskState(1, true, true),
-      messages: [
-        {
-          id: "pending-1",
-          type: "user" as const,
-          content: [{ type: "text" as const, text: "local pending" }],
-          ackState: 4 as const,
-          nonce: "nonce-1",
-          pending: true,
-          isProvisional: true,
-        },
-      ],
-      msgIdCounter: 1,
-    };
+  it.each(["codex", "copilot"])(
+    "keeps a held %s row when identical replay has no submission identity",
+    (driver) => {
+      const initial = {
+        ...makeTaskState(1, true, true),
+        driver,
+        messages: [
+          {
+            id: "pending-1",
+            type: "user" as const,
+            content: [{ type: "text" as const, text: "local pending" }],
+            ackState: 4 as const,
+            nonce: "nonce-1",
+            pending: true,
+            isProvisional: true,
+          },
+        ],
+        msgIdCounter: 1,
+      };
 
-    const matchingReplay = reduceMessage(
-      resetTaskForHistoryReplay(initial, 1),
-      asEvent({
-        type: "item/started",
-        item_id: "u-1",
-        item_type: "user_message",
-        content: [{ type: "text", text: "local pending" }],
-        is_replay: true,
-      }),
-    );
+      const matchingReplay = reduceMessage(
+        resetTaskForHistoryReplay(initial, 1),
+        asEvent({
+          type: "item/started",
+          item_id: "u-1",
+          item_type: "user_message",
+          content: [{ type: "text", text: "local pending" }],
+          is_replay: true,
+        }),
+      );
 
-    expect(
-      matchingReplay.messages.filter((message) => message.nonce === "nonce-1"),
-    ).toHaveLength(0);
-    expect(
-      matchingReplay.messages.filter((message) =>
-        message.content.some(
-          (block) => block.type === "text" && block.text === "local pending",
+      expect(
+        matchingReplay.messages.filter(
+          (message) => message.nonce === "nonce-1",
         ),
-      ),
-    ).toHaveLength(1);
-  });
+      ).toHaveLength(1);
+      expect(
+        matchingReplay.messages.filter((message) =>
+          message.content.some(
+            (block) => block.type === "text" && block.text === "local pending",
+          ),
+        ),
+      ).toHaveLength(2);
+    },
+  );
 });
 
 it("discards held context so it cannot attach to an echo after timeline reset", () => {
@@ -945,4 +968,301 @@ it("discards held context so it cannot attach to an echo after timeline reset", 
   const replayed = reduceMessage(reset, echo, 0);
   expect(replayed.messages[0]?.rawSource).toEqual(echo);
   expect(replayed.messages[0]?.setupContext).toBeUndefined();
+});
+
+it("snapshots only unconfirmed rows when history is unavailable", () => {
+  const user = (
+    id: string,
+    flags: Partial<DisplayMessage> = {},
+  ): DisplayMessage => ({
+    id,
+    type: "user",
+    uuid: id,
+    content: [{ type: "text", text: id }],
+    ...flags,
+  });
+  const task = {
+    ...makeTaskState(1),
+    driver: "claude",
+    messages: [
+      user("u1"),
+      user("u2"),
+      user("p1", { ackState: 4 }),
+      user("p2", { echoPending: true }),
+    ],
+  };
+  for (const reason of [
+    "exit",
+    "history_unavailable",
+    "history_lineage",
+  ] as const) {
+    const preReloadDrafts = snapshotUserDrafts(task, { reason });
+    expect(
+      reconcileInputDraft({ ...task, messages: [], preReloadDrafts }),
+    ).toBe("p1\n\np2");
+  }
+  expect(snapshotUserDrafts(task, { reason: "edit" })).toBeUndefined();
+});
+
+it("snapshots the suffix from the undo boundary", () => {
+  const messages: DisplayMessage[] = [
+    { id: "u1", type: "user", content: [{ type: "text", text: "u1" }] },
+    { id: "u2", type: "user", seq: 2, content: [{ type: "text", text: "u2" }] },
+    { id: "a2", type: "assistant", seq: 3, content: [] },
+    { id: "u3", type: "user", content: [{ type: "text", text: "u3" }] },
+    {
+      id: "p1",
+      uuid: "pending-identity",
+      type: "user",
+      pending: true,
+      content: [{ type: "text", text: "p1" }],
+    },
+  ];
+  const task = {
+    ...makeTaskState(1),
+    historyLoaded: true,
+    driver: "claude",
+    messages,
+  };
+  task.replacementEvents.set(
+    2,
+    asEvent({
+      type: "item/started",
+      history_boundary: { anchor: "before", kind: "user" },
+    }),
+  );
+  task.replacementEvents.set(
+    3,
+    asEvent({
+      type: "turn/stop",
+      history_boundary: { anchor: "after", kind: "agent_turn" },
+    }),
+  );
+  const snapshot = (undo_anchor?: string) =>
+    snapshotUserDrafts(task, { reason: "undo", undo_anchor })?.map(
+      (draft) => draft.text,
+    );
+  expect(snapshot("before")).toEqual(["u2", "u3", "p1"]);
+  expect(snapshot("after")).toEqual(["u3", "p1"]);
+  expect(snapshot()).toEqual(["p1"]);
+  expect(() => snapshot("missing")).toThrow("Missing undo anchor");
+});
+
+it.each([
+  { driver: "claude", replayIdentity: "uuid" },
+  { driver: "codex", replayIdentity: "correlation_id" },
+  { driver: "codex", replayIdentity: undefined },
+  { driver: "copilot", replayIdentity: undefined },
+] as const)(
+  "recovers only the removed and lost prompts after anchored undo for $driver ($replayIdentity)",
+  ({ driver, replayIdentity }) => {
+    const prompt = (id: string, text: string) => ({
+      type: "item/started" as const,
+      item_type: "user_message" as const,
+      item_id: id,
+      ...(replayIdentity ? { [replayIdentity]: id } : {}),
+      content: [{ type: "text" as const, text }],
+    });
+    const pending = (
+      id: string,
+      text: string,
+      ackState: 3 | 4,
+    ): DisplayMessage => ({
+      id,
+      type: "user",
+      content: [{ type: "text", text }],
+      pending: true,
+      ackState,
+      nonce: id,
+      ...(replayIdentity === "correlation_id" && ackState !== 4
+        ? { correlationId: id }
+        : {}),
+    });
+    const retained = prompt("retained", "Retained prompt");
+    const saved = prompt("local-1", "Saved pending send");
+    const removed = {
+      ...prompt("removed", "Removed prompt"),
+      history_boundary: { kind: "user" as const, anchor: "undo-here" },
+    };
+    const initial: TaskState = {
+      ...makeTaskState(1, true, true),
+      driver,
+      inputDraft: "Existing draft",
+    };
+    const confirmed = reduceMessage(
+      reduceMessage(initial, retained, 0),
+      removed,
+      1,
+    );
+    const expanded = reduceMessage(
+      reduceMessage(
+        resetTaskForHistoryReplay(
+          {
+            ...confirmed,
+            messages: [
+              ...confirmed.messages,
+              pending("local-1", "Saved pending send", 4),
+            ],
+          },
+          2,
+        ),
+        { ...retained, is_replay: true },
+        0,
+      ),
+      { ...removed, is_replay: true },
+      1,
+    );
+    expect(expanded.messages[0]?.nonce).toBe("local-1");
+    const live = {
+      ...expanded,
+      historyLoaded: true,
+      replacementEvents: new Map([[1, removed]]),
+      messages: [
+        ...expanded.messages,
+        pending("local-2", "Retained prompt", 3),
+      ],
+    };
+    const reloading = resetTaskForReload(
+      live,
+      snapshotUserDrafts(live, { reason: "undo", undo_anchor: "undo-here" }),
+      true,
+    );
+    const replayed = reduceMessage(
+      reduceMessage(
+        resetTaskForHistoryReplay(reloading, 2),
+        { ...retained, is_replay: true },
+        0,
+      ),
+      { ...saved, is_replay: true },
+      1,
+    );
+    expect(reconcileInputDraft(replayed)).toBe(
+      "Existing draft\n\nRemoved prompt\n\nRetained prompt",
+    );
+  },
+);
+
+it("restores only the submitted Claude prompt from an anchored undo suffix", () => {
+  const prompt = "Review the changes";
+  const user = (id: string, text: string) => ({
+    type: "item/started" as const,
+    item_type: "user_message" as const,
+    item_id: id,
+    uuid: id,
+    content: [{ type: "text" as const, text }],
+    is_replay: true,
+  });
+  const submitted = {
+    ...user("submitted", prompt),
+    history_boundary: { kind: "user" as const, anchor: "undo-here" },
+  };
+  const suffix = [
+    submitted,
+    {
+      ...user(
+        "retry",
+        "The previous response failed to produce a valid tool call. Please retry the tool call now.",
+      ),
+      is_synthetic: true,
+    },
+    { ...user("meta", "Claude metadata"), is_meta: true },
+    { ...user("summary", "Summary"), isCompactSummary: true },
+  ];
+  const task: TaskState = {
+    ...makeTaskState(1, true, true),
+    driver: "claude",
+    historyLoaded: true,
+  };
+  const live = suffix.reduce(
+    (state, event, seq) => reduceMessage(state, event, seq),
+    task,
+  );
+  live.replacementEvents.set(0, submitted);
+
+  const reloading = resetTaskForReload(
+    live,
+    snapshotUserDrafts(live, { reason: "undo", undo_anchor: "undo-here" }),
+  );
+  expect(reconcileInputDraft(resetTaskForHistoryReplay(reloading, 0))).toBe(
+    prompt,
+  );
+});
+
+it.each(["claude", "codex"] as const)(
+  "recovers a lost repeat and matches a saved repeat for %s",
+  (driver) => {
+    const text = "repeat";
+    const echo = (identity: string) =>
+      asEvent({
+        type: "item/started",
+        item_type: "user_message",
+        item_id: identity,
+        ...(driver === "claude" ? { uuid: identity } : {}),
+        ...(driver === "codex" ? { correlation_id: identity } : {}),
+        content: [{ type: "text", text }],
+        is_replay: true,
+      });
+    const initial = { ...makeTaskState(1, true, true), driver };
+    const confirmed = reduceMessage(initial, echo("earlier"));
+    const preReloadDrafts = snapshotUserDrafts({
+      ...confirmed,
+      messages: [
+        ...confirmed.messages,
+        {
+          id: "local",
+          type: "user",
+          content: [{ type: "text", text }],
+          nonce: "later",
+          ...(driver === "codex" ? { correlationId: "later" } : {}),
+          ackState: 3,
+          pending: true,
+        },
+      ],
+    });
+    expect(reconcileInputDraft({ ...confirmed, preReloadDrafts })).toBe(text);
+    expect(
+      reconcileInputDraft({
+        ...reduceMessage(confirmed, echo("later")),
+        preReloadDrafts,
+      }),
+    ).toBeUndefined();
+  },
+);
+
+it("restores a legacy Claude undo suffix without matching replay identities", () => {
+  const prior: DisplayMessage = {
+    id: "prior",
+    type: "user",
+    seq: 1,
+    content: [{ type: "text", text: "repeat" }],
+  };
+  const removed: DisplayMessage = { ...prior, id: "removed", seq: 2 };
+  const task: TaskState = {
+    ...makeTaskState(1, true, true),
+    driver: "claude",
+    historyLoaded: true,
+    messages: [
+      prior,
+      removed,
+      { ...removed, id: "pending", nonce: "pending", pending: true },
+    ],
+    inputDraft: "existing",
+  };
+  task.replacementEvents.set(
+    2,
+    asEvent({
+      type: "item/started",
+      history_boundary: { kind: "user", anchor: "line:2" },
+    }),
+  );
+  expect(
+    reconcileInputDraft({
+      ...task,
+      messages: [prior],
+      preReloadDrafts: snapshotUserDrafts(task, {
+        reason: "undo",
+        undo_anchor: "line:2",
+      }),
+    }),
+  ).toBe("existing\n\nrepeat\n\nrepeat");
 });

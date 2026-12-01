@@ -329,6 +329,7 @@ ItemStartedEvent userMessageEvent(ThreadItem item, out string[] unrecognized)
 
 	ItemStartedEvent ev;
 	ev.item_id = item.id;
+	ev.correlation_id = item.clientId;
 	ev.item_type = "user_message";
 	foreach (input; userInputs(item))
 		switch (input.type)

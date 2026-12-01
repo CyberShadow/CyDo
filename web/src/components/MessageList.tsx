@@ -1,3 +1,4 @@
+import { historyBoundaryOf } from "../historyBoundary";
 import { Fragment } from "preact";
 import { TaskLink } from "./TaskLink";
 import { partitionTimeline } from "../lib/timeline";
@@ -50,7 +51,7 @@ import closeIcon from "../icons/close.svg?raw";
 interface Props {
   taskTid: number;
   messages: DisplayMessage[];
-  replacementEvents: Map<number, import("../protocol").AgnosticEvent>;
+  replacementEvents: Map<number, AgnosticEvent>;
   historyOperations?: import("../protocol").HistoryOperations | null;
   blocks: Map<string, Block>;
   isProcessing: boolean;
@@ -1037,33 +1038,6 @@ function makeOutboxPlaceholder(entry: OutboxEntry): DisplayMessage {
     ackState: 4 as const,
     nonce: entry.nonce,
   };
-}
-
-interface MessageHistoryBoundary {
-  anchor: string;
-  kind: "user" | "provisional_user" | "agent_turn";
-  checkpoint_uuid?: string;
-}
-
-/** The history boundary a message carries, when exactly one of its events
- *  has one. */
-function historyBoundaryOf(
-  msg: DisplayMessage,
-  replacementEvents: Map<number, AgnosticEvent>,
-): MessageHistoryBoundary | undefined {
-  const seqs =
-    msg.seq == null ? [] : Array.isArray(msg.seq) ? msg.seq : [msg.seq];
-  const boundaries = seqs
-    .map((seq) => replacementEvents.get(seq))
-    .filter(
-      (event) =>
-        (event?.type === "item/started" || event?.type === "turn/stop") &&
-        event.history_boundary,
-    );
-  return boundaries.length === 1
-    ? (boundaries[0] as { history_boundary: MessageHistoryBoundary })
-        .history_boundary
-    : undefined;
 }
 
 export function MessageList({

@@ -5,7 +5,7 @@ import {
   reduceTaskEvent,
   requestHistoryReply,
 } from "../taskFrames";
-import { makeTaskState, type Block } from "../types";
+import { makeTaskState, type Block, type TaskState } from "../types";
 import type { HarnessClient } from "./client";
 import { closeSnapshots } from "./snapshot";
 import { follow, messageListView, taskView, welcomeView } from "./render";
@@ -128,26 +128,44 @@ it("rejects browser operations outside the render probe surface", () => {
   expect(() => document.getElementById("task")).toThrow("getElementById");
 });
 
-it("rejects a composer while the InputBox draft recovery effect is pending", async () => {
-  const { client, task } = fixture();
-  const withPrompt = reduceTaskEvent(task, {
-    type: "item/started",
-    item_type: "user_message",
-    item_id: "recovered",
-    content: [{ type: "text", text: "Recovered input" }],
-  });
+function taskAfterExitReload(task: TaskState, pending: boolean): TaskState {
+  const withPrompt = reduceTaskEvent(
+    { ...task, driver: "claude" },
+    {
+      type: "item/started",
+      item_type: "user_message",
+      item_id: "recovered",
+      uuid: "recovered",
+      pending,
+      content: [{ type: "text", text: "Recovered input" }],
+    },
+  );
   const reloading = requestHistoryReply(
-    applyTaskControl(withPrompt, { type: "task_reload", tid: 1 }),
+    applyTaskControl(withPrompt, {
+      type: "task_reload",
+      tid: 1,
+      reason: "exit",
+    }),
   );
   const replaying = applyTaskControl(reloading, {
     type: "task_history_start",
     tid: 1,
     total: 0,
   });
-  const recovered = applyTaskControl(replaying, {
+  return applyTaskControl(replaying, {
     type: "task_history_end",
     tid: 1,
   });
+}
+
+it("does not recover a confirmed prompt when an exited task has empty history", () => {
+  const { task } = fixture();
+  expect(taskAfterExitReload(task, false).inputDraft).toBeUndefined();
+});
+
+it("rejects a composer while the InputBox draft recovery effect is pending", async () => {
+  const { client, task } = fixture();
+  const recovered = taskAfterExitReload(task, true);
   expect(recovered.inputDraft).toBe("Recovered input");
   const withReply = reduceTaskEvent(recovered, {
     type: "item/started",

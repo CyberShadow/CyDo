@@ -115,14 +115,16 @@ export class HarnessClient {
             onUnconfirmedUserMessage: (
               tid,
               event,
-              correlationId,
+              browserNonce,
               nativeUuid,
+              correlationId,
             ) => {
               this.model.applyUnconfirmed(
                 tid,
                 event,
-                correlationId,
+                browserNonce,
                 nativeUuid,
+                correlationId,
               );
             },
             onAgentAck: (tid, nonce) => {

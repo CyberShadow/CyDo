@@ -1625,7 +1625,13 @@ export function useTaskManager(
   // Reduces against the mutable liveStates map (synchronous), fires
   // notifications, then enqueues a Preact state update for rendering.
   const handleUnconfirmedUserMessage = useCallback(
-    (tid: number, msg: AgnosticEvent, nonce?: string, nativeUuid?: string) => {
+    (
+      tid: number,
+      msg: AgnosticEvent,
+      nonce?: string,
+      nativeUuid?: string,
+      correlationId?: string,
+    ) => {
       if (tombstoneTidToEditorRef.current.has(tid)) return;
       const editorId = controlledOwnerByTidRef.current.get(tid)?.editorId;
       const submittingEditorId = nonce
@@ -1657,6 +1663,7 @@ export function useTaskManager(
         msg,
         nonce,
         nativeUuid,
+        correlationId,
       );
       if (updated !== prev) commitTask(uuid, updated);
       executeDraftEffectsRef.current(effects);
@@ -2218,6 +2225,13 @@ export function useTaskManager(
           }
           break;
         }
+        case "cydo/submission_duplicate": {
+          const task = findByTid(msg.tid);
+          if (!task) break;
+          const updated = applyTaskControl(task, msg);
+          if (updated !== task) commitTask(task.uuid, updated);
+          break;
+        }
         case "cydo/submission_rejected": {
           // Only the live submission receipt recovers a draft. History
           // diagnostics are display events and never settle the outbox.
@@ -2608,6 +2622,7 @@ export function useTaskManager(
           msg: AgnosticEvent;
           browserNonce?: string;
           nativeUuid?: string;
+          correlationId?: string;
         }
       | { kind: "agentAck"; tid: number; nonce: string }
       | {
@@ -2676,6 +2691,7 @@ export function useTaskManager(
             item.msg,
             item.browserNonce,
             item.nativeUuid,
+            item.correlationId,
           );
         else if (item.kind === "agentAck")
           handleAgentAck(dirty, item.tid, item.nonce);
@@ -2936,19 +2952,33 @@ export function useTaskManager(
         throw new Error("Replacement event has no history boundary");
       enqueue({ kind: "historyBoundary", tid, msg, seq });
     };
-    conn.onUnconfirmedUserMessage = (tid, msg, browserNonce, nativeUuid) => {
+    conn.onUnconfirmedUserMessage = (
+      tid,
+      msg,
+      browserNonce,
+      nativeUuid,
+      correlationId,
+    ) => {
       // Settle delivery immediately while keeping history replay batched.
       if (browserNonce && isCurrentOpenEpoch(openConnectionEpochRef.current))
         outbox.acceptSend(tid, browserNonce);
-      enqueue({ kind: "unconfirmed", tid, msg, browserNonce, nativeUuid });
+      enqueue({
+        kind: "unconfirmed",
+        tid,
+        msg,
+        browserNonce,
+        nativeUuid,
+        correlationId,
+      });
     };
     conn.onAgentAck = (tid, nonce) => {
       enqueue({ kind: "agentAck", tid, nonce });
     };
     conn.onControlMessage = (msg) => {
       if (msg.type === "cydo/submission_duplicate") {
-        if (isCurrentOpenEpoch(openConnectionEpochRef.current))
-          outbox.acceptSend(msg.tid, msg.browser_nonce);
+        if (!isCurrentOpenEpoch(openConnectionEpochRef.current)) return;
+        outbox.acceptSend(msg.tid, msg.browser_nonce);
+        enqueue({ kind: "control", msg }, true);
         return;
       }
       if (msg.type === "draft_updated") {

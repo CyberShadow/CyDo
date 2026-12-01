@@ -56,14 +56,21 @@ export class TaskModel {
   applyUnconfirmed(
     tid: number,
     event: AgnosticEvent,
-    correlationId?: string,
+    browserNonce?: string,
     nativeUuid?: string,
+    correlationId?: string,
   ) {
     const task = this.tasks.get(tid);
     if (task)
       this.tasks.set(
         tid,
-        reduceUnconfirmedUserMessage(task, event, correlationId, nativeUuid),
+        reduceUnconfirmedUserMessage(
+          task,
+          event,
+          browserNonce,
+          nativeUuid,
+          correlationId,
+        ),
       );
   }
 
@@ -112,6 +119,7 @@ export class TaskModel {
         if (task) this.tasks.set(msg.tid, applyTaskControl(task, msg));
         break;
       }
+      case "cydo/submission_duplicate":
       case "title_update":
       case "task_reload":
       case "task_history_start":
@@ -140,7 +148,6 @@ export class TaskModel {
       case "server_status":
         this.devMode = msg.dev_mode;
         break;
-      case "cydo/submission_duplicate":
       case "focus_hint":
       case "workspaces_list":
       case "scan_status":

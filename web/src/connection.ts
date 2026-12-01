@@ -60,6 +60,7 @@ export class Connection {
         msg: AgnosticEvent,
         browserNonce?: string,
         nativeUuid?: string,
+        correlationId?: string,
       ) => void)
     | null = null;
   onAgentAck: ((tid: number, nonce: string) => void) | null = null;

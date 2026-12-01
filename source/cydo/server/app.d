@@ -91,6 +91,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : Agent;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage;
+import cydo.protocol : TaskReloadMessage, TaskReloadReason;
 import cydo.protocol : AgentAckEnvelope, BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent,
@@ -1053,7 +1054,9 @@ class App
 			unsubscribeTaskHistorySubscribers: (int tid) {
 				clientHub.unsubscribeAll(tid);
 			},
-			emitTaskReload: &emitTaskReload,
+			emitTaskReload: (int tid, TaskReloadReason reason, string undoAnchor) {
+				emitTaskReload(tid, reason, null, undoAnchor);
+			},
 			broadcastTaskCreated: (TaskCreatedMessage message) {
 				import ae.utils.json : toJson;
 				clientHub.broadcast(toJson(message));
@@ -1835,7 +1838,7 @@ class App
 
 	private void sendBrowserSubmissionDuplicate(WebSocketAdapter ws, int tid, string nonce)
 	{
-		auto event = BrowserSubmissionDuplicateEvent(tid: tid, browser_nonce: nonce);
+		auto event = BrowserSubmissionDuplicateEvent(tid: tid, browser_nonce: nonce, correlation_id: nonce);
 		clientHub.sendTo(ws, Data(toJson(event).representation));
 	}
 
@@ -4160,7 +4163,7 @@ class App
 				jsonlTracker.invalidateLineage(entry.tid);
 				resetSubmissionLineage(entry.tid, entry.watermark);
 				if (touched)
-					emitTaskReload(entry.tid, "history_lineage");
+					emitTaskReload(entry.tid, TaskReloadReason.history_lineage);
 			}
 			foreach (tid; removed)
 				clientHub.broadcast(toJson(TaskDeletedMessage("task_deleted", tid)));
@@ -4339,7 +4342,7 @@ class App
 			resetSubmissionLineage(tid, Watermark.unreadable());
 		td.history.load((ulong) => LoadedHistory.init);
 		historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
-		emitTaskReload(tid, "history_unavailable");
+		emitTaskReload(tid, TaskReloadReason.history_unavailable);
 	}
 
 	private HistoryForkDestination prepareHistoryForkDestination(int sourceTid)
@@ -4784,7 +4787,7 @@ class App
 		}
 		else
 			resetSubmissionLineage(tid, Watermark.none());
-		emitTaskReload(tid, "history_lineage");
+		emitTaskReload(tid, TaskReloadReason.history_lineage);
 		jsonlTracker.startJsonlWatch(tid);
 	}
 
@@ -5170,16 +5173,17 @@ class App
 	/// and must call request_history to subscribe to the new replayed lineage.
 	private void emitTaskReload(int tid)
 	{
-		emitTaskReload(tid, "", null);
+		emitTaskReload(tid, TaskReloadReason.exit);
 	}
 
-	private void emitTaskReload(int tid, string reason)
+	private void emitTaskReload(int tid, TaskReloadReason reason,
+		string excludedUserUuid = null)
 	{
-		emitTaskReload(tid, reason, null);
+		emitTaskReload(tid, reason, excludedUserUuid, null);
 	}
 
-	private void emitTaskReload(int tid, string reason,
-		string excludedUserUuid)
+	private void emitTaskReload(int tid, TaskReloadReason reason,
+		string excludedUserUuid, string undoAnchor)
 	{
 		import ae.utils.json : toJson;
 
@@ -5190,7 +5194,7 @@ class App
 		clientHub.unsubscribeAll(tid);
 		derivedTextJobs.invalidateSuggestions(tid);
 		clientHub.broadcast(toJson(TaskReloadMessage("task_reload", tid, reason,
-			excludedUserUuid)));
+			excludedUserUuid, undoAnchor)));
 	}
 
 	private string makeTaskDiagnosticEventJson(string subject, string body)
@@ -12967,7 +12971,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		if (scenario == "healthy send")
 		{
 			task.history.reset(Watermark.none());
-			fixture.app.emitTaskReload(createdTid, "edit");
+			fixture.app.emitTaskReload(createdTid, TaskReloadReason.edit);
 			submit();
 			drainNextTicks();
 			assert(latestSession is old && old.sendCalls == 2,
@@ -13509,7 +13513,7 @@ unittest
 		assert(td.history.length == 1);
 
 		auto generation = td.history.generation;
-		fixture.app.emitTaskReload(tid, "continuation");
+		fixture.app.emitTaskReload(tid, TaskReloadReason.continuation);
 		assert(td.history.generation == generation);
 		write(path, prompt ~ "\n" ~ mirrored ~ "\n" ~ unmirrored ~ "\n");
 		fixture.app.jsonlTracker.finalReconcileJsonlIfPresent(tid);
@@ -13674,7 +13678,7 @@ unittest
 	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
 	write(path, unread ~ "\n");
 	fixture.app.jsonlTracker.ingestMirrorRows(tid, [unread]);
-	fixture.app.emitTaskReload(tid, "continuation");
+	fixture.app.emitTaskReload(tid, TaskReloadReason.continuation);
 	fixture.app.jsonlTracker.finalReconcileJsonlIfPresent(tid);
 	write(path, unread ~ "\n" ~ prior ~ "\n" ~ child ~ "\n");
 	fixture.app.jsonlTracker.ingestMirrorRows(tid, [prior, child]);
@@ -15013,7 +15017,7 @@ unittest
 			taskSystemPromptForMessage: &app.taskSystemPromptForMessage,
 			taskDir: (const TaskData* td) => app.taskPathResolver.taskDir(td),
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
-			emitTaskReload: (int id, string reason, string excludedUuid) { assert(false, "Invalid continuation reached submission"); },
+			emitTaskReload: (int id, TaskReloadReason reason, string excludedUuid) { assert(false, "Invalid continuation reached submission"); },
 		));
 		app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
 		auto refusal = workflow.handleSwitchMode(tid.to!string, "review");
@@ -19027,7 +19031,7 @@ unittest
 			taskTypesForProject: (string path) => types,
 			entryPointsForProject: (string path) => cast(UserEntryPointDef[]) null,
 			persistTaskType: (int taskId, string type) {},
-			emitTaskReload: (int taskId, string reason, string excludedUserUuid) {},
+			emitTaskReload: (int taskId, TaskReloadReason reason, string excludedUserUuid) {},
 			promptSearchPath: (string path) => cast(string[]) null,
 			taskDir: (const TaskData* task) => "",
 			taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* type, Nullable!string source) => "",

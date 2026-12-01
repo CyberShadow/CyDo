@@ -10,6 +10,7 @@ import type {
   AskUserQuestionItem,
   ModelUsageInfo,
   ItemDenier,
+  ItemStartedEvent,
   ItemPermissionStage,
   TaskDiagnosticEvent,
   AgentNoticeEvent,
@@ -62,6 +63,7 @@ export interface DisplayMessage {
   /** Nonce correlating this message to a send; present on ackState≥3 messages. */
   nonce?: string;
   nativeSubmissionUuid?: string;
+  correlationId?: string;
   mergedUuids?: string[];
   pending?: boolean;
   /** Agent echoed this message on receipt (submitted to the harness), but no
@@ -84,6 +86,7 @@ export interface DisplayMessage {
   /** The agent withdrew this response (turn/retracted); kept on display. */
   retracted?: boolean;
   isSynthetic?: boolean;
+  localCommandRecovery?: ItemStartedEvent["local_command_recovery"];
   isMeta?: boolean;
   /** Agent-reported kinds of a meta message, shown as badges. */
   metaKinds?: string[];
@@ -160,6 +163,7 @@ export interface DisplayMessage {
 export interface PreReloadDraft {
   text: string;
   identities: string[];
+  removedByUndo?: true;
 }
 
 export type ToolResultContent =

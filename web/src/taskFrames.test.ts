@@ -275,13 +275,18 @@ it("resets the transcript on reload and restores omitted prompts after the final
   const previous = reduceTaskEvent(
     {
       ...makeTaskState(tid),
+      driver: "claude",
       alive: true,
       isProcessing: true,
       historyLoaded: true,
     },
-    userEvent,
+    { ...userEvent, pending: true, uuid: "pending-identity" },
   );
-  const reload = applyTaskControl(previous, { type: "task_reload", tid });
+  const reload = applyTaskControl(previous, {
+    type: "task_reload",
+    tid,
+    reason: "exit",
+  });
   expect(reload).toMatchObject({
     alive: false,
     isProcessing: false,
@@ -356,6 +361,15 @@ it("keeps the processing status when history finishes during a turn", () => {
   expect(
     applyTaskControl(task, { type: "task_history_end", tid }),
   ).toMatchObject({ sessionStatus: "compacting", turnWorking: true });
+});
+
+it("displays only the echo after an identity-less receipt", () => {
+  const task = makeTaskState(tid);
+  const acknowledged = reduceUnconfirmedUserMessage(task, userEvent);
+  expect(acknowledged).toBe(task);
+  const echoed = reduceTaskEvent(acknowledged, userEvent);
+  expect(echoed.messages).toHaveLength(1);
+  expect(echoed.messages[0]?.rawSource).toEqual(userEvent);
 });
 
 it("inserts an unconfirmed user message once and acknowledges it by nonce", () => {

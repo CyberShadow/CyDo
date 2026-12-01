@@ -19,7 +19,7 @@ import ae.utils.json : JSONExtras, JSONFragment, JSONName, JSONOptional, JSONPar
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.time.types : AbsTime;
 
-import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
+import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, ClaudeHistoryUser;
 import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, FileRevertPreview, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
 	RewindResult, SessionConfig, SessionMeta;
@@ -581,7 +581,6 @@ class ClaudeCodeAgent : Agent
 	/// assistant; same-ID root assistant rows extend it.
 	package(cydo) enum HistoryRowKind { inside, assistant, prompt, enqueue, end, detachedSidechain, attachment }
 
-	import cydo.agent.drivers.claude_history_user : ClaudeHistoryUser;
 
 	package(cydo) struct HistoryRow
 	{
@@ -3761,6 +3760,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			ev.uuid               = uuid;
 			ev.parent_tool_use_id = raw.parent_tool_use_id;
 			ev.is_sidechain       = raw.isSidechain;
+			ev.local_command_recovery = ClaudeHistoryUser.localCommandKind(ev.content, raw.origin,
+				ev.is_synthetic || ev.is_meta || ev.isCompactSummary);
 			emitEvent(TranslatedEvent(toJson(ev), rawLine));
 		}
 		else if (contentJson[0] == '[')
@@ -3840,6 +3841,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				ev.uuid               = uuid;
 				ev.parent_tool_use_id = raw.parent_tool_use_id;
 				ev.is_sidechain       = raw.isSidechain;
+				ev.local_command_recovery = ClaudeHistoryUser.localCommandKind(ev.content, raw.origin,
+					ev.is_synthetic || ev.is_meta || ev.isCompactSummary);
 				emitEvent(TranslatedEvent(toJson(ev), rawLine));
 			}
 		}
@@ -6413,6 +6416,8 @@ private TranslatedEvent[] normalizeUserHistory(string rawLine, const ref ClaudeC
 		ev.uuid               = row.uuid;
 		ev.parent_tool_use_id = row.user.parent_tool_use_id;
 		ev.is_sidechain       = row.user.isSidechain;
+		ev.local_command_recovery = ClaudeHistoryUser.localCommandKind(ev.content, row.user.origin,
+			ev.is_synthetic || ev.is_meta || ev.isCompactSummary);
 		events ~= TranslatedEvent(toJson(ev), rawLine);
 	}
 

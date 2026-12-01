@@ -10,7 +10,11 @@ import { deriveBandStatus } from "./components/StatusBand";
 import { reduceTaskEvent } from "./taskFrames";
 import { toolInputView } from "./components/ToolCall";
 import { applyPatchCompetingAliases } from "./test-support/toolInputFixtures";
-import type { AgnosticEvent, AgentContextEvent } from "./protocol";
+import type {
+  AgnosticEvent,
+  AgentContextEvent,
+  ItemStartedEvent,
+} from "./protocol";
 import bashEditDiff from "./testFixtures/claude-bash-edit-diff.json";
 
 function asEvent(event: object): Parameters<typeof reduceMessage>[1] {
@@ -860,14 +864,17 @@ describe("live user echo reconciliation", () => {
     expect(userMessages(state)[0]?.echoPending).toBeUndefined();
   }
 
-  function expectCanonicalReplayUser(state: TaskState) {
+  function expectCanonicalReplayUser(
+    state: TaskState,
+    event: ItemStartedEvent = replayUserEvent,
+  ) {
     expect(userMessages(state)).toEqual([
       expect.objectContaining({
         id: "opt-user",
         content: [{ type: "text", text: prompt }],
         uuid: nativeUuid,
         seq: replaySeq,
-        rawSource: replayUserEvent,
+        rawSource: event,
       }),
     ]);
   }
@@ -876,18 +883,31 @@ describe("live user echo reconciliation", () => {
     let state: TaskState = makeUnconfirmedState();
     expectPendingUser(state);
 
-    state = reduceMessage(state, replayUserEvent, replaySeq);
+    state = reduceMessage(
+      state,
+      { ...replayUserEvent, browser_nonce: correlationId },
+      replaySeq,
+    );
     expectPendingUser(state);
     expect(userMessages(state)[0]).toMatchObject({ echoPending: true });
-    expectCanonicalReplayUser(state);
+    expectCanonicalReplayUser(state, {
+      ...replayUserEvent,
+      browser_nonce: correlationId,
+    });
 
     state = reduceMessage(state, consumedEvent);
     expectConfirmedUser(state);
-    expectCanonicalReplayUser(state);
+    expectCanonicalReplayUser(state, {
+      ...replayUserEvent,
+      browser_nonce: correlationId,
+    });
 
     state = reduceMessage(state, firstAssistantItem, replaySeq + 1);
     expectConfirmedUser(state);
-    expectCanonicalReplayUser(state);
+    expectCanonicalReplayUser(state, {
+      ...replayUserEvent,
+      browser_nonce: correlationId,
+    });
   });
 
   it("keeps an early confirmation when its replayed user message arrives later", () => {
@@ -915,7 +935,7 @@ describe("live user echo reconciliation", () => {
     const state = makeUnconfirmedState();
     const echoed = reduceMessage(
       state,
-      { ...replayUserEvent, pending: true },
+      { ...replayUserEvent, pending: true, browser_nonce: correlationId },
       replaySeq,
     );
     expect(echoed.messages).toHaveLength(1);
@@ -999,40 +1019,19 @@ describe("live user echo reconciliation", () => {
     expect(echoed.messages[0]).toBe(state.messages[0]);
   });
 
-  it.each([
-    { scenario: "one removed row", otherContent: undefined, id: "opt-user" },
-    {
-      scenario: "multiple removed rows",
-      otherContent: "other",
-      id: "user-echo-2",
-    },
-  ])(
-    "uses $id in the nonce-less fallback with $scenario",
-    ({ otherContent, id }) => {
-      const state = makeUnconfirmedState();
-      const first = { ...state.messages[0]!, nonce: undefined };
-      const messages = [first];
-      if (otherContent !== undefined) {
-        messages.push({
-          ...first,
-          id: "opt-other",
-          content: [{ type: "text", text: otherContent }],
-        });
-      }
-      const content = [{ type: "text" as const, text: "different content" }];
-      const echoed = reduceMessage(
-        { ...state, messages },
-        { ...replayUserEvent, is_replay: false, content },
-        replaySeq,
-      );
-      expect(echoed.messages).toHaveLength(1);
-      expect(echoed.messages[0]).toMatchObject({
-        id,
-        uuid: nativeUuid,
-        content,
-      });
-    },
-  );
+  it("keeps an unrelated nonce-less provisional row", () => {
+    const state = makeUnconfirmedState();
+    const held = { ...state.messages[0]!, nonce: undefined };
+    const echoed = reduceMessage(
+      { ...state, messages: [held] },
+      replayUserEvent,
+      replaySeq,
+    );
+    expect(echoed.messages).toEqual([
+      held,
+      expect.objectContaining({ uuid: nativeUuid }),
+    ]);
+  });
 
   it("ends provisional identity after a steering confirmation without a replay", () => {
     let state: TaskState = makeUnconfirmedState();
@@ -1074,6 +1073,7 @@ describe("live user echo reconciliation", () => {
       content: [{ type: "text" as const, text: prompt }],
       is_replay: true,
       uuid: secondUuid,
+      browser_nonce: secondNonce,
     };
 
     let state: TaskState = {
@@ -1179,7 +1179,7 @@ describe("live user echo reconciliation", () => {
     expect(afterAck.messages[0]).not.toHaveProperty("ackState");
   });
 
-  it("replaces a nonce-less pending placeholder before boundary reconciliation", () => {
+  it("replaces an identified pending placeholder before boundary reconciliation", () => {
     const state = {
       ...makeState(),
       messages: [
@@ -1197,6 +1197,7 @@ describe("live user echo reconciliation", () => {
       type: "item/started" as const,
       item_type: "user_message",
       item_id: "user-item",
+      browser_nonce: "local-nonce",
       content: [{ type: "text" as const, text: "live-three" }],
     };
     const echoed = reduceMessage(state, echo, 12);
@@ -1225,6 +1226,7 @@ describe("live user echo reconciliation", () => {
           content: [{ type: "text" as const, text: "firstsecond" }],
           ackState: 3 as const,
           pending: true,
+          nonce: "multipart-nonce",
         },
       ],
     };
@@ -1237,6 +1239,7 @@ describe("live user echo reconciliation", () => {
       type: "item/started",
       item_type: "user_message",
       item_id: "native-user",
+      browser_nonce: "multipart-nonce",
       content,
     });
 

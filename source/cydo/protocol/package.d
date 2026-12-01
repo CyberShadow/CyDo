@@ -245,7 +245,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 6;
+enum protocolRevision = 7;
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }
 
@@ -407,6 +407,37 @@ struct GitCommitSubject
 struct GitCommitSubjects
 {
 	GitCommitSubject[] results;
+}
+
+
+enum TaskReloadReason : string
+{
+	exit = "exit",
+	edit = "edit",
+	continuation = "continuation",
+	history_lineage = "history_lineage",
+	history_unavailable = "history_unavailable",
+	undo = "undo",
+}
+
+struct TaskReloadMessage
+{
+	string type = "task_reload";
+	int tid;
+	TaskReloadReason reason;
+	@JSONOptional string excluded_user_uuid;
+	@JSONOptional string undo_anchor;
+}
+
+unittest
+{
+	import ae.utils.json : toJson;
+	import std.json : parseJSON;
+
+	auto exit = parseJSON(toJson(TaskReloadMessage(tid: 7, reason: TaskReloadReason.exit)));
+	assert(exit["reason"].str == "exit" && "undo_anchor" !in exit.object);
+	auto undo = parseJSON(toJson(TaskReloadMessage(tid: 7, reason: TaskReloadReason.undo, undo_anchor: "u2")));
+	assert(undo["reason"].str == "undo" && undo["undo_anchor"].str == "u2");
 }
 
 struct ServerStatusMessage
@@ -841,6 +872,7 @@ struct BrowserSubmissionDuplicateEvent
 	string type = "cydo/submission_duplicate";
 	int tid;
 	string browser_nonce;
+	string correlation_id;
 }
 
 /// item/started — a new content item begins streaming.
@@ -858,6 +890,18 @@ struct HistoryBoundary
 	@JSONOptional string checkpoint_uuid;
 }
 
+enum LocalCommandRecoveryRole
+{
+	invocation,
+	output,
+}
+
+struct LocalCommandRecovery
+{
+	LocalCommandRecoveryRole role;
+	@JSONOptional string command;
+}
+
 struct ItemStartedEvent
 {
 	string type = "item/started";
@@ -871,6 +915,7 @@ struct ItemStartedEvent
 	@JSONOptional ContentBlock[] content; // structured content blocks (for user messages with images)
 	@JSONOptional bool is_replay;
 	@JSONOptional bool is_synthetic;
+	@JSONOptional LocalCommandRecovery local_command_recovery;
 	@JSONOptional bool is_meta;
 	@JSONOptional string[] meta_kinds;
 	@JSONOptional bool is_steering;

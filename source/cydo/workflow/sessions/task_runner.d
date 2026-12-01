@@ -29,6 +29,7 @@ import cydo.agent.session : AgentSession, EndingCause, SessionEnding, EndMode, A
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
 	checkToolDescriptionViolations;
+import cydo.protocol : TaskReloadReason;
 import cydo.protocol : ContentBlock, ItemDeltaEvent, ItemStartedEvent, ProcessExitEvent,
 	ProcessStderrEvent, TaskOverrides, TranslatedEvent, markdownLiteral, translatedEventAs;
 import cydo.domain.usage.claude_usage : UsageSource;
@@ -6179,7 +6180,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				appendTaskDiagnostic: (int tid, string subject, string body) {},
 				settleFailedOutcome: (int tid, string reason, string fallback) =>
 					runner.settleFailedOutcome(tid, reason, fallback),
-				emitTaskReload: (int tid, string reason, string excludedUuid) {},
+				emitTaskReload: (int tid, TaskReloadReason reason, string excludedUuid) {},
 				persistTaskType: &persistence.setAssignmentTaskType,
 				taskTypesForProject: &catalog.getTaskTypesForProject,
 				entryPointsForProject: &catalog.getEntryPointsForProject,

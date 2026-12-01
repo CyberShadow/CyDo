@@ -82,6 +82,11 @@ export interface HistoryBoundary {
   checkpoint_uuid?: string;
 }
 
+export interface LocalCommandRecovery {
+  role: "invocation" | "output";
+  command?: string;
+}
+
 export interface ItemEnrichmentSpawnedChild {
   spec_index: number;
   child_tid: number;
@@ -100,6 +105,8 @@ export type GitChangeStatus = "added" | "copied" | "deleted" | "modified" | "ren
 export type GitFileDiffKind = "text" | "binary" | "too_large" | "no_content_change";
 
 export type GitReferenceStatus = "resolved" | "ambiguous" | "not_a_commit" | "too_large" | "not_found";
+
+export type TaskReloadReason = "exit" | "edit" | "continuation" | "history_lineage" | "history_unavailable" | "undo";
 
 export interface ServerUsageUi {
   coloring: UsageColoring;
@@ -215,6 +222,14 @@ export interface GitCommitSubject {
 
 export interface GitCommitSubjects {
   results: GitCommitSubject[];
+}
+
+export interface TaskReloadMessage {
+  type: "task_reload";
+  tid: number;
+  reason: TaskReloadReason;
+  excluded_user_uuid?: string;
+  undo_anchor?: string;
 }
 
 export interface RequestHistory {
@@ -541,6 +556,7 @@ export interface BrowserSubmissionDuplicateEvent {
   type: "cydo/submission_duplicate";
   tid: number;
   browser_nonce: string;
+  correlation_id: string;
 }
 
 export interface ItemStartedEvent {
@@ -555,6 +571,7 @@ export interface ItemStartedEvent {
   content?: ContentBlock[];
   is_replay?: boolean;
   is_synthetic?: boolean;
+  local_command_recovery?: LocalCommandRecovery;
   is_meta?: boolean;
   meta_kinds?: string[];
   is_steering?: boolean;
@@ -663,4 +680,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "267c34eb32c1fdf8";
+export const PROTOCOL_FINGERPRINT = "420fc166584e40ef";

@@ -4083,8 +4083,8 @@ unittest
 
 	// Display digests hash the ordered physical line and envelope bytes from
 	// expanded-master.log (413fa4d90), with the compact summary badge added
-	// and manual compaction stdout rendered as command output. Context
-	// expectations are indexed
+	// and manual compaction stdout rendered as command output. The compaction
+	// invocation also carries typed draft recovery metadata. Context expectations are indexed
 	// [event index, physical line, envelope] from replay-c3.log (9a41282fd).
 	checkReplay("native-rewind", nativeRewind, q"JSON
 	[
@@ -4162,7 +4162,7 @@ JSON", "[]",
 		[48,65,{"tid":1,"ts":639312740119100000,"event":{"type":"agent/context","uuid":"5e703d3a-f482-473d-91c4-b018a91d0ff4","category":"prompt_snapshot","kind":"bookkeeping","owner":{"kind":"message","id":"msg_mock_00004"}}}]
 	]
 JSON", "[]",
-		"7144B05B4C18468146679C7395102EE0719694E51D6BFA85E0605B2E5FAB30B2");
+		"2AB6A3CB82C99F74CE217AFD9B2385A1D57FC466D41E49638407495D657D0F18");
 
 	enum prompt = `{"type":"user","uuid":"p","message":{"content":"prompt"}}`;
 	enum attachment = `{"type":"attachment","uuid":"at","parentUuid":"p","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;

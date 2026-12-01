@@ -46,6 +46,7 @@ import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, LaunchedTask, ToolsBackend,
 	ToolCallEnricher, ValidatedTask;
+import cydo.protocol : TaskReloadReason;
 import cydo.protocol : AnswerResult, AskUserQuestionDraftAnswer, BatchResultEnvelope, ContentBlock, CydoItemEnrichedEvent, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, decomposeToolName;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
@@ -124,7 +125,7 @@ struct WorkflowToolsHost
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
 		const(ContentBlock)[] broadcastContent, string cydoMeta,
 		string nonce, void delegate(TaskData*) commit) sendTaskMessage;
-	void delegate(int tid, string reason, string excludedUserUuid) emitTaskReload;
+	void delegate(int tid, TaskReloadReason reason, string excludedUserUuid) emitTaskReload;
 	void delegate(int tid, string subject,
 		string body) appendTaskDiagnostic;
 	void delegate(int tid, string subject,
@@ -266,7 +267,7 @@ unittest
 			tasks[tid].turns.accept(claim);
 			return resolve(SubmissionOutcome());
 		},
-		emitTaskReload: (int tid, string reason, string excludedUserUuid) {},
+		emitTaskReload: (int tid, TaskReloadReason reason, string excludedUserUuid) {},
 		appendTaskDiagnostic: (int tid, string subject, string body) {},
 		taskAlive: (int tid) => false, tasksShareWorkspace: (int aTid, int bTid) => true,
 		taskWorkspaceLabel: (int tid) => "local",
@@ -2705,7 +2706,7 @@ private:
 					infof("Continuation: tid=%d %s → %s reset overrides: %s",
 						id, sourceTaskType, td.taskType, reasons.join(", "));
 				activate();
-				host_.emitTaskReload(id, "continuation", excludedUserUuid);
+				host_.emitTaskReload(id, TaskReloadReason.continuation, excludedUserUuid);
 				submitInitialTaskMessage(id, KnownSystemMessageKind.modeSwitch,
 					renderedContinuationPrompt, modeSwitchMsgSubject, contMeta,
 					(Exception e) { failContinuation(id, "Continuation failed", e.msg, true); },
@@ -2799,7 +2800,7 @@ private:
 				[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
 					TaskStatus.waiting, TaskStatus.failed], TaskStatus.completed,
 				TaskNotificationChange.preserve);
-			host_.emitTaskReload(tid, "continuation", excludedUserUuid);
+			host_.emitTaskReload(tid, TaskReloadReason.continuation, excludedUserUuid);
 		}
 	}
 }
@@ -2950,7 +2951,7 @@ import std.typecons : Nullable;
 			tasks[tid].turns.accept(claim);
 			return resolve(SubmissionOutcome());
 		},
-		emitTaskReload: (int tid, string reason, string excludedUserUuid) {},
+		emitTaskReload: (int tid, TaskReloadReason reason, string excludedUserUuid) {},
 		appendTaskDiagnostic: (int tid, string subject, string body) {},
 		appendAndBroadcastRecoveryDeliveryDiagnostic: (int tid, string subject, string body) {
 			assert(0, "recovery delivery must not fail in this test: " ~ subject ~ ": " ~ body);
@@ -3154,7 +3155,7 @@ version (unittest)
 		string[] recoveryDiagnosticSubjects;
 		string[] recoveryDiagnosticBodies;
 		int reloadTid = -1;
-		string reloadReason;
+		TaskReloadReason reloadReason;
 		string reloadExcludedUserUuid;
 
 		this(string root)
@@ -3303,7 +3304,7 @@ version (unittest)
 					tasks[tid].turns.accept(claim);
 					return resolve(SubmissionOutcome());
 				},
-				emitTaskReload: (int tid, string reason, string excludedUserUuid) {
+				emitTaskReload: (int tid, TaskReloadReason reason, string excludedUserUuid) {
 					reloadTid = tid;
 					reloadReason = reason;
 					reloadExcludedUserUuid = excludedUserUuid;

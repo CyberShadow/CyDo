@@ -1,3 +1,5 @@
+import type { TaskReloadMessage } from "./protocol";
+import { historyBoundaryOf } from "./historyBoundary";
 import type { DisplayMessage, PreReloadDraft, TaskState } from "./types";
 import {
   canonicalUserTextFromDisplayMessage,
@@ -8,7 +10,11 @@ function isRecoverableUserInput(message: DisplayMessage): boolean {
   return (
     message.type === "user" &&
     message.parentToolUseId == null &&
-    !message.isSidechain
+    !message.isSidechain &&
+    !message.isSynthetic &&
+    !message.isMeta &&
+    message.localCommandRecovery?.role !== "output" &&
+    !message.isCompactSummary
   );
 }
 
@@ -28,81 +34,138 @@ export function excludeReloadDraftUuid(
   return remaining.length > 0 ? remaining : undefined;
 }
 
+export function mergeReloadDrafts(
+  carried: PreReloadDraft[] | undefined,
+  fresh: PreReloadDraft[] | undefined,
+): PreReloadDraft[] | undefined {
+  if (!carried || !fresh) return carried ?? fresh;
+
+  const drafts = new Map<number, PreReloadDraft>();
+  const byIdentity = new Map<string, number>();
+  for (const [index, draft] of [...carried, ...fresh].entries()) {
+    const matches = new Set<number>();
+    for (const identity of draft.identities) {
+      const match = byIdentity.get(identity);
+      if (match !== undefined) matches.add(match);
+    }
+    const position = matches.size ? Math.min(...matches) : index;
+    const identities = new Set(draft.identities);
+    let selected = draft;
+    for (const match of matches) {
+      const previous = drafts.get(match)!;
+      if (previous.removedByUndo && !selected.removedByUndo)
+        selected = previous;
+      for (const identity of previous.identities) identities.add(identity);
+      if (match !== position) drafts.delete(match);
+    }
+    drafts.set(position, { ...selected, identities: [...identities] });
+    for (const identity of identities) byIdentity.set(identity, position);
+  }
+  return [...drafts.values()];
+}
+
+function codexReloadIdentities(message: DisplayMessage): string[] {
+  return message.correlationId ? [`correlation:${message.correlationId}`] : [];
+}
+
 export function snapshotUserDrafts(
   task: TaskState,
-  excludedNativeUuid?: string | null,
+  reload: Pick<
+    TaskReloadMessage,
+    "reason" | "undo_anchor" | "excluded_user_uuid"
+  > = { reason: "exit" },
 ): PreReloadDraft[] | undefined {
-  const drafts = task.messages
-    .filter(
-      (message) =>
-        isRecoverableUserInput(message) && !isOutboxOwnedUserInput(message),
-    )
-    .flatMap((message) => {
-      const identities = submissionIdentities(message);
-      // A confirmed UUID-less Claude transcript item comes from a legacy
-      // row that replay will read again. Local sends must still have identity.
-      if (
-        task.driver === "claude" &&
-        identities.length === 0 &&
-        message.rawSource !== undefined &&
-        message.ackState === undefined &&
-        !message.pending &&
-        !message.isProvisional &&
-        !message.echoPending
-      ) {
-        return [];
-      }
+  if (reload.reason === "edit") return undefined;
+  const anchor = reload.undo_anchor;
+  const anchorIndex = anchor
+    ? task.messages.findIndex(
+        (message) =>
+          historyBoundaryOf(message, task.replacementEvents)?.anchor === anchor,
+      )
+    : -1;
+  if (anchor && anchorIndex < 0 && task.historyLoaded)
+    throw new Error(`Missing undo anchor ${anchor} in full history`);
+
+  const removed: DisplayMessage[] = [];
+  const unconfirmed: DisplayMessage[] = [];
+  for (const [index, message] of task.messages.entries()) {
+    if (!isRecoverableUserInput(message) || isOutboxOwnedUserInput(message))
+      continue;
+    if (anchor && index >= anchorIndex) {
+      removed.push(message);
+    } else if (
+      message.pending ||
+      message.echoPending ||
+      message.isProvisional ||
+      message.ackState !== undefined
+    ) {
+      unconfirmed.push(message);
+    }
+  }
+  const drafts = [
+    ...removed.map(
+      (message): PreReloadDraft => ({
+        text:
+          message.localCommandRecovery?.command ??
+          canonicalUserTextFromDisplayMessage(message),
+        identities: [
+          ...submissionIdentities(message),
+          ...codexReloadIdentities(message),
+        ],
+        removedByUndo: true,
+      }),
+    ),
+    ...unconfirmed.flatMap((message): PreReloadDraft[] => {
+      const identities =
+        task.driver === "claude"
+          ? submissionIdentities(message)
+          : task.driver === "codex"
+            ? codexReloadIdentities(message)
+            : [];
+      // Ordinary reload can recover only sends with a settling identity.
+      if (identities.length === 0) return [];
       return [
         { text: canonicalUserTextFromDisplayMessage(message), identities },
       ];
-    })
-    .filter((draft) => draft.text.length > 0);
+    }),
+  ].filter((draft) => draft.text.length > 0);
   return excludeReloadDraftUuid(
     drafts.length > 0 ? drafts : undefined,
-    excludedNativeUuid,
+    reload.reason === "continuation" ? reload.excluded_user_uuid : undefined,
   );
 }
 
 export function reconcileInputDraft(task: TaskState): string | undefined {
-  if (!task.preReloadDrafts || task.preReloadDrafts.length === 0) {
-    return undefined;
-  }
+  const drafts = task.preReloadDrafts;
+  if (!drafts?.length) return undefined;
 
-  if (task.driver === "claude") {
-    const replayedIdentities = new Set(
-      task.messages
-        .filter(isRecoverableUserInput)
-        .flatMap(submissionIdentities),
-    );
-    const remaining = task.preReloadDrafts.filter((draft) => {
-      if (draft.identities.length === 0) {
-        throw new Error(
-          "Claude reload draft is missing its submission identity",
-        );
+  const replayedIdentities = new Set<string>();
+  if (!drafts.every((draft) => draft.removedByUndo)) {
+    for (const message of task.messages) {
+      if (!isRecoverableUserInput(message) || isOutboxOwnedUserInput(message))
+        continue;
+      if (task.driver === "claude") {
+        for (const identity of submissionIdentities(message))
+          replayedIdentities.add(identity);
+      } else if (task.driver === "codex" && message.correlationId) {
+        for (const identity of codexReloadIdentities(message))
+          replayedIdentities.add(identity);
       }
-      return !draft.identities.some((uuid) => replayedIdentities.has(uuid));
-    });
-    return remaining.length > 0
-      ? remaining.map((draft) => draft.text).join("\n\n")
-      : undefined;
+    }
   }
 
-  // Copilot first exposes identity at echo, and Codex replay omits the client
-  // send ID. Keep recovering those drafts by their text multiplicity.
-  const finalCounts = new Map<string, number>();
-  for (const message of task.messages) {
-    if (!isRecoverableUserInput(message)) continue;
-    const text = canonicalUserTextFromDisplayMessage(message);
-    if (text.length === 0) continue;
-    finalCounts.set(text, (finalCounts.get(text) ?? 0) + 1);
-  }
-  const remaining: string[] = [];
-  for (const draft of task.preReloadDrafts) {
-    const count = finalCounts.get(draft.text) ?? 0;
-    if (count > 0) finalCounts.set(draft.text, count - 1);
-    else remaining.push(draft.text);
-  }
-  return remaining.length > 0 ? remaining.join("\n\n") : undefined;
+  const remaining = drafts.filter((draft) => {
+    if (draft.removedByUndo) return true;
+    if (task.driver === "claude" && draft.identities.length === 0)
+      throw new Error("Claude reload draft is missing its submission identity");
+    return !draft.identities.some((identity) =>
+      replayedIdentities.has(identity),
+    );
+  });
+  if (remaining.length === 0) return undefined;
+  const prompts = remaining.map((draft) => draft.text);
+  if (task.inputDraft) prompts.unshift(task.inputDraft);
+  return prompts.join("\n\n");
 }
 
 type TaskResetLifecycle = Pick<
@@ -122,7 +185,7 @@ function resetTaskTimeline(
 ): TaskState {
   return {
     ...task,
-    messages: [],
+    messages: task.messages.filter(isOutboxOwnedUserInput),
     pendingContext: new Map(),
     nextContextOrder: 0,
     streamingMessageCount: 0,
@@ -132,7 +195,7 @@ function resetTaskTimeline(
     compactOutputChars: null,
     turnWorking: false,
     totalCost: undefined,
-    msgIdCounter: 0,
+    msgIdCounter: task.msgIdCounter,
     historyLoaded: false,
     historyTotal: undefined,
     historyReceived: undefined,
@@ -163,8 +226,6 @@ export function resetTaskForHistoryReplay(
   task: TaskState,
   total: number,
 ): TaskState {
-  const pendingUserMessages = task.messages.filter(isOutboxOwnedUserInput);
-
   const reset = resetTaskTimeline(task, {
     alive: task.alive,
     isProcessing: task.isProcessing,
@@ -177,8 +238,6 @@ export function resetTaskForHistoryReplay(
 
   return {
     ...reset,
-    messages: pendingUserMessages,
-    msgIdCounter: Math.max(reset.msgIdCounter, task.msgIdCounter),
     historyTotal: total,
     historyReceived: 0,
     pendingHistoryReplies: task.pendingHistoryReplies,
@@ -198,7 +257,10 @@ export function resetTaskForHistoryReplay(
 export function resetTaskForReload(
   task: TaskState,
   preReloadDrafts: PreReloadDraft[] | undefined,
+  anchoredUndo = false,
 ): TaskState {
+  // An undo arriving before an exit replay can lose the suffix cleared here.
+  // Recovery in that order is deferred to the server-side submission ledger.
   return {
     ...resetTaskTimeline(task, {
       alive: false,
@@ -209,6 +271,10 @@ export function resetTaskForReload(
       needsAttention: false,
       hasPendingQuestion: false,
     }),
+    inputDraft:
+      anchoredUndo || task.preReloadDrafts?.length
+        ? task.inputDraft
+        : undefined,
     preReloadDrafts,
   };
 }

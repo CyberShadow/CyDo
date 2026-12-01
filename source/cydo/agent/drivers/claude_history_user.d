@@ -4,8 +4,9 @@ module cydo.agent.drivers.claude_history_user;
 import std.typecons : Nullable;
 
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
+import cydo.protocol : ContentBlock, LocalCommandRecovery, LocalCommandRecoveryRole;
 
-package(cydo) enum ClaudeScalarUserKind { prompt, localCommandRecord, commandOutput }
+package(cydo) enum ClaudeScalarUserKind { prompt, localCommandRecord, commandOutput, commandInvocation }
 
 package(cydo) ClaudeScalarUserKind classifyClaudeScalarUser(string text, bool isMeta, bool hasOrigin)
 {
@@ -24,6 +25,8 @@ package(cydo) ClaudeScalarUserKind classifyClaudeScalarUser(string text, bool is
 		return ClaudeScalarUserKind.localCommandRecord;
 	if (isScalarCommandOutput(text))
 		return ClaudeScalarUserKind.commandOutput;
+	if (legacyCommandInvocation(text).length)
+		return ClaudeScalarUserKind.commandInvocation;
 	return ClaudeScalarUserKind.prompt;
 }
 
@@ -31,6 +34,25 @@ private bool isScalarCommandOutput(string text)
 {
 	import std.regex : ctRegex, matchFirst;
 	return !text.matchFirst(ctRegex!`^<local-command-(stdout|stderr)>(?:(?!</?local-command-(?:stdout|stderr)>)[\s\S])*</local-command-\1>$`).empty;
+}
+
+private string legacyCommandInvocation(string text)
+{
+	import std.algorithm : startsWith;
+	import std.regex : ctRegex, matchFirst;
+	import std.string : strip;
+
+	text = text.strip();
+	if (!text.startsWith("<command-name>"))
+		return null;
+	enum invocation = ctRegex!(r"^<command-name>(/[^<>\s]+)</command-name>\s*"
+		~ r"<command-message>[^<>]*</command-message>\s*"
+		~ r"<command-args>([\s\S]*)</command-args>$");
+	auto command = text.matchFirst(invocation);
+	if (command.empty)
+		return null;
+	auto args = command[2].strip();
+	return args.length ? command[1] ~ " " ~ args : command[1];
 }
 
 @JSONPartial struct ClaudeHistoryUser
@@ -219,6 +241,24 @@ private bool isScalarCommandOutput(string text)
 		bool hasImage;
 	}
 
+	static LocalCommandRecovery localCommandKind(const ContentBlock[] blocks,
+		JSONFragment origin, bool generated)
+	{
+		if (generated || blocks.length != 1 || blocks[0].type != "text")
+			return LocalCommandRecovery.init;
+		auto text = blocks[0].text;
+		final switch (classifyClaudeScalarUser(text, false, origin.json.length != 0))
+		{
+			case ClaudeScalarUserKind.prompt:
+				return LocalCommandRecovery.init;
+			case ClaudeScalarUserKind.commandInvocation:
+				return LocalCommandRecovery(LocalCommandRecoveryRole.invocation, legacyCommandInvocation(text));
+			case ClaudeScalarUserKind.localCommandRecord:
+			case ClaudeScalarUserKind.commandOutput:
+				return LocalCommandRecovery(LocalCommandRecoveryRole.output);
+		}
+	}
+
 	bool canEchoQueue(const Item[] items, bool scalar, out QueueEcho echo) const
 	{
 		import std.algorithm : any, endsWith, filter, map, startsWith;
@@ -235,8 +275,12 @@ private bool isScalarCommandOutput(string text)
 		echo.hasText = texts.any!(block => block.length > 0);
 		auto text = echo.text = texts.join("\n");
 
-		if (scalar && classifyClaudeScalarUser(text, isMeta, origin.json.length != 0) != ClaudeScalarUserKind.prompt)
-			return false;
+		if (scalar)
+		{
+			auto kind = classifyClaudeScalarUser(text, isMeta, origin.json.length != 0);
+			if (kind == ClaudeScalarUserKind.localCommandRecord || kind == ClaudeScalarUserKind.commandOutput)
+				return false;
+		}
 		// Retain the queue rule for older arrays containing wrapped output.
 		if (!scalar && !origin.json.length && ((text.startsWith("<local-command-stdout>") && text.endsWith("</local-command-stdout>"))
 			|| (text.startsWith("<local-command-stderr>") && text.endsWith("</local-command-stderr>"))))

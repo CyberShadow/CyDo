@@ -501,6 +501,7 @@ describe("Connection client behavior", () => {
         event,
         browserNonce,
         nativeUuid,
+        correlationId,
       );
     },
   );
@@ -822,6 +823,7 @@ describe("Connection client behavior", () => {
       type: "cydo/submission_duplicate",
       tid: 17,
       browser_nonce: "browser-nonce",
+      correlation_id: "submission-correlation",
     };
     socket.emitMessage(JSON.stringify(receipt));
 

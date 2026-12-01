@@ -26,6 +26,8 @@ template tsTypeName(T)
 		enum tsTypeName = "unknown";
 	else static if (is(T == HistoryBoundaryKind))
 		enum tsTypeName = `"user" | "provisional_user" | "agent_turn"`;
+	else static if (is(T == LocalCommandRecoveryRole))
+		enum tsTypeName = `"invocation" | "output"`;
 	else static if (is(T == JSONExtras))
 		enum tsTypeName = "__jsonextras__";
 	else static if (is(T == enum))
@@ -182,8 +184,8 @@ private template isDependencyStruct(T)
 
 private template isDependencyEnum(T)
 {
-	// HistoryBoundaryKind already has an inline wire type in tsTypeName.
-	enum isDependencyEnum = !is(T == HistoryBoundaryKind)
+	// These enums have inline wire types in tsTypeName.
+	enum isDependencyEnum = !is(T == HistoryBoundaryKind) && !is(T == LocalCommandRecoveryRole)
 		&& dependencyFilter!EmittedStructs.matches!T;
 }
 
@@ -268,12 +270,12 @@ string generateAll() pure
 		out_ ~= generateStruct!S() ~ "\n";
 
 	static foreach (E; AliasSeq!(UsageColoring, SidebarOrder, SidebarSort, DirectoryEntryKind,
-		GitChangeStatus, GitFileDiffKind, GitReferenceStatus))
+		GitChangeStatus, GitFileDiffKind, GitReferenceStatus, TaskReloadReason))
 		out_ ~= generateEnum!E() ~ "\n";
 	static foreach (S; AliasSeq!(ServerUsageUi, ServerSidebarUi, ServerUi,
 		HeicConversionStatus, ServerStatusMessage, DirectoryEntry, DirectoryListing,
 		GitPerson, GitChangedFile, GitMessageReference, GitCommitView, GitDiffHunk, GitFileDiff,
-		GitCommitReference, GitCommitSubjectsRequest, GitCommitSubject, GitCommitSubjects))
+		GitCommitReference, GitCommitSubjectsRequest, GitCommitSubject, GitCommitSubjects, TaskReloadMessage))
 		out_ ~= generateStruct!S() ~ "\n";
 
 	out_ ~= generateStruct!RequestHistory() ~ "\n";

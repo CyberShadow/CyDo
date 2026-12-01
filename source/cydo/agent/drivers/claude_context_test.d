@@ -830,7 +830,10 @@ unittest
 				if (type == "session/compacted" || type == "agent/command_output" ||
 					(type == "agent/notice" && subject[0] == "informational"))
 					body.object.remove("uuid");
-				// The compact-summary badge is the only new display field.
+				// Recovery metadata does not change the displayed event.
+				if (type == "item/started")
+					body.object.remove("local_command_recovery");
+				// Exclude the compact-summary badge from the base projection.
 				if (type == "item/started" && subject[0] == "summary")
 					if (auto badge = "isCompactSummary" in body.object)
 					{

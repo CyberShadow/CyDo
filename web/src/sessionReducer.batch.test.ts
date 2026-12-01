@@ -316,6 +316,7 @@ it("promotes every replayed pending user message on assistant output", () => {
           item_type: "user_message",
           item_id: "cc-user-msg",
           uuid: `replayed-${message.id}`,
+          browser_nonce: message.nonce,
           content: [{ type: "text", text: message.id }],
           is_replay: true,
         },

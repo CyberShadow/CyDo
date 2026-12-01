@@ -4712,7 +4712,7 @@ describe("submission acknowledgement routing", () => {
         kind: "session_ended",
         reason: "Session ended before the message was delivered",
       } as const;
-      const reload = { type: "task_reload", tid } as const;
+      const reload = { type: "task_reload", tid, reason: "exit" } as const;
       await act(() => {
         connection.onControlMessage?.(reloadFirst ? reload : receipt);
         connection.onControlMessage?.(reloadFirst ? receipt : reload);
@@ -4798,7 +4798,11 @@ describe("submission acknowledgement routing", () => {
         correlation_id: nonce,
       } as const;
       await act(() => {
-        connection.onControlMessage?.({ type: "task_reload", tid });
+        connection.onControlMessage?.({
+          type: "task_reload",
+          tid,
+          reason: "exit",
+        });
         connection.onControlMessage?.(receipt);
         connection.onControlMessage?.(receipt);
         connection.onControlMessage?.({ type: "task_history_end", tid });
@@ -4854,7 +4858,11 @@ describe("submission acknowledgement routing", () => {
       });
       connection.requestHistory.mockClear();
       await act(() =>
-        connection.onControlMessage?.({ type: "task_reload", tid }),
+        connection.onControlMessage?.({
+          type: "task_reload",
+          tid,
+          reason: "exit",
+        }),
       );
       expect(connection.requestHistory.mock.calls).toEqual(
         pending ? [[tid, ""]] : [],
@@ -4977,7 +4985,11 @@ describe("submission acknowledgement routing", () => {
     const entries = [...testState.outboxEntries];
     expect(entries).toHaveLength(1);
     await act(() =>
-      connection.onControlMessage?.({ type: "task_reload", tid }),
+      connection.onControlMessage?.({
+        type: "task_reload",
+        tid,
+        reason: "exit",
+      }),
     );
     expect(testState.outboxEntries).toEqual(entries);
   });
@@ -5040,7 +5052,7 @@ describe("submission acknowledgement routing", () => {
         expect(manager!.getByTid(tid)!.messages).toEqual([]);
         expect(observer.sendMessage).not.toHaveBeenCalled();
 
-        const reload = { type: "task_reload", tid } as const;
+        const reload = { type: "task_reload", tid, reason: "exit" } as const;
         const reason = "Session ended before the message was delivered";
         const receipt = {
           type: "cydo/submission_rejected",
@@ -5152,7 +5164,7 @@ describe("submission acknowledgement routing", () => {
         // The original attempt exits without acceptance. task_reload is broadcast,
         // but session_ended only targets the original, now disconnected, socket.
         await act(() => {
-          peer.onControlMessage?.({ type: "task_reload", tid });
+          peer.onControlMessage?.({ type: "task_reload", tid, reason: "exit" });
           peer.onControlMessage?.({ type: "task_history_end", tid });
         });
         await act(() => {
@@ -5203,7 +5215,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "task_updated",
-        task: activeSnapshot(tid),
+        task: { ...activeSnapshot(tid), driver: "claude" },
       });
       if (outcome === "session ended with older input")
         accept(olderNonce, olderText);
@@ -5215,7 +5227,11 @@ describe("submission acknowledgement routing", () => {
     const reason = "Submission did not reach the agent";
     testState.hidden = false;
     await act(() => {
-      connection.onControlMessage?.({ type: "task_reload", tid });
+      connection.onControlMessage?.({
+        type: "task_reload",
+        tid,
+        reason: "exit",
+      });
       expect(testState.outboxEntries).toEqual([entry]);
       if (outcome === "acceptance") {
         accept(nonce, text);
@@ -5296,7 +5312,11 @@ describe("submission acknowledgement routing", () => {
     const entry = testState.outboxEntries[0]!;
     const { nonce } = entry;
     await act(() => {
-      connection.onControlMessage?.({ type: "task_reload", tid });
+      connection.onControlMessage?.({
+        type: "task_reload",
+        tid,
+        reason: "exit",
+      });
       connection.onControlMessage?.({
         type: "cydo/submission_rejected",
         correlation_id: nonce,
@@ -5376,7 +5396,11 @@ describe("submission acknowledgement routing", () => {
     const entry = testState.outboxEntries[0]!;
     const { nonce } = entry;
     await act(() => {
-      connection.onControlMessage?.({ type: "task_reload", tid });
+      connection.onControlMessage?.({
+        type: "task_reload",
+        tid,
+        reason: "exit",
+      });
       connection.onControlMessage?.({
         type: "cydo/submission_rejected",
         correlation_id: nonce,
@@ -6537,6 +6561,7 @@ describe("submission acknowledgement routing", () => {
       type: "cydo/submission_duplicate",
       tid: pendingSend.tid,
       browser_nonce: pendingSend.nonce,
+      correlation_id: pendingSend.nonce,
     } satisfies ControlMessage;
 
     beforeEach(async () => {
@@ -6566,6 +6591,32 @@ describe("submission acknowledgement routing", () => {
       await renderManager();
 
       expect(connection.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("releases ownership of an optimistic row on a duplicate receipt", async () => {
+      testState.outboxEntries = [];
+      const task = manager!.getByTid(pendingSend.tid)!;
+      await act(() => {
+        manager!.send(task.uuid, "persisted prompt");
+      });
+      const [entry] = testState.outboxEntries;
+      expect(entry).toBeDefined();
+      expect(manager!.getByTid(task.tid!)!.messages).toMatchObject([
+        { nonce: entry!.nonce, ackState: 4 },
+      ]);
+
+      await act(() =>
+        testState.connection!.onControlMessage?.({
+          ...receipt,
+          browser_nonce: entry!.nonce,
+          correlation_id: entry!.nonce,
+        }),
+      );
+
+      expect(testState.outboxEntries).toEqual([]);
+      expect(manager!.getByTid(task.tid!)!.messages).toMatchObject([
+        { nonce: entry!.nonce, ackState: 3 },
+      ]);
     });
 
     it.each([

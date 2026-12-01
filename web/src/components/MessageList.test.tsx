@@ -1654,6 +1654,7 @@ describe("MessageList approval reconciliation", () => {
             content,
             cydoMeta: { label },
             nonce: replay ? undefined : "n1",
+            nativeSubmissionUuid: replay ? "native-approval" : undefined,
             pending: true,
             isProvisional: true,
             ackState: 3,

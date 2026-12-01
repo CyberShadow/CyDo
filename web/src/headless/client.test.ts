@@ -418,7 +418,7 @@ it("balances pending replies after a server-initiated task reload", () => {
   socket.receive({ type: "task_history_end", tid: 1 });
   expect(client.tasks.get(1)?.pendingHistoryReplies).toBe(0);
 
-  socket.receive({ type: "task_reload", tid: 1 });
+  socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
   expect(client.tasks.get(1)?.pendingHistoryReplies).toBe(1);
   expect(client.tasks.get(1)?.historyLoaded).toBe(false);
   socket.receive({ type: "task_history_start", tid: 1, total: 0 });
@@ -463,7 +463,7 @@ it("rejects ambiguous attribution before either distinct bundle arrives", async 
   const rejected = expect(explicit).rejects.toThrow(
     "Ambiguous history reply for tid 1",
   );
-  socket.receive({ type: "task_reload", tid: 1 });
+  socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
   historyReply(socket, 1, "new-generation bundle");
   historyReply(socket, 1, "old-generation bundle");
   await vi.advanceTimersByTimeAsync(25);
@@ -474,7 +474,7 @@ it("applies overlapping background history bundles without duplicating the final
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
   socket.receive({ type: "task_created", tid: 1 });
-  socket.receive({ type: "task_reload", tid: 1 });
+  socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
   expect(socket.sentFrames()).toHaveLength(2);
 
   historyReply(socket, 1, "retained");
@@ -540,7 +540,7 @@ it("does not request history when an observed root task reloads", () => {
       child_count: 0,
     },
   });
-  socket.receive({ type: "task_reload", tid: 1 });
+  socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
 
   observer.assertHealthy();
   expect(socket.sentFrames()).toEqual([]);
@@ -559,7 +559,7 @@ it("resets known inactive tasks without requesting history", () => {
       child_count: 0,
     },
   });
-  socket.receive({ type: "task_reload", tid: 1 });
+  socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
   expect(socket.sentFrames()).toEqual([]);
   expect(client.tasks.get(1)).toMatchObject({
     alive: false,
@@ -570,7 +570,7 @@ it("resets known inactive tasks without requesting history", () => {
 it("ignores a reload for an unknown task and rejects explicit requests for it", async () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
-  socket.receive({ type: "task_reload", tid: 5 });
+  socket.receive({ type: "task_reload", tid: 5, reason: "exit" });
   client.assertHealthy();
   await expect(client.reloadHistory(5)).rejects.toThrow(
     "Cannot request history for unknown task 5",

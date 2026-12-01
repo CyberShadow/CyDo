@@ -2389,27 +2389,6 @@ struct NoticesListMessage
 	Notice[string] notices;
 }
 
-struct TaskReloadMessage
-{
-	string type = "task_reload";
-	int tid;
-	string reason;
-	@JSONOptional string excluded_user_uuid;
-}
-
-unittest
-{
-	import ae.utils.json : toJson;
-	import std.string : indexOf;
-
-	auto withoutUuid = toJson(TaskReloadMessage("task_reload", 7,
-		"continuation", null));
-	assert(withoutUuid.indexOf(`"excluded_user_uuid"`) < 0);
-	auto withUuid = toJson(TaskReloadMessage("task_reload", 7,
-		"continuation", "u2"));
-	assert(withUuid.indexOf(`"excluded_user_uuid":"u2"`) >= 0);
-}
-
 struct TitleUpdateMessage
 {
 	string type = "title_update";

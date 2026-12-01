@@ -9,6 +9,7 @@ import type {
 import {
   beginTaskHistoryReplay,
   excludeReloadDraftUuid,
+  mergeReloadDrafts,
   reconcileInputDraft,
   resetTaskForReload,
   snapshotUserDrafts,
@@ -20,7 +21,6 @@ import {
   replaceHistoryBoundaryIn,
 } from "./sessionReducer";
 import { WriteBatch } from "./writeBatch";
-import { submissionIdentities } from "./userText";
 import {
   makeTaskState,
   type CydoMeta,
@@ -50,7 +50,7 @@ export const controlDisposition = {
   permission_prompt_timeout_cancelled: "task",
   task_deleted: "task",
   "cydo/submission_rejected": "task",
-  "cydo/submission_duplicate": "global", // Settles the browser outbox without updating task state.
+  "cydo/submission_duplicate": "task",
   server_status: "global", // Sets dev mode and checks the frontend build ID.
   focus_hint: "navigation", // Changes the active browser route.
   workspaces_list: "global", // Populates the workspace picker.
@@ -234,6 +234,10 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       return { ...task, serverDraft: msg.new_draft || undefined };
     case "history_operations":
       return { ...task, historyOperations: msg.history_operations };
+    case "cydo/submission_duplicate":
+      return (
+        settleBrowserRow(task, msg.browser_nonce, msg.correlation_id, 3) ?? task
+      );
     case "cydo/submission_rejected":
       return rejectOrdinarySubmission(task, msg.correlation_id);
     case "undo_preview": {
@@ -284,7 +288,9 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         historyReceived: undefined,
         preReloadDrafts: undefined,
         pendingHistoryReplies: 0,
-        inputDraft: reconcileInputDraft(task),
+        inputDraft:
+          reconcileInputDraft(task) ??
+          (task.preReloadDrafts?.length ? task.inputDraft : undefined),
         sessionStatus: task.isProcessing ? task.sessionStatus : null,
         compactOutputChars: task.isProcessing ? task.compactOutputChars : null,
       };
@@ -292,13 +298,11 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
     case "task_reload": {
       const excluded =
         msg.reason === "continuation" ? msg.excluded_user_uuid : undefined;
-      const drafts =
-        task.pendingHistoryReplies > 0
-          ? excludeReloadDraftUuid(task.preReloadDrafts, excluded)
-          : msg.reason === "edit"
-            ? undefined
-            : snapshotUserDrafts(task, excluded);
-      return resetTaskForReload(task, drafts);
+      const drafts = mergeReloadDrafts(
+        excludeReloadDraftUuid(task.preReloadDrafts, excluded),
+        snapshotUserDrafts(task, msg),
+      );
+      return resetTaskForReload(task, drafts, msg.undo_anchor !== undefined);
     }
     default:
       return assertNever(msg);
@@ -348,45 +352,86 @@ function extractTextContent(msg: AgnosticEvent): string {
   return msg.text ?? "";
 }
 
+function settleBrowserRow(
+  task: TaskState,
+  browserNonce: string,
+  correlationId: string | undefined,
+  ackState: 2 | 3,
+  nativeUuid?: string,
+): TaskState | undefined {
+  const index = task.messages.findIndex(
+    (row) =>
+      row.type === "user" &&
+      row.parentToolUseId == null &&
+      row.nonce === browserNonce &&
+      (row.ackState === 4 || (row.ackState === 3 && ackState === 2)),
+  );
+  if (index < 0) return undefined;
+  const messages = task.messages.slice();
+  const existing =
+    correlationId &&
+    messages.some(
+      (row, i) =>
+        i !== index &&
+        row.type === "user" &&
+        row.parentToolUseId == null &&
+        !row.isProvisional &&
+        row.ackState === undefined &&
+        row.correlationId === correlationId,
+    );
+  if (existing) messages.splice(index, 1);
+  else {
+    const row = messages[index]!;
+    messages[index] = {
+      ...row,
+      ackState,
+      pending: true,
+      isProvisional: true,
+      nativeSubmissionUuid: nativeUuid ?? row.nativeSubmissionUuid,
+      correlationId: correlationId ?? row.correlationId,
+    };
+  }
+  return { ...task, messages };
+}
+
 export function reduceUnconfirmedUserMessage(
   prev: TaskState,
   msg: AgnosticEvent,
-  correlationId?: string,
+  browserNonce?: string,
   nativeUuid?: string,
+  correlationId?: string,
 ): TaskState {
+  // An identity-less receipt has no provisional row for its echo to settle.
+  if (!browserNonce && !nativeUuid) return prev;
   const meta = (msg as Record<string, unknown>).meta as CydoMeta | undefined;
   const content = ((msg as Record<string, unknown>).content as
     | AssistantContentBlock[]
     | undefined) ?? [{ type: "text" as const, text: extractTextContent(msg) }];
 
   const messages = prev.messages;
-  const index = messages.findIndex((message) => {
-    if (message.type !== "user") return false;
-    const identities = submissionIdentities(message);
-    return (
-      (nativeUuid !== undefined && identities.includes(nativeUuid)) ||
-      (correlationId !== undefined && identities.includes(correlationId))
+  if (browserNonce) {
+    const settled = settleBrowserRow(
+      prev,
+      browserNonce,
+      correlationId,
+      3,
+      nativeUuid,
     );
-  });
-  if (index >= 0) {
-    const message = messages[index]!;
-    if (
-      correlationId !== undefined &&
-      message.nonce === correlationId &&
-      message.ackState === 4
-    ) {
-      const updated = messages.slice();
-      updated[index] = {
-        ...message,
-        ackState: 3,
-        pending: true,
-        nativeSubmissionUuid: nativeUuid,
-        isProvisional: true,
-      };
-      return { ...prev, messages: updated };
-    }
-    return prev;
+    if (settled) return settled;
   }
+  if (
+    messages.some(
+      (row) =>
+        row.type === "user" &&
+        row.parentToolUseId == null &&
+        ((browserNonce !== undefined && row.nonce === browserNonce) ||
+          (nativeUuid !== undefined &&
+            (row.uuid === nativeUuid ||
+              row.nativeSubmissionUuid === nativeUuid)) ||
+          (correlationId !== undefined && row.correlationId === correlationId)),
+    )
+  )
+    return prev;
 
   const msgIdCounter = prev.msgIdCounter + 1;
   return {
@@ -400,7 +445,8 @@ export function reduceUnconfirmedUserMessage(
         content,
         ackState: 3 as const,
         pending: true,
-        nonce: correlationId,
+        nonce: browserNonce,
+        correlationId,
         nativeSubmissionUuid: nativeUuid,
         cydoMeta: meta,
         isProvisional: true,

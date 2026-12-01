@@ -59,11 +59,7 @@ import {
   parseCodexFileChanges,
   toFileEditOperation,
 } from "./lib/fileChanges";
-import {
-  canonicalUserTextFromContentAndMeta,
-  canonicalUserTextFromDisplayMessage,
-  submissionIdentities,
-} from "./userText";
+import { submissionIdentities } from "./userText";
 
 function getExtras(msg: {
   extras?: Record<string, unknown>;
@@ -1099,6 +1095,8 @@ function reduceItemStartedUserMessage(
     return s;
   }
 
+  const { local_command_recovery: localCommandRecovery, ...displayEvent } =
+    event;
   const content = event.content ?? [];
   const blocks: AssistantContentBlock[] =
     content.length > 0
@@ -1107,114 +1105,46 @@ function reduceItemStartedUserMessage(
 
   const eventNonce = event.browser_nonce;
   const eventCydoMeta = (event as unknown as { meta?: CydoMeta }).meta;
-  const eventUserText = canonicalUserTextFromContentAndMeta(
-    blocks,
-    eventCydoMeta,
-  );
-  // An internal correlation key cannot settle any browser placeholder.
-  const hasSameContent = (m: DisplayMessage) =>
-    (eventNonce !== undefined ||
-      !event.correlation_id ||
-      m.nonce === undefined) &&
-    canonicalUserTextFromDisplayMessage(m) === eventUserText;
   const claude = s.driver === "claude";
   const matchesIdentity = (message: DisplayMessage) =>
     (event.native_submission_uuid !== undefined &&
       message.uuid === event.native_submission_uuid) ||
     (eventNonce !== undefined && message.nonce === eventNonce) ||
+    (s.driver === "codex" &&
+      event.correlation_id !== undefined &&
+      message.ackState !== 4 &&
+      message.correlationId === event.correlation_id) ||
     (echoUuid !== undefined &&
       (message.expectedNativeUuid === echoUuid ||
         message.nativeSubmissionUuid === echoUuid ||
         (claude && message.nonce === echoUuid)));
-  // Claude's echo UUID identifies the send; fallback is only for placeholders
-  // whose send identity is unknown. Other drivers can assign their own UUIDs.
-  const permitsFallback = (message: DisplayMessage) =>
-    !eventNonce &&
-    (!claude ||
-      (message.nonce === undefined &&
-        message.nativeSubmissionUuid === undefined));
-  // Queue-emitted history bubbles await their own consumed confirmation.
-  const isReplayDisposable = (message: DisplayMessage) =>
-    message.isProvisional === true &&
-    message.expectedNativeUuid === undefined &&
-    permitsFallback(message) &&
-    (!message.nonce || hasSameContent(message));
-
   let exactIdx = -1;
-  let pendingFallback: DisplayMessage | undefined;
-  let disposableDropIdx = -1;
-  let matchIdx = -1;
-  const disposableIndices: number[] = [];
-
   for (let i = 0; i < s.messages.length; i++) {
     const message = s.messages[i]!;
     if (message.type !== "user") continue;
     const isPending = message.ackState !== undefined && message.ackState > 1;
     if (
-      exactIdx < 0 &&
       (isPending ||
         message.isProvisional ||
         event.native_submission_uuid !== undefined) &&
       matchesIdentity(message)
-    )
+    ) {
       exactIdx = i;
-    if (
-      !pendingFallback &&
-      isPending &&
-      permitsFallback(message) &&
-      (!message.nonce || hasSameContent(message))
-    )
-      pendingFallback = message;
-    if (isReplayDisposable(message)) {
-      if (disposableDropIdx < 0) disposableDropIdx = i;
-      if (!event.is_replay && !event.pending && !claude)
-        disposableIndices.push(i);
+      break;
     }
-    if (
-      !event.is_replay &&
-      !event.pending &&
-      matchIdx < 0 &&
-      isPending &&
-      !message.uuid &&
-      permitsFallback(message) &&
-      hasSameContent(message)
-    )
-      matchIdx = i;
   }
-  const pendingMsg = exactIdx >= 0 ? s.messages[exactIdx] : pendingFallback;
+  const pendingMsg = exactIdx >= 0 ? s.messages[exactIdx] : undefined;
 
   let state = s;
   let displacedPlaceholder: DisplayMessage | undefined;
   let reconciled: DisplayMessage | undefined;
-  const dropIdx =
-    event.is_replay || !event.pending
-      ? exactIdx >= 0
-        ? exactIdx
-        : event.is_replay
-          ? disposableDropIdx
-          : matchIdx >= 0 || !claude
-            ? matchIdx
-            : disposableDropIdx
-      : -1;
+  const dropIdx = event.is_replay || !event.pending ? exactIdx : -1;
   if (dropIdx >= 0) {
     reconciled = s.messages[dropIdx];
     if (event.is_replay) displacedPlaceholder = reconciled;
     state = b.object(state);
     state.messages = b.array(state.messages);
     state.messages.splice(dropIdx, 1);
-  } else if (disposableIndices.length > 0) {
-    const first = disposableIndices[0]!;
-    if (disposableIndices.length === 1) reconciled = s.messages[first];
-
-    state = b.object(state);
-    state.messages = b.array(state.messages);
-    let removed = 0;
-    let kept = first;
-    for (let i = first; i < state.messages.length; i++) {
-      if (i === disposableIndices[removed]) removed++;
-      else state.messages[kept++] = state.messages[i]!;
-    }
-    state.messages.length = kept;
   }
 
   // The echo inherits the render identity of the single row it reconciles.
@@ -1230,6 +1160,7 @@ function reduceItemStartedUserMessage(
       pending: true,
       isSidechain: event.is_sidechain,
       isSynthetic: event.is_synthetic || undefined,
+      localCommandRecovery,
       isMeta: event.is_meta || undefined,
       metaKinds: event.meta_kinds,
       isSteering: mergedUuids ? undefined : event.is_steering || undefined,
@@ -1237,10 +1168,13 @@ function reduceItemStartedUserMessage(
       isCompactSummary: event.isCompactSummary || undefined,
       parentToolUseId: event.parent_tool_use_id,
       extraFields: mergeExtras(getExtras(event), contentExtras(content)),
-      rawSource: event,
+      rawSource: localCommandRecovery ? displayEvent : event,
       seq,
       uuid: event.uuid,
       nativeId: event.uuid,
+      nonce: eventNonce,
+      nativeSubmissionUuid: event.native_submission_uuid,
+      correlationId: event.correlation_id,
       cydoMeta: eventCydoMeta,
       ts,
     });
@@ -1259,6 +1193,7 @@ function reduceItemStartedUserMessage(
     content: blocks,
     isSidechain: event.is_sidechain,
     isSynthetic: event.is_synthetic || undefined,
+    localCommandRecovery,
     isMeta: event.is_meta || undefined,
     metaKinds: event.meta_kinds,
     isSteering: mergedUuids
@@ -1267,7 +1202,7 @@ function reduceItemStartedUserMessage(
     isCompactSummary: event.isCompactSummary || undefined,
     parentToolUseId: event.parent_tool_use_id,
     extraFields: mergeExtras(getExtras(event), contentExtras(content)),
-    rawSource: event,
+    rawSource: localCommandRecovery ? displayEvent : event,
     seq,
     uuid: event.uuid,
     nativeId: event.uuid,
@@ -1277,6 +1212,7 @@ function reduceItemStartedUserMessage(
     mergedUuids,
     nativeSubmissionUuid:
       event.native_submission_uuid ?? reconciled?.nativeSubmissionUuid,
+    correlationId: event.correlation_id ?? reconciled?.correlationId,
     removed: displacedPlaceholder?.removed,
     ts,
   });

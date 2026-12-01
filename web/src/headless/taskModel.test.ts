@@ -292,26 +292,34 @@ it.each<{ frame: ControlMessage; expected: Partial<TaskState> }>([
   expect(model.tasks.get(2)).toEqual(otherTask);
 });
 
-it("resets the old transcript on reload and reconciles the draft when the reply ends", () => {
-  const model = new TaskModel();
-  model.applyControl({ type: "task_created", tid: 1 });
-  model.applyEvent(1, userMessage("Omitted prompt"), 1);
-  model.applyControl({ type: "task_reload", tid: 1 });
-  expect(model.tasks.get(1)?.messages).toEqual([]);
+it.each([true, false])(
+  "restores only unconfirmed input on reload (pending: %s)",
+  (pending) => {
+    const model = new TaskModel();
+    model.applyControl({ type: "task_created", tid: 1 });
+    model.tasks.set(1, { ...model.tasks.get(1)!, driver: "claude" });
+    model.applyEvent(
+      1,
+      { ...userMessage("Omitted prompt"), uuid: "submitted", pending },
+      1,
+    );
+    model.applyControl({ type: "task_reload", tid: 1, reason: "exit" });
+    expect(model.tasks.get(1)?.messages).toEqual([]);
 
-  model.requestHistory(1);
-  model.applyControl({ type: "task_history_start", tid: 1, total: 0 });
-  expect(model.tasks.get(1)).toMatchObject({
-    pendingHistoryReplies: 1,
-    historyTotal: 0,
-  });
-  model.applyControl({ type: "task_history_end", tid: 1 });
-  expect(model.tasks.get(1)).toMatchObject({
-    pendingHistoryReplies: 0,
-    historyLoaded: true,
-    inputDraft: "Omitted prompt",
-  });
-});
+    model.requestHistory(1);
+    model.applyControl({ type: "task_history_start", tid: 1, total: 0 });
+    expect(model.tasks.get(1)).toMatchObject({
+      pendingHistoryReplies: 1,
+      historyTotal: 0,
+    });
+    model.applyControl({ type: "task_history_end", tid: 1 });
+    expect(model.tasks.get(1)).toMatchObject({
+      pendingHistoryReplies: 0,
+      historyLoaded: true,
+      inputDraft: pending ? "Omitted prompt" : undefined,
+    });
+  },
+);
 
 it("applies remote draft updates to the ordinary composer store", () => {
   const model = new TaskModel();
