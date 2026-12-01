@@ -1081,73 +1081,7 @@ class App
 		// Watch config file for hot-reload
 		configWatcher.start(config.ui.custom_css.path);
 
-		// Load persisted tasks (metadata only — history loaded on demand)
-		foreach (row; persistence.loadTasks())
-		{
-			auto td = TaskData(row.tid, row.workspace, row.projectPath);
-			td.agentSessionId = row.agentSessionId;
-			td.description = row.description;
-			td.firstSubmissionAccepted = row.firstSubmissionAccepted;
-			td.entryPoint = row.entryPoint;
-			td.taskType = row.taskType;
-			td.agentName = row.agentName;
-			td.parentTid = row.parentTid;
-			td.relationType = row.relationType;
-			td.creatorTid = row.creatorTid;
-			td.worktreeTid = row.worktreeTid;
-			td.taskStartHead = row.taskStartHead;
-			td.title = row.title;
-			td.overrides = jsonParse!TaskOverrides(row.overrides);
-			td.status = parseTaskStatus(row.status);
-			td.archived = row.archived;
-			td.draft = row.draft;
-			td.resultText = row.resultText;
-			td.createdAt = row.createdAt;
-			td.lastActive = row.lastActive;
-			td.naggedYieldGates = row.naggedYieldGates;
-			td.yielded = row.yielded;
-			td.needsAttention = row.needsAttention;
-			td.titleGenDone = row.title.length > 0;
-			auto rowTid = row.tid;
-			tasks[rowTid] = move(td);
-			if (tasks[rowTid].status == TaskStatus.importable)
-			{
-				auto deleted = persistence.deleteTask(rowTid);
-				if (!deleted.isNull)
-					logDraftWrite(rowTid, deleted.get.status, "importable-startup-delete", deleted.get.draft, "");
-				taskSessionRunner.discardPendingExit(rowTid);
-				tasks.remove(rowTid);
-				continue;
-			}
-			tasks[rowTid].processQueue = new TaskProcessQueue(
-				makeProcessQueueSF(rowTid),
-				ProcessState.Dead,
-			);
-			tasks[rowTid].archiveQueue = new StateQueue!ArchiveState(
-				makeArchiveQueueSF(rowTid),
-				tasks[rowTid].archived ? ArchiveState.Archived : ArchiveState.Unarchived,
-			);
-
-			// Snapshot the JSONL byte size as the deferred-load watermark so that
-			// live events arriving during resume are buffered rather than blocked
-			// on a synchronous JSONL parse. Watermark.none() only for tasks with
-			// no agent session at all; tasks with an agentSessionId stay deferred
-			// so that ensureHistoryLoaded can run the full load path (including
-			// orphan error synthesis for unconfigured agent types).
-			{
-				auto td2 = &tasks[rowTid];
-				Watermark wm;
-				if (td2.agentSessionId.length > 0)
-				{
-					auto resolution = resolveTaskHistory(rowTid);
-					if (resolution.kind == TaskHistoryResolutionKind.access)
-						wm = historyWatermark(resolution.requireAccess());
-					else
-						wm = Watermark.unreadable();
-				}
-				td2.history.reset(wm);
-			}
-		}
+		loadPersistedTasks();
 
 		// Internal UNIX socket for MCP proxy calls (no auth required).
 		// Must run before resumeInFlightTasks so mcpSocketPath is set
@@ -1344,6 +1278,68 @@ class App
 			draftConnections.remove(ws);
 		}
 		clientHub.remove(ws);
+	}
+
+	private void loadPersistedTasks()
+	{
+		// Load persisted tasks (metadata only — history loaded on demand)
+		foreach (row; persistence.loadTasks())
+		{
+			auto td = TaskData(row.tid, row.workspace, row.projectPath);
+			td.agentSessionId = row.agentSessionId;
+			td.description = row.description;
+			td.firstSubmissionAccepted = row.firstSubmissionAccepted;
+			td.entryPoint = row.entryPoint;
+			td.taskType = row.taskType;
+			td.agentName = row.agentName;
+			td.parentTid = row.parentTid;
+			td.relationType = row.relationType;
+			td.creatorTid = row.creatorTid;
+			td.worktreeTid = row.worktreeTid;
+			td.taskStartHead = row.taskStartHead;
+			td.title = row.title;
+			td.overrides = jsonParse!TaskOverrides(row.overrides);
+			td.status = parseTaskStatus(row.status);
+			td.archived = row.archived;
+			td.draft = row.draft;
+			td.resultText = row.resultText;
+			td.createdAt = row.createdAt;
+			td.lastActive = row.lastActive;
+			td.naggedYieldGates = row.naggedYieldGates;
+			td.yielded = row.yielded;
+			td.needsAttention = row.needsAttention;
+			td.titleGenDone = row.title.length > 0;
+			auto rowTid = row.tid;
+			tasks[rowTid] = move(td);
+			tasks[rowTid].processQueue = new TaskProcessQueue(
+				makeProcessQueueSF(rowTid),
+				ProcessState.Dead,
+			);
+			tasks[rowTid].archiveQueue = new StateQueue!ArchiveState(
+				makeArchiveQueueSF(rowTid),
+				tasks[rowTid].archived ? ArchiveState.Archived : ArchiveState.Unarchived,
+			);
+
+			// Snapshot the JSONL byte size as the deferred-load watermark so that
+			// live events arriving during resume are buffered rather than blocked
+			// on a synchronous JSONL parse. Watermark.none() only for tasks with
+			// no agent session at all; tasks with an agentSessionId stay deferred
+			// so that ensureHistoryLoaded can run the full load path (including
+			// orphan error synthesis for unconfigured agent types).
+			{
+				auto td2 = &tasks[rowTid];
+				Watermark wm;
+				if (td2.agentSessionId.length > 0)
+				{
+					auto resolution = resolveTaskHistory(rowTid);
+					if (resolution.kind == TaskHistoryResolutionKind.access)
+						wm = historyWatermark(resolution.requireAccess());
+					else
+						wm = Watermark.unreadable();
+				}
+				td2.history.reset(wm);
+			}
+		}
 	}
 
 	private void recoverLastActive()
@@ -2658,22 +2654,18 @@ class App
 
 	private void handleRequestHistory(WebSocketAdapter ws, RequestHistory json)
 	{
-		auto td = json.tid in tasks;
-		if (td is null || td.status != TaskStatus.importable || !td.history.isDriverServed)
-		{
-			historyPipeline.handleRequestHistory(ws, json.tid);
-			return;
-		}
+		import ae.net.asockets : ConnectionState;
 
-		HistoryAccess access;
-		try
-			access = resolveImportPreview(*td, json.workspace);
-		catch (Exception e)
-		{
-			ws.send(Data(toJson(ErrorMessage("error", e.msg, json.tid)).representation));
-			return;
-		}
-		historyPipeline.handleRequestHistory(ws, json.tid, Nullable!HistoryAccess(access));
+		historyPipeline.handleRequestHistory(ws, json.tid, (ref TaskData td) {
+			try
+				return Nullable!HistoryAccess(resolveImportPreview(td, json.workspace));
+			catch (Exception e)
+			{
+				if (ws.state == ConnectionState.connected)
+					ws.send(Data(toJson(ErrorMessage("error", e.msg, json.tid)).representation));
+				return Nullable!HistoryAccess.init;
+			}
+		});
 	}
 
 	private void sendHistoryReplaySupplementalState(WebSocketAdapter ws, int tid)
@@ -3954,6 +3946,7 @@ class App
 	private ImportableReconciliationCommit reconcileImportableTasks(
 		ulong scanGeneration, ImportableTaskSpec[] desired)
 	{
+		import std.conv : to;
 		import std.datetime : Clock;
 
 		if (scanGeneration < importableScanGeneration_)
@@ -3966,38 +3959,75 @@ class App
 			auto resolution = resolveImportableScanRecord(spec.scanRecord);
 			if (resolution.kind != TaskHistoryResolutionKind.access)
 				continue;
+			auto scannedPath = spec.scanRecord.discovered.exactHistoryPath;
+			enforce(exists(scannedPath) && isFile(scannedPath),
+				"Validated importable history locator disappeared before reconciliation");
 			accepted ~= spec;
 			acceptedAccess ~= resolution.requireAccess();
 		}
 
-		int[] existing;
-		foreach (tid, ref td; tasks)
-			if (td.status == TaskStatus.importable)
-				existing ~= tid;
+		int[string] existingByKey;
+		foreach (ref identity; persistence.loadImportableIdentities())
+		{
+			auto task = identity.tid in tasks;
+			assert(task !is null && task.status == TaskStatus.importable,
+				"Persisted importable identity must belong to an in-memory importable task");
+			auto key = DiscoveryService.sessionKey(identity.driver, identity.profileRoot, identity.sessionId);
+			assert(key !in existingByKey, "Persisted importable session identities must be unique");
+			existingByKey[key] = identity.tid;
+		}
+		size_t importableCount;
+		foreach (ref td; tasks)
+			importableCount += td.status == TaskStatus.importable;
+		enforce(existingByKey.length == importableCount,
+			"Persisted and in-memory importable task counts must match");
+
+		struct KeptImportable
+		{
+			int tid;
+			ImportableTaskSpec spec;
+			bool metadataChanged;
+			bool historyChanged;
+			Watermark watermark;
+		}
 
 		TaskData[int] stagedTasks;
 		ImportableScanRecord[int] stagedRecords;
+		KeptImportable[] kept;
 		int[] created;
-		Persistence.DeletedTaskDraft[int] deletedDrafts;
-		foreach (tid; existing)
-		{
-			auto deleted = persistence.deleteTask(tid);
-			if (!deleted.isNull)
-				deletedDrafts[tid] = deleted.get;
-		}
 		foreach (i, ref spec; accepted)
 		{
-			auto tid = persistence.createTask("", spec.projectPath, spec.agentName);
+			auto nativeKey = spec.scanRecord.key;
+			auto key = DiscoveryService.sessionKey(nativeKey);
 			auto access = acceptedAccess[i];
-			auto scannedPath = spec.scanRecord.discovered.exactHistoryPath;
-			enforce(exists(scannedPath) && isFile(scannedPath),
-				"Validated importable history locator disappeared before reconciliation");
+			if (auto matchedTid = key in existingByKey)
+			{
+				auto tid = *matchedTid;
+				auto td = &tasks[tid];
+				auto metadataChanged = td.title != spec.title || td.lastActive != spec.lastActive
+					|| td.projectPath != spec.projectPath || td.agentName != spec.agentName;
+				if (metadataChanged)
+					persistence.updateImportableTask(tid, spec.projectPath, spec.agentName,
+						spec.title, spec.lastActive);
+				auto previous = tid in importableScanRecords_;
+				auto historyChanged = previous is null || previous.discovered != spec.scanRecord.discovered;
+				kept ~= KeptImportable(tid, spec, metadataChanged, historyChanged,
+					historyChanged ? historyWatermark(access) : Watermark.init);
+				stagedRecords[tid] = spec.scanRecord;
+				existingByKey.remove(key);
+				continue;
+			}
+
+			auto createdAt = Clock.currStdTime;
+			auto tid = persistence.createImportableTask(spec.projectPath, spec.agentName,
+				to!string(nativeKey.driver), nativeKey.profileRoot, nativeKey.sessionId,
+				spec.title, createdAt, spec.lastActive);
 			auto td = TaskData(tid, "", spec.projectPath);
 			td.status = TaskStatus.importable;
 			td.agentName = spec.agentName;
 			td.agentSessionId = spec.scanRecord.key.sessionId;
 			td.title = spec.title;
-			td.createdAt = Clock.currStdTime;
+			td.createdAt = createdAt;
 			td.lastActive = spec.lastActive;
 			td.history.reset(historyWatermark(access));
 			td.processQueue = new TaskProcessQueue(
@@ -4008,19 +4038,24 @@ class App
 				makeArchiveQueueSF(tid),
 				ArchiveState.Unarchived,
 			);
-			persistence.setStatus(tid, "importable");
-			persistence.setAgentSessionId(tid, td.agentSessionId);
-			persistence.setTitle(tid, td.title);
-			persistence.setLastActive(tid, td.lastActive);
 			stagedTasks[tid] = move(td);
 			stagedRecords[tid] = spec.scanRecord;
 			created ~= tid;
 		}
 
+		auto removed = existingByKey.values;
+		Persistence.DeletedTaskDraft[int] deletedDrafts;
+		foreach (tid; removed)
+		{
+			auto deleted = persistence.deleteTask(tid);
+			if (!deleted.isNull)
+				deletedDrafts[tid] = deleted.get;
+		}
+
 		return () {
 			enforce(scanGeneration >= importableScanGeneration_,
 				"A stale discovery generation cannot replace importable session records");
-			foreach (tid; existing)
+			foreach (tid; removed)
 			{
 				if (auto deleted = tid in deletedDrafts)
 					logDraftWrite(tid, deleted.status, "importable-refresh-delete", deleted.draft, "");
@@ -4029,9 +4064,30 @@ class App
 			}
 			foreach (tid, ref td; stagedTasks)
 				tasks[tid] = move(td);
+			foreach (ref entry; kept)
+			{
+				if (!entry.metadataChanged)
+					continue;
+				auto td = &tasks[entry.tid];
+				td.projectPath = entry.spec.projectPath;
+				td.agentName = entry.spec.agentName;
+				td.title = entry.spec.title;
+				td.lastActive = entry.spec.lastActive;
+			}
 			importableScanGeneration_ = scanGeneration;
 			importableScanRecords_ = move(stagedRecords);
-			foreach (tid; existing)
+			foreach (ref entry; kept)
+			{
+				if (!entry.historyChanged)
+					continue;
+				auto history = &tasks[entry.tid].history;
+				auto touched = history.isLoaded || history.isLoading;
+				jsonlTracker.invalidateLineage(entry.tid);
+				resetSubmissionLineage(entry.tid, entry.watermark);
+				if (touched)
+					emitTaskReload(entry.tid, "history_lineage");
+			}
+			foreach (tid; removed)
 				clientHub.broadcast(toJson(TaskDeletedMessage("task_deleted", tid)));
 			foreach (tid; created)
 			{
@@ -4043,6 +4099,9 @@ class App
 					(*td).projectPath, 0, "")));
 				broadcastTaskUpdate(tid);
 			}
+			foreach (ref entry; kept)
+				if (entry.metadataChanged)
+					broadcastTaskUpdate(entry.tid);
 		};
 	}
 
@@ -15135,13 +15194,14 @@ version (unittest) private final class CodexOfferFixture
 	string rolloutPath;
 	int tid;
 	size_t driverReads;
+	Promise!DriverHistory firstRead;
 
-	this(string root)
+	this(string root, string dbPath = ":memory:", bool restart = false)
 	{
 		import cydo.agent.contract : DiscoveredSession;
 		import cydo.workflow.discovery.service : NativeSessionKey;
 
-		base = new GatedSubmissionFixture(":memory:");
+		base = new GatedSubmissionFixture(restart ? ":memory:" : dbPath);
 		app = base.app;
 		profileRoot = buildPath(root, "codex-profile");
 		rolloutPath = buildPath(profileRoot, "sessions", "rollout.jsonl");
@@ -15184,23 +15244,384 @@ version (unittest) private final class CodexOfferFixture
 				assert(taskId == tid && access.sessionId == sessionId);
 				assert(access.profile.root == profileRoot);
 				driverReads++;
+				if (driverReads == 1 && firstRead !is null)
+					return firstRead;
 				return resolve(DriverHistory([TranslatedEvent(retainedEvent, null)], 0));
 			},
 		));
+
+		if (restart)
+		{
+			app.tasks.remove(base.tid);
+			app.persistence = Persistence(dbPath, false);
+			app.loadPersistedTasks();
+			return;
+		}
 
 		auto record = ImportableScanRecord(
 			NativeSessionKey(AgentDriver.codex, profileRoot, sessionId),
 			DiscoveredSession(sessionId, 42, rolloutPath),
 			"test", [ConfiguredNativeHistoryContext("test", "local", "", false)], 1);
-		ImportableReconciliationCommit publish;
-		app.withDiscoveryMutationTransaction(() {
-			publish = app.reconcileImportableTasks(1,
-				[ImportableTaskSpec(projectPath, "test", "Discovered Codex thread", 42, record)]);
-		});
-		publish();
+		reconcile(1, [ImportableTaskSpec(projectPath, "test", "Discovered Codex thread", 42, record)]);
 		assert(app.importableScanRecords_.length == 1, "Reconciliation must publish the Codex offer");
 		tid = app.importableScanRecords_.keys[0];
+		assertTaskFrames([TaskFrame("task_created", tid), TaskFrame("task_updated", tid)]);
+		base.socket.sent = null;
 	}
+
+	ImportableTaskSpec specFor(ulong generation)
+	{
+		auto offer = &app.tasks[tid];
+		auto record = app.importableScanRecords_[tid];
+		record.scanGeneration = generation;
+		return ImportableTaskSpec(offer.projectPath, offer.agentName, offer.title,
+			offer.lastActive, record);
+	}
+
+	void reconcile(ulong generation, ImportableTaskSpec[] specs)
+	{
+		ImportableReconciliationCommit publish;
+		app.withDiscoveryMutationTransaction(() {
+			publish = app.reconcileImportableTasks(generation, specs);
+		});
+		assert(publish !is null);
+		publish();
+	}
+
+	void requestHistory(string workspace = "local")
+	{
+		app.handleWsMessage(base.socket,
+			toJson(RequestHistory(type: "request_history", tid: tid, workspace: workspace)));
+		drainNextTicks();
+	}
+
+	struct TaskFrame
+	{
+		string type;
+		int tid;
+	}
+
+	void assertTaskFrames(TaskFrame[] expected)
+	{
+		import std.json : parseJSON;
+
+		TaskFrame[] actual;
+		foreach (payload; base.socket.sent)
+		{
+			auto frame = parseJSON(payload);
+			auto type = frame["type"].str;
+			switch (type)
+			{
+			case "task_updated":
+				actual ~= TaskFrame(type, cast(int) frame["task"]["tid"].integer);
+				break;
+			case "task_created":
+			case "task_deleted":
+			case "task_reload":
+				actual ~= TaskFrame(type, cast(int) frame["tid"].integer);
+				break;
+			default:
+				break;
+			}
+		}
+		assert(actual == expected, format!"Expected task frames %s, got %s"(expected, actual));
+	}
+}
+
+@("An unchanged importable rescan preserves the task and history silently")
+unittest
+{
+	auto root = buildPath(tempDir(), "cydo-app-offer-unchanged");
+	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto fixture = new CodexOfferFixture(root);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto queue = app.tasks[tid].processQueue;
+	auto generation = app.tasks[tid].history.generation;
+	auto createdAt = app.tasks[tid].createdAt;
+	auto rows = app.persistence.loadTasks();
+	auto count = app.tasks.length;
+
+	fixture.reconcile(2, [fixture.specFor(2)]);
+
+	assert(app.tasks.length == count && app.persistence.loadTasks() == rows);
+	assert(app.tasks[tid].processQueue is queue && app.tasks[tid].createdAt == createdAt);
+	assert(app.tasks[tid].history.generation == generation);
+	assert(app.importableScanRecords_[tid].scanGeneration == 2);
+	assert(app.resolveTaskHistory(tid).kind == TaskHistoryResolutionKind.access);
+	fixture.assertTaskFrames([]);
+}
+
+@("Changed importable metadata is persisted and broadcast on the existing task")
+unittest
+{
+	import std.algorithm : find;
+	alias TaskFrame = CodexOfferFixture.TaskFrame;
+
+	auto root = buildPath(tempDir(), "cydo-app-offer-metadata");
+	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto fixture = new CodexOfferFixture(root);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto createdAt = app.tasks[tid].createdAt;
+	auto spec = fixture.specFor(2);
+	spec.title = "Updated Codex thread";
+	spec.lastActive++;
+	spec.projectPath = buildPath(root, "other-project");
+	mkdirRecurse(spec.projectPath);
+
+	fixture.reconcile(2, [spec]);
+
+	auto rows = app.persistence.loadTasks().find!(row => row.tid == tid);
+	assert(rows.length > 0);
+	auto row = rows[0];
+	auto task = &app.tasks[tid];
+	assert(task.title == spec.title && task.lastActive == spec.lastActive
+		&& task.projectPath == spec.projectPath && task.createdAt == createdAt);
+	assert(row.title == spec.title && row.lastActive == spec.lastActive
+		&& row.projectPath == spec.projectPath && row.createdAt == createdAt);
+	fixture.assertTaskFrames([TaskFrame("task_updated", tid)]);
+}
+
+@("Changed importable locator resets deferred history silently")
+unittest
+{
+	auto root = buildPath(tempDir(), "cydo-app-offer-deferred-history");
+	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto fixture = new CodexOfferFixture(root);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto generation = app.tasks[tid].history.generation;
+	auto spec = fixture.specFor(2);
+	spec.scanRecord.discovered.mtime++;
+
+	fixture.reconcile(2, [spec]);
+
+	auto history = &app.tasks[tid].history;
+	assert(history.generation == generation + 1);
+	assert(history.watermark == App.historyWatermark(app.resolveTaskHistory(tid).requireAccess()));
+	fixture.assertTaskFrames([]);
+}
+
+@("Changed importable locator reloads history that was already requested")
+unittest
+{
+	alias TaskFrame = CodexOfferFixture.TaskFrame;
+
+	auto root = buildPath(tempDir(), "cydo-app-offer-loaded-history");
+	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto fixture = new CodexOfferFixture(root);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto tid = fixture.tid;
+	fixture.requestHistory();
+	assert(fixture.driverReads == 1 && fixture.app.tasks[tid].history.isLoaded);
+	fixture.base.socket.sent = null;
+	auto spec = fixture.specFor(2);
+	spec.scanRecord.discovered.mtime++;
+
+	fixture.reconcile(2, [spec]);
+
+	auto history = &fixture.app.tasks[tid].history;
+	assert(!history.isLoaded && !history.isLoading && history.watermark.isDeferred);
+	fixture.assertTaskFrames([TaskFrame("task_reload", tid)]);
+
+	fixture.requestHistory();
+	assert(fixture.driverReads == 2 && history.isLoaded);
+}
+
+@("In-flight import preview retries validate the current workspace")
+unittest
+{
+	auto root = buildPath(tempDir(), "cydo-app-offer-in-flight-history");
+	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto fixture = new CodexOfferFixture(root);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	fixture.firstRead = new Promise!DriverHistory;
+	auto disconnected = new SubmissionCaptureWebSocket;
+	app.handleWsMessage(disconnected, toJson(RequestHistory(tid: tid, workspace: "local")));
+	fixture.requestHistory();
+	assert(fixture.driverReads == 1 && app.tasks[tid].history.isLoading);
+
+	auto spec = fixture.specFor(2);
+	spec.scanRecord.discovered.mtime++;
+	spec.scanRecord.producingContexts = [ConfiguredNativeHistoryContext("test", "remaining", "", false)];
+	app.config.workspaces[0].name = "remaining";
+	app.discoveryService.workspacesInfo[0].name = "remaining";
+	fixture.reconcile(2, [spec]);
+	assert(!app.tasks[tid].history.isLoaded && !app.tasks[tid].history.isLoading);
+	fixture.base.socket.sent = null;
+	disconnected.disconnect("preview waiter disconnected", DisconnectType.requested);
+
+	fixture.firstRead.fulfill(DriverHistory([TranslatedEvent(CodexOfferFixture.retainedEvent, null)], 0));
+	drainNextTicks();
+	assert(fixture.driverReads == 1 && !app.tasks[tid].history.isLoaded && !app.tasks[tid].history.isLoading);
+	assert(disconnected.sent.length == 0);
+	auto frames = fixture.base.socket.sent;
+	assert(frames.length == 1);
+	auto error = jsonParse!ErrorMessage(frames[0]);
+	assert(error.type == "error" && error.tid == tid
+		&& error.message == "The selected workspace does not contain the import preview checkout");
+
+	fixture.requestHistory("remaining");
+	assert(fixture.driverReads == 2 && app.tasks[tid].history.isLoaded);
+	assert(fixture.base.socket.sent[$ - 1].canFind(`"type":"task_history_end"`));
+}
+
+@("A mixed importable scan publishes only the new offer")
+unittest
+{
+	import std.algorithm : find;
+	alias TaskFrame = CodexOfferFixture.TaskFrame;
+
+	auto root = buildPath(tempDir(), "cydo-app-offer-mixed");
+	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto fixture = new CodexOfferFixture(root);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto kept = fixture.specFor(2);
+	auto added = kept;
+	added.scanRecord.key.sessionId = "added-session";
+	added.scanRecord.discovered.sessionId = "added-session";
+	added.scanRecord.discovered.exactHistoryPath = buildPath(fixture.profileRoot, "sessions", "added.jsonl");
+	write(added.scanRecord.discovered.exactHistoryPath, "{}\n");
+
+	fixture.reconcile(2, [kept, added]);
+
+	auto offers = app.persistence.loadImportableIdentities();
+	assert(offers.length == 2);
+	auto newOffer = offers.find!(offer => offer.sessionId == "added-session");
+	assert(newOffer.length > 0);
+	auto newTid = newOffer[0].tid;
+	assert(newTid != fixture.tid && fixture.tid in app.tasks && newTid in app.tasks);
+	assert(app.importableScanRecords_.length == 2);
+	assert(app.importableScanRecords_[fixture.tid].scanGeneration == 2
+		&& app.importableScanRecords_[newTid].scanGeneration == 2);
+	fixture.assertTaskFrames([TaskFrame("task_created", newTid), TaskFrame("task_updated", newTid)]);
+}
+
+@("A persisted importable offer keeps its task ID after restart")
+unittest
+{
+	import std.uuid : randomUUID;
+
+	auto root = buildPath(tempDir(), "cydo-app-offer-restart-" ~ randomUUID().toString());
+	scope(exit) if (exists(root)) rmdirRecurse(root);
+	mkdirRecurse(root);
+	auto path = buildPath(root, "tasks.sqlite");
+	int tid;
+	ImportableTaskSpec spec;
+	{
+		auto first = new CodexOfferFixture(root, path);
+		tid = first.tid;
+		spec = first.specFor(1);
+		first.base.socket.disconnect("test complete", DisconnectType.requested);
+		first.app.persistence = Persistence.init;
+	}
+	auto fixture = new CodexOfferFixture(root, path, true);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	assert(app.tasks[tid].status == TaskStatus.importable);
+	assert(app.resolveTaskHistory(tid).kind == TaskHistoryResolutionKind.unavailable);
+	assert(!app.tasks[tid].history.isLoaded && !app.tasks[tid].history.isLoading);
+	assert(app.tasks[tid].history.watermark == Watermark.unreadable());
+
+	fixture.reconcile(1, [spec]);
+
+	auto offers = app.persistence.loadImportableIdentities();
+	assert(offers.length == 1 && offers[0].tid == tid);
+	assert(app.importableScanRecords_[tid].scanGeneration == 1);
+	assert(app.tasks[tid].history.watermark == App.historyWatermark(
+		app.resolveTaskHistory(tid).requireAccess()));
+	fixture.assertTaskFrames([]);
+}
+
+@("The same importable session under a changed profile gets a new task ID")
+unittest
+{
+	alias TaskFrame = CodexOfferFixture.TaskFrame;
+
+	auto root = buildPath(tempDir(), "cydo-app-offer-profile-change");
+	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto fixture = new CodexOfferFixture(root);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto spec = fixture.specFor(2);
+	auto profileRoot = buildPath(root, "other-profile");
+	auto sessions = buildPath(profileRoot, "sessions");
+	mkdirRecurse(sessions);
+	spec.scanRecord.key.profileRoot = profileRoot;
+	spec.scanRecord.discovered.exactHistoryPath = buildPath(sessions, "rollout.jsonl");
+	write(spec.scanRecord.discovered.exactHistoryPath, "{}\n");
+	app.config.agents["test"].sandbox.env["CODEX_HOME"] = profileRoot;
+
+	fixture.reconcile(2, [spec]);
+
+	auto offers = app.persistence.loadImportableIdentities();
+	assert(offers.length == 1);
+	auto newTid = offers[0].tid;
+	assert(newTid != fixture.tid && offers[0].profileRoot == profileRoot
+		&& offers[0].sessionId == fixture.sessionId);
+	assert(fixture.tid !in app.tasks && fixture.tid !in app.importableScanRecords_
+		&& newTid in app.tasks);
+	fixture.assertTaskFrames([
+		TaskFrame("task_deleted", fixture.tid), TaskFrame("task_created", newTid),
+		TaskFrame("task_updated", newTid),
+	]);
+}
+
+@("An importable rescan leaves a promoted task in place")
+unittest
+{
+	import std.algorithm : find;
+
+	auto root = buildPath(tempDir(), "cydo-app-offer-promoted-rescan");
+	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto fixture = new CodexOfferFixture(root);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	app.handleWsMessage(fixture.base.socket,
+		toJson(WsMessage(type: "promote_task", tid: tid, workspace: "local")));
+	assert(app.tasks[tid].status == TaskStatus.completed);
+	fixture.base.socket.sent = null;
+
+	fixture.reconcile(2, []);
+
+	assert(app.tasks[tid].status == TaskStatus.completed);
+	auto rows = app.persistence.loadTasks().find!(row => row.tid == tid);
+	assert(rows.length > 0 && rows[0].status == "completed");
+	fixture.assertTaskFrames([]);
+}
+
+@("Stale importable scans leave committed offers untouched")
+unittest
+{
+	auto root = buildPath(tempDir(), "cydo-app-offer-stale");
+	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto fixture = new CodexOfferFixture(root);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	fixture.reconcile(2, [fixture.specFor(2)]);
+	auto rows = app.persistence.loadTasks();
+	auto tid = fixture.tid;
+	auto original = app.importableScanRecords_[tid];
+	auto originalTitle = app.tasks[tid].title;
+	auto stale = fixture.specFor(1);
+	stale.title = "Stale title";
+
+	app.withDiscoveryMutationTransaction(() {
+		assert(app.reconcileImportableTasks(1, [stale]) is null);
+	});
+
+	assert(app.persistence.loadTasks() == rows);
+	assert(app.tasks.length == rows.length && app.tasks[tid].title == originalTitle);
+	assert(app.importableScanRecords_.length == 1 && app.importableScanRecords_[tid] == original);
+	fixture.assertTaskFrames([]);
 }
 
 @("Rolling back importable reconciliation emits no draft audit logs")
@@ -15220,10 +15641,13 @@ unittest
 	auto fixture = new CodexOfferFixture(root);
 	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
-	auto offer = fixture.tid in app.tasks;
-	auto record = app.importableScanRecords_[fixture.tid];
-	auto spec = ImportableTaskSpec(offer.projectPath, offer.agentName, offer.title,
-		offer.lastActive, record);
+	auto spec = fixture.specFor(2);
+	auto originalTitle = spec.title;
+	spec.title = "Updated during reconciliation";
+	auto added = spec;
+	added.scanRecord.key.sessionId = "added-session";
+	added.scanRecord.discovered.sessionId = "added-session";
+	auto originalRows = app.persistence.loadTasks();
 
 	auto previousLogger = stdThreadLocalLog;
 	scope (exit) stdThreadLocalLog = previousLogger;
@@ -15231,23 +15655,27 @@ unittest
 	stdThreadLocalLog = logger;
 
 	assertThrown!AbortReconciliation(app.withDiscoveryMutationTransaction(() {
-		auto publish = app.reconcileImportableTasks(2, [spec]);
+		auto publish = app.reconcileImportableTasks(2, [spec, added]);
 		assert(publish !is null);
 		auto staged = app.persistence.loadTasks();
-		assert(!staged.any!(row => row.tid == fixture.tid));
+		assert(staged.any!(row => row.tid == fixture.tid && row.title == spec.title));
 		assert(staged.any!(row => row.status == "importable" && row.tid != fixture.tid));
 		throw new AbortReconciliation;
 	}));
 
-	auto rows = app.persistence.loadTasks();
-	assert(rows.length == 2 && rows.any!(row => row.tid == fixture.tid && row.status == "importable"));
-	assert(fixture.tid in app.tasks);
+	assert(app.persistence.loadTasks() == originalRows);
+	assert(app.tasks.length == originalRows.length && app.tasks[fixture.tid].title == originalTitle);
+	assert(app.importableScanRecords_.length == 1
+		&& app.importableScanRecords_[fixture.tid].scanGeneration == 1);
+	fixture.assertTaskFrames([]);
+	assert(fixture.base.socket.sent.length == 0);
 	assert(logger.writes.length == 0, logger.writes.to!string);
 }
 
 @("Refreshing importable tasks logs draft creation and deletion")
 unittest
 {
+	import std.algorithm : any;
 	import std.conv : to;
 
 	auto previousLogger = stdThreadLocalLog;
@@ -15268,7 +15696,9 @@ unittest
 	assert(logger.writes.length == 1, "Draft deletion must be audited during publication");
 	assert(fixture.tid in app.tasks);
 	publish();
-	assert(fixture.tid !in app.tasks);
+	assert(fixture.tid !in app.tasks && fixture.tid !in app.importableScanRecords_);
+	assert(!app.persistence.loadTasks().any!(row => row.tid == fixture.tid));
+	fixture.assertTaskFrames([CodexOfferFixture.TaskFrame("task_deleted", fixture.tid)]);
 	assert(logger.writes == [
 		format!"draft-write tid=%d status=importable site=importable-create old_len=0 old_hash=e3b0c442 new_len=0 new_hash=e3b0c442"(fixture.tid),
 		format!"draft-write tid=%d status=importable site=importable-refresh-delete old_len=0 old_hash=e3b0c442 new_len=0 new_hash=e3b0c442"(fixture.tid),

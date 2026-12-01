@@ -244,6 +244,11 @@ struct Persistence
 			// Migration 35: workflow children already have an assigned first prompt.
 			"UPDATE tasks SET first_submission_accepted = 1 " ~
 			"WHERE relation_type IN ('subtask', 'continuation');",
+			// Migration 36: persist the native identity of importable sessions.
+			"ALTER TABLE tasks ADD COLUMN native_driver TEXT NOT NULL DEFAULT '';" ~
+			"ALTER TABLE tasks ADD COLUMN native_profile_root TEXT NOT NULL DEFAULT '';" ~
+			"DELETE FROM tasks WHERE status = 'importable';" ~
+			"CREATE UNIQUE INDEX tasks_importable_session ON tasks(native_driver, native_profile_root, agent_session_id) WHERE status = 'importable';",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -354,6 +359,43 @@ struct Persistence
 		return cast(int) db.db.lastInsertRowID;
 	}
 
+	int createImportableTask(string projectPath, string agentName, string driver,
+		string profileRoot, string sessionId, string title, long createdAt, long lastActive)
+	{
+		db.stmt!("INSERT INTO tasks (project_path, agent_type, native_driver, native_profile_root, " ~
+			"agent_session_id, title, created_at, last_active, status) " ~
+			"VALUES (COALESCE(?, ''), ?, ?, ?, ?, COALESCE(?, ''), ?, ?, 'importable')")
+			.exec(projectPath, agentName, driver, profileRoot, sessionId, title, createdAt, lastActive);
+		return cast(int) db.db.lastInsertRowID;
+	}
+
+	void updateImportableTask(int tid, string projectPath, string agentName, string title, long lastActive)
+	{
+		import std.exception : enforce;
+
+		db.stmt!("UPDATE tasks SET project_path = COALESCE(?, ''), agent_type = ?, " ~
+			"title = COALESCE(?, ''), last_active = ? WHERE tid = ? AND status = 'importable'")
+			.exec(projectPath, agentName, title, lastActive, tid);
+		enforce(db.db.changes == 1, "Importable metadata must belong to a persisted importable task");
+	}
+
+	struct ImportableIdentity
+	{
+		int tid;
+		string driver;
+		string profileRoot;
+		string sessionId;
+	}
+
+	ImportableIdentity[] loadImportableIdentities()
+	{
+		ImportableIdentity[] identities;
+		foreach (int tid, string driver, string profileRoot, string sessionId;
+			db.stmt!"SELECT tid, native_driver, native_profile_root, agent_session_id FROM tasks WHERE status = 'importable'".iterate())
+			identities ~= ImportableIdentity(tid, driver, profileRoot, sessionId);
+		return identities;
+	}
+
 	void setAgentSessionId(int tid, string agentSessionId)
 	{
 		db.stmt!"UPDATE tasks SET agent_session_id = ? WHERE tid = ?".exec(agentSessionId, tid);
@@ -396,7 +438,9 @@ struct Persistence
 
 	void promoteImportableTask(int tid, string workspace)
 	{
-		db.stmt!"UPDATE tasks SET workspace = COALESCE(?, ''), status = 'completed', first_submission_accepted = 1 WHERE tid = ? AND status = 'importable'"
+		db.stmt!("UPDATE tasks SET workspace = COALESCE(?, ''), status = 'completed', " ~
+			"first_submission_accepted = 1, native_driver = '', native_profile_root = '' " ~
+			"WHERE tid = ? AND status = 'importable'")
 			.exec(workspace, tid);
 	}
 
@@ -826,7 +870,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 36);
+	assert(userVersion == 37);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -863,7 +907,7 @@ unittest
 		"worktree_path", "has_worktree", "agent_type", "archived", "draft",
 		"result_text", "created_at", "last_active", "worktree_tid", "entry_point",
 		"needs_attention", "task_start_head", "yield_gates_nagged", "creator_tid", "yielded", "overrides",
-		"first_submission_accepted",
+		"first_submission_accepted", "native_driver", "native_profile_root",
 	]);
 
 	persistence.upsertSessionMetaCache("claude", "/profiles/one", "same-id", 1,
@@ -889,8 +933,8 @@ unittest
 	assert(cacheRows.length == 1);
 	assert(cacheRows[0].driverName == "codex" && cacheRows[0].profileRoot == "/profiles/one");
 
-	auto importableTid = persistence.createTask("", "project");
-	persistence.setStatus(importableTid, "importable");
+	auto importableTid = persistence.createImportableTask("project", "test", "codex",
+		"/profile", "session", "Offer", 12, 34);
 	persistence.promoteImportableTask(importableTid, "selected-workspace");
 	auto pendingTid = persistence.createTask("old-workspace", "project");
 	persistence.promoteImportableTask(pendingTid, "new-workspace");
@@ -906,6 +950,9 @@ unittest
 	}
 	assert(promoted);
 	assert(pendingUnchanged);
+	assertEmptyTaskText!"native_driver"(persistence, importableTid);
+	assertEmptyTaskText!"native_profile_root"(persistence, importableTid);
+	assert(persistence.loadImportableIdentities().length == 0);
 }
 
 unittest
@@ -936,7 +983,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 36);
+	assert(userVersion == 37);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -967,6 +1014,7 @@ unittest
 		legacy.db.db.exec("ALTER TABLE questions DROP COLUMN reminded;");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN overrides;");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
+		dropImportableIdentitySchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 25;");
 	}
 
@@ -974,7 +1022,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 36);
+	assert(userVersion == 37);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("claude", "/profiles/one", "same-id", 3, "/workspace", "Claude session", true)]);
 }
@@ -1005,6 +1053,7 @@ unittest
 		old.db.db.exec("DROP TABLE auth_sessions;");
 		old.db.db.exec("ALTER TABLE task_deps DROP COLUMN result;");
 		old.db.db.exec("ALTER TABLE tasks DROP COLUMN yielded;");
+		dropImportableIdentitySchema(old);
 		old.db.db.exec("PRAGMA user_version = 23;");
 	}
 	auto upgraded = Persistence(path, false);
@@ -1073,6 +1122,7 @@ unittest
 		legacy.db.db.exec("ALTER TABLE questions DROP COLUMN reminded;");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN overrides;");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
+		dropImportableIdentitySchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 26;");
 	}
 
@@ -1080,7 +1130,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 36);
+	assert(userVersion == 37);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1434,6 +1484,7 @@ unittest
 		legacy.db.db.exec("ALTER TABLE questions DROP COLUMN reminded;");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN overrides;");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
+		dropImportableIdentitySchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 31;");
 	}
 	auto row = Persistence(path, false).loadTasks()[0];
@@ -1478,6 +1529,7 @@ unittest
 		legacy.setTitle(tid, "legacy task");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN overrides;");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
+		dropImportableIdentitySchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 33;");
 	}
 
@@ -1487,7 +1539,7 @@ unittest
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
-		assert(userVersion == 36);
+		assert(userVersion == 37);
 
 		auto rows = upgraded.loadTasks();
 		assert(rows.length == 1);
@@ -1523,6 +1575,7 @@ unittest // Accepted empty submissions survive a restart and legacy history mark
 		legacy.setStatus(legacyImage, "completed");
 		legacy.setAgentSessionId(draft, "opened-before-acceptance");
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN first_submission_accepted;");
+		dropImportableIdentitySchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 34;");
 	}
 	{
@@ -1544,4 +1597,106 @@ unittest // Accepted empty submissions survive a restart and legacy history mark
 	auto rows = reopened.loadTasks().find!(row => row.tid == draft);
 	assert(!rows.empty);
 	assert(rows.front.firstSubmissionAccepted && rows.front.description.length == 0);
+}
+
+version (unittest)
+private void dropImportableIdentitySchema(ref Persistence persistence)
+{
+	persistence.db.db.exec("DROP INDEX tasks_importable_session;");
+	persistence.db.db.exec("ALTER TABLE tasks DROP COLUMN native_driver;");
+	persistence.db.db.exec("ALTER TABLE tasks DROP COLUMN native_profile_root;");
+}
+
+@("Migration 36 discards legacy offers and preserves completed tasks")
+unittest
+{
+	import std.file : remove, tempDir;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+
+	auto path = buildPath(tempDir(), "cydo-importable-migration-" ~ randomUUID().toString() ~ ".sqlite");
+	scope(exit) remove(path);
+	Persistence.TaskRow completed;
+	{
+		auto legacy = Persistence(path, false);
+		dropImportableIdentitySchema(legacy);
+		legacy.db.db.exec("PRAGMA user_version = 36;");
+		auto importableTid = legacy.createTask("", "/project");
+		legacy.setStatus(importableTid, "importable");
+		legacy.setAgentSessionId(importableTid, "offered-session");
+		auto completedTid = legacy.createTask("local", "/project");
+		legacy.setStatus(completedTid, "completed");
+		legacy.setAgentSessionId(completedTid, "completed-session");
+		legacy.setTitle(completedTid, "Completed task");
+		foreach (row; legacy.loadTasks())
+			if (row.tid == completedTid)
+				completed = row;
+	}
+
+	auto migrated = Persistence(path, false);
+	assert(migrated.loadTasks() == [completed]);
+	auto newTid = migrated.createTask("local", "/project");
+	assertEmptyTaskText!"native_driver"(migrated, newTid);
+	assertEmptyTaskText!"native_profile_root"(migrated, newTid);
+	int[] versions;
+	foreach (int value; migrated.db.stmt!"PRAGMA user_version".iterate())
+		versions ~= value;
+	assert(versions == [37]);
+}
+
+@("Importable tasks round-trip their identity and metadata")
+unittest
+{
+	auto persistence = Persistence(":memory:", false);
+	auto tid = persistence.createImportableTask("/project", "test", "codex",
+		"/profile", "session", "Offer", 12, 34);
+	assert(persistence.loadImportableIdentities() ==
+		[Persistence.ImportableIdentity(tid, "codex", "/profile", "session")]);
+
+	auto rows = persistence.loadTasks();
+	assert(rows.length == 1);
+	auto row = rows[0];
+	assert(row.tid == tid && row.status == "importable" && row.title == "Offer"
+		&& row.lastActive == 34 && row.createdAt == 12 && row.projectPath == "/project"
+		&& row.agentName == "test");
+}
+
+@("Importable session uniqueness includes the profile root")
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto persistence = Persistence(":memory:", false);
+	auto first = persistence.createImportableTask("/project", "test", "codex",
+		"/first", "session", "First offer", 12, 34);
+	assertThrown(persistence.createImportableTask("/other-project", "other-agent", "codex",
+		"/first", "session", "Duplicate identity", 56, 78));
+	auto second = persistence.createImportableTask("/project", "test", "codex",
+		"/second", "session", "Second offer", 12, 34);
+	assert(first != second && persistence.loadImportableIdentities().length == 2);
+}
+
+@("Importable metadata updates preserve identity and require importable status")
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto persistence = Persistence(":memory:", false);
+	auto tid = persistence.createImportableTask("/project", "test", "codex",
+		"/profile", "session", "Offer", 12, 34);
+	auto identities = persistence.loadImportableIdentities();
+	auto expected = persistence.loadTasks()[0];
+	expected.projectPath = "/other-project";
+	expected.agentName = "other-agent";
+	expected.title = "Updated offer";
+	expected.lastActive = 56;
+	persistence.updateImportableTask(tid, expected.projectPath, expected.agentName,
+		expected.title, expected.lastActive);
+	assert(persistence.loadTasks() == [expected]);
+	assert(persistence.loadImportableIdentities() == identities);
+
+	persistence.promoteImportableTask(tid, "local");
+	auto promoted = persistence.loadTasks();
+	assertThrown(persistence.updateImportableTask(tid, "/unexpected", "test", "Unexpected", 78));
+	assert(persistence.loadTasks() == promoted);
 }

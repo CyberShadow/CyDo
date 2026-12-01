@@ -51,6 +51,9 @@ enum LocalUserProvenance { ordinary, registeredLocal }
 
 alias HistoryLoaded = void delegate();
 
+// An empty result means the resolver has rejected this individual request.
+alias ResolveHistoryPreview = Nullable!HistoryAccess delegate(ref TaskData);
+
 struct HistoryEventPipelineHost
 {
 	TaskData* delegate(int tid) getTask;
@@ -211,24 +214,33 @@ class HistoryEventPipeline
 
 	private Nullable!TaskHistoryResolution whenHistoryLoadedImpl(int tid,
 		HistoryLoaded dg, bool fileOnly, bool reportUnavailable,
-		Nullable!HistoryAccess preview = Nullable!HistoryAccess.init)
+		ResolveHistoryPreview resolvePreview = null)
 	{
 		auto td = host_.getTask(tid);
-		assert(td is null || td.status != TaskStatus.importable || !td.history.isDriverServed
-			|| !preview.isNull, "Importable driver history requires a validated preview request");
 		assert(!fileOnly || td is null || !td.history.isDriverServed,
 			"Synchronous load requires file-backed history");
+		Nullable!HistoryAccess preview;
+		if (td !is null && td.status == TaskStatus.importable && td.history.isDriverServed)
+		{
+			assert(resolvePreview !is null, "Importable driver history requires a validated preview request");
+			preview = resolvePreview(*td);
+			if (preview.isNull)
+				return Nullable!TaskHistoryResolution.init;
+		}
 		if (td is null || td.history.isLoaded)
 		{
 			dg();
 			return Nullable!TaskHistoryResolution.init;
 		}
+		// A waiter may resume after a reset, so it carries the request's
+		// resolver and obtains fresh access when it runs.
+		HistoryLoaded retry = () { whenHistoryLoadedImpl(tid, dg, fileOnly, reportUnavailable, resolvePreview); };
 		if (td.history.isLoading)
 		{
 			auto load = driverLoads_[tid];
 			assert(load.generation == td.history.generation,
 				"A loading store belongs to the read of its own generation");
-			load.waiters ~= () { whenHistoryLoadedImpl(tid, dg, fileOnly, reportUnavailable, preview); };
+			load.waiters ~= retry;
 			return Nullable!TaskHistoryResolution.init;
 		}
 
@@ -244,7 +256,7 @@ class HistoryEventPipeline
 		assert(!fileOnly, "Synchronous load requires file-backed history");
 		auto access = resolution.requireAccess();
 		auto load = new DriverLoad(td.history.beginDriverLoad(), access,
-			[() { whenHistoryLoadedImpl(tid, dg, fileOnly, reportUnavailable, preview); }]);
+			[retry]);
 		// A read of an earlier generation keeps its own waiters until it settles.
 		driverLoads_[tid] = load;
 
@@ -718,14 +730,14 @@ class HistoryEventPipeline
 	}
 
 	void handleRequestHistory(WebSocketAdapter ws, int tid,
-		Nullable!HistoryAccess preview = Nullable!HistoryAccess.init)
+		ResolveHistoryPreview resolvePreview = null)
 	{
 		if (tid < 0)
 			return;
 		whenHistoryLoadedImpl(tid, () {
 			if (ws.state == ConnectionState.connected)
 				sendHistory(ws, tid);
-		}, false, true, preview);
+		}, false, true, resolvePreview);
 	}
 
 	private void sendHistory(WebSocketAdapter ws, int tid)

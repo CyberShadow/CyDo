@@ -624,12 +624,12 @@ private:
 		return driverName ~ "\0" ~ profileRoot;
 	}
 
-	static string sessionKey(const ref NativeSessionKey key)
+	package(cydo) static string sessionKey(const ref NativeSessionKey key)
 	{
 		return groupKey(key.driver, key.profileRoot) ~ "\0" ~ key.sessionId;
 	}
 
-	static string sessionKey(string driverName, string profileRoot, string sessionId)
+	package(cydo) static string sessionKey(string driverName, string profileRoot, string sessionId)
 	{
 		return groupKey(driverName, profileRoot) ~ "\0" ~ sessionId;
 	}
