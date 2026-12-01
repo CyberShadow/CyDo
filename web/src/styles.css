@@ -1621,10 +1621,27 @@ button.task-bar-title {
   white-space: nowrap;
 }
 
-.tool-subtitle-path {
-  font-family: var(--font-mono);
-  font-size: 13px;
+:root {
+  --object-font-size: 13px;
+}
+
+.tool-subtitle-path,
+.tool-subtitle-path *,
+.markdown .local-file-link-label,
+.markdown .local-file-link-label *,
+.local-file-link.local-file-link-inert,
+.local-file-link.local-file-link-inert *,
+.local-file-expansion-caption,
+.expandable-row-label,
+.expandable-row-label :where(:not(.tool-subtitle-tag, .btn-copy, .btn-copy *)),
+.markdown .expandable-row-label code {
   color: var(--filepath);
+  font-family: var(--font-mono);
+  font-size: var(--object-font-size);
+  font-weight: 400;
+}
+
+.tool-subtitle-path {
   display: flex;
   overflow: hidden;
   white-space: nowrap;
@@ -1636,7 +1653,6 @@ button.task-bar-title {
   text-overflow: ellipsis;
   flex-shrink: 10000;
   min-width: 1.5em;
-  opacity: 0.6;
 }
 
 .tool-path-leaf {
@@ -1998,21 +2014,29 @@ button.task-bar-title {
   color: var(--text-dim);
 }
 
-.markdown a:not(.task-link) {
+.markdown a:not(.task-link, .local-file-link-label) {
   color: var(--info);
   text-decoration: none;
 }
 
-.markdown a:not(.task-link):hover {
+.markdown a:not(.task-link, .local-file-link-label):hover {
   text-decoration: underline;
 }
 
-.markdown .local-file-link-label {
-  color: var(--filepath);
+.markdown
+  :is(.local-file-link-label, .local-file-link.local-file-link-inert)
+  code {
+  padding: 0;
+  background: none;
+  font: inherit;
 }
 
-.local-file-link-inert {
-  color: var(--text-dim);
+.markdown .git-commit-hash,
+.git-commit-hash {
+  padding: 0;
+  background: none;
+  color: var(--info);
+  font: 400 var(--object-font-size) var(--font-mono);
 }
 
 .local-file-link-controls {
@@ -2051,9 +2075,6 @@ button.task-bar-title {
   padding: 4px 12px;
   background: var(--tool-bg);
   border-bottom: 1px solid var(--border);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  color: var(--filepath);
   overflow-wrap: anywhere;
 }
 
@@ -2149,7 +2170,7 @@ button.task-bar-title {
   text-align: right;
   white-space: nowrap;
   color: var(--text-dim);
-  font: 12px var(--font-mono);
+  font: var(--object-font-size) var(--font-mono);
 }
 
 .expandable-row-header code {
@@ -2195,15 +2216,6 @@ button.task-bar-title {
 
 .directory-listing .code-pre-wrap > .btn-copy:focus-visible {
   opacity: 1;
-}
-
-.directory-entry-name {
-  font-weight: 600;
-}
-
-.directory-entry-hidden,
-.directory-entry-target {
-  color: var(--text-dim);
 }
 
 .directory-listing > div:last-child:not(.expandable-row) {
@@ -5024,7 +5036,7 @@ div.task-panel-title .task-panel-title-control {
   max-width: 100%;
   box-sizing: border-box;
   padding: 6px 12px;
-  font-size: 13px;
+  font-size: var(--object-font-size);
   line-height: 16px;
   white-space: nowrap;
   color: var(--text);
@@ -5077,7 +5089,7 @@ a.task-link:hover {
   flex: none;
   gap: 4px;
   margin-left: 8px;
-  font-size: 12px;
+  font-size: var(--object-font-size);
   color: var(--text-dim);
 }
 
@@ -5103,7 +5115,8 @@ a.task-link:hover {
   max-width: min(60ch, 100%);
   vertical-align: middle;
   padding: 1px 5px;
-  font-size: inherit;
+  font-family: var(--font-sans);
+  font-size: var(--object-font-size);
   line-height: 18px;
   font-weight: normal;
   font-style: normal;
@@ -5122,6 +5135,10 @@ a.task-link:hover {
 
 .git-commit-chip:has(> .local-file-link-controls) {
   cursor: pointer;
+}
+
+.git-commit-expansion > .local-file-expansion-caption {
+  color: var(--text-dim);
 }
 
 .git-commit-expansion {

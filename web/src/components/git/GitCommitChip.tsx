@@ -62,7 +62,7 @@ export function GitCommitChip({
             : "task-link-title"
         }
       >
-        <code>{abbrev}</code>
+        <code class="git-commit-hash">{abbrev}</code>
         {!hashLabel && <> {written.node ?? written.text}</>}
       </span>
       {canToggle && (

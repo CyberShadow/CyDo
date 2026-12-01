@@ -59,7 +59,8 @@ export function GitCommitCard({
   return (
     <figure class="local-file-expansion git-commit-expansion" data-markdown="">
       <figcaption class="local-file-expansion-caption">
-        commit {(view?.hash ?? hash).slice(0, 7)}
+        commit{" "}
+        <code class="git-commit-hash">{(view?.hash ?? hash).slice(0, 7)}</code>
         {showRepository && (
           <>
             {" "}
@@ -146,7 +147,10 @@ function CommitContent({ view }: { view: GitCommitView }) {
           </span>
         )}
         <span>
-          · <code title={view.hash}>{view.hash.slice(0, 7)}</code>{" "}
+          ·{" "}
+          <code class="git-commit-hash" title={view.hash}>
+            {view.hash.slice(0, 7)}
+          </code>{" "}
           <CopyButton text={view.hash} />
         </span>
         {parents.length === 0 ? (
@@ -188,7 +192,7 @@ function CommitContent({ view }: { view: GitCommitView }) {
       {parents.length > 1 && (
         <div class="git-commit-metadata">
           Changes against the first parent{" "}
-          <code>{parents[0]!.slice(0, 7)}</code>
+          <code class="git-commit-hash">{parents[0]!.slice(0, 7)}</code>
         </div>
       )}
       {view.total_files > 0 && (
