@@ -13,7 +13,7 @@ import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConf
 import ae.net.asockets : socketManager, DisconnectType;
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.net.ssl.openssl;
-import ae.sys.data : Data;
+import ae.sys.data : Data, setGCThreshold;
 import ae.sys.dataset : DataVec;
 import ae.sys.pidfile : createPidFile;
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
@@ -401,6 +401,8 @@ static:
 	@(`Start the CyDo backend.`)
 	void server()
 	{
+		// Avoid frequent full collections from Data allocations during broadcasts.
+		setGCThreshold(256 * 1024 * 1024);
 		initializeProcessSignals();
 		auto app = new App();
 		app.start();
