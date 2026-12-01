@@ -160,14 +160,14 @@ function makeResult(
   };
 }
 
-function renderClaudeBashEditDiff(): string {
+function renderClaudeBashEditDiff(editDiff: unknown = bashEditDiff): string {
   return renderToString(
     h(ToolCall, {
       name: "Bash",
       driver: "claude",
       toolUseId: "bash-edit-diff-1",
       input: { command: "git diff" },
-      result: makeResult({ toolResult: { bashEditDiff } }),
+      result: makeResult({ toolResult: { bashEditDiff: editDiff } }),
       onViewFile: () => {},
     }),
   );
@@ -1350,6 +1350,29 @@ describe("claude/Bash subtitle badges", () => {
     expect(render({ files: [], moreFiles: 0, skipped: true })).not.toContain(
       "filechange-list",
     );
+  });
+
+  it("renders omitted Bash diff paths in separate sibling blocks", () => {
+    const changedFiles = ["/workspace/first.txt", "/workspace/second.txt"];
+    const container = document.createElement("div");
+    container.innerHTML = renderClaudeBashEditDiff({
+      files: [],
+      moreFiles: changedFiles.length,
+      changedFiles,
+    });
+
+    const paths = Array.from(
+      container.querySelectorAll(".filechange-list .tool-subtitle-path"),
+    );
+    expect(paths.map((path) => path.textContent)).toEqual(changedFiles);
+
+    const [first, second] = paths;
+    const firstBlock = first!.closest("div")!;
+    const secondBlock = second!.closest("div")!;
+    expect(firstBlock).not.toBe(secondBlock);
+    expect(firstBlock.parentElement).toBe(secondBlock.parentElement);
+    expect(firstBlock.closest(".tool-input-field")).toBeNull();
+    expect(secondBlock.closest(".tool-input-field")).toBeNull();
   });
 
   it("renders description only — no badge", () => {

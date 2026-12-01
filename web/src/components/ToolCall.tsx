@@ -2100,13 +2100,17 @@ function formatBashResult(
     (changes.length > 0 || hasOmittedFiles);
   const metadata =
     hasOmittedFiles || hasIncompleteDiff ? (
-      <div class="tool-input-field">
-        {hasOmittedFiles && (
-          <span>{bashEditDiff.moreFiles} more changed files not shown</span>
-        )}
-        {hasIncompleteDiff && <span> diff may be incomplete</span>}
+      <div>
+        <div>
+          {hasOmittedFiles && (
+            <span>{bashEditDiff.moreFiles} more changed files not shown</span>
+          )}
+          {hasIncompleteDiff && <span> diff may be incomplete</span>}
+        </div>
         {omittedPaths.map((path) => (
-          <PathDisplay key={path} path={path} />
+          <div class="filechange-meta" key={path}>
+            <PathDisplay path={path} />
+          </div>
         ))}
       </div>
     ) : null;
