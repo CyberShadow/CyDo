@@ -27,6 +27,37 @@ struct ContextOrder
 	private string[] ready;
 	private bool[string] published;
 
+	// A live merge verdict is admitted once. Context replay can revise
+	// context owners, but cannot recreate an admitted merge.
+	private TranslatedEvent[string] claudeMerges;
+	private TranslatedEvent[] readyClaudeMerges;
+
+	bool acceptClaudeMerge(string canonical, TranslatedEvent event, bool loaded)
+	{
+		if (ContextTarget("claude-user-echo", canonical) in established)
+		{
+			if (loaded)
+				return true;
+			readyClaudeMerges ~= event;
+		}
+		else
+		{
+			assert(canonical !in claudeMerges, "duplicate held Claude merge");
+			claudeMerges[canonical] = event;
+		}
+		return false;
+	}
+
+	void establishClaudeUserEcho(string uuid)
+	{
+		establish(ContextTarget("claude-user-echo", uuid));
+		if (auto merge = uuid in claudeMerges)
+		{
+			readyClaudeMerges ~= *merge;
+			claudeMerges.remove(uuid);
+		}
+	}
+
 	static ContextTarget target(string type, string itemType, string itemId, string uuid)
 	{
 		switch (type)
@@ -112,6 +143,8 @@ struct ContextOrder
 				held.remove(uuid);
 			}
 		ready = null;
+		result ~= readyClaudeMerges;
+		readyClaudeMerges = null;
 		return result;
 	}
 

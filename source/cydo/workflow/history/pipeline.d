@@ -1032,6 +1032,13 @@ class HistoryEventPipeline
 		@JSONOptional JSONFragment content;
 	}
 
+	void appendClaudeMerge(int tid, string canonical, TranslatedEvent event)
+	{
+		auto td = host_.getTask(tid);
+		if (td.history.contextOrder.acceptClaudeMerge(canonical, event, td.history.isLoaded))
+			appendAndBroadcastTaskEvent(tid, event);
+	}
+
 	size_t appendAndBroadcastTaskEvent(int tid, TranslatedEvent ev,
 		LocalUserProvenance localUserProvenance = LocalUserProvenance.ordinary)
 	{
@@ -1099,6 +1106,10 @@ class HistoryEventPipeline
 		}
 		if (generation == td.history.generation)
 		{
+			// Native submission UUIDs are reserved based on the Claude driver,
+			// independently of the configured profile name.
+			if (localUserProvenance == LocalUserProvenance.registeredLocal)
+				td.history.contextOrder.establishClaudeUserEcho(event.uuid);
 			td.history.contextOrder.establish(
 				ContextOrder.target(event.type, event.item_type, event.item_id, event.uuid));
 			if (td.history.isLoaded)

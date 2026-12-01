@@ -4652,7 +4652,14 @@ class App
 		jsonlTracker.noteQueueCanonicalIdentity(tid, canonical, generation);
 
 		if (members.length > 0)
-			appendClaudeMirrorEvent(tid, toJson(UserMessageMergedEvent(uuid: canonical, merged_uuids: members)));
+		{
+			import std.datetime : Clock;
+			import ae.utils.time.types : AbsTime;
+
+			auto link = toJson(UserMessageMergedEvent(uuid: canonical, merged_uuids: members));
+			historyPipeline.appendClaudeMerge(tid, canonical,
+				TranslatedEvent(link, null, AbsTime(Clock.currStdTime)));
+		}
 		return true;
 	}
 
@@ -17393,6 +17400,13 @@ unittest
 @("Claude merged mirror retires both sends and publishes their canonical link")
 unittest
 {
+	foreach (stdoutFirst; [false, true])
+		verifyClaudeMergePublication(stdoutFirst, false);
+	verifyClaudeMergePublication(false, true);
+}
+
+version (unittest) private void verifyClaudeMergePublication(bool stdoutFirst, bool reset)
+{
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
@@ -17414,15 +17428,46 @@ unittest
 	td.publishNativeSubmissionReceipt(canonical, td.history.generation);
 	app.historyPipeline.broadcastTask(tid,
 		fixture.session.nativeUserEcho("reply with text 1", null, member));
-	app.historyPipeline.broadcastTask(tid,
-		fixture.session.nativeUserEcho(mergedText, null, canonical));
 	assert(td.nativeSubmissionCount == 2);
+
+	auto echo = fixture.session.nativeUserEcho(mergedText, null, canonical);
+	if (stdoutFirst)
+		app.historyPipeline.broadcastTask(tid, echo);
 
 	auto firstBroadcast = fixture.socket.sent.length;
 	auto firstAppend = td.history.length;
 	auto merge = `{"type":"user","uuid":"` ~ canonical ~ `","mergedSendUuids":["`
 		~ member ~ `"],"message":{"role":"user","content":` ~ toJson(mergedText) ~ "}}";
 	app.jsonlTracker.ingestMirrorRows(tid, [merge, merge]);
+	if (!stdoutFirst)
+	{
+		assert(td.nativeSubmissionCount == 1);
+		assert(td.history.length == firstAppend);
+		assert(fixture.socket.sent.length == firstBroadcast);
+
+		if (reset)
+		{
+			app.jsonlTracker.invalidateLineage(tid);
+			td.clearSubmissionCorrelationState();
+			td.history.reset(Watermark.none());
+			auto resetMirrorScratch = fixture.attachClaudeMirror(tid);
+			td.reserveNativeSubmission(canonical, true, td.history.generation);
+			td.publishNativeSubmissionReceipt(canonical, td.history.generation);
+			app.historyPipeline.broadcastTask(tid, echo);
+			assert(td.history.length == 1);
+			assert(fixture.socket.sent.length == firstBroadcast);
+			return;
+		}
+
+		td.history.contextOrder.clearHolds();
+		auto pending = jsonParse!ItemStartedEvent(echo.translated);
+		pending.pending = true;
+		app.historyPipeline.broadcastTask(tid, TranslatedEvent(toJson(pending), null));
+		assert(td.history.length == firstAppend + 1);
+		assert(fixture.socket.sent.length == firstBroadcast);
+		app.historyPipeline.broadcastTask(tid, echo);
+		firstAppend += 2;
+	}
 	assert(td.nativeSubmissionCount == 0);
 	assert(td.history.length == firstAppend + 1);
 	assert(fixture.socket.sent.length == firstBroadcast + 1);

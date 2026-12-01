@@ -679,4 +679,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "3f44bc80a8277b9c";
+export const PROTOCOL_FINGERPRINT = "3f44bd80a8277d4f";
