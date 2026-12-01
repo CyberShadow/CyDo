@@ -277,6 +277,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         pendingHistoryReplies: 0,
         inputDraft: reconcileInputDraft(task),
         sessionStatus: task.isProcessing ? task.sessionStatus : null,
+        compactOutputChars: task.isProcessing ? task.compactOutputChars : null,
       };
     }
     case "task_reload": {

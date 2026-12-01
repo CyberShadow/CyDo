@@ -303,6 +303,7 @@ function reduceSessionInitBootstrap(
     supports_tool_call_backgrounding: msg.supports_tool_call_backgrounding,
   });
   t.sessionStatus = null;
+  t.compactOutputChars = null;
   t.turnWorking = false;
   return t;
 }
@@ -363,6 +364,7 @@ function reduceSystemStatus(
     typeof msg.status === "string" && msg.status.trim().length > 0
       ? msg.status
       : null;
+  const compactOutputChars = status ? (msg.compact_output_chars ?? null) : null;
   const permission = msg.permission_mode;
   if (
     permission &&
@@ -373,11 +375,14 @@ function reduceSystemStatus(
     t.sessionInfo = b.object(s.sessionInfo);
     t.sessionInfo.permission_mode = permission;
     t.sessionStatus = status;
+    t.compactOutputChars = compactOutputChars;
     return t;
   }
-  if (s.sessionStatus === status) return s;
+  if (s.sessionStatus === status && s.compactOutputChars === compactOutputChars)
+    return s;
   const t = b.object(s);
   t.sessionStatus = status;
+  t.compactOutputChars = compactOutputChars;
   return t;
 }
 
@@ -891,6 +896,7 @@ function reduceResultMessage(
   const id = `result-${++t.msgIdCounter}`;
   const resultExtraFields = getExtras(msg);
   t.sessionStatus = null;
+  t.compactOutputChars = null;
   t.turnWorking = false;
   t.totalCost = msg.total_cost_usd ?? t.totalCost;
   messages.push(
@@ -2052,6 +2058,7 @@ function reduceExit(b: WriteBatch, s: SessionState): SessionState {
   if (s.sessionStatus !== null || s.turnWorking) {
     s = b.object(s);
     s.sessionStatus = null;
+    s.compactOutputChars = null;
     s.turnWorking = false;
   }
   return cancelPendingFileEdits(b, s);

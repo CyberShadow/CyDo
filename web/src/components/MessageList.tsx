@@ -55,6 +55,7 @@ interface Props {
   blocks: Map<string, Block>;
   isProcessing: boolean;
   bandStatus: string;
+  compactOutputChars?: number | null;
   onFork?: (sid: number, anchor: string) => void;
   onUndo?: (tid: number, anchor: string) => void;
   undoPending?: UndoPending | null;
@@ -1072,6 +1073,7 @@ export function MessageList({
   historyOperations,
   blocks,
   bandStatus,
+  compactOutputChars,
   onFork,
   onUndo,
   undoPending,
@@ -1313,6 +1315,13 @@ export function MessageList({
     <ReplacementEventsContext.Provider value={replacementEvents}>
       <div class="message-list" ref={containerRef}>
         <StatusBand status={bandStatus} />
+        {bandStatus === "compacting" &&
+          compactOutputChars != null &&
+          compactOutputChars > 0 && (
+            <span class="sb-compact-chars">
+              {compactOutputChars.toLocaleString()} chars
+            </span>
+          )}
         <div class="message-list-inner">
           {topLevelMessages.map((msg) => {
             const resolvedBlocks =

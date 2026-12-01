@@ -510,6 +510,7 @@ struct SessionStatusEvent
 {
 	string type = "session/status";
 	@JSONOptional string status;
+	@JSONOptional Nullable!int compact_output_chars; /// Characters streamed for the compaction summary
 	@JSONOptional string permission_mode;
 	@JSONOptional JSONFragment extras;
 }

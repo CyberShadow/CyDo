@@ -26,6 +26,35 @@ afterEach(() => {
 });
 const roots = ownedRoots();
 
+it.each([
+  {
+    status: "compacting",
+    count: 1234,
+    label: `${(1234).toLocaleString()} chars`,
+  },
+  { status: "compacting", count: 0, label: undefined },
+  { status: "compacting", count: undefined, label: undefined },
+  { status: "working", count: 1234, label: undefined },
+])(
+  "renders compaction progress for $status with count $count",
+  ({ status, count, label }) => {
+    const root = roots.create();
+    roots.render(
+      <MessageListWithTaskLinks
+        taskTid={1}
+        messages={[]}
+        blocks={new Map()}
+        replacementEvents={new Map()}
+        isProcessing={status === "working"}
+        bandStatus={status}
+        compactOutputChars={count}
+      />,
+      root,
+    );
+    expect(root.querySelector(".sb-compact-chars")?.textContent).toBe(label);
+  },
+);
+
 it("opens undo beside the matching message and closes it on a second click", async () => {
   const root = roots.create();
   Object.defineProperty(Element.prototype, "scrollIntoView", {

@@ -335,6 +335,7 @@ export interface SessionMetadataEvent {
 export interface SessionStatusEvent {
   type: "session/status";
   status?: string;
+  compact_output_chars?: number | null;
   permission_mode?: string;
   extras?: Record<string, unknown>;
 }
@@ -614,4 +615,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "be8f670e5c08cf0e";
+export const PROTOCOL_FINGERPRINT = "2645bca14fe90237";

@@ -3017,6 +3017,13 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			return;
 		}
 
+		if (probe.type == "system" && probe.subtype == "status")
+		{
+			foreach (translated; translateSystemStatus(rawLine))
+				emitEvent(TranslatedEvent(translated, rawLine));
+			return;
+		}
+
 		if (probe.type == "system" && probe.subtype == "background_tasks_changed")
 			liveBackgroundTasks_ = parseLiveBackgroundTasks(rawLine);
 
@@ -6514,7 +6521,7 @@ private string translateSystemEvent(string rawLine, string subtype, string agent
 		case "init":
 			return translateSessionInit(rawLine, agentName);
 		case "status":
-			return translateSystemStatus(rawLine);
+			return translateSystemStatus(rawLine)[0];
 		case "compact_boundary":
 			return translateCompactBoundary(rawLine);
 		case "task_started":
@@ -8148,33 +8155,44 @@ private struct RawStatus
 	@JSONOptional string uuid;
 	@JSONOptional string session_id;
 	@JSONOptional string[] user_message_uuids;
-	// TODO: Report whether compaction succeeded or failed.
-	@JSONOptional JSONFragment compact_result;
-	// TODO: Surface the compaction failure message.
-	@JSONOptional JSONFragment compact_error;
-	// TODO: Show activity while automatic compaction writes its summary.
-	@JSONOptional JSONFragment compact_output_chars;
+	@JSONOptional string compact_result, compact_error;
+	@JSONOptional Nullable!int compact_output_chars;
 	// TODO: Explain why the interrupted plan turn was held.
 	@JSONOptional JSONFragment resume_held_for_plan;
 	JSONExtras _extras;
 }
 
 /// Translate a Claude status notification into transient events.
-private string translateSystemStatus(string rawLine)
+private string[] translateSystemStatus(string rawLine)
 {
+	import cydo.protocol : AgentNoticeEvent, TaskDiagnosticSeverity, markdownLiteral;
+
 	try
 	{
 		auto raw = jsonParse!RawStatus(rawLine);
 		if (raw.status == "requesting")
-			return toJson(TurnWorkingEvent());
+			return [toJson(TurnWorkingEvent())];
 		SessionStatusEvent ev;
 		ev.status = raw.status;
 		ev.permission_mode = raw.permissionMode;
+		ev.compact_output_chars = raw.compact_output_chars;
 		ev.extras = extrasToFragment(raw._extras);
-		return toJson(ev);
+		auto events = [toJson(ev)];
+		if (raw.compact_result == "failed")
+		{
+			AgentNoticeEvent notice;
+			notice.severity = TaskDiagnosticSeverity.error;
+			notice.subject = "Compaction failed";
+			notice.body = markdownLiteral(raw.compact_error);
+			events ~= toJson(notice);
+		}
+		return events;
 	}
 	catch (Exception e)
-	{ tracef("translateSystemStatus: parse error: %s", e.msg); return makeUnrecognizedEvent("system/status parse error: " ~ e.msg); }
+	{
+		tracef("translateSystemStatus: parse error: %s", e.msg);
+		return [makeUnrecognizedEvent("system/status parse error: " ~ e.msg)];
+	}
 }
 
 unittest
@@ -8183,6 +8201,7 @@ unittest
 	{
 		string type;
 		@JSONOptional string status;
+		@JSONOptional Nullable!int compact_output_chars;
 		@JSONOptional string permission_mode;
 		@JSONOptional JSONFragment extras;
 	}
@@ -8191,7 +8210,7 @@ unittest
 		auto translated = translateSystemStatus(
 			`{"type":"system","subtype":"status","status":"compacting","permissionMode":"acceptEdits",`
 				~ `"session_id":"s","uuid":"u","user_message_uuids":["m"],"foo":"bar"}`);
-		auto ev = jsonParse!StatusProbe(translated);
+		auto ev = jsonParse!StatusProbe(translated[0]);
 		assert(ev.type == "session/status");
 		assert(ev.status == "compacting");
 		assert(ev.permission_mode == "acceptEdits");
@@ -8202,7 +8221,7 @@ unittest
 	{
 		auto translated = translateSystemStatus(
 			`{"type":"system","subtype":"status","status":null,"permissionMode":"acceptEdits"}`);
-		auto ev = jsonParse!StatusProbe(translated);
+		auto ev = jsonParse!StatusProbe(translated[0]);
 		assert(ev.type == "session/status");
 		assert(ev.status.length == 0);
 		assert(ev.permission_mode == "acceptEdits");
@@ -8211,9 +8230,46 @@ unittest
 	{
 		auto translated = translateSystemStatus(
 			`{"type":"system","subtype":"status","status":"future-status"}`);
-		auto ev = jsonParse!StatusProbe(translated);
+		auto ev = jsonParse!StatusProbe(translated[0]);
 		assert(ev.type == "session/status");
 		assert(ev.status == "future-status");
+	}
+
+	// Captured from spike-auto-fail-warm.stdout.
+	{
+		auto translated = translateSystemStatus(
+			`{"type":"system","subtype":"status","status":null,"compact_result":"failed","compact_error":"API Error: 400 Summary fixture rejected","session_id":"6005f78d-1044-4d25-aa07-31dc92d4ea51","uuid":"3c5c1f1f-53c2-4d44-a646-93f04e854dfa"}`);
+		assert(translated.length == 2);
+		auto ev = jsonParse!StatusProbe(translated[0]);
+		assert(ev.type == "session/status");
+		assert(ev.status is null);
+		auto notice = parseJSON(translated[1]);
+		assert(notice["type"].str == "agent/notice");
+		assert(notice["severity"].str == "error");
+		assert(notice["subject"].str == "Compaction failed");
+		assert(notice["body"].str == "API Error&#58; 400 Summary fixture rejected");
+	}
+
+	// Captured from spike-auto-ok-slow.stdout.
+	{
+		auto translated = translateSystemStatus(
+			`{"type":"system","subtype":"status","status":"compacting","compact_output_chars":0,"session_id":"eb80516c-962c-49fc-a7e4-24ae507a6460","uuid":"aad816f6-04ca-4a18-97c6-99de80d63922"}`);
+		assert(translated.length == 1);
+		auto ev = jsonParse!StatusProbe(translated[0]);
+		assert(ev.type == "session/status");
+		assert(ev.status == "compacting");
+		assert(ev.compact_output_chars == Nullable!int(0));
+		assert(ev.extras.json is null);
+	}
+
+	{
+		auto translated = translateSystemStatus(
+			`{"type":"system","subtype":"status","status":null,"compact_result":"success","session_id":"eb80516c-962c-49fc-a7e4-24ae507a6460","uuid":"a2629e8f-4601-4c8e-b55d-1b2c66079be1"}`);
+		assert(translated.length == 1);
+		auto ev = jsonParse!StatusProbe(translated[0]);
+		assert(ev.type == "session/status");
+		assert(ev.status is null);
+		assert(ev.compact_output_chars.isNull);
 	}
 }
 

@@ -66,8 +66,28 @@ describe("session/status reducer", () => {
     expect(next.messages).toHaveLength(0);
   });
 
+  it("updates the character count while status remains compacting", () => {
+    const compacting = reduceMessage(makeState(), {
+      type: "session/status",
+      status: "compacting",
+      compact_output_chars: 0,
+    });
+    expect(compacting.compactOutputChars).toBe(0);
+
+    const next = reduceMessage(compacting, {
+      type: "session/status",
+      status: "compacting",
+      compact_output_chars: 1234,
+    });
+    expect(next.compactOutputChars).toBe(1234);
+  });
+
   it("clears transient status for null/empty status payloads", () => {
-    const s = { ...makeState(), sessionStatus: "compacting" };
+    const s = {
+      ...makeState(),
+      sessionStatus: "compacting",
+      compactOutputChars: 1234,
+    };
     const next = reduceMessage(s, {
       type: "session/status",
       status: "",
@@ -75,6 +95,7 @@ describe("session/status reducer", () => {
     });
 
     expect(next.sessionStatus).toBeNull();
+    expect(next.compactOutputChars).toBeNull();
     expect(next.messages.some((m) => m.subtype === "status")).toBe(false);
     expect(next.sessionInfo?.permission_mode).toBe("acceptEdits");
   });
@@ -94,6 +115,7 @@ describe("session/status reducer", () => {
     const s = {
       ...makeState(),
       sessionStatus: "compacting",
+      compactOutputChars: 1234,
       turnWorking: true,
     };
     const afterResult = reduceMessage(s, {
@@ -107,6 +129,7 @@ describe("session/status reducer", () => {
     });
 
     expect(afterResult.sessionStatus).toBeNull();
+    expect(afterResult.compactOutputChars).toBeNull();
     expect(afterResult.turnWorking).toBe(false);
 
     const afterExit = reduceMessage(
@@ -117,6 +140,7 @@ describe("session/status reducer", () => {
       },
     );
     expect(afterExit.sessionStatus).toBeNull();
+    expect(afterExit.compactOutputChars).toBeNull();
     expect(afterExit.turnWorking).toBe(false);
   });
 });

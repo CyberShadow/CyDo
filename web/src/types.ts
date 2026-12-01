@@ -362,6 +362,7 @@ export interface TaskState {
   replacementEvents: Map<number, import("./protocol").AgnosticEvent>;
   sessionInfo: SessionInfo | null;
   sessionStatus?: string | null;
+  compactOutputChars?: number | null;
   turnWorking: boolean;
   isProcessing: boolean;
   ending: boolean;
@@ -489,6 +490,7 @@ export function makeTaskState(
     replacementEvents: new Map(),
     sessionInfo: null,
     sessionStatus: null,
+    compactOutputChars: null,
     turnWorking: false,
     isProcessing,
     ending,

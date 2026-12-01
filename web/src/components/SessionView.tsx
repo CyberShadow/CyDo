@@ -695,6 +695,7 @@ function SessionViewInner({
           historyOperations={task.historyOperations}
           blocks={task.blocks}
           isProcessing={task.isProcessing}
+          compactOutputChars={task.compactOutputChars}
           bandStatus={deriveBandStatus(
             normalizeSessionStatus(task.sessionStatus),
             task.isProcessing,
