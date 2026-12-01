@@ -1054,9 +1054,7 @@ class App
 			unsubscribeTaskHistorySubscribers: (int tid) {
 				clientHub.unsubscribeAll(tid);
 			},
-			emitTaskReload: (int tid, TaskReloadReason reason, string undoAnchor) {
-				emitTaskReload(tid, reason, null, undoAnchor);
-			},
+			emitTaskReload: &emitTaskReload,
 			broadcastTaskCreated: (TaskCreatedMessage message) {
 				import ae.utils.json : toJson;
 				clientHub.broadcast(toJson(message));
@@ -5176,14 +5174,12 @@ class App
 		emitTaskReload(tid, TaskReloadReason.exit);
 	}
 
-	private void emitTaskReload(int tid, TaskReloadReason reason,
-		string excludedUserUuid = null)
+	private void emitTaskReload(int tid, TaskReloadReason reason)
 	{
-		emitTaskReload(tid, reason, excludedUserUuid, null);
+		emitTaskReload(tid, reason, null);
 	}
 
-	private void emitTaskReload(int tid, TaskReloadReason reason,
-		string excludedUserUuid, string undoAnchor)
+	private void emitTaskReload(int tid, TaskReloadReason reason, string undoAnchor)
 	{
 		import ae.utils.json : toJson;
 
@@ -5194,7 +5190,7 @@ class App
 		clientHub.unsubscribeAll(tid);
 		derivedTextJobs.invalidateSuggestions(tid);
 		clientHub.broadcast(toJson(TaskReloadMessage("task_reload", tid, reason,
-			excludedUserUuid, undoAnchor)));
+			undoAnchor)));
 	}
 
 	private string makeTaskDiagnosticEventJson(string subject, string body)
@@ -15017,7 +15013,7 @@ unittest
 			taskSystemPromptForMessage: &app.taskSystemPromptForMessage,
 			taskDir: (const TaskData* td) => app.taskPathResolver.taskDir(td),
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
-			emitTaskReload: (int id, TaskReloadReason reason, string excludedUuid) { assert(false, "Invalid continuation reached submission"); },
+			emitTaskReload: (int id, TaskReloadReason reason) { assert(false, "Invalid continuation reached submission"); },
 		));
 		app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
 		auto refusal = workflow.handleSwitchMode(tid.to!string, "review");
@@ -19031,7 +19027,7 @@ unittest
 			taskTypesForProject: (string path) => types,
 			entryPointsForProject: (string path) => cast(UserEntryPointDef[]) null,
 			persistTaskType: (int taskId, string type) {},
-			emitTaskReload: (int taskId, TaskReloadReason reason, string excludedUserUuid) {},
+			emitTaskReload: (int taskId, TaskReloadReason reason) {},
 			promptSearchPath: (string path) => cast(string[]) null,
 			taskDir: (const TaskData* task) => "",
 			taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* type, Nullable!string source) => "",

@@ -3,7 +3,6 @@ import { describe, expect, it } from "vitest";
 import { reduceMessage } from "./sessionReducer";
 import {
   beginTaskHistoryReplay,
-  excludeReloadDraftUuid,
   reconcileInputDraft,
   resetTaskForReload,
   resetTaskForHistoryReplay,
@@ -501,68 +500,32 @@ describe("history replay reset", () => {
     });
   });
 
-  it("excludes only the repaired native UUID from a fresh draft snapshot", () => {
-    const interruptionText = "[Request interrupted by user for tool use]";
-    const before = {
+  it("never snapshots a confirmed continuation marker", () => {
+    const text = "[Request interrupted by user for tool use]";
+    const task = {
       ...makeTaskState(1, true, true),
       messages: [
         {
-          id: "interruption",
-          pending: true,
+          id: "marker",
           type: "user" as const,
-          nativeSubmissionUuid: "removed-u2",
-          content: [{ type: "text" as const, text: interruptionText }],
+          uuid: "marker",
+          content: [{ type: "text" as const, text }],
         },
         {
-          id: "real-steer",
-          pending: true,
+          id: "pending",
           type: "user" as const,
-          uuid: "real-u3",
-          content: [{ type: "text" as const, text: interruptionText }],
+          pending: true,
+          uuid: "pending",
+          content: [{ type: "text" as const, text }],
         },
       ],
     };
-
-    const preReloadDrafts = excludeReloadDraftUuid(
-      snapshotUserDrafts({ ...before, driver: "claude" }),
-      "removed-u2",
-    );
-
-    expect(preReloadDrafts).toEqual([
-      { text: interruptionText, identities: ["real-u3"] },
-    ]);
     expect(
-      reconcileInputDraft({
-        ...before,
-        messages: [],
-        preReloadDrafts,
-      }),
-    ).toBe(interruptionText);
-  });
-
-  it("filters a repaired UUID from an already-open reload snapshot", () => {
-    const interruptionText = "[Request interrupted by user for tool use]";
-    const before = {
-      ...makeTaskState(1, true, true),
-      pendingHistoryReplies: 1,
-      preReloadDrafts: [
-        { text: interruptionText, identities: ["canonical-u2", "removed-u2"] },
-        { text: interruptionText, identities: ["real-u3"] },
-        { text: "browser draft", identities: [] },
-      ],
-    };
-
-    const filtered = excludeReloadDraftUuid(
-      before.preReloadDrafts,
-      "removed-u2",
-    );
-    const reset = resetTaskForReload(before, filtered);
-
-    expect(reset.pendingHistoryReplies).toBe(1);
-    expect(reset.preReloadDrafts).toEqual([
-      { text: interruptionText, identities: ["real-u3"] },
-      { text: "browser draft", identities: [] },
-    ]);
+      snapshotUserDrafts(
+        { ...task, driver: "claude" },
+        { reason: "continuation" },
+      ),
+    ).toEqual([{ text, identities: ["pending"] }]);
   });
 
   it("does not recover a child user message as a draft after its matching root replays", () => {

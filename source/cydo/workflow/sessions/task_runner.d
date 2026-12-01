@@ -2437,7 +2437,7 @@ private:
 			break;
 		}
 
-		pc.repairedInterruptionUuid = repairInterruptedToolCallFile(
+		repairInterruptedToolCallFile(
 			(*binding).agent.historyPath((*binding).sessionId, (*binding).profile),
 			&(*binding).agent.repairInterruptedToolCall, toolName, pc.resultText);
 	}
@@ -6180,7 +6180,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				appendTaskDiagnostic: (int tid, string subject, string body) {},
 				settleFailedOutcome: (int tid, string reason, string fallback) =>
 					runner.settleFailedOutcome(tid, reason, fallback),
-				emitTaskReload: (int tid, TaskReloadReason reason, string excludedUuid) {},
+				emitTaskReload: (int tid, TaskReloadReason reason) {},
 				persistTaskType: &persistence.setAssignmentTaskType,
 				taskTypesForProject: &catalog.getTaskTypesForProject,
 				entryPointsForProject: &catalog.getEntryPointsForProject,

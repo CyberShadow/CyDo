@@ -125,7 +125,7 @@ struct WorkflowToolsHost
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
 		const(ContentBlock)[] broadcastContent, string cydoMeta,
 		string nonce, void delegate(TaskData*) commit) sendTaskMessage;
-	void delegate(int tid, TaskReloadReason reason, string excludedUserUuid) emitTaskReload;
+	void delegate(int tid, TaskReloadReason reason) emitTaskReload;
 	void delegate(int tid, string subject,
 		string body) appendTaskDiagnostic;
 	void delegate(int tid, string subject,
@@ -267,7 +267,7 @@ unittest
 			tasks[tid].turns.accept(claim);
 			return resolve(SubmissionOutcome());
 		},
-		emitTaskReload: (int tid, TaskReloadReason reason, string excludedUserUuid) {},
+		emitTaskReload: (int tid, TaskReloadReason reason) {},
 		appendTaskDiagnostic: (int tid, string subject, string body) {},
 		taskAlive: (int tid) => false, tasksShareWorkspace: (int aTid, int bTid) => true,
 		taskWorkspaceLabel: (int tid) => "local",
@@ -1897,7 +1897,6 @@ public:
 			.byName(td.taskType);
 		auto contKey = td.pendingContinuation.key;
 		auto hPrompt = td.pendingContinuation.handoffPrompt;
-		auto repairedInterruptionUuid = td.pendingContinuation.repairedInterruptionUuid;
 		// The session that made the SwitchMode call ended before the call's
 		// result reached its agent.
 		bool modeSwitch = td.pendingContinuation.kind == PendingContinuation.Kind.switchMode;
@@ -1921,7 +1920,7 @@ public:
 		}
 
 		executeContinuation(tid, *contDefP, hPrompt, contKey,
-			repairedInterruptionUuid, acceptedSwitchMode);
+			acceptedSwitchMode);
 	}
 
 	void spawnOnYieldContinuation(int tid)
@@ -2635,7 +2634,7 @@ private:
 	/// `acceptedSwitchMode`: the result of the SwitchMode call that asked for
 	/// this continuation, when the agent's session ended without receiving it.
 	void executeContinuation(int tid, ContinuationDef contDef,
-		string handoffPrompt, string edgeName, string excludedUserUuid = null,
+		string handoffPrompt, string edgeName,
 		string acceptedSwitchMode = null)
 	{
 		auto td = requireTask(tid,
@@ -2706,7 +2705,7 @@ private:
 					infof("Continuation: tid=%d %s → %s reset overrides: %s",
 						id, sourceTaskType, td.taskType, reasons.join(", "));
 				activate();
-				host_.emitTaskReload(id, TaskReloadReason.continuation, excludedUserUuid);
+				host_.emitTaskReload(id, TaskReloadReason.continuation);
 				submitInitialTaskMessage(id, KnownSystemMessageKind.modeSwitch,
 					renderedContinuationPrompt, modeSwitchMsgSubject, contMeta,
 					(Exception e) { failContinuation(id, "Continuation failed", e.msg, true); },
@@ -2800,7 +2799,7 @@ private:
 				[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
 					TaskStatus.waiting, TaskStatus.failed], TaskStatus.completed,
 				TaskNotificationChange.preserve);
-			host_.emitTaskReload(tid, TaskReloadReason.continuation, excludedUserUuid);
+			host_.emitTaskReload(tid, TaskReloadReason.continuation);
 		}
 	}
 }
@@ -2951,7 +2950,7 @@ import std.typecons : Nullable;
 			tasks[tid].turns.accept(claim);
 			return resolve(SubmissionOutcome());
 		},
-		emitTaskReload: (int tid, TaskReloadReason reason, string excludedUserUuid) {},
+		emitTaskReload: (int tid, TaskReloadReason reason) {},
 		appendTaskDiagnostic: (int tid, string subject, string body) {},
 		appendAndBroadcastRecoveryDeliveryDiagnostic: (int tid, string subject, string body) {
 			assert(0, "recovery delivery must not fail in this test: " ~ subject ~ ": " ~ body);
@@ -3156,7 +3155,7 @@ version (unittest)
 		string[] recoveryDiagnosticBodies;
 		int reloadTid = -1;
 		TaskReloadReason reloadReason;
-		string reloadExcludedUserUuid;
+		Promise!void reactivationGate;
 
 		this(string root)
 		{
@@ -3304,10 +3303,9 @@ version (unittest)
 					tasks[tid].turns.accept(claim);
 					return resolve(SubmissionOutcome());
 				},
-				emitTaskReload: (int tid, TaskReloadReason reason, string excludedUserUuid) {
+				emitTaskReload: (int tid, TaskReloadReason reason) {
 					reloadTid = tid;
 					reloadReason = reason;
-					reloadExcludedUserUuid = excludedUserUuid;
 				},
 				appendTaskDiagnostic: (int tid, string subject, string body) {
 					diagnosticSubjects ~= subject;

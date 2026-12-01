@@ -245,7 +245,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 7;
+enum protocolRevision = 8;
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }
 
@@ -425,7 +425,6 @@ struct TaskReloadMessage
 	string type = "task_reload";
 	int tid;
 	TaskReloadReason reason;
-	@JSONOptional string excluded_user_uuid;
 	@JSONOptional string undo_anchor;
 }
 

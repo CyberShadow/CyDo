@@ -292,17 +292,13 @@ async function assertRepairReload(
 ) {
   const reload = await client.waitForOne("continuation reload", reloads);
   if (agentType === "claude") {
-    assert.equal(
-      reload.excluded_user_uuid,
-      exactlyOne(
-        [...new Set(markers().map(({ uuid }) => uuid))],
-        "Expected one live Claude interruption marker UUID",
-      ),
+    exactlyOne(
+      [...new Set(markers().map(({ uuid }) => uuid))],
+      "Expected one live Claude interruption marker UUID",
     );
-  } else {
-    assert.ok(!Object.hasOwn(reload, "excluded_user_uuid"));
-    assert.equal(reload.excluded_user_uuid, undefined);
   }
+  await client.waitForHistory();
+  assert.equal(client.tasks.get(reload.tid)?.inputDraft, undefined);
 }
 
 harnessTest(

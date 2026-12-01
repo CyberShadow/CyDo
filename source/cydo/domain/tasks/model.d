@@ -1079,7 +1079,6 @@ struct PendingContinuation
 	string resultText;
 	/// Native UUID of the structurally linked Claude interruption record removed
 	/// by the persisted repair, set only after the JSONL rewrite succeeds.
-	string repairedInterruptionUuid;
 }
 
 enum SubmissionTailState { pending, canonical, absorbed, merged }

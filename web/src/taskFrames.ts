@@ -8,7 +8,6 @@ import type {
 } from "./protocol";
 import {
   beginTaskHistoryReplay,
-  excludeReloadDraftUuid,
   mergeReloadDrafts,
   reconcileInputDraft,
   resetTaskForReload,
@@ -296,10 +295,8 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       };
     }
     case "task_reload": {
-      const excluded =
-        msg.reason === "continuation" ? msg.excluded_user_uuid : undefined;
       const drafts = mergeReloadDrafts(
-        excludeReloadDraftUuid(task.preReloadDrafts, excluded),
+        task.preReloadDrafts,
         snapshotUserDrafts(task, msg),
       );
       return resetTaskForReload(task, drafts, msg.undo_anchor !== undefined);

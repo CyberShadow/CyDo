@@ -22,18 +22,6 @@ function isOutboxOwnedUserInput(message: DisplayMessage): boolean {
   return message.type === "user" && message.ackState === 4 && !!message.nonce;
 }
 
-/** Remove only a draft tied to the exact native user UUID removed from JSONL. */
-export function excludeReloadDraftUuid(
-  drafts: PreReloadDraft[] | undefined,
-  excludedNativeUuid: string | null | undefined,
-): PreReloadDraft[] | undefined {
-  if (!drafts || !excludedNativeUuid) return drafts;
-  const remaining = drafts.filter(
-    (draft) => !draft.identities.includes(excludedNativeUuid),
-  );
-  return remaining.length > 0 ? remaining : undefined;
-}
-
 export function mergeReloadDrafts(
   carried: PreReloadDraft[] | undefined,
   fresh: PreReloadDraft[] | undefined,
@@ -70,10 +58,9 @@ function codexReloadIdentities(message: DisplayMessage): string[] {
 
 export function snapshotUserDrafts(
   task: TaskState,
-  reload: Pick<
-    TaskReloadMessage,
-    "reason" | "undo_anchor" | "excluded_user_uuid"
-  > = { reason: "exit" },
+  reload: Pick<TaskReloadMessage, "reason" | "undo_anchor"> = {
+    reason: "exit",
+  },
 ): PreReloadDraft[] | undefined {
   if (reload.reason === "edit") return undefined;
   const anchor = reload.undo_anchor;
@@ -129,10 +116,7 @@ export function snapshotUserDrafts(
       ];
     }),
   ].filter((draft) => draft.text.length > 0);
-  return excludeReloadDraftUuid(
-    drafts.length > 0 ? drafts : undefined,
-    reload.reason === "continuation" ? reload.excluded_user_uuid : undefined,
-  );
+  return drafts.length > 0 ? drafts : undefined;
 }
 
 export function reconcileInputDraft(task: TaskState): string | undefined {

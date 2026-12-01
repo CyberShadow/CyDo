@@ -228,7 +228,6 @@ export interface TaskReloadMessage {
   type: "task_reload";
   tid: number;
   reason: TaskReloadReason;
-  excluded_user_uuid?: string;
   undo_anchor?: string;
 }
 
@@ -680,4 +679,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "420fc166584e40ef";
+export const PROTOCOL_FINGERPRINT = "efc5d22431d23f0d";

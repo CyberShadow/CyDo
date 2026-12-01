@@ -46,8 +46,6 @@ function responsesCapture() {
 type ContinuationTool = "SwitchMode" | "Handoff";
 type ContinuationReload = {
   tid: number;
-  hasExcludedUserUuid: boolean;
-  excludedUserUuid: unknown;
 };
 
 const rejectedContinuationHistoryFragments = [
@@ -97,11 +95,7 @@ function continuationReloadFromFrame(
   ) {
     return undefined;
   }
-  return {
-    tid: frame.tid,
-    hasExcludedUserUuid: Object.hasOwn(frame, "excluded_user_uuid"),
-    excludedUserUuid: frame.excluded_user_uuid,
-  };
+  return { tid: frame.tid };
 }
 
 function assertAcceptedContinuationText(text: string, prefix: string) {
@@ -280,7 +274,6 @@ test("handoff continuation exit navigates to grandparent, not completed parent",
     parent_tid: number;
     relation_type?: string;
   }> = [];
-  const liveInterruptionMarkers: Array<{ tid: number; uuid: string }> = [];
   const continuationReloads: ContinuationReload[] = [];
   const taskStatusUpdates: Array<{ tid: number; status: string }> = [];
   const focusHints: Array<{ fromTid: number; toTid: number }> = [];
@@ -325,13 +318,6 @@ test("handoff continuation exit navigates to grandparent, not completed parent",
           typeof frame.to_tid === "number"
         ) {
           focusHints.push({ fromTid: frame.from_tid, toTid: frame.to_tid });
-        }
-        const interruptionUuid = interruptedClaudeUserUuid(frame);
-        if (interruptionUuid && typeof frame.tid === "number") {
-          liveInterruptionMarkers.push({
-            tid: frame.tid,
-            uuid: interruptionUuid,
-          });
         }
         const continuationReload = continuationReloadFromFrame(frame);
         if (continuationReload) continuationReloads.push(continuationReload);
@@ -451,27 +437,10 @@ test("handoff continuation exit navigates to grandparent, not completed parent",
     );
   }
 
-  const sourceReload = exactlyOne(
+  exactlyOne(
     continuationReloads.filter((reload) => reload.tid === handingOffTid),
     "Expected one source-task continuation task_reload",
   );
-  if (agentType === "claude") {
-    const markerUuid = exactlyOne(
-      [
-        ...new Set(
-          liveInterruptionMarkers
-            .filter((marker) => marker.tid === handingOffTid)
-            .map((marker) => marker.uuid),
-        ),
-      ],
-      "Expected one live Claude Handoff interruption marker UUID",
-    );
-    expect(sourceReload.hasExcludedUserUuid).toBe(true);
-    expect(sourceReload.excludedUserUuid).toBe(markerUuid);
-  } else {
-    expect(sourceReload.hasExcludedUserUuid).toBe(false);
-    expect(sourceReload.excludedUserUuid).toBeUndefined();
-  }
 });
 
 test("handoff replay rebuilds known system message metadata", async ({
@@ -627,15 +596,12 @@ test(
 );
 
 test("input box stays empty after mode switch", async ({ page, agentType }) => {
-  const liveInterruptionUuids: string[] = [];
   const continuationReloads: ContinuationReload[] = [];
   page.on("websocket", (ws) => {
     ws.on("framereceived", (event) => {
       try {
         const frame = JSON.parse(event.payload.toString()) as unknown;
         if (!isJsonRecord(frame)) return;
-        const interruptionUuid = interruptedClaudeUserUuid(frame);
-        if (interruptionUuid) liveInterruptionUuids.push(interruptionUuid);
         const continuationReload = continuationReloadFromFrame(frame);
         if (continuationReload) continuationReloads.push(continuationReload);
       } catch {
@@ -658,24 +624,7 @@ test("input box stays empty after mode switch", async ({ page, agentType }) => {
   await expect(input).toBeEnabled();
   await expect(input).toHaveValue("");
 
-  const continuationReload = exactlyOne(
-    continuationReloads,
-    "Expected one continuation task_reload",
-  );
-  if (agentType === "claude") {
-    const markerUuid = exactlyOne(
-      [...new Set(liveInterruptionUuids)],
-      "Expected one live Claude interruption marker UUID",
-    );
-    expect(continuationReload.hasExcludedUserUuid).toBe(true);
-    expect(
-      continuationReload.excludedUserUuid,
-      "The persisted repair UUID must equal the UUID emitted for the live marker",
-    ).toBe(markerUuid);
-  } else {
-    expect(continuationReload.hasExcludedUserUuid).toBe(false);
-    expect(continuationReload.excludedUserUuid).toBeUndefined();
-  }
+  exactlyOne(continuationReloads, "Expected one continuation task_reload");
 
   await page.reload();
   await expect(
@@ -687,30 +636,6 @@ test("input box stays empty after mode switch", async ({ page, agentType }) => {
   await expect(reloadedInput).toBeEnabled();
   await expect(reloadedInput).toHaveValue("");
 });
-
-function interruptedClaudeUserUuid(frame: JsonRecord): string | undefined {
-  const event = frame.event;
-  if (
-    !isJsonRecord(event) ||
-    event.type !== "item/started" ||
-    event.item_type !== "user_message" ||
-    typeof event.uuid !== "string" ||
-    event.uuid.length === 0 ||
-    !Array.isArray(event.content)
-  ) {
-    return undefined;
-  }
-
-  return event.content.some(
-    (block) =>
-      isJsonRecord(block) &&
-      block.type === "text" &&
-      (block.text === "[Request interrupted by user for tool use]" ||
-        block.text === "[Request interrupted by user]"),
-  )
-    ? event.uuid
-    : undefined;
-}
 
 test("keep_context continuation injects prompt template", async ({
   page,
