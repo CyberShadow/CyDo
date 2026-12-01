@@ -4,7 +4,6 @@ import core.sys.posix.sys.stat : S_ISDIR;
 import std.algorithm : map, reverse, sort;
 import std.array : array, join;
 import dyaml.node : Node;
-import std.file : exists;
 import std.logger : warningf;
 import std.path : buildPath;
 
@@ -130,16 +129,26 @@ class TaskTypeCatalog
 			onProjectLoad, beforeProjectLoad);
 	}
 
-	private static TaskTypeSnapshot buildSnapshot(Node root, string paths, string[] promptDirs,
-		bool delegate(string) isConfiguredAgentName)
+	private void validateSnapshot(TaskTypeSnapshot snapshot, string paths)
 	{
-		auto config = parseTaskTypeRoot(root, paths);
-		auto errors = validateTaskTypes(config.types, config.entryPoints, config.singletons,
-			isConfiguredAgentName, promptDirs);
+		auto errors = validateTaskTypes(snapshot.types, snapshot.entryPoints, snapshot.singletons,
+			isConfiguredAgentName, snapshot.promptDirs);
 		if (errors.length > 0)
 			throw new ConfigFileException(ConfigErrorKind.invalid, paths, errors.join("; "));
-		return TaskTypeSnapshot(config.types, config.entryPoints, config.singletons,
-			computeReachesWorktree(config.types), computeTreeReadOnly(config.types), promptDirs);
+	}
+
+	private TaskTypeSnapshot buildSnapshot(Node root, string paths, string[] promptDirs)
+	{
+		auto config = parseTaskTypeRoot(root, paths);
+		TaskTypeSnapshot snapshot;
+		snapshot.types = config.types;
+		snapshot.entryPoints = config.entryPoints;
+		snapshot.singletons = config.singletons;
+		snapshot.promptDirs = promptDirs;
+		validateSnapshot(snapshot, paths);
+		snapshot.reachesWorktree = computeReachesWorktree(config.types);
+		snapshot.treeReadOnly = computeTreeReadOnly(config.types);
+		return snapshot;
 	}
 
 	void reloadGlobal()
@@ -151,7 +160,7 @@ class TaskTypeCatalog
 				"no task type files found");
 		auto root = mergeTaskTypeLayers(sources);
 		auto paths = sources.map!(source => source.path).array;
-		auto snapshot = buildSnapshot(root, paths.join(", "), layers.promptDirs, isConfiguredAgentName);
+		auto snapshot = buildSnapshot(root, paths.join(", "), layers.promptDirs);
 		global = GlobalState(root, paths, snapshot);
 	}
 
@@ -173,9 +182,16 @@ class TaskTypeCatalog
 			auto layers = discoverConfigLayers(buildPath(projectPath, ".cydo"));
 			auto sources = readTaskTypeLayers(layers.yamlPaths);
 			auto promptDirs = layers.promptDirs ~ global.snapshot.promptDirs;
-			auto root = mergeTaskTypeLayers(sources, global.root);
-			auto paths = global.paths ~ sources.map!(source => source.path).array;
-			auto built = buildSnapshot(root, paths.join(", "), promptDirs, isConfiguredAgentName);
+			auto built = global.snapshot;
+			built.promptDirs = promptDirs;
+			if (sources.length > 0)
+			{
+				auto root = mergeTaskTypeLayers(sources, global.root);
+				auto paths = global.paths ~ sources.map!(source => source.path).array;
+				built = buildSnapshot(root, paths.join(", "), promptDirs);
+			}
+			else
+				validateSnapshot(built, global.paths.join(", "));
 			snapshot = new TaskTypeSnapshot;
 			*snapshot = built;
 		}
@@ -285,7 +301,7 @@ class TaskTypeCatalog
 version (unittest)
 {
 	import std.algorithm : canFind;
-	import std.file : mkdirRecurse, rmdirRecurse, write;
+	import std.file : exists, mkdirRecurse, rmdirRecurse, write;
 	import std.process : environment;
 }
 
@@ -1160,4 +1176,108 @@ unittest // Disabling a global type only removes it from the project that disabl
 	assert(secondType !is null && secondType.agent_description == "second project");
 	auto globalType = catalog.getTaskTypes().byName("sample");
 	assert(globalType !is null && globalType.agent_description == "shipped");
+}
+
+unittest // A project without overlays sees the current global catalog.
+{
+	PackCatalogFixture fixture;
+	fixture.setup("cydo-test-task-type-project-without-overlays");
+	scope (exit) fixture.cleanup();
+
+	auto catalog = fixture.catalog;
+	assert(fixture.description() == "shipped");
+	assert(catalog.getTaskTypesForProject(fixture.project) == catalog.getTaskTypes());
+	assert(catalog.getTaskTypesForProject(fixture.project).ptr is catalog.getTaskTypes().ptr);
+	assert(catalog.getEntryPointsForProject(fixture.project) == catalog.getEntryPoints());
+	assert(catalog.singletonsForProject(fixture.project) == catalog.singletonsForProject(""));
+	assert(catalog.reachesWorktreeFor(fixture.project) == catalog.reachesWorktreeFor(""));
+	assert(catalog.treeReadOnlyFor(fixture.project) == catalog.treeReadOnlyFor(""));
+	assert(catalog.promptSearchPath(fixture.project)
+		== [buildPath(fixture.projectConfig, "defs")] ~ catalog.promptSearchPath(""));
+
+	fixture.writeLayer(fixture.userConfig, "updated global");
+	catalog.reloadGlobal();
+	catalog.reloadProjects();
+	assert(fixture.description() == "updated global");
+	assert(catalog.getTaskTypesForProject(fixture.project) == catalog.getTaskTypes());
+	assert(catalog.getTaskTypesForProject(fixture.project).ptr is catalog.getTaskTypes().ptr);
+}
+
+unittest // Projects without overlays revalidate inherited prompts on load.
+{
+	PackCatalogFixture fixture;
+	fixture.setup("cydo-test-task-type-project-inherited-prompt");
+	scope (exit) fixture.cleanup();
+
+	enum promptName = "prompts/start.md";
+	enum validPrompt = "User start\n";
+	write(userTaskTypesPath(), PackCatalogFixture.yaml("global")
+		~ "user_entry_points:\n  start:\n    description: Start\n"
+		~ "    task_type: sample\n    prompt_template: " ~ promptName ~ "\n");
+	auto prompt = buildPath(userDefsDir(), promptName);
+	mkdirRecurse(buildPath(userDefsDir(), "prompts"));
+	write(prompt, validPrompt);
+
+	auto catalog = fixture.catalog;
+	catalog.reloadGlobal();
+	auto warmTypes = catalog.getTaskTypesForProject(fixture.project);
+	assert(warmTypes.byName("sample") !is null);
+	assert(catalog.loadError(fixture.project) is null);
+
+	write(prompt, "\xff");
+	auto freshProject = buildPath(fixture.root, "fresh-project");
+	assert(!catalog.hasTaskTypes(freshProject));
+	auto freshError = catalog.loadError(freshProject);
+	assert(freshError.canFind(prompt), freshError);
+
+	catalog.reloadProject(fixture.project);
+	auto warmError = catalog.loadError(fixture.project);
+	assert(warmError.canFind(prompt), warmError);
+	assert(catalog.getTaskTypesForProject(fixture.project) is warmTypes);
+
+	write(prompt, validPrompt);
+	foreach (project; [freshProject, fixture.project])
+	{
+		catalog.reloadProject(project);
+		assert(catalog.loadError(project) is null);
+		assert(catalog.getTaskTypesForProject(project).byName("sample") !is null);
+	}
+}
+
+unittest // A project prompt without YAML takes precedence and is validated on reload.
+{
+	import cydo.domain.task_types.definition : promptTemplateSource;
+
+	PackCatalogFixture fixture;
+	fixture.setup("cydo-test-task-type-project-prompt-only");
+	scope (exit) fixture.cleanup();
+
+	enum promptName = "prompts/start.md";
+	write(userTaskTypesPath(), PackCatalogFixture.yaml("global")
+		~ "user_entry_points:\n  start:\n    description: Start\n"
+		~ "    task_type: sample\n    prompt_template: " ~ promptName ~ "\n");
+	auto projectDefs = buildPath(fixture.projectConfig, "defs");
+	auto projectPrompt = buildPath(projectDefs, promptName);
+	mkdirRecurse(buildPath(projectDefs, "prompts"));
+	write(projectPrompt, "Project start\n");
+
+	auto catalog = fixture.catalog;
+	catalog.reloadGlobal();
+	catalog.reloadProject(fixture.project);
+	assert(catalog.hasTaskTypes(fixture.project));
+	assert(catalog.loadError(fixture.project) is null);
+	assert(promptTemplateSource(catalog.promptSearchPath(fixture.project), promptName) == "Project start\n");
+	assert(promptTemplateSource(catalog.promptSearchPath(""), promptName) == "Start prompt\n");
+	assert(catalog.getTaskTypesForProject(fixture.project).ptr is catalog.getTaskTypes().ptr);
+
+	write(projectPrompt, "\xff");
+	catalog.reloadProject(fixture.project);
+	auto error = catalog.loadError(fixture.project);
+	assert(error.canFind(projectPrompt), error);
+	assert(catalog.hasTaskTypes(fixture.project));
+
+	write(projectPrompt, "Repaired project start\n");
+	catalog.reloadProject(fixture.project);
+	assert(catalog.loadError(fixture.project) is null);
+	assert(promptTemplateSource(catalog.promptSearchPath(fixture.project), promptName) == "Repaired project start\n");
 }
