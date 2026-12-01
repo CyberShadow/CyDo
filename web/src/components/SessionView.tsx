@@ -98,6 +98,8 @@ interface Props {
   globalAttention?: GlobalAttention;
   titleSavePending?: boolean;
   settingsAgent?: AgentInfo;
+  settingsAgents?: readonly AgentInfo[];
+  onExistingAgentChange?: (tid: number, agentName: string) => void;
   settings?: TaskPanelSettings;
   settingsPrompts?: TaskPromptsMessage;
   requestTaskSettings?: (tid: number) => void;
@@ -178,6 +180,8 @@ function SessionViewInner({
   globalAttention,
   titleSavePending,
   settingsAgent,
+  settingsAgents,
+  onExistingAgentChange,
   settings,
   settingsPrompts,
   requestTaskSettings,
@@ -509,6 +513,24 @@ function SessionViewInner({
     [tid, baseDir, openLinkedFile],
   );
 
+  const sameDriverAgents = settingsAgents?.filter(
+    (agent) => agent.driver === task.driver,
+  );
+  const showAgentPicker =
+    sameDriverAgents !== undefined &&
+    sameDriverAgents.length > 1 &&
+    onExistingAgentChange !== undefined;
+  const showSettings =
+    canMutateHistory && settingsAgent && settings && onExistingOverridesChange;
+
+  const agentWritePending = (settings?.edit.agent.pending.length ?? 0) > 0;
+  const settingsDefaults =
+    settings &&
+    !agentWritePending &&
+    settings.defaults?.agentName === settings.edit.desiredAgent
+      ? settings.defaults.values
+      : undefined;
+
   const view = (
     <>
       <SystemBanner
@@ -529,31 +551,47 @@ function SessionViewInner({
                 settingsUnavailable: orphan
                   ? "Task settings are unavailable because this agent is no longer configured."
                   : undefined,
-                settings: canMutateHistory &&
-                  settingsAgent &&
-                  settings?.defaults &&
-                  onExistingOverridesChange && (
-                    <TaskSettingsForm
-                      mode="existing"
-                      alive={task.alive}
-                      processing={task.isProcessing}
-                      switchPending={settings.edit.overrides.pending.length > 0}
-                      defaults={settings.defaults}
-                      agent={settingsAgent}
-                      overrides={settings.edit.desiredOverrides}
-                      prompts={
-                        settings.edit.desiredOverrides
-                          .system_prompt_template ===
-                        settings.edit.observedOverrides.system_prompt_template
-                          ? settingsPrompts
+                showAgentPicker: Boolean(showSettings && showAgentPicker),
+                settings: showSettings && (
+                  <TaskSettingsForm
+                    mode="existing"
+                    alive={task.alive}
+                    processing={task.isProcessing}
+                    switchPending={settings.edit.overrides.pending.length > 0}
+                    defaults={settingsDefaults}
+                    defaultsLoadingReason={
+                      agentWritePending
+                        ? `Switching to ${settings.edit.desiredAgent}…`
+                        : showAgentPicker
+                          ? `Loading ${settings.edit.desiredAgent}'s settings…`
                           : undefined
-                      }
-                      errors={settings.edit.error ? [settings.edit.error] : []}
-                      onOverridesChange={(overrides) => {
-                        onExistingOverridesChange(tid, overrides);
-                      }}
-                    />
-                  ),
+                    }
+                    agent={settingsAgent}
+                    agentPicker={
+                      showAgentPicker
+                        ? {
+                            agents: sameDriverAgents,
+                            selected: settings.edit.desiredAgent,
+                            onChange: (agentName) => {
+                              onExistingAgentChange(tid, agentName);
+                            },
+                          }
+                        : undefined
+                    }
+                    overrides={settings.edit.desiredOverrides}
+                    prompts={
+                      settingsDefaults &&
+                      settings.edit.desiredOverrides.system_prompt_template ===
+                        settings.edit.observedOverrides.system_prompt_template
+                        ? settingsPrompts
+                        : undefined
+                    }
+                    errors={settings.edit.error ? [settings.edit.error] : []}
+                    onOverridesChange={(overrides) => {
+                      onExistingOverridesChange(tid, overrides);
+                    }}
+                  />
+                ),
               }
         }
         agentName={

@@ -5,6 +5,10 @@ interface Props {
   selected: string;
   onChange: (agentName: string) => void;
   disabled?: boolean;
+  id?: string;
+  className?: string;
+  describedBy?: string;
+  useConfiguredNames?: boolean;
 }
 
 export function AgentPicker({
@@ -12,11 +16,17 @@ export function AgentPicker({
   selected,
   onChange,
   disabled = false,
+  id,
+  className = "agent-picker",
+  describedBy,
+  useConfiguredNames = false,
 }: Props) {
   if (agents.length === 0) return null;
   return (
     <select
-      class="agent-picker"
+      class={className}
+      id={id}
+      aria-describedby={describedBy}
       value={selected}
       disabled={disabled}
       onChange={(e) => {
@@ -26,7 +36,7 @@ export function AgentPicker({
     >
       {agents.map((a) => (
         <option key={a.name} value={a.name} disabled={a.is_available === false}>
-          {a.display_name || a.name}
+          {useConfiguredNames ? a.name : a.display_name || a.name}
           {a.is_available === false ? " (not installed)" : ""}
         </option>
       ))}

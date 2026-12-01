@@ -174,6 +174,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         taskPrompts: {},
         requestTaskSettings: () => {},
         onExistingOverridesChange: () => {},
+        onExistingAgentChange: () => {},
         pendingTitleSaves: new Set<number>(),
         setTaskTitle: vi.fn(),
         saveDraft: vi.fn(),

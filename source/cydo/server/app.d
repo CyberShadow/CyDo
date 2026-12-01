@@ -1900,6 +1900,23 @@ class App
 			auto error = validateOverridesForTask(td, json.overrides, td.draft, &errorField, &next);
 			if (error.length > 0)
 				return finishTaskWrite(ws, json, error, errorField);
+			if (td.agentSessionId.length)
+			{
+				import std.algorithm : filter, startsWith;
+				import std.array : array;
+
+				auto isolationFields = changed.filter!(field => field.startsWith("isolate_")).array;
+				if (isolationFields.length)
+				{
+					// The isolation controls render their field errors together.
+					errorField = isolationFields[0];
+					auto context = taskSessionRunner.taskNativeHistoryContext(td);
+					context.isolation = TaskIsolationOverrides(json.overrides);
+					error = validateHistoryProfile(tid, context, isolationFields);
+					if (error.length)
+						return finishTaskWrite(ws, json, error, errorField);
+				}
+			}
 			if (alive)
 			{
 				import std.algorithm : canFind;
@@ -2071,7 +2088,7 @@ class App
 			auto defaults = resolveTaskSettingsDefaults(def, ep is null ? null : ep.prompt_template,
 				types.isInteractive(entryPoints, td.taskType), td.workspace, td.agentName, agent, modelClass,
 				taskTypeCatalog.promptSearchPath(td.projectPath));
-			ws.send(Data(toJson(TaskSettingsMessage(tid: json.tid, defaults: defaults,
+			ws.send(Data(toJson(TaskSettingsMessage(tid: json.tid, agent_name: td.agentName, defaults: defaults,
 				overrides: td.overrides)).representation));
 		}
 		catch (Exception e)
@@ -2182,11 +2199,73 @@ class App
 			return finishTaskWrite(ws, json, "End the task to change agent");
 		if (!isConfiguredAgentName(config, json.agent_name))
 			return finishTaskWrite(ws, json, "Unknown agent: " ~ json.agent_name);
+		try
+		{
+			auto error = validateAgentChange(td, json.agent_name);
+			if (error.length)
+				return finishTaskWrite(ws, json, error, "agent");
+		}
+		catch (Exception e)
+			return finishTaskWrite(ws, json, e.msg, "agent");
 		td.agentName = json.agent_name;
 		persistence.setAgentName(tid, json.agent_name);
 		scheduleHistoryOperations(tid);
 		broadcastTaskUpdate(tid);
 		finishTaskWrite(ws, json);
+	}
+
+	private string validateAgentChange(const TaskData* td, string newName)
+	{
+		if (td.status == TaskStatus.pending && td.agentSessionId.length == 0)
+			return null;
+		if (!isConfiguredAgentName(config, td.agentName))
+			return "Agent '" ~ td.agentName
+				~ "' is no longer configured; CyDo can't tell which driver this task's history needs";
+		auto current = resolveConfiguredAgent(config, td.agentName).driver;
+		auto candidate = resolveConfiguredAgent(config, newName).driver;
+		if (current != candidate)
+			return format!"This task uses the %s driver; agent '%s' uses %s. A started task can only move to an agent with the same driver."(
+				current, newName, candidate);
+		if (td.agentSessionId.length == 0)
+			return null;
+		auto context = taskSessionRunner.taskNativeHistoryContext(td);
+		context.agentName = newName;
+		return validateHistoryProfile(td.tid, context);
+	}
+
+	private string validateHistoryProfile(int tid, ConfiguredNativeHistoryContext context,
+		string[] isolationFields = null)
+	{
+		auto resolution = resolveTaskHistory(tid);
+		if (resolution.kind == TaskHistoryResolutionKind.unavailable)
+			return resolution.requireUnavailable().detail;
+		auto access = resolution.requireAccess();
+		auto candidate = tryAgentByName(context.agentName);
+		assert(candidate !is null);
+		auto resolved = resolveNativeHistoryContext(config, candidate, context, agentScopeHost_);
+		if (resolved.profile != access.profile)
+		{
+			string explanation;
+			if (isolationFields.length)
+			{
+				import std.algorithm : map;
+				import std.range : take;
+				import std.uni : toLower;
+
+				auto labels = isolationFields.map!(field => taskOverrideLabel(field).toLower);
+				auto settings = isolationFields.length == 1
+					? labels.front
+					: labels.take(isolationFields.length - 1).join(", ") ~ " and " ~ labels.back;
+				explanation = "Changing " ~ settings ~ " would make the agent look for native history in a different location.";
+			}
+			else
+				explanation = format!"Agent '%s' keeps native history in a different location."(context.agentName);
+			return format!"%s\nProposed location: %s\nSession location: %s"(
+				explanation, resolved.profile.root, access.profile.root);
+		}
+		if (!access.isDriverServed && candidate !is access.agent)
+			candidate.registerHistoryPath(access.sessionId, access.path, resolved.profile);
+		return null;
 	}
 
 	private string taskTypeLoadRefusal(string projectPath)
@@ -9832,6 +9911,7 @@ unittest
 		tid: draftTid)));
 	assert(fixture.socket.sent.length == 1);
 	auto settings = jsonParse!TaskSettingsMessage(fixture.socket.sent[0]);
+	assert(settings.agent_name == "claude");
 	assert(settings.defaults == defaults && settings.overrides == setOverrides.overrides);
 
 	// An invalid verdict for a single type/agent stays local to that snapshot pair.
@@ -10372,16 +10452,17 @@ unittest
 				auto ep = app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
 				tid = app.createEntryPointTask("create", projectPath, "claude", ep);
 				auto task = &app.tasks[tid];
+				app.handleWsMessage(socket, toJson(WsMessage(
+					type: "set_task_overrides", correlation_id: "settings-test", tid: tid, overrides: overrides)));
+				assert(task.overrides == overrides);
 				if (launchPath == LaunchPath.resume)
 				{
+					// The override was already stored when the task first launched.
 					task.agentSessionId = "resumable-session";
 					task.firstSubmissionAccepted = true;
 					task.status = TaskStatus.completed;
 					app.persistence.setStatus(tid, cast(string) task.status);
 				}
-				app.handleWsMessage(socket, toJson(WsMessage(
-					type: "set_task_overrides", correlation_id: "settings-test", tid: tid, overrides: overrides)));
-				assert(task.overrides == overrides);
 				*gate = SetInfo!bool(false);
 				if (launchPath == LaunchPath.resume)
 					app.handleWsMessage(socket, toJson(WsMessage(type: "resume", tid: tid)));
@@ -17557,4 +17638,208 @@ unittest
 	assert(session.requests.length == 1);
 	assert(app.persistence.loadTasks()[0].overrides == toJson(request.overrides));
 	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+}
+
+version (unittest) private final class AgentChangeFixture
+{
+	enum sessionId = "01a1feae-9e4c-7d83-a43c-dbd595e0221d";
+	GatedSubmissionFixture base;
+	App app;
+	int tid;
+	TaskData* task;
+	string profileRoot;
+	string transcript;
+	ClaudeCodeAgent target;
+
+	this(string root)
+	{
+		base = new GatedSubmissionFixture(":memory:");
+		app = base.app;
+		base.socket.handleDisconnect = (string reason, DisconnectType type) {
+			app.onWebSocketDisconnected(base.socket, reason, type);
+		};
+		tid = base.tid;
+		task = tid in app.tasks;
+		task.projectPath = root;
+		task.agentName = "claude";
+		task.agentSessionId = sessionId;
+		task.status = TaskStatus.completed;
+		app.persistence.setAgentName(tid, task.agentName);
+		app.config.workspaces = [WorkspaceConfig(name: "local", root: root)];
+		app.config.sandbox.isolate_filesystem = SetInfo!bool(false);
+		app.config.sandbox.isolate_processes = SetInfo!bool(false);
+		app.config.sandbox.isolate_environment = SetInfo!bool(false);
+		profileRoot = buildPath(root, "profile");
+		transcript = buildPath(profileRoot, "projects", "checkout", sessionId ~ ".jsonl");
+		app.config.agents["claude"].sandbox.env = ["CLAUDE_CONFIG_DIR": profileRoot];
+		app.config.agents["target"] = app.config.agents["claude"];
+		app.agentsByName["claude"] = new ClaudeCodeAgent;
+		target = new ClaudeCodeAgent;
+		app.agentsByName["target"] = target;
+		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+			getTask: (int id) => id in app.tasks,
+			currentConfig: () => &app.config,
+			currentAgentScopeHost: () => app.agentScopeHost_,
+			tryAgentForTask: &app.tryAgentForTask,
+			taskTypeCatalog: app.taskTypeCatalog,
+		));
+	}
+
+	void writeTranscript()
+	{
+		mkdirRecurse(buildPath(profileRoot, "projects", "checkout"));
+		write(transcript, "");
+	}
+
+	WsMessage changeAgent(string name)
+	{
+		return WsMessage(type: "set_agent_name", tid: tid,
+			correlation_id: "agent-change", agent_name: name);
+	}
+
+	void send(WsMessage request)
+	{
+		app.handleWsMessage(base.socket, toJson(request));
+	}
+
+	void assertRejected(WsMessage request, string[] details, string field)
+	{
+		assert(base.socket.sent.length == 1, "A rejected write must not broadcast a task update");
+		auto reply = jsonParse!TaskWriteResultMessage(base.socket.sent[0]);
+		assertTaskWriteResult(base.socket.sent[0], request, reply.error);
+		assert(reply.error_field == field);
+		foreach (detail; details)
+			assert(reply.error.canFind(detail), reply.error);
+		assert(task.agentName == "claude" && app.persistence.loadTasks()[0].agentName == "claude");
+	}
+}
+
+@("Changing Claude agents keeps history reachable after a stale target scan")
+unittest
+{
+	auto root = buildPath(tempDir(), "cydo-app-agent-change-registration");
+	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto fixture = new AgentChangeFixture(root);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto profile = NativeHistoryProfile(AgentDriver.claude, fixture.profileRoot);
+	assert(fixture.target.historyPath(fixture.sessionId, profile) is null);
+	fixture.writeTranscript();
+	assert(fixture.target.historyPath(fixture.sessionId, profile) is null);
+	assert(fixture.app.resolveTaskHistory(fixture.tid).requireAccess().path == fixture.transcript);
+
+	auto request = fixture.changeAgent("target");
+	fixture.send(request);
+	assert(fixture.base.socket.sent.length == 2);
+	auto update = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[0]);
+	assert(update.type == "task_updated" && update.task.tid == fixture.tid && update.task.agent_name == "target");
+	assertTaskWriteResult(fixture.base.socket.sent[1], request);
+	assert(fixture.app.persistence.loadTasks()[0].agentName == "target");
+	auto access = fixture.app.resolveTaskHistory(fixture.tid).requireAccess();
+	assert(access.agent is fixture.target && access.path == fixture.transcript && access.profile == profile);
+	drainNextTicks();
+}
+
+@("A started task refuses agent changes that cannot keep its native history")
+unittest
+{
+	foreach (reason; ["profile", "driver", "orphan", "missing", "alive"])
+	{
+		auto root = buildPath(tempDir(), "cydo-app-agent-change-" ~ reason);
+		scope(exit) if (exists(root)) rmdirRecurse(root);
+		auto fixture = new AgentChangeFixture(root);
+		scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+		if (reason != "missing")
+			fixture.writeTranscript();
+
+		auto request = fixture.changeAgent("target");
+		string[] details;
+		string field = "agent";
+		switch (reason)
+		{
+		case "profile":
+			auto otherRoot = buildPath(root, "other-profile");
+			fixture.app.config.agents["target"].sandbox.env = ["CLAUDE_CONFIG_DIR": otherRoot];
+			details = ["Agent 'target' keeps native history in a different location."
+				~ "\nProposed location: " ~ otherRoot ~ "\nSession location: " ~ fixture.profileRoot];
+			break;
+		case "driver":
+			request.agent_name = "test";
+			details = ["same driver", "claude", "codex"];
+			break;
+		case "orphan":
+			fixture.app.config.agents.remove("claude");
+			details = ["'claude' is no longer configured"];
+			break;
+		case "missing":
+			details = [fixture.app.resolveTaskHistory(fixture.tid).requireUnavailable().detail];
+			break;
+		case "alive":
+			fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.base.session, fixture.app);
+			details = ["End the task to change agent"];
+			field = null;
+			break;
+		default:
+			assert(false);
+		}
+		fixture.send(request);
+		fixture.assertRejected(request, details, field);
+	}
+}
+
+@("A never-launched draft can change to an agent with a different driver")
+unittest
+{
+	auto fixture = new AgentChangeFixture(tempDir());
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.task.status = TaskStatus.pending;
+	fixture.task.agentSessionId = null;
+	fixture.task.firstSubmissionAccepted = false;
+	auto request = fixture.changeAgent("test");
+	fixture.send(request);
+	assert(fixture.base.socket.sent.length == 2);
+	assertTaskWriteResult(fixture.base.socket.sent[1], request);
+	assert(fixture.task.agentName == "test" && fixture.app.persistence.loadTasks()[0].agentName == "test");
+	drainNextTicks();
+}
+
+@("A stopped task refuses an isolation override that moves its native history")
+unittest
+{
+	auto root = buildPath(tempDir(), "cydo-app-agent-change-isolation");
+	scope(exit) if (exists(root)) rmdirRecurse(root);
+	auto fixture = new AgentChangeFixture(root);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto oldProfile = environment.get("CLAUDE_CONFIG_DIR", null);
+	scope(exit)
+	{
+		if (oldProfile is null)
+			environment.remove("CLAUDE_CONFIG_DIR");
+		else
+			environment["CLAUDE_CONFIG_DIR"] = oldProfile;
+	}
+	environment["CLAUDE_CONFIG_DIR"] = fixture.profileRoot;
+	fixture.app.config.agents["claude"].sandbox.env = ["HOME": root];
+	fixture.app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	fixture.writeTranscript();
+	assert(fixture.app.resolveTaskHistory(fixture.tid).requireAccess().path == fixture.transcript);
+
+	auto persisted = fixture.app.persistence.loadTasks()[0].overrides;
+	foreach (combined; [false, true])
+	{
+		fixture.base.socket.sent = null;
+		auto overrides = TaskOverrides(isolate_environment: Nullable!bool(true));
+		if (combined)
+			overrides.isolate_filesystem = Nullable!bool(true);
+		auto request = WsMessage(type: "set_task_overrides", tid: fixture.tid,
+			correlation_id: "isolation-change", overrides: overrides);
+		fixture.send(request);
+		auto names = combined ? "filesystem isolation and environment isolation" : "environment isolation";
+		fixture.assertRejected(request, [
+			"Changing " ~ names ~ " would make the agent look for native history in a different location."
+				~ "\nProposed location: " ~ buildPath(root, ".claude")
+				~ "\nSession location: " ~ fixture.profileRoot,
+		], combined ? "isolate_filesystem" : "isolate_environment");
+		assert(fixture.task.overrides == TaskOverrides.init);
+		assert(fixture.app.persistence.loadTasks()[0].overrides == persisted);
+	}
 }

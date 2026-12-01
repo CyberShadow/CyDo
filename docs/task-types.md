@@ -221,6 +221,8 @@ a task immediately only in the caller's workspace.
 CyDo records the creator in `creator_tid` and links to that task from
 the created task's header.
 
+On a stopped task, the task details panel lets you switch to another configured agent that uses the same driver. If the task has a saved session, the new agent must use the same native history location. The change takes effect when you resume. Isolation changes must also preserve the native history location of a saved session.
+
 ## Read-Only Mode
 
 When `read_only: true`, the sandbox mounts the project directory as read-only

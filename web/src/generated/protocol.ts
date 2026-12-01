@@ -251,6 +251,7 @@ export interface TaskSettingsDefaults {
 export interface TaskSettingsMessage {
   type: "task_settings";
   tid: number;
+  agent_name: string;
   defaults: TaskSettingsDefaults;
   overrides: TaskOverrides;
 }
@@ -594,4 +595,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "3a2f9101eabfb02e";
+export const PROTOCOL_FINGERPRINT = "38e4e4162f41e5b5";

@@ -65,6 +65,7 @@ struct TaskSettingsMessage
 {
 	string type = "task_settings";
 	int tid;
+	string agent_name;
 	TaskSettingsDefaults defaults;
 	TaskOverrides overrides;
 }

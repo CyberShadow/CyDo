@@ -26,6 +26,7 @@ interface Props {
   createdByTid?: number;
   settings?: ComponentChildren;
   settingsUnavailable?: string;
+  showAgentPicker?: boolean;
   panelRef: Ref<HTMLElement>;
   title: string;
   /** The unsaved title while the title is being edited, null otherwise. */
@@ -51,6 +52,7 @@ export function TaskPanel({
   createdByTid,
   settings,
   settingsUnavailable,
+  showAgentPicker,
   panelRef,
   title,
   titleDraft,
@@ -155,7 +157,7 @@ export function TaskPanel({
       <section class="task-panel-section">
         <h3>Info</h3>
         <dl class="task-panel-info">
-          {agentName && (
+          {agentName && !showAgentPicker && (
             <div class="task-panel-row">
               <dt>Agent</dt>
               <dd>

@@ -5790,6 +5790,7 @@ describe("submission acknowledgement routing", () => {
         connection.onControlMessage?.({
           type: "task_settings",
           tid,
+          agent_name: snapshot.agent_name!,
           defaults: freshDefaults,
           overrides: {},
         });
@@ -5798,12 +5799,14 @@ describe("submission acknowledgement routing", () => {
       expect(connection.requestTaskSettings).toHaveBeenCalledExactlyOnceWith(
         tid,
       );
-      expect(opened.taskSettings.get(tid)?.defaults).toEqual(freshDefaults);
+      expect(opened.taskSettings.get(tid)?.defaults?.values).toEqual(
+        freshDefaults,
+      );
       const html = renderToString(
         h(TaskSettingsForm, {
           mode: "existing",
           alive: true,
-          defaults: opened.taskSettings.get(tid)!.defaults!,
+          defaults: opened.taskSettings.get(tid)!.defaults!.values,
           agent: { name: "agent", driver: "claude" },
           prompts: opened.taskPrompts[tid],
           overrides: opened.taskSettings.get(tid)!.edit.desiredOverrides,
@@ -5849,13 +5852,16 @@ describe("submission acknowledgement routing", () => {
         connection.onControlMessage?.({
           type: "task_settings",
           tid,
+          agent_name: snapshot.agent_name,
           defaults,
           overrides: snapshot.overrides,
         });
         connection.onControlMessage?.(prompts);
       });
       const populated = await renderManager();
-      expect(populated.taskSettings.get(tid)?.defaults).toEqual(defaults);
+      expect(populated.taskSettings.get(tid)?.defaults?.values).toEqual(
+        defaults,
+      );
       expect(populated.taskPrompts[tid]).toEqual(prompts);
 
       await act(() => {
@@ -5878,17 +5884,36 @@ describe("submission acknowledgement routing", () => {
       expect(invalidated.taskPrompts[tid]).toBeUndefined();
 
       const freshDefaults = { ...defaults, model: "new-model" };
+      const currentAgent =
+        change && "agent_name" in change
+          ? change.agent_name!
+          : snapshot.agent_name;
       await act(() => {
         connection.onControlMessage?.({
           type: "task_settings",
           tid,
+          agent_name: currentAgent,
           defaults: freshDefaults,
           overrides: snapshot.overrides,
         });
       });
-      expect((await renderManager()).taskSettings.get(tid)?.defaults).toEqual(
-        freshDefaults,
-      );
+      if (currentAgent !== snapshot.agent_name) {
+        await act(() => {
+          connection.onControlMessage?.({
+            type: "task_settings",
+            tid,
+            agent_name: snapshot.agent_name,
+            defaults,
+            overrides: {},
+          });
+        });
+      }
+      const refreshed = (await renderManager()).taskSettings.get(tid)!;
+      expect(refreshed.defaults).toEqual({
+        agentName: currentAgent,
+        values: freshDefaults,
+      });
+      expect(refreshed.edit.observedOverrides).toEqual(snapshot.overrides);
     },
   );
 

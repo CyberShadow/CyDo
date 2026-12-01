@@ -14,16 +14,23 @@ export interface ExistingTaskSettings {
   overrides: FieldSync<TaskOverrides>;
   desiredOverrides: TaskOverrides;
   observedOverrides: TaskOverrides;
+  agent: FieldSync<string>;
+  desiredAgent: string;
+  observedAgent: string;
   error: TaskSettingsError | null;
 }
 
 export function existingTaskSettings(
   overrides: TaskOverrides,
+  agentName: string,
 ): ExistingTaskSettings {
   return {
     overrides: fieldSync(overrides),
     desiredOverrides: overrides,
     observedOverrides: overrides,
+    agent: fieldSync(agentName),
+    desiredAgent: agentName,
+    observedAgent: agentName,
     error: null,
   };
 }
@@ -75,4 +82,51 @@ export function observe(
     equalOverrides,
   );
   return { ...state, overrides, desiredOverrides, observedOverrides: incoming };
+}
+
+export function changeAgent(
+  state: ExistingTaskSettings,
+  value: string,
+  id: string,
+) {
+  if (!dirty(state.agent, value)) return { state };
+  return {
+    state: {
+      ...state,
+      agent: sendField(state.agent, id, value),
+      desiredAgent: value,
+      error: null,
+    },
+    write: { id, agentName: value },
+  };
+}
+
+export function settleAgent(
+  state: ExistingTaskSettings,
+  id: string,
+  error?: string,
+): ExistingTaskSettings {
+  const { sync, superseded } = settleField(state.agent, id, error);
+  if (error === undefined || superseded) return { ...state, agent: sync };
+  return {
+    ...state,
+    agent: rebaseField(sync, state.observedAgent),
+    desiredAgent: state.observedAgent,
+    error: { field: "agent", message: error },
+  };
+}
+
+export function observeAgent(
+  state: ExistingTaskSettings,
+  incoming: string,
+): ExistingTaskSettings {
+  if (incoming === state.observedAgent) return state;
+  const [agent, desiredAgent] = observeField(
+    state.agent,
+    state.desiredAgent,
+    incoming,
+    state.observedAgent,
+    false,
+  );
+  return { ...state, agent, desiredAgent, observedAgent: incoming };
 }

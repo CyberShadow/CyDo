@@ -22,6 +22,7 @@ interface Props {
     onOpenChange: (open: boolean) => void;
     settings?: ComponentChildren;
     settingsUnavailable?: string;
+    showAgentPicker?: boolean;
     draft?: boolean;
   };
   title?: string;
@@ -353,6 +354,7 @@ export function SystemBanner({
           createdByTid={createdByTid}
           settings={panel.settings}
           settingsUnavailable={panel.settingsUnavailable}
+          showAgentPicker={panel.showAgentPicker}
           panelRef={panelRef}
           title={title ?? ""}
           titleDraft={titleDraft}

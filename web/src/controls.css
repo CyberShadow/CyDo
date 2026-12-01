@@ -95,12 +95,12 @@ label:hover .checkbox:not(:disabled) {
   border-color: var(--text);
 }
 
-.checkbox:checked {
+.checkbox:is(:checked, :indeterminate) {
   background: var(--accent);
   border-color: var(--accent);
 }
 
-.checkbox:checked::after {
+.checkbox:checked:not(:indeterminate)::after {
   content: "";
   position: absolute;
   left: 4px;
@@ -110,6 +110,13 @@ label:hover .checkbox:not(:disabled) {
   border: solid var(--bg);
   border-width: 0 2px 2px 0;
   transform: rotate(45deg);
+}
+
+.checkbox:indeterminate::after {
+  content: "";
+  position: absolute;
+  inset: 5px 2px;
+  background: var(--bg);
 }
 
 .checkbox:disabled {

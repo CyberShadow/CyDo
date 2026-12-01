@@ -21,7 +21,12 @@ import renderToString from "preact-render-to-string";
 import { reduceMessage } from "../sessionReducer";
 import { resetTaskForHistoryReplay } from "../historyReplayReset";
 import { makeTaskState, type TaskState } from "../types";
-import { existingTaskSettings } from "../existingTaskSettings";
+import {
+  changeAgent,
+  existingTaskSettings,
+  observeAgent,
+  settleAgent,
+} from "../existingTaskSettings";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 
 vi.hoisted(() => {
@@ -932,24 +937,25 @@ describe("existing task details", () => {
     driver: "claude",
     supports_effort: true,
   } as const;
+  const defaults = {
+    model_class: "large",
+    model: "inherited-model",
+    effort: "medium",
+    supports_effort: true,
+    read_only: false,
+    allow_native_subagents: false,
+    native_subagents_permitted: false,
+    unsandboxed_command_execution: "ask",
+    isolate_filesystem: true,
+    isolate_processes: true,
+    isolate_environment: true,
+    allow_privileged_overrides: false,
+    prompt_template: "",
+    system_prompt_template: null,
+  };
   const settings = {
-    defaults: {
-      model_class: "large",
-      model: "inherited-model",
-      effort: "medium",
-      supports_effort: true,
-      read_only: false,
-      allow_native_subagents: false,
-      native_subagents_permitted: false,
-      unsandboxed_command_execution: "ask",
-      isolate_filesystem: true,
-      isolate_processes: true,
-      isolate_environment: true,
-      allow_privileged_overrides: false,
-      prompt_template: "",
-      system_prompt_template: null,
-    },
-    edit: existingTaskSettings({ effort: "high" }),
+    defaults: { agentName: settingsAgent.name, values: defaults },
+    edit: existingTaskSettings({ effort: "high" }, "claude"),
   };
 
   function clickDetails(root: HTMLElement) {
@@ -957,6 +963,201 @@ describe("existing task details", () => {
       root.querySelector<HTMLButtonElement>(".task-bar-panel-toggle")!.click();
     });
   }
+
+  it("shows only same-driver agent options and keeps the Info row when there is no peer", async () => {
+    const root = roots.create();
+    const onExistingAgentChange = vi.fn();
+    const otherDriver = { name: "codex", driver: "codex" };
+    const peer = {
+      name: "work",
+      driver: "claude",
+      display_name: "Claude Code",
+      is_available: false,
+    };
+    const render = (
+      alive: boolean,
+      settingsAgents = [settingsAgent, peer, otherDriver],
+    ) => {
+      roots.render(
+        session(
+          { status: "completed", agentName: "claude", driver: "claude", alive },
+          false,
+          undefined,
+          undefined,
+          undefined,
+          {
+            settingsAgent,
+            settingsAgents,
+            settings,
+            requestTaskSettings: vi.fn(),
+            onExistingOverridesChange: vi.fn(),
+            onExistingAgentChange,
+          },
+        ),
+        root,
+      );
+    };
+    const picker = () =>
+      root.querySelector<HTMLSelectElement>(
+        ".task-settings-field select[id$='-agent']",
+      );
+    const infoAgent = () =>
+      [...root.querySelectorAll(".task-panel-info dt")].find(
+        (label) => label.textContent === "Agent",
+      );
+    render(false);
+    await clickDetails(root);
+    expect([...picker()!.options].map(({ value }) => value)).toEqual([
+      "claude",
+      "work",
+    ]);
+    const peerOption = picker()!.options.item(1)!;
+    expect(peerOption.textContent).toBe("work (not installed)");
+    expect(peerOption.disabled).toBe(true);
+    expect(picker()!.disabled).toBe(false);
+    expect(infoAgent()).toBeUndefined();
+
+    render(true);
+    expect(picker()!.disabled).toBe(true);
+    expect(
+      document
+        .getElementById(picker()!.getAttribute("aria-describedby")!)
+        ?.textContent.trim(),
+    ).toBe("End the task to change");
+
+    render(false, [settingsAgent, otherDriver]);
+    expect(picker()).toBeNull();
+    expect(infoAgent()).toBeDefined();
+  });
+
+  it.each(["accepted", "rejected", "switched back"] as const)(
+    "locks overrides while the optimistic agent change is pending, then %s",
+    async (result) => {
+      const root = roots.create();
+      const peer = { ...settingsAgent, name: "work" };
+      const requestTaskSettings = vi.fn();
+      let pending = settings.edit;
+      const onExistingAgentChange = vi.fn((tid: number, name: string) => {
+        expect(tid).toBe(7);
+        pending = changeAgent(pending, name, name).state;
+        render(settingsAgent, pending, settings.defaults);
+      });
+      const render = (
+        agent: typeof settingsAgent | typeof peer,
+        edit: typeof settings.edit,
+        cachedDefaults?: { agentName: string; values: typeof defaults },
+      ) => {
+        roots.render(
+          session(
+            { status: "completed", agentName: agent.name, driver: "claude" },
+            false,
+            undefined,
+            undefined,
+            undefined,
+            {
+              settingsAgents: [settingsAgent, peer],
+              requestTaskSettings,
+              onExistingAgentChange,
+              onExistingOverridesChange: vi.fn(),
+              settingsAgent: agent,
+              settings: { ...settings, edit, defaults: cachedDefaults },
+            },
+          ),
+          root,
+        );
+      };
+      const select = (field: string) =>
+        root.querySelector<HTMLSelectElement>(`select[id$="-${field}"]`)!;
+      render(settingsAgent, settings.edit, settings.defaults);
+      await clickDetails(root);
+      const picker = select("agent");
+      const model = select("model_class");
+      picker.focus();
+      expect(document.activeElement).toBe(picker);
+      expect(model.selectedOptions[0]?.text).toContain("inherited-model");
+
+      const selectAgent = (name: string) =>
+        act(() => {
+          picker.value = name;
+          picker.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+      await selectAgent(peer.name);
+      expect(onExistingAgentChange).toHaveBeenCalledExactlyOnceWith(
+        7,
+        peer.name,
+      );
+      const expectLoading = (
+        selected = peer.name,
+        message = `Switching to ${selected}…`,
+      ) => {
+        expect(select("agent")).toBe(picker);
+        expect(picker.value).toBe(selected);
+        expect(document.activeElement).toBe(picker);
+        expect(select("model_class")).toBe(model);
+        expect(model.selectedOptions[0]?.text).toBe("Default");
+        expect(
+          picker.parentElement?.querySelector('[role="status"]')?.textContent,
+        ).toBe(message);
+        expect([
+          ...root.querySelectorAll(
+            ".task-settings-form :is(button, input, select, textarea):enabled",
+          ),
+        ]).toEqual([picker]);
+        expect(
+          root.querySelector(".task-panel-info")?.textContent,
+        ).not.toContain("Agent");
+      };
+      expectLoading();
+
+      if (result === "accepted") {
+        const accepted = settleAgent(
+          observeAgent(pending, peer.name),
+          peer.name,
+        );
+        render(peer, accepted);
+        expectLoading(peer.name, "Loading work's settings…");
+        render(peer, accepted, {
+          agentName: peer.name,
+          values: { ...defaults, model: "work-model" },
+        });
+        expect(picker.value).toBe(peer.name);
+        expect(model.selectedOptions[0]?.text).toContain("work-model");
+      } else if (result === "rejected") {
+        const rejected = settleAgent(
+          pending,
+          peer.name,
+          "Different history root",
+        );
+        render(settingsAgent, rejected, settings.defaults);
+        expect(requestTaskSettings).toHaveBeenCalledExactlyOnceWith(7);
+        expect(picker.value).toBe(settingsAgent.name);
+        expect(model.selectedOptions[0]?.text).toContain("inherited-model");
+      } else {
+        await selectAgent(settingsAgent.name);
+        expectLoading(settingsAgent.name);
+
+        const firstAccepted = settleAgent(
+          observeAgent(pending, peer.name),
+          peer.name,
+        );
+        render(peer, firstAccepted);
+        expectLoading(settingsAgent.name);
+
+        const backObserved = observeAgent(firstAccepted, settingsAgent.name);
+        render(settingsAgent, backObserved, settings.defaults);
+        expectLoading(settingsAgent.name);
+
+        const backAccepted = settleAgent(backObserved, settingsAgent.name);
+        render(settingsAgent, backAccepted);
+        expectLoading(settingsAgent.name, "Loading claude's settings…");
+        render(settingsAgent, backAccepted, settings.defaults);
+        expect(model.selectedOptions[0]?.text).toContain("inherited-model");
+      }
+      expect(picker.parentElement?.querySelector('[role="status"]')).toBeNull();
+      expect(model.disabled).toBe(false);
+      expect(document.activeElement).toBe(picker);
+    },
+  );
 
   it("keeps the import preview details and opens the editor only after import", async () => {
     const root = roots.create();
@@ -1003,7 +1204,7 @@ describe("existing task details", () => {
       ),
       root,
     );
-    expect(form()).toBeNull();
+    expect(form()?.querySelector("select")?.disabled).toBe(true);
   });
 
   it("requests settings on open and on task updates while open", async () => {
@@ -1121,16 +1322,19 @@ describe("existing task details", () => {
       },
     );
     const savedOverride = { system_prompt_template: "Saved template source" };
-    const edit = existingTaskSettings(savedOverride);
+    const edit = existingTaskSettings(savedOverride, "claude");
     const render = (desiredOverrides: typeof edit.desiredOverrides) => {
       roots.render(
         session({}, false, undefined, undefined, undefined, {
           settingsAgent,
           settings: {
             defaults: {
-              ...settings.defaults,
-              allow_privileged_overrides: true,
-              system_prompt_template: "Inherited template source",
+              agentName: settingsAgent.name,
+              values: {
+                ...defaults,
+                allow_privileged_overrides: true,
+                system_prompt_template: "Inherited template source",
+              },
             },
             edit: { ...edit, desiredOverrides },
           },

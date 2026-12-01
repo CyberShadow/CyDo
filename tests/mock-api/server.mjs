@@ -1359,8 +1359,7 @@ function extractLastUserText(messages) {
   return null;
 }
 
-function lastUserTextBlocks(messages) {
-  const content = messages.findLast((message) => message.role === "user")?.content;
+function textBlocks(content) {
   if (typeof content === "string") return [content];
   return (content ?? [])
     .filter((block) => block.type === "text")
@@ -1488,6 +1487,7 @@ function handleMessages(req, res) {
     // conversational messages only, so strip system turns up front.
     const messages = rawMessages.filter((m) => m.role !== "system");
     if (process.env.MOCK_ANTHROPIC_CAPTURE) {
+      const users = messages.filter((message) => message.role === "user");
       appendFileSync(
         process.env.MOCK_ANTHROPIC_CAPTURE,
         JSON.stringify({
@@ -1496,7 +1496,10 @@ function handleMessages(req, res) {
           messageCount: messages.length,
           stream: parsed.stream ?? null,
           userText: extractLastUserText(messages),
-          lastUserTextBlocks: lastUserTextBlocks(messages),
+          lastUserTextBlocks: textBlocks(users.at(-1)?.content),
+          priorUserTextBlocks: users
+            .slice(0, -1)
+            .flatMap((message) => textBlocks(message.content)),
           isToolResult: hasToolResult(messages),
           effort: parsed.output_config?.effort ?? null,
           tools: Array.isArray(parsed.tools)

@@ -75,6 +75,7 @@ function AppContent() {
     taskPrompts,
     requestTaskSettings,
     onExistingOverridesChange,
+    onExistingAgentChange,
     setTaskTitle,
     setArchived,
     saveDraft,
@@ -674,6 +675,8 @@ function AppContent() {
                           settingsPrompts={taskPrompts[task.tid]}
                           requestTaskSettings={requestTaskSettings}
                           onExistingOverridesChange={onExistingOverridesChange}
+                          onExistingAgentChange={onExistingAgentChange}
+                          settingsAgents={agents}
                           onSetArchived={setArchived}
                           onAskUserResponse={sendAskUserResponse}
                           onPermissionPromptResponse={

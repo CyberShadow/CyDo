@@ -1,3 +1,4 @@
+import { AgentPicker } from "./AgentPicker";
 import { TaskOrigin } from "./TaskOrigin";
 import { hasDraftTitle, type TaskSettingsError } from "../draftReconciler";
 import { useId, useLayoutEffect, useRef, useState } from "preact/hooks";
@@ -13,17 +14,21 @@ import type {
   TaskSettingsDefaults,
 } from "../protocol";
 
-interface TaskSettingsFormProps {
-  defaults: TaskSettingsDefaults;
+interface TaskSettingsFields {
   overrides: TaskOverrides;
   agent: AgentInfo;
+  agentPicker?: {
+    agents: readonly AgentInfo[];
+    selected: string;
+    onChange: (name: string) => void;
+  };
   title?: string;
   createdByTid?: number;
-  mode: "draft" | "existing";
   alive: boolean;
   processing?: boolean;
   switchPending?: boolean;
   disabledReason?: string;
+  defaultsLoadingReason?: string;
   awaitingDraft?: boolean;
   prompts?: TaskPromptsMessage;
   errors: readonly TaskSettingsError[];
@@ -32,6 +37,12 @@ interface TaskSettingsFormProps {
   onTitleChange?: (title: string) => void;
   onOverridesChange: (overrides: TaskOverrides) => void;
 }
+
+type TaskSettingsFormProps = TaskSettingsFields &
+  (
+    | { mode: "draft"; defaults: TaskSettingsDefaults }
+    | { mode: "existing"; defaults: TaskSettingsDefaults | undefined }
+  );
 
 const efforts = ["low", "medium", "high", "xhigh", "max"];
 const verdicts = ["no", "ask", "yes"];
@@ -54,10 +65,6 @@ const fieldLabels = {
   system_prompt_template: "System prompt template",
 } satisfies Record<keyof TaskOverrides, string>;
 
-function gateOn(defaults: TaskSettingsDefaults): boolean {
-  return defaults.allow_privileged_overrides;
-}
-
 const titlePlaceholder = "Auto-generate";
 
 function fieldTitle(value: string, reason?: string) {
@@ -65,7 +72,7 @@ function fieldTitle(value: string, reason?: string) {
 }
 
 export function existingFieldStatus(
-  field: keyof TaskOverrides,
+  field: keyof TaskOverrides | "agent",
   {
     alive,
     processing,
@@ -81,6 +88,7 @@ export function existingFieldStatus(
   },
 ): "enabled" | { disabled: string } {
   if (!alive) return "enabled";
+  if (field === "agent") return { disabled: "End the task to change" };
   if (field !== "model_class" && field !== "effort")
     return { disabled: "End the task to change settings" };
   if (!supportsLive)
@@ -189,6 +197,7 @@ export function TaskSettingsForm({
   defaults,
   overrides,
   agent,
+  agentPicker,
   title = "",
   createdByTid,
   mode,
@@ -196,6 +205,7 @@ export function TaskSettingsForm({
   processing = false,
   switchPending = false,
   disabledReason,
+  defaultsLoadingReason = "Loading task settings…",
   awaitingDraft,
   prompts,
   errors,
@@ -221,7 +231,7 @@ export function TaskSettingsForm({
   const [templateEditSelected, setEditingTemplate] = useState(
     rejectedPrompt !== undefined,
   );
-  const firstError = errors[0]?.message ?? defaults.error;
+  const firstError = errors[0]?.message ?? defaults?.error;
   const errorSelector =
     mode === "existing" && errors.length > 0
       ? ".task-settings-error"
@@ -242,7 +252,8 @@ export function TaskSettingsForm({
       cancelAnimationFrame(frame);
     };
   }, [firstError, rejectedPrompt, blockedSendAttempt, errorSelector]);
-  const gate = gateOn(defaults);
+  const defaultsLoading = defaults === undefined;
+  const gate = defaults?.allow_privileged_overrides === true;
   const [choosingCustomModel, setChoosingCustomModel] = useState(false);
   const editingCustomModel = useRef(false);
   const modelWriteError =
@@ -255,7 +266,8 @@ export function TaskSettingsForm({
   }, [modelWriteError]);
   const id = useId();
   const effortList = `${id}-efforts`;
-  const fieldLock = (field: keyof TaskOverrides) => {
+  const fieldLock = (field: keyof TaskOverrides | "agent") => {
+    if (defaultsLoading && field !== "agent") return defaultsLoadingReason;
     if (overridesLocked)
       return "Overrides are locked while the draft change is pending";
     const status = existingFieldStatus(field, {
@@ -271,10 +283,15 @@ export function TaskSettingsForm({
   const modelLock = fieldLock("model_class");
   const effortLock = fieldLock("effort");
   const modelReasonId =
-    mode === "existing" && modelLock ? `${id}-model-lock` : undefined;
+    mode === "existing" && !defaultsLoading && modelLock
+      ? `${id}-model-lock`
+      : undefined;
   const effortReasonId =
-    mode === "existing" && effortLock ? `${id}-effort-lock` : undefined;
-  const restartLock = mode === "existing" ? lockedReason : undefined;
+    mode === "existing" && !defaultsLoading && effortLock
+      ? `${id}-effort-lock`
+      : undefined;
+  const restartLock =
+    mode === "existing" && !defaultsLoading ? lockedReason : undefined;
   const permissionsReasonId = restartLock
     ? `${id}-permissions-lock`
     : undefined;
@@ -283,7 +300,8 @@ export function TaskSettingsForm({
   const formDisabled = disabledReason !== undefined;
   const existingTextDisabled = mode === "existing" && formDisabled;
   const canEditTemplate = gate && !lockedReason && !formDisabled;
-  const editingTemplate = canEditTemplate && templateEditSelected;
+  const editingTemplate =
+    (canEditTemplate || defaultsLoading) && templateEditSelected;
   const lockReasonId =
     mode === "draft" && lockedReason && !disabledReason
       ? `${id}-settings-lock`
@@ -300,33 +318,46 @@ export function TaskSettingsForm({
     system_prompt_template: promptReasonId,
   };
   const fieldsetReasonId = disabledReason ? `${id}-disabled-reason` : undefined;
+  const loadingReasonId = defaultsLoading ? `${id}-loading-reason` : undefined;
   const describedBy = (...ids: (string | undefined)[]) =>
-    [lockReasonId ?? fieldsetReasonId, ...ids].filter(Boolean).join(" ") ||
-    undefined;
+    [lockReasonId ?? fieldsetReasonId, loadingReasonId, ...ids]
+      .filter(Boolean)
+      .join(" ") || undefined;
   const blockedReadOnly =
-    !gate && defaults.read_only && overrides.read_only === false;
+    !gate && defaults?.read_only === true && overrides.read_only === false;
   const blockedNativeSubagents =
-    !defaults.native_subagents_permitted &&
+    defaults?.native_subagents_permitted === false &&
     overrides.allow_native_subagents === true;
   const visibleIsolationFields = isolationFields.filter(
-    (key) => gate || overrides[key] != null,
+    (key) => defaultsLoading || gate || overrides[key] != null,
   );
-  const blockedIsolation = !gate && visibleIsolationFields.length > 0;
-  const defaultModelText = `Default (${defaults.model_class} → ${defaults.model})`;
-  const baselineVerdictRank = verdicts.indexOf(
-    defaults.unsandboxed_command_execution,
-  );
-  const allowedVerdicts = gate
-    ? verdicts
-    : verdicts.slice(0, baselineVerdictRank + 1);
+  const blockedIsolation =
+    !defaultsLoading && !gate && visibleIsolationFields.length > 0;
+  const defaultModelText = defaults
+    ? `Default (${defaults.model_class} → ${defaults.model})`
+    : "Default";
+  const allowedVerdicts =
+    defaults && !gate
+      ? verdicts.slice(
+          0,
+          verdicts.indexOf(defaults.unsandboxed_command_execution) + 1,
+        )
+      : verdicts;
   const savedVerdict = overrides.unsandboxed_command_execution;
-  const defaultVerdictText = `Default (${defaults.unsandboxed_command_execution})`;
+  const defaultVerdictText = defaults
+    ? `Default (${defaults.unsandboxed_command_execution})`
+    : "Default";
   const blockedVerdict =
-    savedVerdict != null && !allowedVerdicts.includes(savedVerdict);
+    !defaultsLoading &&
+    savedVerdict != null &&
+    !allowedVerdicts.includes(savedVerdict);
   const blockedFirstTemplate =
-    mode === "draft" && !gate && overrides.prompt_template != null;
+    !defaultsLoading &&
+    mode === "draft" &&
+    !gate &&
+    overrides.prompt_template != null;
   const blockedSystemTemplate =
-    !gate && overrides.system_prompt_template != null;
+    !defaultsLoading && !gate && overrides.system_prompt_template != null;
   const gateReasonId =
     blockedReadOnly ||
     blockedVerdict ||
@@ -340,17 +371,19 @@ export function TaskSettingsForm({
   const selectedModel = models.find(({ name }) => name === modelClass);
   const isCustom = modelClass != null && selectedModel === undefined;
   const inheritedEffort =
-    modelClass == null ? defaults.effort : selectedModel?.effort;
+    modelClass == null ? defaults?.effort : selectedModel?.effort;
   const displayedEffort =
     mode === "existing" ? inheritedEffort : defaults.effort;
-  const effortPlaceholder = displayedEffort
-    ? `Default: ${displayedEffort}`
-    : "Agent default";
+  const effortPlaceholder = defaultsLoading
+    ? "Default"
+    : displayedEffort
+      ? `Default: ${displayedEffort}`
+      : "Agent default";
   const template =
     prompt === "first" ? "prompt_template" : "system_prompt_template";
   const templateSource =
     mode === "existing"
-      ? defaults.system_prompt_template
+      ? defaults?.system_prompt_template
       : prompt === "first"
         ? (prompts?.first_message_template ?? defaults.prompt_template)
         : (prompts?.system_prompt_template ?? defaults.system_prompt_template);
@@ -358,6 +391,7 @@ export function TaskSettingsForm({
   const preview =
     prompt === "first" ? prompts?.first_message : prompts?.system_prompt;
   const promptPreview = () => {
+    if (defaultsLoading) return null;
     if (mode === "existing" && preview === undefined) {
       if (effectiveTemplate === null)
         return (
@@ -492,7 +526,9 @@ export function TaskSettingsForm({
         )}
       </p>
     ));
-  const renderInlineErrors = (field: keyof TaskOverrides | "title") => {
+  const renderInlineErrors = (
+    field: keyof TaskOverrides | "title" | "agent",
+  ) => {
     inlineErrorFields.add(field);
     return renderErrors(errors.filter((item) => item.field === field));
   };
@@ -530,7 +566,8 @@ export function TaskSettingsForm({
             }
             class="checkbox"
             type="checkbox"
-            checked={overrides[key] ?? defaults[key]}
+            checked={overrides[key] ?? defaults?.[key] ?? false}
+            indeterminate={defaultsLoading && overrides[key] === undefined}
             disabled={fieldLock(key) !== undefined || reason !== undefined}
             onChange={(event) => {
               change(key, event.currentTarget.checked);
@@ -547,6 +584,12 @@ export function TaskSettingsForm({
     </div>
   );
 
+  const agentReason = fieldLock("agent");
+  const loadingNote = loadingReasonId && (
+    <p id={loadingReasonId} class="task-settings-note" role="status">
+      {defaultsLoadingReason}
+    </p>
+  );
   const sections = (
     <>
       {mode === "draft" && (
@@ -579,7 +622,29 @@ export function TaskSettingsForm({
         </section>
       )}
       <section class="task-panel-section">
-        <h3>Model &amp; effort</h3>
+        <h3>{agentPicker ? "Agent & model" : "Model & effort"}</h3>
+        {agentPicker && (
+          <div class="task-panel-row task-settings-field">
+            <label class="task-settings-label" for={`${id}-agent`}>
+              Agent
+            </label>
+            <AgentPicker
+              {...agentPicker}
+              id={`${id}-agent`}
+              className="text-input"
+              useConfiguredNames
+              describedBy={agentReason ? `${id}-agent-reason` : undefined}
+              disabled={Boolean(agentReason)}
+            />
+            {agentReason && (
+              <p id={`${id}-agent-reason`} class="task-settings-note">
+                {agentReason}
+              </p>
+            )}
+            {loadingNote}
+            {renderInlineErrors("agent")}
+          </div>
+        )}
         <div class="task-panel-row task-settings-field">
           {fieldLabel("model_class")}
           <select
@@ -614,6 +679,7 @@ export function TaskSettingsForm({
             ))}
             <option value="custom">Custom</option>
           </select>
+          {!agentPicker && loadingNote}
           {customModel && (
             <SettingsText
               mode={mode}
@@ -700,14 +766,14 @@ export function TaskSettingsForm({
         )}
         {checkbox(
           "read_only",
-          !gate && defaults.read_only
+          !gate && defaults?.read_only
             ? "Required by this task type"
             : undefined,
           blockedReadOnly,
         )}
         {checkbox(
           "allow_native_subagents",
-          !defaults.native_subagents_permitted
+          defaults?.native_subagents_permitted === false
             ? "Disabled by the current configuration"
             : undefined,
           blockedNativeSubagents,
@@ -782,7 +848,10 @@ export function TaskSettingsForm({
                         id={`${id}-${key}`}
                         class="checkbox"
                         type="checkbox"
-                        checked={overrides[key] ?? defaults[key]}
+                        checked={overrides[key] ?? defaults?.[key] ?? false}
+                        indeterminate={
+                          defaultsLoading && overrides[key] === undefined
+                        }
                         aria-describedby={
                           blockedIsolation
                             ? gateReasonId
@@ -800,17 +869,19 @@ export function TaskSettingsForm({
                 ))}
               </div>
               <p id={`${id}-isolation-status`} class="task-settings-note">
-                {blockedIsolation
-                  ? "Stored choices inactive."
-                  : (overrides.isolate_filesystem ??
-                        defaults.isolate_filesystem) ||
-                      (overrides.isolate_processes ??
-                        defaults.isolate_processes)
-                    ? "Filesystem and/or process isolation uses Bubblewrap."
-                    : (overrides.isolate_environment ??
-                        defaults.isolate_environment)
-                      ? "Environment only (no sandbox)."
-                      : "No sandbox."}
+                {defaultsLoading
+                  ? null
+                  : blockedIsolation
+                    ? "Stored choices inactive."
+                    : (overrides.isolate_filesystem ??
+                          defaults.isolate_filesystem) ||
+                        (overrides.isolate_processes ??
+                          defaults.isolate_processes)
+                      ? "Filesystem and/or process isolation uses Bubblewrap."
+                      : (overrides.isolate_environment ??
+                          defaults.isolate_environment)
+                        ? "Environment only (no sandbox)."
+                        : "No sandbox."}
               </p>
               {visibleIsolationFields.flatMap(renderInlineErrors)}
             </div>
@@ -872,7 +943,7 @@ export function TaskSettingsForm({
             <span>System prompt</span>
           )}
         </div>
-        {canEditTemplate && (
+        {(canEditTemplate || defaultsLoading) && (
           <div class="task-panel-row">
             <span>View</span>
             <div
@@ -884,6 +955,8 @@ export function TaskSettingsForm({
                 type="button"
                 class="btn"
                 aria-pressed={!editingTemplate}
+                aria-describedby={loadingReasonId}
+                disabled={defaultsLoading}
                 onClick={() => {
                   setEditingTemplate(false);
                 }}
@@ -894,6 +967,8 @@ export function TaskSettingsForm({
                 type="button"
                 class="btn"
                 aria-pressed={editingTemplate}
+                aria-describedby={loadingReasonId}
+                disabled={defaultsLoading}
                 onClick={() => {
                   setEditingTemplate(true);
                 }}
@@ -910,6 +985,8 @@ export function TaskSettingsForm({
             multiline
             class="text-input task-settings-prompt-body"
             aria-label="Prompt template"
+            disabled={defaultsLoading}
+            aria-describedby={loadingReasonId}
             value={effectiveTemplate ?? ""}
             onCommit={(value) => {
               change(template, value);
@@ -959,7 +1036,7 @@ export function TaskSettingsForm({
           {lockedReason}
         </p>
       )}
-      {defaults.error && <p role="alert">{defaults.error}</p>}
+      {defaults?.error && <p role="alert">{defaults.error}</p>}
       {renderErrors(
         errors.filter(
           ({ field }) =>
