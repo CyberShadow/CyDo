@@ -731,6 +731,30 @@ struct AgentNoticeEvent
 	@JSONOptional bool collapsible;
 }
 
+/// Encode plain text for a Markdown diagnostic body. Character references
+/// preserve the text without letting punctuation or line breaks form markup.
+package(cydo) string markdownLiteral(string value)
+{
+	import std.array : appender;
+	import std.ascii : isPunctuation;
+	import std.format : formattedWrite;
+
+	auto result = appender!string;
+	foreach (i, char c; value)
+	{
+		if (c.isPunctuation || c == '\n' || c == '\r' || c == '\t' || (i == 0 && c == ' '))
+			result.formattedWrite("&#%d;", cast(uint) c);
+		else
+			result.put(c);
+	}
+	return result.data;
+}
+
+unittest
+{
+	assert(markdownLiteral("    [path]\n\t café & *") == "&#32;   &#91;path&#93;&#10;&#9; café &#38; &#42;");
+}
+
 /// The message or tool call that owns a transcript context record.
 enum ContextOwnerKind : string
 {

@@ -26,7 +26,7 @@ import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
 	checkToolDescriptionViolations;
 import cydo.protocol : ContentBlock, ItemDeltaEvent, ItemStartedEvent, ProcessExitEvent,
-	ProcessStderrEvent, TaskOverrides, TranslatedEvent, translatedEventAs;
+	ProcessStderrEvent, TaskOverrides, TranslatedEvent, markdownLiteral, translatedEventAs;
 import cydo.domain.usage.claude_usage : UsageSource;
 import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, UnsandboxedCommandExecution,
 	driverSupportsEffort, parseUnsandboxedCommandExecution;
@@ -1813,7 +1813,7 @@ public:
 						"Failed to resume session", buildExecFailureBody(tid, execFailure.get));
 				else
 					finalizeLaunchFailure(tid, startupFailure,
-						"Agent startup failed", startupFailure, session.startupFailureReport);
+						"Agent startup failed", markdownLiteral(startupFailure), session.startupFailureReport);
 				host_.unsubscribeTaskHistorySubscribers(tid);
 				if (!reloadEmitted)
 					host_.emitTaskReload(tid);
@@ -3393,7 +3393,7 @@ unittest
 			auto executable = task.launch.executablePath;
 			int diagnostics;
 			runner.host_.appendTaskDiagnostic = (int tid, string subject, string body) {
-				assert(tid == 1 && subject == "Agent startup failed" && body == session.startupFailure);
+				assert(tid == 1 && subject == "Agent startup failed" && body == markdownLiteral(session.startupFailure));
 				++diagnostics;
 				return body;
 			};
@@ -7110,7 +7110,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		}
 	}
 	else
-		assert(diagnostic.subject == "Agent startup failed" && diagnostic.body == failure);
+		assert(diagnostic.subject == "Agent startup failed" && diagnostic.body == markdownLiteral(failure));
 }
 
 @("Runner retains a startup refusal in the new history generation")
@@ -7558,7 +7558,7 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 			assert(failedStatusWrites == 1);
 			assert(diagnosticSubjects == ["Agent startup failed"]);
 			assert(diagnosticBodies.length == 1 && diagnosticBodies[0].canFind("143"));
-			assert(task.resultText == diagnosticBodies[0]);
+			assert(markdownLiteral(task.resultText) == diagnosticBodies[0]);
 			assert(startupResets == 1 && exitResets == 0);
 		}
 		else

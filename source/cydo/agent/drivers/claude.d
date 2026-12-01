@@ -2993,13 +2993,6 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 		if (probe.type == "system" && probe.subtype == "init")
 		{
-			@JSONPartial static struct InitProbe
-			{
-				@JSONOptional string session_id;
-				@JSONOptional string cwd;
-				@JSONOptional string claude_code_version;
-				@JSONOptional JSONFragment[] mcp_servers;
-			}
 			InitProbe init;
 			try
 				init = jsonParse!InitProbe(rawLine);
@@ -3009,9 +3002,9 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				return;
 			}
 			validateNativeSessionId(init.session_id);
-			if (claudeMcpStartupFailed(init.mcp_servers))
+			if (auto failure = claudeMcpStartupFailure(init))
 			{
-				startupFailure_ = "Claude reported that the CyDo MCP server failed to connect.";
+				startupFailure_ = failure;
 				beginEnding(EndingCause.startupFailed, startupFailure_);
 				return;
 			}
@@ -6796,6 +6789,55 @@ private string translateHookAttachment(string rawLine)
 	}
 }
 
+// Claude Code 2.1.330 capture from task 57743, mcp.stdout.
+version (unittest) private enum invalidMcpConfigInit = `{"type":"system","subtype":"init","cwd":"/tmp/cydo-task-57743/claude-spike-iiewqmqb","se`
+	~ `ssion_id":"ebe4dd83-14e2-45fa-90f5-ec117881c7cd","tools":["Task","AskUserQuestion","Bash`
+	~ `","CronCreate","CronDelete","CronList","Edit","EnterPlanMode","EnterWorktree","ExitPlanM`
+	~ `ode","ExitWorktree","ListAgents","Monitor","NotebookEdit","Read","ReportFindings","Sched`
+	~ `uleWakeup","SendMessage","Skill","TaskStop","ToolSearch","WebFetch","WebSearch","Workflo`
+	~ `w","Write"],"mcp_servers":[{"name":"valid","status":"connected","source":"dynamic"}],"mo`
+	~ `del":"claude-opus-5-5","permissionMode":"default","slash_commands":["deep-research","dat`
+	~ `aviz","update-config","verify","debug","code-review","simplify","batch","fewer-permissio`
+	~ `n-prompts","doctor","loop","claude-api","workflow-authoring","run","run-skill-generator"`
+	~ `,"plugin-authoring","agents","auto-mode-setup","autocompact","clear","color","compact","`
+	~ `config","output-style","context","effort","fast","focus","heapdump","init","mcp","model"`
+	~ `,"__remote-workflow","workflow-launch-exec","reload-plugins","reload-skills","rename","s`
+	~ `ecurity-review","usage","insights","recap","goal","list-agents","team-onboarding"],"term`
+	~ `inal_slash_commands":["doctor","color","focus","reload-plugins"],"apiKeySource":"ANTHROP`
+	~ `IC_API_KEY","claude_code_version":"2.1.330","output_style":"default","agents":["claude",`
+	~ `"Explore","general-purpose","Plan","statusline-setup"],"skills":["deep-research","datavi`
+	~ `z","update-config","verify","debug","code-review","simplify","batch","fewer-permission-p`
+	~ `rompts","doctor","loop","claude-api","workflow-authoring","run","run-skill-generator","p`
+	~ `lugin-authoring"],"plugins":[{"name":"cc-plugin-agents-md","path":"builtin","source":"cc`
+	~ `-plugin-agents-md@builtin"},{"name":"cc-plugin-privacy","path":"builtin","source":"cc-pl`
+	~ `ugin-privacy@builtin"},{"name":"cc-plugin-plugin-authoring","path":"builtin","source":"c`
+	~ `c-plugin-plugin-authoring@builtin"}],"capabilities":["interrupt_receipt_v1","interrupt_c`
+	~ `ancel_queued_v1","interrupt_send_now_v1","interrupt_requeue_taken_v1","msg_lifecycle_v1"`
+	~ `,"request_marker_lists_v1","ask_user_question_unanswered_v1","lifecycle_wakeup_source_v1`
+	~ `","sdk_mcp_tools_list_changed","sdk_mcp_manifests","mcp_read_resource_v1","mcp_tool_ui_m`
+	~ `eta_v1","ui_surface_v1","mcp_call_result_not_for_model_v1","mcp_call_check_permissions_v`
+	~ `1","voice_call_talk_line_v1","withdrawn_files_note_v2","withdrawn_tools_v1","ui_pane_wid`
+	~ `get_v1","reload_plugins_refuse_if_busy_v1","get_usage_detached_v1","silent_resend_files_`
+	~ `v1"],"mcp_server_errors":[{"name":"invalid","type":"url_missing_type","message":"Skipped`
+	~ ` — MCP server \"invalid\" has a \"url\" but no \"type\"; add \"type\": \"http\" (or \"ss`
+	~ `e\" / \"ws\") to this entry"}],"analytics_disabled":true,"product_feedback_disabled":tru`
+	~ `e,"served_by_anthropic":false,"uuid":"17fe450b-faea-4b2a-92e1-b4ba41a4652d","memory_path`
+	~ `s":{"auto":"/tmp/cydo-task-57743/claude-spike-iiewqmqb/.claude/projects/-tmp-cydo-task-5`
+	~ `7743-claude-spike-iiewqmqb/memory/"},"original_cwd":"/tmp/cydo-task-57743/claude-spike-i`
+	~ `iewqmqb","additional_directories":[],"messaging_socket_path":"/tmp/cc-socks/219.sock","f`
+	~ `ast_mode_state":"off","fast_mode_disabled_reason":"sdk_opt_in_required","per_turn_effort`
+	~ `_active":true,"ultrathink_available":false,"ultrathink_typed_raises":false,"view_mode":"`
+	~ `default"}`;
+
+@("Claude reports invalid MCP config entries from captured system/init")
+unittest
+{
+	import std.algorithm.searching : canFind;
+
+	auto failure = claudeMcpStartupFailure(jsonParse!InitProbe(invalidMcpConfigInit));
+	assert(failure.canFind("invalid (url_missing_type)"));
+}
+
 @("Claude detects a failed CyDo MCP connection in system/init")
 unittest
 {
@@ -6805,10 +6847,10 @@ unittest
 		{"name":"other","status":"failed","source":"dynamic"},
 		{"name":"cydo","status":"failed","source":"dynamic"}
 	]`);
-	assert(!claudeMcpStartupFailed(servers[0 .. 1]));
-	assert(!claudeMcpStartupFailed(servers[1 .. 2]));
-	assert(!claudeMcpStartupFailed(servers[2 .. 3]));
-	assert(claudeMcpStartupFailed(servers[2 .. $]));
+	assert(!claudeMcpStartupFailure(InitProbe(mcp_servers: servers[0 .. 1])));
+	assert(!claudeMcpStartupFailure(InitProbe(mcp_servers: servers[1 .. 2])));
+	assert(!claudeMcpStartupFailure(InitProbe(mcp_servers: servers[2 .. 3])));
+	assert(claudeMcpStartupFailure(InitProbe(mcp_servers: servers[2 .. $])));
 }
 
 @("Claude ends a processing turn with ordered background-task controls before EOF")
@@ -6881,11 +6923,10 @@ unittest
 	import std.string : splitLines;
 	import std.uuid : randomUUID;
 
-	enum failure = "Claude reported that the CyDo MCP server failed to connect.";
 	auto root = buildPath(tempDir(), "cydo-claude-startup-failure-" ~ randomUUID().toString());
 	mkdir(root);
 	scope (exit) rmdirRecurse(root);
-	foreach (afterEOF; [false, true])
+	void checkStartupFailure(string init, string failure, bool afterEOF)
 	{
 		auto transcript = buildPath(root, afterEOF ? "after-eof.jsonl" : "writable.jsonl");
 		auto termMarker = transcript ~ ".term";
@@ -6893,8 +6934,7 @@ unittest
 trap 'touch "$2"; exit 42' TERM
 IFS= read -r initialize || exit 1
 IFS= read -r user || exit 2
-printf '%s\n' \
-  '{"type":"system","subtype":"init","session_id":"claude-native-id","mcp_servers":[{"name":"cydo","status":"failed","source":"dynamic"}]}'
+printf '%s\n' "$4"
 if test "$3" = after-eof; then cat > "$1"; fi
 printf '%s\n' \
   '{"type":"control_request","request_id":"late-permission","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"late-tool","input":{}}}' \
@@ -6906,7 +6946,7 @@ if test "$3" = writable; then
 fi
 echo requests-handled
 if test "$3" = writable; then cat >> "$1"; fi
-SH", "startup-failure", transcript, termMarker, afterEOF ? "after-eof" : "writable"]);
+SH", "startup-failure", transcript, termMarker, afterEOF ? "after-eof" : "writable", init]);
 
 		auto readLine = session.process.onStdoutLine;
 		bool handledRequests;
@@ -6977,6 +7017,16 @@ SH", "startup-failure", transcript, termMarker, afterEOF ? "after-eof" : "writab
 		auto request = jsonParse!ClaudeControlRequest(sent[$ - 1]);
 		assert(request.type == "control_request" && request.request_id.length > 0);
 		assert(request.request == ClaudeControlRequest.Req("interrupt", null));
+	}
+
+	enum failedConnectionInit = `{"type":"system","subtype":"init","session_id":"claude-native-id",`
+		~ `"mcp_servers":[{"name":"cydo","status":"failed","source":"dynamic"}]}`;
+	enum invalidConfigFailure = "Claude skipped invalid CyDo MCP config entries: invalid (url_missing_type): "
+		~ `Skipped — MCP server "invalid" has a "url" but no "type"; add "type": "http" (or "sse" / "ws") to this entry`;
+	foreach (afterEOF; [false, true])
+	{
+		checkStartupFailure(failedConnectionInit, "Claude reported that the CyDo MCP server failed to connect.", afterEOF);
+		checkStartupFailure(invalidMcpConfigInit, invalidConfigFailure, afterEOF);
 	}
 }
 
@@ -7130,21 +7180,44 @@ unittest
 	}
 }
 
-private bool claudeMcpStartupFailed(JSONFragment[] servers)
+private struct McpServerError
 {
+	string name;
+	string type;
+	string message;
+}
+
+@JSONPartial private struct InitProbe
+{
+	@JSONOptional string session_id;
+	@JSONOptional string cwd;
+	@JSONOptional string claude_code_version;
+	@JSONOptional JSONFragment[] mcp_servers;
+	@JSONOptional McpServerError[] mcp_server_errors;
+}
+
+private string claudeMcpStartupFailure(InitProbe init)
+{
+	import std.algorithm.iteration : map;
+	import std.array : join;
+
+	if (init.mcp_server_errors.length)
+		return "Claude skipped invalid CyDo MCP config entries: "
+			~ init.mcp_server_errors.map!(error => error.name ~ " (" ~ error.type ~ "): " ~ error.message).join("; ");
+
 	@JSONPartial static struct ServerStatus
 	{
 		string name;
 		string status;
 	}
 
-	foreach (server; servers)
+	foreach (server; init.mcp_servers)
 	{
 		auto status = jsonParse!ServerStatus(server.json);
 		if (status.name == "cydo" && status.status == "failed")
-			return true;
+			return "Claude reported that the CyDo MCP server failed to connect.";
 	}
-	return false;
+	return null;
 }
 
 private struct ClaudeInit
@@ -7197,7 +7270,7 @@ private struct ClaudeInit
 	@JSONOptional JSONFragment plugin_errors;
 	// TODO: Surface warnings about plugin content that was suppressed.
 	@JSONOptional JSONFragment plugin_warnings;
-	// TODO: Report MCP entries skipped due to invalid configuration.
+	// Consumed by the live init probe as a startup failure.
 	@JSONOptional JSONFragment mcp_server_errors;
 	// TODO: Show the configured session indicator.
 	@JSONOptional JSONFragment footer_indicator;
