@@ -164,8 +164,12 @@ galleryTest(
     ).toBe(true);
 
     await enterSession(page);
-    await sendMessage(page, 'reply with "[gallery](gallery/index.html)"');
-    const label = assistantText(page, "gallery").getByRole("link", {
+    await sendMessage(
+      page,
+      'reply with "[gallery](gallery/index.html) and [gallery files](gallery/)"',
+    );
+    const reply = assistantText(page, "gallery files");
+    const label = reply.getByRole("link", {
       name: "gallery",
       exact: true,
     });
@@ -224,11 +228,26 @@ galleryTest(
     );
     expect(context.pages()).toEqual([page]);
 
+    await reply
+      .getByRole("link", { name: "gallery files", exact: true })
+      .click();
+    const listingPanel = page.locator(".local-file-expansion").filter({
+      has: page.getByTitle(directory, { exact: true }),
+    });
+    await listingPanel.scrollIntoViewIfNeeded();
+    const listedFile = listingPanel.getByRole("link", {
+      name: "index.html",
+      exact: true,
+    });
+    const previewHref = (await label.getAttribute("href"))!;
+    expect(previewHref).toMatch(/^\/preview\?tid=\d+&path=/);
+    await expect(listedFile).toHaveAttribute("href", previewHref);
+
     const [tab] = await Promise.all([
       context.waitForEvent("page"),
-      label.click({ button: "middle" }),
+      listedFile.click({ modifiers: ["ControlOrMeta"] }),
     ]);
-    await expect(tab).toHaveURL(/\/preview\?tid=\d+&path=/);
+    await expect(tab).toHaveURL(new URL(previewHref, backend.baseURL).href);
     await expectGallery(tab.frameLocator("iframe"));
     const tabFrame = tab
       .frames()
@@ -279,5 +298,12 @@ galleryTest(
     expect(await receiverHits()).toBe(0);
     expect((await context.request.get(externalImage)).ok()).toBe(true);
     expect(await receiverHits()).toBe(1);
+
+    const [directTab] = await Promise.all([
+      context.waitForEvent("page"),
+      label.click({ button: "middle" }),
+    ]);
+    await expect(directTab).toHaveURL(/\/preview\?tid=\d+&path=/);
+    await directTab.close();
   },
 );

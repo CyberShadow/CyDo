@@ -2,7 +2,7 @@ import type { DirectoryListing as DirectoryListingData } from "../../generated/p
 import { resolvePosixPath } from "../../lib/localFileLinks";
 import type { LocalFileAccess } from "../LocalFileContext";
 import { ExpandableRow } from "./ExpandableRow";
-import { LiveFilePreview } from "./LiveFilePreview";
+import { fileTabUrl, LiveFilePreview } from "./LiveFilePreview";
 import { OpenInFileViewerButton } from "./OpenInFileViewerButton";
 
 export function DirectoryListing({
@@ -25,31 +25,34 @@ export function DirectoryListing({
           <ExpandableRow
             key={entry.name_lossy ? index : entryPath}
             description={entryPath}
+            caption={entryPath}
+            labelHref={
+              isFile && !entry.name_lossy
+                ? fileTabUrl(access.tid, entryPath)
+                : undefined
+            }
             label={
-              <span
-                class={
-                  entry.name.startsWith(".")
-                    ? "local-file-link-label directory-entry-hidden"
-                    : "local-file-link-label"
-                }
-              >
-                <code class="inline-code">
-                  <span
-                    class={isDirectory ? "directory-entry-name" : undefined}
-                  >
-                    {entry.name}
-                    {isDirectory && "/"}
+              <span>
+                <span
+                  class={[
+                    isDirectory && "directory-entry-name",
+                    entry.name.startsWith(".") && "directory-entry-hidden",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                >
+                  {entry.name}
+                  {isDirectory && "/"}
+                </span>
+                {entry.symlink_target !== undefined && (
+                  <span class="directory-entry-target">
+                    {" → "}
+                    {entry.symlink_target}
                   </span>
-                  {entry.symlink_target !== undefined && (
-                    <span class="directory-entry-target">
-                      {" → "}
-                      {entry.symlink_target}
-                    </span>
-                  )}
-                </code>
+                )}
               </span>
             }
-            meta={
+            controls={
               isFile &&
               !entry.name_lossy && (
                 <OpenInFileViewerButton path={entryPath} access={access} />
@@ -57,7 +60,7 @@ export function DirectoryListing({
             }
           >
             {!entry.name_lossy && (isDirectory || isFile) && (
-              <LiveFilePreview path={entryPath} />
+              <LiveFilePreview path={entryPath} linkImage />
             )}
           </ExpandableRow>
         );

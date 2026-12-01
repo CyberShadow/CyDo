@@ -1,19 +1,24 @@
 import type { ComponentChildren } from "preact";
 import { useState } from "preact/hooks";
+import { PathDisplay } from "../PathDisplay";
 import { ExpandToggle } from "./ExpandToggle";
 import { isPlainLinkClick } from "./linkClick";
 
 export function ExpandableRow({
   description,
   label,
+  labelHref,
   summary,
-  meta,
+  controls,
+  caption,
   children,
 }: {
   description: string;
   label: ComponentChildren;
+  labelHref?: string;
   summary?: ComponentChildren;
-  meta?: ComponentChildren;
+  controls?: ComponentChildren;
+  caption?: string;
   children?: ComponentChildren;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -38,25 +43,45 @@ export function ExpandableRow({
         class="tool-path-wrap expandable-row-header"
         onClick={children ? onRowClick : undefined}
       >
-        {label}
-        {summary}
-        {(children || meta) && (
-          <span class="local-file-link-controls">
-            {children && (
-              <ExpandToggle
-                label={description}
-                expanded={expanded}
-                toggle={toggle}
-              />
-            )}
-            {meta}
-          </span>
-        )}
+        <span class="expandable-row-label">
+          {labelHref === undefined ? (
+            label
+          ) : (
+            <a
+              href={labelHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(event) => {
+                if (!isPlainLinkClick(event)) return;
+                event.preventDefault();
+                if (window.getSelection()?.isCollapsed !== false) toggle();
+              }}
+            >
+              {label}
+            </a>
+          )}
+        </span>
+        <span class="expandable-row-summary">{summary}</span>
+        <span class="local-file-link-controls">
+          {children && (
+            <ExpandToggle
+              label={description}
+              expanded={expanded}
+              toggle={toggle}
+            />
+          )}
+          {controls}
+        </span>
       </div>
       {expanded && children && (
-        <div class="local-file-expansion expandable-row-frame">
+        <figure class="local-file-expansion expandable-row-frame">
+          {caption !== undefined && (
+            <figcaption class="local-file-expansion-caption" title={caption}>
+              <PathDisplay path={caption} />
+            </figcaption>
+          )}
           <div class="local-file-expansion-body">{children}</div>
-        </div>
+        </figure>
       )}
     </div>
   );

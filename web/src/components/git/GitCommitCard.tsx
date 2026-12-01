@@ -215,7 +215,7 @@ function ChangedFile({
     <ExpandableRow
       description={file.path}
       summary={
-        <span class="git-commit-file-stat">
+        <>
           {file.binary ? (
             "binary"
           ) : (
@@ -224,7 +224,7 @@ function ChangedFile({
               <span class="diffstat-removed">−{file.deleted}</span>
             </>
           )}
-        </span>
+        </>
       }
       label={
         <>

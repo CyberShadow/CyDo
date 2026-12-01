@@ -135,7 +135,7 @@ describe("ExpandableRow", () => {
           <ExpandableRow
             description="README.md"
             label="README.md"
-            meta={
+            controls={
               control === "button" ? (
                 <button type="button" onClick={action}>
                   {content}
