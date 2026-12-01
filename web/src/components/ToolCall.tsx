@@ -1120,12 +1120,12 @@ function formatGenericInput(
         const str =
           typeof v === "string" && v !== "" ? v : JSON.stringify(v, null, 2);
         const isMultiline = str.includes("\n");
-        const isDirectory =
+        const isPath =
           k === "cwd" && typeof v === "string" && v !== "" && !isMultiline;
         return (
           <div key={k} class="tool-input-field">
-            <span class="field-label">{isDirectory ? "Directory" : k}:</span>
-            {isDirectory ? (
+            <span class="field-label">{k}:</span>
+            {isPath ? (
               <PathDisplay path={v} />
             ) : isMultiline ? (
               <pre class="field-value-block">{str}</pre>
@@ -1483,13 +1483,10 @@ const shellView =
         </Fragment>
       ),
       body: (
-        <Fragment>
-          <div class="field-label">Command:</div>
-          <ShellCommandInput
-            displayCommand={displayCommand}
-            semanticCommand={extractSemanticShellCommand(semanticBase, action)}
-          />
-        </Fragment>
+        <ShellCommandInput
+          displayCommand={displayCommand}
+          semanticCommand={extractSemanticShellCommand(semanticBase, action)}
+        />
       ),
     };
   };

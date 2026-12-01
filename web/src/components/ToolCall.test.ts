@@ -406,13 +406,13 @@ describe("tool input views", () => {
   function expectSpecialized(
     root: HTMLElement,
     sample: Record<string, unknown>,
-    remainder: Record<string, string> = {},
+    remainder: readonly string[] = [],
   ) {
     const labels = fieldLabels(root);
     for (const key of Object.keys(sample)) {
-      expect(
-        labels.filter((label) => label === (remainder[key] ?? key) + ":"),
-      ).toHaveLength(Object.hasOwn(remainder, key) ? 1 : 0);
+      expect(labels.filter((label) => label === key + ":")).toHaveLength(
+        remainder.includes(key) ? 1 : 0,
+      );
     }
   }
 
@@ -421,6 +421,18 @@ describe("tool input views", () => {
       Object.keys(toolInputViews).sort(),
     );
   });
+
+  it.each(["claude/Bash", "cydo:Bash", "cydo:UnsandboxedCommand"])(
+    "%s renders the command unlabeled",
+    (key) => {
+      const fixture = toolInputFixtures[key]!;
+      const root = roots.create();
+      renderInput(root, fixture);
+      expect(fieldLabels(root)).toEqual(
+        (fixture.remainder ?? []).map((field) => field + ":"),
+      );
+    },
+  );
 
   function showsDerived(
     root: HTMLElement,
@@ -570,9 +582,7 @@ describe("tool input views", () => {
       const view = renderInput(root, fixture, sample, "example");
       expect(view.subtitle).toBeNull();
       expect(fieldLabels(root)).toEqual(
-        Object.keys(sample).map(
-          (key) => (fixture.remainder?.[key] ?? key) + ":",
-        ),
+        Object.keys(sample).map((key) => key + ":"),
       );
     });
   });
