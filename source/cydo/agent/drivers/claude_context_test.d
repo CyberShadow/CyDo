@@ -501,7 +501,7 @@ unittest
 	}
 }
 
-@("Claude context uses the last raw tool result identifier")
+@("Claude context uses the last tool result identifier when all occurrences are strings")
 unittest
 {
 	enum hook = `{"type":"attachment","uuid":"child","parentUuid":"result","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
@@ -514,7 +514,7 @@ unittest
 		auto result = `{"type":"user","uuid":"result","message":{"content":[{"type":"tool_result","tool_use_id":`
 			~ ids[0] ~ `,"tool_use_id":` ~ ids[1] ~ `}]}}`;
 		auto batches = replay([result, hook, prompt("next", "")]);
-		if (ids[1] == "42")
+		if (ids.canFind("42"))
 		{
 			assert(!bodies(batches[1], "agent/context").length);
 			expectRecord(batches[2], hook, "message", "next", "next");
@@ -548,11 +548,8 @@ unittest
 			if (hidden == numericReply)
 			{
 				auto index = rows.length - 2;
-				auto items = bodies(batches[index], "item/started");
-				assert(items.length == 1 && items[0]["text"].str == "still displayed");
-				auto stops = bodies(batches[index + 1], "turn/stop");
-				assert(stops.length == 1 && stops[0]["uuid"].str == "42");
-				assert(chainEvents(batches[index]).length == 0);
+				assert(batches[index].length == 0);
+				assert(!bodies(batches[index + 1], "turn/stop").length);
 			}
 			auto anchor = compacted ? "boundary" : "next";
 			auto records = bodies(batches[rows.length - 1], "agent/context");
@@ -716,26 +713,26 @@ unittest
 	];
 
 	// SHA-256 of the matrix rows and their ordered display payloads, captured
-	// with the per-row display projector at rebased U, with scalar stdout
-	// rows updated to command output. Base replay skips detached
+	// with strict JSON scalar kinds and scalar stdout rows updated to command
+	// output. Base replay skips detached
 	// sidechains and asserts on an assistant without an ID, so neither displays.
 	auto baseDisplays = [
-		"attachment": "04614d4c276095f81aa306b794f284fbdf149d33bf048b3f1f0e36f4373325e3",
-		"rendered": "eb6ca53bb77902d74696bbdb15e5240d92c507019eea88202904b8251afa0718",
-		"queued": "a8d3a69d5cd4b54d73dd19ea8d16010b69a1dd1241a52f00af2fae0468287f14",
-		"hook": "eb1def4ae1ef79dd3e91bb5ebc655393bd52a339053d01ac1585962620dc5237",
-		"string-prompt": "1c2294110dee0ebbc1791c6aa778c1581f40fe028d4fa9779b69ce82c27cb20f",
-		"array-prompt": "657a7c014e55773651317defd9382127f1f71bc901aa1287ba7383a80cc567ef",
-		"tool-result": "28b3aa7f57434a687635174c33599e742590af81ad81c820ec97f8d600cd051a",
-		"meta": "762cbf9621fd08bcda28909591ca86f96412761ca524f7144ce5e36bd462bfee",
-		"summary": "cadc7758add051641720cc21a0f6e608fdc5811d787fc9a4d82da2df837da5ce",
-		"stdout": "5e0e5e7c38322af4ff3ee024b6a888afdbb7b46b2c1b7e0a0050ec5bb8c9c930",
-		"assistant": "e07df939596a791cb46e76727ac145a084839686c6ce310f7b648151c3650000",
-		"tool-use": "a97bfb5e0395df23b1908e06d57f52ee2e6ff85de280ca9e3418271f9d18800d",
-		"boundary": "b4b8b745d35a45ed72160103d6244c3519553444ba5ad85069df38e149b1a0b2",
-		"informational": "f70396e21d9ced11df9beff2742efe160dc0845ffa85b0a10f641690877ac73d",
-		"local-command": "376df35840214ddb30fdaa28d22bc191768f096ac8e4b043a5e7318e791fa894",
-		"queue": "0866231f3a0f327c6bf16dcdc3f36dffc2b96cdb590a192e997d4e3f92cfc9dd",
+		"attachment": "7a27475529556b4d0c2deea23b740ab5b55a126651c9003b5946fef2e59b3c8c",
+		"rendered": "ea299293e18407f9a1d00597d03aedff409a7ea801b2bd6d1fc517d3d6915436",
+		"queued": "a9bfbf54fca921f288273711e4e4224605f27adc8f29cd20ba6835cc86e16be7",
+		"hook": "ef847d07438082ed9cf05c79bfc50a8d3e626b198f1cf88faf58c5f8640cce16",
+		"string-prompt": "034cc8a4539ce33ca8e5c728abce234f07d2118301d43f2f5e06875d31cf2ec0",
+		"array-prompt": "b6a444a92216401dffeb56db5020ec092827a5db967475b8f437f369f6bcbd3f",
+		"tool-result": "3074facace5929467cdf3e950fc4c4658532ac9b0525b28b55ec6442a14ec8f7",
+		"meta": "6fc1a3287498a166854eaf214d235bdb613efc0254fd0a9e75c212f2f2ff4eec",
+		"summary": "895096220a82217af857b47cfbb103896eb9cd05ec41a8a0af6205cf2372d669",
+		"stdout": "9a5b439faf3ed7f7473c7ac2e75e4472638e2c04eef7b2a12fb54c4980bbc1a6",
+		"assistant": "1f172a7ac39b7f98cc5a9e466c142cc993483f9e2606f1ed148bcf701531d4d5",
+		"tool-use": "bd3be98ed2e460589478d394cc6b2c6d3a29e44804589ef4463e67d3427aa233",
+		"boundary": "92e70fad86b615b0f236e0c3bf773fa7677f556206a4ec8554c3c08a94c87dbc",
+		"informational": "688248531a38c68f7ce909156900d1d2df3d689f6c81324151c438053986604c",
+		"local-command": "e1a78cca78759ba40c835e133dcec623ab083b4d15be9af7ebefeb4e50852ad6",
+		"queue": "3c7047999e65046a8d490dfce9d351280fe64ec3df46ce89a1dfd4cafd8863bb",
 	];
 
 	size_t cases, failures;
@@ -985,17 +982,14 @@ unittest
 	}
 }
 
-@("Claude retains displayed numeric assistant identities when context rejects the row")
+@("Claude rejects numeric assistant and tool identities without losing following context")
 unittest
 {
 	enum raw = `{"type":"assistant","uuid":"reply","message":{"id":42,"content":[{"type":"tool_use","id":73,"name":"Bash","input":{}}]}}`;
 	auto child = attachment("child", "reply", `{"type":"date"}`);
 	auto batches = replay([raw, child, prompt("next", "")]);
-	auto items = bodies(batches[0], "item/started");
-	assert(items.length == 1 && items[0]["item_type"].str == "tool_use" && items[0]["item_id"].str == "73");
-	auto stops = bodies(batches[2], "turn/stop");
-	assert(stops.length == 1 && stops[0]["uuid"].str == "42");
-	assert(chainEvents(batches[0]).length == 0);
+	assert(batches[0].length == 0);
+	assert(!bodies(batches[2], "turn/stop").length);
 	assert(!chainEvents(batches[1]).length);
 	expectRecord(batches[2], child, "message", "next", "next");
 }

@@ -242,7 +242,6 @@ class ClaudeCodeAgent : Agent
 								text ~= block.text;
 					}
 					else
-						// ae task 54416 will narrow scalar-to-string conversion.
 						text = jsonParse!string(content);
 				}
 				catch (Exception e)
@@ -593,6 +592,8 @@ class ClaudeCodeAgent : Agent
 		{
 			@JSONOptional JSONFragment type, uuid, timestamp, attachment, parentUuid, rendered;
 			@JSONOptional JSONFragment subtype, operation, message, parent_tool_use_id, reason, commandUuid;
+			@JSONOptional JSONFragment content, mergedSendUuids;
+			@JSONOptional @JSONName("version") JSONFragment version_;
 			@JSONOptional JSONFragment isSidechain, isMeta, is_meta, isCompactSummary, isApiErrorMessage, is_api_error_message;
 			@JSONOptional JSONFragment apiBlockIndex, joinedApiReply, rewound;
 		}
@@ -603,6 +604,15 @@ class ClaudeCodeAgent : Agent
 			@JSONOptional JSONFragment content;
 		}
 
+
+		static struct QueueFields
+		{
+			Nullable!bool legacyVersion;
+			string operation, reason, commandUuid, content;
+			bool omittedContent;
+			string[] mergeMembers;
+		}
+		QueueFields queue;
 		HistoryRowKind kind;
 		string type;
 		string subtype;
@@ -610,7 +620,7 @@ class ClaudeCodeAgent : Agent
 		JSONFragment timestamp;
 		JSONFragment attachment, rendered;
 		JSONFragment parentUuid;
-		string structuralError;
+		string structuralError, structuralErrorField, structuralErrorKind;
 		bool invalidJson;
 		Message message;
 		string messageId;
@@ -667,6 +677,130 @@ class ClaudeCodeAgent : Agent
 
 	version (unittest) package(cydo) static size_t historyRowClassifications;
 
+	import cydo.agent.drivers.claude_branches : ClaudeRewindFailure, ClaudeRewindRow;
+
+	static T readHistoryField(T)(JSONFragment field, T fallback = T.init)
+	{
+		return field.json.length ? jsonParse!T(field.json) : fallback;
+	}
+
+	package(cydo) static HistoryRow parseHistoryStructure(string line, out ClaudeRewindRow rewind,
+		out ClaudeHistoryUser.Decoded user, bool fromStdout = false)
+	{
+		import cydo.agent.drivers.claude_history_user : claudeHistoryValueKind;
+
+		HistoryRow row;
+		string field = "record";
+		try
+		{
+			row.wire = jsonParse!(HistoryRow.Wire)(line);
+			field = "type";
+			row.type = readHistoryField!string(row.wire.type);
+			field = "rewind";
+			if (!fromStdout)
+			{
+				rewind = jsonParse!ClaudeRewindRow(line);
+				row.isSidechain = rewind.isSidechain;
+			}
+		}
+		catch (Exception e)
+		{
+			row.structuralError = e.msg;
+			row.structuralErrorField = field == "rewind" ? "record" : field;
+			try jsonParse!JSONFragment(line);
+			catch (Exception) row.invalidJson = true;
+			if (row.invalidJson)
+				row.structuralErrorKind = "invalid JSON: " ~ e.msg;
+			else if (field == "type")
+				row.structuralErrorKind = "expected string, got " ~ claudeHistoryValueKind(row.wire.type);
+			else if (field == "rewind")
+			{
+				ClaudeRewindFailure failure;
+				JSONFragment(line).read(&failure);
+				if (failure.field.length)
+				{
+					row.structuralErrorField = failure.field;
+					row.structuralErrorKind = failure.kind;
+				}
+			}
+			return row;
+		}
+
+		auto wire = &row.wire;
+		field = "message.content";
+		try
+		{
+			if (row.type == "user")
+				user = ClaudeHistoryUser.parse(line, wire.message);
+			row.uuid = transcriptUuid(wire.uuid);
+			row.timestamp = wire.timestamp;
+			row.attachment = wire.attachment;
+			row.rendered = wire.rendered;
+			row.parentUuid = wire.parentUuid;
+			field = "subtype";
+			row.subtype = readHistoryField!string(wire.subtype);
+			row.userBlocks = user.blocks;
+			row.toolResultCount = user.toolResultCount;
+			row.promptContent = user.promptContent;
+		}
+		catch (Exception e)
+		{
+			row.structuralErrorField = field;
+			row.structuralError = e.msg;
+			row.structuralErrorKind = field == "subtype"
+				? "expected string, got " ~ claudeHistoryValueKind(wire.subtype) : e.msg;
+		}
+
+		if (!fromStdout && !row.structuralError.length)
+		{
+			import cydo.agent.drivers.claude_history_user : ClaudeQueueHistoryError, claudeMergeMembers,
+				claudeQueueString, requireClaudeQueueUuid;
+			import cydo.agent.drivers.claude_queue : versionBefore;
+			import cydo.domain.tasks.model : isQueueOperationType;
+
+			try
+			{
+				if (rewind.type == "last-prompt" && rewind.rewound
+					&& rewind.leafUuid is ClaudeRewindRow.absent)
+					throw new ClaudeQueueHistoryError("missing required field", 0, "leafUuid");
+
+				auto queue = &row.queue;
+				auto version_ = claudeQueueString(wire.version_, 0, "version");
+				if (version_.length)
+					queue.legacyVersion = versionBefore(version_, 2, 1, 250);
+				if (isQueueOperationType(row.type))
+				{
+					queue.operation = claudeQueueString(wire.operation, 0, "operation");
+					queue.reason = claudeQueueString(wire.reason, 0, "reason");
+					queue.content = claudeQueueString(wire.content, 0, "content");
+					queue.omittedContent = !wire.content.json.length;
+					queue.commandUuid = claudeQueueString(wire.commandUuid, 0, "commandUuid",
+						queue.reason != "absorbed_mid_turn");
+					if (queue.reason == "absorbed_mid_turn" && wire.commandUuid.json.length)
+						requireClaudeQueueUuid(queue.commandUuid, 0, "commandUuid");
+				}
+				else if (row.type == "user")
+					queue.mergeMembers = claudeMergeMembers(wire.mergedSendUuids, 0, row.uuid);
+			}
+			catch (ClaudeQueueHistoryError error)
+			{
+				row.structuralError = error.detail;
+				row.structuralErrorField = error.field;
+				row.structuralErrorKind = error.kind.length ? error.kind ~ ". " ~ error.detail : error.detail;
+			}
+		}
+
+		return row;
+	}
+
+	package(cydo) static void requireHistoryStructure(const ref HistoryRow row, string path, string raw, int line)
+	{
+		import cydo.agent.drivers.claude_history_user : claudeHistoryError;
+		if (row.structuralError.length)
+			throw claudeHistoryError(path, raw, line, row.structuralErrorField,
+				row.structuralErrorKind.length ? row.structuralErrorKind : row.structuralError);
+	}
+
 	package(cydo) static HistoryRow parseHistoryRow(string line, bool fromStdout = false)
 	{
 		import cydo.domain.tasks.model : isQueueOperationType;
@@ -674,60 +808,26 @@ class ClaudeCodeAgent : Agent
 		version (unittest)
 			++historyRowClassifications;
 
-		static T read(T)(JSONFragment field, T fallback = T.init)
-		{
-			return field.json.length ? jsonParse!T(field.json) : fallback;
-		}
-
-		HistoryRow row;
-		try
-		{
-			row.wire = jsonParse!(HistoryRow.Wire)(line);
-		}
-		catch (Exception e)
-		{
-			row.structuralError = e.msg;
-			try jsonParse!JSONFragment(line);
-			catch (Exception) row.invalidJson = true;
+		ClaudeRewindRow rewind;
+		ClaudeHistoryUser.Decoded user;
+		auto row = parseHistoryStructure(line, rewind, user, fromStdout);
+		if (row.structuralError.length)
 			return row;
-		}
 
 		auto wire = &row.wire;
 		try row.compactSummary = ClaudeContextChains.strictBool(wire.isCompactSummary, "isCompactSummary");
 		catch (Exception) {} // Invalid summary metadata only excludes the row from context ownership.
-		ClaudeHistoryUser.Decoded user;
-		try
-		{
-			if (transcriptUuid(wire.type) == "user")
-			{
-				user = ClaudeHistoryUser.parse(line, wire.message);
-				row.userBlocks = user.blocks;
-				row.toolResultCount = user.toolResultCount;
-				row.promptContent = user.promptContent;
-			}
-			row.uuid = transcriptUuid(wire.uuid);
-			row.type = read!string(wire.type);
-			row.timestamp = wire.timestamp;
-			row.attachment = wire.attachment;
-			row.rendered = wire.rendered;
-			row.parentUuid = wire.parentUuid;
-			row.subtype = read!string(wire.subtype);
-		}
-		catch (Exception e)
-		{
-			row.structuralError = e.msg;
-			return row;
-		}
 
 		try
 		{
-			row.message = read!(HistoryRow.Message)(wire.message);
-			row.parent_tool_use_id = read!string(wire.parent_tool_use_id);
-			row.isSidechain = read!bool(wire.isSidechain);
-			row.isMeta = read!bool(wire.isMeta);
+			row.message = readHistoryField!(HistoryRow.Message)(wire.message);
+			row.parent_tool_use_id = readHistoryField!string(wire.parent_tool_use_id);
+			if (fromStdout)
+				row.isSidechain = readHistoryField!bool(wire.isSidechain);
+			row.isMeta = readHistoryField!bool(wire.isMeta);
 			if (fromStdout && row.type == "user")
 			{
-				auto isMetaSnakeCase = read!bool(wire.is_meta);
+				auto isMetaSnakeCase = readHistoryField!bool(wire.is_meta);
 				row.isMeta = row.isMeta || isMetaSnakeCase;
 			}
 		}
@@ -749,12 +849,13 @@ class ClaudeCodeAgent : Agent
 		try
 		{
 			// The original boundary probe validates these fields on every row.
-			auto operation = read!string(wire.operation);
-			row.messageId = read!string(row.message.id);
-			row.apiBlockIndex = read!int(wire.apiBlockIndex, -1);
-			row.joinedApiReply = read!bool(wire.joinedApiReply);
-			auto isApiErrorMessage = read!bool(wire.isApiErrorMessage);
-			auto isApiErrorMessageSnakeCase = read!bool(wire.is_api_error_message);
+			auto operation = !fromStdout && isQueueOperationType(row.type)
+				? row.queue.operation : readHistoryField!string(wire.operation);
+			row.messageId = readHistoryField!string(row.message.id);
+			row.apiBlockIndex = readHistoryField!int(wire.apiBlockIndex, -1);
+			row.joinedApiReply = readHistoryField!bool(wire.joinedApiReply);
+			auto isApiErrorMessage = readHistoryField!bool(wire.isApiErrorMessage);
+			auto isApiErrorMessageSnakeCase = readHistoryField!bool(wire.is_api_error_message);
 			row.boundaryDecoded = true;
 			if (isQueueOperationType(row.type))
 				row.kind = operation == "enqueue" ? HistoryRowKind.enqueue : HistoryRowKind.end;
@@ -816,7 +917,8 @@ class ClaudeCodeAgent : Agent
 			auto row = parseHistoryRow(line);
 			ClaudeContextChains.validateToolResultCardinality(row);
 			auto kind = row.kind;
-			if (kind == HistoryRowKind.detachedSidechain)
+			if (kind == HistoryRowKind.detachedSidechain
+				|| (row.type == "attachment" && row.structuralError.length))
 				return context_.translate(line, row, lineNum);
 			bool continuation = kind == HistoryRowKind.assistant
 				&& pendingHistoryMessage_.stop.translated !is null
@@ -929,7 +1031,7 @@ class ClaudeCodeAgent : Agent
 			catch (Exception) return false;
 		}
 
-		auto rewound = claudeRewoundLines(content);
+		auto rewound = claudeRewoundLines(content, path);
 		if (rewound is null)
 			return null;
 
@@ -4834,15 +4936,20 @@ unittest
 	assert(events[0].translated == `{"type":"queue/operation","operation":"enqueue","content":"queued"}`);
 	assert(!(new ClaudeCodeAgent).isTurnResult(events[0].translated));
 
+	enum malformed = `{"type":"queue-operation","operation":"enqueue","content":[]}`;
 	foreach (row; [
 		`{"type":"queue-operation"}`,
-		`{"type":"queue-operation","operation":"enqueue","content":[]}`,
+		malformed,
 	])
 	{
 		events = null;
 		session.translateLiveLine(row);
 		assert(events.length == 1 && events[0].translated == row && events[0].raw is null);
-		assert(translateClaudeHistoryEvent(row).length == 0);
+		auto history = translateClaudeHistoryEvent(row);
+		if (row == malformed)
+			assert(history.length == 1 && translatedEventHead(history[0].translated).type == "agent/unrecognized");
+		else
+			assert(history.length == 0);
 	}
 
 	events = null;
@@ -5953,6 +6060,31 @@ private TranslatedEvent[] translateAssistantHistory(string rawLine, size_t block
 	events ~= TranslatedEvent(toJson(tsev), rawLine);
 
 	return events;
+}
+
+@("Claude replay produces diagnostics for wrong-typed branch fields")
+unittest
+{
+	import std.algorithm : canFind;
+
+	auto agent = new ClaudeCodeAgent();
+	foreach (row; [
+		`{"type":"assistant","uuid":"malformed","parentUuid":[]}`,
+		`{"type":"last-prompt","leafUuid":123,"rewound":false}`,
+		`{"type":"last-prompt","leafUuid":"root","rewound":"true"}`,
+		`{"type":"assistant","uuid":"malformed","parentUuid":"root","isSidechain":"true"}`,
+	])
+	{
+		auto parsed = ClaudeCodeAgent.parseHistoryRow(row);
+		assert(parsed.structuralError.length > 0, row);
+
+		auto replay = agent.createHistoryReplay();
+		auto events = replay.translateHistoryLine(row, 2);
+		assert(events.length == 1, row);
+		auto event = parseJSON(events[0].translated);
+		assert(event["type"].str == "agent/unrecognized", row);
+		assert(event["reason"].str.canFind(parsed.structuralError), row);
+	}
 }
 
 @("Claude replay diagnoses a non-string timestamp")
@@ -10026,6 +10158,8 @@ unittest
 	stream(`{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null}}`);
 	assert(emitted.length == 0);
 	stream(`{"type":"content_block_start","content_block":{"type":"text","input":{"type":"tool_use"}},"index":"0"}`);
+	assert(emitted.length == 0);
+	stream(`{"type":"content_block_start","content_block":{"type":"text","input":{"type":"tool_use"}},"index":0}`);
 	stream(`{"type":"content_block_delta","delta":{"type":"text_delta","text":"hello"},"index":0}`);
 	stream(`{"type":"content_block_stop","index":0}`);
 	assert(emitted.length == 3);
@@ -10039,14 +10173,14 @@ unittest
 	stream(`{"type":"message_stop"}`);
 }
 
-@("Claude session metadata skips malformed rows and preserves scalar conversion and cwd validation")
+@("Claude session metadata skips malformed rows and validates content and cwd")
 unittest
 {
 	auto meta = readTestSessionMeta(`{"type":"user",`,
 		`{"type":"user","cwd":"/project","message":{"content":[{"type":"text","text":"first "},{"type":"image"},{"type":"text","text":"second"}]}}`);
 	assert(meta.title == "first second" && meta.projectPath == "/project");
 	meta = readTestSessionMeta(`{"type":"user","cwd":"/project","message":{"content":42}}`);
-	assert(meta.title == "42" && meta.projectPath == "/project");
+	assert(!meta.hasMessages);
 	meta = readTestSessionMeta(`{"type":"user","cwd":[],"message":{"content":"bad path"}}`, metaTestHello);
 	assert(!meta.hasMessages);
 }

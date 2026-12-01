@@ -3192,7 +3192,8 @@ JSONL");
 	auto diagnostic = jsonParse!Diagnostic(envelope.event.json);
 	assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic");
 	assert(diagnostic.subject == "Failed to load session history");
-	assert(diagnostic.body.startsWith("no complete Claude queue attribution"));
+	assert(diagnostic.body == "Claude history " ~ path
+		~ ": no complete Claude queue attribution [line 2, field content]");
 }
 
 // A meta delivery settles the enqueue and retains its own presentation.
@@ -3282,7 +3283,7 @@ JSONL");
 @("Claude history confirms the native UUID of the queued delivery")
 unittest
 {
-	import std.algorithm : endsWith, startsWith;
+	import std.algorithm : canFind, startsWith;
 	import std.array : join;
 	import std.file : getSize, mkdir, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
@@ -3348,8 +3349,8 @@ unittest
 			{
 				auto diagnostic = jsonParse!Diagnostic(json);
 				assert(envelope.tid == tid && diagnostic.subject == "Failed to load session history", label);
-				assert(expectedDiagnostic.length && (diagnostic.body.startsWith(expectedDiagnostic)
-					|| diagnostic.body.endsWith(expectedDiagnostic)),
+				assert(expectedDiagnostic.length && (expectedDiagnostic.startsWith("Claude history ")
+					? diagnostic.body == expectedDiagnostic : diagnostic.body.canFind(expectedDiagnostic)),
 					label ~ ": " ~ diagnostic.body);
 				diagnostics++;
 			}
@@ -3387,7 +3388,6 @@ unittest
 		`"timestamp":"invalid"`: "Failed to translate Claude queue echo:",
 		`"apiBlockIndex":0`: "Claude queue echo cannot carry an assistant block index",
 		`"isReplay":null`: "Invalid Claude queue echo candidate: expected a boolean [line 3, field isReplay]",
-		`"subtype":{}`: "Claude queue subtype must be a string [line 3, field subtype]",
 	])
 		check("invalid echo field " ~ fields, [
 			claudeWrappedPeerHistory[0],
@@ -3411,6 +3411,18 @@ unittest
 		"turn_start", 5, ["agent/command_output"]);
 	enum echo = `{"type":"user","uuid":"echo","message":{"role":"user","content":"queued"}}`;
 	enum unrecognized = ["agent/unrecognized"];
+	foreach (malformed, kind; [
+		`{"type":"assistant","uuid":"bad","isSidechain":"true"}`:
+			"expected boolean, got string [line 3, field isSidechain]",
+		`{"type":"queue-operation","uuid":"bad","operation":"dequeue","content":12}`:
+			"expected string, got number. Claude queue content must be a string [line 3, field content]",
+		`{"type":"queue-operation","uuid":"bad","operation":"enqueue","content":12}`:
+			"expected string, got number. Claude queue content must be a string [line 3, field content]",
+		`{"type":"user","uuid":"bad","mergedSendUuids":[12],"message":{"content":"queued"}}`:
+			"expected string, got number. Claude queue mergedSendUuids[0] must be a string [line 3, field mergedSendUuids[0]]",
+	])
+		check("malformed history with an open dequeue", [enqueue, dequeue, malformed, echo],
+			null, "Claude history " ~ path ~ " (uuid bad): " ~ kind, null);
 	check("pop with no matching entry", [enqueue,
 		`{"type":"queue-operation","operation":"popAll","content":"different"}`],
 		null, "no complete Claude queue attribution", null);
@@ -3447,9 +3459,9 @@ unittest
 	enum hugeUnknown = `{"type":"user","unknown":100000000000000000000000000000000000000000,"uuid":"echo","message":{"content":"queued"}}`;
 	check("an uninspected integer never reaches a numeric decoder", [enqueue, dequeue, hugeUnknown], null);
 	enum loneSurrogate = `{"type":"user","uuid":"echo","message":{"content":"\ud800"}}`;
-	check("a malformed inspected row reports a lexical error", [enqueue, dequeue, loneSurrogate],
+	check("a malformed inspected row reports a lexical error", [enqueue, dequeue, loneSurrogate, echo],
 		null, "[line 3, field record]", null);
-	check("ordinary lexical errors keep generic rendering", [loneSurrogate], null, null, null, 1, unrecognized);
+	check("ordinary lexical errors fail history load", [loneSurrogate], null, "[line 1, field record]", null);
 	check("a malformed assistant cannot keep the queue positional", [enqueue, dequeue,
 		`{"type":"assistant","message":{"model":false,"id":"assistant","content":[]}}`,
 		`{"type":"user","uuid":"echo","message":{"content":"different"}}`],
@@ -3475,7 +3487,7 @@ unittest
 		null, "[line 3, field uuid]", null);
 	check("queue operation subtype cannot use numeric coercion", [
 		`{"type":"queue-operation","operation":"enqueue","content":"queued","subtype":77}`],
-		null, "[line 1, field subtype]", null);
+		null, "expected string, got number [line 1, field subtype]", null);
 	enum mergeCanonical = "10000000-0000-4000-8000-000000000001";
 	enum mergeMember = "10000000-0000-4000-8000-000000000002";
 	check("invalid canonical merge UUID", [enqueue, enqueue, dequeue, dequeue,
@@ -3625,13 +3637,16 @@ unittest
 	foreach (fields; [`"turnCompanion":[]`, `"mergedSendUuids":{}`])
 	{
 		auto user = `{"type":"user","uuid":"echo",` ~ fields ~ `,"message":{"content":"queued"}}`;
-		check("standalone user with " ~ fields, [user], null, null, null, 1, ["item/started"], "queued");
+		if (fields.startsWith(`"mergedSendUuids"`))
+			check("standalone user with malformed merge metadata", [user], null, "[line 1, field mergedSendUuids]", null);
+		else
+			check("standalone user with " ~ fields, [user], null, null, null, 1, ["item/started"], "queued");
 		check("attribution with " ~ fields, [enqueue, dequeue, user], null, fields.startsWith(`"mergedSendUuids"`)
 			? "[line 3, field mergedSendUuids]" : "[line 3, field turnCompanion]", null);
 	}
 }
 
-@("Claude replay ignores malformed merge metadata on ordinary conversation rows")
+@("Claude replay ignores empty membership and unrelated metadata on ordinary rows")
 unittest
 {
 	import std.array : join;
@@ -3716,7 +3731,7 @@ unittest
 
 	string[] mismatches;
 	foreach (fields; [
-		`"mergedSendUuids":[]`, `"mergedSendUuids":{}`,
+		`"mergedSendUuids":[]`,
 		`"origin":{"kind":"peer"}`, `"origin":[]`,
 		`"turnCompanion":true`, `"turnCompanion":[]`,
 	])

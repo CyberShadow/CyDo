@@ -17,8 +17,6 @@ private enum RolloutInputKind { invalid, empty, populated }
 
 private RolloutInputKind rolloutInputKind(string text)
 {
-	// ae must reject unescaped control characters in strings (ae task 54416).
-	// Until then, argument objects containing them are embedded verbatim.
 	try
 	{
 		auto fields = jsonParse!(Nullable!(JSONFragment[string]))(text);

@@ -445,6 +445,15 @@ unittest
 	auto forkRows = persistence.loadTasks().find!(row => row.tid == result.tid);
 	assert(forkRows.length > 0 && forkRows[0].overrides == overrides);
 
+	import std.exception : collectException;
+	import cydo.agent.drivers.claude_history_user : ClaudeQueueHistoryError;
+	write(sourcePath, prefix ~ tail ~ "\n");
+	auto error = collectException!ClaudeQueueHistoryError(
+		truncateJsonl(sourcePath, "first", &match, &agent.historyLinesDependentOn, false, true));
+	assert(error !is null && error.sessionPath == sourcePath && error.physicalLine.get == 3
+		&& error.field == "record");
+	assert(readText(sourcePath) == prefix ~ tail ~ "\n");
+
 	write(sourcePath, prefix ~ tail);
 	assert(truncateJsonl(sourcePath, "first", &match, &agent.historyLinesDependentOn, false, true) == 1);
 	assert(readText(sourcePath) == first ~ "\n");

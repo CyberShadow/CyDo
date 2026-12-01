@@ -513,8 +513,8 @@ struct JsonlTracker
 	private void finalReconcileClaudeFeed(int tid, HistoryAccess access)
 	{
 		auto content = readCompleteJsonl(access.path);
-		auto rows = classifyClaudeFileRows(content);
-		auto inactive = access.agent.inactiveHistoryLines(content);
+		auto rows = classifyClaudeFileRows(content, access.path);
+		auto inactive = access.agent.inactiveHistoryLines(content, access.path);
 		auto feed = tid in claudeFeeds;
 		if (feed is null || !feed.attached)
 		{
@@ -600,14 +600,15 @@ struct JsonlTracker
 		return admitClaudeQueueRow(tid, input.row, input.line, !deliver, promptUuid);
 	}
 
-	private static ClassifiedRow[] classifyClaudeFileRows(string content)
+	private static ClassifiedRow[] classifyClaudeFileRows(string content, string path)
 	{
 		ClassifiedRow[] rows;
 		int line;
 		foreach (row; content.jsonlRows)
 		{
-			auto probe = row.length ? classifyClaudeTranscriptRow(row) : ClaudeCodeAgent.HistoryRow.init;
-			rows ~= ClassifiedRow(row, probe, ++line);
+			auto probe = row.length ? ClaudeCodeAgent.parseHistoryRow(row) : ClaudeCodeAgent.HistoryRow.init;
+			ClaudeCodeAgent.requireHistoryStructure(probe, path, row, ++line);
+			rows ~= ClassifiedRow(row, probe, line);
 		}
 		return rows;
 	}
@@ -629,8 +630,8 @@ struct JsonlTracker
 		if (previous !is null && previous.attached)
 			return;
 		auto content = exists(target.path) ? readCompleteJsonl(target.path) : null;
-		auto rows = classifyClaudeFileRows(content);
-		auto inactive = target.context.agent.inactiveHistoryLines(content);
+		auto rows = classifyClaudeFileRows(content, target.path);
+		auto inactive = target.context.agent.inactiveHistoryLines(content, target.path);
 		attachClaudeFeed(tid, target, content, rows, inactive);
 	}
 
@@ -710,14 +711,15 @@ struct JsonlTracker
 			if (feed is null || !feed.attached)
 				continue;
 			auto rewound = input.probe.wire.rewound.json;
-			if (input.probe.type == "last-prompt" && rewound.length && rewound[0] == 't')
+			if (!input.probe.structuralError.length && input.probe.type == "last-prompt"
+				&& rewound.length && rewound[0] == 't')
 			{
 				foreach (ref preceding; contextRows)
 					publishClaudeContextRow(tid, *feed, preceding);
 				contextRows.length = 0;
 				auto content = readCompleteJsonl(feed.path);
-				auto fileRows = classifyClaudeFileRows(content);
-				auto inactive = requireLiveContext(tid).agent.inactiveHistoryLines(content);
+				auto fileRows = classifyClaudeFileRows(content, feed.path);
+				auto inactive = requireLiveContext(tid).agent.inactiveHistoryLines(content, feed.path);
 				feed.rememberContextVerdict(fileRows, inactive);
 				ClaudeHistoryRowEligibility eligibility;
 				rebuildClaudeContextPrefix(tid, *feed,
@@ -3106,9 +3108,7 @@ unittest
 	}
 	foreach (row; [
 		`{"uuid":"saved"}`,
-		`{"uuid":"saved","type":{}}`,
 		`{"uuid":"saved","type":null}`,
-		`{"uuid":"saved","type":42}`,
 	])
 	{
 		write(path, "");

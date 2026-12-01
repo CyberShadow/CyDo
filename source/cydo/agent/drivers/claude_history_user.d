@@ -254,16 +254,55 @@ private bool isScalarCommandOutput(string text)
 class ClaudeQueueHistoryError : Exception
 {
 	Nullable!int physicalLine;
+	string detail, field, sessionPath, kind;
 
-	this(string message, int line, string field)
+	this(string message, int line, string field, string sessionPath = null, string uuid = null)
 	{
 		import std.format : format;
 
+		this.detail = message;
+		this.field = field;
+		this.sessionPath = sessionPath;
 		if (line > 0)
 			physicalLine = Nullable!int(line);
-		super(physicalLine.isNull ? format!"%s [field %s]"(message, field)
-			: format!"%s [line %d, field %s]"(message, physicalLine.get, field));
+		auto location = sessionPath.length ? format!"Claude history %s%s: "(sessionPath,
+			uuid.length ? format!" (uuid %s)"(uuid) : "") : "";
+		super(location ~ (physicalLine.isNull ? format!"%s [field %s]"(message, field)
+			: format!"%s [line %d, field %s]"(message, physicalLine.get, field)));
 	}
+}
+
+package(cydo) ClaudeQueueHistoryError claudeHistoryError(string path, string row, int line, string field, string kind)
+{
+	@JSONPartial static struct Identity { JSONFragment uuid; }
+	Identity identity;
+	try jsonParse(row, identity);
+	catch (Exception) {} // A complete UUID read before a syntax error still identifies the row.
+	return new ClaudeQueueHistoryError(kind, line, field,
+		path.length ? path : "<unknown session file>", partialClaudeQueueString(identity.uuid));
+}
+
+package(cydo) string claudeHistoryValueKind(JSONFragment fragment)
+{
+	if (!fragment.json.length)
+		return "missing";
+	switch (fragment.json[0])
+	{
+		case '"': return "string";
+		case '{': return "object";
+		case '[': return "array";
+		case 't', 'f': return "boolean";
+		case 'n': return "null";
+		default: return "number";
+	}
+}
+
+private ClaudeQueueHistoryError queueTypeError(string message, int line, string field,
+	string expected, JSONFragment value)
+{
+	auto error = new ClaudeQueueHistoryError(message, line, field);
+	error.kind = "expected " ~ expected ~ ", got " ~ claudeHistoryValueKind(value);
+	return error;
 }
 
 /// Decode only the fields named by a typed queue probe.
@@ -277,7 +316,7 @@ T claudeQueueProbe(T)(string json, int line, string field)
 T claudeQueueObject(T)(JSONFragment value, int line, string field)
 {
 	if (!value.json.length || value.json[0] != '{')
-		throw new ClaudeQueueHistoryError("Claude queue " ~ field ~ " must be an object", line, field);
+		throw queueTypeError("Claude queue " ~ field ~ " must be an object", line, field, "object", value);
 	return claudeQueueProbe!T(value.json, line, field);
 }
 
@@ -286,7 +325,7 @@ string claudeQueueString(JSONFragment value, int line, string field, bool nullab
 	if (!value.json.length || (nullable && value.json[0] == 'n'))
 		return null;
 	if (value.json[0] != '"')
-		throw new ClaudeQueueHistoryError("Claude queue " ~ field ~ " must be a string", line, field);
+		throw queueTypeError("Claude queue " ~ field ~ " must be a string", line, field, "string", value);
 	return claudeQueueProbe!string(value.json, line, field);
 }
 
@@ -312,7 +351,8 @@ bool claudeQueueBoolean(JSONFragment value, int line, string field, bool nullabl
 				return false;
 			goto default;
 		default:
-			throw new ClaudeQueueHistoryError("Invalid Claude queue echo candidate: expected a boolean", line, field);
+			throw queueTypeError("Invalid Claude queue echo candidate: expected a boolean",
+				line, field, "boolean", value);
 	}
 }
 
@@ -343,8 +383,8 @@ string[] claudeMergeMembers(JSONFragment value, int line, string canonicalUuid)
 	if (!value.json.length)
 		return null;
 	if (value.json[0] != '[')
-		throw new ClaudeQueueHistoryError("Claude merge membership must be an array of canonical UUIDs",
-			line, "mergedSendUuids");
+		throw queueTypeError("Claude merge membership must be an array of canonical UUIDs",
+			line, "mergedSendUuids", "array", value);
 	auto values = claudeQueueProbe!(JSONFragment[])(value.json, line, "mergedSendUuids");
 	string[] members;
 	bool[string] seen;
@@ -358,7 +398,8 @@ string[] claudeMergeMembers(JSONFragment value, int line, string canonicalUuid)
 		seen[text] = true;
 		members ~= text;
 	}
-	requireClaudeQueueUuid(canonicalUuid, line, "uuid");
+	if (members.length)
+		requireClaudeQueueUuid(canonicalUuid, line, "uuid");
 	return members;
 }
 

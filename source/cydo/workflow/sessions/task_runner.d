@@ -7276,7 +7276,7 @@ unittest
 	assert(runner.sessionForTask(1) is agent.sessions[1] && runner.taskAlive(1));
 }
 
-@("Task exit stops JSONL tracking and removes the session when final reconciliation throws")
+@("Task exit reports malformed history ahead of a mirrored row and removes the session")
 unittest
 {
 	import std.exception : collectException;
@@ -7287,83 +7287,90 @@ unittest
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.workflow.history.jsonl_tracker : JsonlTracker;
 
-	withGitMetadataLaunchFixture("cydo-task-runner-malformed-exit-history",
-		(GitMetadataLaunchFixture fixture) {
-			auto catalog = gitMetadataTaskCatalog(fixture,
-				"task_types:\n  runner:\n    model_class: large\n");
-			TaskData[int] tasks;
-			tasks[1] = TaskData(1, "local", "");
-			auto task = &tasks[1];
-			task.taskType = "runner";
-			task.agentName = "claude";
-			task.agentSessionId = "existing-session";
-			task.status = TaskStatus.alive;
-			task.history.reset(Watermark.none());
-			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
-				unrestrictedLaunchTestSandbox(), "", fixture.workspaceRoot);
-			scope (exit) runner.cleanupTaskLaunch(task);
+	foreach (malformed, diagnostic; [
+		`{"type":"user","uuid":"bad","isSidechain":"true"}`:
+			"expected boolean, got string [line 1, field isSidechain]",
+		`{"type":"queue-operation","uuid":"bad","operation":"enqueue","content":12}`:
+			"expected string, got number. Claude queue content must be a string [line 1, field content]",
+	])
+		withGitMetadataLaunchFixture("cydo-task-runner-malformed-exit-history",
+			(GitMetadataLaunchFixture fixture) {
+				auto catalog = gitMetadataTaskCatalog(fixture,
+					"task_types:\n  runner:\n    model_class: large\n");
+				TaskData[int] tasks;
+				tasks[1] = TaskData(1, "local", "");
+				auto task = &tasks[1];
+				task.taskType = "runner";
+				task.agentName = "claude";
+				task.agentSessionId = "existing-session";
+				task.status = TaskStatus.alive;
+				task.history.reset(Watermark.none());
+				auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+					unrestrictedLaunchTestSandbox(), "", fixture.workspaceRoot);
+				scope (exit) runner.cleanupTaskLaunch(task);
 
-			auto agent = new DeferredExitTestAgent;
-			auto path = buildPath(fixture.root, "history.jsonl");
-			JsonlTracker tracker;
-			tracker.getTask = runner.host_.getTask;
-			tracker.historyGeneration = (int tid) => task.history.generation;
-			tracker.resolveLiveHistoryWatch = (int tid) {
-				auto context = LiveHistoryContext(agent, task.launch.nativeHistoryProfile,
-					task.agentSessionId, true);
-				return LiveHistoryWatchResolution.target(LiveHistoryWatchTarget(context, path));
-			};
-			string[] received;
-			tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) {
-				received ~= row;
-			};
-			int[] stoppedWatches;
-			with (runner.host_)
-			{
-				agentForTask = (int tid) => agent;
-				tryAgentForTask = agentForTask;
-				shuttingDown = () => false;
-				publishTaskSnapshot = (int tid) {};
-				broadcastTask = (int tid, TranslatedEvent event) {};
-				hasPendingChildQuestion = (int tid) => false;
-				sendPendingChildAnswerReminder = (int tid, AgentSession target) => false;
-				failPendingPermissionPromptOnExit = (int tid) {};
-				touchAndPersistLastActive = (int tid) {};
-				ensureHistoryLoadedForExit = (int tid) => Nullable!TaskHistoryResolution(
-					TaskHistoryResolution.access(HistoryAccess(agent,
-						task.launch.nativeHistoryProfile, task.agentSessionId, path)));
-				finalReconcileJsonlIfPresent = &tracker.finalReconcileJsonlIfPresent;
-				stopJsonlWatch = (int tid) {
-					tracker.stopJsonlWatch(tid);
-					stoppedWatches ~= tid;
+				auto agent = new DeferredExitTestAgent;
+				auto path = buildPath(fixture.root, "history.jsonl");
+				JsonlTracker tracker;
+				tracker.getTask = runner.host_.getTask;
+				tracker.historyGeneration = (int tid) => task.history.generation;
+				tracker.resolveLiveHistoryWatch = (int tid) {
+					auto context = LiveHistoryContext(agent, task.launch.nativeHistoryProfile,
+						task.agentSessionId, true);
+					return LiveHistoryWatchResolution.target(LiveHistoryWatchTarget(context, path));
 				};
-			}
+				string[] received;
+				tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) {
+					received ~= row;
+				};
+				int[] stoppedWatches;
+				with (runner.host_)
+				{
+					agentForTask = (int tid) => agent;
+					tryAgentForTask = agentForTask;
+					shuttingDown = () => false;
+					publishTaskSnapshot = (int tid) {};
+					broadcastTask = (int tid, TranslatedEvent event) {};
+					hasPendingChildQuestion = (int tid) => false;
+					sendPendingChildAnswerReminder = (int tid, AgentSession target) => false;
+					failPendingPermissionPromptOnExit = (int tid) {};
+					touchAndPersistLastActive = (int tid) {};
+					ensureHistoryLoadedForExit = (int tid) => Nullable!TaskHistoryResolution(
+						TaskHistoryResolution.access(HistoryAccess(agent,
+							task.launch.nativeHistoryProfile, task.agentSessionId, path)));
+					finalReconcileJsonlIfPresent = &tracker.finalReconcileJsonlIfPresent;
+					stopJsonlWatch = (int tid) {
+						tracker.stopJsonlWatch(tid);
+						stoppedWatches ~= tid;
+					};
+				}
 
-			task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1),
-				ProcessState.Dead);
-			runner.resumeTask(1).ignoreResult();
-			drainNextTicks();
-			assert(agent.sessions.length == 1);
-			auto session = agent.sessions[0];
-			assert(runner.sessionForTask(1) is session);
-			assert(stoppedWatches.length == 0);
+				task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1),
+					ProcessState.Dead);
+				runner.resumeTask(1).ignoreResult();
+				drainNextTicks();
+				assert(agent.sessions.length == 1);
+				auto session = agent.sessions[0];
+				assert(runner.sessionForTask(1) is session);
+				assert(stoppedWatches.length == 0);
 
-			write(path, "");
-			tracker.startJsonlWatch(1);
-			enum row = `{"type":"mode","mode":"normal","sessionId":"existing-session"}`;
-			File(path, "a").write(row ~ "\n" ~ `{"uuid":!}` ~ "\n");
-			tracker.ingestMirrorRows(1, [row]);
-			assert(received == [row]);
-			runner.endTask(1);
-			drainNextTicks();
-			auto error = collectException(session.exit(0));
-			assert(error !is null, "malformed history must propagate through the exit callback");
-			assert(error.msg == "Unknown JSON symbol: !", error.msg);
-			assert(stoppedWatches == [1]);
-			assert(runner.sessionForTask(1) is null);
-			tracker.ingestMirrorRows(1, [row]);
-			assert(received == [row]);
-		});
+				write(path, "");
+				tracker.startJsonlWatch(1);
+				enum row = `{"type":"mode","mode":"normal","uuid":"prior","sessionId":"existing-session"}`;
+				File(path, "a").write(malformed ~ "\n" ~ row ~ "\n");
+				tracker.ingestMirrorRows(1, [row]);
+				assert(received == [row]);
+				runner.endTask(1);
+				drainNextTicks();
+				auto error = collectException(session.exit(0));
+				assert(error !is null, "malformed history must propagate through the exit callback");
+				assert(error.msg == "Claude history " ~ path
+					~ " (uuid bad): " ~ diagnostic, error.msg);
+				assert(stoppedWatches == [1]);
+				assert(runner.sessionForTask(1) is null);
+				tracker.ingestMirrorRows(1, [row]);
+				assert(received == [row]);
+			});
 }
 
 version (unittest) private final class UnattachedExitTestCodexAgent : CodexAgent

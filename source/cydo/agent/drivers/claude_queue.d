@@ -88,12 +88,15 @@
 /// An orphan can still shift FIFO attribution for a later merge after resume.
 module cydo.agent.drivers.claude_queue;
 
+import cydo.agent.drivers.claude : ClaudeCodeAgent;
+import cydo.agent.drivers.claude_branches : ClaudeRewindRow;
+import cydo.agent.drivers.claude_history_user : ClaudeHistoryUser;
 import cydo.agent.drivers.claude_history_user : claudeQueueBoolean, claudeQueueObject, claudeQueueProbe, claudeQueueString, requireClaudeQueueUuid;
 import cydo.foundation.text.jsonl : jsonlRows;
 
 public import cydo.agent.drivers.claude_history_user : ClaudeQueueHistoryError;
 
-import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse;
+import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 
 enum ClaudeQueueOutcomeKind
 {
@@ -171,24 +174,36 @@ ClaudeQueueClassification classifyClaudeQueueRecords(string content,
 	foreach (line; content.jsonlRows)
 		rows ~= line;
 
-	ClaudeQueueClassification result;
-	Entry[] enqueues;
-	auto claims = extractClaims(rows, enqueues, result.mergedSendUuids, result.duplicateRows, inactiveLines);
-	QueueMatching matching = QueueMatching(enqueues, claims);
-	foreach (i, claim; claims)
-		if (!matching.extend(i))
-			throw new ClaudeQueueHistoryError("no complete Claude queue attribution",
-				claim.outcomeLine, claim.isEvidenceConstrained ? "content" : "operation");
+	import cydo.agent.drivers.claude_history_user : claudeHistoryError;
+	try
+	{
+		ClaudeQueueClassification result;
+		Entry[] enqueues;
+		auto claims = extractClaims(rows, enqueues, result.mergedSendUuids, result.duplicateRows, inactiveLines, path);
+		QueueMatching matching = QueueMatching(enqueues, claims);
+		foreach (i, claim; claims)
+			if (!matching.extend(i))
+				throw new ClaudeQueueHistoryError("no complete Claude queue attribution",
+					claim.outcomeLine, claim.isEvidenceConstrained ? "content" : "operation");
 
-	foreach (enqueue; enqueues)
-		result.outcomes[enqueue.line] = ClaudeQueueOutcome(ClaudeQueueOutcomeKind.queued);
-	foreach (i, claim; claims)
-		if (claim.kind != ClaimKind.withdrawal)
-			matching.commit(i, result.outcomes);
-	foreach (i, claim; claims)
-		if (claim.kind == ClaimKind.withdrawal)
-			matching.commit(i, result.outcomes);
-	return result;
+		foreach (enqueue; enqueues)
+			result.outcomes[enqueue.line] = ClaudeQueueOutcome(ClaudeQueueOutcomeKind.queued);
+		foreach (i, claim; claims)
+			if (claim.kind != ClaimKind.withdrawal)
+				matching.commit(i, result.outcomes);
+		foreach (i, claim; claims)
+			if (claim.kind == ClaimKind.withdrawal)
+				matching.commit(i, result.outcomes);
+		return result;
+	}
+	catch (ClaudeQueueHistoryError error)
+	{
+		if (!path.length || error.sessionPath.length || error.physicalLine.isNull)
+			throw error;
+		auto line = error.physicalLine.get;
+		throw claudeHistoryError(path, rows[line - 1], line, error.field,
+			error.kind.length ? error.kind ~ ". " ~ error.detail : error.detail);
+	}
 }
 
 /// Queue bookkeeping for messages whose recorded outcomes will be removed.
@@ -275,7 +290,7 @@ struct Claim
 }
 
 Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][int] merged,
-	out bool[int] duplicateRows, const bool[int] inactiveLines = null)
+	out bool[int] duplicateRows, const bool[int] inactiveLines = null, string path = null)
 {
 	Claim[] claims;
 	import cydo.agent.drivers.claude_history_user : ClaudeIdentityReservations;
@@ -306,20 +321,27 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 	foreach (index, line; rows)
 	{
 		auto lineNum = cast(int) index + 1;
-		auto inactive = (lineNum in inactiveLines) !is null;
-		if (!eligibility.includes(line, inactive))
+		if (!line.length)
+			continue;
+		ClaudeRewindRow rewind;
+		ClaudeHistoryUser.Decoded decoded;
+		auto history = ClaudeCodeAgent.parseHistoryStructure(line, rewind, decoded);
+		ClaudeCodeAgent.requireHistoryStructure(history, path, line, lineNum);
+
+		if ((lineNum in inactiveLines) !is null)
+			continue;
+		if (!eligibility.includes(line, false))
 		{
-			if (replayHistoryRowEligible(line, inactive, false))
-				duplicateRows[lineNum] = true;
+			duplicateRows[lineNum] = true;
 			continue;
 		}
-		auto row = Row.parse(line, lineNum, run.dequeues.length > 0);
+		auto row = Row.fromHistory(history, lineNum, run.dequeues.length > 0);
 		eligibility.remember(line, row.uuid, row.operation, row.reason, row.commandUuid);
 		if (row.attachmentSource.length)
 			attachmentPrompts[row.attachmentSource] ~= AttachmentPrompt(lineNum, row.attachmentPrompt);
 		// Some bookkeeping rows omit the CLI version.
-		if (row.version_.length > 0)
-			legacy = versionBefore(row.version_, 2, 1, 250, lineNum);
+		if (!history.queue.legacyVersion.isNull)
+			legacy = history.queue.legacyVersion.get;
 		if (row.kind == RowKind.assistant)
 		{
 			// Prior-turn output can sit between a dequeue and its echo.
@@ -345,7 +367,7 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 						lineNum, "mergedSendUuids");
 				continue;
 			}
-			auto user = decodeClaudeQueueUser(line, lineNum);
+			auto user = Row.readUser(line, lineNum, history);
 			if ((!user.canonicalUser && !user.metaPrompt) || user.turnCompanion)
 				continue;
 			const bool interruption = user.text == "[Request interrupted by user]"
@@ -641,7 +663,6 @@ enum RowKind { other, queueOperation, user, assistant }
 struct Row
 {
 	RowKind kind;
-	string version_;
 	string operation;
 	string reason;
 	string uuid;
@@ -662,53 +683,22 @@ struct Row
 	bool hasMergeMembers;
 	string promptContent;
 
-	static Row parse(string line, int lineNum = 0, bool runOpen = false)
+	static Row fromHistory(const ref ClaudeCodeAgent.HistoryRow history, int lineNum, bool runOpen)
 	{
 		import cydo.domain.tasks.model : isQueueOperationType;
 
-		@JSONPartial static struct Header
-		{
-			@JSONOptional JSONFragment type, uuid, mergedSendUuids, parent_tool_use_id, isSidechain, attachment;
-			@JSONOptional @JSONName("version") JSONFragment version_;
-		}
 		Row row;
-		if (!line.length)
-			return row;
-
-		Header header;
-		try jsonParse(line, header);
-		catch (Exception error)
+		auto wire = &history.wire;
+		if (isQueueOperationType(history.type))
 		{
-			// A type parsed before the error only routes the diagnostic.
-			// Generic replay handles malformed rows outside queue attribution.
-			import cydo.agent.drivers.claude_history_user : partialClaudeQueueString;
-			if (runOpen || isQueueOperationType(partialClaudeQueueString(header.type)))
-				throw new ClaudeQueueHistoryError(error.msg, lineNum, "record");
-			return row;
-		}
-		if (!runOpen && header.type.json.length && header.type.json[0] != '"')
-			return row;
-		auto type = claudeQueueString(header.type, lineNum, "type");
-		row.version_ = claudeQueueString(header.version_, lineNum, "version");
-		if (isQueueOperationType(type))
-		{
-			@JSONPartial static struct Queue
-			{
-				@JSONOptional JSONFragment operation, reason, commandUuid, content, subtype;
-			}
-			auto op = claudeQueueProbe!Queue(line, lineNum, "record");
 			row.kind = RowKind.queueOperation;
-			row.operation = claudeQueueString(op.operation, lineNum, "operation");
-			row.reason = claudeQueueString(op.reason, lineNum, "reason");
-			row.queueContent = claudeQueueString(op.content, lineNum, "content");
-			row.omittedQueueContent = !op.content.json.length;
-			row.commandUuid = claudeQueueString(op.commandUuid, lineNum, "commandUuid",
-				row.reason != "absorbed_mid_turn");
-			if (row.reason == "absorbed_mid_turn" && op.commandUuid.json.length)
-				requireClaudeQueueUuid(row.commandUuid, lineNum, "commandUuid");
-			claudeQueueString(op.subtype, lineNum, "subtype");
+			row.operation = history.queue.operation;
+			row.reason = history.queue.reason;
+			row.queueContent = history.queue.content;
+			row.omittedQueueContent = history.queue.omittedContent;
+			row.commandUuid = history.queue.commandUuid;
 		}
-		else if (type == "attachment")
+		else if (history.type == "attachment")
 		{
 			@JSONPartial static struct Attachment
 			{
@@ -716,7 +706,7 @@ struct Row
 				@JSONOptional JSONFragment prompt;
 			}
 			Attachment attachment;
-			try attachment = jsonParse!Attachment(header.attachment.json);
+			try attachment = jsonParse!Attachment(wire.attachment.json);
 			catch (Exception)
 				return row;
 			if (attachment.type == "queued_command")
@@ -725,53 +715,51 @@ struct Row
 				row.attachmentPrompt = attachment.prompt;
 			}
 		}
-		else if (runOpen && type == "assistant")
+		else if (runOpen && history.type == "assistant")
 		{
-			@JSONPartial static struct Assistant
-			{
-				@JSONOptional JSONFragment message, parent_tool_use_id, isSidechain, subtype;
-			}
 			@JSONPartial static struct Message { @JSONOptional JSONFragment model; }
-			auto assistant = claudeQueueProbe!Assistant(line, lineNum, "record");
-			claudeQueueString(assistant.subtype, lineNum, "subtype");
-			auto parent = claudeQueueString(assistant.parent_tool_use_id, lineNum, "parent_tool_use_id");
-			auto sidechain = claudeQueueBoolean(assistant.isSidechain, lineNum, "isSidechain");
+			auto parent = claudeQueueString(wire.parent_tool_use_id, lineNum, "parent_tool_use_id");
 			string model;
-			if (assistant.message.json.length && assistant.message.json[0] != 'n')
+			if (wire.message.json.length && wire.message.json[0] != 'n')
 			{
-				auto message = claudeQueueObject!Message(assistant.message, lineNum, "message");
+				auto message = claudeQueueObject!Message(wire.message, lineNum, "message");
 				model = claudeQueueString(message.model, lineNum, "message.model");
 			}
-			if (model != "<synthetic>" && !parent.length && !sidechain)
+			if (model != "<synthetic>" && !parent.length && !history.isSidechain)
 				row.kind = RowKind.assistant;
 		}
-		else if (type == "user")
+		else if (history.type == "user")
 		{
 			import cydo.agent.drivers.claude_history_user : isClaudeRootUser;
 
 			row.kind = RowKind.user;
-			if (isClaudeRootUser(header.parent_tool_use_id, header.isSidechain)
-				&& header.uuid.json.length && header.uuid.json[0] == '"')
-				row.uuid = claudeQueueString(header.uuid, lineNum, "uuid");
-			auto members = header.mergedSendUuids.json;
-			row.hasMergeMembers = members.length && members[0] == '[' && jsonParse!(JSONFragment[])(members).length
-				&& !claudeQueueString(header.parent_tool_use_id, lineNum, "parent_tool_use_id").length
-				&& !claudeQueueBoolean(header.isSidechain, lineNum, "isSidechain");
+			if (isClaudeRootUser(wire.parent_tool_use_id, wire.isSidechain))
+				row.uuid = history.uuid;
+			row.hasMergeMembers = history.queue.mergeMembers.length
+				&& !claudeQueueString(wire.parent_tool_use_id, lineNum, "parent_tool_use_id").length
+				&& !history.isSidechain;
 		}
 		return row;
 	}
 
 	static Row readUser(string line, int lineNum)
 	{
-		import cydo.agent.drivers.claude_history_user : ClaudeHistoryUser, claudeMergeMembers;
+		ClaudeRewindRow rewind;
+		ClaudeHistoryUser.Decoded decoded;
+		auto history = ClaudeCodeAgent.parseHistoryStructure(line, rewind, decoded);
+		ClaudeCodeAgent.requireHistoryStructure(history, null, line, lineNum);
+		return readUser(line, lineNum, history);
+	}
+
+	static Row readUser(string line, int lineNum, ref ClaudeCodeAgent.HistoryRow history)
+	{
 		import std.format : format;
 
 		@JSONPartial static struct User
 		{
-			@JSONOptional JSONFragment uuid, message, parent_tool_use_id, isSidechain, isMeta,
+			@JSONOptional JSONFragment uuid, message, parent_tool_use_id, isMeta,
 				isReplay, isSynthetic, isSteering, pending, origin, turnCompanion,
-				mergedSendUuids, timestamp, apiBlockIndex, subtype;
-			@JSONOptional @JSONName("version") JSONFragment version_;
+				timestamp, apiBlockIndex;
 		}
 		@JSONPartial static struct Message { @JSONOptional JSONFragment content; }
 		@JSONPartial static struct Block
@@ -780,13 +768,12 @@ struct Row
 		}
 		@JSONPartial static struct ImageSource { @JSONOptional JSONFragment data, media_type; }
 		auto data = claudeQueueProbe!User(line, lineNum, "record");
-		claudeQueueString(data.subtype, lineNum, "subtype");
 		Row row;
 		ClaudeHistoryUser user;
 		row.uuid = claudeQueueString(data.uuid, lineNum, "uuid", false);
 		row.hasUuid = data.uuid.json.length > 0;
 		user.parent_tool_use_id = claudeQueueString(data.parent_tool_use_id, lineNum, "parent_tool_use_id");
-		user.isSidechain = claudeQueueBoolean(data.isSidechain, lineNum, "isSidechain");
+		user.isSidechain = history.isSidechain;
 		user.isMeta = claudeQueueBoolean(data.isMeta, lineNum, "isMeta");
 		claudeQueueBoolean(data.isReplay, lineNum, "isReplay");
 		claudeQueueBoolean(data.isSynthetic, lineNum, "isSynthetic");
@@ -794,15 +781,12 @@ struct Row
 		claudeQueueBoolean(data.pending, lineNum, "pending");
 		auto timestamp = claudeQueueString(data.timestamp, lineNum, "timestamp");
 		row.turnCompanion = claudeQueueBoolean(data.turnCompanion, lineNum, "turnCompanion", true);
-		const bool hasMembership = data.mergedSendUuids.json.length > 0;
-		row.members = claudeMergeMembers(data.mergedSendUuids, lineNum, row.uuid);
+		const bool hasMembership = history.wire.mergedSendUuids.json.length > 0;
+		row.members = history.queue.mergeMembers;
 		if (hasMembership)
 		{
 			import cydo.protocol : parseIso8601Timestamp;
 
-			auto versionText = claudeQueueString(data.version_, lineNum, "version");
-			if (versionText.length)
-				versionBefore(versionText, 2, 1, 250, lineNum);
 			if (timestamp !is null)
 			{
 				try parseIso8601Timestamp(timestamp);
@@ -929,7 +913,7 @@ private PromptKind validateClaudeQueuePrompt(string content, int line, bool allo
 /// The strict user decoder used by replay and live merge admission.
 package(cydo) alias decodeClaudeQueueUser = Row.readUser;
 
-bool versionBefore(string ver, int major, int minor, int patch, int lineNum = 0)
+package(cydo) bool versionBefore(string ver, int major, int minor, int patch, int lineNum = 0)
 {
 	import std.algorithm : all, find;
 	import std.array : split;
@@ -1308,7 +1292,7 @@ unittest
 		auto steering = outcomes[3];
 		assert(steering == ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering,
 			cast(int) history.length, "00000000-0000-4000-8000-000000000012"));
-		assert(Row.parse(history[2]).queueContent == "B");
+		assert(ClaudeCodeAgent.parseHistoryRow(history[2]).queue.content == "B");
 	}
 
 	with (ClaudeQueueOutcomeKind)
@@ -2128,18 +2112,16 @@ unittest
 	]);
 }
 
-@("Malformed Claude transcript rows use the parsed type only to route the diagnostic")
+@("Claude queue attribution rejects malformed rows regardless of their type")
 unittest
 {
 	import std.exception : assertThrown;
 
 	enum enqueue = `{"type":"queue-operation","operation":"enqueue","content":"hello"}`;
-	assert(Row.parse(enqueue).kind == RowKind.queueOperation);
-	foreach (line; ["", `"queue-operation"`, `{"type":"user"} garbage`])
-		assert(Row.parse(line) == Row.init, line);
-	assertThrown!ClaudeQueueHistoryError(Row.parse(enqueue ~ " garbage"));
 	enum escapedEnqueue = `{"type":"queue\u002doperation","operation":"enqueue","content":"hello"}`;
-	assert(Row.parse(escapedEnqueue).kind == RowKind.queueOperation);
-	assertThrown!ClaudeQueueHistoryError(Row.parse(escapedEnqueue ~ " []"));
-	assert(Row.parse(`{"type":123} []`) == Row.init);
+	foreach (row; [enqueue, escapedEnqueue])
+		assert(classifyClaudeQueueRecords(row, null).outcomes[1].kind == ClaudeQueueOutcomeKind.queued);
+	foreach (row; [`"queue-operation"`, `{"type":"user"} garbage`, enqueue ~ " garbage",
+		escapedEnqueue ~ " []", `{"type":123} []`])
+		assertThrown!ClaudeQueueHistoryError(classifyClaudeQueueRecords(row, null));
 }

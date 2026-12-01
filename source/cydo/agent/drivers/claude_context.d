@@ -200,10 +200,10 @@ struct ClaudeContextChains
 		ContextFields fields;
 		fields.type = strictString(wire.type, "type");
 		enforce(fields.type.length, row.structuralError.length ? row.structuralError : "type requires a non-empty string");
+		enforce(!row.structuralError.length, row.structuralError);
 		fields.sidechain = strictBool(wire.isSidechain, "isSidechain");
 		if (fields.sidechain)
 			return fields;
-		enforce(!row.structuralError.length, row.structuralError);
 		enforce(!row.displayDecodeError.length, row.displayDecodeError);
 		enforce(!row.classificationError.length, row.classificationError);
 
