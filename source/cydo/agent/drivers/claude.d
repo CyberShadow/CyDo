@@ -7333,15 +7333,15 @@ private struct ClaudeInit
 	@JSONOptional JSONFragment worker_epoch;
 	@JSONOptional JSONFragment powershell_path;
 	@JSONOptional JSONFragment flag_restate_noop;
-	// TODO: Show the configured session indicator.
+	// Configured terminal footer pill, which CyDo does not render.
 	@JSONOptional JSONFragment footer_indicator;
-	// TODO: Show the effective effort for the next prompt.
+	// Remote Control bridge init only; absent from plain stream-json (verified on 2.1.330).
 	@JSONOptional JSONFragment effort;
-	// TODO: Warn when desktop startup drops managed provider settings.
+	// Only sent for sessions started by Claude Desktop.
 	@JSONOptional JSONFragment host_dropped_env;
-	// TODO: Reflect the thinking settings applied to the turn.
+	// Only sent by Cowork cloud workers.
 	@JSONOptional JSONFragment client_thinking;
-	// TODO: Reflect cloud connectivity and tool-serving state.
+	// Only sent for cloud-hosted sessions.
 	@JSONOptional JSONFragment cloud_session;
 	// TODO: Claude Code JSONL metadata fields — not forwarded to the agnostic protocol
 	@JSONOptional string type;
@@ -8157,7 +8157,8 @@ private struct RawStatus
 	@JSONOptional string[] user_message_uuids;
 	@JSONOptional string compact_result, compact_error;
 	@JSONOptional Nullable!int compact_output_chars;
-	// TODO: Explain why the interrupted plan turn was held.
+	// Known CLI metadata that CyDo does not use.
+	// CyDo does not request automatic reruns of interrupted worker turns.
 	@JSONOptional JSONFragment resume_held_for_plan;
 	JSONExtras _extras;
 }
@@ -8730,8 +8731,6 @@ private struct ClaudeTaskNotification
 		JSONExtras _extras;
 	}
 	@JSONOptional Usage usage;
-	// TODO: Explain abnormal task stops such as a worker restart.
-	@JSONOptional JSONFragment reason;
 	// TODO: Distinguish a final subagent report from interim text.
 	@JSONOptional JSONFragment summary_is_report;
 	// TODO: Expose files returned by background MCP tasks.
@@ -8762,6 +8761,9 @@ private struct ClaudeTaskNotification
 	@JSONOptional string permissionMode;
 	@JSONOptional string entrypoint;
 	@JSONOptional JSONFragment diagnostics;
+	// Known CLI metadata that CyDo does not use.
+	// Only value is worker_restart; CyDo has no worker restarts.
+	@JSONOptional JSONFragment reason;
 	JSONExtras _extras;
 }
 
