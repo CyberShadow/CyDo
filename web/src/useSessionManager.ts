@@ -3760,6 +3760,7 @@ export function useTaskManager(
           resumable: t.resumable,
           isProcessing: t.isProcessing,
           ending: t.ending,
+          endRequested: t.endRequested,
           title:
             t.title ||
             (t.status === "pending" && t.messages.length === 0 && text
@@ -3791,6 +3792,7 @@ export function useTaskManager(
           t.resumable === p.resumable &&
           t.isProcessing === p.isProcessing &&
           t.ending === p.ending &&
+          t.endRequested === p.endRequested &&
           t.title === p.title &&
           t.parentTid === p.parentTid &&
           t.childCount === p.childCount &&

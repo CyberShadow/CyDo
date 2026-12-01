@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
 import { deriveBandStatus, StatusBand } from "./StatusBand";
 import { SystemBanner } from "./SystemBanner";
@@ -11,6 +11,8 @@ describe("task lifecycle controls", () => {
     alive: boolean;
     canKill?: boolean;
     ending?: boolean;
+    endRequested?: boolean;
+    onCloseStdin?: () => void;
     killScope?: string;
   }) => {
     const root = roots.create();
@@ -50,6 +52,45 @@ describe("task lifecycle controls", () => {
       );
     },
   );
+
+  it.each([
+    [true, false, "End now", "Kill", "Ending when it finishes…"],
+    [true, true, null, "Kill", null],
+    [false, false, null, null, null],
+  ] as const)(
+    "shows held End controls for alive=%s, ending=%s",
+    (alive, ending, endLabel, killLabel, status) => {
+      const onCloseStdin = vi.fn();
+      const root = renderBanner({
+        alive,
+        ending,
+        endRequested: true,
+        canKill: true,
+        onCloseStdin,
+      });
+      const end = root.querySelector<HTMLButtonElement>(".btn-banner-end");
+      expect(end?.textContent ?? null).toBe(endLabel);
+      expect(root.querySelector(".btn-banner-stop")?.textContent ?? null).toBe(
+        killLabel,
+      );
+      expect(
+        root.querySelector(".task-bar-end-requested")?.textContent ?? null,
+      ).toBe(status);
+      if (endLabel) {
+        expect(end?.title).toContain("now");
+        end?.click();
+        expect(onCloseStdin).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
+  it("describes the first End as graceful", () => {
+    const root = renderBanner({ alive: true });
+    expect(
+      root.querySelector<HTMLButtonElement>(".btn-banner-end")?.title,
+    ).toContain("gracefully");
+    expect(root.querySelector(".task-bar-end-requested")).toBeNull();
+  });
 
   it("uses the kill scope as the Kill button title", () => {
     const killScope = "SIGKILL the Codex app-server for task #17";

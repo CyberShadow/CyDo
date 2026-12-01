@@ -25,7 +25,7 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 {
 	return TaskListEntry(td.tid, alive,
 		td.agentSessionId.length > 0 && !alive && td.status != "importable",
-		td.processing, td.ending, canKill, killScope, td.needsAttention, td.hasPendingQuestion, td.notificationBody,
+		td.processing, td.ending, td.turns.endRequested, canKill, killScope, td.needsAttention, td.hasPendingQuestion, td.notificationBody,
 		td.title, td.workspace, td.projectPath, td.parentTid, childCount, td.relationType,
 		td.creatorTid, cast(string) td.status,
 		td.taskType, td.entryPoint, td.agentName, driver, usageProfile, td.archived, td.archiving, td.draft, td.error,
@@ -360,7 +360,7 @@ unittest
 	}
 
 	auto exact = buildTasksList([entry(1, 0, false, false, "completed", 2)], true);
-	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"resumable":false,"isProcessing":false,"ending":false,"canKill":false,"killScope":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"usage_profile":null,"archived":false,"archiving":false,"draft":null,"error":null,"created_at":0,"last_active":0,"overrides":{}}]}`,
+	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"resumable":false,"isProcessing":false,"ending":false,"end_requested":false,"canKill":false,"killScope":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"usage_profile":null,"archived":false,"archiving":false,"draft":null,"error":null,"created_at":0,"last_active":0,"overrides":{}}]}`,
 		exact);
 	assert(!exact.canFind(`"stage"`), exact);
 	assert(buildTasksList([], false).canFind(`"complete":false`));

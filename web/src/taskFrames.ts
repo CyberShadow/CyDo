@@ -148,6 +148,7 @@ export function taskStateFromEntry(
     );
     return {
       ...base,
+      endRequested: entry.end_requested ?? false,
       usageProfile,
       uuid: existingUuid ?? base.uuid,
       overrides: entry.overrides,
@@ -168,6 +169,7 @@ export function taskStateFromEntry(
     resumable: entry.resumable,
     isProcessing: entry.isProcessing || false,
     ending: entry.ending || false,
+    endRequested: entry.end_requested ?? false,
     canKill: entry.canKill ?? entry.alive,
     killScope: entry.killScope ?? undefined,
     needsAttention: entry.needsAttention || false,

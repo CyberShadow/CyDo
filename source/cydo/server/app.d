@@ -3297,7 +3297,7 @@ class App
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
 			return;
-		taskSessionRunner.endTask(tid);
+		taskSessionRunner.requestTaskEnd(tid);
 	}
 
 	private void handleKillMsg(WsMessage json)
@@ -6491,9 +6491,11 @@ version (unittest) private class GatedSubmissionSession : AgentSession, AbortedT
 
 	void invalidatePendingSubmittedMessages() {}
 	@property bool supportsImages() const { return acceptsImages; }
-	void interrupt() {}
+	int interrupts;
+	void interrupt() { ++interrupts; }
 
 	int stops, closes;
+	EndMode endMode;
 	bool reapedForTest;
 	bool exitsOnClose;
 	bool kill()
@@ -6504,6 +6506,7 @@ version (unittest) private class GatedSubmissionSession : AgentSession, AbortedT
 	void end(EndMode mode)
 	{
 		++closes;
+		endMode = mode;
 		closed_ = true;
 		beginEnding(EndingCause.requested);
 		if (exitsOnClose)
@@ -6511,7 +6514,8 @@ version (unittest) private class GatedSubmissionSession : AgentSession, AbortedT
 	}
 	@property bool canKill() const { return !reapedForTest; }
 	@property string killScope() const { return "test process"; }
-	@property const(BackgroundWork)[] backgroundWork() { return null; }
+	BackgroundWork[] runningWork;
+	@property const(BackgroundWork)[] backgroundWork() { return runningWork; }
 	@property void onNativeSessionStarted(void delegate(string) dg)
 	{
 		nativeSessionStartedHandler_ = dg;
@@ -6538,7 +6542,8 @@ version (unittest) private class GatedSubmissionSession : AgentSession, AbortedT
 
 	@property void onExit(void delegate(int status) dg) { exitHandler_ = dg; }
 	@property void onToolCallsAbandoned(void delegate() dg) {}
-	@property bool toolCallsSurviveStdinClose() { return false; }
+	bool surviveStdinClose;
+	@property bool toolCallsSurviveStdinClose() { return surviveStdinClose; }
 	@property bool inputClosed() { return closed_ || !alive_; }
 	@property bool alive() { return alive_; }
 }
@@ -11032,6 +11037,70 @@ unittest
 		testSubmissionThroughExit("purpose: " ~ sender);
 }
 
+@("held End during turn")
+unittest { testSubmissionThroughExit("held End during turn"); }
+
+@("held End during turn with question")
+unittest { testSubmissionThroughExit("held End during turn with question"); }
+
+@("held End idle with question")
+unittest { testSubmissionThroughExit("held End idle with question"); }
+
+@("held End idle with two questions")
+unittest { testSubmissionThroughExit("held End idle with two questions"); }
+
+@("held End with refused browser claim")
+unittest { testSubmissionThroughExit("held End with refused browser claim"); }
+
+@("held End with refused delivery")
+unittest { testSubmissionThroughExit("held End with refused delivery"); }
+
+@("held End keeps its user intent after a terminal mailbox refusal")
+unittest { testSubmissionThroughExit("held End with refused terminal delivery"); }
+
+@("held End with rejected wake")
+unittest { testSubmissionThroughExit("held End with rejected wake"); }
+
+@("End now cancels a browser submission waiting for its wake grant")
+unittest { testSubmissionThroughExit("held End with queued browser wake"); }
+
+@("held End from two tabs")
+unittest { testSubmissionThroughExit("held End from two tabs"); }
+
+@("held End with background already reminded")
+unittest { testSubmissionThroughExit("held End with background already reminded"); }
+
+@("held End with new background work")
+unittest { testSubmissionThroughExit("held End with new background work"); }
+
+@("held End with accepted browser claim")
+unittest { testSubmissionThroughExit("held End with accepted browser claim"); }
+
+@("held End with background and question")
+unittest { testSubmissionThroughExit("held End with background and question"); }
+
+@("held End during shutdown")
+unittest { testSubmissionThroughExit("held End during shutdown"); }
+
+@("Already-ending duplicate must preserve the queued successor")
+unittest
+{
+	testSubmissionThroughExit("held End with successor control");
+	testSubmissionThroughExit("held End with successor duplicate");
+}
+
+@("held End already ending")
+unittest { testSubmissionThroughExit("held End already ending"); }
+
+@("a user message extends a held End through its result")
+unittest { testSubmissionThroughExit("held End extended by browser message"); }
+
+@("held End with pending continuation")
+unittest { testSubmissionThroughExit("held End with pending continuation"); }
+
+@("held End overtaken by exit")
+unittest { testSubmissionThroughExit("held End overtaken by exit"); }
+
 version (unittest) private void testSubmissionThroughExit(string scenario)
 {
 	import std.algorithm : canFind, endsWith, find, startsWith;
@@ -11070,6 +11139,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	bool awaitedDeliveryRefusal = scenario == "refused awaited mailbox delivery";
 	bool senderPurpose = scenario.startsWith("purpose: ");
 	bool gatePurpose = scenario == "purpose: gate retry";
+	bool heldEnd = scenario.startsWith("held End");
 	bool answerReminder = scenario.canFind("answer reminder");
 	bool emptyMailboxAtGrant = scenario == "empty mailbox at grant";
 	bool questionAutoEnd = consumerAutoEnd || scenario == "question during auto-end"
@@ -11086,7 +11156,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	auto defs = buildPath(root, "defs");
 	mkdirRecurse(buildPath(defs, "prompts"));
 	write(buildPath(defs, "prompts", "blank.md"), "Blank prompt\n");
-	if (senderPurpose)
+	if (senderPurpose || heldEnd)
 	{
 		mkdirRecurse(buildPath(defs, "system_prompts"));
 		write(buildPath(defs, "system_prompts", "role.md"), "Task role");
@@ -11139,6 +11209,8 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	int completedTurns;
 	bool historyReset;
 	bool shuttingDown;
+	auto endWakeGate = new Promise!void;
+	int endWakeAttempts;
 	fixture.app.taskLifecycle = TaskLifecycle(
 		getTask: (int tid) {
 			auto task = tid in fixture.app.tasks;
@@ -11210,7 +11282,15 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		},
 		broadcastFocusHint: (int fromTid, int toTid) {},
 		shuttingDown: () => shuttingDown,
-		wakeSession: &fixture.app.wakeWorkflowTask,
+		wakeSession: (int tid, TaskWakeWrite send) {
+			if (scenario == "held End with refused delivery" || scenario == "held End with rejected wake"
+				|| scenario == "held End with refused terminal delivery")
+			{
+				++endWakeAttempts;
+				return endWakeGate.then(() => fixture.app.wakeWorkflowTask(tid, send));
+			}
+			return fixture.app.wakeWorkflowTask(tid, send);
+		},
 		broadcastTaskUpdate: (int tid) {},
 		systemKeyword: () => "SYSTEM",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
@@ -11271,7 +11351,8 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		persistYieldedOutcome: &fixture.app.persistence.setYieldedOutcome,
 		finalizeCompletedSubTask: &fixture.app.workflowTools.finalizeCompletedSubTask,
 		sendPendingChildAnswerReminder: (int tid, AgentSession target) =>
-			answerReminder && fixture.app.workflowTools.sendPendingChildAnswerReminder(tid, target),
+			(answerReminder || heldEnd) && fixture.app.workflowTools.sendPendingChildAnswerReminder(tid, target),
+		sendBackgroundWorkReminder: &fixture.app.sendBackgroundWorkReminder,
 		onTaskTurnCompletedAlive: (int tid) {
 			++completedTurns;
 			if (completionScenario)
@@ -11413,7 +11494,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			drainSubmissionTick();
 		auto session = latestSession;
 		assert(session.sendCalls == 0);
-		fixture.app.handleCloseStdinMsg(WsMessage(tid: createdTid));
+		fixture.app.taskSessionRunner.endTask(createdTid);
 		drainNextTicks();
 		assert(session.closes == 1 && session.sendCalls == 0);
 		assert(submissionRejectionCount(fixture.socket.sent) == 1 && task.history.length == 0);
@@ -11511,6 +11592,355 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		auto old = latestSession;
 		old.accept(0, AgentSubmissionReceipt.appServerAccepted);
 		drainNextTicks();
+		if (heldEnd)
+		{
+			import std.algorithm : all, filter, map;
+			import std.array : array;
+
+			auto app = fixture.app;
+			auto request = WsMessage(type: "close_stdin", tid: createdTid);
+			auto wire = cast(string) toJson(request);
+			void end() { app.handleWsMessage(fixture.socket, wire); }
+			void assertHeld()
+			{
+				assert(task.turns.endRequested);
+				assert(!task.processQueue.deadPending && !old.inputClosed && old.closes == 0);
+				assert(old.interrupts == 0);
+			}
+			void result()
+			{
+				old.outputHandler_(TranslatedEvent(
+					`{"type":"turn/result","subtype":"success","result":"finished"}`, null));
+				drainNextTicks();
+			}
+			void accept(size_t index)
+			{
+				old.accept(index, AgentSubmissionReceipt.appServerAccepted);
+				drainNextTicks();
+			}
+			void question(string text, bool presented = true)
+			{
+				auto asker = app.persistence.createTask();
+				app.tasks[asker] = TaskData(asker, "test", projectPath);
+				app.tasks[asker].status = TaskStatus.active;
+				if (presented)
+				{
+					awaitTestMailboxEvent(app.workflowTools, createdTid).then((McpResult item) {
+						app.workflowTools.onToolCallDelivered(createdTid.to!string, item);
+					}).ignoreResult();
+				}
+				app.workflowTools.handleAsk(asker.to!string, new RecordingEnricher, text, createdTid).ignoreResult();
+				drainNextTicks();
+			}
+			void assertClose(EndMode mode = EndMode.finishTurn)
+			{
+				assert(task.processQueue.deadPending);
+				auto intent = task.processQueue.deadIntentFor(task.sessionIncarnation);
+				assert(intent.userEnd && intent.mode == mode);
+				drainNextTicks();
+				assert(old.closes == 1 && old.inputClosed && old.endMode == mode);
+			}
+			size_t heldSnapshots()
+			{
+				return fixture.socket.sent.count!(frame =>
+					jsonParse!TestPublicationProbe(frame).type == "task_updated"
+					&& jsonParse!TaskUpdatedMessage(frame).task.end_requested);
+			}
+
+			switch (scenario)
+			{
+			case "held End idle":
+				result();
+				fixture.socket.sent = null;
+				end();
+				assertClose();
+				assert(old.sendCalls == 1);
+				auto snapshots = fixture.socket.sent
+					.filter!(frame => jsonParse!TestPublicationProbe(frame).type == "task_updated")
+					.map!(frame => jsonParse!TaskUpdatedMessage(frame).task).array;
+				auto endingSnapshots = snapshots.find!(snapshot => snapshot.ending);
+				auto heldSnapshotsBeforeEnding = snapshots[0 .. $ - endingSnapshots.length];
+				assert(heldSnapshotsBeforeEnding.length
+					&& heldSnapshotsBeforeEnding.all!(snapshot => snapshot.end_requested && !snapshot.ending));
+				assert(endingSnapshots.length && endingSnapshots.all!(snapshot => snapshot.ending));
+				break;
+			case "held End during turn", "held End during turn with question":
+				bool owes = scenario.endsWith("with question");
+				if (owes) question("owed question");
+				old.outputHandler_(TranslatedEvent(`{"type":"turn/working"}`, null));
+				end();
+				assertHeld();
+				assert(old.sendCalls == 1 && heldSnapshots() > 0);
+				result();
+				if (owes)
+				{
+					assertHeld();
+					assert(old.sendCalls == 2 && old.contents[1][0].text.canFind("owed question"));
+					accept(1);
+					result();
+				}
+				assertClose();
+				assert(completedTurns == 0);
+				break;
+			case "held End idle with question", "held End idle with two questions",
+				"held End with accepted browser claim", "held End with refused browser claim":
+				result();
+				question("first owed question");
+				bool twoQuestions = scenario.canFind("two questions");
+				if (twoQuestions) question("second owed question");
+				size_t reminder = 1;
+				if (scenario.endsWith("browser claim"))
+				{
+					app.handleUserMessage(fixture.socket, testBrowserSubmission(createdTid, "pending",
+						"00000000-0000-4000-8000-000000000250"));
+					drainNextTicks();
+					assert(old.sendCalls == 2);
+					end();
+					assertHeld();
+					assert(old.sendCalls == 2);
+					reminder = 2;
+					if (scenario.canFind("accepted"))
+					{
+						accept(1);
+						assertHeld();
+						assert(old.sendCalls == 2);
+						result();
+					}
+					else
+					{
+						old.reject(1, "browser refused");
+						drainNextTicks();
+					}
+				}
+				else
+				{
+					end();
+					drainNextTicks();
+				}
+				assertHeld();
+				assert(heldSnapshots() > 0 && old.sendCalls == reminder + 1);
+				assert(old.contents[reminder][0].text.canFind("first owed question"));
+				accept(reminder);
+				result();
+				if (twoQuestions)
+				{
+					assertHeld();
+					++reminder;
+					assert(old.sendCalls == reminder + 1);
+					assert(old.contents[reminder][0].text.canFind("second owed question"));
+					accept(reminder);
+					result();
+				}
+				assertClose();
+				assert(old.sendCalls == reminder + 1);
+				break;
+			case "held End with refused delivery", "held End with rejected wake", "held End with refused terminal delivery":
+				result();
+				bool terminal = scenario.endsWith("terminal delivery");
+				if (terminal)
+					app.taskLifecycle.transitionTask(createdTid, task.status, TaskStatus.completed,
+						TaskNotificationChange.preserve);
+				question("undelivered question", false);
+				end();
+				assertHeld();
+				if (scenario.endsWith("rejected wake"))
+					endWakeGate.reject(new TaskWakeFailed(new Exception("wake refused")));
+				else
+				{
+					endWakeGate.fulfill();
+					drainNextTicks();
+					assert(old.sendCalls == 2);
+					old.reject(1, "delivery refused");
+				}
+				drainNextTicks();
+				if (terminal)
+					assert(task.status == TaskStatus.completed);
+				assertClose();
+				assert(!app.workflowTools.pump(createdTid));
+				assert(endWakeAttempts == 1);
+				assert(old.sendCalls == (scenario.endsWith("rejected wake") ? 1 : 2));
+				break;
+			case "held End extended by browser message":
+				end();
+				assertHeld();
+				app.handleUserMessage(fixture.socket, testBrowserSubmission(createdTid, "follow-up during End",
+					"00000000-0000-4000-8000-000000000253"));
+				drainNextTicks();
+				assert(old.sendCalls == 2);
+				result();
+				assertHeld();
+				accept(1);
+				assertHeld();
+				result();
+				assertClose();
+				assert(old.sendCalls == 2);
+				break;
+			case "held End with queued browser wake":
+				enum nonce = "00000000-0000-4000-8000-000000000254";
+				end();
+				assertHeld();
+				app.handleUserMessage(fixture.socket, testBrowserSubmission(createdTid, "queued", nonce));
+				assert(task.processQueue.alivePending && old.sendCalls == 1);
+				assert(submissionRejectionCount(fixture.socket.sent) == 0);
+				assertHeld();
+				auto other = new SubmissionCaptureWebSocket;
+				scope (exit) other.disconnect("test complete", DisconnectType.requested);
+				app.handleWsMessage(other, wire);
+				assert(task.processQueue.deadPending);
+				// Wake rejection reports immediately when the queued grant is consumed.
+				while (task.processQueue.alivePending)
+					drainSubmissionTick();
+				assert(old.sendCalls == 1);
+				assertBrowserRejection(fixture.socket, nonce, createdTid, BrowserSubmissionRejectionKind.session_ended);
+				assertClose();
+				assert(old.sendCalls == 1 && submissionRejectionCount(fixture.socket.sent) == 1);
+				break;
+			case "held End from two tabs":
+				old.surviveStdinClose = true;
+				enum nonce = "00000000-0000-4000-8000-000000000251";
+				app.handleUserMessage(fixture.socket, testBrowserSubmission(createdTid, "pending", nonce));
+				drainNextTicks();
+				assert(old.sendCalls == 2);
+				end();
+				assertHeld();
+				auto other = new SubmissionCaptureWebSocket;
+				scope (exit) other.disconnect("test complete", DisconnectType.requested);
+				app.handleWsMessage(other, wire);
+				assert(task.processQueue.deadPending);
+				assertClose();
+				end();
+				drainNextTicks();
+				assert(old.closes == 1 && old.sendCalls == 2);
+				assert(submissionRejectionCount(fixture.socket.sent) == 0);
+				accept(1); // A late driver receipt cannot revive the cancelled submission.
+				assertBrowserRejection(fixture.socket, nonce, createdTid, BrowserSubmissionRejectionKind.session_ended);
+				break;
+			case "held End with background already reminded",
+				"held End with background and question", "held End with new background work":
+				bool newWork = scenario.endsWith("new background work");
+				bool owes = scenario.endsWith("and question");
+				if (owes) question("owed after background");
+				if (newWork) result();
+				old.runningWork = [BackgroundWork("w1", "build")];
+				if (!newWork)
+				{
+					result();
+					assert(old.sendCalls == 2 && old.contents[1][0].text.canFind("w1"));
+					accept(1);
+					result();
+				}
+				end();
+				drainNextTicks();
+				assertHeld();
+				assert(old.sendCalls == 2 && old.contents[1][0].text.canFind("w1"));
+				if (newWork)
+				{
+					accept(1);
+					result();
+					assertHeld();
+				}
+				old.runningWork = [];
+				old.outputHandler_(TranslatedEvent(`{"type":"turn/working"}`, null));
+				result();
+				if (owes)
+				{
+					assertHeld();
+					assert(old.sendCalls == 3 && old.contents[2][0].text.canFind("owed after background"));
+					accept(2);
+					result();
+				}
+				assertClose();
+				assert(old.sendCalls == (owes ? 3 : 2));
+				break;
+			case "held End during shutdown":
+				result();
+				question("owed during shutdown");
+				assert(task.turns.quiescent && app.workflowTools.hasPendingChildQuestion(createdTid));
+				runner.shutdownSessions();
+				shuttingDown = true;
+				end();
+				assertClose(EndMode.cancelTurn);
+				assert(!task.turns.endRequested && heldSnapshots() == 0 && old.sendCalls == 1);
+				break;
+			case "held End with successor control", "held End with successor duplicate":
+				old.surviveStdinClose = true;
+				end();
+				assertHeld();
+				end();
+				assertClose();
+				enum nonce = "00000000-0000-4000-8000-000000000276";
+				app.handleUserMessage(fixture.socket, testBrowserSubmission(createdTid, "queued for successor", nonce));
+				drainNextTicks();
+				assert(task.processQueue.deadPending && task.processQueue.alivePending && old.sendCalls == 1);
+				if (scenario.endsWith("duplicate"))
+					end();
+				old.deliverServerExit(0);
+				drainNextTicks();
+				assert(submissionRejectionCount(fixture.socket.sent) == 0,
+					"Duplicate End cancelled a submission queued behind the existing Dead");
+				assert(latestSession !is old && latestSession.sendCalls == 1 && latestSession.closes == 0,
+					"Successor must receive the queued submission and remain open");
+				latestSession.accept(0, AgentSubmissionReceipt.appServerAccepted);
+				drainNextTicks();
+				assert(nonce in task.recentNonces);
+				assert(submissionRejectionCount(fixture.socket.sent) == 0);
+				break;
+			case "held End already ending":
+				int deadTransitions;
+				auto transition = runner.makeProcessQueueSF(createdTid);
+				task.processQueue = new TaskProcessQueue((ProcessState state) {
+					assert(state == ProcessState.Dead);
+					++deadTransitions;
+					return transition(state);
+				}, ProcessState.Alive);
+				old.beginEnding(EndingCause.lost);
+				auto pendingDeadCount() { return __traits(getMember, task.processQueue, "pendingDead_").length; }
+				assert(pendingDeadCount() == 1);
+				assert(!task.processQueue.deadIntentFor(task.sessionIncarnation).userEnd);
+				end();
+				assert(pendingDeadCount() == 1);
+				assertClose();
+				end();
+				assert(pendingDeadCount() == 1);
+				drainNextTicks();
+				assert(!task.turns.endRequested && heldSnapshots() == 0 && old.closes == 1 && old.sendCalls == 1);
+				old.deliverServerExit(0);
+				drainNextTicks();
+				assert(deadTransitions == 1 && !task.processQueue.deadPending);
+				break;
+			case "held End with pending continuation":
+				question("continuation owns this question");
+				task.pendingContinuation = new PendingContinuation(PendingContinuation.Kind.switchMode, "next");
+				end();
+				assertHeld();
+				result();
+				assertClose();
+				assert(old.sendCalls == 1);
+				break;
+			case "held End overtaken by exit":
+				end();
+				assertHeld();
+				old.deliverServerExit(1);
+				drainNextTicks();
+				assert(!task.turns.endRequested && !task.processQueue.deadPending && old.closes == 0);
+				assert(!jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task.end_requested);
+				app.handleUserMessage(fixture.socket, testBrowserSubmission(createdTid, "new session",
+					"00000000-0000-4000-8000-000000000252"));
+				drainNextTicks();
+				auto replacement = latestSession;
+				assert(replacement !is old && replacement.sendCalls == 1);
+				replacement.accept(0, AgentSubmissionReceipt.appServerAccepted);
+				drainNextTicks();
+				replacement.outputHandler_(TranslatedEvent(
+					`{"type":"turn/result","subtype":"success","result":"finished"}`, null));
+				drainNextTicks();
+				assert(!task.turns.endRequested && !task.processQueue.deadPending && replacement.closes == 0);
+				break;
+			default:
+				assert(0, scenario);
+			}
+			return;
+		}
 		if (senderPurpose)
 		{
 			auto app = fixture.app;
@@ -11771,7 +12201,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			assert(old.sendCalls == 2 && !task.turns.turnOpen);
 			old.outputHandler_(TranslatedEvent(`{"type":"turn/working"}`, null));
 			assert(task.turns.turnOpen);
-			app.handleCloseStdinMsg(WsMessage(tid: createdTid));
+			app.taskSessionRunner.endTask(createdTid);
 			drainNextTicks();
 			assert(task.processQueue.deadPending && old.inputClosed);
 			old.accept(1, AgentSubmissionReceipt.appServerAccepted);
@@ -11895,7 +12325,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 				assert(!task.processQueue.deadPending && task.turns.busy && !task.turns.turnOpen);
 			}
 			if (scenario == "end-reload-wire")
-				fixture.app.handleCloseStdinMsg(request);
+				fixture.app.taskSessionRunner.endTask(createdTid);
 			else
 				fixture.app.handleKillMsg(request);
 			drainNextTicks();
@@ -12097,7 +12527,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		{
 			enum first = "00000000-0000-4000-8000-000000000106";
 			enum second = "00000000-0000-4000-8000-000000000108";
-			fixture.app.handleCloseStdinMsg(request);
+			fixture.app.taskSessionRunner.endTask(createdTid);
 			drainNextTicks();
 			submit(first);
 			submit(second);
@@ -12131,7 +12561,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			if (scenario == "photo during kill")
 				fixture.app.handleKillMsg(request);
 			else
-				fixture.app.handleCloseStdinMsg(request);
+				fixture.app.taskSessionRunner.endTask(createdTid);
 			drainNextTicks();
 			auto gateIndex = fixture.converter.gates.length;
 			fixture.app.handleUserMessage(tab, testBrowserHeicSubmission(createdTid, "photo", nonce));
@@ -12209,7 +12639,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			fixture.app.handleKillMsg(request);
 		}
 		else if (scenario != "crash supersedes send" && scenario != "shutdown wake")
-			fixture.app.handleCloseStdinMsg(request);
+			fixture.app.taskSessionRunner.endTask(createdTid);
 
 		if (scenario == "manual resume first")
 			resume();
@@ -12317,7 +12747,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		{
 			assert(latestSession !is old && latestSession.sendCalls == 1);
 			assert(task.inFlightUiNonceLineage["00000000-0000-4000-8000-000000000106"] == task.history.lineage);
-			fixture.app.handleCloseStdinMsg(request);
+			fixture.app.taskSessionRunner.endTask(createdTid);
 			drainNextTicks();
 			latestSession.reject(0, "writer closed before acceptance");
 			latestSession.deliverServerExit(0);
@@ -17206,7 +17636,7 @@ unittest
 		}
 }
 
-version (unittest) private enum RejectedYieldRetry { missingTemplate, stopped, blankRejection, launchFailure, blankLaunchFailure, endDuringLaunch }
+version (unittest) private enum RejectedYieldRetry { missingTemplate, stopped, blankRejection, launchFailure, blankLaunchFailure, endDuringLaunch, holdDuringLaunch }
 
 version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRetry retry)
 {
@@ -17219,6 +17649,12 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 	mkdirRecurse(buildPath(root, "prompts"));
 	scope (exit) rmdirRecurse(root);
 	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
+	bool holdDuringLaunch = retry == RejectedYieldRetry.holdDuringLaunch;
+	if (holdDuringLaunch)
+	{
+		mkdirRecurse(buildPath(root, "gates"));
+		write(buildPath(root, "gates", "missing_outputs.md"), "{{missing_outputs}}");
+	}
 	auto configPath = buildPath(root, "task-types.yaml");
 	write(configPath, "task_types:\n  test:\n    model_class: large\n");
 	auto fixture = new GatedSubmissionFixture(":memory:");
@@ -17270,7 +17706,7 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 	app.markYieldGateNagged(child, YieldGate.outputs);
 
 	bool launchFails = retry == RejectedYieldRetry.launchFailure || retry == RejectedYieldRetry.blankLaunchFailure;
-	bool endDuringLaunch = retry == RejectedYieldRetry.endDuringLaunch;
+	bool endDuringLaunch = retry == RejectedYieldRetry.endDuringLaunch || holdDuringLaunch;
 	bool liveSession = retry == RejectedYieldRetry.missingTemplate || retry == RejectedYieldRetry.stopped;
 	enum launchError = "simulated gate reminder launch failure";
 	auto launchReason = retry == RejectedYieldRetry.blankLaunchFailure ? "" : launchError;
@@ -17293,6 +17729,11 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 		finalizeCompletedSubTask: &app.workflowTools.finalizeCompletedSubTask,
 	);
 	auto agent = new YieldGateTestAgent;
+	if (holdDuringLaunch)
+	{
+		app.agentsByName["claude"] = agent;
+		task.agentName = "claude";
+	}
 	if (liveSession)
 	{
 		configureControllableSessionHost(host, agent);
@@ -17313,7 +17754,16 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 			if (state == ProcessState.Alive)
 				onNextTick(socketManager, () {
 					app.handleCloseStdinMsg(WsMessage(tid: child));
-					agent.session.exit(0);
+					if (holdDuringLaunch)
+					{
+						assert(task.turns.endRequested && task.turns.busy);
+						assert(!task.processQueue.deadPending && !agent.session.inputClosed);
+					}
+					else
+					{
+						app.handleCloseStdinMsg(WsMessage(tid: child));
+						agent.session.exit(0);
+					}
 				});
 			return result;
 		}, ProcessState.Dead);
@@ -17340,13 +17790,27 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 
 	if (endDuringLaunch)
 	{
-		assert(task.status == TaskStatus.completed && task.resultText == "main report");
+		string report = "main report";
+		if (holdDuringLaunch)
+		{
+			assert(agent.session.submissions == 1 && task.turns.turnOpen);
+			assert(task.turns.endRequested && !task.processQueue.deadPending && !agent.session.inputClosed);
+			agent.session.result(false, "gate note");
+			assert(task.processQueue.deadPending);
+			assert(task.processQueue.deadIntentFor(task.sessionIncarnation).userEnd);
+			drainNextTicks();
+			assert(agent.session.endModes == [EndMode.finishTurn]);
+			agent.session.exit(0);
+			drainNextTicks();
+			report ~= "\n\nNote added after a pre-yield check: gate note";
+		}
+		assert(task.status == TaskStatus.completed && task.resultText == report);
 		assert(results.length == 1 && app.persistence.loadTaskDeps().length == 0);
 		auto outcomes = parseRecoveredBatchResults(results[0]);
 		assert(outcomes.length == 1 && outcomes[0].tid == child
-			&& outcomes[0].status == "success" && outcomes[0].summary == "main report");
+			&& outcomes[0].status == "success" && outcomes[0].summary == report);
 		assert(!task.history.lastEventContents().canFind("Failed to request missing outputs"));
-		assert(agent.session.submissions == 0 && fixture.session.sendCalls == 0);
+		assert(agent.session.submissions == (holdDuringLaunch ? 1 : 0) && fixture.session.sendCalls == 0);
 		assert(!task.turns.busy);
 		return;
 	}
@@ -17355,7 +17819,7 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 	string reason;
 	final switch (retry)
 	{
-		case RejectedYieldRetry.endDuringLaunch: assert(0);
+		case RejectedYieldRetry.endDuringLaunch, RejectedYieldRetry.holdDuringLaunch: assert(0);
 		case RejectedYieldRetry.missingTemplate, RejectedYieldRetry.stopped:
 			reason = "Prompt file not found: gates/missing_outputs.md";
 			break;
@@ -17420,8 +17884,11 @@ unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.launchFailure); }
 @("a blank gate reminder launch failure uses the launch diagnostic subject")
 unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.blankLaunchFailure); }
 
-@("End completes a yielded child while its gate retry launches")
+@("End now completes a yielded child while its gate retry launches")
 unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.endDuringLaunch); }
+
+@("Plain End holds through a yielded child's gate retry turn")
+unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.holdDuringLaunch); }
 
 version (unittest) private void assertLateBrowserReceiptRejected(bool exits, AgentSubmissionReceipt receipt)
 {
@@ -17445,7 +17912,7 @@ version (unittest) private void assertLateBrowserReceiptRejected(bool exits, Age
 	if (!exits)
 	{
 		// In production, End records Dead before the driver closes input.
-		app.handleCloseStdinMsg(WsMessage(tid: tid));
+		app.taskSessionRunner.endTask(tid);
 		assert(task.processQueue.deadPending);
 		fixture.session.end(EndMode.finishTurn);
 	}
@@ -19265,3 +19732,6 @@ unittest { testSubmissionThroughExit("refused successor before the turn result")
 
 @("an accepted successor supersedes an owed completion")
 unittest { testSubmissionThroughExit("accepted successor supersedes the deferred result"); }
+
+@("held End idle")
+unittest { testSubmissionThroughExit("held End idle"); }

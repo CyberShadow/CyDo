@@ -1004,10 +1004,32 @@ public:
 			session.interrupt();
 	}
 
+	/// Plain End waits for settlement. A repeated End starts closing.
+	void requestTaskEnd(int tid)
+	{
+		auto task = requireTask(tid, "End requires a live task");
+		if (writableSession(tid) is null || host_.shuttingDown() || task.turns.endRequested)
+		{
+			endTask(tid);
+			return;
+		}
+		task.turns.requestEnd();
+		host_.publishTaskSnapshot(tid);
+		if (task.turns.quiescent)
+			settleIdle(tid);
+	}
+
 	void endTask(int tid)
 	{
-		if (sessionForTask(tid) !is null)
-			requestDead(tid, userEnd: true).ignoreResult();
+		if (auto session = sessionForTask(tid))
+		{
+			auto task = requireTask(tid, "Mapped task must exist");
+			if (task.processQueue.mergePendingDeadIntent(task.sessionIncarnation,
+				TaskProcessQueue.DeadIntent(EndMode.finishTurn, true)))
+				task.exitRequested = true;
+			else if (!task.ending && !session.inputClosed)
+				requestDead(tid, userEnd: true).ignoreResult();
+		}
 	}
 
 	void killTask(int tid)
@@ -1544,7 +1566,8 @@ public:
 					current.processQueue.requeueWakesAfterTransportLoss(current.sessionIncarnation);
 				break;
 			case EndingCause.startupFailed:
-				if (!current.processQueue.cancelPendingTurn(current.sessionIncarnation))
+				if (!current.processQueue.mergePendingDeadIntent(current.sessionIncarnation,
+					TaskProcessQueue.DeadIntent(EndMode.cancelTurn)))
 					requestDead(tid, null, EndMode.cancelTurn, intentional: false).ignoreResult();
 				break;
 			case EndingCause.exited:
@@ -2107,9 +2130,13 @@ public:
 		auto session = sessionForTask(tid);
 		if (session is null)
 			return;
+		void closeSettledSession()
+		{
+			requestDead(tid, userEnd: current.turns.endRequested).ignoreResult();
+		}
 		if (owed.isNull && exitKeepsStatus(current.status))
 		{
-			requestDead(tid).ignoreResult();
+			closeSettledSession();
 			host_.publishTaskSnapshot(tid);
 			return;
 		}
@@ -2151,8 +2178,8 @@ public:
 			&& (consumerWaiting || completesOnIdle) && host_.hasPendingChildQuestion(tid))
 			host_.failPresentedChildQuestions(tid, result.failureReason);
 
-		bool canRemind = !current.lastTurnFailed && (completesOnIdle
-			|| (consumerWaiting && current.pendingContinuation is null));
+		bool canRemind = !current.lastTurnFailed && current.pendingContinuation is null
+			&& (completesOnIdle || consumerWaiting || current.turns.endRequested);
 		if (canRemind && host_.sendPendingChildAnswerReminder(tid, session))
 		{
 			host_.publishTaskSnapshot(tid);
@@ -2166,15 +2193,18 @@ public:
 				beginYieldWindow(current);
 			// Terminal cleanup can claim a mailbox delivery during settlement.
 			if (current.turns.quiescent)
-				requestDead(tid).ignoreResult();
+				closeSettledSession();
 		}
 		else if (host_.shuttingDown()) return;
 		else if (completesOnIdle)
 		{
 			// A settled child keeps its completed status after a follow-up.
 			completeIdleSubtask(current);
-			requestDead(tid).ignoreResult();
+			closeSettledSession();
 		}
+		else if (current.turns.endRequested)
+			// Unit D inserts the pre-yield gates for tasks that do not end on yield here.
+			endTask(tid);
 		else if (!owed.isNull)
 		{
 			host_.onTaskTurnCompletedAlive(tid);

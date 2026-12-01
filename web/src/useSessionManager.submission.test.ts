@@ -727,6 +727,30 @@ describe("submission acknowledgement routing", () => {
     testState.animationFrames.clear();
   });
 
+  it("updates the sidebar when a snapshot only requests End", async () => {
+    await bootstrapProject();
+    const snapshot = activeSnapshot(42);
+    await act(() => {
+      testState.connection!.onControlMessage?.(tasksList([snapshot]));
+    });
+    const before = (await renderManager()).sidebarTasks;
+    expect(before).toEqual([
+      expect.objectContaining({ tid: 42, endRequested: false }),
+    ]);
+
+    await act(() => {
+      testState.connection!.onControlMessage?.({
+        type: "task_updated",
+        task: { ...snapshot, end_requested: true },
+      });
+    });
+    const after = (await renderManager()).sidebarTasks;
+    expect(after).not.toBe(before);
+    expect(after).toEqual([
+      expect.objectContaining({ tid: 42, endRequested: true }),
+    ]);
+  });
+
   it("keeps the sidebar project scope when selecting an importable session", async () => {
     await bootstrapProject();
     await act(() => {

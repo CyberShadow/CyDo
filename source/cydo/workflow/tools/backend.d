@@ -2436,11 +2436,13 @@ private:
 		auto recipient = host_.sessionForTask is null ? null : host_.sessionForTask(tid);
 		auto terminalGeneration = requireTask(tid, "Mailbox waiter must belong to a task")
 			.mailboxTerminalGeneration;
+		auto accepts = (in MailboxEvent e) => e.kind != MailboxEvent.Kind.question
+			|| recipient is null || host_.canWrite(tid, recipient);
 		return async({
 			MailboxEvent ev;
-			do
+			while (true)
 			{
-				try ev = mailbox(tid).take().await;
+				try ev = mailbox(tid).take(accepts).await;
 				catch (Exception e) return McpResult(e.msg, true);
 				auto task = host_.getTask(tid);
 				if (task is null || task.status == TaskStatus.completed
@@ -2451,8 +2453,14 @@ private:
 					pump(tid);
 					return McpResult(sessionEnded, true);
 				}
+				if (!deliverable(tid, ev))
+					continue;
+				if (accepts(ev))
+					break;
+				// Input closed between the offer and this resumption.
+				mailbox(tid).putBack([ev]);
+				pump(tid);
 			}
-			while (!deliverable(tid, ev));
 			McpResult result;
 			final switch (ev.kind)
 			{
@@ -4543,7 +4551,7 @@ unittest
 		if (pushToWaiter)
 		{
 			bool received;
-			b.mailbox(1).take().then((MailboxEvent) { received = true; }).ignoreResult();
+			b.mailbox(1).take((in MailboxEvent e) => true).then((MailboxEvent) { received = true; }).ignoreResult();
 			b.mailbox(1).push(MailboxEvent(MailboxEvent.Kind.failed));
 			drainNextTicks();
 			assert(received && b.mailbox(1).empty);
@@ -8262,6 +8270,7 @@ unittest
 	void delegate(int) replyThenExit;
 	auto session = makeCodexSubmissionSessionForTest(1, replyThenExit);
 	b.host_.sessionForTask = (int tid) => tid == 1 ? session : null;
+	b.host_.canWrite = (int tid, AgentSession target) => tid == 1 && target is session;
 	b.host_.wakeSession = (int tid, TaskWakeWrite write) =>
 		resolve().then(() => write(b.host_.sessionForTask(tid)));
 	auto qid = presentReminderTestQuestion(b, "2", "question before mode switch");
@@ -9036,4 +9045,161 @@ unittest
 	assert(f.acceptedPreparedTids.length == 0 && f.recoveryDiagnosticBodies.length == 0);
 	assert(f.tasks[1].turns.quiescent && b.batchRegistry_.exists(batch));
 	assert(b.mailbox(1).events == [MailboxEvent(MailboxEvent.Kind.batch, batch.batchId)]);
+}
+
+version (unittest) private void testMailboxInputClosed(bool queued, bool batch, bool closeAfterOffer = false)
+{
+	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
+	auto f = new BatchInvariantFixture;
+	foreach (tid; [1, 2, 3])
+	{
+		if (tid == 3)
+		{
+			f.tasks[tid] = TaskData(tid, "local", f.tasks[1].projectPath);
+			f.tasks[tid].status = TaskStatus.active;
+		}
+		f.tasks[tid].turns.observeTurn();
+	}
+	auto b = f.makeBackend();
+	void delegate(int) replyThenExit;
+	auto session = makeCodexSubmissionSessionForTest(2, replyThenExit);
+	bool writable = true;
+	b.host_.sessionForTask = (int tid) => tid == 2 ? session : null;
+	b.host_.canWrite = (int tid, AgentSession target) => tid == 2 && target is session && writable;
+	McpResult[] ownResults, incomingResults;
+
+	if (batch)
+		b.registerBatchAndAwait("2", [LaunchedTask(3)])
+			.then((McpResult item) { ownResults ~= item; }).ignoreResult();
+	else if (!queued)
+		b.handleAsk("2", new RecordingEnricher, "outgoing question", 3)
+			.then((McpResult item) { ownResults ~= item; }).ignoreResult();
+	drainNextTicks();
+	assert(b.mailbox(2).hasWaiter == !queued);
+
+	writable = closeAfterOffer;
+	b.handleAsk("1", new RecordingEnricher, "incoming question", 2)
+		.then((McpResult item) { incomingResults ~= item; }).ignoreResult();
+	writable = false;
+	drainNextTicks();
+	assert(ownResults.length == 0 && incomingResults.length == 0,
+		"A question reached the old waiter after its session stopped accepting input");
+	assert(b.mailbox(2).events.length == 1);
+	auto incoming = b.mailbox(2).events[0];
+	assert(incoming.kind == MailboxEvent.Kind.question && !b.questions_[incoming.qid].presented);
+
+	if (batch)
+	{
+		f.tasks[3].resultText = "batch payload";
+		f.tasks[3].status = TaskStatus.completed;
+		assert(b.recordChildTerminal(3));
+	}
+	else if (queued)
+	{
+		auto qid = f.persistence.insertQuestion(2, 3, "outgoing question");
+		f.persistence.answerQuestion(qid, "own answer");
+		b.questions_[qid] = QuestionRecord(qid, 2, 3, "outgoing question", "own answer",
+			QuestionState.answered);
+		b.mailbox(2).push(MailboxEvent(MailboxEvent.Kind.answer, qid: qid));
+		b.awaitEvent(2).then((McpResult item) { ownResults ~= item; }).ignoreResult();
+	}
+	else
+	{
+		McpResult outgoing;
+		b.awaitEvent(3).then((McpResult item) { outgoing = item; }).ignoreResult();
+		drainNextTicks();
+		auto qid = outgoing.text.jsonParse!QuestionResult.qid;
+		b.onToolCallDelivered("3", outgoing);
+		b.handleAnswer("3", new RecordingEnricher, qid, "own answer").ignoreResult();
+	}
+	drainNextTicks();
+	assert(ownResults.length == 1 && !ownResults[0].isError);
+	if (batch)
+		assert(ownResults[0].text.canFind("batch payload"));
+	else
+	{
+		auto answer = ownResults[0].text.jsonParse!AnswerResult;
+		assert(answer.status == "answered" && answer.message == "own answer");
+	}
+	assert(b.mailbox(2).events == [incoming] && !b.questions_[incoming.qid].presented);
+
+	f.tasks[2].status = TaskStatus.completed;
+	b.onTaskTerminal(2);
+	drainNextTicks();
+	assert(incomingResults.length == 1 && incomingResults[0].isError);
+	assert(incomingResults[0].text.canFind("Session ended while waiting for Ask response"));
+}
+
+@("After EOF an Ask waiter receives its answer and leaves incoming questions queued")
+unittest { testMailboxInputClosed(false, false); }
+
+@("After EOF a Task waiter receives its batch and leaves incoming questions queued")
+unittest { testMailboxInputClosed(false, true); }
+
+@("After EOF a waiter skips a queued question to receive its queued answer")
+unittest { testMailboxInputClosed(true, false); }
+
+@("A question queued after EOF is delivered to the next session")
+unittest
+{
+	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
+	auto f = new BatchInvariantFixture;
+	auto b = f.makeBackend();
+	void delegate(int) oldExit, newExit;
+	auto old = makeCodexSubmissionSessionForTest(2, oldExit);
+	auto replacement = makeCodexSubmissionSessionForTest(2, newExit);
+	AgentSession mapped = old;
+	b.host_.sessionForTask = (int tid) => tid == 2 ? mapped : null;
+	b.host_.canWrite = (int tid, AgentSession target) => tid == 2 && target is replacement;
+	f.tasks[2].turns.observeTurn();
+	McpResult[] oldResults;
+	b.awaitEvent(2).then((McpResult item) { oldResults ~= item; }).ignoreResult();
+	b.handleAsk("1", new RecordingEnricher, "question for the replacement", 2).ignoreResult();
+	drainNextTicks();
+	assert(oldResults.length == 0 && f.sendCalls == 0 && b.mailbox(2).events.length == 1);
+	auto incoming = b.mailbox(2).events[0];
+	assert(!b.questions_[incoming.qid].presented);
+
+	mapped = replacement;
+	b.host_.wakeSession = (int tid, TaskWakeWrite send) => resolve().then(() => send(mapped));
+	b.mailbox(2).release(new Exception("old session exited"));
+	f.tasks[2].turns.detach();
+	assert(b.pump(2));
+	drainNextTicks();
+	assert(f.sentTids == [2] && f.sentBodies[0].canFind("question for the replacement"));
+	assert(b.questions_[incoming.qid].presented && b.mailbox(2).empty);
+}
+
+@("Verifier EOF between mailbox offer and waiter resumption")
+unittest { testMailboxInputClosed(false, false, true); }
+
+@("EOF between offer and Task waiter resumption preserves the batch result")
+unittest { testMailboxInputClosed(false, true, true); }
+
+@("A question offered before EOF is repumped to the replacement session")
+unittest
+{
+	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
+	auto f = new BatchInvariantFixture;
+	auto b = f.makeBackend();
+	void delegate(int) oldExit, newExit;
+	auto old = makeCodexSubmissionSessionForTest(2, oldExit);
+	auto replacement = makeCodexSubmissionSessionForTest(2, newExit);
+	AgentSession mapped = old;
+	b.host_.sessionForTask = (int tid) => tid == 2 ? mapped : null;
+	b.host_.canWrite = (int tid, AgentSession target) => tid == 2 && target is mapped;
+	f.tasks[2].turns.observeTurn();
+	McpResult[] oldResults;
+	b.awaitEvent(2).then((McpResult item) { oldResults ~= item; }).ignoreResult();
+	b.handleAsk("1", new RecordingEnricher, "question for the replacement", 2).ignoreResult();
+	assert(!b.mailbox(2).hasWaiter && b.mailbox(2).empty);
+	auto qid = b.questions_.keys[0];
+
+	mapped = replacement;
+	b.host_.wakeSession = (int tid, TaskWakeWrite send) => resolve().then(() => send(mapped));
+	f.tasks[2].turns.detach();
+	drainNextTicks();
+	assert(oldResults.length == 0);
+	assert(f.sentTids == [2] && f.sentBodies[0].canFind("question for the replacement"));
+	assert(b.questions_[qid].presented && b.mailbox(2).empty);
 }

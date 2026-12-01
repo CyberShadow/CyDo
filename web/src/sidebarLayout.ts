@@ -10,6 +10,7 @@ export interface SidebarTask {
   resumable: boolean;
   isProcessing: boolean;
   ending?: boolean;
+  endRequested?: boolean;
   title?: string;
   parentTid?: number;
   childCount: number;

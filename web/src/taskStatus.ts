@@ -2,10 +2,12 @@ export function computeStatusClass(t: {
   isProcessing: boolean;
   alive: boolean;
   ending?: boolean;
+  endRequested?: boolean;
   resumable: boolean;
   status?: string;
   hasMessages?: boolean;
 }): string {
+  if (t.alive && t.endRequested) return "ending";
   if (t.isProcessing) return t.status === "waiting" ? "waiting" : "processing";
   if (t.alive && t.ending) return "ending";
   // Between turns but not idle: its background work or sub-tasks will

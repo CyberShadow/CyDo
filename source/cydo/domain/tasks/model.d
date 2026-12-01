@@ -733,13 +733,15 @@ final class TaskProcessQueue
 	}
 
 	/// Upgrade the existing barrier without superseding wakes queued behind it.
-	bool cancelPendingTurn(ulong incarnation)
+	bool mergePendingDeadIntent(ulong incarnation, DeadIntent intent)
 	{
 		foreach (request; pendingDead_.byKey)
 		{
 			if (request.incarnation != incarnation)
 				continue;
-			request.intent.mode = EndMode.cancelTurn;
+			if (intent.mode == EndMode.cancelTurn)
+				request.intent.mode = EndMode.cancelTurn;
+			request.intent.userEnd |= intent.userEnd;
 			return true;
 		}
 		return false;
@@ -1161,6 +1163,7 @@ struct TurnLedger
 	private bool turnOpen_;
 	private TurnPurpose turnPurpose_;
 	private bool yielded_;
+	private bool endRequested_;
 	// Owed idle effects are replaced by the next result or dropped on detach.
 	private Nullable!TurnResult owed_;
 	private bool[string] remindedBackgroundWork_;
@@ -1176,6 +1179,14 @@ struct TurnLedger
 	}
 
 	@property bool yielded() const { return yielded_; }
+
+	@property bool endRequested() const { return endRequested_; }
+
+	void requestEnd()
+	{
+		assert(!endRequested_);
+		endRequested_ = true;
+	}
 
 	TurnClaim claim(TurnPurpose purpose)
 	{
@@ -1245,6 +1256,7 @@ struct TurnLedger
 		turnOpen_ = false;
 		owed_.nullify();
 		remindedBackgroundWork_ = null;
+		endRequested_ = false;
 		return wasOpen;
 	}
 
@@ -2226,6 +2238,7 @@ struct TaskListEntry
 	bool resumable;
 	bool isProcessing;
 	bool ending;
+	bool end_requested;
 	bool canKill;
 	string killScope;
 	bool needsAttention;
@@ -3066,4 +3079,20 @@ unittest
 	assert(history.lastEventTs() == 0);
 	history.appendLive(Data(`{"tid":7,"ts":0}`), null);
 	assertThrown!AssertError(history.lastEventTs());
+}
+
+@("An End request is per session and independent of yield")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	TurnLedger ledger;
+	assert(!ledger.endRequested);
+	ledger.yield();
+	assert(!ledger.endRequested);
+	ledger.requestEnd();
+	assert(ledger.endRequested && ledger.yielded);
+	assertThrown!AssertError(ledger.requestEnd());
+	ledger.detach();
+	assert(!ledger.endRequested && ledger.yielded);
 }

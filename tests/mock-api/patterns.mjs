@@ -937,7 +937,17 @@ export function matchPattern(userText) {
 
   // "run command <cmd>"
   match = userText.match(/run command (.+)/i);
-  if (match) return { type: "shell", command: match[1].trim() };
+  if (match) {
+    const command = match[1].trim();
+    // Keep polling Codex's exec session until the End hold test releases it.
+    if (
+      /^until test -f '[^']+\/end-hold-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}'; do sleep 0\.1; done && echo end-hold-done$/.test(
+        command,
+      )
+    )
+      return { type: "shell", command, waitForExit: true };
+    return { type: "shell", command };
+  }
 
   // "edit file <path> replace <old> with <new>"
   match = userText.match(/edit file (\S+) replace (.+?) with (.+)/i);

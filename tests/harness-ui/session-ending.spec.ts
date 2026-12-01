@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { TaskMessage } from "../../web/src/protocol";
 import {
   activeStatusBand,
@@ -39,72 +41,76 @@ function resumeCopilotChildren(stopped: number[]) {
   }
 }
 
-// Codex excluded: Codex closeStdin completed synchronously, so the
-// transient Ending state could not be observed (26ce19f2).
-test("End button shows ending state then session exits", { tag: "@no-codex" }, async ({
+test("End during a running turn lets it finish", async ({
   page,
   agentType,
+  backend,
 }) => {
-  // Codex's closeStdin() fires the exit callback synchronously, so the "Ending..."
-  // state is only visible for < 1 ms — too brief for Playwright's polling to detect.
-  // The codex synchronous-exit behaviour is a separate issue; skip here.
-
-  await enterSession(page);
-
-  // Run a short sleep command so the agent stays busy when End is pressed,
-  // then exits naturally once the subprocess completes (~ 5 s after End click).
-  // Claude does not cancel a running subprocess on stdin close; it waits for
-  // completion, after which it reads EOF and exits.
-  await sendMessage(page, "run command sleep 5");
-
-  // Wait for the agent to start processing (tool call visible)
-  await expect(page.locator(".tool-call")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
-
-  // Click the End button
-  await page.locator(".btn-banner-end").click();
-
-  // The End button should disappear (or be hidden)
-  await expect(page.locator(".btn-banner-end")).not.toBeVisible();
-
-  const ending = activeStatusBand(page).and(
-    page.locator('[data-status="ending"]'),
-  );
-  const stop = page.locator(".btn-banner-stop");
+  const releasePath = join(backend.wsDir, `end-hold-${randomUUID()}`);
+  const timeout = responseTimeout(agentType);
+  const end = page.locator(".btn-banner-end");
+  const held = page.locator(".task-bar-end-requested");
   const archive = page.locator(".btn-banner-archive");
+  await enterSession(page);
+  try {
+    await sendMessage(
+      page,
+      `run command until test -f '${releasePath}'; do sleep 0.1; done && echo end-hold-done`,
+    );
+    await expect(page.locator(".tool-call").first()).toBeVisible({ timeout });
 
-  // Claude must expose the ending state before completion.
-  const deadline = Date.now() + 5_000;
-  let sawEnding = false;
-  let sawArchive = false;
-  while (Date.now() < deadline) {
-    sawEnding ||= await ending.isVisible();
-    sawArchive ||= await archive.isVisible();
-    if (sawEnding || sawArchive) break;
-    await page.waitForTimeout(25);
+    await end.click();
+    await expect(held).toHaveText("Ending when it finishes…");
+    await expect(end).toHaveText("End now");
+    await expect(activeStatusBand(page)).not.toHaveAttribute("data-status", "ending");
+    await expect(archive).not.toBeVisible();
+    await expect(page.locator(".sidebar-item.active .task-type-icon.ending")).toBeVisible();
+
+    const archiveObservation = await page.evaluateHandle(() => {
+      const observation: { firstVisible: { toolOutput: boolean; reply: boolean } | null } =
+        { firstVisible: null };
+      let toolOutput = false;
+      let reply = false;
+      const observer = new MutationObserver(() => {
+        toolOutput ||= Array.from(document.querySelectorAll(".tool-result"))
+          .some((node) => node.textContent?.includes("end-hold-done"));
+        reply ||= Array.from(document.querySelectorAll('[data-testid="assistant-text"]'))
+          .some((node) => node.textContent?.trim() === "Done.");
+
+        const archive = document.querySelector<HTMLElement>(".btn-banner-archive");
+        const rect = archive?.getBoundingClientRect();
+        if (!archive || !rect?.width || !rect.height ||
+            getComputedStyle(archive).visibility === "hidden") return;
+
+        observation.firstVisible = { toolOutput, reply };
+        observer.disconnect();
+      });
+      observer.observe(document.body, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        characterData: true,
+      });
+      return observation;
+    });
+
+    writeFileSync(releasePath, "");
+    await page.waitForFunction(
+      (observation) => observation.firstVisible !== null,
+      archiveObservation,
+      { timeout },
+    );
+    expect(await archiveObservation.evaluate((observation) => observation.firstVisible))
+      .toEqual({ toolOutput: true, reply: true });
+    await expect(archive).toBeVisible();
+    await expect(page.locator(".tool-result", { hasText: "end-hold-done" })).toBeVisible({ timeout });
+    await expect(assistantText(page, /^Done\.$/)).toBeVisible({ timeout });
+    await expect(activeStatusBand(page)).toHaveAttribute("data-status", "idle");
+    await expect(held).not.toBeVisible();
+    await expect(page.locator(".sidebar-item.active .task-type-icon.failed")).not.toBeVisible();
+  } finally {
+    rmSync(releasePath, { force: true });
   }
-  expect(sawEnding || (agentType !== "claude" && sawArchive)).toBe(true);
-
-  if (agentType === "claude") {
-    await expect(async () => {
-      expect(await ending.isVisible()).toBe(true);
-      expect(await stop.isVisible()).toBe(true);
-    }).toPass();
-  }
-
-  // The textarea should still be enabled (user can keep typing drafts)
-  const textarea = page.locator(".input-textarea").first();
-  await expect(textarea).toBeEnabled();
-
-  // But the Send button should be disabled
-  await expect(page.locator(".btn-send").first()).toBeDisabled();
-
-  // Eventually the session should exit and show the Archive button
-  await expect(page.locator(".btn-banner-archive")).toBeVisible();
-
-  // The status band returns to idle once the task ends.
-  await expect(activeStatusBand(page)).toHaveAttribute("data-status", "idle");
 });
 
 // Copilot excluded: Copilot did not support the background-command fixture
@@ -179,6 +185,7 @@ test("Kill stays enabled while Copilot is ending", { tag: "@copilot-only" }, asy
     stopCopilotChildren(backend.pid, stopped);
     expect(stopped.length).toBeGreaterThan(0);
     await page.locator(".btn-banner-end").click();
+    await page.getByRole("button", { name: "End now", exact: true }).click();
     await expect(activeStatusBand(page)).toHaveAttribute("data-status", "ending");
     await expect(page.locator(".btn-banner-end")).not.toBeVisible();
     const kill = page.locator(".btn-banner-stop");
@@ -216,6 +223,7 @@ test("Kill ends a session that is slow to exit", { tag: "@claude-only" }, async 
   });
 
   await page.getByRole("button", { name: "End", exact: true }).click();
+  await page.getByRole("button", { name: "End now", exact: true }).click();
   const band = activeStatusBand(page);
   const kill = page.getByRole("button", { name: "Kill", exact: true });
   const archive = page.getByRole("button", { name: "Archive", exact: true });

@@ -41,6 +41,7 @@ interface Props {
   connectionStatus: ConnectionStatus;
   tasksLoading: boolean;
   ending?: boolean;
+  endRequested?: boolean;
   alive?: boolean;
   canKill?: boolean;
   killScope?: string;
@@ -93,6 +94,7 @@ export function SystemBanner({
   connectionStatus,
   tasksLoading,
   ending,
+  endRequested,
   alive,
   canKill,
   killScope,
@@ -308,13 +310,22 @@ export function SystemBanner({
         <span class="task-bar-exported">Exported</span>
       ) : (
         <>
+          {alive && endRequested && !ending && (
+            <span class="task-bar-end-requested" role="status">
+              Ending when it finishes…
+            </span>
+          )}
           {alive && !ending && (
             <button
               class="btn-banner-end"
               onClick={onCloseStdin}
-              title="End session gracefully (Ctrl+Shift+E)"
+              title={
+                endRequested
+                  ? "End the session now, without waiting (Ctrl+Shift+E)"
+                  : "End session gracefully (Ctrl+Shift+E)"
+              }
             >
-              End
+              {endRequested ? "End now" : "End"}
             </button>
           )}
           {canResumeTask({ alive: alive === true, resumable }) && onResume && (

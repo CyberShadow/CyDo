@@ -269,6 +269,7 @@ export interface TaskListEntry {
   resumable: boolean;
   isProcessing: boolean;
   ending?: boolean;
+  end_requested?: boolean;
   canKill?: boolean;
   killScope?: string | null;
   needsAttention?: boolean;

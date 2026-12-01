@@ -624,6 +624,7 @@ function SessionViewInner({
         tasksLoading={tasksLoading}
         cost={task.totalCost}
         ending={task.ending}
+        endRequested={task.endRequested}
         alive={task.alive}
         canKill={task.canKill}
         killScope={task.killScope}

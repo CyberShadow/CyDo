@@ -369,6 +369,7 @@ export interface TaskState {
   turnWorking: boolean;
   isProcessing: boolean;
   ending: boolean;
+  endRequested: boolean;
   canKill: boolean;
   killScope?: string;
   needsAttention: boolean;
@@ -498,6 +499,7 @@ export function makeTaskState(
     turnWorking: false,
     isProcessing,
     ending,
+    endRequested: false,
     canKill,
     killScope,
     needsAttention,

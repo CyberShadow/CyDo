@@ -382,3 +382,19 @@ it("inserts an unconfirmed user message once and acknowledges it by nonce", () =
     { nonce: "nonce-1", ackState: 2 },
   ]);
 });
+
+it("maps and clears a held End in task snapshots", () => {
+  const snapshot = { ...entry, end_requested: true };
+  const initiallyHeld = taskStateFromEntry(snapshot, undefined, undefined);
+  expect(initiallyHeld.endRequested).toBe(true);
+  expect(taskStateFromEntry(entry, undefined, undefined).endRequested).toBe(
+    false,
+  );
+
+  const existing = makeTaskState(tid);
+  const updated = taskStateFromEntry(snapshot, existing, existing.uuid);
+  expect(updated.endRequested).toBe(true);
+  expect(taskStateFromEntry(entry, updated, updated.uuid).endRequested).toBe(
+    false,
+  );
+});

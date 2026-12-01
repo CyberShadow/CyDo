@@ -97,6 +97,17 @@ describe("computeStatusClass", () => {
   it("shows a live task between turns that waits for background work or sub-tasks as waiting", () => {
     expect(computeStatusClass({ ...live, status: "waiting" })).toBe("waiting");
   });
+  it("prioritizes a live held End over processing", () => {
+    const held = {
+      ...live,
+      status: "active",
+      endRequested: true,
+      isProcessing: true,
+    };
+    expect(computeStatusClass(held)).toBe("ending");
+    expect(computeStatusClass({ ...held, alive: false })).not.toBe("ending");
+  });
+
   it("shows a live idle task with closed stdin as ending even when its status is waiting", () => {
     const ending = { ...live, status: "waiting", ending: true };
     expect(computeStatusClass(ending)).toBe("ending");
@@ -843,6 +854,25 @@ describe("Sidebar loading marker markup", () => {
 
   beforeEach(() => {
     container = roots.create();
+  });
+
+  it("renders the ending dot while a task is processing with End held", () => {
+    mount(
+      [
+        task(1, {
+          alive: true,
+          status: "active",
+          isProcessing: true,
+          endRequested: true,
+        }),
+      ],
+      false,
+    );
+    expect(
+      container.querySelector(
+        ".sidebar-item[data-tid='1'] .task-type-icon.ending",
+      ),
+    ).not.toBeNull();
   });
 
   it("renders an expected child marker as a noninteractive tree row", () => {
