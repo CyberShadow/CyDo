@@ -1161,7 +1161,12 @@ function InlineLink({ node }: { node: FileLinkNode }) {
         )
       : null;
   return (
-    <span class="local-file-link" data-markdown={fallbackMarkdown}>
+    <span
+      class={
+        insideAnchor ? "local-file-link" : "local-file-link file-reference-chip"
+      }
+      data-markdown={fallbackMarkdown}
+    >
       {insideAnchor ? (
         <span {...globalAttrs} class="local-file-link-label" title={title}>
           {label}

@@ -23,7 +23,7 @@ test(
     await enterSession(page);
     await sendMessage(
       page,
-      `reply with "- ![shot](${screenshotPath})\n- See [notes](linked.md) for details."`,
+      `reply with "- ![shot](${screenshotPath})\n- See [notes](linked.md) for details.\n- [\`File\` *label* **bold**](linked.md)"`,
     );
 
     const reply = assistantText(page, "notes");
@@ -39,21 +39,36 @@ test(
     await expect(image).toHaveAttribute("src", /^data:image\/png;base64,/);
     await expect(image).toHaveJSProperty("naturalWidth", 1);
 
+    const richLabel = reply.getByRole("link", { name: "File label bold" });
+    const pathStyle = await richLabel.evaluate((label) => {
+      const style = getComputedStyle(label);
+      return { color: style.color, family: style.fontFamily };
+    });
+    for (const tag of ["code", "em", "strong"]) {
+      const text = richLabel.locator(tag);
+      await expect(text).toHaveCSS("font-size", "13px");
+      await expect(text).toHaveCSS("font-weight", "400");
+      await expect(text).toHaveCSS("font-family", pathStyle.family);
+      await expect(text).toHaveCSS("color", pathStyle.color);
+    }
+
     const notes = reply.getByRole("listitem").filter({
       has: page.getByText("notes", { exact: true }),
     });
     const notesPanel = notes.locator(".local-file-expansion");
-    const expandNotes = notes.getByRole("button", {
+    const notesChip = notes.locator(".file-reference-chip");
+    const expandNotes = notesChip.getByRole("button", {
       name: `Expand ${notesPath}`,
       exact: true,
     });
     await expect(expandNotes).toHaveAttribute("aria-expanded", "false");
     await expect(notesPanel).toHaveCount(0);
-    const label = notes.getByRole("link", { name: "notes", exact: true });
+    const label = notesChip.getByRole("link", { name: "notes", exact: true });
     await label.scrollIntoViewIfNeeded();
+    const chipBox = (await notesChip.boundingBox())!;
     const labelBox = (await label.boundingBox())!;
     const midline = labelBox.y + labelBox.height / 2;
-    await page.mouse.move(labelBox.x - 5, midline);
+    await page.mouse.move(chipBox.x - 5, midline);
     await page.mouse.down();
     await page.mouse.move(labelBox.x + labelBox.width - 1, midline, {
       steps: 12,
@@ -68,7 +83,7 @@ test(
     const firstHeading = { name: "First heading", level: 1, exact: true };
     await expect(notesPanel.getByRole("heading", firstHeading)).toBeVisible();
 
-    await notes
+    await notesChip
       .getByRole("button", {
         name: `Open ${notesPath} in the file viewer`,
         exact: true,
@@ -84,7 +99,7 @@ test(
 
     writeFileSync(notesPath, "# Second heading\n");
     await viewer.getByRole("button", { name: "Close", exact: true }).click();
-    await notes
+    await notesChip
       .getByRole("button", { name: `Collapse ${notesPath}`, exact: true })
       .click();
     await expect(notesPanel).toHaveCount(0);

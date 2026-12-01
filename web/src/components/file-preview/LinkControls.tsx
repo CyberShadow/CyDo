@@ -14,8 +14,8 @@ export function LinkControls({
 }) {
   return (
     <span class="local-file-link-controls" data-markdown="">
-      <ExpandToggle label={label} expanded={expanded} toggle={toggle} />
       {children}
+      <ExpandToggle label={label} expanded={expanded} toggle={toggle} />
     </span>
   );
 }

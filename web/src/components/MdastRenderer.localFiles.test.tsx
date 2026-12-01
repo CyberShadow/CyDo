@@ -227,6 +227,22 @@ describe("Markdown local file layout", () => {
     fetchMock.mockImplementation(() => new Promise(() => {}));
   });
 
+  it("renders a Markdown file link as a chip with the toggle after the viewer action", async () => {
+    const root = await mount("See [notes](notes.md).");
+    const chip = root.querySelector(".file-reference-chip")!;
+    expect(
+      chip.querySelector(":scope > a.local-file-link-label")?.textContent,
+    ).toBe("notes");
+    const actions = chip.lastElementChild!;
+    const [viewer, toggle] = actions.children;
+    expect(viewer?.getAttribute("aria-label")).toBe(
+      "Open /w/notes.md in the file viewer",
+    );
+    expect(toggle?.getAttribute("aria-label")).toBe("Expand /w/notes.md");
+    expect(toggle?.classList.contains("msg-action-btn")).toBe(true);
+    expect(actions.lastElementChild).toBe(toggle);
+  });
+
   it("places local embed controls after an enclosing web link", async () => {
     const root = await mount(
       "[**![shot](/w/shot.png)**](https://example.org/).",

@@ -19,12 +19,17 @@ test(
 
     await enterSession(page);
     const description = "initial workspace snapshot";
-    await sendMessage(page, `reply with "[${description}](x-git-object:${hash})"`);
+    const authored = "initial `workspace` snapshot";
+    await sendMessage(page, `reply with "[${authored}](x-git-object:${hash})"`);
 
     const reply = assistantText(page, description);
     const reference = reply.locator(".git-commit-chip");
     const chip = reference.locator(".task-link-title");
     await expect(chip).toBeVisible();
+    await expect(chip.locator("code", { hasText: "workspace" })).toHaveCSS(
+      "font-size",
+      "13px",
+    );
     await expect(chip).toHaveText(`${abbrev} ${description}`);
     await expect(reference).toHaveAttribute("title", `${hash} · init\n${description}`);
 

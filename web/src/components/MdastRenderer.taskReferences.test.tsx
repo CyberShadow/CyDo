@@ -162,7 +162,7 @@ it("keeps file controls on the file link in a mixed paragraph", async () => {
     Array.from(root.querySelectorAll(fileControls), (button) =>
       button.getAttribute("aria-label"),
     ),
-  ).toEqual(["Expand /w/a.md", "Open /w/a.md in the file viewer"]);
+  ).toEqual(["Open /w/a.md in the file viewer", "Expand /w/a.md"]);
   expect(
     root.querySelector(".markdown-task-reference")?.querySelector(fileControls),
   ).toBeNull();
