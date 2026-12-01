@@ -10,6 +10,7 @@ import {
   highlightClass,
   type Highlight,
   highlightedSourceRows,
+  provisionalTokens,
   tokenize,
   useHighlight,
   renderHighlightedSource,
@@ -36,55 +37,94 @@ function isInlineCode({ highlightSource: { language } }: InlinePiece): boolean {
   );
 }
 
+function highlightKey({ language, text }: SourceNode): string {
+  return JSON.stringify([language, text]);
+}
+
 function useInlineHighlights(
   blocks: RenderBlock[],
   externallyManagedRoot: SourceNode | undefined,
 ) {
   const gate = useContext(HighlightGateContext);
-  const sources = useMemo(
-    () => [
-      ...new Set(
-        blocks.flatMap((block) =>
-          block.kind === "inline"
-            ? block.pieces.flatMap(({ highlightSource }) =>
-                highlightSource === externallyManagedRoot
-                  ? []
-                  : [highlightSource],
-              )
-            : [],
-        ),
-      ),
-    ],
-    [blocks, externallyManagedRoot],
-  );
+  const { sources, keys } = useMemo(() => {
+    const sources = new Map<string, SourceNode>();
+    const keys = new Map<SourceNode, string>();
+    for (const block of blocks) {
+      if (block.kind !== "inline") continue;
+      for (const { highlightSource } of block.pieces) {
+        if (
+          highlightSource === externallyManagedRoot ||
+          keys.has(highlightSource)
+        )
+          continue;
+        const key = highlightKey(highlightSource);
+        keys.set(highlightSource, key);
+        sources.set(key, highlightSource);
+      }
+    }
+    return { sources, keys };
+  }, [blocks, externallyManagedRoot]);
   const theme = useCurrentTheme() === "light" ? "github-light" : "github-dark";
+  type Entry = { source: SourceNode; rows: ThemedToken[][] | null };
   const [highlighted, setHighlighted] = useState<{
-    sources: SourceNode[];
+    sources: typeof sources;
     theme: typeof theme;
-    tokens: ReadonlyMap<SourceNode, ThemedToken[] | null>;
-  } | null>(null);
-
-  const matches =
-    highlighted?.sources === sources && highlighted.theme === theme;
+    entries: Map<string, Entry>;
+  }>();
+  const previous =
+    highlighted?.theme === theme ? highlighted.entries : undefined;
+  const matches = highlighted?.sources === sources && previous !== undefined;
 
   useEffect(() => {
-    if (!gate || sources.length === 0 || matches) return;
+    if (!gate || matches) return;
     let active = true;
     void Promise.all(
-      sources.map(async (source) => {
-        const tokens = await tokenize(source.text, source.language, theme);
-        if (tokens !== null) highlightedSourceRows(source.text, tokens);
-        return [source, tokens?.flat() ?? null] as const;
+      Array.from(sources, async ([key, source]) => {
+        const exact = previous?.get(key);
+        if (exact) return [key, exact] as const;
+        const rows = await tokenize(source.text, source.language, theme);
+        if (rows !== null) highlightedSourceRows(source.text, rows);
+        return [key, { source, rows }] as const;
       }),
     ).then((entries) => {
-      if (active) setHighlighted({ sources, theme, tokens: new Map(entries) });
+      if (active) setHighlighted({ sources, theme, entries: new Map(entries) });
     });
     return () => {
       active = false;
     };
-  }, [sources, theme, gate, matches]);
+  }, [sources, theme, gate, matches, previous]);
 
-  return matches ? highlighted.tokens : null;
+  return useMemo(() => {
+    const result = new Map<
+      string,
+      { tokens: ThemedToken[] | null; pending: boolean }
+    >();
+    for (const [key, source] of sources) {
+      const exact = previous?.get(key);
+      if (exact) {
+        result.set(key, { tokens: exact.rows?.flat() ?? null, pending: false });
+        continue;
+      }
+      let prefix: Entry | undefined;
+      for (const candidate of previous?.values() ?? []) {
+        const { language, text } = candidate.source;
+        if (
+          candidate.rows &&
+          language === source.language &&
+          text.length > (prefix?.source.text.length ?? 0) &&
+          source.text.startsWith(text)
+        )
+          prefix = candidate;
+      }
+      // The inline renderer fills gaps in the source without projecting plain tokens.
+      const rows =
+        prefix?.rows && provisionalTokens(source.text, prefix.rows, false);
+      result.set(key, { tokens: rows ? rows.flat() : null, pending: true });
+    }
+    return new Map(
+      Array.from(keys, ([source, key]) => [source, result.get(key)!]),
+    );
+  }, [sources, keys, previous]);
 }
 
 function renderInlineTokens(piece: InlinePiece, tokens: ThemedToken[]) {
@@ -322,7 +362,10 @@ export function SourceNodeView({
   function isPending(piece: InlinePiece): boolean {
     if (externalRootHighlight && piece.highlightSource === root)
       return externalRootHighlight.pending;
-    return inlineHighlights === null && isInlineCode(piece);
+    return (
+      inlineHighlights.get(piece.highlightSource)!.pending &&
+      isInlineCode(piece)
+    );
   }
 
   return (
@@ -347,7 +390,7 @@ export function SourceNodeView({
                   tokens={
                     externalRootHighlight && piece.highlightSource === root
                       ? rootTokens
-                      : inlineHighlights?.get(piece.highlightSource)
+                      : inlineHighlights.get(piece.highlightSource)!.tokens
                   }
                   dim={!allPending && isPending(piece)}
                 />

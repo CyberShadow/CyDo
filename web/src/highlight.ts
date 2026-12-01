@@ -112,9 +112,10 @@ export function useHighlight(
   };
 }
 
-function provisionalTokens(
+export function provisionalTokens(
   code: string,
   previous: ThemedToken[][],
+  includePlain = true,
 ): ThemedToken[][] | null {
   let canReuse = true;
   let reusedRows = 0;
@@ -133,6 +134,7 @@ function provisionalTokens(
       if (previousText && text.startsWith(previousText)) {
         canReuse = false;
         reusedRows++;
+        if (!includePlain) return row;
         return [
           ...row,
           {
@@ -143,7 +145,7 @@ function provisionalTokens(
       }
     }
     canReuse = false;
-    return [{ content: text, offset: rowOffset }];
+    return includePlain ? [{ content: text, offset: rowOffset }] : [];
   });
   return reusedRows > 0 ? tokens : null;
 }
