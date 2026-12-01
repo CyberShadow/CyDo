@@ -165,7 +165,7 @@ struct ClaudeQueueClassification
 /// 1-based line number. Rows on `inactiveLines` (rewound branches) are
 /// ignored.
 ClaudeQueueClassification classifyClaudeQueueRecords(string content,
-	const bool[int] inactiveLines)
+	const bool[int] inactiveLines, string path = null)
 {
 	string[] rows;
 	foreach (line; content.jsonlRows)
@@ -194,10 +194,10 @@ ClaudeQueueClassification classifyClaudeQueueRecords(string content,
 /// Queue bookkeeping for messages whose recorded outcomes will be removed.
 /// Classify the raw file because queue operations record the process's
 /// in-memory queue in chronological order, independently of the tree.
-bool[int] claudeQueueRecordsDependentOn(string content, scope bool delegate(int line) dropped)
+bool[int] claudeQueueRecordsDependentOn(string content, scope bool delegate(int line) dropped, string path = null)
 {
 	bool[int] dependent;
-	foreach (enqueueLine, outcome; classifyClaudeQueueRecords(content, null).outcomes)
+	foreach (enqueueLine, outcome; classifyClaudeQueueRecords(content, null, path).outcomes)
 	{
 		if (outcome.kind == ClaudeQueueOutcomeKind.queued || !dropped(outcome.line))
 			continue;

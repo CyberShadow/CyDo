@@ -851,12 +851,12 @@ class CodexAgent : DriverServedHistoryAgent
 	Nullable!AbsTime workRecordTime(string rawLine) { assert(false); }
 
 	string rewriteSessionId(string line, string oldId, string newId) { assert(false); }
-	bool[int] inactiveHistoryLines(string content) { assert(false); }
+	bool[int] inactiveHistoryLines(string content, string path = null) { assert(false); }
 	PersistedHistoryBoundary[] extractPersistedHistoryBoundaries(string content,
 		int lineOffset = 0) { assert(false); }
 	InterruptedToolCallRepair repairInterruptedToolCall(string[] lines, string toolName,
 		string resultText) { assert(false); }
-	bool[int] historyLinesDependentOn(string content, scope bool delegate(int line) dropped)
+	bool[int] historyLinesDependentOn(string content, scope bool delegate(int line) dropped, string path = null)
 	{
 		assert(false);
 	}

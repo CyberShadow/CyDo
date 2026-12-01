@@ -8,11 +8,12 @@ import std.string : representation;
 import ae.sys.data : Data;
 import ae.utils.json : JSONFragment, JSONPartial, jsonParse, toJson;
 
-import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows;
+import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows, readCompleteJsonl;
 import cydo.protocol : TaskEventEnvelope, TranslatedEvent;
 import cydo.agent.contract : InterruptedToolCallRepair;
 import cydo.domain.storage.persistence : LoadedHistory, Persistence, createForkTask, noSourceLine;
 import cydo.workflow.history.native_history : HistoryAccess;
+import cydo.runtime.config : AgentDriver;
 
 /// Load task history from a JSONL file.
 /// Returns events wrapped in file-event envelopes paired with raw source lines.
@@ -104,7 +105,7 @@ ForkResult forkTask(ref Persistence persistence, int sourceTid,
 	string workspace, string title, const ref HistoryForkDestination destination,
 	string delegate(string line, string oldId, string newId) rewriteSessionIdFn,
 	bool delegate(string line, int lineNum, string forkId) matchFn,
-	bool[int] delegate(string content, scope bool delegate(int line) dropped) dependentFn,
+	bool[int] delegate(string content, scope bool delegate(int line) dropped, string path) dependentFn,
 	string description = "", string taskType = "", string agentName = "claude")
 {
 	import std.file : exists, mkdirRecurse, readText, write;
@@ -116,7 +117,8 @@ ForkResult forkTask(ref Persistence persistence, int sourceTid,
 
 	// An anchor can match several records. Fork keeps through the last match;
 	// undo truncation cuts before the first match.
-	auto content = readText(source.path);
+	auto content = source.profile.driver == AgentDriver.claude
+		? readCompleteJsonl(source.path) : readText(source.path);
 	int lastMatch = 0;
 	int lineNum = 0;
 	foreach (line; content.jsonlRows)
@@ -129,7 +131,7 @@ ForkResult forkTask(ref Persistence persistence, int sourceTid,
 	if (lastMatch == 0)
 		return ForkResult.init;
 
-	auto dependent = dependentFn(content, line => line > lastMatch);
+	auto dependent = dependentFn(content, line => line > lastMatch, source.path);
 	string output;
 	lineNum = 0;
 	foreach (line; content.jsonlRows)
@@ -162,16 +164,18 @@ ForkResult forkTask(ref Persistence persistence, int sourceTid,
 /// Returns true if the message was found and edited, false otherwise.
 bool editJsonlMessage(string jsonlPath, string targetId,
 	bool delegate(string line, int lineNum, string id) matchFn,
-	string delegate(string line) editFn)
+	string delegate(string line) editFn, bool completeOnly = false)
 {
 	import std.file : exists, readText, write;
 	if (jsonlPath.length == 0 || !exists(jsonlPath))
 		return false;
 
+	string tail;
+	auto prefix = completeOnly ? readCompleteJsonl(jsonlPath, tail) : readText(jsonlPath);
 	string output;
 	bool found = false;
 	int lineNum = 0;
-	foreach (line; readText(jsonlPath).jsonlRows)
+	foreach (line; prefix.jsonlRows)
 	{
 		lineNum++;
 		if (line.length == 0)
@@ -189,7 +193,7 @@ bool editJsonlMessage(string jsonlPath, string targetId,
 	if (!found)
 		return false;
 
-	write(jsonlPath, output);
+	write(jsonlPath, output ~ tail);
 	return true;
 }
 
@@ -207,14 +211,16 @@ string repairInterruptedToolCallFile(string jsonlPath,
 	string toolName, string resultText)
 {
 	import std.array : array, join;
-	import std.file : exists, readText, write;
+	import std.file : exists, write;
 	import std.logger : infof, warningf;
 	try
 	{
 		if (jsonlPath.length == 0 || !exists(jsonlPath))
 			return null;
 
-		auto repaired = repairFn(readText(jsonlPath).jsonlRows.array,
+		string tail;
+		auto prefix = readCompleteJsonl(jsonlPath, tail);
+		auto repaired = repairFn(prefix.jsonlRows.array,
 			toolName, resultText);
 		if (repaired is null)
 		{
@@ -222,7 +228,8 @@ string repairInterruptedToolCallFile(string jsonlPath,
 			return null;
 		}
 
-		write(jsonlPath, repaired.lines.join("\n") ~ "\n");
+		auto content = repaired.lines.length ? repaired.lines.join("\n") ~ "\n" : "";
+		write(jsonlPath, content ~ tail);
 		return repaired.removedInterruptionUuid.length > 0
 			? repaired.removedInterruptionUuid
 			: null;
@@ -279,18 +286,58 @@ unittest
 		"mcp__cydo__SwitchMode", "RESULT") is null);
 }
 
+@("Claude interrupted tool-call repair preserves the unfinished transcript tail")
+unittest
+{
+	import std.array : join;
+	import std.file : getSize, readText, remove, tempDir, write;
+	import std.path : buildPath;
+	import std.uuid : randomUUID;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.protocol : translatedEventHead;
+
+	auto path = buildPath(tempDir(), "cydo-repair-tail-" ~ randomUUID().toString() ~ ".jsonl");
+	scope(exit) remove(path);
+
+	enum assistant = `{"type":"assistant","uuid":"a1","message":{"id":"m1","role":"assistant","content":[{"type":"tool_use","id":"toolu_switch","name":"mcp__cydo__SwitchMode","input":{}}]}}`;
+	enum rejected = `{"type":"user","uuid":"u1","parentUuid":"a1","message":{"role":"user","content":[{"type":"tool_result","content":"The user doesn't want to proceed with this tool use.","is_error":true,"tool_use_id":"toolu_switch"}]},"toolUseResult":"User rejected tool use","toolDenialKind":"user-rejected"}`;
+	enum interrupted = `{"type":"user","uuid":"u2","parentUuid":"u1","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}`;
+	enum tail = `  {"type":"last-prompt","leafUuid":`;
+	write(path, [assistant, rejected, interrupted].join("\n") ~ "\n" ~ tail);
+
+	auto agent = new ClaudeCodeAgent;
+	assert(repairInterruptedToolCallFile(path, &agent.repairInterruptedToolCall,
+		"mcp__cydo__SwitchMode", "RESULT") == "u2");
+
+	auto content = readText(path);
+	auto prefix = completeJsonlPrefix(content);
+	assert(content[prefix.length .. $] == tail);
+	assert(agent.inactiveHistoryLines(prefix, path) is null);
+
+	auto replay = agent.createHistoryReplay();
+	auto loaded = loadTaskHistory(1, path, replay.translateHistoryLine, getSize(path), replay.finishHistoryReplay);
+	assert(loaded.history.length > 0);
+	foreach (ref event; loaded.history)
+	{
+		auto envelope = jsonParse!TaskEventEnvelope(cast(string) event.toGC());
+		assert(translatedEventHead(envelope.event.json).type != "agent/unrecognized");
+	}
+}
+
 /// Replace the JSONL line at 1-based lineNum with zero, one, or many lines.
 /// Returns true if the target line was found and spliced.
-bool spliceJsonlByLine(string jsonlPath, int lineNum, string[] newLines)
+bool spliceJsonlByLine(string jsonlPath, int lineNum, string[] newLines, bool completeOnly = false)
 {
 	import std.file : exists, readText, write;
 	if (jsonlPath.length == 0 || !exists(jsonlPath) || lineNum == noSourceLine)
 		return false;
 
+	string tail;
+	auto prefix = completeOnly ? readCompleteJsonl(jsonlPath, tail) : readText(jsonlPath);
 	string output;
 	bool found = false;
 	int currentLineNum = 0;
-	foreach (line; readText(jsonlPath).jsonlRows)
+	foreach (line; prefix.jsonlRows)
 	{
 		currentLineNum++;
 		if (line.length == 0)
@@ -309,7 +356,7 @@ bool spliceJsonlByLine(string jsonlPath, int lineNum, string[] newLines)
 	if (!found)
 		return false;
 
-	write(jsonlPath, output);
+	write(jsonlPath, output ~ tail);
 	return true;
 }
 
@@ -364,7 +411,11 @@ unittest
 	auto sourcePath = buildPath(profile.root, "projects", "-tmp-fork-project",
 		"source-session.jsonl");
 	mkdirRecurse(buildPath(profile.root, "projects", "-tmp-fork-project"));
-	write(sourcePath, "source-session first\nsource-session second\n");
+	enum first = `{"type":"system","sessionId":"source-session","content":"first"}`;
+	enum second = `{"type":"system","sessionId":"source-session","content":"second"}`;
+	enum tail = `{"type":"last-prompt","rewound":true,"leafUuid":`;
+	auto prefix = first ~ "\n" ~ second ~ "\n";
+	write(sourcePath, prefix ~ tail);
 	auto source = HistoryAccess(agent, profile, "source-session", sourcePath);
 	auto destination = HistoryForkDestination("child-session",
 		buildPath(root, "explicit", "nested", "child.jsonl"));
@@ -389,10 +440,14 @@ unittest
 	assert(result.tid > 0);
 	assert(result.agentSessionId == destination.sessionId);
 	assert(result.destinationPath == destination.path);
-	assert(readText(destination.path) == "child-session first\n");
+	assert(readText(destination.path) == first.replace("source-session", "child-session") ~ "\n");
 	import std.algorithm : find;
 	auto forkRows = persistence.loadTasks().find!(row => row.tid == result.tid);
 	assert(forkRows.length > 0 && forkRows[0].overrides == overrides);
+
+	write(sourcePath, prefix ~ tail);
+	assert(truncateJsonl(sourcePath, "first", &match, &agent.historyLinesDependentOn, false, true) == 1);
+	assert(readText(sourcePath) == first ~ "\n");
 }
 
 /// Truncate a task's JSONL file in-place after the given fork ID.
@@ -400,14 +455,14 @@ unittest
 /// Returns the number of lines removed, or -1 if fork ID not found.
 int truncateJsonl(string jsonlPath, string afterForkId,
 	bool delegate(string line, int lineNum, string forkId) matchFn,
-	bool[int] delegate(string content, scope bool delegate(int line) dropped) dependentFn,
-	bool excludeMatch = false)
+	bool[int] delegate(string content, scope bool delegate(int line) dropped, string path) dependentFn,
+	bool excludeMatch = false, bool completeOnly = false)
 {
 	import std.file : exists, readText, write;
 	if (jsonlPath.length == 0 || !exists(jsonlPath))
 		return -1;
 
-	auto content = readText(jsonlPath);
+	auto content = completeOnly ? readCompleteJsonl(jsonlPath) : readText(jsonlPath);
 	int cut = 0;
 	int lineNum = 0;
 	foreach (line; content.jsonlRows)
@@ -423,7 +478,7 @@ int truncateJsonl(string jsonlPath, string afterForkId,
 	if (cut == 0)
 		return -1;
 
-	auto dependent = dependentFn(content, line => line >= cut);
+	auto dependent = dependentFn(content, line => line >= cut, jsonlPath);
 	int removedCount = 0;
 	string output;
 	lineNum = 0;
@@ -447,18 +502,14 @@ int truncateJsonl(string jsonlPath, string afterForkId,
 /// countFn determines whether a line should be counted (e.g. user/assistant messages).
 /// Lines on `inactiveLines` (see Agent.inactiveHistoryLines) are ignored.
 /// Returns -1 if fork ID not found.
-int countLinesAfterForkId(string jsonlPath, string afterForkId,
+int countLinesAfterForkId(string content, string afterForkId,
 	bool delegate(string line, int lineNum, string forkId) matchFn,
 	bool delegate(string line) countFn, const bool[int] inactiveLines)
 {
-	import std.file : exists, readText;
-	if (jsonlPath.length == 0 || !exists(jsonlPath))
-		return -1;
-
 	bool pastTarget = false;
 	int count = 0;
 	int lineNum = 0;
-	foreach (line; readText(jsonlPath).jsonlRows)
+	foreach (line; content.jsonlRows)
 	{
 		lineNum++;
 		if (line.length == 0 || lineNum in inactiveLines)
@@ -481,7 +532,7 @@ int countLinesAfterForkId(string jsonlPath, string afterForkId,
 string findNextUserUuid(string jsonlPath, string forkId,
 	bool delegate(string line, int lineNum, string forkId) matchFn)
 {
-	import std.file : exists, readText;
+	import std.file : exists;
 	import ae.utils.serialization.store : SerializedObject;
 	if (jsonlPath.length == 0 || !exists(jsonlPath))
 		return null;
@@ -491,7 +542,7 @@ string findNextUserUuid(string jsonlPath, string forkId,
 
 	bool pastTarget = false;
 	int lineNum = 0;
-	foreach (line; readText(jsonlPath).jsonlRows)
+	foreach (line; readCompleteJsonl(jsonlPath).jsonlRows)
 	{
 		lineNum++;
 		if (line.length == 0)
@@ -529,7 +580,7 @@ unittest
 {
 	import std.algorithm : canFind;
 	import std.array : join;
-	import std.file : mkdirRecurse, rmdirRecurse, write;
+	import std.file : mkdirRecurse, readText, rmdirRecurse, write;
 	import std.path : buildPath;
 
 	auto dir = buildPath("/tmp", "cydo-persist-find-next-user-uuid");
@@ -553,7 +604,7 @@ unittest
 
 	bool delegate(string) countForkable = (string line) =>
 		line.canFind(`"type":"user"`) || line.canFind(`"type":"assistant"`);
-	assert(countLinesAfterForkId(jsonlPath, "enqueue-1", matchEnqueue, countForkable, null) == 2);
+	assert(countLinesAfterForkId(readText(jsonlPath), "enqueue-1", matchEnqueue, countForkable, null) == 2);
 }
 
 @("Claude fork lookup skips nested users and non-string UUIDs")
@@ -574,7 +625,7 @@ unittest
 		`{"data":{"type":"user","uuid":"nested"},"type":"progress","uuid":"progress-1"}`,
 		`{"type":"user","uuid":123}`,
 		`{"uuid":"user-echo-1","type":"user","message":{"content":"steer"}}`,
-	].join("\n"));
+	].join("\n") ~ "\n");
 
 	auto agent = new ClaudeCodeAgent();
 	assert(findNextUserUuid(path, "enqueue-1", &agent.forkIdMatchesLine) == "user-echo-1");
@@ -670,7 +721,11 @@ unittest
 	auto profile = NativeHistoryProfile(agent.driver, buildPath(root, "profile"));
 	auto path = buildPath(profile.root, "projects", "-tmp-fork-project", "source.jsonl");
 	mkdirRecurse(buildPath(profile.root, "projects", "-tmp-fork-project"));
-	write(path, "one\ntwo\nthree\nfour\nfive\n");
+	import std.algorithm : map;
+	import std.array : array, join;
+	auto rows = ["one", "two", "three", "four", "five"]
+		.map!(word => `{"type":"system","content":"` ~ word ~ `"}`).array;
+	write(path, rows.join("\n") ~ "\n");
 	bool match(string, int lineNum, string anchor) {
 		return anchor == "shared" && (lineNum == 2 || lineNum == 4);
 	}
@@ -681,19 +736,19 @@ unittest
 	auto result = forkTask(persistence, sourceTid, source, "shared", "/tmp/fork-project",
 		"", "parent", dest, &rewrite, &match, &agent.historyLinesDependentOn);
 	assert(result.tid > 0);
-	assert(readText(dest.path) == "one\ntwo\nthree\nfour\n");
-	assert(countLinesAfterForkId(path, "shared", &match, &count, null) == 3);
+	assert(readText(dest.path) == rows[0 .. 4].join("\n") ~ "\n");
+	assert(countLinesAfterForkId(readText(path), "shared", &match, &count, null) == 3);
 	assert(truncateJsonl(path, "shared", &match, &agent.historyLinesDependentOn) == 3);
-	assert(readText(path) == "one\ntwo\n");
-	write(path, "one\ntwo\nthree\nfour\nfive\n");
+	assert(readText(path) == rows[0 .. 2].join("\n") ~ "\n");
+	write(path, rows.join("\n") ~ "\n");
 	assert(truncateJsonl(path, "shared", &match, &agent.historyLinesDependentOn, true) == 4);
-	assert(readText(path) == "one\n");
+	assert(readText(path) == rows[0] ~ "\n");
 }
 
 @("JSONL replay and fork preview use physical source lines")
 unittest
 {
-	import std.file : remove, tempDir, write;
+	import std.file : readText, remove, tempDir, write;
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
@@ -708,7 +763,7 @@ unittest
 	assert(replay.rawSource == [first, anchor, last]);
 	assert(replay.sourceLine == [1, 3, 4]);
 
-	assert(countLinesAfterForkId(path, "line:3",
+	assert(countLinesAfterForkId(readText(path), "line:3",
 		(line, lineNum, forkId) => forkId == "line:3" && lineNum == 3 && line == anchor,
 		line => line == last, null) == 1);
 }
@@ -743,7 +798,7 @@ unittest
 			&agent.historyLinesDependentOn);
 		assert(result.tid > 0);
 		assert(readText(dest.path) == rows[0 .. 11].join("\n") ~ "\n");
-		assert(countLinesAfterForkId(path, "X", &agent.forkIdMatchesLine, &agent.isForkableLine, null) == 1);
+		assert(countLinesAfterForkId(readText(path), "X", &agent.forkIdMatchesLine, &agent.isForkableLine, null) == 1);
 		assert(truncateJsonl(path, "X", &agent.forkIdMatchesLine, &agent.historyLinesDependentOn, true) == rows.length - 3);
 		assert(readText(path) == rows[0 .. 3].join("\n") ~ "\n");
 
@@ -853,7 +908,7 @@ unittest
 	assert(readText(dest.path) == retainedTurn);
 	assert(readText(path) == history);
 
-	assert(countLinesAfterForkId(path, "x", &agent.forkIdMatchesLine,
+	assert(countLinesAfterForkId(readText(path), "x", &agent.forkIdMatchesLine,
 		&agent.isForkableLine, null) == 1);
 	assert(truncateJsonl(path, "x", &agent.forkIdMatchesLine,
 		&agent.historyLinesDependentOn, true) == 5);
@@ -867,7 +922,7 @@ unittest
 	write(path, priorQueue ~ rows[0 .. 5].join("\n") ~ "\n"
 		~ pending ~ rows[5] ~ "\n" ~ neutral ~ rows[6 .. $].join("\n") ~ "\n");
 
-	assert(countLinesAfterForkId(path, "x", &agent.forkIdMatchesLine,
+	assert(countLinesAfterForkId(readText(path), "x", &agent.forkIdMatchesLine,
 		&agent.isForkableLine, null) == 1);
 	assert(truncateJsonl(path, "x", &agent.forkIdMatchesLine,
 		&agent.historyLinesDependentOn, true) == 5);

@@ -29,6 +29,7 @@ import cydo.domain.tasks.model : ArchiveState, HistoryStore, NativeUndoState, Er
 	UndoResultMessage, Watermark, WsMessage, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ContentBlock, extractContentText;
+import cydo.foundation.text.jsonl : readCompleteJsonl;
 import cydo.workflow.history.jsonl_edit : replaceClaudeQueueMessageContent, replaceUserMessageContent;
 import cydo.workflow.history.operations : NativeSessionState, HistoryOperation,
 	HistoryBoundaryEvent, HistoryOperationMechanism, allowsFileRevert, allowsOperation, operationMechanism,
@@ -384,12 +385,13 @@ public:
 		}
 		if (json.dry_run)
 		{
+			auto content = ta.driver == AgentDriver.claude ? readCompleteJsonl(access.path) : readText(access.path);
 			auto count = countLinesAfterForkId(
-				access.path,
+				content,
 				boundary.anchor,
 				&ta.forkIdMatchesLine,
 				&ta.isForkableLine,
-				ta.inactiveHistoryLines(readText(access.path)));
+				ta.inactiveHistoryLines(content, access.path));
 			if (count < 0)
 			{
 				ws.sendError(tid, "UUID not found in task history");
@@ -503,14 +505,18 @@ public:
 		bool edited;
 		if (ta.driver == AgentDriver.claude && targetUuid.startsWith("enqueue-"))
 		{
-			import std.file : exists, readText, write;
+			import std.file : exists, write;
 			if (jsonlPath.length > 0 && exists(jsonlPath))
 			{
-				auto content = readText(jsonlPath);
+				string tail;
+				auto prefix = readCompleteJsonl(jsonlPath, tail);
 				import cydo.agent.drivers.claude_history_user : ClaudeQueueHistoryError;
 				string rewritten;
-				try rewritten = replaceClaudeQueueMessageContent(content, targetUuid, newContent,
-					ta.inactiveHistoryLines(content));
+				try
+				{
+					rewritten = replaceClaudeQueueMessageContent(prefix, targetUuid, newContent,
+						ta.inactiveHistoryLines(prefix, access.path), access.path);
+				}
 				catch (ClaudeQueueHistoryError error)
 				{
 					ws.send(Data(toJson(ErrorMessage("error", error.msg, tid)).representation));
@@ -518,7 +524,7 @@ public:
 				}
 				if (rewritten.length > 0)
 				{
-					write(jsonlPath, rewritten);
+					write(jsonlPath, rewritten ~ tail);
 					edited = true;
 				}
 			}
@@ -526,12 +532,12 @@ public:
 		else
 			edited = editJsonlMessage(jsonlPath, targetUuid,
 				&ta.historyRecordIdMatchesLine,
-				(string line) => replaceUserMessageContent(line, newContent));
+				(string line) => replaceUserMessageContent(line, newContent), ta.driver == AgentDriver.claude);
 		if (!edited && fallbackUuid.length > 0)
 		{
 			edited = editJsonlMessage(jsonlPath, fallbackUuid,
 				&ta.historyRecordIdMatchesLine,
-				(string line) => replaceUserMessageContent(line, newContent));
+				(string line) => replaceUserMessageContent(line, newContent), ta.driver == AgentDriver.claude);
 		}
 		if (!edited)
 		{
@@ -603,7 +609,7 @@ public:
 			return;
 		}
 
-		auto edited = spliceJsonlByLine(jsonlPath, sourceLine, compactLines);
+		auto edited = spliceJsonlByLine(jsonlPath, sourceLine, compactLines, ta.driver == AgentDriver.claude);
 		if (!edited)
 		{
 			ws.send(Data(toJson(ErrorMessage("error", "Raw event not found in JSONL file", tid)).representation));
@@ -1536,8 +1542,9 @@ private:
 		import std.algorithm : filter;
 		import std.array : array;
 
-		auto content = readText(access.path);
-		auto inactive = access.agent.inactiveHistoryLines(content);
+		auto content = access.agent.driver == AgentDriver.claude
+			? readCompleteJsonl(access.path) : readText(access.path);
+		auto inactive = access.agent.inactiveHistoryLines(content, access.path);
 		return access.agent.extractPersistedHistoryBoundaries(content)
 			.filter!(boundary => boundary.sourceLine !in inactive).array;
 	}
@@ -1563,7 +1570,7 @@ private:
 	bool truncateUndoneHistory(int tid, HistoryAccess access, string anchor)
 	{
 		if (truncateJsonl(access.path, anchor, &access.agent.forkIdMatchesLine,
-			&access.agent.historyLinesDependentOn, true) < 0)
+			&access.agent.historyLinesDependentOn, true, access.agent.driver == AgentDriver.claude) < 0)
 			return false;
 		trimPendingSteeringTexts(tid, access);
 		return true;
@@ -1579,8 +1586,9 @@ private:
 		auto td = host_.getTask(tid);
 		if (td.pendingSubmissions.length == 0 || !exists(access.path))
 			return;
-		auto content = readText(access.path);
-		auto inactive = access.agent.inactiveHistoryLines(content);
+		auto content = access.agent.driver == AgentDriver.claude
+			? readCompleteJsonl(access.path) : readText(access.path);
+		auto inactive = access.agent.inactiveHistoryLines(content, access.path);
 		int remaining = 0;
 		foreach (i, line; content.jsonlRows.enumerate(1))
 			if (cast(int) i !in inactive && access.agent.isHistoryPrompt(line))

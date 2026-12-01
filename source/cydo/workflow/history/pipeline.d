@@ -373,12 +373,12 @@ class HistoryEventPipeline
 			string content;
 			if (jsonlPath.length > 0 && maxBytes > 0 && exists(jsonlPath))
 				content = completeJsonlPrefix(cast(string) read(jsonlPath, cast(size_t) maxBytes));
-			auto inactiveLines = ta.inactiveHistoryLines(content);
+			auto inactiveLines = ta.inactiveHistoryLines(content, jsonlPath);
 			queueClassification = ClaudeQueueClassification.init;
 			queueOutcomeTargets = null;
 			if (ta.driver == AgentDriver.claude && content.length > 0)
 			{
-				queueClassification = classifyClaudeQueueRecords(content, inactiveLines);
+				queueClassification = classifyClaudeQueueRecords(content, inactiveLines, jsonlPath);
 				foreach (enqueueLine, outcome; queueClassification.outcomes)
 					if (outcome.kind != ClaudeQueueOutcomeKind.queued)
 						queueOutcomeTargets[outcome.line] ~= format!"enqueue-%d"(enqueueLine);

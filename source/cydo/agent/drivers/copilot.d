@@ -702,7 +702,7 @@ class CopilotAgent : Agent
 		return line;
 	}
 
-	bool[int] inactiveHistoryLines(string content)
+	bool[int] inactiveHistoryLines(string content, string path = null)
 	{
 		return null; // Copilot histories are linear
 	}
@@ -745,7 +745,7 @@ class CopilotAgent : Agent
 		return null;
 	}
 
-	bool[int] historyLinesDependentOn(string content, scope bool delegate(int line) dropped)
+	bool[int] historyLinesDependentOn(string content, scope bool delegate(int line) dropped, string path = null)
 	{
 		return null; // Copilot keeps pending sends in process without persisting queue records.
 	}

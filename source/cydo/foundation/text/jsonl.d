@@ -44,10 +44,28 @@ auto jsonlRows(string content)
 	return Rows(content);
 }
 
-package(cydo) string completeJsonlPrefix(string content)
+package(cydo) C[] completeJsonlPrefix(C)(C[] content)
 {
 	import std.string : lastIndexOf;
 	return content[0 .. content.lastIndexOf('\n') + 1];
+}
+
+package(cydo) string readCompleteJsonl(string path)
+{
+	string tail;
+	return readCompleteJsonl(path, tail);
+}
+
+package(cydo) string readCompleteJsonl(string path, out string tail)
+{
+	import std.file : read;
+	import std.utf : validate;
+
+	auto content = cast(string) read(path);
+	auto prefix = completeJsonlPrefix(content);
+	validate(prefix);
+	tail = content[prefix.length .. $];
+	return prefix;
 }
 
 unittest

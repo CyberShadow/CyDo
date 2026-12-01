@@ -26,7 +26,7 @@ import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, TranslatedEvent;
 import cydo.runtime.config : AgentDriver;
 import cydo.foundation.platform.inotify : RefCountedINotify;
 import cydo.domain.tasks.model : SubmissionTailState, TaskData, Watermark;
-import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows;
+import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows, readCompleteJsonl;
 import cydo.workflow.history.native_history : LiveHistoryContext,
 	HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget,
 	TaskHistoryResolution,
@@ -530,15 +530,6 @@ struct JsonlTracker
 		ingestClaudeFileRows(tid, rows, false, inactive, eligibility, null);
 	}
 
-	private static string readCompleteJsonl(string path)
-	{
-		import std.file : read;
-		import std.utf : validate;
-
-		auto content = completeJsonlPrefix(cast(string) read(path));
-		validate(content);
-		return content;
-	}
 
 	// Claude appends UUID-bearing rows serially and mirrors each appended chunk.
 	// Finding a delivered row after an undelivered one breaks the prefix contract
@@ -667,7 +658,7 @@ struct JsonlTracker
 			claudeFeeds[tid] = ClaudeTranscriptFeed.init;
 			// Replay's watermark can precede a suffix that changes the verdict.
 			auto replayInactive = baseline.length == content.length ? inactive
-				: cast(const(bool[int])) target.context.agent.inactiveHistoryLines(baseline);
+				: cast(const(bool[int])) target.context.agent.inactiveHistoryLines(baseline, target.path);
 			// Seed the watermark prefix already replayed by history load using
 			// replay's row eligibility and context projection. That projection
 			// consults the display projection to determine ownership. A resumed
@@ -1059,7 +1050,8 @@ struct JsonlTracker
 		auto access = resolution.requireAccess();
 		if (access.isDriverServed)
 			return; // no file that an agent could rewrite under an undo
-		undoJsonl[tid] = readText(access.path);
+		undoJsonl[tid] = access.agent.driver == AgentDriver.claude
+			? readCompleteJsonl(access.path) : readText(access.path);
 		tracef("[jsonl] captureUndoSnapshot tid=%d path=%s bytes=%d", tid,
 			access.path, undoJsonl[tid].length);
 	}

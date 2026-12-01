@@ -199,7 +199,8 @@ class ClaudeCodeAgent : Agent
 
 	SessionMeta readSessionMeta(const ref DiscoveredSession session)
 	{
-		import std.stdio : File;
+		import std.stdio : File, KeepTerminator;
+		import cydo.foundation.text.jsonl : completeJsonlPrefix;
 		if (session.exactHistoryPath.length == 0)
 			return SessionMeta.init;
 
@@ -217,8 +218,11 @@ class ClaudeCodeAgent : Agent
 		{
 			int lineCount = 0;
 			auto f = File(session.exactHistoryPath, "r");
-			foreach (line; f.byLine)
+			foreach (record; f.byLine(KeepTerminator.yes))
 			{
+				auto line = completeJsonlPrefix(record);
+				if (!line.length)
+					break;
 				if (lineCount++ > 50)
 					break;
 				UserRow probe;
@@ -911,10 +915,11 @@ class ClaudeCodeAgent : Agent
 			.replace(`"session_id":"` ~ oldId ~ `"`, `"session_id":"` ~ newId ~ `"`);
 	}
 
-	bool[int] inactiveHistoryLines(string content)
+	bool[int] inactiveHistoryLines(string content, string path = null)
 	{
 		import cydo.foundation.text.jsonl : jsonlRows;
 		import cydo.agent.drivers.claude_branches : claudeRewoundLines;
+		import cydo.agent.drivers.claude_queue : claudeQueueRecordsDependentOn;
 		import cydo.domain.tasks.model : isQueueOperationType;
 
 		@JSONPartial static struct TypeProbe { string type; }
@@ -930,7 +935,7 @@ class ClaudeCodeAgent : Agent
 
 		// Queue records follow their outcome's rewind verdict, wherever the
 		// individual records sit in the transcript.
-		auto inactive = historyLinesDependentOn(content, l => (l in rewound) !is null);
+		auto inactive = claudeQueueRecordsDependentOn(content, l => (l in rewound) !is null, path);
 		int lineNum;
 		foreach (line; content.jsonlRows)
 		{
@@ -1037,10 +1042,10 @@ class ClaudeCodeAgent : Agent
 		return repairInterruptedToolCallImpl(lines, toolName, resultText);
 	}
 
-	bool[int] historyLinesDependentOn(string content, scope bool delegate(int line) dropped)
+	bool[int] historyLinesDependentOn(string content, scope bool delegate(int line) dropped, string path = null)
 	{
 		import cydo.agent.drivers.claude_queue : claudeQueueRecordsDependentOn;
-		return claudeQueueRecordsDependentOn(content, dropped);
+		return claudeQueueRecordsDependentOn(content, dropped, path);
 	}
 
 	bool forkIdMatchesLine(string line, int lineNum, string forkId)

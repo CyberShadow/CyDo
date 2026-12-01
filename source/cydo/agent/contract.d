@@ -209,7 +209,7 @@ interface Agent
 	/// in place and the bookkeeping of messages consumed on those turns.
 	/// Readers interpreting the file as a conversation skip these lines;
 	/// line numbers stay stable.
-	bool[int] inactiveHistoryLines(string content);
+	bool[int] inactiveHistoryLines(string content, string path = null);
 
 	/// Extract persisted history boundaries with explicit kinds.
 	PersistedHistoryBoundary[] extractPersistedHistoryBoundaries(string content, int lineOffset = 0);
@@ -232,7 +232,7 @@ interface Agent
 	/// The 1-based lines of every queue record belonging to messages whose
 	/// outcome lies on `dropped` lines in the whole history file, including
 	/// outcomes recorded as queue operations.
-	bool[int] historyLinesDependentOn(string content, scope bool delegate(int line) dropped);
+	bool[int] historyLinesDependentOn(string content, scope bool delegate(int line) dropped, string path = null);
 
 	/// Whether the JSONL message editor can rewrite this driver's user records.
 	@property bool supportsJsonlMessageEditing() const;

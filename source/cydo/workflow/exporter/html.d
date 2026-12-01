@@ -15,7 +15,8 @@ import cydo.runtime.launch.types : AgentScopeHost, TaskIsolationOverrides;
 import cydo.protocol : TaskEventSeqEnvelope, TaskOverrides, TranslatedEvent;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.tasks.model : TaskData, TypeInfoEntry, parseRawTaskEnvelope, stdTimeToUnixMillis;
-import cydo.workflow.history.jsonl_store : loadTaskHistory;
+import cydo.foundation.text.jsonl : readCompleteJsonl;
+import cydo.workflow.history.jsonl_store : loadTaskHistoryContent;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 	HistoryAccess, ResolvedNativeHistoryContext, resolveNativeHistoryContext;
 import cydo.workflow.workspace.task_path_resolver : TaskPathResolver;
@@ -196,15 +197,16 @@ string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
 				~ ": session history is unreadable");
 
 		import std.file : readText;
-		auto inactiveLines = agent.inactiveHistoryLines(readText(jsonlPath));
+		auto content = agent.driver == AgentDriver.claude ? readCompleteJsonl(jsonlPath) : readText(jsonlPath);
+		auto inactiveLines = agent.inactiveHistoryLines(content, jsonlPath);
 
 		auto replay = agent.createHistoryReplay();
-		auto loaded = loadTaskHistory(t.tid, jsonlPath,
+		auto loaded = loadTaskHistoryContent(t.tid, content,
 			delegate TranslatedEvent[](string line, int lineNum) {
 				if (lineNum in inactiveLines)
 					return [];
 				return replay.translateHistoryLine(line, lineNum);
-			}, ulong.max, replay.finishHistoryReplay);
+			}, replay.finishHistoryReplay);
 
 		string[] evList;
 		foreach (i, ref msg; loaded.history)

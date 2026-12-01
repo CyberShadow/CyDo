@@ -20,7 +20,7 @@ string replaceUserMessageContent(string line, string newContent)
 
 /// Rewrite a Claude enqueue and the records that describe its absorption.
 string replaceClaudeQueueMessageContent(string content, string target,
-	string newContent, const bool[int] inactiveLines)
+	string newContent, const bool[int] inactiveLines, string path = null)
 {
 	import std.array : appender, array;
 	import std.format : format;
@@ -31,7 +31,7 @@ string replaceClaudeQueueMessageContent(string content, string target,
 	import cydo.agent.drivers.claude_queue : ClaudeQueueOutcomeKind, classifyClaudeQueueRecords;
 	import cydo.foundation.text.jsonl : jsonlRows;
 
-	auto classification = classifyClaudeQueueRecords(content, inactiveLines);
+	auto classification = classifyClaudeQueueRecords(content, inactiveLines, path);
 	foreach (enqueueLine, outcome; classification.outcomes)
 	{
 		if (target != format!"enqueue-%d"(enqueueLine))
