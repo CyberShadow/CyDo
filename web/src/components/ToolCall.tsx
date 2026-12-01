@@ -359,21 +359,20 @@ function ShellCommandInput({
       parsedSourceTree.tree,
       rootHighlight,
     );
-    if (semantic?.ok && semantic.value.kind === "write") {
-      return (
-        <div class="semantic-shell-command" data-testid="semantic-shell-write">
-          {rendered}
-        </div>
-      );
-    }
-    if (hasProgramStdinBlock(parsedSourceTree.flow)) {
-      return (
-        <div class="semantic-shell-command" data-testid="semantic-shell-script">
-          {rendered}
-        </div>
-      );
-    }
-    return rendered;
+    const testId =
+      semantic?.ok && semantic.value.kind === "write"
+        ? "semantic-shell-write"
+        : hasProgramStdinBlock(parsedSourceTree.flow)
+          ? "semantic-shell-script"
+          : undefined;
+    return (
+      <div
+        class={testId ? "semantic-shell-command" : "shell-command-source-tree"}
+        data-testid={testId}
+      >
+        {rendered}
+      </div>
+    );
   }
 
   return (

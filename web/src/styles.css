@@ -3615,8 +3615,15 @@ button.task-bar-title {
   word-break: break-word;
 }
 
+.shell-command-source-tree {
+  display: contents;
+}
+
 .tool-input-field + .semantic-shell-command,
 .tool-input-field + [data-testid="source-tree-input"],
+.tool-input-field
+  + .shell-command-source-tree
+  > [data-testid="source-tree-input"],
 .tool-input-field + .code-pre-wrap {
   margin-top: 10px;
 }

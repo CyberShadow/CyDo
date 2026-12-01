@@ -1651,6 +1651,82 @@ it("keeps a rich heredoc visible across uncached streaming deltas", (context) =>
     }
   }));
 
+it("keeps a completed file heredoc highlighted while classifying a streaming append", (context) =>
+  run(context, async ({ root, poll }) => {
+    const first = `cat > stream-first.py <<'FIRST'\n${pythonBody}\nFIRST\n`;
+    const appended = first + "cat > stream-next.py <<'NEXT'\nprint(2)\nNEXT";
+    const show = (command: string) => {
+      render(
+        <ThemeContext.Provider value="dark">
+          <ToolCall
+            name="Bash"
+            driver="claude"
+            toolUseId="tool-stream-highlighted-file"
+            input={{ command, cwd: "/tmp" }}
+            streaming
+          />
+        </ThemeContext.Provider>,
+        root,
+      );
+    };
+    const write = '[data-testid="semantic-shell-write"]';
+    const body = `${treeSelector} > .source-tree-rich-block pre`;
+    await actStep(() => {
+      show(first);
+    });
+    await poll({
+      description: "the initial highlighted semantic write",
+      ready: () =>
+        root.querySelector(write) !== null && coloredPre(root, body).ready(),
+    });
+    const initialBody = root.querySelector(body)!;
+    expect(initialBody.textContent).toBe(pythonBody + "\n");
+    const colors = characterColors(initialBody);
+    expect(new Set(colors.filter(Boolean)).size).toBeGreaterThan(1);
+
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const load = parser.loadParsedShellDocument;
+    vi.spyOn(parser, "loadParsedShellDocument").mockImplementation(
+      async (command) => {
+        if (command === appended) await pending;
+        return load(command);
+      },
+    );
+    const expectRetainedBody = () => {
+      const currentBody = root.querySelector(body);
+      expect(currentBody === initialBody).toBe(true);
+      expect(currentBody!.textContent).toBe(pythonBody + "\n");
+      expect(characterColors(currentBody!)).toEqual(colors);
+    };
+    try {
+      await actStep(() => {
+        show(appended);
+        expect(root.querySelector(write)).toBeNull();
+        expectRetainedBody();
+      });
+      expect(root.querySelector(write)).toBeNull();
+      expectRetainedBody();
+      const tree = root.querySelector(treeSelector)!;
+      expect(getComputedStyle(tree.parentElement!).display).toBe("contents");
+      expect(getComputedStyle(tree).marginTop).toBe("10px");
+
+      await actStep(release);
+      await poll({
+        description: "the restored semantic write containing both file bodies",
+        ready: () => root.querySelectorAll(`${write} ${body}`).length === 2,
+      });
+      expectRetainedBody();
+      expect(getComputedStyle(root.querySelector(write)!).marginTop).toBe(
+        "10px",
+      );
+    } finally {
+      release();
+    }
+  }));
+
 it("reports null while analyzing an uncached non-prefix edit", (context) =>
   run(context, async ({ root, poll }) => {
     const original = "cat > original.md <<'EOF'\n# Original\nEOF";
