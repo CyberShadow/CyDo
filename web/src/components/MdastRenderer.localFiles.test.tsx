@@ -85,6 +85,15 @@ function click(button: HTMLButtonElement) {
   });
 }
 
+it("resolves the encoded Claude plugin path to the original filename", async () => {
+  const root = await mount(
+    "- Path not found · [Path](<file:///tmp/a%26copy%3B%25%3C%3E%5C%23%3F%0A%20%20%20%20%20%20%20%20%5Bx%5D>)",
+  );
+  expect(
+    root.querySelector("li a.local-file-link-label")?.getAttribute("title"),
+  ).toBe("/tmp/a&copy;%<>\\#?\n        [x]");
+});
+
 describe("Markdown directory links", () => {
   const listing: DirectoryListing = {
     entries: [

@@ -2311,6 +2311,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		outputHandler = dg;
 	}
 
+	private string lastPluginErrors_, lastPluginWarnings_;
 	private string startupFailure_;
 	private TranslatedEvent startupFailureResult_;
 	@property string startupFailure() { return startupFailure_; }
@@ -3010,6 +3011,10 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			}
 			notifyNativeSessionStarted(init.session_id, init.cwd);
 			resolveRewindSupport(init.claude_code_version);
+			emitEvent(TranslatedEvent(translateSessionInit(rawLine, agentName_), rawLine));
+			emitPluginDiagnostics(init.plugin_errors, lastPluginErrors_, "Plugin errors", rawLine);
+			emitPluginDiagnostics(init.plugin_warnings, lastPluginWarnings_, "Plugin warnings", rawLine);
+			return;
 		}
 
 		if (probe.type == "system" && probe.subtype == "background_tasks_changed")
@@ -3081,6 +3086,31 @@ class ClaudeCodeSession : AgentSession, UsageSource
 					emitEvent(TranslatedEvent(translated, rawLine));
 				return;
 		}
+	}
+
+	private void emitPluginDiagnostics(PluginDiagnostic[] diagnostics, ref string last, string subject, string rawLine)
+	{
+		import cydo.protocol : AgentNoticeEvent, TaskDiagnosticSeverity, markdownLiteral;
+		import std.algorithm.iteration : map;
+		import std.array : join;
+
+		if (!diagnostics.length)
+			return;
+		auto json = toJson(diagnostics);
+		if (json == last)
+			return;
+		last = json;
+
+		AgentNoticeEvent notice;
+		notice.severity = TaskDiagnosticSeverity.warning;
+		notice.subject = subject;
+		notice.body = diagnostics.map!(diagnostic =>
+			"- " ~ markdownLiteral(diagnostic.plugin) ~ " · " ~ markdownLiteral(diagnostic.type)
+			~ " · " ~ markdownLiteral(diagnostic.message)
+			~ (diagnostic.path.length
+				? " · [Path](<file://" ~ encodeFileUrlPath(diagnostic.path) ~ ">)"
+				: "")).join("\n");
+		emitEvent(TranslatedEvent(toJson(notice), rawLine));
 	}
 
 	private void handleTranscriptMirror(string rawLine)
@@ -7187,6 +7217,31 @@ private struct McpServerError
 	string message;
 }
 
+private string encodeFileUrlPath(string path)
+{
+	import std.array : appender;
+	import std.ascii : isAlphaNum;
+	import std.format : formattedWrite;
+
+	auto result = appender!string;
+	foreach (char c; path)
+	{
+		if (c.isAlphaNum || c == '-' || c == '.' || c == '_' || c == '~' || c == '/')
+			result.put(c);
+		else
+			result.formattedWrite("%%%02X", cast(uint) c);
+	}
+	return result.data;
+}
+
+private struct PluginDiagnostic
+{
+	string plugin;
+	string type;
+	string message;
+	@JSONOptional string path;
+}
+
 @JSONPartial private struct InitProbe
 {
 	@JSONOptional string session_id;
@@ -7194,6 +7249,7 @@ private struct McpServerError
 	@JSONOptional string claude_code_version;
 	@JSONOptional JSONFragment[] mcp_servers;
 	@JSONOptional McpServerError[] mcp_server_errors;
+	@JSONOptional PluginDiagnostic[] plugin_errors, plugin_warnings;
 }
 
 private string claudeMcpStartupFailure(InitProbe init)
@@ -7235,6 +7291,10 @@ private struct ClaudeInit
 	@JSONOptional JSONFragment[] agents;
 	@JSONOptional JSONFragment[] plugins;
 	@JSONOptional string agent;
+	// Shown as agent/notice rows by the live session.
+	@JSONOptional JSONFragment plugin_errors, plugin_warnings;
+	// Consumed by the live init probe as a startup failure.
+	@JSONOptional JSONFragment mcp_server_errors;
 	// Known CLI init metadata that CyDo does not use.
 	@JSONOptional string[] slash_commands;
 	@JSONOptional string[] terminal_slash_commands;
@@ -7266,12 +7326,6 @@ private struct ClaudeInit
 	@JSONOptional JSONFragment worker_epoch;
 	@JSONOptional JSONFragment powershell_path;
 	@JSONOptional JSONFragment flag_restate_noop;
-	// TODO: Report plugins or components that failed to load.
-	@JSONOptional JSONFragment plugin_errors;
-	// TODO: Surface warnings about plugin content that was suppressed.
-	@JSONOptional JSONFragment plugin_warnings;
-	// Consumed by the live init probe as a startup failure.
-	@JSONOptional JSONFragment mcp_server_errors;
 	// TODO: Show the configured session indicator.
 	@JSONOptional JSONFragment footer_indicator;
 	// TODO: Show the effective effort for the next prompt.
@@ -7329,6 +7383,128 @@ private string translateSessionInit(string rawLine, string agentName)
 	ev.supports_tool_call_backgrounding = true;
 	ev.extras = extrasToFragment(collectAllExtras(raw));
 	return toJson(ev);
+}
+
+@("Claude emits plugin diagnostics when their arrays change")
+unittest
+{
+	import std.algorithm.searching : canFind;
+	import std.array : replace;
+
+	// Claude Code 2.1.330, task 57743 plugins.stdout lines 1, 19, and 25.
+	// The init lines differ only in their event UUID.
+	enum initPrefix = `{"type":"system","subtype":"init","cwd":"/tmp/cydo-task-57743/claude-spike-n97a792z","se`
+		~ `ssion_id":"28bfab1e-7cc5-4529-8ac8-b4d4a3f910a2","tools":["Task","AskUserQuestion","Bash`
+		~ `","CronCreate","CronDelete","CronList","Edit","EnterPlanMode","EnterWorktree","ExitPlanM`
+		~ `ode","ExitWorktree","ListAgents","Monitor","NotebookEdit","Read","ReportFindings","Sched`
+		~ `uleWakeup","SendMessage","Skill","TaskStop","ToolSearch","WebFetch","WebSearch","Workflo`
+		~ `w","Write"],"mcp_servers":[],"model":"claude-opus-5-5","permissionMode":"default","slash`
+		~ `_commands":["deep-research","spike-warning:hello","dataviz","update-config","verify","de`
+		~ `bug","code-review","simplify","batch","fewer-permission-prompts","doctor","loop","claude`
+		~ `-api","workflow-authoring","run","run-skill-generator","plugin-authoring","agents","auto`
+		~ `-mode-setup","autocompact","clear","color","compact","config","output-style","context","`
+		~ `effort","fast","focus","heapdump","init","mcp","model","__remote-workflow","workflow-lau`
+		~ `nch-exec","reload-plugins","reload-skills","rename","security-review","usage","insights"`
+		~ `,"recap","goal","list-agents","team-onboarding"],"terminal_slash_commands":["doctor","co`
+		~ `lor","focus","reload-plugins"],"apiKeySource":"ANTHROPIC_API_KEY","claude_code_version":`
+		~ `"2.1.330","output_style":"default","agents":["claude","Explore","general-purpose","Plan"`
+		~ `,"statusline-setup"],"skills":["deep-research","dataviz","update-config","verify","debug`
+		~ `","code-review","simplify","batch","fewer-permission-prompts","doctor","loop","claude-ap`
+		~ `i","workflow-authoring","run","run-skill-generator","plugin-authoring"],"plugins":[{"nam`
+		~ `e":"spike-warning","path":"/tmp/cydo-task-57743/claude-spike-n97a792z/warning","source":`
+		~ `"spike-warning@inline"},{"name":"cc-plugin-agents-md","path":"builtin","source":"cc-plug`
+		~ `in-agents-md@builtin"},{"name":"cc-plugin-privacy","path":"builtin","source":"cc-plugin-`
+		~ `privacy@builtin"},{"name":"cc-plugin-plugin-authoring","path":"builtin","source":"cc-plu`
+		~ `gin-plugin-authoring@builtin"}],"plugin_errors":[{"plugin":"inline[0]","type":"path-not-`
+		~ `found","message":"Path not found: /tmp/cydo-task-57743/claude-spike-n97a792z/missing","p`
+		~ `ath":"/tmp/cydo-task-57743/claude-spike-n97a792z/missing"},{"plugin":"inline[1]","type":`
+		~ `"generic-error","message":"Failed to load plugin: Plugin broken has a corrupt manifest f`
+		~ `ile at /tmp/cydo-task-57743/claude-spike-n97a792z/broken/.claude-plugin/plugin.json. JSO`
+		~ `N parse error: JSON Parse error: Expected '}'","path":"/tmp/cydo-task-57743/claude-spike`
+		~ `-n97a792z/broken"}],"plugin_warnings":[{"plugin":"warning@inline","type":"folder-shadowe`
+		~ `d-by-manifest","message":"Default commands/ folder is ignored because the manifest sets `
+		~ `\"commands\""}],"capabilities":["interrupt_receipt_v1","interrupt_cancel_queued_v1","int`
+		~ `errupt_send_now_v1","interrupt_requeue_taken_v1","msg_lifecycle_v1","request_marker_list`
+		~ `s_v1","ask_user_question_unanswered_v1","lifecycle_wakeup_source_v1","sdk_mcp_tools_list`
+		~ `_changed","sdk_mcp_manifests","mcp_read_resource_v1","mcp_tool_ui_meta_v1","ui_surface_v`
+		~ `1","mcp_call_result_not_for_model_v1","mcp_call_check_permissions_v1","voice_call_talk_l`
+		~ `ine_v1","withdrawn_files_note_v2","withdrawn_tools_v1","ui_pane_widget_v1","reload_plugi`
+		~ `ns_refuse_if_busy_v1","get_usage_detached_v1","silent_resend_files_v1"],"analytics_disab`
+		~ `led":true,"product_feedback_disabled":true,"served_by_anthropic":false,"uuid":"`;
+	enum initSuffix = `","memory_paths":{"auto":"/tmp/cydo-task-57743/claude-spike-n97a792z/.claude/projects/-t`
+		~ `mp-cydo-task-57743-claude-spike-n97a792z/memory/"},"original_cwd":"/tmp/cydo-task-57743/`
+		~ `claude-spike-n97a792z","additional_directories":[],"messaging_socket_path":"/tmp/cc-sock`
+		~ `s/224.sock","fast_mode_state":"off","fast_mode_disabled_reason":"sdk_opt_in_required","p`
+		~ `er_turn_effort_active":true,"ultrathink_available":false,"ultrathink_typed_raises":false`
+		~ `,"view_mode":"default"}`;
+	enum firstInit = initPrefix ~ "e826ed20-9b1e-4b7c-87c9-6931fe24f1eb" ~ initSuffix;
+	enum secondInit = initPrefix ~ "40317f6f-36c0-4fbe-858c-803988d74481" ~ initSuffix;
+	enum thirdInit = initPrefix ~ "e788f5ae-aaf6-4b1c-b27d-1baaab87e523" ~ initSuffix;
+
+	TranslatedEvent[] events;
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) killAndAwaitExit(session);
+	session.onOutput = (TranslatedEvent event) { events ~= event; };
+
+	session.translateLiveLine(firstInit);
+	assert(events.length == 3);
+	assert(parseJSON(events[0].translated)["type"].str == "session/init");
+
+	auto errors = parseJSON(events[1].translated);
+	assert(errors["type"].str == "agent/notice");
+	assert(errors["severity"].str == "warning");
+	assert(errors["subject"].str == "Plugin errors");
+	assert(errors["body"].str.canFind("inline&#91;0&#93; · path&#45;not&#45;found · Path not found&#58;"));
+	assert(errors["body"].str.canFind("file:///tmp/cydo-task-57743/claude-spike-n97a792z/missing"));
+	assert(events[1].raw == firstInit);
+
+	auto warnings = parseJSON(events[2].translated);
+	assert(warnings["type"].str == "agent/notice");
+	assert(warnings["severity"].str == "warning");
+	assert(warnings["subject"].str == "Plugin warnings");
+	assert(warnings["body"].str.canFind("warning&#64;inline · folder&#45;shadowed&#45;by&#45;manifest"
+		~ " · Default commands&#47; folder is ignored"));
+	assert(events[2].raw == firstInit);
+
+	foreach (line; [secondInit, thirdInit])
+	{
+		events = [];
+		session.translateLiveLine(line);
+		assert(events.length == 1);
+		assert(parseJSON(events[0].translated)["type"].str == "session/init");
+	}
+
+	enum changedMessage = "Default commands/ folder is shadowed";
+	auto changedInit = thirdInit.replace("Default commands/ folder is ignored", changedMessage);
+	events = [];
+	session.translateLiveLine(changedInit);
+	assert(events.length == 2);
+	assert(parseJSON(events[0].translated)["type"].str == "session/init");
+	auto changed = parseJSON(events[1].translated);
+	assert(changed["type"].str == "agent/notice");
+	assert(changed["severity"].str == "warning");
+	assert(changed["subject"].str == "Plugin warnings");
+	assert(changed["body"].str.canFind("Default commands&#47; folder is shadowed"));
+	assert(events[1].raw == changedInit);
+
+	enum specialPath = "/tmp/a&copy;%<>\\#?\n        [x]";
+	auto specialPathInit = changedInit.replace("/tmp/cydo-task-57743/claude-spike-n97a792z/missing",
+		`/tmp/a&copy;%<>\\#?\n        [x]`);
+	events = [];
+	session.translateLiveLine(specialPathInit);
+	assert(events.length == 2);
+	auto specialPathBody = parseJSON(events[1].translated)["body"].str;
+	import std.string : splitLines;
+	import std.uri : decodeComponent;
+	enum encodedPath = "/tmp/a%26copy%3B%25%3C%3E%5C%23%3F%0A%20%20%20%20%20%20%20%20%5Bx%5D";
+	auto firstBullet = specialPathBody.splitLines()[0];
+	enum linkPrefix = " · [Path](<file://";
+	assert(firstBullet ==
+		"- inline&#91;0&#93; · path&#45;not&#45;found · Path not found&#58; "
+		~ "&#47;tmp&#47;a&#38;copy&#59;&#37;&#60;&#62;&#92;&#35;&#63;&#10;        &#91;x&#93;"
+		~ linkPrefix ~ encodedPath ~ ">)");
+	import std.string : indexOf;
+	assert(firstBullet[firstBullet.indexOf(linkPrefix) + linkPrefix.length .. $ - 2].decodeComponent == specialPath);
 }
 
 @("Claude session init advertises tool call backgrounding")
