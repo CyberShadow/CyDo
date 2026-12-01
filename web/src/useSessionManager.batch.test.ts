@@ -93,6 +93,7 @@ const MockConnection = vi.hoisted(
 
       readonly requestTaskTypes = vi.fn<Connection["requestTaskTypes"]>();
       readonly sendMessage = vi.fn<Connection["sendMessage"]>();
+      readonly sendAskUserResponse = vi.fn<Connection["sendAskUserResponse"]>();
       readonly sendPermissionPromptResponse =
         vi.fn<Connection["sendPermissionPromptResponse"]>();
       readonly unsendMessage = vi.fn<Connection["unsendMessage"]>();
@@ -276,6 +277,34 @@ describe("task event batches", () => {
       expect(manager.sidebarTasks).toMatchObject([{ tid }]);
       expect(manager.sidebarTasks[0]).not.toHaveProperty("lastActive");
     });
+  });
+
+  it("keeps a newer AskUserQuestion pending when a stale response is sent", async () => {
+    const prompt = {
+      type: "ask_user_question" as const,
+      tid,
+      tool_use_id: "first",
+      questions: [],
+      draft: [],
+    };
+    await flush(() => {
+      connection.onControlMessage(prompt);
+      connection.onControlMessage({ ...prompt, tool_use_id: "second" });
+    });
+    const current = currentTask();
+    expect(current.pendingAskUser?.toolUseId).toBe("second");
+
+    const answer = JSON.stringify({ error: "Dismissed" });
+    await act(() => {
+      manager.sendAskUserResponse(tid, "first", answer);
+    });
+
+    expect(connection.sendAskUserResponse).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      "first",
+      answer,
+    );
+    expect(currentTask()).toBe(current);
   });
 
   it("publishes one tasks map for 200 events and matches sequential reduction", async () => {

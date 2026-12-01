@@ -448,8 +448,15 @@ export class Connection {
     this.send(JSON.stringify({ type: "delete_task", tid }));
   }
 
-  sendAskUserResponse(tid: number, content: string) {
-    this.send(JSON.stringify({ type: "ask_user_response", tid, content }));
+  sendAskUserResponse(tid: number, toolUseId: string, content: string) {
+    this.send(
+      JSON.stringify({
+        type: "ask_user_response",
+        tid,
+        tool_use_id: toolUseId,
+        content,
+      }),
+    );
   }
 
   sendPermissionPromptCancelTimeout(tid: number, toolUseId: string) {

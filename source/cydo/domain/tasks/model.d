@@ -1914,8 +1914,6 @@ struct TaskData
 	/// Accepted submissions in send order, retained across history resets to
 	/// reconstruct unflushed user messages in histories without queue records.
 	PendingSubmission[] pendingSubmissions;
-	string pendingAskToolUseId;  // correlation ID of a pending AskUserQuestion call
-	JSONFragment pendingAskQuestions;  // serialized questions for re-broadcast on reconnect
 	string error;  // last stderr text on non-zero exit; cleared on restart
 }
 

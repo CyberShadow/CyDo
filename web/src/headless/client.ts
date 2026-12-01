@@ -288,6 +288,7 @@ export class HarnessClient {
     this.send({
       type: "ask_user_response",
       tid,
+      tool_use_id: this.tasks.get(tid)!.pendingAskUser!.toolUseId,
       content: JSON.stringify({ answers }),
     });
   }

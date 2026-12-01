@@ -306,7 +306,11 @@ export interface TaskManager {
   ) => void;
   setArchived: (tid: number, archived: boolean) => void;
   saveDraft: (tid: number, draft: string, trigger: DraftSaveTrigger) => boolean;
-  sendAskUserResponse: (tid: number, content: string) => void;
+  sendAskUserResponse: (
+    tid: number,
+    toolUseId: string,
+    content: string,
+  ) => void;
   sendPermissionPromptCancelTimeout: (tid: number, toolUseId: string) => void;
   sendPermissionPromptResponse: (
     tid: number,
@@ -3485,11 +3489,10 @@ export function useTaskManager(
   }, []);
 
   const sendAskUserResponse = useCallback(
-    (tid: number, content: string) => {
-      connRef.current?.sendAskUserResponse(tid, content);
-      // Optimistically clear the pending question
+    (tid: number, toolUseId: string, content: string) => {
+      connRef.current?.sendAskUserResponse(tid, toolUseId, content);
       const t = findByTid(tid);
-      if (t) {
+      if (t?.pendingAskUser?.toolUseId === toolUseId) {
         const updated = { ...t, pendingAskUser: null, isProcessing: true };
         commitTask(t.uuid, updated);
       }

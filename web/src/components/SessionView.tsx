@@ -28,7 +28,6 @@ import type {
   TaskPanelSettings,
 } from "../useSessionManager";
 import type {
-  AskUserQuestionSubmittedAnswer,
   HeicConversionStatus,
   Notice,
   TaskOverrides,
@@ -85,7 +84,7 @@ interface Props {
     trigger: DraftSaveTrigger,
   ) => boolean;
   addToast?: (level: ToastEntry["level"], message: string) => void;
-  onAskUserResponse: (tid: number, content: string) => void;
+  onAskUserResponse: (tid: number, toolUseId: string, content: string) => void;
   onPermissionPromptCancelTimeout: (tid: number, toolUseId: string) => void;
   onPermissionPromptResponse: (
     tid: number,
@@ -368,20 +367,7 @@ function SessionViewInner({
     onClearInputDraft(tid);
   }, [onClearInputDraft, tid]);
 
-  const handleAskUserSubmit = useCallback(
-    (answers: AskUserQuestionSubmittedAnswer[]) => {
-      onAskUserResponse(tid, JSON.stringify({ answers }));
-    },
-    [onAskUserResponse, tid],
-  );
-
-  const handleAskUserAbort = useCallback(() => {
-    onAskUserResponse(
-      tid,
-      JSON.stringify({ error: "User refused to answer questions" }),
-    );
-  }, [onAskUserResponse, tid]);
-
+  const ask = task.pendingAskUser;
   const permission = task.pendingPermission ?? permissionAwaitingAgent(task);
 
   const handlePermissionAllow = (toolUseId: string) => {
@@ -768,12 +754,21 @@ function SessionViewInner({
             handlePermissionDeny(permission.toolUseId, message);
           }}
         />
-      ) : task.pendingAskUser ? (
+      ) : ask ? (
         <AskUserForm
-          questions={task.pendingAskUser.questions}
+          key={ask.toolUseId}
+          questions={ask.questions}
           insertTextRef={insertTextRef}
-          onSubmit={handleAskUserSubmit}
-          onAbort={handleAskUserAbort}
+          onSubmit={(answers) =>
+            onAskUserResponse(tid, ask.toolUseId, JSON.stringify({ answers }))
+          }
+          onAbort={() =>
+            onAskUserResponse(
+              tid,
+              ask.toolUseId,
+              JSON.stringify({ error: "User refused to answer questions" }),
+            )
+          }
         />
       ) : exportMode ? null : (
         <>

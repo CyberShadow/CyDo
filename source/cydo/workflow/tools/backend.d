@@ -313,6 +313,7 @@ private:
 	{
 		Promise!McpResult promise;
 		AskQuestion[] questions;
+		string toolUseId;
 	}
 	PendingAskUserQuestion[int] pendingAskUserQuestions_;
 	struct QueuedPermissionPrompt
@@ -766,16 +767,12 @@ public:
 				true));
 		}
 
+		import std.uuid : randomUUID;
+
 		auto promise = new Promise!McpResult;
-		pendingAskUserQuestions_[tid] = PendingAskUserQuestion(promise, questions);
-
-		auto toolUseId = format!"ask_%d"(tid);
-		auto questionsJson = toJson(questions);
-		td.pendingAskToolUseId = toolUseId;
-		td.pendingAskQuestions = JSONFragment(questionsJson);
-
-		host_.sendAskUserQuestionPrompt(tid,
-			JSONFragment(questionsJson), toolUseId);
+		auto toolUseId = "ask_" ~ randomUUID().toString();
+		pendingAskUserQuestions_[tid] = PendingAskUserQuestion(promise, questions, toolUseId);
+		host_.sendAskUserQuestionPrompt(tid, JSONFragment(toJson(questions)), toolUseId);
 
 		td.needsAttention = true;
 		host_.persistNeedsAttention(tid, true);
@@ -1432,6 +1429,8 @@ public:
 		import std.json : JSONOptions, parseJSON;
 		import std.string : stripRight;
 
+		enforce(json.tool_use_id.length > 0, "AskUserQuestion response requires a tool_use_id");
+
 		auto tid = json.tid;
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
@@ -1440,6 +1439,12 @@ public:
 		auto pending = tid in pendingAskUserQuestions_;
 		if (pending is null)
 			return;
+
+		if (json.tool_use_id != pending.toolUseId)
+		{
+			warningf("Ignoring stale AskUserQuestion response for task %s: %s", tid, json.tool_use_id);
+			return;
+		}
 
 		// Retain duplicate members so the field counts reject them.
 		auto payload = parseJSON(jsonParse!string(json.content.json),
@@ -1502,8 +1507,6 @@ public:
 			result = McpResult.structured(toJson(value));
 		}
 
-		td.pendingAskToolUseId = null;
-		td.pendingAskQuestions = JSONFragment.init;
 		td.needsAttention = false;
 		host_.persistNeedsAttention(tid, false);
 		td.hasPendingQuestion = false;
@@ -1614,14 +1617,13 @@ public:
 	void replayPendingClientPrompts(int tid,
 		scope void delegate(string payload) send)
 	{
-		auto td = requireTask(tid,
+		requireTask(tid,
 			"Pending client prompt replay requires live task");
 
-		if ((tid in pendingAskUserQuestions_) !is null
-			&& td.pendingAskToolUseId.length > 0)
+		if (auto pending = tid in pendingAskUserQuestions_)
 		{
 			send(toJson(AskUserQuestionMessage("ask_user_question", tid,
-				td.pendingAskToolUseId, td.pendingAskQuestions)));
+				pending.toolUseId, JSONFragment(toJson(pending.questions)))));
 		}
 
 		if (auto queue = tid in permissionPromptQueues_)
@@ -1777,8 +1779,6 @@ public:
 			askPending.promise.fulfill(McpResult(
 				"Session ended while waiting for user response", true));
 			pendingAskUserQuestions_.remove(tid);
-			td.pendingAskToolUseId = null;
-			td.pendingAskQuestions = JSONFragment.init;
 			td.needsAttention = false;
 			host_.persistNeedsAttention(tid, false);
 			td.hasPendingQuestion = false;
@@ -6556,8 +6556,6 @@ private final class AskUserResponseTest
 
 	this(string note = "")
 	{
-		import cydo.mcp.tools : AskOption;
-
 		task = TaskData(tid, "local", project);
 		task.taskType = "conversation";
 		WorkflowToolsHost host;
@@ -6585,6 +6583,14 @@ private final class AskUserResponseTest
 		host.persistLastActive = (int id, long lastActive) {};
 		host.broadcastTaskUpdate = (int id) {};
 		backend = makeTestWorkflowToolsBackend(host);
+		open();
+	}
+
+	void open()
+	{
+		import cydo.mcp.tools : AskOption;
+
+		answered = false;
 		backend.handleAskUserQuestion("1", [
 			AskQuestion("Regions", "Which regions?", [AskOption("East, Central"), AskOption("West")], true),
 			AskQuestion("Timing", "When?", [AskOption("Now"), AskOption("Later")]),
@@ -6594,14 +6600,20 @@ private final class AskUserResponseTest
 		}).ignoreResult();
 		drainNextTicks();
 		assert(!answered && task.hasPendingQuestion);
-		assert(shown.length != 0 && task.pendingAskToolUseId == shown);
+		assert(shown.length != 0 && backend.pendingAskUserQuestions_[tid].toolUseId == shown);
 	}
 
 	void respond(string content)
 	{
+		respond(content, shown);
+	}
+
+	void respond(string content, string toolUseId)
+	{
 		WsMessage response;
 		response.type = "ask_user_response";
 		response.tid = tid;
+		response.tool_use_id = toolUseId;
 		response.content = JSONFragment(toJson(content));
 		backend.handleAskUserResponse(response);
 		drainNextTicks();
@@ -6610,8 +6622,27 @@ private final class AskUserResponseTest
 	void assertCompleted()
 	{
 		assert(answered && clears == 1);
-		assert(!task.hasPendingQuestion && task.pendingAskToolUseId.length == 0);
+		assert(!task.hasPendingQuestion && (tid in backend.pendingAskUserQuestions_) is null);
 	}
+}
+
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto f = new AskUserResponseTest;
+	auto firstId = f.shown;
+	f.respond(`{"error":"Dismissed"}`);
+	f.assertCompleted();
+
+	f.open();
+	assert(f.shown != firstId);
+	f.respond(`{"error":"Dismissed"}`, firstId);
+	assert(!f.answered && f.clears == 1 && f.task.hasPendingQuestion);
+	assertThrown(f.respond(`{"error":"Dismissed"}`, ""));
+	assert(!f.answered && f.clears == 1 && f.task.hasPendingQuestion);
+	f.respond(`{"error":"Dismissed"}`);
+	assert(f.answered && f.clears == 2 && !f.task.hasPendingQuestion);
 }
 
 unittest
@@ -6666,7 +6697,7 @@ unittest
 		assertThrown(f.respond(content), content);
 		drainNextTicks();
 		assert(!f.answered && f.clears == 0, content);
-		assert(f.task.pendingAskToolUseId == f.shown && f.task.hasPendingQuestion, content);
+		assert(f.backend.pendingAskUserQuestions_[f.tid].toolUseId == f.shown && f.task.hasPendingQuestion, content);
 
 		f.respond(`{"answers":[{"selectedOptions":["West"]},{"selectedOptions":[]}]}`);
 		f.assertCompleted();
