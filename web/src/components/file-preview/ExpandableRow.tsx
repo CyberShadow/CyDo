@@ -1,6 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useState } from "preact/hooks";
 import { ExpandToggle } from "./ExpandToggle";
+import { isPlainLinkClick } from "./linkClick";
 
 export function ExpandableRow({
   description,
@@ -17,9 +18,26 @@ export function ExpandableRow({
 }) {
   const [expanded, setExpanded] = useState(false);
 
+  function toggle() {
+    setExpanded((previous) => !previous);
+  }
+
+  function onRowClick(event: MouseEvent) {
+    if (
+      isPlainLinkClick(event) &&
+      window.getSelection()?.isCollapsed !== false &&
+      !(event.target as Element).closest("a, button, .git-commit-chip")
+    ) {
+      toggle();
+    }
+  }
+
   return (
-    <div>
-      <div class="tool-path-wrap">
+    <div class="expandable-row">
+      <div
+        class="tool-path-wrap expandable-row-header"
+        onClick={children ? onRowClick : undefined}
+      >
         {label}
         {summary}
         {(children || meta) && (
@@ -28,9 +46,7 @@ export function ExpandableRow({
               <ExpandToggle
                 label={description}
                 expanded={expanded}
-                toggle={() => {
-                  setExpanded(!expanded);
-                }}
+                toggle={toggle}
               />
             )}
             {meta}
@@ -38,7 +54,9 @@ export function ExpandableRow({
         )}
       </div>
       {expanded && children && (
-        <div class="local-file-expansion-body">{children}</div>
+        <div class="local-file-expansion expandable-row-frame">
+          <div class="local-file-expansion-body">{children}</div>
+        </div>
       )}
     </div>
   );

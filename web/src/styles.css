@@ -2113,69 +2113,67 @@ button.task-bar-title {
   background: none;
 }
 
-.directory-listing > div:has(> .tool-path-wrap) {
-  display: contents;
-}
-
-.directory-listing > div > .tool-path-wrap {
-  display: grid;
-  grid-column: 1;
-  grid-template-columns: minmax(0, 1fr) 38px;
+.expandable-row-header {
   min-height: 26px;
   padding: 2px 6px;
 }
 
-.directory-listing > div > .tool-path-wrap:hover,
-.directory-listing > div > .tool-path-wrap:focus-within {
-  background: var(--bg-tertiary);
+.expandable-row-header:has(button[aria-expanded]) {
+  cursor: pointer;
 }
 
-.directory-listing .local-file-link-label > code {
+.expandable-row-header:hover,
+.expandable-row-header:focus-within {
+  background: var(--overlay-light);
+}
+
+.expandable-row-header > .local-file-link-label,
+.expandable-row-header > code {
+  flex: 1;
+  min-width: 0;
+}
+
+.expandable-row-header code {
   padding: 0;
   background: none;
   white-space: break-spaces;
   overflow-wrap: anywhere;
 }
 
-.directory-listing > div > .tool-path-wrap > .local-file-link-controls {
-  grid-column: 2;
+.expandable-row-header > .local-file-link-controls {
+  flex: none;
   margin: 0;
 }
 
-@media (hover: hover) {
-  .directory-listing
-    > div
-    > .tool-path-wrap:not(:hover, :focus-within)
-    > .local-file-link-controls
-    > .msg-action-btn[aria-expanded="false"],
-  .directory-listing
-    > div
-    > .tool-path-wrap:not(:hover, :focus-within)
-    > .local-file-link-controls
-    > .msg-action-btn:not([aria-expanded]) {
-    opacity: 0.65;
-  }
+.expandable-row-frame {
+  margin: 0 6px 4px;
 }
 
-.directory-listing > div > .local-file-expansion-body {
+.directory-listing > .expandable-row {
+  display: contents;
+}
+
+.directory-listing > .expandable-row > .expandable-row-header {
+  grid-column: 1;
+}
+
+.directory-listing > .expandable-row > .expandable-row-frame {
   grid-column: 1 / -1;
-  min-width: 0;
-  padding: 0 0 4px 12px;
 }
 
-.directory-listing
-  > div
-  > .local-file-expansion-body:has(> div > .directory-listing) {
-  margin-left: 12px;
+.expandable-row-frame:has(
+  > .local-file-expansion-body > div > .directory-listing
+) {
+  margin: 0 0 0 12px;
+  border-width: 0 0 0 1px;
+  background: none;
+}
+
+.expandable-row-frame:has(
+    > .local-file-expansion-body > div > .directory-listing
+  )
+  > .local-file-expansion-body {
   padding: 0 0 0 5px;
-  border-left: 1px solid var(--border);
-}
-
-.directory-listing .local-file-expansion {
-  width: fit-content;
-  max-width: 100%;
-  margin: 0;
-  background: var(--bg-secondary);
 }
 
 .directory-listing .code-pre-wrap > .btn-copy:focus-visible {
@@ -2191,7 +2189,7 @@ button.task-bar-title {
   color: var(--text-dim);
 }
 
-.directory-listing > div:last-child:not(:has(> .tool-path-wrap)) {
+.directory-listing > div:last-child:not(.expandable-row) {
   grid-column: 1;
   padding: 4px 6px;
   color: var(--text-dim);
@@ -5188,46 +5186,11 @@ a.task-link:hover .task-link-title {
   color: var(--text-dim);
 }
 
-.git-commit-files {
-  border-top: 1px solid var(--border);
-}
-
-.git-commit-files > div + div {
-  border-top: 1px solid var(--border);
-}
-
-.git-commit-files > div > .tool-path-wrap {
-  display: grid;
-  grid-template-columns: 24px minmax(0, 1fr) auto 18px;
-  min-height: 28px;
-  padding: 3px 4px;
-}
-
-.git-commit-files .tool-subtitle-tag {
-  justify-self: center;
-}
-
-.git-commit-files .git-commit-file-path {
-  padding: 0;
-  background: none;
-  white-space: break-spaces;
-  overflow-wrap: anywhere;
-}
-
 .git-commit-file-stat {
   text-align: right;
   white-space: nowrap;
   color: var(--text-dim);
   font: 12px var(--font-mono);
-}
-
-.git-commit-files .local-file-link-controls {
-  margin: 0;
-}
-
-.git-commit-files .local-file-expansion-body {
-  border-top: 1px solid var(--border);
-  padding: 4px;
 }
 
 .markdown-task-reference-label {

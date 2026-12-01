@@ -175,7 +175,7 @@ describe("Markdown directory links", () => {
     ]);
   });
 
-  it("fetches and renders a captioned file preview on expansion", async () => {
+  it("fetches and renders a file preview beneath its filename on expansion", async () => {
     const { directory } = await expandDirectory();
     fetchMock.mockResolvedValueOnce(
       new Response("Contents of the hidden file", {
@@ -190,10 +190,8 @@ describe("Markdown directory links", () => {
       ready: () =>
         directory.textContent.includes("Contents of the hidden file"),
     });
-    const preview = directory.querySelector("figure");
-    expect(preview?.querySelector("figcaption")?.textContent).toContain(
-      ".hidden.txt",
-    );
+    const preview = directory.querySelector(".expandable-row-frame");
+    expect(directory.querySelector("figcaption")).toBeNull();
     expect(preview?.textContent).toContain("Contents of the hidden file");
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       "/api/live-file?tid=7&path=%2Fx%2Fd",

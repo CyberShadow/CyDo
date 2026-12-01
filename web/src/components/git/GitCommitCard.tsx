@@ -229,7 +229,7 @@ function ChangedFile({
       label={
         <>
           <span class="tool-subtitle-tag">{changeLetters[file.status]}</span>
-          <code class="git-commit-file-path">
+          <code>
             {file.old_path === undefined
               ? file.path
               : `${file.old_path} → ${file.path}`}

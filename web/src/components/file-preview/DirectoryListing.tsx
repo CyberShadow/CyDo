@@ -56,21 +56,9 @@ export function DirectoryListing({
               )
             }
           >
-            {!entry.name_lossy &&
-              (isDirectory ? (
-                <LiveFilePreview path={entryPath} />
-              ) : (
-                isFile && (
-                  <figure class="local-file-expansion">
-                    <figcaption class="local-file-expansion-caption">
-                      {entry.name}
-                    </figcaption>
-                    <div class="local-file-expansion-body">
-                      <LiveFilePreview path={entryPath} />
-                    </div>
-                  </figure>
-                )
-              ))}
+            {!entry.name_lossy && (isDirectory || isFile) && (
+              <LiveFilePreview path={entryPath} />
+            )}
           </ExpandableRow>
         );
       })}
