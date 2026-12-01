@@ -11,6 +11,7 @@ import std.path : isAbsolute, relativePath;
 import std.process : execute;
 import std.stdio : File;
 
+import ae.net.asockets : onNextTick, socketManager;
 import ae.utils.promise : Promise, resolve;
 import ae.utils.promise.concurrency : threadAsync;
 
@@ -331,10 +332,15 @@ class DiscoveryService
 				return;
 			warningf("native session discovery scan failed: %s", e.msg);
 			endScan();
-		}).ignoreResult();
+		}).except(&failFast).ignoreResult();
 	}
 
 private:
+	void failFast(Exception e)
+	{
+		onNextTick(socketManager, { throw e; });
+	}
+
 	void setScanInProgress(bool active)
 	{
 		if (scanInProgress_ == active)
