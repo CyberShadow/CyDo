@@ -11,6 +11,7 @@ import {
 } from "../test-support/treeSitterAssets";
 import {
   actStep,
+  stepAfterReady,
   type JoinedRow,
   type PollStage,
 } from "../test-support/preactAct";
@@ -218,11 +219,13 @@ export async function lifecycle(
     await firstLoad;
   });
 
-  await poll({
-    description: "structured shell source",
-    ready: () =>
-      root.querySelector('[data-testid="source-tree-input"]') !== null,
-  });
+  await poll(
+    stepAfterReady({
+      description: "structured shell source",
+      ready: () =>
+        root.querySelector('[data-testid="source-tree-input"]') !== null,
+    }),
+  );
   expect(parse).toHaveBeenCalledTimes(1);
   expect(parse).toHaveBeenCalledWith(command);
   expect(load).toHaveBeenCalledTimes(1);

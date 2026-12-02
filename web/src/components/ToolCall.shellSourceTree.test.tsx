@@ -15,7 +15,12 @@ import * as semanticApi from "../lib/shellSemantic";
 import type { SourceNode } from "../lib/sourceTree";
 import { buildSourceRenderPieces } from "../lib/sourceTreeRenderPlan";
 import { warmHighlighting } from "../test-support/highlightWarmup";
-import { actStep, joinedRows } from "../test-support/preactAct";
+import {
+  actStep,
+  joinedRows,
+  stepAfterReady,
+  type PollStage,
+} from "../test-support/preactAct";
 import { useSourceTree } from "../useSourceTree";
 import styles from "../styles.css?raw";
 import { ThemeContext } from "../useTheme";
@@ -48,6 +53,16 @@ warmHighlighting(
   "text",
 );
 const run = joinedRows();
+
+function highlightedSourceTree(root: HTMLElement): PollStage {
+  return stepAfterReady({
+    description: "highlighted source tree",
+    ready: () =>
+      root.querySelector(
+        `${treeSelector} pre.source-tree-block span[style*="color"]`,
+      ) !== null,
+  });
+}
 
 function characterColors(node: Node, color = ""): string[] {
   if (node instanceof HTMLElement) color = node.style.color || color;
@@ -118,10 +133,7 @@ it.for(
       });
       const bodyPre = () =>
         root.querySelector(`${treeSelector} > ${bodySelector}`);
-      await poll({
-        description: "rendered Python heredoc body",
-        ready: () => bodyPre() !== null,
-      });
+      await poll(coloredPre(root, `${treeSelector} > ${bodySelector}`));
       const blocks = root.querySelectorAll(
         `${treeSelector} > .source-tree-block`,
       );
@@ -328,10 +340,12 @@ it("renders decoded Markdown escapes and shows their raw Python spelling", (cont
     await actStep(() => {
       render(toolInput(pythonNoteHeredoc(script), "dark"), root);
     });
-    await poll({
-      description: "the Python heredoc source tree",
-      ready: () => !!root.querySelector(treeSelector),
-    });
+    await poll(
+      stepAfterReady({
+        description: "the Python heredoc source tree",
+        ready: () => root.querySelector(`${rich} .text-content li`) !== null,
+      }),
+    );
     expect(root.querySelector(`${rich} .text-content li`)?.textContent).toBe(
       'a b "q"',
     );
@@ -376,11 +390,13 @@ it("suppresses a Markdown source that Python also prints to redirected stdout", 
     await actStep(() => {
       render(toolInput(command, "dark"), root);
     });
-    await poll({
-      description: "the rendered Markdown control",
-      ready: () =>
-        root.querySelector(`${treeSelector} h2`)?.textContent === "Control",
-    });
+    await poll(
+      stepAfterReady({
+        description: "the rendered Markdown control",
+        ready: () =>
+          root.querySelector(`${treeSelector} h2`)?.textContent === "Control",
+      }),
+    );
     expect(
       Array.from(
         root.querySelectorAll(`${treeSelector} h2`),
@@ -491,10 +507,13 @@ it("renders inline Python without the semantic shell script selector", (context)
     await actStep(() => {
       render(toolInput("python3 -c 'print(42)'", "dark"), root);
     });
-    await poll({
-      description: "inline Python source tree",
-      ready: () => !!root.querySelector(treeSelector),
-    });
+    await poll(
+      {
+        description: "inline Python source tree",
+        ready: () => !!root.querySelector(treeSelector),
+      },
+      highlightedSourceTree(root),
+    );
     expect(
       root.querySelector('[data-testid="semantic-shell-script"]'),
     ).toBeNull();
@@ -789,11 +808,13 @@ it("keeps spaced continuation arguments structured", (context) =>
         await act(async () => {
           await result;
         });
-        await poll({
-          description: "structured shell source",
-          ready: () => root.querySelector(treeSelector) !== null,
-        });
-        await poll(coloredPre(root, "pre.write-content"));
+        await poll(
+          stepAfterReady({
+            description: "structured shell source",
+            ready: () => root.querySelector(treeSelector) !== null,
+          }),
+          coloredPre(root, "pre.write-content"),
+        );
         expectHighlightedPre(root, "pre.write-content");
         expect(root.querySelector('[data-testid^="semantic-shell-"]')).toBe(
           null,
@@ -1229,13 +1250,15 @@ it("shows the exact source of both rich heredocs inside the semantic write", (co
     const selector =
       '[data-testid="semantic-shell-write"] .source-tree-rich-block';
     const blocks = () => Array.from(root.querySelectorAll(selector));
-    await poll({
-      description: "both rendered heredoc headings inside the semantic write",
-      ready: () =>
-        blocks()
-          .map((block) => block.querySelector("h1, h2")?.textContent)
-          .join(",") === "Title,Second",
-    });
+    await poll(
+      stepAfterReady({
+        description: "both rendered heredoc headings inside the semantic write",
+        ready: () =>
+          blocks()
+            .map((block) => block.querySelector("h1, h2")?.textContent)
+            .join(",") === "Title,Second",
+      }),
+    );
 
     const richBlocks = blocks();
     await actStep(() => {
@@ -1339,10 +1362,7 @@ it.for([
       await act(() => {
         render(toolInput(command, "dark"), root);
       });
-      await poll({
-        description: "structured shell source",
-        ready: () => root.querySelector(treeSelector) !== null,
-      });
+      await poll(highlightedSourceTree(root));
       expect(root.querySelector(".source-tree-rich-block")).toBeNull();
       expect(
         root.querySelector(`${treeSelector} pre.source-tree-block`)
@@ -1358,10 +1378,12 @@ it("keeps a rich sibling when a nested Bash payload fails to parse", (context) =
     await act(() => {
       render(toolInput(command, "dark"), root);
     });
-    await poll({
-      description: "rendered sibling heading",
-      ready: () => root.querySelector(heading) !== null,
-    });
+    await poll(
+      stepAfterReady({
+        description: "rendered sibling heading",
+        ready: () => root.querySelector(heading) !== null,
+      }),
+    );
     expect(root.querySelector(heading)?.textContent).toBe("Sibling");
     expect(
       root.querySelector(
@@ -1383,10 +1405,12 @@ it.for(["cat >x.svg", "tee x.svg >/dev/null"])(
         render(toolInput(command, "dark"), root);
       });
       const preview = '.source-tree-rich-block img[alt="SVG preview"]';
-      await poll({
-        description: "rendered SVG image preview",
-        ready: () => root.querySelector(preview) !== null,
-      });
+      await poll(
+        stepAfterReady({
+          description: "rendered SVG image preview",
+          ready: () => root.querySelector(preview) !== null,
+        }),
+      );
     }),
 );
 
@@ -1399,10 +1423,7 @@ it.for(["|| true", "|& cat"])(
         render(toolInput(command, "dark"), root);
       });
       const selector = '[data-testid="source-tree-input"]';
-      await poll({
-        description: "source-tree input selector",
-        ready: () => !!root.querySelector(selector),
-      });
+      await poll(highlightedSourceTree(root));
       const tree = root.querySelector(selector)!;
       expect(tree.querySelector("pre.source-tree-block")?.textContent).toBe(
         command,
@@ -1434,10 +1455,13 @@ it.for([
         render(toolInput(command, "dark"), root);
       });
       const selector = '[data-testid="source-tree-input"]';
-      await poll({
-        description: "source tree",
-        ready: () => !!root.querySelector(selector),
-      });
+      await poll(
+        {
+          description: "source tree",
+          ready: () => !!root.querySelector(selector),
+        },
+        highlightedSourceTree(root),
+      );
       const tree = root.querySelector(selector)!;
       expect(
         Array.from(
@@ -1508,10 +1532,12 @@ it.for(scopeCommands)(
         render(toolInput(command, "dark"), root);
       });
       const heading = `${treeSelector} .source-tree-rich-block h1`;
-      await poll({
-        description: "rich Markdown sibling",
-        ready: () => root.querySelector(heading) !== null,
-      });
+      await poll(
+        stepAfterReady({
+          description: "rich Markdown sibling",
+          ready: () => root.querySelector(heading) !== null,
+        }),
+      );
       expect(root.querySelector(heading)?.textContent).toBe("Scope sibling");
       const bodyBlocks = Array.from(
         root.querySelectorAll(`${treeSelector} > pre.source-tree-block`),
@@ -1530,13 +1556,17 @@ it("renders a piped Python heredoc inside the script wrapper", (context) =>
       render(toolInput(command, "dark"), root);
     });
     const script = '[data-testid="semantic-shell-script"]';
-    await poll({
-      description: "separate Python heredoc block in the shell script wrapper",
-      ready: () =>
-        Array.from(
-          root.querySelectorAll(`${script} pre.source-tree-block`),
-        ).some((block) => block.textContent === "print(1)\n"),
-    });
+    await poll(
+      {
+        description:
+          "separate Python heredoc block in the shell script wrapper",
+        ready: () =>
+          Array.from(
+            root.querySelectorAll(`${script} pre.source-tree-block`),
+          ).some((block) => block.textContent === "print(1)\n"),
+      },
+      highlightedSourceTree(root),
+    );
   }));
 
 it("keeps a rich heredoc visible across uncached streaming deltas", (context) =>
@@ -1566,10 +1596,12 @@ it("keeps a rich heredoc visible across uncached streaming deltas", (context) =>
     await actStep(() => {
       show(first);
     });
-    await poll({
-      description: "the initial Markdown heredoc",
-      ready: () => headings()[0] === "a",
-    });
+    await poll(
+      stepAfterReady({
+        description: "the initial Markdown heredoc",
+        ready: () => headings()[0] === "a",
+      }),
+    );
 
     const writeText = vi
       .fn<(text: string) => Promise<void>>()
@@ -1640,17 +1672,19 @@ it("keeps a rich heredoc visible across uncached streaming deltas", (context) =>
           checkFrame(command, headings());
           delays.get(command)!.release();
         });
-        await poll({
-          description: "the analyzed streaming delta",
-          ready: () => {
-            const renderedHeadings = headings();
-            checkFrame(command, renderedHeadings);
-            return (
-              !!getCachedEmbeddedAnalysis(program, command) &&
-              (command === partial || renderedHeadings.length === 2)
-            );
-          },
-        });
+        await poll(
+          stepAfterReady({
+            description: "the analyzed streaming delta",
+            ready: () => {
+              const renderedHeadings = headings();
+              checkFrame(command, renderedHeadings);
+              return (
+                !!getCachedEmbeddedAnalysis(program, command) &&
+                (command === partial || renderedHeadings.length === 2)
+              );
+            },
+          }),
+        );
       }
     } finally {
       for (const delay of delays.values()) delay.release();
@@ -1722,10 +1756,13 @@ it("keeps a completed file heredoc highlighted while classifying a streaming app
       expect(getComputedStyle(tree).marginTop).toBe("10px");
 
       await actStep(release);
-      await poll({
-        description: "the restored semantic write containing both file bodies",
-        ready: () => root.querySelectorAll(`${write} ${body}`).length === 2,
-      });
+      await poll(
+        stepAfterReady({
+          description:
+            "the restored semantic write containing both file bodies",
+          ready: () => root.querySelectorAll(`${write} ${body}`).length === 2,
+        }),
+      );
       expectRetainedBody();
       expect(getComputedStyle(root.querySelector(write)!).marginTop).toBe(
         "10px",
