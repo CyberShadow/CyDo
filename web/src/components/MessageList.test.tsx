@@ -2,9 +2,9 @@
 
 import { OverlayProvider } from "../overlay";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { waitFor } from "../test-support/waitFor";
+import { heldResponse } from "../test-support/heldResponse";
 import { render, type ComponentProps } from "preact";
-import { ownedRoots } from "../test-support/preactAct";
+import { actPoll, ownedRoots } from "../test-support/preactAct";
 import { act } from "preact/test-utils";
 import renderToString from "preact-render-to-string";
 import { MessageList } from "./MessageList";
@@ -502,9 +502,10 @@ describe("MessageList history editing", () => {
     async (editing) => {
       const root = document.createElement("div");
       const rawEvent = { type: "user", rawText: "original history entry" };
+      const response = heldResponse(Response.json(rawEvent));
       const fetchRaw = vi
         .spyOn(globalThis, "fetch")
-        .mockResolvedValue(Response.json(rawEvent));
+        .mockReturnValue(response.pending);
       try {
         await act(() => {
           render(
@@ -543,15 +544,18 @@ describe("MessageList history editing", () => {
         await act(() => {
           root.querySelector<HTMLElement>(".source-event-header")!.click();
         });
+        await response.deliver();
         await act(() => {
           [...root.querySelectorAll("button")]
             .find((button) => button.textContent === "Raw")!
             .click();
         });
-        await waitFor(() => {
-          expect(root.querySelector(".source-view pre")?.textContent).toContain(
-            rawEvent.rawText,
-          );
+        await actPoll({
+          description: "the editable raw event",
+          ready: () =>
+            root
+              .querySelector(".source-view pre")
+              ?.textContent.includes(rawEvent.rawText) === true,
         });
         expect(root.querySelector('[title="Edit raw event"]') !== null).toBe(
           editing.edit_raw_event === true,
