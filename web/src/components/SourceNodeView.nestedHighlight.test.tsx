@@ -1,11 +1,17 @@
 // @vitest-environment jsdom
 import { render } from "preact";
+import { act } from "preact/test-utils";
 import { beforeEach, expect, it, vi } from "vitest";
 import { HighlightGateContext } from "../highlight";
 import { buildFlowSourceTree } from "../lib/contentFlow";
 import { analyzeEmbedded, toolProgram } from "../lib/embeddedFlow";
 import type { SourceNode } from "../lib/sourceTree";
-import { actPoll, actStep, ownedRoots } from "../test-support/preactAct";
+import {
+  actPoll,
+  actStep,
+  ownedRoots,
+  stepAfterReady,
+} from "../test-support/preactAct";
 import { ThemeContext, type Theme } from "../useTheme";
 import { SourceNodeView } from "./SourceNodeView";
 import { configureInstalledBytesParser } from "./ToolCall.shellSourceTree.fixture";
@@ -143,7 +149,7 @@ it("keeps an unchanged embed colored when text is appended after it", async () =
   roots.render(source.view(["print(1)"]), source.container);
   await source.settled();
 
-  await actStep(() => {
+  void act(() => {
     render(source.view(["print(1)"], { suffix: "# more" }), source.container);
     expect(source.container.querySelector("pre")!.textContent).toBe(
       "print(1)\n# more",
@@ -151,6 +157,13 @@ it("keeps an unchanged embed colored when text is appended after it", async () =
     expect(source.colors()).toEqual([{ text: "print(1)", color: red }]);
     expect(source.pending()).toBe(false);
   });
+  // Reusing the exact tokens still reconciles the highlighted sources.
+  await actPoll(
+    stepAfterReady({
+      description: "retained embedded highlighting",
+      ready: () => !source.pending(),
+    }),
+  );
 });
 
 it("dims the growing embed while keeping its colored rows and row prefix", async () => {
@@ -242,11 +255,12 @@ it.each([
   roots.render(source.view([first, second]), source.container);
   await source.settled(2);
 
-  await actStep(() => {
+  void act(() => {
     render(source.view(["print(12)"]), source.container);
     expect(source.colors()).toEqual([{ text: "print(1", color: red }]);
     expect(source.pending()).toBe(true);
   });
+  await source.settled();
 });
 
 it("computes the key once for a source shared by many pieces", async () => {
