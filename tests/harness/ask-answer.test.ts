@@ -330,7 +330,9 @@ harnessTest(
         frame.task.tid === child &&
         frame.task.status === "completed",
     );
-    assert.ok(completion.index > Math.max(askResult.index, answerResult.index));
+    // The child's completion follows its own Answer result. The parent's
+    // agent process publishes the Ask result independently.
+    assert.ok(completion.index > answerResult.index);
     await waitForStart(
       client,
       parent,

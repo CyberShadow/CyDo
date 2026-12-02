@@ -183,6 +183,8 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
     ]),
   );
 
+  // The child's completion follows its own Answer result. The parent's
+  // agent process publishes the Ask result independently.
   await expect
     .poll(
       () =>
@@ -191,7 +193,7 @@ test("Ask/Answer: follow-up to completed sub-task", async ({
             tid === childTid && eventIndex > childAnswerStarted.index,
         )?.eventIndex,
     )
-    .toBeGreaterThan(Math.max(parentAskResult.index, childAnswerResult.index));
+    .toBeGreaterThan(childAnswerResult.index);
 
   await waitForTaskEvent(
     observedTaskEvents,
