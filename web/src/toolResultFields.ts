@@ -35,6 +35,7 @@ const knownResultFields: Record<string, Set<string>> = {
   "codex/local_shell_call": new Set([]),
   "codex/exec_command": new Set([]),
   "codex/wait": new Set([]),
+  "agy/run_command": new Set(["exitCode", "backgroundTaskId"]),
   "claude/Read": new Set(["type", "file"]),
   "claude/Edit": new Set([
     "filePath",

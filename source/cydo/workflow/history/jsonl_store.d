@@ -13,7 +13,7 @@ import ae.utils.json : JSONFragment, JSONPartial, jsonParse, toJson;
 import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows, readCompleteJsonl;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, TaskEventEnvelope, TranslatedEvent;
 import cydo.protocol.context_order : ContextOrder;
-import cydo.agent.contract : InterruptedToolCallRepair;
+import cydo.agent.contract : CompanionHistoryAgent, InterruptedToolCallRepair;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, createForkTask, noSourceLine;
 import cydo.workflow.history.native_history : HistoryAccess;
 import cydo.runtime.config : AgentDriver;
@@ -229,6 +229,23 @@ ForkResult forkTask(ref Persistence persistence, int sourceTid,
 			mkdirRecurse(destDir);
 	}
 	write(destination.path, output);
+	if (auto companion = cast(CompanionHistoryAgent) source.agent)
+	{
+		// an agent that resumes from its own store needs it forked too; without
+		// it the fork could not resume, so drop the transcript and fail instead
+		try
+			companion.forkCompanionHistory(
+				source.profile, source.sessionId, destination.sessionId, null);
+		catch (Exception e)
+		{
+			import std.file : remove;
+
+			try
+				remove(destination.path);
+			catch (Exception) {}
+			throw e;
+		}
+	}
 
 	// Create DB entry with the new agent session ID
 	return ForkResult(createForkTask(persistence, sourceTid, destination.sessionId,

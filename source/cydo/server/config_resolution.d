@@ -8,8 +8,29 @@ import std.conv : to;
 
 import cydo.agent.resolver : effectiveDefaultAgentName, isConfiguredAgentName;
 import cydo.agent.drivers.registry : agentRegistry;
-import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, configPath, effectiveDriver, loadConfig;
+import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, configPath,
+	effectiveDriver, loadConfig, ModelSpec, ModelSpecFields;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
+
+private AgentConfig makeAgyPreset(string displayName, string largeModel,
+	string mediumModel, string smallModel)
+{
+	import core.time : Duration, minutes;
+
+	AgentConfig ac;
+	ac.driver = SetInfo!AgentDriver(AgentDriver.agy, true);
+	ac.display_name = displayName;
+	ac.model_aliases = [
+		"large": ModelSpec(ModelSpecFields(largeModel)),
+		"medium": ModelSpec(ModelSpecFields(mediumModel)),
+		"small": ModelSpec(ModelSpecFields(smallModel)),
+	];
+	ac.usage_polling_period.value.turns = SetInfo!uint(1, true);
+	ac.usage_polling_period.value.timespan = SetInfo!Duration(20.minutes, true);
+	ac.usage_polling_period.set = true;
+	ac.context_window = "900K";
+	return ac;
+}
 
 void resolveConfig(ref CydoConfig config)
 {
@@ -24,6 +45,8 @@ void resolveConfig(ref CydoConfig config)
 					"agents['" ~ name ~ "']: driver field is required (not a known driver name)");
 			ac.driver = SetInfo!AgentDriver(driver.get, true);
 		}
+		if (ac.driver.set && ac.driver.value == AgentDriver.agy && ac.context_window.length == 0)
+			ac.context_window = "900K";
 	}
 
 	// Pass 2: synthesize default entries for any driver not yet covered
@@ -38,9 +61,30 @@ void resolveConfig(ref CydoConfig config)
 		}
 		if (!covered)
 		{
-			AgentConfig synthesized;
-			synthesized.driver = SetInfo!AgentDriver(driverEnum, true);
-			config.agents[reg.name] = synthesized;
+			if (driverEnum == AgentDriver.agy)
+			{
+				config.agents["agy"] = makeAgyPreset(
+					"Gemini (Antigravity)",
+					"gemini-4-argon",
+					"gemini-3.8-flash",
+					"gemini-3.8-flash-low");
+				config.agents["agy-claude"] = makeAgyPreset(
+					"Claude (Antigravity)",
+					"claude-opus-5-5",
+					"claude-sonnet-5-5",
+					"claude-sonnet-5-5-low");
+				config.agents["agy-gpt-oss"] = makeAgyPreset(
+					"GPT-OSS (Antigravity)",
+					"gpt-oss-120b",
+					"gpt-oss-120b",
+					"gpt-oss-120b");
+			}
+			else
+			{
+				AgentConfig synthesized;
+				synthesized.driver = SetInfo!AgentDriver(driverEnum, true);
+				config.agents[reg.name] = synthesized;
+			}
 		}
 	}
 
@@ -73,7 +117,7 @@ unittest
 {
 	CydoConfig config;
 	resolveConfig(config);
-	assert(config.agents.length == agentRegistry.length);
+	assert(config.agents.length == agentRegistry.length + 2);
 	assert(config.default_agent == "claude");
 	foreach (ref reg; agentRegistry)
 	{
@@ -81,6 +125,12 @@ unittest
 		assert(config.agents[reg.name].driver.set);
 		assert(config.agents[reg.name].driver.value == to!AgentDriver(reg.name));
 	}
+	assert(("agy-claude" in config.agents) !is null);
+	assert(config.agents["agy-claude"].driver.value == AgentDriver.agy);
+	assert(config.agents["agy-claude"].display_name == "Claude (Antigravity)");
+	assert(("agy-gpt-oss" in config.agents) !is null);
+	assert(config.agents["agy-gpt-oss"].driver.value == AgentDriver.agy);
+	assert(config.agents["agy-gpt-oss"].display_name == "GPT-OSS (Antigravity)");
 }
 
 unittest
@@ -93,11 +143,12 @@ unittest
 
 	assert(("work-claude" in config.agents) !is null);
 	assert(("claude" in config.agents) is null);
-	assert(config.agents.length == agentRegistry.length);
+	assert(config.agents.length == agentRegistry.length + 2);
 	assert(config.default_agent == "work-claude");
 	assert(config.agents["work-claude"].driver.value == AgentDriver.claude);
 	assert(config.agents["codex"].driver.value == AgentDriver.codex);
 	assert(config.agents["copilot"].driver.value == AgentDriver.copilot);
+	assert(config.agents["agy"].driver.value == AgentDriver.agy);
 }
 
 unittest

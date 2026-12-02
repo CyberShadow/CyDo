@@ -18,7 +18,7 @@ import ae.utils.promise : Promise, resolve;
 import ae.utils.promise.concurrency : threadAsync;
 
 import cydo.agent.resolver : isConfiguredAgentName, resolveConfiguredAgent;
-import cydo.agent.contract : Agent, DiscoveredSession;
+import cydo.agent.contract : Agent, CompanionHistoryAgent, DiscoveredSession;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
@@ -573,15 +573,18 @@ private:
 					{
 						auto cachedp = compositeKey in input.cacheMap;
 						ScannedSessionRecord record;
-						record.scanRecord = ImportableScanRecord(nativeKey, discoveredSession,
-							group.importAgentName, group.producingContexts, input.scanGeneration);
 						record.mtime = discoveredSession.mtime;
+						string sessionModel;
 						if (cachedp !is null && cachedp.mtime == discoveredSession.mtime)
 						{
 							record.title = cachedp.title;
 							record.projectPath = cachedp.projectPath;
 							record.hasMessages = cachedp.hasMessages;
 							record.fromCache = true;
+							if (group.producingContexts.length > 1)
+								if (auto companion = cast(CompanionHistoryAgent) group.agent)
+									sessionModel = companion.persistedSessionModel(
+										discoveredSession.sessionId, group.profile);
 						}
 						else
 						{
@@ -591,11 +594,16 @@ private:
 								record.title = meta.title;
 								record.projectPath = meta.projectPath;
 								record.hasMessages = meta.hasMessages;
+								sessionModel = meta.model;
 							}
 							catch (Exception e)
 								warningf("enumerateSessions: error reading meta for %s/%s: %s",
 									to!string(group.agent.driver), discoveredSession.sessionId, e.msg);
 						}
+						auto importAgentName = selectImportAgentName(group.importAgentName,
+							group.producingContexts, group.agent.driver, sessionModel);
+						record.scanRecord = ImportableScanRecord(nativeKey, discoveredSession,
+							importAgentName, group.producingContexts, input.scanGeneration);
 						record.projectPath = bestEffortProjectPathIdentity(record.projectPath);
 						groupResults ~= record;
 					}
@@ -621,6 +629,30 @@ private:
 	static string groupKey(AgentDriver driver, string profileRoot)
 	{
 		return to!string(driver) ~ "\0" ~ profileRoot;
+	}
+
+	static string selectImportAgentName(string defaultAgentName,
+		const ConfiguredNativeHistoryContext[] producingContexts,
+		AgentDriver driver, string sessionModel) pure @safe
+	{
+		if (driver != AgentDriver.agy || sessionModel.length == 0
+			|| producingContexts.length <= 1)
+			return defaultAgentName;
+
+		string preferred;
+		if (sessionModel.startsWith("claude-"))
+			preferred = "agy-claude";
+		else if (sessionModel.startsWith("gpt-oss-"))
+			preferred = "agy-gpt-oss";
+		else if (sessionModel.startsWith("gemini-"))
+			preferred = "agy";
+		if (preferred.length == 0)
+			return defaultAgentName;
+
+		foreach (ref ctx; producingContexts)
+			if (ctx.agentName == preferred)
+				return preferred;
+		return defaultAgentName;
 	}
 
 	static string groupKey(string driverName, string profileRoot)
@@ -1114,4 +1146,21 @@ unittest // Managed history in an inherited profile must not be offered again.
 	auto key = NativeSessionKey(AgentDriver.claude, profileRoot, "managed-session");
 	auto known = service.knownNativeSessionKeys(tasks);
 	assert(known.length == 1 && DiscoveryService.sessionKey(key) in known);
+}
+
+unittest
+{
+	auto contexts = [
+		ConfiguredNativeHistoryContext("agy", "ws", "", false),
+		ConfiguredNativeHistoryContext("agy-claude", "ws", "", false),
+		ConfiguredNativeHistoryContext("agy-gpt-oss", "ws", "", false),
+	];
+	assert(DiscoveryService.selectImportAgentName("agy", contexts,
+		AgentDriver.agy, "claude-opus-5-5-high") == "agy-claude");
+	assert(DiscoveryService.selectImportAgentName("agy", contexts,
+		AgentDriver.agy, "gpt-oss-120b-medium") == "agy-gpt-oss");
+	assert(DiscoveryService.selectImportAgentName("agy", contexts,
+		AgentDriver.agy, "gemini-4-argon-high") == "agy");
+	assert(DiscoveryService.selectImportAgentName("agy", contexts,
+		AgentDriver.agy, "") == "agy");
 }

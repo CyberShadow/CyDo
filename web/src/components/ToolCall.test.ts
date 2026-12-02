@@ -503,6 +503,7 @@ describe("tool input views", () => {
           "changes.0.kind":
             ".filechange-change .tool-input-field:has(> .field-label)",
           "todos.0": ".todo-list > div:has(> .todo-item)",
+          "steps.0": ".todo-list > div:has(> .todo-item)",
           "questions.0": ".ask-question",
           "questions.0.options.0": ".ask-question .ask-option",
           "tasks.0": ".cydo-task-spec",

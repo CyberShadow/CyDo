@@ -737,12 +737,14 @@ function trackResultFileEdits(
         toolBlock.driver,
         toolBlock.toolServer,
         "claude/Edit",
+        "agy/edit_file",
       ) &&
         !toolIs(
           toolName,
           toolBlock.driver,
           toolBlock.toolServer,
           "claude/Write",
+          "agy/write_file",
         ) &&
         !toolIs(
           toolName,
@@ -819,40 +821,39 @@ function trackResultFileEdits(
     }
 
     const filePath =
-      typeof input.file_path === "string" ? input.file_path : null;
+      typeof input.file_path === "string"
+        ? input.file_path
+        : typeof input.Path === "string"
+          ? input.Path
+          : null;
     if (!filePath) continue;
+
+    const isEditTool = toolIs(
+      toolName,
+      toolBlock.driver,
+      toolBlock.toolServer,
+      "claude/Edit",
+      "agy/edit_file",
+    );
+    const writeContent =
+      typeof input.content === "string"
+        ? input.content
+        : typeof input.Content === "string"
+          ? input.Content
+          : null;
 
     state = appendTrackedEdits(b, state, [
       {
         toolUseId: block.tool_use_id,
         messageId,
         filePath,
-        type: toolIs(
-          toolName,
-          toolBlock.driver,
-          toolBlock.toolServer,
-          "claude/Edit",
-        )
-          ? "edit"
-          : "write",
-        op: toolIs(
-          toolName,
-          toolBlock.driver,
-          toolBlock.toolServer,
-          "claude/Edit",
-        )
-          ? "edit"
-          : "write",
+        type: isEditTool ? "edit" : "write",
+        op: isEditTool ? "edit" : "write",
         status: "applied",
         source: "claude-tool",
         payload:
-          toolIs(
-            toolName,
-            toolBlock.driver,
-            toolBlock.toolServer,
-            "claude/Write",
-          ) && typeof input.content === "string"
-            ? { mode: "full_content", content: input.content }
+          !isEditTool && writeContent !== null
+            ? { mode: "full_content", content: writeContent }
             : { mode: "none" },
       },
     ]);
@@ -1388,6 +1389,11 @@ export function resultTargetBlock(
   return s.blocks.get(s.itemIdMap.get(itemId) ?? itemId);
 }
 
+function parseAgyBlockStepIndex(itemId: string): number | null {
+  const m = /^(?:[^:]+:)?step:(\d+):/.exec(itemId);
+  return m ? Number(m[1]) : null;
+}
+
 function reduceItemStarted(
   b: WriteBatch,
   s: SessionState,
@@ -1485,8 +1491,33 @@ function reduceItemStarted(
   });
 
   msg.blockIds = msg.blockIds ? b.array(msg.blockIds) : b.adopt([]);
-  msg.blockIds.push(blockKey);
   state.blocks = b.map(state.blocks);
+  if (driver === "agy" && event.item_type === "thinking") {
+    // agy flushes thinking to transcript_full.jsonl only when a step finishes,
+    // after live text_delta chunks for that step already opened its text block
+    const thinkStep = parseAgyBlockStepIndex(event.item_id);
+    if (thinkStep !== null) {
+      const insertAt = msg.blockIds.findIndex((existingKey) => {
+        const existingBlock = state.blocks.get(existingKey);
+        if (!existingBlock) return false;
+        const existingStep = parseAgyBlockStepIndex(existingBlock.itemId);
+        if (existingStep === null) return false;
+        return (
+          existingStep > thinkStep ||
+          (existingStep === thinkStep && existingBlock.type !== "thinking")
+        );
+      });
+      if (insertAt >= 0) {
+        msg.blockIds.splice(insertAt, 0, blockKey);
+      } else {
+        msg.blockIds.push(blockKey);
+      }
+    } else {
+      msg.blockIds.push(blockKey);
+    }
+  } else {
+    msg.blockIds.push(blockKey);
+  }
   state.blocks.set(blockKey, block);
 
   if (event.item_type === "tool_use") {

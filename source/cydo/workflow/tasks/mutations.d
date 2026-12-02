@@ -18,7 +18,7 @@ import ae.utils.promise : Promise, resolve;
 import ae.utils.statequeue : StateQueue;
 
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
-import cydo.agent.contract : Agent, FileRevertPreview,
+import cydo.agent.contract : Agent, CompanionHistoryAgent, FileRevertPreview,
 	SessionConfig;
 import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexSession, ThreadForkOutcome;
@@ -520,6 +520,15 @@ public:
 			return;
 		}
 
+		auto companion = cast(CompanionHistoryAgent) ta;
+		string transcriptBefore = companion !is null && exists(jsonlPath) ? readText(jsonlPath) : null;
+		string replaceLine(string line)
+		{
+			return companion !is null
+				? companion.replaceUserMessageLine(line, newContent)
+				: replaceUserMessageContent(line, newContent);
+		}
+		string matchedUuid = targetUuid;
 		bool edited;
 		if (ta.driver == AgentDriver.claude && targetUuid.startsWith("enqueue-"))
 		{
@@ -549,17 +558,29 @@ public:
 		else
 			edited = editJsonlMessage(jsonlPath, targetUuid,
 				&ta.historyRecordIdMatchesLine,
-				(string line) => replaceUserMessageContent(line, newContent), ta.driver == AgentDriver.claude);
+				&replaceLine, ta.driver == AgentDriver.claude);
 		if (!edited && fallbackUuid.length > 0)
 		{
+			matchedUuid = fallbackUuid;
 			edited = editJsonlMessage(jsonlPath, fallbackUuid,
 				&ta.historyRecordIdMatchesLine,
-				(string line) => replaceUserMessageContent(line, newContent), ta.driver == AgentDriver.claude);
+				&replaceLine, ta.driver == AgentDriver.claude);
 		}
 		if (!edited)
 		{
 			ws.send(Data(toJson(ErrorMessage("error", "Message UUID not found in history", tid)).representation));
 			return;
+		}
+		if (companion !is null)
+		{
+			try
+				companion.editCompanionHistoryMessage(access.profile, access.sessionId,
+					matchedUuid, newContent, transcriptBefore);
+			catch (Exception e)
+			{
+				ws.send(Data(toJson(ErrorMessage("error", "Message edit failed: " ~ e.msg, tid)).representation));
+				return;
+			}
 		}
 
 		host_.invalidateJsonlLineage(tid);
@@ -1678,6 +1699,20 @@ private:
 		if (json.revert_conversation)
 		{
 			truncateJsonl(access.path, snapshot.content, firstRemovedLine, &ta.historyLinesDependentOn);
+			if (auto companion = cast(CompanionHistoryAgent) ta)
+			{
+				try
+					companion.truncateCompanionHistory(access.profile, access.sessionId,
+						null, false, snapshot.content);
+				catch (Exception e)
+				{
+					if (onFailure !is null)
+						onFailure("Undo failed: " ~ e.msg);
+					else
+						ws.send(Data(toJson(ErrorMessage("error", "Undo failed: " ~ e.msg, tid)).representation));
+					return;
+				}
+			}
 			trimPendingSteeringTexts(tid, snapshot, firstRemovedLine);
 		}
 

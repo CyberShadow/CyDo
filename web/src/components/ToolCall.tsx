@@ -162,6 +162,7 @@ const isShellTool = (
     "codex/commandExecution",
     "codex/local_shell_call",
     "codex/exec_command",
+    "agy/run_command",
     "cydo:Bash",
     "cydo:UnsandboxedCommand",
   );
@@ -172,13 +173,21 @@ const isFileWriteTool = (
   driver?: string,
   toolServer?: string,
 ): boolean =>
-  toolIs(name, driver, toolServer, "claude/Write", "codex/fileChange");
+  toolIs(
+    name,
+    driver,
+    toolServer,
+    "claude/Write",
+    "codex/fileChange",
+    "agy/write_file",
+  );
 
 function extractShellInputCommand(
   input: Record<string, unknown>,
 ): string | null {
   if (typeof input.command === "string") return input.command;
   if (typeof input.cmd === "string") return input.cmd;
+  if (typeof input.CommandLine === "string") return input.CommandLine;
   return null;
 }
 
@@ -281,6 +290,19 @@ function getToolCallFilePaths(
       ? input.path
       : null,
   );
+  if (
+    toolIs(
+      name,
+      driver,
+      toolServer,
+      "agy/read_file",
+      "agy/edit_file",
+      "agy/write_file",
+    ) &&
+    typeof input.Path === "string"
+  ) {
+    addPath(input.Path);
+  }
 
   return paths;
 }
@@ -628,11 +650,21 @@ function TaskSpecsInput({
   );
 }
 
-const decodeAskOption = object((fields) => {
+const decodeAskOptionObject = object((fields) => {
   const label = fields.take("label", text);
   if (label === undefined) return undefined;
   return { label, description: fields.take("description", text) };
 });
+
+const decodeAskOption = (raw: unknown) => {
+  if (typeof raw === "string") {
+    const label = text(raw);
+    return label === undefined
+      ? undefined
+      : { label, description: undefined, rest: {} as Record<string, unknown> };
+  }
+  return decodeAskOptionObject(raw);
+};
 
 const decodeAskQuestion = object((fields) => {
   const question = fields.take("question", text);
@@ -645,7 +677,9 @@ const decodeAskQuestion = object((fields) => {
     question,
     options,
     header: fields.take("header", text),
-    multiSelect: fields.take("multiSelect", oneOf(true)),
+    multiSelect:
+      fields.take("multiSelect", oneOf(true)) ??
+      fields.take("is_multi_select", oneOf(true)),
   };
 });
 
@@ -1334,10 +1368,12 @@ const waitView: ToolInputView = (fields) => {
 };
 
 const editView: ToolInputView = (fields, { result }) => {
-  const oldString = fields.take("old_string", string);
-  const newString = fields.take("new_string", string);
+  const oldString =
+    fields.take("old_string", string) ?? fields.take("Target", string);
+  const newString =
+    fields.take("new_string", string) ?? fields.take("Replacement", string);
   if (oldString === undefined || newString === undefined) return null;
-  const filePath = fields.take("file_path", text);
+  const filePath = fields.take("file_path", text) ?? fields.take("Path", text);
   const replaceAll = fields.take("replace_all", oneOf(true));
   return {
     subtitle: (
@@ -1358,11 +1394,20 @@ const editView: ToolInputView = (fields, { result }) => {
 };
 
 const writeView: ToolInputView = (fields) => {
-  const filePath = fields.take("file_path", text);
-  const content = fields.take("content", string);
+  const filePath = fields.take("file_path", text) ?? fields.take("Path", text);
+  const content =
+    fields.take("content", string) ?? fields.take("Content", string);
   if (filePath === undefined || content === undefined) return null;
+  const overwrite = fields.take("Overwrite", oneOf(true));
+  const append = fields.take("Append", oneOf(true));
   return {
-    subtitle: <PathDisplay path={filePath} />,
+    subtitle: (
+      <Fragment>
+        <PathDisplay path={filePath} />
+        {overwrite && subtitleTag("overwrite")}
+        {append && subtitleTag("append")}
+      </Fragment>
+    ),
     body: (
       <FileContentPreview
         filePath={filePath}
@@ -1374,14 +1419,20 @@ const writeView: ToolInputView = (fields) => {
 };
 
 const decodeTodo = object((fields) => {
-  const content = fields.take("content", text);
-  const status = fields.take("status", taskStatus);
+  const content = fields.take("content", text) ?? fields.take("title", text);
+  const status = fields.take("status", (raw) => {
+    if (raw === "done") return "completed" as const;
+    if (raw === "skipped" || raw === "failed") return "pending" as const;
+    return taskStatus(raw);
+  });
   if (content === undefined) return undefined;
   return { content, status };
 });
 
 const todoView: ToolInputView = (fields) => {
-  const todos = fields.take("todos", arrayOf(decodeTodo, { nonEmpty: true }));
+  const todos =
+    fields.take("todos", arrayOf(decodeTodo, { nonEmpty: true })) ??
+    fields.take("steps", arrayOf(decodeTodo, { nonEmpty: true }));
   if (todos === undefined) return null;
   return {
     body: (
@@ -1423,15 +1474,18 @@ const askQuestionView =
 const taskPromptView =
   (typeKey: string, alternativeKey: string, agent = false): ToolInputView =>
   (fields) => {
-    const prompt = fields.take("prompt", text);
+    const prompt = fields.take("prompt", text) ?? fields.take("Prompt", text);
     if (prompt === undefined) return null;
     const taskType =
       fields.take(typeKey, text) ?? fields.take(alternativeKey, text);
-    const description = agent
-      ? prompt.length > 80
-        ? prompt.slice(0, 80) + "…"
-        : prompt
-      : fields.take("description", text);
+    const role = typeKey === "TypeName" ? fields.take("Role", text) : undefined;
+    const description =
+      role ??
+      (agent
+        ? prompt.length > 80
+          ? prompt.slice(0, 80) + "…"
+          : prompt
+        : fields.take("description", text));
     return {
       subtitle: (
         <Fragment>
@@ -1443,8 +1497,22 @@ const taskPromptView =
     };
   };
 
+const agyManageTaskView: ToolInputView = (fields) => {
+  const action = fields.take("Action", text);
+  if (action === undefined) return null;
+  const taskId = fields.take("TaskId", text);
+  return {
+    subtitle: (
+      <Fragment>
+        {subtitleText(action)}
+        {taskId && subtitleTag(taskId)}
+      </Fragment>
+    ),
+  };
+};
+
 const webFetchView: ToolInputView = (fields) => {
-  const url = fields.take("url", text);
+  const url = fields.take("url", text) ?? fields.take("Url", text);
   if (url === undefined) return null;
   const prompt = fields.take("prompt", text);
   return {
@@ -1471,7 +1539,7 @@ function timeoutTag(timeout: number | undefined) {
 }
 
 const shellView =
-  (variant?: "bash" | "unsandboxed"): ToolInputView =>
+  (variant?: "bash" | "unsandboxed" | "agy"): ToolInputView =>
   (fields, { result }) => {
     const action = extractShellActionCommand(result);
     let semanticBase: string | null = null;
@@ -1484,20 +1552,33 @@ const shellView =
     };
     const command =
       fields.take("command", commandDecoder) ??
-      fields.take("cmd", commandDecoder);
+      fields.take("cmd", commandDecoder) ??
+      fields.take("CommandLine", commandDecoder);
     const displayCommand = command ?? action?.command;
     if (displayCommand === undefined) return null;
-    const description = fields.take("description", text);
+    const description =
+      fields.take("description", text) ?? fields.take("toolSummary", text);
     const timeout =
-      variant === undefined ? undefined : fields.take("timeout", number);
+      variant === "agy"
+        ? fields.take("NotificationTimeoutSeconds", number)
+        : variant === undefined
+          ? undefined
+          : fields.take("timeout", number);
+    if (variant === "agy") fields.take("WaitMsBeforeAsync", number);
+    const isDaemon = variant === "agy" && fields.take("IsDaemon", oneOf(true));
+    const resultBackground =
+      typeof (result?.toolResult as Record<string, unknown> | undefined)
+        ?.backgroundTaskId === "string";
     const background =
-      variant === "bash" && fields.take("run_in_background", oneOf(true));
+      (variant === "bash" && fields.take("run_in_background", oneOf(true))) ||
+      resultBackground;
     return {
       subtitle: (
         <Fragment>
           {description && subtitleText(description)}
+          {isDaemon && subtitleTag("daemon")}
           {background && subtitleTag("background")}
-          {variant === "unsandboxed"
+          {variant === "unsandboxed" || variant === "agy"
             ? timeout !== undefined && subtitleTag(`Timeout: ${timeout} s`)
             : timeoutTag(timeout)}
         </Fragment>
@@ -1512,16 +1593,21 @@ const shellView =
   };
 
 const readView: ToolInputView = (fields) => {
-  const path = fields.take("file_path", text);
+  const path = fields.take("file_path", text) ?? fields.take("Path", text);
   if (path === undefined) return null;
   const offset = fields.take("offset", number);
   const limit = fields.take("limit", number);
+  const startLine = fields.take("StartLine", number);
+  const endLine = fields.take("EndLine", number);
+  fields.take("ByteOffset", number);
   const range =
-    offset !== undefined
-      ? `(${offset}–${limit === undefined ? "" : offset + limit - 1})`
-      : limit !== undefined
-        ? `(first ${limit} lines)`
-        : undefined;
+    startLine !== undefined || endLine !== undefined
+      ? `(${startLine ?? 1}–${endLine ?? ""})`
+      : offset !== undefined
+        ? `(${offset}–${limit === undefined ? "" : offset + limit - 1})`
+        : limit !== undefined
+          ? `(first ${limit} lines)`
+          : undefined;
   return {
     subtitle: (
       <Fragment>
@@ -1531,6 +1617,15 @@ const readView: ToolInputView = (fields) => {
     ),
   };
 };
+
+const pathSubtitle =
+  (key: string): ToolInputView =>
+  (fields) => {
+    const path = fields.take(key, text);
+    return path === undefined
+      ? null
+      : { subtitle: <PathDisplay path={path} /> };
+  };
 
 const decodeRange = arrayOf(number);
 const copilotView: ToolInputView = (fields) => {
@@ -1551,10 +1646,16 @@ const copilotView: ToolInputView = (fields) => {
 };
 
 const fileSearchView: ToolInputView = (fields) => {
-  const pattern = fields.take("pattern", text);
+  const pattern =
+    fields.take("pattern", text) ??
+    fields.take("Query", text) ??
+    fields.take("Pattern", text);
   if (pattern === undefined) return null;
   const glob = fields.take("glob", text);
-  const path = fields.take("path", text);
+  const path =
+    fields.take("path", text) ??
+    fields.take("SearchPath", text) ??
+    fields.take("SearchDirectory", text);
   return {
     subtitle: (
       <Fragment>
@@ -1578,8 +1679,9 @@ const fileSearchView: ToolInputView = (fields) => {
 
 const sendMessageView: ToolInputView = (fields) => {
   const type = fields.take("type", text);
-  const recipient = fields.take("recipient", text);
-  const content = fields.take("content", text);
+  const recipient =
+    fields.take("recipient", text) ?? fields.take("Recipient", text);
+  const content = fields.take("content", text) ?? fields.take("Message", text);
   return {
     subtitle: (
       <Fragment>
@@ -1803,6 +1905,21 @@ export const toolInputViews: Readonly<Record<string, ToolInputView>> = {
   "copilot/glob": fileSearchView,
   "copilot/grep": fileSearchView,
   "copilot/report_intent": textSubtitle("intent"),
+  "agy/run_command": shellView("agy"),
+  "agy/read_file": readView,
+  "agy/edit_file": editView,
+  "agy/write_file": writeView,
+  "agy/grep_search": fileSearchView,
+  "agy/find_by_name": fileSearchView,
+  "agy/list_dir": pathSubtitle("DirectoryPath"),
+  "agy/update_steps": todoView,
+  "agy/ask_question": askQuestionView(nativeAskAnswers),
+  "agy/invoke_subagent": taskPromptView("TypeName", "type_name", true),
+  "agy/send_message": sendMessageView,
+  "agy/search_web": textSubtitle("query"),
+  "agy/read_url_content": webFetchView,
+  "agy/manage_task": agyManageTaskView,
+  "agy/manage_subagents": textSubtitle("Action"),
   "cydo:Bash": shellView(),
   "cydo:UnsandboxedCommand": shellView("unsandboxed"),
   "cydo:AskUserQuestion": askQuestionView(cydoAskAnswers),
@@ -2182,10 +2299,24 @@ const defaultExpandedTools = new Set([
   "claude/TaskUpdate",
   "claude/NotebookEdit",
   "copilot/bash",
+  "agy/run_command",
+  "agy/edit_file",
+  "agy/write_file",
+  "agy/update_steps",
+  "agy/ask_question",
+  "agy/invoke_subagent",
+  "agy/send_message",
+  "agy/read_url_content",
 ]);
 const defaultExpandedResults = new Set([
   "claude/Bash",
   "copilot/bash",
+  "agy/run_command",
+  "agy/invoke_subagent",
+  "agy/search_web",
+  "agy/read_url_content",
+  "agy/manage_task",
+  "agy/manage_subagents",
   "cydo:UnsandboxedCommand",
   "cydo:Bash", // Copilot calls CyDo's cydo-Bash MCP tool, which arrives as name="Bash", toolServer="cydo"
   "codex/commandExecution",
@@ -2378,7 +2509,10 @@ export const ToolCall = memo(
         : toolIs(name, driver, toolServer, "copilot/view") &&
             typeof input.path === "string"
           ? input.path
-          : null;
+          : toolIs(name, driver, toolServer, "agy/read_file") &&
+              typeof input.Path === "string"
+            ? input.Path
+            : null;
     const resultText = result ? extractResultText(result.content) : null;
     const cydoTaskItems = toolIs(
       name,
@@ -2392,7 +2526,14 @@ export const ToolCall = memo(
       ? getCydoTaskResultItems(result)
       : null;
     const useReadHighlight =
-      toolIs(name, driver, toolServer, "claude/Read", "copilot/view") &&
+      toolIs(
+        name,
+        driver,
+        toolServer,
+        "claude/Read",
+        "copilot/view",
+        "agy/read_file",
+      ) &&
       filePath &&
       resultText != null &&
       !result!.isError;
@@ -2401,21 +2542,40 @@ export const ToolCall = memo(
       resultText != null &&
       !result!.isError;
     const useWebSearchResult =
-      toolIs(name, driver, toolServer, "claude/WebSearch", "codex/webSearch") &&
+      toolIs(
+        name,
+        driver,
+        toolServer,
+        "claude/WebSearch",
+        "codex/webSearch",
+        "agy/search_web",
+      ) &&
       result != null &&
       !result.isError &&
       (resultText != null ||
         (result.toolResult != null && typeof result.toolResult === "object"));
     let webFetchUrl: URL | null = null;
     if (
-      toolIs(name, driver, toolServer, "claude/WebFetch") &&
+      toolIs(
+        name,
+        driver,
+        toolServer,
+        "claude/WebFetch",
+        "agy/read_url_content",
+      ) &&
       result &&
       !result.isError
     ) {
-      if (typeof input.url !== "string") {
+      const rawUrl =
+        typeof input.url === "string"
+          ? input.url
+          : typeof input.Url === "string"
+            ? input.Url
+            : null;
+      if (rawUrl === null) {
         throw new Error("WebFetch requires a URL string");
       }
-      webFetchUrl = new URL(input.url);
+      webFetchUrl = new URL(rawUrl);
       if (
         webFetchUrl.protocol !== "http:" &&
         webFetchUrl.protocol !== "https:"
@@ -2424,7 +2584,7 @@ export const ToolCall = memo(
       }
     }
     const useAgentResult =
-      toolIs(name, driver, toolServer, "claude/Agent") &&
+      toolIs(name, driver, toolServer, "claude/Agent", "agy/invoke_subagent") &&
       result != null &&
       !result.isError &&
       resultText != null;
@@ -2453,7 +2613,13 @@ export const ToolCall = memo(
       result.toolResult != null &&
       typeof result.toolResult === "object";
     const useCommandExecutionResult =
-      toolIs(name, driver, toolServer, "codex/commandExecution") &&
+      toolIs(
+        name,
+        driver,
+        toolServer,
+        "codex/commandExecution",
+        "agy/run_command",
+      ) &&
       result != null &&
       result.toolResult != null &&
       typeof result.toolResult === "object";

@@ -69,7 +69,7 @@ struct SandboxConfig
 	@Optional SetInfo!string unsandboxed_command_execution;
 }
 
-enum AgentDriver { claude, codex, copilot }
+enum AgentDriver { claude, codex, copilot, agy }
 
 /// Whether a driver has any mechanism for the `effort` launch parameter.
 /// The *values* are not validated — they pass through to the CLI, which owns
@@ -81,6 +81,7 @@ bool driverSupportsEffort(AgentDriver driver)
 		case AgentDriver.claude:  return true;   // `--effort <value>`
 		case AgentDriver.codex:   return true;   // `model_reasoning_effort` config key
 		case AgentDriver.copilot: return false;  // no reasoning-effort knob
+		case AgentDriver.agy:     return true;   // `--effort <value>`
 	}
 }
 
@@ -155,6 +156,7 @@ struct AgentConfig
 	@Optional ModelSpec[string] model_aliases;
 	@Optional string display_name;
 	@Optional SetInfo!UsagePollingPeriod usage_polling_period;
+	@Optional string context_window;
 }
 
 struct ProjectDiscoveryConfig
@@ -299,8 +301,8 @@ struct CydoConfig
 			{
 				auto period = ac.usage_polling_period.value;
 				auto source = format("agents['%s'].usage_polling_period", name);
-				if (driver.get != AgentDriver.claude)
-					throw new Exception(source ~ ": only the claude driver reports usage");
+				if (driver.get != AgentDriver.claude && driver.get != AgentDriver.agy)
+					throw new Exception(source ~ ": only the claude and agy drivers report usage");
 				if (!period.turns.set && !period.timespan.set)
 					throw new Exception(source ~ ": set turns or timespan");
 				if (period.turns.set && period.turns.value == 0)
@@ -1116,7 +1118,7 @@ unittest // Only Claude agents can enable usage polling.
 		assert(error, agent);
 		assert(error.toString().canFind(format("agents['%s'].usage_polling_period", agent)),
 			error.toString());
-		assert(error.toString().canFind("only the claude driver"), error.toString());
+		assert(error.toString().canFind("only the claude and agy drivers"), error.toString());
 	}
 }
 

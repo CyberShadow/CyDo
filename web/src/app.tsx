@@ -560,11 +560,29 @@ function AppContent() {
               onOpenSearch={connected ? handleOpenSearch : undefined}
               onArchive={handleSidebarArchive}
               globalAttention={otherProjectAttention}
-              claudeUsage={
-                active?.usageProfile
-                  ? agentUsage[active.usageProfile]
-                  : undefined
-              }
+              claudeUsage={(() => {
+                if (active?.usageProfile)
+                  return agentUsage[active.usageProfile];
+                if (active?.driver === "agy") {
+                  const model = (
+                    active.sessionInfo?.model ??
+                    active.overrides?.model_class ??
+                    ""
+                  ).toLowerCase();
+                  const isThirdParty =
+                    model.startsWith("claude") ||
+                    model.startsWith("opus") ||
+                    model.startsWith("sonnet") ||
+                    model.startsWith("gpt") ||
+                    (!model &&
+                      (active.agentName === "agy-claude" ||
+                        active.agentName === "agy-gpt-oss"));
+                  return agentUsage[
+                    isThirdParty ? "agy-quota-third-party" : "agy-quota-gemini"
+                  ];
+                }
+                return undefined;
+              })()}
               ui={ui}
             />
             {connected ? (
