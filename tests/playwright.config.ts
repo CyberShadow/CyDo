@@ -1,4 +1,5 @@
 import { defineConfig } from "@playwright/test";
+import { hangTimeout } from "../web/src/test-support/hangTimeout";
 
 export default defineConfig({
   testMatch: "**/*.spec.ts",
@@ -20,14 +21,15 @@ export default defineConfig({
     // Assertion waits share one generous budget (see timeout above); keep it
     // under the test timeout so a failing assertion reports its own
     // expected/received detail instead of a generic test timeout.
-    timeout: 540_000,
+    timeout: hangTimeout,
+    toPass: { timeout: hangTimeout },
   },
   use: {
     headless: true,
     screenshot: "on",
     serviceWorkers: "block",
-    actionTimeout: 540_000,
-    navigationTimeout: 540_000,
+    actionTimeout: hangTimeout,
+    navigationTimeout: hangTimeout,
     launchOptions: {
       executablePath:
         process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,

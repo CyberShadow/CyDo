@@ -10,6 +10,7 @@ import { canonicalUserTextFromDisplayMessage } from "../userText";
 import type { TaskState } from "../types";
 import { normalizeParentTid } from "../taskFrames";
 import { toolIs } from "../toolIdentity";
+import { hangTimeout } from "../test-support/hangTimeout";
 import { HistoryRequests } from "./historyRequests";
 import { TaskModel } from "./taskModel";
 
@@ -195,7 +196,7 @@ export class HarnessClient {
   async waitFor<T>(
     label: string | (() => string),
     find: () => T | undefined | false | Promise<T | undefined | false>,
-    timeoutMs = 540_000,
+    timeoutMs = hangTimeout,
   ): Promise<T> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {

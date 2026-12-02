@@ -1,5 +1,6 @@
 import { expect } from "@playwright/test";
 import type { Locator, Page, TestInfo } from "@playwright/test";
+import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { test as base, type AgentType } from "../playwright-fixtures";
 import { withBackend, type BackendAuth, type TestBackend } from "../lib/backend";
 
@@ -23,9 +24,7 @@ export function currentTaskTid(page: Page): number {
 export async function enterSession(page: Page) {
   await page.goto("/");
   await page.locator('a[title="New task"]').first().click();
-  await expect(page.locator(".input-textarea:visible").first()).toBeEnabled({
-    timeout: 15_000,
-  });
+  await expect(page.locator(".input-textarea:visible").first()).toBeEnabled();
 }
 
 /** Scope per-task controls to this pane because other loaded panes stay mounted while hidden. */
@@ -39,19 +38,12 @@ export async function sendMessage(page: Page, text: string) {
   const inputBox = input.locator(
     "xpath=ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' input-box ')]",
   );
-  await expect(input).toBeEnabled({ timeout: 15_000 });
+  await expect(input).toBeEnabled();
   await input.click();
   await input.fill(text);
   const sendBtn = inputBox.locator(".btn-send");
-  try {
-    await expect(sendBtn).toBeVisible({ timeout: 2_000 });
-    await expect(sendBtn).toBeEnabled({ timeout: 2_000 });
-  } catch {
-    await input.clear();
-    await input.pressSequentially(text);
-    await expect(sendBtn).toBeVisible({ timeout: 2_000 });
-    await expect(sendBtn).toBeEnabled({ timeout: 2_000 });
-  }
+  await expect(input).toHaveValue(text);
+  await expect(sendBtn).toBeEnabled();
   await sendBtn.click();
 }
 
@@ -124,7 +116,7 @@ export async function endSession(page: Page) {
  * are satisfied, so this costs nothing on passing runs and stops contention
  * from failing correctness tests. */
 export function responseTimeout(_agentType: AgentType): number {
-  return 540_000;
+  return hangTimeout;
 }
 
 export async function visibleHistory(page: Page) {
@@ -259,7 +251,7 @@ export const test = base.extend<TestFixtures>({
 
   page: async ({ page }, use, testInfo: TestInfo) => {
     // page-level waits (waitForEvent and friends) share the assertion budget
-    page.setDefaultTimeout(540_000);
+    page.setDefaultTimeout(hangTimeout);
     const pageErrors: string[] = [];
     page.on("console", (msg) =>
       console.error(`[browser] console.${msg.type()}: ${msg.text()}`),

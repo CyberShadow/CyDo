@@ -960,6 +960,7 @@ EOF
             root = ./web;
             fileset = lib.fileset.unions [
               ./web/src/toolResultFields.ts
+              ./web/src/test-support/hangTimeout.ts
               ./web/src/toolIdentity.ts
             ];
           };
@@ -1170,8 +1171,7 @@ EOF
               ''}
 
               cp -r $src /tmp/tests
-              ${lib.optionalString (builtins.elem "harness-ui/ask-answer-helpers.ts"
-                (e2eSpecInputs.${specFile} or [])) ''
+              ${lib.optionalString (runner == "playwright") ''
               ln -s ${playwrightResultSources} /tmp/web
               ''}
               chmod -R u+w /tmp/tests
