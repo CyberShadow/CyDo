@@ -109,6 +109,8 @@ final class LiveToolCall : ToolCallEnricher
 		cancellation_ = cancellation;
 	}
 
+	@property bool admitted() const { return session_ !is null; }
+
 	void enrich(CydoItemEnrichedEvent enrichment)
 	{
 		assert(!settled_, "Enrichment from a settled tool call");

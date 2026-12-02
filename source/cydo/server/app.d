@@ -127,8 +127,7 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	tryKnownSystemMessageMatch, KnownSystemMessageMatch;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.domain.tasks.model;
-import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange, TaskTypeChange,
-	isLegalTaskStatusTransition;
+import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange, TaskTypeChange;
 import cydo.foundation.text.title : truncateTitle;
 import cydo.workflow.history.jsonl_store : findNextUserUuid,
 	HistoryForkDestination;
@@ -1579,6 +1578,17 @@ class App
 
 		// Handlers reject an unparsable tid before attempting to enrich the call.
 		auto call = hasParsedTid ? liveToolCalls.register(parsedTid, itemId, cancellation) : null;
+		if (call !is null && call.admitted)
+		{
+			auto task = &tasks[parsedTid];
+			// A pending submission already owns processing and supplies the
+			// turn purpose on acceptance.
+			bool observed = task.turns.quiescent && task.turns.observeTurn();
+			touchAndPersistLastActive(parsedTid);
+			bool activated = activateRunningTurn(parsedTid, false);
+			if (activated || observed)
+				broadcastTaskUpdate(parsedTid);
+		}
 		return async({
 			scope (exit)
 				if (call)
@@ -3145,13 +3155,7 @@ class App
 			recordAcceptedDescription(accepted, textContent);
 			// A waiting task resumes when a tool result is delivered or
 			// assistant work is observed.
-			if (accepted.status != TaskStatus.active && accepted.status != TaskStatus.waiting)
-			{
-				assert(isLegalTaskStatusTransition(accepted.status, TaskStatus.active),
-					"Accepted browser submission has an illegal status transition");
-				accepted.status = TaskStatus.active;
-				persistence.setStatus(tid, cast(string) TaskStatus.active);
-			}
+			activateRunningTurn(tid, false);
 			if (accepted.title.length == 0 && textContent.length > 0)
 			{
 				accepted.title = truncateTitle(textContent, 80);
@@ -4910,15 +4914,23 @@ class App
 			meta, null, source);
 	}
 
+	private bool activateRunningTurn(int tid, bool resumeWait)
+	{
+		auto status = tasks[tid].status;
+		if (status == TaskStatus.active || (status == TaskStatus.waiting && !resumeWait))
+			return false;
+		taskLifecycle.applyTransition(tid, [TaskStatus.pending, TaskStatus.alive,
+			TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
+			TaskStatus.active, TaskNotificationChange.preserve);
+		return true;
+	}
+
 	private Promise!SubmissionOutcome sendPreparedKnownSystemMessage(int tid, AgentSession target, TurnClaim claim,
 		const(ContentBlock)[] blocks, string cydoMeta, string nonce,
 		MessageSource source = MessageSource.harness, void delegate(TaskData*) commit = null)
 	{
 		return sendTaskMessage(tid, target, claim, blocks, null, cydoMeta, nonce, false, (TaskData* accepted) {
-			if (accepted.status != TaskStatus.active)
-				taskLifecycle.applyTransition(tid, [TaskStatus.pending, TaskStatus.alive,
-					TaskStatus.waiting, TaskStatus.completed, TaskStatus.failed],
-					TaskStatus.active, TaskNotificationChange.preserve);
+			activateRunningTurn(tid, true);
 			if (commit !is null)
 				commit(accepted);
 		}, source);
@@ -6911,6 +6923,13 @@ version (unittest) private final class GatedSubmissionFixture
 		app.heicConverter = converter;
 		app.submissionIntake = new SubmissionIntake(converter);
 		app.persistence = Persistence(dbPath, Durability.fast);
+		app.taskLifecycle = TaskLifecycle(
+			getTask: (int tid) => tid in app.tasks,
+			persistStatus: &app.persistence.setLifecycleStatus,
+			persistNeedsAttention: (int tid, bool needsAttention) =>
+				app.persistence.setNeedsAttention(tid, needsAttention),
+			publishSnapshot: &app.broadcastTaskUpdate,
+		);
 		tid = app.persistence.createTask();
 		app.tasks[tid] = TaskData(tid, "local", buildPath(root, "project"));
 		app.tasks[tid].taskType = "test";
@@ -7053,17 +7072,211 @@ version (unittest) private final class GatedSubmissionFixture
 			workspaces: () => app.config.workspaces,
 			taskDirTemplate: () => app.taskDirTemplate,
 		));
-		app.taskLifecycle = TaskLifecycle(
-			getTask: (int tid) => tid in app.tasks,
-			persistStatus: &app.persistence.setLifecycleStatus,
-			persistNeedsAttention: (int tid, bool needsAttention) =>
-				app.persistence.setNeedsAttention(tid, needsAttention),
-			publishSnapshot: &app.broadcastTaskUpdate,
-		);
 		app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
 		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
 	}
 
+}
+
+@("Dispatch in a closed tool scope leaves the task quiescent")
+unittest
+{
+	import std.conv : to;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(scratch.path);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.status = TaskStatus.alive;
+	app.openToolCalls(tid);
+	app.closeToolCalls(tid);
+
+	McpResult[] results;
+	app.dispatchTool("Task", tid.to!string, "closed-call", JSONFragment(`{"tasks":[]}`),
+		new ToolCallCancellation).then((McpResult result) { results ~= result; }).ignoreResult();
+	drainNextTicks();
+
+	assert(results.length == 1 && results[0].isError);
+	assert(task.status == TaskStatus.alive && task.turns.quiescent);
+}
+
+@("Known system acceptance precedes the Codex echo and preserves a wait entered during flush")
+unittest
+{
+	import cydo.agent.drivers.codex : deliverCodexUserEchoForTest, makeUnattachedCodexSessionForTest, readyCodexSessionForTest;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.protocol : translatedEventHead;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(scratch.path);
+	auto app = fixture.app;
+	app.config.system_keyword = "SYSTEM";
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "test";
+	task.status = TaskStatus.waiting;
+	void delegate(int) confirmedExit;
+	auto session = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
+	readyCodexSessionForTest(session);
+	app.taskSessionRunner = new GatedSubmissionRunner(session, app);
+	auto text = wrapKnownSystemMessage(app.config.system_keyword, KnownSystemMessageKind.subTaskResults, "A child has finished");
+	size_t echoes;
+	session.onOutput = (TranslatedEvent event) {
+		auto head = translatedEventHead(event.translated);
+		if (head.type != "item/started" || head.item_type != "user_message")
+			return;
+		++echoes;
+		assert(task.status == TaskStatus.active && task.turns.turnOpen);
+		app.transitionTask(tid, TaskStatus.active, TaskStatus.waiting);
+	};
+
+	bool accepted;
+	app.sendPreparedKnownSystemMessage(tid, session, task.turns.claim(TurnPurpose.mainWork),
+		[ContentBlock("text", text)], "{}", null).then((SubmissionOutcome outcome) {
+		assert(outcome.rejection is null);
+		accepted = true;
+	}).ignoreResult();
+	deliverCodexUserEchoForTest(session, text);
+	assert(echoes == 0 && task.status == TaskStatus.waiting);
+	// The driver settles the written submission from the held native echo on exit.
+	confirmedExit(0);
+	drainNextTicksAndDueTimers();
+
+	assert(accepted && echoes == 1 && task.status == TaskStatus.waiting);
+}
+
+@("Admitted Task dispatch keeps the caller busy while registering a batch")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.conv : to;
+	import std.typecons : tuple;
+
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (scenario; [
+		tuple(TaskStatus.alive, false),
+		tuple(TaskStatus.pending, false),
+		tuple(TaskStatus.completed, false),
+		tuple(TaskStatus.waiting, false),
+		tuple(TaskStatus.alive, true),
+	])
+	{
+		auto scratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		fixture.configureInitialSubmission(scratch.path);
+		auto app = fixture.app;
+		app.config.system_keyword = "SYSTEM";
+		auto tid = fixture.tid;
+		auto parent = &app.tasks[tid];
+		auto origin = scenario[0];
+		parent.status = origin;
+		parent.agentName = "test";
+		if (origin == TaskStatus.completed)
+		{
+			parent.parentTid = app.createTask("local", parent.projectPath, "test");
+			parent.relationType = "subtask";
+		}
+		auto aside = scenario[1] ? parent.turns.claim(TurnPurpose.aside) : null;
+
+		int earlierChild;
+		if (origin == TaskStatus.alive && aside is null)
+		{
+			earlierChild = app.createTask("local", parent.projectPath, "test");
+			app.tasks[earlierChild].status = TaskStatus.active;
+			app.tasks[earlierChild].parentTid = tid;
+			app.persistence.addTaskDep(tid, earlierChild, cast(ulong) earlierChild, 0);
+		}
+		int child;
+		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+			getTask: (int id) => id in app.tasks,
+			createTask: (string workspace, string project, string agent) {
+				assert(parent.turns.busy, "The caller must be busy before the handler creates a child");
+				assert(parent.turns.turnOpen == (aside is null));
+				assert(parent.status == (origin == TaskStatus.waiting ? TaskStatus.waiting : TaskStatus.active));
+				if (earlierChild)
+				{
+					app.tasks[earlierChild].status = TaskStatus.completed;
+					app.tasks[earlierChild].resultText = "Earlier child result";
+					assert(app.workflowTools.recordChildTerminal(earlierChild));
+				}
+				child = app.createTask(workspace, project, agent);
+				return child;
+			},
+			persistTaskType: &app.persistence.setTaskType,
+			persistWorkflowAssignment: &app.persistence.recordFirstSubmission,
+			persistParentTid: &app.persistence.setParentTid,
+			persistRelationType: &app.persistence.setRelationType,
+			persistTitle: &app.persistence.setTitle,
+			taskTypesForProject: (string) => [TaskTypeDef(name: "worker")],
+			promptSearchPath: (string) => [scratch.path],
+			resolveTaskAgent: (DjinjaTemplate, string agent, string) => agent,
+			isConfiguredAgentName: (string agent) => agent == "test",
+			taskProducesCommitOutput: (string project, string taskType) => false,
+			outputPath: (const TaskData*) => "",
+			taskSystemPromptForMessage: (const TaskData*, TaskTypeDef*, Nullable!string) => "",
+			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
+			systemKeyword: () => app.config.system_keyword,
+			broadcastTaskCreated: (TaskCreatedMessage) {},
+			broadcastTaskUpdate: &app.broadcastTaskUpdate,
+			broadcastFocusHint: (int, int) {},
+			shuttingDown: () => false,
+			wakeSession: (int id, TaskWakeWrite write) {
+				assert(id == child, "A child result must not wake the caller during dispatch");
+				app.transitionTask(id, TaskStatus.pending, TaskStatus.active);
+				return write(fixture.session);
+			},
+			sendTaskMessage: (int id, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
+				const(ContentBlock)[] echo, string meta, string nonce, void delegate(TaskData*) commit) {
+				app.tasks[id].turns.accept(claim);
+				return resolve(SubmissionOutcome());
+			},
+			sendPreparedKnownSystemMessage: (int id, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
+				string meta, string nonce, void delegate(TaskData*) commit) {
+				assert(false, "Unexpected mailbox wake message");
+				return resolve(SubmissionOutcome());
+			},
+			transitionTask: &app.transitionTask,
+			transitionTaskFrom: &app.transitionTask,
+			persistAddTaskDep: &app.persistence.addTaskDep,
+			persistTaskDepResult: &app.persistence.setTaskDepResult,
+			persistRemoveTaskBatch: &app.persistence.removeTaskBatch,
+			loadTaskDeps: &app.persistence.loadTaskDeps,
+			loadQuestions: &app.persistence.loadQuestions,
+		));
+		app.workflowTools.rebuildWaits();
+		app.openToolCalls(tid);
+		McpResult[] results;
+		app.dispatchTool("Task", tid.to!string, "task-call",
+			JSONFragment(`{"tasks":[{"description":"Child task","task_type":"worker","prompt":"Do the work"}]}`),
+			new ToolCallCancellation).then((McpResult result) { results ~= result; }).ignoreResult();
+		drainNextTicksAndDueTimers();
+
+		assert(child != 0 && app.tasks[child].parentTid == tid);
+		assert(app.workflowTools.hasLiveBatchOwner(child));
+		assert(parent.status == TaskStatus.waiting);
+		if (aside !is null)
+			parent.turns.accept(aside);
+		assert(parent.turns.turnPurpose == (aside is null ? TurnPurpose.mainWork : TurnPurpose.aside));
+
+		if (!earlierChild)
+		{
+			assert(results.length == 0);
+			app.tasks[child].status = TaskStatus.completed;
+			app.tasks[child].resultText = "Child result";
+			assert(app.workflowTools.recordChildTerminal(child));
+			drainNextTicks();
+		}
+		assert(results.length == 1 && !results[0].isError);
+		assert(results[0].text.canFind(earlierChild ? "Earlier child result" : "Child result"));
+		app.workflowTools.onToolCallDelivered(tid.to!string, results[0]);
+	}
 }
 
 // A turn/start reply received just before EOF must commit and ACK while
