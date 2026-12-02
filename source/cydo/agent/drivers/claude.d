@@ -136,7 +136,7 @@ class ClaudeCodeAgent : Agent
 			lastMcpConfigPath_, config,
 			(string sessionId, string cwd) {
 				registerLiveHistoryPath(sessionId, cwd, profile);
-			});
+			}, launch.bwrapIndex);
 	}
 
 	string extractResultText(string line)
@@ -2062,7 +2062,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 	this(string executablePath, string resumeSessionId = null, string[] wrapperPrefix = null,
 		string mcpConfigPath = null, SessionConfig config = SessionConfig.init,
-		void delegate(string sessionId, string cwd) historyPathRegistrar = null)
+		void delegate(string sessionId, string cwd) historyPathRegistrar = null,
+		Nullable!size_t bwrapIndex = Nullable!size_t.init)
 	{
 		executablePath_ = executablePath;
 		agentName_ = config.agentName;
@@ -2071,7 +2072,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		resumeSessionId_ = resumeSessionId;
 
 		auto args = buildSessionArgs(executablePath, resumeSessionId, mcpConfigPath, config);
-		process = new AgentProcess(SandboxInitLaunch(wrapperPrefix, args), logName: "claude");
+		process = new AgentProcess(SandboxInitLaunch(wrapperPrefix, args, bwrapIndex), logName: "claude");
 
 		process.onEnding = (ProcessEnding cause, string reason) {
 			final switch (cause)
@@ -2275,7 +2276,9 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	void end(EndMode mode)
 	{
 		import std.uuid : randomUUID;
-		if (!inputClosed && (!ending_.begun || ending_.cause == EndingCause.startupFailed))
+		if (mode == EndMode.terminate)
+			process.terminate();
+		else if (!inputClosed && (!ending_.begun || ending_.cause == EndingCause.startupFailed))
 		{
 			if (mode == EndMode.cancelTurn && turnProcessing_)
 				interrupt();
@@ -7013,6 +7016,74 @@ unittest
 			assert(request.type == "control_request" && request.request_id.length > 0);
 			assert(request.request == expected[i]);
 		}
+	}
+}
+
+@("Claude terminates without cancellation controls even after End")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.sys.timing : setTimeout;
+	import std.file : write;
+	import std.process : execute;
+	import std.path : buildPath;
+	import cydo.agent.process : SignalLogger;
+	import std.logger.core : stdThreadLocalLog;
+
+	auto previousLog = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLog;
+	auto signalLog = new SignalLogger;
+	stdThreadLocalLog = signalLog;
+
+	auto scratch = TestDir("claude-terminate");
+	auto transcript = buildPath(scratch.path, "stdin.jsonl");
+	auto executable = buildPath(scratch.path, "claude-terminate");
+	write(executable, format(q"SH
+#!/bin/sh
+trap 'exit 42' TERM
+IFS= read -r line && printf '%%s\n' "$line" > %1$s
+echo ready >&2
+while IFS= read -r line; do printf '%%s\n' "$line" >> %1$s; done
+while :; do :; done
+SH", "'" ~ transcript ~ "'"));
+	assert(execute(["chmod", "+x", executable]).status == 0);
+
+	foreach (alreadyEnding; [false, true])
+	{
+		auto session = new ClaudeCodeSession(executable, wrapperPrefix: []);
+		auto watchdog = setTimeout({ session.kill(); }, 5.seconds);
+		int[] exits;
+		session.onExit = (int status) {
+			watchdog.cancel();
+			exits ~= status;
+		};
+		session.onStderr = (string line) {
+			assert(line == "ready");
+			if (alreadyEnding)
+				session.end(EndMode.finishTurn);
+			else
+				session.translateLiveLine(`{"type":"system","subtype":"background_tasks_changed","tasks":[`
+					~ `{"task_id":"a","description":"task"}]}`);
+			session.end(EndMode.terminate);
+			session.end(EndMode.terminate);
+			session.end(EndMode.cancelTurn);
+		};
+		session.sendMessage([ContentBlock("text", "start turn")]).ignoreResult();
+		socketManager.loop();
+		assert(exits == [42] && signalLog.signals.length == 1);
+		signalLog.signals = null;
+		assert(signalLog.outbound.length > 0);
+		foreach (message; signalLog.outbound)
+		{
+			auto wire = parseJSON(message);
+			if (wire["type"].str == "control_request")
+			{
+				auto subtype = wire["request"]["subtype"].str;
+				assert(subtype != "interrupt" && subtype != "stop_task",
+					"Claude termination sent " ~ subtype);
+			}
+		}
+		signalLog.outbound = null;
 	}
 }
 

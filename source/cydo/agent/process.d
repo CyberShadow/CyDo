@@ -2,12 +2,13 @@ module cydo.agent.process;
 
 version (unittest) import cydo.foundation.testing : TestDir;
 
-import core.sys.posix.signal : SIGKILL;
+import core.sys.posix.signal : SIGKILL, SIGTERM;
 import core.sys.posix.unistd : close, dup, setsid;
 import core.time : Duration, MonoTime, seconds;
 
 import std.exception : enforce;
 import std.logger : infof, tracef, warningf;
+version (unittest) import std.logger.core : Logger;
 import std.path : baseName;
 import std.process : Pid, Pipe, Redirect, Config, spawnProcess, pipe, killProcess = kill;
 import std.stdio : File;
@@ -31,6 +32,7 @@ struct SandboxInitLaunch
 {
 	string[] wrapper;
 	string[] command;
+	Nullable!size_t bwrapIndex;
 }
 
 /// The command executable as requested, and the errno reported by sandbox-init.
@@ -344,6 +346,14 @@ class AgentProcess
 	private ConnectionAdapter stderrLines;
 	private AgentDuplex duplex;
 	private bool reaped;
+	private bool terminateRequested;
+	private bool closeAfterTerminate;
+	version (linux)
+	{
+		private enum BwrapReportState { absent, pending, settled }
+		private BwrapReportState bwrapReportState;
+		private int bwrapChild;
+	}
 	@property bool canKill() const { return !reaped; }
 	private int exitStatus;
 	private bool stdoutEOF;
@@ -393,6 +403,7 @@ class AgentProcess
 		{
 			import core.sys.linux.fcntl : O_CLOEXEC;
 			import core.sys.posix.fcntl : F_SETFD, fcntl;
+			import std.conv : to;
 			import std.exception : errnoEnforce;
 			import cydo.runtime.launch.sandbox_renderer : sandboxInitArgs;
 
@@ -402,15 +413,31 @@ class AgentProcess
 			scope (exit) close(writer);
 			scope (failure) close(fds[0]);
 
+			auto wrapper = launch.wrapper;
+			int[2] infoFds = [-1, -1];
+			if (!launch.bwrapIndex.isNull)
+			{
+				auto index = launch.bwrapIndex.get + 1;
+				errnoEnforce(pipe2(infoFds, O_CLOEXEC) == 0, "Create bwrap info pipe");
+				wrapper = wrapper[0 .. index] ~ ["--info-fd", infoFds[1].to!string] ~ wrapper[index .. $];
+				bwrapReportState = BwrapReportState.pending;
+			}
+			auto infoWriter = infoFds[1];
+			scope (exit) if (infoWriter >= 0) close(infoWriter);
+			scope (failure) if (infoFds[0] >= 0) close(infoFds[0]);
+
 			enum SYS_close_range = 436;
 			enum CLOSE_RANGE_CLOEXEC = 4;
 			auto config = Config.inheritFDs;
 			config.preExecDelegate = delegate() nothrow @nogc @trusted {
 				return syscall(SYS_close_range, 3u, uint.max, CLOSE_RANGE_CLOEXEC) == 0
-					&& fcntl(writer, F_SETFD, 0) == 0;
+					&& fcntl(writer, F_SETFD, 0) == 0
+					&& (infoWriter < 0 || fcntl(infoWriter, F_SETFD, 0) == 0);
 			};
-			auto args = launch.wrapper ~ sandboxInitArgs(Nullable!int(writer)) ~ launch.command;
+			auto args = wrapper ~ sandboxInitArgs(Nullable!int(writer)) ~ launch.command;
 			initialize(args, config, env, workDir, noStdin, mode, logName, resourceLimits, rawStderr, purpose, fds[0], launch.command[0]);
+			if (bwrapReportState == BwrapReportState.pending)
+				readBwrapReport(infoFds[0]);
 		}
 		else
 		{
@@ -603,8 +630,90 @@ class AgentProcess
 			if (received != 0)
 				execFailure_ = ExecFailure(executable, errorNumber);
 			execStatusSettled = true;
+			if (terminateRequested && launchSettled)
+				deliverTerminate();
 			tryFireExit();
 		};
+	}
+
+	version (linux)
+	private static int parseBwrapChildPid(string report)
+	{
+		import ae.utils.json : JSONName, JSONPartial, jsonParse;
+
+		@JSONPartial static struct BwrapReport
+		{
+			@JSONName("child-pid") int childPid;
+		}
+
+		auto childPid = jsonParse!BwrapReport(report).childPid;
+		enforce(childPid > 0, "Invalid bwrap child PID");
+		return childPid;
+	}
+
+	version (linux)
+	private void readBwrapReport(int fd)
+	{
+		string report;
+		auto connection = new FileConnection(fd);
+		connection.handleReadData = (Data data) { report ~= cast(string) data.toGC(); };
+		connection.handleDisconnect = (string, DisconnectType) {
+			bwrapReportState = BwrapReportState.settled;
+			if (report.length)
+				bwrapChild = parseBwrapChildPid(report);
+			if (terminateRequested && launchSettled)
+				deliverTerminate();
+		};
+	}
+
+	version (linux)
+	private void signalBwrapChild()
+	{
+		import core.stdc.errno : errno, ENOENT, ESRCH;
+		import std.algorithm : startsWith;
+		import std.conv : to;
+		import std.exception : errnoEnforce;
+		import std.file : FileException, readText;
+		import std.string : splitLines, strip;
+
+		enum SYS_pidfd_open = 434;
+		enum SYS_pidfd_send_signal = 424;
+		auto fd = cast(int) syscall(SYS_pidfd_open, bwrapChild, 0u);
+		if (fd < 0 && errno == ESRCH)
+			return;
+		errnoEnforce(fd >= 0, "Open bwrap child pidfd");
+		scope (exit) close(fd);
+
+		// An exec-in-place launcher reports its own PID, which is still
+		// unreaped. Otherwise verify that the pinned PID is bwrap's child.
+		if (bwrapChild != pid.processID)
+		{
+			string status;
+			try
+				status = readText("/proc/" ~ bwrapChild.to!string ~ "/status");
+			catch (FileException e)
+			{
+				if (e.errno == ENOENT || e.errno == ESRCH)
+					return;
+				throw e;
+			}
+			enum prefix = "PPid:";
+			int parent;
+			foreach (line; status.splitLines())
+				if (line.startsWith(prefix))
+				{
+					parent = line[prefix.length .. $].strip().to!int;
+					break;
+				}
+			if (parent != pid.processID)
+				return;
+		}
+
+		auto result = syscall(SYS_pidfd_send_signal, fd, SIGTERM, cast(void*) null, 0u);
+		if (result < 0 && errno == ESRCH)
+			return;
+		errnoEnforce(result == 0, "Signal bwrap child");
+		infof("signal SIGTERM to %s pid %s", registration.label, bwrapChild);
 	}
 
 	/// Available in and after the exit callback.
@@ -719,6 +828,11 @@ class AgentProcess
 	/// Close stdin while preserving stdout and stderr.
 	void closeInput()
 	{
+		if (terminateRequested && !launchSettled)
+		{
+			closeAfterTerminate = true;
+			return;
+		}
 		if (duplex !is null && !duplex.inputClosed)
 		{
 			registration.inputClosedAt = MonoTime.currTime;
@@ -735,6 +849,54 @@ class AgentProcess
 			registry is null ? "image filter" : registration.label, pid.processID);
 		killProcess(pid, SIGKILL);
 		return true;
+	}
+
+	/// Request one cooperative shutdown signal, delivered once the launch chain
+	/// has settled. A pending request also defers closeInput.
+	package(cydo.agent) void terminate()
+	{
+		if (reaped || terminateRequested)
+			return;
+		terminateRequested = true;
+		if (launchSettled)
+			deliverTerminate();
+	}
+
+	/// Startup channels are settled: sandbox-init has exec'd the agent (or, as
+	/// namespace PID 1, has blocked the signals it forwards, which happens before
+	/// the fork that leads to exec-status EOF), and any bwrap child is known.
+	/// A SIGTERM sent earlier can be discarded by a bwrap --as-pid-1 child that
+	/// has not yet exec'd sandbox-init.
+	private @property bool launchSettled()
+	{
+		version (linux)
+		if (bwrapReportState == BwrapReportState.pending)
+			return false;
+		return execStatusSettled;
+	}
+
+	/// Called exactly once per requested terminate, when launchSettled first holds.
+	private void deliverTerminate()
+	{
+		if (reaped)
+			return;
+		if (execFailure_.isNull)
+			signalTerminateTarget();
+		if (closeAfterTerminate)
+			closeInput();
+	}
+
+	private void signalTerminateTarget()
+	{
+		version (linux)
+		if (bwrapReportState == BwrapReportState.settled)
+		{
+			if (bwrapChild)
+				signalBwrapChild();
+			return;
+		}
+		infof("signal SIGTERM to %s pid %s", registration.label, pid.processID);
+		killProcess(pid, SIGTERM);
 	}
 
 	package(cydo.agent) void retire()
@@ -889,33 +1051,42 @@ unittest
 	assert(exists(marker ~ ".done") && !exists(marker ~ ".term"));
 }
 
+version (unittest) package(cydo.agent) final class SignalLogger : Logger
+{
+	import std.algorithm : startsWith;
+	import std.string : indexOf;
+	import std.logger.core : LogLevel;
+	string[] signals;
+	string[] outbound;
+
+	this() { super(LogLevel.trace); }
+
+	override protected void writeLogMsg(ref LogEntry entry) @safe
+	{
+		if (entry.msg.startsWith("signal "))
+			signals ~= entry.msg;
+		else if (entry.logLevel == LogLevel.trace && entry.msg.startsWith("["))
+		{
+			enum marker = "] > ";
+			auto pos = entry.msg.indexOf(marker);
+			if (pos >= 0)
+				outbound ~= entry.msg[pos + marker.length .. $];
+		}
+	}
+}
+
 @("AgentProcess explicit Kill reaps a TERM-resistant child promptly")
 unittest
 {
 	import core.time : MonoTime;
 	import std.conv : to;
-	import std.algorithm : startsWith;
 	import std.format : format;
-	import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
-
-	final class SignalLogger : Logger
-	{
-		string[] signals;
-
-		this() { super(LogLevel.info); }
-
-		override protected void writeLogMsg(ref LogEntry entry) @safe
-		{
-			if (entry.msg.startsWith("signal "))
-				signals ~= entry.msg;
-		}
-	}
+	import std.logger.core : stdThreadLocalLog;
 
 	auto previousLog = stdThreadLocalLog;
 	scope (exit) stdThreadLocalLog = previousLog;
 	auto signalLog = new SignalLogger;
 	stdThreadLocalLog = signalLog;
-
 
 	auto child = new AgentProcess(["sh", "-c",
 		"trap '' TERM; echo ready; while :; do sleep 1 </dev/null >/dev/null 2>&1; done"]);
@@ -941,6 +1112,149 @@ unittest
 	assert(signalLog.signals == [expectedLog]);
 	assert(statuses == [-SIGKILL]);
 	assert(elapsed < 1.seconds, elapsed.to!string);
+}
+
+@("AgentProcess sends SIGTERM once even after input is closed")
+unittest
+{
+	import std.format : format;
+	import std.logger.core : stdThreadLocalLog;
+
+	auto previousLog = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLog;
+	auto signalLog = new SignalLogger;
+	stdThreadLocalLog = signalLog;
+
+	auto child = new AgentProcess(["sh", "-c",
+		"trap 'exit 42' TERM; echo ready; while :; do :; done"]);
+	auto expectedLog = format("signal SIGTERM to sh pid %s", child.processId.processID);
+	auto watchdog = setTimeout({ child.kill(); }, 5.seconds);
+	int[] exits;
+	child.onStdoutLine = (string line) {
+		assert(line == "ready");
+		child.closeInput();
+		child.terminate();
+		child.terminate();
+	};
+	child.onExit = (int status) {
+		watchdog.cancel();
+		exits ~= status;
+		child.terminate();
+	};
+	socketManager.loop();
+	assert(exits == [42] && signalLog.signals == [expectedLog]);
+}
+
+version (linux)
+@("Malformed bwrap reports fail fast")
+unittest
+{
+	import std.exception : assertThrown;
+
+	assertThrown!Exception(AgentProcess.parseBwrapChildPid("{"));
+	assertThrown!Exception(AgentProcess.parseBwrapChildPid(`{"child-pid":0}`));
+}
+
+version (linux)
+@("AgentProcess delivers SIGTERM only after the launch chain has exec'd")
+unittest
+{
+	import std.algorithm : startsWith;
+	import std.logger.core : stdThreadLocalLog;
+
+	auto previousLog = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLog;
+	auto signalLog = new SignalLogger;
+	stdThreadLocalLog = signalLog;
+	enum wrapper = q"SH
+mode=$1
+shift
+[[ $1 == --info-fd && $4 == sandbox-init && $5 == --exec-status-fd ]] || exit 1
+info_fd=$2
+status_fd=$6
+shift 2
+
+stage() {
+	trap 'echo early-term; exit 9' TERM
+	printf '{"child-pid": %s}\n' "$BASHPID" >&"$info_fd"
+	exec {info_fd}>&-
+	echo ready
+	IFS= read -r line && [[ $line == go ]] || exit 2
+	trap - TERM
+	exec "$@"
+}
+
+if [[ $mode == exec-in-place ]]; then
+	stage "$@"
+fi
+( stage "$@" ) 0<&0 &
+child=$!
+exec {info_fd}>&- {status_fd}>&-
+wait "$child"
+SH";
+
+	foreach (mode; ["exec-in-place", "fork"])
+	{
+		auto child = new AgentProcess(SandboxInitLaunch(
+			["bash", "-c", wrapper, "fake-bwrap", mode], ["sh", "-c", "while :; do :; done"],
+			Nullable!size_t(4)), logName: mode);
+		bool timedOut;
+		auto watchdog = setTimeout({
+			timedOut = true;
+			child.kill();
+		}, 5.seconds);
+		int[] exits;
+		string[] output;
+		bool heldThroughRequest;
+		child.onStdoutLine = (string line) {
+			output ~= line;
+			if (line != "ready")
+				return;
+			child.terminate();
+			child.terminate();
+			child.closeInput();
+			heldThroughRequest = !child.inputClosed && signalLog.signals.length == 0;
+			if (heldThroughRequest)
+				child.sendMessage("go");
+		};
+		child.onExit = (int status) {
+			if (watchdog.isWaiting)
+				watchdog.cancel();
+			exits ~= status;
+			child.terminate();
+		};
+		socketManager.loop();
+		assert(!timedOut, mode ~ " wrapper did not exit after SIGTERM");
+		assert(heldThroughRequest && output == ["ready"], mode ~ " saw SIGTERM before exec");
+		assert(exits == [mode == "exec-in-place" ? -SIGTERM : 143]);
+		assert(signalLog.signals.length == 1);
+		assert(signalLog.signals[0].startsWith("signal SIGTERM to " ~ mode ~ " pid "));
+		assert(child.registration.inputClosedAt != MonoTime.init);
+		signalLog.signals = null;
+	}
+}
+
+version (linux)
+@("AgentProcess skips SIGTERM when exec fails")
+unittest
+{
+	import core.stdc.errno : ENOENT;
+	import std.logger.core : stdThreadLocalLog;
+
+	auto previousLog = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLog;
+	auto signalLog = new SignalLogger;
+	stdThreadLocalLog = signalLog;
+	enum executable = "/nonexistent/cydo-agent";
+	auto child = new AgentProcess(SandboxInitLaunch([], [executable]));
+	int[] exits;
+	child.onExit = (int status) { exits ~= status; };
+	child.terminate();
+	child.closeInput();
+	socketManager.loop();
+	assert(signalLog.signals.length == 0, "Sent SIGTERM to a failed launch");
+	assert(exits == [127]);
+	assert(child.execFailure.get == ExecFailure(executable, ENOENT));
 }
 
 version (linux)

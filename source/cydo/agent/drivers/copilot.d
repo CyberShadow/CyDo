@@ -213,7 +213,7 @@ class CopilotAgent : Agent
 		import std.uuid : randomUUID;
 		auto sessionId = resumeSessionId.length > 0 ? resumeSessionId : randomUUID().toString();
 
-		auto server = new SdkProcess(SandboxInitLaunch(launch.wrapperPrefix, copilotArgs), null, null, "copilot");
+		auto server = new SdkProcess(SandboxInitLaunch(launch.wrapperPrefix, copilotArgs, launch.bwrapIndex), null, null, "copilot");
 		sharedSdkServer_ = server;
 		sharedWorkDir_ = workDir;
 		return attachSession(server, tid, sessionId, resumeSessionId, model,
@@ -1439,13 +1439,20 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 	void end(EndMode mode)
 	{
-		if (inputClosed)
+		if (inputClosed && mode != EndMode.terminate)
 			return;
 		closing_ = true;
-		scope (exit) server.shutdown();
+		scope (exit)
+		{
+			if (mode == EndMode.terminate)
+				server.terminate();
+			else
+				server.shutdown();
+		}
 		rejectQueuedMessages(new Exception(
 			"Copilot session closed before accepting message submission"));
-		abortTurn();
+		if (mode != EndMode.terminate)
+			abortTurn();
 		beginEnding(EndingCause.requested, "ending Copilot session");
 	}
 
@@ -4927,6 +4934,44 @@ unittest // An open session sends the follow-up after delivering the held result
 	assert(test.connection.sentMessages.length == 1, toJson(test.connection.sentMessages));
 	auto followUp = test.connection.takeRequest("session.send");
 	assert(jsonParse!SessionSendParams(followUp.params.toJson()).prompt == "B");
+}
+
+@("Copilot session termination signals the SDK without an abort")
+unittest
+{
+	import core.time : seconds;
+	import ae.sys.timing : setTimeout;
+	import cydo.agent.process : SignalLogger;
+	import std.logger.core : stdThreadLocalLog;
+
+	auto previousLog = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLog;
+	auto signalLog = new SignalLogger;
+	stdThreadLocalLog = signalLog;
+
+	enum sessionId = "terminate";
+	auto server = new SdkProcess(SandboxInitLaunch([], ["sh", "-c",
+		"trap 'exit 42' TERM; echo ready >&2; while IFS= read -r line; do :; done; exit 4"]),
+		null, null, "copilot");
+	auto session = new CopilotSession(server, 1, sessionId, "model", "/work");
+	server.registerSession(sessionId, session);
+	AgentSession route = session;
+	auto watchdog = setTimeout({ server.kill(); }, 5.seconds);
+	int[] exits;
+	route.onExit = (int status) {
+		watchdog.cancel();
+		exits ~= status;
+	};
+	route.onStderr = (string line) {
+		assert(line == "ready");
+		route.end(EndMode.terminate);
+	};
+	socketManager.loop();
+	assert(signalLog.outbound.length > 0);
+	foreach (message; signalLog.outbound)
+		assert(jsonParse!JsonRpcRequest(message).method != "session.abort",
+			"Copilot termination sent session.abort");
+	assert(exits == [42] && signalLog.signals.length == 1);
 }
 
 version (linux) unittest

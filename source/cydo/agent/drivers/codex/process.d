@@ -303,6 +303,13 @@ class AppServerProcess
 	package void delegate() onShutdown_;
 
 	void shutdown() { retire(Retirement.shutdown); }
+
+	void terminate()
+	{
+		if (process !is null)
+			process.terminate();
+		shutdown();
+	}
 	@property bool canKill() const
 	{
 		if (state_ == State.dead)

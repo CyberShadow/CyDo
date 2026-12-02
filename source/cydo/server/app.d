@@ -1158,7 +1158,7 @@ class App
 			import cydo.agent.drivers.codex : CodexAgent;
 			foreach (a; agentsByName)
 				if (auto ca = cast(CodexAgent) a)
-					ca.shutdownAllServers();
+					ca.shutdownAllServers(EndMode.terminate);
 		}
 		{
 			import ae.net.asockets : disconnectable;
@@ -11883,7 +11883,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 				runner.shutdownSessions();
 				shuttingDown = true;
 				end();
-				assertClose(EndMode.cancelTurn);
+				assertClose(EndMode.terminate);
 				assert(!task.turns.endRequested && heldSnapshots() == 0 && old.sendCalls == 1);
 				break;
 			case "held End with successor control", "held End with successor duplicate":

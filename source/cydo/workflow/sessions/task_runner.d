@@ -461,12 +461,12 @@ public:
 		releasedHandler_ = releasedHandler;
 	}
 
-	void closeStdin()
+	void closeStdin(EndMode mode = EndMode.finishTurn)
 	{
 		if (released_)
 			return;
 		if (owner_ !is null)
-			owner_.closeStdin();
+			owner_.closeStdin(mode);
 		else
 			release();
 	}
@@ -1012,10 +1012,18 @@ public:
 		foreach (operation; forkSourceOperations_)
 			operationSnapshot ~= operation;
 		foreach (operation; operationSnapshot)
-			operation.closeStdin();
+			operation.closeStdin(EndMode.terminate);
 
 		foreach (tid; sessions_.keys)
-			requestDead(tid, null, EndMode.cancelTurn).ignoreResult();
+		{
+			auto task = requireTask(tid, "Shutdown session requires an existing task");
+			auto upgraded = task.processQueue.mergePendingDeadIntent(task.sessionIncarnation,
+				TaskProcessQueue.DeadIntent(EndMode.terminate));
+			if (task.killPromise !is null)
+				sessionForTask(tid).end(EndMode.terminate);
+			else if (!upgraded)
+				requestDead(tid, null, EndMode.terminate).ignoreResult();
+		}
 	}
 
 	void interruptTask(int tid)
@@ -2050,7 +2058,7 @@ public:
 		auto td = requireTask(tid, "Mapped session must have a task");
 		auto exited = td.killPromise = new Promise!ProcessState;
 		auto intent = td.processQueue.deadIntentFor(td.sessionIncarnation);
-		if (!td.wasKilledByUser && !session.inputClosed)
+		if (intent.mode == EndMode.terminate || (!td.wasKilledByUser && !session.inputClosed))
 			endSession(tid, session, intent.mode);
 		return exited;
 	}
@@ -3911,11 +3919,52 @@ unittest
 				runner.endTask(1);
 				runner.shutdownSessions();
 				drainNextTicks();
-				assert(agent.session.endModes == [EndMode.cancelTurn]);
+				assert(agent.session.endModes == [EndMode.terminate]);
 				assert(*lifecycle == (processing ? ["open", "last-active", "close"] : ["open", "close"]));
 				assert(runner.sessionForTask(1) is null);
 			}, null, true);
 	}
+}
+
+@("Shutdown upgrades a pending startup cancellation before the Dead transition")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	auto agent = new SynchronousCloseTestAgent;
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-startup-shutdown", "claude",
+		"CYDO_CLAUDE_BIN", agent, false, (runner, tasks, lifecycle) {
+			auto session = agent.session;
+			auto task = &(*tasks)[1];
+			session.beginEnding(EndingCause.startupFailed);
+			assert(task.ending && !session.inputClosed && task.killPromise is null);
+			assert(task.processQueue.deadIntentFor(task.sessionIncarnation).mode == EndMode.cancelTurn);
+			runner.shutdownSessions();
+			assert(session.endModes.length == 0);
+			assert(task.processQueue.deadIntentFor(task.sessionIncarnation).mode == EndMode.terminate);
+			drainNextTicks();
+			assert(session.endModes == [EndMode.terminate]);
+		}, null, true);
+}
+
+@("Shutdown terminates a session already closing after End")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	auto agent = new SynchronousCloseTestAgent;
+	assertRunnerMcpConfigCleanup(gitEnv, "cydo-task-runner-ending-shutdown", "claude",
+		"CYDO_CLAUDE_BIN", agent, false, (runner, tasks, lifecycle) {
+			auto session = agent.session;
+			session.exitOnClose = false;
+			(*tasks)[1].turns.observeTurn();
+			runner.requestTaskEnd(1);
+			runner.requestTaskEnd(1);
+			drainNextTicks();
+			assert((*tasks)[1].ending && session.endModes == [EndMode.finishTurn]);
+			runner.shutdownSessions();
+			assert(session.endModes == [EndMode.finishTurn, EndMode.terminate]);
+			session.exit(0);
+			drainNextTicks();
+		});
 }
 
 unittest

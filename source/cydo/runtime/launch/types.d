@@ -106,6 +106,7 @@ struct ProcessLaunch
 	string requestedExecutable;
 	string prefixTempDir;
 	string[] wrapperPrefix;
+	Nullable!size_t bwrapIndex;
 	string[] cmdPrefix;
 	string[] sandboxPrefix;
 	string executablePath;

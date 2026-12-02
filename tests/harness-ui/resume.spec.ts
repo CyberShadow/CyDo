@@ -616,19 +616,22 @@ workspaces:
   },
 });
 
-// Claude exposes the persisted tool result and shutdown interrupt in JSONL and logs.
+// Claude exposes its native transcript and protocol controls.
 gracefulRestartTest(
   "graceful shutdown preserves the waiting parent transcript",
   { tag: "@claude-only" },
   async ({ page, backend }, testInfo) => {
     await page.goto("/");
     await page.locator('a[title="New task"]').first().click();
-    await sendMessage(page, "call 2 tasks research run command sleep 20");
+    const fifo = `${backend.workDir}/graceful-restart.fifo`;
+    execFileSync("mkfifo", [fifo]);
+    const childCommand = `read -r line < ${fifo}`;
+    await sendMessage(page, `call 2 tasks research run command ${childCommand}`);
 
     const taskItems = page.locator(".sidebar-item:not(.sidebar-new-task)");
     await expect(taskItems).toHaveCount(3);
-    await openRunningChildTask(page, "Test task 1", "sleep 20");
-    await openRunningChildTask(page, "Test task 2", "sleep 20");
+    await openRunningChildTask(page, "Test task 1", childCommand);
+    await openRunningChildTask(page, "Test task 2", childCommand);
 
     const { workDir } = backend;
     const parentSessionId = execFileSync(
@@ -654,35 +657,12 @@ gracefulRestartTest(
     expect(start).toBeGreaterThanOrEqual(0);
     expect(complete).toBeGreaterThan(start);
     const shutdown = log.slice(start, complete);
-    type ClaudeRequestProbe = {
-      type: string;
-      request?: { subtype: string };
-    };
-    const interrupts = [...shutdown.matchAll(/\[claude\] > ([^\r\n]+)/g)].filter(
-      (trace) => {
-        const message: ClaudeRequestProbe = JSON.parse(trace[1]);
-        return (
-          message.type === "control_request" &&
-          message.request?.subtype === "interrupt"
-        );
-      },
-    );
-    const exits = [
-      ...shutdown.matchAll(/agent process exited: claude \(pid \d+, status (-?\d+), age /g),
-    ];
-    expect(interrupts).toHaveLength(3);
-    expect(exits).toHaveLength(3);
-    expect(exits.map((exit) => Number(exit[1]))).not.toContain(-15);
-    expect(interrupts.at(-1)!.index).toBeLessThan(exits[0].index!);
-    expect(exits.map((exit) => Number(exit[1]))).not.toContain(143);
-    expect(shutdown).not.toMatch(/\bsignal SIG[A-Z0-9]+ to .+ pid \d+\b/);
-
     type HistoryBlock = {
       type: string;
       name?: string;
       id?: string;
       tool_use_id?: string;
-      content?: string | { type: string; text?: string }[];
+      text?: string;
     };
     type HistoryRecord = {
       type: string;
@@ -694,6 +674,19 @@ gracefulRestartTest(
       .map((line): HistoryRecord => JSON.parse(line));
     const blocks = (record: HistoryRecord): HistoryBlock[] =>
       Array.isArray(record.message?.content) ? record.message.content : [];
+    const interruptMarker =
+      /^\[Request interrupted by user(?: for tool use)?\]$/;
+    const userInterrupts = records
+      .filter((record) => record.type === "user")
+      .flatMap((record) =>
+        typeof record.message?.content === "string"
+          ? [record.message.content]
+          : blocks(record)
+              .filter((block) => block.type === "text")
+              .map((block) => block.text ?? ""),
+      )
+      .filter((text) => interruptMarker.test(text));
+    expect(userInterrupts, "cooperative shutdown history").toEqual([]);
     const taskUse = records.findIndex(
       (record) =>
         record.type === "assistant" &&
@@ -715,20 +708,38 @@ gracefulRestartTest(
         (block) =>
           block.type === "tool_result" && block.tool_use_id === taskTool.id,
       );
-    expect(results).toHaveLength(1);
-    const content = results[0].content;
-    const resultText =
-      typeof content === "string"
-        ? [content]
-        : (content ?? []).flatMap((block) =>
-            block.type === "text" && block.text !== undefined ? [block.text] : [],
-          );
-    expect(resultText.length).toBeGreaterThan(0);
-    for (const text of resultText) {
-      expect(text.trim()).not.toBe("");
-      expect(text).not.toContain("Harness connection failed");
-      expect(text).not.toContain("Connection closed");
-    }
+    expect(results).toHaveLength(0);
+
+    type ClaudeRequestProbe = {
+      type: string;
+      request?: { subtype: string };
+    };
+    const controls = [...shutdown.matchAll(/\[claude\] > ([^\r\n]+)/g)].filter(
+      (trace) => {
+        const message: ClaudeRequestProbe = JSON.parse(trace[1]);
+        return (
+          message.type === "control_request" &&
+          ["interrupt", "stop_task"].includes(message.request?.subtype ?? "")
+        );
+      },
+    );
+    const exits = [
+      ...shutdown.matchAll(
+        /agent process exited: claude \(pid \d+, status (-?\d+), age /g,
+      ),
+    ];
+    const signals = [
+      ...shutdown.matchAll(/\bsignal (SIG[A-Z0-9]+) to (.+) pid (\d+)\b/g),
+    ];
+    expect(controls).toHaveLength(0);
+    expect(signals.map(([, signal, label]) => [signal, label])).toEqual([
+      ["SIGTERM", "claude"],
+      ["SIGTERM", "claude"],
+      ["SIGTERM", "claude"],
+    ]);
+    expect(new Set(signals.map((signal) => signal[3])).size).toBe(3);
+    expect(exits).toHaveLength(3);
+    expect(exits.map((exit) => Number(exit[1]))).not.toContain(-15);
 
     await backend.start();
     await page.goto("/");
@@ -755,18 +766,41 @@ gracefulRestartTest(
       .toEqual([2, 3]);
     const reply = assistantText(page, "Done.");
     await expect(reply).toBeVisible();
+    const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
+    if (!capture) throw new Error("MOCK_ANTHROPIC_CAPTURE is unset");
+    const resumedRequest = readFileSync(capture, "utf8")
+      .trimEnd()
+      .split("\n")
+      .map(
+        (
+          line,
+        ): { priorUserTextBlocks: string[]; lastUserTextBlocks: string[] } =>
+          JSON.parse(line),
+      )
+      .find((request) =>
+        request.lastUserTextBlocks.some((text) =>
+          text.includes("Sub-task results"),
+        ),
+      );
+    expect(resumedRequest).toBeDefined();
+    expect(
+      [
+        ...resumedRequest!.priorUserTextBlocks,
+        ...resumedRequest!.lastUserTextBlocks,
+      ].filter((text) => interruptMarker.test(text)),
+    ).toEqual([]);
+
     const batchElement = await batchBody.elementHandle();
     expect(
       await reply.evaluate(
         (element, batch) =>
           Boolean(
             batch.compareDocumentPosition(element) &
-            Node.DOCUMENT_POSITION_FOLLOWING,
+              Node.DOCUMENT_POSITION_FOLLOWING,
           ),
         batchElement,
       ),
     ).toBe(true);
-    await page.waitForTimeout(3_000);
     await expect(batch).toHaveCount(0);
     await expect(
       page.locator(".system-user-expanded", { hasText: "Sub-task results" }),

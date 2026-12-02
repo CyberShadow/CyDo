@@ -498,6 +498,11 @@ EOF
 
             while [[ $# -gt 0 ]]; do
               case "$1" in
+                --info-fd)
+                  infoFd="$2"
+                  printf '{"child-pid": %s}\n' "$$" >&"$infoFd"
+                  exec {infoFd}>&-
+                  shift 2 ;;
                 --) shift; break ;;
                 --setenv)
                   if [[ "$clearenv" == 1 ]]; then
@@ -597,6 +602,11 @@ EOF
 
                 while [[ $# -gt 0 ]]; do
                   case "$1" in
+                    --info-fd)
+                      infoFd="$2"
+                      printf '{"child-pid": %s}\n' "$$" >&"$infoFd"
+                      exec {infoFd}>&-
+                      shift 2 ;;
                     --) shift; break ;;
                     --setenv)
                       if [[ "$clearenv" == 1 ]]; then
@@ -811,6 +821,11 @@ EOF
 
             while [[ $# -gt 0 ]]; do
               case "$1" in
+                --info-fd)
+                  infoFd="$2"
+                  printf '{"child-pid": %s}\n' "$$" >&"$infoFd"
+                  exec {infoFd}>&-
+                  shift 2 ;;
                 --) shift; break ;;
                 --setenv)
                   if [[ "$clearenv" == 1 ]]; then

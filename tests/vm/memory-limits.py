@@ -191,6 +191,15 @@ with subtest("OOM containment and live reload"):
 
 with subtest("graceful stop preserves the task"):
     assert session_scope() == (pid, group, scope)
+    scope_pids = sorted(map(int, value(f"cat /sys/fs/cgroup{group}/cgroup.procs").split()))
+    bwrap_pid = scope_pids[0]
+    assert value(f"basename \"$(readlink /proc/{bwrap_pid}/exe)\"") == "bwrap"
+    sandbox_init = [
+        member for member in scope_pids
+        if member != bwrap_pid
+        and value(f"cat /proc/{member}/cmdline | tr '\\0' ' '").split()[1:2] == ["sandbox-init"]
+    ]
+    assert len(sandbox_init) == 1, (scope_pids, sandbox_init)
     status = task_status(tid)
     assert status == "alive", status
     logs = f"_PID={service_pid()}"
@@ -201,6 +210,10 @@ with subtest("graceful stop preserves the task"):
     wait_agent_gone(scope, pid)
     assert task_status(tid) == status
     assert_graceful_shutdown(logs, before_stop, tid)
+    messages = "\n".join(str(entry.get("MESSAGE")) for entry in journal(logs, f"--after-cursor={before_stop}"))
+    assert re.findall(r"signal SIGTERM to claude pid (\d+)", messages) == [str(sandbox_init[0])], messages
+    assert re.findall(r"agent process exited: claude \(pid \d+, status (-?\d+),", messages) == ["143"], messages
+
 
 with subtest("explicit restart stops the old scope"):
     machine.succeed(ctl("start cydo.service"))

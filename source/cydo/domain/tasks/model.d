@@ -741,8 +741,8 @@ final class TaskProcessQueue
 		{
 			if (request.incarnation != incarnation)
 				continue;
-			if (intent.mode == EndMode.cancelTurn)
-				request.intent.mode = EndMode.cancelTurn;
+			if (intent.mode > request.intent.mode)
+				request.intent.mode = intent.mode;
 			request.intent.userEnd |= intent.userEnd;
 			return true;
 		}
@@ -756,8 +756,8 @@ final class TaskProcessQueue
 		{
 			if (request.incarnation != incarnation)
 				continue;
-			if (request.intent.mode == EndMode.cancelTurn)
-				intent.mode = EndMode.cancelTurn;
+			if (request.intent.mode > intent.mode)
+				intent.mode = request.intent.mode;
 			intent.userEnd |= request.intent.userEnd;
 		}
 		return intent;
@@ -800,6 +800,27 @@ version (unittest) package(cydo) TaskData* withTestProcessQueue(TaskData* task)
 	if (task !is null && task.processQueue is null)
 		task.processQueue = new TaskProcessQueue((ProcessState goal) => resolve(goal));
 	return task;
+}
+
+@("Dead requests and pending upgrades keep the strongest ending mode")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.algorithm : max;
+
+	foreach (first; [EndMode.finishTurn, EndMode.cancelTurn, EndMode.terminate])
+		foreach (second; [EndMode.finishTurn, EndMode.cancelTurn, EndMode.terminate])
+		{
+			auto queue = new TaskProcessQueue((ProcessState goal) => resolve(goal), ProcessState.Alive);
+			queue.requestDead(null, true, TaskProcessQueue.DeadIntent(first), 1).ignoreResult();
+			queue.requestDead(null, true, TaskProcessQueue.DeadIntent(second, true), 1).ignoreResult();
+			assert(queue.deadIntentFor(1) == TaskProcessQueue.DeadIntent(max(first, second), true));
+
+			queue.requestDead(null, true, TaskProcessQueue.DeadIntent(first), 2).ignoreResult();
+			assert(queue.mergePendingDeadIntent(2, TaskProcessQueue.DeadIntent(second, true)));
+			assert(queue.deadIntentFor(2) == TaskProcessQueue.DeadIntent(max(first, second), true));
+			socketManager.loop();
+		}
 }
 
 @("Dead requests merge only for the session they target")

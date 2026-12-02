@@ -1,6 +1,7 @@
 """Exercise sandbox-init directly and through real launch wrappers."""
 
 import errno
+import json
 import os
 import select
 import signal
@@ -10,7 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 
@@ -204,7 +205,7 @@ class SandboxInitTests(unittest.TestCase):
 
 class ExecStatusTests(unittest.TestCase):
     @contextmanager
-    def launch_with_status(self, wrapper, *command, pass_status_fd_to_command=False):
+    def launch_with_status(self, wrapper, *command, pass_status_fd_to_command=False, pass_fds=()):
         read_fd, write_fd = os.pipe()
         if pass_status_fd_to_command:
             command = (*command, str(write_fd))
@@ -212,7 +213,7 @@ class ExecStatusTests(unittest.TestCase):
             with os.fdopen(write_fd, "wb") as writer:
                 with launch(
                     *wrapper, CYDO, "sandbox-init", "--exec-status-fd", str(write_fd),
-                    "--", *command, pass_fds=(write_fd,),
+                    "--", *command, pass_fds=(write_fd, *pass_fds),
                 ) as process:
                     writer.close()
                     yield process, status_pipe
@@ -331,6 +332,38 @@ class ExecStatusTests(unittest.TestCase):
                 pid = int(stdout)
                 if form in ("direct", "env"):
                     self.assertEqual(pid, process.pid)
+
+    def test_status_eof_means_one_sigterm_reaches_the_command(self):
+        for form, wrapper in LAUNCH_FORMS.items():
+            with self.subTest(form=form), ExitStack() as stack:
+                pass_fds = ()
+                report = writer = None
+                if wrapper and wrapper[0] == "bwrap":
+                    read_fd, write_fd = os.pipe()
+                    report = stack.enter_context(os.fdopen(read_fd, "rb"))
+                    writer = stack.enter_context(os.fdopen(write_fd, "wb"))
+                    wrapper = ("bwrap", "--info-fd", str(write_fd), *wrapper[1:])
+                    pass_fds = (write_fd,)
+
+                process, pipe = stack.enter_context(self.launch_with_status(
+                    wrapper, "sleep", "1000", pass_fds=pass_fds,
+                ))
+                if report is not None:
+                    writer.close()
+                    self.assertTrue(select.select([report], [], [], TIMEOUT)[0], "no bwrap report")
+                    target = json.load(report)["child-pid"]
+                    expected = 128 + signal.SIGTERM
+                else:
+                    target = process.pid
+                    expected = -signal.SIGTERM
+
+                self.assert_status(pipe, b"")
+                pidfd = os.pidfd_open(target)
+                try:
+                    signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+                finally:
+                    os.close(pidfd)
+                self.assertEqual(process.wait(timeout=TIMEOUT), expected)
 
     def test_exit_127_after_successful_exec_has_no_errno(self):
         for form, wrapper in LAUNCH_FORMS.items():

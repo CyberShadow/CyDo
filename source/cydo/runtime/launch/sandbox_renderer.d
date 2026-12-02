@@ -384,6 +384,8 @@ ProcessLaunch materializeProcessLaunch(ResolvedSandbox sandbox,
 		prefixTempDir.length ? prefixTempDir : tempDir());
 	auto initArgs = sandboxInitArgs(Nullable!int.init);
 	launch.wrapperPrefix = scopePrefix ~ sandboxWrapper;
+	if (launch.sandbox.useBwrap)
+		launch.bwrapIndex = scopePrefix.length;
 	launch.sandboxPrefix = sandboxWrapper ~ initArgs;
 	launch.cmdPrefix = launch.wrapperPrefix ~ initArgs;
 	return launch;

@@ -80,7 +80,13 @@ interface AbortedToolCallCorrection
 	Promise!void correctAbortedToolCall(string correction);
 }
 
-enum EndMode { finishTurn, cancelTurn }
+enum EndMode
+{
+	finishTurn,
+	cancelTurn,
+	/// Application shutdown sends one cooperative SIGTERM and then closes input.
+	terminate,
+}
 
 enum EndingCause { requested, lost, startupFailed, exited }
 
@@ -169,10 +175,12 @@ interface AgentSession
 	@property string killScope() const;
 
 	/// Stop starting turns and writing to the agent. Wait for onExit.
+	/// Terminate signals once even after ending began.
 	void end(EndMode mode);
 
 	/// Called once before onExit. The first cause wins. After ending begins,
-	/// end only closes input, except when cancelling a failed startup.
+	/// end only closes input, except when cancelling a failed startup or
+	/// delivering the shutdown signal.
 	@property void onEnding(void delegate(EndingCause cause, string reason) callback);
 
 	/// Callback: called once the native agent session ID is known.

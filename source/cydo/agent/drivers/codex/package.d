@@ -125,9 +125,9 @@ public:
 
 	@property Promise!CodexSession routeReady() { return routeReady_; }
 
-	void closeStdin()
+	void closeStdin(EndMode mode = EndMode.finishTurn)
 	{
-		if (closed_ || closing_ || session_.server.dead)
+		if (mode != EndMode.terminate && (closed_ || closing_ || session_.server.dead))
 			return;
 		closing_ = true;
 		if (!routeReadySettled_)
@@ -136,7 +136,7 @@ public:
 			routeReady_.reject(new Exception(
 				"Codex fork source owner closed before its route was ready"));
 		}
-		session_.end(EndMode.finishTurn);
+		session_.end(mode);
 	}
 
 	@property void onClosed(void delegate() handler)
@@ -545,7 +545,7 @@ class CodexAgent : DriverServedHistoryAgent
 		string[] codexArgs = [codexBin, "-c", "features.goals=false",
 			"app-server", "--listen", "stdio://"];
 		auto codexHome = launch.nativeHistoryProfile.root;
-		auto server = new AppServerProcess(SandboxInitLaunch(launch.wrapperPrefix, codexArgs));
+		auto server = new AppServerProcess(SandboxInitLaunch(launch.wrapperPrefix, codexArgs, launch.bwrapIndex));
 		serverPool[poolKey] = server;
 		AppServerStartupRequest startupRequest;
 		server.onShutdown_ = {
@@ -647,12 +647,15 @@ class CodexAgent : DriverServedHistoryAgent
 	}
 
 	/// Shut down all pooled server processes (safety net for app shutdown).
-	void shutdownAllServers()
+	void shutdownAllServers(EndMode mode = EndMode.finishTurn)
 	{
 		auto servers = serverPool.values;
 		serverPool = null;
 		foreach (server; servers)
-			server.shutdown();
+			if (mode == EndMode.terminate)
+				server.terminate();
+			else
+				server.shutdown();
 	}
 
 	string extractResultText(string line)
@@ -2823,7 +2826,10 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	void end(EndMode mode)
 	{
 		beginEnding(EndingCause.requested, "ending Codex session");
-		closeThread();
+		if (mode == EndMode.terminate)
+			server.terminate();
+		else
+			closeThread();
 	}
 
 	private void closeThread()
@@ -7192,6 +7198,103 @@ unittest // A completed turn delivers its result before the follow-up starts a n
 	assert(test.order == ["accepted", "user_message", "result"], toJson(test.order));
 	assert(test.connection.sentMessages.length == 1, toJson(test.connection.sentMessages));
 	test.connection.takeRequest!TurnStartParams("turn/start", "B");
+}
+
+@("Codex session termination signals the pooled server once")
+unittest
+{
+	import core.time : seconds;
+	import ae.sys.timing : setTimeout;
+	import cydo.agent.process : SignalLogger;
+	import std.logger.core : stdThreadLocalLog;
+
+	auto previousLog = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLog;
+	auto signalLog = new SignalLogger;
+	stdThreadLocalLog = signalLog;
+
+	auto server = new AppServerProcess(SandboxInitLaunch([], ["sh", "-c",
+		"trap 'exit 42' TERM; echo ready >&2; while IFS= read -r line; do :; done; exit 4"]));
+	auto agent = new CodexAgent;
+	agent.serverPool["test"] = server;
+	auto session = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
+	server.registerSessionByTid(1, session.asRouteTarget());
+	readyCodexSessionForTest(session);
+	AgentSession route = session;
+	auto watchdog = setTimeout({ server.kill(); }, 5.seconds);
+	int[] exits;
+	route.onExit = (int status) {
+		watchdog.cancel();
+		exits ~= status;
+	};
+	route.onStderr = (string line) {
+		assert(line == "ready");
+		route.end(EndMode.terminate);
+		agent.shutdownAllServers(EndMode.terminate);
+	};
+	server.startProcess(null);
+	socketManager.loop();
+	assert(signalLog.outbound.length > 0);
+	foreach (message; signalLog.outbound)
+		assert(jsonParse!JsonRpcRequest(message).method != "thread/unsubscribe",
+			"Codex termination sent thread/unsubscribe");
+	assert(exits == [42] && signalLog.signals.length == 1);
+}
+
+@("Retiring Codex fork-source server still receives one shutdown SIGTERM")
+unittest
+{
+	import core.time : seconds;
+	import ae.sys.timing : setTimeout;
+	import cydo.agent.process : SignalLogger;
+	import cydo.foundation.testing : TestDir;
+	import std.file : readText;
+	import std.logger.core : stdThreadLocalLog;
+	import std.path : buildPath;
+
+	auto previousLog = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLog;
+	auto signalLog = new SignalLogger;
+	stdThreadLocalLog = signalLog;
+
+	auto scratch = TestDir("codex-fork-terminate");
+	auto marker = buildPath(scratch.path, "signal");
+	auto server = new AppServerProcess(SandboxInitLaunch([], ["sh", "-c",
+		`trap 'echo TERM > "$1"; exit 42' TERM; echo ready >&2; while :; do :; done`,
+		"fork-source", marker]));
+	auto agent = new CodexAgent;
+	agent.serverPool["test"] = server;
+	server.onShutdown_ = { agent.serverPool.remove("test"); };
+	auto tid = server.reserveOperationRouteTid();
+	auto session = makeCodexSessionForTest(server, tid, SessionConfig.init, "SYSTEM");
+	auto owner = new CodexForkSourceOwner(session, "test-thread");
+	owner.routeReady.ignoreResult();
+	server.registerOperationSessionByTid(tid, session.asRouteTarget());
+	readyCodexSessionForTest(session);
+
+	bool timedOut;
+	auto watchdog = setTimeout({
+		timedOut = true;
+		server.kill();
+	}, 5.seconds);
+	int closed;
+	owner.onClosed = {
+		if (watchdog.isWaiting)
+			watchdog.cancel();
+		++closed;
+	};
+	session.onStderr = (string line) {
+		assert(line == "ready");
+		server.shutdown();
+		assert(server.state == AppServerProcess.State.retiring && server.canKill);
+		assert("test" !in agent.serverPool);
+		owner.closeStdin(EndMode.terminate);
+		owner.closeStdin(EndMode.terminate);
+	};
+	server.startProcess(null);
+	socketManager.loop();
+	assert(!timedOut && closed == 1);
+	assert(signalLog.signals.length == 1 && readText(marker) == "TERM\n");
 }
 
 version (linux) unittest
