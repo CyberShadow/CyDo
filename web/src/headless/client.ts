@@ -243,7 +243,7 @@ export class HarnessClient {
 
   waitForTurnIdle(
     tid: number,
-    timeoutMs: number,
+    timeoutMs = hangTimeout,
     match: (task: TaskState) => boolean = () => true,
   ) {
     return this.waitFor(

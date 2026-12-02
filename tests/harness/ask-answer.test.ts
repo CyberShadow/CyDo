@@ -22,8 +22,6 @@ import {
   toolResult,
 } from "../lib/rendered-fixtures";
 
-const askAnswerTimeout = 90_000;
-
 type Tool = "cydo:Task" | "cydo:Ask" | "cydo:Answer";
 type ResultItem = {
   status: string;
@@ -78,7 +76,6 @@ function waitForItem(
   tid: number,
   tool: Tool,
   expected: Partial<ResultItem>,
-  timeoutMs = askAnswerTimeout,
 ) {
   // master ask-answer.spec.ts:297
   return client.waitFor(
@@ -95,7 +92,6 @@ function waitForItem(
         if (match) return { match, result };
       }
     },
-    timeoutMs,
   );
 }
 
@@ -112,7 +108,6 @@ function waitForText(
     `task ${tid} settles after ${count} replies matching ${text}`,
     async () =>
       !client.tasks.get(tid)?.isProcessing && (await replies.count()) >= count,
-    askAnswerTimeout,
   );
 }
 
@@ -120,7 +115,6 @@ function waitForCompletion(client: HarnessClient, tid: number) {
   return client.waitFor(
     `task ${tid} status completed`,
     () => client.tasks.get(tid)?.status === "completed",
-    askAnswerTimeout,
   );
 }
 
@@ -137,7 +131,6 @@ function waitForFrame(
         if (predicate(frame)) return { index, frame };
       }
     },
-    askAnswerTimeout,
   );
 }
 
@@ -168,7 +161,6 @@ function waitForStart(
         }
       }
     },
-    askAnswerTimeout,
   );
 }
 
@@ -195,7 +187,6 @@ function waitForResultFrame(
         }
       }
     },
-    askAnswerTimeout,
   );
 }
 
@@ -207,7 +198,6 @@ async function completedChild(
   const parent = await client.createTask(
     agent,
     `call task research reply with "${summary}"`,
-    askAnswerTimeout,
   );
   const { match } = await waitForItem(client, parent, "cydo:Task", {
     status: "success",
@@ -360,7 +350,7 @@ harnessTest(
       { hasText: "Follow-up from parent" },
     );
     await expect(followUpLabel).toBeVisible();
-    await client.reloadHistory(child, askAnswerTimeout);
+    await client.reloadHistory(child);
     await expect(followUpLabel).toBeVisible();
   },
 );
@@ -372,7 +362,6 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       "call task research call ask what approach should I use?",
-      askAnswerTimeout,
     );
     const { qid, child } = await pendingQuestion(
       client,
@@ -417,7 +406,6 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       "call task research call ask interleaved question",
-      askAnswerTimeout,
     );
     const { qid, child } = await pendingQuestion(
       client,
@@ -519,7 +507,6 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       'call task research reply with "structured-success"',
-      askAnswerTimeout,
     );
     // master ask-answer.spec.ts:791
     const { match } = await waitForItem(client, parent, "cydo:Task", {
@@ -566,7 +553,6 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       "call task invalid_type reproduce the bug",
-      askAnswerTimeout,
     );
     const { match } = await waitForItem(client, parent, "cydo:Task", {
       status: "error",
@@ -591,7 +577,6 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       "call task research reply with json-summary-fixture",
-      askAnswerTimeout,
     );
     // master ask-answer.spec.ts:859
     await waitForItem(client, parent, "cydo:Task", {
@@ -614,7 +599,6 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       "call mixed batch research",
-      askAnswerTimeout,
     );
     const { qid, child } = await pendingQuestion(
       client,
@@ -659,7 +643,6 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       'call task research reply with "check-tid"',
-      askAnswerTimeout,
     );
     const { match } = await waitForItem(client, parent, "cydo:Task", {
       status: "success",
@@ -710,7 +693,6 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       "call active-child-test",
-      askAnswerTimeout,
     );
     const { qid, child } = await pendingQuestion(
       client,
@@ -760,7 +742,6 @@ harnessTest(
       const parent = await client.createTask(
         agentType,
         `call held-question-test ${releasePath}`,
-        askAnswerTimeout,
       );
       const child = 2;
       const current = taskView(client, parent);
@@ -925,20 +906,17 @@ harnessTest(
     const root = await client.createTask(
       agentType,
       "call task research call task research call ask what approach?",
-      askAnswerTimeout,
     );
     // master ask-answer.spec.ts:1624
     // master ask-answer.spec.ts:1634
     const parent = await client.waitFor(
       "subtask",
       () => client.childTids(root, "subtask")[0],
-      askAnswerTimeout,
     );
     // master ask-answer.spec.ts:1635
     const grandchild = await client.waitFor(
       "grandchild",
       () => client.childTids(parent, "subtask")[0],
-      askAnswerTimeout,
     );
     const view = taskView(client, root);
     // master ask-answer.spec.ts:1642
@@ -957,7 +935,7 @@ harnessTest(
     ).toBeVisible();
     client.disconnect();
     await client.reconnect();
-    await client.reloadHistory(parent, askAnswerTimeout);
+    await client.reloadHistory(parent);
     // master ask-answer.spec.ts:1658
     // strengthen: S3 master ask-answer.spec.ts:1658
     const reloaded = await follow(row, parent);
@@ -1036,7 +1014,6 @@ harnessTest(
               extractResultText(block.result?.content) === "post-ask-work\n" ||
               extractResultText(block.result?.content) === "post-ask-work",
           ),
-      askAnswerTimeout,
     );
   },
 );
@@ -1049,20 +1026,17 @@ harnessTest(
     const root = await client.createTask(
       agentType,
       `call task research call task research call ask 1 ${question}`,
-      askAnswerTimeout,
     );
     // master ask-answer.spec.ts:1786
     // master ask-answer.spec.ts:1794
     const child = await client.waitFor(
       "child",
       () => client.childTids(root, "subtask")[0],
-      askAnswerTimeout,
     );
     // master ask-answer.spec.ts:1795
     const grandchild = await client.waitFor(
       "grandchild",
       () => client.childTids(child, "subtask")[0],
-      askAnswerTimeout,
     );
     await waitForStart(
       client,
@@ -1079,10 +1053,9 @@ harnessTest(
       root,
       "cydo:Task",
       { status: "question", message: question, tid: grandchild },
-      15_000,
     );
     assert.equal(typeof match.qid, "number");
-    await client.waitForTurnIdle(root, askAnswerTimeout);
+    await client.waitForTurnIdle(root);
     // master ask-answer.spec.ts:1820
     // strengthen: S3 master ask-answer.spec.ts:1820
     await follow(
@@ -1116,7 +1089,6 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       "switchmode after child asks",
-      askAnswerTimeout,
     );
     await waitForStart(
       client,
@@ -1166,7 +1138,7 @@ harnessTest(
     await expect(
       toolResult(view, "Answer").locator(".cydo-task-spec").last(),
     ).toBeVisible();
-    await client.reloadHistory(parent, askAnswerTimeout);
+    await client.reloadHistory(parent);
     await expect(label).toBeVisible();
   },
 );
@@ -1183,17 +1155,14 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       "call task test_handoff_with_children handoff while child asks",
-      askAnswerTimeout,
     );
     const child = await client.waitFor(
       "child",
       () => client.childTids(parent, "subtask")[0],
-      askAnswerTimeout,
     );
     const grandchild = await client.waitFor(
       "grandchild",
       () => client.childTids(child, "subtask")[0],
-      askAnswerTimeout,
     );
     const view = taskView(client, parent);
     // master ask-answer.spec.ts:1936
@@ -1238,7 +1207,6 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       "call task research call ask interleaved question",
-      askAnswerTimeout,
     );
     const { qid, child } = await pendingQuestion(
       client,
@@ -1269,7 +1237,6 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       "call active-child-test with held sibling",
-      askAnswerTimeout,
     );
     const { qid, child } = await pendingQuestion(
       client,

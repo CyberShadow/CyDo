@@ -128,12 +128,10 @@ harnessTest(
           result >= 0 && events.indexOf("turn/working", result + 1) > result
         );
       },
-      15_000,
     );
     await client.waitFor(
       "working band before queued turn produces assistant output",
       async () => (await band.getAttribute("data-status")) === "working",
-      5_000,
     );
 
     client.disconnect();

@@ -16,7 +16,6 @@ import {
   observeTaskResultEvents,
   observeTaskCreatedEvents,
   observeTaskReloadEvents,
-  waitForTaskResultEventAfter,
 } from "./ask-answer-helpers";
 import { randomUUID } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";

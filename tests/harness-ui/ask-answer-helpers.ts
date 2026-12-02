@@ -130,20 +130,16 @@ export function observeTaskStatuses(page: Page, tid: number): string[] {
 export async function waitForTaskEvent(
   observed: ObservedTaskEvent[],
   predicate: (event: ObservedTaskEvent) => boolean,
-  options: { sinceIndex?: number; timeout?: number } = {},
+  { sinceIndex = 0 }: { sinceIndex?: number } = {},
 ): Promise<ObservedTaskEvent> {
-  const { sinceIndex = 0, timeout = 90_000 } = options;
   let matchedEvent: ObservedTaskEvent | undefined;
   await expect
-    .poll(
-      () => {
-        matchedEvent = observed.find(
-          (event) => event.index >= sinceIndex && predicate(event),
-        );
-        return matchedEvent !== undefined;
-      },
-      { timeout },
-    )
+    .poll(() => {
+      matchedEvent = observed.find(
+        (event) => event.index >= sinceIndex && predicate(event),
+      );
+      return matchedEvent !== undefined;
+    })
     .toBe(true);
   return matchedEvent!;
 }
@@ -218,18 +214,6 @@ export function observeTaskReloadEvents(page: Page): TaskReloadEventLike[] {
   return reloadEvents;
 }
 
-export async function waitForTaskResultEventAfter(
-  observed: ItemResultEventLike[],
-  sinceIndex: number,
-  options: { timeout?: number } = {},
-): Promise<ItemResultEventLike> {
-  const { timeout = 90_000 } = options;
-  await expect
-    .poll(() => observed.length, { timeout })
-    .toBeGreaterThan(sinceIndex);
-  return observed[observed.length - 1]!;
-}
-
 export function observeTaskResultItems(
   page: Page,
   tid = 1,
@@ -257,18 +241,14 @@ export function observeTaskResultItems(
 export async function waitForTaskResultItem(
   observed: TaskResultItem[][],
   predicate: (item: TaskResultItem) => boolean,
-  options: { sinceIndex?: number; timeout?: number } = {},
+  { sinceIndex = 0 }: { sinceIndex?: number } = {},
 ): Promise<TaskResultItem> {
-  const { sinceIndex = 0, timeout = 90_000 } = options;
   let matchedItem: TaskResultItem | undefined;
   await expect
-    .poll(
-      () => {
-        matchedItem = observed.slice(sinceIndex).flat().find(predicate);
-        return matchedItem !== undefined;
-      },
-      { timeout },
-    )
+    .poll(() => {
+      matchedItem = observed.slice(sinceIndex).flat().find(predicate);
+      return matchedItem !== undefined;
+    })
     .toBe(true);
   return matchedItem!;
 }
@@ -281,18 +261,13 @@ export async function waitForLatestTaskResultEvent(
 }
 
 export async function extractLatestQuestionQid(page: Page): Promise<number> {
-  const questionMessage = page
+  const latestQuestion = page
     .locator(".system-user-message")
     .filter({ hasText: /Question from task.*qid=\d+/ })
     .last();
-  const deadline = Date.now() + 90_000;
-  while (Date.now() < deadline) {
-    const text = await questionMessage.textContent();
-    const qidMatch = text?.match(/qid=(\d+)/);
-    if (qidMatch) return Number.parseInt(qidMatch[1]!, 10);
-    await page.waitForTimeout(200);
-  }
-  throw new Error("Timed out waiting for injected question qid");
+  await expect(latestQuestion).toHaveText(/qid=\d+/);
+  const text = await latestQuestion.textContent();
+  return Number.parseInt(text!.match(/qid=(\d+)/)![1]!, 10);
 }
 
 export async function activeTid(page: Page): Promise<number> {

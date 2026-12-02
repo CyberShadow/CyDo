@@ -12,8 +12,6 @@ import { harnessTest } from "../lib/harness";
 import { killTask } from "../lib/session-lifecycle";
 import { currentMessageList, toolResult } from "../lib/rendered-fixtures";
 
-const askAnswerTimeout = 90_000;
-
 type ResultTool = "cydo:Task" | "cydo:Ask" | "cydo:Answer";
 
 interface ResultItem {
@@ -32,7 +30,6 @@ function waitForReply(client: HarnessClient, tid: number, text: string) {
     `task ${tid} finishes with ${text}`,
     async () =>
       !client.tasks.get(tid)?.isProcessing && (await reply.count()) > 0,
-    askAnswerTimeout,
   );
 }
 
@@ -80,7 +77,6 @@ function waitForResultItem(
         if (match) return match;
       }
     },
-    askAnswerTimeout,
   );
 }
 
@@ -96,7 +92,6 @@ async function waitForError(
       toolResults(client, tid, `cydo:${tool}`).some((result) =>
         error.test(extractResultText(result.content) ?? ""),
       ),
-    askAnswerTimeout,
   );
   await expect(
     toolResult(taskView(client, tid), tool).getByText(error).last(),
@@ -110,7 +105,6 @@ harnessTest(
     const asker = await client.createTask(
       agentType,
       'reply with "peer-root-ready"',
-      askAnswerTimeout,
     );
     await waitForReply(client, asker, "peer-root-ready");
     const view = taskView(client, asker);
@@ -122,7 +116,6 @@ harnessTest(
     const target = await client.createTask(
       agentType,
       'reply with "top-level-peer-ready"',
-      askAnswerTimeout,
     );
     await waitForReply(client, target, "top-level-peer-ready");
     assert.ok(target > asker);
@@ -144,7 +137,6 @@ harnessTest(
     const qid = await client.waitFor(
       "question delivered to top-level peer",
       question,
-      askAnswerTimeout,
     );
 
     await waitForReply(client, target, "Done.");
@@ -176,13 +168,11 @@ harnessTest(
     const root = await client.createTask(
       agentType,
       'reply with "non-direct-root-ready"',
-      askAnswerTimeout,
     );
     await waitForReply(client, root, "non-direct-root-ready");
     const asker = await client.createTask(
       agentType,
       'reply with "top-level-asker-ready"',
-      askAnswerTimeout,
     );
     await waitForReply(client, asker, "top-level-asker-ready");
     assert.ok(asker > root);
@@ -204,7 +194,6 @@ harnessTest(
     await client.waitFor(
       "leaf belongs to the first top-level task",
       () => client.tasks.get(leaf)?.parentTid === root,
-      askAnswerTimeout,
     );
 
     const beforeAsk = client.frames.length;
@@ -219,7 +208,6 @@ harnessTest(
     const qid = await client.waitFor(
       "question delivered to the non-direct child",
       () => questionQid(client.tasks.get(leaf), asker, "non-direct question"),
-      askAnswerTimeout,
     );
     assert.equal(result.qid, qid);
     await client.waitFor(
@@ -234,12 +222,10 @@ harnessTest(
               frame.from_tid === leaf &&
               frame.to_tid === asker,
           ),
-      askAnswerTimeout,
     );
     await client.waitFor(
       "non-direct asker leaves waiting",
       () => !isTaskWaiting(client.tasks.get(asker)),
-      askAnswerTimeout,
     );
   },
 );
@@ -251,7 +237,6 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       "call task research call ask what approach should I use?",
-      askAnswerTimeout,
     );
     const { qid } = await waitForResultItem(
       client,
@@ -277,7 +262,6 @@ harnessTest(
     const wrongAnswerer = await client.createTask(
       agentType,
       'reply with "wrong-answerer-ready"',
-      askAnswerTimeout,
     );
     await waitForReply(client, wrongAnswerer, "wrong-answerer-ready");
     // master ask-answer.spec.ts:349
@@ -362,7 +346,6 @@ harnessTest(
     const tid = await client.createTask(
       agentType,
       'reply with "self-ask-root-ready"',
-      askAnswerTimeout,
     );
     await waitForReply(client, tid, "self-ask-root-ready");
     const view = taskView(client, tid);
@@ -403,7 +386,6 @@ harnessTest(
     const tid = await client.createTask(
       agentType,
       "call ask 999 hello",
-      askAnswerTimeout,
     );
     await waitForError(client, tid, "Ask", /not found/i);
     // master ask-answer.spec.ts:1187
@@ -422,7 +404,6 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       "call 2 tasks research call ask what approach?",
-      askAnswerTimeout,
     );
     const children = await client.waitFor(
       "both sub-tasks",
@@ -430,7 +411,6 @@ harnessTest(
         const children = client.childTids(parent, "subtask");
         return children.length === 2 ? children : undefined;
       },
-      askAnswerTimeout,
     );
     await waitForReply(client, parent, "Done.");
 
@@ -451,7 +431,6 @@ harnessTest(
           children.find((child) => child !== firstChild)!,
           "what approach?",
         ),
-      askAnswerTimeout,
     );
     assert.ok(secondQid > firstQid);
 
@@ -463,7 +442,7 @@ harnessTest(
       "delivered",
       (item) => item.qid === firstQid,
     );
-    await client.waitForTurnIdle(parent, askAnswerTimeout);
+    await client.waitForTurnIdle(parent);
     const beforeSecondAnswer = client.frames.length;
     client.sendMessage(parent, `call answer ${secondQid} answer two`);
     for (const child of children) {
@@ -487,7 +466,6 @@ harnessTest(
               children.includes(frame.from_tid) &&
               frame.to_tid === parent,
           ),
-      askAnswerTimeout,
     );
   },
 );
@@ -499,12 +477,10 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       "call active-child-test",
-      askAnswerTimeout,
     );
     await client.waitFor(
       "questioning child exists",
       () => client.tasks.get(3)?.parentTid === parent,
-      askAnswerTimeout,
     );
     const current = taskView(client, parent);
     // master ask-answer.spec.ts:1342
@@ -554,12 +530,10 @@ harnessTest(
     const parent = await client.createTask(
       agentType,
       "call busy-child-test",
-      askAnswerTimeout,
     );
     await client.waitFor(
       "grandchild exists under the waiting child",
       () => client.tasks.get(4)?.parentTid === 2,
-      askAnswerTimeout,
     );
     const current = taskView(client, parent);
     // master ask-answer.spec.ts:1456
@@ -593,7 +567,6 @@ harnessTest(
               frame.task.tid === parent &&
               frame.task.status === "waiting",
           ),
-      askAnswerTimeout,
     );
     const question = await waitForResultItem(
       client,
@@ -620,7 +593,6 @@ harnessTest(
     const tid = await client.createTask(
       agentType,
       "call answer 999 hello",
-      askAnswerTimeout,
     );
     await waitForError(client, tid, "Answer", /unknown question/i);
     // master ask-answer.spec.ts:1845
