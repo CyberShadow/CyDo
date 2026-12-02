@@ -172,9 +172,6 @@ struct JsonlTracker
 	private ulong[int] rejectedHistoryGenerations;
 	private ulong[int] lineageGeneration;
 	private TimerTask[int] jsonlRetryTimers;
-	// Snapshot of JSONL content taken just before broadcast, used for undo
-	// when the agent compacts the file.
-	private string[int] undoJsonl;
 
 	private LiveHistoryContext requireLiveContext(int tid)
 	{
@@ -1200,7 +1197,7 @@ struct JsonlTracker
 		}
 	}
 
-	/// Stop all JSONL watches and clear all snapshots (used during shutdown).
+	/// Stop all JSONL watches during shutdown.
 	void stopAllWatches()
 	{
 		foreach (tid; jsonlWatches.keys)
@@ -1209,7 +1206,6 @@ struct JsonlTracker
 			stopJsonlWatch(tid);
 		foreach (tid; claudeFeeds.keys)
 			stopJsonlWatch(tid);
-		undoJsonl = null;
 	}
 
 	/// Stop watching the JSONL file for a task.
@@ -1231,42 +1227,7 @@ struct JsonlTracker
 		liveContexts.remove(tid);
 		jsonlLineCount.remove(tid);
 		boundaryState.remove(tid);
-		// The snapshot must survive an agent restart.
 	}
-
-	/// Return the pre-compaction JSONL snapshot for undo, or "" if none.
-	string getUndoJsonl(int tid) { return undoJsonl.get(tid, ""); }
-
-	/// Clear the undo snapshot for a task (call after the snapshot has been used).
-	void clearUndoJsonl(int tid) { undoJsonl.remove(tid); }
-
-	/// Save the current JSONL content as the undo snapshot for this task.
-	/// Call this just before sending a new message to the agent, so the
-	/// snapshot captures the state before any agent-side compaction.
-	void captureUndoSnapshot(int tid)
-	{
-		import std.file : readText;
-		import std.logger : tracef;
-
-		auto resolution = resolveTaskHistory(tid);
-		final switch (resolution.kind)
-		{
-		case TaskHistoryResolutionKind.noSession:
-		case TaskHistoryResolutionKind.orphanAgent:
-		case TaskHistoryResolutionKind.unavailable:
-			return;
-		case TaskHistoryResolutionKind.access:
-			break;
-		}
-		auto access = resolution.requireAccess();
-		if (access.isDriverServed)
-			return; // no file that an agent could rewrite under an undo
-		undoJsonl[tid] = access.agent.driver == AgentDriver.claude
-			? readCompleteJsonl(access.path) : readText(access.path);
-		tracef("[jsonl] captureUndoSnapshot tid=%d path=%s bytes=%d", tid,
-			access.path, undoJsonl[tid].length);
-	}
-
 
 	private void resolveBoundary(int tid, size_t seq, PersistedHistoryBoundary boundary,
 		bool publish, ulong generation)

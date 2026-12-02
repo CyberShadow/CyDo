@@ -1032,14 +1032,8 @@ class App
 			historyOperationsChanged: &scheduleHistoryOperations,
 			readHistorySnapshot: (int tid, HistoryAccess access) =>
 				historyPipeline.readHistorySnapshot(tid, access),
-			validateHistorySnapshot: (int tid, HistoryAccess access, string bytes) =>
-				historyPipeline.validateHistorySnapshot(tid, access, bytes),
 			prepareHistoryForkDestination: &prepareHistoryForkDestination,
 			validateForkDestination: (const TaskData* td) { taskSessionRunner.forkDestinationReadOnly(td); },
-			getUndoJsonl: (int tid) => jsonlTracker.getUndoJsonl(tid),
-			clearUndoJsonl: (int tid) {
-				jsonlTracker.clearUndoJsonl(tid);
-			},
 			invalidateJsonlLineage: (int tid) {
 				auto td = tid in tasks;
 				assert(td !is null,
@@ -3613,7 +3607,7 @@ class App
 		MessageSource source = MessageSource.harness, bool browserOriginated = false,
 		WebSocketAdapter submitter = null)
 	{
-		return sendPreparedTaskMessage(tid, target, claim, content, broadcastContent, cydoMeta, true, nonce,
+		return sendPreparedTaskMessage(tid, target, claim, content, broadcastContent, cydoMeta, nonce,
 			isContextBootstrap, acceptedSubmissionMutation, source, browserOriginated, submitter);
 	}
 
@@ -3641,7 +3635,7 @@ class App
 	/// and CyDo metadata for collapsed rendering.
 	private Promise!SubmissionOutcome sendPreparedTaskMessage(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
 		const(ContentBlock)[] broadcastContent = null, string cydoMeta = null,
-		bool captureUndoSnapshot = true, string nonce = null,
+		string nonce = null,
 		bool isContextBootstrap = false,
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
 		MessageSource source = MessageSource.harness, bool browserOriginated = false,
@@ -3672,13 +3666,6 @@ class App
 		}
 
 		// --- send to agent ---
-		// Snapshot the JSONL before the agent processes the new message.
-		// Agents like Codex may compact the JSONL on the first streaming event
-		// (response.created), invalidating line-based fork IDs.  Capturing here,
-		// before any agent write, preserves the pre-compaction content for undo.
-		if (captureUndoSnapshot)
-			if (auto failure = collectException!FileException(jsonlTracker.captureUndoSnapshot(tid)))
-				return resolve(SubmissionOutcome(failure));
 		const(ContentBlock)[] toSend = target.supportsImages
 			? content
 			: content.filter!(b => b.type != "image").array;
@@ -3921,7 +3908,7 @@ class App
 			auto reminderMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
 				KnownSystemMessageKind.postCompactionTaskModeReminder);
 			submission = sendPreparedTaskMessage(tid, sessionForTask(tid), claim, [ContentBlock("text", reminder)],
-				null, reminderMeta, false);
+				null, reminderMeta);
 		}
 		submission.then((SubmissionOutcome outcome) {
 				scope(success) taskSessionRunner.settleClaim(tid, claim, outcome);
@@ -7107,7 +7094,7 @@ unittest
 
 	bool committed;
 	fixture.app.sendPreparedTaskMessage(fixture.tid, session, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "last turn")],
-		null, null, false, nonce, false, null, MessageSource.user, true)
+		null, null, nonce, false, null, MessageSource.user, true)
 		.then((SubmissionOutcome outcome) {
 			assert(outcome.rejection is null);
 			committed = true;
@@ -7135,7 +7122,7 @@ unittest
 
 	bool committed;
 	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "accepted work")],
-		null, null, false, "last-active-nonce")
+		nonce: "last-active-nonce")
 		.then((SubmissionOutcome outcome) {
 			assert(outcome.rejection is null);
 			committed = true;
@@ -7166,8 +7153,7 @@ unittest
 	session.onExit = (int status) {
 		fixture.app.taskSessionRunner = new GatedSubmissionRunner(null, fixture.app);
 	};
-	fixture.app.sendPreparedTaskMessage(fixture.tid, session, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "pending")],
-		null, null, false).then((SubmissionOutcome outcome) {
+	fixture.app.sendPreparedTaskMessage(fixture.tid, session, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "pending")]).then((SubmissionOutcome outcome) {
 		assert(fixture.app.sessionForTask(fixture.tid) is null);
 		cancelled = outcome.cancelled;
 	}).ignoreResult();
@@ -7190,8 +7176,7 @@ unittest
 	void send(AgentSession target)
 	{
 		failure = null;
-		fixture.app.sendPreparedTaskMessage(fixture.tid, target, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "message")],
-			null, null, false).then((SubmissionOutcome outcome) { failure = outcome.rejection; }).ignoreResult();
+		fixture.app.sendPreparedTaskMessage(fixture.tid, target, fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "message")]).then((SubmissionOutcome outcome) { failure = outcome.rejection; }).ignoreResult();
 	}
 	send(source);
 	drainNextTicks();
@@ -8257,8 +8242,7 @@ unittest
 	auto lineage = td.history.lineage;
 
 	bool accepted;
-	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "harness prompt")],
-		null, null, false).then((SubmissionOutcome outcome) {
+	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "harness prompt")]).then((SubmissionOutcome outcome) {
 		assert(outcome.rejection is null);
 		accepted = true;
 	}).ignoreResult();
@@ -8297,8 +8281,7 @@ unittest
 	td.agentName = "claude";
 
 	bool accepted;
-	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "accepted prompt")],
-		null, null, false).then((SubmissionOutcome outcome) {
+	app.sendPreparedTaskMessage(tid, fixture.session, app.tasks[tid].turns.claim(TurnPurpose.mainWork), [ContentBlock("text", "accepted prompt")]).then((SubmissionOutcome outcome) {
 		assert(outcome.rejection is null);
 		accepted = true;
 	}).ignoreResult();
@@ -18070,84 +18053,6 @@ unittest
 	assert(submissionRejectionCount(fixture.socket.sent) == 1);
 }
 
-@("Transcript snapshot I/O failure stays with the mailbox delivery owner")
-unittest
-{
-	import std.exception : collectException;
-	import std.file : remove;
-
-	auto scratch = TestDir("a");
-	auto root = scratch.path;
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	fixture.configureInitialSubmission(root);
-	auto app = fixture.app;
-	auto parent = fixture.tid;
-	auto child = app.persistence.createTask();
-	app.tasks[child] = TaskData(child, "local", root);
-	app.tasks[child].status = TaskStatus.failed;
-	app.tasks[child].resultText = "finished child result";
-	app.persistence.addTaskDep(parent, child, cast(ulong) child, 0);
-	auto laterChild = app.persistence.createTask();
-	app.tasks[laterChild] = TaskData(laterChild, "local", root);
-	app.tasks[laterChild].status = TaskStatus.active;
-	app.persistence.addTaskDep(parent, laterChild, cast(ulong) laterChild, 0);
-	auto agent = app.agentsByName["claude"];
-	auto path = buildPath(root, "transcript.jsonl");
-	write(path, "{}\n");
-	auto history = TaskHistoryResolution.access(
-		HistoryAccess(agent, NativeHistoryProfile(agent.driver, root), "session", path));
-	// Reproduce the transcript disappearing after history resolution.
-	remove(path);
-	app.jsonlTracker.resolveTaskHistory = (int tid) => history;
-
-	string[] diagnostics;
-	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
-		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
-		persistTaskDepResult: &app.persistence.setTaskDepResult,
-		loadTaskDeps: &app.persistence.loadTaskDeps,
-		loadQuestions: &app.persistence.loadQuestions,
-		persistRemoveTaskBatch: &app.persistence.removeTaskBatch,
-		transitionTask: (int tid, TaskStatus from, TaskStatus to,
-			TaskNotificationChange notification) => app.transitionTask(tid, from, to, notification),
-		broadcastTaskUpdate: &app.broadcastTaskUpdate,
-		broadcastFocusHint: (int fromTid, int toTid) {},
-		shuttingDown: () => false,
-		wakeSession: (int tid, TaskWakeWrite write) => resolve().then(() => write(app.sessionForTask(tid))),
-		systemKeyword: () => "SYSTEM",
-		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
-			string[string] vars, string bodyVar) => "{}",
-		sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
-			string meta, string nonce, void delegate(TaskData*) commit) => app.sendPreparedKnownSystemMessage(tid, target, claim, blocks, meta, nonce, commit: commit),
-		appendAndBroadcastRecoveryDeliveryDiagnostic: (int tid, string subject, string body) {
-			assert(tid == parent);
-			diagnostics ~= subject ~ ": " ~ body;
-		},
-		onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
-	));
-	app.workflowTools.rebuildWaits();
-	assert(app.workflowTools.pump(parent));
-	auto escaped = collectException(drainNextTicks());
-	assert(escaped is null, escaped.toString());
-	assert(fixture.session.sendCalls == 0 && app.tasks[parent].status == TaskStatus.waiting);
-	assert(diagnostics.length == 1 && diagnostics[0].canFind("Failed to deliver recovered sub-task results")
-		&& diagnostics[0].canFind(path));
-	assert(app.persistence.loadTaskDeps().length == 2);
-
-	app.jsonlTracker.resolveTaskHistory = (int tid) => TaskHistoryResolution.noSession();
-	assert(!app.workflowTools.pump(parent));
-	app.tasks[laterChild].status = TaskStatus.failed;
-	app.tasks[laterChild].resultText = "later child result";
-	assert(app.workflowTools.recordChildTerminal(laterChild));
-	drainNextTicks();
-	assert(fixture.session.sendCalls == 1);
-	assert(extractContentText(fixture.session.contents[0]).canFind("finished child result"));
-	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
-	drainNextTicks();
-	assert(app.persistence.loadTaskDeps().length == 0);
-}
-
 @("Message system prompts validate Claude templates and use the requested Codex type")
 unittest
 {
@@ -19047,7 +18952,7 @@ unittest
 
 		foreach (prompt; ["first", "second"])
 			app.sendPreparedTaskMessage(tid, session, task.turns.claim(TurnPurpose.mainWork), [ContentBlock("text", prompt)],
-				captureUndoSnapshot: false, nonce: prompt).ignoreResult();
+				nonce: prompt).ignoreResult();
 		assert(session.sendCalls == 2 && session.correlations == ["first", "second"]);
 
 		if (success)

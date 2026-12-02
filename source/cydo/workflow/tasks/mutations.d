@@ -120,10 +120,7 @@ struct TaskMutationServiceHost
 	NativeSessionState delegate(int tid) nativeSessionState;
 	void delegate(int tid) historyOperationsChanged;
 	HistorySnapshot delegate(int tid, HistoryAccess access) readHistorySnapshot;
-	HistorySnapshot delegate(int tid, HistoryAccess access, string bytes) validateHistorySnapshot;
 	HistoryForkDestination delegate(int sourceTid) prepareHistoryForkDestination;
-	string delegate(int tid) getUndoJsonl;
-	void delegate(int tid) clearUndoJsonl;
 	void delegate(int tid) invalidateJsonlLineage;
 	void delegate(int tid, Watermark wm) resetSubmissionLineage;
 	void delegate(int tid) startJsonlWatch;
@@ -1356,8 +1353,6 @@ private:
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
 			return;
-		auto jsonlSnap = host_.getUndoJsonl(tid);
-		host_.clearUndoJsonl(tid);
 		auto transaction = new FallbackUndoTransaction(() {
 			finalizeFallbackUndo(tid, access);
 		});
@@ -1378,16 +1373,8 @@ private:
 			try
 			{
 				HistorySnapshotBoundary entry;
-				HistorySnapshot snapshot;
-				bool useCapture;
-				if (jsonlSnap.length)
-				{
-					snapshot = host_.validateHistorySnapshot(tid, access, jsonlSnap);
-					useCapture = snapshot.find(boundary.anchor, entry);
-				}
-				if (!useCapture)
-					snapshot = host_.readHistorySnapshot(tid, access);
-				if (!useCapture && !snapshot.find(boundary.anchor, entry))
+				auto snapshot = host_.readHistorySnapshot(tid, access);
+				if (!snapshot.find(boundary.anchor, entry))
 				{
 					failUndo("UUID not found for truncation");
 					return;
@@ -1408,11 +1395,6 @@ private:
 				{
 					failUndo("File revert is unavailable for this history boundary");
 					return;
-				}
-				if (useCapture)
-				{
-					import std.file : write;
-					write(access.path, snapshot.content);
 				}
 				performUndoExecution(ws, tid, json, validatedBoundary, mechanism, access,
 					liveLaunch, snapshot, entry.firstLine, failUndo, () { transaction.finalize(); });
@@ -1508,7 +1490,6 @@ private:
 						createUndoBackup(tid, access, snapshot.content, backupLine);
 					trimPendingSteeringTexts(tid, confirmed);
 					host_.invalidateJsonlLineage(tid);
-					host_.clearUndoJsonl(tid);
 					host_.resetSubmissionLineage(tid, Watermark.atBytes(confirmed.content.length));
 					host_.unsubscribeTaskHistorySubscribers(tid);
 					host_.emitTaskReload(tid, "");
@@ -1975,7 +1956,6 @@ unittest
 			&& error.operation == "undo_preview" && error.correlation_id == "unavailable-history");
 		unavailableReports++;
 	};
-	host.clearUndoJsonl = (int) { sideEffects++; assert(false); };
 	host.invalidateJsonlLineage = (int) { sideEffects++; assert(false); };
 	host.startJsonlWatch = (int) { sideEffects++; assert(false); };
 	host.unsubscribeTaskHistorySubscribers = (int) { sideEffects++; assert(false); };
@@ -2984,11 +2964,8 @@ unittest
 			validateForkDestination: (const TaskData* source) {},
 			requireLiveHistoryLaunch: (int, const ref HistoryAccess) => ProcessLaunch.init,
 			readHistorySnapshot: &pipeline.readHistorySnapshot,
-			validateHistorySnapshot: &pipeline.validateHistorySnapshot,
 			prepareHistoryForkDestination: (int) =>
 				HistoryForkDestination("backup", buildPath(root, "backup.jsonl")),
-			getUndoJsonl: (int) => "",
-			clearUndoJsonl: (int) {},
 			invalidateJsonlLineage: (int) {},
 			unsubscribeTaskHistorySubscribers: (int) {},
 			emitTaskReload: (int, string) { ++reloads; },
@@ -3209,8 +3186,6 @@ unittest
 			++stopRequests;
 			return task.processQueue.requestDead(granted);
 		},
-		getUndoJsonl: (int) => "",
-		clearUndoJsonl: (int) {},
 		invalidateJsonlLineage: (int) {},
 		unsubscribeTaskHistorySubscribers: (int) {},
 		validateForkDestination: (const TaskData*) {},
@@ -3314,57 +3289,6 @@ unittest
 		&& reply.message == "Stop the session before editing messages");
 }
 
-@("Fallback undo validates the captured transcript before restoring it")
-unittest
-{
-	import ae.utils.promise : resolve;
-	import cydo.foundation.testing : drainNextTicks;
-	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
-	import std.algorithm : canFind;
-	import std.file : remove, tempDir, write;
-	import std.path : buildPath;
-	import std.uuid : randomUUID;
-
-	enum tid = 57;
-	enum first = `{"type":"user","uuid":"first","message":{"content":"hello"}}` ~ "\n";
-	enum anchor = `{"type":"user","uuid":"undo","message":{"content":"undo me"}}` ~ "\n";
-	enum bad = `{"type":"assistant","uuid":"broken","message":{"content":[{"type":"text","text":"reply"}]}}` ~ "\n";
-	enum current = first ~ anchor;
-	auto scratch = TestDir("mu");
-	auto path = buildPath(scratch.path, "history.jsonl");
-	write(path, current);
-	scope(exit) remove(path);
-
-	auto agent = new ClaudeCodeAgent;
-	auto profile = NativeHistoryProfile(agent.driver, tempDir());
-	auto access = HistoryAccess(agent, profile, "session", path);
-	auto task = TaskData(tid, "local", tempDir());
-	task.processQueue = new TaskProcessQueue((ProcessState goal) => resolve(goal), ProcessState.Alive);
-	TaskMutationServiceHost host;
-	host.getTask = (int) => &task;
-	host.getUndoJsonl = (int) => current ~ bad;
-	host.clearUndoJsonl = (int) {};
-	host.sessionForTask = (int) => null;
-	host.invalidateJsonlLineage = (int) {};
-	host.unsubscribeTaskHistorySubscribers = (int) {};
-	host.requestTaskDead = (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted);
-	host.emitTaskReload = (int, string) {};
-	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-		getTask: host.getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
-	host.readHistorySnapshot = &pipeline.readHistorySnapshot;
-	host.validateHistorySnapshot = &pipeline.validateHistorySnapshot;
-	string[] replies;
-	auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
-	auto request = WsMessage(type: "undo_task", tid: tid, anchor: "undo", revert_conversation: true);
-	auto boundary = HistoryBoundary("undo", HistoryBoundaryKind.user);
-	(new TaskMutationService(host)).fallbackUndoKillAndTruncate(ws, tid, request, boundary,
-		HistoryOperationMechanism.jsonl, access, ProcessLaunch.init);
-	drainNextTicks();
-	assert(replies.length == 1 && replies[0].canFind("[line 3, field message.id]"));
-	assert(readText(path) == current, "Undo rejected the snapshot but installed it on disk");
-}
-
 @("Claude undo preview ignores an unterminated rewind marker")
 unittest
 {
@@ -3415,7 +3339,7 @@ unittest
 		&& preview.messages_removed == 2);
 }
 
-@("Claude fallback undo rejects contiguity violations in the capture and the post-stop file")
+@("Claude fallback undo rejects contiguity violations in the post-stop file")
 unittest
 {
 	import ae.utils.promise : resolve;
@@ -3446,53 +3370,42 @@ unittest
 	auto path = buildPath(scratch.path, "history.jsonl");
 	scope(exit) remove(path);
 
-	string[] failures;
-	foreach (useCapture; [true, false])
-	{
-		write(path, current);
-		auto agent = new RewindAgent;
-		auto profile = NativeHistoryProfile(agent.driver, tempDir());
-		auto access = HistoryAccess(agent, profile, "session", path);
-		auto task = TaskData(tid, "local", tempDir());
-		task.agentName = "claude";
-		task.processQueue = new TaskProcessQueue((ProcessState goal) {
-			if (!useCapture)
-				write(path, current ~ suffix);
-			return resolve(goal);
-		}, ProcessState.Alive);
-		TaskMutationServiceHost host;
-		host.getTask = (int) => &task;
-		host.getUndoJsonl = (int) => useCapture ? current ~ suffix : null;
-		host.clearUndoJsonl = (int) {};
-		host.sessionForTask = (int) => null;
-		host.invalidateJsonlLineage = (int) {};
-		host.unsubscribeTaskHistorySubscribers = (int) {};
-		host.requestTaskDead = (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted);
-		host.emitTaskReload = (int, string) {};
-		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
-			getTask: host.getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
-		host.readHistorySnapshot = &pipeline.readHistorySnapshot;
-		host.validateHistorySnapshot = &pipeline.validateHistorySnapshot;
-		string[] replies;
-		auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
-		auto request = WsMessage(type: "undo_task", tid: tid, anchor: "undo",
-			revert_conversation: true, revert_files: true);
-		auto boundary = HistoryBoundary("undo", HistoryBoundaryKind.user, "undo");
-		ProcessLaunch launch;
-		launch.nativeHistoryProfile = profile;
-		(new TaskMutationService(host)).fallbackUndoKillAndTruncate(ws, tid, request, boundary,
-			HistoryOperationMechanism.jsonl, access, launch);
-		drainNextTicks();
-		if (agent.calls != 0 || readText(path) != (useCapture ? current : current ~ suffix)
-			|| replies.length != 1 || !replies[0].canFind(
-				"Claude API message records must be contiguous among boundaries [line 4, field message.id]"))
-			failures ~= (useCapture ? "capture: " : "post-stop file: ") ~ toJson(replies);
-	}
-	import std.array : join;
-	assert(failures.length == 0, failures.join("\n"));
+	write(path, current);
+	auto agent = new RewindAgent;
+	auto profile = NativeHistoryProfile(agent.driver, tempDir());
+	auto access = HistoryAccess(agent, profile, "session", path);
+	auto task = TaskData(tid, "local", tempDir());
+	task.agentName = "claude";
+	task.processQueue = new TaskProcessQueue((ProcessState goal) {
+		write(path, current ~ suffix);
+		return resolve(goal);
+	}, ProcessState.Alive);
+	TaskMutationServiceHost host;
+	host.getTask = (int) => &task;
+	host.sessionForTask = (int) => null;
+	host.invalidateJsonlLineage = (int) {};
+	host.unsubscribeTaskHistorySubscribers = (int) {};
+	host.requestTaskDead = (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted);
+	host.emitTaskReload = (int, string) {};
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: host.getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
+	host.readHistorySnapshot = &pipeline.readHistorySnapshot;
+	string[] replies;
+	auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
+	auto request = WsMessage(type: "undo_task", tid: tid, anchor: "undo",
+		revert_conversation: true, revert_files: true);
+	auto boundary = HistoryBoundary("undo", HistoryBoundaryKind.user, "undo");
+	ProcessLaunch launch;
+	launch.nativeHistoryProfile = profile;
+	(new TaskMutationService(host)).fallbackUndoKillAndTruncate(ws, tid, request, boundary,
+		HistoryOperationMechanism.jsonl, access, launch);
+	drainNextTicks();
+	assert(agent.calls == 0 && readText(path) == current ~ suffix);
+	assert(replies.length == 1 && replies[0].canFind(
+		"Claude API message records must be contiguous among boundaries [line 4, field message.id]"));
 }
 
-@("Claude fallback undo rejects a capture with a changed boundary kind or file checkpoint")
+@("Claude fallback undo rejects a target that changed while stopping")
 unittest
 {
 	import ae.utils.promise : resolve;
@@ -3519,7 +3432,7 @@ unittest
 	enum target = `{"type":"user","uuid":"undo","message":{"content":"undo me"}}` ~ "\n";
 	enum current = first ~ target;
 	enum assistant = `{"type":"assistant","uuid":"reply","message":{"id":"undo","content":[{"type":"text","text":"reply"}]}}` ~ "\n";
-	enum capturedFirst = `{"type":"user","uuid":"first","message":{"content":"captured hello"}}` ~ "\n";
+	enum changedFirst = `{"type":"user","uuid":"first","message":{"content":"changed hello"}}` ~ "\n";
 	auto scratch = TestDir("mu");
 	auto path = buildPath(scratch.path, "history.jsonl");
 	scope(exit) remove(path);
@@ -3528,17 +3441,18 @@ unittest
 	foreach (revertFiles; [false, true])
 	{
 		write(path, current);
-		auto capture = capturedFirst ~ (revertFiles ? target : assistant);
+		auto changed = changedFirst ~ (revertFiles ? target : assistant);
 		auto agent = new RewindAgent;
 		auto profile = NativeHistoryProfile(agent.driver, tempDir());
 		auto access = HistoryAccess(agent, profile, "session", path);
 		auto task = TaskData(tid, "local", tempDir());
 		task.agentName = "claude";
-		task.processQueue = new TaskProcessQueue((ProcessState goal) => resolve(goal), ProcessState.Alive);
+		task.processQueue = new TaskProcessQueue((ProcessState goal) {
+			write(path, changed);
+			return resolve(goal);
+		}, ProcessState.Alive);
 		TaskMutationServiceHost host;
 		host.getTask = (int) => &task;
-		host.getUndoJsonl = (int) => capture;
-		host.clearUndoJsonl = (int) {};
 		host.sessionForTask = (int) => null;
 		host.invalidateJsonlLineage = (int) {};
 		host.unsubscribeTaskHistorySubscribers = (int) {};
@@ -3550,7 +3464,6 @@ unittest
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			getTask: host.getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
 		host.readHistorySnapshot = &pipeline.readHistorySnapshot;
-		host.validateHistorySnapshot = &pipeline.validateHistorySnapshot;
 		string[] replies;
 		auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
 		auto request = WsMessage(type: "undo_task", tid: tid, anchor: "undo",
@@ -3566,7 +3479,7 @@ unittest
 		assert(jsonParse!ErrorMessage(replies[0]).message
 			== "The undo target changed while stopping the session [field "
 				~ (revertFiles ? "checkpoint_uuid" : "message.id") ~ "]", replies[0]);
-		assert(readText(path) == current, "Undo changed the transcript after the target changed");
+		assert(readText(path) == changed, "Undo changed the transcript after the target changed");
 		assert(agent.calls == 0, "Undo rewound files after the checkpoint changed");
 	}
 }
@@ -3582,30 +3495,100 @@ unittest
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
-	foreach (tornCapture; [false, true])
+	auto scratch = TestDir("mu");
+	auto dir = scratch.path;
+	auto path = buildPath(dir, "current.jsonl");
+	auto destination = HistoryForkDestination("backup", buildPath(dir, "backup.jsonl"));
+	enum target = `{"type":"user","uuid":"undo","message":{"content":"undo me"}}` ~ "\n";
+	enum currentPrefix = `{"type":"user","uuid":"first","message":{"content":"current"}}` ~ "\n";
+	enum current = currentPrefix ~ target;
+	enum replacement = `{"type":"user","uuid":"first","message":{"content":"replacement"}}` ~ "\n" ~ target;
+	write(path, current);
+
+	auto persistence = Persistence(":memory:", Durability.fast);
+	auto tid = persistence.createTask("", dir);
+	TaskData[int] tasks;
+	auto source = TaskData(tid, "local", dir);
+	source.agentName = "claude";
+	source.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
+	tasks[tid] = move(source);
+	auto agent = new ClaudeCodeAgent;
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, dir), "session", path);
+
+	auto getTask = (int id) => id in tasks;
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
+	auto service = new TaskMutationService(TaskMutationServiceHost(
+		getTask: getTask,
+		putTask: (int id, TaskData task) { tasks[id] = move(task); },
+		persistence: () => &persistence,
+		sessionForTask: (int) => null,
+		invalidateJsonlLineage: (int) {},
+		unsubscribeTaskHistorySubscribers: (int) {},
+		requestTaskDead: (int id, void delegate() granted, EndMode) => getTask(id).processQueue.requestDead(granted),
+		emitTaskReload: (int, string) {},
+		readHistorySnapshot: &pipeline.readHistorySnapshot,
+		prepareHistoryForkDestination: (int) {
+			assert(readText(path) == currentPrefix ~ target);
+			write(path, replacement);
+			return destination;
+		},
+		setRelationType: (int id, string relation) { persistence.setRelationType(id, relation); },
+		setTitle: (int id, string title) { persistence.setTitle(id, title); },
+		makeProcessQueueSF: delegate (int) { return delegate (ProcessState state) { return resolve(state); }; },
+		makeArchiveQueueSF: delegate (int) { return delegate (ArchiveState state) { return resolve(state); }; },
+		broadcastTaskCreated: (TaskCreatedMessage) {},
+		broadcastTaskUpdate: (int) {},
+	));
+	string[] replies;
+	auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
+	auto request = WsMessage(type: "undo_task", tid: tid, anchor: "undo", revert_conversation: true);
+	service.fallbackUndoKillAndTruncate(ws, tid, request, HistoryBoundary("undo", HistoryBoundaryKind.user),
+		HistoryOperationMechanism.jsonl, access, ProcessLaunch.init);
+	drainNextTicks();
+	assert(replies.length == 1 && jsonParse!UndoResultMessage(replies[0]).type == "undo_result");
+	assert(readText(path) == currentPrefix && readText(destination.path) == currentPrefix ~ target);
+}
+
+@("Fallback undo backs up turns the owner completed before the stop")
+unittest
+{
+	import ae.utils.promise : resolve;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+	import std.file : append, write;
+	import std.path : buildPath;
+
+	enum kept = `{"type":"user","uuid":"first","message":{"content":"first"}}` ~ "\n"
+		~ `{"type":"assistant","uuid":"a1","parentUuid":"first","message":{"id":"m1","content":[{"type":"text","text":"first reply"}]}}` ~ "\n";
+	enum undone = `{"type":"user","uuid":"undo","parentUuid":"a1","message":{"content":"undo me"}}` ~ "\n"
+		~ `{"type":"assistant","uuid":"a2","parentUuid":"undo","message":{"id":"m2","content":[{"type":"text","text":"second reply"}]}}` ~ "\n";
+	enum later = `{"type":"user","uuid":"later","parentUuid":"a2","message":{"content":"later"}}` ~ "\n"
+		~ `{"type":"assistant","uuid":"a3","parentUuid":"later","message":{"id":"m3","content":[{"type":"text","text":"third reply"}]}}` ~ "\n";
+
+	foreach (bound; [false, true])
 	{
 		auto scratch = TestDir("mu");
 		auto dir = scratch.path;
 		auto path = buildPath(dir, "current.jsonl");
 		auto destination = HistoryForkDestination("backup", buildPath(dir, "backup.jsonl"));
-		enum retained = `{"type":"user","uuid":"first","message":{"content":"capture"}}` ~ "\n";
-		enum target = `{"type":"user","uuid":"undo","message":{"content":"undo me"}}` ~ "\n";
-		enum currentPrefix = `{"type":"user","uuid":"first","message":{"content":"current"}}` ~ "\n";
-		enum current = currentPrefix ~ target;
-		enum replacement = `{"type":"user","uuid":"first","message":{"content":"replacement"}}` ~ "\n" ~ target;
-		auto capture = retained ~ (tornCapture ? target[0 .. $ - 1] : target);
-		auto expectedPrefix = tornCapture ? currentPrefix : retained;
-		write(path, current);
+		write(path, kept ~ undone);
 
 		auto persistence = Persistence(":memory:", Durability.fast);
 		auto tid = persistence.createTask("", dir);
 		TaskData[int] tasks;
 		auto source = TaskData(tid, "local", dir);
 		source.agentName = "claude";
-		source.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
+		source.processQueue = new TaskProcessQueue((ProcessState state) {
+			assert(state == ProcessState.Dead);
+			append(path, later);
+			return resolve(state);
+		}, ProcessState.Alive);
 		tasks[tid] = move(source);
 		auto agent = new ClaudeCodeAgent;
-		auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, dir), "session", path);
+		auto profile = NativeHistoryProfile(agent.driver, dir);
+		auto access = HistoryAccess(agent, profile, "session", path);
 
 		auto getTask = (int id) => id in tasks;
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
@@ -3614,20 +3597,13 @@ unittest
 			getTask: getTask,
 			putTask: (int id, TaskData task) { tasks[id] = move(task); },
 			persistence: () => &persistence,
-			getUndoJsonl: (int) => capture,
-			clearUndoJsonl: (int) {},
 			sessionForTask: (int) => null,
 			invalidateJsonlLineage: (int) {},
 			unsubscribeTaskHistorySubscribers: (int) {},
 			requestTaskDead: (int id, void delegate() granted, EndMode) => getTask(id).processQueue.requestDead(granted),
 			emitTaskReload: (int, string) {},
 			readHistorySnapshot: &pipeline.readHistorySnapshot,
-			validateHistorySnapshot: &pipeline.validateHistorySnapshot,
-			prepareHistoryForkDestination: (int) {
-				assert(readText(path) == expectedPrefix ~ target);
-				write(path, replacement);
-				return destination;
-			},
+			prepareHistoryForkDestination: (int) => destination,
 			setRelationType: (int id, string relation) { persistence.setRelationType(id, relation); },
 			setTitle: (int id, string title) { persistence.setTitle(id, title); },
 			makeProcessQueueSF: delegate (int) { return delegate (ProcessState state) { return resolve(state); }; },
@@ -3638,11 +3614,17 @@ unittest
 		string[] replies;
 		auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
 		auto request = WsMessage(type: "undo_task", tid: tid, anchor: "undo", revert_conversation: true);
+		ProcessLaunch launch;
+		if (bound)
+			launch.nativeHistoryProfile = profile;
 		service.fallbackUndoKillAndTruncate(ws, tid, request, HistoryBoundary("undo", HistoryBoundaryKind.user),
-			HistoryOperationMechanism.jsonl, access, ProcessLaunch.init);
+			HistoryOperationMechanism.jsonl, access, launch);
 		drainNextTicks();
-		assert(replies.length == 1 && jsonParse!UndoResultMessage(replies[0]).type == "undo_result");
-		assert(readText(path) == expectedPrefix && readText(destination.path) == expectedPrefix ~ target);
+		assert(replies.length == 1, toJson(replies));
+		auto reply = jsonParse!UndoResultMessage(replies[0]);
+		assert(reply.type == "undo_result" && reply.tid == tid, replies[0]);
+		assert(readText(path) == kept);
+		assert(readText(destination.path) == kept ~ undone ~ later);
 	}
 }
 
@@ -3676,9 +3658,6 @@ unittest
 		auto forked = kept ~ first ~ second;
 		auto content = forked ~ (inactiveFirst ? "" : lateAbandoned);
 		write(path, content);
-		// With the inactive match first, a capture containing only that
-		// match cannot supply the undo target.
-		auto capture = inactiveFirst ? rootPrompt ~ earlyAbandoned : content;
 
 		auto persistence = Persistence(":memory:", Durability.fast);
 		auto tid = persistence.createTask("", dir);
@@ -3715,16 +3694,13 @@ unittest
 			resolveTaskHistory: resolveHistory,
 			nativeSessionState: (int) => NativeSessionState.dead,
 			readHistorySnapshot: &pipeline.readHistorySnapshot,
-			validateHistorySnapshot: &pipeline.validateHistorySnapshot,
-			getUndoJsonl: (int) => capture,
-			clearUndoJsonl: (int) {},
 			sessionForTask: (int) => null,
 			invalidateJsonlLineage: (int) {},
 			unsubscribeTaskHistorySubscribers: (int) {},
 			requestTaskDead: (int, void delegate() granted, EndMode) => task.processQueue.requestDead(granted),
 			emitTaskReload: (int, string) {},
 			prepareHistoryForkDestination: (int) {
-				assert(readText(path) == content, "Inactive capture replaced the current history");
+				assert(readText(path) == content);
 				return destination;
 			},
 			setRelationType: &persistence.setRelationType,
