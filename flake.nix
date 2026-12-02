@@ -482,6 +482,39 @@ EOF
             extraWrapperArgs = [ "--set" "LD_PRELOAD" "${gaiRecorder}/lib/libcydo-gai-recorder.so" ];
           };
 
+          # ── user service ─────────────────────────────────────────────────
+          # The unit, with ExecStart already pointing into the store: `nix
+          # build` is what updates it. The out-link is the build's GC root,
+          # and the unit is linked through it, so the link never changes.
+          # README.md ("Running as a user service") has the commands.
+          #
+          # The out-link also carries bin/cydo, the CLI for the same build
+          # (`cydo passwd`, `cydo init`).
+          serviceUnit = pkgs.writeTextDir "cydo.service" ''
+            [Unit]
+            Description=CyDo — multi-agent orchestration web UI
+
+            [Service]
+            Type=exec
+            ExecStart=${lib.getExe cydo}
+            # SIGTERM to CyDo alone: it stops its agents and waits for them.
+            KillMode=mixed
+            TimeoutStopSec=infinity
+            Restart=on-failure
+            RestartSec=5
+            # With memory limits, agents run in their own scopes; what is
+            # left here is CyDo, which systemd-oomd should not pick to
+            # relieve pressure an agent caused.
+            ManagedOOMPreference=avoid
+
+            [Install]
+            WantedBy=default.target
+          '';
+          service = pkgs.symlinkJoin {
+            name = "cydo-service";
+            paths = [ serviceUnit cydo ];
+          };
+
           fake-bwrap = pkgs.writeShellScript "bwrap" ''
             ${fakeHelperJail}
             chdir=""
@@ -782,7 +815,7 @@ EOF
           };
         in
         {
-          inherit frontend exportCdnFixtures backend backendDebug protocol-codegen codex-cli copilot-cli copilot-extracted cydo cydoDebug cydoTest fake-bwrap screenshots;
+          inherit frontend exportCdnFixtures backend backendDebug protocol-codegen codex-cli copilot-cli copilot-extracted cydo cydoDebug cydoTest service fake-bwrap screenshots;
           default = cydo;
         } // lib.optionalAttrs (system == "x86_64-linux") {
           inherit backendStaticMusl releaseTarball;
