@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { render } from "preact";
+import { act } from "preact/test-utils";
 import { beforeEach, expect, it, vi } from "vitest";
 import {
   HighlightGateContext,
@@ -135,7 +136,7 @@ it("keeps colors when the first row grows but leaves later rows plain", async ()
     ready: () => probe.tokens() !== null,
   });
 
-  await actStep(() => {
+  void act(() => {
     render(probe.view(["first!", "same"], true), probe.root);
     expect(probe.tokens()).toEqual([
       [
@@ -144,6 +145,10 @@ it("keeps colors when the first row grows but leaves later rows plain", async ()
       ],
       [{ content: "same", offset: 8 }],
     ]);
+  });
+  await actPoll({
+    description: "highlighting for the grown first row",
+    ready: () => probe.tokens()?.[0]?.[0]?.content === "first!",
   });
 });
 
