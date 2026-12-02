@@ -286,26 +286,24 @@ export const AssistantMessage = memo(
           }
 
           if (block.type === "text") {
+            // Keep Markdown mounted through completion to preserve source view,
+            // link expansion, selection, and focus.
             return (
               <Fragment key={itemId}>
-                {block.completed ? (
+                {block.text ? (
                   <Markdown
                     text={block.text}
-                    class="text-content"
+                    class={`text-content${block.completed ? "" : " streaming-text"}`}
                     {...assistantTextAttrs}
                   />
-                ) : (
+                ) : !block.completed ? (
                   <div
                     class="text-content streaming-text"
                     {...assistantTextAttrs}
                   >
-                    {block.text ? (
-                      <Markdown text={block.text} />
-                    ) : (
-                      <span class="cursor" />
-                    )}
+                    <span class="cursor" />
                   </div>
-                )}
+                ) : null}
                 {blockExtraEl}
               </Fragment>
             );

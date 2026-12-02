@@ -280,6 +280,58 @@ it("updates the target href when routing changes with identical message props", 
   );
 });
 
+it.each([false, true])(
+  "preserves Markdown when streaming completes (show source: %s)",
+  async (showSource) => {
+    const block: Block = {
+      itemId: "reply-text",
+      type: "text",
+      text: "Hello **world**.",
+      completed: false,
+      creationOrder: 0,
+    };
+    const root = roots.create();
+    const renderReply = (completed: boolean) =>
+      act(() => {
+        render(
+          <AssistantMessageWithTaskLinks
+            message={{
+              id: "reply",
+              type: "assistant",
+              content: [],
+              blockIds: [block.itemId],
+              streaming: !completed,
+            }}
+            resolvedBlocks={[{ ...block, completed }]}
+            onViewFile={() => {}}
+            semanticSelectors
+          />,
+          root,
+        );
+      });
+
+    await renderReply(false);
+    const selector = showSource
+      ? ".markdown-raw"
+      : '[data-testid="assistant-text"]';
+    if (showSource) {
+      const toggle = root.querySelector<HTMLButtonElement>(
+        "button.markdown-toggle-btn",
+      )!;
+      await act(() => {
+        toggle.click();
+      });
+    }
+    const streamingNode = root.querySelector(selector)!;
+    expect(streamingNode.isConnected).toBe(true);
+
+    await renderReply(true);
+
+    expect(streamingNode.isConnected).toBe(true);
+    expect(root.querySelector(selector)).toBe(streamingNode);
+  },
+);
+
 describe("AssistantMessage diagnostic blocks", () => {
   it("renders the diagnostic subject and Markdown body with warning styling", () => {
     const html = renderAssistantMessage(
