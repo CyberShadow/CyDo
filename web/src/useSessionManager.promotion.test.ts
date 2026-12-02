@@ -221,7 +221,9 @@ describe("task promotion", () => {
     const connection = await seedUndoTask();
     const currentManager = await renderManager();
 
-    currentManager.undoPreview(42, "boundary-42");
+    await act(() => {
+      currentManager.undoPreview(42, "boundary-42");
+    });
     const requestId = latestUndoRequestId(connection);
     expect((await renderManager()).getByTid(42)?.undoPending).toEqual({
       anchor: "boundary-42",
@@ -257,7 +259,9 @@ describe("task promotion", () => {
       retainsPrompt: false,
     });
 
-    manager!.undoConfirm(42, true, false);
+    await act(() => {
+      manager!.undoConfirm(42, true, false);
+    });
 
     expect(connection.undoTask).toHaveBeenLastCalledWith(
       42,
@@ -275,8 +279,8 @@ describe("task promotion", () => {
       const connection = await seedUndoTask();
       const currentManager = await renderManager();
 
-      currentManager.undoPreview(42, "boundary-42");
       await act(() => {
+        currentManager.undoPreview(42, "boundary-42");
         connection.onControlMessage?.({
           type: "undo_preview",
           tid: 42,
@@ -301,7 +305,9 @@ describe("task promotion", () => {
         retainsPrompt: false,
       });
 
-      manager!.undoConfirm(42, true, revertFiles);
+      await act(() => {
+        manager!.undoConfirm(42, true, revertFiles);
+      });
 
       expect(connection.undoTask).toHaveBeenLastCalledWith(
         42,
