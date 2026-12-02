@@ -353,6 +353,149 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     driver: "copilot",
     sample: { intent: "Sample intent" },
   },
+  "agy/run_command": {
+    name: "run_command",
+    driver: "agy",
+    sample: {
+      CommandLine: "echo sample-command",
+      toolSummary: "Sample shell description",
+      IsDaemon: true,
+    },
+    derived: {
+      IsDaemon: matchingTag(true, "daemon"),
+    },
+  },
+  "agy/read_file": {
+    name: "read_file",
+    driver: "agy",
+    sample: { Path: "/sample/read.txt", StartLine: 7, EndLine: 9 },
+    derived: {
+      StartLine: (value) =>
+        typeof value === "number"
+          ? { selector: ".tool-subtitle", text: `(${value}–9)` }
+          : undefined,
+      EndLine: (value) =>
+        typeof value === "number"
+          ? { selector: ".tool-subtitle", text: `(7–${value})` }
+          : undefined,
+    },
+  },
+  "agy/edit_file": {
+    name: "edit_file",
+    driver: "agy",
+    sample: {
+      Path: "/sample/edit.txt",
+      Target: "sample before",
+      Replacement: "sample after",
+    },
+    derived: {
+      Target: editSide(".diff-removed", "- "),
+      Replacement: editSide(".diff-added", "+ "),
+    },
+  },
+  "agy/write_file": {
+    name: "write_file",
+    driver: "agy",
+    sample: {
+      Path: "/sample/write.txt",
+      Content: "sample write content",
+      Overwrite: true,
+    },
+    derived: {
+      Content: preview,
+      Overwrite: matchingTag(true, "overwrite"),
+    },
+  },
+  "agy/grep_search": {
+    name: "grep_search",
+    driver: "agy",
+    sample: {
+      Query: "sample-pattern",
+      SearchPath: "/sample/search",
+    },
+  },
+  "agy/find_by_name": {
+    name: "find_by_name",
+    driver: "agy",
+    sample: {
+      Pattern: "*.sample",
+      SearchDirectory: "/sample/search",
+    },
+  },
+  "agy/list_dir": {
+    name: "list_dir",
+    driver: "agy",
+    sample: { DirectoryPath: "/sample/dir" },
+  },
+  "agy/update_steps": {
+    name: "update_steps",
+    driver: "agy",
+    sample: { steps: [{ title: "Sample step", status: "done" }] },
+    nested: ["steps.0"],
+    derived: {
+      "steps.0.status": (value) =>
+        value === "done"
+          ? { selector: ".todo-status.todo-completed", text: "✓" }
+          : undefined,
+    },
+  },
+  "agy/ask_question": {
+    name: "ask_question",
+    driver: "agy",
+    sample: {
+      questions: [
+        {
+          question: "Which sample option?",
+          is_multi_select: true,
+          options: ["Sample option"],
+        },
+      ],
+    },
+    nested: ["questions.0"],
+    derived: {
+      "questions.0.is_multi_select": (value: unknown) =>
+        value === true
+          ? { selector: ".ask-multi-hint", text: "Multiple selections allowed" }
+          : undefined,
+    },
+  },
+  "agy/invoke_subagent": {
+    name: "invoke_subagent",
+    driver: "agy",
+    sample: {
+      TypeName: "research",
+      Role: "Sample researcher",
+      Prompt: "Sample agent prompt",
+    },
+  },
+  "agy/send_message": {
+    name: "send_message",
+    driver: "agy",
+    sample: {
+      Recipient: "sample-recipient",
+      Message: "Sample message body",
+    },
+  },
+  "agy/search_web": {
+    name: "search_web",
+    driver: "agy",
+    sample: { query: "sample web query" },
+  },
+  "agy/read_url_content": {
+    name: "read_url_content",
+    driver: "agy",
+    sample: { Url: "https://example.com/sample" },
+  },
+  "agy/manage_task": {
+    name: "manage_task",
+    driver: "agy",
+    sample: { Action: "status", TaskId: "sample-task" },
+  },
+  "agy/manage_subagents": {
+    name: "manage_subagents",
+    driver: "agy",
+    sample: { Action: "list" },
+  },
   "cydo:Bash": { name: "Bash", toolServer: "cydo", sample: shell },
   "cydo:UnsandboxedCommand": {
     name: "UnsandboxedCommand",
