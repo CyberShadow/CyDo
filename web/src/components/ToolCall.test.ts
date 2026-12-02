@@ -33,12 +33,16 @@ import type { ParseResult } from "../lib/shellParser";
 import styles from "../styles.css?raw";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
-import { loadParsedShellDocument } from "../lib/shellParser";
+import { warmHighlighting } from "../test-support/highlightWarmup";
 import { getCydoTaskResultItems } from "../toolResultFields";
 import type { AskUserQuestionResultAnswer } from "../protocol";
 import { makeTaskState, type ItemEnrichment, type ToolResult } from "../types";
-import { actPoll, ownedRoots } from "../test-support/preactAct";
-import { waitFor } from "../test-support/waitFor";
+import {
+  actPoll,
+  actStep,
+  ownedRoots,
+  stepAfterReady,
+} from "../test-support/preactAct";
 import bashEditDiff from "../testFixtures/claude-bash-edit-diff.json";
 import {
   ToolCall,
@@ -1948,7 +1952,37 @@ describe("cydo:AskUserQuestion result rendering", () => {
   });
 });
 
+function waitForHighlightedSource(element: Element | null) {
+  expect(element).not.toBeNull();
+  return actPoll({
+    description: "highlighted source",
+    ready: () => element?.querySelector("span[style*='color']") != null,
+  });
+}
+
+async function joinShellInput(command: string) {
+  // Call after the mount's synchronous effect flush. The hook and fixture
+  // then join the same in-flight embedded analysis, including nested work.
+  await act(async () => {
+    await analyzeEmbedded(toolProgram("bash"), command);
+  });
+  await actStep();
+}
+
+function openShellResult(root: HTMLElement) {
+  void act(() => {
+    root.querySelector<HTMLElement>(".tool-result-header")!.click();
+  });
+  return actPoll(
+    stepAfterReady({
+      description: "opened shell result",
+      ready: () => root.querySelector(".tool-result-container") !== null,
+    }),
+  );
+}
+
 describe("ToolCall shell source tree rendering", () => {
+  warmHighlighting("bash", "python", "markdown", "d", "diff", "xml", "text");
   const roots = ownedRoots();
 
   it("keeps semantic-shell-write selector while rendering heredoc write via source tree view", async () => {
@@ -2009,20 +2043,18 @@ describe("ToolCall shell source tree rendering", () => {
     );
 
     const root = roots.create();
-    await act(() => {
-      roots.render(
-        h(ToolCall, {
-          name: "commandExecution",
-          driver: "codex",
-          input: { command: "git log -p -1 --no-color -- README.md" },
-          result,
-        }),
-        root,
-      );
-    });
-    await act(() => {
-      root.querySelector<HTMLElement>(".tool-result-header")!.click();
-    });
+    const command = "git log -p -1 --no-color -- README.md";
+    roots.render(
+      h(ToolCall, {
+        name: "commandExecution",
+        driver: "codex",
+        input: { command },
+        result,
+      }),
+      root,
+    );
+    await joinShellInput(command);
+    await openShellResult(root);
 
     const diff = root.querySelector('[data-testid="semantic-shell-diff"]');
     expect(diff?.querySelector(".diff-view")).toBeTruthy();
@@ -2044,6 +2076,7 @@ it("throws when an accepted shell result has no output view", () => {
 });
 
 describe("ToolCall semantic shell output", () => {
+  warmHighlighting("bash", "python", "markdown", "d", "diff", "xml", "text");
   const roots = ownedRoots();
   beforeEach(() => {
     useRealShellSemantic = true;
@@ -2054,27 +2087,34 @@ describe("ToolCall semantic shell output", () => {
   const svg = '<svg xmlns="http://www.w3.org/2000/svg"></svg>\n';
   const numberedSvg = `     1\t${svg}`;
 
+  async function joinSemanticRender(command: string) {
+    // Output planning and source-tree analysis can finish independently.
+    await act(async () => {
+      await Promise.all([
+        analyzeEmbedded(toolProgram("bash"), command),
+        parseShellSemantic(command),
+      ]);
+    });
+    await actStep();
+  }
+
   async function mountDefaultResult(
     command: string,
     result: ToolResult,
     driver: "claude" | "codex" = "claude",
   ): Promise<HTMLDivElement> {
     const root = roots.create();
-    await act(() => {
-      roots.render(
-        h(ToolCall, {
-          name: driver === "claude" ? "Bash" : "commandExecution",
-          driver,
-          toolUseId: result.toolUseId,
-          input: { command },
-          result,
-        }),
-        root,
-      );
-    });
-    await act(async () => {
-      await parseShellSemantic(command);
-    });
+    roots.render(
+      h(ToolCall, {
+        name: driver === "claude" ? "Bash" : "commandExecution",
+        driver,
+        toolUseId: result.toolUseId,
+        input: { command },
+        result,
+      }),
+      root,
+    );
+    await joinSemanticRender(command);
     return root;
   }
 
@@ -2085,9 +2125,7 @@ describe("ToolCall semantic shell output", () => {
   ): Promise<HTMLDivElement> {
     const root = await mountDefaultResult(command, result, driver);
     if (!root.querySelector(".tool-result-container")) {
-      await act(() => {
-        root.querySelector<HTMLElement>(".tool-result-header")!.click();
-      });
+      await openShellResult(root);
     }
     return root;
   }
@@ -2105,18 +2143,14 @@ describe("ToolCall semantic shell output", () => {
       input: { command: "cat > README.md <<EOF\n# Title\nEOF" },
     };
 
-    await act(() => {
-      roots.render(h(ToolCall, props), root);
-    });
-    await waitFor(() => {
-      expect(
-        root.querySelector('[data-testid="semantic-shell-write"]'),
-      ).not.toBeNull();
-    });
+    roots.render(h(ToolCall, props), root);
+    await joinSemanticRender(props.input.command);
+    expect(
+      root.querySelector('[data-testid="semantic-shell-write"]'),
+    ).not.toBeNull();
 
-    await act(() => {
-      roots.render(h(ToolCall, { ...props, result }), root);
-    });
+    roots.render(h(ToolCall, { ...props, result }), root);
+    await actStep();
     expect(root.textContent).toContain("Command moved to the background");
   });
 
@@ -2128,36 +2162,30 @@ describe("ToolCall semantic shell output", () => {
       },
     });
     const root = roots.create();
-    await act(() => {
-      roots.render(
-        h(
-          LocalFileContext.Provider,
-          {
-            value: {
-              tid: 7,
-              baseDir: "/repo/web",
-              ancestorPaths: [],
-              openInFileViewer() {},
-            },
+    roots.render(
+      h(
+        LocalFileContext.Provider,
+        {
+          value: {
+            tid: 7,
+            baseDir: "/repo/web",
+            ancestorPaths: [],
+            openInFileViewer() {},
           },
-          h(ToolCall, {
-            name: "Bash",
-            driver: "claude",
-            toolUseId: result.toolUseId,
-            input: { command },
-            result,
-          }),
-        ),
-        root,
-      );
-    });
-    await act(async () => {
-      await parseShellSemantic(command);
-    });
+        },
+        h(ToolCall, {
+          name: "Bash",
+          driver: "claude",
+          toolUseId: result.toolUseId,
+          input: { command },
+          result,
+        }),
+      ),
+      root,
+    );
+    await joinSemanticRender(command);
     if (!root.querySelector(".tool-result-container")) {
-      await act(() => {
-        root.querySelector<HTMLElement>(".tool-result-header")!.click();
-      });
+      await openShellResult(root);
     }
     const markdown = root.querySelector(
       '[data-testid="semantic-shell-read"] .markdown',
@@ -2182,9 +2210,7 @@ describe("ToolCall semantic shell output", () => {
       makeResult({ toolResult: { stdout } }),
     );
     expect(root.querySelector(".tool-result-container")).toBeNull();
-    await act(() => {
-      root.querySelector<HTMLElement>(".tool-result-header")!.click();
-    });
+    await openShellResult(root);
     expect(
       root.querySelector('[data-testid="semantic-shell-diff"] .diff-view'),
     ).not.toBeNull();
@@ -2215,11 +2241,9 @@ describe("ToolCall semantic shell output", () => {
       makeResult({ toolResult: { stdout } }, stdout),
     );
 
-    await waitFor(() => {
-      expect(
-        root.querySelector('[data-testid="source-tree-input"]'),
-      ).not.toBeNull();
-    });
+    expect(
+      root.querySelector('[data-testid="source-tree-input"]'),
+    ).not.toBeNull();
     expect(
       root.querySelector('[data-testid="semantic-shell-write"]'),
     ).toBeNull();
@@ -2253,10 +2277,7 @@ describe("ToolCall semantic shell output", () => {
 
     const block = root.querySelector('[data-testid="semantic-shell-block-0"]');
     expect(block).not.toBeNull();
-    await waitFor(async () => {
-      await act(async () => {});
-      expect(block?.querySelector("pre span[style*='color']")).not.toBeNull();
-    });
+    await waitForHighlightedSource(block);
     expect(block?.querySelector("pre")?.textContent).toBe(stdout);
   });
 
@@ -2354,10 +2375,7 @@ describe("ToolCall semantic shell output", () => {
     );
     const block = root.querySelector('[data-testid="semantic-shell-block-0"]');
     expect(block).not.toBeNull();
-    await waitFor(async () => {
-      await act(async () => {});
-      expect(block?.querySelector("span[style*='color']")).not.toBeNull();
-    });
+    await waitForHighlightedSource(block);
     expect(block?.querySelector("pre")?.textContent).toBe(stdout);
   });
 
@@ -2373,10 +2391,7 @@ describe("ToolCall semantic shell output", () => {
         '[data-testid="semantic-shell-block-0"]',
       );
       expect(block?.querySelector(".search-group-separator")).not.toBeNull();
-      await waitFor(async () => {
-        await act(async () => {});
-        expect(block?.querySelector("span[style*='color']")).not.toBeNull();
-      });
+      await waitForHighlightedSource(block);
       expect(block?.querySelector("pre")?.textContent).toBe(stdout);
     },
   );
@@ -2402,10 +2417,7 @@ describe("ToolCall semantic shell output", () => {
     );
     const block = root.querySelector('[data-testid="semantic-shell-block-0"]');
     expect(block).not.toBeNull();
-    await waitFor(async () => {
-      await act(async () => {});
-      expect(block?.querySelector("span[style*='color']")).not.toBeNull();
-    });
+    await waitForHighlightedSource(block);
     expect(block?.querySelector("pre")?.textContent).toBe(stdout);
   });
 
@@ -2524,7 +2536,18 @@ describe("ToolCall Copilot view output", () => {
 });
 
 describe("ToolCall asynchronous shell source tree", () => {
+  warmHighlighting("bash", "python", "markdown", "d", "diff", "xml", "text");
   const roots = ownedRoots();
+
+  function joinStructuredHighlight(root: HTMLElement) {
+    return actPoll(
+      stepAfterReady({
+        description: "structured shell source",
+        ready: () =>
+          root.querySelector('[data-testid="source-tree-input"]') !== null,
+      }),
+    );
+  }
 
   function mountedShellInput(root: HTMLDivElement, command: string): void {
     roots.render(
@@ -2547,19 +2570,19 @@ describe("ToolCall asynchronous shell source tree", () => {
       .mockReturnValue(pending.promise);
     const root = roots.create();
 
-    await act(() => {
-      mountedShellInput(root, command);
-    });
+    mountedShellInput(root, command);
     expect(load).toHaveBeenCalledWith(command);
     expect(root.querySelector('[data-testid="source-tree-input"]')).toBeNull();
     expect(root.querySelector(".write-content")?.textContent).toContain(
       command,
     );
 
+    await waitForHighlightedSource(root.querySelector(".write-content"));
     await act(async () => {
       pending.resolve(successfulParse(command));
-      await pending.promise;
+      await analyzeEmbedded(toolProgram("bash"), command);
     });
+    await joinStructuredHighlight(root);
     load.mockRestore();
   });
 
@@ -2567,27 +2590,22 @@ describe("ToolCall asynchronous shell source tree", () => {
     const command = "python3 -c 'print(ready)'";
     const root = roots.create();
 
-    await act(() => {
-      mountedShellInput(root, command);
-    });
+    mountedShellInput(root, command);
     expect(root.querySelector(".write-content")).not.toBeNull();
     expect(root.querySelector('[data-testid="source-tree-input"]')).toBeNull();
 
-    await waitFor(() => {
-      expect(
-        root.querySelector('[data-testid="source-tree-input"]'),
-      ).not.toBeNull();
-    });
+    await joinShellInput(command);
+    expect(
+      root.querySelector('[data-testid="source-tree-input"]'),
+    ).not.toBeNull();
   });
 
   it("keeps typed parser failures usable as raw command text", async () => {
     const command = "cat <<EOF\nunclosed";
     const root = roots.create();
 
-    await act(async () => {
-      mountedShellInput(root, command);
-      await loadParsedShellDocument(command);
-    });
+    mountedShellInput(root, command);
+    await joinShellInput(command);
     expect(root.querySelector('[data-testid="source-tree-input"]')).toBeNull();
     expect(root.querySelector(".write-content")?.textContent).toContain(
       command,
@@ -2599,16 +2617,13 @@ describe("ToolCall asynchronous shell source tree", () => {
     const load = vi.spyOn(shellParser, "loadParsedShellDocument");
 
     const root = roots.create();
-    await act(() => {
-      mountedShellInput(root, command);
-    });
-    await waitFor(() => {
-      expect(
-        root.querySelector('[data-testid="source-tree-input"]'),
-      ).not.toBeNull();
-    });
+    mountedShellInput(root, command);
+    await joinShellInput(command);
+    expect(
+      root.querySelector('[data-testid="source-tree-input"]'),
+    ).not.toBeNull();
 
-    await act(() => {
+    void act(() => {
       roots.render(null, root);
       mountedShellInput(root, command);
       expect(load).toHaveBeenCalledTimes(1);
@@ -2616,6 +2631,7 @@ describe("ToolCall asynchronous shell source tree", () => {
         root.querySelector('[data-testid="source-tree-input"]'),
       ).not.toBeNull();
     });
+    await joinStructuredHighlight(root);
   });
 
   it("ignores a stale completion when the command changes", async () => {
@@ -2630,16 +2646,12 @@ describe("ToolCall asynchronous shell source tree", () => {
       );
     const root = roots.create();
 
-    await act(() => {
-      mountedShellInput(root, first);
-    });
-    await act(() => {
-      mountedShellInput(root, second);
-    });
+    mountedShellInput(root, first);
+    mountedShellInput(root, second);
 
     await act(async () => {
       firstPending.resolve(successfulParse(first));
-      await firstPending.promise;
+      await analyzeEmbedded(toolProgram("bash"), first);
     });
     // The superseded parse has no separate consumption signal. Check for an unexpected render.
     expect(root.querySelector('[data-testid="source-tree-input"]')).toBeNull();
@@ -2647,14 +2659,13 @@ describe("ToolCall asynchronous shell source tree", () => {
 
     await act(async () => {
       secondPending.resolve(successfulParse(second));
-      await secondPending.promise;
+      await analyzeEmbedded(toolProgram("bash"), second);
     });
-    await waitFor(() => {
-      expect(
-        root.querySelector('[data-testid="source-tree-input"]'),
-      ).not.toBeNull();
-      expect(root.textContent).toContain(second);
-    });
+    await joinStructuredHighlight(root);
+    expect(
+      root.querySelector('[data-testid="source-tree-input"]'),
+    ).not.toBeNull();
+    expect(root.textContent).toContain(second);
     expect(root.textContent).not.toContain(first);
     load.mockRestore();
   });
@@ -2669,9 +2680,8 @@ describe("ToolCall asynchronous shell source tree", () => {
     async (command, selector) => {
       const root = roots.create();
       await analyzeEmbedded(toolProgram("bash"), command);
-      await act(() => {
-        mountedShellInput(root, command);
-      });
+      mountedShellInput(root, command);
+      await joinStructuredHighlight(root);
       expect(
         root.querySelector('[data-testid="source-tree-input"]'),
       ).not.toBeNull();
@@ -2701,19 +2711,18 @@ describe("ToolCall asynchronous shell source tree", () => {
     expect(raw).toContain("print(1)\r\nEOF");
 
     const root = roots.create();
-    await act(async () => {
-      await analyzeEmbedded(toolProgram("bash"), command);
-      roots.render(
-        h(ToolCall, {
-          name: "Bash",
-          driver: "claude",
-          toolUseId: "tool-crlf-ready",
-          input: { command },
-          result: undefined,
-        }),
-        root,
-      );
-    });
+    await analyzeEmbedded(toolProgram("bash"), command);
+    roots.render(
+      h(ToolCall, {
+        name: "Bash",
+        driver: "claude",
+        toolUseId: "tool-crlf-ready",
+        input: { command },
+        result: undefined,
+      }),
+      root,
+    );
+    await joinStructuredHighlight(root);
     const blocks = root.querySelectorAll("pre.write-content.source-tree-block");
     expect(blocks).toHaveLength(3);
     expect(blocks[0]?.textContent).toContain("python3 - <<EOF");
@@ -2726,10 +2735,8 @@ describe("ToolCall asynchronous shell source tree", () => {
     const command =
       'python3 -c "print(\\"first\\")\r\nprint(\\"second\\")\nprint(\\\r\\"third\\")"';
     const root = roots.create();
-    await act(async () => {
-      await analyzeEmbedded(toolProgram("bash"), command);
-      mountedShellInput(root, command);
-    });
+    await analyzeEmbedded(toolProgram("bash"), command);
+    mountedShellInput(root, command);
     expect(
       root.querySelector('[data-testid="source-projected-inline"]'),
     ).not.toBeNull();
@@ -2781,23 +2788,18 @@ describe("ToolCall asynchronous shell source tree", () => {
         ).toEqual(expectedPieces);
       };
 
-      await act(() => {
-        mountedShellInput(root, command);
-      });
-      await actPoll({
-        description: "structured shell source",
-        ready: () =>
-          root.querySelector('[data-testid="source-tree-input"]') !== null,
-      });
+      mountedShellInput(root, command);
+      await joinShellInput(command);
       expectSourceTree();
       expect(load).toHaveBeenCalledWith(command);
       const initialLoads = load.mock.calls.length;
 
-      await act(() => {
+      void act(() => {
         roots.render(null, root);
         mountedShellInput(root, command);
         expectSourceTree();
       });
+      await joinStructuredHighlight(root);
       expect(load).toHaveBeenCalledTimes(initialLoads);
     },
   );
