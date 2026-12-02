@@ -4,34 +4,74 @@
 """
 CyDo WebSocket inspector — connect to the backend and inspect live state.
 
+Set CYDO_SESSION to the directory containing cydo-url and cydo-session.txt.
+
 Usage:
   ./docs/tools/ws-inspect.py                    # list tasks
   ./docs/tools/ws-inspect.py tasks              # list tasks
   ./docs/tools/ws-inspect.py history 3          # fetch full history for task 3
   ./docs/tools/ws-inspect.py watch              # stream all live events
   ./docs/tools/ws-inspect.py watch 3            # stream events for task 3 only
+  ./docs/tools/ws-inspect.py send '{"type":...}' ...         # send raw requests, print replies for $CYDO_WAIT s
 """
 
 import asyncio
+import http.cookiejar
 import json
+import os
+from pathlib import Path
+import ssl
 import sys
+from urllib.parse import urlsplit, urlunsplit
 
 import websockets
 
-URL = "ws://localhost:3940/ws"
+
+def _session_dir():
+    directory = os.environ.get("CYDO_SESSION")
+    if not directory:
+        raise SystemExit("Set CYDO_SESSION to the CyDo session directory.")
+    return Path(directory)
 
 
-def fmt(obj):
-    """Pretty-print JSON, compact for small objects."""
-    return json.dumps(obj, indent=2, ensure_ascii=False)
+def _cookie(directory):
+    jar = http.cookiejar.MozillaCookieJar(directory / "cydo-session.txt")
+    jar.load(ignore_discard=True, ignore_expires=True)
+    return "; ".join(f"{cookie.name}={cookie.value}" for cookie in jar)
+
+
+def _base(directory):
+    return (directory / "cydo-url").read_text().strip()
+
+
+def _tls_context():
+    # The deployment certificate may name the public host instead of localhost.
+    return ssl._create_unverified_context()
+
+
+def _connect(directory):
+    """Open the WebSocket with the session cookie and a matching Origin."""
+    base = _base(directory)
+    parts = urlsplit(base)
+    secure = parts.scheme == "https"
+    url = urlunsplit(("wss" if secure else "ws", parts.netloc, "/ws", "", ""))
+    return websockets.connect(
+        url, ssl=_tls_context() if secure else None, origin=base,
+        additional_headers={"Cookie": _cookie(directory)}, max_size=None,
+    )
+
+
+def _text(raw):
+    """Decode a frame like the browser's TextDecoder (invalid bytes become U+FFFD)."""
+    return raw if isinstance(raw, str) else raw.decode("utf-8", "replace")
 
 
 async def list_tasks():
     """Connect, receive initial messages, print tasks list, disconnect."""
-    async with websockets.connect(URL) as ws:
+    async with _connect(_session_dir()) as ws:
         tasks = []
         while True:
-            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+            msg = json.loads(_text(await asyncio.wait_for(ws.recv(), timeout=5)))
             if msg.get("type") == "tasks_list":
                 tasks.extend(msg.get("tasks", []))
                 if msg.get("complete") is not True:
@@ -53,10 +93,10 @@ async def list_tasks():
 
 async def fetch_history(tid: int):
     """Request and print full history for a task."""
-    async with websockets.connect(URL) as ws:
+    async with _connect(_session_dir()) as ws:
         # Drain the complete initial snapshot.
         while True:
-            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+            msg = json.loads(_text(await asyncio.wait_for(ws.recv(), timeout=5)))
             if msg.get("type") == "tasks_list" and msg.get("complete") is True:
                 break
 
@@ -64,7 +104,7 @@ async def fetch_history(tid: int):
         await ws.send(json.dumps({"type": "request_history", "tid": tid}))
 
         while True:
-            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=10))
+            msg = json.loads(_text(await asyncio.wait_for(ws.recv(), timeout=10)))
             if msg.get("type") == "task_history_end" and msg.get("tid") == tid:
                 break
             # Print each history event
@@ -100,14 +140,15 @@ async def fetch_history(tid: int):
 
 async def watch(tid_filter: int | None = None):
     """Stream live events (optionally filtered to one task)."""
-    async with websockets.connect(URL) as ws:
-        print(f"Connected to {URL}, streaming events" +
+    connection = _connect(_session_dir())
+    async with connection as ws:
+        print(f"Connected to {connection.uri}, streaming events" +
               (f" for task {tid_filter}" if tid_filter is not None else "") +
               "... (Ctrl+C to stop)")
         task_count = 0
         while True:
             raw = await ws.recv()
-            msg = json.loads(raw)
+            msg = json.loads(_text(raw))
             msg_tid = msg.get("tid")
 
             # Skip initial bulk messages unless watching all
@@ -166,6 +207,25 @@ async def watch(tid_filter: int | None = None):
                 print(f"{prefix} {msg.get('type', '?')}: {compact}")
 
 
+async def send_raw(payloads, seconds: float):
+    """Send JSON payloads after the initial snapshot, then print replies."""
+    async with _connect(_session_dir()) as ws:
+        while True:
+            msg = json.loads(_text(await asyncio.wait_for(ws.recv(), timeout=10)))
+            if msg.get("type") == "tasks_list" and msg.get("complete") is True:
+                break
+        for p in payloads:
+            await ws.send(p)
+        loop = asyncio.get_running_loop()
+        end = loop.time() + seconds
+        while (left := end - loop.time()) > 0:
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=left)
+            except asyncio.TimeoutError:
+                break
+            print(_text(raw))
+
+
 async def main():
     args = sys.argv[1:]
     cmd = args[0] if args else "tasks"
@@ -177,6 +237,8 @@ async def main():
     elif cmd == "watch":
         tid = int(args[1]) if len(args) >= 2 else None
         await watch(tid)
+    elif cmd == "send" and len(args) >= 2:
+        await send_raw(args[1:], float(os.environ.get("CYDO_WAIT", "5")))
     else:
         print(__doc__.strip())
         sys.exit(1)
