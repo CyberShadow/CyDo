@@ -2,7 +2,8 @@
 import { createRef, type ComponentProps } from "preact";
 import { useState } from "preact/hooks";
 import { act } from "preact/test-utils";
-import { actPoll, ownedRoots } from "../test-support/preactAct";
+import { warmHighlighting } from "../test-support/highlightWarmup";
+import { actPoll, ownedRoots, stepAfterReady } from "../test-support/preactAct";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { PermissionPromptDraft } from "../protocol";
 import styles from "../styles.css?raw";
@@ -15,6 +16,8 @@ import { ToolCall } from "./ToolCall";
 beforeAll(() => {
   configureTreeSitterAssets(installedTreeSitterBytes);
 });
+
+warmHighlighting("bash");
 
 const emptyDraft = { reasonOpen: false, reason: "" };
 const draftProps = {
@@ -221,6 +224,18 @@ it("renders an unsandboxed shell prompt with its description, command, cwd, and 
   expect(root.textContent).toContain("5s");
 });
 
+function finishShellInput(root: HTMLElement) {
+  return actPoll(
+    stepAfterReady({
+      description: "structured and highlighted shell input",
+      ready: () =>
+        root.querySelector(
+          '[data-testid="source-tree-input"] pre span[style*="color"]',
+        ) !== null,
+    }),
+  );
+}
+
 it("lets the user cancel the timeout only while the timed prompt accepts input", async () => {
   const root = roots.create();
   const onCancelTimeout = vi.fn();
@@ -246,6 +261,7 @@ it("lets the user cancel the timeout only while the timed prompt accepts input",
     );
   const deadline = Date.now() + 60_000;
   render();
+  await finishShellInput(root);
   expect(cancelButton()).toBeNull();
   render(deadline, true);
   expect(cancelButton()).toBeNull();
