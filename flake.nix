@@ -1802,6 +1802,7 @@ EOF
         {
           default = pkgs.mkShell {
             CYDO_PLAYWRIGHT_CORE = playwrightCore pkgs;
+            FONTCONFIG_FILE = browserFontConfig pkgs;
             buildInputs = with pkgs; [
               git
               ldc
