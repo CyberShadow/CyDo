@@ -63,7 +63,7 @@ assert builtins.attrNames dubLicenses == builtins.attrNames (removeAttrs dubPack
 pkgs.buildDubPackage (backendCommon // {
   pname = "cydo-static-musl";
   inherit compiler;
-  dubBuildType = "release-debug";
+  dubBuildType = "release-checked";
   dubFlags = [ "--arch=${triple}" ];
   nativeBuildInputs = [ pkgs.pkg-config pkgs.binutils pkgs.jq pkgs.unzip cc pkgs.lld ];
   buildInputs = [ ];

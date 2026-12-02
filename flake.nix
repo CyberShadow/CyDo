@@ -416,7 +416,7 @@ EOF
           };
 
           backend = pkgs.buildDubPackage (backendCommon // {
-            dubBuildType = "release-debug";
+            dubBuildType = "release-checked";
           });
 
           backendStaticMusl = import ./packaging/static-musl.nix {

@@ -927,7 +927,7 @@ void run(string[] args)
 			exit(1);
 		}
 		if (cast(ConfigException) e || cast(MarkedYAMLException) e)
-			// ae.utils.main reports uncaught exceptions through their message.
+			// Uncaught, the exception is reported through its message.
 			throw new Exception(yamlConfigDiagnostic(e), e.file, e.line);
 		throw e;
 	}

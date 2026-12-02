@@ -9,6 +9,13 @@ stringImportPaths "source/cydo/cli/init_templates" "tests/data" "source/cydo/web
 preGenerateCommands "sh scripts/generate-version.sh"
 excludedSourceFiles "source/cydo/agent/protocol_codegen.d"
 
+// The build type of shipped builds. Optimized, but keeps what makes a
+// fault diagnosable: debug info for file:line stack traces, and the
+// assertions and bounds checks that `-release` would compile out.
+buildType "release-checked" {
+	buildOptions "optimize" "inline" "debugInfo"
+}
+
 dependency "ae" version="~>0.0.3817"
 dependency "ae:sqlite" version="~>0.0.3817"
 dependency "ae:openssl" version="~>0.0.3817"
