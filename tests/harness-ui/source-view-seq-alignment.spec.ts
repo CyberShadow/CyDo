@@ -47,18 +47,26 @@ test("source view abstract/raw events stay aligned across multi-turn streaming",
   await lastAssistantMsg.hover();
 
   // Open source view
-  const viewSourceBtn = lastAssistantMsg.locator(".view-source-btn");
+  const id = await lastAssistantMsg.getAttribute("id");
+  expect(id).toBeTruthy();
+  const wrapper = page.locator(`[id=${JSON.stringify(id)}]`);
+  const viewSourceBtn = wrapper.locator(".view-source-btn");
   await expect(viewSourceBtn).toBeVisible();
   await viewSourceBtn.click();
 
-  const sourceView = page.locator(".source-view");
+  const sourceView = wrapper.locator(":scope > .source-view");
   await expect(sourceView).toBeVisible();
+
+  // Wait for the final events so the loop checks the message_stop pairing.
+  await expect(
+    sourceView
+      .locator(".source-event-type")
+      .filter({ hasText: /^turn\/stop$/ }),
+  ).toBeVisible({ timeout });
 
   // Collect all event headers
   const eventHeaders = sourceView.locator(".source-event-header");
-  await expect(eventHeaders.first()).toBeVisible();
   const eventCount = await eventHeaders.count();
-  expect(eventCount).toBeGreaterThan(0);
 
   // For each event: expand, read abstract type, switch to Raw, read raw type,
   // and verify consistency.

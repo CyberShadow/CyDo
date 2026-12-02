@@ -18,7 +18,7 @@ test("View Source shows item-level events in collapsible list", { tag: "@claude-
 
   const timeout = responseTimeout(agentType);
 
-  // Wait for the tool result to appear so we know the full turn has completed
+  // The selected message's turn/stop row marks the end of the turn.
   await expect(
     page.locator(".tool-result", { hasText: "view-source-events-test" }),
   ).toBeVisible({ timeout });
@@ -33,23 +33,26 @@ test("View Source shows item-level events in collapsible list", { tag: "@claude-
   await lastAssistantMsg.hover();
 
   // Click the View Source button
-  const viewSourceBtn = lastAssistantMsg.locator(".view-source-btn");
+  const id = await lastAssistantMsg.getAttribute("id");
+  expect(id).toBeTruthy();
+  const wrapper = page.locator(`[id=${JSON.stringify(id)}]`);
+  const viewSourceBtn = wrapper.locator(".view-source-btn");
   await expect(viewSourceBtn).toBeVisible();
   await viewSourceBtn.click();
 
   // The source view should show collapsible event items with type labels
-  const sourceView = page.locator(".source-view");
+  const sourceView = wrapper.locator(":scope > .source-view");
   await expect(sourceView).toBeVisible();
 
   // Event types should be visible in collapsed headers
   const eventTypes = sourceView.locator(".source-event-type");
-  await expect(eventTypes.first()).toBeVisible();
+  const eventType = (label: string) =>
+    eventTypes.filter({ hasText: new RegExp(`^${label}$`) });
+  await expect(eventType("turn/stop")).toBeVisible({ timeout });
 
-  const allTypes = await eventTypes.allInnerTexts();
-  expect(allTypes).toContain("item/started");
-  expect(allTypes).toContain("item/completed");
-  expect(allTypes).toContain("turn/stop");
+  await expect(eventType("item/started").first()).toBeVisible();
+  await expect(eventType("item/completed").first()).toBeVisible();
 
   // item/delta events must NOT be in rawSource (they are excluded to avoid bloat)
-  expect(allTypes).not.toContain("item/delta");
+  await expect(eventType("item/delta")).toHaveCount(0);
 });
