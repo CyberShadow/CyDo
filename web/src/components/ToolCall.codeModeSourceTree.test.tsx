@@ -270,6 +270,24 @@ it("shows the action and path for a single-file patch in a cell", (context) =>
     const meta = root.querySelector(`${list} .filechange-meta`);
     expect(meta?.querySelector(".tool-subtitle-tag")?.textContent).toBe("Add");
     expect(meta?.textContent).toContain("docs/a.md");
+    const showSource = 'button[title="Show source"]';
+    await actStep(() => {
+      root.querySelector<HTMLButtonElement>(`${list} ${showSource}`)!.click();
+    });
+    await poll({
+      description: "highlighted added Markdown source",
+      ready: () =>
+        root.querySelector(`${list} pre.write-content span[style*="color"]`) !==
+        null,
+    });
+    await actStep(() => {
+      root
+        .querySelector<HTMLButtonElement>(
+          `${rich} > .markdown-diff-wrap > ${showSource}`,
+        )!
+        .click();
+    });
+    await poll(coloredPre(root, `${rich} pre.write-content`));
   }));
 
 it("shows a diff-highlighted fallback for a patch with no file sections", (context) =>
