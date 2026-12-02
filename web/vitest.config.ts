@@ -13,9 +13,10 @@ export default defineConfig({
     hookTimeout: hangTimeout,
     teardownTimeout: hangTimeout,
     expect: { poll: { timeout: hangTimeout } },
-    runner: "./src/test-support/timeoutIsolationRunner.ts",
+    runner: "./src/test-support/preactEffectRunner.ts",
     setupFiles: [
       "./src/test-support/preactCompat.ts",
+      "./src/test-support/preactEffectSetup.ts",
       "./src/test-support/shikiFullTokenization.ts",
     ],
     include: ["src/**/*.test.ts", "src/**/*.test.tsx", "scripts/**/*.test.mjs"],

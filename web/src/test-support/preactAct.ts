@@ -5,6 +5,7 @@ import { hangTimeout } from "./hangTimeout";
 
 // Own each jsdom root here or unmount it through act in a try/finally.
 // preactEffectGuard.ts requires passive effects to be scheduled inside act.
+// An opt-in real-frame scheduler is deferred until a test needs real frames.
 // An async continuation can commit in the gap between act scopes, even if
 // the preceding scope flushed the effect that started it.
 // Hold external completions and release them inside act, or poll for the
