@@ -1,3 +1,4 @@
+import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { withBackendProcess } from "../lib/backend";
 import type { SpawnOptions } from "node:child_process";
 import { test, expect } from "../playwright-fixtures";
@@ -96,7 +97,7 @@ async function requestProjectTaskTypes(projectPath: string): Promise<string> {
       settled = true;
       ws.close();
       reject(new Error(`Timed out waiting for task types for ${projectPath}`));
-    }, 10_000);
+    }, hangTimeout);
 
     ws.addEventListener("open", () => {
       ws.send(
@@ -155,7 +156,7 @@ async function requestInvalidProjectTaskTypes(projectPath: string): Promise<void
       settled = true;
       ws.close();
       reject(new Error(`Timed out waiting for invalid project error for ${projectPath}`));
-    }, 10_000);
+    }, hangTimeout);
 
     ws.addEventListener("open", () => {
       ws.send(JSON.stringify({ type: "request_task_types", project_path: projectPath }));
@@ -201,7 +202,7 @@ async function requestInvalidTaskCreation(projectPath: string): Promise<void> {
           `Timed out waiting for invalid create error for ${projectPath}`,
         ),
       );
-    }, 10_000);
+    }, hangTimeout);
 
     ws.addEventListener("open", () => {
       ws.send(
@@ -258,7 +259,7 @@ async function rewriteConfigAndWaitForReload(
       settled = true;
       ws.close();
       reject(new Error("Timed out waiting for config reload broadcast"));
-    }, 10_000);
+    }, hangTimeout);
 
     ws.addEventListener("open", () => {
       writeConfigWithoutNested(configPath, workspaceRoot);
@@ -409,7 +410,7 @@ test(
             const timeout = setTimeout(() => {
               ws.close();
               reject(new Error("Timed out waiting for task_created"));
-            }, 10_000);
+            }, hangTimeout);
             ws.addEventListener("open", () => {
               ws.send(
                 JSON.stringify({
@@ -452,7 +453,7 @@ test(
             const timeout = setTimeout(() => {
               ws.close();
               reject(new Error("Timed out waiting for persisted tasks_list"));
-            }, 10_000);
+            }, hangTimeout);
             ws.addEventListener("message", (ev) => {
               const msg = JSON.parse(decodeWebSocketData(ev.data)) as {
                 type?: string;

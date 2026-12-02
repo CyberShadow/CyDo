@@ -1373,7 +1373,6 @@ test("submitting during a held empty create delivers one raw message after ackno
 test("submitted present draft never overlaps its user message in the ordinary composer", async ({
   page,
 }) => {
-  test.setTimeout(90_000);
   const proxy = await installDraftRaceProxy(page);
   await enterSession(page);
   await expect.poll(() => proxy.bootstrapComplete()).toBe(true);

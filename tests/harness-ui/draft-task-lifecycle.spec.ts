@@ -61,7 +61,7 @@ test("fast type and send before task_created", async ({ page, agentType }) => {
   await input.fill('Please reply with "fast-send-test"');
   await input.press("Enter");
   await page.clock.resume();
-  await expect(page).toHaveURL(/\/task\/\d+/, { timeout: 15_000 });
+  await expect(page).toHaveURL(/\/task\/\d+/);
   await expect(page.locator(".task-type-picker:visible")).toHaveCount(0);
   await expect(input).toHaveValue("");
   await expect(

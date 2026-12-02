@@ -1,3 +1,4 @@
+import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { withBackendProcess } from "../lib/backend";
 import type { SpawnOptions } from "node:child_process";
 /**
@@ -74,7 +75,7 @@ function runClaude(
     {
       cwd,
       env: { ...process.env, HOME: workerHome, CLAUDE_CONFIG_DIR: profileRoot },
-      timeout: 120_000,
+      timeout: hangTimeout,
     },
   );
 }
@@ -131,7 +132,7 @@ test(
 
           await expect(sessionLabel(newMarker)).not.toBeVisible();
           await page.getByRole("button", { name: "Rescan for importable sessions" }).click();
-          await expect(sessionLabel(newMarker)).toBeVisible({ timeout: 20_000 });
+          await expect(sessionLabel(newMarker)).toBeVisible();
           await expect(importGroup).toHaveText("Import (2)");
         },
         { baseURL: BACKEND_URL },
@@ -549,7 +550,7 @@ test(
           XDG_DATA_HOME: `${workDir}/data`,
           COPILOT_HOME: profileRoot,
         },
-        timeout: 120_000,
+        timeout: hangTimeout,
       });
 
       const stateDir = `${profileRoot}/session-state`;
@@ -593,7 +594,7 @@ workspaces:
           const entry = project.locator(".project-card-sessions .sidebar-label", {
             hasText: prompt,
           });
-          await expect(entry).toBeVisible({ timeout: 15_000 });
+          await expect(entry).toBeVisible();
           await entry.click();
 
           await expect(page.locator(".message.user-message", { hasText: prompt })).toBeVisible();
@@ -625,7 +626,7 @@ test("standalone Codex session appears under its project with its title and can 
       cwd: projectPath,
       env: { ...process.env, HOME: workerHome, CODEX_HOME: codexHome },
       encoding: "utf8",
-      timeout: 120_000,
+      timeout: hangTimeout,
     }).trimEnd().split("\n").map((line) => JSON.parse(line));
     expect(events).toContainEqual(expect.objectContaining({ type: "turn.completed" }));
 
@@ -668,7 +669,7 @@ workspaces:
         const importableLabel = projectCard.locator(".project-card-sessions .sidebar-label", {
           hasText: marker,
         });
-        await expect(importableLabel).toBeVisible({ timeout: 20_000 });
+        await expect(importableLabel).toBeVisible();
         await importableLabel.click();
 
         await expect(page.locator(".message.user-message", { hasText: marker })).toBeVisible();

@@ -89,6 +89,6 @@ test(
     await openUndoMenu(row);
     await chooseUndo(page, "Undo conversation");
     await expect(assistantText(page, "literal-stdout-prompt")).toHaveCount(0);
-    await expect(input).toHaveValue(submitted, { timeout: 5_000 });
+    await expect(input).toHaveValue(submitted);
   },
 );

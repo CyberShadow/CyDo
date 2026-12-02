@@ -6,7 +6,7 @@ import {
   test as base,
 } from "./fixtures";
 
-import type { Page, TestInfo } from "@playwright/test";
+import type { Page } from "@playwright/test";
 
 type Configuration = "stock" | "long" | "pathological";
 const longAlias = "claude-sonnet-4-5-20250929";
@@ -45,8 +45,7 @@ workspaces:
 }
 
 function sweep(config: Configuration) {
-  return async ({ page }: { page: Page }, testInfo: TestInfo) => {
-    testInfo.setTimeout(120_000);
+  return async ({ page }: { page: Page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await enterSession(page);
     await page.locator("button.task-type-row", { hasText: "blank" }).click();

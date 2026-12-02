@@ -323,7 +323,7 @@ test(
     const childTid = await waitForNewTid(page, before);
     await expect(page).toHaveURL(new RegExp(`/task/${childTid}$`));
     await expect(assistantText(page, reply)).toBeVisible();
-    await expect.poll(() => forkPolicies, { timeout: 10_000 }).toEqual([
+    await expect.poll(() => forkPolicies).toEqual([
       false,
       true,
     ]);

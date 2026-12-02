@@ -1,3 +1,4 @@
+import type { WebSocket } from "@playwright/test";
 import {
   test,
   expect,
@@ -7,6 +8,7 @@ import {
   endSession,
   responseTimeout,
   taskDetailsToggle,
+  currentTaskTid,
 } from "./fixtures";
 
 // Claude-only: interrupts Claude's Anthropic response stream and reloads its transcript.
@@ -19,9 +21,9 @@ test(
       await test.step(scenario, async () => {
         await enterSession(page);
         await page.locator("button.task-type-row", { hasText: "blank" }).click();
-        const result = page.locator(
-          ".result-divider.result-success, .result-divider.result-error, .result-message",
-        );
+        const resultSelector =
+          ".result-divider.result-success, .result-divider.result-error, .result-message";
+        const result = page.locator(resultSelector);
         const switchModel = scenario === "thinking";
         if (switchModel) {
           await sendMessage(page, 'Please reply with "BEFORE-SWITCH"');
@@ -58,10 +60,23 @@ test(
             : `fallback-${scenario}-answer`;
         const resultsBeforeFollowUp = switchModel ? 2 : 1;
         await expect(result).toHaveCount(resultsBeforeFollowUp);
-        await expect(
-          assistantText(page, answer),
-          `${scenario} reply live`,
-        ).toHaveCount(1, { timeout: 1_000 });
+        const snapshot = await page.evaluate(
+          ({ resultSelector, answer }) => ({
+            results: document.querySelectorAll(resultSelector).length,
+            replies: Array.from(
+              document.querySelectorAll('[data-testid="assistant-text"]'),
+            ).filter(
+              (element) =>
+                element.checkVisibility({ visibilityProperty: true }) &&
+                element.textContent?.includes(answer),
+            ).length,
+          }),
+          { resultSelector, answer },
+        );
+        expect(snapshot, `${scenario} reply live`).toEqual({
+          results: resultsBeforeFollowUp,
+          replies: 1,
+        });
 
         const abandoned = assistantText(
           page,
@@ -95,13 +110,26 @@ test(
         await expect(assistantText(page, "streamed-follow-up")).toHaveCount(1);
         await expect(result).toHaveCount(resultsBeforeFollowUp + 1);
         await endSession(page);
+        const tid = currentTaskTid(page);
+        let replayed = false;
+        const observeReload = (socket: WebSocket) => {
+          if (new URL(socket.url()).pathname !== "/ws") return;
+          socket.on("framereceived", ({ payload }) => {
+            const frame = JSON.parse(payload.toString());
+            if (frame.type === "task_history_end" && frame.tid === tid)
+              replayed = true;
+          });
+        };
+        page.on("websocket", observeReload);
         await page.reload();
+        await expect.poll(() => replayed).toBe(true);
+        page.off("websocket", observeReload);
         await expect(assistantText(page, "streamed-follow-up")).toHaveCount(1);
         await expect(abandoned).toHaveCount(0);
-        await expect(
-          assistantText(page, answer),
+        expect(
+          await assistantText(page, answer).count(),
           `${scenario} reply after reload`,
-        ).toHaveCount(1, { timeout: 1_000 });
+        ).toBe(1);
         if (scenario === "thinking") {
           await expect(wrapper.locator(".thinking-text")).toContainText(
             "Completed thinking before disconnect.",

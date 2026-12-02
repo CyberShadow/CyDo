@@ -342,7 +342,7 @@ restrictedTest(
       await expect(
         form.getByRole("group", { name: "Prompt view" }),
       ).toHaveCount(0);
-      await expect(editor).toHaveCount(0, { timeout: 5_000 });
+      await expect(editor).toHaveCount(0);
       await expect(preview).toContainText("Custom template");
     } finally {
       release!();
@@ -704,7 +704,7 @@ test("Send retains the text chosen before a delayed title receipt", async ({
   await expect.poll(() => observedPeer).toBe(true);
   await expect(input).toHaveValue(original);
   release!();
-  await expect.poll(() => firstMessage, { timeout: 5000 }).toBeDefined();
+  await expect.poll(() => firstMessage).toBeDefined();
   expect(firstMessage).toBe(original);
 });
 

@@ -49,22 +49,18 @@ test("controlled pending draft persists across an immediate page reload", async 
 
   // Wait only for the new task to exist. Its task-type picker confirms this
   // remains the controlled pending-task composer rather than OrdinaryInputBox.
-  await expect(page).toHaveURL(/\/task\/\d+/, { timeout: 15_000 });
-  await expect(page.locator(".task-type-row.selected")).toBeVisible({
-    timeout: 15_000,
-  });
+  await expect(page).toHaveURL(/\/task\/\d+/);
+  await expect(page.locator(".task-type-row.selected")).toBeVisible();
   const tid = currentTaskTid(page);
 
   // This edit schedules the controlled draft save for 500 ms later. Reload
   // straight away so the assertion requires an unload-time flush.
   await input.fill("pending draft typed immediately before reload");
   await page.reload();
-  await page.locator(`.sidebar-item[data-tid="${tid}"]`).click({
-    timeout: 15_000,
-  });
+  await page.locator(`.sidebar-item[data-tid="${tid}"]`).click();
 
   const restoredInput = page.locator(".input-textarea:visible").first();
-  await expect(restoredInput).toBeVisible({ timeout: 15_000 });
+  await expect(restoredInput).toBeVisible();
   await expect(restoredInput).toHaveValue(
     "pending draft typed immediately before reload",
   );
@@ -91,7 +87,7 @@ test("server clears the persisted draft after accepting its first message", asyn
   const prompt = 'Please reply with "draft-clear-test"';
   const input = page.locator(".input-textarea:visible");
   await input.fill(prompt);
-  await expect(page).toHaveURL(/\/task\/\d+/, { timeout: 15_000 });
+  await expect(page).toHaveURL(/\/task\/\d+/);
   const tid = currentTaskTid(page);
   await expect
     .poll(() =>

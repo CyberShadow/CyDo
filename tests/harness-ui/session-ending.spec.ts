@@ -253,11 +253,11 @@ test("Kill ends a session that is slow to exit", { tag: "@claude-only" }, async 
   await expect(archive).not.toBeVisible();
 
   await kill.click();
-  await expect(archive).toBeVisible({ timeout: 5_000 });
+  await expect(archive).toBeVisible();
   expect(exitCodes).toEqual([-9]);
   await expect(
     page.locator(".sidebar-item.active .task-type-icon.failed"),
-  ).toBeVisible({ timeout: 5_000 });
+  ).toBeVisible();
 
   await page.reload();
   await expect(

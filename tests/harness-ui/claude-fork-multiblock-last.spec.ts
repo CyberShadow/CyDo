@@ -52,7 +52,7 @@ async function parentMessageIds(tid: number) {
     ).toEqual(["fork-final-first-block", "fork-final-last-block"]);
     finalMessageId = final!.id;
     secondRoundMessageId = secondRound![0].id;
-  }).toPass({ timeout: 20_000 });
+  }).toPass();
   return { finalMessageId, secondRoundMessageId };
 }
 
@@ -84,7 +84,7 @@ async function expectCompleteFinalMessage(tid: number, finalMessageId: string) {
       "fork-final-first-block",
       "fork-final-last-block",
     ]);
-  }).toPass({ timeout: 20_000 });
+  }).toPass();
 }
 
 // Requires Claude API message boundaries and native JSONL history.
@@ -150,7 +150,7 @@ test(
           .filter((message) => message.id === secondRoundMessageId)
           .map((message) => message.content[0].input.command),
       ).toEqual(["echo second-round-a", "echo second-round-b"]);
-    }).toPass({ timeout: 20_000 });
+    }).toPass();
     await expect(assistantText(page, "fork-final-first-block")).toHaveCount(0);
     await expect(assistantText(page, "fork-final-last-block")).toHaveCount(0);
     await expect(

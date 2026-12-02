@@ -95,9 +95,9 @@ rejectedSteerTest(
 
     await sendMessage(page, carrier);
     await expect
-      .poll(() => captured().some(({ userText }) => userText === carrier), {
-        timeout: 15_000,
-      })
+      .poll(() =>
+        captured().some(({ userText }) => userText === carrier),
+      )
       .toBe(true);
     await expect(fork).toHaveCount(0);
     await sendMessage(page, followUp);
@@ -110,7 +110,7 @@ rejectedSteerTest(
     });
     await expect(
       transcript.getByText("no active turn to steer", { exact: true }),
-    ).toBeVisible({ timeout: 15_000 });
+    ).toBeVisible();
     await expect(composer).toHaveValue(followUp);
     await expect(submitted).toHaveCount(0);
     expect(outbound).toHaveLength(1);
@@ -118,7 +118,7 @@ rejectedSteerTest(
     await expect(
       transcript.getByText("original steer turn completed", { exact: true }),
     ).toBeVisible();
-    await expect(fork).toHaveCount(1, { timeout: 5_000 });
+    await expect(fork).toHaveCount(1);
 
     await page.reload();
     await expect(

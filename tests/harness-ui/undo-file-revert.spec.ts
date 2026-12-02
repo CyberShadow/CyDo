@@ -45,7 +45,7 @@ async function expectMenuInvariant(message: Locator, scenario: string) {
           ? null
           : { top, bottom, row, menu };
       },
-      { message: scenario, timeout: 5_000 },
+      { message: scenario },
     )
     .toBeNull();
 }
@@ -61,7 +61,6 @@ async function wheelPastUndoRow(page: Page, message: Locator, step: 8 | -8) {
     await expect
       .poll(async () => (await undoMenuState(message)).row.top, {
         message: `Wheel step ${i + 1} must move the undo row toward the ${edge} edge`,
-        timeout: 5_000,
       })
       .not.toBe(before.row.top);
     await expectMenuInvariant(message, `Undo menu at the ${edge} edge`);
