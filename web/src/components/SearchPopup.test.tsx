@@ -363,24 +363,25 @@ describe("SearchPopup", () => {
     expect(document.activeElement).toBe(previous);
     const popupRoot = roots.create();
 
-    // Direct render lets this assertion run before passive effects flush.
-    render(
-      <OverlayProvider>
-        <SearchPopup
-          tasks={new Map()}
-          tasksLoaded
-          taskTypes={[]}
-          onSelect={vi.fn()}
-          onClose={vi.fn()}
-          getTaskHref={(tid) => `/task/${tid}`}
-        />
-      </OverlayProvider>,
-      popupRoot,
-    );
+    void act(() => {
+      render(
+        <OverlayProvider>
+          <SearchPopup
+            tasks={new Map()}
+            tasksLoaded
+            taskTypes={[]}
+            onSelect={vi.fn()}
+            onClose={vi.fn()}
+            getTaskHref={(tid) => `/task/${tid}`}
+          />
+        </OverlayProvider>,
+        popupRoot,
+      );
 
-    expect(document.activeElement).toBe(
-      popupRoot.querySelector(".search-input"),
-    );
+      expect(document.activeElement).toBe(
+        popupRoot.querySelector(".search-input"),
+      );
+    });
   });
 
   it("counts matches in a list of 50,000 tasks as the query crosses the cap", () => {
