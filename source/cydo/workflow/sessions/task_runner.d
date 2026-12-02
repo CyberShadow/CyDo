@@ -219,7 +219,8 @@ private bool isAssistantTurnWork(TranslatedEvent ev)
 		// over another channel, and nothing orders the two: Codex sends the
 		// announcement and the call at the same moment. An announcement that
 		// arrives after its call says nothing the call did not, and must not
-		// wake the task the call has just put to wait.
+		// wake the task the call has just put to wait. Tool input deltas
+		// follow their start on the same stream and add no evidence of work.
 		if (started.item_type == "tool_use")
 			return started.tool_server != "cydo";
 		return started.item_type == "text"
@@ -229,8 +230,7 @@ private bool isAssistantTurnWork(TranslatedEvent ev)
 	{
 		auto delta = translatedEventAs!ItemDeltaEvent(ev.translated);
 		return delta.delta_type == "text_delta"
-			|| delta.delta_type == "thinking_delta"
-			|| delta.delta_type == "input_json_delta";
+			|| delta.delta_type == "thinking_delta";
 	}
 	return false;
 }
@@ -245,7 +245,6 @@ unittest
 		`{"type":"item/started","item_id":"tool","item_type":"tool_use","name":"search","tool_server":"github","tool_source":"mcp"}`,
 		`{"type":"item/delta","item_id":"text","delta_type":"text_delta","content":"work"}`,
 		`{"type":"item/delta","item_id":"thinking","delta_type":"thinking_delta","content":"work"}`,
-		`{"type":"item/delta","item_id":"tool","delta_type":"input_json_delta","content":"{}"}`,
 	])
 		assert(isAssistantTurnWork(TranslatedEvent(eventJson, null)), eventJson);
 }
@@ -261,6 +260,7 @@ unittest
 		`{"type":"item/started","item_id":"synthetic","item_type":"thinking","is_synthetic":true}`,
 		`{"type":"item/started","item_id":"meta","item_type":"tool","is_meta":true}`,
 		`{"type":"item/started","item_id":"call","item_type":"tool_use","name":"Task","tool_server":"cydo","tool_source":"mcp"}`,
+		`{"type":"item/delta","item_id":"tool","delta_type":"input_json_delta","content":"{}"}`,
 		`{"type":"item/delta","item_id":"background","delta_type":"output_delta","content":"late output"}`,
 		`{"type":"item/completed","item_id":"text","text":"done"}`,
 		`{"type":"item/result","item_id":"tool","content":"done"}`,
@@ -2665,10 +2665,28 @@ unittest
 		~ `"item_type":"tool_use","name":"Task","tool_server":"cydo",`
 		~ `"tool_source":"mcp","input":{"tasks":[]}}`;
 
+	// A non-CyDo tool starts while the parent is active.
+	output(`{"type":"item/started","item_id":"shell_1","item_type":"tool_use","name":"Bash"}`);
+
 	// The Task call arrives first and puts the parent to wait for its child;
 	// its announcement follows.
 	tasks[parentTid].status = TaskStatus.waiting;
 	output(taskAnnouncement);
+	assert(tasks[parentTid].status == TaskStatus.waiting);
+	assert(log == []);
+
+	// Copilot announces Answer with a tool start followed by the full input delta.
+	output(`{"type":"item/started","item_id":"answer_1","item_type":"tool_use",`
+		~ `"name":"Answer","tool_server":"cydo","tool_source":"mcp","input":{"qid":1,"message":"Done"}}`);
+	assert(tasks[parentTid].status == TaskStatus.waiting);
+	output(`{"type":"item/delta","item_id":"answer_1","delta_type":"input_json_delta",`
+		~ `"content":"{\"qid\":1,\"message\":\"Done\"}"}`);
+	assert(tasks[parentTid].status == TaskStatus.waiting);
+	assert(log == []);
+
+	// The parallel wait also survives further input for the earlier Bash call.
+	output(`{"type":"item/delta","item_id":"shell_1","delta_type":"input_json_delta",`
+		~ `"content":"{\"command\":\"pwd\"}"}`);
 	assert(tasks[parentTid].status == TaskStatus.waiting);
 	assert(log == []);
 
