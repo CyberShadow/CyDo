@@ -57,6 +57,7 @@ class AppServerProcess
 
 	private ReadinessQueue readiness_;
 	private Exception readinessError_;
+	private State stateBeforeRetirement_;
 
 	this(SandboxInitLaunch launch)
 	{
@@ -75,7 +76,7 @@ class AppServerProcess
 				route.startupWait(notice);
 	}
 
-	package @property int pid() { return process is null ? 0 : process.processId.processID; }
+	package @property int pid() { return process is null ? 0 : process.registeredPid; }
 
 	void startProcess(void delegate() releaseStartupGate)
 	{
@@ -361,6 +362,7 @@ class AppServerProcess
 	{
 		if (dead)
 			return false;
+		stateBeforeRetirement_ = state_;
 		state_ = State.retiring;
 		retirement_ = cause;
 		if (cause == Retirement.kill)
@@ -479,9 +481,8 @@ class AppServerProcess
 
 	private void failStartup(Exception error)
 	{
-		if (dead)
-			return;
-		recordStartupReplyFailure(error);
+		if (!dead)
+			recordStartupReplyFailure(error);
 	}
 
 	private void recordStartupReplyFailure(Exception error)
@@ -505,11 +506,15 @@ class AppServerProcess
 
 	private void fanout(int status)
 	{
+		auto failure = readinessError_ is null ? new Exception("Codex app-server exited") : readinessError_;
+		if (!readiness_.isOpen && (retirement_ == Retirement.transport || readinessError_ !is null))
+			warningf("Codex app-server startup failed (pid %s, state %s): %s: %s",
+				pid, stateBeforeRetirement_, typeid(failure).name, failure.msg);
 		state_ = State.dead;
 		releaseStartupGateOnce();
 		void closeReadiness()
 		{
-			readiness_.close(readinessError_ is null ? new Exception("Codex app-server exited") : readinessError_);
+			readiness_.close(failure);
 		}
 		if (!killed)
 			closeReadiness();

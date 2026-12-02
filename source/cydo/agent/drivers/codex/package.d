@@ -6368,6 +6368,36 @@ unittest
 	}
 }
 
+@("Codex logs a spawn failure before a PID is available")
+unittest
+{
+	import std.algorithm : filter, startsWith;
+	import std.array : array;
+	import std.format : format;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
+	import cydo.agent.process : DiagnosticTestLogger;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto previousLog = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLog;
+	auto log = new DiagnosticTestLogger(LogLevel.warning);
+	stdThreadLocalLog = log;
+
+	auto failure = new Exception("spawn probe");
+	AppServerProcess.spawnForTest = (string[]) { throw failure; };
+	scope (exit) AppServerProcess.spawnForTest = null;
+
+	auto server = new AppServerProcess(SandboxInitLaunch([], ["codex", "app-server"]));
+	server.startProcess(null);
+
+	assert(server.startupError is failure);
+	assert(log.messages.length == 0);
+	drainNextTicksAndDueTimers();
+	auto warnings = log.messages.filter!(msg => msg.startsWith("Codex app-server startup failed")).array;
+	assert(warnings == ["Codex app-server startup failed (pid 0, state starting): object.Exception: spawn probe"],
+		format("%s", log.messages));
+}
+
 // A synchronous spawn failure must leave the same pool key available for retry.
 unittest
 {
@@ -6566,9 +6596,18 @@ unittest
 // An initialize error settles every startup waiter with the server diagnostic.
 unittest
 {
-	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode;
+	import std.algorithm : filter, startsWith;
+	import std.array : array;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcException;
+	import cydo.agent.process : DiagnosticTestLogger;
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	auto previousLog = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLog;
+	auto log = new DiagnosticTestLogger(LogLevel.warning);
+	stdThreadLocalLog = log;
 
 	auto connection = new TestCodexConnection;
 	auto server = makeTestAppServerProcess(connection, true);
@@ -6607,6 +6646,9 @@ unittest
 	assert(queued.rejectedCount == 0 && queued.acceptedCount == 0);
 	server.confirmedExit(0);
 	drainNextTicksAndDueTimers();
+	auto warnings = log.messages.filter!(msg => msg.startsWith("Codex app-server startup failed")).array;
+	assert(warnings == ["Codex app-server startup failed (pid 0, state initializing): "
+		~ typeid(JsonRpcException).name ~ ": " ~ diagnostic]);
 	assert(historyFailure == diagnostic, "history must receive the initialize error");
 	assert(routeFailure == diagnostic);
 	assert(queued.rejectedCount == 1 && queued.rejectionMessage == diagnostic);
@@ -6953,7 +6995,12 @@ unittest
 // until the server has begun retiring.
 unittest
 {
-	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode;
+	import std.algorithm : filter, startsWith;
+	import std.array : array;
+	import std.format : format;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcException;
+	import cydo.agent.process : DiagnosticTestLogger;
 	import cydo.agent.drivers.codex.app_server : CodexSessionRouteTarget;
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
@@ -6963,6 +7010,10 @@ unittest
 
 	foreach (method; ["initialize", "account/login/start"])
 	{
+		auto previousLog = stdThreadLocalLog;
+		scope (exit) stdThreadLocalLog = previousLog;
+		auto log = new DiagnosticTestLogger(LogLevel.warning);
+		stdThreadLocalLog = log;
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection, true);
 		auto request = connection.takeRequest("initialize");
@@ -6997,6 +7048,10 @@ unittest
 		assert(server.state == AppServerProcess.State.dead && connection.sentMessages.length == 0);
 		assert(errors == [diagnostic], toJson(errors));
 		assert(exits == [42]);
+		auto state = method == "initialize" ? "initializing" : "authenticating";
+		auto warnings = log.messages.filter!(msg => msg.startsWith("Codex app-server startup failed")).array;
+		assert(warnings == [format("Codex app-server startup failed (pid 0, state %s): %s: %s",
+			state, typeid(JsonRpcException).name, diagnostic)], toJson(warnings));
 	}
 }
 

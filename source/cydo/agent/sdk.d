@@ -240,6 +240,7 @@ class SdkProcess
 	private bool exitQueued_;
 	private ReadinessQueue readiness_;
 	private Exception startupError_;
+	private State stateBeforeRetirement_;
 
 	version (unittest) private bool exitOnRetireForTest;
 
@@ -367,6 +368,7 @@ class SdkProcess
 	{
 		if (dead)
 			return false;
+		stateBeforeRetirement_ = state_;
 		state_ = State.retiring;
 		retirement_ = cause;
 		foreach (session; sessions.values)
@@ -412,8 +414,14 @@ class SdkProcess
 
 	private void fanout(int status)
 	{
+		import std.logger : warningf;
+
+		auto failure = startupError_ is null ? new Exception("Copilot SDK exited") : startupError_;
+		if (!readiness_.isOpen && (retirement_ == Retirement.transport || startupError_ !is null))
+			warningf("Copilot SDK startup failed (pid %s, state %s): %s: %s",
+				process is null ? 0 : process.registeredPid, stateBeforeRetirement_, typeid(failure).name, failure.msg);
 		state_ = State.dead;
-		readiness_.close(startupError_ is null ? new Exception("Copilot SDK exited") : startupError_);
+		readiness_.close(failure);
 		foreach (session; sessions.values)
 			session.handleServerExit(status, startupError_);
 	}
@@ -519,9 +527,8 @@ class SdkProcess
 
 	private void failStartup(Exception error)
 	{
-		if (dead)
-			return;
-		recordStartupReplyFailure(error);
+		if (!dead)
+			recordStartupReplyFailure(error);
 	}
 
 	private void recordStartupReplyFailure(Exception error)
@@ -561,7 +568,11 @@ version (unittest) private final class TestSdkExitHandler : SdkSessionHandler
 
 unittest
 {
-	import cydo.agent.process : rpcChildSurvivalProbe;
+	import cydo.agent.process : DiagnosticTestLogger, rpcChildSurvivalProbe;
+	import std.algorithm : filter;
+	import std.array : array;
+	import std.format : format;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
 	import std.conv : to;
 	import std.file : exists, remove, tempDir;
 	import std.path : buildPath;
@@ -570,6 +581,10 @@ unittest
 
 	foreach (unsupportedVersion; [false, true])
 	{
+		auto previousLog = stdThreadLocalLog;
+		scope (exit) stdThreadLocalLog = previousLog;
+		auto log = new DiagnosticTestLogger(LogLevel.warning);
+		stdThreadLocalLog = log;
 		auto scratch = TestDir("sdk");
 		auto marker = buildPath(scratch.path, "marker");
 		auto action = unsupportedVersion ? q"SH
@@ -587,8 +602,14 @@ SH" : "exec 1>&-\n";
 
 		assert(route.exits.length == 0);
 		assert(errors.length == 1 && route.startupErrors == errors);
+		auto warnings = log.messages.filter!(msg => msg.startsWith("Copilot SDK startup failed")).array;
+		assert(warnings.length == 1, format("%s", log.messages));
 		if (unsupportedVersion)
+		{
 			assert(errors[0] == "Copilot SDK protocol version is unsupported");
+			assert(warnings[0] == format("Copilot SDK startup failed (pid %s, state initializing): object.Exception: %s",
+				server.process.registeredPid, errors[0]), warnings[0]);
+		}
 		else
 			assert(errors[0].startsWith("JSON-RPC connection closed: "));
 		assert(exists(marker), "the SDK child did not survive retirement");

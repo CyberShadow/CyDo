@@ -4727,11 +4727,19 @@ unittest
 
 unittest
 {
+	import std.algorithm : filter, startsWith;
+	import std.array : array;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
+	import cydo.agent.process : DiagnosticTestLogger;
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 
 	foreach (ending; ["pending ping", "answered ping", "ping error",
 		"ping error before EOF", "unsupported version before EOF"])
 	{
+		auto previousLog = stdThreadLocalLog;
+		scope (exit) stdThreadLocalLog = previousLog;
+		auto log = new DiagnosticTestLogger(LogLevel.warning);
+		stdThreadLocalLog = log;
 		auto connection = new TestCopilotConnection;
 		auto agent = new CopilotAgent;
 		auto sdk = agent.sharedSdkServer_ = makeTestSdkProcess(connection, true, false);
@@ -4775,6 +4783,9 @@ unittest
 		assert(sdk.state == SdkProcess.State.dead && connection.sentMessages.length == 0);
 		assert(failures == [diagnostic], toJson(failures));
 		assert(exits == [42] && session.startupFailure == diagnostic);
+		auto warnings = log.messages.filter!(msg => msg.startsWith("Copilot SDK startup failed")).array;
+		assert(warnings == ["Copilot SDK startup failed (pid 0, state initializing): object.Exception: "
+			~ diagnostic], toJson(warnings));
 	}
 }
 

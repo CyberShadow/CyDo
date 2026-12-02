@@ -1230,8 +1230,7 @@ class App
 		import std.algorithm : map;
 		import std.array : join;
 		auto now = MonoTime.currTime;
-		return live.map!(entry => format("%s (pid %s, age %s)",
-			entry.label, entry.pid, now - entry.spawnedAt)).join(", ");
+		return live.map!(entry => entry.describe(now)).join(", ");
 	}
 
 	private void finishShutdown()
@@ -6353,12 +6352,24 @@ unittest
 {
 	import ae.sys.timing : setTimeout;
 	import core.sys.posix.signal : SIGKILL;
-	import cydo.agent.process : AgentProcess;
+	import core.sys.posix.unistd : getpid;
+	import std.algorithm : filter, startsWith;
+	import std.string : indexOf;
+	import std.array : array;
+	import std.format : format;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
+	import cydo.agent.process : AgentProcess, DiagnosticTestLogger;
 
 	withShutdownTestApp((App app) {
+		auto previousLog = stdThreadLocalLog;
+		scope (exit) stdThreadLocalLog = previousLog;
+		auto log = new DiagnosticTestLogger(LogLevel.info);
+		stdThreadLocalLog = log;
+
 		auto mcp = cast(ShutdownTestMcpServer) app.transport.mcpServer;
 		auto child = new AgentProcess(["sh", "-c",
 			`trap "" TERM; echo ready; exec sleep 600 </dev/null`]);
+		auto pid = child.processId.processID;
 		auto watchdog = setTimeout({
 			child.kill();
 			assert(false, "forced shutdown did not kill the child");
@@ -6380,6 +6391,22 @@ unittest
 		socketManager.loop();
 		assert(statuses == [-SIGKILL] && mcp.closes == 1);
 		assert(app.shutdownLogTimer is null || !app.shutdownLogTimer.isWaiting);
+
+		enum waiting = "waiting for 1 agent processes: ";
+		enum forcing = "forcing shutdown with SIGKILL for 1 agent processes: ";
+		auto lines = log.messages.filter!(msg => msg.startsWith("waiting for ", "forcing shutdown ", "signal ")).array;
+		assert(lines.length == 3, format("%s", lines));
+		assert(lines[0].startsWith(waiting ~ format("sh (pid %s, age ", pid)), lines[0]);
+		assert(lines[1].startsWith(forcing ~ format("sh (pid %s, age ", pid)), lines[1]);
+		enum snapshot = "reaped no, exec status settled, stdout EOF no, stderr EOF no, input closed no, os state ";
+		auto parentAndGroup = format(" ppid %s pgrp %s)", getpid(), pid);
+		foreach (line; lines[0 .. 2])
+		{
+			auto state = line.indexOf(snapshot);
+			assert(state >= 0, line);
+			assert(line[state + snapshot.length + 1 .. $].startsWith(parentAndGroup), line);
+		}
+		assert(lines[2] == format("signal SIGKILL to sh pid %s", pid), lines[2]);
 	});
 }
 
