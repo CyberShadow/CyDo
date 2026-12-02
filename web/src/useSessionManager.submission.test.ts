@@ -357,9 +357,19 @@ async function renderManager(): Promise<TaskManager> {
   return manager!;
 }
 
-function commitRouteWithoutPassiveEffects(): TaskManager {
-  render(h(ManagerProbe, {}), root);
-  return manager!;
+function commitRouteBeforePassiveEffects(
+  beforeEffects: (committed: TaskManager) => void,
+): Promise<void> {
+  return act(() => {
+    render(h(ManagerProbe, {}), root);
+    beforeEffects(manager!);
+  });
+}
+
+function waitForManagerCall(assertCall: () => void): Promise<void> {
+  // These calls are made by handlers and their timers, so polling does not
+  // depend on a render or passive effect flushing during the wait.
+  return act(() => waitFor(assertCall));
 }
 
 async function flushAnimationFrames(): Promise<void> {
@@ -544,7 +554,7 @@ async function prepareEditableDraft(): Promise<DraftViewSnapshot> {
   await act(() => {
     draftView.onTextChange("draft to delete");
   });
-  await waitFor(() => {
+  await waitForManagerCall(() => {
     expect(testState.connection!.createTask).toHaveBeenCalledWith(
       "source",
       "/source-project",
@@ -589,7 +599,7 @@ async function prepareCreatingDraft(): Promise<string> {
   await act(() => {
     draftView.onTextChange("editing create before acknowledgement");
   });
-  await waitFor(() => {
+  await waitForManagerCall(() => {
     expect(testState.connection!.createTask).toHaveBeenCalledWith(
       "source",
       "/source-project",
@@ -944,7 +954,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       initial.onTextChange("a");
     });
-    await waitFor(() => {
+    await waitForManagerCall(() => {
       expect(testState.connection!.createTask).toHaveBeenCalled();
     });
     await act(() => {
@@ -1576,15 +1586,16 @@ describe("submission acknowledgement routing", () => {
     await prepareSubmittingDraft();
     testState.route.workspace = "other";
     testState.route.project = "other-project";
-    expect(commitRouteWithoutPassiveEffects().activeWorkspace).toBe("other");
-    testState.navigate.mockClear();
+    await commitRouteBeforePassiveEffects((committed) => {
+      expect(committed.activeWorkspace).toBe("other");
+      testState.navigate.mockClear();
 
-    // The route render has committed, but its route attachment effect is
-    // deliberately still pending when the held acknowledgement arrives.
-    acknowledgeSubmission(63);
+      // The route render has committed, but its route attachment effect is
+      // deliberately still pending when the held acknowledgement arrives.
+      acknowledgeSubmission(63);
 
-    expect(testState.navigate).not.toHaveBeenCalled();
-    await act(() => {});
+      expect(testState.navigate).not.toHaveBeenCalled();
+    });
     expect(testState.navigate).not.toHaveBeenCalled();
   });
 
@@ -1592,21 +1603,22 @@ describe("submission acknowledgement routing", () => {
     await prepareCreatingDraft();
     testState.route.workspace = "other";
     testState.route.project = "other-project";
-    expect(commitRouteWithoutPassiveEffects().activeWorkspace).toBe("other");
-    testState.navigate.mockClear();
+    await commitRouteBeforePassiveEffects((committed) => {
+      expect(committed.activeWorkspace).toBe("other");
+      testState.navigate.mockClear();
 
-    // This acknowledgement promotes the editor synchronously, before the route
-    // attachment effect for the other project has had a chance to run.
-    testState.connection!.onControlMessage?.({
-      type: "task_created",
-      tid: 64,
-      workspace: "source",
-      project_path: "/source-project",
-      correlation_id: "submission-uuid",
-    } satisfies ControlMessage);
+      // This acknowledgement promotes the editor synchronously, before the route
+      // attachment effect for the other project has had a chance to run.
+      testState.connection!.onControlMessage?.({
+        type: "task_created",
+        tid: 64,
+        workspace: "source",
+        project_path: "/source-project",
+        correlation_id: "submission-uuid",
+      } satisfies ControlMessage);
 
-    expect(testState.navigate).not.toHaveBeenCalled();
-    await act(() => {});
+      expect(testState.navigate).not.toHaveBeenCalled();
+    });
     expect(testState.navigate).not.toHaveBeenCalled();
   });
 
@@ -1632,25 +1644,33 @@ describe("submission acknowledgement routing", () => {
       true,
     );
 
-    testState.route.tid = "65";
-    const promoted = commitRouteWithoutPassiveEffects().draftView;
-    if (!promoted || promoted.kind !== "resolved") {
-      throw new Error("Owned numeric draft view did not resolve synchronously");
-    }
-    expect(promoted).toMatchObject({
-      viewKey: "composition:submission-uuid",
-      remoteTid: 65,
-      lifecycle: "present",
-      composerResetToken,
+    await act(() => {
+      testState.route.tid = "65";
+      render(h(ManagerProbe, {}), root);
+      const promoted = manager!.draftView;
+      if (!promoted || promoted.kind !== "resolved") {
+        throw new Error(
+          "Owned numeric draft view did not resolve synchronously",
+        );
+      }
+      expect(promoted).toMatchObject({
+        viewKey: "composition:submission-uuid",
+        remoteTid: 65,
+        lifecycle: "present",
+        composerResetToken,
+      });
+
+      // Leave the numeric route before an act boundary can flush its effects.
+      testState.route.tid = null;
+      render(h(ManagerProbe, {}), root);
     });
-    testState.route.tid = null;
-    const successor = (await renderManager()).draftView;
+    const successor = manager!.draftView;
     expect(successor).toMatchObject({
       text: "",
       remoteTid: null,
       disabled: false,
     });
-    expect(successor?.viewKey).not.toBe(promoted.viewKey);
+    expect(successor?.viewKey).not.toBe("composition:submission-uuid");
   });
 
   it("returns an attached deleted draft to its project root", async () => {
@@ -1697,7 +1717,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       successor.onTextChange("replacement B");
     });
-    await waitFor(() => {
+    await waitForManagerCall(() => {
       expect(testState.connection!.createTask).toHaveBeenCalledTimes(2);
     });
     expect(testState.connection!.deleteTask.mock.calls).toEqual([[71]]);
@@ -1746,18 +1766,19 @@ describe("submission acknowledgement routing", () => {
     testState.route.workspace = "other";
     testState.route.project = "other-project";
     testState.route.tid = null;
-    expect(commitRouteWithoutPassiveEffects().activeWorkspace).toBe("other");
-    testState.navigate.mockClear();
+    await commitRouteBeforePassiveEffects((committed) => {
+      expect(committed.activeWorkspace).toBe("other");
+      testState.navigate.mockClear();
 
-    // As above, the route render is committed but the old attachment has not
-    // yet been replaced by the passive route effect.
-    testState.connection!.onControlMessage?.({
-      type: "task_deleted",
-      tid: 71,
-    } satisfies ControlMessage);
+      // As above, the route render is committed but the old attachment has not
+      // yet been replaced by the passive route effect.
+      testState.connection!.onControlMessage?.({
+        type: "task_deleted",
+        tid: 71,
+      } satisfies ControlMessage);
 
-    expect(testState.navigate).not.toHaveBeenCalled();
-    await act(() => {});
+      expect(testState.navigate).not.toHaveBeenCalled();
+    });
     expect(testState.navigate).not.toHaveBeenCalled();
   });
 
@@ -2212,22 +2233,24 @@ describe("submission acknowledgement routing", () => {
 
   it("keeps the navigated route when the previous route renders again before the router commits", async () => {
     const correlation = await prepareCreatingDraft();
-    acknowledgeRouteProbe(correlation);
-    expect(testState.navigate).toHaveBeenCalledExactlyOnceWith(
-      "/source/project/task/95",
-      true,
-    );
+    await act(() => {
+      acknowledgeRouteProbe(correlation);
+      expect(testState.navigate).toHaveBeenCalledExactlyOnceWith(
+        "/source/project/task/95",
+        true,
+      );
 
-    // Model a previous-route render while the router's update is pending.
-    commitRouteWithoutPassiveEffects();
-    testState.connection!.onControlMessage?.({
-      type: "task_deleted",
-      tid: 95,
+      // Model a previous-route render while the router's update is pending.
+      render(h(ManagerProbe, {}), root);
+      testState.connection!.onControlMessage?.({
+        type: "task_deleted",
+        tid: 95,
+      });
+      expect(testState.navigate.mock.calls).toEqual([
+        ["/source/project/task/95", true],
+        ["/source/project", true],
+      ]);
     });
-    expect(testState.navigate.mock.calls).toEqual([
-      ["/source/project/task/95", true],
-      ["/source/project", true],
-    ]);
   });
 
   it.each([false, true])(
@@ -2590,7 +2613,7 @@ describe("submission acknowledgement routing", () => {
       editorId: "task:91",
       text: "local A",
     });
-    await waitFor(() => {
+    await waitForManagerCall(() => {
       expect(connection.saveDraft.mock.calls).toEqual([
         [91, "local A", "controlled-edit", fieldWriteId()],
         [92, "local B", "controlled-edit", fieldWriteId()],
@@ -2780,7 +2803,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.(projectTaskTypes("project-entry", "blank"));
     });
-    await waitFor(() => {
+    await waitForManagerCall(() => {
       expect(connection.createTask).toHaveBeenCalledTimes(1);
     });
 
@@ -2826,21 +2849,22 @@ describe("submission acknowledgement routing", () => {
       waitingForMetadata.onTextChange(text);
     });
 
-    connection.onControlMessage?.(projectTaskTypes("project-entry", "blank"));
-    const resolved = commitRouteWithoutPassiveEffects().draftView;
-    if (!resolved || resolved.kind !== "resolved") {
-      throw new Error("Canonical project draft did not resolve metadata");
-    }
-    expect(connection.createTask).not.toHaveBeenCalled();
-    expect(resolved).toMatchObject({
-      text,
-      entryPoint: "project-entry",
-      agent: "agent",
-      disabled: false,
-      metadataReady: true,
-    });
-
     await act(() => {
+      connection.onControlMessage?.(projectTaskTypes("project-entry", "blank"));
+      render(h(ManagerProbe, {}), root);
+      const resolved = manager!.draftView;
+      if (!resolved || resolved.kind !== "resolved") {
+        throw new Error("Canonical project draft did not resolve metadata");
+      }
+      expect(connection.createTask).not.toHaveBeenCalled();
+      expect(resolved).toMatchObject({
+        text,
+        entryPoint: "project-entry",
+        agent: "agent",
+        disabled: false,
+        metadataReady: true,
+      });
+
       resolved.onSubmit(text, []);
     });
     expect(connection.createTask).toHaveBeenCalledTimes(1);
@@ -3326,11 +3350,9 @@ describe("submission acknowledgement routing", () => {
       disabled: false,
       metadataReady: false,
     });
-    await waitFor(() => {
-      expect(testState.connection!.requestTaskTypes).toHaveBeenCalledWith(
-        "/source-project",
-      );
-    });
+    expect(testState.connection!.requestTaskTypes).toHaveBeenCalledWith(
+      "/source-project",
+    );
 
     await act(() => {
       testState.connection!.onControlMessage?.({
@@ -3386,7 +3408,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       draftView.onTextChange("project-only bootstrap");
     });
-    await waitFor(() => {
+    await waitForManagerCall(() => {
       expect(testState.connection!.createTask).toHaveBeenCalledWith(
         "source",
         "/source-project",
@@ -3649,11 +3671,13 @@ describe("submission acknowledgement routing", () => {
     await renderManager();
     const connection = testState.connection!;
 
-    emitGlobalDefaultProjectBootstrap("entry-a", "type-a", "agent-a");
-    expect(commitRouteWithoutPassiveEffects().activeWorkspace).toBe("source");
+    await act(() => {
+      emitGlobalDefaultProjectBootstrap("entry-a", "type-a", "agent-a");
+      render(h(ManagerProbe, {}), root);
+      expect(manager!.activeWorkspace).toBe("source");
 
-    connection.onStatusChange?.("disconnected");
-    await act(() => {});
+      connection.onStatusChange?.("disconnected");
+    });
 
     await act(() => {
       connection.onStatusChange?.("connected");
@@ -4618,7 +4642,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       initial.onTextChange("transient A");
     });
-    await waitFor(() => {
+    await waitForManagerCall(() => {
       expect(testState.connection!.createTask).toHaveBeenCalledWith(
         "source",
         "/source-project",
@@ -6337,30 +6361,32 @@ describe("submission acknowledgement routing", () => {
     const task = manager!.getByTid(903);
     if (!task) throw new Error("Ordinary task did not materialize");
     testState.outbox.all.mockClear();
-    connection.onControlMessage?.({
-      type: "tasks_list",
-      complete: true,
-      tasks: [activeSnapshot(903)],
-    } satisfies ControlMessage);
-    expect(commitRouteWithoutPassiveEffects().getByTid(903)).toBeDefined();
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "tasks_list",
+        complete: true,
+        tasks: [activeSnapshot(903)],
+      } satisfies ControlMessage);
+      render(h(ManagerProbe, {}), root);
+      expect(manager!.getByTid(903)).toBeDefined();
 
-    testState.uuid = "ordinary-open-epoch-nonce";
-    manager!.send(task.uuid, "send before the first replay");
-    expect(connection.sendMessage).toHaveBeenCalledTimes(1);
-    expect(connection.sendMessage).toHaveBeenCalledWith(
-      903,
-      [{ type: "text", text: "send before the first replay" }],
-      "ordinary-open-epoch-nonce",
-    );
-    expect(testState.outboxEntries).toEqual([
-      expect.objectContaining({
-        tid: 903,
-        nonce: "ordinary-open-epoch-nonce",
-        content: [{ type: "text", text: "send before the first replay" }],
-      }),
-    ]);
-
-    await renderManager();
+      testState.uuid = "ordinary-open-epoch-nonce";
+      manager!.send(task.uuid, "send before the first replay");
+      expect(connection.sendMessage).toHaveBeenCalledTimes(1);
+      expect(connection.sendMessage).toHaveBeenCalledWith(
+        903,
+        [{ type: "text", text: "send before the first replay" }],
+        "ordinary-open-epoch-nonce",
+      );
+      expect(testState.outboxEntries).toEqual([
+        expect.objectContaining({
+          tid: 903,
+          nonce: "ordinary-open-epoch-nonce",
+          content: [{ type: "text", text: "send before the first replay" }],
+        }),
+      ]);
+      render(h(ManagerProbe, {}), root);
+    });
 
     expect(testState.outbox.all).toHaveBeenCalledTimes(1);
     expect(connection.sendMessage).toHaveBeenCalledTimes(1);
@@ -6409,17 +6435,19 @@ describe("submission acknowledgement routing", () => {
       }),
     ]);
 
-    connection.onStatusChange?.("connected");
-    connection.onControlMessage?.(serverStatus());
-    connection.onControlMessage?.(workspaceCatalog());
-    connection.onControlMessage?.({
-      type: "tasks_list",
-      complete: true,
-      tasks: [activeSnapshot(904)],
-    } satisfies ControlMessage);
-    expect(commitRouteWithoutPassiveEffects().getByTid(904)).toBeDefined();
-
-    await renderManager();
+    await act(() => {
+      connection.onStatusChange?.("connected");
+      connection.onControlMessage?.(serverStatus());
+      connection.onControlMessage?.(workspaceCatalog());
+      connection.onControlMessage?.({
+        type: "tasks_list",
+        complete: true,
+        tasks: [activeSnapshot(904)],
+      } satisfies ControlMessage);
+      render(h(ManagerProbe, {}), root);
+      expect(manager!.getByTid(904)).toBeDefined();
+      render(h(ManagerProbe, {}), root);
+    });
 
     expect(testState.outbox.all).toHaveBeenCalledTimes(1);
     expect(connection.sendMessage).toHaveBeenCalledTimes(1);
@@ -6436,12 +6464,15 @@ describe("submission acknowledgement routing", () => {
       }),
     ]);
 
-    connection.onControlMessage?.({
-      type: "task_updated",
-      task: activeSnapshot(904),
-    } satisfies ControlMessage);
-    expect(commitRouteWithoutPassiveEffects().getByTid(904)).toBeDefined();
-    await renderManager();
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: activeSnapshot(904),
+      } satisfies ControlMessage);
+      render(h(ManagerProbe, {}), root);
+      expect(manager!.getByTid(904)).toBeDefined();
+      render(h(ManagerProbe, {}), root);
+    });
 
     expect(testState.outbox.all).toHaveBeenCalledTimes(1);
     expect(connection.sendMessage).toHaveBeenCalledTimes(1);
@@ -6798,15 +6829,17 @@ describe("submission acknowledgement routing", () => {
         createdAt: 0,
       },
     ];
-    connection.onControlMessage?.({
-      type: "tasks_list",
-      complete: true,
-      tasks: [activeSnapshot(903)],
-    } satisfies ControlMessage);
-    expect(commitRouteWithoutPassiveEffects().getByTid(903)).toBeDefined();
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "tasks_list",
+        complete: true,
+        tasks: [activeSnapshot(903)],
+      } satisfies ControlMessage);
+      render(h(ManagerProbe, {}), root);
+      expect(manager!.getByTid(903)).toBeDefined();
 
-    connection.onStatusChange?.("disconnected");
-    await act(() => {});
+      connection.onStatusChange?.("disconnected");
+    });
 
     expect(testState.outbox.remove).not.toHaveBeenCalled();
     expect(testState.outboxEntries).toEqual([
@@ -7235,34 +7268,38 @@ describe("submission acknowledgement routing", () => {
     const { connection, task } = await seedOrdinaryTask();
     manager!.ordinaryDraftStore.ensure(task.uuid, "local A");
 
-    testState.uuid = "replacement-uuid";
-    connection.onControlMessage?.({
-      type: "task_created",
-      tid: 42,
-      workspace: "source",
-      project_path: "/source-project",
-      correlation_id: "unowned-replacement",
-    } satisfies ControlMessage);
-    const replacement = manager!.getByTid(42);
-    if (!replacement) throw new Error("Expected replacement task");
-    expect(manager!.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
+    await act(() => {
+      testState.uuid = "replacement-uuid";
+      connection.onControlMessage?.({
+        type: "task_created",
+        tid: 42,
+        workspace: "source",
+        project_path: "/source-project",
+        correlation_id: "unowned-replacement",
+      } satisfies ControlMessage);
+      const replacement = manager!.getByTid(42);
+      if (!replacement) throw new Error("Expected replacement task");
+      expect(manager!.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
 
-    manager!.ordinaryDraftStore.ensure(replacement.uuid, "local B");
-    connection.onControlMessage?.({
-      type: "task_deleted",
-      tid: 42,
-    } satisfies ControlMessage);
-    expect(manager!.ordinaryDraftStore.read(replacement.uuid)).toBeUndefined();
+      manager!.ordinaryDraftStore.ensure(replacement.uuid, "local B");
+      connection.onControlMessage?.({
+        type: "task_deleted",
+        tid: 42,
+      } satisfies ControlMessage);
+      expect(
+        manager!.ordinaryDraftStore.read(replacement.uuid),
+      ).toBeUndefined();
 
-    connection.onControlMessage?.({
-      type: "task_updated",
-      task: { ...activeSnapshot(43), isProcessing: false },
-    } satisfies ControlMessage);
-    const fresh = manager!.getByTid(43);
-    if (!fresh) throw new Error("Expected fresh ordinary task");
-    manager!.ordinaryDraftStore.ensure(fresh.uuid, "local C");
-    connection.onStatusChange?.("disconnected");
-    expect(manager!.ordinaryDraftStore.read(fresh.uuid)).toBeUndefined();
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: { ...activeSnapshot(43), isProcessing: false },
+      } satisfies ControlMessage);
+      const fresh = manager!.getByTid(43);
+      if (!fresh) throw new Error("Expected fresh ordinary task");
+      manager!.ordinaryDraftStore.ensure(fresh.uuid, "local C");
+      connection.onStatusChange?.("disconnected");
+      expect(manager!.ordinaryDraftStore.read(fresh.uuid)).toBeUndefined();
+    });
   });
 
   it("retires an ordinary scalar when controlled ownership takes its task", async () => {
@@ -7364,7 +7401,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       successor.onTextChange("discard while creating");
     });
-    await waitFor(() => {
+    await waitForManagerCall(() => {
       expect(testState.connection!.createTask).toHaveBeenCalledTimes(1);
     });
     const second = seedEditorImage(successor.editorId);
@@ -8248,7 +8285,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       b.onTextChange("B survives");
     });
-    await waitFor(() => {
+    await waitForManagerCall(() => {
       expect(connection.createTask).toHaveBeenCalledTimes(2);
     });
 
