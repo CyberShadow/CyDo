@@ -1,17 +1,15 @@
 // @vitest-environment jsdom
-import { beforeAll, it, vi } from "vitest";
+import { it, vi } from "vitest";
+import { warmHighlighting } from "../test-support/highlightWarmup";
 import { joinedRows } from "../test-support/preactAct";
-import {
-  initFailure,
-  warmHighlighter,
-} from "./ToolCall.shellSourceTree.fixture";
+import { initFailure } from "./ToolCall.shellSourceTree.fixture";
 
 vi.mock("../lib/shellSemantic", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/shellSemantic")>()),
   useShellSemantic: () => null,
 }));
 
-beforeAll(warmHighlighter("bash"));
+warmHighlighting("bash");
 const run = joinedRows();
 
 it("keeps highlighted raw input after 'bytes' parser initialization failure", (context) =>

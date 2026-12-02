@@ -14,6 +14,7 @@ import * as parser from "../lib/shellParser";
 import * as semanticApi from "../lib/shellSemantic";
 import type { SourceNode } from "../lib/sourceTree";
 import { buildSourceRenderPieces } from "../lib/sourceTreeRenderPlan";
+import { warmHighlighting } from "../test-support/highlightWarmup";
 import { actStep, joinedRows } from "../test-support/preactAct";
 import { useSourceTree } from "../useSourceTree";
 import styles from "../styles.css?raw";
@@ -34,11 +35,18 @@ import {
   pythonPrefix,
   pythonSuffix,
   toolInput,
-  warmHighlighter,
 } from "./ToolCall.shellSourceTree.fixture";
 
 beforeAll(configureInstalledBytesParser);
-beforeAll(warmHighlighter("bash", "python"));
+warmHighlighting(
+  "bash",
+  "python",
+  "markdown",
+  "xml",
+  "javascript",
+  "json",
+  "text",
+);
 const run = joinedRows();
 
 function characterColors(node: Node, color = ""): string[] {

@@ -4,9 +4,16 @@ import { afterEach, expect, vi, type TestContext } from "vitest";
 import { hangTimeout } from "./hangTimeout";
 
 // Own each jsdom root here or unmount it through act in a try/finally.
-// While a root is mounted, await through act or an act-based helper. Trigger
-// updates inside act, and keep dependent waits in one actPoll call.
-// Assert before passive effects inside the same act callback as the update.
+// preactEffectGuard.ts requires passive effects to be scheduled inside act.
+// An async continuation can commit in the gap between act scopes, even if
+// the preceding scope flushed the effect that started it.
+// Hold external completions and release them inside act, or poll for the
+// final state (or await the actual operation inside act) before continuing.
+// Assert before effects in the same synchronous act callback as the trigger.
+// For invisible highlighting, warm and seal grammars with warmHighlighting,
+// then use stepAfterReady to join cached tokenization in one extra act step.
+// A render and a wait for work started by its effect cannot share an async
+// act scope because act flushes those effects after the callback settles.
 // joinedRows waits for the test body to settle before cleanup. Keep global
 // cleanup out of the body and use row.poll or row.signal for abortable waits.
 
@@ -56,6 +63,19 @@ export interface PollStage {
   description: string;
   ready(): boolean;
   steps?: number;
+}
+
+// Join effects started by the commit that made the stage ready.
+export function stepAfterReady(stage: PollStage): PollStage {
+  let committed = false;
+  return {
+    ...stage,
+    ready() {
+      if (committed) return stage.ready();
+      committed = stage.ready();
+      return false;
+    },
+  };
 }
 
 export function actPoll(...stages: [PollStage, ...PollStage[]]): Promise<void> {

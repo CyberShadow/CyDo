@@ -2,7 +2,6 @@ import { h, render } from "preact";
 import { act } from "preact/test-utils";
 import { expect, vi } from "vitest";
 import * as treeSitter from "web-tree-sitter";
-import { tokenize } from "../highlight";
 import * as parser from "../lib/shellParser";
 import * as semanticApi from "../lib/shellSemantic";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
@@ -137,16 +136,6 @@ export function expectHighlightedPre(
     .filter((color) => color.length > 0);
   expect(colors.length).toBeGreaterThan(1);
   return colors;
-}
-
-export function warmHighlighter(...langs: ("bash" | "python")[]) {
-  return async () => {
-    for (const lang of langs) {
-      expect(
-        await tokenize(lang === "bash" ? "true" : "print(1)", lang),
-      ).not.toBeNull();
-    }
-  };
 }
 
 export function configureInstalledBytesParser() {
