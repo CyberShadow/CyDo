@@ -64,6 +64,10 @@ test(
     await expect(expandNotes).toHaveAttribute("aria-expanded", "false");
     await expect(notesPanel).toHaveCount(0);
     const label = notesChip.getByRole("link", { name: "notes", exact: true });
+    // Suggestions resize the composer and move the bottom-anchored list.
+    await expect(
+      page.getByRole("button", { name: "run the tests", exact: true }),
+    ).toBeVisible();
     await label.scrollIntoViewIfNeeded();
     const chipBox = (await notesChip.boundingBox())!;
     const labelBox = (await label.boundingBox())!;
