@@ -1,11 +1,20 @@
 // @vitest-environment jsdom
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { actPoll, ownedRoots } from "../../test-support/preactAct";
+import "../../test-support/shikiFullTokenization";
+import { heldResponse } from "../../test-support/heldResponse";
+import {
+  actPoll,
+  actStep,
+  ownedRoots,
+  stepAfterReady,
+} from "../../test-support/preactAct";
+import { warmHighlighting } from "../../test-support/highlightWarmup";
 import { LocalFileContext } from "../LocalFileContext";
 import { LiveFilePreview } from "./LiveFilePreview";
 
 describe("LiveFilePreview", () => {
+  warmHighlighting("diff", "html", "markdown", "typescript", "xml");
   const roots = ownedRoots();
   let notifyIntersection: (entries: { isIntersecting: boolean }[]) => void;
   const observe = vi.fn();
@@ -92,10 +101,12 @@ describe("LiveFilePreview", () => {
     vi.spyOn(response, "blob").mockResolvedValue(
       new Blob([bytes], { type: "image/png" }),
     );
-    stubFetch().mockResolvedValue(response);
+    const held = heldResponse(response);
+    stubFetch().mockReturnValue(held.pending);
 
     const root = await mountPreview("/x/a.png");
     await reportIntersection();
+    await held.deliver();
     await actPoll({
       description: "inline PNG preview",
       ready: () => root.querySelector("img.tool-result-image") !== null,
@@ -107,9 +118,11 @@ describe("LiveFilePreview", () => {
 
   it("renders HTML in the trusted wrapper and toggles to highlighted source", async () => {
     const source = "<h1>Local gallery</h1>";
-    const fetchMock = stubFetch().mockResolvedValue(new Response(source));
+    const held = heldResponse(new Response(source));
+    const fetchMock = stubFetch().mockReturnValue(held.pending);
     const root = await mountPreview("/x/gallery.html");
     await reportIntersection();
+    await held.deliver();
     const previewFrame = () => root.querySelector(".live-file-frame iframe");
     await actPoll({
       description: "HTML preview wrapper",
@@ -138,15 +151,19 @@ describe("LiveFilePreview", () => {
   });
 
   it("links an inline SVG image to the trusted wrapper", async () => {
-    stubFetch().mockResolvedValue(
+    const held = heldResponse(
       new Response('<svg xmlns="http://www.w3.org/2000/svg"></svg>'),
     );
+    stubFetch().mockReturnValue(held.pending);
     const root = await mountPreview("/x/d.svg", true, true);
     await reportIntersection();
-    await actPoll({
-      description: "linked SVG preview",
-      ready: () => root.querySelector("a img") !== null,
-    });
+    await held.deliver();
+    await actPoll(
+      stepAfterReady({
+        description: "linked SVG preview",
+        ready: () => root.querySelector("a img") !== null,
+      }),
+    );
     const image = root.querySelector("a img");
     const link = image?.closest("a");
     expect(image?.getAttribute("src")).toMatch(/^data:image\/svg\+xml,/);
@@ -156,13 +173,17 @@ describe("LiveFilePreview", () => {
   });
 
   it("renders Markdown as a heading by default", async () => {
-    stubFetch().mockResolvedValue(new Response("# Preview heading"));
+    const held = heldResponse(new Response("# Preview heading"));
+    stubFetch().mockReturnValue(held.pending);
     const root = await mountPreview("/x/a.md");
     await reportIntersection();
-    await actPoll({
-      description: "rendered Markdown heading",
-      ready: () => root.querySelector("h1") !== null,
-    });
+    await held.deliver();
+    await actPoll(
+      stepAfterReady({
+        description: "rendered Markdown heading",
+        ready: () => root.querySelector("h1") !== null,
+      }),
+    );
     expect(root.querySelector("h1")?.textContent).toBe("Preview heading");
   });
 
@@ -176,13 +197,17 @@ describe("LiveFilePreview", () => {
       "+new value",
       "",
     ].join("\n");
-    stubFetch().mockResolvedValue(new Response(patch));
+    const held = heldResponse(new Response(patch));
+    stubFetch().mockReturnValue(held.pending);
     const root = await mountPreview("/x/a.diff");
     await reportIntersection();
-    await actPoll({
-      description: "structured diff rows",
-      ready: () => root.querySelector(".diff-added") !== null,
-    });
+    await held.deliver();
+    await actPoll(
+      stepAfterReady({
+        description: "structured diff rows",
+        ready: () => root.querySelector(".diff-added") !== null,
+      }),
+    );
     expect(root.querySelector(".diff-removed")?.textContent).toContain(
       "old value",
     );
@@ -193,9 +218,11 @@ describe("LiveFilePreview", () => {
 
   it("renders syntax-highlighted TypeScript source", async () => {
     const source = "const count: number = 7;";
-    stubFetch().mockResolvedValue(new Response(source));
+    const held = heldResponse(new Response(source));
+    stubFetch().mockReturnValue(held.pending);
     const root = await mountPreview("/x/a.ts");
     await reportIntersection();
+    await held.deliver();
     await actPoll({
       description: "highlighted TypeScript source",
       ready: () => root.querySelector("pre span[style*='color']") !== null,
@@ -204,9 +231,11 @@ describe("LiveFilePreview", () => {
   });
 
   it("displays the response body when the file is unavailable", async () => {
-    stubFetch().mockResolvedValue(new Response("gone", { status: 422 }));
+    const held = heldResponse(new Response("gone", { status: 422 }));
+    stubFetch().mockReturnValue(held.pending);
     const root = await mountPreview("/x/gallery.html");
     await reportIntersection();
+    await held.deliver();
     await actPoll({
       description: "unavailable response reason",
       ready: () => root.textContent.includes("Unavailable: gone"),
@@ -217,7 +246,9 @@ describe("LiveFilePreview", () => {
   it("displays an unavailable message when fetch rejects", async () => {
     stubFetch().mockRejectedValue(new Error("network offline"));
     const root = await mountPreview("/x/a.txt");
-    await reportIntersection();
+    await actStep(() => {
+      notifyIntersection([{ isIntersecting: true }]);
+    });
     await actPoll({
       description: "unavailable network error",
       ready: () => root.textContent.includes("Unavailable: network offline"),
@@ -225,7 +256,7 @@ describe("LiveFilePreview", () => {
   });
 
   it("requests the file by task ID and encoded path", async () => {
-    const fetchMock = stubFetch().mockResolvedValue(new Response("preview"));
+    const fetchMock = stubFetch().mockReturnValue(new Promise(() => {}));
     await mountPreview("/x/a & b.txt");
     await reportIntersection();
 
@@ -235,7 +266,7 @@ describe("LiveFilePreview", () => {
   });
 
   it("fetches once when the preview first enters the viewport", async () => {
-    const fetchMock = stubFetch().mockResolvedValue(new Response("preview"));
+    const fetchMock = stubFetch().mockReturnValue(new Promise(() => {}));
     const root = await mountPreview("/x/a.txt");
 
     expect(root.textContent).toContain("Loading…");
