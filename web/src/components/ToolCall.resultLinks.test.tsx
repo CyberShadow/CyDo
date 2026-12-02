@@ -8,6 +8,7 @@ import { Markdown } from "./Markdown";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import "../test-support/shikiFullTokenization";
 import { actPoll, ownedRoots } from "../test-support/preactAct";
+import { joinSourceHighlight } from "../test-support/sourceHighlight";
 import { withTaskLinks } from "../test-support/taskLinks";
 import { ThemeContext } from "../useTheme";
 import { LocalFileContext } from "./LocalFileContext";
@@ -234,6 +235,7 @@ it.each(["", "\n"])(
       copy.click();
     });
     expect(writeText).toHaveBeenCalledExactlyOnceWith(code?.textContent);
+    await joinSourceHighlight(result);
   },
 );
 
@@ -249,6 +251,7 @@ it("resolves a Markdown Read link against the read file's directory", async () =
   expect(link?.getAttribute("href")).toBe(
     "/api/live-file?tid=7&path=%2Fworkspace%2Fdocs%2Fnotes.txt",
   );
+  await joinSourceHighlight(result);
 });
 
 it("preserves hard breaks but not soft wraps in Markdown Read results", async () => {
@@ -261,6 +264,7 @@ it("preserves hard breaks but not soft wraps in Markdown Read results", async ()
   expect(soft?.textContent).toBe("Wrapped prose\ncontinues here.");
   expect(soft?.querySelector("br")).toBeNull();
   expect(hard?.querySelectorAll("br")).toHaveLength(1);
+  await joinSourceHighlight(result);
 });
 
 it("renders Write preview soft wraps without a line break", async () => {
@@ -280,6 +284,7 @@ it("renders Write preview soft wraps without a line break", async () => {
   const paragraph = root.querySelector(".write-content-markdown p");
   expect(paragraph?.textContent).toBe(content);
   expect(paragraph?.querySelector("br")).toBeNull();
+  await joinSourceHighlight(root);
 });
 
 it("renders an added Markdown patch's soft wrap without a line break", async () => {
@@ -297,6 +302,7 @@ it("renders an added Markdown patch's soft wrap without a line break", async () 
     "Wrapped prose\ncontinues here.",
   );
   expect(paragraph?.querySelector("br")).toBeNull();
+  await joinSourceHighlight(root);
 });
 
 it("preserves table, hard break and loose list source in a full Markdown Read quote", async () => {
@@ -331,6 +337,7 @@ it("preserves table, hard break and loose list source in a full Markdown Read qu
     .map((line) => `> ${line}`)
     .join("\n");
 
+  await joinSourceHighlight(read);
   const replay = roots.create();
   await act(() => {
     roots.render(
@@ -370,4 +377,5 @@ it("renders a literal footnote reference and labeled definition in Read", async 
     ["See [^note].", "[^note]: Footnote text"],
   );
   expect(rendered.querySelector("a")).toBeNull();
+  await joinSourceHighlight(result);
 });
