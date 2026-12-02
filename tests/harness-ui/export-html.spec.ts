@@ -36,16 +36,9 @@ import {
 
 test.use({ serviceWorkers: "block" });
 
-// Claude-only: exports history from a custom Claude-backed agent.
-test(
-  "export-html includes transcript for custom Claude-backed agent",
-  { tag: "@claude-only" },
-  async ({ page, agentType }) => {
-    const outputPath = "/tmp/cydo-export-custom-agent.html";
-
-    writeTestConfig(
-      "/tmp/playwright-home/.config/cydo/config.yaml",
-      `default_agent: claude
+test.describe("Custom Claude agent", () => {
+  test.use({
+    cydoConfig: `default_agent: claude
 agents:
   claude:
     driver: claude
@@ -55,41 +48,48 @@ workspaces:
   local:
     root: /tmp/cydo-test-workspace
 `,
-    );
-    await page.waitForTimeout(500);
+  });
 
-    try {
-      await enterSession(page);
-      await page.selectOption(".agent-picker", "work-claude");
-      await sendMessage(page, 'reply with "custom-export-marker-ok"');
-      await expect(
-        lastAssistantText(page, "custom-export-marker-ok"),
-      ).toBeVisible({ timeout: responseTimeout(agentType) });
+  // Claude-only: exports history from a custom Claude-backed agent.
+  test(
+    "export-html includes transcript for custom Claude-backed agent",
+    { tag: "@claude-only" },
+    async ({ page, agentType }) => {
+      const outputPath = "/tmp/cydo-export-custom-agent.html";
 
-      await killSession(page, agentType);
+      try {
+        await enterSession(page);
+        await page.selectOption(".agent-picker", "work-claude");
+        await sendMessage(page, 'reply with "custom-export-marker-ok"');
+        await expect(
+          lastAssistantText(page, "custom-export-marker-ok"),
+        ).toBeVisible({ timeout: responseTimeout(agentType) });
 
-      const tid = await page
-        .locator(".sidebar-item.active")
-        .getAttribute("data-tid");
-      expect(tid).toBeTruthy();
+        await killSession(page, agentType);
 
-      exportHtml(tid!, outputPath);
-      const fixtures = readExportCdnFixtures();
-      const routeState = await installExportCdnRoutes(page, fixtures, {
-        defaultAction: "fulfill",
-      });
-      await page.goto(`file://${outputPath}`);
-      await expect(
-        page.locator('[data-testid="assistant-text"]', {
-          hasText: "custom-export-marker-ok",
-        }),
-      ).toBeVisible();
-      expect(routeState.unexpectedHttps).toEqual([]);
-    } finally {
-      deleteExport(outputPath);
-    }
-  },
-);
+        const tid = await page
+          .locator(".sidebar-item.active")
+          .getAttribute("data-tid");
+        expect(tid).toBeTruthy();
+
+        exportHtml(tid!, outputPath);
+        const fixtures = readExportCdnFixtures();
+        const routeState = await installExportCdnRoutes(page, fixtures, {
+          defaultAction: "fulfill",
+        });
+        await page.goto(`file://${outputPath}`);
+        await expect(
+          page.locator('[data-testid="assistant-text"]', {
+            hasText: "custom-export-marker-ok",
+          }),
+        ).toBeVisible();
+        expect(routeState.unexpectedHttps).toEqual([]);
+      } finally {
+        deleteExport(outputPath);
+      }
+    },
+  );
+});
 
 // ---------------------------------------------------------------------------
 // AC23 real-Claude export-html split-profile / missing-profile regression

@@ -903,6 +903,19 @@ codexProfileTest(
     const cwd = "/tmp/cydo-test-workspace";
     const timeout = responseTimeout("codex");
 
+    const profileNames: string[] = [];
+    page.on("websocket", (socket) => {
+      if (new URL(socket.url()).pathname !== "/ws") return;
+      socket.on("framereceived", ({ payload }) => {
+        const { type, agents } = JSON.parse(payload.toString()) as {
+          type: string;
+          agents?: Array<{ name: string; display_name: string }>;
+        };
+        if (type !== "agents_list") return;
+        const profile = agents!.find((agent) => agent.name === "work-codex");
+        if (profile) profileNames.push(profile.display_name);
+      });
+    });
     const waitForSuccessfulTurns = observeSuccessfulTurns(page);
     await enterSession(page);
     const before = await snapshotTids(page);
@@ -1025,13 +1038,17 @@ codexProfileTest(
     // the child's own Resume click fail outright (its rollout genuinely
     // lives under B, not C) — this ordering is what makes the end-under-C
     // diagnostic below a meaningful, not self-defeating, check.
+    await expect.poll(() => profileNames.at(-1)).toBe("Profile B");
+    const reloadCursor = profileNames.length;
     initCodexProfileDir(profileBackend.profileC);
     writeCodexProfileConfig(
       profileBackend.configPath,
       profileBackend.profileC,
       "Profile C",
     );
-    await page.waitForTimeout(500);
+    await expect
+      .poll(() => profileNames.slice(reloadCursor))
+      .toContain("Profile C");
 
     // The parent's own pane stays mounted (display: none) in the background
     // alongside the child's — app.tsx keeps every "everLoaded" task's

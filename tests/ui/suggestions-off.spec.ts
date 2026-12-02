@@ -6,7 +6,20 @@ import {
   responseTimeout,
   assistantText,
 } from "./fixtures";
-import { writeTestConfig } from "../lib/config";
+
+test.use({
+  cydoConfig: async ({ agentType }, use) => {
+    await use(
+      `default_agent: ${agentType}
+log_level: trace
+suggestions: false
+workspaces:
+  local:
+    root: /tmp/cydo-test-workspace
+`,
+    );
+  },
+});
 
 // `suggestions: false` stops the backend from generating next-message
 // suggestions at all: the one-shot is never issued, so the suggestion bar
@@ -15,19 +28,6 @@ test("suggestions: false stops backend generation", async ({
   page,
   agentType,
 }) => {
-  writeTestConfig(
-    "/tmp/playwright-home/.config/cydo/config.yaml",
-    `default_agent: ${agentType}
-log_level: trace
-suggestions: false
-workspaces:
-  local:
-    root: /tmp/cydo-test-workspace
-`,
-  );
-  // Give the backend's inotify watcher time to reload the config.
-  await page.waitForTimeout(500);
-
   await enterSession(page);
   await sendMessage(page, 'Please reply with "one"');
   await expect(assistantText(page, "one")).toBeVisible({

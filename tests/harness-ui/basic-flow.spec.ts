@@ -7,7 +7,6 @@ import {
   assistantText,
   lastAssistantText,
 } from "./fixtures";
-import { writeTestConfig } from "../lib/config";
 
 test("tool call flow", async ({ page, agentType }) => {
   await enterSession(page);
@@ -40,44 +39,41 @@ test("tool call flow", async ({ page, agentType }) => {
   await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
 });
 
-// Codex only: selects Codex to assert its driver indicator (6e1c2aab).
-test(
-  "codex agent type indicator",
-  { tag: "@codex-only" },
-  async ({ page, agentType }) => {
-    // Configure default_agent: claude so codex is a non-default agent.
-    // Verify the chip shows the selected agent when it differs from the default.
-    writeTestConfig(
-      "/tmp/playwright-home/.config/cydo/config.yaml",
-      `default_agent: claude
+test.describe("Non-default Codex agent", () => {
+  test.use({
+    cydoConfig: `default_agent: claude
 log_level: trace
 workspaces:
   local:
     root: /tmp/cydo-test-workspace
 `,
-    );
-    // Give the backend's inotify watcher time to reload the config.
-    await page.waitForTimeout(500);
+  });
 
-    await enterSession(page);
-    // Select codex from the agent picker (the default is now claude).
-    await page.selectOption(".agent-picker", "codex");
+  // Codex only: selects Codex to assert its driver indicator (6e1c2aab).
+  test(
+    "codex agent type indicator",
+    { tag: "@codex-only" },
+    async ({ page, agentType }) => {
+      await enterSession(page);
+      // Select codex from the agent picker (the default is now claude).
+      await page.selectOption(".agent-picker", "codex");
 
-    const input = page.locator(".input-textarea");
-    await expect(input).toBeEnabled();
-    await input.fill('reply with "hello"');
-    await page.getByRole("button", { name: "Send" }).click();
+      const input = page.locator(".input-textarea");
+      await expect(input).toBeEnabled();
+      await input.fill('reply with "hello"');
+      await page.getByRole("button", { name: "Send" }).click();
 
-    await expect(page.locator(".message.assistant-message")).toBeVisible({
-      timeout: responseTimeout(agentType),
-    });
-    // codex is not the default agent (claude is), so the banner should show "codex".
-    await expect(page.locator(".task-bar-agent")).toBeVisible();
-    await expect(page.locator(".task-bar-agent")).toContainText("codex", {
-      ignoreCase: true,
-    });
-  },
-);
+      await expect(page.locator(".message.assistant-message")).toBeVisible({
+        timeout: responseTimeout(agentType),
+      });
+      // codex is not the default agent (claude is), so the banner should show "codex".
+      await expect(page.locator(".task-bar-agent")).toBeVisible();
+      await expect(page.locator(".task-bar-agent")).toContainText("codex", {
+        ignoreCase: true,
+      });
+    },
+  );
+});
 
 // Codex only: drives the Codex file-creation fixture (65981d01).
 test(

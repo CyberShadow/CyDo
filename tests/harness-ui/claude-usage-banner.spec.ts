@@ -101,14 +101,9 @@ ui:
   await expect(fill).toHaveCSS("background-color", "rgb(220, 67, 67)");
 });
 
-// Claude-only: drives Claude rate-limit events from Anthropic response headers.
-test("custom Claude-backed agent still updates the Claude sidebar account usage", { tag: "@claude-only" }, async ({
-  page,
-  agentType,
-}) => {
-  writeTestConfig(
-    "/tmp/playwright-home/.config/cydo/config.yaml",
-    `default_agent: claude
+test.describe("Custom Claude-backed agent", () => {
+  test.use({
+    cydoConfig: `default_agent: claude
 agents:
   claude:
     driver: claude
@@ -118,37 +113,42 @@ workspaces:
   local:
     root: /tmp/cydo-test-workspace
 `,
-  );
-  await page.waitForTimeout(500);
-
-  await enterSession(page);
-  await page.selectOption(".agent-picker", "work-claude");
-
-  const timeout = responseTimeout(agentType);
-  await sendMessage(page, "usage headers fixture 5h");
-  await expect(assistantText(page, "usage-headers-5h")).toHaveCount(1, {
-    timeout,
   });
 
-  await sendMessage(page, "usage headers fixture 7d");
-  await expect(assistantText(page, "usage-headers-7d")).toHaveCount(1, {
-    timeout,
+  // Claude-only: drives Claude rate-limit events from Anthropic response headers.
+  test("custom Claude-backed agent still updates the Claude sidebar account usage", { tag: "@claude-only" }, async ({
+    page,
+    agentType,
+  }) => {
+    await enterSession(page);
+    await page.selectOption(".agent-picker", "work-claude");
+
+    const timeout = responseTimeout(agentType);
+    await sendMessage(page, "usage headers fixture 5h");
+    await expect(assistantText(page, "usage-headers-5h")).toHaveCount(1, {
+      timeout,
+    });
+
+    await sendMessage(page, "usage headers fixture 7d");
+    await expect(assistantText(page, "usage-headers-7d")).toHaveCount(1, {
+      timeout,
+    });
+
+    await expect(page.locator(".task-bar-agent")).toContainText("work-claude");
+
+    const account = page.locator(".sidebar .sidebar-account");
+    await expect(account).toBeVisible({ timeout });
+
+    const fiveHourRow = account
+      .locator(".account-usage-row")
+      .filter({ hasText: "5h" })
+      .first();
+    await expect(fiveHourRow.locator(".account-usage-value")).toHaveText("42%");
+
+    const weekRow = account
+      .locator(".account-usage-row")
+      .filter({ hasText: "Week" })
+      .first();
+    await expect(weekRow.locator(".account-usage-value")).toHaveText("71%");
   });
-
-  await expect(page.locator(".task-bar-agent")).toContainText("work-claude");
-
-  const account = page.locator(".sidebar .sidebar-account");
-  await expect(account).toBeVisible({ timeout });
-
-  const fiveHourRow = account
-    .locator(".account-usage-row")
-    .filter({ hasText: "5h" })
-    .first();
-  await expect(fiveHourRow.locator(".account-usage-value")).toHaveText("42%");
-
-  const weekRow = account
-    .locator(".account-usage-row")
-    .filter({ hasText: "Week" })
-    .first();
-  await expect(weekRow.locator(".account-usage-value")).toHaveText("71%");
 });

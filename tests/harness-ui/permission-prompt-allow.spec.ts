@@ -1,4 +1,3 @@
-import { writeTestConfig } from "../lib/config";
 import {
   test,
   expect,
@@ -8,28 +7,23 @@ import {
   assistantText,
 } from "./fixtures";
 
-// Claude-only: permission prompts go through the Claude CLI's can_use_tool
-// control request.
-test("permission_policy allow lets tool calls run unasked", { tag: "@claude-only" }, async ({
-  page,
-  agentType,
-}) => {
-
-  // The policy's PreToolUse hook allows the call, so no prompt appears.
-  writeTestConfig(
-    "/tmp/playwright-home/.config/cydo/config.yaml",
-    `default_agent: claude
+test.use({
+  cydoConfig: `default_agent: claude
 workspaces:
   local:
     root: /tmp/cydo-test-workspace
     permissions:
       policy: allow
 `,
-  );
+});
 
-  // Give the backend's inotify watcher time to reload the config.
-  await page.waitForTimeout(500);
-
+// Claude-only: permission prompts go through the Claude CLI's can_use_tool
+// control request.
+test("permission_policy allow lets tool calls run unasked", { tag: "@claude-only" }, async ({
+  page,
+  agentType,
+}) => {
+  // The policy's PreToolUse hook allows the call, so no prompt appears.
   await enterSession(page);
   await sendMessage(
     page,
