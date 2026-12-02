@@ -875,7 +875,7 @@ export function matchPattern(userText) {
         command: match[1].trim(),
         description: "Check the host execution context outside the task sandbox",
         cwd: "/tmp/cydo-test-workspace",
-        timeout: 60,
+        timeout: 540,
       },
     };
 
@@ -924,7 +924,7 @@ export function matchPattern(userText) {
       input: {
         command: match[1].trim(),
         description: "Watching command",
-        timeout_ms: 60000,
+        timeout_ms: 600000,
         persistent: false,
       },
     };

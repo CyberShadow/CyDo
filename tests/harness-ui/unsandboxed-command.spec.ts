@@ -69,7 +69,7 @@ test("approve a host command and see its output", async ({
     "/tmp/cydo-test-workspace",
   );
   await expect(
-    form.locator(".tool-subtitle-tag").getByText("60s", { exact: true }),
+    form.locator(".tool-subtitle-tag").getByText("540s", { exact: true }),
   ).toBeVisible();
 
   await expect(form.locator(".permission-prompt-reason")).toHaveText(

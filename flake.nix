@@ -1083,15 +1083,35 @@ EOF
               rm -f "$MOCK_OPENAI_CAPTURE"
               ${pkgs.nodejs_22}/bin/node $src/mock-api/server.mjs >/tmp/mock-api.log 2>&1 &
               MOCK_PID=$!
-              for i in $(seq 1 15); do
-                if curl -sf http://127.0.0.1:9000/api/hello >/dev/null 2>&1; then break; fi
-                if ! kill -0 $MOCK_PID 2>/dev/null; then
-                  echo "Mock API server died"
-                  cat /tmp/mock-api.log
-                  exit 1
-                fi
-                sleep 1
-              done
+              waitForHttpFixture() {
+                local name="$1" pid="$2" log="$3" url="$4" expected="$5" interval="$6"
+                local deadline="$7" remaining response
+                while true; do
+                  if ! kill -0 "$pid" 2>/dev/null; then
+                    echo "$name died before becoming ready"
+                    cat "$log"
+                    exit 1
+                  fi
+                  remaining=$((deadline - SECONDS))
+                  if (( remaining <= 0 )); then
+                    echo "$name did not become ready within 540 seconds"
+                    cat "$log"
+                    exit 1
+                  fi
+                  if response=$(curl -s --max-time "$remaining" \
+                    --write-out ' %{http_code}' "$url") &&
+                    [[ "$response" == "$expected" ]] &&
+                    (( SECONDS < deadline )) &&
+                    kill -0 "$pid" 2>/dev/null; then
+                    return
+                  fi
+                  sleep "$interval"
+                done
+              }
+
+              readinessDeadline=$((SECONDS + 540))
+              waitForHttpFixture "Mock API server" "$MOCK_PID" /tmp/mock-api.log \
+                http://127.0.0.1:9000/api/hello 'ok 200' 1 "$readinessDeadline"
               echo "Mock API server ready on port 9000"
 
               ${lib.optionalString (agentType == "copilot") ''
@@ -1113,10 +1133,8 @@ EOF
                 done
               ) > /tmp/host-pressure.log &
               HOST_PRESSURE_PID=$!
-              for i in $(seq 1 30); do
-                if curl -s http://127.0.0.1:9001/ >/dev/null 2>&1; then break; fi
-                sleep 0.5
-              done
+              waitForHttpFixture "Copilot proxy" "$COPILOT_PROXY_PID" /tmp/copilot-proxy.log \
+                http://127.0.0.1:9001/ '{"error":"Use CONNECT for HTTPS"} 400' 0.5 "$readinessDeadline"
 
               export HTTPS_PROXY=http://127.0.0.1:9001
               export NODE_TLS_REJECT_UNAUTHORIZED=0
