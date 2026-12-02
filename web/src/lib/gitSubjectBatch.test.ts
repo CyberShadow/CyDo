@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { GitCommitSubjectsRequest } from "../generated/protocol";
 import { stubIntersectionObserver } from "../test-support/controlledIntersectionObserver";
+import { waitFor } from "../test-support/waitFor";
 import { chunkReferences, GitSubjectBatch } from "./gitSubjectBatch";
 
 const first = { hash: "abcd", repositories: ["/w"] };
@@ -64,7 +65,7 @@ it("waits for a visible chip and sends one POST for distinct subscribed referenc
   expect(fetchMock).not.toHaveBeenCalled();
 
   intersect(true);
-  await vi.waitFor(() => {
+  await waitFor(() => {
     for (const { listener } of [a, duplicate]) {
       expect(listener).toHaveLastReturnedWith({
         kind: "resolved",
@@ -83,7 +84,7 @@ it("ignores later intersections with nothing pending and sends new references on
   const intersect = observed.get(element)!;
   respond(resolved(first.hash));
   intersect(true);
-  await vi.waitFor(() => {
+  await waitFor(() => {
     expect(batch.state(first).kind).toBe("resolved");
   });
 
@@ -96,7 +97,7 @@ it("ignores later intersections with nothing pending and sends new references on
   expect(fetchMock).toHaveBeenCalledTimes(1);
   respond(resolved(third.hash));
   observed.get(added.element)!(true);
-  await vi.waitFor(() => {
+  await waitFor(() => {
     expect(batch.state(third).kind).toBe("resolved");
   });
   expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -110,7 +111,7 @@ it("omits a reference whose last subscriber leaves before the flush", async () =
 
   observed.get(active.element)!(true);
   removed.unsubscribe();
-  await vi.waitFor(() => {
+  await waitFor(() => {
     expect(batch.state(first).kind).toBe("resolved");
   });
   expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -133,7 +134,7 @@ it("maps results by request position, including unresolved and absent subjects",
   );
 
   observed.get(element)!(true);
-  await vi.waitFor(() => {
+  await waitFor(() => {
     expect(
       [first, second, third].map((reference) => batch.state(reference)),
     ).toEqual([
@@ -168,7 +169,7 @@ it.each([
     fetchMock.mockResolvedValueOnce(response());
 
     observed.get(a.element)!(true);
-    await vi.waitFor(() => {
+    await waitFor(() => {
       for (const reference of [first, second]) {
         expect(batch.state(reference)).toEqual({
           kind: "unresolved",
@@ -188,7 +189,7 @@ it("aborts an in-flight request and suppresses notifications from its eventual r
   fetchMock.mockReturnValueOnce(promise);
 
   observed.get(element)!(true);
-  await vi.waitFor(() => {
+  await waitFor(() => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
   const signal = fetchMock.mock.calls[0]![1]?.signal;

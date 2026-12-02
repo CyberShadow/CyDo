@@ -9,6 +9,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { beforeAll, expect, it, vi } from "vitest";
+import { hangTimeout } from "../src/test-support/hangTimeout";
 import { installedTreeSitterBytes } from "../src/test-support/treeSitterAssets";
 import { resolveFlowLanguage } from "../src/lib/contentFlow";
 import { analyzePythonScript } from "../src/lib/pythonFlow";
@@ -537,7 +538,7 @@ function findPython() {
       "-c",
       "import sys; assert sys.implementation.name == 'cpython' and sys.version_info >= (3, 14)",
     ],
-    { env: {} },
+    { env: {}, timeout: hangTimeout },
   );
   if (check.error || check.status !== 0)
     throw new Error(
@@ -571,7 +572,7 @@ it.each(bindingWitnessCases)(
         env: {},
         input: script,
         encoding: "utf8",
-        timeout: 10_000,
+        timeout: hangTimeout,
       });
       expect(run.error).toBeUndefined();
       if (files.length === 0) {
