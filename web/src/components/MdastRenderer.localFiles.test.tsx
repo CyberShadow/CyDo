@@ -2,7 +2,9 @@
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DirectoryListing } from "../generated/protocol";
+import { heldResponse } from "../test-support/heldResponse";
 import { actPoll, ownedRoots } from "../test-support/preactAct";
+import { joinSourceHighlight } from "../test-support/sourceHighlight";
 import {
   extractFragment,
   insertMarkdownSyntax,
@@ -501,14 +503,16 @@ describe("Markdown local file layout", () => {
     "appending a line",
     "closing streamed emphasis",
   ] as const)("keeps an open nested preview when %s", async (change) => {
+    const response = heldResponse(new Response("[nested](/w/nested.txt)"));
     fetchMock
-      .mockResolvedValueOnce(new Response("[nested](/w/nested.txt)"))
+      .mockReturnValueOnce(response.pending)
       .mockImplementation(() => new Promise(() => {}));
     const text =
       change === "closing streamed emphasis"
         ? "*First\nSecond ![outer](/w/outer.md)"
         : "[earlier](/w/earlier.txt)\n![outer](/w/outer.md)";
     const root = await mount(text);
+    await response.deliver();
     const nestedControl = () =>
       root.querySelector<HTMLButtonElement>(
         '.local-file-expansion button[aria-label$=" /w/nested.txt"]',
@@ -544,6 +548,7 @@ describe("Markdown local file layout", () => {
         ([url]) => url === "/api/live-file?tid=7&path=%2Fw%2Fouter.md",
       ),
     ).toHaveLength(1);
+    await joinSourceHighlight(root);
   });
 
   it("keeps all single-line text together before its preview", async () => {
@@ -768,8 +773,10 @@ describe("Markdown local file layout", () => {
 describe("Markdown file previews", () => {
   it("renders a file expando's soft wrap without a line break", async () => {
     const text = "Wrapped prose\ncontinues here.";
-    fetchMock.mockResolvedValue(new Response(text));
+    const response = heldResponse(new Response(text));
+    fetchMock.mockReturnValue(response.pending);
     const root = await mount("![notes](./notes.md)");
+    await response.deliver();
     const selector = ".local-file-expansion .markdown p";
     await actPoll({
       description: "Markdown file expando paragraph",
@@ -777,6 +784,7 @@ describe("Markdown file previews", () => {
     });
     expect(root.querySelector(selector)?.textContent).toBe(text);
     expect(root.querySelector(`${selector} br`)).toBeNull();
+    await joinSourceHighlight(root);
   });
 
   it("leaves relative embeds inert in a relative document with no base", async () => {
@@ -800,6 +808,7 @@ describe("Markdown file previews", () => {
     expect(controls(root)).toHaveLength(0);
     expect(captions(root)).toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();
+    await joinSourceHighlight(root);
   });
 
   it("resets a preview's Markdown link expansion when its document changes", async () => {
@@ -816,6 +825,10 @@ describe("Markdown file previews", () => {
       });
     }
     await show("/w/a.md", "[open](other.md)");
+    await joinSourceHighlight(root);
+    await click(
+      root.querySelector<HTMLButtonElement>('button[title="Show rendered"]')!,
+    );
     await click(controls(root)[0]!);
     expect(captions(root)).toEqual(["/w/other.md"]);
 
@@ -825,10 +838,11 @@ describe("Markdown file previews", () => {
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       "/api/live-file?tid=7&path=%2Fw%2Fother.md",
     ]);
+    await joinSourceHighlight(root);
   });
 
   it("resolves links against the previewed file's directory", async () => {
-    fetchMock.mockResolvedValue(new Response("Image preview content"));
+    fetchMock.mockImplementation(() => new Promise(() => {}));
     const root = roots.create();
     await act(() => {
       roots.render(
@@ -847,14 +861,17 @@ describe("Markdown file previews", () => {
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       "/api/live-file?tid=7&path=%2Fw%2Fdocs%2Fimg%2Fp.png",
     ]);
+    await joinSourceHighlight(root);
   });
 
   it("expands a self-embedded Markdown file one level and lets users open it again", async () => {
+    const first = heldResponse(new Response("![again](./a.md)"));
+    const second = heldResponse(new Response("![again](./a.md)"));
     fetchMock
-      .mockResolvedValueOnce(new Response("![again](./a.md)"))
-      .mockResolvedValueOnce(new Response("![again](./a.md)"))
-      .mockResolvedValue(new Response("Unexpected recursive fetch"));
+      .mockReturnValueOnce(first.pending)
+      .mockReturnValueOnce(second.pending);
     const root = await mount("![first](/w/docs/a.md)");
+    await first.deliver();
     const request = "/api/live-file?tid=7&path=%2Fw%2Fdocs%2Fa.md";
     await actPoll({
       description: "the self-embedded file's expansion control",
@@ -867,6 +884,7 @@ describe("Markdown file previews", () => {
     expect(repeated.getAttribute("aria-expanded")).toBe("false");
 
     await click(repeated);
+    await second.deliver();
     await actPoll({
       description: "the manually opened file's expansion control",
       ready: () => controls(root).length >= 3,
@@ -877,6 +895,9 @@ describe("Markdown file previews", () => {
       request,
     ]);
     expect(controls(root)[2]!.getAttribute("aria-expanded")).toBe("false");
+    const panels = root.querySelectorAll("figure.local-file-expansion");
+    await joinSourceHighlight(panels[1]!);
+    await joinSourceHighlight(panels[0]!);
   });
 });
 
