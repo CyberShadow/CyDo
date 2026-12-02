@@ -33,6 +33,18 @@ function nextChatId() {
 let callIdCounter = 0;
 let connectionCounter = 0;
 
+const responseGates = new Map();
+
+function responseGate(name) {
+  if (!responseGates.has(name)) {
+    responseGates.set(name, {
+      held: Promise.withResolvers(),
+      release: Promise.withResolvers(),
+    });
+  }
+  return responseGates.get(name);
+}
+
 function logConn(id, message) {
   log(`+${performance.now().toFixed(1)}ms #${id} ${message}`);
 }
@@ -179,7 +191,18 @@ function handleChatCompletions(socket, body) {
 
   log(`chat completions userText=${JSON.stringify(userText)}`);
 
-  const intent = userText !== null ? matchPattern(userText) : { type: "text", text: "Done." };
+  const gateName = userText?.match(/\bcopilot-response-gate=([a-z-]+)/)?.[1];
+  const intent = userText !== null ? matchPattern(userText.replace(/\bcopilot-(?:response|ack)-gate=[a-z-]+/g, "")) : { type: "text", text: "Done." };
+  if (gateName) {
+    const gate = responseGate(gateName);
+    gate.held.resolve();
+    gate.release.promise.then(() => respondToIntent(socket, intent, parsed, userText));
+    return;
+  }
+  respondToIntent(socket, intent, parsed, userText);
+}
+
+function respondToIntent(socket, intent, parsed, userText) {
   const chatId = nextChatId();
 
   if (intent.type === "check_context") {
@@ -457,7 +480,15 @@ server.on("connect", (req, clientSocket, head) => {
   });
 });
 
-server.on("request", (req, res) => {
+server.on("request", async (req, res) => {
+  const gateRoute = req.url.match(/^\/response-gate\/([a-z-]+)$/);
+  if (gateRoute) {
+    const gate = responseGate(gateRoute[1]);
+    await gate.held.promise;
+    if (req.method === "POST") gate.release.resolve();
+    res.writeHead(204).end();
+    return;
+  }
   if (req.url === "/held-restart-title") {
     const reply = heldRestartTitle;
     res.writeHead(reply ? 204 : 409).end();

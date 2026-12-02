@@ -876,6 +876,7 @@ EOF
             ./tests/mock-api/certs/proxy.crt
             ./tests/mock-api/certs/proxy.key
             ./tests/mock-api/copilot-proxy.mjs
+            ./tests/mock-api/copilot-stdio-gate.py
             ./tests/mock-api/loop-monitor.mjs
             ./tests/mock-api/patterns.mjs
             ./tests/mock-api/server.mjs
@@ -1090,6 +1091,15 @@ EOF
 
               ${lib.optionalString (agentType == "copilot") ''
               ln -sf ${copilotForTests}/bin/copilot /tmp/fake-bin/copilot
+              ${lib.optionalString (stem == "ask-answer"
+                && lib.hasPrefix "Ask/Answer: Copilot " title) ''
+                rm /tmp/fake-bin/copilot
+                cat > /tmp/fake-bin/copilot <<COPILOT_GATE
+              #!${pkgs.runtimeShell}
+              exec ${pkgs.python3}/bin/python3 "$src/mock-api/copilot-stdio-gate.py" ${copilotForTests}/bin/copilot "\$@"
+              COPILOT_GATE
+                chmod +x /tmp/fake-bin/copilot
+              ''}
               ''}
 
               mkdir -p /tmp/playwright-home/.config/cydo

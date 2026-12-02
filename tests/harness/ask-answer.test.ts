@@ -1219,3 +1219,99 @@ harnessTest(
     assert.deepEqual(client.childTids(child, "continuation"), []);
   },
 );
+
+async function copilotResponseGate(name: string, method: "GET" | "POST") {
+  const response = await fetch(
+    new URL(`/response-gate/${name}`, process.env.HTTPS_PROXY!),
+    { method },
+  );
+  assert.equal(response.status, 204);
+}
+
+// The response gate is supplied by the Copilot HTTPS proxy.
+harnessTest(
+  "Ask/Answer: Copilot can launch a second Task while it owes a child answer",
+  { only: ["copilot"], because: "Uses the Copilot proxy response gate" },
+  async ({ client, agentType }) => {
+    const parent = await client.createTask(
+      agentType,
+      "call task research call ask interleaved question",
+      askAnswerTimeout,
+    );
+    const { qid, child } = await pendingQuestion(
+      client,
+      parent,
+      "interleaved question",
+    );
+    await waitForText(client, parent, "Done.");
+    client.sendMessage(
+      parent,
+      'call task research reply with "interleaving-child-done" copilot-ack-gate=second-task',
+    );
+    await waitForCompletion(client, 3);
+    await waitForItem(client, parent, "cydo:Task", {
+      status: "success",
+      summary: "interleaving-child-done",
+    });
+    await waitForText(client, parent, "Done.", 2);
+    client.sendMessage(parent, `call answer ${qid} interleaved-answer`);
+    await waitForCompletion(client, child);
+  },
+);
+
+// The response gate is supplied by the Copilot HTTPS proxy.
+harnessTest(
+  "Ask/Answer: Copilot waits after answering while a sibling response is held",
+  { only: ["copilot"], because: "Uses the Copilot proxy response gate" },
+  async ({ client, agentType }) => {
+    const parent = await client.createTask(
+      agentType,
+      "call active-child-test with held sibling",
+      askAnswerTimeout,
+    );
+    const { qid, child } = await pendingQuestion(
+      client,
+      parent,
+      "am I doing this right?",
+    );
+    await copilotResponseGate("answer-sibling", "GET");
+    try {
+      await waitForText(client, parent, "Done.");
+      const beforeAnswer = client.frames.length;
+      client.sendMessage(
+        parent,
+        `call answer ${qid} keep going copilot-ack-gate=mid-batch-answer`,
+      );
+      await waitForItem(client, child, "cydo:Ask", { status: "answered" });
+      await waitForCompletion(client, child);
+      const answer = await waitForStart(
+        client,
+        parent,
+        beforeAnswer,
+        (event) => event.item_type === "tool_use" && event.name === "Answer",
+      );
+      await waitForFrame(
+        client,
+        answer.index + 1,
+        (frame) =>
+          "event" in frame &&
+          frame.tid === parent &&
+          frame.event.type === "item/delta" &&
+          frame.event.item_id === answer.event.item_id,
+      );
+      const waiting = taskView(client, parent).locator(
+        `.sidebar-item[data-tid="${parent}"] .task-type-icon.waiting`,
+      );
+      assert.ok(
+        await waiting.isVisible(),
+        `Expected waiting icon after child ${child} completed with sibling held, parent status is ${client.tasks.get(parent)?.status}`,
+      );
+    } finally {
+      await copilotResponseGate("answer-sibling", "POST");
+    }
+    await waitForItem(client, parent, "cydo:Answer", {
+      status: "success",
+      summary: "held-sibling-done",
+    });
+  },
+);

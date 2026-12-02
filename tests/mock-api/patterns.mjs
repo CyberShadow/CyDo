@@ -462,7 +462,9 @@ export function matchPattern(userText) {
         tasks: [
           {
             task_type: "research",
-            prompt: "stall session",
+            prompt: userText.includes("with held sibling")
+              ? 'reply with "held-sibling-done" copilot-response-gate=answer-sibling'
+              : "stall session",
             description: "Stalling child",
           },
           {
