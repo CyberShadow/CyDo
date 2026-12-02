@@ -48,7 +48,7 @@ Besides the e2e tests, the checks are `unittests`, `frontend-unit-tests`,
 `locator-parity`,
 `typecheck`, `lint`, `lint-css`, `format`, `protocol-types-fresh`,
 `tool-descriptions`, `sandbox-init`, `assistant-selector-guard`, `image-jail`,
-`release-notes`, `release-smoke`, `release-build` and `vm-memory-limits`. Run the VM check with
+`release-notes`, `release-smoke`, `release-build`, `gai-recorder` and `vm-memory-limits`. Run the VM check with
 `nix build -L .#checks.x86_64-linux.vm-memory-limits`.
 Each e2e test is its own check, named
 `e2e-<kind>-<agent>-<spec>-L<line>` (for example,

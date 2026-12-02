@@ -433,7 +433,7 @@ EOF
             dubBuildType = "debug";
           });
 
-          mkCydo = backendPkg: { releaseVersion ? null, defs ? ./defs }: pkgs.stdenv.mkDerivation {
+          mkCydo = backendPkg: { releaseVersion ? null, defs ? ./defs, extraWrapperArgs ? [] }: pkgs.stdenv.mkDerivation {
             pname = "cydo";
             version = if releaseVersion == null then "unknown" else releaseVersion;
 
@@ -453,7 +453,7 @@ EOF
               ''}
 
               makeWrapper $out/share/cydo/cydo $out/bin/cydo \
-                --suffix PATH : ${lib.makeBinPath [ pkgs.bubblewrap pkgs.libheif.bin pkgs.libjpeg_turbo.bin ]}
+                --suffix PATH : ${lib.makeBinPath [ pkgs.bubblewrap pkgs.libheif.bin pkgs.libjpeg_turbo.bin ]}${lib.optionalString (extraWrapperArgs != []) " ${lib.escapeShellArgs extraWrapperArgs}"}
               runHook postInstall
             '';
 
@@ -473,7 +473,14 @@ EOF
           cydo = mkCydo backend { inherit releaseVersion; };
           cydoUnversioned = mkCydo backend { };
           cydoDebug = mkCydo backendDebug { };
-          cydoTest = mkCydo backendDebug { defs = testDefs; };
+          gaiRecorder = pkgs.runCommandCC "cydo-gai-recorder" {} ''
+            mkdir -p "$out/lib"
+            "$CC" -shared -fPIC -O2 -Wall -Werror ${./tests/gai-recorder.c} -o "$out/lib/libcydo-gai-recorder.so"
+          '';
+          cydoTest = mkCydo backendDebug {
+            defs = testDefs;
+            extraWrapperArgs = [ "--set" "LD_PRELOAD" "${gaiRecorder}/lib/libcydo-gai-recorder.so" ];
+          };
 
           fake-bwrap = pkgs.writeShellScript "bwrap" ''
             ${fakeHelperJail}
@@ -1506,6 +1513,18 @@ EOF
             lib.foldl' (checks: cells: checks // cells) {} (lib.mapAttrsToList cellsForKind kinds);
         in
         pkgs.lib.optionalAttrs pkgs.stdenv.isLinux ({
+          gai-recorder = pkgs.runCommand "cydo-gai-recorder-test" {} ''
+            export HOME="$TMPDIR/home"
+            mkdir -p "$HOME"
+            export CYDO_LISTEN_ADDRESS=cydo-gai-recorder.invalid
+            status=0
+            time timeout 15s ${cydoTest}/bin/cydo >backend.stdout 2>backend.stderr || status=$?
+            cat backend.stdout backend.stderr
+            test "$status" -ne 0
+            test "$status" -ne 124
+            grep -Eq '^CYDO-GAI-RECORDER: \[tid=[0-9]+ seq=[0-9]+\] first ret=' backend.stderr
+            touch "$out"
+          '';
           vm-memory-limits = import ./tests/vm/memory-limits.nix {
             inherit pkgs cydoTest mockApiSrc;
             claude = pkgs.claude-code;
