@@ -26,6 +26,7 @@ import {
   undoThroughBridge,
   currentTaskTid,
   codexRolloutRecords,
+  defaultBackendDbPath,
 } from "./fixtures";
 import type { Page } from "@playwright/test";
 
@@ -1162,7 +1163,7 @@ test(
     await expect
       .poll(
         () =>
-          codexRolloutRecords(tid).filter(
+          codexRolloutRecords(tid, defaultBackendDbPath, "/tmp/codex-test-home").filter(
             (record) => record.payload?.type === "task_started",
           ).length,
       )

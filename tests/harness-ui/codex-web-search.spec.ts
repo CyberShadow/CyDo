@@ -1,3 +1,4 @@
+import { codexRolloutRecordsIfPresent } from "../lib/history";
 import { withBackendProcess } from "../lib/backend";
 import type { SpawnOptions } from "node:child_process";
 import { test as base, expect } from "../playwright-fixtures";
@@ -9,6 +10,7 @@ import {
   writeFileSync,
 } from "fs";
 import {
+  currentTaskTid,
   enterSession,
   sendMessage,
   killSession,
@@ -18,6 +20,7 @@ import {
 type RestartableBackend = {
   baseURL: string;
   codexHome: string;
+  dbPath: string;
   restart: () => Promise<void>;
 };
 
@@ -72,10 +75,11 @@ supports_websockets = false
     );
 
     const baseURL = "http://localhost:3940";
+    const dbPath = `${workDir}/data/cydo/cydo.db`;
     await withBackendProcess(
       backendOptions(workDir, workerHome, codexHome),
-      ({ restart }) => use({ baseURL, codexHome, restart }),
-      { baseURL, drainMs: 5_000 },
+      ({ restart }) => use({ baseURL, codexHome, dbPath, restart }),
+      { baseURL },
     );
   },
 
@@ -112,6 +116,26 @@ test("codex web search renders query subtitle and formatted results", { tag: "@c
 
   // Phase 2: History replay
   const taskUrl = page.url();
+  const tid = currentTaskTid(page);
+  await expect.poll(() => {
+    const records = codexRolloutRecordsIfPresent(
+      tid,
+      restartableBackend.dbPath,
+      restartableBackend.codexHome,
+    );
+    if (!records) return false;
+    const searchIndex = records.findIndex(
+      (row) =>
+        row.type === "response_item" &&
+        row.payload.type === "web_search_call" &&
+        row.payload.action?.query?.includes("dagster incremental pipelines"),
+    );
+    if (searchIndex < 0) return false;
+    const complete = records.slice(searchIndex + 1).some(
+      (row) => row.type === "event_msg" && row.payload.type === "task_complete",
+    );
+    return complete;
+  }).toBe(true);
   await killSession(page, "codex");
 
   // Restart backend to trigger history replay from rollout JSONL

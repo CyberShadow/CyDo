@@ -4,19 +4,17 @@ import { test as base, expect } from "../playwright-fixtures";
 import {
   cpSync,
   mkdirSync,
-  readdirSync,
-  readFileSync,
   rmSync,
-  statSync,
   symlinkSync,
   writeFileSync,
 } from "fs";
-import { join } from "path";
-import { assistantText } from "./fixtures";
+import { codexRolloutRecordsIfPresent } from "../lib/history";
+import { currentTaskTid } from "./fixtures";
 
 type RestartableBackend = {
   baseURL: string;
   codexHome: string;
+  dbPath: string;
   restart: () => Promise<void>;
 };
 
@@ -38,40 +36,26 @@ function backendOptions(
   };
 }
 
-function findRolloutJsonl(root: string): string | null {
-  for (const entry of readdirSync(root)) {
-    const fullPath = join(root, entry);
-    const stat = statSync(fullPath);
-    if (stat.isDirectory()) {
-      const nested = findRolloutJsonl(fullPath);
-      if (nested) return nested;
-      continue;
-    }
-    if (entry.startsWith("rollout-") && entry.endsWith(".jsonl"))
-      return fullPath;
-  }
-  return null;
-}
-
-function readFunctionCallOutputs(rolloutPath: string): string[] {
-  const rawLines = readFileSync(rolloutPath, "utf8")
-    .split("\n")
-    .filter((line) => line.trim().length > 0);
-  const outputPayloads: string[] = [];
-  for (const line of rawLines) {
-    const row = JSON.parse(line) as {
-      type?: string;
-      payload?: { type?: string; output?: string };
-    };
-    if (
-      row.type === "response_item" &&
-      row.payload?.type === "function_call_output" &&
-      typeof row.payload.output === "string"
-    ) {
-      outputPayloads.push(row.payload.output);
-    }
-  }
-  return outputPayloads;
+async function waitForTaskOutput(tid: number, backend: RestartableBackend, marker: string) {
+  let output: string;
+  await expect.poll(() => {
+    const records = codexRolloutRecordsIfPresent(tid, backend.dbPath, backend.codexHome);
+    if (!records) return false;
+    const outputIndex = records.findIndex(
+      (row) =>
+        row.type === "response_item" &&
+        row.payload.type === "function_call_output" &&
+        typeof row.payload.output === "string" &&
+        row.payload.output.includes(marker),
+    );
+    if (outputIndex < 0) return false;
+    const complete = records.slice(outputIndex + 1).some(
+      (row) => row.type === "event_msg" && row.payload.type === "task_complete",
+    );
+    if (complete) output = records[outputIndex].payload.output;
+    return complete;
+  }).toBe(true);
+  return output!;
 }
 
 const test = base.extend<{ restartableBackend: RestartableBackend }>({
@@ -107,10 +91,11 @@ supports_websockets = false
     );
 
     const baseURL = "http://localhost:3940";
+    const dbPath = `${workDir}/data/cydo/cydo.db`;
     await withBackendProcess(
       backendOptions(workDir, workerHome, codexHome),
-      ({ restart }) => use({ baseURL, codexHome, restart }),
-      { baseURL, drainMs: 5_000 },
+      ({ restart }) => use({ baseURL, codexHome, dbPath, restart }),
+      { baseURL },
     );
   },
 
@@ -141,17 +126,12 @@ test(
     const taskText = await taskTool.innerText();
     expect(taskText).not.toContain("0: T");
 
-    const rolloutPath = findRolloutJsonl(
-      join(restartableBackend.codexHome, "sessions"),
+    const invalidTaskOutput = await waitForTaskOutput(
+      currentTaskTid(page),
+      restartableBackend,
+      "not in creatable_tasks",
     );
-    expect(rolloutPath).not.toBeNull();
-
-    const outputPayloads = readFunctionCallOutputs(rolloutPath!);
-    const invalidTaskOutput = outputPayloads.find((out) =>
-      out.includes("not in creatable_tasks"),
-    );
-    expect(invalidTaskOutput).toBeTruthy();
-    expect(invalidTaskOutput!).toContain('"error"');
+    expect(invalidTaskOutput).toContain('"error"');
   },
 );
 
@@ -185,16 +165,7 @@ test(
     ).toBeVisible();
 
     const taskUrl = page.url();
-    await page.waitForTimeout(1_000);
-
-    const rolloutPath = findRolloutJsonl(
-      join(restartableBackend.codexHome, "sessions"),
-    );
-    expect(rolloutPath).not.toBeNull();
-    const organicTaskOutput = readFunctionCallOutputs(rolloutPath!).find(
-      (out) => out.includes(markdownItem),
-    );
-    expect(organicTaskOutput).toBeTruthy();
+    await waitForTaskOutput(currentTaskTid(page), restartableBackend, markdownItem);
 
     await restartableBackend.restart();
     await page.goto(taskUrl);

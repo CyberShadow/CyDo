@@ -27,17 +27,17 @@ export function queryLiveBackendDb<Row>(dbPath: string, sql: string): Row[] {
   return output === "" ? [] : JSON.parse(output);
 }
 
-export function lookupTaskSession(tid: number): {
+function findTaskSession(tid: number, dbPath: string): {
   sessionId: string;
   projectPath: string;
   agentType: AgentType;
-} {
+} | undefined {
   const [row] = queryLiveBackendDb<{
     agent_session_id: string | null;
     project_path: string;
     agent_type: string;
   }>(
-    defaultBackendDbPath,
+    dbPath,
     `SELECT agent_session_id, project_path, agent_type FROM tasks WHERE tid = ${tid};`,
   );
   if (!row) throw new Error(`No task row found for tid ${tid}`);
@@ -52,11 +52,16 @@ export function lookupTaskSession(tid: number): {
     agentType !== "copilot"
   )
     throw new Error(`Unexpected agent type ${agentType} for tid ${tid}`);
-  if (sessionId === null)
-    throw new Error(`Task ${tid} (${agentType}) has no agent session ID yet`);
-  if (!sessionId || !projectPath)
+  if (!projectPath || sessionId === "")
     throw new Error(`Incomplete task row for tid ${tid}: ${JSON.stringify(row)}`);
+  if (sessionId === null) return undefined;
   return { sessionId, projectPath, agentType };
+}
+
+export function lookupTaskSession(tid: number, dbPath = defaultBackendDbPath) {
+  const task = findTaskSession(tid, dbPath);
+  if (!task) throw new Error(`Task ${tid} has no agent session ID yet`);
+  return task;
 }
 
 export function findFileRecursive(
@@ -76,25 +81,34 @@ export function findFileRecursive(
   return null;
 }
 
-export function historyPathForTask(tid: number): string {
-  const { sessionId, projectPath, agentType } = lookupTaskSession(tid);
+function historyPathForSession({
+  sessionId,
+  projectPath,
+  agentType,
+}: ReturnType<typeof lookupTaskSession>): string | undefined {
   switch (agentType) {
     case "claude":
       return `/tmp/claude-test-home/projects/${projectPath.replace(/\//g, "-")}/${sessionId}.jsonl`;
-    case "codex": {
-      const path = findFileRecursive(
-        "/tmp/codex-test-home/sessions",
-        (candidate) =>
-          candidate.endsWith(".jsonl") &&
-          candidate.endsWith(`${sessionId}.jsonl`),
-      );
-      if (!path)
-        throw new Error(`Could not find Codex history file for ${sessionId}`);
-      return path;
-    }
+    case "codex":
+      return codexRolloutPath(sessionId, "/tmp/codex-test-home");
     case "copilot":
       return `/tmp/copilot-test-home/session-state/${sessionId}/events.jsonl`;
   }
+}
+
+export function historyPathForTask(tid: number): string {
+  const path = historyPathForSession(lookupTaskSession(tid));
+  if (!path) throw new Error(`Could not find history file for task ${tid}`);
+  return path;
+}
+
+function codexRolloutPath(sessionId: string, codexHome: string): string | undefined {
+  const root = join(codexHome, "sessions");
+  if (!statSync(root, { throwIfNoEntry: false })) return undefined;
+  return findFileRecursive(
+    root,
+    (candidate) => candidate.endsWith(`${sessionId}.jsonl`),
+  ) ?? undefined;
 }
 
 export function readHistoryFile(historyPath: string): string {
@@ -103,17 +117,44 @@ export function readHistoryFile(historyPath: string): string {
   return readFileSync(historyPath, "utf8");
 }
 
-/** Read and parse every record from the Codex rollout JSONL for the given task. */
-export function codexRolloutRecords(tid: number): any[] {
-  const task = lookupTaskSession(tid);
+/** Parse complete JSONL records, leaving an in-progress append for the next sample. */
+function readHistoryRecordsIfPresent(path: string | undefined): any[] | undefined {
+  if (path === undefined) return undefined;
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  const lines = raw.split("\n");
+  lines.pop();
+  return lines.filter(Boolean).map((line) => JSON.parse(line));
+}
+
+export function historyRecordsIfPresent(tid: number): any[] | undefined {
+  const task = findTaskSession(tid, defaultBackendDbPath);
+  return task && readHistoryRecordsIfPresent(historyPathForSession(task));
+}
+
+export function codexRolloutRecordsIfPresent(
+  tid: number,
+  dbPath: string,
+  codexHome: string,
+): any[] | undefined {
+  const task = findTaskSession(tid, dbPath);
+  if (!task) return undefined;
   if (task.agentType !== "codex")
     throw new Error(`Task ${tid} is not a Codex task: ${task.agentType}`);
-  const raw = readHistoryFile(historyPathForTask(tid));
-  const lines = raw.split("\n");
-  // Codex may be mid-append; a file not ending in a newline has a torn final
-  // line that would fail JSON.parse, so drop it rather than parse garbage.
-  if (!raw.endsWith("\n")) lines.pop();
-  return lines
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line));
+  return readHistoryRecordsIfPresent(codexRolloutPath(task.sessionId, codexHome));
+}
+
+export function codexRolloutRecords(
+  tid: number,
+  dbPath: string,
+  codexHome: string,
+): any[] {
+  const records = codexRolloutRecordsIfPresent(tid, dbPath, codexHome);
+  if (!records) throw new Error(`No Codex rollout found for task ${tid}`);
+  return records;
 }

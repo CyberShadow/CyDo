@@ -208,7 +208,6 @@ export async function withBackend<T>(
       baseURL,
       budget,
       readinessRequest,
-      drainMs: budget ? 5_000 : 0,
       requireCleanExit: true,
       onSpawn(proc) {
         if (logPath)
@@ -237,7 +236,6 @@ export async function withBackendProcess<T>(
     baseURL,
     budget,
     readinessRequest,
-    drainMs = 0,
     requireCleanExit = false,
     onSpawn,
     shutdownHangTimeout,
@@ -246,7 +244,6 @@ export async function withBackendProcess<T>(
     baseURL?: string;
     budget?: AbortSignal;
     readinessRequest?: { path: "/ws"; connection: "close" };
-    drainMs?: number;
     requireCleanExit?: boolean;
     onSpawn?: (proc: ChildProcess) => void;
     shutdownHangTimeout?: number;
@@ -352,12 +349,6 @@ export async function withBackendProcess<T>(
     await owned.shutdown;
   };
 
-  const stop = async () => {
-    await terminate();
-    // Give agent children time to finish writing JSONL before the backend replays it.
-    if (drainMs) await delay(drainMs, undefined, { signal: budget });
-  };
-
   let failed = false;
   try {
     await start();
@@ -369,9 +360,9 @@ export async function withBackendProcess<T>(
         return current!.proc.exitCode;
       },
       start,
-      stop,
+      stop: terminate,
       async restart() {
-        await stop();
+        await terminate();
         await start();
       },
     });

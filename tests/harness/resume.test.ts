@@ -20,9 +20,15 @@ import {
 import type { TaskState, ToolResultContent } from "../../web/src/types";
 import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import type { AgentType } from "../lib/agent";
-import { historyPathForTask, readHistoryFile } from "../lib/history";
+import {
+  codexRolloutRecordsIfPresent,
+  defaultBackendDbPath,
+  historyPathForTask,
+  historyRecordsIfPresent,
+  queryLiveBackendDb,
+  readHistoryFile,
+} from "../lib/history";
 import type { TestBackend } from "../lib/backend";
-import { queryLiveBackendDb } from "../lib/history";
 import { harnessTest } from "../lib/harness";
 import {
   assistantText,
@@ -328,8 +334,18 @@ harnessTest(
     // master resume.spec.ts:300
     await expect(view.locator(".message.assistant-message")).toHaveCount(1);
 
-    // The native writer can finish after the turn-complete notification.
-    await delay(1_000);
+    await client.waitFor("native restart-alive turn end", () =>
+      historyRecordsIfPresent(tid)?.some((row) =>
+        agentType === "claude"
+          ? row.type === "assistant" &&
+              !row.isSidechain &&
+              row.message.stop_reason === "end_turn" &&
+              row.message.content.some(
+                (block: NativeText) => block.text?.includes("restart-alive"),
+              )
+          : row.type === "assistant.turn_end",
+      ),
+    );
     const beforeRestart = backend.pid;
     await restart(client, backend, tid);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
@@ -974,7 +990,14 @@ harnessTest(
     // master resume.spec.ts:888
     assert.ok(model, "expected a non-empty rendered model before restart");
 
-    await delay(2_000);
+    await client.waitFor("native deferred-history-check turn completion", () =>
+      codexRolloutRecordsIfPresent(tid, defaultBackendDbPath, "/tmp/codex-test-home")?.some(
+        (row) =>
+          row.type === "event_msg" &&
+          row.payload.type === "task_complete" &&
+          row.payload.last_agent_message?.includes("deferred-history-check"),
+      ),
+    );
     const cursor = client.frames.length;
     const beforeRestart = backend.pid;
     await restart(client, backend, tid);
