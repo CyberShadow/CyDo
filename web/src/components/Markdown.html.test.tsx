@@ -609,36 +609,37 @@ const streamedCorpus = [
   ...seededDocuments.slice(0, 5),
 ];
 
-it.each([false, true])(
-  "renders every corpus prefix (streaming %s)",
-  (stream) => {
+it.each([
+  ...corpus.map((sample, index) => ({ stream: false, index, sample })),
+  ...streamedCorpus.map((sample, index) => ({ stream: true, index, sample })),
+])(
+  "renders every prefix of corpus document $index (streaming $stream)",
+  ({ stream, sample }) => {
     const failures = new Map<string, string>();
     void act(() => {
-      for (const sample of stream ? streamedCorpus : corpus) {
-        const host = document.createElement("div");
-        try {
-          for (let end = 1; end <= sample.length; end++) {
-            const prefix = sample.slice(0, end);
-            try {
-              render(
-                withTaskLinks(
-                  <Markdown
-                    text={prefix}
-                    documentMode
-                    enableSourceToggle={false}
-                  />,
-                ),
-                host,
-              );
-            } catch (error) {
-              failures.set(JSON.stringify({ stream, prefix }), String(error));
-              break;
-            }
-            if (!stream) render(null, host);
+      const host = document.createElement("div");
+      try {
+        for (let end = 1; end <= sample.length; end++) {
+          const prefix = sample.slice(0, end);
+          try {
+            render(
+              withTaskLinks(
+                <Markdown
+                  text={prefix}
+                  documentMode
+                  enableSourceToggle={false}
+                />,
+              ),
+              host,
+            );
+          } catch (error) {
+            failures.set(JSON.stringify({ stream, prefix }), String(error));
+            break;
           }
-        } finally {
-          render(null, host);
+          if (!stream) render(null, host);
         }
+      } finally {
+        render(null, host);
       }
     });
     expect(failures.size, JSON.stringify([...failures].slice(0, 5))).toBe(0);

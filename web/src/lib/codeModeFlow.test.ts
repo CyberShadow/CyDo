@@ -46,20 +46,16 @@ async function analyze(cell: string) {
   return { flow: flow!, tree, pieces };
 }
 
-it(
-  "keeps a generated cell above the JavaScript spread argument limit renderable",
-  { timeout: 120_000 },
-  async () => {
-    const commandCount = 65_000;
-    const command = "python3 -c 'pass'\n".repeat(commandCount);
-    const { flow, pieces } = await analyze(exec("`" + command + "`"));
-    expect(flow.sources[0]?.child?.sources).toHaveLength(commandCount);
-    expect(pieces).toHaveLength(2 * commandCount + 3);
-    expect(pieces.filter((piece) => piece.language === "python")).toHaveLength(
-      commandCount,
-    );
-  },
-);
+it("keeps a generated cell above the JavaScript spread argument limit renderable", async () => {
+  const commandCount = 65_000;
+  const command = "python3 -c 'pass'\n".repeat(commandCount);
+  const { flow, pieces } = await analyze(exec("`" + command + "`"));
+  expect(flow.sources[0]?.child?.sources).toHaveLength(commandCount);
+  expect(pieces).toHaveLength(2 * commandCount + 3);
+  expect(pieces.filter((piece) => piece.language === "python")).toHaveLength(
+    commandCount,
+  );
+});
 
 function embeds(node: SourceNode, prefix: number[] = []): unknown[] {
   return node.segments

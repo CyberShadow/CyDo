@@ -1,3 +1,4 @@
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import type { RunnerTask, RunnerTestFile } from "vitest";
 import { VitestTestRunner } from "vitest/runners";
 
@@ -5,6 +6,8 @@ export default class TimeoutIsolationRunner extends VitestTestRunner {
   private readonly timedOutFiles = new WeakSet<RunnerTestFile>();
 
   override async onBeforeRunTask(task: RunnerTask) {
+    // Vitest only awaits microtasks between tests, so sync rows can starve birpc replies past 60 s.
+    await yieldToEventLoop();
     if (
       this.timedOutFiles.has(task.file) &&
       (task.mode === "run" || task.mode === "queued")
