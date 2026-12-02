@@ -11,7 +11,7 @@ Use `nix develop -ic` to prefix commands, or enter `nix develop` interactively.
 
 **One-time setup:**
 ```bash
-git config core.hooksPath .githooks   # Gate updates of master on nix flake check
+git config core.hooksPath .githooks   # Gate updates of next and master on nix flake check
 ```
 
 **Build & run:**
@@ -63,19 +63,29 @@ Capture the real app at a fixed viewport, in both themes for visual changes.
 Opening PNGs with the Read tool crashes sessions. Have a sub-task review
 the screenshots and check for missing glyphs.
 
+**Branches:**
+
+- Work lands on `next`. The integrator may rewrite `next` to fix a landed
+  commit that has not reached `master` yet, instead of stacking a fix on top.
+- `master` is the release branch. It is only fast-forwarded to `next` when a
+  release is made, and every push to `master` publishes a release.
+- CI builds and smoke-tests the release tarball on pushes to both branches,
+  through a shared Cachix cache, so the `master` push reuses the outputs built
+  for `next`. Both branches must keep CI green.
+
 **Testing policy:**
 
-- **The tip of master must always pass `nix flake check`.** Only the integrator
-  lands work on master, and it runs the full `nix flake check` on the exact
-  tree it lands. It sends work back when the checks fail. The
-  `reference-transaction` hook in `.githooks` rejects any update of master
-  to a commit whose checks have not all been built.
+- **The tips of next and master must always pass `nix flake check`.** Only
+  the integrator lands work on next, and it runs the full `nix flake check`
+  on the exact tree it lands. It sends work back when the checks fail. The
+  `reference-transaction` hook in `.githooks` rejects any update of next or
+  master to a commit whose checks have not all been built.
 - **Everyone else runs the checks relevant to their change**, not the full
   suite: the unit tests, typecheck and linters for the code they touched, and
   the e2e specs that exercise the affected area. Use judgment — a protocol or
   driver change can affect e2e tests in every agent project, so run those
   too. Do not submit work you know to be broken.
-- **Every commit on master should be green**, so that history stays
+- **Every commit on next and master should be green**, so that history stays
   bisectable. When a test failure is traced to a commit in your branch, fold
   the fix into that commit (`git commit --fixup=<commit>` then
   `git rebase --autosquash`) instead of adding a separate "fix tests" commit

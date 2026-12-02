@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 #
-# reference-transaction hook: master may only move to a commit that has
-# passed `nix flake check`.
+# reference-transaction hook: next and master may only move to a commit
+# that has passed `nix flake check`.
 #
 # Other branches are not gated (see "Testing policy" in AGENTS.md). Hooking
 # the ref update rather than `pre-commit` also covers fast-forward merges,
 # resets and rebases, which never run `pre-commit`.
 #
 # How it works:
-#   1. In the "prepared" phase, finds updates to refs/heads/master
+#   1. In the "prepared" phase, finds updates to refs/heads/next and
+#      refs/heads/master
 #   2. Evaluates nix to get the check derivation paths for the new commit
 #   3. Uses nix-store --realise --dry-run to check if all outputs are
 #      available (locally or via substituter)
@@ -21,8 +22,8 @@ set -euo pipefail
 
 COMMITS=()
 while read -r _old new ref; do
-  # Deleting master (all-zero new value) is not gated.
-  if [[ $ref == refs/heads/master && ! $new =~ ^0+$ ]]; then
+  # Deleting a branch (all-zero new value) is not gated.
+  if [[ ($ref == refs/heads/next || $ref == refs/heads/master) && ! $new =~ ^0+$ ]]; then
     COMMITS+=("$new")
   fi
 done
@@ -57,7 +58,7 @@ for COMMIT in ${COMMITS[@]+"${COMMITS[@]}"}; do
   NEEDS_BUILD=$(echo "$DRY_OUTPUT" | grep '\.drv$' || true)
   if [[ -n "$NEEDS_BUILD" ]]; then
     echo "nix flake check has not passed for $COMMIT."
-    echo "master may only point to commits that pass nix flake check."
+    echo "next and master may only point to commits that pass nix flake check."
     echo ""
     echo "Run this now:"
     echo "  nix --option keep-going true flake check '.?rev=$COMMIT'"

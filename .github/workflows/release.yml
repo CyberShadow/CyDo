@@ -1,16 +1,24 @@
-name: Release prebuilt binaries
+name: Build and release
 
+# Pushes to next build and smoke-test the release tarball. Pushes to master
+# build the same commit, substituting next's outputs from Cachix, and publish
+# the release.
 on:
   push:
-    branches: [master]
+    branches: [next, master]
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer push to next supersedes an unfinished build. Release runs always
+# finish.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 jobs:
   build:
-    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -29,6 +37,12 @@ jobs:
       - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
         with:
           extra_nix_config: sandbox = true
+      # Shared by next and master. Repository settings provide the cache name
+      # (variable CACHIX_CACHE) and a push token (secret CACHIX_AUTH_TOKEN).
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: ${{ vars.CACHIX_CACHE }}
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
       - name: Read release version
         id: version
         shell: bash
@@ -46,16 +60,19 @@ jobs:
       - name: Build and smoke-test release tarball
         run: nix build .#releaseTarball .#checks.x86_64-linux.release-smoke
       - name: Stage release assets
+        if: github.ref == 'refs/heads/master'
         run: |
           mkdir release-assets
           cp result/cydo-linux-x64.tar.gz result/cydo-linux-x64.tar.gz.sha256 "$RUNNER_TEMP/notes.md" release-assets/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.ref == 'refs/heads/master'
         with:
           name: release-assets
           path: release-assets/
           if-no-files-found: error
 
   release:
+    if: github.ref == 'refs/heads/master'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
