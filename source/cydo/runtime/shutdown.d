@@ -1,7 +1,7 @@
 module cydo.runtime.shutdown;
 
 import core.atomic : atomicOp;
-import core.sys.posix.signal : SIG_DFL, SIGINT, SIGTERM, sig_atomic_t, sigaction,
+import core.sys.posix.signal : SA_RESTART, SIG_DFL, SIGINT, SIGTERM, sig_atomic_t, sigaction,
 	sigaction_t, sigaddset, sigemptyset;
 
 import ae.net.asockets : DisconnectType;
@@ -109,6 +109,7 @@ private void installShutdownSignalHandlers(int writeFd,
 	signalDeliveries = 0;
 	sigaction_t sa;
 	sa.sa_handler = handler;
+	sa.sa_flags = SA_RESTART;
 	sigemptyset(&sa.sa_mask);
 	sigaddset(&sa.sa_mask, SIGTERM);
 	sigaddset(&sa.sa_mask, SIGINT);
@@ -242,5 +243,91 @@ unittest
 		auto delivered = read(fds[0], bytes.ptr, bytes.length);
 		close(fds[0]);
 		assert(delivered == 1 && bytes[0] == 1);
+	}
+}
+
+version (unittest)
+{
+	private shared uint restartProbeSignals;
+
+	extern(C) private void countRestartProbeSignal(int) nothrow @nogc
+	{
+		atomicOp!"+="(restartProbeSignals, 1);
+	}
+}
+
+@("Shutdown signals restart an interrupted pipe read")
+unittest
+{
+	import core.atomic : atomicLoad, atomicStore;
+	import core.stdc.errno : EINTR, errno;
+	import core.sys.posix.pthread : pthread_kill, pthread_self;
+	import core.sys.posix.unistd : close, read, readlink, write;
+	import core.thread : Thread;
+	import std.conv : to;
+	import std.exception : errnoEnforce;
+	import std.stdio : File;
+	import std.string : split;
+
+	version (X86_64) enum readNumber = "0";
+	else version (AArch64) enum readNumber = "63";
+	else static assert(0, "Add the architecture's Linux read syscall number");
+
+	char[128] targetPath;
+	auto length = readlink("/proc/thread-self", targetPath.ptr, targetPath.length);
+	errnoEnforce(length > 0 && length < targetPath.length);
+	auto syscallPath = "/proc/" ~ targetPath[0 .. length].idup ~ "/syscall";
+
+	auto target = pthread_self();
+	sigaction_t oldTerm, oldInt;
+	assert(sigaction(SIGTERM, null, &oldTerm) == 0);
+	assert(sigaction(SIGINT, null, &oldInt) == 0);
+	auto oldWriter = shutdownPipeFd;
+	auto oldDeliveries = signalDeliveries;
+	scope (exit)
+	{
+		sigaction(SIGTERM, &oldTerm, null);
+		sigaction(SIGINT, &oldInt, null);
+		shutdownPipeFd = oldWriter;
+		signalDeliveries = oldDeliveries;
+	}
+
+	foreach (forceNoRestart; [false, true])
+	{
+		int[2] fds;
+		errnoEnforce(pipe2(fds.ptr, 0) == 0);
+		scope (exit) foreach (fd; fds) close(fd);
+		atomicStore(restartProbeSignals, 0u);
+		installShutdownSignalHandlers(fds[1], &countRestartProbeSignal);
+		if (forceNoRestart)
+		{
+			sigaction_t current;
+			assert(sigaction(SIGTERM, null, &current) == 0);
+			current.sa_flags &= ~SA_RESTART;
+			assert(sigaction(SIGTERM, &current, null) == 0);
+		}
+		auto sender = new Thread({
+			ubyte byteToWrite = 42;
+			for (;;)
+			{
+				auto fields = File(syscallPath).readln().split();
+				if (fields.length > 1 && fields[0] == readNumber
+					&& fields[1][2 .. $].to!uint(16) == fds[0])
+					break;
+			}
+			assert(pthread_kill(target, SIGTERM) == 0);
+			while (!atomicLoad(restartProbeSignals)) {}
+			assert(write(fds[1], &byteToWrite, 1) == 1);
+		}).start();
+
+		ubyte received;
+		auto count = read(fds[0], &received, 1);
+		auto error = errno;
+		sender.join();
+		assert(restartProbeSignals == 1);
+		if (forceNoRestart)
+			assert(count == -1 && error == EINTR);
+		else
+			assert(count == 1 && received == 42);
 	}
 }
