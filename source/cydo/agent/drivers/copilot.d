@@ -1665,7 +1665,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	/// session.tools.handlePendingToolCall.
 	///
 	/// The native start arrives on the same stream before the request and
-	/// carries the parent tool ID. Only completion and result are emitted here.
+	/// carries the parent tool ID. Dispatch follows the request in the same
+	/// output queue. Only completion and result are emitted here.
 	private void handleExternalToolRequested(JSONFragment data)
 	{
 		import std.algorithm : startsWith;
@@ -1703,39 +1704,41 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 		auto rawJson = currentRawJson_; // capture before async dispatch
 
-		toolDispatch_(dispatchName, to!string(tid), itemId, req.arguments, new ToolCallCancellation)
-		.then((McpResult mcpResult) {
-			// Emit completion events for the UI.
-			ItemCompletedEvent extCompEv;
-			extCompEv.item_id = itemId;
-			extCompEv.input   = JSONFragment(inputJson);
-			emitEvent(toJson(extCompEv), rawJson);
+		output_.afterHeld(() {
+			toolDispatch_(dispatchName, to!string(tid), itemId, req.arguments, new ToolCallCancellation)
+			.then((McpResult mcpResult) {
+				// Emit completion events for the UI.
+				ItemCompletedEvent extCompEv;
+				extCompEv.item_id = itemId;
+				extCompEv.input   = JSONFragment(inputJson);
+				emitEvent(toJson(extCompEv), rawJson);
 
-			ItemResultEvent extResEv;
-			extResEv.item_id = itemId;
-			extResEv.content = JSONFragment(toJson(mcpResult.text));
-			emitEvent(toJson(extResEv), rawJson);
+				ItemResultEvent extResEv;
+				extResEv.item_id = itemId;
+				extResEv.content = JSONFragment(toJson(mcpResult.text));
+				emitEvent(toJson(extResEv), rawJson);
 
-			if (inputClosed)
-			{
-				notifyDelivered(false, mcpResult);
-				return;
-			}
-			HandlePendingToolCallParams tcp;
-			tcp.sessionId = sessionId;
-			tcp.requestId = req.requestId;
-			tcp.result    = ToolCallResultInner(mcpResult.text, mcpResult.isError ? "failure" : "success");
-			server.sendRequest("session.tools.handlePendingToolCall", toJson(tcp))
-				.then((JsonRpcResponse response) {
-					notifyDelivered(!response.isError, mcpResult);
-				}, (Exception) {
+				if (inputClosed)
+				{
 					notifyDelivered(false, mcpResult);
-				}).except((Exception e) {
-					onNextTick(socketManager, () { throw e; });
-				}).ignoreResult();
-		}).except((Exception e) {
-			onNextTick(socketManager, () { throw e; });
-		}).ignoreResult();
+					return;
+				}
+				HandlePendingToolCallParams tcp;
+				tcp.sessionId = sessionId;
+				tcp.requestId = req.requestId;
+				tcp.result    = ToolCallResultInner(mcpResult.text, mcpResult.isError ? "failure" : "success");
+				server.sendRequest("session.tools.handlePendingToolCall", toJson(tcp))
+					.then((JsonRpcResponse response) {
+						notifyDelivered(!response.isError, mcpResult);
+					}, (Exception) {
+						notifyDelivered(false, mcpResult);
+					}).except((Exception e) {
+						onNextTick(socketManager, () { throw e; });
+					}).ignoreResult();
+			}).except((Exception e) {
+				onNextTick(socketManager, () { throw e; });
+			}).ignoreResult();
+		});
 	}
 
 	/// Handle subagent.started — set the current sub-agent parent context
@@ -3544,6 +3547,51 @@ unittest // Abandonment follows held tool start and precedes turn stop.
 		"turn_stop", "result"], toJson(test.order));
 }
 
+unittest // Native external requests dispatch after acceptance and preceding output.
+{
+	import std.algorithm : canFind;
+	import cydo.foundation.testing : drainNextTicks;
+
+	enum ResponseTiming { committed, received, pending }
+	foreach (timing; [ResponseTiming.committed, ResponseTiming.received, ResponseTiming.pending])
+	{
+		TestCopilotEchoOrder test;
+		test = new TestCopilotEchoOrder(false, (string tool, string tid, string itemId,
+			JSONFragment args, ToolCallCancellation cancellation) {
+			assert(tool == "Answer" && itemId == "answer");
+			test.order ~= "dispatch";
+			return new Promise!McpResult;
+		});
+		test.session.onOutput = (TranslatedEvent event) {
+			if (event.translated.canFind(`"item_type":"user_message"`))
+				test.order ~= "user_message";
+			if (event.translated.canFind(`"item_type":"tool_use"`))
+				test.order ~= "tool_start";
+			if (event.translated.canFind(`"delta_type":"input_json_delta"`))
+				test.order ~= "input_json_delta";
+		};
+		if (timing != ResponseTiming.pending)
+			test.connection.respond(test.request, test.success());
+		if (timing == ResponseTiming.committed)
+			drainNextTicks();
+
+		test.echo();
+		test.tool();
+		test.event("external_tool.requested", "answer-requested",
+			`{"requestId":"request-answer","toolCallId":"answer","toolName":"cydo-Answer","arguments":{}}`);
+		if (timing != ResponseTiming.committed)
+		{
+			assert(test.order.length == 0, toJson(test.order));
+			if (timing == ResponseTiming.pending)
+				test.connection.respond(test.request, test.success());
+			drainNextTicks();
+		}
+		assert(test.order == ["accepted", "user_message", "tool_start", "input_json_delta",
+			"dispatch"], toJson(test.order));
+		assert(test.rejections.length == 0);
+	}
+}
+
 version (unittest) private void checkCopilotHeldToolDelivery(bool legacy, bool failed)
 {
 	import std.algorithm : canFind;
@@ -3591,7 +3639,11 @@ version (unittest) private void checkCopilotHeldToolDelivery(bool legacy, bool f
 		assert(test.connection.sentMessages.length == 1);
 		assert(test.connection.sentMessages[0].canFind(`"textResultForLlm":"done"`));
 	}
-	else
+	assert(test.order.length == 0, toJson(test.order));
+
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+	if (!legacy)
 	{
 		auto delivery = test.connection.takeRequest("session.tools.handlePendingToolCall");
 		auto reply = failed
@@ -3600,10 +3652,6 @@ version (unittest) private void checkCopilotHeldToolDelivery(bool legacy, bool f
 		test.connection.respond(delivery, reply);
 		drainNextTicks();
 	}
-	assert(test.order.length == 0, toJson(test.order));
-
-	test.connection.respond(test.request, test.success());
-	drainNextTicks();
 	assert(test.order == ["accepted", "user_message", "tool_start", "tool_completed",
 		"tool_result", failed ? "delivery failed" : "delivered"], toJson(test.order));
 }
