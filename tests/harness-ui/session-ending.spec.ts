@@ -51,6 +51,16 @@ test("End during a running turn lets it finish", async ({
   const end = page.locator(".btn-banner-end");
   const held = page.locator(".task-bar-end-requested");
   const archive = page.locator(".btn-banner-archive");
+  const exitReload = new Promise<void>((resolve) => {
+    let exitedTid: number | undefined;
+    page.on("websocket", (ws) => {
+      ws.on("framereceived", ({ payload }) => {
+        const frame = JSON.parse(payload.toString());
+        if (frame.event?.type === "process/exit") exitedTid = frame.tid;
+        if (frame.type === "task_reload" && frame.tid === exitedTid) resolve();
+      });
+    });
+  });
   await enterSession(page);
   try {
     await sendMessage(
@@ -94,7 +104,13 @@ test("End during a running turn lets it finish", async ({
       return observation;
     });
 
+    // Pause the animation frame and timer fallback so the reply, exit and reload reduce in one batch.
+    const clockStart = new Date();
+    await page.clock.install({ time: clockStart });
+    await page.clock.pauseAt(new Date(clockStart.getTime() + 1_000));
     writeFileSync(releasePath, "");
+    await exitReload;
+    await page.clock.resume();
     await page.waitForFunction(
       (observation) => observation.firstVisible !== null,
       archiveObservation,

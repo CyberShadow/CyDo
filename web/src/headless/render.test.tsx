@@ -41,10 +41,33 @@ function fixture(
 
 describe("taskView", () => {
   it("queries the real stopped-task Archive button", async () => {
-    const { client } = fixture();
+    const { client, task } = fixture();
+    task.historyLoaded = true;
     expect(
       await taskView(client, 1).locator(".btn-banner-archive").count(),
     ).toBe(1);
+  });
+
+  it("shows stopped-task Archive and Resume once session history loads", async () => {
+    const { client, task } = fixture();
+    Object.assign(task, {
+      alive: false,
+      resumable: true,
+      historyLoaded: false,
+    });
+    const view = taskView(client, 1);
+    const loading = view.locator(".session-loading");
+    const archive = view.locator(".btn-banner-archive");
+    const resume = view.locator(".btn-banner-resume");
+
+    expect(await loading.count()).toBe(1);
+    expect(await archive.count()).toBe(0);
+    expect(await resume.count()).toBe(0);
+
+    task.historyLoaded = true;
+    expect(await loading.count()).toBe(0);
+    expect(await archive.count()).toBe(1);
+    expect(await resume.count()).toBe(1);
   });
 
   it("uses the ordinary draft store when rendering suggestions", async () => {
@@ -204,7 +227,12 @@ function viewFixture() {
     },
   ];
   const { client, task } = fixture({ frames, devMode: true });
-  Object.assign(task, { title: "Project root", workspace, projectPath });
+  Object.assign(task, {
+    title: "Project root",
+    workspace,
+    projectPath,
+    historyLoaded: true,
+  });
   client.tasks.set(2, {
     ...makeTaskState(2),
     title: "Child task",

@@ -654,11 +654,18 @@ function SessionViewInner({
         globalAttention={globalAttention}
         archived={task.archived}
         archiving={task.archiving}
-        onSetArchived={onSetArchived ? handleSetArchived : undefined}
+        onSetArchived={
+          // Show stopped-task actions with the rebuilt transcript at task_history_end.
+          onSetArchived && task.historyLoaded ? handleSetArchived : undefined
+        }
         resumable={task.resumable}
-        onResume={() => {
-          onResume(task.uuid);
-        }}
+        onResume={
+          task.historyLoaded
+            ? () => {
+                onResume(task.uuid);
+              }
+            : undefined
+        }
         exportMode={exportMode}
       />
       {fileViewerState && (
