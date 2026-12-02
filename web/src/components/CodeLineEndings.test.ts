@@ -1,12 +1,19 @@
 // @vitest-environment jsdom
 import { h } from "preact";
 import { expect, it } from "vitest";
-import { actPoll, actStep, ownedRoots } from "../test-support/preactAct";
+import { warmHighlighting } from "../test-support/highlightWarmup";
+import {
+  actPoll,
+  actStep,
+  ownedRoots,
+  stepAfterReady,
+} from "../test-support/preactAct";
 import { DiffView, HunkDiffView } from "./diff/DiffView";
 import { FileContentPreview } from "./file-preview/FileContentPreview";
 import { Markdown } from "./Markdown";
 import { OutputPlanView } from "./OutputPlanView";
 
+warmHighlighting("typescript", "xml");
 const roots = ownedRoots();
 const endings = [
   { ending: "with a final newline", suffix: "\r\n" },
@@ -78,14 +85,22 @@ it.each([
   "renders a normalized Markdown fence body with $name",
   async ({ body, expected }) => {
     const root = roots.create();
-    await actStep(() => {
-      roots.render(
-        h(Markdown, { text: "```typescript\n" + body + "```\n" }),
-        root,
+    roots.render(
+      h(Markdown, { text: "```typescript\n" + body + "```\n" }),
+      root,
+    );
+    if (body.includes("x")) {
+      await expectHighlightedText(root, expected);
+    } else {
+      // Blank highlighted rows have the same DOM as their plain text.
+      await actPoll(
+        stepAfterReady({
+          description: "committed blank fence",
+          ready: () => root.querySelector("pre code") !== null,
+        }),
       );
-    });
-    if (body.includes("x")) await expectHighlightedText(root, expected);
-    else expect(root.querySelector("pre code")?.textContent).toBe(expected);
+      expect(root.querySelector("pre code")?.textContent).toBe(expected);
+    }
   },
 );
 
