@@ -613,32 +613,34 @@ it.each([false, true])(
   "renders every corpus prefix (streaming %s)",
   (stream) => {
     const failures = new Map<string, string>();
-    for (const sample of stream ? streamedCorpus : corpus) {
-      const host = document.createElement("div");
-      try {
-        for (let end = 1; end <= sample.length; end++) {
-          const prefix = sample.slice(0, end);
-          try {
-            render(
-              withTaskLinks(
-                <Markdown
-                  text={prefix}
-                  documentMode
-                  enableSourceToggle={false}
-                />,
-              ),
-              host,
-            );
-          } catch (error) {
-            failures.set(JSON.stringify({ stream, prefix }), String(error));
-            break;
+    void act(() => {
+      for (const sample of stream ? streamedCorpus : corpus) {
+        const host = document.createElement("div");
+        try {
+          for (let end = 1; end <= sample.length; end++) {
+            const prefix = sample.slice(0, end);
+            try {
+              render(
+                withTaskLinks(
+                  <Markdown
+                    text={prefix}
+                    documentMode
+                    enableSourceToggle={false}
+                  />,
+                ),
+                host,
+              );
+            } catch (error) {
+              failures.set(JSON.stringify({ stream, prefix }), String(error));
+              break;
+            }
+            if (!stream) render(null, host);
           }
-          if (!stream) render(null, host);
+        } finally {
+          render(null, host);
         }
-      } finally {
-        render(null, host);
       }
-    }
+    });
     expect(failures.size, JSON.stringify([...failures].slice(0, 5))).toBe(0);
   },
 );
