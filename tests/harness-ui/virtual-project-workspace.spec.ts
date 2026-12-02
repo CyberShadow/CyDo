@@ -236,7 +236,7 @@ test(
             betaSection.locator(".sidebar-label", { hasText: "pinned alpha task" }),
           ).not.toBeVisible();
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });

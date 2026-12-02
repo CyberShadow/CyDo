@@ -186,7 +186,7 @@ test(
             )
             .toBeGreaterThan(0);
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -228,7 +228,7 @@ test(
             .toBe(true);
           expect(readFileSync(repoRootFile, "utf8")).toBe("sandbox-root-ok");
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });

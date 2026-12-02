@@ -299,7 +299,7 @@ exec "$CYDO_REAL_CODEX_BIN" "$@"
             BigInt(first.handoff.timestampNs),
           );
         },
-        { baseURL: "http://localhost:3940", readinessTimeout: 30_000, requireCleanExit: true },
+        { baseURL: "http://localhost:3940", requireCleanExit: true },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -437,7 +437,7 @@ exec "$CYDO_REAL_CODEX_BIN" "$@"
           expect((await fetch("http://localhost:3940")).status).toBeLessThan(500);
           ws.close();
         },
-        { baseURL: "http://localhost:3940", readinessTimeout: 30_000, requireCleanExit: true },
+        { baseURL: "http://localhost:3940", requireCleanExit: true },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });

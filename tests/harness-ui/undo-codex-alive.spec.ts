@@ -923,7 +923,7 @@ const codexProfileTest = base.extend<{ profileBackend: ProfiledCodexBackend }>({
           profileC,
         });
       },
-      { baseURL: CODEX_UNDO_PROFILE_BASE_URL, readinessTimeout: 540_000 },
+      { baseURL: CODEX_UNDO_PROFILE_BASE_URL },
     );
   },
   baseURL: async ({ profileBackend }, use) => {

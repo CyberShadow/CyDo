@@ -82,7 +82,7 @@ test(
             }),
           ).toBeVisible();
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -138,7 +138,7 @@ test(
             page.locator(".workspace-group-title", { hasText: "badws" }),
           ).not.toBeVisible();
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -230,7 +230,7 @@ test(
             page.locator(".project-card-title", { hasText: "project-beta" }),
           ).not.toBeVisible();
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -391,7 +391,7 @@ test(
             page.locator(".project-card-title", { hasText: "plain-dir" }),
           ).not.toBeVisible();
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -442,7 +442,7 @@ test(
             page.locator(".project-card-title[title='mono/sub']"),
           ).toBeVisible();
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -495,7 +495,7 @@ test(
             page.locator(".project-card-title", { hasText: "beta" }),
           ).not.toBeVisible();
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -562,7 +562,7 @@ test(
             page.locator(".project-card-title", { hasText: "d" }),
           ).toBeVisible();
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });

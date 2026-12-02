@@ -20,7 +20,7 @@ test("a shutdown timeout leaves time to reap a marked process outside the backen
           .split("\0")
           .find((entry) => entry.startsWith("CYDO_TEST_BACKEND_ID="));
         return marker;
-      }, { timeout: 60_000 }).toBeDefined();
+      }).toBeDefined();
 
       process.kill(pid, "SIGSTOP");
       let shutdownStarted = false;

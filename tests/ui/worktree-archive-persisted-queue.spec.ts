@@ -140,7 +140,7 @@ test(
           expect(existsSync(wtDirA)).toBe(false);
           expect(existsSync(wtDirB)).toBe(true);
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });

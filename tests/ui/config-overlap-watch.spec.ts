@@ -330,7 +330,7 @@ test(
           await requestProjectTaskTypes(repoPath);
           await expectBackendAlive(backend);
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -370,7 +370,7 @@ test(
           expect(realResponsePath).toBe(symlinkResponsePath);
           await expectBackendAlive(backend);
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -479,7 +479,7 @@ test(
           });
           expect(projectPath).toBe(realRepoPath);
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -516,7 +516,7 @@ test(
           await requestInvalidProjectTaskTypes(regularFilePath);
           await expectBackendAlive(backend);
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });

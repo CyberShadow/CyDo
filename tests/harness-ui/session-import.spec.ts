@@ -134,7 +134,7 @@ test(
           await expect(sessionLabel(newMarker)).toBeVisible({ timeout: 20_000 });
           await expect(importGroup).toHaveText("Import (2)");
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -234,7 +234,7 @@ test("sidebar import preview keeps project scope and can promote the session", {
         await expect(importGroupNode).not.toBeVisible();
         await expect(importableEntry).toBeVisible();
       },
-      { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      { baseURL: BACKEND_URL },
     );
   } finally {
     rmSync(workDir, { recursive: true, force: true });
@@ -327,7 +327,7 @@ test("importable session appears on startup, history loads, Import Session promo
           page.locator(".btn-banner-resume"),
         ).toBeVisible();
       },
-      { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      { baseURL: BACKEND_URL },
     );
   } finally {
     rmSync(workDir, { recursive: true, force: true });
@@ -384,7 +384,7 @@ test("import replay shows a real Claude compact boundary", { tag: "@claude-only"
         // Completed imported sessions should not resurrect transient banners.
         await expect(activeStatusBand(page)).toHaveAttribute("data-status", "idle");
       },
-      { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      { baseURL: BACKEND_URL },
     );
   } finally {
     rmSync(workDir, { recursive: true, force: true });
@@ -521,7 +521,7 @@ test(
             }),
           ).toBeVisible();
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -603,7 +603,7 @@ workspaces:
           await expect(importButton).not.toBeVisible();
           await expect(page.locator(".btn-banner-resume")).toBeVisible();
         },
-        { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+        { baseURL: BACKEND_URL },
       );
     } finally {
       rmSync(workDir, { recursive: true, force: true });
@@ -678,7 +678,7 @@ workspaces:
         await expect(importBtn).not.toBeVisible();
         await expect(page.locator(".btn-banner-resume")).toBeVisible();
       },
-      { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      { baseURL: BACKEND_URL },
     );
   } finally {
     rmSync(workDir, { recursive: true, force: true });

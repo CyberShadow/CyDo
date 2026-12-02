@@ -346,7 +346,7 @@ const profiledTest = base.extend<{ profileBackend: ProfiledClaudeBackend }>({
         start,
         restart,
       }),
-      { baseURL: PROFILE_BASE_URL, readinessTimeout: 540_000 },
+      { baseURL: PROFILE_BASE_URL },
     );
   },
   baseURL: async ({ profileBackend }, use) => {

@@ -337,7 +337,7 @@ isolatedTest("editing the second identical raw line rewrites that physical JSONL
         expect(replacementIndex).toBeGreaterThanOrEqual(0);
         expect(originalIndex).toBeLessThan(replacementIndex);
       },
-      { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      { baseURL: BACKEND_URL },
     );
   } finally {
     rmSync(workDir, { recursive: true, force: true });
@@ -452,7 +452,7 @@ isolatedTest("editing replayed steering raw JSON rewrites the earlier enqueue li
         expect(rewrittenLines[3]).toBe(assistantRawLine);
         expect(rewrittenLines[4]).toBe(discoverabilityRawLine);
       },
-      { baseURL: BACKEND_URL, readinessTimeout: 30_000 },
+      { baseURL: BACKEND_URL },
     );
   } finally {
     rmSync(workDir, { recursive: true, force: true });

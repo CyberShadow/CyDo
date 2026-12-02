@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
+import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { writeTestConfig } from "./config";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -57,7 +58,7 @@ function backendStragglers(marker: string): number[] {
 /** Stop the leader and kill leftover group members. Reject after an expired graceful wait. */
 async function killBackend(
   proc: ChildProcess,
-  shutdownHangTimeout = 540_000,
+  shutdownHangTimeout = hangTimeout,
   escalationWait = 5_000,
 ): Promise<void> {
   const pgid = proc.pid;
@@ -110,7 +111,9 @@ async function killBackend(
         throw new Error(`Backend leader ${pgid} did not exit after SIGKILL`);
       const marker = trackedBackends.get(proc);
       if (marker !== undefined) {
-        const cleanupDeadline = performance.now() + escalationWait;
+        // An expired graceful wait has already failed the test.
+        const cleanupDeadline =
+          performance.now() + (expired ? escalationWait : hangTimeout);
         // A child that forks during enumeration only appears in the next scan.
         let emptyScan = false;
         for (;;) {
@@ -234,7 +237,6 @@ export async function withBackendProcess<T>(
     baseURL,
     budget,
     readinessRequest,
-    readinessTimeout = 60_000,
     drainMs = 0,
     requireCleanExit = false,
     onSpawn,
@@ -244,7 +246,6 @@ export async function withBackendProcess<T>(
     baseURL?: string;
     budget?: AbortSignal;
     readinessRequest?: { path: "/ws"; connection: "close" };
-    readinessTimeout?: number;
     drainMs?: number;
     requireCleanExit?: boolean;
     onSpawn?: (proc: ChildProcess) => void;
@@ -277,6 +278,7 @@ export async function withBackendProcess<T>(
     budget?.throwIfAborted();
     if (closed) throw new Error("Backend fixture has closed");
     if (current) throw new Error("Backend is already running");
+    const readyBy = performance.now() + hangTimeout;
     const proc = spawnTrackedBackend(spawnOptions);
     const exited = new Promise<{
       code: number | null;
@@ -288,9 +290,10 @@ export async function withBackendProcess<T>(
     const owned = { proc, exited };
     current = owned;
     const readiness = new AbortController();
+    const readinessError = new Error(`Backend did not become ready within ${hangTimeout}ms`);
     const waitUntilReady = async () => {
       if (!baseURL) return;
-      for (let elapsed = 0; elapsed < readinessTimeout; elapsed += 500) {
+      for (;;) {
         const response = await fetch(baseURL + (readinessRequest?.path ?? ""), {
           signal: readiness.signal,
           headers: readinessRequest && {
@@ -298,22 +301,32 @@ export async function withBackendProcess<T>(
           },
         }).catch(() => undefined);
         await response?.body?.cancel();
+        const remaining = readyBy - performance.now();
+        if (remaining <= 0) throw readinessError;
         if (response && response.status < 500) return;
-        await delay(500, undefined, { signal: readiness.signal });
+        await delay(Math.min(500, remaining), undefined, { signal: readiness.signal });
       }
-      throw new Error(`Backend did not become ready within ${readinessTimeout}ms`);
     };
     try {
       const spawned = once(proc, "spawn");
       onSpawn?.(proc);
+      const readinessDeadline = delay(
+        Math.ceil(readyBy - performance.now()),
+        undefined,
+        { signal: readiness.signal },
+      ).then(() => {
+        throw readinessError;
+      });
       await Promise.race([
         ...(deadline ? [deadline] : []),
+        readinessDeadline,
         spawned.then(waitUntilReady),
         exited.then(({ code, signal }) => {
           throw new Error(`Backend exited before readiness: ${code}/${signal}`);
         }),
       ]);
     } catch (error) {
+      readiness.abort();
       await terminate(owned).catch((cleanupError) => {
         console.error("Backend teardown failed:", cleanupError);
       });

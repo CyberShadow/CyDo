@@ -213,7 +213,7 @@ const profiledTest = base.extend<{ profileBackend: ProfiledClaudeBackend }>({
           profileC,
         });
       },
-      { baseURL: EXPORT_PROFILE_BASE_URL, readinessTimeout: 30_000 },
+      { baseURL: EXPORT_PROFILE_BASE_URL },
     );
   },
   baseURL: async ({ profileBackend }, use) => {

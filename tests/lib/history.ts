@@ -1,12 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { type AgentType } from "./agent";
 
 export const defaultBackendDbPath = "/tmp/cydo-backend/data/cydo/cydo.db";
-
-// Allow for commits stretched by host load. The bound detects a stuck lock.
-const liveBackendDbBusyTimeoutMs = 60_000;
 
 /**
  * Read a DB that a running backend may be writing. Rollback-journal commits
@@ -19,7 +17,7 @@ export function queryLiveBackendDb<Row>(dbPath: string, sql: string): Row[] {
     [
       "-readonly",
       "-cmd",
-      `.timeout ${liveBackendDbBusyTimeoutMs}`,
+      `.timeout ${hangTimeout}`,
       "-json",
       dbPath,
       sql,

@@ -110,7 +110,7 @@ supports_websockets = false
     await withBackendProcess(
       backendOptions(workDir, workerHome, codexHome),
       ({ restart }) => use({ baseURL, codexHome, restart }),
-      { baseURL, readinessTimeout: 30_000, drainMs: 5_000 },
+      { baseURL, drainMs: 5_000 },
     );
   },
 

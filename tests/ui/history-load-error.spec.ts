@@ -57,7 +57,7 @@ const test = base.extend<{ restartableBackend: RestartableBackend }>({
     await withBackendProcess(
       backendOptions(workDir, workerHome),
       ({ stop, start }) => use({ baseURL, workDir, stop, start }),
-      { baseURL, readinessTimeout: 30_000 },
+      { baseURL },
     );
   },
   baseURL: async ({ restartableBackend }, use) => {
