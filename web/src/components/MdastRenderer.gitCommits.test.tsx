@@ -7,6 +7,7 @@ import type {
   GitCommitView,
   GitFileDiff,
 } from "../generated/protocol";
+import { heldResponse } from "../test-support/heldResponse";
 import { actPoll, ownedRoots } from "../test-support/preactAct";
 import {
   extractFragment,
@@ -437,11 +438,20 @@ it.each([
     const root = await loadCommit({ ...commit, files: [file], total_files: 1 });
     const files = root.querySelector(".git-commit-files")!;
     expect(requests()).toHaveLength(1);
-    fetchMock.mockResolvedValueOnce(Response.json(textDiff));
+    const response = heldResponse(Response.json(textDiff));
+    fetchMock.mockReturnValueOnce(response.pending);
     await click(toggle(files));
     expect(requests()).toHaveLength(1);
     await intersect();
-    await waitForText(files, "after");
+    await response.deliver();
+    await actPoll({
+      description: "highlighted added and removed hunk rows",
+      ready: () =>
+        files.querySelector(".diff-added .diff-code:not(.syntax-code)") !==
+          null &&
+        files.querySelector(".diff-removed .diff-code:not(.syntax-code)") !==
+          null,
+    });
     expect(requests().slice(1)).toEqual([
       `/api/git-commit-file?tid=7&repository=%2Fr&commit=${hash}&path=src%2Fa%20b.ts&old_mode=100644&new_mode=100644&old_oid=${file.old_oid}&new_oid=${file.new_oid}${oldPath}`,
     ]);
