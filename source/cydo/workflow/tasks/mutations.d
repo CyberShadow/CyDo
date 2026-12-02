@@ -41,7 +41,7 @@ import cydo.workflow.history.jsonl_store : countHistoryLinesAfter,
 	truncateJsonl;
 import cydo.workflow.history.native_history : HistoryAccess,
 	TaskHistoryResolution, TaskHistoryResolutionKind;
-import cydo.workflow.sessions.task_runner : CodexForkSourceOperation,
+import cydo.workflow.sessions.task_runner : CodexForkSourceOperation, HistoryOwner,
 	TaskSessionLaunch;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.runtime.launch.sandbox : cleanup;
@@ -86,7 +86,7 @@ struct TaskMutationServiceHost
 	Agent delegate(int tid) agentForTask;
 	AgentSession delegate(int tid) sessionForTask;
 	AgentSession delegate(int tid) writableSession;
-	bool delegate(int tid) taskAlive;
+	HistoryOwner delegate(int tid) historyOwner;
 
 	TaskSessionLaunch delegate(int tid, Agent taskAgent,
 		TaskTypeDef* typeDef) prepareOperationSessionLaunch;
@@ -445,20 +445,25 @@ public:
 				return;
 			}
 
-			if (host_.sessionForTask(tid) !is null)
+			final switch (host_.historyOwner(tid))
 			{
-				auto liveLaunch = host_.requireLiveHistoryLaunch(tid, access);
-				fallbackUndoKillAndTruncate(ws, tid, json, boundary, mechanism, access,
-					liveLaunch);
-				return;
+				case HistoryOwner.none:
+					host_.requestTaskDead(tid, {
+						performUndoExecution(ws, tid, json, boundary, mechanism, access,
+							ProcessLaunch.init, snapshot, entry.firstLine);
+					}, EndMode.cancelTurn).except((Exception e) {
+						ws.sendError(tid, "Undo failed: " ~ e.msg);
+					}).ignoreResult();
+					break;
+				case HistoryOwner.unbound:
+					fallbackUndoKillAndTruncate(ws, tid, json, boundary, mechanism, access,
+						ProcessLaunch.init);
+					break;
+				case HistoryOwner.bound:
+					fallbackUndoKillAndTruncate(ws, tid, json, boundary, mechanism, access,
+						host_.requireLiveHistoryLaunch(tid, access));
+					break;
 			}
-
-			host_.requestTaskDead(tid, {
-				performUndoExecution(ws, tid, json, boundary, mechanism, access,
-					ProcessLaunch.init, snapshot, entry.firstLine);
-			}, EndMode.cancelTurn).except((Exception e) {
-				ws.sendError(tid, "Undo failed: " ~ e.msg);
-			}).ignoreResult();
 		}
 		catch (ClaudeHistoryError error)
 		{
@@ -479,7 +484,7 @@ public:
 			ws.send(Data(toJson(ErrorMessage("error", "Task has no agent session ID", tid)).representation));
 			return;
 		}
-		if (host_.taskAlive(tid))
+		if (host_.historyOwner(tid) != HistoryOwner.none)
 		{
 			ws.send(Data(toJson(ErrorMessage("error", "Stop the session before editing messages", tid)).representation));
 			return;
@@ -571,7 +576,7 @@ public:
 			ws.send(Data(toJson(ErrorMessage("error", "Task has no agent session ID", tid)).representation));
 			return;
 		}
-		if (host_.taskAlive(tid))
+		if (host_.historyOwner(tid) != HistoryOwner.none)
 		{
 			ws.send(Data(toJson(ErrorMessage("error", "Stop the session before editing events", tid)).representation));
 			return;
@@ -1950,7 +1955,7 @@ unittest
 	host.getTask = (int value) => value == tid ? &task : null;
 	host.agentForTask = (int) => agent;
 	host.sessionForTask = (int) => null;
-	host.taskAlive = (int) => false;
+	host.historyOwner = (int) => HistoryOwner.none;
 	host.nativeSessionState = (int) => NativeSessionState.dead;
 	host.resolveTaskHistory = (int) {
 		if (resolution == Resolution.unavailable)
@@ -2303,7 +2308,7 @@ unittest
 	host.getTask = (int value) => value == tid ? &task : null;
 	host.sessionForTask = (int) => alive ? session : null;
 	host.writableSession = host.sessionForTask;
-	host.taskAlive = (int) => alive;
+	host.historyOwner = (int) => alive ? HistoryOwner.bound : HistoryOwner.none;
 	host.resolveTaskHistory = (int) => TaskHistoryResolution.access(access);
 	host.whenHistoryLoaded = (int, void delegate() ready) {
 		assert(task.history.isLoaded);
@@ -2961,7 +2966,7 @@ unittest
 			putTask: (int, TaskData data) { backup = move(data); },
 			sessionForTask: &runner.sessionForTask,
 			writableSession: &runner.writableSession,
-			taskAlive: &runner.taskAlive,
+			historyOwner: &runner.historyOwner,
 
 			requestTaskDead: (int id, void delegate() granted, EndMode mode) => runner.requestDead(id, granted, mode),
 			wakeSession: (int id, TaskWakeWrite write) => runner.wakeSession(id, write),
@@ -3146,6 +3151,167 @@ unittest
 	size_t matchedSeq;
 	assertThrown!AssertError(TaskMutationService.resolveLoadedBoundary(history, "before:t1",
 		boundary, opensConversation, userBoundariesFrom, matchedSeq));
+}
+
+@("JSONL undo of unbound history waits for the Dead transition")
+unittest
+{
+	import std.file : write;
+	import std.path : buildPath;
+
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+	import cydo.workflow.sessions.task_runner : YieldGateTestSession;
+
+	auto scratch = TestDir("mu");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	enum retained = `{"type":"user","uuid":"first","message":{"content":"keep me"}}` ~ "\n";
+	enum removed = `{"type":"user","uuid":"undo","message":{"content":"undo me"}}` ~ "\n";
+	write(path, retained ~ removed);
+
+	auto persistence = Persistence(":memory:", Durability.fast);
+	auto tid = persistence.createTask("local", scratch.path, "claude");
+	auto task = TaskData(tid, "local", scratch.path);
+	task.agentName = "claude";
+	task.agentSessionId = "session";
+	auto agent = new ClaudeCodeAgent;
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path),
+		task.agentSessionId, path);
+	auto session = new YieldGateTestSession;
+	auto dead = new Promise!ProcessState;
+	ProcessState[] goals;
+	task.processQueue = new TaskProcessQueue((ProcessState goal) {
+		goals ~= goal;
+		assert(goal == ProcessState.Dead);
+		return dead;
+	}, ProcessState.Alive);
+
+	TaskData backup;
+	TaskData* getTask(int id) { return id == tid ? &task : id == backup.tid ? &backup : null; }
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: &getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
+	int stopRequests;
+	auto service = new TaskMutationService(TaskMutationServiceHost(
+		getTask: &getTask,
+		putTask: (int, TaskData data) { backup = move(data); },
+		persistence: () => &persistence,
+		historyOwner: (int) => HistoryOwner.unbound,
+		sessionForTask: (int) => session,
+		nativeSessionState: (int) => NativeSessionState.liveBusy,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		readHistorySnapshot: &pipeline.readHistorySnapshot,
+		requireLiveHistoryLaunch: delegate ProcessLaunch(int, const ref HistoryAccess) {
+			assert(false, "An unbound owner has no live history launch");
+		},
+		requestTaskDead: (int id, void delegate() granted, EndMode mode) {
+			assert(id == tid && mode == EndMode.cancelTurn && task.undoStopInProgress);
+			++stopRequests;
+			return task.processQueue.requestDead(granted);
+		},
+		getUndoJsonl: (int) => "",
+		clearUndoJsonl: (int) {},
+		invalidateJsonlLineage: (int) {},
+		unsubscribeTaskHistorySubscribers: (int) {},
+		validateForkDestination: (const TaskData*) {},
+		prepareHistoryForkDestination: (int) =>
+			HistoryForkDestination("backup", buildPath(scratch.path, "backup.jsonl")),
+		setRelationType: &persistence.setRelationType,
+		setTitle: &persistence.setTitle,
+		makeProcessQueueSF: (int) => delegate(ProcessState goal) => resolve(goal),
+		makeArchiveQueueSF: (int) => delegate(ArchiveState goal) => resolve(goal),
+		broadcastTaskCreated: (TaskCreatedMessage) {},
+		broadcastTaskUpdate: (int) {},
+		emitTaskReload: (int, string) {},
+		wakeSession: (int, TaskWakeWrite) => resolve(),
+	));
+
+	string[] replies;
+	service.handleUndoTaskMsg((Data data) { replies ~= cast(string) data.toGC(); },
+		WsMessage(type: "undo_task", tid: tid, anchor: "undo", revert_conversation: true));
+	drainNextTicks();
+	assert(stopRequests == 1 && goals == [ProcessState.Dead]);
+	assert(task.undoStopInProgress && task.processQueue.deadPending);
+	assert(readText(path) == retained ~ removed && replies.length == 0);
+
+	dead.fulfill(ProcessState.Dead);
+	drainNextTicks();
+	assert(!task.undoStopInProgress && !task.processQueue.deadPending);
+	assert(readText(path) == retained);
+	assert(replies.length == 1);
+	auto reply = jsonParse!UndoResultMessage(replies[0]);
+	assert(reply.type == "undo_result" && reply.tid == tid);
+}
+
+@("Message editing refuses an unbound history owner and leaves the transcript intact")
+unittest
+{
+	import std.file : write;
+	import std.path : buildPath;
+
+	import ae.net.asockets : ConnectionState, DisconnectType, IConnection;
+	import ae.sys.dataset : joinData;
+
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	static class EditReplySocket : WebSocketAdapter
+	{
+		string[] replies;
+
+		this()
+		{
+			super(new class IConnection
+			{
+				void delegate(string, DisconnectType) disconnectHandler;
+
+				@property ConnectionState state() { return ConnectionState.connected; }
+				void send(scope Data[] data, int priority) {}
+				void disconnect(string reason, DisconnectType type) { disconnectHandler(reason, type); }
+				@property void handleConnect(void delegate() callback) {}
+				@property void handleReadData(void delegate(Data) callback) {}
+				@property void handleDisconnect(void delegate(string, DisconnectType) callback)
+				{
+					disconnectHandler = callback;
+				}
+				@property void handleBufferFlushed(void delegate() callback) {}
+			});
+		}
+
+		override void send(scope Data[] data, int priority)
+		{
+			replies ~= cast(string) data.joinData().toGC();
+		}
+	}
+
+	auto scratch = TestDir("mu");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	enum original = `{"type":"user","uuid":"user-id","message":{"content":"original"}}` ~ "\n";
+	write(path, original);
+
+	enum tid = 1;
+	auto task = TaskData(tid, "local", scratch.path);
+	task.agentSessionId = "existing-session";
+	auto agent = new ClaudeCodeAgent;
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path),
+		task.agentSessionId, path);
+	auto service = new TaskMutationService(TaskMutationServiceHost(
+		getTask: (int id) => id == tid ? &task : null,
+		historyOwner: (int) => HistoryOwner.unbound,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		invalidateJsonlLineage: (int) {},
+		unsubscribeTaskHistorySubscribers: (int) {},
+		emitTaskReload: (int, string) {},
+		broadcastTaskUpdate: (int) {},
+	));
+	auto socket = new EditReplySocket;
+	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
+	service.handleEditMessage(socket, WsMessage(type: "edit_message", tid: tid,
+		anchor: "user-id", content: JSONFragment(toJson("replacement"))));
+	assert(readText(path) == original);
+	assert(socket.replies.length == 1);
+	auto reply = jsonParse!ErrorMessage(socket.replies[0]);
+	assert(reply.type == "error" && reply.tid == tid
+		&& reply.message == "Stop the session before editing messages");
 }
 
 @("Fallback undo validates the captured transcript before restoring it")

@@ -299,6 +299,8 @@ unittest
 	assert(!isErrorTurnResult(`{"type":"turn/result"}`));
 }
 
+enum HistoryOwner { none, unbound, bound }
+
 struct TaskSessionLaunch
 {
 	ProcessLaunch processLaunch;
@@ -725,6 +727,20 @@ class TaskSessionRunner
 	{
 		auto session = sessionForTask(tid);
 		return session !is null && session.alive;
+	}
+
+	/// A mapped session owns history until its exit settles. The live binding
+	/// confirms which native history it owns.
+	HistoryOwner historyOwner(int tid)
+	{
+		auto session = sessionForTask(tid);
+		if (auto binding = tid in liveHistoryBindings_)
+		{
+			enforce(session !is null && (*binding).owner is session,
+				"Live history binding does not match the mapped session owner");
+			return HistoryOwner.bound;
+		}
+		return session is null ? HistoryOwner.none : HistoryOwner.unbound;
 	}
 
 	void invalidateUsageProfiles()
@@ -7193,6 +7209,7 @@ version (unittest) private final class DeferredExitTestSession : AgentSession
 	TranslatedEvent reportAtExit;
 	void delegate(TranslatedEvent) emit;
 	void delegate(int) exitCallback;
+	void delegate(string) nativeSessionStarted;
 
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content,
 		string correlationId, bool isContextBootstrap, string nativeSubmissionUuid,
@@ -7220,7 +7237,7 @@ version (unittest) private final class DeferredExitTestSession : AgentSession
 	}
 	@property bool canKill() const { return false; }
 	@property string killScope() const { return "test process"; }
-	@property void onNativeSessionStarted(void delegate(string) callback) {}
+	@property void onNativeSessionStarted(void delegate(string) callback) { nativeSessionStarted = callback; }
 	@property void onOutput(void delegate(TranslatedEvent) callback) { emit = callback; }
 	Nullable!ExecFailure execFailureAtExit;
 	@property string startupFailure() { return failureAtExit; }
@@ -7738,6 +7755,68 @@ unittest
 	assert(task.status == TaskStatus.completed);
 	assert(resumed && agent.sessions.length == 2);
 	assert(runner.sessionForTask(1) is agent.sessions[1] && runner.taskAlive(1));
+}
+
+@("History ownership follows the mapped session through native confirmation and exit")
+unittest
+{
+	enum tid = 1;
+	auto scratch = TestDir("tr");
+	auto workspace = buildPath(scratch.path, "workspace");
+	mkdirRecurse(workspace);
+	auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: workspace);
+	auto catalog = gitMetadataTaskCatalog(fixture,
+		"task_types:\n  runner:\n    model_class: large\n");
+	TaskData[int] tasks;
+	tasks[tid] = TaskData(tid, "local", "");
+	auto task = &tasks[tid];
+	task.taskType = "runner";
+	task.agentName = "claude";
+	task.agentSessionId = "existing-session";
+	task.status = TaskStatus.completed;
+	auto agent = new DeferredExitTestAgent;
+	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+		unrestrictedLaunchTestSandbox(), "", workspace);
+	scope(exit) runner.cleanupTaskLaunch(task);
+	with (runner.host_)
+	{
+		agentForTask = (int) => agent;
+		shuttingDown = () => false;
+		publishTaskSnapshot = (int) {};
+		broadcastTask = (int, TranslatedEvent) {};
+		hasPendingChildQuestion = (int) => false;
+		hasLiveBatchOwner = (int) => false;
+		touchAndPersistLastActive = (int) {};
+		ensureHistoryLoadedForExit = (int) => Nullable!TaskHistoryResolution.init;
+		finalReconcileJsonlIfPresent = (int, Nullable!TaskHistoryResolution) {};
+		startJsonlWatch = (int) {};
+		stopJsonlWatch = (int) {};
+		failSessionQuestionsOnExit = (int, bool) {};
+		failPendingPermissionPromptOnExit = (int) {};
+		cancelExitBackgroundWork = (int) {};
+		resetHistoryWatermarkAfterExit = (int) => true;
+		recordChildTerminal = (int) => true;
+	}
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid));
+
+	assert(runner.historyOwner(tid) == HistoryOwner.none);
+	runner.resumeTask(tid).except((Exception e) { assert(false, e.msg); }).ignoreResult();
+	drainNextTicks();
+	assert(agent.sessions.length == 1);
+	auto session = agent.sessions[0];
+	assert(runner.historyOwner(tid) == HistoryOwner.unbound);
+
+	session.nativeSessionStarted(task.agentSessionId);
+	assert(runner.historyOwner(tid) == HistoryOwner.bound);
+
+	runner.requestDead(tid).ignoreResult();
+	drainNextTicks();
+	assert(!session.alive && task.processQueue.deadPending);
+	assert(runner.historyOwner(tid) == HistoryOwner.bound);
+	session.exit(0);
+	drainNextTicks();
+	assert(!task.processQueue.deadPending);
+	assert(runner.historyOwner(tid) == HistoryOwner.none);
 }
 
 @("Task exit reports malformed history ahead of a mirrored row and removes the session")

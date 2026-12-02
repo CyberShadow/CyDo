@@ -76,7 +76,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : YieldGate;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evaluateWorktreeBranchGate;
-import cydo.workflow.sessions.task_runner : TaskSessionLaunch, TaskSessionRunner,
+import cydo.workflow.sessions.task_runner : HistoryOwner, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes,
 	SandboxReadResult, SandboxReadStatus, SandboxReadReady, GitRoutes,
@@ -985,7 +985,7 @@ class App
 			agentForTask: &agentForTask,
 			sessionForTask: &sessionForTask,
 			writableSession: &taskSessionRunner.writableSession,
-			taskAlive: &taskAlive,
+			historyOwner: &taskSessionRunner.historyOwner,
 			prepareOperationSessionLaunch: (int tid, Agent taskAgent,
 				TaskTypeDef* typeDef) {
 				return taskSessionRunner.prepareOperationSessionLaunch(tid,
@@ -15832,7 +15832,7 @@ unittest
 		NativeHistoryProfile(agent.driver, "/unused-profile"), "driver-session");
 	auto service = new TaskMutationService(TaskMutationServiceHost(
 		getTask: (int tid) => tid in app.tasks,
-		taskAlive: (int tid) => false,
+		historyOwner: (int tid) => HistoryOwner.none,
 		resolveTaskHistory: (int tid) => TaskHistoryResolution.access(access),
 		ensureHistoryLoaded: (int tid) {
 			assert(0, "A refused edit must not load history");
@@ -15875,7 +15875,7 @@ unittest
 	app.tasks[fixture.tid].agentSessionId = access.sessionId;
 	app.taskMutationService = new TaskMutationService(TaskMutationServiceHost(
 		getTask: (int tid) => tid in app.tasks,
-		taskAlive: (int tid) => false,
+		historyOwner: (int tid) => HistoryOwner.none,
 		resolveTaskHistory: (int tid) => TaskHistoryResolution.access(access),
 		invalidateJsonlLineage: (int tid) {
 			assert(0, "A refused edit must not invalidate Copilot history");
@@ -16602,7 +16602,7 @@ unittest
 	size_t editLoads;
 	app.taskMutationService = new TaskMutationService(TaskMutationServiceHost(
 		getTask: (int tid) => tid in app.tasks,
-		taskAlive: &app.taskAlive,
+		historyOwner: &app.taskSessionRunner.historyOwner,
 		resolveTaskHistory: &app.resolveTaskHistory,
 		ensureHistoryLoaded: (int tid) {
 			editLoads++;
