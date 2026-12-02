@@ -1,0 +1,131 @@
+import type { Page } from "@playwright/test";
+import {
+  assistantText,
+  chooseUndo,
+  enterSession,
+  expect,
+  killSession,
+  openUndoMenu,
+  sendMessage,
+  test,
+} from "./fixtures";
+
+function observeUndo(page: Page) {
+  const events = { socketClosed: false, undoResults: 0, backups: [] as number[] };
+  page.on("websocket", (socket) => {
+    if (new URL(socket.url()).pathname !== "/ws") return;
+    socket.on("close", () => {
+      events.socketClosed = true;
+    });
+    socket.on("framereceived", ({ payload }) => {
+      const frame = JSON.parse(payload.toString());
+      if (frame.type === "undo_result") events.undoResults++;
+      if (
+        frame.type === "task_created" &&
+        frame.relation_type === "undo-backup"
+      )
+        events.backups.push(frame.tid);
+    });
+  });
+  return events;
+}
+
+// Claude only: an idle resume has no native session binding until the next prompt.
+test(
+  "undo an assistant response during an idle Claude resume",
+  { tag: "@claude-only" },
+  async ({ page, agentType, backend }) => {
+    const events = observeUndo(page);
+
+    await enterSession(page);
+    await sendMessage(
+      page,
+      `create file ${backend.wsDir}/cut.txt with content probe`,
+    );
+    const retainedReply = assistantText(page, /^Done[.]$/);
+    await expect(retainedReply).toBeVisible();
+    await sendMessage(page, 'Please reply with "recover-from-backup"');
+    const laterReply = assistantText(page, "recover-from-backup");
+    await expect(laterReply).toBeVisible();
+    await sendMessage(page, 'Please reply with "after-backup-marker"');
+    const lastReply = assistantText(page, "after-backup-marker");
+    await expect(lastReply).toBeVisible();
+    await killSession(page, agentType);
+
+    await openUndoMenu(
+      page.locator(".message-wrapper", {
+        has: page.locator(".user-message", { hasText: "recover-from-backup" }),
+      }).last(),
+    );
+    await chooseUndo(page, "Undo conversation");
+    await expect(laterReply).toHaveCount(0);
+    await expect(lastReply).toHaveCount(0);
+    await expect.poll(() => events.undoResults).toBe(1);
+    await expect(page.locator(".btn-banner-stop")).toBeVisible();
+
+    await openUndoMenu(
+      page.locator(".message-wrapper", { has: retainedReply }).last(),
+    );
+    await chooseUndo(page, "Undo conversation");
+    await expect.poll(() => events.socketClosed || events.undoResults === 2).toBe(true);
+    expect(
+      events.socketClosed,
+      "WebSocket should stay open after the second Undo",
+    ).toBe(false);
+    await expect(retainedReply).toHaveCount(0);
+    await expect(laterReply).toHaveCount(0);
+    await expect(lastReply).toHaveCount(0);
+    await expect(page.locator(".btn-banner-stop")).toBeVisible();
+
+    // The second backup must reflect the transcript after the first cut.
+    expect(events.backups).toHaveLength(2);
+    await page.locator(`.sidebar-item[data-tid="${events.backups[1]}"]`).click();
+    await expect(retainedReply).toBeVisible();
+    await expect(laterReply).toHaveCount(0);
+    await expect(lastReply).toHaveCount(0);
+  },
+);
+
+// Claude only: an idle resume has no native session binding until the next prompt.
+test(
+  "undo backup includes the last completed turn after manually resuming Claude",
+  { tag: "@claude-only" },
+  async ({ page, agentType, backend }) => {
+    const events = observeUndo(page);
+
+    await enterSession(page);
+    await sendMessage(
+      page,
+      `create file ${backend.wsDir}/cut.txt with content probe`,
+    );
+    const retainedReply = assistantText(page, /^Done[.]$/);
+    await expect(retainedReply).toBeVisible();
+    await sendMessage(page, 'Please reply with "recover-from-backup"');
+    const laterReply = assistantText(page, "recover-from-backup");
+    await expect(laterReply).toBeVisible();
+    await sendMessage(page, 'Please reply with "after-backup-marker"');
+    const lastReply = assistantText(page, "after-backup-marker");
+    await expect(lastReply).toBeVisible();
+    await killSession(page, agentType);
+
+    await page.locator(".btn-banner-resume").click();
+    await expect(page.locator(".btn-banner-stop")).toBeVisible();
+
+    await openUndoMenu(
+      page.locator(".message-wrapper", {
+        has: page.locator(".user-message", { hasText: "recover-from-backup" }),
+      }).last(),
+    );
+    await chooseUndo(page, "Undo conversation");
+    await expect(laterReply).toHaveCount(0);
+    await expect(lastReply).toHaveCount(0);
+    await expect.poll(() => events.undoResults).toBe(1);
+    await expect(page.locator(".btn-banner-stop")).toBeVisible();
+
+    expect(events.backups).toHaveLength(1);
+    await page.locator(`.sidebar-item[data-tid="${events.backups[0]}"]`).click();
+    await expect(retainedReply).toBeVisible();
+    await expect(laterReply).toBeVisible();
+    await expect(lastReply).toBeVisible();
+  },
+);

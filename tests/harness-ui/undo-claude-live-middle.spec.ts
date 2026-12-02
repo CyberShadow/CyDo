@@ -413,6 +413,19 @@ test(
   "non-Codex live idle undo removes selected user or assistant history",
   { tag: "@no-codex" },
   async ({ page, agentType }) => {
+    const backups: number[] = [];
+    page.on("websocket", (socket) => {
+      if (new URL(socket.url()).pathname !== "/ws") return;
+      socket.on("framereceived", ({ payload }) => {
+        const frame = JSON.parse(payload.toString());
+        if (
+          frame.type === "task_created" &&
+          frame.relation_type === "undo-backup"
+        )
+          backups.push(frame.tid);
+      });
+    });
+
     const turns = [
       "live-one",
       "live-two",
@@ -504,5 +517,15 @@ test(
     await expect(assistantText(page, "assistant-undo-follow-up")).toBeVisible({
       timeout,
     });
+
+    expect(backups).toHaveLength(2);
+    await page.locator(`.sidebar-item[data-tid="${backups[1]}"]`).click();
+    for (const turn of [
+      "assistant-undo-prefix",
+      "assistant-undo-selected",
+      "assistant-undo-later",
+    ]) {
+      await expect(assistantText(page, turn)).toBeVisible();
+    }
   },
 );
