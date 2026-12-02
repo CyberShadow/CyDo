@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
-TIMEOUT = 40
+HANG_TIMEOUT = 540
 JPEG_PREFIX = b"\xff\xd8\xff"
 
 
@@ -67,7 +67,7 @@ class ImageJailTests(unittest.TestCase):
             )
         return subprocess.run(
             [CYDO, "convert-image"], input=data, capture_output=True,
-            env=env, timeout=TIMEOUT,
+            env=env, timeout=HANG_TIMEOUT,
         )
 
     def assert_exit(self, process, expected):

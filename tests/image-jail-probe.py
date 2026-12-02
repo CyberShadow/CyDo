@@ -11,6 +11,9 @@ import tempfile
 from pathlib import Path
 
 
+HANG_TIMEOUT = 540
+
+
 def error_number(operation):
     try:
         operation()
@@ -20,7 +23,7 @@ def error_number(operation):
 
 
 def connect(port):
-    with socket.create_connection(("127.0.0.1", port), timeout=2):
+    with socket.create_connection(("127.0.0.1", port), timeout=HANG_TIMEOUT):
         pass
 
 

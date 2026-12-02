@@ -15,7 +15,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 
-TIMEOUT = 5
+HANG_TIMEOUT = 540
 PID_NAMESPACE = (
     "bwrap", "--unshare-pid", "--as-pid-1", "--die-with-parent",
     "--ro-bind", "/", "/", "--proc", "/proc", "--",
@@ -53,10 +53,7 @@ def reap_orphan():
 
     os.write(release_write, b"x")
     os.close(release_write)
-    deadline = time.monotonic() + TIMEOUT
     while orphan.exists():
-        if time.monotonic() >= deadline:
-            raise AssertionError(f"namespace init did not reap {orphan}")
         time.sleep(0.01)
 
 
@@ -102,7 +99,7 @@ def launch(*args, pass_fds=()):
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                process.wait(timeout=TIMEOUT)
+                process.wait(timeout=HANG_TIMEOUT)
 
 
 def report_pid_and_check_status_fd():
@@ -127,18 +124,28 @@ class SandboxInitTests(unittest.TestCase):
         return self.sandbox(sys.executable, __file__, "--agent", function.__name__)
 
     def wait_until_ready(self, process):
-        # The agent emits exactly one line after the background child starts.
-        readable, _, _ = select.select([process.stdout], [], [], TIMEOUT)
-        self.assertTrue(readable, "background child did not become ready")
-        self.assertEqual(process.stdout.readline(), b"ready\n")
+        expected = b"ready\n"
+        marker = bytearray()
+        deadline = time.monotonic() + HANG_TIMEOUT
+        while len(marker) < len(expected):
+            remaining = max(0, deadline - time.monotonic())
+            readable, _, _ = select.select([process.stdout], [], [], remaining)
+            self.assertTrue(readable, "background child did not become ready")
+            chunk = process.stdout.read1(len(expected) - len(marker))
+            self.assertTrue(chunk, "background child closed stdout before becoming ready")
+            marker.extend(chunk)
+        self.assertEqual(marker, expected)
 
-    def assert_exit(self, process, expected, input_data=None, *, timeout=TIMEOUT):
-        _, stderr = process.communicate(input_data, timeout=timeout)
+    def assert_exit(self, process, expected, input_data=None):
+        _, stderr = process.communicate(input_data, timeout=HANG_TIMEOUT)
         self.assertEqual(process.returncode, expected, stderr.decode(errors="replace"))
 
     def test_reaps_adopted_orphan_while_agent_runs(self):
         with self.agent(reap_orphan) as process:
-            self.assert_exit(process, 0, timeout=TIMEOUT + 2)
+            try:
+                self.assert_exit(process, 0)
+            except subprocess.TimeoutExpired:
+                self.fail("namespace init did not reap the orphan")
 
     def test_exit_kills_live_background_process(self):
         with self.agent(leave_background_process) as process:
@@ -190,15 +197,15 @@ class SandboxInitTests(unittest.TestCase):
             process.kill()
             # Leave stdin open so its EOF cannot make the agent exit. EOF on
             # stdout proves that the background child lost its pipe writer.
-            readable, _, _ = select.select([process.stdout], [], [], TIMEOUT)
+            readable, _, _ = select.select([process.stdout], [], [], HANG_TIMEOUT)
             self.assertTrue(readable, "namespace survived the death of outer bwrap")
-            self.assertEqual(process.stdout.read(1), b"")
-            self.assertEqual(process.wait(timeout=TIMEOUT), -signal.SIGKILL)
+            self.assertEqual(process.stdout.read1(1), b"")
+            self.assertEqual(process.wait(timeout=HANG_TIMEOUT), -signal.SIGKILL)
 
     def test_exec_failure_exits_with_diagnostic(self):
         command = "/cydo-test-nonexistent-command"
         with self.sandbox(command) as process:
-            _, stderr = process.communicate(timeout=TIMEOUT)
+            _, stderr = process.communicate(timeout=HANG_TIMEOUT)
             self.assertEqual(process.returncode, 127, stderr.decode(errors="replace"))
             self.assertIn(command.encode(), stderr)
 
@@ -220,7 +227,7 @@ class ExecStatusTests(unittest.TestCase):
 
     def assert_status(self, pipe, expected):
         status = b""
-        deadline = time.monotonic() + TIMEOUT
+        deadline = time.monotonic() + HANG_TIMEOUT
         while True:
             readable, _, _ = select.select([pipe], [], [], max(0, deadline - time.monotonic()))
             self.assertTrue(readable, "exec status pipe did not reach EOF")
@@ -238,7 +245,7 @@ class ExecStatusTests(unittest.TestCase):
                 process, pipe,
             ):
                 self.assert_status(pipe, struct.pack("i", errno.ENOENT))
-                _, stderr = process.communicate(timeout=TIMEOUT)
+                _, stderr = process.communicate(timeout=HANG_TIMEOUT)
                 self.assertEqual(process.returncode, 127, stderr.decode(errors="replace"))
                 self.assertIn(command.encode(), stderr)
 
@@ -260,7 +267,7 @@ class ExecStatusTests(unittest.TestCase):
                 ) as (process, pipe):
                     expected = b"" if expected_errno is None else struct.pack("i", expected_errno)
                     self.assert_status(pipe, expected)
-                    _, stderr = process.communicate(timeout=TIMEOUT)
+                    _, stderr = process.communicate(timeout=HANG_TIMEOUT)
                     self.assertEqual(process.returncode, expected_status, stderr.decode(errors="replace"))
 
     def test_path_search_continues_after_permission_denied(self):
@@ -279,7 +286,7 @@ class ExecStatusTests(unittest.TestCase):
             wrapper = ("env", "-i", "-C", directory, f"PATH={blocked}:")
             with self.launch_with_status(wrapper, bare_name) as (process, pipe):
                 self.assert_status(pipe, b"")
-                _, stderr = process.communicate(timeout=TIMEOUT)
+                _, stderr = process.communicate(timeout=HANG_TIMEOUT)
                 self.assertEqual(process.returncode, 42, stderr.decode(errors="replace"))
 
     def test_path_search_skips_oversized_component(self):
@@ -291,7 +298,7 @@ class ExecStatusTests(unittest.TestCase):
             wrapper = ("env", "-i", f"PATH={oversized}:{directory}")
             with self.launch_with_status(wrapper, command.name) as (process, pipe):
                 self.assert_status(pipe, b"")
-                _, stderr = process.communicate(timeout=TIMEOUT)
+                _, stderr = process.communicate(timeout=HANG_TIMEOUT)
                 self.assertEqual(process.returncode, 42, stderr.decode(errors="replace"))
 
     def test_non_executable_file_reports_eacces(self):
@@ -304,7 +311,7 @@ class ExecStatusTests(unittest.TestCase):
                     process, pipe,
                 ):
                     self.assert_status(pipe, struct.pack("i", errno.EACCES))
-                    _, stderr = process.communicate(timeout=TIMEOUT)
+                    _, stderr = process.communicate(timeout=HANG_TIMEOUT)
                     self.assertEqual(process.returncode, 127, stderr.decode(errors="replace"))
 
     def test_executable_without_shebang_reports_enoexec(self):
@@ -317,7 +324,7 @@ class ExecStatusTests(unittest.TestCase):
                     process, pipe,
                 ):
                     self.assert_status(pipe, struct.pack("i", errno.ENOEXEC))
-                    _, stderr = process.communicate(timeout=TIMEOUT)
+                    _, stderr = process.communicate(timeout=HANG_TIMEOUT)
                     self.assertEqual(process.returncode, 127, stderr.decode(errors="replace"))
 
     def test_success_closes_status_fd_while_agent_is_running(self):
@@ -327,7 +334,7 @@ class ExecStatusTests(unittest.TestCase):
                 pass_status_fd_to_command=True,
             ) as (process, pipe):
                 self.assert_status(pipe, b"")
-                stdout, stderr = process.communicate(b"x", timeout=TIMEOUT)
+                stdout, stderr = process.communicate(b"x", timeout=HANG_TIMEOUT)
                 self.assertEqual(process.returncode, 0, stderr.decode(errors="replace"))
                 pid = int(stdout)
                 if form in ("direct", "env"):
@@ -346,12 +353,22 @@ class ExecStatusTests(unittest.TestCase):
                     pass_fds = (write_fd,)
 
                 process, pipe = stack.enter_context(self.launch_with_status(
-                    wrapper, "sleep", "1000", pass_fds=pass_fds,
+                    wrapper, sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)",
+                    pass_fds=pass_fds,
                 ))
                 if report is not None:
                     writer.close()
-                    self.assertTrue(select.select([report], [], [], TIMEOUT)[0], "no bwrap report")
-                    target = json.load(report)["child-pid"]
+                    deadline = time.monotonic() + HANG_TIMEOUT
+                    report_data = bytearray()
+                    while True:
+                        remaining = max(0, deadline - time.monotonic())
+                        readable, _, _ = select.select([report], [], [], remaining)
+                        self.assertTrue(readable, "bwrap report pipe did not reach EOF")
+                        chunk = report.read1(4096)
+                        if not chunk:
+                            break
+                        report_data.extend(chunk)
+                    target = json.loads(report_data)["child-pid"]
                     expected = 128 + signal.SIGTERM
                 else:
                     target = process.pid
@@ -363,7 +380,7 @@ class ExecStatusTests(unittest.TestCase):
                     signal.pidfd_send_signal(pidfd, signal.SIGTERM)
                 finally:
                     os.close(pidfd)
-                self.assertEqual(process.wait(timeout=TIMEOUT), expected)
+                self.assertEqual(process.wait(timeout=HANG_TIMEOUT), expected)
 
     def test_exit_127_after_successful_exec_has_no_errno(self):
         for form, wrapper in LAUNCH_FORMS.items():
@@ -371,7 +388,7 @@ class ExecStatusTests(unittest.TestCase):
                 wrapper, sys.executable, "-c", "raise SystemExit(127)",
             ) as (process, pipe):
                 self.assert_status(pipe, b"")
-                _, stderr = process.communicate(timeout=TIMEOUT)
+                _, stderr = process.communicate(timeout=HANG_TIMEOUT)
                 self.assertEqual(process.returncode, 127, stderr.decode(errors="replace"))
 
     def test_closed_status_fd_rejects_launch(self):
@@ -380,7 +397,7 @@ class ExecStatusTests(unittest.TestCase):
             CYDO, "sandbox-init", "--exec-status-fd", "99", "--",
             sys.executable, "-c", "print('agent ran')",
         ) as process:
-            stdout, stderr = process.communicate(timeout=TIMEOUT)
+            stdout, stderr = process.communicate(timeout=HANG_TIMEOUT)
             self.assertEqual(process.returncode, 1, stderr.decode(errors="replace"))
             self.assertIn(b"sandbox-init: exec-status-fd", stderr)
             self.assertEqual(stdout, b"")

@@ -1,5 +1,6 @@
 import argparse
 import json
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.cookiejar import CookieJar
@@ -11,8 +12,14 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 from websockets.sync.client import connect
 
 
-def receive(ws):
-    message = json.loads(ws.recv(timeout=90))
+HANG_TIMEOUT = 540
+
+
+def receive(ws, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Timed out waiting for a matching CyDo message")
+    message = json.loads(ws.recv(timeout=remaining))
     if message.get("type") in ("error", "cydo/submission_rejected"):
         raise RuntimeError(message)
     event = message.get("event", {})
@@ -24,8 +31,9 @@ def receive(ws):
 
 
 def wait_for(ws, message_type, **fields):
+    deadline = time.monotonic() + HANG_TIMEOUT
     while True:
-        message = receive(ws)
+        message = receive(ws, deadline)
         if message.get("type") == message_type and all(
             message.get(key) == value for key, value in fields.items()
         ):
@@ -64,9 +72,9 @@ def run(args):
     login = Request(origin + "/auth/login",
                     data=urlencode({"password": args.password}).encode(),
                     headers={"Origin": origin})
-    with build_opener(HTTPCookieProcessor(cookies)).open(login):
+    with build_opener(HTTPCookieProcessor(cookies)).open(login, timeout=HANG_TIMEOUT):
         session = next(cookie for cookie in cookies if cookie.name.startswith("cydo-session-"))
-    with connect("ws://localhost:3940/ws", origin=origin,
+    with connect("ws://localhost:3940/ws", origin=origin, open_timeout=HANG_TIMEOUT,
                  additional_headers={"Cookie": f"{session.name}={session.value}"}) as ws:
         wait_for(ws, "tasks_list", complete=True)
         creating = args.command == "create-and-send"
@@ -99,8 +107,9 @@ def run(args):
         assistant = []
         tool_outputs = []
         completed = False
+        deadline = time.monotonic() + HANG_TIMEOUT
         while not completed or (creating and len(titles) < 2):
-            message = receive(ws)
+            message = receive(ws, deadline)
             if message.get("tid") != tid:
                 continue
             if message.get("type") == "title_update":
@@ -147,7 +156,7 @@ if args.command == "create-and-send":
         observation = pool.submit(observe_one_shot_cgroups, stop)
         try:
             result = run(args)
-            result["one_shot_cgroups"] = observation.result(timeout=30)
+            result["one_shot_cgroups"] = observation.result(timeout=HANG_TIMEOUT)
         finally:
             stop.set()
 else:

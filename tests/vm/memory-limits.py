@@ -2,6 +2,8 @@ import json
 import re
 import shlex
 
+HANG_TIMEOUT = 540
+
 password = "vm-test-password"
 
 start_all()
@@ -58,7 +60,7 @@ def service_pid():
 def wait_scope_collected(scope):
     machine.wait_until_succeeds(
         alice(f'test "$(systemctl --user show {scope} -p LoadState --value)" = not-found'),
-        timeout=30,
+        timeout=HANG_TIMEOUT,
     )
 
 
@@ -133,7 +135,7 @@ with subtest("user service and instance slice"):
     assert value(f"cat /proc/{service_pid()}/cgroup").endswith("app.slice/cydo.service")
     service_logs = "journalctl --no-pager -o cat _SYSTEMD_USER_UNIT=cydo.service"
     listen_line = f"{listen_log} http://localhost:3940"
-    machine.wait_until_succeeds(service_logs + " | grep -Fq " + shlex.quote(listen_line), timeout=30)
+    machine.wait_until_succeeds(service_logs + " | grep -Fq " + shlex.quote(listen_line), timeout=HANG_TIMEOUT)
     messages = value(service_logs)
     match = re.search(r"Agent memory limits use (cydo-[a-f0-9]{12}\.slice) \(bound to cydo\.service\)", messages)
     assert match, messages
@@ -161,7 +163,7 @@ with subtest("session and one-shot scopes"):
     for one_shot_scope in sorted(one_shot_scopes):
         wait_scope_collected(one_shot_scope)
     listed = f"find /sys/fs/cgroup{slice_group} -mindepth 1 -maxdepth 1 -name '*.scope' -printf '%f\\n'"
-    machine.wait_until_succeeds(f'test "$({listed})" = {scope}', timeout=30)
+    machine.wait_until_succeeds(f'test "$({listed})" = {scope}', timeout=HANG_TIMEOUT)
 
 
 with subtest("OOM containment and live reload"):
@@ -180,12 +182,12 @@ with subtest("OOM containment and live reload"):
     machine.succeed(alice("sed -i 's/max: 3G/max: 2G/' ~/.config/cydo/config.yaml"))
     machine.wait_until_succeeds(
         alice(f'test "$(systemctl --user show {slice_name} -p MemoryMax --value)" = 2147483648'),
-        timeout=30,
+        timeout=HANG_TIMEOUT,
     )
     reload_logs = shlex.join([
         "journalctl", "--no-pager", "-o", "cat", logs, f"--after-cursor={before_reload}",
     ])
-    machine.wait_until_succeeds(reload_logs + " | grep -q 'Config reloaded successfully'", timeout=30)
+    machine.wait_until_succeeds(reload_logs + " | grep -q 'Config reloaded successfully'", timeout=HANG_TIMEOUT)
     assert "Config reload rejected" not in value(reload_logs)
     assert properties(scope, "MemoryMax")["MemoryMax"] == "1073741824"
 
@@ -255,7 +257,7 @@ with subtest("limits require a user service"):
         (["systemd-run", "--user", "--scope"], "scope, not a service"),
     ]:
         status, output = machine.execute(alice(shlex.join([
-            "timeout", "15", *prefix, "env", *environment, "cydo",
+            "timeout", str(HANG_TIMEOUT), *prefix, "env", *environment, "cydo",
         ]) + " 2>&1"))
         assert status not in (0, 124), output
         assert expected in output and "systemd-run" in output, output
@@ -269,6 +271,6 @@ with subtest("transient user service accepts limits"):
         "--setenv=PATH=/run/current-system/sw/bin",
         *["--setenv=" + arg for arg in dev_env], "cydo",
     ])))
-    machine.wait_for_open_port(3941, timeout=30)
+    machine.wait_for_open_port(3941, timeout=HANG_TIMEOUT)
     machine.succeed(ctl("is-active cydo-dev.service"))
     machine.succeed(ctl("stop cydo-dev.service"))

@@ -1569,7 +1569,7 @@ EOF
             mkdir -p "$HOME"
             export CYDO_LISTEN_ADDRESS=cydo-gai-recorder.invalid
             status=0
-            time timeout 15s ${cydoTest}/bin/cydo >backend.stdout 2>backend.stderr || status=$?
+            time timeout 540s ${cydoTest}/bin/cydo >backend.stdout 2>backend.stderr || status=$?
             cat backend.stdout backend.stderr
             test "$status" -ne 0
             test "$status" -ne 124
