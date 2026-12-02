@@ -3,7 +3,10 @@ import { render } from "preact";
 import { useState } from "preact/hooks";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import "../test-support/shikiFullTokenization";
+import { heldResponse } from "../test-support/heldResponse";
 import { actPoll } from "../test-support/preactAct";
+import { joinSourceHighlight } from "../test-support/sourceHighlight";
 import { LocalFileContext } from "./LocalFileContext";
 import type { Block, TrackedFile } from "../types";
 import {
@@ -83,15 +86,15 @@ function Viewer({
 
 describe("FileViewer Live view", () => {
   let root: HTMLDivElement;
+  let live: ReturnType<typeof heldResponse>;
   const fetchPreview = vi.fn<typeof fetch>();
 
   beforeEach(() => {
     root = document.createElement("div");
     document.body.append(root);
     fetchPreview.mockReset();
-    fetchPreview.mockImplementation(() =>
-      Promise.resolve(new Response("# Live preview")),
-    );
+    live = heldResponse(new Response("# Live preview"));
+    fetchPreview.mockReturnValue(live.pending);
     vi.stubGlobal("fetch", fetchPreview);
     vi.stubGlobal(
       "IntersectionObserver",
@@ -154,11 +157,13 @@ describe("FileViewer Live view", () => {
     "collapses a cycle back to the selected document in %s view",
     async (initialMode) => {
       const content = "![cycle](cycle.md)";
+      const outer = heldResponse(new Response(content));
+      const cycle = heldResponse(new Response("![back](live.md)"));
       fetchPreview.mockImplementation((url) => {
         if (url === "/api/live-file?tid=7&path=%2Fworkspace%2Fcycle.md") {
-          return Promise.resolve(new Response("![back](live.md)"));
+          return cycle.pending;
         }
-        return Promise.resolve(new Response(content));
+        return outer.pending;
       });
       const file = {
         ...edited,
@@ -174,6 +179,8 @@ describe("FileViewer Live view", () => {
         );
       });
 
+      if (initialMode === "live") await outer.deliver();
+      await cycle.deliver();
       const inner =
         '.content-viewer-body button[aria-label="Expand /workspace/live.md"]';
       await actPoll({
@@ -194,6 +201,10 @@ describe("FileViewer Live view", () => {
           : []),
         "/api/live-file?tid=7&path=%2Fworkspace%2Fcycle.md",
       ]);
+      await joinSourceHighlight(
+        root.querySelector("figure.local-file-expansion")!,
+      );
+      if (initialMode === "live") await joinSourceHighlight(root);
     },
   );
 
@@ -201,7 +212,8 @@ describe("FileViewer Live view", () => {
     "renders file soft wraps without a line break in %s",
     async (initialMode) => {
       const content = "Wrapped prose\ncontinues here.";
-      fetchPreview.mockResolvedValue(new Response(content));
+      const response = heldResponse(new Response(content));
+      fetchPreview.mockReturnValue(response.pending);
       const file = {
         ...edited,
         edits: edited.edits.map((edit) => ({
@@ -215,6 +227,7 @@ describe("FileViewer Live view", () => {
           root,
         );
       });
+      if (initialMode === "live") await response.deliver();
       const selector = ".content-viewer-body .markdown p";
       await actPoll({
         description: "rendered Markdown file paragraph",
@@ -222,6 +235,7 @@ describe("FileViewer Live view", () => {
       });
       expect(root.querySelector(selector)?.textContent).toBe(content);
       expect(root.querySelector(`${selector} br`)).toBeNull();
+      if (initialMode === "live") await joinSourceHighlight(root);
     },
   );
 
@@ -278,6 +292,7 @@ describe("FileViewer Live view", () => {
 
     expect(tabs().map((tab) => tab.textContent)).toEqual(["Live"]);
     expect(tabs()[0]?.classList.contains("active")).toBe(true);
+    await live.deliver();
     await actPoll({
       description: "live content for the tracked file",
       ready: () => root.querySelector(".content-viewer-body h1") !== null,
@@ -289,6 +304,7 @@ describe("FileViewer Live view", () => {
       "/api/live-file?tid=7&path=%2Fworkspace%2Flive.md",
       expect.objectContaining({ cache: "no-store" }),
     );
+    await joinSourceHighlight(root);
   });
 
   it.each(["complete", "different fragment layout"] as const)(
@@ -389,6 +405,7 @@ describe("FileViewer Live view", () => {
 
     expect(tabs().map((tab) => tab.textContent)).toEqual(["Live"]);
     expect(root.querySelector(".edit-history")).toBeNull();
+    await live.deliver();
     await actPoll({
       description: "rendered Live preview",
       ready: () => root.querySelector(".content-viewer-body h1") !== null,
@@ -399,6 +416,7 @@ describe("FileViewer Live view", () => {
     expect(root.querySelector(".content-viewer-body h1")?.textContent).toBe(
       "Live preview",
     );
+    await joinSourceHighlight(root);
   });
 
   it.each([
@@ -428,6 +446,11 @@ describe("FileViewer Live view", () => {
       expect(fetchPreview).not.toHaveBeenCalled();
       expect(root.querySelector(".edit-history")).not.toBeNull();
 
+      await actPoll({
+        description: "highlighted edit source",
+        ready: () =>
+          root.querySelector(".source-line span[style*='color']") !== null,
+      });
       await act(() => {
         tabs()
           .find((tab) => tab.textContent === "Live")!
@@ -438,6 +461,7 @@ describe("FileViewer Live view", () => {
         "/api/live-file?tid=7&path=%2Fworkspace%2Flive.md",
         expect.objectContaining({ cache: "no-store" }),
       );
+      await live.deliver();
       await actPoll({
         description: "rendered Live preview",
         ready: () => root.querySelector(".content-viewer-body h1") !== null,
@@ -445,6 +469,7 @@ describe("FileViewer Live view", () => {
       expect(root.querySelector(".content-viewer-body h1")?.textContent).toBe(
         "Live preview",
       );
+      await joinSourceHighlight(root);
     },
   );
 });
