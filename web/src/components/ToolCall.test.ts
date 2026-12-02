@@ -8,7 +8,8 @@ import {
   it,
   vi,
 } from "vitest";
-import { Fragment, h } from "preact";
+import { h } from "preact";
+import { HighlightGateContext } from "../highlight";
 import { ApplyPatchChanges } from "./FileChangeRow";
 import {
   getApplyPatchFileChanges,
@@ -401,7 +402,14 @@ describe("tool input views", () => {
       fixture.ctx ?? {},
     );
     roots.render(
-      withTaskLinks(h(Fragment, null, view.subtitle, view.body)),
+      withTaskLinks(
+        h(
+          HighlightGateContext.Provider,
+          { value: false },
+          view.subtitle,
+          view.body,
+        ),
+      ),
       root,
     );
     return view;
@@ -949,7 +957,11 @@ describe("tool input views", () => {
       const root = roots.create();
       const patchText = framedPatch + "\nsentinel trailer";
       roots.render(
-        h(ApplyPatchChanges, { patchText, alwaysShowMeta: true }),
+        h(
+          HighlightGateContext.Provider,
+          { value: false },
+          h(ApplyPatchChanges, { patchText, alwaysShowMeta: true }),
+        ),
         root,
       );
       expect(root.querySelector(".filechange-list")).not.toBeNull();
@@ -1194,12 +1206,16 @@ describe("tool input views", () => {
     const root = roots.create();
     const onViewFile = vi.fn();
     roots.render(
-      h(ToolCall, {
-        name: "apply_patch",
-        driver: "codex",
-        input: applyPatchCompetingAliases,
-        onViewFile,
-      }),
+      h(
+        HighlightGateContext.Provider,
+        { value: false },
+        h(ToolCall, {
+          name: "apply_patch",
+          driver: "codex",
+          input: applyPatchCompetingAliases,
+          onViewFile,
+        }),
+      ),
       root,
     );
     expect(
@@ -1215,17 +1231,29 @@ describe("tool input views", () => {
     const root = roots.create();
     const onViewFile = vi.fn();
     roots.render(
-      h(ToolCall, {
-        name: "fileChange",
-        driver: "codex",
-        input: {
-          changes: [
-            { path: "/first.txt", kind: { type: "invalid" }, diff: "rejected" },
-            { path: "/second.txt", kind: { type: "update" }, diff: updateDiff },
-          ],
-        },
-        onViewFile,
-      }),
+      h(
+        HighlightGateContext.Provider,
+        { value: false },
+        h(ToolCall, {
+          name: "fileChange",
+          driver: "codex",
+          input: {
+            changes: [
+              {
+                path: "/first.txt",
+                kind: { type: "invalid" },
+                diff: "rejected",
+              },
+              {
+                path: "/second.txt",
+                kind: { type: "update" },
+                diff: updateDiff,
+              },
+            ],
+          },
+          onViewFile,
+        }),
+      ),
       root,
     );
     expect(
@@ -1835,13 +1863,17 @@ describe("cydo:AskUserQuestion result rendering", () => {
       const resultText = JSON.stringify(payload);
       const root = roots.create();
       roots.render(
-        cydoAskUserQuestionCall(
-          [regions],
-          resultText,
-          driver === "claude"
-            ? { content: resultText, structuredContent: payload }
-            : payload,
-          driver,
+        h(
+          HighlightGateContext.Provider,
+          { value: false },
+          cydoAskUserQuestionCall(
+            [regions],
+            resultText,
+            driver === "claude"
+              ? { content: resultText, structuredContent: payload }
+              : payload,
+            driver,
+          ),
         ),
         root,
       );

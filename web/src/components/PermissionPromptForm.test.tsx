@@ -206,11 +206,7 @@ it("renders an unsandboxed shell prompt with its description, command, cwd, and 
     root,
   );
 
-  await actPoll({
-    description: "highlighted shell command",
-    ready: () =>
-      root.querySelector(".permission-prompt-input pre span[style]") !== null,
-  });
+  await finishShellInput(root);
   expect(root.textContent).toContain(description);
   expect(
     Array.from(root.querySelectorAll("pre"), (pre) => pre.textContent),

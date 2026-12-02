@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act } from "preact/test-utils";
 import { expect, it } from "vitest";
+import { HighlightGateContext } from "../highlight";
 import { ownedRoots } from "../test-support/preactAct";
 import { withTaskLinks } from "../test-support/taskLinks";
 import {
@@ -73,7 +74,11 @@ const expected: Record<keyof typeof corpus, string[]> = {
 function show(root: HTMLDivElement, text: string) {
   return act(() => {
     roots.render(
-      withTaskLinks(<Markdown text={text} enableSourceToggle={false} />),
+      withTaskLinks(
+        <HighlightGateContext.Provider value={false}>
+          <Markdown text={text} enableSourceToggle={false} />
+        </HighlightGateContext.Provider>,
+      ),
       root,
     );
   });

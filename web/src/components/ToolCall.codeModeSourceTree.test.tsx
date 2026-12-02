@@ -3,6 +3,7 @@ import { render } from "preact";
 import { act } from "preact/test-utils";
 import { beforeAll, expect, it, vi } from "vitest";
 import { tokenize } from "../highlight";
+import { analyzeEmbedded, toolProgram } from "../lib/embeddedFlow";
 import { configureTreeSitterAssets } from "../lib/treeSitterRuntime";
 import { actStep, joinedRows } from "../test-support/preactAct";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
@@ -313,8 +314,6 @@ it("shows a single highlighted JavaScript pre for a malformed cell", (context) =
   run(context, async ({ root, poll }) => {
     const cell = 'await tools.exec_command({cmd: "echo hi"';
     // Wait for the real analysis to settle before checking the steady-state view.
-    const { analyzeEmbedded, toolProgram } =
-      await import("../lib/embeddedFlow");
     await act(async () => {
       render(toolInput(cell), root);
       await analyzeEmbedded(toolProgram("codex-code-mode"), cell);
