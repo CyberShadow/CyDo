@@ -177,18 +177,12 @@ test("archiving parent task archives spike's worktree", async ({
   }).toPass();
 
   // 7. Stop if still alive, then wait for Archive button.
-  try {
-    // Probe, not an assertion: the absent-button branch is expected, so this
-    // keeps a tight bound rather than the shared budget — waiting minutes to
-    // learn the task already stopped would burn the whole test timeout.
-    await expect(page.locator(".btn-banner-stop")).toBeVisible({
-      timeout: 5_000,
-    });
-    await page.locator(".btn-banner-stop").click();
-  } catch {
-    // Task already inactive — no stop button
-  }
-  await expect(page.locator(".btn-banner-archive:visible")).toHaveText(
+  const stop = page.locator(".btn-banner-stop:visible");
+  const archive = page.locator(".btn-banner-archive:visible");
+  await stop.or(archive).evaluate((button: HTMLButtonElement) => {
+    if (button.matches(".btn-banner-stop")) button.click();
+  });
+  await expect(archive).toHaveText(
     "Archive",
     { timeout: responseTimeout(agentType) },
   );

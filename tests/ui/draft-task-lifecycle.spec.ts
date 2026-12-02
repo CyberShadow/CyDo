@@ -2,6 +2,7 @@ import {
   test,
   expect,
   enterSession,
+  openDraftObserver,
   responseTimeout,
   assistantText,
 } from "./fixtures";
@@ -311,11 +312,13 @@ test("draft sidebar title survives page reload", async ({ page }) => {
   await enterSession(page);
 
   const before = await snapshotTids(page);
+  const draft = "my important draft title";
+  const observer = await openDraftObserver(page);
 
   // Type text to create draft task
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
-  await input.fill("my important draft title");
+  await input.fill(draft);
 
   // Wait for draft to appear in sidebar
   const draftTid = await waitForNewTid(page, before);
@@ -324,10 +327,10 @@ test("draft sidebar title survives page reload", async ({ page }) => {
   const sidebarLabel = page.locator(
     `.sidebar-item[data-tid="${draftTid}"] .sidebar-label`,
   );
-  await expect(sidebarLabel).toHaveText("my important draft title");
+  await expect(sidebarLabel).toHaveText(draft);
 
-  // Wait for debounce to persist draft to backend
-  await page.waitForTimeout(1000);
+  await observer.waitFor(Number(draftTid), draft);
+  await observer.peer.close();
 
   // Navigate Home so InputBox for this task is NOT mounted after reload.
   await page.locator(".sidebar-back-btn:visible").click();
@@ -345,22 +348,25 @@ test("draft sidebar title survives page reload", async ({ page }) => {
   const reloadedLabel = page.locator(
     `.sidebar-item[data-tid="${draftTid}"] .sidebar-label`,
   );
-  await expect(reloadedLabel).toHaveText("my important draft title");
+  await expect(reloadedLabel).toHaveText(draft);
 });
 
 test("draft deletable after page reload", async ({ page }) => {
   await enterSession(page);
 
   const before = await snapshotTids(page);
+  const draft = "delete after reload";
+  const observer = await openDraftObserver(page);
 
   // Type text to create draft task
   const input = page.locator(".input-textarea:visible").first();
   await input.click();
-  await input.fill("delete after reload");
+  await input.fill(draft);
 
-  // Wait for draft to appear in sidebar and debounce to save
+  // Wait for the draft task and its persisted text.
   const draftTid = await waitForNewTid(page, before);
-  await page.waitForTimeout(1000); // wait for debounce
+  await observer.waitFor(Number(draftTid), draft);
+  await observer.peer.close();
 
   // Reload the page
   await page.reload();
@@ -374,7 +380,7 @@ test("draft deletable after page reload", async ({ page }) => {
   await page.locator(`.sidebar-item[data-tid="${draftTid}"]`).click();
   const restoredInput = page.locator(".input-textarea:visible").first();
   await expect(restoredInput).toBeVisible();
-  await expect(restoredInput).toHaveValue("delete after reload");
+  await expect(restoredInput).toHaveValue(draft);
 
   // The restored numeric route must expose the controlled editor.
   await expect(page.locator(".welcome-prompt .task-type-picker")).toBeVisible();

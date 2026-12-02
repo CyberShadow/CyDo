@@ -7,6 +7,8 @@ import {
   responseTimeout,
   assistantText,
   currentTaskTid,
+  observeDraftUpdates,
+  openDraftObserver,
 } from "./fixtures";
 
 test("ordinary draft persists across an immediate page reload", async ({
@@ -140,13 +142,15 @@ test("draft syncs to second client via task-list packets", async ({
     timeout: responseTimeout(agentType),
   });
 
+  const draft = "synced draft text";
+  const observer = await openDraftObserver(page);
+
   // Type a draft on page 1 (while session is alive, InputBox is visible)
   const input1 = page.locator(".input-textarea:visible").first();
   await input1.click();
-  await input1.fill("synced draft text");
-
-  // Wait for debounce to fire and persist to backend
-  await page.waitForTimeout(1000);
+  await input1.fill(draft);
+  await observer.waitFor(currentTaskTid(page), draft);
+  await observer.peer.close();
 
   // Open page 2 — it will get task-list packets with the draft on connect
   const context2 = await browser.newContext();
@@ -161,7 +165,7 @@ test("draft syncs to second client via task-list packets", async ({
   // Page 2 should see the draft hydrated from the task-list packets
   const input2 = page2.locator(".input-textarea:visible").first();
   await expect(input2).toBeVisible();
-  await expect(input2).toHaveValue("synced draft text");
+  await expect(input2).toHaveValue(draft);
 
   await context2.close();
 });
@@ -200,9 +204,6 @@ test("draft broadcasts live to subscribed clients", async ({
   await input1.click();
   await input1.fill("live broadcast draft");
 
-  // Wait for debounce + broadcast
-  await page.waitForTimeout(1500);
-
   // Page 2 should receive the draft via draft_updated broadcast
   await expect(input2).toHaveValue("live broadcast draft");
 
@@ -214,6 +215,7 @@ test("draft broadcast accepts a peer update after its local text saves", async (
   browser,
   agentType,
 }) => {
+  const updates = observeDraftUpdates(page);
   await enterSession(page);
 
   // Send a message to establish the session
@@ -237,16 +239,14 @@ test("draft broadcast accepts a peer update after its local text saves", async (
 
   // Page 2 types something first
   await input2.click();
-  await input2.fill("page2 is typing");
+  const receiverDraft = "page2 is typing";
+  await input2.fill(receiverDraft);
+  await updates.waitFor(currentTaskTid(page), receiverDraft);
 
-  // Focusing page 1 blurs page 2 and saves its local text before page 1
-  // replaces it.
+  // Replace the receiver's draft after the backend has saved it.
   const input1 = page.locator(".input-textarea:visible").first();
   await input1.click();
   await input1.fill("page1 draft");
-
-  // Wait for debounce + broadcast
-  await page.waitForTimeout(1500);
 
   // Page 2's local text matches old_draft, so it accepts the replacement.
   await expect(input2).toHaveValue("page1 draft");

@@ -230,5 +230,4 @@ test("request_history replays before later live task updates on the same socket"
   const closePromise = waitForClose(observer);
   observer.close();
   await closePromise;
-  await page.waitForTimeout(250);
 });

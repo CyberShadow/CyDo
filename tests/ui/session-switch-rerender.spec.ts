@@ -127,8 +127,6 @@ test("switching sessions does not re-render every mounted SessionView", async ({
       .locator(".sidebar-item .sidebar-label", { hasText: label })
       .click();
     await expect(assistantText(page, label)).toBeVisible();
-    // Brief flush so render counts settle before the next click.
-    await page.waitForTimeout(50);
   }
   // Final flush
   await page.waitForTimeout(200);
