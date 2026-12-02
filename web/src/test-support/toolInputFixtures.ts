@@ -358,6 +358,11 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     name: "UnsandboxedCommand",
     toolServer: "cydo",
     sample: { ...shell, cwd: "/sample/workspace", timeout: 37 },
+    derived: {
+      // Seconds share Bash's tag.
+      timeout: (value) =>
+        timeout(typeof value === "number" ? value * 1000 : value),
+    },
     remainder: ["cwd"],
   },
   "cydo:AskUserQuestion": {

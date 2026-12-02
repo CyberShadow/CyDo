@@ -218,7 +218,7 @@ it("renders an unsandboxed shell prompt with its description, command, cwd, and 
   expect(
     root.querySelector(".tool-input-field .tool-subtitle-path")?.textContent,
   ).toBe(cwd);
-  expect(root.textContent).toContain("Timeout: 5 s");
+  expect(root.textContent).toContain("5s");
 });
 
 it("lets the user cancel the timeout only while the timed prompt accepts input", async () => {

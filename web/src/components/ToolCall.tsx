@@ -1497,9 +1497,11 @@ const shellView =
         <Fragment>
           {description && subtitleText(description)}
           {background && subtitleTag("background")}
-          {variant === "unsandboxed"
-            ? timeout !== undefined && subtitleTag(`Timeout: ${timeout} s`)
-            : timeoutTag(timeout)}
+          {timeoutTag(
+            variant === "unsandboxed" && timeout !== undefined
+              ? timeout * 1000
+              : timeout,
+          )}
         </Fragment>
       ),
       body: (

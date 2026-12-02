@@ -26,7 +26,10 @@ workspaces:
   },
 });
 
-test("approve a host command and see its output", async ({ page, agentType }) => {
+test("approve a host command and see its output", async ({
+  page,
+  agentType,
+}) => {
   const prompts: string[] = [];
   page.on("websocket", (ws) => {
     ws.on("framereceived", ({ payload }) => {
@@ -52,9 +55,12 @@ test("approve a host command and see its output", async ({ page, agentType }) =>
     "UnsandboxedCommand",
   );
   await expect(
-    form.getByText("Check the host execution context outside the task sandbox", {
-      exact: true,
-    }),
+    form.getByText(
+      "Check the host execution context outside the task sandbox",
+      {
+        exact: true,
+      },
+    ),
   ).toBeVisible();
   await expect(form.locator("pre").filter({ hasText: command })).toHaveText(
     command,
@@ -62,7 +68,9 @@ test("approve a host command and see its output", async ({ page, agentType }) =>
   await expect(form.locator(".tool-subtitle-path")).toHaveText(
     "/tmp/cydo-test-workspace",
   );
-  await expect(form.getByText("Timeout: 60 s", { exact: true })).toBeVisible();
+  await expect(
+    form.locator(".tool-subtitle-tag").getByText("60s", { exact: true }),
+  ).toBeVisible();
 
   await expect(form.locator(".permission-prompt-reason")).toHaveText(
     "Runs outside the sandbox with CyDo's environment · /bin/sh",
