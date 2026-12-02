@@ -394,6 +394,9 @@ class App
 	// Active notices keyed by notice ID
 	private Notice[string] activeNotices;
 	private ClaudeUsageService claudeUsageService;
+	private long lastAgyUsagePollEpoch;
+	private int turnsSinceAgyUsagePoll;
+	private bool agyUsagePollInFlight;
 	private ArchiveManager archiveManager;
 	private TaskPathResolver taskPathResolver;
 	private WorktreeAllocator worktreeAllocator;
@@ -895,7 +898,10 @@ class App
 			usageSessionStarted: &claudeUsageService.sessionStarted,
 			usageSessionEnded: &claudeUsageService.sessionEnded,
 			usageProfileForSession: &claudeUsageService.profileForSession,
-			observeUsageEvent: &claudeUsageService.observeEvent,
+			observeUsageEvent: (int tid, string translated) {
+				claudeUsageService.observeEvent(tid, translated);
+				observeAgyUsageTurn(tid, translated);
+			},
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			taskDir: &taskPathResolver.taskDir,
 			outputPath: &taskPathResolver.outputPath,
@@ -1089,6 +1095,11 @@ class App
 		jsonlTracker.onLineageInvalidated = &handleHistoryLineageInvalidated;
 		jsonlTracker.admitClaudeQueueRow = &admitClaudeQueueRow;
 		jsonlTracker.onClaudeTranscriptRow = &onClaudeTranscriptRow;
+		jsonlTracker.onJsonlGrowth = (int tid) {
+			import cydo.agent.drivers.agy : AgySession;
+			if (auto agySess = cast(AgySession) sessionForTask(tid))
+				agySess.observeTailedTranscriptLine();
+		};
 		// Discover projects in all workspaces
 		discoveryService.discoverAllWorkspaces(config);
 
@@ -1143,6 +1154,7 @@ class App
 		}
 		controlServer = new ControlServer(auth, listenSocket ? null : listenAddrEnv, boundPort,
 			transport.tls, controlDirectory(runtimeBase));
+		maybePollAgyUsage(false);
 	}
 
 	/// Graceful shutdown: stop all agent sessions and close servers.
@@ -1283,6 +1295,11 @@ class App
 			ws.send(Data(toJson(ScanStatusMessage("scan_status", true)).representation));
 		foreach (payload; claudeUsageService.snapshotMessages())
 			ws.send(Data(payload.representation));
+		{
+			import std.datetime.systime : Clock;
+			if (Clock.currTime.toUnixTime - lastAgyUsagePollEpoch >= 60)
+				maybePollAgyUsage(false);
+		}
 	}
 
 	private void onWebSocketDisconnected(WebSocketAdapter ws, string reason, DisconnectType type)
@@ -4433,7 +4450,181 @@ class App
 					workflowTools.onMcpDeliveryFailed(callerTid, result);
 			}
 		}
+		{
+			import cydo.agent.drivers.agy : AgyAgent;
+			if (auto aa = cast(AgyAgent) a)
+				if (ac.context_window.length > 0)
+					aa.contextWindow = ac.context_window;
+		}
 		return a;
+	}
+
+	private void observeAgyUsageTurn(int tid, string translated)
+	{
+		import std.algorithm : canFind;
+		if (!translated.canFind(`"type":"turn/result"`))
+			return;
+		auto ta = tryAgentForTask(tid);
+		if (ta !is null && ta.driver == AgentDriver.agy)
+			maybePollAgyUsage(true);
+	}
+
+	private void maybePollAgyUsage(bool turnEnded)
+	{
+		if (agyUsagePollInFlight)
+			return;
+
+		const(AgentConfig)* ac = "agy" in config.agents;
+		if (ac is null)
+		{
+			foreach (name, ref cand; config.agents)
+			{
+				if (cand.driver.set && cand.driver.value == AgentDriver.agy)
+				{
+					ac = &cand;
+					break;
+				}
+			}
+		}
+		if (ac is null || !ac.usage_polling_period.set)
+			return;
+
+		const turnsSet = ac.usage_polling_period.value.turns.set;
+		const timeSet = ac.usage_polling_period.value.timespan.set;
+		if (!turnsSet && !timeSet)
+			return;
+
+		import std.datetime.systime : Clock;
+		auto now = cast(long) Clock.currTime.toUnixTime;
+		if (turnEnded)
+			turnsSinceAgyUsagePoll++;
+
+		bool due = lastAgyUsagePollEpoch == 0;
+		if (turnsSet && ac.usage_polling_period.value.turns.value > 0
+			&& turnsSinceAgyUsagePoll >= ac.usage_polling_period.value.turns.value)
+			due = true;
+		if (timeSet && lastAgyUsagePollEpoch > 0)
+		{
+			auto span = ac.usage_polling_period.value.timespan.value.total!"seconds";
+			if (span > 0 && (now - lastAgyUsagePollEpoch) >= span)
+				due = true;
+		}
+		if (!due)
+			return;
+
+		turnsSinceAgyUsagePoll = 0;
+		lastAgyUsagePollEpoch = now;
+		pollAgyUsage();
+	}
+
+	private string configuredAgyBinary()
+	{
+		foreach (name, ref cand; config.agents)
+			if (cand.driver.set && cand.driver.value == AgentDriver.agy)
+			{
+				if (auto a = tryCreateConfiguredAppAgent(name))
+					return a.executableName(config.sandbox.env);
+				return "agy";
+			}
+		return null;
+	}
+
+	private string[string] agyAccountCommandEnv()
+	{
+		import std.algorithm : map;
+		import std.array : join, split;
+		import std.path : expandTilde;
+		import std.process : environment;
+
+		string[string] pollEnv;
+		foreach (k, v; environment.toAA())
+			pollEnv[k] = v;
+		if (auto cfgPath = "PATH" in config.sandbox.env)
+		{
+			auto expanded = (*cfgPath).split(":").map!(p => expandTilde(p)).join(":");
+			auto curPath = pollEnv.get("PATH", "");
+			pollEnv["PATH"] = curPath.length > 0 ? (expanded ~ ":" ~ curPath) : expanded;
+		}
+		return pollEnv;
+	}
+
+	private void pollAgyUsage()
+	{
+		import cydo.agent.terminal : TerminalProcess;
+		import cydo.runtime.launch.sandbox : resolveExecutablePath;
+
+		if (agyUsagePollInFlight)
+			return;
+
+		auto agyBin = configuredAgyBinary();
+		if (agyBin is null)
+			return;
+
+		auto pollEnv = agyAccountCommandEnv();
+		auto resolvedBin = resolveExecutablePath(agyBin, pollEnv);
+		if (resolvedBin.length == 0)
+			return;
+
+		auto args = [
+			resolvedBin,
+			"-p", "/usage",
+			"--output-format", "json",
+			"--log-file", "/dev/null",
+		];
+
+		agyUsagePollInFlight = true;
+		try
+		{
+			auto proc = new TerminalProcess(args, pollEnv, null, 1 << 20);
+			proc.onExit = ()
+			{
+				agyUsagePollInFlight = false;
+				if (proc.exitCode != 0)
+					tracef("agy usage poll failed: exit %d: %s", proc.exitCode, proc.output);
+				else
+					handleAgyUsagePollResponse(proc.output);
+			};
+		}
+		catch (Exception e)
+		{
+			agyUsagePollInFlight = false;
+			tracef("agy usage poll skipped: %s", e.msg);
+		}
+	}
+
+	private void handleAgyUsagePollResponse(string rawOutput)
+	{
+		import std.math : isNaN;
+		import cydo.agent.drivers.agy : AgyQuotaGroup, agyGeminiQuotaKey,
+			agyThirdPartyQuotaKey, parseAgyUsageOutput;
+		import cydo.protocol : RateLimitInfo;
+
+		auto snap = parseAgyUsageOutput(rawOutput);
+		void pushGroup(string profile, ref AgyQuotaGroup group)
+		{
+			if (!group.found)
+				return;
+			if (!isNaN(group.fiveHourUtilization))
+			{
+				RateLimitInfo info;
+				info.rateLimitType = "five_hour";
+				info.utilization = group.fiveHourUtilization;
+				if (group.fiveHourReset > 0)
+					info.resetsAt = cast(double) group.fiveHourReset;
+				claudeUsageService.recordRateLimit(profile, info);
+			}
+			if (!isNaN(group.weeklyUtilization))
+			{
+				RateLimitInfo info;
+				info.rateLimitType = "seven_day";
+				info.utilization = group.weeklyUtilization;
+				if (group.weeklyReset > 0)
+					info.resetsAt = cast(double) group.weeklyReset;
+				claudeUsageService.recordRateLimit(profile, info);
+			}
+		}
+		pushGroup(agyGeminiQuotaKey, snap.gemini);
+		pushGroup(agyThirdPartyQuotaKey, snap.thirdParty);
 	}
 
 	private Agent createConfiguredAppAgent(ref CydoConfig config, string agentName)

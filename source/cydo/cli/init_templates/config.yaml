@@ -802,6 +802,9 @@ workspaces: {}
 #     driver: copilot
 #     model_aliases:
 #       large: claude-sonnet
+#   custom-agy:
+#     driver: agy
+#     context_window: 900K
 ## cydo-init: complete-example end
 
 ## ===========================================================================

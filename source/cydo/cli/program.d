@@ -408,6 +408,15 @@ static:
 		}
 	}
 
+	@(`Internal Antigravity PreInvocation hook that injects mid-turn steering messages.`)
+	void agySteerHook(
+		Parameter!(string, "Path to the session steering queue file.") queuePath,
+	)
+	{
+		import cydo.agent.drivers.agy : runAgySteerHook;
+		runAgySteerHook(queuePath);
+	}
+
 	@(`Start the CyDo backend.`)
 	void server()
 	{

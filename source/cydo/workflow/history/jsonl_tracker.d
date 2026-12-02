@@ -95,6 +95,8 @@ struct JsonlTracker
 	/// Consume rows already translated by the Claude feed's context chain.
 	void delegate(int tid, string row, TranslatedEvent[] events) onClaudeTranscriptRow;
 	bool delegate(int tid, string row, int physicalLine, bool identityOnly, string promptUuid) admitClaudeQueueRow;
+	/// Notified after new lines are read from a watched non-Claude JSONL file.
+	void delegate(int tid) onJsonlGrowth;
 
 	private alias ClassifiedRow = ClaudeCodeAgent.ClassifiedRow;
 
@@ -475,8 +477,12 @@ struct JsonlTracker
 							continue;
 						auto nativeRecord = !persisted.boundary.anchor.startsWith("enqueue-");
 						if ((nativeRecord && persisted.boundary.anchor.startsWith("line:"))
-							|| (nativeRecord && requireLiveContext(tid).agent.driver == AgentDriver.claude
-								&& kind == PersistedHistoryBoundaryKind.user))
+							|| (nativeRecord
+								&& (requireLiveContext(tid).agent.driver == AgentDriver.claude
+									|| requireLiveContext(tid).agent.driver == AgentDriver.agy)
+								&& kind == PersistedHistoryBoundaryKind.user)
+							|| (kind == PersistedHistoryBoundaryKind.agent_turn
+								&& live.identity.length == 0))
 						{
 							liveIndex = cast(ptrdiff_t) j;
 							persistedIndex = cast(ptrdiff_t) i;
@@ -1126,6 +1132,8 @@ struct JsonlTracker
 		auto rows = completeContent.jsonlRows.array;
 		jsonlLineCount[tid] = lineOffset + cast(int) rows.length;
 		ingestPersistedRows(tid, rows, lineOffset + 1);
+		if (onJsonlGrowth !is null)
+			onJsonlGrowth(tid);
 	}
 
 	private bool ingestClaudeRow(int tid, ref ClaudeTranscriptFeed feed, const ref ClassifiedRow input,

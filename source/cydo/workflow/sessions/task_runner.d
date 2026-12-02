@@ -1204,6 +1204,7 @@ public:
 			auto spec = resolveTaskModel(td, taskAgent, patched, td.overrides);
 			sessionConfig.model = spec.model;
 			sessionConfig.effort = spec.effort;
+			sessionConfig.modelOverridden = !td.overrides.model_class.isNull;
 		}
 		if (rendersDeveloperPrompt && (typeDef !is null || !td.overrides.system_prompt_template.isNull))
 			sessionConfig.appendSystemPrompt = loadTaskTypeSystemPrompt(patched, taskTypes,
@@ -2527,6 +2528,7 @@ private:
 				installHint = "`npm install -g @openai/codex`";
 				break;
 			case AgentDriver.copilot:
+			case AgentDriver.agy:
 				break;
 			}
 		auto location = failure.executable.canFind('/') ? "" : " on `PATH`";

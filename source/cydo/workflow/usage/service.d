@@ -9,7 +9,7 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 
 import cydo.domain.usage.claude_usage : ClaudeUsageReport, UsageSource;
 import cydo.domain.usage.tracker : AgentUsageTracker;
-import cydo.protocol : SessionRateLimitEvent, translatedEventAs;
+import cydo.protocol : RateLimitInfo, SessionRateLimitEvent, translatedEventAs;
 import cydo.runtime.config : CydoConfig, UsagePollingPeriod;
 
 private struct RefreshSchedule
@@ -258,6 +258,13 @@ class ClaudeUsageService
 	string[] snapshotMessages()
 	{
 		return tracker_.snapshotMessages();
+	}
+
+	void recordRateLimit(string profile, RateLimitInfo info)
+	{
+		string payload;
+		if (tracker_.applyPush(profile, info, now_(), payload))
+			broadcast_(payload);
 	}
 }
 

@@ -19,6 +19,7 @@ struct SessionConfig
 {
 	string model;              /// CLI model alias (e.g., "haiku", "sonnet", "opus"); null = default
 	string effort;             /// Reasoning/thinking effort; empty = the driver's default
+	bool modelOverridden;      /// True when model came from an explicit per-task override rather than class defaults
 	string appendSystemPrompt; /// Appended to the default system prompt; null = none
 	string[string] toolPlaceholders; /// Pre-formatted text for MCP tool descriptions
 	string[] includeTools;     /// MCP tool names visible to this session (only these appear in tools/list)
@@ -75,6 +76,7 @@ struct SessionMeta
 	string title;       /// First user message title. Every user message needs a non-empty
 	                    /// title, such as "[Image]" for an image-only prompt.
 	string projectPath; /// Starting working directory as recorded in the session content
+	string model;       /// Last model recorded in the session, when known
 	/// Whether a user message was found during metadata extraction.
 	bool hasMessages() const { return title.length > 0; }
 }
@@ -324,6 +326,34 @@ interface DriverServedHistoryAgent : Agent
 		DriverHistoryLaunch delegate() obtainLaunch);
 }
 
+/// Optional interface for drivers whose sessions maintain a non-JSONL companion
+/// persistence store beside their transcript (such as a binary trajectory DB)
+/// that must stay synchronized across fork, undo, and message edits.
+interface CompanionHistoryAgent : Agent
+{
+	/// Rewrite one user-message line of the native transcript to carry
+	/// `newContent`, for message edit.
+	string replaceUserMessageLine(string line, string newContent);
+
+	/// Fork the companion store from `sourceSessionId` to `destSessionId` at `afterForkId`.
+	void forkCompanionHistory(const ref NativeHistoryProfile profile,
+		string sourceSessionId, string destSessionId, string afterForkId);
+
+	/// Truncate the companion store at `afterForkId`. `transcriptBefore` is the
+	/// transcript's prior content so a failing implementation restores both stores.
+	void truncateCompanionHistory(const ref NativeHistoryProfile profile,
+		string sessionId, string afterForkId, bool excludeMatch, string transcriptBefore);
+
+	/// Edit a user message in the companion store. See truncateCompanionHistory
+	/// for `transcriptBefore`.
+	void editCompanionHistoryMessage(const ref NativeHistoryProfile profile,
+		string sessionId, string targetUuid, string newContent, string transcriptBefore);
+
+	/// Return the model last used in a persisted native session when resuming
+	/// without an explicit per-task model override, or empty to use class defaults.
+	string persistedSessionModel(string sessionId, const ref NativeHistoryProfile profile);
+}
+
 @("Translated assistant text comes from the top-level text item")
 unittest
 {
@@ -332,7 +362,7 @@ unittest
 	import cydo.agent.resolver : createAgentByDriver;
 	import cydo.runtime.config : AgentDriver;
 
-	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot])
+	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot, AgentDriver.agy])
 	{
 		auto agent = createAgentByDriver(driver);
 		assertThrown!AssertError(agent.extractAssistantText(
@@ -357,7 +387,7 @@ unittest
 	import cydo.agent.resolver : createAgentByDriver;
 	import cydo.runtime.config : AgentDriver;
 
-	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot])
+	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot, AgentDriver.agy])
 	{
 		auto agent = createAgentByDriver(driver);
 		assertThrown!AssertError(agent.extractResultText(

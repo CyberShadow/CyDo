@@ -21,6 +21,7 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJso
 import ae.utils.promise : Promise;
 import ae.utils.time.types : AbsTime;
 
+import cydo.agent.drivers.agy : AgyAgent;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.contract : Agent, DriverHistory, PersistedHistoryBoundary, PersistedHistoryBoundaryKind;
 import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
@@ -604,11 +605,15 @@ class HistoryEventPipeline
 					scratch.ineligible[line] = true;
 			}
 			auto claude = cast(ClaudeCodeAgent) ta;
-			auto replay = scratch !is null && claude !is null
-				? claude.createHistoryReplay((int first, int last) {
-					firstByLastLine[last] = first;
-				})
-				: ta.createHistoryReplay();
+			auto agy = cast(AgyAgent) ta;
+			void delegate(int, int) onTurnSpan = scratch !is null
+				? (int first, int last) { firstByLastLine[last] = first; }
+				: null;
+			auto replay = onTurnSpan !is null && claude !is null
+				? claude.createHistoryReplay(onTurnSpan)
+				: agy !is null
+					? agy.createHistoryReplay(jsonlPath, onTurnSpan)
+					: ta.createHistoryReplay();
 			auto loaded = loadTaskHistoryContent(tid, content, delegate TranslatedEvent[](string line, int lineNum) {
 				if (!replayHistoryRowEligible(line, (lineNum in inactiveLines) !is null,
 					(lineNum in queueClassification.duplicateRows) !is null))
@@ -696,7 +701,10 @@ class HistoryEventPipeline
 				}
 				if (ta.isHistoryPrompt(line))
 					userMsgFromJsonl++;
-				return stripTransientStatus(replay.translateHistoryLine(line, lineNum));
+				auto translated = replay.translateHistoryLine(line, lineNum);
+				if (agy !is null && jsonlPath.length > 0)
+					translated ~= agy.translateNestedHistory(line, jsonlPath);
+				return stripTransientStatus(translated);
 			}, replay.finishHistoryReplay);
 			persistedBoundaries.length = loaded.rawSource.length;
 			bool[string] claudeAnchors;
