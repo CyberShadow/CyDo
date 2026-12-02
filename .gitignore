@@ -10,3 +10,5 @@ result-*
 
 # Playwright test artifacts
 tests/test-results/
+
+/docs/operating-cydo.local.md
