@@ -782,7 +782,7 @@ class AcpProcess
 	Promise!void ready()
 	{
 		auto p = new Promise!void;
-		onReady({ p.fulfill(); }, (Exception e) { p.reject(e); });
+		readiness_.wait({ p.fulfill(); }, (Exception e) { p.reject(e); });
 		return p;
 	}
 
@@ -801,6 +801,17 @@ class AcpProcess
 		req.method = method;
 		req.params = jsonParse!SO(params);
 		return codec.sendRequest(req);
+	}
+
+	/// Send a JSON-RPC request and unwrap its result, rejecting with
+	/// `JsonRpcException` when the peer replies with an error object.
+	Promise!SO call(string method, string params)
+	{
+		return sendRequest(method, params).then((JsonRpcResponse resp) {
+			if (resp.isError)
+				throw new JsonRpcException(resp.error.get);
+			return resp.result;
+		});
 	}
 
 	void sendNotification(string method, string params)

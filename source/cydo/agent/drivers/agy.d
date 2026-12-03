@@ -17,7 +17,7 @@ import std.typecons : Nullable;
 import ae.net.asockets : onNextTick, socketManager;
 import ae.utils.array : nonNull;
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
-import ae.utils.jsonrpc : JsonRpcException, JsonRpcResponse;
+import ae.utils.jsonrpc : JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.await : async, await;
 import ae.utils.time.types : AbsTime;
@@ -535,53 +535,48 @@ final class AgySession : AgentSession, AcpSessionHandler
 		}
 
 		server_ = spawnAgyAcp(launch, format("agy-%d", tid), "Antigravity ACP");
-		server_.onReady(&onServerReady, &onServerStartupFailed);
+		async(&startSession).ignoreResult();
 	}
 
 	// ---- Lifecycle setup after ACP initialize + authenticate ----
 
-	private void onServerReady()
+	private void startSession() @async
 	{
-		if (endingRequested_ || server_.dead)
-			return;
-
-		auto mcpServers = buildAgyMcpServers(tid_, config_);
-		auto meta = buildAgySystemPromptMeta(config_.appendSystemPrompt);
-
-		Promise!JsonRpcResponse openPromise;
-		if (resumeSessionId_.length > 0)
+		try
 		{
-			loadingResumedHistory_ = true;
-			server_.registerSession(resumeSessionId_, this);
-			AcpSessionLoadParams params;
-			params.sessionId = resumeSessionId_;
-			params.cwd = workDir_;
-			params.mcpServers = mcpServers;
-			params._meta = meta;
-			openPromise = server_.sendRequest("session/load", toJson(params));
-		}
-		else
-		{
-			AcpSessionNewParams params;
-			params.cwd = workDir_;
-			params.mcpServers = mcpServers;
-			params._meta = meta;
-			openPromise = server_.sendRequest("session/new", toJson(params));
-		}
-
-		openPromise.then((JsonRpcResponse resp) {
-			if (resp.isError)
-			{
-				failSessionStart(resp.error.get.message);
+			server_.ready().await;
+			if (endingRequested_ || server_.dead)
 				return;
+
+			auto mcpServers = buildAgyMcpServers(tid_, config_);
+			auto meta = buildAgySystemPromptMeta(config_.appendSystemPrompt);
+
+			AcpSessionResult res;
+			if (resumeSessionId_.length > 0)
+			{
+				loadingResumedHistory_ = true;
+				server_.registerSession(resumeSessionId_, this);
+				AcpSessionLoadParams params;
+				params.sessionId = resumeSessionId_;
+				params.cwd = workDir_;
+				params.mcpServers = mcpServers;
+				params._meta = meta;
+				res = server_.call("session/load", toJson(params)).await
+					.deserializeTo!AcpSessionResult();
 			}
-			auto res = resp.result.deserializeTo!AcpSessionResult();
+			else
+			{
+				AcpSessionNewParams params;
+				params.cwd = workDir_;
+				params.mcpServers = mcpServers;
+				params._meta = meta;
+				res = server_.call("session/new", toJson(params)).await
+					.deserializeTo!AcpSessionResult();
+			}
+
 			sessionId_ = res.sessionId.length > 0 ? res.sessionId : resumeSessionId_;
-			if (sessionId_.length == 0)
-			{
-				failSessionStart("Antigravity ACP returned an empty sessionId");
-				return;
-			}
+			enforce(sessionId_.length > 0, "Antigravity ACP returned an empty sessionId");
+
 			if (loadingResumedHistory_)
 			{
 				loadingResumedHistory_ = false;
@@ -607,45 +602,27 @@ final class AgySession : AgentSession, AcpSessionHandler
 					translator_.effort = opt.currentValue;
 			}
 
-			applyInitialModelAndFinishStart();
-		}, (Exception e) {
-			failSessionStart(agyStartupError(e).msg);
-		}).ignoreResult();
-	}
+			if (config_.model.length > 0)
+				applyConfigOption("model", config_.model);
+			if (config_.effort.length > 0)
+				applyConfigOption("thought_level", config_.effort);
 
-	private void applyInitialModelAndFinishStart()
-	{
-		Promise!void chain = resolve();
-		if (config_.model.length > 0)
-		{
-			auto modelVal = config_.model;
-			chain = chain.then(() => applyConfigOption("model", modelVal));
-		}
-		if (config_.effort.length > 0)
-		{
-			auto effortVal = config_.effort;
-			chain = chain.then(() => applyConfigOption("thought_level", effortVal));
-		}
-
-		chain.then(() {
 			finishSessionStart();
-		}, (Exception e) {
+		}
+		catch (Exception e)
+		{
 			failSessionStart(e.msg);
-		}).ignoreResult();
+		}
 	}
 
-	private Promise!void applyConfigOption(string configId, string value)
+	private void applyConfigOption(string configId, string value) @async
 	{
-		return server_.sendRequest("session/set_config_option",
-			toJson(AcpSetConfigOptionParams(sessionId_, configId, value)))
-		.then((JsonRpcResponse resp) {
-			if (resp.isError)
-				throw new JsonRpcException(resp.error.get);
-			if (configId == "model")
-				translator_.model = value;
-			else if (configId == "thought_level")
-				translator_.effort = value;
-		});
+		server_.call("session/set_config_option",
+			toJson(AcpSetConfigOptionParams(sessionId_, configId, value))).await;
+		if (configId == "model")
+			translator_.model = value;
+		else if (configId == "thought_level")
+			translator_.effort = value;
 	}
 
 	private void finishSessionStart()
@@ -675,11 +652,6 @@ final class AgySession : AgentSession, AcpSessionHandler
 		drainPendingPrompts();
 	}
 
-	private void onServerStartupFailed(Exception e)
-	{
-		failSessionStart(e.msg);
-	}
-
 	private void failSessionStart(string message)
 	{
 		loadingResumedHistory_ = false;
@@ -703,18 +675,12 @@ final class AgySession : AgentSession, AcpSessionHandler
 		if (!sessionReady_ || server_.dead)
 			return reject!void(new Exception("Antigravity session is not ready"));
 
-		Promise!void chain = resolve();
-		if (!change.model.isNull && change.model.get.length > 0)
-		{
-			auto m = change.model.get;
-			chain = chain.then(() => applyConfigOption("model", m));
-		}
-		if (!change.effort.isNull && change.effort.get.length > 0)
-		{
-			auto ef = change.effort.get;
-			chain = chain.then(() => applyConfigOption("thought_level", ef));
-		}
-		return chain.then(() {
+		return async({
+			if (!change.model.isNull && change.model.get.length > 0)
+				applyConfigOption("model", change.model.get);
+			if (!change.effort.isNull && change.effort.get.length > 0)
+				applyConfigOption("thought_level", change.effort.get);
+
 			SessionMetadataEvent meta;
 			meta.model = formatModelDisplay(translator_.model, translator_.effort);
 			output_.publish(TranslatedEvent(toJson(meta), null, AbsTime.init, 0));
@@ -778,56 +744,65 @@ final class AgySession : AgentSession, AcpSessionHandler
 		prompt.receipt.fulfill(AgentSubmissionReceipt.appServerAccepted);
 		output_.commit(barrier);
 
-		server_.sendRequest("session/prompt",
-			toJson(AcpSessionPromptParams(sessionId_, blocks)))
-		.then((JsonRpcResponse resp) {
-			foreach (ev; translator_.flushOpenItems())
-				output_.publish(ev);
+		import core.thread : Fiber;
+		import ae.utils.promise.await : defaultFiberSize;
 
-			turnInFlight_ = false;
-			if (resp.isError)
-			{
-				TurnResultEvent errEv;
-				errEv.subtype = "error";
-				errEv.is_error = true;
-				errEv.errors = [resp.error.get.message];
-				output_.publish(TranslatedEvent(toJson(errEv), resp.error.get.message, AbsTime.init, 0));
-			}
+		(new Fiber({ completePrompt(blocks); }, defaultFiberSize)).call();
+	}
+
+	private void completePrompt(AcpPromptContentBlock[] blocks) @async
+	{
+		TurnResultEvent result;
+		string rawResponse;
+		Nullable!AcpPromptResult decoded;
+		try
+		{
+			auto response = server_.sendRequest("session/prompt",
+				toJson(AcpSessionPromptParams(sessionId_, blocks))).await;
+			rawResponse = toJson(response);
+			if (response.isError)
+				result.errors = [response.error.get.message];
 			else
-			{
-				auto pr = resp.result.deserializeTo!AcpPromptResult();
-				TurnStopEvent stopEv;
-				stopEv.model = formatModelDisplay(translator_.model, translator_.effort);
-				stopEv.usage = UsageInfo(pr.usage.inputTokens, pr.usage.outputTokens);
-				output_.publish(TranslatedEvent(toJson(stopEv), null, AbsTime.init, 0));
+				decoded = response.result.deserializeTo!AcpPromptResult();
+		}
+		catch (Exception e)
+			result.errors = [e.msg];
 
-				TurnResultEvent resEv;
-				resEv.subtype = pr.stopReason == "cancelled" ? "interrupted" : "success";
-				resEv.is_error = false;
-				resEv.num_turns = 1;
-				resEv.result = translator_.takeTurnResultText();
-				resEv.usage = UsageInfo(pr.usage.inputTokens, pr.usage.outputTokens);
-				resEv.stop_reason = pr.stopReason;
-				resEv.end_reason = pr.stopReason == "cancelled"
-					? TurnEndReason.interrupted : TurnEndReason.completed;
-				output_.publish(TranslatedEvent(toJson(resEv), null, AbsTime.init, 0));
-			}
+		turnInFlight_ = false;
+		if (exited_)
+			return; // The process exit has already settled the session.
 
-			if (endingRequested_)
-				server_.shutdown();
-			else
-				drainPendingPrompts();
-		}, (Exception e) {
-			turnInFlight_ = false;
-			if (!exited_)
-			{
-				TurnResultEvent errEv;
-				errEv.subtype = "error";
-				errEv.is_error = true;
-				errEv.errors = [e.msg];
-				output_.publish(TranslatedEvent(toJson(errEv), null, AbsTime.init, 0));
-			}
-		}).ignoreResult();
+		foreach (event; translator_.flushOpenItems())
+			output_.publish(event);
+
+		if (decoded.isNull)
+		{
+			result.subtype = "error";
+			result.is_error = true;
+		}
+		else
+		{
+			auto pr = decoded.get;
+			TurnStopEvent stopEv;
+			stopEv.model = formatModelDisplay(translator_.model, translator_.effort);
+			stopEv.usage = UsageInfo(pr.usage.inputTokens, pr.usage.outputTokens);
+			output_.publish(TranslatedEvent(toJson(stopEv), null, AbsTime.init, 0));
+
+			result.subtype = pr.stopReason == "cancelled" ? "interrupted" : "success";
+			result.is_error = false;
+			result.num_turns = 1;
+			result.result = translator_.takeTurnResultText();
+			result.usage = UsageInfo(pr.usage.inputTokens, pr.usage.outputTokens);
+			result.stop_reason = pr.stopReason;
+			result.end_reason = pr.stopReason == "cancelled"
+				? TurnEndReason.interrupted : TurnEndReason.completed;
+		}
+		output_.publish(TranslatedEvent(toJson(result), rawResponse, AbsTime.init, 0));
+
+		if (endingRequested_)
+			server_.shutdown();
+		else
+			drainPendingPrompts();
 	}
 
 	private void rejectPendingPrompts(Exception e)
@@ -1033,22 +1008,12 @@ final class AgySession : AgentSession, AcpSessionHandler
 }
 
 // ---------------------------------------------------------------------------
-// Transient `session/load` history reader (DriverServedHistoryAgent).
+// Transient ACP session handlers (history replay and one-shot completions).
 // ---------------------------------------------------------------------------
 
-private final class AgyHistoryLoadHandler : AcpSessionHandler
+private abstract class AgyPassiveSessionHandler : AcpSessionHandler
 {
-	AgyUpdateTranslator translator;
-	TranslatedEvent[] events;
-	void delegate(int, Exception) onDone;
-
-	this()
-	{
-		translator = new AgyUpdateTranslator(replayMode: true);
-	}
-
 	@property bool inputClosed() { return false; }
-	void handleSessionUpdate(JSONFragment rawUpdate) { events ~= translator.translate(rawUpdate); }
 	Promise!AcpPermissionResult handlePermissionRequest(AcpPermissionRequest) { return resolve(AcpPermissionResult.cancelled); }
 	Promise!AcpFsReadTextFileResult handleFsReadTextFile(AcpFsReadTextFileParams) { return reject!AcpFsReadTextFileResult(new Exception("disabled")); }
 	Promise!AcpEmptyResult handleFsWriteTextFile(AcpFsWriteTextFileParams) { return reject!AcpEmptyResult(new Exception("disabled")); }
@@ -1058,22 +1023,32 @@ private final class AgyHistoryLoadHandler : AcpSessionHandler
 	Promise!AcpEmptyResult handleTerminalKill(AcpTerminalIdParams) { return reject!AcpEmptyResult(new Exception("disabled")); }
 	Promise!AcpEmptyResult handleTerminalRelease(AcpTerminalIdParams) { return reject!AcpEmptyResult(new Exception("disabled")); }
 	void handleStderr(string) {}
-	void handleServerExit(int status, Exception startupError)
-	{
-		if (onDone)
-			onDone(status, startupError);
-	}
+	void handleServerExit(int, Exception) {}
 	void beginEnding(EndingCause, string) {}
 	void notifyReaped() {}
 }
 
-private final class AgyOneShotHandler : AcpSessionHandler
+private final class AgyHistoryLoadHandler : AgyPassiveSessionHandler
+{
+	AgyUpdateTranslator translator;
+	TranslatedEvent[] events;
+
+	this()
+	{
+		translator = new AgyUpdateTranslator(replayMode: true);
+	}
+
+	override void handleSessionUpdate(JSONFragment rawUpdate)
+	{
+		events ~= translator.translate(rawUpdate);
+	}
+}
+
+private final class AgyOneShotHandler : AgyPassiveSessionHandler
 {
 	string textBuf;
-	void delegate(int, Exception) onDone;
 
-	@property bool inputClosed() { return false; }
-	void handleSessionUpdate(JSONFragment rawUpdate)
+	override void handleSessionUpdate(JSONFragment rawUpdate)
 	{
 		auto upd = jsonParse!AcpSessionUpdate(rawUpdate.json);
 		if (upd.sessionUpdate == "agent_message_chunk")
@@ -1083,22 +1058,6 @@ private final class AgyOneShotHandler : AcpSessionHandler
 				textBuf ~= item.text;
 		}
 	}
-	Promise!AcpPermissionResult handlePermissionRequest(AcpPermissionRequest) { return resolve(AcpPermissionResult.cancelled); }
-	Promise!AcpFsReadTextFileResult handleFsReadTextFile(AcpFsReadTextFileParams) { return reject!AcpFsReadTextFileResult(new Exception("disabled")); }
-	Promise!AcpEmptyResult handleFsWriteTextFile(AcpFsWriteTextFileParams) { return reject!AcpEmptyResult(new Exception("disabled")); }
-	Promise!AcpTerminalCreateResult handleTerminalCreate(AcpTerminalCreateParams) { return reject!AcpTerminalCreateResult(new Exception("disabled")); }
-	Promise!AcpTerminalOutputResult handleTerminalOutput(AcpTerminalIdParams) { return reject!AcpTerminalOutputResult(new Exception("disabled")); }
-	Promise!AcpTerminalExitResult handleTerminalWaitForExit(AcpTerminalIdParams) { return reject!AcpTerminalExitResult(new Exception("disabled")); }
-	Promise!AcpEmptyResult handleTerminalKill(AcpTerminalIdParams) { return reject!AcpEmptyResult(new Exception("disabled")); }
-	Promise!AcpEmptyResult handleTerminalRelease(AcpTerminalIdParams) { return reject!AcpEmptyResult(new Exception("disabled")); }
-	void handleStderr(string) {}
-	void handleServerExit(int status, Exception startupError)
-	{
-		if (onDone)
-			onDone(status, startupError);
-	}
-	void beginEnding(EndingCause, string) {}
-	void notifyReaped() {}
 }
 
 // ---------------------------------------------------------------------------
@@ -1331,10 +1290,8 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 			catch (AcpAuthenticateFailed e)
 				throw agyStartupError(e);
 
-			auto reply = server.sendRequest("session/list", toJson(AcpSessionListParams.init)).await;
-			if (reply.isError)
-				throw new JsonRpcException(reply.error.get);
-			auto result = reply.result.deserializeTo!AcpSessionListResult();
+			auto result = server.call("session/list", toJson(AcpSessionListParams.init)).await
+				.deserializeTo!AcpSessionListResult();
 			SessionMeta[string] metadata;
 			foreach (ref summary; result.sessions)
 				metadata[summary.sessionId] = SessionMeta(summary.title.strip, summary.cwd);
@@ -1344,87 +1301,45 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 
 	Promise!string completeOneShot(string prompt, string modelClass, ProcessLaunch launch, string workspace)
 	{
-		import core.sys.posix.sys.stat : mkdir;
-		import std.conv : octal;
-		import std.exception : errnoEnforce;
-		import std.file : symlink;
-		import std.string : toStringz;
-		import std.uuid : randomUUID;
+		return async({
+			auto spec = resolveModelSpec(modelClass);
+			string createdSid;
 
-		auto result = new Promise!string;
-		auto spec = resolveModelSpec(modelClass);
-		// The one-shot ACP handler cancels every permission request.
-		auto server = spawnAgyOneShot(launch);
+			auto server = spawnAgyOneShot(launch);
 
-		auto sink = new AgyOneShotHandler;
-		string createdSid;
-		bool settled;
+			auto sink = new AgyOneShotHandler;
+			scope (exit)
+			{
+				if (createdSid.length > 0)
+					server.unregisterSession(createdSid);
+				server.shutdown();
+				server.whenExited().await;
+			}
 
-		void finishFail(Exception e)
-		{
-			if (settled)
-				return;
-			settled = true;
-			server.shutdown();
-			result.reject(e);
-		}
-
-		sink.onDone = (int status, Exception startupError) {
-			if (createdSid.length > 0)
-				server.unregisterSession(createdSid);
-			if (!settled)
-				finishFail(startupError !is null ? startupError
-					: new Exception(format("agy one-shot ACP exited unexpectedly (%d)", status)));
-		};
-
-		server.onReady(() {
+			try
+				server.ready().await;
+			catch (AcpAuthenticateFailed e)
+				throw agyStartupError(e);
 			AcpSessionNewParams newParams;
 			newParams.cwd = launch.workDir;
-			server.sendRequest("session/new", toJson(newParams))
-			.then((JsonRpcResponse newResp) {
-				if (newResp.isError)
-					throw new JsonRpcException(newResp.error.get);
-				auto sid = newResp.result.deserializeTo!AcpSessionResult().sessionId;
-				if (sid.length == 0)
-					throw new Exception("Antigravity ACP session/new returned empty sessionId");
-				createdSid = sid;
+			auto sid = server.call("session/new", toJson(newParams)).await
+				.deserializeTo!AcpSessionResult().sessionId;
+			enforce(sid.length > 0, "Antigravity ACP session/new returned empty sessionId");
+			createdSid = sid;
+			server.registerSession(sid, sink);
 
-				server.registerSession(sid, sink);
+			if (spec.model.length > 0)
+				server.call("session/set_config_option",
+					toJson(AcpSetConfigOptionParams(sid, "model", spec.model))).await;
+			if (spec.effort.length > 0)
+				server.call("session/set_config_option",
+					toJson(AcpSetConfigOptionParams(sid, "thought_level", spec.effort))).await;
 
-				Promise!void cfg = resolve();
-				if (spec.model.length > 0)
-				{
-					auto m = spec.model;
-					cfg = cfg.then(() => server.sendRequest("session/set_config_option",
-						toJson(AcpSetConfigOptionParams(sid, "model", m))).then((JsonRpcResponse) {}));
-				}
-				if (spec.effort.length > 0)
-				{
-					auto ef = spec.effort;
-					cfg = cfg.then(() => server.sendRequest("session/set_config_option",
-						toJson(AcpSetConfigOptionParams(sid, "thought_level", ef))).then((JsonRpcResponse) {}));
-				}
+			server.call("session/prompt",
+				toJson(AcpSessionPromptParams(sid, [AcpPromptContentBlock("text", prompt)]))).await;
 
-				return cfg.then(() => server.sendRequest("session/prompt",
-					toJson(AcpSessionPromptParams(sid, [AcpPromptContentBlock("text", prompt)]))))
-				.then((JsonRpcResponse promptResp) {
-					if (promptResp.isError)
-						throw new JsonRpcException(promptResp.error.get);
-					if (!settled)
-					{
-						settled = true;
-						server.shutdown();
-						result.fulfill(strip(sink.textBuf));
-					}
-				});
-			}).then(() {}, (Exception e) {
-				finishFail(e);
-			}).ignoreResult();
-		}, (Exception e) {
-			finishFail(e);
+			return strip(sink.textBuf);
 		});
-
-		return result;
 	}
 
 	Promise!DriverHistory loadHistory(string sessionId,
@@ -1432,80 +1347,35 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 		const(bool[string]) delegate() liveTurnIds,
 		DriverHistoryLaunch delegate() obtainLaunch)
 	{
-		auto result = new Promise!DriverHistory;
-		ProcessLaunch launch;
-		try
-		{
+		return async({
 			auto owner = currentOwner();
 			auto agyOwner = cast(AgySession) owner;
 			enforce(owner is null || agyOwner !is null,
 				"An Antigravity history belongs to an Antigravity session");
-			if (agyOwner !is null)
+			if (agyOwner !is null && agyOwner.resumedHistory !is null)
+				return agyOwner.resumedHistory.await;
+
+			auto launch = agyOwner !is null ? agyOwner.launch : obtainLaunch().processLaunch;
+			auto server = spawnAgyAcp(launch, "agy-history", "Antigravity ACP (history)", "{}");
+			auto sink = new AgyHistoryLoadHandler;
+			server.registerSession(sessionId, sink);
+			scope (exit)
 			{
-				if (agyOwner.resumedHistory !is null)
-					return agyOwner.resumedHistory;
-				launch = agyOwner.launch;
+				server.unregisterSession(sessionId);
+				server.shutdown();
 			}
-			else
-				launch = obtainLaunch().processLaunch;
-		}
-		catch (Exception e)
-		{
-			result.reject(e);
-			return result;
-		}
 
-		auto server = spawnAgyAcp(launch, "agy-history", "Antigravity ACP (history)", "{}");
+			server.ready().await;
 
-		auto sink = new AgyHistoryLoadHandler;
-		bool settled;
-
-		void finishOk()
-		{
-			if (settled)
-				return;
-			settled = true;
-			sink.events ~= sink.translator.flushOpenItems();
-			server.unregisterSession(sessionId);
-			server.shutdown();
-			result.fulfill(DriverHistory(sink.events, 0));
-		}
-
-		void finishErr(Exception e)
-		{
-			if (settled)
-				return;
-			settled = true;
-			server.unregisterSession(sessionId);
-			server.shutdown();
-			result.reject(e);
-		}
-
-		sink.onDone = (int status, Exception startupError) {
-			if (!settled)
-				finishErr(startupError !is null ? startupError
-					: new Exception(format("Antigravity ACP exited during history load (status %d)", status)));
-		};
-
-		server.registerSession(sessionId, sink);
-		server.onReady({
 			AcpSessionLoadParams params;
 			params.sessionId = sessionId;
 			params.cwd = launch.workDir;
 			params.mcpServers = [];
-			server.sendRequest("session/load", toJson(params)).then((JsonRpcResponse resp) {
-				if (resp.isError)
-				{
-					finishErr(new JsonRpcException(resp.error.get));
-					return;
-				}
-				finishOk();
-			}, (Exception e) {
-				finishErr(e);
-			}).ignoreResult();
-		}, &finishErr);
+			server.call("session/load", toJson(params)).await;
 
-		return result;
+			sink.events ~= sink.translator.flushOpenItems();
+			return DriverHistory(sink.events, 0);
+		});
 	}
 }
 

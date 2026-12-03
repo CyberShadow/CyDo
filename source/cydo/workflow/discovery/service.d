@@ -20,7 +20,7 @@ import ae.utils.promise : all, Promise, resolve;
 import ae.utils.promise.await : async, await;
 import ae.utils.promise.concurrency : threadAsync;
 
-import cydo.agent.resolver : isConfiguredAgentName, resolveConfiguredAgent;
+import cydo.agent.resolver : checkedAgentExecutable, isConfiguredAgentName, resolveConfiguredAgent;
 import cydo.agent.contract : Agent, DiscoveredSession, NativeSessionMetadataAgent, SessionMeta;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig;
 import cydo.domain.storage.persistence : Persistence;
@@ -567,10 +567,8 @@ class DiscoveryService
 				auto resolved = host_.resolveCurrentNativeHistoryContext(group.agent, group.producingContexts[0]);
 				enforce(resolved.profile.sameHistory(group.profile),
 					"Native history profile changed before session discovery");
-				if (auto reason = group.agent.unavailableReason(resolved.sandbox))
-					throw new Exception(reason);
 				auto launch = prepareProcessLaunch(resolved.sandbox, resolved.rule, resolved.profile,
-					"", group.agent.executableName(resolved.sandbox.env));
+					"", checkedAgentExecutable(group.agent, resolved.sandbox));
 				scope (exit) cleanup(launch.sandbox);
 				return metadataAgent.listNativeSessionMetadata(launch).await;
 			}
