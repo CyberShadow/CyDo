@@ -68,16 +68,33 @@ def leave_background_process():
         raise AssertionError("test driver closed stdin before releasing the agent")
 
 
-def forward_term():
+def forward_term(expected_direct_parent=True):
     def on_term(signum, frame):
         sys.exit(42)
 
-    if os.getppid() != 1:
-        raise AssertionError("agent is not a child of namespace init")
+    parent = os.getppid()
+    if expected_direct_parent:
+        assert parent == 1, "agent is not a child of namespace init"
+    else:
+        assert parent > 1, "worker has no intermediate supervisor"
+        status = Path(f"/proc/{parent}/status").read_text().splitlines()
+        assert "PPid:\t1" in status, "supervisor is not a child of namespace init"
     signal.signal(signal.SIGTERM, on_term)
     # The init hands us the launcher's signal mask unchanged.
     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
     os.kill(1, signal.SIGTERM)
+    while True:
+        signal.pause()
+
+
+def forward_term_through_supervisor():
+    forward_term(expected_direct_parent=False)
+
+
+def kill_supervisor():
+    parent = os.getppid()
+    assert parent > 1, "worker has no intermediate supervisor"
+    os.kill(parent, signal.SIGKILL)
     while True:
         signal.pause()
 
@@ -130,11 +147,14 @@ def open_bound_device():
 
 
 class SandboxInitTests(unittest.TestCase):
-    def sandbox(self, *command, init_launcher=()):
-        return launch(*PID_NAMESPACE, *init_launcher, CYDO, "sandbox-init", "--", *command)
+    def sandbox(self, *command, init_launcher=(), supervised=False):
+        options = ("--require-non-init-parent",) if supervised else ()
+        return launch(*PID_NAMESPACE, *init_launcher, CYDO, "sandbox-init", *options, "--", *command)
 
-    def agent(self, function):
-        return self.sandbox(sys.executable, __file__, "--agent", function.__name__)
+    def agent(self, function, *, supervised=False):
+        return self.sandbox(
+            sys.executable, __file__, "--agent", function.__name__, supervised=supervised,
+        )
 
     def wait_until_ready(self, process):
         expected = b"ready\n"
@@ -178,8 +198,11 @@ class SandboxInitTests(unittest.TestCase):
                 self.assertEqual(stdout.decode().strip(), expected)
 
     def test_propagates_exit_code(self):
-        with self.sandbox(sys.executable, "-c", "raise SystemExit(37)") as process:
-            self.assert_exit(process, 37)
+        for supervised in (False, True):
+            with self.subTest(supervised=supervised), self.sandbox(
+                sys.executable, "-c", "raise SystemExit(37)", supervised=supervised,
+            ) as process:
+                self.assert_exit(process, 37)
 
     def test_reaps_main_child_with_inherited_sigchld_ignored(self):
         init_launcher = (
@@ -213,8 +236,15 @@ class SandboxInitTests(unittest.TestCase):
             self.assert_exit(process, 128 + signal.SIGTERM)
 
     def test_forwards_sigterm_sent_directly_to_init(self):
-        with self.agent(forward_term) as process:
-            self.assert_exit(process, 42)
+        for function in (forward_term, forward_term_through_supervisor):
+            with self.subTest(agent=function.__name__), self.agent(
+                function, supervised=function is forward_term_through_supervisor,
+            ) as process:
+                self.assert_exit(process, 42)
+
+    def test_intermediate_supervisor_death_exits_namespace(self):
+        with self.agent(kill_supervisor, supervised=True) as process:
+            self.assert_exit(process, 128 + signal.SIGKILL)
 
     def test_outer_bwrap_death_kills_namespace(self):
         with self.agent(leave_background_process) as process:

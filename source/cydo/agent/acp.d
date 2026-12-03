@@ -682,11 +682,7 @@ class AcpProcess
 		codec.handleRequest = &serverDispatcher.dispatch;
 
 		process.onStderrLine = &handleStderrLine;
-		process.onExit = (int status) {
-			if (cleanup !is null)
-				cleanup();
-			confirmedExit(status);
-		};
+		process.onExit = (int status) { finishProcessExit(status, cleanup); };
 		process.onReaped = {
 			foreach (session; sessions.values)
 				session.notifyReaped();
@@ -822,13 +818,26 @@ class AcpProcess
 		codec.sendNotification(req);
 	}
 
-	package(cydo.agent) void confirmedExit(int status)
+	private void finishProcessExit(int status, void delegate() cleanup)
+	{
+		Exception cleanupError;
+		scope (exit) confirmedExit(status, cleanupError);
+		try
+		{
+			if (cleanup !is null)
+				cleanup();
+		}
+		catch (Exception e)
+			cleanupError = new Exception(options_.serverLabel ~ " cleanup failed: " ~ e.msg, e);
+	}
+
+	package(cydo.agent) void confirmedExit(int status, Exception cleanupError = null)
 	{
 		beginRetiring(Retirement.transport, EndingCause.exited, options_.serverLabel ~ " exited");
 		if (exitQueued_)
 			return;
 		exitQueued_ = true;
-		scheduleOwnerExit({ fanout(status); });
+		scheduleOwnerExit({ fanout(status, cleanupError); });
 	}
 
 	private bool beginRetiring(Retirement cause, EndingCause routeCause, string reason)
@@ -866,14 +875,20 @@ class AcpProcess
 		}
 	}
 
-	private void fanout(int status)
+	private void fanout(int status, Exception cleanupError)
 	{
 		auto failure = startupError_ is null ? new Exception(options_.serverLabel ~ " exited") : startupError_;
 		if (!readiness_.isOpen && (retirement_ == Retirement.transport || startupError_ !is null))
 			warningf("%s startup failed (pid %s, state %s): %s: %s",
 				options_.serverLabel, process is null ? 0 : process.registeredPid,
 				stateBeforeRetirement_, typeid(failure).name, failure.msg);
-		scope (exit) exitReady_.open();
+		scope (exit)
+		{
+			if (cleanupError is null)
+				exitReady_.open();
+			else
+				exitReady_.close(cleanupError);
+		}
 		state_ = State.dead;
 		readiness_.close(failure);
 		foreach (session; sessions.values)

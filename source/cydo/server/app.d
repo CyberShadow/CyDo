@@ -1631,8 +1631,12 @@ class App
 			}
 		}
 
+		import cydo.agent.contract : UncorrelatedMcpAgent;
+
 		// Handlers reject an unparsable tid before attempting to enrich the call.
-		auto call = hasParsedTid ? liveToolCalls.register(parsedTid, itemId, cancellation) : null;
+		auto call = hasParsedTid ? liveToolCalls.register(parsedTid, itemId, cancellation,
+			itemId.length == 0 && parsedTid in tasks &&
+			cast(UncorrelatedMcpAgent) taskAgent(parsedTid).agent !is null) : null;
 		if (call !is null && call.admitted)
 		{
 			auto task = &tasks[parsedTid];

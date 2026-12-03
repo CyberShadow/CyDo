@@ -501,10 +501,11 @@ static:
 		@(`Execute a command, acting as sandbox init when running as PID 1.`)
 		void sandboxInit(
 			Option!(int, "File descriptor for reporting exec errors.", "FD") execStatusFd = -1,
+			Option!(bool, "Give the command a supervising parent below PID 1.") requireNonInitParent = false,
 			immutable(string)[] command = null)
 		{
 			import cydo.runtime.launch.sandbox_init : runSandboxInit;
-			runSandboxInit(execStatusFd, command);
+			runSandboxInit(execStatusFd, command, requireNonInitParent);
 		}
 
 		@("Hold a memory scope populated until stdin closes (internal).")

@@ -7,7 +7,7 @@ import std.algorithm : startsWith;
 import std.array : join;
 import std.conv : to;
 import std.exception : enforce;
-import std.file : exists, isDir, mkdirRecurse;
+import std.file : attrIsFile, exists, isDir, mkdirRecurse, rmdirRecurse;
 import std.format : format;
 import std.logger : warningf;
 import std.path : baseName, buildPath, dirName;
@@ -25,12 +25,13 @@ import ae.utils.time.types : AbsTime;
 import cydo.agent.acp;
 import cydo.agent.contract : Agent, DiscoveredSession, DriverHistory, DriverHistoryLaunch,
 	DriverServedHistoryAgent, HistoryReplay, InterruptedToolCallRepair, NativeSessionMetadataAgent,
-	PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta;
+	PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, SandboxInitLaunch;
 import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	betweenTurnsRejection, EndingCause, EndMode, MessageSource, ModelChange,
 	SessionEnding, SubmissionHistoryCancelled;
 import cydo.agent.session_output : SessionOutput;
+import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.foundation.system.framing : isSystemFramed, ParsedSystemFraming,
 	stripTaskSystemPromptWrapper, tryParseSystemFraming;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind, KnownSystemMessageMatch,
@@ -39,8 +40,8 @@ import cydo.foundation.text.title : truncateTitle;
 import cydo.protocol;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.environment : effectiveChildEnvValue;
-import cydo.runtime.launch.sandbox : cydoBinaryDir, cydoBinaryPath, effectiveEnvValue,
-	executableMountPaths, resolveExecutablePath;
+import cydo.runtime.launch.sandbox : cleanup, cydoBinaryDir, cydoBinaryPath, effectiveEnvValue,
+	executableMountPaths, prepareProcessLaunch, resolveExecutablePath;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
@@ -59,6 +60,8 @@ package(cydo.agent) final class AgyUpdateTranslator
 	private string model_;
 	private string effort_;
 	private bool replayMode_;
+	private bool replayHasAssistantOutput_;
+	private string turnResultText_;
 
 	this(bool replayMode = false, string initialModel = null, string initialEffort = null)
 	{
@@ -74,7 +77,9 @@ package(cydo.agent) final class AgyUpdateTranslator
 
 	private string nextItemId(string prefix)
 	{
-		return format("%s-%d", prefix, ++nextItemSeq_);
+		return replayMode_
+			? format("replay-%s-%d", prefix, ++nextItemSeq_)
+			: format("%s-%d", prefix, ++nextItemSeq_);
 	}
 
 	private TranslatedEvent[] closeActiveStreamItem(string rawJson = null)
@@ -105,6 +110,8 @@ package(cydo.agent) final class AgyUpdateTranslator
 			startEv.is_replay = replayMode_;
 			out_ ~= TranslatedEvent(toJson(startEv), rawJson, AbsTime.init, 0);
 		}
+		if (replayMode_)
+			replayHasAssistantOutput_ = true;
 		ItemDeltaEvent deltaEv;
 		deltaEv.item_id = activeItemId_;
 		deltaEv.delta_type = deltaType;
@@ -113,10 +120,33 @@ package(cydo.agent) final class AgyUpdateTranslator
 		return out_;
 	}
 
+	/// Reset accumulated assistant text for a new turn.
+	void resetTurnText()
+	{
+		turnResultText_ = null;
+	}
+
+	/// Return and clear the final assistant text accumulated during this turn.
+	string takeTurnResultText()
+	{
+		auto text = turnResultText_;
+		turnResultText_ = null;
+		return text;
+	}
+
 	/// Close any open streaming block (called at end of turn or end of replay).
 	TranslatedEvent[] flushOpenItems()
 	{
-		return closeActiveStreamItem();
+		openTools_ = null;
+		auto out_ = closeActiveStreamItem();
+		if (replayMode_ && replayHasAssistantOutput_)
+		{
+			replayHasAssistantOutput_ = false;
+			TurnResultEvent doneEv;
+			doneEv.subtype = "success";
+			out_ ~= TranslatedEvent(toJson(doneEv), null, AbsTime.init, 0);
+		}
+		return out_;
 	}
 
 	TranslatedEvent[] translate(JSONFragment rawUpdate)
@@ -128,7 +158,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 		{
 		case "user_message_chunk":
 		{
-			auto out_ = closeActiveStreamItem();
+			auto out_ = flushOpenItems();
 			auto item = upd.contentItem();
 			if (item.type == "text" && item.text.length > 0)
 			{
@@ -156,6 +186,8 @@ package(cydo.agent) final class AgyUpdateTranslator
 		case "agent_message_chunk":
 		{
 			auto item = upd.contentItem();
+			if (item.type == "text" && item.text.length > 0)
+				turnResultText_ ~= item.text;
 			return appendStreamChunk("text", "text_delta", item.text, rawJson);
 		}
 
@@ -167,6 +199,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 
 		case "tool_call":
 		{
+			turnResultText_ = null;
 			auto out_ = closeActiveStreamItem();
 			auto callId = upd.toolCallId.length > 0 ? upd.toolCallId : nextItemId("tool");
 			auto rawName = upd.name.length > 0 ? upd.name : upd.title;
@@ -186,8 +219,26 @@ package(cydo.agent) final class AgyUpdateTranslator
 			ev.tool_source = toolSource;
 			ev.input = inputFrag;
 			ev.is_replay = replayMode_;
-			openTools_[callId] = true;
+			if (replayMode_)
+				replayHasAssistantOutput_ = true;
 			out_ ~= TranslatedEvent(toJson(ev), rawJson, AbsTime.init, 0);
+
+			if (upd.status == "completed" || upd.status == "failed")
+			{
+				bool isErr = upd.status == "failed";
+				ItemCompletedEvent compEv;
+				compEv.item_id = callId;
+				compEv.is_error = isErr;
+				out_ ~= TranslatedEvent(toJson(compEv), rawJson, AbsTime.init, 0);
+
+				ItemResultEvent resEv;
+				resEv.item_id = callId;
+				resEv.content = extractToolResultContent(upd);
+				resEv.is_error = isErr;
+				out_ ~= TranslatedEvent(toJson(resEv), rawJson, AbsTime.init, 0);
+			}
+			else
+				openTools_[callId] = true;
 			return out_;
 		}
 
@@ -264,8 +315,6 @@ package(cydo.agent) final class AgyUpdateTranslator
 
 	private static JSONFragment extractToolResultContent(const ref AcpSessionUpdate upd)
 	{
-		if (upd.rawOutput.json !is null && upd.rawOutput.json.length > 0)
-			return upd.rawOutput;
 		auto entries = upd.toolCallContent();
 		if (entries.length > 0)
 		{
@@ -279,8 +328,11 @@ package(cydo.agent) final class AgyUpdateTranslator
 					combined ~= entry.content.text;
 				}
 			}
-			return JSONFragment(toJson(combined));
+			if (combined.length > 0)
+				return JSONFragment(toJson(combined));
 		}
+		if (upd.rawOutput.json !is null && upd.rawOutput.json.length > 0)
+			return upd.rawOutput;
 		return JSONFragment(`""`);
 	}
 }
@@ -321,6 +373,7 @@ private AcpMcpServerStdio[] buildAgyMcpServers(int tid, const ref SessionConfig 
 			AcpMcpEnvVar("CYDO_TOOL_PLACEHOLDERS", toJson(config.toolPlaceholders)),
 			AcpMcpEnvVar("CYDO_INCLUDE_TOOLS",
 				config.includeTools is null ? "" : config.includeTools.join(",")),
+			AcpMcpEnvVar("CYDO_MCP_ALLOW_EMPTY_CALL_ID", "1"),
 		],
 	)];
 }
@@ -361,13 +414,19 @@ final class AgySession : AgentSession, AcpSessionHandler
 	private int tid_;
 	private string resumeSessionId_;
 	private string sessionId_;
+	private ProcessLaunch launch_;
 	private string workDir_;
 	private SessionConfig config_;
 	private AgyUpdateTranslator translator_;
+	private AgyUpdateTranslator replayTranslator_;
 	private SessionOutput output_;
 	private SessionEnding ending_;
 
 	private bool sessionReady_;
+	private bool loadingResumedHistory_;
+	private bool resumedHistorySettled_;
+	private TranslatedEvent[] resumedHistoryEvents_;
+	private Promise!DriverHistory resumedHistory_;
 	private bool turnInFlight_;
 	private bool endingRequested_;
 	private bool exited_;
@@ -389,18 +448,24 @@ final class AgySession : AgentSession, AcpSessionHandler
 	{
 		tid_ = tid;
 		resumeSessionId_ = resumeSessionId;
+		launch_ = launch;
 		workDir_ = launch.workDir;
 		config_ = config;
 		translator_ = new AgyUpdateTranslator(false, config.model, config.effort);
 		output_ = new SessionOutput;
-
-		auto exe = launch.executablePath.length > 0 ? launch.executablePath : "agy";
-		auto root = launch.nativeHistoryProfile.root;
-		auto cmd = buildAgyAcpCmd(exe, dirName(root), baseName(root), true);
+		if (resumeSessionId_.length > 0)
+		{
+			replayTranslator_ = new AgyUpdateTranslator(replayMode: true);
+			resumedHistory_ = new Promise!DriverHistory;
+		}
 
 		auto env = launch.sandbox.env.dup;
 		if ("BROWSER" !in env)
 			env["BROWSER"] = "false";
+
+		auto exe = launch.executablePath.length > 0 ? launch.executablePath : "agy";
+		auto cmd = buildAgyAcpCmd(exe, dirName(launch.nativeHistoryProfile.root),
+			baseName(launch.nativeHistoryProfile.root), true);
 
 		AcpStartOptions opts;
 		opts.serverLabel = "Antigravity ACP";
@@ -410,7 +475,7 @@ final class AgySession : AgentSession, AcpSessionHandler
 			`{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}`);
 		opts.initializeParams.clientInfo = AcpClientInfo("cydo", "0.1.0");
 
-		auto initLaunch = SandboxInitLaunch(launch.wrapperPrefix, cmd, launch.bwrapIndex);
+		auto initLaunch = SandboxInitLaunch(launch.wrapperPrefix, cmd, launch.bwrapIndex, requireNonInitParent: true);
 		server_ = new AcpProcess(initLaunch, env, launch.workDir, format("agy-%d", tid), opts);
 		server_.onReady(&onServerReady, &onServerStartupFailed);
 	}
@@ -428,12 +493,14 @@ final class AgySession : AgentSession, AcpSessionHandler
 		Promise!JsonRpcResponse openPromise;
 		if (resumeSessionId_.length > 0)
 		{
+			loadingResumedHistory_ = true;
+			server_.registerSession(resumeSessionId_, this);
 			AcpSessionLoadParams params;
 			params.sessionId = resumeSessionId_;
 			params.cwd = workDir_;
 			params.mcpServers = mcpServers;
 			params._meta = meta;
-			openPromise = server_.sendRequest("session/resume", toJson(params));
+			openPromise = server_.sendRequest("session/load", toJson(params));
 		}
 		else
 		{
@@ -457,7 +524,23 @@ final class AgySession : AgentSession, AcpSessionHandler
 				failSessionStart("Antigravity ACP returned an empty sessionId");
 				return;
 			}
-			server_.registerSession(sessionId_, this);
+			if (loadingResumedHistory_)
+			{
+				loadingResumedHistory_ = false;
+				resumedHistoryEvents_ ~= replayTranslator_.flushOpenItems();
+				if (sessionId_ != resumeSessionId_)
+				{
+					server_.unregisterSession(resumeSessionId_);
+					server_.registerSession(sessionId_, this);
+				}
+				if (resumedHistory_ !is null && !resumedHistorySettled_)
+				{
+					resumedHistorySettled_ = true;
+					resumedHistory_.fulfill(DriverHistory(resumedHistoryEvents_, 0));
+				}
+			}
+			else
+				server_.registerSession(sessionId_, this);
 
 			// Seed translator model/effort from ACP response defaults.
 			foreach (opt; res.configOptions)
@@ -543,6 +626,12 @@ final class AgySession : AgentSession, AcpSessionHandler
 
 	private void failSessionStart(string message)
 	{
+		loadingResumedHistory_ = false;
+		if (resumedHistory_ !is null && !resumedHistorySettled_)
+		{
+			resumedHistorySettled_ = true;
+			resumedHistory_.reject(new Exception(message));
+		}
 		if (startupFailure_.length == 0)
 			startupFailure_ = message;
 		rejectPendingPrompts(new Exception(message));
@@ -586,7 +675,10 @@ final class AgySession : AgentSession, AcpSessionHandler
 		auto receipt = new Promise!AgentSubmissionReceipt;
 		pendingPrompts_ ~= QueuedPrompt(content.dup, correlationId, receipt);
 		if (sessionReady_ && !turnInFlight_)
-			drainPendingPrompts();
+		{
+			import ae.net.asockets : onNextTick, socketManager;
+			onNextTick(socketManager, &drainPendingPrompts);
+		}
 		return receipt;
 	}
 
@@ -602,16 +694,19 @@ final class AgySession : AgentSession, AcpSessionHandler
 	private void dispatchPrompt(QueuedPrompt prompt)
 	{
 		turnInFlight_ = true;
+		translator_.resetTurnText();
 
-		// Emit working + user echo before streaming begins.
-		output_.publish(TranslatedEvent(toJson(TurnWorkingEvent()), null, AbsTime.init, 0));
+		// Hold the user echo and turn/working behind a barrier until the App's
+		// submission-acceptance continuation runs on the next tick.
+		auto barrier = new SessionOutput.Barrier;
 		ItemStartedEvent userEv;
 		userEv.item_id = format("user-%s", prompt.correlationId.length ? prompt.correlationId : "msg");
 		userEv.item_type = "user_message";
 		userEv.text = extractContentText(prompt.content);
 		userEv.content = cast(ContentBlock[]) prompt.content;
 		userEv.correlation_id = prompt.correlationId;
-		output_.publish(TranslatedEvent(toJson(userEv), null, AbsTime.init, 0));
+		output_.publishEcho(barrier, TranslatedEvent(toJson(userEv), null, AbsTime.init, 0));
+		output_.publish(TranslatedEvent(toJson(TurnWorkingEvent()), null, AbsTime.init, 0));
 
 		AcpPromptContentBlock[] blocks;
 		foreach (ref block; prompt.content)
@@ -625,6 +720,7 @@ final class AgySession : AgentSession, AcpSessionHandler
 			blocks ~= AcpPromptContentBlock("text", "");
 
 		prompt.receipt.fulfill(AgentSubmissionReceipt.appServerAccepted);
+		output_.commit(barrier);
 
 		server_.sendRequest("session/prompt",
 			toJson(AcpSessionPromptParams(sessionId_, blocks)))
@@ -653,6 +749,7 @@ final class AgySession : AgentSession, AcpSessionHandler
 				resEv.subtype = pr.stopReason == "cancelled" ? "interrupted" : "success";
 				resEv.is_error = false;
 				resEv.num_turns = 1;
+				resEv.result = translator_.takeTurnResultText();
 				resEv.usage = UsageInfo(pr.usage.inputTokens, pr.usage.outputTokens);
 				resEv.stop_reason = pr.stopReason;
 				resEv.end_reason = pr.stopReason == "cancelled"
@@ -724,6 +821,7 @@ final class AgySession : AgentSession, AcpSessionHandler
 			closeAndShutdown();
 			break;
 		case EndMode.terminate:
+			interrupt();
 			server_.terminate();
 			break;
 		}
@@ -757,6 +855,8 @@ final class AgySession : AgentSession, AcpSessionHandler
 	@property Nullable!MemoryKill memoryKill() { return Nullable!MemoryKill.init; }
 	@property void onExit(void delegate(int status) dg) { onExit_ = dg; }
 	@property void onToolCallsAbandoned(void delegate() dg) { onToolCallsAbandoned_ = dg; }
+	package @property ProcessLaunch launch() { return launch_; }
+	package @property Promise!DriverHistory resumedHistory() { return resumedHistory_; }
 	@property bool alive() { return !exited_ && !server_.dead; }
 	@property bool toolCallsSurviveStdinClose() { return false; }
 	@property bool inputClosed() { return endingRequested_ || exited_ || server_.inputClosed; }
@@ -766,6 +866,24 @@ final class AgySession : AgentSession, AcpSessionHandler
 
 	void handleSessionUpdate(JSONFragment rawUpdate)
 	{
+		if (loadingResumedHistory_)
+		{
+			resumedHistoryEvents_ ~= replayTranslator_.translate(rawUpdate);
+			return;
+		}
+		if (!sessionReady_)
+			return;
+		if (!turnInFlight_)
+		{
+			AcpSessionUpdate probe;
+			try
+				probe = jsonParse!AcpSessionUpdate(rawUpdate.json);
+			catch (Exception)
+				return;
+			if (probe.sessionUpdate != "session_info_update"
+				&& probe.sessionUpdate != "config_option_update")
+				return;
+		}
 		foreach (ev; translator_.translate(rawUpdate))
 			output_.publish(ev);
 	}
@@ -839,8 +957,17 @@ final class AgySession : AgentSession, AcpSessionHandler
 		execFailure_ = server_.execFailure;
 		if (startupError !is null && startupFailure_.length == 0)
 			startupFailure_ = agyStartupError(startupError).msg;
+		loadingResumedHistory_ = false;
+		if (resumedHistory_ !is null && !resumedHistorySettled_)
+		{
+			resumedHistorySettled_ = true;
+			resumedHistory_.reject(new Exception(
+				startupFailure_.length > 0 ? startupFailure_ : "Antigravity ACP server exited"));
+		}
 		if (sessionId_.length > 0)
 			server_.unregisterSession(sessionId_);
+		else if (resumeSessionId_.length > 0)
+			server_.unregisterSession(resumeSessionId_);
 		rejectPendingPrompts(new Exception("Antigravity ACP server exited"));
 		if (onToolCallsAbandoned_)
 			onToolCallsAbandoned_();
@@ -896,23 +1023,79 @@ private final class AgyHistoryLoadHandler : AcpSessionHandler
 	void notifyReaped() {}
 }
 
+private final class AgyOneShotHandler : AcpSessionHandler
+{
+	string textBuf;
+	void delegate(int, Exception) onDone;
+
+	@property bool inputClosed() { return false; }
+	void handleSessionUpdate(JSONFragment rawUpdate)
+	{
+		AcpSessionUpdate upd;
+		try
+			upd = jsonParse!AcpSessionUpdate(rawUpdate.json);
+		catch (Exception)
+			return;
+		if (upd.sessionUpdate == "agent_message_chunk")
+		{
+			auto item = upd.contentItem();
+			if (item.type == "text")
+				textBuf ~= item.text;
+		}
+	}
+	Promise!AcpPermissionResult handlePermissionRequest(AcpPermissionRequest) { return resolve(AcpPermissionResult.cancelled); }
+	Promise!AcpFsReadTextFileResult handleFsReadTextFile(AcpFsReadTextFileParams) { return reject!AcpFsReadTextFileResult(new Exception("disabled")); }
+	Promise!AcpEmptyResult handleFsWriteTextFile(AcpFsWriteTextFileParams) { return reject!AcpEmptyResult(new Exception("disabled")); }
+	Promise!AcpTerminalCreateResult handleTerminalCreate(AcpTerminalCreateParams) { return reject!AcpTerminalCreateResult(new Exception("disabled")); }
+	Promise!AcpTerminalOutputResult handleTerminalOutput(AcpTerminalIdParams) { return reject!AcpTerminalOutputResult(new Exception("disabled")); }
+	Promise!AcpTerminalExitResult handleTerminalWaitForExit(AcpTerminalIdParams) { return reject!AcpTerminalExitResult(new Exception("disabled")); }
+	Promise!AcpEmptyResult handleTerminalKill(AcpTerminalIdParams) { return reject!AcpEmptyResult(new Exception("disabled")); }
+	Promise!AcpEmptyResult handleTerminalRelease(AcpTerminalIdParams) { return reject!AcpEmptyResult(new Exception("disabled")); }
+	void handleStderr(string) {}
+	void handleServerExit(int status, Exception startupError)
+	{
+		if (onDone)
+			onDone(status, startupError);
+	}
+	void beginEnding(EndingCause, string) {}
+	void notifyReaped() {}
+}
+
 // ---------------------------------------------------------------------------
 // AgyAgent — Agent + DriverServedHistoryAgent for Google Antigravity (`agy`).
 // ---------------------------------------------------------------------------
 
-final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent
+final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, UncorrelatedMcpAgent
 {
 	private ModelSpec[string] modelAliases_;
 	private string systemKeyword_ = "SYSTEM";
 
 	void configureSandbox(ref SandboxPaths paths, ref string[string] env)
 	{
+		import std.process : environment;
+
 		auto origin = SandboxPathOrigin(SandboxPathOriginKind.agentRequirement, "agy");
 		auto exe = resolveExecutablePath(executableName(env), env);
 		foreach (mountPath; executableMountPaths(exe))
 			paths.require(mountPath, PathAccess.ro, origin);
 		if (cydoBinaryDir.length > 0)
 			paths.require(cydoBinaryDir, PathAccess.ro, origin);
+
+		void passthrough(string key)
+		{
+			if (key in env)
+				return;
+			auto val = environment.get(key, "");
+			if (val.length > 0)
+				env[key] = val;
+		}
+
+		passthrough("PATH");
+		passthrough("ANTIGRAVITY_APP_DATA_DIR");
+		passthrough("DBUS_SESSION_BUS_ADDRESS");
+		passthrough("XDG_CONFIG_HOME");
+		passthrough("XDG_DATA_HOME");
+		passthrough("XDG_CACHE_HOME");
 	}
 
 	@property string gitName() { return "Antigravity"; }
@@ -1109,7 +1292,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent
 			opts.initializeParams.protocolVersion = 1;
 			opts.initializeParams.clientCapabilities = JSONFragment("{}");
 			opts.initializeParams.clientInfo = AcpClientInfo("cydo", "0.1.0");
-			auto server = new AcpProcess(SandboxInitLaunch(launch.wrapperPrefix, cmd, launch.bwrapIndex),
+			auto server = new AcpProcess(SandboxInitLaunch(launch.wrapperPrefix, cmd, launch.bwrapIndex, requireNonInitParent: true),
 				env, launch.workDir, "agy-list", opts);
 			scope (exit)
 			{
@@ -1134,49 +1317,133 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent
 
 	Promise!string completeOneShot(string prompt, string modelClass, ProcessLaunch launch, string workspace)
 	{
+		import core.sys.posix.sys.stat : mkdir;
+		import std.conv : octal;
+		import std.exception : errnoEnforce;
+		import std.file : symlink;
+		import std.string : toStringz;
+		import std.uuid : randomUUID;
+
 		auto result = new Promise!string;
 		auto spec = resolveModelSpec(modelClass);
-		auto exe = launch.executablePath.length > 0 ? launch.executablePath : "agy";
+		auto root = launch.nativeHistoryProfile.root;
+		auto directory = buildPath(dirName(root), "cydo-disposable-" ~ randomUUID().toString());
+		errnoEnforce(mkdir(directory.toStringz, octal!700) == 0, "Cannot create " ~ directory);
+		ResolvedSandbox prefixTemps;
+		void release()
+		{
+			cleanup(prefixTemps);
+			rmdirRecurse(directory);
+		}
+		scope (failure) release();
 
-		string[] cmd = [exe, "-p", prompt, "--output-format", "json", "--disable-telemetry"];
-		if (spec.model.length > 0)
-			cmd ~= ["--model", spec.model];
-		if (spec.effort.length > 0)
-			cmd ~= ["--effort", spec.effort];
-
-		auto env = launch.sandbox.env.dup;
+		enum tokenName = "antigravity-oauth-token";
+		auto token = buildPath(root, tokenName);
+		if (attrIsFile(existingPathAttributes(token, false)))
+			symlink(token, buildPath(directory, tokenName));
+		auto sandbox = launch.preProfileSandbox;
+		sandbox.paths.require(directory, PathAccess.rw,
+			SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
+				"agy", "Antigravity one-shot app-data directory"));
+		auto workerLaunch = prepareProcessLaunch(sandbox, launch.nativeHistoryRule, launch.nativeHistoryProfile,
+			launch.workDir, launch.requestedExecutable, launch.prefixTempDir);
+		prefixTemps.tempFiles = workerLaunch.sandbox.tempFiles[sandbox.tempFiles.length .. $];
+		auto env = workerLaunch.sandbox.env.dup;
+		env["ANTIGRAVITY_APP_DATA_DIR"] = directory;
+		auto prefix = workerLaunch.wrapperPrefix;
+		if (workerLaunch.sandbox.useBwrap)
+		{
+			assert(prefix[$ - 1] == "--");
+			prefix = prefix[0 .. $ - 1] ~ ["--setenv", "ANTIGRAVITY_APP_DATA_DIR", directory, "--"];
+		}
+		else
+			prefix ~= "ANTIGRAVITY_APP_DATA_DIR=" ~ directory;
 		if ("BROWSER" !in env)
 			env["BROWSER"] = "false";
 
-		auto proc = new AgentProcess(
-			SandboxInitLaunch(launch.wrapperPrefix, cmd, launch.bwrapIndex),
-			env, launch.workDir, true, FramingMode.raw, logName: "agy-oneshot");
+		auto exe = workerLaunch.executablePath.length > 0 ? workerLaunch.executablePath : workerLaunch.requestedExecutable;
+		auto cmd = buildAgyAcpCmd(exe, dirName(directory), baseName(directory), false);
 
-		string stdoutBuf;
-		string stderrBuf;
-		proc.onStdoutLine = (string chunk) { stdoutBuf ~= chunk; };
-		proc.onStderrLine = (string line) { stderrBuf ~= line ~ "\n"; };
-		proc.onExit = (int status) {
-			if (status != 0)
-			{
-				result.reject(new Exception(format("agy one-shot failed (exit %d): %s",
-					status, strip(stderrBuf))));
+		AcpStartOptions opts;
+		opts.serverLabel = "Antigravity ACP (one-shot)";
+		opts.authMethodId = "oauth-personal";
+		opts.initializeParams.protocolVersion = 1;
+		opts.initializeParams.clientCapabilities = JSONFragment(
+			`{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}`);
+		opts.initializeParams.clientInfo = AcpClientInfo("cydo", "0.1.0");
+
+		auto server = new AcpProcess(
+			SandboxInitLaunch(prefix, cmd, workerLaunch.bwrapIndex, requireNonInitParent: true),
+			env, workerLaunch.workDir, "agy-oneshot", opts, &release);
+
+		auto sink = new AgyOneShotHandler;
+		string createdSid;
+		bool settled;
+
+		void finishFail(Exception e)
+		{
+			if (settled)
 				return;
-			}
-			@JSONPartial
-			static struct OneShotResult
-			{
-				@JSONOptional string response;
-				@JSONOptional string status;
-			}
-			try
-			{
-				auto parsed = jsonParse!OneShotResult(strip(stdoutBuf));
-				result.fulfill(parsed.response);
-			}
-			catch (Exception e)
-				result.reject(e);
+			settled = true;
+			server.shutdown();
+			result.reject(e);
+		}
+
+		sink.onDone = (int status, Exception startupError) {
+			if (createdSid.length > 0)
+				server.unregisterSession(createdSid);
+			if (!settled)
+				finishFail(startupError !is null ? startupError
+					: new Exception(format("agy one-shot ACP exited unexpectedly (%d)", status)));
 		};
+
+		server.onReady(() {
+			AcpSessionNewParams newParams;
+			newParams.cwd = launch.workDir;
+			server.sendRequest("session/new", toJson(newParams))
+			.then((JsonRpcResponse newResp) {
+				if (newResp.isError)
+					throw new JsonRpcException(newResp.error.get);
+				auto sid = newResp.result.deserializeTo!AcpSessionResult().sessionId;
+				if (sid.length == 0)
+					throw new Exception("Antigravity ACP session/new returned empty sessionId");
+				createdSid = sid;
+
+				server.registerSession(sid, sink);
+
+				Promise!void cfg = resolve();
+				if (spec.model.length > 0)
+				{
+					auto m = spec.model;
+					cfg = cfg.then(() => server.sendRequest("session/set_config_option",
+						toJson(AcpSetConfigOptionParams(sid, "model", m))).then((JsonRpcResponse) {}));
+				}
+				if (spec.effort.length > 0)
+				{
+					auto ef = spec.effort;
+					cfg = cfg.then(() => server.sendRequest("session/set_config_option",
+						toJson(AcpSetConfigOptionParams(sid, "thought_level", ef))).then((JsonRpcResponse) {}));
+				}
+
+				return cfg.then(() => server.sendRequest("session/prompt",
+					toJson(AcpSessionPromptParams(sid, [AcpPromptContentBlock("text", prompt)]))))
+				.then((JsonRpcResponse promptResp) {
+					if (promptResp.isError)
+						throw new JsonRpcException(promptResp.error.get);
+					if (!settled)
+					{
+						settled = true;
+						server.shutdown();
+						result.fulfill(strip(sink.textBuf));
+					}
+				});
+			}).then(() {}, (Exception e) {
+				finishFail(e);
+			}).ignoreResult();
+		}, (Exception e) {
+			finishFail(e);
+		});
+
 		return result;
 	}
 
@@ -1186,22 +1453,35 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent
 		DriverHistoryLaunch delegate() obtainLaunch)
 	{
 		auto result = new Promise!DriverHistory;
-		DriverHistoryLaunch launchInfo;
+		ProcessLaunch launch;
 		try
-			launchInfo = obtainLaunch();
+		{
+			auto owner = currentOwner();
+			auto agyOwner = cast(AgySession) owner;
+			enforce(owner is null || agyOwner !is null,
+				"An Antigravity history belongs to an Antigravity session");
+			if (agyOwner !is null)
+			{
+				if (agyOwner.resumedHistory !is null)
+					return agyOwner.resumedHistory;
+				launch = agyOwner.launch;
+			}
+			else
+				launch = obtainLaunch().processLaunch;
+		}
 		catch (Exception e)
 		{
 			result.reject(e);
 			return result;
 		}
 
-		auto launch = launchInfo.processLaunch;
 		auto exe = launch.executablePath.length > 0 ? launch.executablePath : "agy";
-		auto root = launch.nativeHistoryProfile.root;
-		auto cmd = buildAgyAcpCmd(exe, dirName(root), baseName(root), true);
 		auto env = launch.sandbox.env.dup;
 		if ("BROWSER" !in env)
 			env["BROWSER"] = "false";
+
+		auto cmd = buildAgyAcpCmd(exe, dirName(launch.nativeHistoryProfile.root),
+			baseName(launch.nativeHistoryProfile.root), true);
 
 		AcpStartOptions opts;
 		opts.serverLabel = "Antigravity ACP (history)";
@@ -1211,7 +1491,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent
 		opts.initializeParams.clientInfo = AcpClientInfo("cydo", "0.1.0");
 
 		auto server = new AcpProcess(
-			SandboxInitLaunch(launch.wrapperPrefix, cmd, launch.bwrapIndex),
+			SandboxInitLaunch(launch.wrapperPrefix, cmd, launch.bwrapIndex, requireNonInitParent: true),
 			env, launch.workDir, "agy-history", opts);
 
 		auto sink = new AgyHistoryLoadHandler;
@@ -1331,6 +1611,22 @@ unittest
 	// Usage update is recognized (no unrecognized event)
 	assert(tr.translate(JSONFragment(
 		`{"sessionUpdate":"usage_update","used":9474,"size":1048576}`)).length == 0);
+
+	// Tool result prefers content text over rawOutput object
+	auto evs6 = tr.translate(JSONFragment(
+		`{"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"completed","rawOutput":{"output":"raw","exit_code":0},"content":[{"type":"content","content":{"type":"text","text":"clean text"}}]}`));
+	assert(evs6.length == 1);
+	auto res6 = translatedEventAs!ItemResultEvent(evs6[0].translated);
+	assert(res6.item_id == "call_2" && res6.content.json == `"clean text"` && !res6.is_error);
+
+	// Replay translator uses distinct item IDs from live translator
+	auto live = new AgyUpdateTranslator(false);
+	auto replay = new AgyUpdateTranslator(true);
+	auto liveEv = translatedEventAs!ItemStartedEvent(live.translate(JSONFragment(
+		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}`))[0].translated);
+	auto replayEv = translatedEventAs!ItemStartedEvent(replay.translate(JSONFragment(
+		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}`))[0].translated);
+	assert(liveEv.item_id != replayEv.item_id);
 }
 
 @("AgyUpdateTranslator replays session/load user_message_chunk with is_replay")

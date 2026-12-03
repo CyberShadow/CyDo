@@ -46,9 +46,10 @@ void runMcpServer()
 	auto conn = stdioLDJsonRpcConnection();
 	auto codec = new JsonRpcCodec(new McpStdioConnection(conn));
 
+	auto allowEmptyCallId = environment.get("CYDO_MCP_ALLOW_EMPTY_CALL_ID", "") == "1";
 	auto impl = new McpServerImpl(socketPath, tid, versionText, (JsonRpcRequest request) {
 		codec.sendNotification(request);
-	});
+	}, allowEmptyCallId);
 	codec.handleRequest = &impl.handleRequest;
 
 	socketManager.loop();
@@ -156,13 +157,17 @@ class McpServerImpl : McpProtocol
 	private string versionText;
 	private InFlightCall[string] inFlight;
 	private void delegate(JsonRpcRequest request) sendNotification;
+	private bool allowEmptyCallId;
 
-	this(string socketPath, string tid, string versionText, void delegate(JsonRpcRequest request) sendNotification)
+	this(string socketPath, string tid, string versionText,
+		void delegate(JsonRpcRequest request) sendNotification,
+		bool allowEmptyCallId = false)
 	{
 		this.socketPath = socketPath;
 		this.tid = tid;
 		this.versionText = versionText;
 		this.sendNotification = sendNotification;
+		this.allowEmptyCallId = allowEmptyCallId;
 	}
 
 	Promise!InitializeResult initialize()
@@ -234,7 +239,7 @@ class McpServerImpl : McpProtocol
 		auto itemId = params.meta.claudeToolUseId.length ? params.meta.claudeToolUseId : params.meta.callId;
 		enforce(!params.meta.callId.length || params.meta.callId == itemId,
 			"Conflicting tool-call IDs in Claude and Codex metadata");
-		if (!itemId.length)
+		if (!itemId.length && !allowEmptyCallId)
 		{
 			promise.reject(new JsonRpcException(JsonRpcErrorCode.invalidParams,
 				"Missing tool-call ID in _meta: expected claudecode/toolUseId or callId"));
@@ -701,6 +706,33 @@ unittest
 		assert(token == "1" || token == "42");
 		assert(progress.progress > 0);
 	}
+}
+
+@("McpServerImpl rejects empty _meta call ID by default and allows when opted in")
+unittest
+{
+	import ae.net.asockets : socketManager;
+
+	auto strict = new McpServerImpl("/nonexistent.sock", "1", "test", (JsonRpcRequest) {}, false);
+	bool strictRejected;
+	strict.toolsCall(SO(1), jsonParse!ToolsCallParams(`{"name":"Task","arguments":{}}`))
+		.then((SO) {}, (Exception e) {
+			if (auto rpc = cast(JsonRpcException) e)
+				strictRejected = rpc.error.code == JsonRpcErrorCode.invalidParams;
+		}).ignoreResult();
+	socketManager.loop();
+	assert(strictRejected);
+
+	auto lenient = new McpServerImpl("/nonexistent.sock", "1", "test", (JsonRpcRequest) {}, true);
+	bool lenientRejected, lenientInvalidParams;
+	lenient.toolsCall(SO(2), jsonParse!ToolsCallParams(`{"name":"Task","arguments":{}}`))
+		.then((SO) {}, (Exception e) {
+			lenientRejected = true;
+			if (auto rpc = cast(JsonRpcException) e)
+				lenientInvalidParams = rpc.error.code == JsonRpcErrorCode.invalidParams;
+		}).ignoreResult();
+	socketManager.loop();
+	assert(lenientRejected && !lenientInvalidParams);
 }
 
 struct BackendToolCall

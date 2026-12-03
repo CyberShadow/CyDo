@@ -7,16 +7,17 @@ import core.stdc.limits : NAME_MAX, PATH_MAX;
 import core.stdc.stdio : perror;
 import core.stdc.stdlib : getenv;
 import core.stdc.string : strchr;
+import core.sys.linux.sys.prctl : PR_SET_PDEATHSIG, prctl;
 import core.sys.posix.fcntl : FD_CLOEXEC, F_SETFD, fcntl;
 import core.sys.posix.signal;
 import core.sys.posix.string : strnlen;
 import core.sys.posix.sys.wait : WEXITSTATUS, WIFEXITED, WIFSIGNALED, WNOHANG,
 	WTERMSIG, waitpid;
-import core.sys.posix.unistd : _CS_PATH, _exit, close, confstr, execv, fork, getpid, write;
+import core.sys.posix.unistd : _CS_PATH, _exit, close, confstr, execv, fork, getpid, getppid, write;
 import std.exception : enforce;
 import std.string : toStringz;
 
-void runSandboxInit(int execStatusFd, immutable(string)[] command)
+void runSandboxInit(int execStatusFd, immutable(string)[] command, bool requireNonInitParent)
 {
 	enforce(execStatusFd >= -1, "Invalid exec status fd");
 	if (execStatusFd >= 0 && fcntl(execStatusFd, F_SETFD, FD_CLOEXEC) < 0)
@@ -28,7 +29,11 @@ void runSandboxInit(int execStatusFd, immutable(string)[] command)
 
 	if (getpid() != 1)
 		execCommand(argv, execStatusFd);
+	supervise(argv, execStatusFd, requireNonInitParent);
+}
 
+private void supervise(const(char)*[] argv, int execStatusFd, bool insertParent)
+{
 	sigset_t watched;
 	sigemptyset(&watched);
 	foreach (sig; [SIGCHLD, SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1, SIGUSR2])
@@ -45,6 +50,7 @@ void runSandboxInit(int execStatusFd, immutable(string)[] command)
 	if (sigaction(SIGCHLD, &disposition, &inheritedChld) < 0)
 		fail("sandbox-init: sigaction", 1);
 
+	auto parent = getpid();
 	auto child = fork();
 	if (child < 0)
 		fail("sandbox-init: fork", 1);
@@ -56,7 +62,21 @@ void runSandboxInit(int execStatusFd, immutable(string)[] command)
 			fail("sandbox-init: sigaction", 1);
 		if (sigprocmask(SIG_SETMASK, &inheritedMask, null) < 0)
 			fail("sandbox-init: sigprocmask", 1);
-		execCommand(argv, execStatusFd);
+		if (insertParent)
+			supervise(argv, execStatusFd, false);
+		else
+		{
+			// A supervisor below PID 1 can die without tearing down the
+			// namespace. Keep its main child tied to its lifetime.
+			if (parent != 1)
+			{
+				if (prctl(PR_SET_PDEATHSIG, cast(ulong) SIGKILL, 0UL, 0UL, 0UL) < 0)
+					fail("sandbox-init: prctl", 1);
+				if (getppid() != parent)
+					_exit(128 + SIGKILL);
+			}
+			execCommand(argv, execStatusFd);
+		}
 	}
 	if (execStatusFd >= 0)
 		close(execStatusFd);

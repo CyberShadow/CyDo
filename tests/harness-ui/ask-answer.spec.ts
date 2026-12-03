@@ -1,3 +1,4 @@
+import { supportsMcpCallCorrelation } from "../lib/agent";
 import { test, expect, enterSession, sendMessage, taskPane } from "./fixtures";
 import {
   currentMessageList,
@@ -316,58 +317,69 @@ test("Ask/Answer: child asks parent, parent answers", async ({
   ).toBeVisible();
 
   await openTask(page, 2);
-  const pendingAskTarget = page
-    .locator('[style*="display: contents"] .message-list')
-    .getByTestId("cydo-call-target-open");
-  await expect(pendingAskTarget).toBeVisible();
-  await expect(pendingAskTarget).toHaveAttribute("href", /\/task\/1$/);
-  const pendingAsk = page
-    .locator('[style*="display: contents"] .message-list .tool-call')
-    .filter({ has: page.getByTestId("cydo-call-target-open") });
-  await expect(pendingAsk.getByTestId("tool-result")).toHaveCount(0);
-  const askStarted = await waitForTaskEvent(
-    observedTaskEvents,
-    ({ tid, event }) =>
-      tid === 2 &&
-      event.type === "item/started" &&
-      event.item_type === "tool_use" &&
-      event.name === "Ask" &&
-      event.tool_server === "cydo",
-  );
-  const askItemId = askStarted.event.item_id;
-  expect(askItemId).toEqual(expect.any(String));
-  const askWaiting = await waitForTaskEvent(
-    observedTaskEvents,
-    ({ tid, event }) =>
-      tid === askStarted.tid &&
-      event.type === "cydo/item_enriched" &&
-      event.item_id === askItemId &&
-      event.waiting != null,
-    { sinceIndex: askStarted.index + 1 },
-  );
-  expect(askWaiting.event.waiting).toEqual({
-    batches: [],
-    questions: [{ qid: capturedQid, target_tid: 1 }],
-    queued_events: 0,
-  });
-  expect(askWaiting.seq).toEqual(expect.any(Number));
-  const messageId = await pendingAsk.evaluate(
-    (call) => call.closest(".message-wrapper")!.id,
-  );
-  const wrapper = currentMessageList(page).locator(
-    `[id=${JSON.stringify(messageId)}]`,
-  );
-  const sourceButton = wrapper.locator(":scope > .message-actions .view-source-btn");
-  await sourceButton.press("Enter");
-  await expect(
-    wrapper
-      .locator(".source-view .source-event-seq", {
+  // ACP toolCallId is not propagated to MCP, so agy has no child-task link.
+  if (supportsMcpCallCorrelation(agentType)) {
+    const pendingAskTarget = page
+      .locator('[style*="display: contents"] .message-list')
+      .getByTestId("cydo-call-target-open");
+    await expect(pendingAskTarget).toBeVisible();
+    await expect(pendingAskTarget).toHaveAttribute("href", /\/task\/1$/);
+    const pendingAsk = page
+      .locator('[style*="display: contents"] .message-list .tool-call')
+      .filter({ has: page.getByTestId("cydo-call-target-open") });
+    await expect(pendingAsk.getByTestId("tool-result")).toHaveCount(0);
+    const askStarted = await waitForTaskEvent(
+      observedTaskEvents,
+      ({ tid, event }) =>
+        tid === 2 &&
+        event.type === "item/started" &&
+        event.item_type === "tool_use" &&
+        event.name === "Ask" &&
+        event.tool_server === "cydo",
+    );
+    const askItemId = askStarted.event.item_id;
+    expect(askItemId).toEqual(expect.any(String));
+    const askWaiting = await waitForTaskEvent(
+      observedTaskEvents,
+      ({ tid, event }) =>
+        tid === askStarted.tid &&
+        event.type === "cydo/item_enriched" &&
+        event.item_id === askItemId &&
+        event.waiting != null,
+      { sinceIndex: askStarted.index + 1 },
+    );
+    expect(askWaiting.event.waiting).toEqual({
+      batches: [],
+      questions: [{ qid: capturedQid, target_tid: 1 }],
+      queued_events: 0,
+    });
+    expect(askWaiting.seq).toEqual(expect.any(Number));
+    const messageId = await pendingAsk.evaluate(
+      (call) => call.closest(".message-wrapper")!.id,
+    );
+    const wrapper = currentMessageList(page).locator(
+      `[id=${JSON.stringify(messageId)}]`,
+    );
+    const sourceButton = wrapper.locator(
+      ":scope > .message-actions .view-source-btn",
+    );
+    await sourceButton.press("Enter");
+    await expect(
+      wrapper.locator(".source-view .source-event-seq", {
         hasText: new RegExp(`^${askWaiting.seq}$`),
       }),
-  ).toBeVisible();
-  await sourceButton.press("Enter");
-  await expect(pendingAsk).toBeVisible();
-  await expect(pendingAsk.getByTestId("cydo-waiting")).toHaveCount(0);
+    ).toBeVisible();
+    await sourceButton.press("Enter");
+    await expect(pendingAsk).toBeVisible();
+    await expect(pendingAsk.getByTestId("cydo-waiting")).toHaveCount(0);
+  } else {
+    const ask = page
+      .locator('[style*="display: contents"] .message-list .tool-call')
+      .filter({ has: page.locator(".tool-name", { hasText: /^Ask$/ }) });
+    await expect(ask).toBeVisible();
+    await expect(ask.getByTestId("cydo-call-target-open")).toHaveCount(0);
+    await expect(ask.getByTestId("tool-result")).toHaveCount(0);
+  }
 
   await openTask(page, 1);
   // Parent answers the pending question using the observed qid.
@@ -386,8 +398,13 @@ test("Ask/Answer: child asks parent, parent answers", async ({
   const answerTarget = page
     .locator('[style*="display: contents"] .message-list')
     .getByTestId("cydo-call-target-open");
-  await expect(answerTarget).toBeVisible();
-  await expect(answerTarget).toHaveAttribute("href", /\/task\/2$/);
+  // ACP toolCallId is not propagated to MCP, so agy has no child-task link.
+  if (supportsMcpCallCorrelation(agentType)) {
+    await expect(answerTarget).toBeVisible();
+    await expect(answerTarget).toHaveAttribute("href", /\/task\/2$/);
+  } else {
+    await expect(answerTarget).toHaveCount(0);
+  }
   await expect(page.locator(".toast-item-error")).toHaveCount(0);
 });
 
@@ -587,25 +604,32 @@ test("a user follow-up keeps a completed child open until End", async ({
   });
   await enterSession(page);
   await sendMessage(page, 'call task research reply with "initial-report"');
-  const child = () => created.find((event) => event.relation_type === "subtask");
+  const child = () =>
+    created.find((event) => event.relation_type === "subtask");
   await expect.poll(() => child()?.tid).toBeDefined();
   const tid = child()!.tid;
   await expect.poll(() => returnedToParent.has(tid)).toBe(true);
-  await expect(page.locator('.sidebar-item[data-tid="1"]')).toHaveClass(/\bactive\b/);
+  await expect(page.locator('.sidebar-item[data-tid="1"]')).toHaveClass(
+    /\bactive\b/,
+  );
 
   await openTask(page, tid);
   const item = page.locator(`.sidebar-item[data-tid="${tid}"]`);
   const pane = taskPane(page, tid);
   const taskCount = created.length;
   await sendMessage(pane, 'reply with "follow-up-report"');
-  await expect(pane.getByText("follow-up-report", { exact: true })).toBeVisible();
+  await expect(
+    pane.getByText("follow-up-report", { exact: true }),
+  ).toBeVisible();
   await expect(item.locator(".task-type-icon.alive")).toBeVisible();
   const end = pane.getByRole("button", { name: "End", exact: true });
   await expect(end).toBeVisible();
   expect(created).toHaveLength(taskCount);
 
   await end.click();
-  await expect(item.locator(".task-type-icon.completed, .task-type-icon.resumable")).toBeVisible();
+  await expect(
+    item.locator(".task-type-icon.completed, .task-type-icon.resumable"),
+  ).toBeVisible();
   await expect(item.locator(".task-type-icon.alive")).not.toBeVisible();
   expect(created).toHaveLength(taskCount);
 });

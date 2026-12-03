@@ -104,7 +104,7 @@ string[] buildWrapperPrefix(ref ResolvedSandbox sandbox, string workDir)
 	return scopePrefix ~ buildSandboxPrefix(sandbox, workDir, resolveNixCurrentSystem());
 }
 
-string[] sandboxInitArgs(Nullable!int execStatusFd)
+string[] sandboxInitArgs(Nullable!int execStatusFd, bool requireNonInitParent = false)
 {
 	version (linux)
 	{
@@ -113,6 +113,8 @@ string[] sandboxInitArgs(Nullable!int execStatusFd)
 		string[] args = [cydoBinaryPath, "sandbox-init"];
 		if (!execStatusFd.isNull)
 			args ~= ["--exec-status-fd", execStatusFd.get.to!string];
+		if (requireNonInitParent)
+			args ~= "--require-non-init-parent";
 		return args ~ "--";
 	}
 	else

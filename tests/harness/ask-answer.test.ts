@@ -15,6 +15,7 @@ import {
   getCydoTaskResultItems,
   extractResultText,
 } from "../../web/src/toolResultFields";
+import { supportsMcpCallCorrelation } from "../lib/agent";
 import { harnessTest } from "../lib/harness";
 import { killTask } from "../lib/session-lifecycle";
 import {
@@ -133,15 +134,12 @@ function waitForFrame(
   since: number,
   predicate: (frame: HarnessClient["frames"][number]) => boolean,
 ) {
-  return client.waitFor(
-    "matching Ask/Answer protocol frame",
-    () => {
-      for (let index = since; index < client.frames.length; index++) {
-        const frame = client.frames[index]!;
-        if (predicate(frame)) return { index, frame };
-      }
-    },
-  );
+  return client.waitFor("matching Ask/Answer protocol frame", () => {
+    for (let index = since; index < client.frames.length; index++) {
+      const frame = client.frames[index]!;
+      if (predicate(frame)) return { index, frame };
+    }
+  });
 }
 
 function waitForStart(
@@ -156,22 +154,19 @@ function waitForStart(
   ) => boolean,
 ) {
   // master ask-answer.spec.ts:176
-  return client.waitFor(
-    `task ${tid} item start`,
-    () => {
-      for (let index = since; index < client.frames.length; index++) {
-        const frame = client.frames[index]!;
-        if (
-          "event" in frame &&
-          frame.tid === tid &&
-          frame.event.type === "item/started" &&
-          predicate(frame.event)
-        ) {
-          return { index, event: frame.event };
-        }
+  return client.waitFor(`task ${tid} item start`, () => {
+    for (let index = since; index < client.frames.length; index++) {
+      const frame = client.frames[index]!;
+      if (
+        "event" in frame &&
+        frame.tid === tid &&
+        frame.event.type === "item/started" &&
+        predicate(frame.event)
+      ) {
+        return { index, event: frame.event };
       }
-    },
-  );
+    }
+  });
 }
 
 function waitForResultFrame(
@@ -182,22 +177,19 @@ function waitForResultFrame(
 ) {
   // master ask-answer.spec.ts:263
   // master ask-answer.spec.ts:312
-  return client.waitFor(
-    `task ${tid} result for ${itemId}`,
-    () => {
-      for (let index = since; index < client.frames.length; index++) {
-        const frame = client.frames[index]!;
-        if (
-          "event" in frame &&
-          frame.tid === tid &&
-          frame.event.type === "item/result" &&
-          frame.event.item_id === itemId
-        ) {
-          return { index, event: frame.event };
-        }
+  return client.waitFor(`task ${tid} result for ${itemId}`, () => {
+    for (let index = since; index < client.frames.length; index++) {
+      const frame = client.frames[index]!;
+      if (
+        "event" in frame &&
+        frame.tid === tid &&
+        frame.event.type === "item/result" &&
+        frame.event.item_id === itemId
+      ) {
+        return { index, event: frame.event };
       }
-    },
-  );
+    }
+  });
 }
 
 async function completedChild(
@@ -467,35 +459,55 @@ harnessTest(
     const ask = currentMessageList(childView).locator(".tool-call", {
       has: childView.locator(".tool-name", { hasText: /^Ask$/ }),
     });
-    await expect(
-      ask.locator('[data-testid="cydo-call-target-open"]'),
-    ).toHaveAttribute("href", /\/task\/1$/);
-    await expect(ask.locator('[data-testid="tool-result"]')).toHaveCount(0);
-    const waiting = await client.waitFor(
-      `task ${child} cydo:Ask waiting snapshot`,
-      () => {
-        const [call] = client.toolBlocks(child, "cydo:Ask");
-        if (!call?.itemId || call.result) return;
-        const task = client.tasks.get(child)!;
-        return task.itemEnrichments.get(task.itemIdMap.get(call.itemId)!)
-          ?.waiting;
-      },
-    );
-    assert.deepEqual(waiting, {
-      batches: [],
-      questions: [{ qid, target_tid: parent }],
-      queued_events: 0,
-    });
-    await expect(ask.locator('[data-testid="cydo-waiting"]')).toHaveCount(0);
+    // ACP toolCallId is not propagated to MCP, so agy has no child-task link.
+    if (supportsMcpCallCorrelation(agentType)) {
+      await expect(
+        ask.locator('[data-testid="cydo-call-target-open"]'),
+      ).toHaveAttribute("href", /\/task\/1$/);
+      await expect(ask.locator('[data-testid="tool-result"]')).toHaveCount(0);
+      const waiting = await client.waitFor(
+        `task ${child} cydo:Ask waiting snapshot`,
+        () => {
+          const [call] = client.toolBlocks(child, "cydo:Ask");
+          if (!call?.itemId || call.result) return;
+          const task = client.tasks.get(child)!;
+          return task.itemEnrichments.get(task.itemIdMap.get(call.itemId)!)
+            ?.waiting;
+        },
+      );
+      assert.deepEqual(waiting, {
+        batches: [],
+        questions: [{ qid, target_tid: parent }],
+        queued_events: 0,
+      });
+      await expect(ask.locator('[data-testid="cydo-waiting"]')).toHaveCount(0);
+    } else {
+      await expect(ask).toBeVisible();
+      await expect(
+        ask.locator('[data-testid="cydo-call-target-open"]'),
+      ).toHaveCount(0);
+      await expect(ask.locator('[data-testid="tool-result"]')).toHaveCount(0);
+    }
     client.sendMessage(parent, `call answer ${qid} use approach A`);
     await waitForItem(client, parent, "cydo:Answer", {
       status: "success",
       tid: child,
     });
     await expect(toolResult(view, "Answer")).toBeVisible();
-    await expect(
-      currentMessageList(view).locator('[data-testid="cydo-call-target-open"]'),
-    ).toHaveAttribute("href", /\/task\/2$/);
+    // ACP toolCallId is not propagated to MCP, so agy has no child-task link.
+    if (supportsMcpCallCorrelation(agentType)) {
+      await expect(
+        currentMessageList(view).locator(
+          '[data-testid="cydo-call-target-open"]',
+        ),
+      ).toHaveAttribute("href", /\/task\/2$/);
+    } else {
+      await expect(
+        currentMessageList(view).locator(
+          '[data-testid="cydo-call-target-open"]',
+        ),
+      ).toHaveCount(0);
+    }
   },
 );
 
@@ -790,10 +802,7 @@ harnessTest(
   "Ask/Answer: parent returns to waiting after answering mid-batch",
   {},
   async ({ client, agentType }) => {
-    const parent = await client.createTask(
-      agentType,
-      "call active-child-test",
-    );
+    const parent = await client.createTask(agentType, "call active-child-test");
     const { qid, child } = await pendingQuestion(
       client,
       parent,
@@ -830,45 +839,50 @@ harnessTest(
       view.locator('.sidebar-item[data-tid="1"] .task-type-icon.waiting'),
     ).toBeVisible();
 
-    // New waiting-on behavior, added independently of the master port.
-    const taskCall = client.toolBlocks(parent, "cydo:Task").at(-1);
-    assert.ok(taskCall);
-    const task = client.tasks.get(parent)!;
-    const taskMessage = task.messages.find((message) =>
-      message.blockIds?.some((key) => task.blocks.get(key) === taskCall),
-    );
-    assert.ok(Array.isArray(taskMessage?.rawSource));
-    const initialWait = (taskMessage.rawSource as CydoItemEnrichedEvent[]).find(
-      (event) =>
-        event.type === "cydo/item_enriched" &&
-        event.item_id === taskCall.itemId &&
-        event.waiting,
-    );
-    assert.deepEqual(initialWait?.waiting?.batches, [
-      { batch_id: 2, running: [2, 3], finished: 0 },
-    ]);
-
     const answerWait = () =>
       currentMessageList(taskView(client, parent)).locator(
         '[data-testid="cydo-waiting"]',
       );
-    async function expectAnswerWait() {
-      const waiting = answerWait();
-      await expect(waiting).toContainText("Answer delivered, still waiting on");
-      const running = waiting.locator('[data-testid="cydo-waiting-running"]');
-      await expect(running).toContainText("1 of 2 finished");
-      await expect(running.locator("a.task-link-chip")).toHaveCount(1);
-      await expect(running.locator("a.task-link-chip")).toHaveAttribute(
-        "href",
-        "/task/2",
+    // The enriched carrier needs an MCP tool ID. agy does not send one.
+    if (supportsMcpCallCorrelation(agentType)) {
+      // New waiting-on behavior, added independently of the master port.
+      const taskCall = client.toolBlocks(parent, "cydo:Task").at(-1);
+      assert.ok(taskCall);
+      const task = client.tasks.get(parent)!;
+      const taskMessage = task.messages.find((message) =>
+        message.blockIds?.some((key) => task.blocks.get(key) === taskCall),
       );
-    }
+      assert.ok(Array.isArray(taskMessage?.rawSource));
+      const initialWait = (taskMessage.rawSource as CydoItemEnrichedEvent[]).find(
+        (event) =>
+          event.type === "cydo/item_enriched" &&
+          event.item_id === taskCall.itemId &&
+          event.waiting,
+      );
+      assert.deepEqual(initialWait?.waiting?.batches, [
+        { batch_id: 2, running: [2, 3], finished: 0 },
+      ]);
 
-    await expectAnswerWait();
-    client.disconnect();
-    await client.reconnect();
-    await client.reloadHistory(parent);
-    await expectAnswerWait();
+      async function expectAnswerWait() {
+        const waiting = answerWait();
+        await expect(waiting).toContainText("Answer delivered, still waiting on");
+        const running = waiting.locator('[data-testid="cydo-waiting-running"]');
+        await expect(running).toContainText("1 of 2 finished");
+        await expect(running.locator("a.task-link-chip")).toHaveCount(1);
+        await expect(running.locator("a.task-link-chip")).toHaveAttribute(
+          "href",
+          "/task/2",
+        );
+      }
+
+      await expectAnswerWait();
+      client.disconnect();
+      await client.reconnect();
+      await client.reloadHistory(parent);
+      await expectAnswerWait();
+    } else {
+      await expect(answerWait()).toHaveCount(0);
+    }
 
     await killTask(client, 2);
     await waitForItem(client, parent, "cydo:Answer", { tid: 2 });
@@ -1141,16 +1155,14 @@ harnessTest(
       status: "answered",
       message: "deferred-answer-result",
     });
-    await client.waitFor(
-      "trailing Bash output",
-      () =>
-        client
-          .toolBlocks(parent, "claude/Bash")
-          .some(
-            (block) =>
-              extractResultText(block.result?.content) === "post-ask-work\n" ||
-              extractResultText(block.result?.content) === "post-ask-work",
-          ),
+    await client.waitFor("trailing Bash output", () =>
+      client
+        .toolBlocks(parent, "claude/Bash")
+        .some(
+          (block) =>
+            extractResultText(block.result?.content) === "post-ask-work\n" ||
+            extractResultText(block.result?.content) === "post-ask-work",
+        ),
     );
   },
 );
@@ -1185,12 +1197,11 @@ harnessTest(
         event.tool_server === "cydo",
     );
     // master ask-answer.spec.ts:1813
-    const { match } = await waitForItem(
-      client,
-      root,
-      "cydo:Task",
-      { status: "question", message: question, tid: grandchild },
-    );
+    const { match } = await waitForItem(client, root, "cydo:Task", {
+      status: "question",
+      message: question,
+      tid: grandchild,
+    });
     assert.equal(typeof match.qid, "number");
     await client.waitForTurnIdle(root);
     // master ask-answer.spec.ts:1820

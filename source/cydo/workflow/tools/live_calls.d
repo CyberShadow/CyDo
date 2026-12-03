@@ -15,6 +15,8 @@ version (unittest)
 		enrichmentTestResult, enrichmentTestStart, enrichmentTestStop, finishEnrichmentHistoryRead, historyEvent;
 }
 
+import std.exception : enforce;
+
 import std.datetime : Clock;
 import std.logger : tracef;
 
@@ -134,7 +136,7 @@ final class LiveToolCall : ToolCallEnricher
 				|| enrichment.spawned_child != enrichment.spawned_child.init
 				|| !enrichment.waiting.isNull));
 		enrichment.item_id = itemId_;
-		if (cancellation_.cancelled)
+		if (cancellation_.cancelled || itemId_.length == 0)
 			return;
 		assert(!session_.closed);
 		session_.publish(enrichment, cancellation_);
@@ -176,8 +178,10 @@ final class LiveToolCalls
 			closeTask(tid);
 	}
 
-	LiveToolCall register(int tid, string itemId, ToolCallCancellation cancellation)
+	LiveToolCall register(int tid, string itemId, ToolCallCancellation cancellation,
+		bool allowUncorrelated = false)
 	{
+		enforce(itemId.length > 0 || allowUncorrelated, "Missing MCP tool-call ID");
 		auto session = scopes_.get(tid, null);
 		auto call = new LiveToolCall(session, itemId, cancellation);
 		if (session is null)
@@ -657,4 +661,28 @@ unittest
 	f.append(start);
 	f.append(delta);
 	f.assertHistory([start, delta]);
+}
+
+@("LiveToolCalls never attaches enrichment from ID-less calls to a tool start")
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto f = new LiveToolCallsFixture;
+	f.calls.openTask(1);
+	assertThrown(f.calls.register(1, "", new ToolCallCancellation));
+	f.calls.toolStarted(1, "orphan-start", f.generation);
+	auto first = f.calls.register(1, "", new ToolCallCancellation, true);
+	auto second = f.calls.register(1, "", new ToolCallCancellation, true);
+	auto cancelled = new ToolCallCancellation;
+	auto abandoned = f.calls.register(1, "", cancelled, true);
+	cancelled.cancel();
+	f.calls.settle(abandoned);
+	f.calls.toolStarted(1, "other-start", f.generation);
+	second.enrich(CydoItemEnrichedEvent(target_tid: 9));
+	first.enrich(CydoItemEnrichedEvent(target_tid: 7));
+	f.calls.settle(first);
+	f.calls.settle(second);
+	f.calls.toolStarted(1, "later-start", f.generation);
+	assert(1 !in f.events);
 }

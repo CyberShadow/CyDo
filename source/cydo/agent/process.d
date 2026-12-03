@@ -41,6 +41,7 @@ struct SandboxInitLaunch
 	string[] command;
 	Nullable!size_t bwrapIndex;
 	string memoryScopeSlice;
+	bool requireNonInitParent;
 }
 
 /// The command executable as requested, and the errno reported by sandbox-init.
@@ -538,7 +539,7 @@ class AgentProcess
 						&& fcntl(writer, F_SETFD, 0) == 0
 						&& (infoWriter < 0 || fcntl(infoWriter, F_SETFD, 0) == 0);
 				};
-				auto args = wrapper ~ sandboxInitArgs(Nullable!int(writer)) ~ launch.command;
+				auto args = wrapper ~ sandboxInitArgs(Nullable!int(writer), launch.requireNonInitParent) ~ launch.command;
 				label = setupLabel(args, logName);
 				initialize(args, config, env, workDir, noStdin, mode, logName, resourceLimits,
 					rawStderr, purpose, label, phase, fds[0], infoFds[0], launch.command[0]);

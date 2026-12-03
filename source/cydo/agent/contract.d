@@ -303,6 +303,9 @@ interface Agent
 		ProcessLaunch launch, string workspace);
 }
 
+/// Driver whose ACP toolCallId is not propagated to MCP.
+interface UncorrelatedMcpAgent {}
+
 /// Build the exception for a failed one-shot, with a bounded agent diagnostic.
 Exception oneShotFailure(string summary, string detail)
 {
