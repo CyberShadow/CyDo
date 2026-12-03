@@ -312,6 +312,8 @@ struct AcpToolCallContentEntry
 {
 	@JSONOptional string type;
 	@JSONOptional AcpContentItem content;
+	@JSONOptional string path, oldText;
+	@JSONOptional Nullable!string newText;
 }
 
 @JSONPartial

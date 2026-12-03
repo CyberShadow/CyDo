@@ -993,6 +993,18 @@ function trackResultFileEdits(
           toolBlock.driver,
           toolBlock.toolServer,
           "claude/Bash",
+        ) &&
+        !toolIs(
+          toolName,
+          toolBlock.driver,
+          toolBlock.toolServer,
+          "agy/write_file",
+        ) &&
+        !toolIs(
+          toolName,
+          toolBlock.driver,
+          toolBlock.toolServer,
+          "agy/edit_file",
         ))
     )
       continue;
@@ -1053,6 +1065,53 @@ function trackResultFileEdits(
         "applied",
       );
       state = appendTrackedEdits(b, state, edits);
+      continue;
+    }
+
+    const isAgyWrite = toolIs(
+      toolName,
+      toolBlock.driver,
+      toolBlock.toolServer,
+      "agy/write_file",
+    );
+    const isAgyEdit = toolIs(
+      toolName,
+      toolBlock.driver,
+      toolBlock.toolServer,
+      "agy/edit_file",
+    );
+    if (isAgyWrite || isAgyEdit) {
+      if (typeof input.Path !== "string" || !input.Path) continue;
+      const cwd = state.sessionInfo?.cwd;
+      const filePath = normalizeFilePath(input.Path, cwd);
+      const diff = Array.isArray(block.content)
+        ? block.content.find(
+            (entry) =>
+              entry.type === "diff" &&
+              typeof entry.path === "string" &&
+              normalizeFilePath(entry.path, cwd) === filePath,
+          )
+        : undefined;
+      state = appendTrackedEdits(b, state, [
+        {
+          toolUseId: block.tool_use_id,
+          messageId,
+          filePath,
+          type: isAgyEdit ? "edit" : "write",
+          op: isAgyEdit ? "edit" : "write",
+          status: "applied",
+          source: "agy-tool",
+          payload:
+            typeof diff?.newText === "string" &&
+            (diff.oldText == null || typeof diff.oldText === "string")
+              ? {
+                  mode: "file_diff",
+                  before: diff.oldText ?? "",
+                  after: diff.newText,
+                }
+              : { mode: "none" },
+        },
+      ]);
       continue;
     }
 

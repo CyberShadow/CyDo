@@ -208,10 +208,12 @@ export type FileEditSource =
   | "claude-tool"
   | "claude-bashEditDiff"
   | "codex-fileChange"
-  | "codex-apply_patch-history";
+  | "codex-apply_patch-history"
+  | "agy-tool";
 
 export type FileChangePayload =
   | { mode: "full_content"; content: string }
+  | { mode: "file_diff"; before: string; after: string }
   | { mode: "patch_text"; patchText: string }
   | { mode: "hunks"; hunks: PatchHunk[] }
   | { mode: "none" };

@@ -178,6 +178,17 @@ function resolveEditContent(
       ? (tr.structuredPatch as PatchHunk[])
       : undefined;
 
+  if (edit.payload?.mode === "file_diff") {
+    const { before, after } = edit.payload;
+    return {
+      sourceBefore: contentToSource(before),
+      sourceAfter: contentToSource(after),
+      patchHunks: computeHunksFromStrings(before, after),
+    };
+  }
+
+  if (edit.source === "agy-tool") return null;
+
   if (edit.payload?.mode === "full_content") {
     if (edit.op === "delete") {
       const beforeStr = currentContent ?? originalFile ?? edit.payload.content;
@@ -285,7 +296,7 @@ function resolveEditContent(
 
 interface ResolvedFileContent {
   originalSource: SourceContent;
-  currentSource: SourceContent;
+  currentSource: SourceContent | null;
   resolved: Map<number, ResolvedEdit>;
   isDeleted: boolean;
   deletedSource: SourceContent | null;
@@ -309,7 +320,16 @@ export function resolveFileContent(
     const edit = file.edits[i]!;
     if (edit.status === "cancelled") continue;
     const r = resolveEditContent(edit, currentContent, blocks, itemIdMap);
-    if (!r) continue;
+    if (!r) {
+      if (edit.source === "agy-tool" && edit.status === "applied") {
+        currentContent = null;
+        currentSource = null;
+        isDeleted = false;
+        deletedSource = null;
+        hasApplied = true;
+      }
+      continue;
+    }
     resolved.set(i, r);
     if (edit.status !== "applied") continue;
     hasApplied = true;
@@ -340,10 +360,7 @@ export function resolveFileContent(
     }
   }
 
-  if (currentSource == null) {
-    if (resolved.size === 0) return null;
-    currentSource = contentToSource("");
-  }
+  if (!hasApplied && currentSource == null && resolved.size === 0) return null;
 
   return {
     originalSource: originalSource ?? contentToSource(""),
@@ -358,12 +375,14 @@ export function composeResolvedHunksThrough(
   file: TrackedFile,
   resolvedEdits: Map<number, ResolvedEdit>,
   endIdx: number,
-): PatchHunk[] | null {
+): PatchHunk[] | null | undefined {
   let cumulative: PatchHunk[] = [];
   for (let i = 0; i <= endIdx; i++) {
     const r = resolvedEdits.get(i);
-    if (!r?.patchHunks.length) continue;
-    if (file.edits[i]?.status === "cancelled") continue;
+    const edit = file.edits[i];
+    if (edit?.source === "agy-tool" && edit.status === "applied" && !r)
+      return undefined;
+    if (!r?.patchHunks.length || edit?.status === "cancelled") continue;
     cumulative = composeHunks(cumulative, r.patchHunks);
   }
   return cumulative.length === 0 ? null : cumulative;
@@ -756,7 +775,7 @@ function FragmentMarkdownView({
 const ContentViewer = memo(function ContentViewer({
   filePath,
   liveAvailable,
-  hasResolvedEdits,
+  hasHistoricalSource,
   displaySource,
   diffHunks,
   cumulativeHunks,
@@ -766,12 +785,12 @@ const ContentViewer = memo(function ContentViewer({
 }: {
   filePath: string;
   liveAvailable: boolean;
-  hasResolvedEdits: boolean;
+  hasHistoricalSource: boolean;
   displaySource: SourceContent;
   diffHunks: PatchHunk[] | null;
-  cumulativeHunks: PatchHunk[] | null;
+  cumulativeHunks: PatchHunk[] | null | undefined;
   isDeleted: boolean;
-  viewMode: ViewMode;
+  viewMode: ViewMode | null;
   onChangeViewMode: (mode: ViewMode) => void;
 }) {
   const isMarkdown = isMarkdownPath(filePath);
@@ -779,7 +798,7 @@ const ContentViewer = memo(function ContentViewer({
   return (
     <div class="content-viewer">
       <div class="tabs content-viewer-tabs">
-        {hasResolvedEdits && (
+        {hasHistoricalSource && (
           <>
             <button
               class={viewMode === "source" ? "active" : ""}
@@ -797,14 +816,16 @@ const ContentViewer = memo(function ContentViewer({
             >
               Diff
             </button>
-            <button
-              class={viewMode === "cumulative" ? "active" : ""}
-              onClick={() => {
-                onChangeViewMode("cumulative");
-              }}
-            >
-              Cumulative
-            </button>
+            {cumulativeHunks !== undefined && (
+              <button
+                class={viewMode === "cumulative" ? "active" : ""}
+                onClick={() => {
+                  onChangeViewMode("cumulative");
+                }}
+              >
+                Cumulative
+              </button>
+            )}
             {isMarkdown && (
               <button
                 class={viewMode === "rendered" ? "active" : ""}
@@ -829,7 +850,12 @@ const ContentViewer = memo(function ContentViewer({
         )}
       </div>
       <div class="content-viewer-body">
-        {isDeleted && viewMode !== "live" && (
+        {viewMode === null && (
+          <div class="file-viewer-empty">
+            Source is unavailable for this selection.
+          </div>
+        )}
+        {isDeleted && viewMode !== null && viewMode !== "live" && (
           <div class="file-viewer-empty">File deleted in this change.</div>
         )}
         {viewMode === "source" && (
@@ -966,7 +992,7 @@ export function FileViewer({
       ? (resolved.resolved.get(selectedEditIndex) ?? null)
       : null;
   let latestResolvedEdit: ResolvedEdit | null = null;
-  if (file && resolved) {
+  if (file && resolved?.currentSource) {
     for (let i = file.edits.length - 1; i >= 0; i--) {
       const edit = resolved.resolved.get(i);
       if (edit) {
@@ -982,6 +1008,15 @@ export function FileViewer({
       : selectedResolvedEdit.sourceAfter
     : null;
 
+  const selectedEdit =
+    file && selectedEditIndex != null ? file.edits[selectedEditIndex] : null;
+  const hasHistoricalSource =
+    selectedResolvedEdit !== null ||
+    (resolved?.currentSource != null &&
+      !(
+        selectedEdit?.source === "agy-tool" && selectedEdit.status === "applied"
+      ));
+
   // Compute displaySource for Source/Rendered tabs
   const displaySource: SourceContent = selectedDisplaySource
     ? selectedDisplaySource.complete
@@ -994,7 +1029,7 @@ export function FileViewer({
             selectedEditIndex,
           )
         : { fragments: [], complete: true }
-    : resolved
+    : resolved?.currentSource
       ? resolved.isDeleted
         ? (resolved.deletedSource ?? resolved.originalSource)
         : file
@@ -1075,7 +1110,7 @@ export function FileViewer({
             <ContentViewer
               liveAvailable={liveAvailable}
               filePath={selectedFile}
-              hasResolvedEdits={resolved !== null}
+              hasHistoricalSource={hasHistoricalSource}
               displaySource={displaySource}
               diffHunks={diffHunks}
               cumulativeHunks={cumulativeHunks}
@@ -1084,12 +1119,18 @@ export function FileViewer({
                   ? !!selectedResolvedEdit.isDeleted
                   : !!resolved?.isDeleted
               }
-              viewMode={fileViewerModeForSelection(
-                viewMode,
-                selectedFile,
-                resolved !== null,
-                liveAvailable,
-              )}
+              viewMode={
+                !hasHistoricalSource && !liveAvailable
+                  ? null
+                  : fileViewerModeForSelection(
+                      viewMode === "cumulative" && cumulativeHunks === undefined
+                        ? undefined
+                        : viewMode,
+                      selectedFile,
+                      hasHistoricalSource,
+                      liveAvailable,
+                    )
+              }
               onChangeViewMode={onChangeViewMode}
             />
             {file && resolved && (

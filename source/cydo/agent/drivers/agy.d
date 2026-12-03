@@ -319,6 +319,18 @@ package(cydo.agent) final class AgyUpdateTranslator
 		auto entries = upd.toolCallContent();
 		if (entries.length > 0)
 		{
+			static struct FileDiff
+			{
+				string type = "diff";
+				string path, oldText, newText;
+			}
+			FileDiff[] diffs;
+			foreach (ref entry; entries)
+				if (entry.type == "diff" && entry.path.length > 0 && !entry.newText.isNull)
+					diffs ~= FileDiff("diff", entry.path, entry.oldText, entry.newText.get);
+			if (diffs.length > 0)
+				return JSONFragment(toJson(diffs));
+
 			string combined;
 			foreach (ref entry; entries)
 			{

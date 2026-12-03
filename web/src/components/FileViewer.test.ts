@@ -103,7 +103,7 @@ describe("Bash structured hunk resolution", () => {
     const hunks = bashEditDiff.files[0]!.hunks;
     const resolved = resolve(hunks, null);
 
-    expect(resolved?.currentSource.fragments).toEqual(
+    expect(resolved?.currentSource?.fragments).toEqual(
       expect.arrayContaining([
         {
           startLine: 15,
@@ -272,7 +272,7 @@ describe("Bash structured hunk resolution", () => {
     expect(
       resolved?.resolved.get(2)?.sourceBefore.fragments[0]?.lines.join("\n"),
     ).toBe("one\nTWO\n");
-    expect(resolved?.currentSource.fragments[0]?.lines.join("\n")).toBe(
+    expect(resolved?.currentSource?.fragments[0]?.lines.join("\n")).toBe(
       "one\nthree\n",
     );
     const cumulative = composeResolvedHunksThrough(
@@ -310,13 +310,13 @@ describe("Bash structured hunk resolution", () => {
       "old",
     );
 
-    expect(resolved?.currentSource.fragments[0]?.lines.join("\n")).toBe("new");
+    expect(resolved?.currentSource?.fragments[0]?.lines.join("\n")).toBe("new");
   });
   it("adapts zero-count coordinates without mutating the tracked hunk", () => {
     const hunks = [{ ...insertion, lines: [...insertion.lines] }];
     const resolved = resolve(hunks);
 
-    expect(resolved?.currentSource.fragments[0]?.lines).toEqual([
+    expect(resolved?.currentSource?.fragments[0]?.lines).toEqual([
       "first",
       "inserted",
       "second",
@@ -338,7 +338,7 @@ describe("Bash structured hunk resolution", () => {
           },
         ],
         "",
-      )?.currentSource.fragments[0]?.lines.join("\n"),
+      )?.currentSource?.fragments[0]?.lines.join("\n"),
     ).toBe("new\n");
     expect(
       resolve(
@@ -352,7 +352,7 @@ describe("Bash structured hunk resolution", () => {
           },
         ],
         "first\nlast\n",
-      )?.currentSource.fragments[0]?.lines.join("\n"),
+      )?.currentSource?.fragments[0]?.lines.join("\n"),
     ).toBe("first\nmiddle\nlast\n");
     expect(
       resolve(
@@ -366,7 +366,7 @@ describe("Bash structured hunk resolution", () => {
           },
         ],
         "first\nlast\n",
-      )?.currentSource.fragments[0]?.lines.join("\n"),
+      )?.currentSource?.fragments[0]?.lines.join("\n"),
     ).toBe("first\n");
   });
 
