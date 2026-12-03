@@ -456,7 +456,7 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 				identities.check(row.commandUuid, null, lineNum, "commandUuid");
 				identities.record(row.commandUuid, null);
 				claims ~= Claim(ClaimKind.steering, lineNum, lineNum,
-					Evidence(row.queueContent), row.commandUuid);
+					queueEvidence, row.commandUuid);
 			}
 			else if (enqueues.length > claims.length)
 				claims ~= Claim(ClaimKind.legacyRemoved, lineNum, lineNum);
@@ -2124,4 +2124,44 @@ unittest
 	foreach (row; [`"queue-operation"`, `{"type":"user"} garbage`, enqueue ~ " garbage",
 		escapedEnqueue ~ " []", `{"type":123} []`])
 		assertThrown!ClaudeHistoryError(classifyClaudeQueueRecords(row, null));
+}
+
+@("Claude absorbed_mid_turn removes distinguish omitted content from empty text")
+unittest
+{
+	import std.array : join;
+	import std.exception : collectException;
+	import std.string : endsWith;
+
+	alias History = ClaudeContentlessSteeringHistory;
+	enum emptyEnqueue = History.enqueue(`""`);
+	enum omittedRemove = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn"}`;
+	enum emptyRemove = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":""}`;
+	enum nullRemove = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":null}`;
+
+	auto outcomes = classifyClaudeQueueRecords([
+		History.start, History.omittedEnqueue, omittedRemove,
+	].join("\n"), null).outcomes;
+	assert(outcomes == [2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 3)]);
+
+	foreach (mismatch; [
+		[emptyEnqueue, omittedRemove],
+		[History.omittedEnqueue, emptyRemove],
+		[History.omittedEnqueue, nullRemove],
+	])
+	{
+		auto error = collectException!ClaudeHistoryError(classifyClaudeQueueRecords([
+			History.start, mismatch[0], mismatch[1],
+		].join("\n"), null));
+		assert(error !is null && error.physicalLine.get == 3);
+		assert(error.msg.endsWith("field content]"));
+	}
+
+	outcomes = classifyClaudeQueueRecords([
+		History.start, emptyEnqueue, History.omittedEnqueue, omittedRemove, emptyRemove,
+	].join("\n"), null).outcomes;
+	assert(outcomes == [
+		2: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 5),
+		3: ClaudeQueueOutcome(ClaudeQueueOutcomeKind.steering, 4),
+	]);
 }
