@@ -4170,30 +4170,59 @@ unittest
 // (the echo itself is not forwarded), or withdrawn when the CLI cancels.
 unittest
 {
+	import core.sys.posix.fcntl : open, O_CLOEXEC, O_RDWR;
+	import core.sys.posix.sys.stat : mkfifo, S_IRUSR, S_IWUSR;
+	import core.sys.posix.unistd : close;
+	import posix = core.sys.posix.unistd;
+	import std.exception : errnoEnforce;
+	import std.string : toStringz;
 	import ae.net.asockets : socketManager;
-	import ae.sys.timing : setTimeout;
+	import cydo.foundation.testing : FixtureExitHandshake, HangGuard;
 	import core.sys.posix.signal : SIGKILL;
 
-	import core.time : seconds;
+	import std.path : buildPath;
 
+	auto scratch = TestDir("claude-close-input");
 	foreach (killAfterClose; [false, true])
 	{
-		auto session = new ClaudeCodeSession("claude", null, ["sh", "-c",
-			"trap 'exit 0' TERM; echo ready; cat >/dev/null; sleep 0.1; exit 0"]);
+		auto releasePipe = buildPath(scratch.path, killAfterClose ? "kill" : "end");
+		errnoEnforce(mkfifo(releasePipe.toStringz, S_IRUSR | S_IWUSR) == 0);
+		auto releaseFd = open(releasePipe.toStringz, O_RDWR | O_CLOEXEC);
+		errnoEnforce(releaseFd >= 0);
+		scope (exit) close(releaseFd);
+		ClaudeCodeSession session;
+		auto handshake = killAfterClose ? null : new FixtureExitHandshake("Claude exit after closing stdin",
+			{ session.process.kill(); });
+		scope (exit) if (handshake !is null) handshake.dispose();
+		session = new ClaudeCodeSession("claude", null, ["sh", "-c",
+			`exec 3< "$1"; echo ready; cat >/dev/null; IFS= read -r release <&3 && printf x > "$2"`,
+			"close-input", releasePipe, killAfterClose ? "" : handshake.ackPath]);
 		int[] statuses;
-		auto timeout = setTimeout({ session.kill(); }, 5.seconds);
+		auto killGuard = killAfterClose
+			? HangGuard("Claude exit after Kill", { session.process.kill(); })
+			: HangGuard.init;
+		scope (exit) if (killAfterClose) killGuard.cancel();
 		session.process.onStdoutLine = (string line) {
 			assert(line == "ready");
 			session.end(EndMode.finishTurn);
 			assert(session.alive && session.inputClosed);
 			if (killAfterClose)
 				session.kill();
+			else
+				errnoEnforce(posix.write(releaseFd, "x\n".ptr, 2) == 2);
 		};
 		session.onExit = (int status) {
-			timeout.cancel();
+			if (killAfterClose)
+				killGuard.cancel();
+			else
+				handshake.observedExit();
 			statuses ~= status;
 		};
 		socketManager.loop();
+		if (killAfterClose)
+			killGuard.assertNotFired();
+		else
+			handshake.assertComplete();
 		assert(statuses == [killAfterClose ? -SIGKILL : 0]);
 	}
 }
@@ -6970,7 +6999,7 @@ unittest
 unittest
 {
 	import ae.net.asockets : socketManager;
-	import ae.sys.timing : setTimeout;
+	import cydo.foundation.testing : HangGuard;
 
 	import std.file : mkdir, readText, rmdirRecurse, tempDir;
 	import std.path : buildPath;
@@ -6985,12 +7014,12 @@ unittest
 		auto transcript = buildPath(root, "stdin.jsonl");
 		auto session = new ClaudeCodeSession("claude",
 			wrapperPrefix: ["sh", "-c", `cat > "$1"; exit 42`, "record-stdin", transcript]);
-		auto watchdog = setTimeout({ session.kill(); }, 5.seconds);
+		auto guard = HangGuard("Claude exit after ordered background-task controls and EOF", { session.process.kill(); });
+		scope (exit) guard.cancel();
 		int[] exits;
 		string[] endings;
 		session.onExit = (int status) {
-			if (watchdog.isWaiting)
-				watchdog.cancel();
+			guard.cancel();
 			exits ~= status;
 		};
 		session.onEnding = (EndingCause cause, string reason) {
@@ -7006,6 +7035,7 @@ unittest
 		session.end(EndMode.cancelTurn);
 		assert(endings.length == 1);
 		socketManager.loop();
+		guard.assertNotFired();
 		assert(exits == [42] && endings.length == 1);
 
 		auto sent = readText(transcript).splitLines();
@@ -7028,7 +7058,7 @@ unittest
 unittest
 {
 	import ae.net.asockets : socketManager;
-	import ae.sys.timing : setTimeout;
+	import cydo.foundation.testing : HangGuard;
 	import std.file : write;
 	import std.process : execute;
 	import std.path : buildPath;
@@ -7056,10 +7086,11 @@ SH", "'" ~ transcript ~ "'"));
 	foreach (alreadyEnding; [false, true])
 	{
 		auto session = new ClaudeCodeSession(executable, wrapperPrefix: []);
-		auto watchdog = setTimeout({ session.kill(); }, 5.seconds);
+		auto guard = HangGuard("Claude exit after termination", { session.process.kill(); });
+		scope (exit) guard.cancel();
 		int[] exits;
 		session.onExit = (int status) {
-			watchdog.cancel();
+			guard.cancel();
 			exits ~= status;
 		};
 		session.onStderr = (string line) {
@@ -7075,6 +7106,7 @@ SH", "'" ~ transcript ~ "'"));
 		};
 		session.sendMessage([ContentBlock("text", "start turn")]).ignoreResult();
 		socketManager.loop();
+		guard.assertNotFired();
 		assert(exits == [42] && signalLog.signals.length == 1);
 		signalLog.signals = null;
 		assert(signalLog.outbound.length > 0);
@@ -7096,7 +7128,7 @@ SH", "'" ~ transcript ~ "'"));
 unittest
 {
 	import ae.net.asockets : onNextTick, socketManager;
-	import ae.sys.timing : setTimeout;
+	import cydo.foundation.testing : HangGuard;
 
 	import std.file : exists, mkdir, readText, rmdirRecurse, tempDir;
 	import std.path : buildPath;
@@ -7141,7 +7173,8 @@ SH", "startup-failure", transcript, termMarker, afterEOF ? "after-eof" : "writab
 				session.end(EndMode.cancelTurn);
 		};
 
-		auto watchdog = setTimeout({ session.kill(); }, 5.seconds);
+		auto guard = HangGuard("Claude exit after MCP startup failure and cancellation", { session.process.kill(); });
+		scope (exit) guard.cancel();
 		int[] exits;
 		string[] endings;
 		string[] nativeSessions;
@@ -7159,12 +7192,13 @@ SH", "startup-failure", transcript, termMarker, afterEOF ? "after-eof" : "writab
 				assert(false, "the late permission request created an interactive item");
 		};
 		session.onExit = (int status) {
-			if (watchdog.isWaiting)
-				watchdog.cancel();
+				guard.cancel();
 			exits ~= status;
 		};
 		session.onNativeSessionStarted = (string id) { nativeSessions ~= id; };
 		session.onEnding = (EndingCause cause, string reason) {
+			if (guard.fired())
+				return;
 			assert(cause == EndingCause.startupFailed && !session.inputClosed);
 			endings ~= reason;
 			++startupFailures;
@@ -7174,6 +7208,7 @@ SH", "startup-failure", transcript, termMarker, afterEOF ? "after-eof" : "writab
 		};
 		session.sendMessage([ContentBlock("text", "start turn")]).ignoreResult();
 		socketManager.loop();
+		guard.assertNotFired();
 
 		assert(startupFailures == 1 && nativeSessions.length == 0);
 		assert(endings == [failure] && session.inputClosed);
@@ -7264,24 +7299,29 @@ unittest
 unittest
 {
 	import ae.net.asockets : socketManager;
-	import ae.sys.timing : setTimeout;
+	import cydo.foundation.testing : HangGuard;
 	import std.algorithm.searching : canFind;
 
 	auto session = new ClaudeCodeSession("claude", wrapperPrefix:
 		["sh", "-c", `printf '%s\n' "$1"; exit 1`, "startup-refusal", invalidConfigStartupResult]);
-	auto watchdog = setTimeout({ session.kill(); }, 5.seconds);
+	auto guard = HangGuard("Claude startup refusal and natural exit", { session.process.kill(); });
+	scope (exit) guard.cancel();
 	int[] exits;
 	EndingCause[] endings;
+	string[] reasons;
+	string failureAtEnding, rawAtEnding;
+	size_t endingsAtExit;
 	string[] nativeSessions;
 	string[] output;
 	session.onEnding = (EndingCause cause, string reason) {
 		endings ~= cause;
-		assert(reason == session.startupFailure);
-		assert(session.startupFailureReport.raw == invalidConfigStartupResult);
+		reasons ~= reason;
+		failureAtEnding = session.startupFailure;
+		rawAtEnding = session.startupFailureReport.raw;
 	};
 	session.onExit = (int status) {
-		if (watchdog.isWaiting)
-			watchdog.cancel();
+		guard.cancel();
+		endingsAtExit = endings.length;
 		exits ~= status;
 	};
 	session.onNativeSessionStarted = (string id) { nativeSessions ~= id; };
@@ -7289,9 +7329,12 @@ unittest
 		output ~= translatedEventHead(event.translated).type;
 	};
 	socketManager.loop();
+	guard.assertNotFired();
 
 	assert(exits == [1]);
-	assert(endings == [EndingCause.startupFailed]);
+	assert(endingsAtExit == 1 && endings == [EndingCause.startupFailed]);
+	assert(reasons == [failureAtEnding]);
+	assert(rawAtEnding == invalidConfigStartupResult);
 	assert(nativeSessions.length == 0);
 	assert(!output.canFind("turn/result"));
 	assert(session.startupFailure.canFind("config_file_invalid"));
@@ -7306,27 +7349,49 @@ unittest
 @("Claude keeps the first EOF or reap cause through exit")
 unittest
 {
+	import core.sys.posix.fcntl : open, O_CLOEXEC, O_RDWR;
+	import core.sys.posix.sys.stat : mkfifo, S_IRUSR, S_IWUSR;
+	import core.sys.posix.unistd : close;
+	import posix = core.sys.posix.unistd;
+	import std.exception : errnoEnforce;
+	import std.string : toStringz;
 	import ae.net.asockets : socketManager;
-	import ae.sys.timing : setTimeout;
+	import cydo.foundation.testing : FixtureExitHandshake;
 	import std.file : mkdir, readText, rmdirRecurse, tempDir;
 	import std.path : buildPath;
 	import std.string : splitLines;
 	import std.uuid : randomUUID;
 
 	auto scratch = TestDir("cl");
-	auto root = scratch.path;
 	foreach (reapFirst; [false, true])
 	{
+		auto root = scratch.sub(reapFirst ? "reap-first" : "eof-first");
 		auto transcript = buildPath(root, "input");
+		auto releaseMarker = buildPath(root, "release");
+		auto releasePipe = buildPath(root, "release-fifo");
+		errnoEnforce(mkfifo(releasePipe.toStringz, S_IRUSR | S_IWUSR) == 0);
+		auto releaseFd = open(releasePipe.toStringz, O_RDWR | O_CLOEXEC);
+		errnoEnforce(releaseFd >= 0);
+		scope (exit) if (releaseFd >= 0) close(releaseFd);
 		auto script = reapFirst
-			? `IFS= read -r init; IFS= read -r user; printf '%s\n' "$init" "$user" > "$1"; sleep 1 & exit 23`
-			: `IFS= read -r init; IFS= read -r user; exec 1>&-; while ! test -f "$1"; do sleep 0.05; done; exit 23`;
-		auto session = new ClaudeCodeSession("claude",
-			wrapperPrefix: ["sh", "-c", script, "ending-order", transcript]);
-		auto watchdog = setTimeout({ session.kill(); }, 5.seconds);
+			? `IFS= read -r init; IFS= read -r user; printf '%s\n' "$init" "$user" > "$1"; exec 3< "$2" 4> "$3"; (IFS= read -r release <&3 && test "$release" = x && printf x >&4) & exit 23`
+			: `IFS= read -r init; IFS= read -r user; exec 1>&-; while ! test -f "$4"; do sleep 0.05; done; printf x > "$3" && exit 23`;
+		ClaudeCodeSession session;
+		auto handshake = new FixtureExitHandshake("Claude exit after the first EOF or reap notification", {
+			close(releaseFd);
+			releaseFd = -1;
+			session.process.kill();
+		});
+		scope (exit) handshake.dispose();
+		session = new ClaudeCodeSession("claude",
+			wrapperPrefix: ["sh", "-c", script, "ending-order", transcript, releasePipe,
+				handshake.ackPath, releaseMarker]);
 		EndingCause[] endings;
 		int[] exits;
+		size_t endingsAtExit;
 		session.onEnding = (EndingCause cause, string reason) {
+			if (handshake.fired())
+				return;
 			assert(session.alive && session.inputClosed);
 			assert(cause == (reapFirst ? EndingCause.exited : EndingCause.lost));
 			assert(reason == (reapFirst ? "Claude exited" : "lost contact with Claude"));
@@ -7338,21 +7403,23 @@ unittest
 				assert(!session.canKill);
 				auto effective = session.kill();
 				assert(!effective);
+				errnoEnforce(posix.write(releaseFd, "x\n".ptr, 2) == 2);
 			}
 			if (!reapFirst)
 			{
 				import std.file : write;
-				write(transcript, "");
+				write(releaseMarker, "");
 			}
 		};
 		session.onExit = (int status) {
-			assert(endings.length == 1);
-			watchdog.cancel();
+			endingsAtExit = endings.length;
 			exits ~= status;
+			handshake.observedExit();
 		};
 		session.sendMessage([ContentBlock("text", "start")]).ignoreResult();
 		socketManager.loop();
-		assert(exits == [23]);
+		handshake.assertComplete();
+		assert(endingsAtExit == 1 && exits == [23]);
 		if (reapFirst)
 			assert(readText(transcript).splitLines().length == 2);
 	}

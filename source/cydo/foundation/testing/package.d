@@ -51,6 +51,92 @@ struct HangGuard
 	}
 }
 
+/// Wait for both fixture exit and a byte on ackPath, in either order.
+final class FixtureExitHandshake
+{
+	private import ae.net.asockets : DisconnectType, FileConnection;
+
+	private TestDir scratch;
+	private string ackPath_;
+	private FileConnection acknowledgment;
+	private HangGuard guard;
+	private bool exitObserved, ackObserved;
+
+	this(string exitCheckpoint, void delegate() unblock)
+	{
+		this(exitCheckpoint, unblock, hangTimeout);
+	}
+
+	private this(string exitCheckpoint, void delegate() unblock, Duration timeout)
+	{
+		import core.sys.posix.fcntl : open, O_CLOEXEC, O_RDWR;
+		import core.sys.posix.sys.stat : mkfifo, S_IRUSR, S_IWUSR;
+		import std.exception : errnoEnforce;
+		import std.path : buildPath;
+		import std.string : toStringz;
+		import ae.sys.data : Data;
+
+		scratch = TestDir("fixture-ack");
+		scope (failure) destroy(scratch);
+		ackPath_ = buildPath(scratch.path, "ack");
+		errnoEnforce(mkfifo(ackPath_.toStringz, S_IRUSR | S_IWUSR) == 0);
+		// Keep the FIFO open in both directions so the loop can wait before the fixture opens it.
+		auto fd = open(ackPath_.toStringz, O_RDWR | O_CLOEXEC);
+		errnoEnforce(fd >= 0);
+		// FileConnection owns the descriptor from the constructor call.
+		acknowledgment = new FileConnection(fd);
+		scope (failure) disconnectAcknowledgment();
+		acknowledgment.handleDisconnect = (string, DisconnectType) { acknowledgment = null; };
+		acknowledgment.handleReadData = (Data data) {
+			assert(data.length == 1);
+			recordAcknowledgment();
+		};
+		guard = HangGuard(exitCheckpoint ~ " and fixture release acknowledgment", {
+			disconnectAcknowledgment();
+			unblock();
+		}, timeout);
+	}
+
+	@property string ackPath() const { return ackPath_; }
+
+	void observedExit()
+	{
+		exitObserved = true;
+		if (ackObserved)
+			guard.cancel();
+	}
+
+	bool fired() const { return guard.fired(); }
+
+	void assertComplete() const
+	{
+		guard.assertNotFired();
+		assert(exitObserved && ackObserved);
+	}
+
+	/// Release the connection and directory on scope exit, including when a test fails.
+	void dispose()
+	{
+		guard.cancel();
+		disconnectAcknowledgment();
+		destroy(scratch);
+	}
+
+	private void recordAcknowledgment()
+	{
+		ackObserved = true;
+		disconnectAcknowledgment();
+		if (exitObserved)
+			guard.cancel();
+	}
+
+	private void disconnectAcknowledgment()
+	{
+		if (acknowledgment !is null)
+			acknowledgment.disconnect();
+	}
+}
+
 package bool runExternalTests;
 package size_t externalTestsSkipped;
 
@@ -354,4 +440,51 @@ unittest
 		return;
 	}
 	assert(false, "Expired HangGuard did not report its checkpoint");
+}
+
+unittest
+{
+	import core.exception : AssertError;
+	import core.sys.posix.fcntl : open, O_CLOEXEC, O_WRONLY;
+	import core.sys.posix.unistd : close, write;
+	import core.time : MonoTime, msecs;
+	import std.array : array;
+	import std.exception : errnoEnforce, assertThrown;
+	import std.string : toStringz;
+	import ae.net.asockets : socketManager;
+	import ae.sys.timing : mainTimer;
+
+	auto pendingTimers = mainTimer.pendingTasks().array;
+	bool unblocked;
+	foreach (firstAck; [false, true])
+	{
+		auto handshake = new FixtureExitHandshake("fixture exit", { unblocked = true; });
+		scope (exit) handshake.dispose();
+		if (firstAck)
+		{
+			handshake.recordAcknowledgment();
+			assert(mainTimer.pendingTasks().array != pendingTimers);
+			handshake.observedExit();
+		}
+		else
+		{
+			handshake.observedExit();
+			assert(mainTimer.pendingTasks().array != pendingTimers);
+			auto fd = open(handshake.ackPath.toStringz, O_WRONLY | O_CLOEXEC);
+			errnoEnforce(fd >= 0);
+			scope (exit) close(fd);
+			errnoEnforce(write(fd, "x".ptr, 1) == 1);
+			socketManager.loop();
+		}
+		handshake.assertComplete();
+		assert(mainTimer.pendingTasks().array == pendingTimers && !unblocked);
+	}
+
+	enum timeout = 1.msecs;
+	auto missing = new FixtureExitHandshake("fixture exit", { unblocked = true; }, timeout);
+	scope (exit) missing.dispose();
+	missing.observedExit();
+	mainTimer.prod(MonoTime.currTime() + timeout);
+	assert(missing.fired && unblocked && mainTimer.pendingTasks().array == pendingTimers);
+	assertThrown!AssertError(missing.assertComplete());
 }

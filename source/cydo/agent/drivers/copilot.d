@@ -5152,8 +5152,7 @@ unittest // An open session sends the follow-up after delivering the held result
 @("Copilot session termination signals the SDK without an abort")
 unittest
 {
-	import core.time : seconds;
-	import ae.sys.timing : setTimeout;
+	import cydo.foundation.testing : HangGuard;
 	import cydo.agent.process : SignalLogger;
 	import std.logger.core : stdThreadLocalLog;
 
@@ -5169,10 +5168,11 @@ unittest
 	auto session = new CopilotSession(server, 1, sessionId, "model", "/work");
 	server.registerSession(sessionId, session);
 	AgentSession route = session;
-	auto watchdog = setTimeout({ server.kill(); }, 5.seconds);
+	auto guard = HangGuard("Copilot SDK exit after termination", { server.kill(); });
+	scope (exit) guard.cancel();
 	int[] exits;
 	route.onExit = (int status) {
-		watchdog.cancel();
+		guard.cancel();
 		exits ~= status;
 	};
 	route.onStderr = (string line) {
@@ -5180,6 +5180,7 @@ unittest
 		route.end(EndMode.terminate);
 	};
 	socketManager.loop();
+	guard.assertNotFired();
 	assert(signalLog.outbound.length > 0);
 	foreach (message; signalLog.outbound)
 		assert(jsonParse!JsonRpcRequest(message).method != "session.abort",
@@ -5427,6 +5428,7 @@ unittest
 {
 	import core.sys.posix.signal : signal, SIGPIPE, SIG_IGN;
 	import std.algorithm : startsWith;
+	import cydo.foundation.testing : FixtureExitHandshake;
 	import std.file : exists, mkdir, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
@@ -5436,19 +5438,18 @@ unittest
 	auto scratch = TestDir("cp");
 	auto root = scratch.path;
 	auto termMarker = buildPath(root, "term");
-	auto doneMarker = buildPath(root, "done");
 	auto release = buildPath(root, "release");
-	auto server = new SdkProcess(SandboxInitLaunch([], ["sh", "-c", q"SCRIPT
+	SdkProcess server;
+	auto handshake = new FixtureExitHandshake("Copilot SDK exit after writer loss", { server.kill(); });
+	scope (exit) handshake.dispose();
+	server = new SdkProcess(SandboxInitLaunch([], ["sh", "-c", q"SCRIPT
 trap 'touch "$1"; exit 42' TERM
 IFS= read -r ping || exit 1
 exec 0<&-
 echo "writer closed" >&2
-for tick in $(seq 100); do
-	if test -f "$3"; then touch "$2"; exit; fi
-	sleep 0.05
-done
-exit 1
-SCRIPT", "writer-loss", termMarker, doneMarker, release]), null, null, null);
+while ! test -f "$3"; do sleep 0.05; done
+printf x > "$2"
+SCRIPT", "writer-loss", termMarker, handshake.ackPath, release]), null, null, null);
 	auto session = new CopilotSession(server, 1, "broken-pipe", "test-model", "/test");
 	server.registerSession("broken-pipe", session);
 
@@ -5456,8 +5457,13 @@ SCRIPT", "writer-loss", termMarker, doneMarker, release]), null, null, null);
 	string rejection;
 	bool lostInputBeforeExit;
 	int[] exits;
-	session.onExit = (int status) { exits ~= status; };
+	session.onExit = (int status) {
+		handshake.observedExit();
+		exits ~= status;
+	};
 	session.onEnding = (EndingCause cause, string reason) {
+		if (handshake.fired())
+			return;
 		endings ~= reason;
 		assert(cause == EndingCause.lost);
 		lostInputBeforeExit = server.dead && session.alive && session.canKill
@@ -5474,11 +5480,12 @@ SCRIPT", "writer-loss", termMarker, doneMarker, release]), null, null, null);
 		server.sendRequest("ping", "{}").ignoreResult();
 	};
 	socketManager.loop();
+	handshake.assertComplete();
 
 	assert(lostInputBeforeExit && exits.length == 1 && !session.alive);
 	assert(endings.length == 1 && endings[0].startsWith("lost contact with the Copilot SDK"));
 	assert(rejection == "Copilot SDK is not running");
-	assert(exists(doneMarker) && !exists(termMarker));
+	assert(!exists(termMarker));
 }
 
 unittest
@@ -5651,20 +5658,49 @@ unittest
 @("Copilot reap precedes retained stdout EOF and notifies once")
 unittest
 {
-	auto owner = new SdkProcess(SandboxInitLaunch([], ["sh", "-c", "IFS= read -r header; sleep 1 & exit 23"]),
-		null, null, null);
+	import core.sys.posix.fcntl : open, O_CLOEXEC, O_RDWR;
+	import core.sys.posix.sys.stat : mkfifo, S_IRUSR, S_IWUSR;
+	import core.sys.posix.unistd : close;
+	import posix = core.sys.posix.unistd;
+	import std.exception : errnoEnforce;
+	import std.string : toStringz;
+	import std.path : buildPath;
+	import cydo.foundation.testing : FixtureExitHandshake;
+
+	auto scratch = TestDir("copilot-reap");
+	auto releasePipe = buildPath(scratch.path, "release");
+	errnoEnforce(mkfifo(releasePipe.toStringz, S_IRUSR | S_IWUSR) == 0);
+	auto releaseFd = open(releasePipe.toStringz, O_RDWR | O_CLOEXEC);
+	errnoEnforce(releaseFd >= 0);
+	scope (exit) if (releaseFd >= 0) close(releaseFd);
+	SdkProcess owner;
+	auto handshake = new FixtureExitHandshake("Copilot SDK exit after reap and retained stdout EOF", {
+		close(releaseFd);
+		releaseFd = -1;
+		owner.kill();
+	});
+	scope (exit) handshake.dispose();
+	owner = new SdkProcess(SandboxInitLaunch([], ["sh", "-c",
+		`IFS= read -r header; exec 3< "$1" 4> "$2"; (IFS= read -r release <&3 && test "$release" = x && printf x >&4) & exit 23`,
+		"reap-first", releasePipe, handshake.ackPath]), null, null, null);
 	auto session = new CopilotSession(owner, 1, "reap-first", "test-model", "/work");
 	owner.registerSession("reap-first", session);
-	EndingCause[] endings;
+	EndingCause[] endings, endingsAtExit;
 	int[] exits;
 	session.onEnding = (EndingCause cause, string reason) {
+		if (handshake.fired())
+			return;
 		assert(owner.dead && session.alive && exits.length == 0);
 		endings ~= cause;
+		errnoEnforce(posix.write(releaseFd, "x\n".ptr, 2) == 2);
 	};
 	session.onExit = (int status) {
-		assert(endings == [EndingCause.exited]);
+		endingsAtExit = endings;
 		exits ~= status;
+		handshake.observedExit();
 	};
 	socketManager.loop();
+	handshake.assertComplete();
+	assert(endingsAtExit == [EndingCause.exited]);
 	assert(exits.length == 1 && !session.alive);
 }

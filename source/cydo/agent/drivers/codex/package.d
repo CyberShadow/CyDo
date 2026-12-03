@@ -7258,8 +7258,7 @@ unittest // A completed turn delivers its result before the follow-up starts a n
 @("Codex session termination signals the pooled server once")
 unittest
 {
-	import core.time : seconds;
-	import ae.sys.timing : setTimeout;
+	import cydo.foundation.testing : HangGuard;
 	import cydo.agent.process : SignalLogger;
 	import std.logger.core : stdThreadLocalLog;
 
@@ -7276,10 +7275,11 @@ unittest
 	server.registerSessionByTid(1, session.asRouteTarget());
 	readyCodexSessionForTest(session);
 	AgentSession route = session;
-	auto watchdog = setTimeout({ server.kill(); }, 5.seconds);
+	auto guard = HangGuard("pooled Codex server exit after termination", { server.kill(); });
+	scope (exit) guard.cancel();
 	int[] exits;
 	route.onExit = (int status) {
-		watchdog.cancel();
+		guard.cancel();
 		exits ~= status;
 	};
 	route.onStderr = (string line) {
@@ -7289,6 +7289,7 @@ unittest
 	};
 	server.startProcess(null);
 	socketManager.loop();
+	guard.assertNotFired();
 	assert(signalLog.outbound.length > 0);
 	foreach (message; signalLog.outbound)
 		assert(jsonParse!JsonRpcRequest(message).method != "thread/unsubscribe",
@@ -7299,8 +7300,7 @@ unittest
 @("Retiring Codex fork-source server still receives one shutdown SIGTERM")
 unittest
 {
-	import core.time : seconds;
-	import ae.sys.timing : setTimeout;
+	import cydo.foundation.testing : HangGuard;
 	import cydo.agent.process : SignalLogger;
 	import cydo.foundation.testing : TestDir;
 	import std.file : readText;
@@ -7327,15 +7327,11 @@ unittest
 	server.registerOperationSessionByTid(tid, session.asRouteTarget());
 	readyCodexSessionForTest(session);
 
-	bool timedOut;
-	auto watchdog = setTimeout({
-		timedOut = true;
-		server.kill();
-	}, 5.seconds);
+	auto guard = HangGuard("retired Codex fork-source server exit after termination", { server.kill(); });
+	scope (exit) guard.cancel();
 	int closed;
 	owner.onClosed = {
-		if (watchdog.isWaiting)
-			watchdog.cancel();
+			guard.cancel();
 		++closed;
 	};
 	session.onStderr = (string line) {
@@ -7348,7 +7344,8 @@ unittest
 	};
 	server.startProcess(null);
 	socketManager.loop();
-	assert(!timedOut && closed == 1);
+	guard.assertNotFired();
+	assert(closed == 1);
 	assert(signalLog.signals.length == 1 && readText(marker) == "TERM\n");
 }
 
@@ -7564,8 +7561,7 @@ unittest
 unittest
 {
 	import core.sys.posix.signal : SIGKILL;
-	import core.time : MonoTime, msecs;
-	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers, HangGuard;
 
 	auto agent = new CodexAgent;
 	ProcessLaunch launch;
@@ -7602,19 +7598,19 @@ unittest
 	assert(queuedOwner.state == AppServerProcess.State.dead && "queued" !in agent.serverPool);
 	assert(first.alive && operation.alive && firstExits.length == 0 && operationExits.length == 0);
 
-	auto killedAt = MonoTime.currTime;
-	auto watchdog = setTimeout(&owner.shutdown, 1.seconds);
+	auto guard = HangGuard("Codex owner reap and route exits after Kill", { owner.kill(); });
+	scope (exit) guard.cancel();
 	first.onExit = (int status) {
-		if (watchdog.isWaiting)
-			watchdog.cancel();
+			guard.cancel();
 		firstExits ~= status;
 	};
 	first.kill();
 	assert(operationEndings == [EndingCause.lost]);
 	socketManager.loop();
+	guard.assertNotFired();
 	assert(firstExits == [-SIGKILL] && operationExits == [-SIGKILL]);
 	assert(first.startupFailure.length == 0 && operation.startupFailure.length == 0);
-	assert(MonoTime.currTime - killedAt < 1000.msecs);
+	assert(owner.state == AppServerProcess.State.dead);
 	assert(queuedOwner.pid == 0 && agent.appServerStartupGates.length == 0);
 }
 
@@ -7622,6 +7618,7 @@ unittest
 unittest
 {
 	import core.time : msecs;
+	import cydo.foundation.testing : FixtureExitHandshake;
 	import std.file : mkdir, rmdirRecurse, tempDir, write;
 	import std.uuid : randomUUID;
 
@@ -7630,19 +7627,22 @@ unittest
 		auto scratch = TestDir("cx");
 		auto home = scratch.path;
 		auto release = buildPath(home, "release");
+		AppServerProcess first, second;
+		auto handshake = new FixtureExitHandshake("retired Codex startup owner and replacement exit", {
+			first.kill();
+			second.kill();
+		});
+		scope (exit) handshake.dispose();
 		ProcessLaunch launch;
 		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, home);
 		launch.executablePath = "/unused/codex";
 		launch.wrapperPrefix = ["sh", "-c", q"SCRIPT
 cat >/dev/null
-for tick in $(seq 100); do
-	if test -f "$1"; then exit 0; fi
-	sleep 0.05
-done
-exit 1
-SCRIPT", "codex-test", release];
+while ! test -f "$1"; do sleep 0.05; done
+printf x > "$2"
+SCRIPT", "codex-test", release, handshake.ackPath];
 		auto agent = new CodexAgent;
-		auto first = agent.getOrCreateServer("first", launch);
+		first = agent.getOrCreateServer("first", launch);
 		auto firstSession = agent.makeSession(first, 1, SessionConfig.init, RouteOwnerKind.task);
 		bool firstExited;
 		firstSession.onExit = (int status) { firstExited = true; };
@@ -7652,9 +7652,10 @@ SCRIPT", "codex-test", release];
 			first.shutdown();
 
 		launch.wrapperPrefix = ["sh", "-c", "echo started >&2; cat >/dev/null"];
-		auto second = agent.getOrCreateServer("second", launch);
+		second = agent.getOrCreateServer("second", launch);
 		auto secondSession = agent.makeSession(second, 2, SessionConfig.init, RouteOwnerKind.task);
 		string[] notices, stderrLines;
+		secondSession.onExit = (int status) { handshake.observedExit(); };
 		secondSession.onStartupWait = (string line) { notices ~= line; };
 		secondSession.onStderr = (string line) {
 			stderrLines ~= line;
@@ -7676,6 +7677,7 @@ SCRIPT", "codex-test", release];
 			write(release, "");
 		}, 100.msecs);
 		socketManager.loop();
+		handshake.assertComplete();
 
 		assert(firstExited && second.state == AppServerProcess.State.dead);
 		assert(notices == [notice] && stderrLines == ["started"]);
@@ -7685,21 +7687,40 @@ SCRIPT", "codex-test", release];
 @("Codex owner writer loss evicts the pool entry and reap preserves the exit status")
 unittest
 {
+	import core.sys.posix.fcntl : open, O_CLOEXEC, O_RDWR;
+	import core.sys.posix.sys.stat : mkfifo, S_IRUSR, S_IWUSR;
+	import core.sys.posix.unistd : close;
+	import posix = core.sys.posix.unistd;
+	import std.exception : errnoEnforce;
+	import std.string : toStringz;
 	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : FixtureExitHandshake;
 	import core.sys.posix.signal : signal, SIGPIPE, SIG_IGN;
 	import std.file : exists, mkdir, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 
 	auto scratch = TestDir("cx");
-	auto root = scratch.path;
 	auto previous = signal(SIGPIPE, SIG_IGN);
 	scope (exit) signal(SIGPIPE, previous);
 	foreach (reapFirst; [false, true])
 	{
+		auto root = scratch.sub(reapFirst ? "reap-first" : "writer-first");
 		auto agent = new CodexAgent;
 		auto termMarker = buildPath(root, reapFirst ? "reaped-term" : "original-term");
 		auto release = buildPath(root, "release");
+		auto releasePipe = buildPath(root, reapFirst ? "reap" : "writer");
+		errnoEnforce(mkfifo(releasePipe.toStringz, S_IRUSR | S_IWUSR) == 0);
+		auto releaseFd = open(releasePipe.toStringz, O_RDWR | O_CLOEXEC);
+		errnoEnforce(releaseFd >= 0);
+		scope (exit) if (releaseFd >= 0) close(releaseFd);
+		AppServerProcess owner;
+		auto handshake = new FixtureExitHandshake("Codex owner exit after reap or writer loss", {
+			close(releaseFd);
+			releaseFd = -1;
+			owner.kill();
+		});
+		scope (exit) handshake.dispose();
 		ProcessLaunch launch;
 		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, root);
 		launch.executablePath = "/unused/codex";
@@ -7708,25 +7729,31 @@ trap 'touch "$1"; exit 42' TERM
 IFS= read -r initialize || exit 1
 echo '{"jsonrpc":"2.0","id":1,"result":{}}'
 IFS= read -r ready || exit 2
-if test "$3" = reap; then sleep 1 & exit 23; fi
+if test "$3" = reap; then
+	exec 3< "$4" 4> "$5"
+	(IFS= read -r release <&3 && test "$release" = x && printf x >&4) &
+	exit 23
+fi
 exec 0<&-
 echo "stdin closed" >&2
-for tick in $(seq 100); do
-	if test -f "$2"; then exit 23; fi
-	sleep 0.05
-done
-exit 1
-SCRIPT", "codex-test", termMarker, release, reapFirst ? "reap" : "writer"];
-		auto owner = agent.getOrCreateServer("test", launch);
+while ! test -f "$2"; do sleep 0.05; done
+printf x > "$5" && exit 23
+SCRIPT", "codex-test", termMarker, release, reapFirst ? "reap" : "writer", releasePipe, handshake.ackPath];
+		owner = agent.getOrCreateServer("test", launch);
 		auto session = new CodexSession(owner, 1, SessionConfig.init, "SYSTEM");
 		owner.registerSessionByTid(1, session.asRouteTarget());
 		EndingCause[] endings;
 		int[] exits;
+		bool endedBeforeExit;
 		session.onStderr = (string line) {
+			if (handshake.fired())
+				return;
 			assert(line == "stdin closed");
 			owner.sendRequest("detect/writer", "{}").ignoreResult();
 		};
 		session.onEnding = (EndingCause cause, string reason) {
+			if (handshake.fired())
+				return;
 			endings ~= cause;
 			assert(cause == (reapFirst ? EndingCause.exited : EndingCause.lost));
 			assert(owner.dead && session.alive && session.inputClosed && exits.length == 0);
@@ -7735,21 +7762,28 @@ SCRIPT", "codex-test", termMarker, release, reapFirst ? "reap" : "writer"];
 			{
 				auto replacementLaunch = launch;
 				replacementLaunch.wrapperPrefix = launch.wrapperPrefix.dup;
-				replacementLaunch.wrapperPrefix[$ - 3] = buildPath(root, "replacement-term");
+				replacementLaunch.wrapperPrefix[$ - 5] = buildPath(root, "replacement-term");
 				auto replacement = agent.getOrCreateServer("test", replacementLaunch);
 				assert(replacement !is owner);
 				replacement.shutdown();
 				write(release, "");
 			}
+			else
+				errnoEnforce(posix.write(releaseFd, "x\n".ptr, 2) == 2);
 		};
 		session.onExit = (int status) {
-			assert(endings.length == 1 && !session.alive);
+			endedBeforeExit = endings.length == 1 && !session.alive;
 			exits ~= status;
+			handshake.observedExit();
 		};
 		owner.onReady(() { owner.sendRequest("ready", "{}").ignoreResult(); },
-			(Exception error) { assert(false, error.msg); });
+			(Exception error) {
+				if (!handshake.fired())
+					assert(false, error.msg);
+			});
 		socketManager.loop();
-		assert(endings.length == 1 && exits == [23]);
+		handshake.assertComplete();
+		assert(endedBeforeExit && exits == [23]);
 		assert(!exists(termMarker));
 	}
 }
@@ -7807,8 +7841,7 @@ unittest
 @("A retired Codex owner outside the pool still delays shutdown until its child exits")
 unittest
 {
-	import ae.sys.timing : setTimeout;
-	import core.time : seconds;
+	import cydo.foundation.testing : FixtureExitHandshake;
 	import std.file : mkdir, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
@@ -7818,6 +7851,10 @@ unittest
 	auto root = scratch.path;
 	auto release = buildPath(root, "release");
 	withAgentProcessRegistryForTest({
+		AppServerProcess owner;
+		auto handshake = new FixtureExitHandshake("retired Codex child exit and process registry drain",
+			{ owner.kill(); });
+		scope (exit) handshake.dispose();
 		auto agent = new CodexAgent;
 		ProcessLaunch launch;
 		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, root);
@@ -7827,27 +7864,28 @@ IFS= read -r initialize || exit 1
 echo '{"jsonrpc":"2.0","id":1,"result":{}}'
 while IFS= read -r request; do :; done
 while ! test -f "$1"; do sleep 0.02; done
-SCRIPT", "shutdown-codex", release];
-		auto owner = agent.getOrCreateServer("test", launch);
-		auto watchdog = setTimeout({
-			owner.kill();
-			assert(false, "Codex child did not exit in time");
-		}, 5.seconds);
+printf x > "$2"
+SCRIPT", "shutdown-codex", release, handshake.ackPath];
+		owner = agent.getOrCreateServer("test", launch);
 		bool drained;
 		owner.onReady({
 			owner.shutdown();
 			assert("test" !in agent.serverPool && owner.state == AppServerProcess.State.retiring);
 			agent.shutdownAllServers();
 			closeAgentProcesses().then({
-				watchdog.cancel();
 				drained = true;
+				handshake.observedExit();
 			});
 			onNextTick(socketManager, {
 				assert(!drained);
 				write(release, "");
 			});
-		}, (Exception error) { assert(false, error.msg); });
+		}, (Exception error) {
+				if (!handshake.fired())
+					assert(false, error.msg);
+			});
 		socketManager.loop();
+		handshake.assertComplete();
 		assert(drained && owner.state == AppServerProcess.State.dead);
 	});
 }
