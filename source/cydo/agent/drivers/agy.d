@@ -298,7 +298,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 			if (!changed || model_.length == 0)
 				return null;
 			SessionMetadataEvent ev;
-			ev.model = formatModelDisplay(model_, effort_);
+			ev.model = model_;
 			return [TranslatedEvent(toJson(ev), rawJson, AbsTime.init, 0)];
 		}
 
@@ -342,21 +342,23 @@ package(cydo.agent) final class AgyUpdateTranslator
 				}
 			}
 			if (combined.length > 0)
+			{
+				if (upd.name == "run_command" && combined.startsWith("Created At: "))
+				{
+					import std.array : replace;
+
+					enum marker = "\nCommand output:\n";
+					auto idx = combined.indexOf(marker);
+					if (idx >= 0)
+						combined = combined[idx + marker.length .. $].replace("\r\n", "\n");
+				}
 				return JSONFragment(toJson(combined));
+			}
 		}
 		if (upd.rawOutput.json !is null && upd.rawOutput.json.length > 0)
 			return upd.rawOutput;
 		return JSONFragment(`""`);
 	}
-}
-
-private string formatModelDisplay(string model, string effort)
-{
-	if (model.length == 0)
-		return "";
-	if (effort.length == 0)
-		return model;
-	return model ~ "-" ~ effort;
 }
 
 private JSONFragment buildAgySystemPromptMeta(string appendSystemPrompt)
@@ -547,6 +549,7 @@ final class AgySession : AgentSession, AcpSessionHandler
 		}
 
 		server_ = spawnAgyAcp(launch, format("agy-%d", tid), "Antigravity ACP");
+		server_.registerSession("", this);
 		async(&startSession).ignoreResult();
 	}
 
@@ -567,6 +570,7 @@ final class AgySession : AgentSession, AcpSessionHandler
 			if (resumeSessionId_.length > 0)
 			{
 				loadingResumedHistory_ = true;
+				server_.unregisterSession("");
 				server_.registerSession(resumeSessionId_, this);
 				AcpSessionLoadParams params;
 				params.sessionId = resumeSessionId_;
@@ -603,7 +607,10 @@ final class AgySession : AgentSession, AcpSessionHandler
 				}
 			}
 			else
+			{
+				server_.unregisterSession("");
 				server_.registerSession(sessionId_, this);
+			}
 
 			// Seed translator model/effort from ACP response defaults.
 			foreach (opt; res.configOptions)
@@ -645,7 +652,7 @@ final class AgySession : AgentSession, AcpSessionHandler
 
 		SessionInitEvent initEv;
 		initEv.session_id = sessionId_;
-		initEv.model = formatModelDisplay(translator_.model, translator_.effort);
+		initEv.model = translator_.model;
 		initEv.cwd = workDir_;
 		initEv.agent = "agy";
 		initEv.agent_name = config_.agentName;
@@ -686,6 +693,8 @@ final class AgySession : AgentSession, AcpSessionHandler
 			return reject!void(new Exception(betweenTurnsRejection));
 		if (!sessionReady_ || server_.dead)
 			return reject!void(new Exception("Antigravity session is not ready"));
+		if (!change.effort.isNull && change.effort.get.length == 0)
+			return reject!void(new Exception("Effort can't be cleared on a running task. End the task to clear it."));
 
 		return async({
 			if (!change.model.isNull && change.model.get.length > 0)
@@ -694,7 +703,7 @@ final class AgySession : AgentSession, AcpSessionHandler
 				applyConfigOption("thought_level", change.effort.get);
 
 			SessionMetadataEvent meta;
-			meta.model = formatModelDisplay(translator_.model, translator_.effort);
+			meta.model = translator_.model;
 			output_.publish(TranslatedEvent(toJson(meta), null, AbsTime.init, 0));
 		});
 	}
@@ -796,7 +805,7 @@ final class AgySession : AgentSession, AcpSessionHandler
 		{
 			auto pr = decoded.get;
 			TurnStopEvent stopEv;
-			stopEv.model = formatModelDisplay(translator_.model, translator_.effort);
+			stopEv.model = translator_.model;
 			stopEv.usage = UsageInfo(pr.usage.inputTokens, pr.usage.outputTokens);
 			output_.publish(TranslatedEvent(toJson(stopEv), null, AbsTime.init, 0));
 
