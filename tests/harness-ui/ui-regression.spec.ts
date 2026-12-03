@@ -29,7 +29,14 @@ test("tool result with Bash output renders correctly", async ({
   await enterSession(page);
   await sendMessage(page, "Please run command echo tool-result-test");
 
-  const toolName = agentType === "codex" ? "commandExecution" : agentType === "pi" ? "bash" : "Bash";
+  const toolName =
+    agentType === "codex"
+      ? "commandExecution"
+      : agentType === "pi"
+        ? "bash"
+        : agentType === "agy"
+          ? "run_command"
+          : "Bash";
   await expect(page.locator(".tool-name", { hasText: toolName })).toBeVisible({
     timeout: responseTimeout(agentType),
   });
@@ -82,213 +89,219 @@ test("tool result with Bash output renders correctly", async ({
   }
 });
 
-// Pi does not support conversation forks.
-test("fork stays focused on forked session", { tag: "@no-pi" }, async ({ page, agentType }) => {
-  const frames: any[] = [];
-  let postReloadFrameStart = 0;
-  page.on("websocket", (ws) => {
-    ws.on("framereceived", (event) => {
-      try {
-        frames.push(JSON.parse(event.payload.toString()));
-      } catch {}
+// Pi and agy do not support conversation forks.
+test(
+  "fork stays focused on forked session",
+  { tag: ["@no-pi", "@no-agy"] },
+  async ({ page, agentType }) => {
+    const frames: any[] = [];
+    let postReloadFrameStart = 0;
+    page.on("websocket", (ws) => {
+      ws.on("framereceived", (event) => {
+        try {
+          frames.push(JSON.parse(event.payload.toString()));
+        } catch {}
+      });
     });
-  });
-  await enterSession(page);
-  await sendMessage(page, 'Please reply with "fork-bootstrap"');
+    await enterSession(page);
+    await sendMessage(page, 'Please reply with "fork-bootstrap"');
 
-  await expect(assistantText(page, "fork-bootstrap")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
+    await expect(assistantText(page, "fork-bootstrap")).toBeVisible({
+      timeout: responseTimeout(agentType),
+    });
 
-  const parentTid = await page
-    .locator(".sidebar-item.active[data-tid]")
-    .getAttribute("data-tid");
-  expect(parentTid).toBeTruthy();
+    const parentTid = await page
+      .locator(".sidebar-item.active[data-tid]")
+      .getAttribute("data-tid");
+    expect(parentTid).toBeTruthy();
 
-  const waitForSuccessfulTurns = (count: number) =>
-    expect
-      .poll(
-        () =>
-          frames.filter(
-            (frame) =>
-              frame.tid === Number(parentTid) &&
-              frame.event?.type === "turn/result" &&
-              frame.event.subtype === "success",
-          ).length,
-      )
-      .toBe(count);
+    const waitForSuccessfulTurns = (count: number) =>
+      expect
+        .poll(
+          () =>
+            frames.filter(
+              (frame) =>
+                frame.tid === Number(parentTid) &&
+                frame.event?.type === "turn/result" &&
+                frame.event.subtype === "success",
+            ).length,
+        )
+        .toBe(count);
 
-  await waitForSuccessfulTurns(1);
-  const targetPrompt = 'Please reply with "fork-source"';
-  await sendMessage(page, targetPrompt);
+    await waitForSuccessfulTurns(1);
+    const targetPrompt = 'Please reply with "fork-source"';
+    await sendMessage(page, targetPrompt);
 
-  await expect(assistantText(page, "fork-source")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
-  await waitForSuccessfulTurns(2);
-  await sendMessage(page, 'Please reply with "fork-tail"');
-  await waitForSuccessfulTurns(3);
-  await expect(assistantText(page, "fork-tail")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
-  // End can trigger a Codex replay before the explicit reload below.
-  const preStopFrameEnd = frames.length;
-  if (agentType === "codex" || agentType === "copilot") {
-    // Let the driver finish writing its history before reloading.
-    await endSession(page);
-    postReloadFrameStart = frames.length;
-    await page.reload();
     await expect(assistantText(page, "fork-source")).toBeVisible({
       timeout: responseTimeout(agentType),
     });
-  }
-
-  const metaUserMsg = page.locator(".message-wrapper").filter({
-    has: page.locator(".message.user-message.meta-message", {
-      hasText: "fork-source",
-    }),
-  });
-  await expect(metaUserMsg).toHaveCount(0);
-
-  if (agentType === "claude") {
-    await expect(async () => {
-      const completedTurns = frames.filter(
-        (frame) =>
-          frame?.type === "task_history_boundary_replaced" &&
-          frame?.event?.history_boundary?.kind === "agent_turn",
-      );
-      expect(completedTurns).toHaveLength(3);
-    }).toPass();
-  }
-
-  const parentHistory = await activeHistory(page);
-
-  const userMsg = page.locator(".message-wrapper").filter({
-    has: page.locator(
-      ".message.user-message:not(.meta-message):not(.system-user-message):not(.pending)",
-      { hasText: "fork-source" },
-    ),
-  });
-  await expect(userMsg).toHaveCount(1);
-  await expect(async () => {
-    // Codex names a turn when it accepts the message that starts it, so the
-    // live message arrives with its boundary; the other agents' is read from
-    // their history file afterwards. (The replay after the reload carries
-    // every agent's boundaries.)
-    const liveFrames =
-      agentType === "codex" ? frames.slice(0, preStopFrameEnd) : frames;
-    const targetUsers = liveFrames.filter(
-      (frame) =>
-        frame?.type !== "task_history_boundary_replaced" &&
-        frame?.event?.type === "item/started" &&
-        frame?.event?.item_type === "user_message" &&
-        !frame?.event?.is_meta &&
-        !frame?.event?.is_synthetic &&
-        !frame?.event?.pending &&
-        (frame?.event?.history_boundary?.kind === "user") ===
-          (agentType === "codex") &&
-        frame?.event?.content?.[0]?.text === targetPrompt,
-    );
-    expect(targetUsers).toHaveLength(1);
-    const target = targetUsers[0];
-    const targetReplacements = frames.filter(
-      (frame) =>
-        frame?.type === "task_history_boundary_replaced" &&
-        frame?.seq === target.seq &&
-        frame?.event?.history_boundary?.kind === "user",
-    );
-    expect(targetReplacements).toHaveLength(agentType === "codex" ? 0 : 1);
-    expect(
-      frames
-        .slice(postReloadFrameStart)
-        .some(
-          (frame) =>
-            frame?.type === "history_operations" &&
-            frame?.history_operations?.fork?.user ===
-              (agentType === "codex" ? "codex_native" : "jsonl"),
-        ),
-    ).toBe(true);
-  }).toPass();
-  await userMsg.hover();
-  const forkBtn = userMsg.locator(".fork-btn");
-  await expect(forkBtn).toBeVisible();
-
-  await forkBtn.click();
-
-  const forkEntry = page.locator(".sidebar-item .sidebar-label", {
-    hasText: "(fork)",
-  });
-  await expect(forkEntry).toBeVisible();
-
-  const forkSidebarItem = page.locator(".sidebar-item.active", {
-    hasText: "(fork)",
-  });
-  await expect(forkSidebarItem).toBeVisible();
-
-  await expect(
-    page.locator(".message.user-message:visible", {
-      hasText: "fork-bootstrap",
-    }),
-  ).toBeVisible();
-  const forkSource = page.locator(".message.user-message:visible", {
-    hasText: "fork-source",
-  });
-  // Codex forks before the selected turn and restores its prompt as a draft.
-  if (agentType === "codex") {
-    await expect(forkSource).toHaveCount(0);
-    await expect(page.locator(".input-textarea:visible")).toHaveValue(
-      targetPrompt,
-    );
-  } else {
-    await expect(forkSource).toBeVisible();
-  }
-  await expect(assistantText(page, "fork-source")).toHaveCount(0);
-  await expect(
-    page.locator(".message.user-message:visible", { hasText: "fork-tail" }),
-  ).toHaveCount(0);
-  await expect(assistantText(page, "fork-tail")).toHaveCount(0);
-
-  if (agentType === "claude") {
-    await expect(
-      page.locator(".btn-banner-resume:visible").first(),
-    ).toBeVisible();
-  }
-
-  const parentItem = page.locator(`.sidebar-item[data-tid="${parentTid}"]`);
-  await parentItem.click();
-  await expect(assistantText(page, "fork-tail")).toBeVisible({
-    timeout: responseTimeout(agentType),
-  });
-  expect(await activeHistory(page)).toEqual(parentHistory);
-
-  if (agentType === "claude") {
-    await endSession(page);
-    await page.reload();
+    await waitForSuccessfulTurns(2);
+    await sendMessage(page, 'Please reply with "fork-tail"');
+    await waitForSuccessfulTurns(3);
     await expect(assistantText(page, "fork-tail")).toBeVisible({
       timeout: responseTimeout(agentType),
     });
-    const repeatSource = page.locator(
-      "[style*='display: contents'] .message-wrapper",
-      {
-        has: page.locator(
-          ".message.user-message:not(.meta-message):not(.system-user-message):not(.pending)",
-          { hasText: "fork-source" },
-        ),
-      },
-    );
-    await expect(repeatSource).toHaveCount(1);
-    await repeatSource.hover();
-    const repeatFork = repeatSource.locator(".fork-btn");
-    await expect(repeatFork).toBeVisible();
-    await repeatFork.click();
+    // End can trigger a Codex replay before the explicit reload below.
+    const preStopFrameEnd = frames.length;
+    if (agentType === "codex" || agentType === "copilot") {
+      // Let the driver finish writing its history before reloading.
+      await endSession(page);
+      postReloadFrameStart = frames.length;
+      await page.reload();
+      await expect(assistantText(page, "fork-source")).toBeVisible({
+        timeout: responseTimeout(agentType),
+      });
+    }
+
+    const metaUserMsg = page.locator(".message-wrapper").filter({
+      has: page.locator(".message.user-message.meta-message", {
+        hasText: "fork-source",
+      }),
+    });
+    await expect(metaUserMsg).toHaveCount(0);
+
+    if (agentType === "claude") {
+      await expect(async () => {
+        const completedTurns = frames.filter(
+          (frame) =>
+            frame?.type === "task_history_boundary_replaced" &&
+            frame?.event?.history_boundary?.kind === "agent_turn",
+        );
+        expect(completedTurns).toHaveLength(3);
+      }).toPass();
+    }
+
+    const parentHistory = await activeHistory(page);
+
+    const userMsg = page.locator(".message-wrapper").filter({
+      has: page.locator(
+        ".message.user-message:not(.meta-message):not(.system-user-message):not(.pending)",
+        { hasText: "fork-source" },
+      ),
+    });
+    await expect(userMsg).toHaveCount(1);
+    await expect(async () => {
+      // Codex names a turn when it accepts the message that starts it, so the
+      // live message arrives with its boundary; the other agents' is read from
+      // their history file afterwards. (The replay after the reload carries
+      // every agent's boundaries.)
+      const liveFrames =
+        agentType === "codex" ? frames.slice(0, preStopFrameEnd) : frames;
+      const targetUsers = liveFrames.filter(
+        (frame) =>
+          frame?.type !== "task_history_boundary_replaced" &&
+          frame?.event?.type === "item/started" &&
+          frame?.event?.item_type === "user_message" &&
+          !frame?.event?.is_meta &&
+          !frame?.event?.is_synthetic &&
+          !frame?.event?.pending &&
+          (frame?.event?.history_boundary?.kind === "user") ===
+            (agentType === "codex") &&
+          frame?.event?.content?.[0]?.text === targetPrompt,
+      );
+      expect(targetUsers).toHaveLength(1);
+      const target = targetUsers[0];
+      const targetReplacements = frames.filter(
+        (frame) =>
+          frame?.type === "task_history_boundary_replaced" &&
+          frame?.seq === target.seq &&
+          frame?.event?.history_boundary?.kind === "user",
+      );
+      expect(targetReplacements).toHaveLength(agentType === "codex" ? 0 : 1);
+      expect(
+        frames
+          .slice(postReloadFrameStart)
+          .some(
+            (frame) =>
+              frame?.type === "history_operations" &&
+              frame?.history_operations?.fork?.user ===
+                (agentType === "codex" ? "codex_native" : "jsonl"),
+          ),
+      ).toBe(true);
+    }).toPass();
+    await userMsg.hover();
+    const forkBtn = userMsg.locator(".fork-btn");
+    await expect(forkBtn).toBeVisible();
+
+    await forkBtn.click();
+
+    const forkEntry = page.locator(".sidebar-item .sidebar-label", {
+      hasText: "(fork)",
+    });
+    await expect(forkEntry).toBeVisible();
+
+    const forkSidebarItem = page.locator(".sidebar-item.active", {
+      hasText: "(fork)",
+    });
     await expect(forkSidebarItem).toBeVisible();
+
     await expect(
-      page.locator(".message.user-message:visible", { hasText: "fork-source" }),
+      page.locator(".message.user-message:visible", {
+        hasText: "fork-bootstrap",
+      }),
     ).toBeVisible();
+    const forkSource = page.locator(".message.user-message:visible", {
+      hasText: "fork-source",
+    });
+    // Codex forks before the selected turn and restores its prompt as a draft.
+    if (agentType === "codex") {
+      await expect(forkSource).toHaveCount(0);
+      await expect(page.locator(".input-textarea:visible")).toHaveValue(
+        targetPrompt,
+      );
+    } else {
+      await expect(forkSource).toBeVisible();
+    }
     await expect(assistantText(page, "fork-source")).toHaveCount(0);
+    await expect(
+      page.locator(".message.user-message:visible", { hasText: "fork-tail" }),
+    ).toHaveCount(0);
     await expect(assistantText(page, "fork-tail")).toHaveCount(0);
-  }
-});
+
+    if (agentType === "claude") {
+      await expect(
+        page.locator(".btn-banner-resume:visible").first(),
+      ).toBeVisible();
+    }
+
+    const parentItem = page.locator(`.sidebar-item[data-tid="${parentTid}"]`);
+    await parentItem.click();
+    await expect(assistantText(page, "fork-tail")).toBeVisible({
+      timeout: responseTimeout(agentType),
+    });
+    expect(await activeHistory(page)).toEqual(parentHistory);
+
+    if (agentType === "claude") {
+      await endSession(page);
+      await page.reload();
+      await expect(assistantText(page, "fork-tail")).toBeVisible({
+        timeout: responseTimeout(agentType),
+      });
+      const repeatSource = page.locator(
+        "[style*='display: contents'] .message-wrapper",
+        {
+          has: page.locator(
+            ".message.user-message:not(.meta-message):not(.system-user-message):not(.pending)",
+            { hasText: "fork-source" },
+          ),
+        },
+      );
+      await expect(repeatSource).toHaveCount(1);
+      await repeatSource.hover();
+      const repeatFork = repeatSource.locator(".fork-btn");
+      await expect(repeatFork).toBeVisible();
+      await repeatFork.click();
+      await expect(forkSidebarItem).toBeVisible();
+      await expect(
+        page.locator(".message.user-message:visible", {
+          hasText: "fork-source",
+        }),
+      ).toBeVisible();
+      await expect(assistantText(page, "fork-source")).toHaveCount(0);
+      await expect(assistantText(page, "fork-tail")).toHaveCount(0);
+    }
+  },
+);
 
 test("assistant messages do not render literal undefined", async ({
   page,

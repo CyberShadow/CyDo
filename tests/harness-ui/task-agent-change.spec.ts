@@ -12,7 +12,9 @@ import {
 function aliases(agentType: string) {
   return agentType === "claude"
     ? ["claude-sonnet-4-6", "claude-opus-4-8"]
-    : ["gpt-5.2-codex", "gpt-5.3-codex"];
+    : agentType === "agy"
+      ? ["gemini-4-hydrogen", "gemini-4-carbon"]
+      : ["gpt-5.2-codex", "gpt-5.3-codex"];
 }
 
 const test = base.extend({
@@ -53,10 +55,13 @@ test(
   { tag: ["@no-copilot", "@no-pi"] },
   async ({ page, agentType }) => {
     const claude = agentType === "claude";
+    const agy = agentType === "agy";
     const [original, replacement] = aliases(agentType);
     const captureEnv = claude
       ? "MOCK_ANTHROPIC_CAPTURE"
-      : "MOCK_OPENAI_CAPTURE";
+      : agy
+        ? "MOCK_GEMINI_CAPTURE"
+        : "MOCK_OPENAI_CAPTURE";
     const capturePath = process.env[captureEnv];
     if (!capturePath) throw new Error(`${captureEnv} is unset`);
 
@@ -117,7 +122,7 @@ test(
         .evaluateAll((options) =>
           options.map((option) => (option as HTMLOptionElement).value).sort(),
         ),
-    ).toEqual(["alternate", agentType]);
+    ).toEqual(["alternate", agentType].sort());
 
     await agent.selectOption("alternate");
     await expect.poll(() => writeResult).toBeDefined();
@@ -135,7 +140,7 @@ test(
           : userText === second,
     );
     expect(resumedRequest?.model).toBe(replacement);
-    if (claude) {
+    if (claude || agy) {
       expect(resumedRequest?.priorUserTextBlocks).toEqual(
         expect.arrayContaining([expect.stringContaining(first)]),
       );

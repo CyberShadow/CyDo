@@ -7,14 +7,24 @@ import {
   type AgentType,
   type Page,
 } from "./fixtures";
-import { expectExpandedRawResultText, expectExpandedResultContent } from "./semantic-shell-helpers";
+import {
+  expectExpandedRawResultText,
+  expectExpandedResultContent,
+} from "./semantic-shell-helpers";
 
 async function lastShellToolCall(
   page: Page,
   agentType: AgentType,
   timeout: number,
 ) {
-  const toolName = agentType === "codex" ? "commandExecution" : agentType === "pi" ? "bash" : "Bash";
+  const toolName =
+    agentType === "codex"
+      ? "commandExecution"
+      : agentType === "pi"
+        ? "bash"
+        : agentType === "agy"
+          ? "run_command"
+          : "Bash";
   const toolCall = page
     .locator(".tool-call")
     .filter({ has: page.locator(".tool-name", { hasText: toolName }) })
@@ -40,7 +50,14 @@ test("semantic shell: heredoc write renders header/body/footer", async ({
   await sendMessage(page, "semantic shell heredoc");
 
   // Wait for the tool call to appear
-  const toolName = agentType === "codex" ? "commandExecution" : agentType === "pi" ? "bash" : "Bash";
+  const toolName =
+    agentType === "codex"
+      ? "commandExecution"
+      : agentType === "pi"
+        ? "bash"
+        : agentType === "agy"
+          ? "run_command"
+          : "Bash";
   const toolCall = page
     .locator(".tool-call")
     .filter({ has: page.locator(".tool-name", { hasText: toolName }) })
@@ -81,7 +98,14 @@ test("semantic shell: pipe read renders through file content preview", async ({
 
   await sendMessage(page, "semantic shell pipe read README.md");
 
-  const toolName = agentType === "codex" ? "commandExecution" : agentType === "pi" ? "bash" : "Bash";
+  const toolName =
+    agentType === "codex"
+      ? "commandExecution"
+      : agentType === "pi"
+        ? "bash"
+        : agentType === "agy"
+          ? "run_command"
+          : "Bash";
   const toolCall = page
     .locator(".tool-call")
     .filter({ has: page.locator(".tool-name", { hasText: toolName }) })
@@ -111,7 +135,14 @@ test("semantic shell: unrecognized pipe stage falls back to normal rendering", a
 
   await sendMessage(page, "semantic shell pipe reject README.md");
 
-  const toolName = agentType === "codex" ? "commandExecution" : agentType === "pi" ? "bash" : "Bash";
+  const toolName =
+    agentType === "codex"
+      ? "commandExecution"
+      : agentType === "pi"
+        ? "bash"
+        : agentType === "agy"
+          ? "run_command"
+          : "Bash";
   const toolCall = page
     .locator(".tool-call")
     .filter({ has: page.locator(".tool-name", { hasText: toolName }) })
@@ -357,7 +388,9 @@ test("semantic shell: dynamic wrapper payload renders as plain shell source", as
     '/run/current-system/sw/bin/zsh -lc "cat $HOME/README.md"',
   );
   await expect(
-    sourceTree.locator('.source-tree-rich-block, [data-testid="source-projected-inline"]'),
+    sourceTree.locator(
+      '.source-tree-rich-block, [data-testid="source-projected-inline"]',
+    ),
   ).toHaveCount(0);
 });
 

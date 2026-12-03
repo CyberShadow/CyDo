@@ -2351,6 +2351,38 @@ function handleGeminiGenerateContent(req, res) {
       `[gemini] model=${model} stream=${stream} contents=${contents.length} toolOut=${isToolOutput} user=${JSON.stringify((userText ?? "").slice(0, 120))}`,
     );
 
+    if (
+      process.env.MOCK_GEMINI_CAPTURE &&
+      !systemText.includes("conversation title generator")
+    ) {
+      const variant = cloudCodeVariants.get(model);
+      const userEntries = contents.filter(
+        (entry) =>
+          entry.role === "user" &&
+          !entry.parts.some((p) => p.functionResponse != null),
+      );
+      const priorUserTextBlocks = userEntries
+        .slice(0, -1)
+        .flatMap((entry) =>
+          entry.parts
+            .filter((p) => typeof p.text === "string" && p.text.length > 0)
+            .map((p) => unwrapGeminiUserRequest(p.text)),
+        );
+      appendFileSync(
+        process.env.MOCK_GEMINI_CAPTURE,
+        JSON.stringify({
+          model: variant?.model ?? model,
+          userText,
+          stream,
+          isToolOutput,
+          effort: variant?.effort ?? null,
+          route: "cloud-code",
+          routeModel: model,
+          priorUserTextBlocks,
+        }) + "\n",
+      );
+    }
+
     // Antigravity runs a background title-generator call alongside user turns.
     if (systemText.includes("conversation title generator")) {
       geminiSend(res, stream, [{ text: "Test Conversation" }], model);

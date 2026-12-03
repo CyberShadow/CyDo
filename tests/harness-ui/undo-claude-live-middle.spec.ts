@@ -409,10 +409,10 @@ test(
 
 // Codex excluded: the generic JSONL undo coverage excludes native Codex
 // rollback, tested separately (40647c8e).
-// Pi does not support conversation undo.
+// Pi and agy do not support conversation undo.
 test(
   "non-Codex live idle undo removes selected user or assistant history",
-  { tag: ["@no-codex", "@no-pi"] },
+  { tag: ["@no-codex", "@no-pi", "@no-agy"] },
   async ({ page, agentType }) => {
     const backups: number[] = [];
     page.on("websocket", (socket) => {
@@ -494,12 +494,8 @@ test(
       })
       .last();
     const menu = await openUndoMenu(selectedAssistant);
-    await expect(menu).toContainText(
-      "Remove this response and later history?",
-    );
-    await expect(menu).toContainText(
-      "The preceding prompt will remain.",
-    );
+    await expect(menu).toContainText("Remove this response and later history?");
+    await expect(menu).toContainText("The preceding prompt will remain.");
     await chooseUndo(page, "Undo conversation");
     await expect(async () => {
       await assertTurnPresence(page, ["assistant-undo-prefix"], true);

@@ -10,45 +10,46 @@ import {
   chooseUndo,
 } from "./fixtures";
 
-// Pi does not support conversation undo.
-test("undo restores the removed prompt when an identical prompt remains", { tag: "@no-pi" }, async ({
-  page,
-  agentType,
-}) => {
-  const timeout = responseTimeout(agentType);
-  const marker = "repeat-undo-probe";
-  const prompt = `Please reply with "${marker}"`;
-  const stop = page.locator(".btn-stop:visible");
-  const replies = assistantText(page, marker);
-  const prompts = page.locator(".message-wrapper", {
-    has: page.locator(".user-message:not(.pending)", { hasText: prompt }),
-  });
-  const composer = page.locator(".input-textarea:visible").first();
+// Pi and agy do not support conversation undo.
+test(
+  "undo restores the removed prompt when an identical prompt remains",
+  { tag: ["@no-pi", "@no-agy"] },
+  async ({ page, agentType }) => {
+    const timeout = responseTimeout(agentType);
+    const marker = "repeat-undo-probe";
+    const prompt = `Please reply with "${marker}"`;
+    const stop = page.locator(".btn-stop:visible");
+    const replies = assistantText(page, marker);
+    const prompts = page.locator(".message-wrapper", {
+      has: page.locator(".user-message:not(.pending)", { hasText: prompt }),
+    });
+    const composer = page.locator(".input-textarea:visible").first();
 
-  await enterSession(page);
-  await sendMessage(page, 'Please reply with "repeat-undo-ready"');
-  await expect(assistantText(page, "repeat-undo-ready")).toBeVisible({
-    timeout,
-  });
-  await expect(stop).toHaveCount(0, { timeout });
-
-  for (const count of [1, 2]) {
-    await sendMessage(page, prompt);
-    await expect(replies).toHaveCount(count, { timeout });
+    await enterSession(page);
+    await sendMessage(page, 'Please reply with "repeat-undo-ready"');
+    await expect(assistantText(page, "repeat-undo-ready")).toBeVisible({
+      timeout,
+    });
     await expect(stop).toHaveCount(0, { timeout });
-  }
 
-  await page.reload();
-  await expect(prompts).toHaveCount(2, { timeout });
-  await expect(composer).toHaveValue("");
-  await openUndoMenu(prompts.last());
-  await chooseUndo(page, "Undo conversation");
+    for (const count of [1, 2]) {
+      await sendMessage(page, prompt);
+      await expect(replies).toHaveCount(count, { timeout });
+      await expect(stop).toHaveCount(0, { timeout });
+    }
 
-  await expect(prompts).toHaveCount(1, { timeout });
-  await expect(replies).toHaveCount(1, { timeout });
-  await expect(composer).toHaveAttribute("aria-busy", "false");
-  expect(await composer.inputValue()).toBe(prompt);
-});
+    await page.reload();
+    await expect(prompts).toHaveCount(2, { timeout });
+    await expect(composer).toHaveValue("");
+    await openUndoMenu(prompts.last());
+    await chooseUndo(page, "Undo conversation");
+
+    await expect(prompts).toHaveCount(1, { timeout });
+    await expect(replies).toHaveCount(1, { timeout });
+    await expect(composer).toHaveAttribute("aria-busy", "false");
+    expect(await composer.inputValue()).toBe(prompt);
+  },
+);
 
 // Claude-only: Claude queues submitted prompts while a tool is running.
 test(

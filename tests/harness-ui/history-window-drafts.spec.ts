@@ -72,32 +72,35 @@ test(
   },
 );
 
-// Pi does not support conversation undo.
-test("bounded undo recovers only the removed prompt", { tag: "@no-pi" }, async ({
-  page,
-  agentType,
-}) => {
-  const timeout = responseTimeout(agentType);
-  const kept = "run command echo kept-before-undo";
-  const removed = 'Please reply with "removed-by-undo"';
-  await enterSession(page);
-  await sendMessage(page, kept);
-  await expect(
-    page.locator(".tool-call", { hasText: "kept-before-undo" }),
-  ).toBeVisible({ timeout });
-  await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
-  await sendMessage(page, removed);
-  await expect(assistantText(page, "removed-by-undo")).toBeVisible({ timeout });
-  await expect(page.locator(".btn-stop:visible")).toHaveCount(0, { timeout });
+// Pi and agy do not support conversation undo.
+test(
+  "bounded undo recovers only the removed prompt",
+  { tag: ["@no-pi", "@no-agy"] },
+  async ({ page, agentType }) => {
+    const timeout = responseTimeout(agentType);
+    const kept = "run command echo kept-before-undo";
+    const removed = 'Please reply with "removed-by-undo"';
+    await enterSession(page);
+    await sendMessage(page, kept);
+    await expect(
+      page.locator(".tool-call", { hasText: "kept-before-undo" }),
+    ).toBeVisible({ timeout });
+    await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
+    await sendMessage(page, removed);
+    await expect(assistantText(page, "removed-by-undo")).toBeVisible({
+      timeout,
+    });
+    await expect(page.locator(".btn-stop:visible")).toHaveCount(0, { timeout });
 
-  const message = page.locator(".message-wrapper", {
-    has: page.locator(".user-message", { hasText: removed }),
-  });
-  await openUndoMenu(message);
-  await chooseUndo(page, "Undo conversation");
-  await expect(page.locator(".input-textarea:visible").first()).toHaveValue(
-    removed,
-    { timeout },
-  );
-  await expect(page.getByTestId("history-load-all")).toBeEnabled({ timeout });
-});
+    const message = page.locator(".message-wrapper", {
+      has: page.locator(".user-message", { hasText: removed }),
+    });
+    await openUndoMenu(message);
+    await chooseUndo(page, "Undo conversation");
+    await expect(page.locator(".input-textarea:visible").first()).toHaveValue(
+      removed,
+      { timeout },
+    );
+    await expect(page.getByTestId("history-load-all")).toBeEnabled({ timeout });
+  },
+);

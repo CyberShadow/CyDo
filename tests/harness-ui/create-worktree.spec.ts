@@ -37,12 +37,21 @@ test("CreateWorktree creates a worktree without changing the session cwd", async
   const result = createWorktree.locator(".tool-result");
   await expect(result).toContainText(worktreeSuffix);
   await expect(result).toContainText(new RegExp(`\\bcydo/${tid}\\b`));
-  expect(statSync(`${backend.wsDir}${worktreeSuffix}`).isDirectory()).toBe(true);
+  expect(statSync(`${backend.wsDir}${worktreeSuffix}`).isDirectory()).toBe(
+    true,
+  );
 
   await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
   await sendMessage(page, "run command pwd");
 
-  const shellName = agentType === "codex" ? "commandExecution" : agentType === "pi" ? "bash" : "Bash";
+  const shellName =
+    agentType === "codex"
+      ? "commandExecution"
+      : agentType === "pi"
+        ? "bash"
+        : agentType === "agy"
+          ? "run_command"
+          : "Bash";
   const shell = toolCalls.filter({
     has: page.locator(".tool-name", { hasText: shellName }),
   });
@@ -52,7 +61,9 @@ test("CreateWorktree creates a worktree without changing the session cwd", async
   await expect(async () => {
     if (!(await shell.locator(".tool-result-container").isVisible()))
       await shellResultHeader.click();
-    const output = (await shellOutput.allTextContents()).map((text) => text.trim());
+    const output = (await shellOutput.allTextContents()).flatMap((text) =>
+      text.split("\n").map((line) => line.trim()),
+    );
     expect(output).toContain(backend.wsDir);
   }).toPass({ timeout });
   await expect(shell).not.toHaveClass(/\btool-error\b/);

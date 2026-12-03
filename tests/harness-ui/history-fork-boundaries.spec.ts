@@ -128,10 +128,10 @@ async function assertChild(
 
 // Codex excluded: the test targets inclusive JSONL forks, with native Codex
 // forks covered separately (40647c8e).
-// Pi does not support conversation forks.
+// Pi and agy do not support conversation forks.
 test(
   "non-Codex fork boundaries retain the inclusive prefix and isolate parents",
-  { tag: ["@no-codex", "@no-pi"] },
+  { tag: ["@no-codex", "@no-pi", "@no-agy"] },
   async ({ page, agentType }) => {
     const user = await createParent(page, "LIVE_USER_FORK", agentType);
     const userParentHistory = await activeHistory(page);
@@ -248,8 +248,10 @@ test(
   },
 );
 
+// Antigravity does not support history forks at a selected message.
 test(
   "earlier assistant reply follows fork capabilities during a stalled turn",
+  { tag: "@no-agy" },
   async ({ page, agentType }) => {
     const earlierReply = "FORK_BEFORE_STALL";
     await enterSession(page);
@@ -328,9 +330,6 @@ test(
     const childTid = await waitForNewTid(page, before);
     await expect(page).toHaveURL(new RegExp(`/task/${childTid}$`));
     await expect(assistantText(page, reply)).toBeVisible();
-    await expect.poll(() => forkPolicies).toEqual([
-      false,
-      true,
-    ]);
+    await expect.poll(() => forkPolicies).toEqual([false, true]);
   },
 );

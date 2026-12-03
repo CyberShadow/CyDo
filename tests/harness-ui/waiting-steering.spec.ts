@@ -11,9 +11,10 @@ import {
 } from "./fixtures";
 
 // Copilot excluded: the blocked-turn steering receipt scenario covers Claude and Codex.
+// Antigravity does not support steering during a blocked tool call.
 test(
   "steering preserves waiting during Task",
-  { tag: "@no-copilot" },
+  { tag: ["@no-copilot", "@no-agy"] },
   async ({ page, backend }) => {
     const releasePath = join(backend.wsDir, `waiting-steering-${randomUUID()}`);
     try {
@@ -31,9 +32,10 @@ test(
 );
 
 // Copilot excluded: the blocked-turn steering receipt scenario covers Claude and Codex.
+// Antigravity does not support steering during a blocked tool call.
 test(
   "steering preserves waiting during Ask",
-  { tag: "@no-copilot" },
+  { tag: ["@no-copilot", "@no-agy"] },
   async ({ page }) => {
     await expectWaitingAfterSteering(
       page,

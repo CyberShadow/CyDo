@@ -34,17 +34,21 @@ test(
   async ({ page, agentType }) => {
     const claude = agentType === "claude";
     const pi = agentType === "pi";
+    const agy = agentType === "agy";
     const anthropic = claude || pi;
     const model = {
       claude: "claude-opus-4-8",
       codex: "gpt-5.3-codex",
       pi: "claude-opus-4-6",
-    }[agentType as "claude" | "codex" | "pi"];
+      agy: "gemini-4-carbon",
+    }[agentType as "claude" | "codex" | "pi" | "agy"];
     const modelSetting = pi ? `anthropic/${model}` : model;
     const effort = "low";
     const captureEnv = anthropic
       ? "MOCK_ANTHROPIC_CAPTURE"
-      : "MOCK_OPENAI_CAPTURE";
+      : agy
+        ? "MOCK_GEMINI_CAPTURE"
+        : "MOCK_OPENAI_CAPTURE";
     const capturePath = process.env[captureEnv];
     if (!capturePath) throw new Error(`${captureEnv} is unset`);
     const timeout = responseTimeout(agentType);
@@ -88,7 +92,7 @@ test(
             : record.userText === prompt;
         });
       expect(request, `conversation request for "${prompt}"`).toMatchObject(
-        anthropic
+        anthropic || agy
           ? { model: expectedModel, effort: expectedEffort }
           : { model: expectedModel, reasoningEffort: expectedEffort },
       );
@@ -113,9 +117,9 @@ test(
     if (pi) {
       expect(baseline?.model).toBe("claude-sonnet-4-6");
     }
-    expect(anthropic ? baseline?.effort : baseline?.reasoningEffort).toBe(
-      "high",
-    );
+    expect(
+      anthropic || agy ? baseline?.effort : baseline?.reasoningEffort,
+    ).toBe("high");
     await expect(bannerModel).toBeVisible();
     await expect(bannerModel).not.toHaveText(modelSetting);
 

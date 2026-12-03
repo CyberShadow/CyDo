@@ -43,7 +43,7 @@ test("new system prompt is present after keep_context mode switch", async ({
 
 // Codex excluded: Codex carries task prompts through user input instead of
 // the provider prompt asserted here (3e1bf918).
-test("old system prompt is absent after keep_context mode switch", { tag: "@no-codex" }, async ({
+test("old system prompt is absent after keep_context mode switch", { tag: ["@no-codex", "@no-agy"] }, async ({
   page,
   agentType,
 }) => {

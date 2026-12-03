@@ -48,15 +48,18 @@ test("a new task keeps its preset title and custom model across resume", async (
     codex: "codex-mini-latest",
     copilot: "gpt-4.1",
     pi: "anthropic/claude-opus-4-6",
+    agy: "gemini-4-carbon",
   } as const;
   const timeout = responseTimeout(agentType);
   const model = models[agentType];
   const capturePath =
     agentType === "codex"
       ? process.env.MOCK_OPENAI_CAPTURE
-      : agentType === "copilot"
-        ? undefined
-        : process.env.MOCK_ANTHROPIC_CAPTURE;
+      : agentType === "agy"
+        ? process.env.MOCK_GEMINI_CAPTURE
+        : agentType === "copilot"
+          ? undefined
+          : process.env.MOCK_ANTHROPIC_CAPTURE;
   if (agentType !== "copilot" && !capturePath) {
     throw new Error(`API request capture is unset for ${agentType}`);
   }
@@ -119,6 +122,7 @@ test(
       claude: "claude-opus-4-8",
       codex: "gpt-5.3-codex",
       pi: "anthropic/claude-opus-4-6",
+      agy: "gemini-4-carbon",
     };
     if (agentType === "copilot") throw new Error("Copilot has no API capture");
     const model = models[agentType];
@@ -126,7 +130,9 @@ test(
     const capturePath =
       agentType === "codex"
         ? process.env.MOCK_OPENAI_CAPTURE
-        : process.env.MOCK_ANTHROPIC_CAPTURE;
+        : agentType === "agy"
+          ? process.env.MOCK_GEMINI_CAPTURE
+          : process.env.MOCK_ANTHROPIC_CAPTURE;
     if (!capturePath)
       throw new Error(`API request capture is unset for ${agentType}`);
     const timeout = responseTimeout(agentType);
@@ -291,17 +297,23 @@ restrictedTest(
   { tag: "@claude-only" },
   async ({ page }) => {
     let release: (() => void) | undefined;
-    await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
-      const server = socket.connectToServer();
-      socket.onMessage((frame) => {
-        const message = JSON.parse(frame.toString());
-        if (message.type === "set_draft_selection" && message.selection_overrides === undefined) {
-          release = () => server.send(frame);
-          return;
-        }
-        server.send(frame);
-      });
-    });
+    await page.routeWebSocket(
+      (url) => url.pathname === "/_/ws",
+      (socket) => {
+        const server = socket.connectToServer();
+        socket.onMessage((frame) => {
+          const message = JSON.parse(frame.toString());
+          if (
+            message.type === "set_draft_selection" &&
+            message.selection_overrides === undefined
+          ) {
+            release = () => server.send(frame);
+            return;
+          }
+          server.send(frame);
+        });
+      },
+    );
     await enterSession(page);
     await page
       .locator(".input-textarea:visible")
@@ -335,16 +347,19 @@ restrictedTest(
     await page.keyboard.press("ArrowDown");
     await expect.poll(() => release !== undefined).toBe(true);
     try {
-      await expect(page.locator(".agent-picker option:checked")).toHaveText(/^Default for /);
+      await expect(page.locator(".agent-picker option:checked")).toHaveText(
+        /^Default for /,
+      );
       await expect(editor).toBeEnabled();
       await expect(editor).toHaveValue("Custom template");
     } finally {
       release!();
     }
-    await expect(form.getByRole("button", { name: "Edit template", exact: true })).toBeEnabled();
+    await expect(
+      form.getByRole("button", { name: "Edit template", exact: true }),
+    ).toBeEnabled();
     await form.getByRole("button", { name: "Preview", exact: true }).click();
     await expect(preview).toBeVisible();
-
   },
 );
 
@@ -356,34 +371,37 @@ restrictedTest(
     let releasePicker: (() => void) | undefined;
     let peerObserved = false;
     const replacements: Record<string, unknown>[] = [];
-    await page.routeWebSocket((url) => url.pathname === "/_/ws", (browserSocket) => {
-      const serverSocket = browserSocket.connectToServer();
-      browserSocket.onMessage((frame) => {
-        const message = JSON.parse(frame.toString());
-        if (
-          message.type === "set_draft_selection" &&
-          message.agent_name === "restricted"
-        ) {
-          releasePicker = () => serverSocket.send(frame);
-          return;
-        }
-        if (
-          message.type === "set_draft_selection" &&
-          message.selection_overrides !== undefined
-        )
-          replacements.push(message.selection_overrides);
-        serverSocket.send(frame);
-      });
-      serverSocket.onMessage((frame) => {
-        const message = JSON.parse(frame.toString());
-        if (
-          message.type === "task_updated" &&
-          message.task.overrides?.model_class === "peer-model"
-        )
-          peerObserved = true;
-        browserSocket.send(frame);
-      });
-    });
+    await page.routeWebSocket(
+      (url) => url.pathname === "/_/ws",
+      (browserSocket) => {
+        const serverSocket = browserSocket.connectToServer();
+        browserSocket.onMessage((frame) => {
+          const message = JSON.parse(frame.toString());
+          if (
+            message.type === "set_draft_selection" &&
+            message.agent_name === "restricted"
+          ) {
+            releasePicker = () => serverSocket.send(frame);
+            return;
+          }
+          if (
+            message.type === "set_draft_selection" &&
+            message.selection_overrides !== undefined
+          )
+            replacements.push(message.selection_overrides);
+          serverSocket.send(frame);
+        });
+        serverSocket.onMessage((frame) => {
+          const message = JSON.parse(frame.toString());
+          if (
+            message.type === "task_updated" &&
+            message.task.overrides?.model_class === "peer-model"
+          )
+            peerObserved = true;
+          browserSocket.send(frame);
+        });
+      },
+    );
     await enterSession(page);
     await taskDetailsToggle(page).click();
     await page
@@ -396,7 +414,9 @@ restrictedTest(
       page.getByRole("button", { name: "Reset template" }),
     ).toBeVisible();
     await expect(page).toHaveURL(/\/task\/\d+/);
-    await expect(page.getByRole("button", { name: "Reset template" })).toBeEnabled();
+    await expect(
+      page.getByRole("button", { name: "Reset template" }),
+    ).toBeEnabled();
 
     const peer = await context.newPage();
     await peer.goto(page.url());
@@ -421,7 +441,9 @@ restrictedTest(
         .filter({ hasText: "sandbox.allow_privileged_task_overrides" }),
     ).toBeVisible();
     await expect(model).toBeEnabled();
-    await expect(page.getByRole("textbox", { name: "Custom model" })).toHaveValue("peer-model");
+    await expect(
+      page.getByRole("textbox", { name: "Custom model" }),
+    ).toHaveValue("peer-model");
     await page.getByRole("button", { name: "Reset template" }).click();
     await expect.poll(() => replacements.length).toBe(2);
     expect(replacements.at(-1)).toEqual({ model_class: "peer-model" });
@@ -433,15 +455,18 @@ test("blocked Send reopens settings and reveals the rejected title", async ({
 }) => {
   let writes = 0;
   let submissions = 0;
-  await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
-    const server = socket.connectToServer();
-    socket.onMessage((raw) => {
-      const message = JSON.parse(raw.toString());
-      if (message.type === "set_task_title") writes++;
-      if (message.type === "message") submissions++;
-      server.send(raw);
-    });
-  });
+  await page.routeWebSocket(
+    (url) => url.pathname === "/_/ws",
+    (socket) => {
+      const server = socket.connectToServer();
+      socket.onMessage((raw) => {
+        const message = JSON.parse(raw.toString());
+        if (message.type === "set_task_title") writes++;
+        if (message.type === "message") submissions++;
+        server.send(raw);
+      });
+    },
+  );
   await enterSession(page);
   const settings = taskDetailsToggle(page);
   await settings.click();
@@ -585,16 +610,19 @@ test("a U+FEFF-only title survives draft reload", async ({ page }) => {
   const title = "\ufeff";
   let persisted = false;
   let cleared = false;
-  await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
-    const server = socket.connectToServer();
-    server.onMessage((raw) => {
-      const frame = JSON.parse(raw.toString());
-      if (frame.type === "title_update" && frame.title === title)
-        persisted = true;
-      if (frame.type === "title_update" && frame.title === "") cleared = true;
-      socket.send(raw);
-    });
-  });
+  await page.routeWebSocket(
+    (url) => url.pathname === "/_/ws",
+    (socket) => {
+      const server = socket.connectToServer();
+      server.onMessage((raw) => {
+        const frame = JSON.parse(raw.toString());
+        if (frame.type === "title_update" && frame.title === title)
+          persisted = true;
+        if (frame.type === "title_update" && frame.title === "") cleared = true;
+        socket.send(raw);
+      });
+    },
+  );
   await enterSession(page);
   const settings = taskDetailsToggle(page);
   const input = page.getByRole("textbox", { name: "Title", exact: true });
@@ -654,31 +682,35 @@ test("Send retains the text chosen before a delayed title receipt", async ({
   let observedPeer = false;
   const original = "The message I clicked Send on";
   const peerText = "Peer text typed after Send";
-  await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
-    const server = socket.connectToServer();
-    socket.onMessage((raw) => {
-      const frame = JSON.parse(raw.toString());
-      if (frame.type === "set_task_title") titleWriteId = frame.correlation_id;
-      if (frame.type === "message")
-        firstMessage = frame.content.find(
-          (item: { type: string }) => item.type === "text",
-        )?.text;
-      server.send(raw);
-    });
-    server.onMessage((raw) => {
-      const frame = JSON.parse(raw.toString());
-      if (
-        frame.type === "task_write_result" &&
-        frame.correlation_id === titleWriteId
-      )
-        release = () => socket.send(raw);
-      else {
-        if (frame.type === "draft_updated" && frame.new_draft === peerText)
-          observedPeer = true;
-        socket.send(raw);
-      }
-    });
-  });
+  await page.routeWebSocket(
+    (url) => url.pathname === "/_/ws",
+    (socket) => {
+      const server = socket.connectToServer();
+      socket.onMessage((raw) => {
+        const frame = JSON.parse(raw.toString());
+        if (frame.type === "set_task_title")
+          titleWriteId = frame.correlation_id;
+        if (frame.type === "message")
+          firstMessage = frame.content.find(
+            (item: { type: string }) => item.type === "text",
+          )?.text;
+        server.send(raw);
+      });
+      server.onMessage((raw) => {
+        const frame = JSON.parse(raw.toString());
+        if (
+          frame.type === "task_write_result" &&
+          frame.correlation_id === titleWriteId
+        )
+          release = () => socket.send(raw);
+        else {
+          if (frame.type === "draft_updated" && frame.new_draft === peerText)
+            observedPeer = true;
+          socket.send(raw);
+        }
+      });
+    },
+  );
   await enterSession(page);
   const input = page.locator(".input-box textarea:visible");
   await input.fill(original);
@@ -709,30 +741,33 @@ test("a rejected pre-dispatch title keeps the text chosen at Send", async ({
   const outgoingMessages: unknown[] = [];
   const original = "My original draft to retain if Send fails";
   const peerText = "Peer text arriving during the settings wait";
-  await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
-    const server = socket.connectToServer();
-    socket.onMessage((raw) => {
-      const frame = JSON.parse(raw.toString());
-      if (frame.type === "set_task_title" && release === undefined) {
-        release = () => server.send(raw);
-        return;
-      }
-      if (frame.type === "message") {
-        outgoingMessages.push(
-          frame.content.find((item: { type: string }) => item.type === "text")
-            ?.text,
-        );
-      }
-      server.send(raw);
-    });
-    server.onMessage((raw) => {
-      const frame = JSON.parse(raw.toString());
-      if (frame.type === "task_write_result") textSaved = true;
-      if (frame.type === "draft_updated" && frame.new_draft === peerText)
-        observedPeer = true;
-      socket.send(raw);
-    });
-  });
+  await page.routeWebSocket(
+    (url) => url.pathname === "/_/ws",
+    (socket) => {
+      const server = socket.connectToServer();
+      socket.onMessage((raw) => {
+        const frame = JSON.parse(raw.toString());
+        if (frame.type === "set_task_title" && release === undefined) {
+          release = () => server.send(raw);
+          return;
+        }
+        if (frame.type === "message") {
+          outgoingMessages.push(
+            frame.content.find((item: { type: string }) => item.type === "text")
+              ?.text,
+          );
+        }
+        server.send(raw);
+      });
+      server.onMessage((raw) => {
+        const frame = JSON.parse(raw.toString());
+        if (frame.type === "task_write_result") textSaved = true;
+        if (frame.type === "draft_updated" && frame.new_draft === peerText)
+          observedPeer = true;
+        socket.send(raw);
+      });
+    },
+  );
   await enterSession(page);
   const input = page.locator(".input-box textarea:visible");
   await input.fill(original);
@@ -777,24 +812,27 @@ test(
     let titleWriteId: string | undefined;
     let release: (() => void) | undefined;
     let sent = 0;
-    await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
-      const server = socket.connectToServer();
-      socket.onMessage((raw) => {
-        const msg = JSON.parse(raw.toString());
-        if (msg.type === "set_task_title") titleWriteId = msg.correlation_id;
-        if (msg.type === "message") sent++;
-        server.send(raw);
-      });
-      server.onMessage((raw) => {
-        const msg = JSON.parse(raw.toString());
-        if (
-          msg.type === "task_write_result" &&
-          msg.correlation_id === titleWriteId
-        )
-          release = () => socket.send(raw);
-        else socket.send(raw);
-      });
-    });
+    await page.routeWebSocket(
+      (url) => url.pathname === "/_/ws",
+      (socket) => {
+        const server = socket.connectToServer();
+        socket.onMessage((raw) => {
+          const msg = JSON.parse(raw.toString());
+          if (msg.type === "set_task_title") titleWriteId = msg.correlation_id;
+          if (msg.type === "message") sent++;
+          server.send(raw);
+        });
+        server.onMessage((raw) => {
+          const msg = JSON.parse(raw.toString());
+          if (
+            msg.type === "task_write_result" &&
+            msg.correlation_id === titleWriteId
+          )
+            release = () => socket.send(raw);
+          else socket.send(raw);
+        });
+      },
+    );
 
     await enterSession(page);
     const composer = page.locator(".input-textarea:visible");
@@ -829,28 +867,31 @@ test("settings stay locked during an attached Send", async ({ page }) => {
   let submitted: unknown;
   let titleId: string | undefined;
   let release: (() => void) | undefined;
-  await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
-    const server = socket.connectToServer();
-    socket.onMessage((raw) => {
-      const frame = JSON.parse(raw.toString());
-      if (frame.type === "set_task_title") {
-        titleId = frame.correlation_id;
-        titleWrites.push(frame.title);
-      }
-      if (frame.type === "message") submitted = frame.content;
-      server.send(raw);
-    });
-    server.onMessage((raw) => {
-      const frame = JSON.parse(raw.toString());
-      if (
-        frame.type === "task_write_result" &&
-        frame.correlation_id === titleId &&
-        !release
-      )
-        release = () => socket.send(raw);
-      else socket.send(raw);
-    });
-  });
+  await page.routeWebSocket(
+    (url) => url.pathname === "/_/ws",
+    (socket) => {
+      const server = socket.connectToServer();
+      socket.onMessage((raw) => {
+        const frame = JSON.parse(raw.toString());
+        if (frame.type === "set_task_title") {
+          titleId = frame.correlation_id;
+          titleWrites.push(frame.title);
+        }
+        if (frame.type === "message") submitted = frame.content;
+        server.send(raw);
+      });
+      server.onMessage((raw) => {
+        const frame = JSON.parse(raw.toString());
+        if (
+          frame.type === "task_write_result" &&
+          frame.correlation_id === titleId &&
+          !release
+        )
+          release = () => socket.send(raw);
+        else socket.send(raw);
+      });
+    },
+  );
   await enterSession(page);
   await taskDetailsToggle(page).click();
   await page
@@ -875,8 +916,10 @@ test("settings stay locked during an attached Send", async ({ page }) => {
   const preview = page.locator(".image-preview img");
   await expect(preview).toBeVisible();
   await expect(preview).toHaveAttribute("src", /^\/_\/api\/draft-image\?/);
-  const imageId = new URL((await preview.getAttribute("src"))!, page.url())
-    .searchParams.get("id");
+  const imageId = new URL(
+    (await preview.getAttribute("src"))!,
+    page.url(),
+  ).searchParams.get("id");
   expect(imageId).toBeTruthy();
   await page.locator(".btn-send:visible").click();
   await expect(page.locator(".input-textarea:visible")).toBeDisabled();

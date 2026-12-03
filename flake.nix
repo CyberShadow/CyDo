@@ -1276,6 +1276,8 @@ EOF
               rm -f "$MOCK_ANTHROPIC_CAPTURE"
               export MOCK_OPENAI_CAPTURE=/tmp/mock-openai-requests.ndjson
               rm -f "$MOCK_OPENAI_CAPTURE"
+              export MOCK_GEMINI_CAPTURE=/tmp/mock-gemini-requests.ndjson
+              rm -f "$MOCK_GEMINI_CAPTURE"
               ${pkgs.nodejs_22}/bin/node $src/mock-api/server.mjs >/tmp/mock-api.log 2>&1 &
               MOCK_PID=$!
               waitForHttpFixture() {

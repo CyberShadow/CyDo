@@ -126,11 +126,11 @@ async function expectCompactRejected(
   await expect(taskView(client, tid).locator(boundary)).toHaveCount(0);
 }
 
-// Copilot and Pi have no manual compaction capability.
+// Copilot, Pi, and Antigravity have no manual compaction capability.
 harnessTest(
   "compacts an idle task and accepts a follow-up",
   {
-    except: ["copilot", "pi"],
+    except: ["copilot", "pi", "agy"],
     because: "Manual compaction supports Claude and Codex",
   },
   async ({ client, agentType }) => {
@@ -186,7 +186,7 @@ harnessTest(
 harnessTest(
   "compacts with the live driver after config reload",
   {
-    except: ["copilot", "pi"],
+    except: ["copilot", "pi", "agy"],
     because: "Claude and Codex have distinct manual compaction mechanisms",
   },
   async ({ client, agentType, backend }) => {
@@ -436,7 +436,7 @@ harnessTest(
 harnessTest(
   "rejects compaction while an agent waits for an answer",
   {
-    except: ["copilot", "pi"],
+    except: ["copilot", "pi", "agy"],
     because: "Manual compaction supports Claude and Codex",
   },
   async ({ client, agentType }) => {
@@ -529,7 +529,7 @@ harnessTest(
 harnessTest(
   "rejects compaction after the task ends",
   {
-    except: ["copilot", "pi"],
+    except: ["copilot", "pi", "agy"],
     because: "Manual compaction supports Claude and Codex",
   },
   async ({ client, agentType }) => {
@@ -542,12 +542,12 @@ harnessTest(
   },
 );
 
-// Copilot and Pi publish history operations without a compaction capability.
+// Copilot, Pi, and Antigravity publish history operations without manual compaction.
 harnessTest(
   "omits and rejects unsupported compaction",
   {
-    only: ["copilot", "pi"],
-    because: "CyDo does not support manual compaction for Copilot or Pi",
+    only: ["copilot", "pi", "agy"],
+    because: "Copilot, Pi, and Antigravity have no manual compaction capability",
   },
   async ({ client, agentType }) => {
     const tid = await startIdleTask(client, agentType);
@@ -894,7 +894,7 @@ agents:
 harnessTest(
   "preserves the task report when manual compaction fails",
   {
-    except: ["copilot", "pi"],
+    except: ["copilot", "pi", "agy"],
     because: "Claude and Codex send a native compaction summary request",
   },
   async ({ client, agentType, backend }) => {

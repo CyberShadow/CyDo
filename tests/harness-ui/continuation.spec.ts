@@ -212,7 +212,7 @@ function assertCopilotContinuationResult(
 /// The agents whose history is a file CyDo corrects. Codex keeps its own
 /// history: it is told of the accepted call in its conversation instead.
 function assertRepairedContinuationHistory(
-  agentType: Exclude<AgentType, "codex" | "pi">,
+  agentType: Exclude<AgentType, "codex" | "pi" | "agy">,
   rawHistory: string,
   tool: ContinuationTool,
 ) {
@@ -436,7 +436,7 @@ test("handoff continuation exit navigates to grandparent, not completed parent",
     expect(successor?.threadId).not.toBe(source?.threadId);
   } else if (agentType === "pi") {
     assertPiContinuationHistory(historyPathForTask(handingOffTid), "Handoff");
-  } else {
+  } else if (agentType !== "agy") {
     assertRepairedContinuationHistory(
       agentType,
       readHistoryFile(historyPathForTask(handingOffTid)),
@@ -793,10 +793,14 @@ test("keep_context continuation injects prompt template", async ({
   }
 
   if (agentType === "pi") {
-    assertPiContinuationHistory(historyPathForTask(currentTaskTid(page)), "SwitchMode");
+    assertPiContinuationHistory(
+      historyPathForTask(currentTaskTid(page)),
+      "SwitchMode",
+    );
     return;
   }
 
+  if (agentType === "agy") return;
   assertRepairedContinuationHistory(
     agentType,
     readHistoryFile(historyPathForTask(currentTaskTid(page))),
