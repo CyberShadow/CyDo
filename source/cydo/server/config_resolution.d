@@ -122,6 +122,8 @@ private void validatePools(ref CydoConfig config)
 			if (spec.strategy == PoolStrategy.score)
 			{
 				enforce(driverSupportsPlanUsage(agent.driver.value), memberPath ~ " does not support plan usage");
+				enforce(agent.driver.value != AgentDriver.agy,
+					memberPath ~ " does not support account-wide plan usage");
 				enforce(!agent.effectiveUsagePollingPeriod(agent.driver.value).disabled, memberPath ~ " sets usage_polling_period to never");
 			}
 		}
@@ -748,6 +750,8 @@ unittest // Invalid pool definitions identify the offending pool field or member
 		tuple("shared", "[claude]", roundRobin ~ `, score_formula: "{{ 1 }}"`, "", poolPath ~ formulaError),
 		tuple("shared", "[copilot]", score, "  copilot: {}\n",
 			poolPath ~ ".members: member 'copilot' does not support plan usage"),
+		tuple("shared", "[agy]", score, "  agy: {}\n",
+			poolPath ~ ".members: member 'agy' does not support account-wide plan usage"),
 		tuple("shared", "[claude, other]", score, "  other: {driver: claude, usage_polling_period: never}\n",
 			poolPath ~ ".members: member 'other' sets usage_polling_period to never"),
 	])

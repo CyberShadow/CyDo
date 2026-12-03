@@ -82,6 +82,7 @@ Nullable!UsagePollingPeriod defaultUsagePollingPeriod(AgentDriver driver)
 	final switch (driver)
 	{
 		case AgentDriver.claude:
+		case AgentDriver.agy:
 			return Nullable!UsagePollingPeriod(UsagePollingPeriod(
 				UsagePollingPeriodFields(SetInfo!uint(1), SetInfo!Duration(20.minutes))));
 		case AgentDriver.codex:
@@ -89,7 +90,6 @@ Nullable!UsagePollingPeriod defaultUsagePollingPeriod(AgentDriver driver)
 				UsagePollingPeriodFields(SetInfo!uint.init, SetInfo!Duration(20.minutes))));
 		case AgentDriver.copilot:
 		case AgentDriver.pi:
-		case AgentDriver.agy:
 			return Nullable!UsagePollingPeriod.init;
 	}
 }
@@ -1401,6 +1401,12 @@ unittest // Usage polling requires a driver with plan usage.
 	import std.exception : collectException;
 	import std.format : format;
 	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	auto agyConfig = parseYamlConfigString!CydoConfig(
+		"workspaces: {}\nagents: {agy: {usage_polling_period: {turns: 2}}}\n",
+		"config.yaml");
+	assert(agyConfig.agents["agy"].usage_polling_period.set);
+	assert(agyConfig.agents["agy"].usage_polling_period.value.turns.value == 2);
 
 	foreach (agent; ["copilot", "pi"])
 	{

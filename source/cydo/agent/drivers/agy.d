@@ -1,7 +1,7 @@
 module cydo.agent.drivers.agy;
 import cydo.runtime.launch.types : MemoryKill;
 
-import core.time : seconds;
+import core.time : Duration, seconds;
 
 import std.algorithm : startsWith;
 import std.array : join;
@@ -31,6 +31,8 @@ import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork
 	betweenTurnsRejection, EndingCause, EndMode, MessageSource, ModelChange,
 	SessionEnding, SubmissionHistoryCancelled;
 import cydo.agent.session_output : SessionOutput;
+import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsageSourceClosed,
+	PlanUsageMeasure, PlanUsageMeasureKind, PlanUsageRow;
 import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.foundation.system.framing : isSystemFramed, ParsedSystemFraming,
 	stripTaskSystemPromptWrapper, tryParseSystemFraming;
@@ -490,7 +492,7 @@ private AcpProcess spawnAgyOneShot(ProcessLaunch launch)
 // AgySession — AgentSession backed by `agy acp`.
 // ---------------------------------------------------------------------------
 
-final class AgySession : AgentSession, AcpSessionHandler
+final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource
 {
 	private struct QueuedPrompt
 	{
@@ -909,6 +911,58 @@ final class AgySession : AgentSession, AcpSessionHandler
 	@property void onToolCallsAbandoned(void delegate() dg) { onToolCallsAbandoned_ = dg; }
 	package @property ProcessLaunch launch() { return launch_; }
 	package @property Promise!DriverHistory resumedHistory() { return resumedHistory_; }
+
+	// ---- PlanUsageSource implementation ----
+
+	@property void onPlanUsage(void delegate(PlanUsageReport)) {}
+	@property void onPlanUsageRejected(void delegate(string)) {}
+	@property bool planUsageAvailable() { return !inputClosed; }
+
+	Promise!PlanUsageReport requestPlanUsage()
+	{
+		if (!planUsageAvailable)
+			return reject!(PlanUsageReport, Exception)(new PlanUsageSourceClosed("Antigravity session closed before requesting plan usage"));
+		auto promise = new Promise!PlanUsageReport;
+		auto env = launch_.sandbox.env.dup;
+		if ("BROWSER" !in env)
+			env["BROWSER"] = "false";
+		auto exe = launch_.executablePath.length > 0 ? launch_.executablePath : launch_.requestedExecutable;
+
+		AgentProcess proc;
+		try
+		{
+			proc = new AgentProcess(
+				SandboxInitLaunch(launch_.wrapperPrefix, [exe, "usage", "--json"], launch_.bwrapIndex),
+				env, workDir_, noStdin: true, mode: FramingMode.raw,
+				logName: format("agy-usage-%d", tid_));
+		}
+		catch (Exception e)
+		{
+			promise.reject(new Exception("failed to spawn agy usage: " ~ e.msg));
+			return promise;
+		}
+
+		string stdoutText;
+		string stderrText;
+		proc.onStdoutLine = (string chunk) { stdoutText ~= chunk; };
+		proc.onStderrLine = (string line) { stderrText ~= line ~ "\n"; };
+		proc.onExit = (int status) {
+			if (status != 0)
+			{
+				auto msg = format("agy usage exited with status %d", status);
+				auto details = stderrText.strip();
+				if (details.length > 0)
+					msg ~= ": " ~ details;
+				promise.reject(new Exception(msg));
+				return;
+			}
+			try
+				promise.fulfill(parseAgyUsageReport(stdoutText.strip()));
+			catch (Exception e)
+				promise.reject(e);
+		};
+		return promise;
+	}
 	@property bool alive() { return !exited_ && !server_.dead; }
 	@property bool toolCallsSurviveStdinClose() { return false; }
 	@property bool inputClosed() { return endingRequested_ || exited_ || server_.inputClosed; }
@@ -1561,4 +1615,178 @@ unittest
 		"GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"])
 		sandbox.env[key] = "fixture";
 	assert(agent.unavailableReason(sandbox) is null);
+}
+
+@JSONPartial private struct AgyUsageBucket
+{
+	string id;
+	string window;
+	double remaining_fraction;
+	string reset_time;
+}
+
+@JSONPartial private struct AgyUsageGroup
+{
+	string name;
+	AgyUsageBucket[] buckets;
+}
+
+@JSONPartial private struct AgyUsageData
+{
+	AgyUsageGroup[] groups;
+}
+
+@JSONPartial private struct AgyUsageCommand
+{
+	string name;
+	AgyUsageData data;
+}
+
+@JSONPartial private struct AgyUsageEnvelope
+{
+	AgyUsageCommand command;
+}
+
+/// Parse a successful `agy usage --json` response. A signed-out CLI exits
+/// unsuccessfully, so the subprocess handler rejects before parsing.
+PlanUsageReport parseAgyUsageReport(string json)
+{
+	import core.time : hours, days;
+	import std.datetime : SysTime;
+
+	auto env = jsonParse!AgyUsageEnvelope(json);
+	enforce(env.command.name == "usage", "Unexpected agy usage response");
+	enforce(env.command.data.groups.length > 0, "Antigravity usage response has no quota families");
+
+	PlanUsageReport report;
+	bool[string] seen;
+	foreach (ref group; env.command.data.groups)
+	{
+		enforce(group.name.length > 0 && group.buckets.length > 0,
+			"Antigravity quota family omitted its name or buckets");
+		foreach (ref bucket; group.buckets)
+		{
+			enforce(bucket.id.length > 0 && bucket.reset_time.length > 0,
+				"Antigravity quota bucket omitted its ID or reset time");
+			enforce(bucket.id !in seen, "Duplicate Antigravity quota bucket: " ~ bucket.id);
+			seen[bucket.id] = true;
+			enforce(bucket.window == "5h" || bucket.window == "weekly",
+				"Unknown Antigravity quota window: " ~ bucket.window);
+			enforce(bucket.remaining_fraction >= 0.0 && bucket.remaining_fraction <= 1.0,
+				"Antigravity quota remaining fraction is out of range: " ~ bucket.id);
+
+			const weekly = bucket.window == "weekly";
+			auto row = PlanUsageRow(id: "model:" ~ bucket.id,
+				label: group.name ~ (weekly ? " (Week)" : " (5h)"),
+				measure: PlanUsageMeasure(PlanUsageMeasureKind.percent,
+					Nullable!double((1.0 - bucket.remaining_fraction) * 100.0)),
+				period: Nullable!Duration(weekly ? 7.days : 5.hours));
+			if (bucket.reset_time != "1970-01-01T00:00:00Z")
+				row.resetsAt = SysTime.fromISOExtString(bucket.reset_time).toUnixTime!long;
+			report.rows ~= row;
+		}
+	}
+	report.complete = true;
+	return report;
+}
+
+@("Antigravity quota buckets are usage rows labeled by family")
+unittest
+{
+	import core.time : Duration, days, hours;
+	import std.array : replace;
+	import std.exception : assertThrown;
+	import std.math : isClose;
+	import std.datetime : SysTime;
+	import std.algorithm : map;
+	import std.array : array;
+
+	enum sample = `{
+		"command": {
+			"name": "usage",
+			"data": {
+				"groups": [
+					{
+						"name": "Gemini Models",
+						"buckets": [
+							{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.90, "reset_time": "2026-12-09T21:07:34Z"},
+							{"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.95, "reset_time": "2026-12-04T00:53:19Z"}
+						]
+					},
+					{
+						"name": "Claude and GPT models",
+						"buckets": [
+							{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+							{"id": "3p-5h", "window": "5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}
+						]
+					}
+				]
+			}
+		}
+	}`;
+
+	auto report = parseAgyUsageReport(sample);
+	assert(report.complete && report.rows.length == 4);
+	assert(report.rows.map!(row => row.id).array ==
+		["model:gemini-weekly", "model:gemini-5h", "model:3p-weekly", "model:3p-5h"]);
+	assert(report.rows.map!(row => row.period.get).array == [7.days, 5.hours, 7.days, 5.hours]);
+	foreach (ref row; report.rows)
+		assert(row.models.isNull && row.measure.kind == PlanUsageMeasureKind.percent);
+	assert(report.rows[0].label == "Gemini Models (Week)");
+	assert(report.rows[1].label == "Gemini Models (5h)");
+	assert(report.rows[2].label == "Claude and GPT models (Week)");
+	assert(report.rows[3].label == "Claude and GPT models (5h)");
+	assert(isClose(report.rows[0].measure.utilization.get, 10.0));
+	assert(isClose(report.rows[1].measure.utilization.get, 5.0));
+	assert(report.rows[0].resetsAt.get == SysTime.fromISOExtString("2026-12-09T21:07:34Z").toUnixTime!long);
+	assert(report.rows[1].resetsAt.get == SysTime.fromISOExtString("2026-12-04T00:53:19Z").toUnixTime!long);
+	foreach (ref window; report.rows[2 .. $])
+	{
+		assert(isClose(window.measure.utilization.get, 0.0));
+		assert(window.resetsAt.isNull);
+	}
+
+	assertThrown!Exception(parseAgyUsageReport(sample.replace(`"name": "usage"`, `"name": "other"`)));
+}
+
+@("Antigravity usage rejects incomplete or invalid quota reports")
+unittest
+{
+	import std.exception : collectException;
+	import std.json : JSONValue, parseJSON;
+
+	enum sample = `{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[
+		{"id":"gemini-5h","window":"5h","remaining_fraction":0.95,"reset_time":"2026-12-04T00:53:19Z"}
+	]}]}}}`;
+	assert(parseAgyUsageReport(sample).rows.length == 1);
+	JSONValue[] empty;
+
+	foreach (field; ["groups", "buckets"])
+	{
+		auto json = parseJSON(sample);
+		auto data = &json["command"]["data"];
+		auto owner = field == "groups" ? data : &(*data)["groups"][0];
+		owner.object.remove(field);
+		assert(collectException(parseAgyUsageReport(json.toString)) !is null, "missing " ~ field);
+		(*owner)[field] = JSONValue(empty);
+		assert(collectException(parseAgyUsageReport(json.toString)) !is null, "empty " ~ field);
+	}
+
+	foreach (field; ["id", "window", "remaining_fraction", "reset_time"])
+	{
+		auto json = parseJSON(sample);
+		json["command"]["data"]["groups"][0]["buckets"][0].object.remove(field);
+		assert(collectException(parseAgyUsageReport(json.toString)) !is null, "missing " ~ field);
+	}
+
+	auto json = parseJSON(sample);
+	auto bucket = &json["command"]["data"]["groups"][0]["buckets"][0];
+	(*bucket)["window"] = JSONValue("daily");
+	assert(collectException(parseAgyUsageReport(json.toString)) !is null, "unsupported window");
+	(*bucket)["window"] = JSONValue("5h");
+	foreach (fraction; [-0.01, 1.01])
+	{
+		(*bucket)["remaining_fraction"] = JSONValue(fraction);
+		assert(collectException(parseAgyUsageReport(json.toString)) !is null, json.toString);
+	}
 }
