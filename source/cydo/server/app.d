@@ -6157,10 +6157,13 @@ version (unittest) import ae.net.http.server : HttpServer;
 version (unittest) private final class ShutdownTestMcpServer : HttpServer
 {
 	int closes;
+	void delegate() onClose;
 
 	override void close()
 	{
 		closes++;
+		if (onClose)
+			onClose();
 	}
 }
 
@@ -6299,12 +6302,14 @@ unittest
 @("A Copilot SDK with a lost transport keeps MCP open until it exits")
 unittest
 {
-	import ae.sys.timing : TimerTask, setInterval, setTimeout;
-	import core.time : msecs, seconds;
+	import ae.sys.timing : TimerTask, setInterval;
+	import cydo.foundation.testing : HangGuard;
+	import core.time : msecs;
 	import std.file : mkdir, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 	import std.uuid : randomUUID;
 	import cydo.agent.sdk : SdkProcess;
+	import cydo.agent.process : FixtureProcessCleanup;
 
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
@@ -6320,29 +6325,65 @@ while ! test -f "$1"; do sleep 0.02; done
 exec 1>&-
 while ! test -f "$2"; do sleep 0.02; done
 SCRIPT", "shutdown-sdk", disconnect, release]), null, root, "shutdown-sdk");
-		sdk.onReady({ write(disconnect, ""); }, (Exception e) { assert(false, e.msg); });
-		auto watchdog = setTimeout({
-			sdk.kill();
-			assert(false, "SDK child did not exit in time");
-		}, 5.seconds);
-		watchdog.daemon = true;
-		scope (exit) if (watchdog.isWaiting) watchdog.cancel();
+		Exception readinessError;
 		bool startedShutdown;
+		bool openAtShutdown;
+		bool openBeforeRelease;
 		TimerTask poll;
+		auto process = __traits(getMember, sdk, "process");
+		auto fixture = new FixtureProcessCleanup(process, descendants: true);
+		auto controlListener = __traits(getMember, app.controlServer, "server");
+		auto acceptor = __traits(getMember, controlListener, "acceptor");
+		auto guard = HangGuard("SDK exit and MCP close after transport loss", {
+			if (poll !is null && poll.isWaiting)
+				poll.cancel();
+			controlListener.close();
+			fixture.kill();
+		});
+		scope (exit)
+		{
+			// A stalled finishShutdown may leave its daemon log timer scheduled.
+			if (app.shutdownLogTimer !is null && app.shutdownLogTimer.isWaiting)
+				app.shutdownLogTimer.cancel();
+			guard.cancel();
+		}
+		string[] completion;
+		bool childExited, mcpClosed;
+		void cancelAfterShutdown()
+		{
+			if (childExited && mcpClosed && !poll.isWaiting && !acceptor.isListening)
+				guard.cancel();
+		}
+		auto sdkExit = process.onExit;
+		process.onExit = (int status) {
+			childExited = true;
+			completion ~= "child exit";
+			sdkExit(status);
+			cancelAfterShutdown();
+		};
+		mcp.onClose = {
+			mcpClosed = true;
+			completion ~= "MCP close";
+			cancelAfterShutdown();
+		};
+		sdk.onReady({ write(disconnect, ""); }, (Exception e) { readinessError = e; });
 		poll = setInterval({
-			assert(sdk.state != SdkProcess.State.dead, "SDK exited before shutdown");
 			if (sdk.state != SdkProcess.State.retiring)
 				return;
 			poll.cancel();
 			startedShutdown = true;
 			app.shutdown();
-			assert(mcp.closes == 0);
+			openAtShutdown = mcp.closes == 0;
 			onNextTick(socketManager, {
-				assert(mcp.closes == 0);
+				openBeforeRelease = mcp.closes == 0;
 				write(release, "");
 			});
 		}, 10.msecs);
 		socketManager.loop();
+		guard.assertNotFired();
+		assert(readinessError is null, readinessError is null ? "" : readinessError.msg);
+		assert(completion == ["child exit", "MCP close"]);
+		assert(openAtShutdown && openBeforeRelease);
 		assert(startedShutdown && sdk.state == SdkProcess.State.dead && mcp.closes == 1);
 	});
 }
@@ -6350,7 +6391,7 @@ SCRIPT", "shutdown-sdk", disconnect, release]), null, root, "shutdown-sdk");
 @("Forced shutdown kills a live child before closing MCP")
 unittest
 {
-	import ae.sys.timing : setTimeout;
+	import cydo.foundation.testing : HangGuard;
 	import core.sys.posix.signal : SIGKILL;
 	import core.sys.posix.unistd : getpid;
 	import std.algorithm : filter, startsWith;
@@ -6358,7 +6399,7 @@ unittest
 	import std.array : array;
 	import std.format : format;
 	import std.logger.core : LogLevel, stdThreadLocalLog;
-	import cydo.agent.process : AgentProcess, DiagnosticTestLogger;
+	import cydo.agent.process : AgentProcess, DiagnosticTestLogger, FixtureProcessCleanup;
 
 	withShutdownTestApp((App app) {
 		auto previousLog = stdThreadLocalLog;
@@ -6370,25 +6411,57 @@ unittest
 		auto child = new AgentProcess(["sh", "-c",
 			`trap "" TERM; echo ready; exec sleep 600 </dev/null`]);
 		auto pid = child.processId.processID;
-		auto watchdog = setTimeout({
-			child.kill();
-			assert(false, "forced shutdown did not kill the child");
-		}, 5.seconds);
+		auto fixture = new FixtureProcessCleanup(child);
+		auto controlListener = __traits(getMember, app.controlServer, "server");
+		auto acceptor = __traits(getMember, controlListener, "acceptor");
+		auto guard = HangGuard("forced shutdown child exit and MCP close", {
+			controlListener.close();
+			fixture.kill();
+		});
+		scope (exit)
+		{
+			// A stalled finishShutdown may leave its daemon log timer scheduled.
+			if (app.shutdownLogTimer !is null && app.shutdownLogTimer.isWaiting)
+				app.shutdownLogTimer.cancel();
+			guard.cancel();
+		}
+		string[] completion;
+		bool childExited, mcpClosed;
+		void cancelAfterShutdown()
+		{
+			if (childExited && mcpClosed && !acceptor.isListening)
+				guard.cancel();
+		}
+		mcp.onClose = {
+			mcpClosed = true;
+			completion ~= "MCP close";
+			cancelAfterShutdown();
+		};
+		bool shutdownAtExit;
+		bool openAtShutdown, openAfterKill;
+		string[] output;
 		int[] statuses;
 		child.onStdoutLine = (string line) {
-			assert(line == "ready");
+			if (guard.fired())
+				return;
+			output ~= line;
 			app.shutdown();
-			assert(!child.exited && mcp.closes == 0 && app.shutdownLogTimer.isWaiting);
+			openAtShutdown = !child.exited && mcp.closes == 0 && app.shutdownLogTimer.isWaiting;
 			app.logWaitingForAgents();
 			app.forceKillAgents();
-			assert(mcp.closes == 0);
+			openAfterKill = mcp.closes == 0;
 		};
 		child.onExit = (int status) {
-			assert(app.shuttingDown && mcp.closes == 0);
-			if (watchdog.isWaiting) watchdog.cancel();
+			shutdownAtExit = app.shuttingDown && mcp.closes == 0;
+			childExited = true;
+			completion ~= "child exit";
 			statuses ~= status;
+			cancelAfterShutdown();
 		};
 		socketManager.loop();
+		guard.assertNotFired();
+		assert(completion == ["child exit", "MCP close"]);
+		assert(output == ["ready"] && openAtShutdown && openAfterKill && shutdownAtExit);
 		assert(statuses == [-SIGKILL] && mcp.closes == 1);
 		assert(app.shutdownLogTimer is null || !app.shutdownLogTimer.isWaiting);
 
@@ -14871,6 +14944,7 @@ version (unittest) private struct TaskTypeLoadNoticeFixture
 
 	App app;
 	string root, project, overridePath, projectNoticeId;
+	void delegate() onNoticeCleared;
 
 	void setup(string fixtureRoot)
 	{
@@ -14900,8 +14974,13 @@ version (unittest) private struct TaskTypeLoadNoticeFixture
 		AgentConfig claudeConfig;
 		claudeConfig.driver = typeof(claudeConfig.driver)(AgentDriver.claude, true);
 		app.config.agents["claude"] = claudeConfig;
+		auto fixture = &this;
 		app.configWatcher = new ConfigWatcher(app.configDir, ConfigWatcherHost(
-			onProjectConfigChanged: &app.onProjectConfigChanged,
+			onProjectConfigChanged: (string path) {
+				fixture.app.onProjectConfigChanged(path);
+				if (fixture.onNoticeCleared && fixture.projectNoticeId !in fixture.app.activeNotices)
+					fixture.onNoticeCleared();
+			},
 		));
 		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => name == "claude",
 			&app.reportProjectTaskTypeLoad, &app.configWatcher.ensureProjectWatch);
@@ -14912,11 +14991,30 @@ version (unittest) private struct TaskTypeLoadNoticeFixture
 
 	void repairThroughWatcher()
 	{
-		import ae.sys.timing : setTimeout;
+		import cydo.foundation.testing : HangGuard;
 
+		auto watcher = app.configWatcher;
+		auto kernel = __traits(getMember, watcher, "kernel_");
+		auto connection = __traits(getMember, kernel, "conn");
+		auto guard = HangGuard("project reload and task-type notice clearance", {
+			auto flush = __traits(getMember, watcher, "flush_");
+			if (flush !is null && flush.isWaiting)
+				flush.cancel();
+			kernel.close();
+		});
+		scope (exit) {
+			onNoticeCleared = null;
+			guard.cancel();
+		}
+		onNoticeCleared = {
+			watcher.stop();
+			auto flush = __traits(getMember, watcher, "flush_");
+			if (connection.state == ConnectionState.disconnected && (flush is null || !flush.isWaiting))
+				guard.cancel();
+		};
 		write(overridePath, "task_types: {}\n");
-		setTimeout(&app.configWatcher.stop, 1.seconds);
 		socketManager.loop();
+		guard.assertNotFired();
 		assert(projectNoticeId !in app.activeNotices, "Repair should clear the notice via the watcher");
 	}
 

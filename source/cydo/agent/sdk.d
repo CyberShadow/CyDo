@@ -6,7 +6,7 @@ import std.exception : enforce;
 import std.typecons : Nullable;
 
 import ae.net.asockets : DisconnectType, socketManager;
-version (unittest) import ae.net.asockets : IConnection;
+version (unittest) import ae.net.asockets : IConnection, onNextTick;
 import ae.net.jsonrpc.binding : JsonRpcDispatcher, jsonRpcDispatcher,
 	RPCFlatten, RPCName, RPCNamedParams;
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
@@ -548,13 +548,15 @@ version (unittest) private final class TestSdkExitHandler : SdkSessionHandler
 {
 	string[] startupErrors;
 	int[] exits;
+	void delegate() onEnding;
+	bool unexpectedCallback;
 
-	void handleEvent(SdkEvent) { assert(false); }
+	void handleEvent(SdkEvent) { unexpectedCallback = true; }
 	@property bool inputClosed() { return false; }
-	Promise!SdkPermissionResult handlePermissionRequest(SdkPermissionRequest) { assert(false); }
-	Nullable!SdkPermissionResult permissionEventDecision() { assert(false); }
-	Promise!SdkToolCallResult handleToolCall(SdkToolCallRequest) { assert(false); }
-	void handleStderr(string line) { assert(false, line); }
+	Promise!SdkPermissionResult handlePermissionRequest(SdkPermissionRequest) { unexpectedCallback = true; return resolve(SdkPermissionResult.denied); }
+	Nullable!SdkPermissionResult permissionEventDecision() { unexpectedCallback = true; return typeof(return).init; }
+	Promise!SdkToolCallResult handleToolCall(SdkToolCallRequest) { unexpectedCallback = true; return resolve(SdkToolCallResult.init); }
+	void handleStderr(string line) { unexpectedCallback = true; }
 	void handleServerExit(int status, Exception startupError)
 	{
 		if (startupError is null)
@@ -562,21 +564,23 @@ version (unittest) private final class TestSdkExitHandler : SdkSessionHandler
 		else
 			startupErrors ~= startupError.msg;
 	}
-	void beginEnding(EndingCause cause, string reason) {}
+	void beginEnding(EndingCause cause, string reason)
+	{
+		onEnding();
+	}
 	void notifyReaped() {}
 }
 
 unittest
 {
-	import cydo.agent.process : DiagnosticTestLogger, rpcChildSurvivalProbe;
+	import cydo.agent.process : DiagnosticTestLogger, FixtureProcessCleanup, rpcChildSurvivalProbe;
 	import std.algorithm : filter;
 	import std.array : array;
 	import std.format : format;
 	import std.logger.core : LogLevel, stdThreadLocalLog;
-	import std.conv : to;
-	import std.file : exists, remove, tempDir;
+	import cydo.foundation.testing : HangGuard;
+	import std.file : exists, write;
 	import std.path : buildPath;
-	import std.process : thisProcessID;
 	import std.string : startsWith;
 
 	foreach (unsupportedVersion; [false, true])
@@ -587,19 +591,32 @@ unittest
 		stdThreadLocalLog = log;
 		auto scratch = TestDir("sdk");
 		auto marker = buildPath(scratch.path, "marker");
+		auto release = buildPath(scratch.path, "release");
 		auto action = unsupportedVersion ? q"SH
 			payload='{"jsonrpc":"2.0","id":1,"result":{"message":"health check","timestamp":0,"protocolVersion":1}}'
 			printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
 SH" : "exec 1>&-\n";
 		auto server = new SdkProcess(SandboxInitLaunch(null, ["sh", "-c", "trap 'exit 42' TERM\nread -r header\n"
-			~ action ~ rpcChildSurvivalProbe, "test", marker]), null, null, "test-sdk");
+			~ action ~ rpcChildSurvivalProbe, "test", marker, release]), null, null, "test-sdk");
+		auto fixture = new FixtureProcessCleanup(server.process, descendants: true);
+		auto guard = HangGuard("SDK startup retirement and child exit", &fixture.kill);
+		scope (exit) guard.cancel();
 		auto route = new TestSdkExitHandler;
+		route.onEnding = {
+			onNextTick(socketManager, {
+				if (!guard.fired())
+					write(release, "");
+			});
+		};
 		server.registerSession("starting", route);
 		string[] errors;
-		server.onReady({ assert(false, "startup reached readiness"); },
-			(Exception e) { errors ~= e.msg; });
+		bool ready;
+		server.onReady({ ready = true; },
+			(Exception e) { guard.cancel(); errors ~= e.msg; });
 		socketManager.loop();
 
+		guard.assertNotFired();
+		assert(!ready && !route.unexpectedCallback);
 		assert(route.exits.length == 0);
 		assert(errors.length == 1 && route.startupErrors == errors);
 		auto warnings = log.messages.filter!(msg => msg.startsWith("Copilot SDK startup failed")).array;

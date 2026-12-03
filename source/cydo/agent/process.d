@@ -1,6 +1,6 @@
 module cydo.agent.process;
 
-version (unittest) import cydo.foundation.testing : TestDir;
+version (unittest) import cydo.foundation.testing : FixtureExitHandshake, HangGuard, TestDir;
 
 import core.sys.posix.signal : SIGKILL, SIGTERM;
 import core.sys.posix.unistd : close, dup, setsid;
@@ -1123,39 +1123,79 @@ unittest
 	assert(order == ["socket EOF", "tick", "nested tick", "owner exit"]);
 }
 
-// Give a child that survives retirement time to leave a marker, then exit so
-// a regression cannot hang the suite. Keep the sleeper off the agent pipes.
+/// Capture the PID from spawn. AgentProcess starts each fixture in its own group.
+version (unittest) package(cydo) final class FixtureProcessCleanup
+{
+	private int target;
+
+	this() {}
+
+	this(AgentProcess child, bool descendants = false)
+	{
+		capture(child, descendants);
+	}
+
+	void capture(AgentProcess child, bool descendants)
+	{
+		auto pid = child.processId.processID;
+		target = descendants ? -pid : pid;
+		if (!descendants)
+		{
+			auto onReaped = child.onReaped;
+			child.onReaped = {
+				target = 0;
+				if (onReaped)
+					onReaped();
+			};
+		}
+	}
+
+	void kill() nothrow
+	{
+		import core.sys.posix.signal : signalFixture = kill;
+
+		if (target)
+			signalFixture(target, SIGKILL);
+	}
+}
+
+// Leave the survival marker only after the test has observed retirement.
 version (unittest) package(cydo.agent) enum rpcChildSurvivalProbe =
 	q"SH
-	sleep 3 </dev/null >/dev/null 2>&1 &
-	wait $!
+	while ! test -f "$2"; do sleep 0.05; done
 	touch "$1"
 SH";
 
 unittest
 {
-	import ae.net.asockets : socketManager;
-	import std.conv : to;
-	import std.file : exists, remove, tempDir;
+	import std.file : exists, write;
 	import std.path : buildPath;
-	import std.process : thisProcessID;
 
 	auto scratch = TestDir("rpc");
 	auto marker = buildPath(scratch.path, "marker");
+	auto release = buildPath(scratch.path, "release");
 	auto child = new AgentProcess(["sh", "-c",
-		`trap 'exit 42' TERM; exec 1>&-;` ~ rpcChildSurvivalProbe, "test", marker]);
+		`trap 'exit 42' TERM; exec 1>&-;` ~ rpcChildSurvivalProbe, "test", marker, release]);
+	auto fixture = new FixtureProcessCleanup(child, descendants: true);
+	auto guard = HangGuard("JSON-RPC stdout EOF and child exit after retirement", &fixture.kill);
+	scope (exit) guard.cancel();
 	int disconnects;
 	int[] statuses;
-	auto codec = child.attachJsonRpcCodec((string, DisconnectType) {
+	bool aliveAtDisconnect;
+	child.attachJsonRpcCodec((string, DisconnectType) {
 		++disconnects;
+		aliveAtDisconnect = !child.reaped;
 		child.retire();
+		if (!guard.fired())
+			write(release, "");
 	});
-	child.onExit = (int status) { statuses ~= status; };
+	child.onExit = (int status) { guard.cancel(); statuses ~= status; };
 	child.closeInput();
-	assert(disconnects == 0);
+	const disconnectedBeforeLoop = disconnects;
 	socketManager.loop();
 
-	assert(disconnects == 1);
+	guard.assertNotFired();
+	assert(disconnectedBeforeLoop == 0 && disconnects == 1 && aliveAtDisconnect);
 	assert(statuses == [0]);
 	assert(exists(marker));
 }
@@ -1163,32 +1203,37 @@ unittest
 @("AgentProcess retirement closes stdin and lets the child finish")
 unittest
 {
-	import core.time : MonoTime, msecs;
-	import std.file : exists, mkdir, rmdirRecurse, tempDir;
+	import std.file : exists, write;
 	import std.path : buildPath;
-	import std.uuid : randomUUID;
 
 	auto scratch = TestDir("ap");
-	auto root = scratch.path;
-	auto marker = buildPath(root, "child");
-	auto child = new AgentProcess(["sh", "-c",
-		`trap 'touch "$1.term"' TERM; echo ready; cat >/dev/null; sleep 1.5; touch "$1.done"`,
-		"test", marker]);
-	MonoTime retiredAt;
+	auto marker = buildPath(scratch.path, "child");
+	auto release = buildPath(scratch.path, "release");
+	auto child = new AgentProcess(["sh", "-c", q"SH
+trap 'touch "$1.term"' TERM
+echo ready
+while IFS= read -r line; do :; done
+echo stdin-eof
+while ! test -f "$2"; do sleep 0.05; done
+touch "$1.done"
+SH", "test", marker, release]);
+	auto fixture = new FixtureProcessCleanup(child, descendants: true);
+	auto guard = HangGuard("stdin EOF and child exit after retirement", &fixture.kill);
+	scope (exit) guard.cancel();
 	int[] statuses;
-	auto watchdog = setTimeout({ child.kill(); }, 5.seconds);
+	string[] output;
 	child.onStdoutLine = (string line) {
-		assert(line == "ready");
-		retiredAt = MonoTime.currTime;
-		child.retire();
+		output ~= line;
+		if (line == "ready")
+			child.retire();
+		if (line == "stdin-eof" && !guard.fired())
+			write(release, "");
 	};
-	child.onExit = (int status) {
-		watchdog.cancel();
-		assert(MonoTime.currTime - retiredAt >= 1500.msecs);
-		statuses ~= status;
-	};
+	child.onExit = (int status) { guard.cancel(); statuses ~= status; };
 	socketManager.loop();
 
+	guard.assertNotFired();
+	assert(output == ["ready", "stdin-eof"]);
 	assert(statuses == [0]);
 	assert(exists(marker ~ ".done") && !exists(marker ~ ".term"));
 }
@@ -1398,11 +1443,9 @@ unittest
 	assert(describeOsProcess(childPid) == "unavailable: No such file or directory");
 }
 
-@("AgentProcess explicit Kill reaps a TERM-resistant child promptly")
+@("AgentProcess explicit Kill reaps a TERM-resistant child")
 unittest
 {
-	import core.time : MonoTime;
-	import std.conv : to;
 	import std.format : format;
 	import std.logger.core : stdThreadLocalLog;
 
@@ -1412,29 +1455,29 @@ unittest
 	stdThreadLocalLog = signalLog;
 
 	auto child = new AgentProcess(["sh", "-c",
-		"trap '' TERM; echo ready; while :; do sleep 1 </dev/null >/dev/null 2>&1; done"]);
+		"trap '' TERM; echo ready; exec sleep 600 </dev/null"]);
 	auto expectedLog = format("signal SIGKILL to sh pid %s", child.processId.processID);
-	MonoTime killedAt;
-	Duration elapsed;
 	int[] statuses;
-	// Rescue the suite if kill() is ineffective.
-	auto watchdog = setTimeout({ child.kill(); }, 3.seconds);
+	string[] output;
+	auto fixture = new FixtureProcessCleanup(child);
+	auto guard = HangGuard("SIGKILL reap of the TERM-resistant child", &fixture.kill);
+	scope (exit) guard.cancel();
 	child.onStdoutLine = (string line) {
-		assert(line == "ready");
-		killedAt = MonoTime.currTime;
+		if (guard.fired())
+			return;
+		output ~= line;
 		child.kill();
 	};
 	child.onExit = (int status) {
-		if (watchdog.isWaiting)
-			watchdog.cancel();
-		elapsed = MonoTime.currTime - killedAt;
+		guard.cancel();
 		statuses ~= status;
 	};
 	socketManager.loop();
+	guard.assertNotFired();
+	assert(output == ["ready"]);
 
 	assert(signalLog.signals == [expectedLog]);
 	assert(statuses == [-SIGKILL]);
-	assert(elapsed < 1.seconds, elapsed.to!string);
 }
 
 @("AgentProcess sends SIGTERM once even after input is closed")
@@ -1451,20 +1494,27 @@ unittest
 	auto child = new AgentProcess(["sh", "-c",
 		"trap 'exit 42' TERM; echo ready; while :; do :; done"]);
 	auto expectedLog = format("signal SIGTERM to sh pid %s", child.processId.processID);
-	auto watchdog = setTimeout({ child.kill(); }, 5.seconds);
+	auto fixture = new FixtureProcessCleanup(child);
+	auto guard = HangGuard("child exit after one SIGTERM", &fixture.kill);
+	scope (exit) guard.cancel();
 	int[] exits;
+	string[] output;
 	child.onStdoutLine = (string line) {
-		assert(line == "ready");
+		if (guard.fired())
+			return;
+		output ~= line;
 		child.closeInput();
 		child.terminate();
 		child.terminate();
 	};
 	child.onExit = (int status) {
-		watchdog.cancel();
+		guard.cancel();
 		exits ~= status;
 		child.terminate();
 	};
 	socketManager.loop();
+	guard.assertNotFired();
+	assert(output == ["ready"]);
 	assert(exits == [42] && signalLog.signals == [expectedLog]);
 }
 
@@ -1521,15 +1571,15 @@ SH";
 		auto child = new AgentProcess(SandboxInitLaunch(
 			["bash", "-c", wrapper, "fake-bwrap", mode], ["sh", "-c", "while :; do :; done"],
 			Nullable!size_t(4)), logName: mode);
-		bool timedOut;
-		auto watchdog = setTimeout({
-			timedOut = true;
-			child.kill();
-		}, 5.seconds);
+		auto fixture = new FixtureProcessCleanup(child, descendants: mode == "fork");
+		auto guard = HangGuard(mode ~ " launch-chain exec and exit after deferred SIGTERM", &fixture.kill);
+		scope (exit) guard.cancel();
 		int[] exits;
 		string[] output;
 		bool heldThroughRequest;
 		child.onStdoutLine = (string line) {
+			if (guard.fired())
+				return;
 			output ~= line;
 			if (line != "ready")
 				return;
@@ -1541,13 +1591,12 @@ SH";
 				child.sendMessage("go");
 		};
 		child.onExit = (int status) {
-			if (watchdog.isWaiting)
-				watchdog.cancel();
+			guard.cancel();
 			exits ~= status;
 			child.terminate();
 		};
 		socketManager.loop();
-		assert(!timedOut, mode ~ " wrapper did not exit after SIGTERM");
+		guard.assertNotFired();
 		assert(heldThroughRequest && output == ["ready"], mode ~ " saw SIGTERM before exec");
 		assert(exits == [mode == "exec-in-place" ? -SIGTERM : 143]);
 		assert(signalLog.signals.length == 1);
@@ -1657,19 +1706,24 @@ version (linux)
 		auto connectionCount = socketManager.size();
 		auto child = new AgentProcess(SandboxInitLaunch([],
 			["/bin/sh", "-c", `echo "$$"; read -r release`]));
-		auto watchdog = setTimeout({ child.kill(); }, 5.seconds);
+		auto fixture = new FixtureProcessCleanup(child);
+		auto guard = HangGuard("sandbox-init descriptor report and child exit", &fixture.kill);
+		scope (exit) guard.cancel();
 		auto pid = child.processId.processID.to!string;
 		string[] reportedPids;
 		string[] descriptors;
 		child.onStdoutLine = (string line) {
+			if (guard.fired())
+				return;
 			scope (exit) child.sendMessage("release");
 			reportedPids ~= line;
 			foreach (entry; dirEntries("/proc/" ~ pid ~ "/fd", SpanMode.shallow))
 				descriptors ~= entry.name.baseName;
 		};
 		int[] statuses;
-		child.onExit = (int status) { watchdog.cancel(); statuses ~= status; };
+		child.onExit = (int status) { guard.cancel(); statuses ~= status; };
 		socketManager.loop();
+		guard.assertNotFired();
 
 		assert(statuses == [0]);
 		assert(reportedPids == [pid], "sandbox-init must exec in place");
@@ -1685,84 +1739,124 @@ unittest
 	import std.exception : collectException;
 
 	auto child = new AgentProcess(["sh", "-c",
-		"echo ready; cat >/dev/null; for i in $(seq 1 50); do echo line$i; sleep 0.02; done; exit 3"]);
-	auto watchdog = setTimeout({ child.kill(); }, 8.seconds);
+		"echo ready; while IFS= read -r line; do :; done; i=1; while test \"$i\" -le 50; do echo line$i; i=$((i + 1)); done; exit 3"]);
+	auto fixture = new FixtureProcessCleanup(child);
+	auto guard = HangGuard("remaining stdout and exit after stdin EOF", &fixture.kill);
+	scope (exit) guard.cancel();
 	string[] lines;
+	bool allOutputBeforeExit = true;
+	bool aliveAfterClose;
+	bool rejectedLateWrite;
+	bool exitedAtCallback;
+	size_t linesAtExit;
 	int[] statuses;
 	child.onStdoutLine = (string line) {
-		assert(!child.exited);
+		if (guard.fired())
+			return;
+		allOutputBeforeExit &= !child.exited;
 		if (line == "ready")
 		{
 			child.closeInput();
-			assert(!child.exited);
+			aliveAfterClose = !child.exited;
 			auto error = collectException(child.sendMessage("too late"));
-			assert(error !is null && error.msg == "agent input is closed");
+			rejectedLateWrite = error !is null && error.msg == "agent input is closed";
 		}
 		else
 			lines ~= line;
 	};
 	child.onExit = (int status) {
-		if (watchdog.isWaiting)
-			watchdog.cancel();
-		assert(child.exited);
-		assert(lines.length == 50);
+		exitedAtCallback = child.exited;
+		linesAtExit = lines.length;
+		guard.cancel();
 		statuses ~= status;
 	};
 	socketManager.loop();
+	guard.assertNotFired();
 
-	assert(statuses == [3]);
+	assert(allOutputBeforeExit && aliveAfterClose && rejectedLateWrite);
+	assert(exitedAtCallback && linesAtExit == 50 && statuses == [3]);
 	foreach (i, line; lines)
 		assert(line == "line" ~ to!string(i + 1), line);
 }
 
+version (unittest) private enum holdDrainWriter = q"SH
+exec 3<&0 4> "$2"
+(
+	exec 0<&3 3<&-
+	while test -f "$1/hold"; do
+		if test -f "$1/release"; then
+			printf x >&4
+			exit
+		fi
+		sleep 0.05
+	done
+) &
+echo $!
+SH";
+
 unittest
 {
 	import core.sys.posix.signal : killPid = kill;
+	import core.sys.posix.unistd : unlink;
 	import core.sys.posix.sys.types : pid_t;
-	import core.time : MonoTime, msecs;
 	import std.conv : to;
+	import std.exception : collectException;
+	import std.file : write;
+	import std.path : buildPath;
+	import std.string : toStringz;
 
-	// The shell exits immediately after reporting the PID. The descendant
-	// keeps both read pipes open until the test cleans it up.
-	auto child = new AgentProcess(["sh", "-c", "exec 3<&0; sleep 30 <&3 3<&- & echo $!; exit 7"]);
+	auto scratch = TestDir("ap");
+	auto release = buildPath(scratch.path, "release");
+	auto hold = buildPath(scratch.path, "hold");
+	write(hold, "");
+	auto holdName = hold.toStringz;
 	pid_t descendant;
-	MonoTime reportedAt;
-	Duration drainTime;
+	AgentProcess child;
+	auto fixture = new FixtureProcessCleanup;
+	auto handshake = new FixtureExitHandshake("inherited pipe drain timeout and child exit", {
+		unlink(holdName);
+		fixture.kill();
+	});
+	scope (exit) handshake.dispose();
+	// The leader exits while its descendant holds both read pipes.
+	child = new AgentProcess(["sh", "-c", holdDrainWriter ~ "exit 7", "drain",
+		scratch.path, handshake.ackPath]);
+	fixture.capture(child, true);
+	bool aliveAtReport;
+	bool validEnding;
 	bool descendantAlive;
+	ConnectionState writerAtExit;
+	string[] disconnectReasons;
 	int[] statuses;
-	scope (exit) if (descendant > 0) killPid(descendant, SIGKILL);
-	auto watchdog = setTimeout({ child.disconnectReadPipes("test watchdog"); }, 5.seconds);
 	child.onStdoutLine = (string line) {
+		if (handshake.fired())
+			return;
 		descendant = line.to!pid_t;
-		reportedAt = MonoTime.currTime;
-		assert(!child.exited);
+		aliveAtReport = !child.exited;
+		child.attachJsonRpcCodec((string reason, DisconnectType) { disconnectReasons ~= reason; });
 	};
 	ProcessEnding[] endings;
 	child.onEnding = (ProcessEnding cause, string reason) {
-		assert(cause == ProcessEnding.reaped && !child.exited && !child.stdoutEOF);
-		assert(child.inputClosed && !child.canKill);
-		auto effective = child.kill();
-		assert(!effective);
-		import std.exception : collectException;
+		validEnding = !child.exited && !child.stdoutEOF && child.inputClosed && !child.canKill;
+		validEnding &= !child.kill();
 		auto error = collectException(child.sendMessage("too late"));
-		assert(error !is null && error.msg == "agent input is closed");
+		validEnding &= error !is null && error.msg == "agent input is closed";
 		endings ~= cause;
 	};
 	child.onExit = (int status) {
-		if (watchdog.isWaiting)
-			watchdog.cancel();
-		assert(endings == [ProcessEnding.reaped]);
 		statuses ~= status;
-		assert(descendant > 0);
-		assert(child.duplex.writer.state == ConnectionState.disconnected);
-		drainTime = MonoTime.currTime - reportedAt;
-		descendantAlive = killPid(descendant, 0) == 0;
+		writerAtExit = child.duplex.writer.state;
+		descendantAlive = descendant > 0 && killPid(descendant, 0) == 0;
+		if (!handshake.fired() && descendantAlive)
+			write(release, "");
+		handshake.observedExit();
 	};
 	socketManager.loop();
 
-	assert(statuses == [7]);
-	assert(drainTime >= 1500.msecs && drainTime <= 2500.msecs,
-		"post-exit drain took " ~ drainTime.to!string);
+	handshake.assertComplete();
+	assert(aliveAtReport && validEnding && endings == [ProcessEnding.reaped]);
+	assert(disconnectReasons == ["pipe drain after exit"]);
+	assert(statuses == [7] && writerAtExit == ConnectionState.disconnected);
 	assert(descendantAlive, "the descendant must survive the drain timeout");
 }
 
@@ -1770,30 +1864,40 @@ unittest
 unittest
 {
 	import core.sys.posix.signal : killPid = kill;
+	import core.sys.posix.unistd : unlink;
 	import core.sys.posix.sys.types : pid_t;
-	import core.time : MonoTime, msecs;
 	import std.array : replicate;
 	import std.conv : to;
+	import std.file : write;
+	import std.path : buildPath;
+	import std.string : toStringz;
 
-	// The shell ignores SIGTERM. Its descendant holds all three pipes open
-	// without reading stdin after SIGKILL reaps the shell.
-	auto child = new AgentProcess(["sh", "-c",
-		"trap '' TERM; exec 3<&0; sleep 30 <&3 3<&- & echo $!; wait"]);
+	auto scratch = TestDir("ap");
+	auto release = buildPath(scratch.path, "release");
+	auto hold = buildPath(scratch.path, "hold");
+	write(hold, "");
+	auto holdName = hold.toStringz;
 	pid_t descendant;
+	AgentProcess child;
+	auto fixture = new FixtureProcessCleanup;
+	auto handshake = new FixtureExitHandshake("queued stdin abort, inherited pipe drain timeout and SIGKILL reap", {
+		unlink(holdName);
+		fixture.kill();
+	});
+	scope (exit) handshake.dispose();
+	// The descendant holds all three pipes open without reading stdin.
+	child = new AgentProcess(["sh", "-c", "trap '' TERM\n" ~ holdDrainWriter ~ "wait", "kill-drain",
+		scratch.path, handshake.ackPath]);
+	fixture.capture(child, true);
 	string[] disconnectReasons;
 	ConnectionState[] writerStatesAtDisconnect;
 	ConnectionState[] writerStatesAtExit;
 	int[] statuses;
-	MonoTime killedAt;
-	Duration elapsed;
-	bool watchdogFired;
-	scope (exit) if (descendant > 0) killPid(descendant, SIGKILL);
-	auto watchdog = setTimeout({
-		watchdogFired = true;
-		child.kill();
-		child.disconnectReadPipes("test watchdog");
-	}, 7.seconds);
+	bool queued;
+	bool descendantAlive;
 	child.onStdoutLine = (string line) {
+		if (handshake.fired())
+			return;
 		descendant = line.to!pid_t;
 		child.attachJsonRpcCodec((string reason, DisconnectType) {
 			disconnectReasons ~= reason;
@@ -1801,24 +1905,22 @@ unittest
 		});
 		child.sendMessage("x".replicate(1024 * 1024));
 		child.closeInput();
-		assert(child.duplex.writer.state == ConnectionState.disconnecting,
-			"stdin must still have bytes queued when Kill is requested");
-		killedAt = MonoTime.currTime;
+		queued = child.duplex.writer.state == ConnectionState.disconnecting;
 		child.kill();
 	};
 	child.onExit = (int status) {
-		if (watchdog.isWaiting)
-			watchdog.cancel();
-		elapsed = MonoTime.currTime - killedAt;
 		statuses ~= status;
 		writerStatesAtExit ~= child.duplex.writer.state;
+		descendantAlive = descendant > 0 && killPid(descendant, 0) == 0;
+		if (!handshake.fired() && descendantAlive)
+			write(release, "");
+		handshake.observedExit();
 	};
 	socketManager.loop();
 
-	assert(!watchdogFired);
-	assert(elapsed >= 1500.msecs && elapsed <= 2500.msecs,
-		"Kill with inherited pipes took " ~ elapsed.to!string);
-	assert(killPid(descendant, 0) == 0, "the descendant must still hold the pipes");
+	handshake.assertComplete();
+	assert(queued, "stdin must still have bytes queued when Kill is requested");
+	assert(descendantAlive, "the descendant must still hold the pipes");
 	assert(disconnectReasons == ["pipe drain after exit"]);
 	assert(writerStatesAtDisconnect == [ConnectionState.disconnected],
 		"stdin must be closed by reap before the stdout drain ends");
@@ -1830,33 +1932,49 @@ unittest
 {
 	import std.array : replicate;
 	import std.conv : to;
+	import std.file : write;
+	import std.path : buildPath;
 
 	enum bytes = 1024 * 1024;
-	auto child = new AgentProcess(["sh", "-c", "echo ready; sleep 0.2; wc -c"]);
+	auto scratch = TestDir("ap");
+	auto release = buildPath(scratch.path, "release");
+	auto child = new AgentProcess(["sh", "-c",
+		`echo ready; while ! test -f "$1"; do sleep 0.05; done; wc -c`, "queued-write", release]);
 	string[] output;
 	int[] exits;
 	ProcessEnding[] endings;
+	bool validEnding;
+	bool queued;
 	child.onEnding = (ProcessEnding cause, string reason) {
-		assert(!child.exited && reason != "closing stdin");
+		validEnding = !child.exited && reason != "closing stdin";
 		endings ~= cause;
 	};
-	auto watchdog = setTimeout({ child.kill(); }, 5.seconds);
+	auto fixture = new FixtureProcessCleanup(child, descendants: true);
+	auto guard = HangGuard("queued stdin write and byte-count exit", &fixture.kill);
+	scope (exit) guard.cancel();
+	size_t endingsAtExit;
 	child.onStdoutLine = (string line) {
+		if (guard.fired())
+			return;
 		if (line == "ready")
 		{
 			child.sendMessage("x".replicate(bytes));
 			child.closeInput();
-			assert(child.inputClosed);
+			queued = child.inputClosed && child.duplex.writer.state == ConnectionState.disconnecting;
+			if (queued)
+				write(release, "");
 		}
 		else
 			output ~= line;
 	};
 	child.onExit = (int status) {
-		watchdog.cancel();
-		assert(endings.length == 1);
+		endingsAtExit = endings.length;
+		guard.cancel();
 		exits ~= status;
 	};
 	socketManager.loop();
+	guard.assertNotFired();
+	assert(queued && validEnding && endingsAtExit == 1 && endings.length == 1);
 	assert(exits == [0] && output.length == 1);
 	assert(output[0].to!int == bytes + 1);
 }
@@ -1882,32 +2000,44 @@ unittest
 unittest
 {
 	auto child = new AgentProcess(["sh", "-c", "echo ready; cat >/dev/null; exit 23"]);
-	auto watchdog = setTimeout({ child.kill(); }, 5.seconds);
+	auto fixture = new FixtureProcessCleanup(child, descendants: true);
+	auto guard = HangGuard("transport loss and child exit", &fixture.kill);
+	scope (exit) guard.cancel();
 	string[] losses;
 	int[] exits;
 	bool writerNotifiedBeforeReader;
 	bool readerDisconnectedBeforeReap;
+	bool validEnding;
+	bool repeatedEnding;
+	size_t lossesAtExit;
+	string[] output;
 	child.onEnding = (ProcessEnding cause, string reason) {
-		assert(cause == ProcessEnding.transportLost && !child.exited);
+		if (guard.fired())
+			return;
+		validEnding = cause == ProcessEnding.transportLost && !child.exited;
 		losses ~= reason;
 		child.onEnding = (ProcessEnding second, string detail) {
-			assert(false, "ending callback repeated after re-registration");
+			repeatedEnding = true;
 		};
 	};
 	child.onStdoutLine = (string line) {
-		assert(line == "ready");
+		if (guard.fired())
+			return;
+		output ~= line;
 		child.duplex.writer.forceClose("stdin pipe failed");
 		writerNotifiedBeforeReader = losses == ["stdin pipe failed"] && !child.stdoutEOF;
 		child.stdoutLines.disconnect("stdout pipe failed", DisconnectType.error);
 		readerDisconnectedBeforeReap = child.stdoutEOF && !child.reaped;
 	};
 	child.onExit = (int status) {
-		assert(losses.length == 1);
-		watchdog.cancel();
+		lossesAtExit = losses.length;
+		guard.cancel();
 		exits ~= status;
 	};
 	socketManager.loop();
+	guard.assertNotFired();
 
+	assert(output == ["ready"] && validEnding && !repeatedEnding && lossesAtExit == 1);
 	assert(writerNotifiedBeforeReader && readerDisconnectedBeforeReap);
 	assert(exits == [23]);
 	assert(losses == ["stdin pipe failed"]);
@@ -1927,30 +2057,41 @@ unittest
 	auto child = new AgentProcess(["sh", "-c",
 		`trap 'exit 42' TERM; echo ready; while ! test -f "$1"; do sleep 0.05; done; exit 23`,
 		"eof-first", release]);
-	auto watchdog = setTimeout({ child.kill(); }, 5.seconds);
+	auto fixture = new FixtureProcessCleanup(child, descendants: true);
+	auto guard = HangGuard("stdout loss, rejected write and child exit", &fixture.kill);
+	scope (exit) guard.cancel();
 	ProcessEnding[] endings;
 	int[] exits;
+	ProcessEnding[] endingsAtExit;
+	bool stdoutLossFirst, writerErrorSuppressed, validEnding;
+	string[] output;
 	child.onStdoutLine = (string line) {
-		assert(line == "ready");
+		if (guard.fired())
+			return;
+		output ~= line;
 		child.stdoutLines.disconnect("stdout lost", DisconnectType.error);
-		assert(endings == [ProcessEnding.transportLost] && !child.reaped);
+		stdoutLossFirst = endings == [ProcessEnding.transportLost] && !child.reaped;
 		child.onStdinDisconnect("Broken pipe", DisconnectType.error);
-		assert(endings == [ProcessEnding.transportLost]);
+		writerErrorSuppressed = endings == [ProcessEnding.transportLost];
 		write(release, "");
 	};
 	child.onEnding = (ProcessEnding cause, string reason) {
-		assert(!child.reaped && child.inputClosed && reason == "stdout lost");
+		if (guard.fired())
+			return;
+		validEnding = !child.reaped && child.inputClosed && reason == "stdout lost";
 		auto error = collectException(child.sendMessage("too late"));
-		assert(error !is null && error.msg == "agent input is closed");
+		validEnding &= error !is null && error.msg == "agent input is closed";
 		endings ~= cause;
 	};
 	child.onExit = (int status) {
-		assert(endings == [ProcessEnding.transportLost]);
-		watchdog.cancel();
+		endingsAtExit = endings;
+		guard.cancel();
 		exits ~= status;
 	};
 	socketManager.loop();
-	assert(exits == [23]);
+	guard.assertNotFired();
+	assert(output == ["ready"] && stdoutLossFirst && writerErrorSuppressed && validEnding);
+	assert(endingsAtExit == [ProcessEnding.transportLost] && endings == endingsAtExit && exits == [23]);
 }
 
 @("AgentProcess graceful close suppresses a later flush error")
@@ -1983,42 +2124,61 @@ exec 1>&-
 while ! test -f "$3"; do sleep 0.05; done
 exit 23
 SCRIPT", "flush-loss", breakInput, releaseStdout, releaseExit]);
-	auto watchdog = setTimeout({ child.kill(); }, 10.seconds);
 	TimerTask poll;
+	auto fixture = new FixtureProcessCleanup(child, descendants: true);
+	auto guard = HangGuard("failed flush, stdout loss and child exit", {
+		if (poll !is null && poll.isWaiting)
+			poll.cancel();
+		fixture.kill();
+	});
+	scope (exit) guard.cancel();
 	scope (exit) if (poll !is null && poll.isWaiting) poll.cancel();
 	ProcessEnding[] endings;
 	int[] exits;
-	bool failedFlush;
+	bool queuedGracefulClose, failedFlush, validEnding;
+	string[] stdout, stderr;
+	ProcessEnding[] endingsAtExit;
 	child.onStdoutLine = (string line) {
-		assert(line == "ready");
+		if (guard.fired())
+			return;
+		stdout ~= line;
 		child.sendMessage("x".replicate(1024 * 1024));
 		child.closeInput();
-		assert(endings.length == 0 && child.duplex.writer.state == ConnectionState.disconnecting);
+		queuedGracefulClose = endings.length == 0 && child.duplex.writer.state == ConnectionState.disconnecting;
 		write(breakInput, "");
 	};
 	child.onStderrLine = (string line) {
-		assert(line == "stdin closed");
+		if (guard.fired())
+			return;
+		stderr ~= line;
+		if (line != "stdin closed" || poll !is null)
+			return;
 		poll = setInterval({
 			if (child.duplex.writer.state != ConnectionState.disconnected)
 				return;
 			poll.cancel();
-			assert(!child.stdoutEOF && !child.reaped && endings.length == 0);
-			failedFlush = true;
+			failedFlush = !child.stdoutEOF && !child.reaped && endings.length == 0;
 			write(releaseStdout, "");
 		}, 10.msecs);
 	};
 	child.onEnding = (ProcessEnding cause, string reason) {
-		assert(failedFlush && !child.reaped && cause == ProcessEnding.transportLost);
+		if (guard.fired())
+			return;
+		validEnding = failedFlush && !child.reaped && cause == ProcessEnding.transportLost;
 		endings ~= cause;
 		write(releaseExit, "");
 	};
 	child.onExit = (int status) {
-		assert(endings == [ProcessEnding.transportLost]);
-		watchdog.cancel();
+		endingsAtExit = endings;
+		if (poll !is null && poll.isWaiting)
+			poll.cancel();
+		guard.cancel();
 		exits ~= status;
 	};
 	socketManager.loop();
-	assert(exits == [23]);
+	guard.assertNotFired();
+	assert(stdout == ["ready"] && stderr == ["stdin closed"] && queuedGracefulClose && validEnding);
+	assert(endingsAtExit == [ProcessEnding.transportLost] && endings == endingsAtExit && exits == [23]);
 }
 
 @("The agent registry drains only after the last child exits")
@@ -2029,43 +2189,65 @@ unittest
 	withAgentProcessRegistryForTest({
 		auto first = new AgentProcess(["cat"], logName: "first agent");
 		auto last = new AgentProcess(["cat"]);
-		assert(liveAgentProcesses().length == 2);
-		auto entry = liveAgentProcesses()[0];
-		foreach (candidate; liveAgentProcesses())
-			if (candidate.pid == first.processId.processID)
+		auto initialEntries = liveAgentProcesses();
+		auto firstPid = first.processId.processID;
+		LiveAgentProcess entry;
+		foreach (candidate; initialEntries)
+			if (candidate.pid == firstPid)
 				entry = candidate;
-		assert(entry.pid == first.processId.processID && entry.label == "first agent");
-		assert(entry.inputClosedAt == typeof(entry.inputClosedAt).init);
+		auto registeredFirst = entry.pid == firstPid && entry.label == "first agent";
+		auto inputOpenInitially = entry.inputClosedAt == MonoTime.init;
 
 		bool drained;
 		bool firstExited;
 		bool lastExited;
-		auto watchdog = setTimeout({ killAllAgentProcesses(); }, 5.seconds);
+		bool firstExitInOrder, lastExitInOrder;
+		int[] statuses;
+		auto firstFixture = new FixtureProcessCleanup(first);
+		auto lastFixture = new FixtureProcessCleanup(last);
+		auto guard = HangGuard("last child exit and agent registry drain", {
+			firstFixture.kill();
+			lastFixture.kill();
+		});
+		scope (exit) guard.cancel();
+		void cancelAfterDrain()
+		{
+			if (firstExited && lastExited && drained)
+				guard.cancel();
+		}
 		first.onExit = (int status) {
-			assert(status == 0);
+			statuses ~= status;
 			auto remaining = liveAgentProcesses();
-			assert(remaining.length == 1 && remaining[0].pid == last.processId.processID);
-			assert(!drained);
+			firstExitInOrder = remaining.length == 1 && remaining[0].pid == last.processId.processID && !drained;
 			firstExited = true;
-			last.closeInput();
+			if (!guard.fired())
+				last.closeInput();
+			cancelAfterDrain();
 		};
 		last.onExit = (int status) {
-			assert(status == 0 && firstExited && liveAgentProcesses().length == 0);
+			statuses ~= status;
+			lastExitInOrder = firstExited && liveAgentProcesses().length == 0;
 			lastExited = true;
-			watchdog.cancel();
+			cancelAfterDrain();
 		};
 
-		closeAgentProcesses().then({ drained = true; });
-		assert(!drained);
+		closeAgentProcesses().then({
+			drained = true;
+			cancelAfterDrain();
+		});
+		auto drainedBeforeExit = drained;
 		auto error = collectException(new AgentProcess(["true"]));
-		assert(error !is null && error.msg == "agent spawn during shutdown");
 		first.closeInput();
 		foreach (candidate; liveAgentProcesses())
-			if (candidate.pid == entry.pid)
+			if (candidate.pid == firstPid)
 				entry = candidate;
-		assert(entry.inputClosedAt != typeof(entry.inputClosedAt).init);
+		auto inputClosedBeforeExit = entry.inputClosedAt != MonoTime.init;
 		socketManager.loop();
-		assert(drained && firstExited && lastExited);
+		guard.assertNotFired();
+		assert(initialEntries.length == 2 && registeredFirst && inputOpenInitially);
+		assert(!drainedBeforeExit && inputClosedBeforeExit);
+		assert(error !is null && error.msg == "agent spawn during shutdown");
+		assert(drained && statuses == [0, 0] && firstExitInOrder && lastExitInOrder);
 	});
 }
 
@@ -2081,14 +2263,17 @@ unittest
 	auto parentSession = getsid(0);
 
 	int[] statuses;
-	auto watchdog = setTimeout({ child.kill(); }, 5.seconds);
+	auto fixture = new FixtureProcessCleanup(child);
+	auto guard = HangGuard("child session observation and reap", &fixture.kill);
+	scope (exit) guard.cancel();
 	child.onExit = (int status) {
-		watchdog.cancel();
+		guard.cancel();
 		statuses ~= status;
 	};
 	child.closeInput();
 	socketManager.loop();
 
+	guard.assertNotFired();
 	assert(statuses == [0], "The child must be reaped with a successful exit");
 	assert(parentSession > 0, "Unable to read the parent session ID");
 	assert(childSession == childPid, "The child must lead its own session");

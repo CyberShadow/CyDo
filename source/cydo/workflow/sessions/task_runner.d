@@ -3594,13 +3594,28 @@ cat >"$0.controls" && touch "$0.eof"
 SCRIPT");
 }
 
+version (unittest) private enum cancellableClaudeReplacement = q"SCRIPT
+if test -f "$0.started"; then
+	exec bash -c '
+		while test -f "$1"; do
+			IFS= read -r -t 0.05 line
+			case $? in 1) exit 0 ;; esac
+		done
+	' replacement "$0.hold"
+fi
+SCRIPT";
+
 @("Claude stdin loss withdraws pending permission and queues Dead without signalling")
 unittest
 {
 	auto gitEnv = testGitEnvironment();
 	import ae.net.asockets : socketManager;
 	import core.sys.posix.signal : signal, SIGPIPE, SIG_IGN;
+	import core.sys.posix.unistd : unlink;
+	import cydo.agent.process : FixtureProcessCleanup;
+	import std.string : toStringz;
 	import std.file : exists, write;
+	import cydo.foundation.testing : HangGuard;
 
 	import cydo.protocol : ItemPermissionStage;
 
@@ -3611,24 +3626,52 @@ unittest
 			auto task = &(*tasks)[1];
 			auto session = cast(ClaudeCodeSession) runner.sessionForTask(1);
 			auto executable = task.launch.executablePath;
+			auto hold = executable ~ ".hold";
+			write(hold, "");
+			auto holdName = hold.toStringz;
+			auto originalFixture = new FixtureProcessCleanup(__traits(getMember, session, "process"), descendants: true);
+			auto guard = HangGuard("Claude stdin loss, ending snapshot release and replacement exit", {
+				unlink(holdName);
+				originalFixture.kill();
+			});
+			scope (exit) guard.cancel();
 			auto decision = new Promise!string;
 			string[] withdrawn;
 			string[] stages;
 			int endingSnapshots;
 			int[] writes;
+			bool validEnding;
+			bool validSnapshots = true;
+			bool allWakesReplaced = true;
+			bool replacementDetached;
+			string[] prompted, permissionItems;
 			auto ending = __traits(getMember, session, "ending_").handler;
 			void queueWake(int index)
 			{
 				runner.wakeSession(1, (AgentSession target) {
-					assert(target !is session);
+					allWakesReplaced &= target !is session;
 					writes ~= index;
 					if (index == 2)
+					{
+						auto replacement = cast(ClaudeCodeSession) target;
+						auto exited = __traits(getMember, replacement, "exitHandler");
+						replacement.onExit = (int status) {
+							exited(status);
+							replacementDetached = runner.sessionForTask(1) is null && !task.ending;
+							guard.cancel();
+						};
 						runner.endTask(1);
+					}
 					return resolve();
 				}).ignoreResult();
 			}
 			session.onEnding = (EndingCause cause, string reason) {
-				assert(cause == EndingCause.lost && !task.exitRequested);
+				if (guard.fired())
+				{
+					ending(cause, reason);
+					return;
+				}
+				validEnding = cause == EndingCause.lost && !task.exitRequested;
 				queueWake(1);
 				ending(cause, reason);
 				queueWake(2);
@@ -3636,7 +3679,7 @@ unittest
 
 			runner.host_.decideToolPermission = (int tid, PermissionPrompt prompt,
 				PermissionEscalation escalation) {
-				assert(prompt.toolUseId == "toolu_pending");
+				prompted ~= prompt.toolUseId;
 				session.sendMessage([ContentBlock("text", "detect broken stdin")]).ignoreResult();
 				return decision;
 			};
@@ -3647,14 +3690,14 @@ unittest
 				{
 					@JSONPartial struct PermissionEvent { string item_id, stage; }
 					auto permission = jsonParse!PermissionEvent(event.translated);
-					assert(permission.item_id == "toolu_pending");
+					permissionItems ~= permission.item_id;
 					stages ~= permission.stage;
 				}
 			};
 			runner.host_.publishTaskSnapshot = (int tid) {
-				if (task.ending && runner.sessionForTask(1) is session)
+				if (!guard.fired() && task.ending && runner.sessionForTask(1) is session)
 				{
-					assert(task.processQueue.deadPending && session.alive && session.inputClosed);
+					validSnapshots &= task.processQueue.deadPending && session.alive && session.inputClosed;
 					++endingSnapshots;
 					if (!session.canKill)
 						return;
@@ -3663,24 +3706,25 @@ unittest
 				}
 			};
 			socketManager.loop();
+			guard.assertNotFired();
+			assert(validEnding && validSnapshots && allWakesReplaced);
+			assert(prompted == ["toolu_pending"] && permissionItems == ["toolu_pending", "toolu_pending"]);
 			assert(writes == [1, 2]);
 			assert(endingSnapshots == 2 && !task.ending && !task.processQueue.deadPending);
+			assert(replacementDetached && runner.sessionForTask(1) is null,
+				"Replacement exit did not clear task 1's session mapping and ending state");
 			assert(withdrawn == ["toolu_pending"]);
 			assert(stages == [cast(string) ItemPermissionStage.asked,
 				cast(string) ItemPermissionStage.withdrawn]);
 			assert(exists(executable ~ ".done") && !exists(executable ~ ".term"));
-		}, childScript: q"SCRIPT
-if test -f "$0.started"; then exec cat >/dev/null; fi
+		}, childScript: cancellableClaudeReplacement ~ q"SCRIPT
 touch "$0.started"
 trap 'touch "$0.term"; exit 42' TERM
 IFS= read -r initialize || exit 1
 exec 0<&-
 echo '{"type":"control_request","request_id":"pending","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_pending","input":{}}}'
-for tick in $(seq 100); do
-	if test -f "$0.release"; then touch "$0.done"; exit; fi
-	sleep 0.05
-done
-exit 1
+while ! test -f "$0.release"; do sleep 0.05; done
+touch "$0.done"
 SCRIPT");
 }
 
@@ -3689,6 +3733,14 @@ unittest
 {
 	auto gitEnv = testGitEnvironment();
 	import ae.net.asockets : socketManager;
+	import core.sys.posix.fcntl : open, O_CLOEXEC, O_RDWR;
+	import core.sys.posix.sys.stat : mkfifo, S_IRUSR, S_IWUSR;
+	import posix = core.sys.posix.unistd;
+	import cydo.agent.process : FixtureProcessCleanup;
+	import cydo.foundation.testing : FixtureExitHandshake;
+	import std.exception : errnoEnforce;
+	import std.file : write;
+	import std.string : toStringz;
 
 	assertRunnerMcpConfigCleanup(gitEnv, "cydo-claude-reap-first", "claude", "CYDO_CLAUDE_BIN",
 		new ClaudeCodeAgent(), false, (runner, tasks, lifecycle) {
@@ -3699,52 +3751,112 @@ unittest
 			auto queue = &__traits(getMember, task.processQueue, "queue_");
 			alias Lock = typeof(*queue).Lock;
 			Lock held;
+			bool lockAcquired;
+			void releaseHeldLock()
+			{
+				if (!lockAcquired)
+					return;
+				lockAcquired = false;
+				queue.release(held);
+			}
+
 			string[] callbacks;
 			AgentSession delivered;
 			Exception rejected;
+			bool unexpectedWake;
+			bool replacementDetached;
+			auto executable = task.launch.executablePath;
+			auto release = executable ~ ".release";
+			errnoEnforce(mkfifo(release.toStringz, S_IRUSR | S_IWUSR) == 0);
+			auto releaseFd = open(release.toStringz, O_RDWR | O_CLOEXEC);
+			errnoEnforce(releaseFd >= 0);
+			scope (exit) if (releaseFd >= 0) posix.close(releaseFd);
+			auto hold = executable ~ ".hold";
+			write(hold, "");
+			auto holdName = hold.toStringz;
+			auto originalFixture = new FixtureProcessCleanup(__traits(getMember, original, "process"), descendants: true);
+			auto handshake = new FixtureExitHandshake("Claude reap-first ending, inherited stdout release and replacement exit", {
+				posix.close(releaseFd);
+				releaseFd = -1;
+				posix.unlink(holdName);
+				originalFixture.kill();
+			});
+			scope (exit) handshake.dispose();
+			write(executable ~ ".ack", handshake.ackPath ~ "\n");
 
 			void queueWake(bool afterEnding)
 			{
 				runner.wakeSession(1, (AgentSession target) {
-					assert(afterEnding && target !is original);
+					if (!afterEnding || target is original)
+					{
+						unexpectedWake = true;
+						return resolve();
+					}
 					delivered = target;
+					auto replacement = cast(ClaudeCodeSession) target;
+					auto exited = __traits(getMember, replacement, "exitHandler");
+					replacement.onExit = (int status) {
+						exited(status);
+						replacementDetached = runner.sessionForTask(1) is null && !task.ending;
+						handshake.observedExit();
+					};
 					runner.endTask(1);
 					return resolve();
 				}).except((Exception e) { rejected = e; }).ignoreResult();
 			}
 
+			bool observation, pendingAfterRelease;
+			int[] statuses;
 			original.onEnding = (EndingCause cause, string reason) {
-				assert(cause == EndingCause.exited && reason == "Claude exited"
-					&& original.alive && original.inputClosed);
+				if (handshake.fired())
+				{
+					originalEnding(cause, reason);
+					releaseHeldLock();
+					return;
+				}
+				observation = cause == EndingCause.exited && reason == "Claude exited"
+					&& original.alive && original.inputClosed && !runner.taskCanKill(1);
 				callbacks ~= "ending";
-				assert(!runner.taskCanKill(1));
 				runner.killTask(1);
-				assert(!task.wasKilledByUser && !task.sessionKilled);
+				observation &= !task.wasKilledByUser && !task.sessionKilled;
 				originalEnding(cause, reason);
 				queueWake(true);
-				queue.release(held);
-				assert(task.processQueue.deadPending);
+				releaseHeldLock();
+				pendingAfterRelease = task.processQueue.deadPending;
+				errnoEnforce(posix.write(releaseFd, "x\n".ptr, 2) == 2);
 			};
 			original.onExit = (int status) {
-				assert(callbacks == ["ending"] && status == 0);
+				statuses ~= status;
 				callbacks ~= "exit";
 				originalExit(status);
 			};
 			queue.addGoal(ProcessState.Alive).then((Lock lock) {
 				held = lock;
+				lockAcquired = true;
+				if (handshake.fired())
+				{
+					releaseHeldLock();
+					return;
+				}
 				queueWake(false);
 				original.sendMessage([ContentBlock("text", "exit after reaping")]).ignoreResult();
 			}).ignoreResult();
 			socketManager.loop();
 
+			handshake.assertComplete();
+			assert(observation && pendingAfterRelease && statuses == [0]);
 			assert(callbacks == ["ending", "exit"]);
-			assert(delivered !is null && cast(SessionSubmissionCancelled) rejected);
-		}, childScript: q"SCRIPT
-if test -f "$0.started"; then exec cat >/dev/null; fi
+			assert(!task.ending && !task.processQueue.deadPending);
+			assert(replacementDetached && runner.sessionForTask(1) is null,
+				"Replacement exit did not clear task 1's session mapping and ending state");
+			assert(!unexpectedWake && delivered !is null && cast(SessionSubmissionCancelled) rejected);
+		}, childScript: cancellableClaudeReplacement ~ q"SCRIPT
 IFS= read -r initialize || exit 1
 IFS= read -r user || exit 2
 touch "$0.started"
-sleep 3 &
+IFS= read -r ack < "$0.ack" || exit 3
+exec 3< "$0.release" 4> "$ack"
+(IFS= read -r release <&3 && test "$release" = x && printf x >&4) &
 exit 0
 SCRIPT");
 }

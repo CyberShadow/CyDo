@@ -12,7 +12,7 @@ import ae.utils.jsonrpc : JsonRpcErrorCode, JsonRpcException, JsonRpcRequest, Js
 import ae.utils.promise : Promise, reject, resolve;
 
 import ae.net.asockets : DisconnectType, socketManager;
-version (unittest) import ae.net.asockets : IConnection;
+version (unittest) import ae.net.asockets : IConnection, onNextTick;
 
 import cydo.foundation.version_info : cydoVersion;
 import cydo.agent.session : EndingCause;
@@ -639,36 +639,52 @@ unittest
 {
 	import core.stdc.errno : errno, ESRCH;
 	import core.sys.posix.signal : kill;
-	import cydo.agent.process : rpcChildSurvivalProbe;
-	import std.conv : to;
-	import std.file : exists, remove, tempDir;
+	import cydo.agent.process : FixtureProcessCleanup, rpcChildSurvivalProbe;
+	import cydo.foundation.testing : HangGuard;
+	import std.file : exists, write;
 	import std.path : buildPath;
-	import std.process : thisProcessID;
 	import std.string : startsWith;
 
 	auto scratch = TestDir("rpc");
 	auto marker = buildPath(scratch.path, "marker");
+	auto release = buildPath(scratch.path, "release");
 	auto server = new AppServerProcess(SandboxInitLaunch(null, ["sh", "-c",
 		`trap 'exit 42' TERM; read -r request; exec 1>&-;` ~ rpcChildSurvivalProbe,
-		"test", marker]));
+		"test", marker, release]));
+	auto fixture = new FixtureProcessCleanup;
+	auto guard = HangGuard("Codex startup eviction, child exit and gate release", &fixture.kill);
+	scope (exit) guard.cancel();
 	string[] order;
 	string[] errors;
 	auto pid = 0;
+	bool aliveAtEviction;
+	bool reapedAtGateRelease;
 	server.onShutdown_ = {
+		if (guard.fired())
+			return;
 		pid = server.process.processId.processID;
 		order ~= "evicted";
-		assert(kill(pid, 0) == 0, "the child should still exist at eviction");
+		aliveAtEviction = kill(pid, 0) == 0;
+		onNextTick(socketManager, {
+			if (!guard.fired())
+				write(release, "");
+		});
 	};
-	server.onReady({ assert(false, "startup reached readiness"); }, (Exception e) {
+	server.onReady({ order ~= "unexpected readiness"; }, (Exception e) {
+		guard.cancel();
 		order ~= "readiness failed";
 		errors ~= e.msg;
 	});
 	server.startProcess({
-		assert(kill(pid, 0) == -1 && errno == ESRCH, "released gate before child exit");
+		reapedAtGateRelease = kill(pid, 0) == -1 && errno == ESRCH;
 		order ~= "gate released";
 	});
+	if (server.process !is null)
+		fixture.capture(server.process, true);
 	socketManager.loop();
 
+	guard.assertNotFired();
+	assert(aliveAtEviction && reapedAtGateRelease);
 	assert(order == ["evicted", "gate released", "readiness failed"]);
 	assert(errors.length == 1 && errors[0].startsWith("JSON-RPC connection closed: "));
 	assert(exists(marker));
@@ -676,35 +692,49 @@ unittest
 
 unittest
 {
-	import cydo.agent.process : rpcChildSurvivalProbe;
-	import std.conv : to;
-	import std.file : exists, remove, tempDir;
+	import cydo.agent.process : FixtureProcessCleanup, rpcChildSurvivalProbe;
+	import cydo.foundation.testing : HangGuard;
+	import std.file : exists, write;
 	import std.path : buildPath;
-	import std.process : environment, thisProcessID;
 
 	auto env = ScopedEnv(["CODEX_API_KEY": cast(string) null, "OPENAI_API_KEY": null]);
 
 	auto scratch = TestDir("rpc");
 	auto marker = buildPath(scratch.path, "marker");
+	auto release = buildPath(scratch.path, "release");
 	auto server = new AppServerProcess(SandboxInitLaunch(null, ["sh", "-c", q"SH
 		trap 'exit 42' TERM
 		read -r initialize
 		printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
 		read -r ready
 		exec 1>&-
-SH" ~ rpcChildSurvivalProbe, "test", marker]));
+SH" ~ rpcChildSurvivalProbe, "test", marker, release]));
+	auto fixture = new FixtureProcessCleanup;
+	auto guard = HangGuard("Codex transport retirement and child exit after readiness", &fixture.kill);
+	scope (exit) guard.cancel();
+	server.onShutdown_ = {
+		onNextTick(socketManager, {
+			if (!guard.fired())
+				write(release, "");
+		});
+	};
 	int ready;
+	Exception readinessError;
 	int[] statuses;
 	CodexSessionRouteTarget route;
-	route.onServerExit = (int status) { statuses ~= status; };
+	route.onServerExit = (int status) { guard.cancel(); statuses ~= status; };
 	server.registerSessionByTid(1, route);
 	server.onReady({
 		++ready;
 		server.sendRequest("test/ready", "{}").ignoreResult();
-	}, (Exception e) { assert(false, e.msg); });
+	}, (Exception e) { readinessError = e; });
 	server.startProcess({});
+	if (server.process !is null)
+		fixture.capture(server.process, true);
 	socketManager.loop();
 
+	guard.assertNotFired();
+	assert(readinessError is null, readinessError is null ? "" : readinessError.msg);
 	assert(ready == 1 && statuses == [0]);
 	assert(exists(marker));
 }
