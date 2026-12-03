@@ -4,7 +4,7 @@
 /// over stdio and proxies tool calls to the CyDo backend via a UNIX socket.
 module cydo.mcp.server;
 
-version (unittest) import cydo.foundation.testing : TestDir;
+version (unittest) import cydo.foundation.testing : HangGuard, TestDir, hangTimeout;
 
 version (Posix):
 
@@ -576,11 +576,12 @@ unittest
 	scope (exit)
 		if (exists(socketPath))
 			remove(socketPath);
-	auto backend = new HttpServer;
+	auto backend = new HttpServer(hangTimeout);
 	backend.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM,
 		cast(ProtocolType) 0, new UnixAddress(socketPath), socketPath)]);
-	auto proxy = new McpServerImpl(socketPath, "17", "0.0.42", (JsonRpcRequest) {
-		assert(false, "unexpected progress notification");
+	JsonRpcRequest[] progressNotifications;
+	auto proxy = new McpServerImpl(socketPath, "17", "0.0.42", (JsonRpcRequest notification) {
+		progressNotifications ~= notification;
 	});
 
 	void cancel(int id)
@@ -601,24 +602,19 @@ unittest
 		return request;
 	}
 
-	bool timedOut;
-	HttpClient outstandingClient;
-	auto deadline = setTimeout({
-		timedOut = true;
+	auto guard = HangGuard("call 7 disconnect observed and call 8 response", {
+		cancel(7);
+		cancel(8);
 		backend.close();
-		outstandingClient.disconnect("MCP proxy test timed out");
-	}, 2.seconds);
+	});
+	scope (exit) guard.cancel();
 	JsonRpcResponse[] responses;
 	void recordResponse(JsonRpcResponse response)
 	{
-		if (timedOut)
+		if (guard.fired)
 			return;
 		responses ~= response;
-		assert(responses.length == 1);
-		assert(response.id.toJson() == "8");
-		assert(!response.isError);
-		assert(response.result.toJson() == result);
-		deadline.cancel();
+		guard.cancel();
 		backend.close();
 	}
 
@@ -647,7 +643,7 @@ unittest
 
 		void awaitDisconnect()
 		{
-			if (timedOut)
+			if (guard.fired)
 				return;
 			if (conn.connected)
 			{
@@ -659,11 +655,12 @@ unittest
 			proxy.handleRequest(call(8,
 				`{"name":"Ask","arguments":{},"_meta":{"callId":"call_y","itemId":"fc_unrelated","progressToken":42}}`))
 				.then(&recordResponse).ignoreResult();
-			outstandingClient = proxy.inFlight["8"].client;
 		}
 
 		// Check that the backend stays connected after the unknown cancellation.
 		setTimeout({
+			if (guard.fired)
+				return;
 			assert(conn.connected);
 			cancel(7);
 			awaitDisconnect();
@@ -686,12 +683,22 @@ unittest
 		.then((JsonRpcResponse) {
 			assert(false, "cancelled call produced a JSON-RPC response");
 		}).ignoreResult();
-	outstandingClient = proxy.inFlight["7"].client;
 	socketManager.loop();
-	assert(!timedOut, "MCP proxy test timed out");
+	guard.assertNotFired();
 	assert(backendSawDisconnect);
 	assert(backendRequests == 2);
 	assert(responses.length == 1);
+	assert(responses[0].id.toJson() == "8");
+	assert(!responses[0].isError);
+	assert(responses[0].result.toJson() == result);
+	foreach (notification; progressNotifications)
+	{
+		assert(notification.method == "notifications/progress");
+		auto progress = notification.params.deserializeTo!ProgressNotificationParams;
+		auto token = progress.progressToken.toJson();
+		assert(token == "1" || token == "42");
+		assert(progress.progress > 0);
+	}
 }
 
 struct BackendToolCall

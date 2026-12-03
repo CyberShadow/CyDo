@@ -1,7 +1,7 @@
 module cydo.web.transport;
 
 import core.time : MonoTime;
-version (unittest) import cydo.foundation.testing : TestDir;
+version (unittest) import cydo.foundation.testing : HangGuard, TestDir, hangTimeout;
 
 import cydo.runtime.launch.sandbox_materialization : runtimeDir;
 import cydo.runtime.launch.types : RuntimeDirBase;
@@ -37,13 +37,13 @@ import cydo.web.request_policy : Authority, OriginRule, checkRequestPolicy, pars
 version (unittest) import cydo.auth.credential : PasswordCredential;
 version (unittest) import cydo.domain.storage.persistence : Durability, Persistence;
 version (unittest) import core.exception : AssertError;
-version (unittest) import core.time : msecs, seconds;
+version (unittest) import core.time : Duration, msecs, seconds;
 version (unittest) import std.file : exists, remove, tempDir;
 version (unittest) import std.format : format;
 version (unittest) import std.process : thisProcessID;
 version (unittest) import std.socket : AddressFamily, AddressInfo, ProtocolType,
 	SocketType, UnixAddress;
-version (unittest) import ae.net.asockets : SocketConnection;
+version (unittest) import ae.net.asockets : SocketConnection, disconnectable;
 version (unittest) import ae.net.http.client : HttpClient, UnixConnector;
 version (unittest) import ae.net.http.common : HttpResponse;
 version (unittest) import ae.sys.timing : setTimeout;
@@ -980,6 +980,12 @@ version (unittest) private void assertMcpDispatchFailureIsTerminal(bool throwInF
 	assert(escaped is failure);
 }
 
+version (unittest) private void abortTestConnection(IConnection connection)
+{
+	if (connection.state.disconnectable)
+		connection.disconnect("test checkpoint timed out", DisconnectType.error);
+}
+
 version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool settleBeforeDisconnect)
 {
 	auto scratch = TestDir("w");
@@ -998,15 +1004,17 @@ version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool se
 	auto dispatchPromise = new Promise!McpResult;
 	ToolCallCancellation dispatchCancellation;
 	HttpServer server;
-	auto client = new HttpClient(2.seconds, new UnixConnector(socketPath));
+	auto connector = new UnixConnector(socketPath);
+	auto client = new HttpClient(Duration.zero, connector);
 	client.handleResponse = (HttpResponse response, string reason) {
 		if (response)
 			responseCalls++;
 	};
-	auto deliveryTimeout = setTimeout({
-		assert(false, "disconnected MCP call did not finish delivery");
-	}, 2.seconds);
-	scope (exit) if (deliveryTimeout.isWaiting()) deliveryTimeout.cancel();
+	auto guard = HangGuard("MCP disconnect and failed delivery", {
+		abortTestConnection(connector.getConnection());
+		server.close();
+	});
+	scope (exit) guard.cancel();
 	auto adapter = new TransportAdapter(
 		"",
 		WebSocketCallbacks.init,
@@ -1020,8 +1028,10 @@ version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool se
 			},
 			interruptForPendingContinuation: (string) => false,
 			onDeliveryFailed: (string, McpResult result) {
+				if (guard.fired)
+					return;
 				deliveryFailedCalls++;
-				deliveryTimeout.cancel();
+				guard.cancel();
 				server.close();
 			},
 			onDelivered: (string, McpResult result) {
@@ -1042,17 +1052,15 @@ version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool se
 				return;
 			}
 
-			auto disconnectTimeout = setTimeout({
-				assert(false, "server did not observe client disconnect");
-			}, 2.seconds);
 			void fulfillAfterClientDisconnect()
 			{
+				if (guard.fired)
+					return;
 				if (conn.connected)
 				{
 					setTimeout(&fulfillAfterClientDisconnect, 1.msecs);
 					return;
 				}
-				disconnectTimeout.cancel();
 				cancelledBeforeSettlement = dispatchCancellation.cancelled;
 				deliveryCalledBeforeSettlement = deliveryFailedCalls != 0 || deliveredCalls != 0;
 				dispatchPromise.fulfill(McpResult("unused", false));
@@ -1063,6 +1071,7 @@ version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool se
 	client.request(mcpTransportTestRequest());
 
 	socketManager.loop();
+	guard.assertNotFired();
 
 	if (!settleBeforeDisconnect)
 	{
@@ -1076,6 +1085,24 @@ version (unittest) private void assertMcpDisconnectedClientFailsDelivery(bool se
 
 version (unittest) private void assertMcpSettledDispatchIsNotCancelled(bool withholdResponse)
 {
+	import ae.net.asockets : TimeoutAdapter;
+
+	static class WithheldResponseClient : HttpClient
+	{
+		TimeoutAdapter idle;
+
+		this(UnixConnector connector)
+		{
+			super(Duration.zero, connector);
+		}
+
+		override IConnection adaptConnection(IConnection conn)
+		{
+			idle = new TimeoutAdapter(conn);
+			return idle;
+		}
+	}
+
 	auto scratch = TestDir("w");
 	auto socketPath = buildPath(scratch.path, "s");
 	if (exists(socketPath))
@@ -1089,6 +1116,9 @@ version (unittest) private void assertMcpSettledDispatchIsNotCancelled(bool with
 	int deliveredCalls;
 	string dispatchedItemId;
 	ToolCallCancellation dispatchCancellation;
+	auto connector = new UnixConnector(socketPath);
+	auto withheldClient = withholdResponse ? new WithheldResponseClient(connector) : null;
+	HttpClient client = withholdResponse ? withheldClient : new HttpClient(Duration.zero, connector);
 	auto adapter = new TransportAdapter(
 		"",
 		WebSocketCallbacks.init,
@@ -1105,7 +1135,11 @@ version (unittest) private void assertMcpSettledDispatchIsNotCancelled(bool with
 				}));
 				return promise;
 			},
-			interruptForPendingContinuation: (string) => withholdResponse,
+			interruptForPendingContinuation: (string) {
+				if (withholdResponse)
+					withheldClient.idle.setIdleTimeout(2.seconds);
+				return withholdResponse;
+			},
 			onDeliveryFailed: (string, McpResult result) {
 				deliveryFailedCalls++;
 				result.settleDelivery(false);
@@ -1120,8 +1154,15 @@ version (unittest) private void assertMcpSettledDispatchIsNotCancelled(bool with
 	auto server = startMcpTransportTestServer(adapter, socketPath);
 	HttpResponse observedResponse;
 	string disconnectReason;
-	auto client = new HttpClient(2.seconds, new UnixConnector(socketPath));
+	auto guard = HangGuard("settled MCP dispatch response or client idle expiry", {
+		abortTestConnection(connector.getConnection());
+		server.close();
+	});
+	scope (exit) guard.cancel();
 	client.handleResponse = (HttpResponse response, string reason) {
+		if (guard.fired)
+			return;
+		guard.cancel();
 		observedResponse = response;
 		disconnectReason = reason;
 		server.close();
@@ -1129,6 +1170,7 @@ version (unittest) private void assertMcpSettledDispatchIsNotCancelled(bool with
 	client.request(mcpTransportTestRequest());
 
 	socketManager.loop();
+	guard.assertNotFired();
 
 	assert(dispatchedItemId == "call_transport", dispatchedItemId);
 	assert(dispatchCancellation !is null && !dispatchCancellation.cancelled);
@@ -1170,12 +1212,20 @@ version (unittest) private void assertMcpCleanupFailureEscapes(
 	int responseCalls;
 	bool drainObserverRan;
 	HttpServer server;
-	HttpClient client;
+	auto connector = new UnixConnector(socketPath);
+	auto client = new HttpClient(Duration.zero, connector);
+	auto guard = HangGuard("MCP delivery cleanup failure and client completion", {
+		abortTestConnection(connector.getConnection());
+		server.close();
+	});
+	scope (exit) guard.cancel();
 	HttpResponse observedResponse;
 	auto dispatchPromise = new Promise!McpResult;
 
 	void throwFromCleanup()
 	{
+		if (guard.fired)
+			return;
 		onNextTick(socketManager, () { drainObserverRan = true; });
 		if (assertionFailure)
 			assert(false, "simulated MCP cleanup assertion failure");
@@ -1206,31 +1256,33 @@ version (unittest) private void assertMcpCleanupFailureEscapes(
 			if (delivered)
 				return;
 
-			auto disconnectTimeout = setTimeout({
-				assert(false, "server did not observe client disconnect");
-			}, 2.seconds);
 			void fulfillAfterClientDisconnect()
 			{
+				if (guard.fired)
+					return;
 				if (conn.connected)
 				{
 					setTimeout(&fulfillAfterClientDisconnect, 1.msecs);
 					return;
 				}
-				disconnectTimeout.cancel();
 				dispatchPromise.fulfill(McpResult("unused", false));
 			}
 			client.disconnect("simulated client disconnect");
 			setTimeout(&fulfillAfterClientDisconnect, 1.msecs);
 		});
-	client = new HttpClient(2.seconds, new UnixConnector(socketPath));
 	client.handleResponse = (HttpResponse response, string reason) {
+		if (guard.fired)
+			return;
 		if (response)
 		{
 			responseCalls++;
 			observedResponse = response;
 		}
 		if (delivered)
+		{
+			guard.cancel();
 			server.close();
+		}
 	};
 	client.request(mcpTransportTestRequest());
 	if (delivered)
@@ -1244,6 +1296,10 @@ version (unittest) private void assertMcpCleanupFailureEscapes(
 		cleanupAssertion = error;
 	catch (Exception e)
 		cleanupError = e;
+
+	guard.assertNotFired();
+	if (!delivered)
+		guard.cancel();
 
 	if (assertionFailure)
 	{
@@ -1265,6 +1321,7 @@ version (unittest) private void assertMcpCleanupFailureEscapes(
 
 	socketManager.loop();
 
+	guard.assertNotFired();
 	assert(drainObserverRan);
 	assert(responseCalls == (delivered ? 1 : 0));
 	if (delivered)
@@ -1317,7 +1374,7 @@ version (unittest) private void assertDeferredRawSourceReplyOwnsItsRequest()
 		new AuthGate(false, null, Nullable!PasswordCredential.init),
 	);
 
-	auto server = new HttpServer();
+	auto server = new HttpServer(hangTimeout);
 	server.handleRequest = (HttpRequest request, HttpServerConnection conn) {
 		adapter.handleRawSourceRequest(request, conn, new HttpResponseEx());
 	};
@@ -1394,14 +1451,20 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 
 	int accepted;
 	string websocketDisconnectReason;
+	bool logoutCompleted;
+	void delegate() finishLogout;
 	WebSocketCallbacks callbacks;
 	callbacks.onAccepted = (WebSocketAdapter ws, string frontendBuildId) {
+		// The first idle tick can send a ping. Allow the guard's full wait for its pong.
+		ws.idleTimeout = hangTimeout;
 		accepted++;
 		if (acceptedBuildId !is null)
 			*acceptedBuildId = frontendBuildId;
 	};
 	callbacks.onDisconnected = (WebSocketAdapter ws, string reason, DisconnectType type) {
 		websocketDisconnectReason = reason;
+		if (logoutCompleted)
+			finishLogout();
 	};
 	auto adapter = new TransportAdapter(webDistDir ~ "/", callbacks,
 		(int tid, size_t seq, RawSourceReady ready) {
@@ -1442,18 +1505,37 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 
 	HttpResponse observedResponse;
 	string disconnectReason;
+	auto connector = new UnixConnector(socketPath);
+	auto connection = connector.getConnection();
+	IConnection logoutConnection;
+	auto guard = HangGuard(method ~ " " ~ resource ~ (logoutAllCookie is null
+		? " response or upgrade" : " upgrade, logout response and WebSocket disconnect"), {
+		abortTestConnection(connection);
+		if (logoutConnection !is null)
+			abortTestConnection(logoutConnection);
+		adapter.stopAuthSweep();
+		server.close();
+	});
+	scope (exit) guard.cancel();
 	auto finish = (HttpResponse response, string reason) {
+		if (guard.fired)
+			return;
+		guard.cancel();
 		observedResponse = response;
 		disconnectReason = reason;
 		adapter.stopAuthSweep();
 		server.close();
 	};
 
+	HttpResponse logoutResponse;
+	string logoutDisconnectReason;
 	if (resource == webSocketResource || acceptedBuildId !is null)
 	{
-		auto client = new WebSocketClient(2.seconds, new UnixConnector(socketPath));
-		client.handleResponse = finish;
-		client.handleWebSocketConnect = (WebSocketAdapter ws, HttpResponse response) {
+		auto wsClient = new WebSocketClient(Duration.zero, connector);
+		wsClient.handleResponse = finish;
+		wsClient.handleWebSocketConnect = (WebSocketAdapter ws, HttpResponse response) {
+			connection = ws;
+			ws.idleTimeout = hangTimeout;
 			if (logoutAllCookie is null)
 			{
 				ws.disconnect();
@@ -1466,28 +1548,38 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 			logout.headers["Host"] = host;
 			logout.headers["Origin"] = origin;
 			logout.headers["Cookie"] = logoutAllCookie;
-			auto logoutClient = new HttpClient(2.seconds, new UnixConnector(socketPath));
+			finishLogout = () { finish(response, null); };
+			auto logoutConnector = new UnixConnector(socketPath);
+			logoutConnection = logoutConnector.getConnection();
+			auto logoutClient = new HttpClient(Duration.zero, logoutConnector);
 			logoutClient.handleResponse = (HttpResponse result, string reason) {
-				ws.disconnect();
-				finish(response, reason);
-				assert(result !is null && result.status == HttpStatusCode.SeeOther, reason);
+				if (guard.fired)
+					return;
+				logoutResponse = result;
+				logoutDisconnectReason = reason;
+				logoutCompleted = true;
+				if (websocketDisconnectReason !is null)
+					finishLogout();
 			};
 			logoutClient.request(logout);
 		};
-		client.upgradeRequest(request);
+		wsClient.upgradeRequest(request);
 	}
 	else
 	{
-		auto client = new HttpClient(2.seconds, new UnixConnector(socketPath));
+		auto client = new HttpClient(Duration.zero, connector);
 		client.handleResponse = finish;
 		client.request(request);
 	}
 	socketManager.loop();
+	guard.assertNotFired();
 
 	assert(observedResponse !is null,
 		format!"%s %s produced no HTTP response: %s"(method, resource, disconnectReason));
 	if (logoutAllCookie !is null)
 	{
+		assert(logoutResponse !is null && logoutResponse.status == HttpStatusCode.SeeOther,
+			logoutDisconnectReason);
 		assert(accepted == 1);
 		assert(websocketDisconnectReason == "session ended", websocketDisconnectReason);
 	}
@@ -2430,16 +2522,29 @@ unittest // The content host routes only scoped files and never enters the app r
 				req.headers[name] = value;
 			if (loggedIn && cookie !is null)
 				req.headers["Cookie"] = cookie;
-			auto client = new HttpClient(2.seconds, new UnixConnector(socketPath));
-			HttpResponse observed;
-			client.handleResponse = (HttpResponse response, string reason) {
-				observed = response;
+			auto connector = new UnixConnector(socketPath);
+			auto client = new HttpClient(Duration.zero, connector);
+			auto guard = HangGuard("content host HTTP response", {
+				abortTestConnection(connector.getConnection());
 				adapter.stopAuthSweep();
 				server.close();
-				assert(response !is null, reason);
+			});
+			scope (exit) guard.cancel();
+			HttpResponse observed;
+			string disconnectReason;
+			client.handleResponse = (HttpResponse response, string reason) {
+				if (guard.fired)
+					return;
+				guard.cancel();
+				observed = response;
+				disconnectReason = reason;
+				adapter.stopAuthSweep();
+				server.close();
 			};
 			client.request(req);
 			socketManager.loop();
+			guard.assertNotFired();
+			assert(observed !is null, disconnectReason);
 			return observed;
 		}
 

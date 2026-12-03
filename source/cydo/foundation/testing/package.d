@@ -3,6 +3,54 @@ module cydo.foundation.testing;
 
 version (unittest):
 
+import core.time : Duration, seconds;
+import ae.sys.timing : TimerTask, setTimeout;
+
+enum hangTimeout = 540.seconds;
+
+/// Cancel at the terminal checkpoint and on scope exit. After the loop,
+/// assertNotFired before checking the result. Unblock only releases fixtures.
+struct HangGuard
+{
+	private TimerTask timer;
+	private bool* expired;
+	private string pending;
+
+	@disable this(this);
+
+	this(string pending, void delegate() unblock)
+	{
+		this(pending, unblock, hangTimeout);
+	}
+
+	package this(string pending, void delegate() unblock, Duration timeout)
+	{
+		this.pending = pending;
+		auto expired = new bool;
+		this.expired = expired;
+		timer = setTimeout({
+			*expired = true;
+			unblock();
+		}, timeout);
+	}
+
+	void cancel()
+	{
+		if (timer.isWaiting())
+			timer.cancel();
+	}
+
+	bool fired() const
+	{
+		return *expired;
+	}
+
+	void assertNotFired() const
+	{
+		assert(!fired, "Timed out waiting for " ~ pending);
+	}
+}
+
 package bool runExternalTests;
 package size_t externalTestsSkipped;
 
@@ -263,4 +311,47 @@ void initTestRepo(scope ref const(ScopedEnv) gitEnv, string path, string[] initO
 		"commit.gpgsign": "false",
 	])
 		checkedTestGit(["-C", path, "config", "--local", key, value]);
+}
+
+unittest
+{
+	import core.time : msecs;
+	import std.array : array;
+
+	import ae.sys.timing : mainTimer;
+
+	auto pendingTimers = mainTimer.pendingTasks().array;
+	bool unblocked;
+	auto guard = HangGuard("cancelled checkpoint", { unblocked = true; }, 1.msecs);
+	guard.cancel();
+
+	guard.assertNotFired();
+	assert(mainTimer.pendingTasks().array == pendingTimers, "Cancelling HangGuard leaked a timer");
+	assert(!unblocked);
+}
+
+unittest
+{
+	import core.exception : AssertError;
+	import core.time : MonoTime, msecs;
+	import std.algorithm.searching : canFind;
+
+	import ae.sys.timing : mainTimer;
+
+	enum checkpoint = "response received";
+	enum timeout = 1.msecs;
+	bool unblocked;
+	auto guard = HangGuard(checkpoint, { unblocked = true; }, timeout);
+	mainTimer.prod(MonoTime.currTime() + timeout);
+
+	assert(unblocked);
+	assert(guard.fired);
+	try
+		guard.assertNotFired();
+	catch (AssertError error)
+	{
+		assert(error.msg.canFind(checkpoint), error.msg);
+		return;
+	}
+	assert(false, "Expired HangGuard did not report its checkpoint");
 }

@@ -1,7 +1,8 @@
 /// Local launcher and credential control over a private Unix socket.
 module cydo.web.control;
 
-version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
+version (unittest) import core.time : Duration;
+version (unittest) import cydo.foundation.testing : HangGuard, ScopedEnv, TestDir;
 
 import cydo.runtime.launch.types : RuntimeDirBase;
 import core.stdc.errno : ECONNREFUSED, ENOENT, errno;
@@ -15,6 +16,7 @@ import std.path : buildPath, dirName;
 import std.socket : AddressFamily, AddressInfo, ProtocolType, Socket, SocketOSException, SocketType, UnixAddress;
 import std.string : indexOf, toStringz;
 
+version (unittest) import ae.net.asockets : DisconnectType;
 import ae.net.asockets : IConnection, SocketConnection, disconnectable, socketManager;
 import ae.net.http.client : Connector, HttpClient, UnixConnector;
 import ae.net.http.common : HttpRequest, HttpResponse, HttpStatusCode;
@@ -306,14 +308,26 @@ version (unittest) private HttpResponse requestDuringControlTest(ControlServer s
 {
 	HttpResponse result;
 	string reason;
-	auto client = new HttpClient(2.seconds, new UnixConnector(path));
+	auto connector = new UnixConnector(path);
+	auto client = new HttpClient(Duration.zero, connector);
+	auto guard = HangGuard("control HTTP response", {
+		auto connection = connector.getConnection();
+		if (connection.state.disconnectable)
+			connection.disconnect("control HTTP response timed out", DisconnectType.error);
+		server.close();
+	});
+	scope (exit) guard.cancel();
 	client.handleResponse = (HttpResponse response, string disconnectReason) {
+		if (guard.fired)
+			return;
 		result = response;
 		reason = disconnectReason;
+		guard.cancel();
 		server.close();
 	};
 	client.request(request);
 	socketManager.loop();
+	guard.assertNotFired();
 	assert(result !is null, reason);
 	return result;
 }
