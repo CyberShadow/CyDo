@@ -2232,47 +2232,36 @@ function extractGeminiWorkspaceDir(systemText) {
 }
 
 function resolveGeminiPath(p, workspaceDir) {
-  if (!p || p.startsWith("/") || !workspaceDir) return p;
+  if (p.startsWith("/")) return p;
   return `${workspaceDir.replace(/\/+$/, "")}/${p}`;
 }
 
-function mapGeminiToolCall(name, input, workspaceDir) {
-  const args = input && typeof input === "object" ? input : {};
+function mapGeminiToolCall(name, args, workspaceDir) {
   if (name === "Bash") {
     return {
       name: "run_command",
       args: {
-        CommandLine: args.command ?? "",
+        CommandLine: args.command,
         WaitMsBeforeAsync: args.timeout ?? 5000,
         toolSummary: args.description || "Run command",
       },
     };
   }
-  if (name === "write_file" || name === "Write") {
+  if (name === "write_file") {
     return {
       name: "write_file",
       args: {
-        Path: resolveGeminiPath(args.path ?? args.file_path ?? "", workspaceDir),
-        Content: args.content ?? "",
+        Path: resolveGeminiPath(args.path, workspaceDir),
+        Content: args.content,
         Overwrite: true,
       },
     };
   }
-  if (name === "read_file" || name === "Read") {
+  if (name === "read_file") {
     return {
       name: "read_file",
       args: {
-        Path: resolveGeminiPath(args.path ?? args.file_path ?? "", workspaceDir),
-      },
-    };
-  }
-  if (name === "edit_file" || name === "Edit") {
-    return {
-      name: "edit_file",
-      args: {
-        Path: resolveGeminiPath(args.path ?? args.file_path ?? "", workspaceDir),
-        Target: args.old_string ?? args.target ?? "",
-        Replacement: args.new_string ?? args.replacement ?? "",
+        Path: resolveGeminiPath(args.path, workspaceDir),
       },
     };
   }
@@ -2286,24 +2275,12 @@ function mapGeminiToolCall(name, input, workspaceDir) {
 }
 
 function extractGeminiTurnInfo(contents) {
-  if (!Array.isArray(contents) || contents.length === 0) {
-    return {
-      userText: null,
-      originalUserText: null,
-      isToolOutput: false,
-      images: [],
-    };
-  }
-
   const lastEntry = contents[contents.length - 1];
-  const isToolOutput =
-    Array.isArray(lastEntry?.parts) &&
-    lastEntry.parts.some((p) => p?.functionResponse != null);
+  const isToolOutput = lastEntry.parts.some((p) => p.functionResponse != null);
 
   const extractEntryText = (entry) => {
-    if (!Array.isArray(entry?.parts)) return null;
     const texts = entry.parts
-      .filter((p) => typeof p?.text === "string" && p.text.length > 0)
+      .filter((p) => typeof p.text === "string" && p.text.length > 0)
       .map((p) => p.text);
     return texts.length > 0 ? texts.join("\n") : null;
   };
@@ -2316,46 +2293,34 @@ function extractGeminiTurnInfo(contents) {
   // completion) after a model response, do not re-execute an earlier user turn.
   if (
     !isToolOutput &&
-    lastEntry?.role === "user" &&
+    lastEntry.role === "user" &&
     isInternalSystemMessage(extractEntryText(lastEntry)) &&
-    (contents.length < 2 || contents[contents.length - 2]?.role !== "user")
+    (contents.length < 2 || contents[contents.length - 2].role !== "user")
   ) {
-    return {
-      userText: null,
-      originalUserText: null,
-      isToolOutput: false,
-      images: [],
-    };
+    return { userText: null, isToolOutput: false, images: [] };
   }
 
   let lastUser = null;
   for (let i = contents.length - 1; i >= 0; i--) {
     const entry = contents[i];
-    if (entry?.role !== "user" || !Array.isArray(entry.parts)) continue;
-    if (entry.parts.some((p) => p?.functionResponse != null)) continue;
-    const raw = extractEntryText(entry);
-    if (isInternalSystemMessage(raw)) continue;
+    if (entry.role !== "user") continue;
+    if (entry.parts.some((p) => p.functionResponse != null)) continue;
+    if (isInternalSystemMessage(extractEntryText(entry))) continue;
     lastUser = entry;
     break;
   }
   if (!lastUser) {
-    return {
-      userText: null,
-      originalUserText: null,
-      isToolOutput,
-      images: [],
-    };
+    return { userText: null, isToolOutput, images: [] };
   }
 
   const images = lastUser.parts
-    .filter((p) => p?.inlineData?.data && p?.inlineData?.mimeType)
+    .filter((p) => p.inlineData?.data && p.inlineData?.mimeType)
     .map((p) => p.inlineData);
 
   const rawText = extractEntryText(lastUser);
   const userText = rawText ? unwrapGeminiUserRequest(rawText) : null;
-  const originalUserText = userText;
 
-  return { userText, originalUserText, isToolOutput, images };
+  return { userText, isToolOutput, images };
 }
 
 const geminiResumeActivePrompt = "run command sleep 20 # active-restart";
@@ -2379,9 +2344,8 @@ function handleGeminiGenerateContent(req, res) {
 
     const systemText = extractGeminiSystemText(parsed);
     const workspaceDir = extractGeminiWorkspaceDir(systemText);
-    const contents = parsed.contents || [];
-    const { userText, originalUserText, isToolOutput, images } =
-      extractGeminiTurnInfo(contents);
+    const contents = parsed.contents;
+    const { userText, isToolOutput, images } = extractGeminiTurnInfo(contents);
 
     log(
       `[gemini] model=${model} stream=${stream} contents=${contents.length} toolOut=${isToolOutput} user=${JSON.stringify((userText ?? "").slice(0, 120))}`,
@@ -2404,7 +2368,7 @@ function handleGeminiGenerateContent(req, res) {
         geminiSend(res, stream, [{ text }], model);
         return;
       }
-      if (originalUserText?.includes(stallOnFollowupMarker)) {
+      if (userText?.includes(stallOnFollowupMarker)) {
         res.writeHead(200, {
           "Content-Type": "text/event-stream",
           "Cache-Control": "no-cache",
@@ -2468,7 +2432,7 @@ function handleGeminiGenerateContent(req, res) {
     }
     if (intent.type === "check_user_text") {
       const needle = Buffer.from(intent.needle, "base64").toString("utf-8");
-      const found = typeof userText === "string" && userText.includes(needle);
+      const found = userText.includes(needle);
       geminiSend(
         res,
         stream,
