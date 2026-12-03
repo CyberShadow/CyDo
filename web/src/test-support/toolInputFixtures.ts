@@ -409,6 +409,35 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     sample: { pattern: "*.sample", path: "/sample/search" },
   },
   "pi/ls": { name: "ls", driver: "pi", sample: { path: "/sample/search" } },
+  "agy/run_command": {
+    name: "run_command",
+    driver: "agy",
+    sample: { CommandLine: shell.command, toolSummary: "Echo sample" },
+  },
+  "agy/read_file": {
+    name: "read_file",
+    driver: "agy",
+    sample: { Path: "/sample/read.txt", StartLine: 10, EndLine: 25 },
+  },
+  "agy/write_file": {
+    name: "write_file",
+    driver: "agy",
+    sample: { Path: "/sample/write.txt", Content: "sample content\n" },
+    derived: { Content: preview },
+  },
+  "agy/edit_file": {
+    name: "edit_file",
+    driver: "agy",
+    sample: {
+      Path: "/sample/edit.txt",
+      Target: "old line",
+      Replacement: "new line",
+    },
+    derived: {
+      Target: editSide(".diff-removed", "- "),
+      Replacement: editSide(".diff-added", "+ "),
+    },
+  },
   "cydo:Bash": { name: "Bash", toolServer: "cydo", sample: shell },
   "cydo:UnsandboxedCommand": {
     name: "UnsandboxedCommand",

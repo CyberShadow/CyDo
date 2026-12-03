@@ -172,6 +172,7 @@ const isShellTool = (
     "codex/commandExecution",
     "codex/local_shell_call",
     "codex/exec_command",
+    "agy/run_command",
     "cydo:Bash",
     "cydo:UnsandboxedCommand",
   );
@@ -189,6 +190,7 @@ const isFileWriteTool = (
     "claude/Write",
     "codex/fileChange",
     "pi/write",
+    "agy/write_file",
   );
 
 function extractShellInputCommand(
@@ -196,6 +198,7 @@ function extractShellInputCommand(
 ): string | null {
   if (typeof input.command === "string") return input.command;
   if (typeof input.cmd === "string") return input.cmd;
+  if (typeof input.CommandLine === "string") return input.CommandLine;
   return null;
 }
 
@@ -1699,7 +1702,113 @@ const createTaskView: ToolInputView = (fields, { result }, input) => {
   };
 };
 
+const agyRunCommandView: ToolInputView = (fields, { streaming }) => {
+  const command = fields.take("CommandLine", text);
+  if (command === undefined) return null;
+  const summary = fields.take("toolSummary", text);
+  const isDaemon = fields.take("IsDaemon", oneOf(true));
+  const unsandboxed = fields.take("BypassSandbox", oneOf(true));
+  return {
+    subtitle: (
+      <Fragment>
+        {summary && subtitleText(summary)}
+        {isDaemon && subtitleTag("daemon")}
+        {unsandboxed && subtitleTag("unsandboxed")}
+      </Fragment>
+    ),
+    body: (
+      <ShellCommandInput
+        displayCommand={command}
+        semanticCommand={command}
+        streaming={streaming}
+      />
+    ),
+  };
+};
+
+const agyReadFileView: ToolInputView = (fields) => {
+  const path = fields.take("Path", text);
+  if (path === undefined) return null;
+  const start = fields.take("StartLine", number);
+  const end = fields.take("EndLine", number);
+  const range =
+    start !== undefined || end !== undefined
+      ? `(${start ?? 1}–${end ?? ""})`
+      : undefined;
+  return {
+    subtitle: (
+      <Fragment>
+        <PathDisplay path={path} />
+        {range && subtitleText(range)}
+      </Fragment>
+    ),
+  };
+};
+
+const agyWriteFileView: ToolInputView = (fields) => {
+  const path = fields.take("Path", text);
+  const content = fields.take("Content", string);
+  if (path === undefined || content === undefined) return null;
+  const append = fields.take("Append", oneOf(true));
+  const overwrite = fields.take("Overwrite", oneOf(true));
+  return {
+    subtitle: (
+      <Fragment>
+        <PathDisplay path={path} />
+        {append && subtitleTag("append")}
+        {overwrite && subtitleTag("overwrite")}
+      </Fragment>
+    ),
+    body: (
+      <FileContentPreview
+        filePath={path}
+        content={content}
+        defaultSource={false}
+      />
+    ),
+  };
+};
+
+const decodeAgyEdit = object((fields) => {
+  const target = fields.take("Target", string);
+  const replacement = fields.take("Replacement", string);
+  if (target === undefined || replacement === undefined) return undefined;
+  return { target, replacement };
+});
+
+const agyEditFileView: ToolInputView = (fields, { result }) => {
+  const path = fields.take("Path", text);
+  const target = fields.take("Target", string);
+  const replacement = fields.take("Replacement", string);
+  const edits =
+    target !== undefined && replacement !== undefined
+      ? [{ target, replacement }]
+      : fields.take("Edits", arrayOf(decodeAgyEdit, { nonEmpty: true }));
+  if (edits === undefined) return null;
+  return {
+    subtitle: path ? <PathDisplay path={path} /> : undefined,
+    body: (
+      <Fragment>
+        {edits.map((edit, i) => (
+          <EditInput
+            key={i}
+            oldString={edit.target}
+            newString={edit.replacement}
+            replaceAll={false}
+            filePath={path}
+            result={i === 0 ? result : undefined}
+          />
+        ))}
+      </Fragment>
+    ),
+  };
+};
+
 export const toolInputViews: Readonly<Record<string, ToolInputView>> = {
+  "agy/run_command": agyRunCommandView,
+  "agy/read_file": agyReadFileView,
+  "agy/write_file": agyWriteFileView,
+  "agy/edit_file": agyEditFileView,
   "codex/fileChange": fileChangeView,
   "codex/apply_patch": applyPatchView,
   "codex/exec": execView,
@@ -2126,11 +2235,15 @@ const defaultExpandedTools = new Set([
   "claude/NotebookEdit",
   "copilot/bash",
   "pi/bash",
+  "agy/run_command",
+  "agy/write_file",
+  "agy/edit_file",
 ]);
 const defaultExpandedResults = new Set([
   "claude/Bash",
   "copilot/bash",
   "pi/bash",
+  "agy/run_command",
   "cydo:UnsandboxedCommand",
   "cydo:Bash", // Copilot calls CyDo's cydo-Bash MCP tool, which arrives as name="Bash", toolServer="cydo"
   "codex/commandExecution",
