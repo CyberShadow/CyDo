@@ -151,9 +151,12 @@ package(cydo.agent) final class AgyUpdateTranslator
 
 	TranslatedEvent[] translate(JSONFragment rawUpdate)
 	{
-		auto rawJson = rawUpdate.json;
-		auto upd = jsonParse!AcpSessionUpdate(rawJson);
+		auto upd = jsonParse!AcpSessionUpdate(rawUpdate.json);
+		return translate(upd, rawUpdate.json);
+	}
 
+	TranslatedEvent[] translate(const ref AcpSessionUpdate upd, string rawJson)
+	{
 		switch (upd.sessionUpdate)
 		{
 		case "user_message_chunk":
@@ -201,15 +204,13 @@ package(cydo.agent) final class AgyUpdateTranslator
 		{
 			turnResultText_ = null;
 			auto out_ = closeActiveStreamItem();
-			auto callId = upd.toolCallId.length > 0 ? upd.toolCallId : nextItemId("tool");
-			auto rawName = upd.name.length > 0 ? upd.name : upd.title;
+			enforce(upd.toolCallId.length > 0, "ACP tool_call missing toolCallId");
+			enforce(upd.name.length > 0, "ACP tool_call missing name");
+			auto callId = upd.toolCallId;
 			string name, toolServer, toolSource;
-			decomposeToolName(rawName, name, toolServer, toolSource, "_");
-			if (toolSource is null)
-				decomposeToolName(rawName, name, toolServer, toolSource, "__");
+			decomposeToolName(upd.name, name, toolServer, toolSource, "_");
 
-			auto inputFrag = upd.args.json.length > 0 ? upd.args
-				: (upd.rawInput.json.length > 0 ? upd.rawInput : JSONFragment("{}"));
+			auto inputFrag = upd.rawInput.json.length > 0 ? upd.rawInput : JSONFragment("{}");
 
 			ItemStartedEvent ev;
 			ev.item_id = callId;
@@ -397,6 +398,80 @@ private string[] buildAgyAcpCmd(string exe, string geminiDir, string appDataName
 	return cmd;
 }
 
+private AcpProcess spawnAgyAcp(ProcessLaunch launch,
+	string processLabel, string serverLabel,
+	string clientCapabilities = `{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}`,
+	bool bypassPermissions = true, string disposableProfile = null, void delegate() release = null)
+{
+	auto profileDir = disposableProfile is null ? launch.nativeHistoryProfile.root : disposableProfile;
+	auto env = launch.sandbox.env.dup;
+	auto prefix = launch.wrapperPrefix;
+	if (disposableProfile !is null)
+	{
+		env["ANTIGRAVITY_APP_DATA_DIR"] = disposableProfile;
+		if (launch.sandbox.useBwrap)
+		{
+			assert(prefix[$ - 1] == "--");
+			prefix = prefix[0 .. $ - 1] ~ ["--setenv", "ANTIGRAVITY_APP_DATA_DIR", disposableProfile, "--"];
+		}
+		else
+			prefix ~= "ANTIGRAVITY_APP_DATA_DIR=" ~ disposableProfile;
+	}
+	if ("BROWSER" !in env)
+		env["BROWSER"] = "false";
+
+	auto exe = launch.executablePath.length > 0 ? launch.executablePath : launch.requestedExecutable;
+	auto cmd = buildAgyAcpCmd(exe, dirName(profileDir), baseName(profileDir), bypassPermissions);
+
+	AcpStartOptions opts;
+	opts.serverLabel = serverLabel;
+	opts.authMethodId = "oauth-personal";
+	opts.initializeParams.protocolVersion = 1;
+	opts.initializeParams.clientCapabilities = JSONFragment(clientCapabilities);
+	opts.initializeParams.clientInfo = AcpClientInfo("cydo", "0.1.0");
+
+	// Keep the memory-limit wrapper in prefix. ACP memory-kill attribution
+	// is deferred until the session can report it for OOM recovery.
+	return new AcpProcess(
+		SandboxInitLaunch(prefix, cmd, launch.bwrapIndex, requireNonInitParent: true),
+		env, launch.workDir, processLabel, opts, release);
+}
+
+private AcpProcess spawnAgyOneShot(ProcessLaunch launch)
+{
+	import core.sys.posix.sys.stat : mkdir;
+	import std.conv : octal;
+	import std.exception : errnoEnforce;
+	import std.file : symlink;
+	import std.string : toStringz;
+	import std.uuid : randomUUID;
+
+	auto root = launch.nativeHistoryProfile.root;
+	auto directory = buildPath(dirName(root), "cydo-disposable-" ~ randomUUID().toString());
+	errnoEnforce(mkdir(directory.toStringz, octal!700) == 0, "Cannot create " ~ directory);
+	ResolvedSandbox prefixTemps;
+	void release()
+	{
+		cleanup(prefixTemps);
+		rmdirRecurse(directory);
+	}
+	scope (failure) release();
+
+	enum tokenName = "antigravity-oauth-token";
+	auto token = buildPath(root, tokenName);
+	if (attrIsFile(existingPathAttributes(token, false)))
+		symlink(token, buildPath(directory, tokenName));
+	auto sandbox = launch.preProfileSandbox;
+	sandbox.paths.require(directory, PathAccess.rw,
+		SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
+			"agy", "Antigravity one-shot app-data directory"));
+	auto workerLaunch = prepareProcessLaunch(sandbox, launch.nativeHistoryRule, launch.nativeHistoryProfile,
+		launch.workDir, launch.requestedExecutable, launch.prefixTempDir);
+	prefixTemps.tempFiles = workerLaunch.sandbox.tempFiles[sandbox.tempFiles.length .. $];
+	return spawnAgyAcp(workerLaunch, "agy-oneshot", "Antigravity ACP (one-shot)",
+		bypassPermissions: false, disposableProfile: directory, release: &release);
+}
+
 // ---------------------------------------------------------------------------
 // AgySession — AgentSession backed by `agy acp`.
 // ---------------------------------------------------------------------------
@@ -459,24 +534,7 @@ final class AgySession : AgentSession, AcpSessionHandler
 			resumedHistory_ = new Promise!DriverHistory;
 		}
 
-		auto env = launch.sandbox.env.dup;
-		if ("BROWSER" !in env)
-			env["BROWSER"] = "false";
-
-		auto exe = launch.executablePath.length > 0 ? launch.executablePath : "agy";
-		auto cmd = buildAgyAcpCmd(exe, dirName(launch.nativeHistoryProfile.root),
-			baseName(launch.nativeHistoryProfile.root), true);
-
-		AcpStartOptions opts;
-		opts.serverLabel = "Antigravity ACP";
-		opts.authMethodId = "oauth-personal";
-		opts.initializeParams.protocolVersion = 1;
-		opts.initializeParams.clientCapabilities = JSONFragment(
-			`{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}`);
-		opts.initializeParams.clientInfo = AcpClientInfo("cydo", "0.1.0");
-
-		auto initLaunch = SandboxInitLaunch(launch.wrapperPrefix, cmd, launch.bwrapIndex, requireNonInitParent: true);
-		server_ = new AcpProcess(initLaunch, env, launch.workDir, format("agy-%d", tid), opts);
+		server_ = spawnAgyAcp(launch, format("agy-%d", tid), "Antigravity ACP");
 		server_.onReady(&onServerReady, &onServerStartupFailed);
 	}
 
@@ -527,12 +585,10 @@ final class AgySession : AgentSession, AcpSessionHandler
 			if (loadingResumedHistory_)
 			{
 				loadingResumedHistory_ = false;
+				enforce(sessionId_ == resumeSessionId_,
+					format("Antigravity ACP session/load returned unexpected sessionId %s (expected %s)",
+						sessionId_, resumeSessionId_));
 				resumedHistoryEvents_ ~= replayTranslator_.flushOpenItems();
-				if (sessionId_ != resumeSessionId_)
-				{
-					server_.unregisterSession(resumeSessionId_);
-					server_.registerSession(sessionId_, this);
-				}
 				if (resumedHistory_ !is null && !resumedHistorySettled_)
 				{
 					resumedHistorySettled_ = true;
@@ -866,25 +922,19 @@ final class AgySession : AgentSession, AcpSessionHandler
 
 	void handleSessionUpdate(JSONFragment rawUpdate)
 	{
+		auto upd = jsonParse!AcpSessionUpdate(rawUpdate.json);
 		if (loadingResumedHistory_)
 		{
-			resumedHistoryEvents_ ~= replayTranslator_.translate(rawUpdate);
+			resumedHistoryEvents_ ~= replayTranslator_.translate(upd, rawUpdate.json);
 			return;
 		}
 		if (!sessionReady_)
 			return;
-		if (!turnInFlight_)
-		{
-			AcpSessionUpdate probe;
-			try
-				probe = jsonParse!AcpSessionUpdate(rawUpdate.json);
-			catch (Exception)
-				return;
-			if (probe.sessionUpdate != "session_info_update"
-				&& probe.sessionUpdate != "config_option_update")
-				return;
-		}
-		foreach (ev; translator_.translate(rawUpdate))
+		if (!turnInFlight_
+			&& upd.sessionUpdate != "session_info_update"
+			&& upd.sessionUpdate != "config_option_update")
+			return;
+		foreach (ev; translator_.translate(upd, rawUpdate.json))
 			output_.publish(ev);
 	}
 
@@ -893,17 +943,11 @@ final class AgySession : AgentSession, AcpSessionHandler
 		// Auto-approve the first allow option when running under CyDo's sandbox.
 		foreach (opt; params.options)
 		{
-			auto optId = opt.optionId.length > 0 ? opt.optionId : opt.optionIdSnake;
-			if (optId.length > 0 && (opt.kind == "allow_once" || opt.kind == "allow_always"))
-				return resolve(AcpPermissionResult(AcpPermissionOutcome("selected", optId)));
+			if (opt.optionId.length > 0 && (opt.kind == "allow_once" || opt.kind == "allow_always"))
+				return resolve(AcpPermissionResult(AcpPermissionOutcome("selected", opt.optionId)));
 		}
-		if (params.options.length > 0)
-		{
-			auto optId = params.options[0].optionId.length > 0
-				? params.options[0].optionId : params.options[0].optionIdSnake;
-			if (optId.length > 0)
-				return resolve(AcpPermissionResult(AcpPermissionOutcome("selected", optId)));
-		}
+		if (params.options.length > 0 && params.options[0].optionId.length > 0)
+			return resolve(AcpPermissionResult(AcpPermissionOutcome("selected", params.options[0].optionId)));
 		return resolve(AcpPermissionResult.cancelled);
 	}
 
@@ -1031,11 +1075,7 @@ private final class AgyOneShotHandler : AcpSessionHandler
 	@property bool inputClosed() { return false; }
 	void handleSessionUpdate(JSONFragment rawUpdate)
 	{
-		AcpSessionUpdate upd;
-		try
-			upd = jsonParse!AcpSessionUpdate(rawUpdate.json);
-		catch (Exception)
-			return;
+		auto upd = jsonParse!AcpSessionUpdate(rawUpdate.json);
 		if (upd.sessionUpdate == "agent_message_chunk")
 		{
 			auto item = upd.contentItem();
@@ -1279,21 +1319,8 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	Promise!(SessionMeta[string]) listNativeSessionMetadata(ProcessLaunch launch)
 	{
 		return async({
-			auto exe = launch.executablePath.length > 0 ? launch.executablePath : launch.requestedExecutable;
-			auto root = launch.nativeHistoryProfile.root;
-			auto cmd = buildAgyAcpCmd(exe, dirName(root), baseName(root), false);
-			auto env = launch.sandbox.env.dup;
-			if ("BROWSER" !in env)
-				env["BROWSER"] = "false";
-
-			AcpStartOptions opts;
-			opts.serverLabel = "Antigravity ACP (session list)";
-			opts.authMethodId = "oauth-personal";
-			opts.initializeParams.protocolVersion = 1;
-			opts.initializeParams.clientCapabilities = JSONFragment("{}");
-			opts.initializeParams.clientInfo = AcpClientInfo("cydo", "0.1.0");
-			auto server = new AcpProcess(SandboxInitLaunch(launch.wrapperPrefix, cmd, launch.bwrapIndex, requireNonInitParent: true),
-				env, launch.workDir, "agy-list", opts);
+			auto server = spawnAgyAcp(launch, "agy-list", "Antigravity ACP (session list)",
+				"{}", bypassPermissions: false);
 			scope (exit)
 			{
 				server.shutdown();
@@ -1326,55 +1353,8 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 
 		auto result = new Promise!string;
 		auto spec = resolveModelSpec(modelClass);
-		auto root = launch.nativeHistoryProfile.root;
-		auto directory = buildPath(dirName(root), "cydo-disposable-" ~ randomUUID().toString());
-		errnoEnforce(mkdir(directory.toStringz, octal!700) == 0, "Cannot create " ~ directory);
-		ResolvedSandbox prefixTemps;
-		void release()
-		{
-			cleanup(prefixTemps);
-			rmdirRecurse(directory);
-		}
-		scope (failure) release();
-
-		enum tokenName = "antigravity-oauth-token";
-		auto token = buildPath(root, tokenName);
-		if (attrIsFile(existingPathAttributes(token, false)))
-			symlink(token, buildPath(directory, tokenName));
-		auto sandbox = launch.preProfileSandbox;
-		sandbox.paths.require(directory, PathAccess.rw,
-			SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
-				"agy", "Antigravity one-shot app-data directory"));
-		auto workerLaunch = prepareProcessLaunch(sandbox, launch.nativeHistoryRule, launch.nativeHistoryProfile,
-			launch.workDir, launch.requestedExecutable, launch.prefixTempDir);
-		prefixTemps.tempFiles = workerLaunch.sandbox.tempFiles[sandbox.tempFiles.length .. $];
-		auto env = workerLaunch.sandbox.env.dup;
-		env["ANTIGRAVITY_APP_DATA_DIR"] = directory;
-		auto prefix = workerLaunch.wrapperPrefix;
-		if (workerLaunch.sandbox.useBwrap)
-		{
-			assert(prefix[$ - 1] == "--");
-			prefix = prefix[0 .. $ - 1] ~ ["--setenv", "ANTIGRAVITY_APP_DATA_DIR", directory, "--"];
-		}
-		else
-			prefix ~= "ANTIGRAVITY_APP_DATA_DIR=" ~ directory;
-		if ("BROWSER" !in env)
-			env["BROWSER"] = "false";
-
-		auto exe = workerLaunch.executablePath.length > 0 ? workerLaunch.executablePath : workerLaunch.requestedExecutable;
-		auto cmd = buildAgyAcpCmd(exe, dirName(directory), baseName(directory), false);
-
-		AcpStartOptions opts;
-		opts.serverLabel = "Antigravity ACP (one-shot)";
-		opts.authMethodId = "oauth-personal";
-		opts.initializeParams.protocolVersion = 1;
-		opts.initializeParams.clientCapabilities = JSONFragment(
-			`{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}`);
-		opts.initializeParams.clientInfo = AcpClientInfo("cydo", "0.1.0");
-
-		auto server = new AcpProcess(
-			SandboxInitLaunch(prefix, cmd, workerLaunch.bwrapIndex, requireNonInitParent: true),
-			env, workerLaunch.workDir, "agy-oneshot", opts, &release);
+		// The one-shot ACP handler cancels every permission request.
+		auto server = spawnAgyOneShot(launch);
 
 		auto sink = new AgyOneShotHandler;
 		string createdSid;
@@ -1475,24 +1455,7 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 			return result;
 		}
 
-		auto exe = launch.executablePath.length > 0 ? launch.executablePath : "agy";
-		auto env = launch.sandbox.env.dup;
-		if ("BROWSER" !in env)
-			env["BROWSER"] = "false";
-
-		auto cmd = buildAgyAcpCmd(exe, dirName(launch.nativeHistoryProfile.root),
-			baseName(launch.nativeHistoryProfile.root), true);
-
-		AcpStartOptions opts;
-		opts.serverLabel = "Antigravity ACP (history)";
-		opts.authMethodId = "oauth-personal";
-		opts.initializeParams.protocolVersion = 1;
-		opts.initializeParams.clientCapabilities = JSONFragment("{}");
-		opts.initializeParams.clientInfo = AcpClientInfo("cydo", "0.1.0");
-
-		auto server = new AcpProcess(
-			SandboxInitLaunch(launch.wrapperPrefix, cmd, launch.bwrapIndex, requireNonInitParent: true),
-			env, launch.workDir, "agy-history", opts);
+		auto server = spawnAgyAcp(launch, "agy-history", "Antigravity ACP (history)", "{}");
 
 		auto sink = new AgyHistoryLoadHandler;
 		bool settled;
@@ -1572,7 +1535,7 @@ unittest
 
 	// Tool call with single-underscore MCP name
 	auto evs1 = tr.translate(JSONFragment(
-		`{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"mcp_cydo_Task","args":{"prompt":"hi"},"status":"in_progress","kind":"other"}`));
+		`{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"mcp_cydo_Task","rawInput":{"prompt":"hi"},"status":"in_progress","kind":"other"}`));
 	assert(evs1.length == 1);
 	auto started = translatedEventAs!ItemStartedEvent(evs1[0].translated);
 	assert(started.item_type == "tool_use" && started.name == "Task"

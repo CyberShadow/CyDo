@@ -390,27 +390,22 @@ struct AcpPermissionRequest
 {
 	@JSONPartial static struct ToolCall
 	{
-		@JSONOptional @JSONName("toolCallId") string toolCallId;
-		@JSONOptional @JSONName("tool_call_id") string toolCallIdSnake;
+		@JSONOptional string toolCallId;
 		@JSONOptional string title;
 		@JSONOptional string kind;
-		@JSONOptional @JSONName("rawInput") JSONFragment rawInput;
-		@JSONOptional @JSONName("raw_input") JSONFragment rawInputSnake;
+		@JSONOptional JSONFragment rawInput;
 	}
 
 	@JSONPartial static struct Option
 	{
 		@JSONOptional string optionId;
-		@JSONOptional @JSONName("option_id") string optionIdSnake;
 		@JSONOptional string kind;
 		@JSONOptional string name;
 	}
 
 	@JSONOptional string sessionId;
-	@JSONOptional @JSONName("toolUseId") string toolUseId;
-	@JSONOptional @JSONName("tool_use_id") string toolUseIdSnake;
-	@JSONOptional @JSONName("toolName") string toolName;
-	@JSONOptional @JSONName("tool_name") string toolNameSnake;
+	@JSONOptional string toolUseId;
+	@JSONOptional string toolName;
 	@JSONOptional ToolCall toolCall;
 	@JSONOptional JSONFragment input;
 	@JSONOptional Option[] options;
