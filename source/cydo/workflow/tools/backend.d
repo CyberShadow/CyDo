@@ -7224,12 +7224,17 @@ unittest // Each prompt gets its full timeout once visible.
 
 unittest // Cancelling the timeout notifies subscribers once and clears the replayed deadline.
 {
-	import core.time : msecs;
+	import cydo.foundation.testing : hangTimeout;
 
-	auto t = new PermissionQueueTest(50.msecs);
+	auto t = new PermissionQueueTest(hangTimeout);
 	assert(t.deadlines[0] != SysTime.init);
+	auto timer = t.backend.permissionPromptTimeouts_[t.tid];
+	assert(timer.isWaiting());
 	t.cancelTimeout("first");
 	t.cancelTimeout("first");
+	assert(!timer.isWaiting());
+	assert(t.tid !in t.backend.permissionPromptTimeouts_);
+	assert(t.decisions.length == 0);
 	assert(t.shown == ["first"]);
 	assert(t.cancelledTimers == ["first"]);
 
@@ -7245,9 +7250,9 @@ unittest // Cancelling the timeout notifies subscribers once and clears the repl
 unittest // Permission drafts belong to the visible prompt and survive replay.
 {
 	import ae.net.asockets : socketManager;
-	import core.time : msecs;
+	import cydo.foundation.testing : hangTimeout;
 
-	auto t = new PermissionQueueTest(50.msecs);
+	auto t = new PermissionQueueTest(hangTimeout);
 	auto draft = jsonParse!PermissionPromptDraft(`{"reasonOpen":true,"reason":""}`);
 	assert(t.backend.replacePermissionDraft(t.tid, "second", draft).isNull);
 	auto previous = t.backend.replacePermissionDraft(t.tid, "first", draft);
@@ -7277,9 +7282,9 @@ unittest // Permission drafts belong to the visible prompt and survive replay.
 unittest // Saving a deny reason stops only the visible prompt's timer.
 {
 	import ae.net.asockets : socketManager;
-	import core.time : msecs;
+	import cydo.foundation.testing : hangTimeout;
 
-	auto t = new PermissionQueueTest(50.msecs);
+	auto t = new PermissionQueueTest(hangTimeout);
 	auto noReason = PermissionPromptDraft(true, "");
 	auto reason = PermissionPromptDraft(true, "Review the output path");
 	assert(t.backend.replacePermissionDraft(t.tid, "second", reason).isNull);
@@ -7371,6 +7376,7 @@ unittest // Exit denies every queued request without showing another prompt.
 version (unittest)
 private final class UnsandboxedCommandTest
 {
+	import cydo.foundation.testing : hangTimeout;
 	import std.file : mkdir, rmdirRecurse, tempDir;
 	import std.path : buildPath;
 	import std.process : environment;
@@ -7395,7 +7401,8 @@ private final class UnsandboxedCommandTest
 		destroy(scratch);
 	}
 
-	void call(string id, string command = "printf ran > marker", int timeout = 5,
+	void call(string id, string command = "printf ran > marker",
+		int timeout = cast(int) hangTimeout.total!"seconds",
 		ToolCallCancellation cancellation = null)
 	{
 		queue.backend.handleUnsandboxedCommand("1", command, description, cwd, timeout,
@@ -7735,56 +7742,169 @@ version (unittest)
 private void checkUnsandboxedProcessGroup(void delegate(ToolCallCancellation) cancel = null)
 {
 	import ae.net.asockets : socketManager;
-	import ae.sys.timing : setInterval;
+	import ae.sys.timing : mainTimer, setInterval;
 	import core.stdc.errno : ENOENT, ESRCH;
 	import core.sys.posix.signal : kill, SIGKILL;
-	import core.thread : Thread;
 	import core.time : MonoTime, msecs, seconds;
-	import std.algorithm.searching : canFind;
+	import cydo.foundation.testing : drainNextTicks, HangGuard, hangTimeout;
+	import std.algorithm : canFind, filter;
+	import std.array : array;
 	import std.conv : to;
-	import std.file : exists, FileException, readText;
+	import std.exception : collectException;
+	import std.file : exists, FileException, readText, write;
 	import std.path : buildPath;
-	import std.string : lastIndexOf;
+	import std.string : lastIndexOf, split;
 
 	auto shellEnv = ScopedEnv(["SHELL": "/bin/sh"]);
 	auto t = new UnsandboxedCommandTest;
 	scope (exit) t.cleanup();
 	auto token = new ToolCallCancellation;
 	auto pidFile = buildPath(t.cwd, "child.pid");
+	auto release = buildPath(t.cwd, "release");
 	enum command = `
 		printf 'partial\n'
-		sleep 30 >/dev/null 2>&1 &
-		printf '%s\n' "$!" > child.tmp
+		sleep infinity >/dev/null 2>&1 &
+		child=$!
+		printf '%s %s\n' "$$" "$child" > child.tmp
 		mv child.tmp child.pid
+		while [ ! -e release ]; do sleep 0.01; done
+		kill "$child"
 		wait
 	`;
-	t.call("running", command, cancel ? 10 : 1, token);
-	auto started = MonoTime.currTime;
+	int group, pid;
+	bool released, descendantStopped;
+	TimerTask executionTimer;
+	void parkCancellationTimer()
+	{
+		if (cancel && executionTimer !is null && executionTimer.isWaiting())
+			executionTimer.restart(MonoTime.currTime + 2 * hangTimeout);
+	}
+
+	void releaseFixture()
+	{
+		if (released || descendantStopped)
+			return;
+		released = true;
+		// Keep the timer cancellable by terminal.onExit while the fixture
+		// reaps. The scheduler may already be dispatching overdue tasks.
+		parkCancellationTimer();
+		if (group > 0)
+			kill(-group, SIGKILL);
+		else
+			collectException(write(release, ""));
+	}
+
+	// Run after the polling timers and guards have been cancelled. The
+	// terminal exit handler reaps the shell and cancels its execution timer.
+	scope (failure)
+	{
+		releaseFixture();
+		socketManager.loop();
+	}
+
+	enum Checkpoint
+	{
+		pidPublication,
+		partialOutput,
+		trigger,
+		resultSettlement,
+	}
+	Checkpoint checkpoint;
+	TimerTask readiness;
+	Throwable observationError;
+	HangGuard* guard;
+	void awaitCheckpoint(Checkpoint next, string name)
+	{
+		if (guard !is null)
+			guard.cancel();
+		checkpoint = next;
+		guard = new HangGuard("UnsandboxedCommand " ~ name, {
+			if (readiness.isWaiting())
+				readiness.cancel();
+			releaseFixture();
+		});
+		parkCancellationTimer();
+	}
+	awaitCheckpoint(Checkpoint.pidPublication, "PID publication");
+	scope (exit) guard.cancel();
+
+	auto pending = mainTimer.pendingTasks().array;
+	t.call("running", command, cancel ? cast(int) hangTimeout.total!"seconds" : 1, token);
 	t.queue.respond(t.queue.shown[0]);
 
-	TimerTask readiness;
+	// Run the approval continuation without dispatching timers or I/O. Park
+	// the execution timer until the PID file and partial output are visible.
+	drainNextTicks();
+	auto added = mainTimer.pendingTasks().filter!(task => !pending.canFind(task)).array;
+	assert(added.length == 1, "Expected one UnsandboxedCommand execution timer");
+	executionTimer = added[0];
+	// In the cancel case only the guard can expire. Each checkpoint
+	// pushes the incidental timer past its new guard deadline.
 	if (cancel)
-	{
-		readiness = setInterval({
-			if (exists(pidFile))
+		parkCancellationTimer();
+	else
+		executionTimer.restart(MonoTime.currTime + hangTimeout);
+
+	MonoTime started;
+	readiness = setInterval({
+		try
+		{
+			final switch (checkpoint)
 			{
-				readiness.cancel();
-				cancel(token);
+				case Checkpoint.pidPublication:
+					if (!exists(pidFile))
+						return;
+					auto pids = readText(pidFile).split;
+					assert(pids.length == 2, "Expected fixture process group and child PID");
+					auto childGroup = pids[0].to!int;
+					auto childPid = pids[1].to!int;
+					assert(childGroup > 0 && childPid > 0, "Invalid fixture process IDs");
+					group = childGroup;
+					pid = childPid;
+					awaitCheckpoint(Checkpoint.partialOutput, "partial output");
+					if (!cancel)
+						executionTimer.restart(MonoTime.currTime + hangTimeout);
+					break;
+				case Checkpoint.partialOutput:
+					if (!t.queue.backend.activeTerminals_.length
+						|| !t.queue.backend.activeTerminals_[0].output().canFind("partial"))
+						return;
+					awaitCheckpoint(Checkpoint.trigger, cancel ? "cancellation delivered" : "expiry fired");
+					started = MonoTime.currTime;
+					if (cancel)
+						cancel(token);
+					else
+						executionTimer.restart(started + 1.seconds);
+					break;
+				case Checkpoint.trigger:
+					if (executionTimer.isWaiting() || (cancel && !token.cancelled))
+						return;
+					awaitCheckpoint(Checkpoint.resultSettlement, "result settlement");
+					break;
+				case Checkpoint.resultSettlement:
+					if ("running" !in t.results || t.queue.backend.activeTerminals_.length)
+						return;
+					readiness.cancel();
+					guard.cancel();
+					break;
 			}
-			else if ("running" in t.results || MonoTime.currTime - started > 5.seconds)
-				readiness.cancel();
-		}, 10.msecs);
-	}
-	scope (exit) if (readiness !is null && readiness.isWaiting()) readiness.cancel();
+		}
+		catch (Throwable error)
+		{
+			observationError = error;
+			readiness.cancel();
+			guard.cancel();
+			releaseFixture();
+		}
+	}, 10.msecs);
+	scope (exit) if (readiness.isWaiting()) readiness.cancel();
 
 	socketManager.loop();
 	auto elapsed = MonoTime.currTime - started;
+	guard.assertNotFired();
+	if (observationError !is null)
+		throw observationError;
 
-	auto settled = "running" in t.results;
-	assert(exists(pidFile), "command never reported a child process: "
-		~ (settled is null ? "no result within 5 s" : settled.text));
-	auto pid = readText(pidFile).strip.to!int;
-	assert(pid > 0);
 	bool stopped()
 	{
 		try
@@ -7799,23 +7919,37 @@ private void checkUnsandboxedProcessGroup(void delegate(ToolCallCancellation) ca
 			throw e;
 		}
 	}
-	scope (failure) if (!stopped()) kill(pid, SIGKILL);
+
+	TimerTask stopPoll;
+	auto stopGuard = HangGuard("UnsandboxedCommand descendant stop", {
+		stopPoll.cancel();
+		releaseFixture();
+	});
+	scope (exit) stopGuard.cancel();
+	stopPoll = setInterval({
+		try
+			descendantStopped = stopped();
+		catch (Throwable error)
+			observationError = error;
+		if (descendantStopped || observationError !is null)
+		{
+			stopPoll.cancel();
+			stopGuard.cancel();
+		}
+	}, 10.msecs);
+	scope (exit) if (stopPoll.isWaiting()) stopPoll.cancel();
+	socketManager.loop();
+	stopGuard.assertNotFired();
+	if (observationError !is null)
+		throw observationError;
 
 	auto result = t.results["running"];
 	assert(result.isError);
 	assert(result.text.canFind("partial"), result.text);
 	assert(result.text.canFind(cancel ? "cancelled by the agent" : "timed out after 1 s"), result.text);
 	assert(result.text.canFind("process group killed"), result.text);
-	assert(elapsed < 5.seconds);
 	if (!cancel)
 		assert(elapsed >= 1.seconds);
-
-	auto deadline = MonoTime.currTime + 2.seconds;
-	while (!stopped())
-	{
-		assert(MonoTime.currTime < deadline, "command's child is still running");
-		Thread.sleep(10.msecs);
-	}
 }
 
 unittest // Execution timeout returns partial output and kills the process group.

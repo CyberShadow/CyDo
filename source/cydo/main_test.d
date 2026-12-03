@@ -14,7 +14,7 @@ import std.process : Config, environment, execute;
 
 version (unittest):
 
-import cydo.foundation.testing : externalTestsEnabled, requiredPin, testGitEnvironment;
+import cydo.foundation.testing : externalTestsEnabled, HangGuard, hangTimeout, requiredPin, testGitEnvironment;
 
 private typeof(execute(["true"])) runCydo(string cli, string[] arguments)
 {
@@ -28,15 +28,14 @@ unittest // MCP reports an unknown version when only the working directory suppl
 	if (!externalTestsEnabled("MCP reports an unknown version when only the working directory supplies one"))
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
-	import core.sys.posix.signal : SIGKILL;
-	import core.sys.posix.stdlib : mkdtemp;
-	import core.thread : Thread;
-	import core.time : MonoTime, msecs, seconds;
+	import ae.net.asockets : socketManager;
+	import ae.sys.process : asyncWait;
+	import core.sys.posix.signal : signalChild = kill, SIGKILL;
 	import std.exception : errnoEnforce;
 	import std.file : copy, mkdir, write;
 	import std.json : parseJSON;
 	import std.path : absolutePath;
-	import std.process : Redirect, kill, pipeProcess, tryWait, wait;
+	import std.process : Redirect, pipeProcess, wait;
 	import std.typecons : Yes;
 
 	auto scratch = TestDir("v");
@@ -54,29 +53,34 @@ unittest // MCP reports an unknown version when only the working directory suppl
 		~ `{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"cydo-cli-test","version":"1"}}}`;
 	auto pipes = pipeProcess([executable, "mcp-server"], Redirect.all, null, Config.newEnv, cwd);
 	auto child = pipes.pid;
-	bool reaped;
-	scope (exit)
+	auto pid = child.processID;
+	bool awaiting, reaped;
+	scope (failure)
 		if (!reaped)
 		{
-			kill(child, SIGKILL);
-			wait(child);
+			signalChild(pid, SIGKILL);
+			if (awaiting)
+				socketManager.loop();
+			else
+				wait(child);
 		}
+	auto guard = HangGuard("MCP server exit after stdin closed", {
+		signalChild(pid, SIGKILL);
+	});
+	scope (exit) guard.cancel();
+	int status;
+	asyncWait(child, (int code) {
+		reaped = true;
+		status = code;
+		guard.cancel();
+	});
+	awaiting = true;
 
 	pipes.stdin.writeln(initialize);
 	pipes.stdin.close();
-
-	// One response fits in the pipe. Wait for exit before reading so a missing
-	// response or a child stuck writing cannot leave the test blocked.
-	auto deadline = MonoTime.currTime + 5.seconds;
-	auto result = tryWait(child);
-	while (!result.terminated && MonoTime.currTime < deadline)
-	{
-		Thread.sleep(10.msecs);
-		result = tryWait(child);
-	}
-	reaped = result.terminated;
-	assert(reaped, "MCP server did not exit after stdin closed");
-	assert(result.status == 0, "MCP server failed: " ~ pipes.stderr.readln());
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(status == 0, "MCP server failed: " ~ pipes.stderr.readln());
 	auto output = pipes.stdout.readln();
 	auto response = parseJSON(output);
 	assert(response["id"].integer == 1, output);
@@ -95,7 +99,7 @@ private string[string] startupEnvironment()
 
 private typeof(execute(["true"])) runCydoServer(string cli, string[string] env)
 {
-	return execute(["timeout", "30", "bash", "-c", "exec \"$1\" server 2>&1", "cydo", cli],
+	return execute(["timeout", hangTimeout.total!"seconds".to!string, "bash", "-c", "exec \"$1\" server 2>&1", "cydo", cli],
 		env, Config.newEnv);
 }
 
@@ -302,7 +306,7 @@ unittest // A Unix listener starts without any extra authentication settings.
 				"$1" open 2>&1
 				test "$?" -eq 1
 			`;
-			auto result = execute(["timeout", "30", "bash", "-c", waitForSocket, "cydo", cli, socketPath],
+			auto result = execute(["timeout", hangTimeout.total!"seconds".to!string, "bash", "-c", waitForSocket, "cydo", cli, socketPath],
 				env, Config.newEnv);
 			assert(result.status == 0, result.output);
 			assert(result.output.canFind("No password is set") == !disabled, result.output);
@@ -580,7 +584,7 @@ unittest // First startup uses private directories under a user-private-group um
 				XDG_DATA_HOME="$3" "$1" passwd <<< 'different data dir'
 				"$1" passwd <<< 'test password'
 			`;
-			auto result = execute(["timeout", "30", "bash", "-c", launch, "cydo", cli,
+			auto result = execute(["timeout", hangTimeout.total!"seconds".to!string, "bash", "-c", launch, "cydo", cli,
 				buildPath(control, "control.sock"), buildPath(root, "other-data")], env, Config.newEnv);
 			assert(result.status == 0, result.output);
 			assert((getAttributes(runtime) & octal!7777) == octal!700);
@@ -657,16 +661,18 @@ unittest // Interrupting passwd at either prompt restores terminal echo.
 		return;
 	auto cli = requiredPin("CYDO_TEST_CYDO_BIN");
 	auto gitEnv = testGitEnvironment();
+	import ae.net.asockets : socketManager;
+	import ae.sys.process : asyncWait;
+	import ae.sys.timing : setInterval, TimerTask;
 	import core.sys.posix.fcntl : O_CLOEXEC, O_NOCTTY, O_RDWR, open;
 	import core.sys.posix.poll : POLLIN, poll, pollfd;
-	import core.sys.posix.signal : SIGHUP, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGTERM;
+	import core.sys.posix.signal : signalChild = kill, SIGHUP, SIGINT, SIGKILL, SIGPIPE, SIGQUIT, SIGTERM;
 	import core.sys.posix.stdlib : grantpt, posix_openpt, ptsname, unlockpt;
 	import core.sys.posix.termios : ECHO, tcgetattr, termios;
 	import core.sys.posix.unistd : close, read, write;
-	import core.thread : Thread;
-	import core.time : MonoTime, msecs, seconds;
+	import core.time : msecs;
 	import std.exception : errnoEnforce;
-	import std.process : kill, spawnProcess, tryWait, wait;
+	import std.process : kill, spawnProcess, wait;
 	import std.stdio : File;
 
 	withInitCliFixture((string root)
@@ -698,43 +704,71 @@ unittest // Interrupting passwd at either prompt restores terminal echo.
 					wait(child);
 				}
 
-			string output;
-			auto deadline = MonoTime.currTime + 5.seconds;
-			while (!output.canFind(prompt))
-			{
-				auto remaining = deadline - MonoTime.currTime;
-				assert(remaining.total!"msecs" > 0, "Timed out waiting for " ~ prompt);
+			string output, promptError;
+			auto pid = child.processID;
+			TimerTask promptPoll;
+			auto promptGuard = HangGuard("passwd prompt " ~ prompt, {
+				promptPoll.cancel();
+				signalChild(pid, SIGKILL);
+			});
+			scope (exit) promptGuard.cancel();
+			promptPoll = setInterval({
 				auto descriptor = pollfd(master, POLLIN, 0);
-				auto ready = poll(&descriptor, 1, cast(int) remaining.total!"msecs");
-				assert(ready == 1 && (descriptor.revents & POLLIN), "Waiting for " ~ prompt);
-				char[256] buffer;
-				auto size = read(master, buffer.ptr, buffer.length);
-				assert(size > 0);
-				output ~= buffer[0 .. size];
+				auto ready = poll(&descriptor, 1, 0);
+				if (ready == 0)
+					return;
+				if (ready < 0 || !(descriptor.revents & POLLIN))
+					promptError = "PTY poll failed waiting for " ~ prompt;
+				else
+				{
+					char[256] buffer;
+					auto size = read(master, buffer.ptr, buffer.length);
+					if (size <= 0)
+						promptError = "PTY read failed waiting for " ~ prompt;
+					else
+						output ~= buffer[0 .. size];
+				}
 				if (prompt == "Confirm password: " && output.canFind("New password: "))
 				{
 					enum input = "first password\n";
-					assert(write(master, input.ptr, input.length) == input.length);
+					if (write(master, input.ptr, input.length) != input.length)
+						promptError = "Could not enter the first password";
 					output = "";
 				}
-			}
+				if (promptError.length || output.canFind(prompt))
+				{
+					promptPoll.cancel();
+					promptGuard.cancel();
+				}
+			}, 10.msecs);
+			scope (exit) if (promptPoll.isWaiting()) promptPoll.cancel();
+			socketManager.loop();
+			promptGuard.assertNotFired();
+			assert(!promptError.length, promptError);
 			errnoEnforce(tcgetattr(terminal.fileno, &settings) == 0, "Read hidden PTY settings");
 			assert(!(settings.c_lflag & ECHO));
 
+			auto exitGuard = HangGuard("passwd exit after signal " ~ signal.to!string, {
+				signalChild(pid, SIGKILL);
+			});
+			scope (exit) exitGuard.cancel();
+			int status;
 			kill(child, signal);
-			auto exitDeadline = MonoTime.currTime + 5.seconds;
-			while (MonoTime.currTime < exitDeadline)
-			{
-				auto result = tryWait(child);
-				if (result.terminated)
+			asyncWait(child, (int code) {
+				reaped = true;
+				status = code;
+				exitGuard.cancel();
+			});
+			scope (failure)
+				if (!reaped)
 				{
-					reaped = true;
-					assert(result.status == -signal);
-					break;
+					exitGuard.cancel();
+					signalChild(pid, SIGKILL);
+					socketManager.loop();
 				}
-				Thread.sleep(10.msecs);
-			}
-			assert(reaped, "passwd did not terminate after signal");
+			socketManager.loop();
+			exitGuard.assertNotFired();
+			assert(reaped && status == -signal);
 			errnoEnforce(tcgetattr(terminal.fileno, &settings) == 0, "Read restored PTY settings");
 			assert(settings.c_lflag & ECHO, "passwd left echo disabled after signal " ~ signal.to!string);
 			assert(!exists(buildPath(root, "data-home", "cydo", "password.json")));

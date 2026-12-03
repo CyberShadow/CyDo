@@ -1,6 +1,6 @@
 module cydo.workflow.workspace.worktree_dedup;
 
-version (unittest) import cydo.foundation.testing : TestDir;
+version (unittest) import cydo.foundation.testing : TestDir, hangTimeout;
 
 import core.stdc.errno : ELOOP, ENOENT, ENOTDIR, ENOTTY, EOPNOTSUPP, EXDEV, errno;
 import core.sys.posix.dirent : DIR, closedir, readdir;
@@ -463,7 +463,7 @@ unittest // A candidate replaced by a FIFO is skipped without waiting for a writ
 		assert(mkfifo(candidate.toStringz, S_IRUSR | S_IWUSR) == 0);
 
 		// A blocking open of this FIFO would otherwise hang the test suite.
-		alarm(5);
+		alarm(cast(uint) hangTimeout.total!"seconds");
 		scope(exit) alarm(0);
 		dedupeFileExtents(sourceDir, destDir, name, size, bytesDeduped);
 	});

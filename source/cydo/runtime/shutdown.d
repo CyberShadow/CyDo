@@ -202,6 +202,8 @@ version (unittest)
 unittest
 {
 	import core.stdc.signal : raise;
+	import core.sys.posix.signal : SIGALRM;
+	import cydo.foundation.testing : hangTimeout;
 	import core.sys.posix.pthread : pthread_create, pthread_t;
 	import core.sys.posix.sys.wait : WIFSIGNALED, WTERMSIG, waitpid;
 	import core.sys.posix.unistd : _exit, alarm, close, fork, read;
@@ -217,7 +219,7 @@ unittest
 		assert(child >= 0);
 		if (child == 0)
 		{
-			alarm(5);
+			alarm(cast(uint) hangTimeout.total!"seconds");
 			secondDeliveryReadyFd = ready[1];
 			installShutdownSignalHandlers(fds[1], &gatedShutdownSignalHandler);
 			raise(SIGTERM);
@@ -235,13 +237,15 @@ unittest
 		close(ready[0]);
 		close(ready[1]);
 		close(fds[1]);
+		scope (exit) close(fds[0]);
 		int status;
 		auto reaped = waitpid(child, &status, 0);
 		assert(reaped == child);
+		assert(!(WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM),
+			"Timed out waiting for the second shutdown handler and third signal");
 		assert(WIFSIGNALED(status) && WTERMSIG(status) == third);
 		ubyte[2] bytes;
 		auto delivered = read(fds[0], bytes.ptr, bytes.length);
-		close(fds[0]);
 		assert(delivered == 1 && bytes[0] == 1);
 	}
 }
