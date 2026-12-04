@@ -25,7 +25,7 @@ import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
 import cydo.agent.session : AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
-	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
+	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, PermissionPromptSession, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, ToolPermissionRequest;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
 	checkToolDescriptionViolations;
@@ -47,7 +47,7 @@ import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 	LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget,
 	ResolvedNativeHistoryContext, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory,
 	UnavailableHistoryKind, resolveNativeHistoryContext;
-import cydo.agent.drivers.claude : ClaudeCodeSession, ToolPermissionRequest;
+import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
 import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState,
 	TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake,
@@ -2082,15 +2082,18 @@ public:
 				host_.usageSessionStarted(tid, source, launch.processLaunch.nativeHistoryProfile.root,
 					td.agentName, taskAgent.driver);
 		}
-		if (auto claude = cast(ClaudeCodeSession) session)
+		if (auto perm = cast(PermissionPromptSession) session)
 		{
-			claude.onToolPermissionRequest = (PermissionPrompt prompt,
+			perm.onToolPermissionRequest = (PermissionPrompt prompt,
 				PermissionEscalation escalation) =>
 				host_.decideToolPermission(tid, prompt, escalation);
-			claude.onPreToolUse = (ToolPermissionRequest req) =>
+			perm.onPreToolUse = (ToolPermissionRequest req) =>
 				host_.decidePreToolUse(tid, req.toolName, req.input);
-			claude.onToolPermissionRequestWithdrawn = (string toolUseId) =>
+			perm.onToolPermissionRequestWithdrawn = (string toolUseId) =>
 				host_.withdrawToolPermissionPrompt(tid, toolUseId);
+		}
+		if (auto claude = cast(ClaudeCodeSession) session)
+		{
 			claude.onIdleOperationsChanged = () => publishMappedSessionHistoryOperations(tid, session);
 			claude.onTranscriptRows = (const(string)[] rows) {
 				auto stored = tid in sessions_;

@@ -32,7 +32,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ProcessEnding, SandboxInitLaunch;
 import cydo.agent.session : AgentSession, EndingCause, SessionEnding, StartupEndingHold, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange,
-	SubmissionHistoryCancelled, betweenTurnsRejection;
+	PermissionPromptSession, SubmissionHistoryCancelled, ToolPermissionRequest, betweenTurnsRejection;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
@@ -1986,14 +1986,6 @@ unittest
 	assert(ancestorPaths.exact(executableDir).isNull);
 }
 
-/// A tool call the CLI asks the host to allow or deny (`can_use_tool`).
-struct ToolPermissionRequest
-{
-	string toolUseId;
-	string toolName;
-	JSONFragment input;
-}
-
 /// Claude may have changed its conversation, but CyDo could not follow the change.
 class ClaudeRewindUnconfirmed : Exception
 {
@@ -2004,7 +1996,7 @@ class ClaudeRewindUnconfirmed : Exception
 }
 
 /// Claude Code session using stream-json protocol.
-class ClaudeCodeSession : AgentSession, PlanUsageSource
+class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 {
 	private string lastRequestedEffort_;
 	private AgentProcess process;

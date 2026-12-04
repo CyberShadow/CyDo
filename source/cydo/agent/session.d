@@ -4,9 +4,11 @@ import cydo.runtime.launch.types : MemoryKill;
 
 import std.typecons : Nullable;
 
+import ae.utils.json : JSONFragment;
 import ae.utils.promise : Promise;
 
 import cydo.agent.process : ExecFailure;
+import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt, ToolCallRuling;
 import cydo.protocol : ContentBlock, TranslatedEvent;
 
 /// The earliest submission boundary a concrete agent driver can prove.
@@ -293,4 +295,22 @@ interface AgentSession
 	/// The agent starts a turn of its own when that work reports, so a
 	/// turn ending meanwhile need not mean the agent is done.
 	@property const(BackgroundWork)[] backgroundWork();
+}
+
+/// A tool call an agent asks the host to allow or deny.
+struct ToolPermissionRequest
+{
+	string toolUseId;
+	string toolName;
+	JSONFragment input;
+}
+
+/// Optional interface for sessions that consult CyDo's permission policy and
+/// interactive permission prompts.
+interface PermissionPromptSession
+{
+	@property void onToolPermissionRequest(
+		Promise!string delegate(PermissionPrompt, PermissionEscalation) dg);
+	@property void onToolPermissionRequestWithdrawn(void delegate(string toolUseId) dg);
+	@property void onPreToolUse(ToolCallRuling delegate(ToolPermissionRequest) dg);
 }
