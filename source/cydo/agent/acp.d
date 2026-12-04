@@ -656,6 +656,7 @@ class AcpProcess
 	private AcpSessionHandler[string] sessions;
 	private AcpStartOptions options_;
 	private AcpInitializeResult initializeResult_;
+	private JSONFragment initializeSource_;
 	private AcpAuthenticateResult authenticateResult_;
 
 	private enum Retirement { transport, startupFailure, shutdown }
@@ -733,6 +734,7 @@ class AcpProcess
 	@property bool dead() const { return state_ >= State.retiring; }
 	@property bool inputClosed() { return dead || (process !is null && process.inputClosed); }
 	@property ref const(AcpInitializeResult) initializeResult() const { return initializeResult_; }
+	@property JSONFragment initializeSource() const { return initializeSource_; }
 	@property ref const(AcpAuthenticateResult) authenticateResult() const { return authenticateResult_; }
 
 	private Promise!JsonRpcResponse dispatchServerRequest(JsonRpcRequest request)
@@ -930,7 +932,10 @@ class AcpProcess
 			if (state_ != State.initializing)
 				return;
 			try
+			{
 				initializeResult_ = resp.result.deserializeTo!AcpInitializeResult();
+				initializeSource_ = JSONFragment(toJson(resp));
+			}
 			catch (Exception e)
 			{
 				recordStartupReplyFailure(new Exception("Invalid ACP initialize response: " ~ e.msg));

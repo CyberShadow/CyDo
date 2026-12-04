@@ -609,6 +609,7 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 			auto meta = buildAgySystemPromptMeta(config_.appendSystemPrompt);
 
 			AcpSessionResult res;
+			JSONFragment[] source = [server_.initializeSource];
 			if (resumeSessionId_.length > 0)
 			{
 				loadingResumedHistory_ = true;
@@ -619,17 +620,35 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 				params.cwd = workDir_;
 				params.mcpServers = mcpServers;
 				params._meta = meta;
-				res = server_.call("session/load", toJson(params)).await
-					.deserializeTo!AcpSessionResult();
+				auto reply = server_.call("session/load", toJson(params)).await;
+				source ~= JSONFragment(reply.toJson());
+				res = reply.deserializeTo!AcpSessionResult();
 			}
 			else
 			{
-				AcpSessionNewParams params;
-				params.cwd = workDir_;
-				params.mcpServers = mcpServers;
-				params._meta = meta;
-				res = server_.call("session/new", toJson(params)).await
-					.deserializeTo!AcpSessionResult();
+				// Create the session without systemPrompt.append so agy does not
+				// permanently freeze it into the conversation's base prompt, then
+				// apply appendSystemPrompt via session/load's transient overlay so
+				// keep_context mode switches cleanly replace it.
+				AcpSessionNewParams newParams;
+				newParams.cwd = workDir_;
+				newParams.mcpServers = mcpServers;
+				auto reply = server_.call("session/new", toJson(newParams)).await;
+				source ~= JSONFragment(reply.toJson());
+				res = reply.deserializeTo!AcpSessionResult();
+				if (meta.json.length > 0 && res.sessionId.length > 0)
+				{
+					AcpSessionLoadParams loadParams;
+					loadParams.sessionId = res.sessionId;
+					loadParams.cwd = workDir_;
+					loadParams.mcpServers = mcpServers;
+					loadParams._meta = meta;
+					auto overlay = server_.call("session/load", toJson(loadParams)).await;
+					source ~= JSONFragment(overlay.toJson());
+					auto loaded = overlay.deserializeTo!AcpSessionResult();
+					if (loaded.configOptions.length > 0)
+						res.configOptions = loaded.configOptions;
+				}
 			}
 
 			sessionId_ = res.sessionId.length > 0 ? res.sessionId : resumeSessionId_;
@@ -664,11 +683,11 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 			}
 
 			if (config_.model.length > 0)
-				applyConfigOption("model", config_.model);
+				source ~= applyConfigOption("model", config_.model);
 			if (config_.effort.length > 0)
-				applyConfigOption("thought_level", config_.effort);
+				source ~= applyConfigOption("thought_level", config_.effort);
 
-			finishSessionStart();
+			finishSessionStart(toJson(source));
 		}
 		catch (Exception e)
 		{
@@ -676,17 +695,18 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 		}
 	}
 
-	private void applyConfigOption(string configId, string value) @async
+	private JSONFragment applyConfigOption(string configId, string value) @async
 	{
-		server_.call("session/set_config_option",
+		auto reply = server_.call("session/set_config_option",
 			toJson(AcpSetConfigOptionParams(sessionId_, configId, value))).await;
 		if (configId == "model")
 			translator_.model = value;
 		else if (configId == "thought_level")
 			translator_.effort = value;
+		return JSONFragment(reply.toJson());
 	}
 
-	private void finishSessionStart()
+	private void finishSessionStart(string rawSource)
 	{
 		if (exited_ || endingRequested_)
 			return;
@@ -701,7 +721,7 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 		initEv.agent_version = server_.initializeResult.agentInfo.version_;
 		initEv.permission_mode = config_.permissions.policy == "allow"
 			? "bypassPermissions" : "default";
-		output_.publish(TranslatedEvent(toJson(initEv), null, AbsTime.init, 0));
+		output_.publish(TranslatedEvent(toJson(initEv), rawSource, AbsTime.init, 0));
 
 		if (onNativeSessionStarted_)
 			onNativeSessionStarted_(sessionId_);
@@ -740,14 +760,15 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 			return reject!void(new Exception("Effort can't be cleared on a running task. End the task to clear it."));
 
 		return async({
+			JSONFragment[] source;
 			if (!change.model.isNull && change.model.get.length > 0)
-				applyConfigOption("model", change.model.get);
+				source ~= applyConfigOption("model", change.model.get);
 			if (!change.effort.isNull && change.effort.get.length > 0)
-				applyConfigOption("thought_level", change.effort.get);
+				source ~= applyConfigOption("thought_level", change.effort.get);
 
 			SessionMetadataEvent meta;
 			meta.model = translator_.model;
-			output_.publish(TranslatedEvent(toJson(meta), null, AbsTime.init, 0));
+			output_.publish(TranslatedEvent(toJson(meta), toJson(source), AbsTime.init, 0));
 		});
 	}
 
