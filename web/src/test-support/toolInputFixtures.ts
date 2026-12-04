@@ -438,6 +438,11 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
       Replacement: editSide(".diff-added", "+ "),
     },
   },
+  "agy/search_web": {
+    name: "search_web",
+    driver: "agy",
+    sample: { query: "sample search query" },
+  },
   "cydo:Bash": { name: "Bash", toolServer: "cydo", sample: shell },
   "cydo:UnsandboxedCommand": {
     name: "UnsandboxedCommand",
