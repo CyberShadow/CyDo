@@ -910,6 +910,9 @@ interface DraftSessionViewProps {
   globalAttention?: GlobalAttention;
   imageStore?: ControlledImageStore;
   createdByTid?: number;
+  archived?: boolean;
+  archiving?: boolean;
+  onSetArchived?: () => void;
 }
 
 export function DraftSessionView({
@@ -928,6 +931,9 @@ export function DraftSessionView({
   globalAttention,
   imageStore,
   createdByTid,
+  archived,
+  archiving,
+  onSetArchived,
 }: DraftSessionViewProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [blockedSendAttempt, setBlockedSendAttempt] = useState(0);
@@ -1106,6 +1112,9 @@ export function DraftSessionView({
         agentName={agentName}
         agentDisplayName={agent?.display_name ?? agent?.driver}
         agentDriver={agent?.driver}
+        archived={archived}
+        archiving={archiving}
+        onSetArchived={onSetArchived}
         connectionStatus={connectionStatus}
         tasksLoading={tasksLoading}
         theme={theme}

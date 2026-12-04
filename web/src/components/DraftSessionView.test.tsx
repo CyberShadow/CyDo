@@ -143,6 +143,7 @@ describe("DraftSessionView draft availability", () => {
       tasksLoading: false,
     },
     createdByTid?: number,
+    onSetArchived?: () => void,
   ) => {
     roots.render(
       withTaskLinks(
@@ -154,6 +155,7 @@ describe("DraftSessionView draft availability", () => {
             draftView={draftView}
             imageStore={imageStore}
             createdByTid={createdByTid}
+            onSetArchived={onSetArchived}
             {...connection}
             entryPoints={entryPoints}
             agents={agents}
@@ -524,6 +526,21 @@ describe("DraftSessionView draft availability", () => {
     act(() => {
       detailsToggle().click();
     });
+
+  it("shows the draft Archive button only when archiving is available", async () => {
+    const archiveButton = () =>
+      container.querySelector<HTMLButtonElement>(".btn-banner-archive");
+    mount(settingsDraft());
+    expect(archiveButton()).toBeNull();
+
+    const onSetArchived = vi.fn();
+    mount(settingsDraft(), undefined, undefined, undefined, onSetArchived);
+    expect(archiveButton()?.textContent).toBe("Archive");
+    await act(() => {
+      archiveButton()!.click();
+    });
+    expect(onSetArchived).toHaveBeenCalledOnce();
+  });
 
   it("places editable draft settings in the task bar panel", async () => {
     const view = { ...settingsDraft(), remoteTid: null };

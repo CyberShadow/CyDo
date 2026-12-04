@@ -218,6 +218,15 @@ function AppContent() {
     ) &&
     !(draftView?.kind === "resolved" && draftView.remoteTid === active.tid);
 
+  const draftTid = draftView?.kind === "resolved" ? draftView.remoteTid : null;
+  const draftTask = draftTid !== null ? getByTid(draftTid) : undefined;
+  const setDraftArchived =
+    draftTid !== null && draftTask
+      ? () => {
+          setArchived(draftTid, !draftTask.archived);
+        }
+      : undefined;
+
   // Resolve active project path for attention scoping
   const activeProjectPath = useMemo(() => {
     if (!activeProject || !activeWorkspace) return null;
@@ -575,12 +584,10 @@ function AppContent() {
                       heicConversion={heicConversion}
                       getHeicConversion={getHeicConversion}
                       draftView={draftView}
-                      createdByTid={
-                        draftView.kind === "resolved" &&
-                        draftView.remoteTid !== null
-                          ? getByTid(draftView.remoteTid)?.creatorTid
-                          : undefined
-                      }
+                      createdByTid={draftTask?.creatorTid}
+                      archived={draftTask?.archived}
+                      archiving={draftTask?.archiving}
+                      onSetArchived={setDraftArchived}
                       connectionStatus={connectionStatus}
                       tasksLoading={tasksLoading}
                       entryPoints={entryPoints}
