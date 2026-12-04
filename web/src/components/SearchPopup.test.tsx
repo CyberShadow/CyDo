@@ -212,12 +212,40 @@ describe("SearchPopup", () => {
     expect(selectedLink()).toBe("/task/52");
 
     void act(() => {
-      overflow()!.dispatchEvent(new MouseEvent("mouseenter"));
+      overflow()!.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
     });
     expect(selectedLink()).toBe("/task/52");
 
     keydown("Enter");
     expect(onSelect).toHaveBeenCalledExactlyOnceWith(52);
+  });
+
+  const hover = (type: "mouseenter" | "mousemove", index: number) => {
+    void act(() => {
+      const row = container.querySelectorAll(".search-result-item")[index]!;
+      row.dispatchEvent(new MouseEvent(type));
+    });
+  };
+
+  it("selects a result when the mouse moves over it", () => {
+    const { onSelect } = mount(makeTasks(3), true);
+
+    hover("mousemove", 1);
+    expect(selectedLink()).toBe("/task/2");
+
+    keydown("Enter");
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(2);
+  });
+
+  it("keeps the first result selected when a row appears under a stationary mouse", () => {
+    const { onSelect } = mount(makeTasks(3), true);
+
+    // Browsers send mouseenter, but no mousemove, in this case.
+    hover("mouseenter", 1);
+    expect(selectedLink()).toBe("/task/3");
+
+    keydown("Enter");
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(3);
   });
 
   it("hides sub-tasks by default", () => {

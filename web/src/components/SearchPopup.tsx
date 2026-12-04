@@ -178,7 +178,7 @@ export function SearchPopup({
                   onSelect(t.tid);
                   onClose();
                 }}
-                onMouseEnter={() => {
+                onMouseMove={() => {
                   setSelectedIdx(i);
                 }}
               >
