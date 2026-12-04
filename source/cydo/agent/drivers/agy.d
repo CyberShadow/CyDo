@@ -61,6 +61,9 @@ package(cydo.agent) final class AgyUpdateTranslator
 	private bool[string] openTools_;
 	private string model_;
 	private string effort_;
+	private int contextUsed_;
+	private int contextSize_;
+	private JSONFragment[] usageSource_;
 	private bool replayMode_;
 	private bool replayHasAssistantOutput_;
 	private string turnResultText_;
@@ -76,6 +79,8 @@ package(cydo.agent) final class AgyUpdateTranslator
 	@property string effort() const { return effort_; }
 	@property void model(string value) { model_ = value; }
 	@property void effort(string value) { effort_ = value; }
+	@property int contextUsed() const { return contextUsed_; }
+	@property int contextSize() const { return contextSize_; }
 
 	private string nextItemId(string prefix)
 	{
@@ -136,6 +141,17 @@ package(cydo.agent) final class AgyUpdateTranslator
 		return text;
 	}
 
+	string takeTurnRawSource(string response = null)
+	{
+		auto records = usageSource_;
+		usageSource_ = null;
+		if (records.length == 0)
+			return response;
+		if (response.length > 0)
+			records ~= JSONFragment(response);
+		return toJson(records);
+	}
+
 	/// Close any open streaming block (called at end of turn or end of replay).
 	TranslatedEvent[] flushOpenItems()
 	{
@@ -146,7 +162,7 @@ package(cydo.agent) final class AgyUpdateTranslator
 			replayHasAssistantOutput_ = false;
 			TurnResultEvent doneEv;
 			doneEv.subtype = "success";
-			out_ ~= TranslatedEvent(toJson(doneEv), null, AbsTime.init, 0);
+			out_ ~= TranslatedEvent(toJson(doneEv), takeTurnRawSource(), AbsTime.init, 0);
 		}
 		return out_;
 	}
@@ -305,6 +321,11 @@ package(cydo.agent) final class AgyUpdateTranslator
 		}
 
 		case "usage_update":
+			contextUsed_ = upd.used;
+			contextSize_ = upd.size;
+			usageSource_ ~= JSONFragment(rawJson);
+			return null;
+
 		case "available_commands_update":
 		case "current_mode_update":
 			return null;
@@ -809,18 +830,27 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource
 			TurnStopEvent stopEv;
 			stopEv.model = translator_.model;
 			stopEv.usage = UsageInfo(pr.usage.inputTokens, pr.usage.outputTokens);
-			output_.publish(TranslatedEvent(toJson(stopEv), null, AbsTime.init, 0));
+			output_.publish(TranslatedEvent(toJson(stopEv), rawResponse, AbsTime.init, 0));
 
 			result.subtype = pr.stopReason == "cancelled" ? "interrupted" : "success";
 			result.is_error = false;
 			result.num_turns = 1;
 			result.result = translator_.takeTurnResultText();
 			result.usage = UsageInfo(pr.usage.inputTokens, pr.usage.outputTokens);
+			if (translator_.model.length > 0 && translator_.contextSize > 0)
+			{
+				ModelUsageInfo mu;
+				mu.input_tokens = pr.usage.inputTokens;
+				mu.output_tokens = pr.usage.outputTokens;
+				mu.extras["contextWindow"] = JSONFragment(toJson(translator_.contextSize));
+				mu.extras["contextUsed"] = JSONFragment(toJson(translator_.contextUsed));
+				result.model_usage[translator_.model] = mu;
+			}
 			result.stop_reason = pr.stopReason;
 			result.end_reason = pr.stopReason == "cancelled"
 				? TurnEndReason.interrupted : TurnEndReason.completed;
 		}
-		output_.publish(TranslatedEvent(toJson(result), rawResponse, AbsTime.init, 0));
+		output_.publish(TranslatedEvent(toJson(result), translator_.takeTurnRawSource(rawResponse), AbsTime.init, 0));
 
 		if (endingRequested_)
 			server_.shutdown();
@@ -1516,10 +1546,6 @@ unittest
 	assert(evs5.length == 1);
 	assert(translatedEventAs!SessionSummaryEvent(evs5[0].translated).summary == "Read hello.txt");
 
-	// Usage update is recognized (no unrecognized event)
-	assert(tr.translate(JSONFragment(
-		`{"sessionUpdate":"usage_update","used":9474,"size":1048576}`)).length == 0);
-
 	// Tool result prefers content text over rawOutput object
 	auto evs6 = tr.translate(JSONFragment(
 		`{"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"completed","rawOutput":{"output":"raw","exit_code":0},"content":[{"type":"content","content":{"type":"text","text":"clean text"}}]}`));
@@ -1535,6 +1561,18 @@ unittest
 	auto replayEv = translatedEventAs!ItemStartedEvent(replay.translate(JSONFragment(
 		`{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}`))[0].translated);
 	assert(liveEv.item_id != replayEv.item_id);
+}
+
+@("AgyUpdateTranslator records context window usage from usage_update")
+unittest
+{
+	auto tr = new AgyUpdateTranslator;
+	enum usage = `{"sessionUpdate":"usage_update","used":4200,"size":1048576}`;
+	enum response = `{"jsonrpc":"2.0","id":9,"result":{"stopReason":"end_turn"}}`;
+	tr.translate(JSONFragment(usage));
+	assert(tr.contextUsed == 4200 && tr.contextSize == 1048576);
+	assert(tr.takeTurnRawSource(response) == "[" ~ usage ~ "," ~ response ~ "]");
+	assert(tr.takeTurnRawSource() is null);
 }
 
 @("AgyUpdateTranslator replays session/load user_message_chunk with is_replay")
