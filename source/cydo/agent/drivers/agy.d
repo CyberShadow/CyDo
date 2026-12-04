@@ -29,8 +29,11 @@ import cydo.agent.contract : Agent, DiscoveredSession, DriverHistory, DriverHist
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, SandboxInitLaunch;
 import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	betweenTurnsRejection, EndingCause, EndMode, MessageSource, ModelChange,
-	SessionEnding, SubmissionHistoryCancelled;
+	PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
+	ToolPermissionRequest;
 import cydo.agent.session_output : SessionOutput;
+import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
+	ToolCallDecision, ToolCallRuling;
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsageSourceClosed,
 	PlanUsageMeasure, PlanUsageMeasureKind, PlanUsageRow;
 import cydo.foundation.platform.path : existingPathAttributes;
@@ -416,6 +419,17 @@ private AcpMcpServerStdio[] buildAgyMcpServers(int tid, const ref SessionConfig 
 	)];
 }
 
+private AcpPermissionResult selectAgyPermissionOption(
+	const(AcpPermissionRequest.Option)[] options, bool allow)
+{
+	auto once = allow ? "allow_once" : "reject_once";
+	auto always = allow ? "allow_always" : "reject_always";
+	foreach (opt; options)
+		if (opt.optionId.length > 0 && (opt.kind == once || opt.kind == always))
+			return AcpPermissionResult(AcpPermissionOutcome("selected", opt.optionId));
+	throw new Exception("Antigravity ACP permission request offers no usable " ~ once ~ " or " ~ always ~ " option");
+}
+
 private Exception agyStartupError(Exception error)
 {
 	if (auto authError = cast(AcpAuthenticateFailed) error)
@@ -513,7 +527,7 @@ private AcpProcess spawnAgyOneShot(ProcessLaunch launch)
 // AgySession — AgentSession backed by `agy acp`.
 // ---------------------------------------------------------------------------
 
-final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource
+final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, PermissionPromptSession
 {
 	private struct QueuedPrompt
 	{
@@ -555,6 +569,10 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource
 	private void delegate(int) onExit_;
 	private void delegate() onReaped_;
 	private void delegate() onToolCallsAbandoned_;
+	private Promise!string delegate(PermissionPrompt, PermissionEscalation) permissionRequestHandler_;
+	private void delegate(string toolUseId) permissionRequestWithdrawnHandler_;
+	private ToolCallRuling delegate(ToolPermissionRequest) preToolUseHandler_;
+	private bool[string] pendingPermissionToolIds_;
 
 	this(int tid, string resumeSessionId, ProcessLaunch launch, SessionConfig config)
 	{
@@ -571,7 +589,8 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource
 			resumedHistory_ = new Promise!DriverHistory;
 		}
 
-		server_ = spawnAgyAcp(launch, format("agy-%d", tid), "Antigravity ACP");
+		server_ = spawnAgyAcp(launch, format("agy-%d", tid), "Antigravity ACP",
+			bypassPermissions: config.permissions.policy == "allow");
 		server_.registerSession("", this);
 		async(&startSession).ignoreResult();
 	}
@@ -680,7 +699,8 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource
 		initEv.agent = "agy";
 		initEv.agent_name = config_.agentName;
 		initEv.agent_version = server_.initializeResult.agentInfo.version_;
-		initEv.permission_mode = "auto";
+		initEv.permission_mode = config_.permissions.policy == "allow"
+			? "bypassPermissions" : "default";
 		output_.publish(TranslatedEvent(toJson(initEv), null, AbsTime.init, 0));
 
 		if (onNativeSessionStarted_)
@@ -875,6 +895,7 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource
 
 	void interrupt()
 	{
+		withdrawPendingPermissions();
 		if (sessionId_.length > 0 && !server_.inputClosed)
 			server_.sendNotification("session/cancel", toJson(AcpSessionCancelParams(sessionId_)));
 	}
@@ -998,6 +1019,35 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource
 	@property bool inputClosed() { return endingRequested_ || exited_ || server_.inputClosed; }
 	@property const(BackgroundWork)[] backgroundWork() { return null; }
 
+	// ---- PermissionPromptSession implementation ----
+
+	@property void onToolPermissionRequest(
+		Promise!string delegate(PermissionPrompt, PermissionEscalation) dg)
+	{
+		permissionRequestHandler_ = dg;
+	}
+
+	@property void onToolPermissionRequestWithdrawn(void delegate(string toolUseId) dg)
+	{
+		permissionRequestWithdrawnHandler_ = dg;
+	}
+
+	@property void onPreToolUse(ToolCallRuling delegate(ToolPermissionRequest) dg)
+	{
+		preToolUseHandler_ = dg;
+	}
+
+	private void withdrawPendingPermissions()
+	{
+		if (pendingPermissionToolIds_.length == 0)
+			return;
+		auto ids = pendingPermissionToolIds_.keys;
+		pendingPermissionToolIds_.clear();
+		if (permissionRequestWithdrawnHandler_ !is null)
+			foreach (id; ids)
+				permissionRequestWithdrawnHandler_(id);
+	}
+
 	// ---- AcpSessionHandler implementation ----
 
 	void handleSessionUpdate(JSONFragment rawUpdate)
@@ -1018,17 +1068,67 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource
 			output_.publish(ev);
 	}
 
-	Promise!AcpPermissionResult handlePermissionRequest(AcpPermissionRequest params)
+	Promise!AcpPermissionResult handlePermissionRequest(AcpPermissionRequest params, string rawRequest)
 	{
-		// Auto-approve the first allow option when running under CyDo's sandbox.
-		foreach (opt; params.options)
+		if (endingRequested_ || exited_)
+			return resolve(AcpPermissionResult.cancelled);
+
+		auto toolUseId = params.toolCall.toolCallId.length > 0
+			? params.toolCall.toolCallId : params.toolUseId;
+		auto rawToolName = params.toolCall.name.length > 0
+			? params.toolCall.name : params.toolName;
+		enforce(rawToolName.length > 0, "Antigravity ACP permission request omitted the tool name");
+		auto input = params.toolCall.rawInput.json.length > 0
+			? params.toolCall.rawInput
+			: (params.input.json.length > 0 ? params.input : JSONFragment(`{}`));
+
+		if (preToolUseHandler_ !is null)
 		{
-			if (opt.optionId.length > 0 && (opt.kind == "allow_once" || opt.kind == "allow_always"))
-				return resolve(AcpPermissionResult(AcpPermissionOutcome("selected", opt.optionId)));
+			// Antigravity ACP does not distinguish safety escalations from
+			// ordinary permission requests, so this is a normal pre-tool check.
+			auto ruling = preToolUseHandler_(ToolPermissionRequest(toolUseId, rawToolName, input));
+			final switch (ruling.decision)
+			{
+			case ToolCallDecision.allow:
+				return resolve(selectAgyPermissionOption(params.options, true));
+			case ToolCallDecision.deny:
+				return resolve(selectAgyPermissionOption(params.options, false));
+			case ToolCallDecision.ask:
+			case ToolCallDecision.classifier:
+				break;
+			}
 		}
-		if (params.options.length > 0 && params.options[0].optionId.length > 0)
-			return resolve(AcpPermissionResult(AcpPermissionOutcome("selected", params.options[0].optionId)));
-		return resolve(AcpPermissionResult.cancelled);
+
+		enforce(permissionRequestHandler_ !is null,
+			"Antigravity ACP permission request has no prompt handler");
+
+		string toolName, toolServer, toolSource;
+		decomposeToolName(rawToolName, toolName, toolServer, toolSource, "_");
+		auto prompt = PermissionPrompt(toolUseId, toolName, input,
+			params.toolCall.title, toolServer, toolSource);
+		pendingPermissionToolIds_[toolUseId] = true;
+		output_.publish(TranslatedEvent(
+			toJson(ItemPermissionEvent("item/permission", toolUseId, ItemPermissionStage.asked)),
+			rawRequest, AbsTime.init, 0));
+
+		return async({
+			scope (exit)
+				pendingPermissionToolIds_.remove(toolUseId);
+			string decisionJson;
+			try
+				decisionJson = permissionRequestHandler_(prompt, PermissionEscalation.policyAsk).await;
+			catch (Exception)
+				return selectAgyPermissionOption(params.options, false);
+
+			if (!exited_ && !endingRequested_)
+				output_.publish(TranslatedEvent(
+					toJson(ItemPermissionEvent("item/permission", toolUseId, ItemPermissionStage.answered)),
+					rawRequest, AbsTime.init, 0));
+
+			@JSONPartial static struct DecisionEnvelope { string behavior; }
+			auto decision = jsonParse!DecisionEnvelope(decisionJson);
+			return selectAgyPermissionOption(params.options, decision.behavior == "allow");
+		});
 	}
 
 	Promise!AcpFsReadTextFileResult handleFsReadTextFile(AcpFsReadTextFileParams)
@@ -1074,6 +1174,7 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource
 
 	void handleServerExit(int status, Exception startupError)
 	{
+		withdrawPendingPermissions();
 		if (exited_)
 			return;
 		exited_ = true;
@@ -1101,6 +1202,7 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource
 
 	void beginEnding(EndingCause cause, string reason)
 	{
+		withdrawPendingPermissions();
 		if (ending_.begin(cause))
 			ending_.notify(reason);
 	}
@@ -1119,7 +1221,7 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource
 private abstract class AgyPassiveSessionHandler : AcpSessionHandler
 {
 	@property bool inputClosed() { return false; }
-	Promise!AcpPermissionResult handlePermissionRequest(AcpPermissionRequest) { return resolve(AcpPermissionResult.cancelled); }
+	Promise!AcpPermissionResult handlePermissionRequest(AcpPermissionRequest, string) { return resolve(AcpPermissionResult.cancelled); }
 	Promise!AcpFsReadTextFileResult handleFsReadTextFile(AcpFsReadTextFileParams) { return reject!AcpFsReadTextFileResult(new Exception("disabled")); }
 	Promise!AcpEmptyResult handleFsWriteTextFile(AcpFsWriteTextFileParams) { return reject!AcpEmptyResult(new Exception("disabled")); }
 	Promise!AcpTerminalCreateResult handleTerminalCreate(AcpTerminalCreateParams) { return reject!AcpTerminalCreateResult(new Exception("disabled")); }
@@ -1827,4 +1929,22 @@ unittest
 		(*bucket)["remaining_fraction"] = JSONValue(fraction);
 		assert(collectException(parseAgyUsageReport(json.toString)) !is null, json.toString);
 	}
+}
+
+@("selectAgyPermissionOption requires an option matching the permission decision")
+unittest
+{
+	AcpPermissionRequest.Option[] opts = [
+		AcpPermissionRequest.Option("allow-1", "allow_once", "Allow once"),
+		AcpPermissionRequest.Option("deny-1", "reject_once", "Reject once"),
+	];
+	auto allowRes = selectAgyPermissionOption(opts, true);
+	assert(allowRes.outcome.outcome == "selected" && allowRes.outcome.optionId == "allow-1");
+	auto denyRes = selectAgyPermissionOption(opts, false);
+	assert(denyRes.outcome.outcome == "selected" && denyRes.outcome.optionId == "deny-1");
+	import std.exception : assertThrown;
+	assertThrown(selectAgyPermissionOption(opts[0 .. 1], false));
+	assertThrown(selectAgyPermissionOption(opts[1 .. $], true));
+	opts[0].optionId = null;
+	assertThrown(selectAgyPermissionOption(opts, true));
 }

@@ -580,10 +580,10 @@ workspaces: {}
 ## Purpose: Sets Claude permission policy and CyDo prompt timeouts.
 ## Type: Mapping of permission fields.
 ## Default: Uses the built-in values below.
-## Notes: Only Claude uses CyDo’s permission policy. Codex uses approval
-##   policy never. CyDo automatically approves Copilot permission requests.
-##   Agent entries for any driver may set prompt_timeout. Only Claude agent
-##   entries may set policy or auto_mode.
+## Notes: Claude and Antigravity use CyDo’s permission policy. Codex uses
+##   approval policy never. CyDo automatically approves Copilot permission
+##   requests. Agent entries for any driver may set prompt_timeout.
+##   Claude and Antigravity may set policy. Only Claude supports auto_mode.
 # permissions:
 #   policy: ask
 
@@ -803,8 +803,8 @@ workspaces: {}
 ## Purpose: Overrides permission settings for this agent.
 ## Type: Permissions mapping.
 ## Default: Inherits global settings.
-## Accepted values: Any driver can set prompt_timeout. Only Claude can set
-##   policy and auto_mode.
+## Accepted values: Any driver can set prompt_timeout. Claude and
+##   Antigravity can set policy. Only Claude supports auto_mode.
 # agents:
 #   claude-auto:
 #     driver: claude

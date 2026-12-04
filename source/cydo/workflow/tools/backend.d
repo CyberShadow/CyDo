@@ -46,7 +46,7 @@ import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, LaunchedTask, ToolsBackend,
 	ToolCallEnricher, ValidatedTask;
 import cydo.protocol : TaskReloadReason;
-import cydo.protocol : AnswerResult, AskUserQuestionDraftAnswer, BatchResultEnvelope, CarrierWait, ContentBlock, CydoItemEnrichedEvent, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion, decomposeToolName;
+import cydo.protocol : AnswerResult, AskUserQuestionDraftAnswer, BatchResultEnvelope, CarrierWait, ContentBlock, CydoItemEnrichedEvent, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
 import cydo.workflow.mailbox : Mailbox, MailboxEvent;
@@ -1492,9 +1492,10 @@ public:
 				// Under `ask`, the host command asks for approval with its own
 				// prompt; asking here too would ask twice. Under `yes` it does
 				// not, so the policy's prompt is the only one and stays.
-				string name, server, source;
-				decomposeToolName(prompt.toolName, name, server, source);
-				if (name == "UnsandboxedCommand" && server == "cydo" && source == "mcp"
+				const hostPrompt = prompt.toolServer.length || prompt.toolSource.length
+					? prompt.toolName == "UnsandboxedCommand" && prompt.toolServer == "cydo" && prompt.toolSource == "mcp"
+					: prompt.toolName == "mcp__cydo__UnsandboxedCommand";
+				if (hostPrompt
 					&& td.unsandboxedCommandExecution == UnsandboxedCommandExecution.ask)
 					return resolve(makePermissionAllowJson(prompt.input.json));
 				return askUser();

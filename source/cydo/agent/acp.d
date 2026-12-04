@@ -387,12 +387,13 @@ struct AcpSessionUpdateParams
 
 // ---- Permission (server -> client request) ----
 
-@RPCFlatten @JSONPartial
+@JSONPartial
 struct AcpPermissionRequest
 {
 	@JSONPartial static struct ToolCall
 	{
 		@JSONOptional string toolCallId;
+		@JSONOptional string name;
 		@JSONOptional string title;
 		@JSONOptional string kind;
 		@JSONOptional JSONFragment rawInput;
@@ -491,7 +492,7 @@ package(cydo.agent) interface AcpSessionHandler
 {
 	@property bool inputClosed();
 	void handleSessionUpdate(JSONFragment rawUpdate);
-	Promise!AcpPermissionResult handlePermissionRequest(AcpPermissionRequest params);
+	Promise!AcpPermissionResult handlePermissionRequest(AcpPermissionRequest params, string rawRequest);
 	Promise!AcpFsReadTextFileResult handleFsReadTextFile(AcpFsReadTextFileParams params);
 	Promise!AcpEmptyResult handleFsWriteTextFile(AcpFsWriteTextFileParams params);
 	Promise!AcpTerminalCreateResult handleTerminalCreate(AcpTerminalCreateParams params);
@@ -516,7 +517,7 @@ private interface IAcpServer
 	Promise!void sessionUpdate(AcpSessionUpdateParams params);
 
 	@RPCName("session/request_permission")
-	Promise!AcpPermissionResult requestPermission(AcpPermissionRequest params);
+	Promise!AcpPermissionResult requestPermission(JsonRpcRequest request);
 
 	@RPCName("fs/read_text_file")
 	Promise!AcpFsReadTextFileResult fsReadTextFile(AcpFsReadTextFileParams params);
@@ -563,10 +564,11 @@ private final class AcpServerRouter : IAcpServer
 		return resolve();
 	}
 
-	Promise!AcpPermissionResult requestPermission(AcpPermissionRequest params)
+	Promise!AcpPermissionResult requestPermission(JsonRpcRequest request)
 	{
+		auto params = request.params.deserializeTo!AcpPermissionRequest();
 		if (auto session = lookupActive(params.sessionId))
-			return (*session).handlePermissionRequest(params);
+			return (*session).handlePermissionRequest(params, toJson(request));
 		return resolve(AcpPermissionResult.cancelled);
 	}
 
@@ -676,7 +678,7 @@ class AcpProcess
 		codec = process.attachJsonRpcCodec(&onTransportDisconnect);
 		auto router = new AcpServerRouter(this);
 		serverDispatcher = jsonRpcDispatcher!IAcpServer(router);
-		codec.handleRequest = &serverDispatcher.dispatch;
+		codec.handleRequest = &dispatchServerRequest;
 
 		process.onStderrLine = &handleStderrLine;
 		process.onExit = (int status) { finishProcessExit(status, cleanup); };
@@ -709,7 +711,7 @@ class AcpProcess
 		codec = new AgentRpcCodec(connection, &onTransportDisconnect, () => dead);
 		auto router = new AcpServerRouter(this);
 		serverDispatcher = jsonRpcDispatcher!IAcpServer(router);
-		codec.handleRequest = &serverDispatcher.dispatch;
+		codec.handleRequest = &dispatchServerRequest;
 		if (runHandshake)
 			sendInitialize();
 		else
@@ -732,6 +734,16 @@ class AcpProcess
 	@property bool inputClosed() { return dead || (process !is null && process.inputClosed); }
 	@property ref const(AcpInitializeResult) initializeResult() const { return initializeResult_; }
 	@property ref const(AcpAuthenticateResult) authenticateResult() const { return authenticateResult_; }
+
+	private Promise!JsonRpcResponse dispatchServerRequest(JsonRpcRequest request)
+	{
+		if (request.method == "session/request_permission")
+		{
+			static struct PermissionArgs { JsonRpcRequest request; }
+			request.params = SO.from(PermissionArgs(request));
+		}
+		return serverDispatcher.dispatch(request);
+	}
 
 	void registerSession(string sessionId, AcpSessionHandler handler)
 	{
@@ -1078,7 +1090,7 @@ version (unittest)
 
 		@property bool inputClosed() { return closed; }
 		void handleSessionUpdate(JSONFragment rawUpdate) { updates ~= rawUpdate; }
-		Promise!AcpPermissionResult handlePermissionRequest(AcpPermissionRequest params)
+		Promise!AcpPermissionResult handlePermissionRequest(AcpPermissionRequest params, string rawRequest)
 		{
 			permissionRequests ~= params;
 			return resolve(AcpPermissionResult(AcpPermissionOutcome("selected", "allow-once")));

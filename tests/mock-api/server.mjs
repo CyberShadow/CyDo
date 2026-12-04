@@ -2253,7 +2253,17 @@ function mapGeminiToolCall(name, args, workspaceDir) {
       args: {
         Path: resolveGeminiPath(args.path, workspaceDir),
         Content: args.content,
-        Overwrite: true,
+        ...(args.append ? { Append: true } : { Overwrite: true }),
+      },
+    };
+  }
+  if (name === "Edit") {
+    return {
+      name: "edit_file",
+      args: {
+        Path: resolveGeminiPath(args.file_path, workspaceDir),
+        Target: args.old_string,
+        Replacement: args.new_string,
       },
     };
   }
@@ -2439,7 +2449,14 @@ function handleGeminiGenerateContent(req, res) {
       return;
     }
 
-    const intent = matchPattern(userText);
+    const append = userText.match(/^append to file (\S+) with content (.+)$/s);
+    const intent = append
+      ? {
+          type: "tool_call",
+          name: "write_file",
+          input: { path: append[1], content: append[2], append: true },
+        }
+      : matchPattern(userText);
     if (images.length && intent.type === "text") {
       const details = images.map(({ data, mimeType }) => {
         const prefix = Buffer.from(data, "base64")

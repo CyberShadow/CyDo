@@ -147,7 +147,7 @@ struct ModelSpec
 	}
 }
 
-/// Claude consults policy and auto_mode. CyDo also uses prompt_timeout
+/// Claude and Antigravity consult policy. Only Claude uses auto_mode. CyDo also uses prompt_timeout
 /// for its own prompts on every driver. Layered like `sandbox`: global,
 /// then agent, then workspace.
 struct PermissionsConfig
@@ -447,7 +447,11 @@ struct CydoConfig
 				if (period.timespan.set && period.timespan.value <= Duration.zero)
 					throw new Exception(source ~ ": timespan must be positive");
 			}
-			if (driver.get != AgentDriver.claude
+			if (driver.get == AgentDriver.agy && ac.permissions.auto_mode.set)
+				throw new Exception(format(
+					"agents['%s'].permissions.auto_mode: only Claude supports the permission classifier",
+					name));
+			if (driver.get != AgentDriver.claude && driver.get != AgentDriver.agy
 				&& (ac.permissions.policy.set || ac.permissions.auto_mode.set))
 				throw new Exception(format(
 					"agents['%s'].permissions: the %s driver does not consult a permission policy",
@@ -1265,6 +1269,16 @@ version (unittest)
 			assert(e.toString().canFind("agents['codex'].permissions"));
 			assert(e.toString().canFind("does not consult a permission policy"));
 		}
+	}
+
+	unittest
+	{
+		auto yaml = workspacesYAML ~ "agents:\n  agy-work:\n    driver: agy\n"
+			~ "    permissions:\n      policy: ask\n      prompt_timeout: 30\n";
+		auto config = parseYamlConfigString!CydoConfig(yaml, "/dev/null");
+		assert(config.agents["agy-work"].permissions.policy == "ask");
+		assertThrown(parseYamlConfigString!CydoConfig(
+			yaml ~ "      auto_mode: true\n", "/dev/null"));
 	}
 
 	// 16. The old flat workspace keys are rejected (configy's strict mode).

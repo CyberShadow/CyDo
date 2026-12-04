@@ -183,8 +183,8 @@ PermissionSettings resolvePermissionSettings(ref CydoConfig config,
 	import core.time : seconds;
 	import std.exception : enforce;
 
-	PermissionsConfig[] layers = [config.permissions,
-		resolveConfiguredAgent(config, agentName).config.permissions];
+	auto agent = resolveConfiguredAgent(config, agentName);
+	PermissionsConfig[] layers = [config.permissions, agent.config.permissions];
 	if (workspaceName.length > 0)
 	{
 		bool foundWorkspace;
@@ -205,7 +205,7 @@ PermissionSettings resolvePermissionSettings(ref CydoConfig config,
 	{
 		if (layer.policy.set)
 			result.policy = layer.policy.value;
-		if (layer.auto_mode.set)
+		if (agent.driver == AgentDriver.claude && layer.auto_mode.set)
 			result.autoMode = layer.auto_mode.value;
 		if (layer.prompt_timeout.set)
 			promptTimeout = layer.prompt_timeout.value;

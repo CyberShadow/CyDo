@@ -1939,6 +1939,7 @@ function reduceItemPermission(
   s: SessionState,
   event: ItemPermissionEvent,
   base: number | null,
+  seq?: number,
 ): SessionState {
   const target = resolveItemBase(s, event.item_id, base);
   if (target === undefined) return s;
@@ -1949,6 +1950,13 @@ function reduceItemPermission(
   const updated = b.object(block);
   t.blocks.set(blockKey, updated);
   updated.permission = event.stage;
+  const i = findBlockMessageIndex(t.messages, blockKey);
+  if (i >= 0) {
+    t.messages = b.array(t.messages);
+    const updatedMsg = b.object(t.messages[i]!);
+    t.messages[i] = updatedMsg;
+    appendRawSource(b, updatedMsg, event, seq);
+  }
   return t;
 }
 
@@ -2449,7 +2457,7 @@ function reduceEvent(
       return reduceItemDenied(b, s, msg, refs!.base as number | null);
 
     case "item/permission":
-      return reduceItemPermission(b, s, msg, refs!.base as number | null);
+      return reduceItemPermission(b, s, msg, refs!.base as number | null, seq);
 
     case "turn/delta":
       return reduceTurnDelta(b, s, msg, seq);
