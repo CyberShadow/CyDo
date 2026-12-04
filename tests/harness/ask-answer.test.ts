@@ -363,7 +363,11 @@ harnessTest(
 // reload clears the preview, so use a real parent Ask against the reopened idle child.
 harnessTest(
   "undo scope includes the parent follow-up turn",
-  { except: ["pi"], because: "Pi exposes no Undo history operation." },
+  {
+    except: ["pi", "agy"],
+    because:
+      "Pi exposes no Undo history operation and agy offers no conversation undo (no HistoryOperations).",
+  },
   async ({ client, agentType }) => {
     const initial = "undo-initial-result";
     const selected = "UNDO_SEL";

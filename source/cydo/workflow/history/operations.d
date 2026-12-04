@@ -94,7 +94,11 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 		return result;
 
 	case AgentDriver.pi:
+		return result;
+
 	case AgentDriver.agy:
+		// Antigravity's session/fork has no cut-point parameter, and its
+		// private protobuf history cannot use the JSONL operations.
 		return result;
 
 	case AgentDriver.codex:
@@ -348,4 +352,11 @@ unittest
 	operations.compact = CompactOperation(compactionMechanism(AgentDriver.claude), true, true);
 	assert(parseJSON(toJson(operations))["compact"] ==
 		parseJSON(`{"mechanism":"claude_command","instructions":true,"ready":true}`));
+}
+
+unittest
+{
+	assert(selectHistoryOperations(AgentDriver.agy, NativeSessionState.liveReady, 0)
+		== HistoryOperations.init);
+	assert(!hasPersistedBoundaryOperations(AgentDriver.agy));
 }

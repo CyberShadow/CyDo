@@ -89,7 +89,11 @@ harnessTest(
 // Pi exposes no Undo history operation.
 harnessTest(
   "refuses a stale undo preview and accepts a fresh scope",
-  { except: ["pi"], because: "Pi exposes no Undo history operation." },
+  {
+    except: ["pi", "agy"],
+    because:
+      "Pi exposes no Undo history operation and agy offers no conversation undo (no HistoryOperations).",
+  },
   async ({ client, agentType }) => {
     const first = "UNDO_SCOPE_FIRST";
     const selected = "UNDO_SCOPE_SELECTED";
