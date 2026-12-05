@@ -8,7 +8,7 @@ import {
   parsePatchHunksFromText,
 } from "../../lib/patches";
 import { ResultPre } from "../ResultPre";
-import { HunkDiffView } from "./DiffView";
+import { FileDiffPreview } from "../file-preview/FileDiffPreview";
 import { DiffWithToggle } from "./DiffWithToggle";
 
 function extractStructuredDiffText(content: string): string {
@@ -38,7 +38,10 @@ export function DiffResult({ content }: { content: string }) {
                     <span class="tool-subtitle-path">{section.path}</span>
                   </div>
                 )}
-                <HunkDiffView hunks={hunks} filePath={section.path} />
+                <FileDiffPreview
+                  path={section.path}
+                  source={{ kind: "hunks", hunks }}
+                />
               </div>
             );
           })}
@@ -51,7 +54,7 @@ export function DiffResult({ content }: { content: string }) {
   if (hunks && hunks.length > 0) {
     return (
       <DiffWithToggle rawText={content}>
-        <HunkDiffView hunks={hunks} />
+        <FileDiffPreview path={undefined} source={{ kind: "hunks", hunks }} />
       </DiffWithToggle>
     );
   }

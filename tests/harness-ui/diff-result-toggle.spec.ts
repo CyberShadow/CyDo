@@ -42,8 +42,11 @@ test("diff result: toggle reveals raw git log output and headers", { tag: "@no-c
     expect(await diffView.isVisible()).toBe(true);
   }).toPass({ timeout });
 
-  const toggle = diff.locator(".markdown-toggle-btn");
+  const toggle = diff.locator(
+    ":scope > .markdown-diff-wrap > .markdown-toggle-btn",
+  );
   await expect(toggle).toBeVisible();
+  await expect(diff.getByTitle("Show rendered")).toBeVisible();
 
   await toggle.click();
   const raw = diff.locator(".code-pre-wrap").first();
