@@ -345,7 +345,16 @@ string protocolFingerprintOf(string types, int revision) pure
 }
 
 enum protocolFingerprint = protocolFingerprintOf(protocolTypeScript, protocolRevision);
-enum protocolTypeScriptModule = protocolTypeScript ~ `export const PROTOCOL_FINGERPRINT = "`
+string generateWorkspaceRouteSegments() pure
+{
+	string out_ = "export const workspaceRouteSegments = {\n";
+	static foreach (name; __traits(allMembers, WorkspaceRouteSegment))
+		out_ ~= "  " ~ name ~ `: "` ~ cast(string) __traits(getMember, WorkspaceRouteSegment, name) ~ "\",\n";
+	return out_ ~ "} as const;\n\n";
+}
+
+enum protocolTypeScriptModule = protocolTypeScript ~ generateWorkspaceRouteSegments()
+	~ `export const PROTOCOL_FINGERPRINT = "`
 	~ protocolFingerprint ~ "\";\n";
 
 unittest

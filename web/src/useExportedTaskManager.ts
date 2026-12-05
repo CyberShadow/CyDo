@@ -22,6 +22,9 @@ interface ExportTaskEntry {
   status?: TaskStatus;
   ending?: boolean;
   canKill?: boolean;
+  browse_only?: boolean;
+  import_workspaces?: string[] | null;
+  import_unavailable_reason?: TaskState["importUnavailableReason"];
   killScope?: string | null;
   task_type?: string;
   archived?: boolean;
@@ -100,6 +103,12 @@ function buildTasksFromExportData(data: ExportData): Map<string, TaskState> {
       entry.killScope ?? undefined,
       entry.driver,
     );
+    state.importWorkspaces = entry.import_workspaces ?? undefined;
+    state.importUnavailableReason = entry.import_unavailable_reason;
+    state.browseOnly =
+      state.status === "importable"
+        ? !state.importWorkspaces?.length
+        : (entry.browse_only ?? false);
     const batch = new WriteBatch();
     const events = data.events?.[String(entry.tid)] ?? [];
     for (let i = 0; i < events.length; i++) {
@@ -234,6 +243,9 @@ export function useExportedTaskManager(): TaskManager {
     editRawEvent: noop,
     draftRoute: null,
     draftComposer: null,
+    showNewTask: false,
+    hasNewTaskRow: () => false,
+    projectBrowseOnly: false,
     routeProjectNotFound: null,
     workspaces: [],
     entryPoints: [],
@@ -256,6 +268,7 @@ export function useExportedTaskManager(): TaskManager {
     exportLoadError,
     navigateHome: noop,
     navigateToProject: noop,
+    navigateToNewTask: noop,
     getProjectHref: () => "#",
     getTaskHref,
     getByTid,

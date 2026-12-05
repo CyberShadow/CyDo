@@ -1,6 +1,6 @@
 module cydo.workflow.workspace.task_path_resolver;
 
-import std.algorithm : startsWith;
+import std.algorithm : endsWith, startsWith;
 import std.exception : enforce;
 import std.format : format;
 
@@ -118,10 +118,10 @@ class TaskPathResolver
 		return td.effectiveCwd(worktreePath(td));
 	}
 
-private:
 	static bool pathIsUnderRoot(string path, string root)
 	{
-		return root.length > 0 && (path == root || path.startsWith(root ~ "/"));
+		return root.length > 0
+			&& (path == root || path.startsWith(root.endsWith("/") ? root : root ~ "/"));
 	}
 }
 

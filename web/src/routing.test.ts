@@ -6,6 +6,7 @@ import {
   decodeProjectSegment,
   encodeProjectName,
   parseRoute,
+  routeHref,
   taskPath,
 } from "./routing";
 
@@ -54,7 +55,7 @@ describe("parseRoute", () => {
     ["/cydo/import/task/5", { workspace: "cydo", project: "import", tid: "5" }],
     [
       "/local/foo%3Abar/session/abc%201/",
-      { workspace: "local", project: "foo/bar", tid: "abc 1" },
+      { workspace: "local", project: "foo:bar", tid: "abc 1" },
     ],
     ["/local/project", { workspace: "local", project: "project", tid: null }],
     ["/local/project/unknown", { workspace: null, project: null, tid: null }],
@@ -69,6 +70,19 @@ describe("parseRoute", () => {
 describe("buildProjectHref", () => {
   it("builds a workspace/project href", () => {
     expect(buildProjectHref("ws", "a/b")).toBe("/ws/a:b");
+  });
+
+  it("round-trips an absolute project path in the empty workspace", () => {
+    const project = "/outside/project";
+    const origin = "https://cydo.example";
+    const url = new URL(buildProjectHref("", project), origin);
+
+    expect(url.origin).toBe(origin);
+    expect(parseRoute(url.pathname)).toEqual({
+      workspace: "",
+      project,
+      tid: null,
+    });
   });
 });
 
@@ -92,6 +106,58 @@ describe("buildScopedHref", () => {
   it("scopes the suffix under the workspace/project href", () => {
     expect(buildScopedHref("ws", "p", "/archive")).toBe("/ws/p/archive");
   });
+
+  it.each([
+    ["/task/7", "7"],
+    ["/archive", "archive"],
+    ["/import", "import"],
+  ])("round-trips %s under an absolute project path", (suffix, tid) => {
+    const project = "/outside/project";
+    const origin = "https://cydo.example";
+    const url = new URL(buildScopedHref("", project, suffix), origin);
+
+    expect(url.origin).toBe(origin);
+    expect(parseRoute(url.pathname)).toEqual({ workspace: "", project, tid });
+  });
+});
+
+describe("routeHref", () => {
+  const routes = [
+    { tid: null, suffix: "" },
+    { tid: "7", suffix: "/task/7" },
+    { tid: "archive", suffix: "/archive" },
+    { tid: "archive:9", suffix: "/archive/9" },
+    { tid: "import", suffix: "/import" },
+  ];
+
+  it.each(routes)(
+    "preserves special characters through a URL with tid $tid",
+    ({ tid, suffix }) => {
+      const route = {
+        workspace: "Work #?:%20",
+        project: "/outside/Project #?:%2F%20 ",
+        tid,
+      };
+      const href = routeHref(route);
+      const url = new URL(href, "https://cydo.example");
+
+      expect(href).toBe(
+        `/Work%20%23%3F%3A%2520/:outside:Project%20%23%3F%3A%252F%2520%20${suffix}`,
+      );
+      expect(url.search).toBe("");
+      expect(url.hash).toBe("");
+      expect(parseRoute(url.pathname)).toEqual(route);
+    },
+  );
+
+  it.each(routes)(
+    "preserves ordinary route bytes with tid $tid",
+    ({ tid, suffix }) => {
+      expect(routeHref({ workspace: "ws", project: "a/b", tid })).toBe(
+        `/ws/a:b${suffix}`,
+      );
+    },
+  );
 });
 
 describe("canonicalTaskRedirect", () => {
@@ -167,7 +233,7 @@ describe("canonicalTaskRedirect", () => {
     ).toBeNull();
   });
 
-  it("is a fixed point for a project name containing ':' (loop guard)", () => {
+  it("redirects a slash-separated scope to the distinct literal-colon scope", () => {
     expect(
       canonicalTaskRedirect({
         tid: 7,
@@ -176,6 +242,6 @@ describe("canonicalTaskRedirect", () => {
         urlWorkspace: "ws",
         urlProject: "a/b",
       }),
-    ).toBeNull();
+    ).toBe("/ws/a%3Ab/task/7");
   });
 });

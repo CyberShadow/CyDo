@@ -5,7 +5,7 @@ version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 import configy.attributes : ConfigParser, Key, Optional, SetInfo;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException, loadConfigYaml, parseConfigNode, readConfigText;
 
-import cydo.protocol : SidebarOrder, SidebarSort, UsageColoring;
+import cydo.protocol : SidebarOrder, SidebarSort, UsageColoring, WorkspaceRouteSegment;
 
 import dyaml.node : NodeID;
 
@@ -260,6 +260,7 @@ struct CydoConfig
 	{
 		import std.format : format;
 		import std.algorithm : canFind;
+
 		if (!["trace", "info", "warning", "error"].canFind(log_level))
 			throw new Exception("unknown log_level: " ~ log_level);
 		if (system_keyword.length == 0)
@@ -356,6 +357,9 @@ private void validateSandbox(const ref SandboxConfig sandbox, string source)
 CydoConfig loadConfig(string configDir, scope void delegate(string) onCustomCssPath = null)
 {
 	import cydo.foundation.platform.path : absoluteExpandedPath;
+	import std.algorithm : canFind;
+	import std.traits : EnumMembers;
+	import std.format : format;
 	import std.logger : infof;
 	import std.utf : UTFException, validate;
 
@@ -364,16 +368,21 @@ CydoConfig loadConfig(string configDir, scope void delegate(string) onCustomCssP
 	string text;
 	if (readConfigText(path, text))
 	{
-		auto node = loadConfigYaml(text, path);
-		if (node.nodeID == NodeID.mapping)
+		auto root = loadConfigYaml(text, path);
+		if (root.nodeID == NodeID.mapping)
 		{
-			auto workspaces = "workspaces" in node;
-			// Configy asserts when constructing a field path from an empty key.
-			if (workspaces && workspaces.nodeID == NodeID.mapping && workspaces.containsKey(""))
-				throw new ConfigFileException(ConfigErrorKind.invalid, path,
-					"workspace name must not be empty");
+			auto workspaces = "workspaces" in root;
+			if (workspaces !is null && workspaces.nodeID == NodeID.mapping)
+				foreach (pair; workspaces.mapping())
+					if (pair.key.tag == "tag:yaml.org,2002:str" && [EnumMembers!WorkspaceRouteSegment].canFind(pair.key.as!string))
+					{
+						auto mark = pair.key.startMark;
+						throw new ConfigFileException(ConfigErrorKind.invalid, path,
+							format("%s(%s:%s): workspaces.%s: workspace name is reserved for routing",
+								path, mark.line + 1, mark.column + 1, pair.key.as!string));
+					}
 		}
-		config = parseConfigNode!CydoConfig(node, path);
+		config = parseConfigNode!CydoConfig(root, path);
 	}
 	else
 		infof("No config file at %s; using defaults", path);
@@ -620,8 +629,6 @@ version (unittest)
 				"workspaces: {}\nunknown_key: true\n": "unknown_key",
 				"workspaces: {}\nsystem_keyword: ''\n": "system_keyword",
 				"workspaces: {}\nlog_level: verbose\n": "log_level",
-				("workspaces: {'': {root: '" ~ configDir ~ "'}}\n"):
-					"workspace name must not be empty",
 				("workspaces: {local: {root: '" ~ path ~ "'}}\n"):
 					"workspace root must be a directory",
 			];
@@ -632,6 +639,24 @@ version (unittest)
 				assert(error !is null, "expected invalid config for " ~ yaml);
 				assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
 				assert(error.msg.canFind(diagnostic), error.msg);
+			}
+		});
+	}
+
+	unittest // Explicit workspace names cannot claim reserved route segments.
+	{
+		import std.exception : collectException;
+
+		withConfigFileFixture((string configDir, string path)
+		{
+			foreach (name; ["", "-", "task", "archive", "import", ".", ".."])
+			{
+				write(path, "workspaces: {'" ~ name ~ "': {root: '" ~ configDir ~ "'}}\n");
+				auto error = collectException!ConfigFileException(loadConfig(configDir));
+				assert(error !is null, "expected reserved workspace rejection for " ~ name);
+				assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
+				assert(error.msg.canFind("workspaces." ~ name ~ ": workspace name is reserved for routing"),
+					error.msg);
 			}
 		});
 	}

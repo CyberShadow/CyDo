@@ -3,6 +3,7 @@ import type { TaskTypeChangeChoice } from "./protocol";
 import type { WorkspaceInfo } from "./generated/protocol";
 import { useLayoutExternalStore } from "./useLayoutExternalStore";
 import { Channel, TaskStore, type TaskReader } from "./taskStore";
+import { workspaceAcceptsTasks } from "./browseOnly";
 import type { DraftImageUploads } from "./draftImageUploads";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
@@ -137,12 +138,13 @@ import {
 } from "./draftReconciler";
 import {
   buildProjectHref,
-  buildScopedHref,
   canonicalTaskRedirect,
   parseRoute,
   parseTaskId,
   type TaskHref,
   type TaskRouteFields,
+  routeHref,
+  taskPath,
 } from "./routing";
 
 const IMAGE_OUTBOX_WRITE_ERROR =
@@ -407,6 +409,10 @@ export interface TaskManager {
   editRawEvent: (tid: number, seq: number, content: string) => void;
   draftRoute: DraftRoute | null;
   draftComposer: DraftComposer | null;
+  showNewTask: boolean;
+  hasNewTaskRow: () => boolean;
+  projectBrowseOnly: boolean;
+  importWorkspaceLinks?: readonly { workspace: string; href: string }[];
   routeProjectNotFound: { workspace: string; projectName: string } | null;
   workspaces: WorkspaceInfo[];
   entryPoints: EntryPointInfo[];
@@ -432,6 +438,7 @@ export interface TaskManager {
   exportLoadError?: string | null;
   navigateHome: () => void;
   navigateToProject: (workspace: string, projectName: string) => void;
+  navigateToNewTask: () => void;
   getProjectHref: (workspace: string, projectName: string) => string;
   getTaskHref: TaskHref;
   getByTid: (tid: number) => TaskState | undefined;
@@ -692,6 +699,7 @@ function persistedDraft(task: TaskState):
   if (
     task.tid === null ||
     task.workspace === undefined ||
+    task.browseOnly ||
     !task.projectPath ||
     task.status !== "pending" ||
     task.messages.length !== 0 ||
@@ -970,7 +978,7 @@ export function useTaskManager(
 
   const resolveRouteProject = useCallback(
     ({ workspace, project }: ReturnType<typeof parseRoute>) => {
-      if (!workspace || !project) return null;
+      if (workspace === null || !project) return null;
       const listed = workspacesRef.current
         .find((candidate) => candidate.name === workspace)
         ?.projects.find((candidate) => candidate.name === project);
@@ -987,8 +995,15 @@ export function useTaskManager(
         workspace,
         projectName: project,
         projectPath: listed?.path ?? cachedPath,
+        browseOnly: !workspaceAcceptsTasks(workspace) && listed !== undefined,
       };
     },
+    [],
+  );
+
+  const hasNewTaskRow = useCallback(
+    ({ workspace } = readBrowserRoute()) =>
+      workspace === null || workspaceAcceptsTasks(workspace),
     [],
   );
 
@@ -996,7 +1011,14 @@ export function useTaskManager(
     const epoch = openConnectionEpochRef.current;
     const project = resolveRouteProject(readBrowserRoute());
     routeProjectCacheRef.current =
-      epoch !== null && project?.projectPath ? { ...project, epoch } : null;
+      epoch !== null && project?.projectPath
+        ? {
+            epoch,
+            workspace: project.workspace,
+            projectName: project.projectName,
+            projectPath: project.projectPath,
+          }
+        : null;
   }, [resolveRouteProject]);
 
   useLayoutEffect(() => {
@@ -1011,7 +1033,7 @@ export function useTaskManager(
         if (project?.projectPath === t.projectPath)
           return [project.workspace, project.projectName];
       }
-      if (!t.workspace) return [null, null];
+      if (t.workspace === undefined) return [null, null];
       const projName = findProjectName(
         workspacesRef.current,
         t.workspace,
@@ -1061,32 +1083,12 @@ export function useTaskManager(
     [taskContext],
   );
 
-  const routeHref = useCallback(
-    ({ workspace, project, tid }: ReturnType<typeof parseRoute>) => {
-      if (tid === null)
-        return workspace && project
-          ? buildProjectHref(workspace, project)
-          : "/";
-      if (tid === "archive" || tid === "import")
-        return buildScopedHref(workspace, project, `/${tid}`);
-      if (tid.startsWith("archive:"))
-        return buildScopedHref(
-          workspace,
-          project,
-          `/archive/${tid.slice("archive:".length)}`,
-        );
-      return buildScopedHref(workspace, project, `/task/${tid}`);
-    },
-    [],
-  );
-
   // Importable tasks can inherit the browser's project scope. The resolved
   // path also tracks changes to the route cache and its connection epoch.
   const activeRouteProjectPath = resolveRouteProject(parsed)?.projectPath;
   const getTaskHref = useCallback<TaskHref>(
     (id, task) => routeHref(taskRoute(id, () => task)),
     [
-      routeHref,
       taskRoute,
       workspaces,
       activeWorkspace,
@@ -1102,7 +1104,7 @@ export function useTaskManager(
       else routerNavigateRef.current(href);
       rememberRouteProject();
     },
-    [rememberRouteProject, routeHref],
+    [rememberRouteProject],
   );
 
   const returnFromDeletedDraft = useCallback(
@@ -1146,6 +1148,15 @@ export function useTaskManager(
     },
     [navigate],
   );
+
+  const navigateToNewTask = useCallback(() => {
+    const { workspace, project } = readBrowserRoute();
+    if (workspace !== null && project && workspaceAcceptsTasks(workspace)) {
+      navigateToProject(workspace, project);
+    } else {
+      navigateHome();
+    }
+  }, [navigateHome, navigateToProject]);
 
   const connRef = useRef<Connection | null>(null);
   // Texts of the messages this client asked to un-send, by nonce: restored
@@ -2414,12 +2425,14 @@ export function useTaskManager(
           executeDraftEffects(
             applyDraftEvent({
               type: "workspace-draft-defaults",
-              projects: msg.workspaces.flatMap((workspace) =>
-                workspace.projects.map(({ path }) => ({
-                  project: { workspace: workspace.name, projectPath: path },
-                  entryPoint: workspace.default_task_type || null,
-                })),
-              ),
+              projects: msg.workspaces
+                .filter((workspace) => workspaceAcceptsTasks(workspace.name))
+                .flatMap((workspace) =>
+                  workspace.projects.map(({ path }) => ({
+                    project: { workspace: workspace.name, projectPath: path },
+                    entryPoint: workspace.default_task_type || null,
+                  })),
+                ),
             }).effects,
           );
           break;
@@ -2566,6 +2579,7 @@ export function useTaskManager(
               childCount < 0 ||
               typeof entry.alive !== "boolean" ||
               typeof entry.resumable !== "boolean" ||
+              typeof entry.browse_only !== "boolean" ||
               typeof entry.isProcessing !== "boolean"
             )
               throw new Error("Invalid tasks list entry");
@@ -3527,6 +3541,8 @@ export function useTaskManager(
               task.workspace,
               task.projectPath,
               task.status === "importable",
+              task.browseOnly,
+              task.importWorkspaces,
               task.historyLoaded,
             ]
           : [held],
@@ -3698,6 +3714,8 @@ export function useTaskManager(
     [applyDraftEvent, executeDraftEffects],
   );
 
+  const selectedBrowseOnly =
+    activeTid !== null && store.getByTid(activeTid)?.browseOnly;
   const selectedDraft = useLayoutExternalStore(
     activeTid === null ? subscribeNothing : store.subscribeTid(activeTid),
     () => {
@@ -3705,6 +3723,7 @@ export function useTaskManager(
         activeTid === null ||
         !connected ||
         !routeDraftProject?.projectPath ||
+        !workspaceAcceptsTasks(routeDraftProject.workspace) ||
         routeEditorId !== undefined ||
         tombstoned
       )
@@ -3740,7 +3759,13 @@ export function useTaskManager(
 
   useLayoutEffect(() => {
     if (!isCurrentOpenEpoch(renderedConnectionEpoch)) return;
-    if (!connected || !routeDraftProject?.projectPath) return;
+    if (
+      !connected ||
+      !routeDraftProject ||
+      !workspaceAcceptsTasks(routeDraftProject.workspace) ||
+      !routeDraftProject.projectPath
+    )
+      return;
     const current = readBrowserRoute();
     if (
       current.tid !== activeTaskId ||
@@ -3841,6 +3866,7 @@ export function useTaskManager(
 
   const submitDraft = useCallback(
     (editorId: EditorId, images: readonly DraftImage[]) => {
+      if (!editorSubmittable(draftStore.state, editorId)) return;
       dispatchDraftIntent({
         type: "submit",
         editorId,
@@ -3848,7 +3874,7 @@ export function useTaskManager(
         messageCorrelationId: crypto.randomUUID(),
       });
     },
-    [dispatchDraftIntent],
+    [dispatchDraftIntent, draftStore],
   );
 
   const send = useCallback(
@@ -4064,7 +4090,9 @@ export function useTaskManager(
   const promote = useCallback((tid: number) => {
     const t = findByTid(tid);
     if (!t || t.status !== "importable") return;
-    connRef.current?.promoteTask(tid, readBrowserRoute().workspace ?? "");
+    const { workspace } = readBrowserRoute();
+    if (workspace === null || !t.importWorkspaces?.includes(workspace)) return;
+    connRef.current?.promoteTask(tid, workspace);
   }, []);
 
   const requestTaskSettings = useCallback((tid: number) => {
@@ -4298,8 +4326,40 @@ export function useTaskManager(
         }
       : null;
 
+  const projectBrowseOnly =
+    activeTaskId === null && (routeDraftProject?.browseOnly ?? false);
+
+  const activeOffer =
+    activeTid === null ? undefined : getPublishedTask(activeTid);
+  const offerProject = activeOffer?.projectPath;
+  const importWorkspaces =
+    activeOffer?.status === "importable"
+      ? activeOffer.importWorkspaces
+      : undefined;
+  const importWorkspaceLinks = useMemo(() => {
+    if (
+      activeTid === null ||
+      !offerProject ||
+      !importWorkspaces?.length ||
+      (activeWorkspace !== null && importWorkspaces.includes(activeWorkspace))
+    )
+      return undefined;
+    return importWorkspaces.flatMap((workspace) => {
+      const project = findProjectName(workspaces, workspace, offerProject);
+      return project === null
+        ? []
+        : [{ workspace, href: taskPath(workspace, project, activeTid) }];
+    });
+  }, [activeTid, activeWorkspace, offerProject, importWorkspaces, workspaces]);
+
   const draftRoute = useMemo<DraftRoute | null>(() => {
-    if (!routeDraftProject || routeProjectNotFound) return null;
+    if (
+      !routeDraftProject ||
+      routeProjectNotFound ||
+      selectedBrowseOnly ||
+      projectBrowseOnly
+    )
+      return null;
     const { workspace, projectName, projectPath } = routeDraftProject;
     const editorId = routeEditorId ?? openPersistedEvent?.editorId;
     if (!editorId) {
@@ -4332,6 +4392,8 @@ export function useTaskManager(
     routeDraftProject,
     routeProjectNotFound,
     routeEditorId,
+    selectedBrowseOnly,
+    projectBrowseOnly,
   ]);
 
   const draftComposer = useMemo<DraftComposer | null>(() => {
@@ -4463,6 +4525,10 @@ export function useTaskManager(
     editRawEvent,
     draftRoute,
     draftComposer,
+    showNewTask: hasNewTaskRow(parsed),
+    hasNewTaskRow,
+    projectBrowseOnly,
+    importWorkspaceLinks,
     routeProjectNotFound,
     readInputDraft,
     workspaces,
@@ -4489,6 +4555,7 @@ export function useTaskManager(
     exportLoadError: null,
     navigateHome,
     navigateToProject,
+    navigateToNewTask,
     getProjectHref,
     getTaskHref,
     getByTid: getPublishedTask,

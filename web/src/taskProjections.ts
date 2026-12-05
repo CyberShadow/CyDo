@@ -206,6 +206,7 @@ export const taskIndexKeys = {
   panes: (task: TaskState) => ({
     uuid: task.uuid,
     tid: task.tid,
+    browseOnly: task.browseOnly,
     pendingEmpty:
       task.status === "pending" &&
       task.messages.length === 0 &&
@@ -263,6 +264,7 @@ export function attentionTids(tasks: Iterable<AttentionKey>): Set<number> {
 
 export function sessionChrome(task: TaskState) {
   return {
+    browseOnly: task.browseOnly,
     agentName: task.agentName,
     alive: task.alive,
     archived: task.archived,
@@ -310,6 +312,7 @@ export function outlineFrame(task: TaskState) {
 
 export function transcriptFrame(task: TaskState) {
   return {
+    browseOnly: task.browseOnly,
     alive: task.alive,
     compactOutputChars: task.compactOutputChars,
     driver: task.driver,
@@ -341,6 +344,9 @@ export function composer(task: TaskState) {
     driver: task.driver,
     ending: task.ending,
     error: task.error,
+    browseOnly: task.browseOnly,
+    importWorkspaces: task.importWorkspaces,
+    importUnavailableReason: task.importUnavailableReason,
     recoveredDrafts: task.recoveredDrafts,
     isProcessing: task.isProcessing,
     resumable: task.resumable,

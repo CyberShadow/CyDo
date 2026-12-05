@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { createDraftImageUploads } from "../draftImageUploads";
+import { BROWSE_ONLY_REASON } from "../browseOnly";
 import { OverlayProvider } from "../overlay";
 import type { ComponentProps } from "preact";
 import { act } from "preact/test-utils";
@@ -179,6 +180,177 @@ it("hides stale overview entries during replacement replay", ({
     "Generated text 1017233273",
     "Generated text 1017233273 delta",
   ]);
+});
+
+it("disables importing a browse-only session", () => {
+  const root = roots.create();
+  roots.render(
+    session({ status: "importable", historyLoaded: true, browseOnly: true }),
+    root,
+  );
+
+  const button = root.querySelector<HTMLButtonElement>(".resume-bar button");
+  expect(button?.textContent).toBe("Import Session");
+  expect(button?.disabled).toBe(true);
+  expect(root.querySelector(".resume-bar")?.textContent).toContain(
+    "No configured workspace can import this session.",
+  );
+});
+
+it.each([true, false])(
+  "controls the composer and Resume for a stopped task with browseOnly=%s",
+  (browseOnly) => {
+    const root = roots.create();
+    roots.render(
+      session({
+        status: "completed",
+        resumable: true,
+        historyLoaded: true,
+        browseOnly,
+      }),
+      root,
+    );
+
+    const button = root.querySelector<HTMLButtonElement>(".btn-banner-resume");
+    expect(button?.textContent).toBe("Resume");
+    expect(button?.disabled).toBe(browseOnly);
+    if (browseOnly) {
+      expect(button?.title).toBe(BROWSE_ONLY_REASON);
+      expect(root.querySelector(".input-textarea")).toBeNull();
+      expect(root.querySelector(".resume-bar")?.textContent).toContain(
+        BROWSE_ONLY_REASON,
+      );
+    } else {
+      expect(root.querySelector(".input-textarea")).not.toBeNull();
+    }
+  },
+);
+
+const history: Partial<TaskState> = {
+  status: "completed",
+  historyLoaded: true,
+  messages: [{ id: "prompt", type: "user", content: [], seq: 1 }],
+  replacementEvents: new Map([
+    [
+      1,
+      {
+        type: "item/started",
+        item_id: "prompt",
+        item_type: "user_message",
+        history_boundary: { anchor: "before:turn", kind: "user" },
+      },
+    ],
+  ]),
+  historyOperations: { fork: { first_user: "jsonl" }, undo: {} },
+};
+
+it("disables forking a browse-only task", () => {
+  const root = roots.create();
+  roots.render(session({ ...history, browseOnly: true }), root);
+
+  const button = root.querySelector<HTMLButtonElement>(
+    'button[aria-label="Fork session after this point"]',
+  );
+  expect(button?.disabled).toBe(true);
+  expect(button?.title).toBe(BROWSE_ONLY_REASON);
+});
+
+it("allows only file undo in a browse-only task", () => {
+  const scrollIntoView = Object.getOwnPropertyDescriptor(
+    Element.prototype,
+    "scrollIntoView",
+  );
+  Object.defineProperty(Element.prototype, "scrollIntoView", {
+    configurable: true,
+    value: vi.fn(),
+  });
+  const root = roots.create();
+  try {
+    roots.render(
+      session({
+        ...history,
+        browseOnly: true,
+        historyOperations: { fork: {}, undo: { first_user: "jsonl" } },
+        undoPending: {
+          anchor: "before:turn",
+          kind: "history_entries",
+          retainsPrompt: false,
+          messagesRemoved: 1,
+          canRevertFiles: true,
+        },
+      }),
+      root,
+    );
+
+    const items = root.querySelectorAll<HTMLButtonElement>(".undo-menu button");
+    expect(
+      Array.from(items, (button) => [
+        button.firstChild?.textContent,
+        button.disabled,
+      ]),
+    ).toEqual([
+      ["Undo conversation", true],
+      ["Undo conversation + files", true],
+      ["Undo files only", false],
+    ]);
+  } finally {
+    if (scrollIntoView)
+      Object.defineProperty(
+        Element.prototype,
+        "scrollIntoView",
+        scrollIntoView,
+      );
+    else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+  }
+});
+
+it("disables approving a retry in a live browse-only task", () => {
+  const root = roots.create();
+  const itemId = "denied-read";
+  roots.render(
+    session(
+      {
+        alive: true,
+        historyLoaded: true,
+        browseOnly: true,
+        messages: [
+          {
+            id: "denied-message",
+            type: "assistant",
+            content: [],
+            blockIds: [itemId],
+            streaming: false,
+          },
+        ],
+        blocks: new Map([
+          [
+            itemId,
+            {
+              itemId,
+              type: "tool_use",
+              name: "Read",
+              driver: "claude",
+              text: "",
+              input: { file_path: "/sample/read.txt" },
+              completed: true,
+              creationOrder: 0,
+              denial: { by: "classifier" },
+            },
+          ],
+        ]),
+      },
+      false,
+      undefined,
+      undefined,
+      undefined,
+      { onApproveRetry: vi.fn() },
+    ),
+    root,
+  );
+
+  const button = root.querySelector<HTMLButtonElement>(".approve-retry-btn");
+  expect(button?.disabled).toBe(true);
+  expect(button?.title).toBe(BROWSE_ONLY_REASON);
 });
 
 it("ignores an acknowledged recovery when AskUser releases the composer", async () => {
@@ -1910,4 +2082,23 @@ describe("existing task details", () => {
     roots.render(session({ ...state, overrides: {} }), root);
     expect(modified()).toBe(false);
   });
+});
+
+it("explains browse-only access on failed, non-resumable tasks", () => {
+  const root = roots.create();
+  const priorError = "Agent exited before session startup";
+  roots.render(
+    session({
+      status: "failed",
+      error: priorError,
+      alive: false,
+      resumable: false,
+      browseOnly: true,
+      historyLoaded: true,
+    }),
+    root,
+  );
+  expect(root.querySelector(".input-textarea")).toBeNull();
+  expect(root.textContent).toContain(priorError);
+  expect(root.textContent).toContain(BROWSE_ONLY_REASON);
 });

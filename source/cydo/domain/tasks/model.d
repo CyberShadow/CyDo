@@ -2290,6 +2290,7 @@ struct TaskListEntry
 	int tid;
 	bool alive;
 	bool resumable;
+	bool browse_only;
 	bool isProcessing;
 	bool ending;
 	bool end_requested;
@@ -2319,6 +2320,8 @@ struct TaskListEntry
 	long created_at;
 	long last_active;
 	TaskOverrides overrides;
+	@JSONOptional Nullable!(string[]) import_workspaces;
+	@JSONOptional string import_unavailable_reason;
 }
 
 struct TaskTypesListMessage

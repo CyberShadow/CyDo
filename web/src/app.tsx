@@ -16,6 +16,7 @@ import {
   useTaskProjection,
   useTidProjection,
 } from "./useTaskStore";
+import { BROWSE_ONLY_REASON } from "./browseOnly";
 import { Modal, OverlayProvider } from "./overlay";
 import { TaskRoutesContext } from "./components/TaskLink";
 import { AccountMenu } from "./components/AccountMenu";
@@ -38,6 +39,7 @@ import {
 } from "./useSessionManager";
 import { parseTaskId } from "./routing";
 import { NotificationEffects } from "./useNotifications";
+import { workspaceRouteSegments } from "./generated/protocol";
 import { useToast } from "./useToast";
 import { useErrorCapture } from "./useErrorOverlay";
 import { useOutlinePane } from "./useOutlinePane";
@@ -240,6 +242,10 @@ function AppContent() {
     editRawEvent,
     draftRoute,
     draftComposer,
+    showNewTask,
+    hasNewTaskRow,
+    projectBrowseOnly,
+    importWorkspaceLinks,
     routeProjectNotFound,
     workspaces,
     entryPoints,
@@ -261,6 +267,7 @@ function AppContent() {
     getHeicConversion,
     navigateHome,
     navigateToProject,
+    navigateToNewTask,
     getProjectHref,
     getTaskHref,
     getByTid,
@@ -373,7 +380,7 @@ function AppContent() {
 
   // Resolve active project path for attention scoping
   const activeProjectPath = useMemo(() => {
-    if (!activeProject || !activeWorkspace) return null;
+    if (!activeProject || activeWorkspace === null) return null;
     const ws = workspaces.find((w) => w.name === activeWorkspace);
     return ws?.projects.find((p) => p.name === activeProject)?.path ?? null;
   }, [activeProject, activeWorkspace, workspaces]);
@@ -488,14 +495,6 @@ function AppContent() {
     );
   }
 
-  const handleNewTask = useCallback(() => {
-    if (activeWorkspace && activeProject) {
-      navigateToProject(activeWorkspace, activeProject);
-    } else {
-      navigateHome();
-    }
-  }, [activeWorkspace, activeProject, navigateToProject, navigateHome]);
-
   // Ctrl+Shift+A: archive/unarchive active task
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -545,11 +544,11 @@ function AppContent() {
       }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "O") {
         e.preventDefault();
-        handleNewTask();
+        navigateToNewTask();
         return;
       }
       if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
-      const order = flatTaskOrder(
+      const visual: (string | null)[] = flatTaskOrder(
         projectSidebarTasks(
           store.index("sidebar"),
           activeWorkspace,
@@ -557,20 +556,23 @@ function AppContent() {
         ),
         ui.sidebar,
       );
-      const visual =
-        ui.sidebar?.order === "newest_first"
-          ? [null, ...order]
-          : [...order, null];
+      const withNewTask = hasNewTaskRow();
+      if (withNewTask) {
+        if (ui.sidebar?.order === "newest_first") visual.unshift(null);
+        else visual.push(null);
+      }
+      if (visual.length === 0) return;
       const idx = visual.indexOf(activeTaskId);
       const len = visual.length;
       const dir = e.key === "ArrowUp" ? -1 : 1;
+      const start = !withNewTask && idx === -1 && dir < 0 ? len : idx;
       if (e.shiftKey) {
         // Jump to next/prev task with attention, wrapping around.
         const attention = attentionTids(store.index("attention").values());
         let next: string | undefined;
+        const attentionStart = withNewTask && idx === -1 ? 0 : start;
         for (let i = 1; i <= len; i++) {
-          const candidate =
-            visual[((idx === -1 ? 0 : idx) + dir * i + len) % len];
+          const candidate = visual[(attentionStart + dir * i + len) % len];
           if (candidate != null && attention.has(Number(candidate))) {
             next = candidate;
             break;
@@ -582,14 +584,14 @@ function AppContent() {
           .querySelector(`.sidebar-item[data-tid="${next}"]`)
           ?.scrollIntoView({ block: "nearest" });
       } else {
-        const next = visual[(idx + dir + len) % len] ?? null;
+        const next = visual[(start + dir + len) % len] ?? null;
         if (next !== null) {
           setActiveTaskId(next);
           document
             .querySelector(`.sidebar-item[data-tid="${next}"]`)
             ?.scrollIntoView({ block: "nearest" });
         } else {
-          handleNewTask();
+          navigateToNewTask();
           document
             .querySelector(".sidebar-new-task")
             ?.scrollIntoView({ block: "nearest" });
@@ -608,8 +610,9 @@ function AppContent() {
     store,
     activeWorkspace,
     activeProjectPath,
-    handleNewTask,
+    navigateToNewTask,
     navigateHome,
+    hasNewTaskRow,
   ]);
 
   const handleCloseSidebar = useCallback(() => {
@@ -641,6 +644,8 @@ function AppContent() {
     workspaces.find((ws) => ws.name === routeProjectNotFound.workspace)
       ?.discovery === "failed";
 
+  const browseOnlyPlaceholder = active?.browseOnly || projectBrowseOnly;
+
   const placeholderContent = activeTaskId?.startsWith("archive") ? (
     <span class="archive-placeholder">Archived tasks</span>
   ) : activeTaskId === "import" ? (
@@ -667,7 +672,7 @@ function AppContent() {
       <a href="/">Go to home</a>
     </>
   ) : (
-    <span>Loading task…</span>
+    <span>{browseOnlyPlaceholder ? BROWSE_ONLY_REASON : "Loading task…"}</span>
   );
 
   const unresolvedProjectMessage =
@@ -675,6 +680,11 @@ function AppContent() {
     workspaces.find((ws) => ws.name === activeWorkspace)?.discovery ===
       "pending"
       ? "Scanning projects…"
+      : undefined;
+
+  const projectHref =
+    activeWorkspace !== null && activeProject
+      ? getProjectHref(activeWorkspace, activeProject)
       : undefined;
 
   const placeholderBar = (
@@ -716,21 +726,13 @@ function AppContent() {
                   tasksLoading={tasksLoading}
                   activeTaskId={activeTaskId}
                   onSelectTask={handleSidebarSelect}
-                  onNewTask={handleSidebarNewTask}
-                  newTaskHref={
-                    activeWorkspace && activeProject
-                      ? getProjectHref(activeWorkspace, activeProject)
-                      : "/"
-                  }
+                  onNewTask={showNewTask ? handleSidebarNewTask : undefined}
+                  newTaskHref={projectHref ?? "/"}
                   showBackButton={true}
                   onBack={navigateHome}
                   backHref="/"
                   projectName={activeProject || undefined}
-                  projectHref={
-                    activeWorkspace && activeProject
-                      ? getProjectHref(activeWorkspace, activeProject)
-                      : undefined
-                  }
+                  projectHref={projectHref}
                   getTaskHref={getTaskHref}
                   visible={sidebarOpen}
                   onOpenSearch={connected ? handleOpenSearch : undefined}
@@ -791,14 +793,22 @@ function AppContent() {
                       if (pane.tid === null) {
                         throw new Error("Task pane requires a numeric tid");
                       }
+                      const isActive =
+                        String(pane.tid) === activeTaskId ||
+                        String(pane.tid) === browserTaskId;
                       return (
                         <TaskPane
                           key={pane.uuid}
                           uuid={pane.uuid}
                           tasksLoaded={tasksLoaded}
-                          isActive={
-                            String(pane.tid) === activeTaskId ||
-                            String(pane.tid) === browserTaskId
+                          isActive={isActive}
+                          importWorkspace={
+                            pane.tid === activeTid ? activeWorkspace : undefined
+                          }
+                          importWorkspaceLinks={
+                            pane.tid === activeTid
+                              ? importWorkspaceLinks
+                              : undefined
                           }
                           addToast={addToast}
                           heicConversion={heicConversion}
@@ -936,26 +946,36 @@ function NotFound() {
 }
 
 export function App() {
+  const { task, archive, importSessions } = workspaceRouteSegments;
   return (
     <ErrorBoundary>
       <OverlayProvider>
         <Router>
-          <Route path="/task/:tid" component={AppContent} />
-          <Route path="/:workspace/:project/task/:tid" component={AppContent} />
+          <Route path={`/${task}/:tid`} component={AppContent} />
           <Route
-            path="/:workspace/:project/archive/:parentTid"
+            path={`/:workspace/:project/${task}/:tid`}
             component={AppContent}
           />
-          <Route path="/:workspace/:project/archive" component={AppContent} />
-          <Route path="/:workspace/:project/import" component={AppContent} />
+          <Route
+            path={`/:workspace/:project/${archive}/:parentTid`}
+            component={AppContent}
+          />
+          <Route
+            path={`/:workspace/:project/${archive}`}
+            component={AppContent}
+          />
+          <Route
+            path={`/:workspace/:project/${importSessions}`}
+            component={AppContent}
+          />
           <Route
             path="/:workspace/:project/session/:sid"
             component={AppContent}
           />
-          <Route path="/archive/:parentTid" component={AppContent} />
-          <Route path="/archive" component={AppContent} />
+          <Route path={`/${archive}/:parentTid`} component={AppContent} />
+          <Route path={`/${archive}`} component={AppContent} />
           <Route path="/:workspace/:project" component={AppContent} />
-          <Route path="/import" component={AppContent} />
+          <Route path={`/${importSessions}`} component={AppContent} />
           <Route path="/" component={AppContent} />
           <Route default component={NotFound} />
         </Router>

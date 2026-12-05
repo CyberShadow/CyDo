@@ -6,7 +6,7 @@ import { TaskStoreContext, useTidProjection } from "../useTaskStore";
 import renderToString from "preact-render-to-string";
 import { OverlayProvider } from "../overlay";
 import { DevModeContext } from "../devMode";
-import { buildProjectHref, type TaskRouteFields } from "../routing";
+import { buildProjectHref, taskPath, type TaskRouteFields } from "../routing";
 import {
   locatorView,
   navigationIdentity,
@@ -133,7 +133,7 @@ const unexpectedInteraction = () => {
 function getTaskHref(id: string) {
   if (id.length === 0)
     throw new Error("Expected a task ID in the render probe route");
-  return "/task/" + id;
+  return taskPath(null, null, id);
 }
 
 function taskMarkup(client: RenderClient, tid: number) {
@@ -286,7 +286,7 @@ function projectTaskHref(
     ({ path }) => path === task?.projectPath,
   );
   return workspace && project
-    ? `${buildProjectHref(workspace.name, project.name)}/task/${tid}`
+    ? taskPath(workspace.name, project.name, tid)
     : undefined;
 }
 

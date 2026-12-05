@@ -677,6 +677,15 @@ function updateDraftMetadata(
     );
     next = resolved.state;
     effects.push(...resolved.effects);
+    const key = projectKeyOf(project);
+    if (
+      getEditor(next, id).remote.kind === "absent" &&
+      state.metadata.projects.has(key) !== metadata.projects.has(key)
+    ) {
+      const reconciled = reconcileCore(next, id);
+      next = reconciled.state;
+      effects.push(...reconciled.effects);
+    }
   }
   return { state: next, effects };
 }
@@ -2005,6 +2014,17 @@ function reconcileCore(state: DraftState, editorId: EditorId): DraftResult {
           );
 
         case "editing": {
+          if (!state.metadata.projects.has(projectKeyOf(current.project))) {
+            return current.createSchedule === null
+              ? { state, effects: [] }
+              : {
+                  state: replaceEditor(state, editorId, {
+                    ...current,
+                    createSchedule: null,
+                  }),
+                  effects: cancelCreateEffect(current, editorId),
+                };
+          }
           if (
             !hasDraftContent({
               ...current.desired,

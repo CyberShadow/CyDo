@@ -120,6 +120,11 @@ export function taskStateFromEntry(
   const projectPath = entry.project_path || "";
   const hasDraft = Object.prototype.hasOwnProperty.call(entry, "draft");
   const usageProfile = entry.usage_profile || undefined;
+  const importWorkspaces = entry.import_workspaces ?? undefined;
+  const browseOnly =
+    (entry.status || existing?.status) === "importable"
+      ? !importWorkspaces?.length
+      : entry.browse_only;
   if (!existing || !existingUuid) {
     const base = makeTaskState(
       entry.tid,
@@ -149,6 +154,9 @@ export function taskStateFromEntry(
     );
     return {
       ...base,
+      browseOnly,
+      importWorkspaces,
+      importUnavailableReason: entry.import_unavailable_reason,
       endRequested: entry.end_requested ?? false,
       usageProfile,
       uuid: existingUuid ?? base.uuid,
@@ -169,6 +177,9 @@ export function taskStateFromEntry(
     ...existing,
     alive: entry.alive,
     resumable: entry.resumable,
+    browseOnly,
+    importWorkspaces,
+    importUnavailableReason: entry.import_unavailable_reason,
     isProcessing: entry.isProcessing || false,
     ending: entry.ending || false,
     endRequested: entry.end_requested ?? false,

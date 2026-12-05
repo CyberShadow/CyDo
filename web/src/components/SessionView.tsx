@@ -2,6 +2,7 @@ import type { TaskState } from "../types";
 import type { DraftImageUploads } from "../draftImageUploads";
 import { agentPickerReady } from "../draftReconciler";
 import type { ComponentProps, RefObject } from "preact";
+import { BROWSE_ONLY_REASON } from "../browseOnly";
 import { useOverlayOpen } from "../overlay";
 import { hasDraftTitle } from "../draftReconciler";
 import { TaskSettingsForm } from "./TaskSettingsForm";
@@ -85,6 +86,8 @@ interface SessionViewProps {
   onCloseStdin: (uuid: string) => void;
   onResume: (uuid: string) => void;
   onPromote?: (tid: number) => void;
+  importWorkspace?: string | null;
+  importWorkspaceLinks?: readonly { workspace: string; href: string }[];
   onFork: (tid: number, anchor: string) => void;
   onUndo: (tid: number, anchor: string) => void;
   onLoadMoreHistory?: (tid: number) => void;
@@ -212,6 +215,8 @@ function SessionViewInner({
   onCloseStdin,
   onResume,
   onPromote,
+  importWorkspace,
+  importWorkspaceLinks,
   onFork,
   onUndo,
   onLoadMoreHistory,
@@ -722,6 +727,7 @@ function SessionViewInner({
           onSetArchived && task.historyLoaded ? handleSetArchived : undefined
         }
         resumable={task.resumable}
+        resumeDisabledReason={task.browseOnly ? BROWSE_ONLY_REASON : undefined}
         onResume={task.historyLoaded ? handleResume : undefined}
         exportMode={exportMode}
       />
@@ -824,6 +830,8 @@ function SessionViewInner({
         addToast={addToast}
         onSend={onSend}
         onPromote={onPromote}
+        importWorkspace={importWorkspace}
+        importWorkspaceLinks={importWorkspaceLinks}
         onInterrupt={onInterrupt}
         onSaveDraft={onSaveDraft}
         onAcknowledgeRecoveredDrafts={onAcknowledgeRecoveredDrafts}
@@ -979,6 +987,7 @@ const TranscriptHost = memo(function TranscriptHost({
         task.ending,
         task.alive,
       )}
+      browseOnlyReason={task.browseOnly ? BROWSE_ONLY_REASON : undefined}
       onFork={canMutateHistory ? onFork : undefined}
       onUndo={canMutateHistory ? onUndo : undefined}
       // Hide the preview in the switch commit, before dismissal clears it.
@@ -1017,6 +1026,8 @@ type ComposerAreaProps = Pick<
   | "addToast"
   | "onSend"
   | "onPromote"
+  | "importWorkspace"
+  | "importWorkspaceLinks"
   | "onInterrupt"
   | "onSaveDraft"
   | "onAcknowledgeRecoveredDrafts"
@@ -1046,6 +1057,8 @@ const ComposerArea = memo(function ComposerArea({
   addToast,
   onSend,
   onPromote,
+  importWorkspace,
+  importWorkspaceLinks,
   onInterrupt,
   onSaveDraft,
   onAcknowledgeRecoveredDrafts,
@@ -1062,6 +1075,7 @@ const ComposerArea = memo(function ComposerArea({
   quoteSelection,
 }: ComposerAreaProps) {
   const task = useTaskProjection(uuid, composer)!;
+  const browseOnlyReason = task.browseOnly ? BROWSE_ONLY_REASON : undefined;
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const resumeRef = useRef<HTMLButtonElement>(null);
   const pasteTextRef = useRef<((text: string) => void) | null>(null);
@@ -1165,89 +1179,129 @@ const ComposerArea = memo(function ComposerArea({
     };
   }, [isActive, isOverlayOpen]);
 
-  return task.status === "importable" ? (
-    <div class="resume-bar">
-      <button ref={resumeRef} class="btn btn-resume" onClick={handlePromote}>
-        Import Session
-      </button>
-    </div>
-  ) : task.error && !task.alive && !task.resumable ? (
-    <div class="resume-bar">
-      <span class="session-failed-label">Session failed: {task.error}</span>
-    </div>
-  ) : task.permissionToolUseId !== undefined ? (
-    <PermissionPromptFormHost
-      onPermissionDraftEdit={onPermissionDraftEdit}
-      onPermissionDraftSave={onPermissionDraftSave}
-      onPermissionPromptCancelTimeout={onPermissionPromptCancelTimeout}
-      onPermissionPromptResponse={onPermissionPromptResponse}
-      uuid={uuid}
-      tid={tid}
-      key={task.permissionToolUseId}
-      toolUseId={task.permissionToolUseId}
-      toolName={task.permissionToolName!}
-      tool_server={task.permissionToolServer}
-      input={task.permissionInput!}
-      reason={task.permissionReason}
-      expiresAt={task.permissionExpiresAt}
-      sending={task.permissionSending}
-      driver={task.driver}
-      insertTextRef={insertTextRef}
-    />
-  ) : task.askToolUseId !== undefined ? (
-    <AskUserFormHost
-      onAskUserDraftEdit={onAskUserDraftEdit}
-      onAskUserDraftSave={onAskUserDraftSave}
-      onAskUserResponse={onAskUserResponse}
-      uuid={uuid}
-      tid={tid}
-      key={task.askToolUseId}
-      toolUseId={task.askToolUseId}
-      questions={task.askQuestions!}
-      insertTextRef={insertTextRef}
-    />
-  ) : exportMode ? null : (
-    <>
-      {task.resumable && task.error && (
-        <div key="resumable-error" class="resume-bar">
-          <span class="session-failed-label">Session failed: {task.error}</span>
-        </div>
-      )}
-      <InputBox
-        heicConversion={heicConversion}
-        getHeicConversion={getHeicConversion}
-        key="input-box"
-        onSend={handleSend}
-        onInterrupt={() => {
-          onInterrupt(task.uuid);
-        }}
-        isProcessing={task.isProcessing}
-        ending={task.ending}
-        disabled={connectionStatus !== "connected"}
-        sessionId={task.uuid}
+  const importAllowed =
+    importWorkspace != null && task.importWorkspaces?.includes(importWorkspace);
+  const content =
+    task.status === "importable" ? (
+      <div class="resume-bar">
+        <button
+          ref={resumeRef}
+          class="btn btn-resume"
+          disabled={!importAllowed}
+          onClick={handlePromote}
+        >
+          Import Session
+        </button>
+        {!task.importWorkspaces?.length ? (
+          <span>
+            {task.importUnavailableReason === "uncovered"
+              ? BROWSE_ONLY_REASON
+              : task.importUnavailableReason === "profile-mismatch-only"
+                ? "No configured workspace can import this session: the workspaces covering this project use a different agent history profile."
+                : "No configured workspace can import this session."}
+          </span>
+        ) : (
+          !importAllowed && (
+            <span>
+              Open this session from a configured workspace to import it.
+              {importWorkspaceLinks?.map(({ workspace, href }) => (
+                <span key={workspace}>
+                  {" "}
+                  <a href={href}>{workspace}</a>
+                </span>
+              ))}
+            </span>
+          )
+        )}
+      </div>
+    ) : task.error && !task.alive && !task.resumable ? (
+      <div class="resume-bar">
+        <span class="session-failed-label">Session failed: {task.error}</span>
+      </div>
+    ) : task.permissionToolUseId !== undefined ? (
+      <PermissionPromptFormHost
+        onPermissionDraftEdit={onPermissionDraftEdit}
+        onPermissionDraftSave={onPermissionDraftSave}
+        onPermissionPromptCancelTimeout={onPermissionPromptCancelTimeout}
+        onPermissionPromptResponse={onPermissionPromptResponse}
+        uuid={uuid}
         tid={tid}
-        recoveredDrafts={task.recoveredDrafts}
-        onRecoveredDraftsConsumed={handleRecoveredDraftsConsumed}
-        serverDraft={task.serverDraft}
-        serverDraftImages={task.serverDraftImages}
-        draftImageUploads={draftImageUploads!}
-        ordinaryDraftStore={ordinaryDraftStore}
-        onSaveDraft={onSaveDraft ? handleSaveDraft : undefined}
-        inputRef={inputRef}
+        key={task.permissionToolUseId}
+        toolUseId={task.permissionToolUseId}
+        toolName={task.permissionToolName!}
+        tool_server={task.permissionToolServer}
+        input={task.permissionInput!}
+        reason={task.permissionReason}
+        expiresAt={task.permissionExpiresAt}
+        sending={task.permissionSending}
+        driver={task.driver}
         insertTextRef={insertTextRef}
-        pasteTextRef={pasteTextRef}
-        suggestions={task.suggestions?.items}
-        suggestionsTraceId={task.suggestions?.traceId}
-        onSuggestionFeedback={
-          onSuggestionFeedback &&
-          ((traceId, note) => {
-            onSuggestionFeedback(tid, traceId, note);
-          })
-        }
       />
+    ) : task.askToolUseId !== undefined ? (
+      <AskUserFormHost
+        onAskUserDraftEdit={onAskUserDraftEdit}
+        onAskUserDraftSave={onAskUserDraftSave}
+        onAskUserResponse={onAskUserResponse}
+        uuid={uuid}
+        tid={tid}
+        key={task.askToolUseId}
+        toolUseId={task.askToolUseId}
+        questions={task.askQuestions!}
+        insertTextRef={insertTextRef}
+      />
+    ) : exportMode || browseOnlyReason ? null : (
+      <>
+        {task.resumable && task.error && (
+          <div key="resumable-error" class="resume-bar">
+            <span class="session-failed-label">
+              Session failed: {task.error}
+            </span>
+          </div>
+        )}
+        <InputBox
+          heicConversion={heicConversion}
+          getHeicConversion={getHeicConversion}
+          key="input-box"
+          onSend={handleSend}
+          onInterrupt={() => {
+            onInterrupt(task.uuid);
+          }}
+          isProcessing={task.isProcessing}
+          ending={task.ending}
+          disabled={connectionStatus !== "connected"}
+          sessionId={task.uuid}
+          tid={tid}
+          recoveredDrafts={task.recoveredDrafts}
+          onRecoveredDraftsConsumed={handleRecoveredDraftsConsumed}
+          serverDraft={task.serverDraft}
+          serverDraftImages={task.serverDraftImages}
+          draftImageUploads={draftImageUploads!}
+          ordinaryDraftStore={ordinaryDraftStore}
+          onSaveDraft={onSaveDraft ? handleSaveDraft : undefined}
+          inputRef={inputRef}
+          insertTextRef={insertTextRef}
+          pasteTextRef={pasteTextRef}
+          suggestions={task.suggestions?.items}
+          suggestionsTraceId={task.suggestions?.traceId}
+          onSuggestionFeedback={
+            onSuggestionFeedback &&
+            ((traceId, note) => {
+              onSuggestionFeedback(tid, traceId, note);
+            })
+          }
+        />
+      </>
+    );
+  return (
+    <>
+      {browseOnlyReason && task.status !== "importable" && (
+        <div class="resume-bar">{browseOnlyReason}</div>
+      )}
+      {content}
     </>
   );
 });
+
 type AskUserFormHostProps = Pick<
   Props,
   "uuid" | "onAskUserDraftEdit" | "onAskUserDraftSave" | "onAskUserResponse"

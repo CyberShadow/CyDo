@@ -1,9 +1,11 @@
 import closeIcon from "../icons/close.svg?raw";
 import type { TaskHref } from "../routing";
+import { BROWSE_ONLY_REASON, workspaceAcceptsTasks } from "../browseOnly";
 import { useOverlayOpen } from "../overlay";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { catalogStatusClass, type TaskSummary } from "../taskProjections";
 import { useTaskIndex } from "../useTaskStore";
+import { taskPath } from "../routing";
 import type { WorkspaceInfo, TypeInfo } from "../useSessionManager";
 import type { Notice } from "../protocol";
 import { DraftIndicator, TaskIcon, ensureIconStyles } from "./TaskTypeIcon";
@@ -226,6 +228,16 @@ function ActiveSessions({
       )}
     </section>
   );
+}
+
+function newTaskDisabledReason(
+  ws: WorkspaceInfo,
+  project: ProjectMatch["project"],
+) {
+  if (project.virtual && !project.exists)
+    return "Project directory no longer exists";
+  if (!workspaceAcceptsTasks(ws.name)) return BROWSE_ONLY_REASON;
+  return null;
 }
 
 export function WelcomePage({
@@ -504,6 +516,7 @@ export function WelcomePage({
             {!isCollapsed && (
               <div class="project-cards">
                 {projects.map(({ project: proj, tasks: projTasks }) => {
+                  const disabledReason = newTaskDisabledReason(ws, proj);
                   return (
                     <div
                       class={`project-card${
@@ -532,11 +545,11 @@ export function WelcomePage({
                             );
                           })()}
                         </a>
-                        {proj.virtual && !proj.exists ? (
+                        {disabledReason !== null ? (
                           <span
                             class="sidebar-new-btn"
                             aria-disabled="true"
-                            title="Project directory no longer exists"
+                            title={disabledReason}
                           >
                             +
                           </span>
@@ -554,7 +567,7 @@ export function WelcomePage({
                         {projTasks.map((t) => (
                           <a
                             key={t.uuid}
-                            href={`${getProjectHref(ws.name, proj.name)}/task/${t.tid}`}
+                            href={taskPath(ws.name, proj.name, String(t.tid))}
                             class={`sidebar-item${
                               t.needsAttention ? " attention" : ""
                             }`}

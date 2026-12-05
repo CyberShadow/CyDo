@@ -63,6 +63,7 @@ interface Props {
   isProcessing: boolean;
   bandStatus: string;
   compactOutputChars?: number | null;
+  browseOnlyReason?: string;
   onFork?: (sid: number, anchor: string) => void;
   onUndo?: (tid: number, anchor: string) => void;
   undoPending?: UndoPending | null;
@@ -625,6 +626,7 @@ const MessageView = memo(
     tid,
     taskUuid,
     onViewFile,
+    browseOnlyReason,
     onFork,
     onUndo,
     undoMenu,
@@ -644,6 +646,7 @@ const MessageView = memo(
     tid: number;
     taskUuid: string;
     onViewFile?: (filePath: string) => void;
+    browseOnlyReason?: string;
     onFork?: (anchor: string) => void;
     onUndo?: (anchor: string) => void;
     undoMenu?: UndoPending;
@@ -743,6 +746,7 @@ const MessageView = memo(
             onViewFile={onViewFile}
             onBackgroundToolCall={onBackgroundToolCall}
             onApproveRetry={onApproveRetry}
+            retryDisabledReason={browseOnlyReason}
             sessionId={tid}
             itemEnrichments={itemEnrichments}
           />
@@ -923,6 +927,7 @@ const MessageView = memo(
                 pending={undoMenu}
                 buttonRef={undoButtonRef}
                 onSelect={onUndoSelect}
+                conversationDisabledReason={browseOnlyReason}
                 onDismiss={onUndoDismiss}
               />
             )}
@@ -981,10 +986,11 @@ const MessageView = memo(
               class="msg-action-btn fork-btn"
               data-fork-tid={tid}
               data-fork-anchor={uuid}
+              disabled={browseOnlyReason !== undefined}
               onClick={() => {
                 onFork(uuid);
               }}
-              title="Fork session after this point"
+              title={browseOnlyReason ?? "Fork session after this point"}
               aria-label="Fork session after this point"
             >
               <span
@@ -1002,6 +1008,7 @@ const MessageView = memo(
     prev.taskUuid === next.taskUuid &&
     prev.tid === next.tid &&
     prev.onViewFile === next.onViewFile &&
+    prev.browseOnlyReason === next.browseOnlyReason &&
     prev.onFork === next.onFork &&
     prev.onUndo === next.onUndo &&
     prev.undoMenu === next.undoMenu &&
@@ -1060,6 +1067,7 @@ export function MessageList({
   taskUuid,
   bandStatus,
   compactOutputChars,
+  browseOnlyReason,
   onFork,
   onUndo,
   undoPending,
@@ -1269,6 +1277,7 @@ export function MessageList({
                     msg={msg}
                     tid={taskTid}
                     taskUuid={taskUuid}
+                    browseOnlyReason={browseOnlyReason}
                     onViewFile={onViewFile}
                     onFork={isForkable ? handleFork : undefined}
                     onUndo={isUndoable ? handleUndo : undefined}

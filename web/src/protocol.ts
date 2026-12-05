@@ -276,10 +276,18 @@ export interface TaskCreatedMessage {
   correlation_id?: string;
   agent_name?: string;
 }
+export type ImportUnavailableReason =
+  | "uncovered"
+  | "profile-mismatch-only"
+  | "other";
+
 export interface TaskListEntry {
   tid: number;
   alive: boolean;
   resumable: boolean;
+  browse_only: boolean;
+  import_workspaces?: string[] | null;
+  import_unavailable_reason?: ImportUnavailableReason;
   isProcessing: boolean;
   ending?: boolean;
   end_requested?: boolean;

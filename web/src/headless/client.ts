@@ -5,6 +5,7 @@ import type {
   AskUserQuestionSubmittedAnswer,
   PermissionPromptDraft,
   ControlMessage,
+  ContentBlock,
   TaskOverrides,
   DraftImageUploadResponse,
   RemoveDraftImagesRequest,
@@ -57,7 +58,10 @@ export class HarnessClient {
   private readonly sent: Readonly<Record<string, unknown>>[] = [];
   readonly sentFrames: readonly Readonly<Record<string, unknown>>[] = this.sent;
   private historyRequests = this.createHistoryRequests();
-  private readonly createdTasks = new Map<string, number>();
+  private readonly createdTasks = new Map<
+    string,
+    { tid: number; accepted: boolean }
+  >();
   private failure?: Error;
   private ready = false;
   private socket: WebSocket | undefined;
@@ -129,6 +133,10 @@ export class HarnessClient {
               correlationId,
             ) => {
               if (this.historyRequests.isDeleted(tid)) return;
+              const created = this.createdTasks.get(
+                correlationId ?? browserNonce ?? "",
+              );
+              if (created?.tid === tid) created.accepted = true;
               this.model.applyUnconfirmed(
                 tid,
                 event,
@@ -180,7 +188,10 @@ export class HarnessClient {
         break;
       case "task_created":
         if (msg.correlation_id)
-          this.createdTasks.set(msg.correlation_id, msg.tid);
+          this.createdTasks.set(msg.correlation_id, {
+            tid: msg.tid,
+            accepted: false,
+          });
         this.historyRequests.subscribe(msg.tid);
         break;
       case "task_updated":
@@ -315,23 +326,46 @@ export class HarnessClient {
   }
 
   private async submitTask(
-    fields: Record<string, unknown>,
+    fields: {
+      workspace: string;
+      project_path: string;
+      agent_name: string;
+      title?: string;
+      entry_point?: string;
+      content?: ContentBlock[];
+    },
     timeoutMs?: number,
   ) {
     const correlation_id = crypto.randomUUID();
+    const cursor = this.frames.length;
     this.send({
       entry_point: "agentic",
       ...fields,
       type: "create_task",
       correlation_id,
     });
-    const tid = await this.waitFor(
-      "task_created",
-      () => this.createdTasks.get(correlation_id),
-      timeoutMs,
-    );
-    this.createdTasks.delete(correlation_id);
-    return tid;
+    const needsReceipt = (fields.content?.length ?? 0) > 0;
+    try {
+      return await this.waitFor(
+        needsReceipt ? "first submission receipt" : "task_created",
+        () => {
+          for (const frame of this.frames.slice(cursor)) {
+            if (
+              "type" in frame &&
+              frame.type === "cydo/submission_rejected" &&
+              frame.correlation_id === correlation_id
+            )
+              throw new Error(frame.reason);
+          }
+          const created = this.createdTasks.get(correlation_id);
+          if (created && (!needsReceipt || created.accepted))
+            return created.tid;
+        },
+        timeoutMs,
+      );
+    } finally {
+      this.createdTasks.delete(correlation_id);
+    }
   }
 
   setTaskType(tid: number, taskType: string) {

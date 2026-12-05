@@ -87,6 +87,7 @@ private struct MutationReplySocket
 
 struct TaskMutationServiceHost
 {
+	string delegate(const TaskData* source) taskCreationRefusal;
 	void delegate(const TaskData* source) validateForkDestination;
 	TaskData* delegate(int tid) getTask;
 	void delegate(int tid, TaskData td) putTask;
@@ -145,7 +146,7 @@ struct TaskMutationServiceHost
 version (unittest) void rejectBusyCodexRevertForTest(TaskData* task)
 {
 	string reply;
-	auto service = new TaskMutationService(TaskMutationServiceHost(
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: (int tid) => task,
 		historyOperationsChanged: (int tid) {},
 		unsubscribeTaskHistorySubscribers: (int tid) {},
@@ -217,6 +218,13 @@ unittest
 	assert(rewindCalls == ["reset", "reload", "rewind-failed"]);
 }
 
+version (unittest) private TaskMutationService makeTestTaskMutationService(TaskMutationServiceHost host)
+{
+	if (host.taskCreationRefusal is null)
+		host.taskCreationRefusal = (const TaskData*) => null;
+	return new TaskMutationService(host);
+}
+
 class TaskMutationService
 {
 private:
@@ -228,26 +236,32 @@ public:
 		host_ = host;
 	}
 
-	void handleForkTaskMsg(WebSocketAdapter ws, WsMessage json)
+	void handleForkTaskMsg(MutationReply reply, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
 			return;
+		if (auto refusal = host_.taskCreationRefusal(td))
+		{
+			reply(Data(toJson(ErrorMessage("error", "Fork failed: " ~ refusal, tid)).representation));
+			return;
+		}
+
 		if (td.agentSessionId.length == 0)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", "Task has no agent session ID", tid)).representation));
+			reply(Data(toJson(ErrorMessage("error", "Task has no agent session ID", tid)).representation));
 			return;
 		}
 
 		HistoryAccess source;
-		if (!requireHistoryAccess(MutationReplySocket((Data data) => ws.send(data)), tid,
+		if (!requireHistoryAccess(MutationReplySocket(reply), tid,
 			"Fork failed: task history file not found", source))
 			return;
 		auto ta = source.agent;
 		if (source.isDriverServed)
 		{
-			forkCodexTask(MutationReplySocket((Data data) => ws.send(data)), tid, json.anchor, source);
+			forkCodexTask(MutationReplySocket(reply), tid, json.anchor, source);
 			return;
 		}
 		import cydo.workflow.history.jsonl_store : ForkResult;
@@ -259,7 +273,7 @@ public:
 			auto snapshot = host_.readHistorySnapshot(tid, source);
 			if (!snapshot.find(json.anchor, entry))
 			{
-				ws.send(Data(toJson(ErrorMessage("error",
+				reply(Data(toJson(ErrorMessage("error",
 					"Fork failed: message UUID not found in task history", tid)).representation));
 				return;
 			}
@@ -267,7 +281,7 @@ public:
 				host_.nativeSessionState(tid), 0);
 			if (!allowsOperation(entry.boundary, entry.opensConversation, operations, HistoryOperation.fork))
 			{
-				ws.send(Data(toJson(ErrorMessage("error",
+				reply(Data(toJson(ErrorMessage("error",
 					"Fork failed: message UUID not found in task history", tid)).representation));
 				return;
 			}
@@ -280,7 +294,7 @@ public:
 				destination = host_.prepareHistoryForkDestination(tid);
 			catch (Exception e)
 			{
-				ws.send(Data(toJson(ErrorMessage("error", "Fork failed: " ~ e.msg, tid)).representation));
+				reply(Data(toJson(ErrorMessage("error", "Fork failed: " ~ e.msg, tid)).representation));
 				return;
 			}
 			result = forkTask(*host_.persistence(), tid, source, snapshot.content, entry.lastLine,
@@ -290,12 +304,12 @@ public:
 		}
 		catch (ClaudeHistoryError error)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", "Fork failed: " ~ error.msg, tid)).representation));
+			reply(Data(toJson(ErrorMessage("error", "Fork failed: " ~ error.msg, tid)).representation));
 			return;
 		}
 		if (result.tid < 0)
 		{
-			ws.send(Data(toJson(ErrorMessage("error",
+			reply(Data(toJson(ErrorMessage("error",
 				"Fork failed: message UUID not found in task history", tid)).representation));
 			return;
 		}
@@ -349,6 +363,9 @@ public:
 			ws.sendError(tid, "Task not found");
 			return;
 		}
+		if (!json.dry_run && json.revert_conversation)
+			if (auto refusal = host_.taskCreationRefusal(td))
+				return ws.sendError(tid, "Undo failed: " ~ refusal);
 		if (td.agentSessionId.length == 0)
 		{
 			ws.sendError(tid, "Task has no agent session ID");
@@ -772,6 +789,14 @@ private:
 
 		try
 		{
+			if (childSpec.relationType == "fork")
+			{
+				if (auto refusal = host_.taskCreationRefusal(td))
+				{
+					fail(refusal);
+					return;
+				}
+			}
 			host_.validateForkDestination(td);
 			childTid = createForkTask(*host_.persistence(), tid, "", sourceProjectPath,
 				sourceWorkspace, sourceTitle, sourceDescription, sourceTaskType,
@@ -1747,7 +1772,7 @@ unittest
 			};
 			host.generateSuggestions = (int id) { suggestions++; };
 
-			(new TaskMutationService(host)).resumeAfterUndo(tid);
+			(makeTestTaskMutationService(host)).resumeAfterUndo(tid);
 			auto escaped = collectException(drainNextTicks());
 
 			bool transitionNeeded = !startRefused && initialStatus != TaskStatus.active;
@@ -1813,7 +1838,7 @@ unittest
 	host.getTask = pipelineHost.getTask;
 	host.resolveTaskHistory = pipelineHost.resolveTaskHistory;
 	host.readHistorySnapshot = &pipeline.readHistorySnapshot;
-	auto service = new TaskMutationService(host);
+	auto service = makeTestTaskMutationService(host);
 
 	foreach (i, history; [malformed, collision, missingLeaf])
 	{
@@ -1901,7 +1926,7 @@ unittest
 	NativeSessionState state;
 	host.nativeSessionState = (int) => state;
 	host.sessionForTask = (int) => state == NativeSessionState.liveReady ? live : null;
-	auto service = new TaskMutationService(host);
+	auto service = makeTestTaskMutationService(host);
 
 	write(path, prompt ~ assistant ~ child ~ invalid ~ rewind);
 	auto snapshot = pipeline.readHistorySnapshot(1, access);
@@ -2001,7 +2026,7 @@ unittest
 		}
 	};
 
-	auto service = new TaskMutationService(host);
+	auto service = makeTestTaskMutationService(host);
 	void delegate(Data) reply = (Data data) { replies ~= cast(string) data.toGC(); };
 
 	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid + 1,
@@ -2163,7 +2188,7 @@ unittest
 			anchors ~= anchor;
 		};
 		string[] replies;
-		auto service = new TaskMutationService(host);
+		auto service = makeTestTaskMutationService(host);
 		auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
 		auto request = WsMessage(type: "undo_task", tid: tid, anchor: "prompt", revert_conversation: rewind);
 		service.handleUndoTaskMsg((Data data) => ws.send(data), request);
@@ -2420,7 +2445,7 @@ unittest
 			throw new Exception("operation open failed");
 		return operation;
 	};
-	auto service = new TaskMutationService(host);
+	auto service = makeTestTaskMutationService(host);
 	void delegate(Data) reply = (Data data) { replies ~= cast(string) data.toGC(); };
 	WsMessage undo(string anchor, bool dryRun = false) => WsMessage(type: "undo_task",
 		tid: tid, anchor: anchor, dry_run: dryRun, revert_conversation: true,
@@ -2718,7 +2743,7 @@ unittest
 	int resumes;
 	host.generateSuggestions = (int) { ++resumes; };
 	host.broadcastTaskUpdate = (int) {};
-	service = new TaskMutationService(host);
+	service = makeTestTaskMutationService(host);
 
 	replies = null;
 	__traits(getMember, revertAgent.sessions[0], "startupOutstanding_") = true;
@@ -2769,6 +2794,7 @@ unittest
 	host.putTask = (int id, TaskData child) { forkChildren[id] = move(child); };
 	host.persistence = () => &forkDatabase;
 	host.validateForkDestination = (const TaskData* source) {};
+	host.taskCreationRefusal = (const TaskData*) => null;
 	host.agentForTask = (int) => revertAgent;
 	host.nativeSessionState = (int) => runner.writableSession(tid) is null
 		? NativeSessionState.dead : NativeSessionState.liveReady;
@@ -2784,7 +2810,77 @@ unittest
 	host.makeProcessQueueSF = &runner.makeProcessQueueSF;
 	host.broadcastTaskCreated = (TaskCreatedMessage) {};
 	host.broadcastFocusHint = (int, int) {};
-	service = new TaskMutationService(host);
+	service = makeTestTaskMutationService(host);
+
+	// Lose workspace eligibility while each source handoff is pending.
+	enum ForkHandoff { history, exit, privateRoute }
+	foreach (handoff; [ForkHandoff.history, ForkHandoff.exit, ForkHandoff.privateRoute])
+	{
+		loadHistory();
+		auto gatedHost = host;
+		bool eligible = true;
+		enum refusal = "Outside configured workspace";
+		gatedHost.taskCreationRefusal = (const TaskData*) => eligible ? null : refusal;
+		gatedHost.writableSession = (int) => null;
+		gatedHost.nativeSessionState = (int) => NativeSessionState.dead;
+		gatedHost.sessionForTask = (int) => handoff == ForkHandoff.exit ? session : null;
+
+		void delegate() completeHistory, completeExit;
+		if (handoff == ForkHandoff.history)
+			gatedHost.whenHistoryLoaded = (int, void delegate() ready, void delegate(string)) { completeHistory = ready; };
+		auto exitGate = new Promise!void;
+		gatedHost.waitForTaskExit = (int, void delegate() granted) {
+			completeExit = granted;
+			return exitGate;
+		};
+		int validations, opened, closed;
+		gatedHost.validateForkDestination = (const TaskData*) {
+			++validations;
+		};
+		StubCodexSession privateSource;
+		gatedHost.openCodexForkSourceOperation = (int, const ref HistoryAccess source) {
+			++opened;
+			privateSource = makeSession();
+			auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
+			operation.activate(() { ++closed; });
+			operation.attachOwner(new CodexForkSourceOwner(privateSource, source.sessionId));
+			return operation;
+		};
+
+		auto rows = forkDatabase.loadTasks();
+		auto forks = revertAgent.forkCalls;
+		replies = null;
+		auto gatedService = makeTestTaskMutationService(gatedHost);
+		gatedService.forkCodexTask(MutationReplySocket(reply), tid, "before:t2", access);
+		drainNextTicks();
+		assert(replies.length == 0);
+		eligible = false;
+		final switch (handoff)
+		{
+		case ForkHandoff.history:
+			assert(completeHistory !is null);
+			completeHistory();
+			break;
+		case ForkHandoff.exit:
+			assert(completeExit !is null);
+			completeExit();
+			exitGate.fulfill();
+			break;
+		case ForkHandoff.privateRoute:
+			assert(privateSource !is null);
+			break;
+		}
+		drainNextTicks();
+		assert(privateSource !is null && opened == 1 && replies.length == 0);
+		__traits(getMember, privateSource, "threadId") = access.sessionId;
+		privateSource.notifyRouteReady();
+		drainNextTicks();
+		assert(replies.length == 1, toJson(replies));
+		auto error = jsonParse!ErrorMessage(replies[0]);
+		assert(error.tid == tid && error.message == "Fork failed: " ~ refusal, replies[0]);
+		assert(validations == 1 && closed == 1);
+		assert(forkDatabase.loadTasks() == rows && revertAgent.forkCalls == forks);
+	}
 
 	foreach (withWake; [true, false])
 	{
@@ -2872,7 +2968,7 @@ unittest
 		(AgentSubmissionReceipt) { assert(false, "invalidated receipt succeeded"); },
 		(Exception e) { rejection = e; }).ignoreResult();
 
-	auto service = new TaskMutationService(TaskMutationServiceHost(
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: (int) => &task,
 		sessionForTask: (int) => session,
 		historyOperationsChanged: (int) {},
@@ -2972,7 +3068,7 @@ unittest
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: &getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
 	int stopRequests;
-	auto service = new TaskMutationService(TaskMutationServiceHost(
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: &getTask,
 		putTask: (int, TaskData data) { backup = move(data); },
 		persistence: () => &persistence,
@@ -3072,7 +3168,7 @@ unittest
 	auto agent = new ClaudeCodeAgent;
 	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path),
 		task.agentSessionId, path);
-	auto service = new TaskMutationService(TaskMutationServiceHost(
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: (int id) => id == tid ? &task : null,
 		historyOwner: (int) => HistoryOwner.unbound,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
@@ -3116,6 +3212,7 @@ unittest
 			false, 2, 2)]);
 	auto service = new TaskMutationService(TaskMutationServiceHost(
 		getTask: (int id) => id == tid ? &task : null,
+		taskCreationRefusal: (const TaskData*) => cast(string) null,
 		historyOwner: (int) => HistoryOwner.none,
 		nativeSessionState: (int) => NativeSessionState.dead,
 		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
@@ -3124,8 +3221,8 @@ unittest
 
 	auto socket = new MutationTestSocket;
 	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
-	service.handleForkTaskMsg(socket, WsMessage(type: "fork_task", tid: tid, anchor: "prompt"));
 	MutationReply reply = (Data data) { socket.replies ~= cast(string) data.toGC(); };
+	service.handleForkTaskMsg(reply, WsMessage(type: "fork_task", tid: tid, anchor: "prompt"));
 	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid, anchor: "prompt",
 		dry_run: true, revert_conversation: true));
 	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid, anchor: "prompt",
@@ -3177,7 +3274,7 @@ unittest
 	host.readHistorySnapshot = &pipeline.readHistorySnapshot;
 	host.nativeSessionState = (int) => NativeSessionState.dead;
 	host.sessionForTask = (int) => null;
-	auto service = new TaskMutationService(host);
+	auto service = makeTestTaskMutationService(host);
 	string[] replies;
 	service.handleUndoTaskMsg((Data data) { replies ~= cast(string) data.toGC(); },
 		WsMessage(type: "undo_task", tid: tid, anchor: "prompt", dry_run: true,
@@ -3321,7 +3418,7 @@ unittest
 			revertFiles ? "previous-checkpoint" : "undo");
 		ProcessLaunch launch;
 		launch.nativeHistoryProfile = profile;
-		(new TaskMutationService(host)).fallbackUndoKillAndTruncate(ws, tid, request, boundary,
+		(makeTestTaskMutationService(host)).fallbackUndoKillAndTruncate(ws, tid, request, boundary,
 			HistoryOperationMechanism.jsonl, access, launch);
 		drainNextTicks();
 		assert(replies.length == 1, toJson(replies));
@@ -3367,7 +3464,7 @@ unittest
 	auto getTask = (int id) => id in tasks;
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
-	auto service = new TaskMutationService(TaskMutationServiceHost(
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: getTask,
 		putTask: (int id, TaskData task) { tasks[id] = move(task); },
 		persistence: () => &persistence,
@@ -3441,7 +3538,7 @@ unittest
 		auto getTask = (int id) => id in tasks;
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			getTask: getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
-		auto service = new TaskMutationService(TaskMutationServiceHost(
+		auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 			getTask: getTask,
 			putTask: (int id, TaskData task) { tasks[id] = move(task); },
 			persistence: () => &persistence,
@@ -3534,7 +3631,7 @@ unittest
 		assert(readText(child.path) == forked);
 
 		auto destination = HistoryForkDestination("backup", buildPath(dir, "backup.jsonl"));
-		auto service = new TaskMutationService(TaskMutationServiceHost(
+		auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 			getTask: getTask,
 			putTask: (int id, TaskData data) { backup = move(data); },
 			persistence: () => &persistence,
@@ -3610,7 +3707,7 @@ unittest
 		auto getTask = (int id) => id in tasks;
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			getTask: getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
-		auto service = new TaskMutationService(TaskMutationServiceHost(
+		auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 			getTask: getTask,
 			putTask: (int id, TaskData task) { tasks[id] = move(task); },
 			persistence: () => &persistence,

@@ -169,6 +169,7 @@ function publishTaskList() {
           tid,
           driver: "claude",
           child_count: 0,
+          browse_only: false,
           alive: true,
           resumable: false,
           isProcessing: true,
@@ -278,6 +279,7 @@ describe("task event batches", () => {
           task: {
             tid,
             child_count: 0,
+            browse_only: false,
             alive: true,
             resumable: false,
             isProcessing: true,
@@ -611,6 +613,7 @@ describe("task event batches", () => {
         task: {
           tid: survivorTid,
           child_count: 0,
+          browse_only: false,
           alive: true,
           resumable: false,
           isProcessing: false,
@@ -867,6 +870,7 @@ describe("task event batches", () => {
           child_count: 0,
           alive: true,
           resumable: false,
+          browse_only: false,
           isProcessing: false,
           status: "active",
           draft: "server fallback",
@@ -884,6 +888,7 @@ describe("task event batches", () => {
           child_count: 0,
           alive: false,
           resumable: false,
+          browse_only: false,
           isProcessing: false,
           status: "pending",
           draft: "server fallback",
@@ -1083,10 +1088,12 @@ describe("task event batches", () => {
         task: {
           tid,
           child_count: 0,
+          browse_only: false,
           alive: false,
           isProcessing: false,
           resumable: true,
           status: "importable",
+          import_workspaces: ["local"],
         },
       });
     });
@@ -1167,10 +1174,12 @@ describe("task event batches", () => {
         task: {
           tid,
           child_count: 0,
+          browse_only: false,
           alive: false,
           isProcessing: false,
           resumable: true,
           status: "importable",
+          import_workspaces: ["local"],
         },
       });
     });

@@ -11,12 +11,18 @@ export type TaskHref = (
 
 // URL construction/decoding for the `/<workspace>/<project>/...` route family.
 
+import { workspaceRouteSegments } from "./generated/protocol";
+
+const { syntheticWorkspace, task, archive, importSessions } =
+  workspaceRouteSegments;
+
+// Keep project route encoding in sync with openRoutePath in source/cydo/cli/program.d.
 export function encodeProjectName(projectName: string): string {
-  return projectName.replace(/\//g, ":");
+  return projectName.split("/").map(encodeURIComponent).join(":");
 }
 
 export function decodeProjectSegment(segment: string): string {
-  return segment.replace(/:/g, "/");
+  return segment.split(":").map(decodePathSegment).join("/");
 }
 
 function decodePathSegment(segment: string): string {
@@ -35,38 +41,40 @@ export function parseRoute(path: string): {
 } {
   const segments = path.split("/").filter(Boolean);
   const [first, second, third, fourth] = segments;
-  if (first === "task" && second && segments.length === 2)
+  if (first === task && second && segments.length === 2)
     return { workspace: null, project: null, tid: decodePathSegment(second) };
-  if (first === "archive" && segments.length <= 2)
+  if (first === archive && segments.length <= 2)
     return {
       workspace: null,
       project: null,
       tid: second ? `archive:${decodePathSegment(second)}` : "archive",
     };
-  if (first === "import" && segments.length === 1)
+  if (first === importSessions && segments.length === 1)
     return { workspace: null, project: null, tid: "import" };
   const scoped =
     segments.length === 2 ||
-    (segments.length === 3 && (third === "archive" || third === "import")) ||
+    (segments.length === 3 &&
+      (third === archive || third === importSessions)) ||
     (segments.length === 4 &&
-      (third === "archive" || third === "task" || third === "session"));
+      (third === archive || third === task || third === "session"));
   if (!first || !second || !scoped)
     return { workspace: null, project: null, tid: null };
 
-  const workspace = decodePathSegment(first);
-  const project = decodeProjectSegment(decodePathSegment(second));
-  if (third === "archive")
+  const workspace =
+    first === syntheticWorkspace ? "" : decodePathSegment(first);
+  const project = decodeProjectSegment(second);
+  if (third === archive)
     return {
       workspace,
       project,
       tid: fourth ? `archive:${decodePathSegment(fourth)}` : "archive",
     };
-  if (third === "import") return { workspace, project, tid: "import" };
+  if (third === importSessions) return { workspace, project, tid: "import" };
   return {
     workspace,
     project,
     tid:
-      fourth && (third === "task" || third === "session")
+      fourth && (third === task || third === "session")
         ? decodePathSegment(fourth)
         : null,
   };
@@ -76,7 +84,7 @@ export function buildProjectHref(
   workspace: string,
   projectName: string,
 ): string {
-  return `/${workspace}/${encodeProjectName(projectName)}`;
+  return `/${encodeURIComponent(workspace) || syntheticWorkspace}/${encodeProjectName(projectName)}`;
 }
 
 export function buildScopedHref(
@@ -84,26 +92,42 @@ export function buildScopedHref(
   projectName: string | null,
   suffix: string,
 ): string {
-  if (workspace && projectName) {
+  if (workspace !== null && projectName) {
     return `${buildProjectHref(workspace, projectName)}${suffix}`;
   }
   return suffix;
 }
 
 export function taskPath(
-  workspace: string,
-  projectName: string,
+  workspace: string | null,
+  projectName: string | null,
   tid: number | string,
 ): string {
-  return `${buildProjectHref(workspace, projectName)}/task/${tid}`;
+  return buildScopedHref(workspace, projectName, `/${task}/${tid}`);
+}
+
+export function routeHref({
+  workspace,
+  project,
+  tid,
+}: ReturnType<typeof parseRoute>): string {
+  if (tid === null) return buildScopedHref(workspace, project, "") || "/";
+  if (tid === "archive")
+    return buildScopedHref(workspace, project, `/${archive}`);
+  if (tid === "import")
+    return buildScopedHref(workspace, project, `/${importSessions}`);
+  if (tid.startsWith("archive:"))
+    return buildScopedHref(
+      workspace,
+      project,
+      `/${archive}/${tid.slice("archive:".length)}`,
+    );
+  return taskPath(workspace, project, tid);
 }
 
 /**
  * The path a task URL should be rewritten to, or null when the URL is already
  * canonical or the task's project cannot be resolved.
- *
- * The comparison is against the round-trip of our own encoding, so it is a fixed
- * point of encode∘parse: a project name containing ':' cannot cause a redirect loop.
  */
 export function canonicalTaskRedirect(args: {
   tid: number;
@@ -114,8 +138,7 @@ export function canonicalTaskRedirect(args: {
 }): string | null {
   const { tid, taskWorkspace, taskProject, urlWorkspace, urlProject } = args;
   if (taskWorkspace === null || taskProject === null) return null;
-  const canonicalProject = decodeProjectSegment(encodeProjectName(taskProject));
-  if (urlWorkspace === taskWorkspace && urlProject === canonicalProject) {
+  if (urlWorkspace === taskWorkspace && urlProject === taskProject) {
     return null;
   }
   return taskPath(taskWorkspace, taskProject, tid);

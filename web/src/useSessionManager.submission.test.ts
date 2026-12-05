@@ -764,6 +764,7 @@ function activeSnapshot(tid: number): TaskSnapshotEntry {
   return {
     tid,
     child_count: 0,
+    browse_only: false,
     alive: true,
     resumable: false,
     isProcessing: true,
@@ -780,6 +781,7 @@ function persistedSnapshot(
   return {
     tid,
     child_count: 0,
+    browse_only: false,
     alive: false,
     resumable: false,
     isProcessing: false,
@@ -963,6 +965,7 @@ describe("submission acknowledgement routing", () => {
             resumable: true,
             isProcessing: false,
             status: "importable",
+            import_workspaces: ["source"],
             workspace: "",
           },
           {
@@ -1354,6 +1357,20 @@ describe("submission acknowledgement routing", () => {
       (entry: TaskSnapshotEntry): Record<string, unknown> => ({
         ...entry,
         resumable: "false",
+      }),
+    ],
+    [
+      "a missing browse_only flag",
+      (entry: TaskSnapshotEntry): Record<string, unknown> => {
+        const { browse_only: _browseOnly, ...withoutBrowseOnly } = entry;
+        return withoutBrowseOnly;
+      },
+    ],
+    [
+      "a non-boolean browse_only flag",
+      (entry: TaskSnapshotEntry): Record<string, unknown> => ({
+        ...entry,
+        browse_only: "false",
       }),
     ],
     [
@@ -2273,9 +2290,7 @@ describe("submission acknowledgement routing", () => {
       } satisfies ControlMessage);
     });
 
-    const cached = await renderManager();
-    expect(cached.routeProjectNotFound).toBeNull();
-    const unavailable = cached.draftView;
+    const unavailable = (await renderManager()).draftView;
     if (!unavailable || unavailable.kind !== "resolved") {
       throw new Error("Cached project editor did not remain resolved");
     }
@@ -2322,6 +2337,91 @@ describe("submission acknowledgement routing", () => {
       metadataReady: true,
       composerResetToken,
     });
+  });
+
+  it("suspends scheduled early creation until the workspace lists the project again", async () => {
+    await bootstrapProject();
+    const initial = (await renderManager()).draftView;
+    if (initial?.kind !== "resolved") {
+      throw new Error("Project root draft view did not resolve");
+    }
+    const connection = testState.connection!;
+    const text = "retain this draft through workspace reload";
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await act(() => {
+      initial.onTextChange(text);
+    });
+    expect(connection.createTask).not.toHaveBeenCalled();
+
+    await omitCurrentProject();
+    await act(() => {
+      vi.runOnlyPendingTimers();
+    });
+    expect(connection.createTask).not.toHaveBeenCalled();
+    const unavailable = await renderManager();
+    expect(unavailable).toMatchObject({
+      activeWorkspace: "source",
+      activeProject: "project",
+      routeProjectNotFound: null,
+      projectBrowseOnly: false,
+      draftView: {
+        kind: "resolved",
+        text,
+        disabled: false,
+        metadataReady: false,
+      },
+    });
+
+    await act(() => {
+      connection.onControlMessage?.(workspaceCatalog());
+    });
+    expect((await renderManager()).draftView).toMatchObject({
+      viewKey: initial.viewKey,
+      text,
+      entryPoint: "entry",
+      agent: "agent",
+      disabled: false,
+      metadataReady: true,
+      composerResetToken: initial.composerResetToken,
+    });
+    await act(() => {
+      vi.runOnlyPendingTimers();
+    });
+    expect(connection.createTask).toHaveBeenCalledExactlyOnceWith(
+      "source",
+      "/source-project",
+      "entry",
+      undefined,
+      undefined,
+      "submission-uuid",
+    );
+  });
+
+  it("does not retry a refused early create while the project is no longer listed", async () => {
+    const correlationId = await prepareCreatingDraft();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const before = (await renderManager()).draftView;
+    const connection = testState.connection!;
+    expect(before).toMatchObject({ kind: "resolved", lifecycle: "creating" });
+    expect(connection.createTask).toHaveBeenCalledTimes(1);
+
+    await omitCurrentProject();
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "cydo/submission_rejected",
+        correlation_id: correlationId,
+        kind: "validation",
+        reason:
+          "Tasks cannot be started for projects outside their configured workspace.",
+      });
+      vi.runOnlyPendingTimers();
+    });
+    expect((await renderManager()).draftView).toMatchObject({
+      kind: "resolved",
+      disabled: false,
+      metadataReady: false,
+    });
+    expect(connection.createTask).toHaveBeenCalledTimes(1);
   });
 
   it("applies the first catalog to a pending editor whose workspace temporarily omits its project", async () => {
@@ -2576,9 +2676,12 @@ describe("submission acknowledgement routing", () => {
     const current = await renderManager();
     expect(current.getByTid(95)?.projectPath).toBe("/source-project");
     expect(current.draftView).toMatchObject({
+      kind: "resolved",
       projectPath: "/different-project",
       remoteTid: null,
+      metadataReady: false,
     });
+    expect(current.routeProjectNotFound).toBeNull();
     expect(testState.navigate).not.toHaveBeenCalled();
   });
 
@@ -2622,7 +2725,11 @@ describe("submission acknowledgement routing", () => {
       ]);
       const current = await renderManager();
       expect(current.getByTid(95)).toBeUndefined();
-      expect(current.draftView).toMatchObject({ text: "", remoteTid: null });
+      expect(current.draftView).toMatchObject({
+        text: "",
+        remoteTid: null,
+        metadataReady: !omitted,
+      });
       expect(current.draftView?.viewKey).not.toBe(`composition:${correlation}`);
     },
   );
@@ -2771,8 +2878,12 @@ describe("submission acknowledgement routing", () => {
 
   it("routes an attached promotion while the workspace omits its project", async () => {
     await prepareCreatingDraft();
-    const attached = await omitCurrentProject();
+    const attached = (await renderManager()).draftView;
     expect(attached).toMatchObject({ viewKey: "composition:submission-uuid" });
+    expect(await omitCurrentProject()).toMatchObject({
+      viewKey: attached?.viewKey,
+      metadataReady: false,
+    });
 
     await act(() => {
       const connection = testState.connection!;
@@ -2807,9 +2918,12 @@ describe("submission acknowledgement routing", () => {
     "returns to blank New Task on %s while the workspace omits its project",
     async (action) => {
       await seedPreCatalogPersistedDraft(persistedSnapshot(95, "snapshot"));
+      const connection = testState.connection!;
+      await act(() => {
+        connection.onControlMessage?.(projectTaskTypes("entry", "global-type"));
+      });
       const attached = await omitCurrentProject();
       expect(attached).toMatchObject({ editorId: "task:95", text: "snapshot" });
-      const connection = testState.connection!;
       await act(() => {
         if (action === "clear") {
           (attached as DraftViewSnapshot).onTextChange("");
@@ -2827,10 +2941,53 @@ describe("submission acknowledgement routing", () => {
         true,
       );
       testState.route.tid = null;
-      expect((await renderManager()).draftView).toMatchObject({
+      showDraftComposer = true;
+      const { draftView } = await renderManager();
+      expect(draftView).toMatchObject({
+        kind: "resolved",
         text: "",
         remoteTid: null,
+        disabled: false,
+        metadataReady: false,
+        submitReady: false,
       });
+      const textarea = root.querySelector("textarea")!;
+      expect(textarea.value).toBe("");
+      expect(textarea.disabled).toBe(false);
+      expect(textarea.readOnly).toBe(false);
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const text = "type while the project is omitted";
+      await act(() => {
+        textarea.value = text;
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      const editing = (await renderManager()).draftView;
+      expect(editing).toMatchObject({
+        text,
+        remoteTid: null,
+        submitReady: false,
+      });
+      if (editing?.kind !== "resolved") {
+        throw new Error("Editing New Task draft view did not resolve");
+      }
+      await act(() => {
+        editing.onSubmit(text, []);
+        vi.runOnlyPendingTimers();
+      });
+      expect(connection.createTask).not.toHaveBeenCalled();
+      expect(connection.sendMessage).not.toHaveBeenCalled();
+
+      await act(() => {
+        connection.onControlMessage?.(workspaceCatalog());
+      });
+      expect((await renderManager()).draftView).toMatchObject({
+        text,
+        remoteTid: null,
+        metadataReady: true,
+        submitReady: true,
+      });
+      expect(root.querySelector("textarea")?.value).toBe(text);
     },
   );
 
@@ -2902,6 +3059,14 @@ describe("submission acknowledgement routing", () => {
     });
 
     testState.route.tid = null;
+    expect((await renderManager()).draftView).toMatchObject({
+      kind: "resolved",
+      text: "retain A while visiting unrelated routes",
+      metadataReady: false,
+    });
+    await act(() => {
+      connection.onControlMessage?.(workspaceCatalog());
+    });
     const restored = (await renderManager()).draftView;
     if (!restored || restored.kind !== "resolved") {
       throw new Error("Cached project root draft view did not restore");
@@ -2912,7 +3077,7 @@ describe("submission acknowledgement routing", () => {
       entryPoint: "entry",
       agent: "agent",
       disabled: false,
-      metadataReady: false,
+      metadataReady: true,
       composerResetToken,
     });
     expect(connection.createTask).not.toHaveBeenCalled();
@@ -7459,7 +7624,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "task_updated",
-        task: { ...task, status: "importable" },
+        task: { ...task, status: "importable", import_workspaces: ["source"] },
       });
       manager.requestTaskSettings(tid);
     });

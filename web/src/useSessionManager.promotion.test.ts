@@ -2,7 +2,7 @@ import type { Connection } from "./connection";
 import { h, render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ControlMessage } from "./protocol";
+import type { ControlMessage, TaskListEntry } from "./protocol";
 import type { TaskManager } from "./useSessionManager";
 
 const testState = vi.hoisted(() => {
@@ -157,26 +157,19 @@ describe("agent usage", () => {
 });
 
 describe("task promotion", () => {
-  it("uses the current workspace without optimistically promoting the task", async () => {
-    await renderManager();
-    const connection = testState.connection!;
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "tasks_list",
-        complete: true,
-        tasks: [
-          {
-            tid: 42,
-            child_count: 0,
-            alive: false,
-            resumable: true,
-            isProcessing: false,
-            status: "importable",
-          },
-        ],
-      } satisfies ControlMessage);
-    });
+  const offer = {
+    tid: 42,
+    child_count: 0,
+    browse_only: false,
+    alive: false,
+    resumable: true,
+    isProcessing: false,
+    status: "importable",
+    import_workspaces: ["destination"],
+  } satisfies TaskListEntry;
 
+  it("uses the current workspace without optimistically promoting the task", async () => {
+    const connection = await seedImportableTask();
     expect((await renderManager()).getByTid(42)?.status).toBe("importable");
 
     testState.route.workspace = "destination";
@@ -187,30 +180,69 @@ describe("task promotion", () => {
     expect(currentManager.getByTid(42)?.status).toBe("importable");
   });
 
-  async function seedUndoTask() {
+  it("does not request promotion from a synthetic project route", async () => {
+    testState.route.workspace = "-";
+    testState.route.project = ":outside:project";
+    const connection = await seedImportableTask();
+    const currentManager = await renderManager();
+    expect(currentManager.getByTid(42)).toMatchObject({
+      status: "importable",
+      browseOnly: false,
+    });
+
+    currentManager.promote(42);
+
+    expect(connection.promoteTask).not.toHaveBeenCalled();
+  });
+
+  it("does not request promotion from a named workspace outside the offer’s destinations", async () => {
+    const connection = await seedImportableTask();
+    const currentManager = await renderManager();
+
+    currentManager.promote(42);
+
+    expect(connection.promoteTask).not.toHaveBeenCalled();
+  });
+
+  it("uses the updated offer when the current workspace is removed", async () => {
+    testState.route.workspace = "destination";
+    const connection = await seedImportableTask();
+
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: { ...offer, import_workspaces: ["retained"] },
+      } satisfies ControlMessage);
+    });
+    const currentManager = await renderManager();
+
+    currentManager.promote(42);
+
+    expect(connection.promoteTask).not.toHaveBeenCalled();
+    testState.route.workspace = "retained";
+    (await renderManager()).promote(42);
+    expect(connection.promoteTask).toHaveBeenCalledExactlyOnceWith(
+      42,
+      "retained",
+    );
+  });
+
+  async function seedImportableTask() {
     await renderManager();
     const connection = testState.connection!;
     await act(() => {
       connection.onControlMessage?.({
         type: "tasks_list",
         complete: true,
-        tasks: [
-          {
-            tid: 42,
-            child_count: 0,
-            alive: false,
-            resumable: true,
-            isProcessing: false,
-            status: "importable",
-          },
-        ],
+        tasks: [offer],
       } satisfies ControlMessage);
     });
+
     return connection;
   }
 
   function latestUndoRequestId(
-    connection: Awaited<ReturnType<typeof seedUndoTask>>,
+    connection: Awaited<ReturnType<typeof seedImportableTask>>,
   ) {
     const requestId: unknown = connection.undoTask.mock.lastCall?.[6];
     expect(requestId).toEqual(expect.any(String));
@@ -218,7 +250,7 @@ describe("task promotion", () => {
   }
 
   it("echoes a native preview count when confirming undo", async () => {
-    const connection = await seedUndoTask();
+    const connection = await seedImportableTask();
     const currentManager = await renderManager();
 
     await act(() => {
@@ -295,7 +327,7 @@ describe("task promotion", () => {
   it.each([true, false])(
     "forwards revert_files=%s for history-entry undo",
     async (revertFiles) => {
-      const connection = await seedUndoTask();
+      const connection = await seedImportableTask();
       const currentManager = await renderManager();
 
       await act(() => {
@@ -341,7 +373,7 @@ describe("task promotion", () => {
   );
 
   it("clears a confirmed undo only for a matching undo error", async () => {
-    const connection = await seedUndoTask();
+    const connection = await seedImportableTask();
     await act(() => {
       manager!.undoPreview(42, "boundary-42");
     });
@@ -393,7 +425,7 @@ describe("task promotion", () => {
   it.each(["different request ID", "dismissed request"] as const)(
     "ignores a preview for a %s",
     async (scenario) => {
-      const connection = await seedUndoTask();
+      const connection = await seedImportableTask();
       const currentManager = await renderManager();
       await act(() => {
         currentManager.undoPreview(42, "boundary-42");
@@ -434,7 +466,7 @@ describe("task promotion", () => {
   );
 
   it("waits for the new preview after dismissing and reopening the same boundary", async () => {
-    const connection = await seedUndoTask();
+    const connection = await seedImportableTask();
     const currentManager = await renderManager();
 
     await act(() => {

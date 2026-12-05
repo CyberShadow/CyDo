@@ -425,6 +425,7 @@ it("returns the replay state even when a live message arrives before the next po
       resumable: true,
       isProcessing: false,
       child_count: 0,
+      browse_only: false,
     },
   });
   const replayed = client.reloadHistory(1);
@@ -661,6 +662,7 @@ it("does not request history when an observed root task reloads", () => {
         resumable: true,
         isProcessing: false,
         child_count: 0,
+        browse_only: false,
       },
     ],
     complete: true,
@@ -675,6 +677,7 @@ it("does not request history when an observed root task reloads", () => {
       resumable: true,
       isProcessing: false,
       child_count: 0,
+      browse_only: false,
     },
   });
   socket.receive({ type: "task_reload", tid: 1, reason: "exit" });
@@ -694,6 +697,7 @@ it("resets known inactive tasks without requesting history", () => {
       resumable: false,
       isProcessing: true,
       child_count: 0,
+      browse_only: false,
     },
   });
   socket.receive({ type: "task_reload", tid: 1, reason: "exit" });

@@ -13,11 +13,13 @@ export function UndoMenu({
   pending,
   buttonRef,
   onSelect,
+  conversationDisabledReason,
   onDismiss,
 }: {
   pending: Exclude<UndoPending, { kind: "applying" }>;
   buttonRef: RefObject<HTMLButtonElement>;
   onSelect: UndoSelection;
+  conversationDisabledReason?: string;
   onDismiss: () => void;
 }) {
   const overlayRef = useOverlay();
@@ -125,6 +127,8 @@ export function UndoMenu({
               type="button"
               role="menuitem"
               aria-label="Undo conversation"
+              disabled={conversationDisabledReason !== undefined}
+              title={conversationDisabledReason}
               class="btn undo-menu-item"
               onClick={() => {
                 onSelect(true, false);
@@ -143,6 +147,8 @@ export function UndoMenu({
                   type="button"
                   role="menuitem"
                   class="btn undo-menu-item"
+                  disabled={conversationDisabledReason !== undefined}
+                  title={conversationDisabledReason}
                   onClick={() => {
                     onSelect(true, true);
                   }}

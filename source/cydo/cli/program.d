@@ -162,6 +162,35 @@ unittest
 	assert(agent.driver == AgentDriver.claude);
 }
 
+// Keep project route encoding in sync with web/src/routing.ts.
+private string openRoutePath(string workspace, string projectName)
+{
+	import std.algorithm : map, splitter;
+	import std.array : join;
+	import std.uri : encodeComponent;
+
+	if (workspace.length == 0 && projectName.length == 0)
+		return "/";
+
+	import cydo.protocol : WorkspaceRouteSegment;
+	auto workspaceSegment = workspace.length == 0
+		? cast(string) WorkspaceRouteSegment.syntheticWorkspace : workspace.encodeComponent;
+	return "/" ~ workspaceSegment ~ "/" ~ projectName.splitter('/')
+		.map!(component => component.encodeComponent).join(":");
+}
+
+@("Open encodes workspace and project route components")
+unittest
+{
+	assert(openRoutePath(null, null) == "/");
+	assert(openRoutePath("w #", null) == "/w%20%23/");
+	assert(openRoutePath("w", "alpha:beta") == "/w/alpha%3Abeta");
+	assert(openRoutePath("w", "hash#mark") == "/w/hash%23mark");
+	assert(openRoutePath("w", "plain/child") == "/w/plain:child");
+	assert(openRoutePath("w:/#", "a?/100% ") == "/w%3A%2F%23/a%3F:100%25%20");
+	assert(openRoutePath(null, "/tmp/hash #") == "/-/:tmp:hash%20%23");
+}
+
 private import core.sys.posix.termios : ECHO, TCSANOW, termios;
 
 version (CRuntime_Musl)
@@ -615,7 +644,7 @@ static:
 		import std.file : getcwd;
 		import cydo.foundation.platform.path : canonicalProjectPath;
 		import std.process : browse, execute, spawnProcess;
-		import std.string : replace, strip;
+		import std.string : strip;
 		import cydo.web.control : requestLoginLink;
 
 		auto config = loadConfig(resolveConfigDir());
@@ -654,18 +683,8 @@ static:
 			break;
 		}
 
-		// Build path portion: /{workspace}/{encoded-project}
-		// Project names use : instead of / in URLs
-		string urlPath = "/";
-		if (workspace.length > 0)
-		{
-			urlPath = "/" ~ workspace ~ "/";
-			if (projectName.length > 0)
-				urlPath ~= projectName.replace("/", ":");
-		}
-
 		auto runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
-		auto url = requestLoginLink(urlPath, runtimeBase);
+		auto url = requestLoginLink(openRoutePath(workspace, projectName), runtimeBase);
 
 		// Try chromium --app mode first, fall back to browse()
 		auto chromiumResult = execute(["which", "chromium"]);

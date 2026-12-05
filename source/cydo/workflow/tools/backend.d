@@ -73,6 +73,8 @@ struct UserTaskSpec
 
 struct WorkflowToolsHost
 {
+	string delegate(string workspace, string projectPath) taskCreationRefusal;
+	string delegate(string projectPath) unresolvedProjectRefusal;
 	void delegate(const TaskData* task, const TaskTypeDef destination, const TaskOverrides overrides) validateContinuationLaunch;
 	void delegate(const TaskData* task, const TaskOverrides overrides, bool usesPromptTemplate) validateStoredTemplateOverrides;
 	TaskData* delegate(int tid) getTask;
@@ -141,6 +143,7 @@ struct WorkflowToolsHost
 
 	bool delegate(int tid) taskAlive;
 	/// Find or start the named singleton.
+	int delegate(int callerTid, string name) findExistingSingleton;
 	Promise!int delegate(int callerTid, string name) singletonForTask;
 	Promise!McpResult delegate(Promise!McpResult delegate() lookup) afterWorkspacesSettled;
 	string[] delegate(string projectPath) workspacesWithProject;
@@ -426,6 +429,9 @@ public:
 		if (parentTd is null)
 			return ValidatedTask(structuredTaskError("Calling task not found"));
 
+		if (auto refusal = host_.taskCreationRefusal(parentTd.workspace, parentTd.projectPath))
+			return ValidatedTask(structuredTaskError(refusal));
+
 		if (description.length == 0)
 			return ValidatedTask(structuredTaskError("Task description must not be empty"));
 
@@ -496,6 +502,7 @@ public:
 			return preparation.then((PreparedWorktree prepared) {
 				LaunchedTask delegate() launch = () {
 					requireTask(parentTid, "Parent task must exist before launching sub-task");
+					auto launchRefusal = host_.taskCreationRefusal(workspace, projectPath);
 					host_.registerReservedTask(childTid, workspace, projectPath, childAgent);
 					auto childTd = requireTask(childTid, "Registered child task must exist");
 					childTd.taskType = resolvedTaskType;
@@ -512,12 +519,14 @@ public:
 					host_.broadcastFocusHint(parentTid, childTid);
 					call.enrich(CydoItemEnrichedEvent(spawned_child: ItemEnrichmentSpawnedChild(specIndex, childTid)));
 
-					if (preparationError !is null || prepared.failure !is null)
+					auto failure = prepared.failure !is null ? prepared.failure.msg : preparationError;
+					if (failure is null)
+						host_.assignWorktree(childTid, prepared.ownerTid);
+					if (launchRefusal !is null || failure !is null)
 					{
-						failLaunch(childTid, childTd, prepared.failure !is null ? prepared.failure.msg : preparationError);
+						failLaunch(childTid, childTd, launchRefusal !is null ? launchRefusal : failure);
 						return LaunchedTask(childTid);
 					}
-					host_.assignWorktree(childTid, prepared.ownerTid);
 					if (prepared.headFailure !is null)
 					{
 						failLaunch(childTid, childTd, prepared.headFailure.msg);
@@ -560,6 +569,16 @@ public:
 				return launch;
 			});
 		});
+	}
+
+	McpResult subtaskBatchEligibility(string callerTid)
+	{
+		import std.conv : to;
+
+		auto parent = requireTask(callerTid.to!int, "Calling task must exist after acquiring the tree turn");
+		if (auto refusal = host_.taskCreationRefusal(parent.workspace, parent.projectPath))
+			return structuredTaskError(refusal);
+		return McpResult.init;
 	}
 
 	Promise!void acquireTreeTurn(string callerTid)
@@ -767,6 +786,9 @@ public:
 			return McpResult("Calling task not found", true);
 		if (td.turns.userOwned)
 			return McpResult(userSessionContinuationError, true);
+
+		if (auto refusal = host_.taskCreationRefusal(td.workspace, td.projectPath))
+			return McpResult(refusal, true);
 
 		auto typeDef = host_.taskTypesForProject(td.projectPath)
 			.byName(td.taskType);
@@ -1244,6 +1266,10 @@ public:
 			return resolve(McpResult("Task not found", true));
 
 		auto projectPath = callerTd.projectPath;
+		auto existing = host_.findExistingSingleton(callerTid, target);
+		if (existing == 0)
+			if (auto refusal = host_.taskCreationRefusal(callerTd.workspace, projectPath))
+				return resolve(McpResult(refusal, true));
 		auto offered = singletonsOfferedTo(host_.taskTypesForProject(projectPath),
 			host_.entryPointsForProject(projectPath), host_.singletonsForProject(projectPath),
 			callerTd.taskType);
@@ -1264,7 +1290,7 @@ public:
 			request = host_.readPromptFile("prompts/singleton_request.md", projectPath, vars);
 		catch (Exception e)
 			return resolve(McpResult(e.msg, true));
-		return host_.singletonForTask(callerTid, target).then(
+		return (existing ? resolve(existing) : host_.singletonForTask(callerTid, target)).then(
 			(int targetTid) {
 				if (cancellation.cancelled)
 					return resolve(McpResult(cancelled, true));
@@ -1289,11 +1315,12 @@ public:
 		auto caller = host_.getTask(callerTid);
 		if (caller is null)
 			return resolve(McpResult("Task not found", true));
-		if (trimEcmaScript(prompt).length == 0)
-			return resolve(McpResult("prompt must not be empty", true));
 
 		Promise!McpResult create(TaskData* task, string projectPath, string workspace)
 		{
+			if (trimEcmaScript(prompt).length == 0)
+				return resolve(McpResult("prompt must not be empty", true));
+
 			auto offered = creatableEntryPointsOf(host_.taskTypesForProject(task.projectPath),
 				host_.entryPointsForProject(task.projectPath), task.taskType);
 			auto available = offered.map!(entry => entry.edge.name);
@@ -1348,7 +1375,11 @@ public:
 		}
 
 		if (project.length == 0)
+		{
+			if (auto refusal = host_.taskCreationRefusal(caller.workspace, caller.projectPath))
+				return resolve(McpResult(refusal, true));
 			return create(caller, caller.projectPath, caller.workspace);
+		}
 
 		if (!project.isAbsolute)
 			return resolve(McpResult("project must be an absolute path: " ~ project, true));
@@ -1367,14 +1398,37 @@ public:
 			auto workspace = currentCaller.workspace;
 			auto names = host_.workspacesWithProject(projectPath);
 			if (names.length == 0)
+			{
+				if (auto refusal = host_.unresolvedProjectRefusal(projectPath))
+					return resolve(McpResult(refusal, true));
 				return resolve(McpResult(projectPath ~ " is not a known CyDo project. "
 					~ "Pass a project's main checkout path, or omit `project` for your current project", true));
-			if (!names.canFind(currentCaller.workspace))
+			}
+			if (names.canFind(workspace))
 			{
-				if (names.length != 1)
+				if (auto refusal = host_.taskCreationRefusal(workspace, projectPath))
+					return resolve(McpResult(refusal, true));
+			}
+			else
+			{
+				string firstRefusal;
+				string[] eligible;
+				foreach (candidate; names)
+				{
+					if (auto refusal = host_.taskCreationRefusal(candidate, projectPath))
+					{
+						if (firstRefusal is null)
+							firstRefusal = refusal;
+					}
+					else
+						eligible ~= candidate;
+				}
+				if (eligible.length == 0)
+					return resolve(McpResult(firstRefusal, true));
+				if (eligible.length > 1)
 					return resolve(McpResult(projectPath ~ " belongs to several workspaces ("
-						~ names.join(", ") ~ "), none of them yours", true));
-				workspace = names[0];
+						~ eligible.join(", ") ~ "), none of them yours", true));
+				workspace = eligible[0];
 			}
 			return create(currentCaller, projectPath, workspace);
 		});
@@ -2009,8 +2063,6 @@ public:
 		scope (failure) failPresentedChildQuestions(tid, sessionEnded);
 		auto td = requireTask(tid,
 			"Continuation spawn requires a live task");
-		auto typeDef = host_.taskTypesForProject(td.projectPath)
-			.byName(td.taskType);
 		auto contKey = td.pendingContinuation.key;
 		auto hPrompt = td.pendingContinuation.handoffPrompt;
 		// The session that made the SwitchMode call ended before the call's
@@ -2019,6 +2071,15 @@ public:
 		auto acceptedSwitchMode = modeSwitch
 			? td.pendingContinuation.resultText : null;
 		td.pendingContinuation = null;
+
+		if (!modeSwitch)
+			if (auto refusal = host_.taskCreationRefusal(td.workspace, td.projectPath))
+			{
+				failContinuation(tid, "Continuation failed", refusal);
+				return;
+			}
+		auto typeDef = host_.taskTypesForProject(td.projectPath)
+			.byName(td.taskType);
 
 		if (typeDef is null)
 		{
@@ -2826,6 +2887,12 @@ private:
 	{
 		auto td = requireTask(tid,
 			"Continuation execution requires a live task");
+		if (!contDef.keep_context)
+			if (auto refusal = host_.taskCreationRefusal(td.workspace, td.projectPath))
+			{
+				failContinuation(tid, "Continuation failed", refusal);
+				return;
+			}
 		auto types = host_.taskTypesForProject(td.projectPath);
 		auto newTypeDef = types.byName(contDef.task_type);
 		if (newTypeDef is null)
@@ -3642,6 +3709,12 @@ version (unittest) WorkflowToolsBackend makeTestWorkflowToolsBackend(WorkflowToo
 		host.prepareWorktreeForEdge = (int childTid, int parentTid, string workspace, string projectPath, WorktreeMode mode, bool captureHead) => resolve(PreparedWorktree.init);
 	if (host.assignWorktree is null)
 		host.assignWorktree = (int, int ownerTid) { assert(ownerTid == 0); };
+	if (host.taskCreationRefusal is null)
+		host.taskCreationRefusal = (string workspace, string projectPath) => null;
+	if (host.unresolvedProjectRefusal is null)
+		host.unresolvedProjectRefusal = (string projectPath) => null;
+	if (host.findExistingSingleton is null)
+		host.findExistingSingleton = (int callerTid, string name) => 0;
 	if (host.claimTurn is null)
 		host.claimTurn = (int tid, TurnPurpose purpose) => host.getTask(tid).turns.claim(purpose);
 	auto backend = new WorkflowToolsBackend(host);
@@ -3715,12 +3788,34 @@ unittest
 	assertRejected("project must be an absolute path: relative", "Review this", "review", "relative");
 	assertRejected("Project path must be an existing directory: " ~ missing,
 		"Review this", "review", missing);
-	assertRejected(project ~ " is not a known CyDo project. "
-		~ "Pass a project's main checkout path, or omit `project` for your current project",
-		"Review this", "review", project);
+	import cydo.workflow.workspace.task_path_resolver : TaskPathResolver;
+
+	auto local = f.tasks[1].projectPath;
+	import std.file : mkdir;
+	mkdir(local);
+	auto remoteScratch = TestDir("create-task-remote");
+	auto remote = canonicalProjectPath(remoteScratch.path);
+	auto roots = ["local": local, "remote": remote, "shared": remote];
+	enum outsideRoot = "Tasks cannot be started for projects outside their configured workspace. Add or update a workspace in config.yaml.";
+	backend.host_.taskCreationRefusal = (string workspace, string path) =>
+		TaskPathResolver.pathIsUnderRoot(path, roots[workspace]) ? null : outsideRoot;
+	backend.host_.unresolvedProjectRefusal = (string path) {
+		foreach (workspace; roots.byKey)
+			if (backend.host_.taskCreationRefusal(workspace, path) is null)
+				return cast(string) null;
+		return outsideRoot;
+	};
+	assertRejected(outsideRoot, "Review this", "review", project);
+	foreach (undiscovered; [canonicalProjectPath(local), remote])
+		assertRejected(undiscovered ~ " is not a known CyDo project. "
+			~ "Pass a project's main checkout path, or omit `project` for your current project",
+			"Review this", "review", undiscovered);
+
+	project = remote;
 	f.projectWorkspaces[project] = ["remote", "shared"];
 	assertRejected(project ~ " belongs to several workspaces (remote, shared), none of them yours",
 		"Review this", "review", project);
+	backend.host_.taskCreationRefusal = (string workspace, string path) => null;
 	f.projectWorkspaces[project] = ["remote"];
 	auto unavailable = "Entry point 'review' does not exist in project " ~ project;
 	assertRejected(unavailable, "Review this", "review", project);
@@ -3730,6 +3825,18 @@ unittest
 	f.entryPointsByProject[project][0].system = false;
 	assertRejected("Cannot start a task in workspace 'remote': tasks can be started only in your own workspace "
 		~ "('local'). Create it as a draft instead (omit `start`).", "Review this", "review", project, true);
+
+	backend.host_.taskCreationRefusal = (string workspace, string path) =>
+		path == project ? outsideRoot : null;
+	assertRejected(outsideRoot, "Review this", "review", project, true);
+
+	f.projectWorkspaces[project] = [""];
+	f.entryPointsByProject[project] = [];
+	assertRejected(outsideRoot, "Review this", "review", project, true);
+
+	backend.host_.taskCreationRefusal = (string workspace, string path) => outsideRoot;
+	assertRejected(outsideRoot, "Review this", "unavailable");
+	backend.host_.taskCreationRefusal = (string workspace, string path) => null;
 
 	f.taskTypes[0].creatable_entry_points = [
 		CreatableEntryPointDef("other", default_: true),
@@ -10049,12 +10156,14 @@ private final class GatedTaskWorktreeFixture
 
 	string checkout(int tid) { return worktreePathForTaskDir(taskDir(tid)); }
 
-	RecordingEnricher start(int parentTid, ToolCallCancellation cancellation = new ToolCallCancellation)
+	RecordingEnricher start(int parentTid, ToolCallCancellation cancellation = new ToolCallCancellation, int children = 1)
 	{
 		batch.tasks[parentTid].turns.observeTurn();
 		auto call = new RecordingEnricher;
 		auto tools = new CydoToolsImpl(backend, parentTid.to!string, call, cancellation);
-		async(() => tools.createTasks([TaskSpec("child task", "child", "initial prompt")]))
+		auto specs = new TaskSpec[children];
+		specs[] = TaskSpec("child task", "child", "initial prompt");
+		async(() => tools.createTasks(specs))
 			.then((McpResult result) { results[parentTid] = result; }).ignoreResult();
 		drainNextTicks();
 		return call;
@@ -10100,6 +10209,76 @@ unittest
 	}
 	f.assertSuccessfulResult(1);
 	f.assertSuccessfulResult(2);
+}
+
+@("Task refuses a queued batch before reserving a child when its workspace root is removed")
+unittest
+{
+	import std.json : parseJSON;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("bwt");
+	auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.require);
+	enum refusal = "Tasks cannot be started for projects outside their configured workspace. Add or update a workspace in config.yaml.";
+	bool rootRemoved;
+	f.backend.host_.taskCreationRefusal = (string workspace, string path) {
+		assert(workspace == f.batch.tasks[1].workspace && path == f.batch.projectPath);
+		return rootRemoved ? refusal : null;
+	};
+	auto rowCount = f.batch.persistence.loadTasks().length;
+
+	f.turns.acquire(1);
+	auto call = f.start(1);
+	assert(1 !in f.results && f.jobs == 0);
+
+	rootRemoved = true;
+	f.turns.release(1);
+	f.gate.fulfill();
+	socketManager.loop();
+
+	assert(1 in f.results);
+	auto result = f.results[1];
+	assert(result.isError && result.structuredContent, result.text);
+	auto body = parseJSON(result.structuredContent.json);
+	assert(body["status"].str == "error");
+	assert(body["error"].str == refusal && body["summary"].str == refusal);
+	assert(f.batch.persistence.loadTasks().length == rowCount);
+	assert(f.jobs == 0 && f.created.length == 0 && f.submitted.length == 0);
+	assert(call.events.length == 0);
+}
+
+@("Task records failed children when its workspace root is removed during preparation")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("bwt");
+	auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.require);
+	enum refusal = "Outside configured workspace";
+	bool rootRemoved;
+	f.backend.host_.taskCreationRefusal = (string workspace, string path) =>
+		rootRemoved ? refusal : null;
+	auto childTid = f.batch.nextTid;
+	auto taskDir = f.backend.host_.taskDir;
+	f.backend.host_.taskDir = (int tid, string workspace, string path) {
+		if (rootRemoved)
+			throw new Exception("Unknown workspace: " ~ workspace);
+		return taskDir(tid, workspace, path);
+	};
+	f.backend.host_.treeReadOnlyForProject = (string path) => ["child": true];
+	f.start(1, children: 2);
+	assert(f.jobs == 1 && childTid !in f.batch.tasks);
+
+	rootRemoved = true;
+	f.gate.fulfill();
+	socketManager.loop();
+
+	assert(f.created == [childTid, childTid + 1] && f.submitted.length == 0);
+	foreach (tid; f.created)
+	{
+		auto child = &f.batch.tasks[tid];
+		assert(child.status == TaskStatus.failed && child.error == refusal);
+	}
+	assert(f.batch.tasks[childTid].worktreeTid == 1);
 }
 
 // A require edge waits for archive restoration and reuses the restored checkout.
@@ -10941,4 +11120,111 @@ unittest
 		waitingEnrichment(CarrierWait([WaitingBatch(2, [2], 0)], null, 0)),
 		waitingEnrichment(CarrierWait([WaitingBatch(2, [3], 0)], null, 0)),
 	]);
+}
+
+
+
+@("Request refuses new singleton creation before target lookup and request rendering")
+unittest
+{
+	import cydo.domain.task_types.definition : SingletonAudience;
+
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
+	auto backend = f.makeBackend();
+	enum refusal = "Outside configured workspace";
+	backend.host_.taskCreationRefusal = (string workspace, string path) => refusal;
+	backend.host_.readPromptFile = (string path, string project, string[string] vars) {
+		throw new Exception("Broken request template");
+	};
+
+	foreach (target; ["unavailable", "integrator"])
+	{
+		auto result = awaitCreateTaskResult(backend.handleRequest("1", new RecordingEnricher,
+			target, "land this", new ToolCallCancellation));
+		assert(result.isError && result.text == refusal, result.text);
+	}
+	assert(f.singletonForTaskCalls == 0 && f.persistence.loadQuestions().length == 0);
+}
+
+@("Request reuses an existing singleton outside the configured workspace")
+unittest
+{
+	import cydo.domain.task_types.definition : SingletonAudience;
+
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
+	f.integratorTid = 2;
+	f.tasks[2].parentTid = 0;
+	f.tasks[2].turns.observeTurn();
+	auto backend = f.makeBackend();
+	backend.host_.taskCreationRefusal = (string workspace, string path) => "Outside configured workspace";
+	backend.host_.findExistingSingleton = (int, string) => 2;
+
+	McpResult answer;
+	auto call = new RecordingEnricher;
+	backend.handleRequest("1", call, "integrator", "land this", new ToolCallCancellation)
+		.then((McpResult result) { answer = result; }).ignoreResult();
+	drainNextTicks();
+	auto presented = awaitCreateTaskResult(backend.awaitEvent(2, new RecordingEnricher));
+	assert(!presented.isError, presented.text);
+	auto question = presented.text.jsonParse!QuestionResult;
+	assert(question.message == "land this");
+	assert(call.events == [
+		CydoItemEnrichedEvent(target_tid: 2),
+		waitingEnrichment(CarrierWait(null, [WaitingQuestion(question.qid, 2)], 0)),
+	]);
+	assert(f.singletonForTaskCalls == 0);
+	auto delivery = awaitCreateTaskResult(backend.handleAnswer("2", new RecordingEnricher,
+		question.qid, "landed"));
+	assert(!delivery.isError && !answer.isError && answer.text.jsonParse!AnswerResult.message == "landed");
+	backend.onToolCallDelivered("1", answer);
+}
+
+@("Handoff refuses an ineligible workspace before looking up its continuation")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	auto backend = f.makeBackend();
+	enum refusal = "Outside configured workspace";
+	backend.host_.taskCreationRefusal = (string workspace, string path) => refusal;
+
+	auto result = backend.handleHandoff("1", "missing", "successor prompt");
+	assert(result.isError && result.text == refusal, result.text);
+	assert(f.tasks[1].pendingContinuation is null);
+}
+
+@("An accepted Handoff rechecks workspace eligibility after exit")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	auto backend = f.makeBackend();
+	assert(!backend.handleHandoff("1", "continue", "successor prompt").isError);
+
+	enum refusal = "Outside configured workspace";
+	backend.host_.taskCreationRefusal = (string workspace, string path) => refusal;
+	f.taskTypes = [];
+	backend.spawnContinuation(1);
+
+	assert(f.diagnosticBodies == [refusal], toJson(f.diagnosticBodies));
+	assert(f.tasks[1].pendingContinuation is null && f.tasks.length == 2);
+}
+
+@("A successor refuses an ineligible workspace before resolving its destination")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.taskTypes[1].on_yield = ContinuationDef(task_type: "missing");
+	auto backend = f.makeBackend();
+	enum refusal = "Outside configured workspace";
+	backend.host_.taskCreationRefusal = (string workspace, string path) => refusal;
+
+	backend.spawnOnYieldContinuation(2);
+	assert(f.diagnosticBodies == [refusal], toJson(f.diagnosticBodies));
+	assert(f.tasks.length == 2 && f.wakeCalls == 0);
 }

@@ -656,3 +656,57 @@ test(
     }
   },
 );
+
+test("config reload disables launch on an open project route", async ({
+  page,
+  agentType,
+}, testInfo) => {
+  const { workDir, workerHome } = createWorkDir(
+    `open-project-reload-${testInfo.workerIndex}`,
+  );
+  const workspaceRoot = `${workDir}/workspace`;
+  const configPath = `${workerHome}/.config/cydo/config.yaml`;
+  initGitRepo(`${workspaceRoot}/repo`);
+  writeConfig(configPath, workspaceRoot, agentType);
+
+  try {
+    await withBackendProcess(
+      backendOptions(workDir, workerHome),
+      async () => {
+        await page.goto(BACKEND_URL);
+        const projectLink = page
+          .locator(".workspace-group")
+          .filter({ has: page.getByText("nested", { exact: true }) })
+          .locator(".project-card-title")
+          .first();
+        await projectLink.click();
+        const projectUrl = page.url();
+        const composer = page.locator(".input-textarea");
+        const newTaskLink = page.locator(".sidebar-new-task");
+        const taskType = page.locator(".task-type-picker .task-type-row").first();
+        await expect(taskType).toBeEnabled();
+        await expect(composer).toBeEditable();
+        await expect(newTaskLink).toBeVisible();
+
+        await rewriteConfigAndWaitForReload(configPath, workspaceRoot, agentType);
+        await expect(taskType).toBeDisabled();
+        await expect(newTaskLink).toBeVisible();
+        await expect(page).toHaveURL(projectUrl);
+        await expect(composer).toBeEditable();
+
+        writeConfig(configPath, workspaceRoot, agentType);
+        await expect(taskType).toBeEnabled();
+        await expect(composer).toBeEditable();
+        await expect(newTaskLink).toBeVisible();
+
+        await rewriteConfigAndWaitForReload(configPath, workspaceRoot, agentType);
+        await expect(taskType).toBeDisabled();
+        await page.keyboard.press("Control+Shift+O");
+        await expect(page).toHaveURL(projectUrl);
+      },
+      { baseURL: BACKEND_URL },
+    );
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

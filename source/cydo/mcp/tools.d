@@ -301,6 +301,7 @@ interface ToolsBackend
 	Promise!void acquireTreeTurn(string callerTid);
 	void releaseTreeTurn(string callerTid);
 	string worktreeCallerArchiveError(string callerTid);
+	McpResult subtaskBatchEligibility(string callerTid);
 	Promise!McpResult registerBatchAndAwait(string callerTid, ToolCallEnricher call,
 		LaunchedTask[] launchedTasks, ToolCallCancellation cancellation);
 	Promise!McpResult handleAsk(string callerTid, ToolCallEnricher call, string message, int targetTid,
@@ -374,16 +375,6 @@ class CydoToolsImpl : CydoTools
 		if (tasks.length == 0)
 			return McpResult("No tasks provided", true);
 
-		// Pre-flight: reject batches with multiple writers to avoid worktree conflicts.
-		int writerCount;
-		foreach (ref spec; tasks)
-			if (app.wouldBeWriter(callerTid, spec.task_type))
-				writerCount++;
-		if (writerCount > 1)
-			return McpResult(
-				"Cannot run multiple non-read-only tasks in parallel: they would share the same worktree. Run them sequentially, or use task types which work in their own worktrees.",
-				true);
-
 		// Phase 1: validate all specs without executing any.
 		auto validated = new ValidatedTask[tasks.length];
 		foreach (i, ref spec; tasks)
@@ -414,6 +405,16 @@ class CydoToolsImpl : CydoTools
 			)), true);
 		}
 
+		// Pre-flight: reject batches with multiple writers to avoid worktree conflicts.
+		int writerCount;
+		foreach (ref spec; tasks)
+			if (app.wouldBeWriter(callerTid, spec.task_type))
+				writerCount++;
+		if (writerCount > 1)
+			return McpResult(
+				"Cannot run multiple non-read-only tasks in parallel: they would share the same worktree. Run them sequentially, or use task types which work in their own worktrees.",
+				true);
+
 		// Prepare every child before starting any child or registering the batch.
 		Promise!McpResult batch;
 		{
@@ -421,6 +422,9 @@ class CydoToolsImpl : CydoTools
 			scope (exit) app.releaseTreeTurn(callerTid);
 			if (auto error = app.worktreeCallerArchiveError(callerTid))
 				return McpResult(error, true);
+			auto eligibility = app.subtaskBatchEligibility(callerTid);
+			if (eligibility.isError)
+				return eligibility;
 			auto launches = new TaskLaunch[tasks.length];
 			foreach (i, ref vt; validated)
 				launches[i] = vt.prepare().await();
@@ -481,6 +485,7 @@ class CydoToolsImpl : CydoTools
 	}
 }
 
+@("subtask eligibility errors take precedence over the writer preflight")
 unittest
 {
 	import ae.utils.json : jsonParse, toJson;
@@ -492,7 +497,7 @@ unittest
 		ValidatedTask handleCreateTask(string callerTid, ToolCallEnricher call, int specIndex,
 			string description, string taskType, string prompt)
 		{
-			auto message = "invalid " ~ taskType;
+			auto message = "outside configured workspace: " ~ taskType;
 			return ValidatedTask(McpResult.structured(toJson(TaskResult(
 				summary: message,
 				error: message,
@@ -502,7 +507,7 @@ unittest
 
 		bool wouldBeWriter(string callerTid, string taskType)
 		{
-			return false;
+			return true;
 		}
 
 		Promise!McpResult handleCreateWorktree(string callerTid)
@@ -539,6 +544,7 @@ unittest
 		Promise!void acquireTreeTurn(string callerTid) { assert(0, "unexpected call"); }
 		void releaseTreeTurn(string callerTid) { assert(0, "unexpected call"); }
 		string worktreeCallerArchiveError(string callerTid) { assert(0, "unexpected call"); }
+		McpResult subtaskBatchEligibility(string callerTid) { assert(0, "unexpected call"); }
 
 		Promise!McpResult registerBatchAndAwait(string callerTid, ToolCallEnricher call,
 			LaunchedTask[] launchedTasks, ToolCallCancellation cancellation)
@@ -587,12 +593,12 @@ unittest
 
 	auto payload = jsonParse!TaskResult(result.text);
 	auto expected = "Task 1 (alpha): " ~ toJson(TaskResult(
-		summary: "invalid alpha",
-		error: "invalid alpha",
+		summary: "outside configured workspace: alpha",
+		error: "outside configured workspace: alpha",
 		status: "error",
 	)) ~ "\nTask 2 (beta): " ~ toJson(TaskResult(
-		summary: "invalid beta",
-		error: "invalid beta",
+		summary: "outside configured workspace: beta",
+		error: "outside configured workspace: beta",
 		status: "error",
 	));
 	assert(payload.summary == expected);

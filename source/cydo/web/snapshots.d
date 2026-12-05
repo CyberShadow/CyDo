@@ -5,6 +5,7 @@ import std.exception : enforce;
 import std.file : exists, readText;
 import std.logger : warningf;
 import std.regex : matchFirst, regex;
+import std.typecons : Nullable;
 
 import ae.utils.json : toJson;
 import ae.utils.serialization.json : JsonOptions, encodeJson = toJson;
@@ -23,16 +24,20 @@ import cydo.protocol.typescript : protocolFingerprint;
 import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, ServerStatusMessage, ServerUi, ServerUsageUi;
 
 TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
-	bool canKill, string driver, string usageProfile, long draftImagesSeq, string killScope = null)
+	bool canKill, string driver, string usageProfile, bool nonOfferBrowseOnly, long draftImagesSeq,
+	string killScope = null, Nullable!(string[]) importWorkspaces = Nullable!(string[]).init,
+	string importUnavailableReason = null)
 {
+	assert(importWorkspaces.isNull == (td.status != "importable"));
+	const browseOnly = importWorkspaces.isNull ? nonOfferBrowseOnly : importWorkspaces.get.length == 0;
 	return TaskListEntry(td.tid, alive,
 		td.agentSessionId.length > 0 && !alive && td.status != "importable",
-		td.processing, td.ending, td.turns.endRequested, canKill, killScope, td.needsAttention, td.hasPendingQuestion, td.notificationBody,
+		browseOnly, td.processing, td.ending, td.turns.endRequested, canKill, killScope, td.needsAttention, td.hasPendingQuestion, td.notificationBody,
 		td.title, td.workspace, td.projectPath, td.parentTid, childCount, td.relationType,
 		td.creatorTid, cast(string) td.status,
 		td.taskType, td.entryPoint, td.agentName, driver, usageProfile,
 		td.archiving ? td.archivingTo : td.archived, td.archiving, td.draft, DraftImageList(td.draftImages, draftImagesSeq), td.error,
-		stdTimeToUnixMillis(td.createdAt), stdTimeToUnixMillis(td.lastActive), td.overrides);
+		stdTimeToUnixMillis(td.createdAt), stdTimeToUnixMillis(td.lastActive), td.overrides, importWorkspaces, importUnavailableReason);
 }
 
 string buildTasksList(TaskListEntry[] entries, bool complete)
@@ -411,7 +416,7 @@ unittest // A queued archive exposes its requested state in the task list.
 	task.archiving = true;
 	task.archivingTo = true;
 
-	auto entry = buildTaskEntry(task, 0, false, false, null, null, 0);
+	auto entry = buildTaskEntry(task, 0, false, false, null, null, false, 0);
 	assert(entry.archived && entry.archiving);
 }
 
@@ -442,7 +447,7 @@ unittest
 	}
 
 	auto exact = buildTasksList([entry(1, 0, false, false, "completed", 2)], true);
-	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"resumable":false,"isProcessing":false,"ending":false,"end_requested":false,"canKill":false,"killScope":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"usage_profile":null,"archived":false,"archiving":false,"draft":null,"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"last_active":0,"overrides":{}}]}`,
+	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"resumable":false,"browse_only":false,"isProcessing":false,"ending":false,"end_requested":false,"canKill":false,"killScope":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"usage_profile":null,"archived":false,"archiving":false,"draft":null,"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"last_active":0,"overrides":{}}]}`,
 		exact);
 	assert(!exact.canFind(`"stage"`), exact);
 	assert(buildTasksList([], false).canFind(`"complete":false`));

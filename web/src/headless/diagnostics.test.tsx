@@ -210,6 +210,7 @@ describe("unknownAgentData", () => {
       task: {
         tid: 2,
         child_count: 0,
+        browse_only: false,
         alive: true,
         resumable: true,
         isProcessing: true,

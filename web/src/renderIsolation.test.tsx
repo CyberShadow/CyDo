@@ -205,6 +205,7 @@ function taskEntry(
     child_count: 0,
     alive: true,
     resumable: false,
+    browse_only: false,
     isProcessing: false,
     status: "active",
     ...overrides,
@@ -1051,6 +1052,7 @@ it.each([
             child_count: 0,
             alive: false,
             resumable: false,
+            browse_only: false,
             isProcessing: false,
             status: isDestination ? "completed" : "importable",
           },
@@ -1322,7 +1324,11 @@ it("renders Sidebar once when a child completes and the completed subtasks fold"
         taskEntry(48, { parent_tid: 47, ...completed }),
         taskEntry(49, { parent_tid: 47, ...completed }),
         taskEntry(50, { archived: true, ...completed }),
-        taskEntry(51, { alive: false, status: "importable" }),
+        taskEntry(51, {
+          alive: false,
+          status: "importable",
+          import_workspaces: ["source"],
+        }),
       ],
     },
   );

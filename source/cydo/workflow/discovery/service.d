@@ -2,7 +2,7 @@ module cydo.workflow.discovery.service;
 
 version (unittest) import cydo.foundation.testing : TestDir;
 
-import std.algorithm : any, filter, map, startsWith;
+import std.algorithm : any, filter, map;
 import std.array : array;
 import std.conv : to;
 import std.exception : enforce;
@@ -30,6 +30,7 @@ import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, Resolve
 import cydo.runtime.launch.sandbox : buildCommandPrefix, cleanup, cydoBinaryPath,
 	resolveSandboxForDiscovery;
 import cydo.protocol : ProjectInfo, WorkspaceDiscoveryState, WorkspaceInfo;
+import cydo.workflow.workspace.task_path_resolver : TaskPathResolver;
 
 package(cydo):
 
@@ -538,7 +539,7 @@ private:
 			foreach (ref ws; config.workspaces)
 			{
 				auto wsRoot = bestEffortProjectPathIdentity(ws.root);
-				if (projectPath == wsRoot || projectPath.startsWith(wsRoot ~ "/"))
+				if (TaskPathResolver.pathIsUnderRoot(projectPath, wsRoot))
 				{
 					matched = true;
 					auto vp = ProjectInfo(discoveryProjectName(projectPath, wsRoot),
@@ -1928,4 +1929,25 @@ unittest // Managed history in an inherited profile must not be offered again.
 	auto key = NativeSessionKey(AgentDriver.claude, profileRoot, "managed-session");
 	auto known = service.knownNativeSessionKeys(tasks);
 	assert(known.length == 1 && DiscoveryService.sessionKey(key) in known);
+}
+
+@("An unscanned task project belongs to a workspace rooted at slash")
+unittest
+{
+	import cydo.runtime.config : WorkspaceConfig;
+
+	auto scratch = TestDir("ds");
+	auto project = canonicalProjectPath(scratch.path);
+	DiscoveryTaskSnapshot[int] tasks;
+	tasks[1] = DiscoveryTaskSnapshot(1, 0, "", "", "", "", project);
+	CydoConfig config;
+	config.workspaces = [WorkspaceConfig(name: "root", root: "/")];
+	auto service = new DiscoveryService(DiscoveryServiceHost.init);
+	service.workspacesInfo = [WorkspaceInfo("root")];
+
+	service.injectVirtualProjects(config, tasks);
+	assert(service.workspacesInfo.length == 1);
+	assert(service.workspacesInfo[0].name == "root");
+	auto projects = service.workspacesInfo[0].projects;
+	assert(projects.length == 1 && projects[0].path == project && projects[0].virtual_);
 }

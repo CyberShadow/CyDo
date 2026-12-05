@@ -16,6 +16,7 @@ describe("taskStateFromEntry draft merge", () => {
   const entry = (draft?: string) => ({
     tid: 11,
     child_count: 0,
+    browse_only: false,
     alive: false,
     resumable: false,
     isProcessing: false,
@@ -47,6 +48,7 @@ describe("taskStateFromEntry usage profile", () => {
   const entry = {
     tid: 11,
     child_count: 0,
+    browse_only: false,
     alive: false,
     resumable: false,
     isProcessing: false,
@@ -96,6 +98,7 @@ describe("task observation adapter", () => {
     ({
       tid: 11,
       child_count: 0,
+      browse_only: false,
       alive: false,
       resumable: false,
       isProcessing: false,
@@ -155,6 +158,7 @@ describe("task observation activity facts", () => {
         {
           tid: 11,
           child_count: 0,
+          browse_only: false,
           alive: true,
           resumable: false,
           isProcessing: false,
@@ -243,6 +247,7 @@ describe("taskStateFromEntry creator", () => {
     resumable: false,
     isProcessing: false,
     child_count: 0,
+    browse_only: false,
   };
 
   it("maps the creator on new snapshots and later updates", () => {

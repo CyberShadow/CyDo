@@ -197,6 +197,7 @@ unittest
 		int reloads, resumes;
 		string[] replies;
 		auto service = new TaskMutationService(TaskMutationServiceHost(
+			taskCreationRefusal: (const TaskData*) => cast(string) null,
 			getTask: &getTask,
 			putTask: (int, TaskData data) { backup = move(data); },
 			sessionForTask: &runner.sessionForTask,

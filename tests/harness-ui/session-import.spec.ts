@@ -501,21 +501,38 @@ test(
           ).toHaveText("Profile C");
 
           await page.goto(taskUrl);
-          await expect(importBtn).toBeVisible();
-          await importBtn.click();
+          await expect(importBtn).toBeDisabled();
 
-          const errorDialog = page.locator(".command-error-dialog");
-          await expect(errorDialog).toBeVisible();
-          await expect(errorDialog.locator(".command-error-message")).toHaveText(
+          const rejection = await page.evaluate(async () => {
+            const tid = Number(location.pathname.split("/").at(-1));
+            const ws = new WebSocket(new URL("/ws", location.href.replace(/^http/, "ws")));
+            ws.binaryType = "arraybuffer";
+            try {
+              return await new Promise<string>((resolve, reject) => {
+                ws.addEventListener("error", () => reject(new Error("Promotion test WebSocket failed")));
+                ws.addEventListener("close", () => reject(new Error("Promotion test WebSocket closed without a rejection")));
+                ws.addEventListener("open", () =>
+                  ws.send(JSON.stringify({ type: "promote_task", tid, workspace: "testws" })),
+                );
+                ws.addEventListener("message", (event) => {
+                  const payload =
+                    typeof event.data === "string"
+                      ? event.data
+                      : new TextDecoder().decode(event.data);
+                  const frame = JSON.parse(payload);
+                  if (frame.type === "error" && frame.tid === tid) resolve(frame.message);
+                });
+              });
+            } finally {
+              ws.close();
+            }
+          });
+          expect(rejection).toBe(
             `Cannot import session ${sessionId} into workspace 'testws': ` +
               `it resolves to ${profileC} but the scanned session belongs to ${profileB}`,
           );
-          await errorDialog.getByRole("button", { name: "Dismiss" }).click();
-          await expect(errorDialog).not.toBeVisible();
-
-          // The rejected promotion left the task importable, not silently
-          // promoted client-side.
-          await expect(importBtn).toBeVisible();
+          // The rejected promotion left the task importable.
+          await expect(importBtn).toBeDisabled();
           await expect(
             page.locator(".sidebar-item.sidebar-archive-node", {
               hasText: /Import/,

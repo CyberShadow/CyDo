@@ -152,6 +152,7 @@ type Props = {
   onViewFile?: (filePath: string) => void;
   onBackgroundToolCall?: (toolUseId: string) => void;
   /** Overrule an auto mode classifier denial; absent when not possible. */
+  retryDisabledReason?: string;
   onApproveRetry?: (toolName: string, input: unknown) => void;
   sessionId?: number | null;
   semanticSelectors?: boolean;
@@ -174,10 +175,12 @@ function ToolDenial({
   by,
   reason,
   onApprove,
+  disabledReason,
 }: {
   by: ItemDenier;
   reason?: string;
   onApprove?: () => void;
+  disabledReason?: string;
 }) {
   const [approved, setApproved] = useState(false);
   return (
@@ -189,7 +192,8 @@ function ToolDenial({
       {by === "classifier" && onApprove && (
         <button
           class="btn approve-retry-btn"
-          disabled={approved}
+          disabled={approved || disabledReason !== undefined}
+          title={disabledReason}
           onClick={() => {
             setApproved(true);
             onApprove();
@@ -211,6 +215,7 @@ export const AssistantMessage = memo(
     onViewFile,
     onBackgroundToolCall,
     onApproveRetry,
+    retryDisabledReason,
     sessionId,
     semanticSelectors = true,
     itemEnrichments,
@@ -370,6 +375,7 @@ export const AssistantMessage = memo(
                       <ToolDenial
                         by={block.denial.by}
                         reason={block.denial.reason}
+                        disabledReason={retryDisabledReason}
                         onApprove={
                           onApproveRetry &&
                           (() => {
@@ -417,6 +423,7 @@ export const AssistantMessage = memo(
                                   onViewFile={onViewFile}
                                   onBackgroundToolCall={onBackgroundToolCall}
                                   onApproveRetry={onApproveRetry}
+                                  retryDisabledReason={retryDisabledReason}
                                   sessionId={sessionId}
                                   semanticSelectors={false}
                                   itemEnrichments={itemEnrichments}
@@ -499,6 +506,7 @@ export const AssistantMessage = memo(
     prev.onViewFile === next.onViewFile &&
     prev.onBackgroundToolCall === next.onBackgroundToolCall &&
     prev.onApproveRetry === next.onApproveRetry &&
+    prev.retryDisabledReason === next.retryDisabledReason &&
     prev.sessionId === next.sessionId &&
     prev.semanticSelectors === next.semanticSelectors,
 );

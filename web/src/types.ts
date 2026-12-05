@@ -20,6 +20,7 @@ import type {
   ResultMessage,
   TaskOverrides,
   UndoCountUnit,
+  ImportUnavailableReason,
 } from "./protocol";
 import type { CarrierWait } from "./generated/protocol";
 import type { PatchHunk } from "./lib/patches";
@@ -384,6 +385,9 @@ export interface TaskState {
   totalCost?: number;
   alive: boolean;
   resumable: boolean;
+  browseOnly: boolean;
+  importWorkspaces?: readonly string[];
+  importUnavailableReason?: ImportUnavailableReason;
   msgIdCounter: number;
   title?: string;
   /** Whether the task's JSONL history has been loaded from the backend. */
@@ -523,6 +527,7 @@ export function makeTaskState(
     hasPendingQuestion,
     alive,
     resumable,
+    browseOnly: false,
     msgIdCounter: 0,
     historyWindowStart: 0,
     historyLength: 0,

@@ -46,6 +46,7 @@ const entry: TaskListEntry = {
   resumable: true,
   isProcessing: false,
   child_count: 2,
+  browse_only: false,
   title: "Investigate replay",
   workspace: "/workspace",
   project_path: "/workspace/project",
@@ -84,6 +85,25 @@ it("initializes task state from a snapshot entry", () => {
     canKill: false,
     serverDraft: entry.draft,
   });
+});
+
+it("maps browse-only status on the first snapshot and on later updates", () => {
+  const initial = taskStateFromEntry(
+    { ...entry, browse_only: true },
+    undefined,
+    undefined,
+  );
+  expect(initial.browseOnly).toBe(true);
+
+  const launchable = taskStateFromEntry(entry, initial, initial.uuid);
+  expect(launchable.browseOnly).toBe(false);
+
+  const restricted = taskStateFromEntry(
+    { ...entry, browse_only: true },
+    launchable,
+    launchable.uuid,
+  );
+  expect(restricted.browseOnly).toBe(true);
 });
 
 it("invalidates empty loaded history when a task becomes resumable and clears suggestions when processing starts", () => {

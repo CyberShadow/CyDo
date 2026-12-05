@@ -5,6 +5,7 @@ import { useTaskProjection, useTidProjection } from "./useTaskStore";
 import { paneIdentity, taskUsageProfile } from "./taskProjections";
 
 import { TaskStore } from "./taskStore";
+import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import type { Connection, ConnectionStatus } from "./connection";
 import {
   h,
@@ -21,7 +22,8 @@ import { actPoll, actStep, ownedRoots } from "./test-support/preactAct";
 import { waitFor } from "./test-support/waitFor";
 import type { ControlledImageStore } from "./controlledImageStore";
 import { resetTaskForReload } from "./historyReplayReset";
-import type { ControlMessage } from "./protocol";
+import { BROWSE_ONLY_REASON } from "./browseOnly";
+import type { ControlMessage, TaskListEntry } from "./protocol";
 import type {
   DraftView,
   DraftViewSnapshot,
@@ -34,6 +36,7 @@ import type { ScopeContext } from "./taskScope";
 
 const state = vi.hoisted(() => ({
   realNavigation: false,
+  realSidebar: false,
   dismissUndo: vi.fn(),
   serverError: null as TaskManager["serverError"],
   dismissServerError: vi.fn(),
@@ -55,6 +58,8 @@ const state = vi.hoisted(() => ({
   readInputDraft: () => "",
   setActiveTaskId: vi.fn(),
   navigateToProject: vi.fn(),
+  hasNewTaskRow: true,
+  navigateHome: vi.fn(),
   localNotices: {} as TaskManager["localNotices"],
   connected: true,
   signedOut: false,
@@ -101,8 +106,11 @@ const liveManager = vi.hoisted(() => ({
   enabled: false,
   manager: null as TaskManager | null,
   receive: null as ((message: ControlMessage) => void) | null,
+  receiveTaskMessage: null as Connection["onTaskMessage"],
   route: vi.fn(),
   undoTask: vi.fn(),
+  createTask: vi.fn<Connection["createTask"]>(),
+  promoteTask: vi.fn<Connection["promoteTask"]>(),
 }));
 
 vi.mock("./draftImages", async (importOriginal) => ({
@@ -113,6 +121,7 @@ vi.mock("./draftImages", async (importOriginal) => ({
 vi.mock("./connection", () => ({
   Connection: class {
     onControlMessage?: (message: ControlMessage) => void;
+    onTaskMessage: Connection["onTaskMessage"] = null;
     onStatusChange?: Connection["onStatusChange"];
 
     connect() {
@@ -120,12 +129,21 @@ vi.mock("./connection", () => ({
       liveManager.receive = (message) => {
         this.onControlMessage?.(message);
       };
+      liveManager.receiveTaskMessage = (...args) => {
+        this.onTaskMessage!(...args);
+      };
     }
 
     disconnect() {}
-    undoTask = liveManager.undoTask;
-    setTaskTitle() {}
     requestTaskTypes() {}
+    requestTaskSettings() {}
+    requestHistory() {
+      return true;
+    }
+    undoTask = liveManager.undoTask;
+    createTask = liveManager.createTask;
+    promoteTask = liveManager.promoteTask;
+    setTaskTitle() {}
   },
 }));
 
@@ -229,6 +247,9 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         draftComposer: state.draftView
           ? { subscribe: () => () => {}, getSnapshot: () => state.draftView }
           : null,
+        showNewTask: state.hasNewTaskRow,
+        hasNewTaskRow: () => state.hasNewTaskRow,
+        projectBrowseOnly: false,
         routeProjectNotFound: null,
         workspaces: state.workspaces,
         entryPoints: state.entryPoints,
@@ -250,8 +271,19 @@ vi.mock("./useSessionManager", async (importOriginal) => {
           available: false,
           reason: "not configured",
         }),
-        navigateHome: vi.fn(),
+        navigateHome: state.navigateHome,
         navigateToProject: state.navigateToProject,
+        navigateToNewTask: () => {
+          if (
+            state.hasNewTaskRow &&
+            state.activeWorkspace &&
+            state.activeProject
+          ) {
+            state.navigateToProject(state.activeWorkspace, state.activeProject);
+          } else {
+            state.navigateHome();
+          }
+        },
         getProjectHref: vi.fn(),
         getTaskHref: state.realNavigation
           ? (id: string) => "/task/" + id
@@ -315,7 +347,7 @@ vi.mock("./components/Sidebar", async (importOriginal) => {
         propNames: Object.keys(props),
         claudeUsage: profile ? agentUsage[profile] : undefined,
       });
-      return null;
+      return state.realSidebar ? h(actual.Sidebar, props) : null;
     },
   };
 });
@@ -397,8 +429,12 @@ beforeEach(() => {
   liveManager.enabled = false;
   liveManager.manager = null;
   liveManager.receive = null;
+  liveManager.receiveTaskMessage = null;
   liveManager.undoTask.mockClear();
+  liveManager.createTask.mockClear();
+  liveManager.promoteTask.mockClear();
   state.realNavigation = false;
+  state.realSidebar = false;
   state.dismissUndo.mockReset();
   state.serverError = null;
   state.dismissServerError.mockReset();
@@ -422,6 +458,8 @@ beforeEach(() => {
   state.attention = new Set();
   state.setActiveTaskId.mockClear();
   state.navigateToProject.mockClear();
+  state.navigateHome.mockClear();
+  state.hasNewTaskRow = true;
   state.sendPermissionPromptResponse.mockClear();
   state.getByTid.mockReset();
   state.getByTid.mockImplementation((tid: number) =>
@@ -784,6 +822,7 @@ describe("server command errors", () => {
             resumable: false,
             isProcessing: false,
             child_count: 0,
+            browse_only: false,
           },
         ],
       });
@@ -2220,8 +2259,934 @@ it("shows the CyDo logo, session-ended heading, and login link when signed out",
   );
 });
 
-describe("missing projects", () => {
+describe("project routes", () => {
   const roots = ownedRoots();
+
+  function mountRoute(path: string) {
+    liveManager.enabled = true;
+    state.realNavigation = true;
+    const initial = location.pathname;
+    onTestFinished(() => {
+      history.replaceState(null, "", initial);
+    });
+    history.replaceState(null, "", path);
+    const root = roots.create();
+    roots.render(h(App, {}), root);
+    return root;
+  }
+
+  const stoppedTask: TaskListEntry = {
+    tid: 7,
+    alive: false,
+    resumable: true,
+    isProcessing: false,
+    child_count: 0,
+    status: "completed",
+    browse_only: true,
+  };
+
+  it("updates the composer and Resume in place on an unscoped task route", async () => {
+    const root = mountRoute("/task/7");
+    const receive = liveManager.receive!;
+    await actStep(() => {
+      receive({ type: "workspaces_list", workspaces: [] });
+    });
+    await actStep(() => {
+      receive({
+        type: "server_status",
+        protocol_fingerprint: PROTOCOL_FINGERPRINT,
+        dev_mode: false,
+        build_id: "",
+        ui: {
+          history: { initial_events: 100 },
+          usage: { coloring: "pace", remaining: false },
+          sidebar: { order: "oldest_first", sort: "creation" },
+        },
+        heic_conversion: { available: false },
+        auth_enabled: false,
+      });
+    });
+    const composer = () => root.querySelector(".input-textarea");
+    const resume = () =>
+      root.querySelector<HTMLButtonElement>(".btn-banner-resume");
+
+    await actStep(() => {
+      receive({ type: "tasks_list", complete: true, tasks: [stoppedTask] });
+    });
+    await actPoll({
+      description: "browse-only task snapshot published",
+      ready: () =>
+        liveManager.manager?.getByTid(stoppedTask.tid)?.browseOnly === true,
+    });
+    await actStep(() => {
+      receive({
+        type: "task_history_start",
+        tid: stoppedTask.tid,
+        total: 1,
+        window_start: 0,
+        history_length: 1,
+        user_before_window: false,
+      });
+      liveManager.receiveTaskMessage!(
+        stoppedTask.tid,
+        {
+          type: "item/started",
+          item_type: "user_message",
+          item_id: "first-prompt",
+          content: [{ type: "text", text: "Review project" }],
+        },
+        1,
+      );
+      receive({ type: "task_history_end", tid: stoppedTask.tid });
+    });
+    await actPoll({
+      description: "stopped task history loaded",
+      ready: () =>
+        liveManager.manager?.getByTid(stoppedTask.tid)?.historyLoaded === true,
+    });
+    expect(root.querySelector(".resume-bar")?.textContent).toContain(
+      BROWSE_ONLY_REASON,
+    );
+    expect(composer()).toBeNull();
+    expect(resume()?.disabled).toBe(true);
+
+    await actStep(() => {
+      receive({
+        type: "task_updated",
+        task: { ...stoppedTask, browse_only: false },
+      });
+    });
+    await actPoll({
+      description: "launchable task snapshot published",
+      ready: () =>
+        liveManager.manager?.getByTid(stoppedTask.tid)?.browseOnly === false,
+    });
+    expect(composer()).not.toBeNull();
+    expect(resume()?.disabled).toBe(false);
+
+    await actStep(() => {
+      receive({ type: "task_updated", task: stoppedTask });
+    });
+    await actPoll({
+      description: "browse-only task snapshot published",
+      ready: () =>
+        liveManager.manager?.getByTid(stoppedTask.tid)?.browseOnly === true,
+    });
+    expect(root.querySelector(".resume-bar")?.textContent).toContain(
+      BROWSE_ONLY_REASON,
+    );
+    expect(composer()).toBeNull();
+    expect(resume()?.disabled).toBe(true);
+    expect(location.pathname).toBe("/task/7");
+  });
+
+  it("explains why an empty pending browse-only task cannot start", async () => {
+    const root = mountRoute("/task/7");
+    await actStep(() => {
+      liveManager.receive!({ type: "workspaces_list", workspaces: [] });
+    });
+    await actStep(() => {
+      liveManager.receive!({
+        type: "tasks_list",
+        complete: true,
+        tasks: [{ ...stoppedTask, status: "pending", resumable: false }],
+      });
+    });
+    await actPoll({
+      description: "pending task snapshot published",
+      ready: () =>
+        liveManager.manager?.getByTid(stoppedTask.tid)?.status === "pending",
+    });
+    const placeholder = root.querySelector(".session-empty-inner")?.textContent;
+    expect(placeholder).toContain(BROWSE_ONLY_REASON);
+    expect(placeholder).not.toContain("Loading task…");
+  });
+
+  describe("import previews", () => {
+    const projectPath = "/outside/project";
+    const project = {
+      name: projectPath,
+      path: projectPath,
+      virtual: false,
+      exists: true,
+    };
+    const workspaceDefaults = {
+      default_agent: "",
+      default_task_type: "",
+      discovery: "ready",
+    } as const;
+    const offer: TaskListEntry = {
+      ...stoppedTask,
+      status: "importable",
+      workspace: "",
+      project_path: projectPath,
+      import_workspaces: [],
+    };
+
+    function workspace(name: string, projectName: string) {
+      return {
+        ...workspaceDefaults,
+        name,
+        projects: [{ ...project, name: projectName }],
+      };
+    }
+
+    function mountImportRoute(path: string) {
+      const root = mountRoute(path);
+      const importBar = () => root.querySelector(".resume-bar");
+      const scrollTo = vi
+        .spyOn(window, "scrollTo")
+        .mockImplementation(() => {});
+      onTestFinished(() => {
+        scrollTo.mockRestore();
+      });
+      return {
+        root,
+        receive: liveManager.receive!,
+        importBar,
+        importButton: () =>
+          importBar()?.querySelector<HTMLButtonElement>("button"),
+      };
+    }
+
+    function importLinks(bar: Element | null) {
+      return Array.from(bar!.querySelectorAll("a[href]"), (link) =>
+        link.getAttribute("href"),
+      ).sort();
+    }
+
+    it.each([
+      [
+        "profile-mismatch-only",
+        "No configured workspace can import this session: the workspaces covering this project use a different agent history profile.",
+      ],
+      ["other", "No configured workspace can import this session."],
+    ] as const)(
+      "explains why a covered session cannot be imported for %s",
+      async (reason, explanation) => {
+        const { receive, importBar, importButton } = mountImportRoute(
+          "/covered/Project/task/7",
+        );
+
+        await actStep(() => {
+          receive({
+            type: "workspaces_list",
+            workspaces: [workspace("covered", "Project")],
+          });
+        });
+        await actStep(() => {
+          receive({
+            type: "tasks_list",
+            complete: true,
+            tasks: [
+              {
+                ...offer,
+                import_unavailable_reason: reason,
+              },
+            ],
+          });
+        });
+        await actPoll({
+          description: "import preview rendered",
+          ready: () => importButton()?.textContent === "Import Session",
+        });
+        expect(importButton()?.disabled).toBe(true);
+        expect(importBar()?.querySelector("span")?.textContent).toBe(
+          explanation,
+        );
+        expect(importBar()?.textContent).not.toContain(BROWSE_ONLY_REASON);
+        expect(importLinks(importBar())).toEqual([]);
+      },
+    );
+
+    it.each([
+      {
+        scenario: "a workspace is added after opening the preview",
+        otherWorkspaces: [],
+        destinations: ["covered"],
+        expectedLinks: ["/covered/Project/task/7"],
+      },
+      {
+        scenario: "the first workspace listing the project is incompatible",
+        otherWorkspaces: [
+          workspace("incompatible", "Project"),
+          workspace("another workspace", "another/project"),
+        ],
+        destinations: ["covered", "another workspace"],
+        expectedLinks: [
+          "/another%20workspace/another:project/task/7",
+          "/covered/Project/task/7",
+        ],
+      },
+    ])(
+      "offers valid import destinations when $scenario",
+      async ({ otherWorkspaces, destinations, expectedLinks }) => {
+        const syntheticPath = "/-/:outside:project/task/7";
+        const namedPath = "/covered/Project/task/7";
+        const { receive, importBar, importButton } =
+          mountImportRoute(syntheticPath);
+
+        await actStep(() => {
+          receive({
+            type: "workspaces_list",
+            workspaces: [workspace("", projectPath)],
+          });
+        });
+        await actStep(() => {
+          receive({
+            type: "tasks_list",
+            complete: true,
+            tasks: [{ ...offer, import_unavailable_reason: "uncovered" }],
+          });
+        });
+        await actPoll({
+          description: "import preview rendered",
+          ready: () => importButton()?.textContent === "Import Session",
+        });
+        expect(importButton()?.disabled).toBe(true);
+        expect(importBar()?.querySelector("span")?.textContent).toBe(
+          BROWSE_ONLY_REASON,
+        );
+        expect(importBar()?.querySelector("a")).toBeNull();
+
+        await actStep(() => {
+          receive({
+            type: "workspaces_list",
+            workspaces: [
+              ...otherWorkspaces,
+              workspace("covered", "Project"),
+              { ...workspaceDefaults, name: "", projects: [] },
+            ],
+          });
+        });
+        await actStep(() => {
+          receive({
+            type: "task_updated",
+            task: {
+              ...offer,
+              browse_only: false,
+              import_workspaces: destinations,
+            },
+          });
+        });
+        await actPoll({
+          description: "the workspace and updated import offer are published",
+          ready: () =>
+            liveManager.manager?.workspaces.some(
+              (ws) => ws.name === "covered",
+            ) === true &&
+            liveManager.manager.getByTid(offer.tid)?.browseOnly === false,
+        });
+        expect(location.pathname).toBe(syntheticPath);
+        expect(importButton()?.disabled).toBe(true);
+        const link = importBar()?.querySelector<HTMLAnchorElement>(
+          `a[href="${namedPath}"]`,
+        );
+        expect(link).not.toBeNull();
+        expect(importLinks(importBar())).toEqual(expectedLinks);
+        expect(liveManager.promoteTask).not.toHaveBeenCalled();
+
+        await actStep(() => {
+          link!.click();
+        });
+        expect(location.pathname).toBe(namedPath);
+        expect(importButton()?.textContent).toBe("Import Session");
+        expect(importButton()?.disabled).toBe(false);
+        await actStep(() => {
+          importButton()!.click();
+        });
+        expect(liveManager.promoteTask).toHaveBeenCalledExactlyOnceWith(
+          offer.tid,
+          "covered",
+        );
+      },
+    );
+
+    it("keeps the import preview open with Import disabled after a missing-history refusal", async () => {
+      const path = "/covered/Project/task/7";
+      const { root, receive, importButton } = mountImportRoute(path);
+      const importableOffer = {
+        ...offer,
+        browse_only: false,
+        import_workspaces: ["covered"],
+      };
+
+      await actStep(() => {
+        receive({
+          type: "workspaces_list",
+          workspaces: [workspace("covered", "Project")],
+        });
+      });
+      await actStep(() => {
+        receive({
+          type: "tasks_list",
+          complete: true,
+          tasks: [importableOffer],
+        });
+      });
+      await actPoll({
+        description: "import is enabled in the covered workspace",
+        ready: () => importButton()?.disabled === false,
+      });
+      await actStep(() => {
+        importButton()!.click();
+      });
+      expect(liveManager.promoteTask).toHaveBeenCalledExactlyOnceWith(
+        offer.tid,
+        "covered",
+      );
+
+      const message = "The imported session history is no longer available";
+      await actStep(() => {
+        receive({ type: "error", message, tid: offer.tid });
+      });
+      await actStep(() => {
+        receive({
+          type: "task_updated",
+          task: {
+            ...importableOffer,
+            import_workspaces: [],
+            browse_only: true,
+            import_unavailable_reason: "other",
+          },
+        });
+      });
+      const dialog = () => root.querySelector(".command-error-dialog");
+      await actPoll({
+        description: "the refusal dialog is shown",
+        ready: () => dialog() !== null,
+      });
+      expect(dialog()?.textContent).toContain(message);
+      expect(location.pathname).toBe(path);
+      expect(importButton()?.textContent).toBe("Import Session");
+      expect(importButton()?.disabled).toBe(true);
+
+      await actStep(() => {
+        dialog()!.querySelector<HTMLButtonElement>("button")!.click();
+      });
+      expect(dialog()).toBeNull();
+      expect(location.pathname).toBe(path);
+      expect(importButton()?.disabled).toBe(true);
+      await actStep(() => {
+        importButton()!.click();
+      });
+      expect(liveManager.promoteTask).toHaveBeenCalledTimes(1);
+    });
+
+    it("disables import on a removed workspace route and links to the remaining destination", async () => {
+      const removedPath = "/removed/Project/task/7";
+      const retainedPath = "/retained/Retained/task/7";
+      const { receive, importBar, importButton } =
+        mountImportRoute(removedPath);
+      const removed = workspace("removed", "Project");
+      const retained = workspace("retained", "Retained");
+      const importableOffer = { ...offer, browse_only: false };
+
+      await actStep(() => {
+        receive({ type: "workspaces_list", workspaces: [removed, retained] });
+      });
+      await actStep(() => {
+        receive({
+          type: "tasks_list",
+          complete: true,
+          tasks: [
+            { ...importableOffer, import_workspaces: ["removed", "retained"] },
+          ],
+        });
+      });
+      await actPoll({
+        description: "import is enabled in the original workspace",
+        ready: () => importButton()?.disabled === false,
+      });
+
+      await actStep(() => {
+        receive({ type: "workspaces_list", workspaces: [retained] });
+      });
+      await actStep(() => {
+        receive({
+          type: "task_updated",
+          task: { ...importableOffer, import_workspaces: ["retained"] },
+        });
+      });
+      await actPoll({
+        description: "the offer no longer lists the removed workspace",
+        ready: () =>
+          liveManager.manager
+            ?.getByTid(offer.tid)
+            ?.importWorkspaces?.includes("removed") === false,
+      });
+      expect(location.pathname).toBe(removedPath);
+      expect(importButton()?.textContent).toBe("Import Session");
+      expect(importButton()?.disabled).toBe(true);
+      expect(importLinks(importBar())).toEqual([retainedPath]);
+      expect(liveManager.promoteTask).not.toHaveBeenCalled();
+
+      await actStep(() => {
+        importBar()!.querySelector<HTMLAnchorElement>("a[href]")!.click();
+      });
+      expect(location.pathname).toBe(retainedPath);
+      expect(importButton()?.disabled).toBe(false);
+      await actStep(() => {
+        importButton()!.click();
+      });
+      expect(liveManager.promoteTask).toHaveBeenCalledExactlyOnceWith(
+        offer.tid,
+        "retained",
+      );
+    });
+  });
+
+  it.each([
+    { workspace: "", project: "/outside/project", path: "/-/:outside:project" },
+    { workspace: "work", project: "project", path: "/work/project" },
+  ])("controls New Task on $path", async ({ workspace, project, path }) => {
+    state.realSidebar = true;
+    const root = mountRoute(path);
+    await actStep(() => {
+      liveManager.receive!({
+        type: "workspaces_list",
+        workspaces: [
+          {
+            name: workspace,
+            default_agent: "",
+            default_task_type: "",
+            discovery: "ready",
+            projects: [
+              {
+                name: project,
+                path: "/outside/project",
+                virtual: false,
+                exists: true,
+              },
+            ],
+          },
+        ],
+      });
+    });
+    await actPoll({
+      description: "workspace list received",
+      ready: () => liveManager.manager?.workspaces.length === 1,
+    });
+    expect(root.querySelector(".sidebar-list")).not.toBeNull();
+    const row = root.querySelector(".sidebar-new-task");
+    if (workspace) {
+      expect(row?.textContent).toBe("New Task");
+    } else {
+      expect(row).toBeNull();
+      const scrollTo = vi
+        .spyOn(window, "scrollTo")
+        .mockImplementation(() => {});
+      onTestFinished(() => {
+        scrollTo.mockRestore();
+      });
+      await actStep(() =>
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            bubbles: true,
+            ctrlKey: true,
+            shiftKey: true,
+            key: "O",
+          }),
+        ),
+      );
+      expect(location.pathname).toBe("/");
+    }
+  });
+
+  it.each(["cold", "scanning", "unknown"] as const)(
+    "offers New Task on a named project route while %s",
+    async (status) => {
+      const projectRoute = "/work/project";
+      state.realSidebar = true;
+      const root = mountRoute(projectRoute + "/task/7");
+      if (status !== "cold") {
+        await actStep(() => {
+          liveManager.receive!({
+            type: "workspaces_list",
+            workspaces: [
+              {
+                name: "work",
+                default_agent: "",
+                default_task_type: "",
+                projects: [],
+                discovery: status === "scanning" ? "pending" : "ready",
+              },
+            ],
+          });
+        });
+        await actPoll({
+          description: "workspace list received",
+          ready: () => liveManager.manager?.workspaces.length === 1,
+        });
+      }
+      const row = root.querySelector(".sidebar-new-task");
+      expect(row?.textContent).toBe("New Task");
+      expect(row?.getAttribute("href")).toBe(projectRoute);
+
+      const scrollTo = vi
+        .spyOn(window, "scrollTo")
+        .mockImplementation(() => {});
+      onTestFinished(() => {
+        scrollTo.mockRestore();
+      });
+      await actStep(() =>
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "O",
+            ctrlKey: true,
+            shiftKey: true,
+          }),
+        ),
+      );
+      expect(location.pathname).toBe(projectRoute);
+    },
+  );
+
+  it("updates project launch controls when the workspace list changes", async () => {
+    state.realSidebar = true;
+    const root = mountRoute("/work/project");
+    const receive = liveManager.receive!;
+    const project = {
+      name: "project",
+      path: "/work-project",
+      virtual: false,
+      exists: true,
+    };
+    const composer = () =>
+      root.querySelector<HTMLTextAreaElement>(".input-textarea");
+    const newTask = () => root.querySelector(".sidebar-new-task");
+    const text = "keep this draft during workspace reload";
+
+    async function publishProjects(projects: (typeof project)[]) {
+      await actStep(() => {
+        receive({
+          type: "workspaces_list",
+          workspaces: [
+            {
+              name: "work",
+              projects,
+              default_agent: "",
+              default_task_type: "",
+              discovery: "ready",
+            },
+          ],
+        });
+      });
+      await actPoll({
+        description: "project membership updated",
+        ready: () =>
+          liveManager.manager?.workspaces[0]?.projects.length ===
+          projects.length,
+      });
+    }
+
+    await publishProjects([project]);
+    expect(composer()?.disabled).toBe(false);
+    expect(newTask()?.textContent).toBe("New Task");
+    await actStep(() => {
+      const input = composer()!;
+      input.value = text;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await publishProjects([]);
+    expect(location.pathname).toBe("/work/project");
+    expect(composer()?.value).toBe(text);
+    expect(composer()?.disabled).toBe(false);
+    expect(newTask()?.textContent).toBe("New Task");
+    expect(root.textContent).not.toContain(BROWSE_ONLY_REASON);
+    const send = root.querySelector<HTMLButtonElement>(".btn-send")!;
+    expect(send.disabled).toBe(true);
+    await actStep(() => {
+      send.click();
+    });
+
+    const scrollTo = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    onTestFinished(() => {
+      scrollTo.mockRestore();
+    });
+    const pressFromTask = async (event: KeyboardEvent) => {
+      await actStep(() => {
+        history.replaceState(null, "", "/work/project/task/7");
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      });
+      expect(location.pathname).toBe("/work/project/task/7");
+      await actStep(() => document.dispatchEvent(event));
+      expect(location.pathname).toBe("/work/project");
+    };
+
+    await pressFromTask(
+      new KeyboardEvent("keydown", {
+        bubbles: true,
+        ctrlKey: true,
+        shiftKey: true,
+        key: "O",
+      }),
+    );
+
+    Object.defineProperty(newTask()!, "scrollIntoView", { value: vi.fn() });
+    for (const key of ["ArrowDown", "ArrowUp"]) {
+      await pressFromTask(new KeyboardEvent("keydown", { key, altKey: true }));
+    }
+    expect(liveManager.createTask).not.toHaveBeenCalled();
+
+    await publishProjects([project]);
+    expect(composer()?.value).toBe(text);
+    expect(composer()?.disabled).toBe(false);
+    expect(newTask()?.textContent).toBe("New Task");
+  });
+
+  it("reads the current URL when Ctrl+Shift+O runs", async () => {
+    const root = mountRoute("/work/project");
+    await actStep(() => {
+      liveManager.receive!({
+        type: "workspaces_list",
+        workspaces: [
+          {
+            name: "work",
+            default_agent: "",
+            default_task_type: "",
+            discovery: "ready",
+            projects: [
+              {
+                name: "project",
+                path: "/work-project",
+                virtual: false,
+                exists: true,
+              },
+            ],
+          },
+        ],
+      });
+    });
+    await actPoll({
+      description: "launchable project rendered",
+      ready: () => root.querySelector(".input-textarea") !== null,
+    });
+
+    const scrollTo = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    onTestFinished(() => {
+      scrollTo.mockRestore();
+    });
+    await actStep(() => {
+      history.replaceState(null, "", "/work/unlisted/task/7");
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          bubbles: true,
+          ctrlKey: true,
+          shiftKey: true,
+          key: "O",
+        }),
+      );
+    });
+    expect(location.pathname).toBe("/work/unlisted");
+  });
+
+  it("uses the current route for Alt+Up/Down before the sidebar rerenders", async () => {
+    state.realSidebar = true;
+    const root = mountRoute("/work/project");
+    await actStep(() => {
+      liveManager.receive!({
+        type: "workspaces_list",
+        workspaces: [
+          {
+            name: "work",
+            default_agent: "",
+            default_task_type: "",
+            discovery: "ready",
+            projects: [
+              {
+                name: "project",
+                path: "/work-project",
+                virtual: false,
+                exists: true,
+              },
+            ],
+          },
+        ],
+      });
+    });
+    await actPoll({
+      description: "New Task rendered",
+      ready: () => root.querySelector(".sidebar-new-task") !== null,
+    });
+    Object.defineProperty(
+      root.querySelector(".sidebar-new-task")!,
+      "scrollIntoView",
+      {
+        value: vi.fn(),
+      },
+    );
+
+    const scrollTo = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    onTestFinished(() => {
+      scrollTo.mockRestore();
+    });
+    await actStep(() => {
+      for (const key of ["ArrowDown", "ArrowUp"]) {
+        expect(root.querySelector(".sidebar-new-task")).not.toBeNull();
+        history.replaceState(null, "", "/-/:outside:project/task/7");
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", { key, altKey: true }),
+        );
+        expect(location.pathname).toBe("/-/:outside:project/task/7");
+        history.replaceState(null, "", "/work/unlisted/task/7");
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", { key, altKey: true }),
+        );
+        expect(location.pathname).toBe("/work/unlisted");
+      }
+    });
+  });
+
+  it("shows a project outside configured workspaces as browse-only and keeps search scoped", async () => {
+    liveManager.enabled = true;
+    state.realNavigation = true;
+    const initial = location.pathname;
+    onTestFinished(() => {
+      history.replaceState(null, "", initial);
+    });
+    const project = "/outside/Project #?:%2F%20 ";
+    const sibling = "/elsewhere/sibling";
+    history.replaceState(
+      null,
+      "",
+      "/-/:outside:Project%20%23%3F%3A%252F%2520%20",
+    );
+
+    const root = roots.create();
+    roots.render(h(App, {}), root);
+    await actStep(() => {
+      liveManager.receive!({
+        type: "workspaces_list",
+        workspaces: [
+          {
+            name: "",
+            default_agent: "",
+            default_task_type: "",
+            discovery: "ready",
+            projects: [
+              { name: project, path: project, virtual: false, exists: true },
+              { name: sibling, path: sibling, virtual: false, exists: true },
+            ],
+          },
+        ],
+      });
+    });
+
+    await actPoll({
+      description: "workspace list received",
+      ready: () => liveManager.manager?.workspaces.length === 1,
+    });
+    expect(root.querySelector(".session-empty-inner")?.textContent).toContain(
+      "This project is outside configured workspaces. Add a workspace in config.yaml to start tasks or import sessions.",
+    );
+    expect(root.querySelector(".input-textarea")).toBeNull();
+    expect(liveManager.createTask).not.toHaveBeenCalled();
+    await actStep(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          bubbles: true,
+          ctrlKey: true,
+          key: "k",
+        }),
+      );
+    });
+    expect(latest(componentProps.searchPopup).scopeContext).toEqual({
+      workspace: "",
+      projectPath: project,
+      workspaceProjectPaths: [project, sibling],
+    });
+  });
+
+  it("keeps New Task off a synthetic route when the project moves to a named workspace", async () => {
+    const project = "/outside/project";
+    const path = "/-/:outside:project";
+    state.realSidebar = true;
+    const root = mountRoute(path);
+    await actStep(() => {
+      liveManager.receive!({
+        type: "workspaces_list",
+        workspaces: [
+          {
+            name: "",
+            default_agent: "",
+            default_task_type: "",
+            discovery: "ready",
+            projects: [
+              { name: project, path: project, virtual: false, exists: true },
+            ],
+          },
+        ],
+      });
+    });
+    await actPoll({
+      description: "browse-only placeholder rendered",
+      ready: () =>
+        root
+          .querySelector(".session-empty-inner")
+          ?.textContent.includes(BROWSE_ONLY_REASON) === true,
+    });
+    expect(root.querySelector(".sidebar-new-task")).toBeNull();
+
+    await actStep(() => {
+      liveManager.receive!({
+        type: "workspaces_list",
+        workspaces: [
+          {
+            name: "covered",
+            default_agent: "",
+            default_task_type: "",
+            discovery: "ready",
+            projects: [
+              { name: "Project", path: project, virtual: false, exists: true },
+            ],
+          },
+          {
+            name: "",
+            default_agent: "",
+            default_task_type: "",
+            discovery: "ready",
+            projects: [],
+          },
+        ],
+      });
+    });
+    await actPoll({
+      description: "project moved to a configured workspace",
+      ready: () =>
+        liveManager.manager?.workspaces.some((ws) => ws.name === "covered") ===
+        true,
+    });
+    expect(location.pathname).toBe(path);
+    expect(root.querySelector(".sidebar-new-task")).toBeNull();
+    expect(root.textContent).not.toContain(BROWSE_ONLY_REASON);
+    const composer = root.querySelector<HTMLTextAreaElement>(".input-textarea");
+    expect(composer?.disabled).toBe(true);
+    expect(composer?.placeholder).toBe("Connecting...");
+    expect(liveManager.manager?.draftComposer?.getSnapshot()).toMatchObject({
+      kind: "unresolved",
+      projectPath: project,
+      metadataReady: false,
+      submitReady: false,
+    });
+    expect(liveManager.createTask).not.toHaveBeenCalled();
+
+    const scrollTo = vi.spyOn(window, "scrollTo").mockImplementation(() => {});
+    onTestFinished(() => {
+      scrollTo.mockRestore();
+    });
+    await actStep(() =>
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "O",
+          ctrlKey: true,
+          shiftKey: true,
+        }),
+      ),
+    );
+    expect(location.pathname).toBe("/");
+  });
 
   it.each([
     ["source", "missing"],
@@ -2495,6 +3460,153 @@ describe("sidebar keyboard navigation", () => {
           }
         }
       }
+    },
+  );
+
+  it.each([
+    ["oldest_first", "ArrowUp", false],
+    ["newest_first", "ArrowUp", false],
+    ["oldest_first", "ArrowDown", true],
+  ] as const)(
+    "navigates from the archive selection in %s order with %s and Shift=%s",
+    async (order, key, shiftKey) => {
+      Object.defineProperty(globalThis, "IntersectionObserver", {
+        configurable: true,
+        value: class {
+          observe() {}
+          disconnect() {}
+        },
+      });
+      Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+        configurable: true,
+        value: vi.fn(),
+      });
+      onTestFinished(() => {
+        Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+        Reflect.deleteProperty(globalThis, "IntersectionObserver");
+      });
+      state.realSidebar = true;
+      state.activeTaskId = "archive";
+      state.ui = { sidebar: { sort: "creation", order } };
+      state.tasks = new Map(
+        [...state.tasks].filter(([, task]) => task.tid! >= 4),
+      );
+      state.attention = new Set([4, 5]);
+      const container = roots.create();
+      roots.render(h(App, {}), container);
+
+      expect(container.querySelector(".sidebar-new-task")).not.toBeNull();
+      expect(
+        Array.from(
+          container.querySelectorAll(".sidebar-item[data-tid]"),
+          (row) => row.getAttribute("data-tid"),
+        ).sort(),
+      ).toEqual(["4", "5"]);
+
+      await act(() => {
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", { key, altKey: true, shiftKey }),
+        );
+      });
+
+      expect(state.setActiveTaskId).toHaveBeenCalledExactlyOnceWith("5");
+      expect(state.navigateToProject).not.toHaveBeenCalled();
+      expect(state.navigateHome).not.toHaveBeenCalled();
+    },
+  );
+
+  function selectOtherLocations() {
+    const path = "/outside/project";
+    state.activeWorkspace = "";
+    state.activeProject = path;
+    state.hasNewTaskRow = false;
+    state.workspaces = [
+      {
+        ...state.workspaces[0]!,
+        name: "",
+        projects: [{ name: path, path, virtual: false, exists: true }],
+      },
+    ];
+    state.tasks = new Map(
+      [...state.tasks].map(([uuid, task]) => [
+        uuid,
+        { ...task, workspace: "", projectPath: path },
+      ]),
+    );
+  }
+
+  it("wraps between rendered task rows without New Task in Other locations", async () => {
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      value: vi.fn(),
+    });
+    onTestFinished(() => {
+      Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    });
+    state.realSidebar = true;
+    selectOtherLocations();
+    state.ui = { sidebar: { sort: "creation", order: "oldest_first" } };
+    state.tasks = new Map(
+      [...state.tasks].filter(([, task]) => task.tid! >= 4),
+    );
+    const container = roots.create();
+
+    for (const [key, active, next] of [
+      ["ArrowDown", "5", "4"],
+      ["ArrowUp", "4", "5"],
+    ] as const) {
+      state.activeTaskId = active;
+      state.setActiveTaskId.mockClear();
+      roots.render(h(App, {}), container);
+      expect(container.querySelector(".sidebar-new-task")).toBeNull();
+      expect(
+        Array.from(
+          container.querySelectorAll(".sidebar-item[data-tid]"),
+          (row) => row.getAttribute("data-tid"),
+        ).sort(),
+      ).toEqual(["4", "5"]);
+
+      await act(() => {
+        document.dispatchEvent(
+          new KeyboardEvent("keydown", { key, altKey: true }),
+        );
+      });
+
+      expect(state.setActiveTaskId).toHaveBeenCalledExactlyOnceWith(next);
+      expect(state.navigateToProject).not.toHaveBeenCalled();
+      expect(state.navigateHome).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    ["oldest_first", "ArrowDown", "1", "1"],
+    ["oldest_first", "ArrowUp", "5", "5"],
+    ["newest_first", "ArrowDown", "5", "5"],
+    ["newest_first", "ArrowUp", "2", "1"],
+  ] as const)(
+    "starts browse-only navigation with no selected task in %s order with %s",
+    async (order, key, plainNext, attentionNext) => {
+      selectOtherLocations();
+      state.ui = { sidebar: { sort: "creation", order } };
+      state.activeTaskId = null;
+      state.attention = new Set([1, 5]);
+      roots.render(h(App, {}), roots.create());
+
+      for (const [shiftKey, next] of [
+        [false, plainNext],
+        [true, attentionNext],
+      ] as const) {
+        state.setActiveTaskId.mockClear();
+        await act(() => {
+          document.dispatchEvent(
+            new KeyboardEvent("keydown", { key, altKey: true, shiftKey }),
+          );
+        });
+
+        expect(state.setActiveTaskId).toHaveBeenCalledExactlyOnceWith(next);
+      }
+      expect(state.navigateToProject).not.toHaveBeenCalled();
+      expect(state.navigateHome).not.toHaveBeenCalled();
     },
   );
 

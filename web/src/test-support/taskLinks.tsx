@@ -1,5 +1,6 @@
 import { TaskStore } from "../taskStore";
 import { TaskStoreContext } from "../useTaskStore";
+import { taskPath } from "../routing";
 import type { ComponentChild } from "preact";
 import { TaskRoutesContext } from "../components/TaskLink";
 import type { TaskState } from "../types";
@@ -7,7 +8,7 @@ import type { TaskState } from "../types";
 export function withTaskLinks(
   children: ComponentChild,
   {
-    getTaskHref = (id: string) => `/task/${id}`,
+    getTaskHref = (id: string) => taskPath(null, null, id),
     tasks = new Map<string, TaskState>(),
     taskTypes = [] as import("../useSessionManager").TypeInfo[],
   } = {},

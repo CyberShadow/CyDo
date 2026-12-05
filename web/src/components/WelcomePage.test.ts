@@ -2,6 +2,7 @@
 
 import { withTaskLinks } from "../test-support/taskLinks";
 
+import { BROWSE_ONLY_REASON } from "../browseOnly";
 import { OverlayProvider } from "../overlay";
 import { h } from "preact";
 import { act } from "preact/test-utils";
@@ -560,6 +561,43 @@ describe("WelcomePage", () => {
     ).toBe("Project");
   });
 
+  it("links an unpinned task to the scope of each project card", () => {
+    const task = makeTaskState(
+      7,
+      false,
+      false,
+      "Shared task",
+      false,
+      undefined,
+      "/project",
+    );
+    mount(new Map([[task.uuid, task]]), true, new Set(), [
+      workspace,
+      {
+        ...workspace,
+        name: "Other Workspace",
+        projects: [
+          {
+            name: "Shared:Project",
+            path: "/project",
+            virtual: false,
+            exists: true,
+          },
+        ],
+      },
+    ]);
+
+    const links = container.querySelectorAll(
+      ".project-card-sessions a.sidebar-item",
+    );
+    expect(
+      Array.from(links, (link) => link.getAttribute("href")).sort(),
+    ).toEqual([
+      "/Other%20Workspace/Shared%3AProject/task/7",
+      "/Workspace/Project/task/7",
+    ]);
+  });
+
   it("filters a task under Ungrouped by its title", async () => {
     const previousState: unknown = window.history.state;
     try {
@@ -620,7 +658,7 @@ describe("WelcomePage", () => {
     );
 
     expect(taskLink?.textContent).toContain("Known partial task");
-    expect(taskLink?.getAttribute("href")).toBe("/workspace/project/task/7");
+    expect(taskLink?.getAttribute("href")).toBe("/Workspace/Project/task/7");
     expect(loadingStatus()?.textContent).toBe("Loading tasks…");
     expect(container.querySelector(".project-card-empty")).toBeNull();
 
@@ -712,7 +750,7 @@ describe("WelcomePage", () => {
     const pencil = ".task-type-icon-draft-pencil";
     for (const [prefix, draftedTid, plainTid] of [
       ['.active-sessions-row[href="/task/', 1, 2],
-      ['.project-card-sessions a[href="/workspace/project/task/', 1, 2],
+      ['.project-card-sessions a[href="/Workspace/Project/task/', 1, 2],
       ['.project-card-sessions a[href="/task/', 3, 4],
     ] as const) {
       const row = (tid: number) =>
@@ -789,6 +827,42 @@ describe("WelcomePage", () => {
     expect(
       container.querySelector("a.sidebar-new-btn")?.getAttribute("href"),
     ).toBe("/workspace/project");
+  });
+
+  it("disables the new-task control only in Other locations", () => {
+    mount(new Map(), true, new Set(), [
+      workspace,
+      {
+        ...workspace,
+        name: "",
+        projects: [
+          {
+            name: "/outside/project",
+            path: "/outside/project",
+            virtual: false,
+            exists: true,
+          },
+        ],
+      },
+    ]);
+
+    const cards = Array.from(container.querySelectorAll(".project-card"));
+    const outside = cards.find(
+      (card) =>
+        card.querySelector(".project-card-title")?.textContent ===
+        "/outside/project",
+    )!;
+    const named = cards.find(
+      (card) =>
+        card.querySelector(".project-card-title")?.textContent === "Project",
+    )!;
+    expect(
+      outside
+        .querySelector('span.sidebar-new-btn[aria-disabled="true"]')
+        ?.getAttribute("title"),
+    ).toBe(BROWSE_ONLY_REASON);
+    expect(outside.querySelector("a.sidebar-new-btn")).toBeNull();
+    expect(named.querySelector("a.sidebar-new-btn")).not.toBeNull();
   });
 
   it("renders no new-task link for a missing project directory", () => {

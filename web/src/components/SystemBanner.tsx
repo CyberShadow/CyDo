@@ -64,6 +64,7 @@ interface Props {
   onSetArchived?: () => void;
   resumable?: boolean;
   onResume?: () => void;
+  resumeDisabledReason?: string;
   exportMode?: boolean;
 }
 
@@ -119,6 +120,7 @@ export const SystemBanner = memo(function SystemBanner({
   onSetArchived,
   resumable,
   onResume,
+  resumeDisabledReason,
   exportMode,
 }: Props) {
   const attention = useTaskIndex("attention");
@@ -359,7 +361,8 @@ export const SystemBanner = memo(function SystemBanner({
             <button
               class="btn-banner-resume"
               onClick={onResume}
-              title="Resume session"
+              disabled={resumeDisabledReason !== undefined}
+              title={resumeDisabledReason ?? "Resume session"}
             >
               Resume
             </button>

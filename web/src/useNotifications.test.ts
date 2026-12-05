@@ -30,6 +30,7 @@ function task(
     resumable: true,
     isProcessing: false,
     child_count,
+    browse_only: false,
     needsAttention,
     title,
     notificationBody,

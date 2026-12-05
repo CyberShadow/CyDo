@@ -25,7 +25,7 @@ unittest
 	import cydo.web.snapshots : buildTaskEntry;
 
 	auto test = new PermissionQueueTest(Duration.zero, false);
-	bool processing() { return buildTaskEntry(test.task, 0, true, false, "claude", null, 0).isProcessing; }
+	bool processing() { return buildTaskEntry(test.task, 0, true, false, "claude", null, false, 0).isProcessing; }
 
 	assert(!processing());
 	auto claim = test.task.turns.claim(TurnPurpose.mainWork);
@@ -96,7 +96,7 @@ unittest
 		}
 
 		assert(backend.pump(1) && task.turns.busy && !task.turns.turnOpen);
-		assert(buildTaskEntry(*task, 0, true, false, "copilot", null, 0).isProcessing);
+		assert(buildTaskEntry(*task, 0, true, false, "copilot", null, false, 0).isProcessing);
 		drainNextTicks();
 		if (kind == "wake")
 		{
@@ -135,7 +135,7 @@ unittest
 		drainNextTicks();
 
 		assert(task.turns.turnOpen == (kind != "failure"));
-		assert(buildTaskEntry(*task, 0, true, false, "copilot", null, 0).isProcessing == task.processing);
+		assert(buildTaskEntry(*task, 0, true, false, "copilot", null, false, 0).isProcessing == task.processing);
 		assert(f.recoveryDiagnosticTids.length == (kind == "failure" ? 1 : 0));
 		if (kind == "replacement")
 			assert(sends == [original, replacement] && backend.mailbox(1).empty

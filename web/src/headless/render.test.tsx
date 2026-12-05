@@ -280,7 +280,9 @@ it("renders project and ungrouped roots from the latest workspace list in the we
 it("follows a welcome link into its project task pane", async () => {
   const view = welcomeView(viewFixture());
   const link = view.locator("a.sidebar-item", { hasText: "Project root" });
-  expect(await link.getAttribute("href")).toBe("/Workspace/My Project/task/1");
+  expect(await link.getAttribute("href")).toBe(
+    "/Workspace/My%20Project/task/1",
+  );
   const destination = await follow(link, 1);
   expect(await destination.activePane.getAttribute("data-tid")).toBe("1");
 });
