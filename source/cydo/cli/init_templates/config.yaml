@@ -89,6 +89,7 @@ workspaces: {}
 ## Purpose: Sets the directory CyDo scans.
 ## Type: Path string.
 ## Default: Required.
+## Quote a bare tilde ("~"); unquoted ~ is YAML null.
 ## Accepted values: Absolute, relative, or home-relative paths. CyDo resolves
 ##   relative paths from its working directory and expands ~ to HOME. It
 ##   normalizes paths and resolves symlinks for existing directories. An

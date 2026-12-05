@@ -669,6 +669,34 @@ unittest // Schema errors include the merged paths and the offending layer's YAM
 	}
 }
 
+unittest // Scalar tag errors point to the overlay that supplied the value.
+{
+	import std.exception : collectException;
+	import std.typecons : tuple;
+
+	auto base = TaskTypeLayerSource("base.yaml", "task_types:\n  sample:\n    read_only: true\n    icon: base\n");
+	foreach (test; [
+		tuple("read_only: \"yes\"", "task_types.sample.read_only: Expected a value tagged !!bool"),
+		tuple("icon: 5", "task_types.sample.icon: Expected a value tagged !!str"),
+	])
+	{
+		auto error = collectException!ConfigFileException(composeTaskTypeLayers([
+			base, TaskTypeLayerSource("overlay.yaml", "task_types:\n  sample:\n    " ~ test[0] ~ "\n"),
+		]));
+		assert(error !is null && error.kind == ConfigErrorKind.invalid, test[0]);
+		assert(error.msg.canFind("overlay.yaml(2:"), error.msg);
+		assert(error.msg.canFind(test[1]), error.msg);
+	}
+}
+
+unittest // A null optional section is absent throughout task-type loading.
+{
+	auto config = composeTaskTypeLayers([
+		TaskTypeLayerSource("null-entry-points.yaml", "task_types: {}\nuser_entry_points: ~\n"),
+	]);
+	assert(config.entryPoints.length == 1 && config.entryPoints[0].name == "blank");
+}
+
 unittest // A non-mapping override cannot replace a mapping.
 {
 	import std.exception : collectException;
@@ -1122,10 +1150,10 @@ unittest
 	assert(config.types.byName("parent").continuations.length == 0);
 	assert(config.entryPoints.byName("start_worker") is null);
 
-	// Targets are compared after Configy converts the scalar to a string.
-	write(path, "task_types:\n  42:\n    enabled: false\n  parent:\n    creatable_tasks:\n"
-		~ "      delegate:\n        task_type: 42\n    continuations:\n      finish:\n        task_type: 42\n"
-		~ "    on_yield:\n      task_type: 42\nuser_entry_points:\n  start:\n    task_type: 42\n"
+	// Quoted numeric names can still target a disabled task type.
+	write(path, "task_types:\n  \"42\":\n    enabled: false\n  parent:\n    creatable_tasks:\n"
+		~ "      delegate:\n        task_type: \"42\"\n    continuations:\n      finish:\n        task_type: \"42\"\n"
+		~ "    on_yield:\n      task_type: \"42\"\nuser_entry_points:\n  start:\n    task_type: \"42\"\n"
 		~ "    description: Start\n");
 	config = loadTaskTypes(path);
 	auto parent = config.types.byName("parent");
@@ -1193,8 +1221,8 @@ private void restoreDisabledNames(E)(E[] entries, Node mapping)
 private void removeDisabled(ref TaskTypesFile file, Node root)
 {
 	restoreDisabledNames(file.task_types, root["task_types"]);
-	if (auto entryPoints = "user_entry_points" in root)
-		restoreDisabledNames(file.user_entry_points, *entryPoints);
+	if (file.user_entry_points.length)
+		restoreDisabledNames(file.user_entry_points, root["user_entry_points"]);
 
 	bool[string] disabledTypes;
 	foreach (ref type; file.task_types)

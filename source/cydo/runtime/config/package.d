@@ -119,7 +119,7 @@ struct ModelSpec
 		if (parser.node.nodeID != NodeID.scalar)
 			throw new Exception(
 				"expected a model name or a mapping with `model:`/`effort:`");
-		return ModelSpec(ModelSpecFields(parser.node.as!string));
+		return ModelSpec(ModelSpecFields(parser.parseAs!string));
 	}
 }
 
@@ -635,11 +635,115 @@ version (unittest)
 		});
 	}
 
+	unittest // A workspace root requires a value, and a quoted tilde expands to HOME.
+	{
+		import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
+		import std.exception : collectException;
+
+		withConfigFileFixture((string configDir, string path)
+		{
+			auto env = ScopedEnv(["HOME": configDir]);
+			foreach (root; ["", " ~"])
+			{
+				write(path, "workspaces:\n  home:\n    root:" ~ root ~ "\n");
+				auto error = collectException!ConfigFileException(loadConfig(configDir));
+				assert(error !is null && error.kind == ConfigErrorKind.invalid, root);
+				assert(error.msg.canFind("config.yaml("), error.msg);
+				assert(error.msg.canFind("workspaces.home.root: required value is null"), error.msg);
+				assert(error.msg.canFind("literal such as `~`"), error.msg);
+			}
+
+			write(path, "workspaces: {home: {root: \"~\"}}\n");
+			auto config = loadConfig(configDir);
+			assert(config.workspaces.length == 1 && config.workspaces[0].name == "home");
+			assert(config.workspaces[0].root == realPath(configDir));
+		});
+	}
+
+	unittest // Settings and named keys require their declared YAML scalar tags.
+	{
+		import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
+		import std.exception : collectException;
+		import std.typecons : tuple;
+
+		withConfigFileFixture((string configDir, string path)
+		{
+			enum prefix = "workspaces: {}\n";
+			foreach (test; [
+				tuple(prefix ~ "default_agent: 5", "default_agent: Expected a value tagged !!str"),
+				tuple(prefix ~ "default_agent: 0755", "default_agent: Expected a value tagged !!str"),
+				tuple(prefix ~ "default_agent: true", "default_agent: Expected a value tagged !!str"),
+				tuple(prefix ~ "default_agent: !custom x", "default_agent: Expected a value tagged !!str"),
+				tuple(prefix ~ "suggestions: 1", "suggestions: Expected a value tagged !!bool"),
+				tuple(prefix ~ "ui: {history: {initial_events: true}}",
+					"ui.history.initial_events: Expected a value tagged !!int"),
+				tuple(prefix ~ "ui: {sidebar: {order: 0}}", "ui.sidebar.order: Expected a value tagged !!str"),
+				tuple("workspaces: {42: {root: /tmp}}", "workspaces: Expected a value tagged !!str"),
+				tuple(prefix ~ "agents: {1: {driver: claude}}", "agents[1]: Expected a value tagged !!str"),
+			])
+			{
+				write(path, test[0] ~ "\n");
+				auto error = collectException!ConfigFileException(loadConfig(configDir));
+				assert(error !is null && error.kind == ConfigErrorKind.invalid, test[0]);
+				assert(error.msg.canFind("config.yaml("), error.msg);
+				assert(error.msg.canFind(test[1]), error.msg);
+			}
+
+			write(path, prefix ~ "default_agent: \"5\"\nui: {sidebar: {order: newest_first}}\n");
+			auto config = loadConfig(configDir);
+			assert(config.default_agent == "5");
+			assert(config.ui.sidebar.order == SidebarOrder.newest_first);
+		});
+	}
+
+	unittest // Null optional settings and sections use the defaults for omitted keys.
+	{
+		withConfigFileFixture((string configDir, string path)
+		{
+			enum prefix = "workspaces: {}\n";
+			write(path, prefix);
+			auto defaults = loadConfig(configDir);
+			write(path, prefix ~ "default_agent: ~\nui: {sidebar: {order: ~}}\npermissions: {auto_mode: ~}\n");
+			auto config = loadConfig(configDir);
+			assert(config.default_agent == defaults.default_agent);
+			assert(config.ui.sidebar.order == SidebarOrder.oldest_first);
+			assert(!config.permissions.auto_mode.set);
+
+			write(path, prefix ~ "ui:\n");
+			assert(loadConfig(configDir).ui == defaults.ui);
+		});
+	}
+
+	unittest // Model aliases accept names and mappings and report invalid scalar values at the alias.
+	{
+		import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
+		import std.exception : collectException;
+
+		withConfigFileFixture((string configDir, string path)
+		{
+			enum prefix = "workspaces: {}\nagents: {claude: {model_aliases: {large: ";
+			foreach (aliasValue; ["5", "~"])
+			{
+				write(path, prefix ~ aliasValue ~ "}}}\n");
+				auto error = collectException!ConfigFileException(loadConfig(configDir));
+				assert(error !is null && error.kind == ConfigErrorKind.invalid, aliasValue);
+				assert(error.msg.canFind("model_aliases[large]: Expected a value tagged !!str"), error.msg);
+			}
+
+			foreach (aliasValue; ["opus", "{model: opus}"])
+			{
+				write(path, prefix ~ aliasValue ~ "}}}\n");
+				assert(loadConfig(configDir).agents["claude"].model_aliases["large"].model == "opus", aliasValue);
+			}
+		});
+	}
+
 	version (linux) unittest // YAML integers use the core schema before size parsing.
 	{
 		withConfigFileFixture((string configDir, string path)
 		{
 			foreach (scalar, expected; ["1024": "1024", "8G": "8589934592", "50%": "50%",
+				"1073741824": "1073741824", "infinity": "infinity",
 				"+1": "1", "0x10": "16"])
 			{
 				write(path, "workspaces: {}\nsandbox: {memory: {max: " ~ scalar ~ "}}\n");
@@ -662,7 +766,7 @@ version (unittest)
 			foreach (field; ["max", "high", "swap_max"])
 				foreach (scalar; ["8GB", "'+1'", "'0x10'", "'1e3'", "-1",
 					"123456.4", "1e3", "1e5", "1e6", "{=: 1G, other: garbage}",
-					"[1G]", "null", "true", "'18446744073709551615'", "16777216T"])
+					"[1G]", "!custom 8G", "true", "'18446744073709551615'", "16777216T"])
 				{
 					write(path, "workspaces: {}\nsandbox: {memory: {" ~ field ~ ": " ~ scalar ~ "}}\n");
 					auto error = collectException!ConfigFileException(loadConfig(configDir));
@@ -670,6 +774,10 @@ version (unittest)
 					assert(error.kind == ConfigErrorKind.invalid && error.path == path, error.msg);
 					assert(error.msg.canFind(field), error.msg);
 				}
+
+			write(path, "workspaces: {}\nsandbox: {memory: {max: ~, high: null, swap_max: null}}\n");
+			auto memory = loadConfig(configDir).sandbox.memory;
+			assert(!memory.max.set && !memory.high.set && !memory.swap_max.set);
 
 			write(path, "workspaces: {}\nsandbox: {memory: {max: 18446744073709551615}}\n");
 			auto oversized = collectException!ConfigFileException(loadConfig(configDir));

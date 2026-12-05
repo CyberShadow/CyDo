@@ -1,12 +1,14 @@
 /// Use YAML 1.2 core scalar resolution so YAML 1.1 boolean spellings such as
 /// yes, no, on, and off are preserved in string fields.
+/// Scalars bind only to matching YAML tags, with integers also accepted for
+/// floating-point fields. A null field is treated as absent.
 /// Keep dyaml's merge keys. Bare leading-zero numbers such as 0755 resolve
 /// as decimal floats, avoiding dyaml's octal integer interpretation.
 /// 0o octals, numbers with underscores such as 1_000, and timestamps remain strings.
 module cydo.runtime.config.yaml;
 
 import configy.exceptions : ConfigException;
-import configy.read : CLIArgs, parseConfig;
+import configy.read : CLIArgs, ScalarTyping, StrictMode, parseConfig;
 import dyaml.loader : Loader;
 import dyaml.node : Node;
 import dyaml.resolver : Resolver;
@@ -132,7 +134,7 @@ Node loadYamlString(string data, string name)
 
 T parseYamlConfigNode(T)(Node node, string name)
 {
-	return parseConfig!T(CLIArgs(name), node);
+	return parseConfig!T(CLIArgs(name), node, StrictMode.Error, ScalarTyping.Strict);
 }
 
 /// configy keeps the source location and key in its formatted diagnostic.
@@ -189,6 +191,13 @@ unittest // A leading-zero number follows decimal float resolution.
 {
 	struct Config { double x; }
 	assert(parseYamlConfigString!Config("x: 0755", "numbers.yaml").x == 755.0);
+}
+
+unittest // Floating-point fields accept both integer and floating-point scalars.
+{
+	struct Config { double x; }
+	assert(parseYamlConfigString!Config("x: 2", "numbers.yaml").x == 2.0);
+	assert(parseYamlConfigString!Config("x: 2.5", "numbers.yaml").x == 2.5);
 }
 
 unittest // Merge keys populate fields from a mapping.

@@ -11,18 +11,17 @@ struct MemorySize
 
 	static MemorySize fromYAML(scope ConfigParser!MemorySize parser)
 	{
-		import dyaml.node : NodeType;
 		import std.exception : enforce;
 
-		switch (parser.node.type)
+		switch (parser.node.tag)
 		{
-			case NodeType.integer:
-				auto bytes = parser.node.as!long;
+			case "tag:yaml.org,2002:int":
+				auto bytes = parser.parseAs!long;
 				enforce(bytes >= 0 && cast(ulong) bytes <= maxFiniteBytes(),
 					"Memory byte count is out of range");
 				return MemorySize(Kind.bytes, cast(ulong) bytes);
-			case NodeType.string:
-				return fromString(parser.node.as!string);
+			case "tag:yaml.org,2002:str":
+				return fromString(parser.parseAs!string);
 			default:
 				throw new Exception("Expected a memory size string or integer byte count");
 		}

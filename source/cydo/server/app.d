@@ -15719,9 +15719,11 @@ unittest // Config reload publishes agent changes only after validation.
 	auto acceptedAgents = app.agentsByName.dup;
 	auto acceptedDefault = app.agent;
 
+	auto nullRoot = original.replace("workspaces: {}", "workspaces: {home: {root: ~}}");
 	foreach (candidate; [
 		original.replace("default_agent: work-claude", "default_agent: missing"),
 		"workspaces: {}\ndefault_agent: other\nagents:\n  other:\n    driver: claude\n",
+		nullRoot,
 	])
 	{
 		write(configFile, candidate);
@@ -15737,6 +15739,8 @@ unittest // Config reload publishes agent changes only after validation.
 		assert(notice.description == "config.yaml was not reloaded");
 		assert(notice.impact == "Keeping the previously loaded version.");
 		assert(notice.action.canFind(configFile));
+		if (candidate == nullRoot)
+			assert(notice.action.canFind("required value is null"), notice.action);
 	}
 
 	version (linux)
