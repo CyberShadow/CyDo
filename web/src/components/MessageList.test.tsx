@@ -1931,14 +1931,8 @@ describe("MessageList history window", () => {
       await show(9, true);
       const inner = root.querySelector(".message-list-inner");
       expect(inner?.firstElementChild).toBe(row());
-      expect(button("more").disabled).toBe(true);
-      expect(button("all").disabled).toBe(true);
-      await act(() => {
-        button("more").click();
-        button("all").click();
-      });
-      expect(loadMore).not.toHaveBeenCalled();
-      expect(loadAll).not.toHaveBeenCalled();
+      expect(row()!.querySelector("button")).toBeNull();
+      expect(row()!.querySelector(".session-loading-progress")).not.toBeNull();
 
       await show(9);
       await act(() => {

@@ -2536,6 +2536,11 @@ button.task-bar-title {
   font-size: 0.85rem;
 }
 
+.history-window-row .btn {
+  padding: 4px 8px;
+  font-size: 0.8rem;
+}
+
 .history-window-row .session-loading-progress {
   margin-top: 0;
 }
