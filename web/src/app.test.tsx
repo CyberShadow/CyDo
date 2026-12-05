@@ -2533,17 +2533,16 @@ describe("completion-aware task loading", () => {
     const composer = container.querySelector("textarea");
     expect(dialog).not.toBeNull();
     expect(composer).not.toBeNull();
+    expect(document.activeElement).toBe(dialog!.querySelector("button"));
+
+    await pressSearchKey("Escape");
+    expect(state.dismissServerError).toHaveBeenCalledOnce();
+    state.serverError = null;
+    roots.render(h(App, {}), container);
     expect(document.activeElement).toBe(search);
 
     await pressSearchKey("Escape");
     expect(container.querySelector(".search-input")).toBeNull();
-    expect(container.querySelector(".command-error-dialog")).toBe(dialog);
-    expect(document.activeElement).toBe(document.body);
-    await pressSearchKey("x");
-    expect(document.activeElement).toBe(document.body);
-
-    state.serverError = null;
-    roots.render(h(App, {}), container);
     expect(document.activeElement).toBe(composer);
   });
 
@@ -2809,8 +2808,11 @@ describe("completion-aware task loading", () => {
 
         state.serverError = { message: "Command failed" };
         roots.render(h(App, {}), root);
-        expect(root.querySelector(".command-error-dialog")).not.toBeNull();
-        composer.blur();
+        const dismiss = root.querySelector<HTMLButtonElement>(
+          ".command-error-dialog button",
+        )!;
+        expect(document.activeElement).toBe(dismiss);
+        dismiss.blur();
         expect(document.activeElement).toBe(document.body);
 
         const paste = await pasteText(document.body);

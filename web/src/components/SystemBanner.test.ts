@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 
-import { OverlayProvider } from "../overlay";
+import { Modal, OverlayProvider } from "../overlay";
 import { h, options } from "preact";
 import { useState } from "preact/hooks";
 import { act } from "preact/test-utils";
@@ -494,19 +494,57 @@ describe("task bar", () => {
     );
   });
 
-  it("keeps the editor open when a modal dialog is dismissed", async () => {
+  function titleBarWithModal(onClose?: () => void) {
+    return h(OverlayProvider, {
+      children: [
+        h(Bar, { tid: 42, title: "Review task", onSetTitle: vi.fn() }),
+        onClose &&
+          h(Modal, {
+            class: "test-modal",
+            "aria-label": "Command error",
+            onClose,
+            children: h("button", { autofocus: true }, "Dismiss"),
+          }),
+      ],
+    });
+  }
+
+  it.each(["button", "backdrop"])(
+    "preserves the title editor on a modal %s click",
+    async (target) => {
+      const root = roots.create();
+      const onClose = vi.fn();
+      roots.render(titleBarWithModal(), root);
+      const input = await openTitleEditor(root);
+      await typeTitle(input, "Unsaved title");
+      roots.render(titleBarWithModal(onClose), root);
+
+      const dialog = root.querySelector("dialog")!;
+      await click(
+        target === "button" ? dialog.querySelector("button")! : dialog,
+      );
+
+      expect(root.querySelector(".task-panel")).not.toBeNull();
+      expect(titleInput(root)?.value).toBe("Unsaved title");
+      expect(onClose).toHaveBeenCalledTimes(target === "backdrop" ? 1 : 0);
+    },
+  );
+
+  it("lets Escape close the task panel after the modal unmounts", async () => {
     const root = roots.create();
-    roots.render(titleBar(), root);
-    const input = await openTitleEditor(root);
-    await typeTitle(input, "");
-    const overlay = document.body.appendChild(document.createElement("div"));
-    overlay.className = "modal-overlay";
-    try {
-      await click(overlay.appendChild(document.createElement("button")));
-    } finally {
-      overlay.remove();
-    }
-    expect(titleInput(root)!.value).toBe("");
+    const onClose = vi.fn();
+    roots.render(titleBarWithModal(), root);
+    await click(root.querySelector(".task-bar-panel-toggle")!);
+    expect(root.querySelector(".task-panel")).not.toBeNull();
+    roots.render(titleBarWithModal(onClose), root);
+
+    await pressEscape();
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(root.querySelector(".task-panel")).not.toBeNull();
+
+    roots.render(titleBarWithModal(), root);
+    await pressEscape();
+    expect(root.querySelector(".task-panel")).toBeNull();
   });
 
   it.each([

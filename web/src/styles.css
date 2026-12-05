@@ -2851,7 +2851,6 @@ button.task-bar-title {
   background: var(--accent-dim);
 }
 
-/* Undo confirmation dialog */
 .modal-overlay {
   position: fixed;
   inset: 0;
@@ -2862,9 +2861,30 @@ button.task-bar-title {
   z-index: 100;
 }
 
-.modal-dialog {
+/* Modal dialogs */
+dialog.modal {
+  margin: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  max-width: none;
+  max-height: none;
+  overflow: visible;
+}
+
+dialog.modal::backdrop {
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.modal-panel {
   background: var(--bg-secondary);
   border: 1px solid var(--border);
+  color: var(--text);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+}
+
+.command-error-dialog {
   padding: 20px 24px;
   min-width: 320px;
   max-width: 420px;

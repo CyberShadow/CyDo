@@ -1,10 +1,22 @@
-import { createContext, type ComponentChildren } from "preact";
-import { useCallback, useContext, useRef, useState } from "preact/hooks";
+import { createContext, type ComponentChildren, type JSX } from "preact";
+import {
+  useCallback,
+  useContext,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "preact/hooks";
+
+interface ModalEntry {
+  close: () => void;
+}
 
 interface OverlayState {
   overlayOpen: boolean;
   isOverlayOpen: () => boolean;
   registerOverlay: () => () => void;
+  isModalOpen: () => boolean;
+  registerModal: (entry: ModalEntry) => () => void;
 }
 
 const OverlayContext = createContext<OverlayState | null>(null);
@@ -17,6 +29,7 @@ function useOverlayContext() {
 
 export function OverlayProvider({ children }: { children: ComponentChildren }) {
   const count = useRef(0);
+  const modals = useRef<ModalEntry[]>([]);
   const [overlayOpen, setOverlayOpen] = useState(false);
   const isOverlayOpen = useCallback(() => count.current > 0, []);
   const registerOverlay = useCallback(() => {
@@ -26,9 +39,58 @@ export function OverlayProvider({ children }: { children: ComponentChildren }) {
     };
   }, []);
 
+  const isModalOpen = useCallback(() => modals.current.length > 0, []);
+  const registerModal = useCallback(
+    (entry: ModalEntry) => {
+      modals.current.push(entry);
+      const unregisterOverlay = registerOverlay();
+      return () => {
+        const index = modals.current.indexOf(entry);
+        if (index === -1) throw new Error("Modal is not registered");
+        modals.current.splice(index, 1);
+        unregisterOverlay();
+      };
+    },
+    [registerOverlay],
+  );
+
+  useLayoutEffect(() => {
+    let ownsEscapePress = false;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      const modal = modals.current.at(-1);
+      if (!event.repeat) ownsEscapePress = modal !== undefined;
+      if (!modal && !ownsEscapePress) return;
+
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!event.repeat) modal!.close();
+    };
+    const releaseEscape = () => {
+      ownsEscapePress = false;
+    };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === "Escape") releaseEscape();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
+    window.addEventListener("blur", releaseEscape);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+      window.removeEventListener("blur", releaseEscape);
+    };
+  }, []);
+
   return (
     <OverlayContext.Provider
-      value={{ overlayOpen, isOverlayOpen, registerOverlay }}
+      value={{
+        overlayOpen,
+        isOverlayOpen,
+        registerOverlay,
+        isModalOpen,
+        registerModal,
+      }}
     >
       {children}
     </OverlayContext.Provider>
@@ -49,4 +111,60 @@ export function useOverlay() {
 export function useOverlayOpen() {
   const { overlayOpen, isOverlayOpen } = useOverlayContext();
   return { overlayOpen, isOverlayOpen };
+}
+
+export function useModalOpen() {
+  return useOverlayContext().isModalOpen;
+}
+
+type ModalLabel = { "aria-label": string } | { "aria-labelledby": string };
+
+export function Modal({
+  class: panelClass,
+  onClose,
+  children,
+  ...dialogProps
+}: ModalLabel & {
+  class: string;
+  onClose: () => void;
+  onKeyDown?: (event: KeyboardEvent) => void;
+  onKeyUp?: (event: KeyboardEvent) => void;
+  children: ComponentChildren;
+}): JSX.Element {
+  const { registerModal } = useOverlayContext();
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const ref = useCallback(
+    (dialog: HTMLDialogElement | null) => {
+      if (!dialog) return;
+      dialog.showModal();
+      const unregister = registerModal({
+        close: () => {
+          onCloseRef.current();
+        },
+      });
+      return () => {
+        unregister();
+        dialog.close();
+      };
+    },
+    [registerModal],
+  );
+
+  return (
+    <dialog
+      {...dialogProps}
+      ref={ref}
+      class="modal"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onCloseRef.current();
+      }}
+      onCancel={(event) => {
+        event.preventDefault();
+        onCloseRef.current();
+      }}
+    >
+      <div class={`modal-panel ${panelClass}`}>{children}</div>
+    </dialog>
+  );
 }

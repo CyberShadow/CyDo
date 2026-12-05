@@ -1,10 +1,11 @@
-import { OverlayProvider, useOverlay } from "./overlay";
+import { Modal, OverlayProvider } from "./overlay";
 import { TaskLinkContext } from "./components/TaskLink";
 import { AccountMenu } from "./components/AccountMenu";
 import { ThemeToggle } from "./components/ThemeToggle";
 import {
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -786,24 +787,23 @@ function CommandErrorDialog({
   message: string;
   onDismiss: () => void;
 }) {
-  const overlayRef = useOverlay();
+  const headerId = useId();
   return (
-    <div class="modal-overlay" onClick={onDismiss} ref={overlayRef}>
-      <div
-        class="modal-dialog command-error-dialog"
-        onClick={(e) => {
-          e.stopPropagation();
-        }}
-      >
-        <div class="modal-dialog-header">Command failed</div>
-        <div class="command-error-message">{message}</div>
-        <div class="modal-dialog-actions">
-          <button class="btn" onClick={onDismiss}>
-            Dismiss
-          </button>
-        </div>
+    <Modal
+      class="command-error-dialog"
+      aria-labelledby={headerId}
+      onClose={onDismiss}
+    >
+      <div class="modal-dialog-header" id={headerId}>
+        Command failed
       </div>
-    </div>
+      <div class="command-error-message">{message}</div>
+      <div class="modal-dialog-actions">
+        <button class="btn" autofocus onClick={onDismiss}>
+          Dismiss
+        </button>
+      </div>
+    </Modal>
   );
 }
 

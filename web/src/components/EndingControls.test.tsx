@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 
 import { describe, expect, it, vi } from "vitest";
+import { OverlayProvider } from "../overlay";
 import { ownedRoots } from "../test-support/preactAct";
 import { deriveBandStatus, StatusBand } from "./StatusBand";
 import { SystemBanner } from "./SystemBanner";
@@ -17,13 +18,15 @@ describe("task lifecycle controls", () => {
   }) => {
     const root = roots.create();
     roots.render(
-      <SystemBanner
-        {...state}
-        connectionStatus="connected"
-        tasksLoading={false}
-        theme="dark"
-        onToggleTheme={() => {}}
-      />,
+      <OverlayProvider>
+        <SystemBanner
+          {...state}
+          connectionStatus="connected"
+          tasksLoading={false}
+          theme="dark"
+          onToggleTheme={() => {}}
+        />
+      </OverlayProvider>,
       root,
     );
     return root;

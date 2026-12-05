@@ -1,3 +1,4 @@
+import { useModalOpen } from "../overlay";
 import { canKillTask, canResumeTask } from "../taskStatus";
 import type { GlobalAttention } from "./Sidebar";
 import type { ComponentChildren } from "preact";
@@ -137,6 +138,7 @@ export function SystemBanner({
   useLayoutEffect(() => {
     if (!isActive) closePanel();
   }, [isActive]);
+  const isModalOpen = useModalOpen();
   const panelRef = useRef<HTMLElement>(null);
   const panelToggleRef = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
@@ -148,14 +150,13 @@ export function SystemBanner({
       else closePanel();
     };
     const onClick = (event: MouseEvent) => {
+      // While a modal is open, every click belongs to it.
+      if (isModalOpen()) return;
       const target = event.target as Element;
       if (
         !panelRef.current?.contains(target) &&
         !panelToggleRef.current?.contains(target) &&
-        !titleButtonRef.current?.contains(target) &&
-        // Dismissing a modal dialog, such as a rejected title edit, must
-        // leave the panel as it was.
-        !target.closest(".modal-overlay")
+        !titleButtonRef.current?.contains(target)
       ) {
         closePanel();
       }
@@ -166,7 +167,7 @@ export function SystemBanner({
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("click", onClick, true);
     };
-  }, [panelVisible, editingTitle]);
+  }, [panelVisible, editingTitle, isModalOpen]);
   const connection = exportMode
     ? undefined
     : connectionStatus === "connected" && tasksLoading
