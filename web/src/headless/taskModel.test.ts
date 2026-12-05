@@ -353,12 +353,12 @@ it.each([true, false])(
       historyRequests: ["replace"],
       historyTotal: 0,
     });
-    expect(model.tasks.get(1)?.inputDraft).toBeUndefined();
+    expect(model.tasks.get(1)?.recoveredDrafts).toEqual([]);
     model.applyControl({ type: "task_history_end", tid: 1 });
     expect(model.tasks.get(1)).toMatchObject({
       historyRequests: [],
       historyLoaded: true,
-      inputDraft: pending ? "Omitted prompt" : undefined,
+      recoveredDrafts: pending ? [{ seq: 1, text: "Omitted prompt" }] : [],
     });
   },
 );

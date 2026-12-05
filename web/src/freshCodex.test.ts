@@ -87,7 +87,7 @@ it.each(["receipt", "duplicate"] as const)(
       { correlationId, rawSource: echo },
     ]);
     expect(matched.messages[0]?.ackState).toBeUndefined();
-    expect(matched.inputDraft).toBeUndefined();
+    expect(matched.recoveredDrafts).toEqual([]);
 
     const settledFirst = settle(active);
     expect(settledFirst.messages).toMatchObject([

@@ -4,6 +4,7 @@ import {
 } from "./historyReplayReset";
 import { expect, it } from "vitest";
 import {
+  appendRecoveredDraft,
   applyTaskControl,
   reduceTaskEvent,
   reduceUnconfirmedUserMessage,
@@ -36,11 +37,11 @@ const confirm = (
     (state, event, i) => reduceTaskEvent(state, event, start + i),
     started,
   );
-  return {
-    ...replayed,
-    historyLoaded: true,
-    inputDraft: reconcileInputDraft(replayed),
-  };
+  const loaded = { ...replayed, historyLoaded: true };
+  const recovered = reconcileInputDraft(loaded);
+  return recovered === undefined
+    ? loaded
+    : appendRecoveredDraft(loaded, recovered);
 };
 const reload = (task: TaskState) =>
   applyTaskControl(task, { type: "task_reload", tid: 1, reason: "exit" });
@@ -65,7 +66,7 @@ it.each(["codex", "copilot"])(
       [prompt("older"), recent],
     );
     expect(replayed.messages).toContain(held);
-    expect(replayed.inputDraft).toBeUndefined();
+    expect(replayed.recoveredDrafts).toEqual([]);
     const echo = { ...prompt("saved"), browser_nonce: held.nonce };
     const settled = reduceTaskEvent(replayed, echo, 2);
     expect(
@@ -88,12 +89,16 @@ it.each(["claude", "codex"])(
       "send",
     );
     const reloading = reload(pending);
-    expect(confirm(reloading, 7, [prompt("different")]).inputDraft).toBe(text);
+    expect(
+      confirm(reloading, 7, [prompt("different")]).recoveredDrafts.map(
+        ({ text }) => text,
+      ),
+    ).toEqual([text]);
     const echo =
       driver === "claude"
         ? prompt("send")
         : { ...prompt("persisted"), correlation_id: "send" };
-    expect(confirm(reloading, 7, [echo]).inputDraft).toBeUndefined();
+    expect(confirm(reloading, 7, [echo]).recoveredDrafts).toEqual([]);
   },
 );
 
@@ -110,8 +115,8 @@ it("does not restore a Copilot send without a durable reload identity", () => {
     6,
   );
   const reloading = reload(pending);
-  expect(confirm(reloading, 7, []).inputDraft).toBeUndefined();
+  expect(confirm(reloading, 7, []).recoveredDrafts).toEqual([]);
   const replayed = confirm(reloading, 7, [prompt("copilot-event-id")]);
-  expect(replayed.inputDraft).toBeUndefined();
+  expect(replayed.recoveredDrafts).toEqual([]);
   expect(replayed.messages).toMatchObject([{ uuid: "copilot-event-id" }]);
 });

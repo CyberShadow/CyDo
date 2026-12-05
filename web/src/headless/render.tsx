@@ -163,7 +163,7 @@ function taskMarkup(client: RenderClient, tid: number) {
       onApproveRetry={unexpectedInteraction}
       onUndoConfirm={unexpectedInteraction}
       onUndoDismiss={unexpectedInteraction}
-      onClearInputDraft={unexpectedInteraction}
+      onAcknowledgeRecoveredDrafts={unexpectedInteraction}
       ordinaryDraftStore={draftStore}
       draftImageUploads={createDraftImageUploads(unexpectedInteraction)}
       onSaveDraft={unexpectedInteraction}
@@ -322,7 +322,7 @@ export function taskView(client: HarnessClient, tid: number) {
     (document) => {
       // Initial SSR markup cannot represent InputBox's draft recovery effect.
       if (
-        client.tasks.get(tid)?.inputDraft &&
+        client.tasks.get(tid)?.recoveredDrafts.length &&
         document.querySelector(".input-textarea")
       )
         throw new Error(

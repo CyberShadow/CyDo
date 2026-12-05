@@ -80,7 +80,7 @@ function AppContent() {
     undoConfirm,
     undoDismiss,
     dismissAttention,
-    clearInputDraft,
+    acknowledgeRecoveredDrafts,
     ordinaryDraftStore,
     pendingTitleSaves,
     taskSettings,
@@ -746,7 +746,9 @@ function AppContent() {
                           onApproveRetry={approveRetry}
                           onUndoConfirm={undoConfirm}
                           onUndoDismiss={undoDismiss}
-                          onClearInputDraft={clearInputDraft}
+                          onAcknowledgeRecoveredDrafts={
+                            acknowledgeRecoveredDrafts
+                          }
                           ordinaryDraftStore={ordinaryDraftStore}
                           onSaveDraft={saveDraft}
                           theme={theme}

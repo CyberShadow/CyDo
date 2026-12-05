@@ -251,7 +251,7 @@ export function useExportedTaskManager(): TaskManager {
     undoConfirm: noop,
     undoDismiss: noop,
     dismissAttention: noop,
-    clearInputDraft: noop,
+    acknowledgeRecoveredDrafts: noop,
     taskSettings: new Map(),
     taskPrompts: {},
     requestTaskSettings: () => {},

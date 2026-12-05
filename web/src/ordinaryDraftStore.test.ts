@@ -26,20 +26,39 @@ describe("OrdinaryDraftStore", () => {
     );
   });
 
-  it("accepts blank and exact-old remote updates", () => {
-    const store = createOrdinaryDraftStore();
-    store.ensure("blank", "");
-    store.ensure("equal", "A");
+  it.each([
+    { local: "A", old: "A", setup: "clean", accepted: true },
+    { local: "A", old: "B", setup: "clean", accepted: false },
+    { local: "", old: "B", setup: "clean", accepted: true },
+    { local: "R", old: "S", setup: "recovery", accepted: false },
+    { local: "", old: "S", setup: "recovery", accepted: false },
+    { local: "R", old: "R", setup: "recovery", accepted: true },
+    { local: "A", old: "A", setup: "edit", accepted: true },
+  ])(
+    "applies remote updates by compare-and-swap for $setup with local '$local' and old '$old'",
+    ({ local, old, setup, accepted }) => {
+      const store = createOrdinaryDraftStore();
+      store.ensure("task", setup === "clean" ? local : "");
+      if (setup === "recovery") {
+        store.recover("task", [{ seq: 1, text: "R" }]);
+        if (local === "") store.write("task", "");
+      }
+      if (setup === "edit") store.write("task", local);
 
-    expect(store.applyRemote("blank", { old_draft: "A", new_draft: "B" })).toBe(
-      true,
-    );
-    expect(store.applyRemote("equal", { old_draft: "A", new_draft: "B" })).toBe(
-      true,
-    );
-    expect(store.read("blank")).toBe("B");
-    expect(store.read("equal")).toBe("B");
-  });
+      expect(
+        store.applyRemote("task", { old_draft: old, new_draft: "peer" }),
+      ).toBe(accepted);
+      expect(store.read("task")).toBe(accepted ? "peer" : local);
+
+      const save = vi.fn(() => true);
+      store.saveRecovery("task", save);
+      if (setup === "recovery" && !accepted) {
+        expect(save).toHaveBeenCalledExactlyOnceWith(local);
+      } else {
+        expect(save).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it("rejects a remote update when local text has diverged", () => {
     const store = createOrdinaryDraftStore();
@@ -156,10 +175,10 @@ describe("ordinary draft presence", () => {
     const { store, notify } = observe();
     store.ensure("task", "");
 
-    store.recover("task", "first");
+    store.recover("task", [{ seq: 1, text: "first" }]);
     expect(notify).toHaveBeenCalledTimes(1);
-    store.recover("task", "second");
-    expect(store.read("task")).toBe("first\n\nsecond");
+    store.recover("task", [{ seq: 2, text: "second" }]);
+    expect(store.read("task")).toBe("second\n\nfirst");
     expect(notify).toHaveBeenCalledTimes(1);
   });
 

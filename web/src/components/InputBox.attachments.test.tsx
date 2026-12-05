@@ -109,6 +109,7 @@ function mount(
         <InputBox
           {...common}
           sessionId={options.sessionId ?? "session"}
+          recoveredDrafts={[]}
           tid={tid}
           ordinaryDraftStore={ordinaryDraftStore}
           draftImageUploads={draftImageUploads}
@@ -659,6 +660,7 @@ it("clears a refusal when sending a text-only suggestion", async () => {
         isProcessing={false}
         onInterrupt={() => {}}
         sessionId="session"
+        recoveredDrafts={[]}
         ordinaryDraftStore={createOrdinaryDraftStore()}
         draftImageUploads={draftImageUploads}
         tid={tid}
@@ -1274,6 +1276,7 @@ function mountSuggestionFlag(
           isProcessing={false}
           onInterrupt={() => {}}
           sessionId="session"
+          recoveredDrafts={[]}
           ordinaryDraftStore={createOrdinaryDraftStore()}
           draftImageUploads={draftImageUploads}
           onSend={() => {}}

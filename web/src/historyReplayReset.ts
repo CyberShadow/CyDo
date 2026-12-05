@@ -137,7 +137,7 @@ export function snapshotUserDrafts(
         { text: canonicalUserTextFromDisplayMessage(message), identities },
       ];
     }),
-  ].filter((draft) => draft.text.length > 0);
+  ].filter((draft) => draft.text.trim() !== "");
   return drafts.length > 0 ? drafts : undefined;
 }
 
@@ -169,9 +169,7 @@ export function reconcileInputDraft(task: TaskState): string | undefined {
     );
   });
   if (remaining.length === 0) return undefined;
-  const prompts = remaining.map((draft) => draft.text);
-  if (task.inputDraft) prompts.unshift(task.inputDraft);
-  return prompts.join("\n\n");
+  return remaining.map((draft) => draft.text).join("\n\n");
 }
 
 type TaskResetLifecycle = Pick<

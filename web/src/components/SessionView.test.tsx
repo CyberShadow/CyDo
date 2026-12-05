@@ -98,7 +98,7 @@ function session(
         onUndoDismiss={() => {}}
         onEditMessage={() => {}}
         onEditRawEvent={() => {}}
-        onClearInputDraft={() => {}}
+        onAcknowledgeRecoveredDrafts={() => {}}
         ordinaryDraftStore={createOrdinaryDraftStore()}
         onAskUserDraftEdit={() => {}}
         onAskUserDraftSave={() => {}}
@@ -179,16 +179,16 @@ it("hides stale overview entries during replacement replay", ({
   ]);
 });
 
-it("appends a second recovery when AskUser releases the composer", () => {
+it("ignores an acknowledged recovery when AskUser releases the composer", async () => {
   const root = roots.create();
   const task = { ...makeTaskState(7), alive: true, historyLoaded: true };
   const ordinaryDraftStore = createOrdinaryDraftStore();
-  const onClearInputDraft = vi.fn();
+  const onAcknowledgeRecoveredDrafts = vi.fn();
   const display = (patch: Partial<TaskState>) => {
     roots.render(
       session({ ...task, ...patch }, false, undefined, undefined, undefined, {
         ordinaryDraftStore,
-        onClearInputDraft,
+        onAcknowledgeRecoveredDrafts,
       }),
       root,
     );
@@ -196,9 +196,17 @@ it("appends a second recovery when AskUser releases the composer", () => {
   const composer = () =>
     root.querySelector<HTMLTextAreaElement>(".input-box textarea");
 
-  display({ inputDraft: "First recovery" });
+  const first = { seq: 1, text: "First recovery" };
+  display({ recoveredDrafts: [first] });
   expect(composer()?.value).toBe("First recovery");
-  expect(onClearInputDraft).toHaveBeenCalledTimes(1);
+  expect(onAcknowledgeRecoveredDrafts).toHaveBeenCalledWith(7, 1);
+  const edited = "First recovery edited";
+  await act(() => {
+    const textarea = composer()!;
+    textarea.value = edited;
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(ordinaryDraftStore.read(task.uuid)).toBe(edited);
 
   display({
     pendingAskUser: {
@@ -212,10 +220,67 @@ it("appends a second recovery when AskUser releases the composer", () => {
   );
   expect(composer()).toBeNull();
 
-  display({ inputDraft: "Second recovery" });
-  expect(composer()?.value).toBe("First recovery\n\nSecond recovery");
-  expect(onClearInputDraft).toHaveBeenCalledTimes(2);
+  display({ recoveredDrafts: [first] });
+  expect(composer()?.value).toBe(edited);
+
+  display({ recoveredDrafts: [{ seq: 2, text: "Second recovery" }] });
+  expect(composer()?.value).toBe(`Second recovery\n\n${edited}`);
+  expect(onAcknowledgeRecoveredDrafts).toHaveBeenLastCalledWith(7, 2);
 });
+
+it.each([
+  ["Recovered prompt \n", "Recovered prompt"],
+  ["First\r\nsecond\rthird", "First\nsecond\nthird"],
+])(
+  "preserves a backward selection when prepending %j",
+  async (recovered, prefix) => {
+    const root = roots.create();
+    const task = { ...makeTaskState(7), alive: true, historyLoaded: true };
+    const ordinaryDraftStore = createOrdinaryDraftStore();
+    const display = (recovered?: string) => {
+      roots.render(
+        session(
+          {
+            ...task,
+            recoveredDrafts:
+              recovered === undefined ? [] : [{ seq: 1, text: recovered }],
+          },
+          false,
+          undefined,
+          undefined,
+          undefined,
+          {
+            ordinaryDraftStore,
+          },
+        ),
+        root,
+      );
+    };
+
+    display();
+    const textarea = root.querySelector<HTMLTextAreaElement>(
+      ".input-box textarea",
+    )!;
+    const draft = " \tMy selected draft";
+    const selectedText = "selected";
+    const start = draft.indexOf(selectedText);
+    await act(() => {
+      textarea.focus();
+      textarea.value = draft;
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    textarea.setSelectionRange(start, start + selectedText.length, "backward");
+
+    display(recovered);
+
+    expect(textarea.value).toBe(`${prefix}\n\nMy selected draft`);
+    expect(document.activeElement).toBe(textarea);
+    expect(
+      textarea.value.slice(textarea.selectionStart, textarea.selectionEnd),
+    ).toBe(selectedText);
+    expect(textarea.selectionDirection).toBe("backward");
+  },
+);
 
 it.each([
   { alive: true, capability: {}, count: 0 },

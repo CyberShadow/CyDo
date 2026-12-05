@@ -5,6 +5,8 @@ import type {
   TaskListEntry,
 } from "./protocol";
 import {
+  acknowledgeRecoveredDrafts,
+  appendRecoveredDraft,
   applyTaskControl,
   reduceTaskEvent,
   reduceUnconfirmedUserMessage,
@@ -13,6 +15,29 @@ import {
   taskStateFromEntry,
 } from "./taskFrames";
 import { makeTaskState, type TaskState } from "./types";
+
+it("acknowledges recoveries through a sequence without reusing it", () => {
+  const first = appendRecoveredDraft(makeTaskState(), "First");
+  const second = appendRecoveredDraft(first, "Second");
+  const third = appendRecoveredDraft(second, "Third");
+  expect(third.recoveredDrafts).toEqual([
+    { seq: 1, text: "First" },
+    { seq: 2, text: "Second" },
+    { seq: 3, text: "Third" },
+  ]);
+  const acknowledged = acknowledgeRecoveredDrafts(third, 2);
+  expect(acknowledged.recoveredDrafts).toEqual([{ seq: 3, text: "Third" }]);
+  const drained = acknowledgeRecoveredDrafts(acknowledged, 3);
+  expect(drained.recoveredDrafts).toEqual([]);
+  const fourth = appendRecoveredDraft(drained, "Fourth");
+  expect(fourth.recoveredDrafts).toEqual([{ seq: 4, text: "Fourth" }]);
+});
+
+it.each(["", " \t\n", "\r\n"])("rejects a blank recovered draft %j", (text) => {
+  expect(() => appendRecoveredDraft(makeTaskState(), text)).toThrow(
+    "Cannot enqueue a blank recovered draft",
+  );
+});
 
 const tid = 1;
 const entry: TaskListEntry = {
@@ -350,13 +375,14 @@ it("resets the transcript on reload and restores omitted prompts when the last F
     historyRequests: ["replace"],
     preReloadDrafts: reload.preReloadDrafts,
   });
-  expect(first.inputDraft).toBeUndefined();
+  expect(first.recoveredDrafts).toEqual([]);
   const settled = applyTaskControl(applyTaskControl(first, start), end);
   expect(settled).toMatchObject({
     historyRequests: [],
     historyLoaded: true,
     preReloadDrafts: undefined,
-    inputDraft: "Check replay",
+    recoveredDrafts: [{ seq: 1, text: "Check replay" }],
+    recoveredDraftSeq: 1,
   });
 });
 

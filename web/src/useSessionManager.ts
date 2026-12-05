@@ -86,6 +86,8 @@ import {
   stagesHistoryReplay,
   reduceTaskEventIn,
   reduceUnconfirmedUserMessage,
+  acknowledgeRecoveredDrafts as acknowledgeTaskRecoveredDrafts,
+  appendRecoveredDraft,
   enqueueHistoryRequest,
   settleHistoryRequestError,
   taskStateFromCreated,
@@ -317,7 +319,7 @@ export interface TaskManager {
   ) => void;
   undoDismiss: (tid: number) => void;
   dismissAttention: (tid: number) => void;
-  clearInputDraft: (tid: number) => void;
+  acknowledgeRecoveredDrafts: (tid: number, throughSeq: number) => void;
   pendingTitleSaves: ReadonlySet<number>;
   setTaskTitle: (
     tid: number,
@@ -1529,19 +1531,22 @@ export function useTaskManager(
       if (!task || task.tid === null) {
         throw new Error(`Cannot send to missing real task ${uuid}`);
       }
+      const { tid } = task;
       const content = buildContentBlocks(text, images);
       const displayContent = displayedSendContent(content);
       const nonce = crypto.randomUUID();
-      const sent = sendMessageAttempt(task.tid, content, nonce, {
+      const sent = sendMessageAttempt(tid, content, nonce, {
         attachmentNames: images?.map(({ name }) => name),
       });
       if (!sent) {
         const draft = mergeRecoveredDraft(task, text);
         if (draft !== undefined) {
           ordinaryDraftStore.write(uuid, draft);
-          saveDraft(task.tid, draft, "recovery");
+          ordinaryDraftStore.save(uuid, (text) =>
+            saveDraft(tid, text, "recovery"),
+          );
         }
-        showServerError(IMAGE_OUTBOX_WRITE_ERROR, task.tid);
+        showServerError(IMAGE_OUTBOX_WRITE_ERROR, tid);
         return;
       }
       const msgIdCounter = task.msgIdCounter + 1;
@@ -1756,7 +1761,9 @@ export function useTaskManager(
             if (task) {
               ordinaryDraftStore.ensure(task.uuid, task.serverDraft ?? "");
               ordinaryDraftStore.write(task.uuid, effect.text);
-              saveDraft(effect.tid, effect.text, "restore-started-draft");
+              ordinaryDraftStore.save(task.uuid, (draft) =>
+                saveDraft(effect.tid, draft, "restore-started-draft"),
+              );
             }
             break;
           }
@@ -1989,9 +1996,13 @@ export function useTaskManager(
         }
       }
       if (recoveredDraft !== undefined) {
-        const recovered = { ...updated, inputDraft: recoveredDraft };
-        if (!stagesHistoryReplay(updated)) commitTask(uuid, recovered);
-        else markDirty(dirty, uuid, recovered);
+        // An image-only confirmation can arrive after its bubble is gone.
+        const next =
+          recoveredDraft.trim() === ""
+            ? { ...updated }
+            : appendRecoveredDraft(updated, recoveredDraft);
+        if (!stagesHistoryReplay(updated)) commitTask(uuid, next);
+        else markDirty(dirty, uuid, next);
       } else markDirty(dirty, uuid, updated);
       executeDraftEffectsRef.current(effects);
     },
@@ -2625,7 +2636,9 @@ export function useTaskManager(
             stageSubmissionRecovery(entry, draft);
             if (draft !== undefined) {
               ordinaryDraftStore.write(task.uuid, draft);
-              saveDraft(tid, draft, "recovery");
+              ordinaryDraftStore.save(task.uuid, (text) =>
+                saveDraft(tid, text, "recovery"),
+              );
             }
           } else {
             outbox.remove(correlation_id);
@@ -3439,7 +3452,9 @@ export function useTaskManager(
         const task = findByTid(entry.tid)!;
         ordinaryDraftStore.ensure(task.uuid, task.serverDraft ?? "");
         ordinaryDraftStore.write(task.uuid, entry.recoveredDraft);
-        saveDraft(entry.tid, entry.recoveredDraft, "recovery-replay");
+        ordinaryDraftStore.save(task.uuid, (draft) =>
+          saveDraft(entry.tid, draft, "recovery-replay"),
+        );
         continue;
       }
       if (
@@ -3887,12 +3902,15 @@ export function useTaskManager(
     [],
   );
 
-  const clearInputDraft = useCallback(
-    (tid: number) => {
-      const t = findByTid(tid);
-      if (!t?.inputDraft) return;
-      const updated = { ...t, inputDraft: undefined };
-      commitTask(t.uuid, updated, "if-present");
+  const acknowledgeRecoveredDrafts = useCallback(
+    (tid: number, throughSeq: number) => {
+      const task = findByTid(tid);
+      if (!task?.recoveredDrafts.some(({ seq }) => seq <= throughSeq)) return;
+      commitTask(
+        task.uuid,
+        acknowledgeTaskRecoveredDrafts(task, throughSeq),
+        "if-present",
+      );
     },
     [commitTask],
   );
@@ -4389,7 +4407,7 @@ export function useTaskManager(
     undoConfirm,
     undoDismiss,
     dismissAttention,
-    clearInputDraft,
+    acknowledgeRecoveredDrafts,
     pendingTitleSaves,
     taskSettings,
     taskPrompts,

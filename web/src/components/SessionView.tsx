@@ -92,7 +92,7 @@ interface SessionViewProps {
     revertFiles: boolean,
   ) => void;
   onUndoDismiss: (tid: number) => void;
-  onClearInputDraft: (tid: number) => void;
+  onAcknowledgeRecoveredDrafts: (tid: number, throughSeq: number) => void;
   ordinaryDraftStore: OrdinaryDraftStore;
   onSaveDraft?: (
     tid: number,
@@ -215,7 +215,7 @@ function SessionViewInner({
   onApproveRetry,
   onUndoConfirm,
   onUndoDismiss,
-  onClearInputDraft,
+  onAcknowledgeRecoveredDrafts,
   ordinaryDraftStore,
   onSaveDraft,
   addToast,
@@ -456,9 +456,12 @@ function SessionViewInner({
     setFileViewerState((s) => (s ? { ...s, height: h } : s));
   }, []);
 
-  const handleInputDraftConsumed = useCallback(() => {
-    onClearInputDraft(tid);
-  }, [onClearInputDraft, tid]);
+  const handleRecoveredDraftsConsumed = useCallback(
+    (throughSeq: number) => {
+      onAcknowledgeRecoveredDrafts(tid, throughSeq);
+    },
+    [onAcknowledgeRecoveredDrafts, tid],
+  );
 
   const ask = task.pendingAskUser;
   const permission = task.pendingPermission ?? permissionAwaitingAgent(task);
@@ -1015,8 +1018,8 @@ function SessionViewInner({
             disabled={connectionStatus !== "connected"}
             sessionId={task.uuid}
             tid={tid}
-            inputDraft={task.inputDraft}
-            onInputDraftConsumed={handleInputDraftConsumed}
+            recoveredDrafts={task.recoveredDrafts}
+            onRecoveredDraftsConsumed={handleRecoveredDraftsConsumed}
             serverDraft={task.serverDraft}
             serverDraftImages={task.serverDraftImages}
             draftImageUploads={draftImageUploads}

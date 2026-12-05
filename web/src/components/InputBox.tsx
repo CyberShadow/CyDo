@@ -1,4 +1,5 @@
 import closeIcon from "../icons/close.svg?raw";
+import type { RecoveredDraft } from "../types";
 import { debounce } from "../debounce";
 import { RefObject } from "preact";
 import {
@@ -28,7 +29,10 @@ import {
   publishControlledImageEntry,
   type ControlledImageStore,
 } from "../controlledImageStore";
-import type { OrdinaryDraftStore } from "../ordinaryDraftStore";
+import {
+  normalizeTextareaValue,
+  type OrdinaryDraftStore,
+} from "../ordinaryDraftStore";
 
 const supportsFieldSizing = CSS.supports("field-sizing", "content");
 
@@ -52,8 +56,8 @@ interface OrdinaryProps extends CommonProps {
   draftImageUploads: DraftImageUploads;
   sessionId: string;
   tid?: number;
-  inputDraft?: string;
-  onInputDraftConsumed?: () => void;
+  recoveredDrafts: readonly RecoveredDraft[];
+  onRecoveredDraftsConsumed?: (throughSeq: number) => void;
   serverDraft?: string;
   ordinaryDraftStore: OrdinaryDraftStore;
   onSaveDraft?: (text: string, trigger: DraftSaveTrigger) => boolean;
@@ -496,8 +500,8 @@ function OrdinaryInputBox({
   getHeicConversion,
   sessionId,
   tid,
-  inputDraft,
-  onInputDraftConsumed,
+  recoveredDrafts,
+  onRecoveredDraftsConsumed,
   serverDraft,
   serverDraftImages = emptyDraftImageList,
   draftImageUploads,
@@ -519,14 +523,22 @@ function OrdinaryInputBox({
   const internalRef = useRef<HTMLTextAreaElement>(null);
   const textareaRef = inputRef ?? internalRef;
   const textRef = useRef(text);
+  const recoverySelection = useRef<{
+    start: number;
+    end: number;
+    direction: HTMLTextAreaElement["selectionDirection"];
+  } | null>(null);
   const draftActive = useRef(false);
 
   const saveDraftDebounced = useMemo(
     () =>
       debounce((trigger: DraftSaveTrigger) => {
-        if (draftActive.current) onSaveDraft?.(textRef.current, trigger);
+        if (draftActive.current && onSaveDraft)
+          ordinaryDraftStore.save(sessionId, (draft) =>
+            onSaveDraft(draft, trigger),
+          );
       }, 500),
-    [onSaveDraft],
+    [onSaveDraft, ordinaryDraftStore, sessionId],
   );
   const saveRecovery = useCallback(() => {
     if (onSaveDraft)
@@ -539,16 +551,8 @@ function OrdinaryInputBox({
       if (next !== textRef.current) saveDraftDebounced.cancel();
       textRef.current = next;
       setText(next);
-      saveRecovery();
     },
-    [saveDraftDebounced, saveRecovery],
-  );
-
-  const writeText = useCallback(
-    (next: string) => {
-      ordinaryDraftStore.write(sessionId, next);
-    },
-    [ordinaryDraftStore, sessionId],
+    [saveDraftDebounced],
   );
 
   const [, setImageVersion] = useState(0);
@@ -622,6 +626,7 @@ function OrdinaryInputBox({
       invalidate,
     );
     draftActive.current = true;
+    saveRecovery();
     window.addEventListener("pagehide", flushDraft);
 
     return () => {
@@ -630,11 +635,17 @@ function OrdinaryInputBox({
       unregister();
     };
     // The snapshot seeds a new owner. Remote updates reach the registered listener.
-  }, [applyText, ordinaryDraftStore, saveDraftDebounced, sessionId]);
+  }, [
+    applyText,
+    ordinaryDraftStore,
+    saveDraftDebounced,
+    saveRecovery,
+    sessionId,
+  ]);
 
   const handleChange = (next: string) => {
     if (!draftActive.current || next === textRef.current) return;
-    writeText(next);
+    ordinaryDraftStore.write(sessionId, next);
     saveDraftDebounced("edit");
   };
 
@@ -689,11 +700,52 @@ function OrdinaryInputBox({
     };
   }, [text]);
 
+  useLayoutEffect(() => {
+    const selection = recoverySelection.current;
+    recoverySelection.current = null;
+    const textarea = textareaRef.current;
+    if (selection && textarea && textarea === document.activeElement) {
+      textarea.setSelectionRange(
+        selection.start,
+        selection.end,
+        selection.direction,
+      );
+    }
+  }, [text, textareaRef]);
+
   useEffect(() => {
-    if (!inputDraft || !draftActive.current) return;
-    ordinaryDraftStore.recover(sessionId, inputDraft);
-    onInputDraftConsumed?.();
-  }, [inputDraft, onInputDraftConsumed, ordinaryDraftStore, sessionId]);
+    const lastRecovery = recoveredDrafts.at(-1);
+    if (!lastRecovery || !draftActive.current) return;
+    // Textarea selection offsets count CRLF as a single newline.
+    const current = normalizeTextareaValue(textRef.current);
+    const textarea = textareaRef.current;
+    const selection = textarea &&
+      textarea === document.activeElement && {
+        start: textarea.selectionStart,
+        end: textarea.selectionEnd,
+        direction: textarea.selectionDirection,
+      };
+    const trimmedStart = current.trimStart();
+    const changed = ordinaryDraftStore.recover(sessionId, recoveredDrafts);
+    if (changed) saveRecovery();
+    if (changed && selection && trimmedStart) {
+      const removedLead = current.length - trimmedStart.length;
+      const prefixLen = textRef.current.length - trimmedStart.length;
+      recoverySelection.current = {
+        start: Math.max(selection.start - removedLead, 0) + prefixLen,
+        end: Math.max(selection.end - removedLead, 0) + prefixLen,
+        direction: selection.direction,
+      };
+    }
+    onRecoveredDraftsConsumed?.(lastRecovery.seq);
+  }, [
+    recoveredDrafts,
+    onRecoveredDraftsConsumed,
+    ordinaryDraftStore,
+    saveRecovery,
+    sessionId,
+    textareaRef,
+  ]);
 
   const sendBlocked = (pending: readonly PendingImage[]) =>
     disabled || !!ending || attachmentsBusy(pending);
@@ -709,7 +761,8 @@ function OrdinaryInputBox({
     const trimmed = text.trim();
     if (!trimmed && images.length === 0) return;
     if (textRef.current) {
-      writeText("");
+      ordinaryDraftStore.discard(sessionId);
+      saveDraftDebounced.cancel();
       onSaveDraft?.("", "submit-clear");
     } else {
       saveDraftDebounced.flush("submit-clear");
@@ -811,7 +864,7 @@ function OrdinaryInputBox({
         ref={textareaRef}
         class="text-input input-textarea"
         value={text}
-        aria-busy={Boolean(inputDraft)}
+        aria-busy={recoveredDrafts.length > 0}
         onInput={(event) => {
           handleChange((event.target as HTMLTextAreaElement).value);
         }}

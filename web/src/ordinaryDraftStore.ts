@@ -1,5 +1,5 @@
 import { computeStatusClass } from "./taskStatus";
-import type { TaskState } from "./types";
+import type { RecoveredDraft, TaskState } from "./types";
 import type { DraftUpdatedMessage } from "./protocol";
 
 export type OrdinaryDraftUpdate = Pick<
@@ -8,6 +8,7 @@ export type OrdinaryDraftUpdate = Pick<
 >;
 
 export type OrdinaryDraftListener = (text: string) => void;
+type SaveDraft = (text: string) => boolean;
 
 export interface OrdinaryDraftStore {
   /** Observe blankness changes and removal of entries. */
@@ -15,8 +16,10 @@ export interface OrdinaryDraftStore {
   ensure(taskUuid: string, initialText: string): string;
   read(taskUuid: string): string | undefined;
   write(taskUuid: string, text: string): void;
-  recover(taskUuid: string, text: string): void;
-  saveRecovery(taskUuid: string, save: (text: string) => boolean): void;
+  discard(taskUuid: string): void;
+  save(taskUuid: string, save: SaveDraft): void;
+  recover(taskUuid: string, drafts: readonly RecoveredDraft[]): boolean;
+  saveRecovery(taskUuid: string, save: SaveDraft): void;
   applyRemote(taskUuid: string, update: OrdinaryDraftUpdate): boolean;
   register(
     taskUuid: string,
@@ -29,20 +32,27 @@ export interface OrdinaryDraftStore {
 
 type Entry = {
   text: string;
-  recovered: boolean;
+  recoveredSeq: number;
   recoveryPending: boolean;
   listener: OrdinaryDraftListener | null;
   onRetire?: () => void;
 };
 
+export function normalizeTextareaValue(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
+}
+
 export function applyRecoveredInputDraft(
   recovered: string,
   current: string,
-  currentIsRecovery: boolean,
 ): string {
-  if (current.length === 0) return recovered;
-  if (!currentIsRecovery || current === recovered) return current;
-  return `${current}\n\n${recovered}`;
+  const recoveredValue = normalizeTextareaValue(recovered);
+  const currentValue = normalizeTextareaValue(current);
+  if (currentValue.trim() === recoveredValue.trim()) return currentValue;
+  const trimmedStart = currentValue.trimStart();
+  return trimmedStart
+    ? `${recoveredValue.trimEnd()}\n\n${trimmedStart}`
+    : recoveredValue;
 }
 
 const hasText = (text: string) => /\S/.test(text);
@@ -93,6 +103,10 @@ export function createOrdinaryDraftStore(): OrdinaryDraftStore {
     return entry;
   };
 
+  const saveEntry = (entry: Entry, save: SaveDraft) => {
+    if (save(entry.text)) entry.recoveryPending = false;
+  };
+
   return {
     observePresence(listener) {
       if (onPresenceChange)
@@ -106,7 +120,7 @@ export function createOrdinaryDraftStore(): OrdinaryDraftStore {
       if (existing) return existing.text;
       entries.set(taskUuid, {
         text: initialText,
-        recovered: false,
+        recoveredSeq: 0,
         recoveryPending: false,
         listener: null,
       });
@@ -121,49 +135,62 @@ export function createOrdinaryDraftStore(): OrdinaryDraftStore {
       const entry = entryFor(taskUuid);
       const presenceChanged = hasText(entry.text) !== hasText(text);
       entry.text = text;
-      entry.recovered = false;
-      entry.recoveryPending = false;
       entry.listener?.(text);
       if (presenceChanged) onPresenceChange?.();
     },
 
-    recover(taskUuid, recovered) {
+    discard(taskUuid) {
       const entry = entryFor(taskUuid);
-      const next = applyRecoveredInputDraft(
-        recovered,
-        entry.text,
-        entry.recovered,
-      );
-      if (next === entry.text) return;
-      const presenceChanged = hasText(entry.text) !== hasText(next);
+      const presenceChanged = hasText(entry.text);
+      entry.text = "";
+      entry.recoveryPending = false;
+      entry.listener?.("");
+      if (presenceChanged) onPresenceChange?.();
+    },
+
+    save(taskUuid, save) {
+      saveEntry(entryFor(taskUuid), save);
+    },
+
+    recover(taskUuid, drafts) {
+      const entry = entryFor(taskUuid);
+      const current = normalizeTextareaValue(entry.text);
+      let next = current;
+      for (const { seq, text } of drafts) {
+        if (seq <= entry.recoveredSeq) continue;
+        next = applyRecoveredInputDraft(text, next);
+        entry.recoveredSeq = seq;
+      }
+      if (next === current) return false;
+      const presenceChanged = hasText(current) !== hasText(next);
       entry.text = next;
-      entry.recovered = true;
       entry.recoveryPending = true;
       entry.listener?.(next);
       if (presenceChanged) onPresenceChange?.();
+      return true;
     },
 
     saveRecovery(taskUuid, save) {
       const entry = entryFor(taskUuid);
-      if (entry.recoveryPending && save(entry.text))
-        entry.recoveryPending = false;
+      if (entry.recoveryPending) saveEntry(entry, save);
     },
 
     applyRemote(taskUuid, { old_draft, new_draft }) {
       const entry = entries.get(taskUuid) ?? {
         text: old_draft,
-        recovered: false,
+        recoveredSeq: 0,
         recoveryPending: false,
         listener: null,
       };
       entries.set(taskUuid, entry);
-      if (entry.text !== "" && entry.text !== old_draft) return false;
-      if (entry.text !== new_draft) {
-        entry.recovered = false;
-        entry.recoveryPending = false;
-      }
+      if (
+        entry.text !== old_draft &&
+        (entry.recoveryPending || entry.text !== "")
+      )
+        return false;
       const presenceChanged = hasText(entry.text) !== hasText(new_draft);
       entry.text = new_draft;
+      entry.recoveryPending = false;
       entry.listener?.(new_draft);
       if (presenceChanged) onPresenceChange?.();
       return true;

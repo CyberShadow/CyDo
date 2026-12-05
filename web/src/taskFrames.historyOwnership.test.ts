@@ -55,7 +55,12 @@ function preview(): TaskState {
 
 function beforeReload(): TaskState {
   return reduceTaskEvent(
-    { ...preview(), driver: "codex", inputDraft: existingDraft },
+    {
+      ...preview(),
+      driver: "codex",
+      recoveredDrafts: [{ seq: 1, text: existingDraft }],
+      recoveredDraftSeq: 1,
+    },
     { ...userEvent, pending: true },
   );
 }
@@ -123,7 +128,9 @@ it("preserves an earlier expansion across reload and settles drafts after its re
 
   const expanded = applyTaskControl(replay, end);
   expect(historyBusy(expanded)).toBe(true);
-  expect(expanded.inputDraft).toBe(existingDraft);
+  expect(expanded.recoveredDrafts.map(({ text }) => text)).toEqual([
+    existingDraft,
+  ]);
 
   const replacement = start(expanded, 0, 1);
   expect(stagesHistoryReplay(replacement)).toBe(false);
@@ -132,7 +139,9 @@ it("preserves an earlier expansion across reload and settles drafts after its re
     end,
   );
   expect(historyBusy(settled)).toBe(false);
-  expect(settled.inputDraft).toBe(existingDraft);
+  expect(settled.recoveredDrafts.map(({ text }) => text)).toEqual([
+    existingDraft,
+  ]);
   expect(settled.preReloadDrafts).toBeUndefined();
 });
 
@@ -150,7 +159,9 @@ it.each(["echo", "error"] as const)(
 
     const intermediate = applyTaskControl(start(second), end);
     expect(historyBusy(intermediate)).toBe(true);
-    expect(intermediate.inputDraft).toBe(existingDraft);
+    expect(intermediate.recoveredDrafts.map(({ text }) => text)).toEqual([
+      existingDraft,
+    ]);
     expect(intermediate.preReloadDrafts).toMatchObject([{ text: prompt }]);
 
     const settled =
@@ -162,8 +173,8 @@ it.each(["echo", "error"] as const)(
           );
     expect(historyBusy(settled)).toBe(false);
     expect(settled.preReloadDrafts).toBeUndefined();
-    expect(settled.inputDraft).toBe(
-      reply === "error" ? `${existingDraft}\n\n${prompt}` : existingDraft,
+    expect(settled.recoveredDrafts.map(({ text }) => text)).toEqual(
+      reply === "error" ? [existingDraft, prompt] : [existingDraft],
     );
   },
 );
@@ -175,12 +186,17 @@ it("preserves the reload snapshot when the only reply is an error", () => {
   );
   const failed = settleHistoryRequestError(pending);
   expect(historyBusy(failed)).toBe(false);
-  expect(failed.inputDraft).toBe(existingDraft);
+  expect(failed.recoveredDrafts.map(({ text }) => text)).toEqual([
+    existingDraft,
+  ]);
   expect(failed.preReloadDrafts).toMatchObject([{ text: prompt }]);
 
   const retry = enqueueHistoryRequest(failed, "replace");
   const settled = applyTaskControl(start(retry), end);
-  expect(settled.inputDraft).toBe(`${existingDraft}\n\n${prompt}`);
+  expect(settled.recoveredDrafts.map(({ text }) => text)).toEqual([
+    existingDraft,
+    prompt,
+  ]);
   expect(settled.preReloadDrafts).toBeUndefined();
 });
 
@@ -197,7 +213,9 @@ it("recovers a confirmed undo suffix shown by a replay during an exit reload", (
   expect(expanded.messages).toMatchObject([
     { type: "user", content: anchoredUser.content },
   ]);
-  expect(expanded.inputDraft).toBe(existingDraft);
+  expect(expanded.recoveredDrafts.map(({ text }) => text)).toEqual([
+    existingDraft,
+  ]);
 
   const second = enqueueHistoryRequest(
     applyTaskControl(expanded, undo),
@@ -205,25 +223,33 @@ it("recovers a confirmed undo suffix shown by a replay during an exit reload", (
   );
   const intermediate = applyTaskControl(start(second), end);
   expect(historyBusy(intermediate)).toBe(true);
-  expect(intermediate.inputDraft).toBe(existingDraft);
+  expect(intermediate.recoveredDrafts.map(({ text }) => text)).toEqual([
+    existingDraft,
+  ]);
 
   const settled = applyTaskControl(start(intermediate), end);
   expect(historyBusy(settled)).toBe(false);
-  expect(settled.inputDraft?.split("\n\n").sort()).toEqual(
-    [existingDraft, prompt, removedPrompt].sort(),
-  );
+  expect(settled.recoveredDrafts).toEqual([
+    { seq: 1, text: existingDraft },
+    { seq: 2, text: `${prompt}\n\n${removedPrompt}` },
+  ]);
   const refreshed = enqueueHistoryRequest(
     applyTaskControl(settled, reload),
     "replace",
   );
-  expect(applyTaskControl(start(refreshed), end).inputDraft).toBe(
-    settled.inputDraft,
+  expect(applyTaskControl(start(refreshed), end).recoveredDrafts).toEqual(
+    settled.recoveredDrafts,
   );
 });
 
 it("recovers a later pending prompt when an exit reload overlaps an undo", () => {
   const loaded = reduceTaskEvent(
-    { ...preview(), driver: "codex", inputDraft: existingDraft },
+    {
+      ...preview(),
+      driver: "codex",
+      recoveredDrafts: [{ seq: 1, text: existingDraft }],
+      recoveredDraftSeq: 1,
+    },
     anchoredUser,
     4,
   );
@@ -244,19 +270,22 @@ it("recovers a later pending prompt when an exit reload overlaps an undo", () =>
   );
   const intermediate = applyTaskControl(start(second), end);
   expect(historyBusy(intermediate)).toBe(true);
-  expect(intermediate.inputDraft).toBe(existingDraft);
+  expect(intermediate.recoveredDrafts.map(({ text }) => text)).toEqual([
+    existingDraft,
+  ]);
 
   const settled = applyTaskControl(start(intermediate), end);
   expect(historyBusy(settled)).toBe(false);
-  expect(settled.inputDraft).toBe(
-    `${existingDraft}\n\n${removedPrompt}\n\n${prompt}`,
-  );
+  expect(settled.recoveredDrafts.map(({ text }) => text)).toEqual([
+    existingDraft,
+    `${removedPrompt}\n\n${prompt}`,
+  ]);
   const refreshed = enqueueHistoryRequest(
     applyTaskControl(settled, reload),
     "replace",
   );
-  expect(applyTaskControl(start(refreshed), end).inputDraft).toBe(
-    settled.inputDraft,
+  expect(applyTaskControl(start(refreshed), end).recoveredDrafts).toEqual(
+    settled.recoveredDrafts,
   );
 });
 
@@ -273,7 +302,8 @@ it.each(["unconfirmed", "recaptured"] as const)(
     const base = {
       ...preview(),
       driver: "codex" as const,
-      inputDraft: existingDraft,
+      recoveredDrafts: [{ seq: 1, text: existingDraft }],
+      recoveredDraftSeq: 1,
     };
     const loaded =
       candidate === "unconfirmed"
@@ -298,7 +328,9 @@ it.each(["unconfirmed", "recaptured"] as const)(
 
     const intermediate = applyTaskControl(start(second), end);
     expect(historyBusy(intermediate)).toBe(true);
-    expect(intermediate.inputDraft).toBe(existingDraft);
+    expect(intermediate.recoveredDrafts.map(({ text }) => text)).toEqual([
+      existingDraft,
+    ]);
 
     const settled = applyTaskControl(
       reduceTaskEvent(
@@ -312,7 +344,10 @@ it.each(["unconfirmed", "recaptured"] as const)(
     expect(settled.messages).toMatchObject([
       { type: "user", content: submission.content },
     ]);
-    expect(settled.inputDraft).toBe(`${existingDraft}\n\n${removedPrompt}`);
+    expect(settled.recoveredDrafts.map(({ text }) => text)).toEqual([
+      existingDraft,
+      removedPrompt,
+    ]);
   },
 );
 
@@ -325,7 +360,12 @@ it.each(["empty", "echo"] as const)(
       correlation_id: "submission-1",
     };
     const loaded = reduceTaskEvent(
-      { ...preview(), driver: "codex", inputDraft: existingDraft },
+      {
+        ...preview(),
+        driver: "codex",
+        recoveredDrafts: [{ seq: 1, text: existingDraft }],
+        recoveredDraftSeq: 1,
+      },
       { ...submitted, pending: true },
     );
     const expansion = enqueueHistoryRequest(loaded, "expand");
@@ -345,11 +385,16 @@ it.each(["empty", "echo"] as const)(
         ? replayPrompt(second)
         : applyTaskControl(start(second), end);
     expect(historyBusy(olderReply)).toBe(true);
-    expect(olderReply.inputDraft).toBe(existingDraft);
+    expect(olderReply.recoveredDrafts.map(({ text }) => text)).toEqual([
+      existingDraft,
+    ]);
 
     const settled = settleHistoryRequestError(olderReply);
     expect(historyBusy(settled)).toBe(false);
-    expect(settled.inputDraft).toBe(`${existingDraft}\n\n${removedPrompt}`);
+    expect(settled.recoveredDrafts.map(({ text }) => text)).toEqual([
+      existingDraft,
+      removedPrompt,
+    ]);
   },
 );
 

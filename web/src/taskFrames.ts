@@ -220,6 +220,29 @@ export function taskStateFromCreated(msg: TaskCreatedMessage): TaskState {
   );
 }
 
+export function appendRecoveredDraft(task: TaskState, text: string): TaskState {
+  if (text.trim() === "")
+    throw new Error("Cannot enqueue a blank recovered draft");
+  const seq = task.recoveredDraftSeq + 1;
+  return {
+    ...task,
+    recoveredDrafts: [...task.recoveredDrafts, { seq, text }],
+    recoveredDraftSeq: seq,
+  };
+}
+
+export function acknowledgeRecoveredDrafts(
+  task: TaskState,
+  throughSeq: number,
+): TaskState {
+  return {
+    ...task,
+    recoveredDrafts: task.recoveredDrafts.filter(
+      (draft) => draft.seq > throughSeq,
+    ),
+  };
+}
+
 export function enqueueHistoryRequest(
   task: TaskState,
   kind: HistoryRequestKind,
@@ -237,9 +260,9 @@ export function stagesHistoryReplay(task: TaskState): boolean {
 
 function finishReloadDrafts(task: TaskState): TaskState {
   if (historyBusy(task) || task.historyReloadCycle !== "replayed") return task;
+  const recovered = reconcileInputDraft(task);
   return {
-    ...task,
-    inputDraft: reconcileInputDraft(task) ?? task.inputDraft,
+    ...(recovered === undefined ? task : appendRecoveredDraft(task, recovered)),
     historyReloadCycle: undefined,
     preReloadDrafts: undefined,
   };

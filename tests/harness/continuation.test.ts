@@ -298,7 +298,7 @@ async function assertRepairReload(
     );
   }
   await client.waitForHistory();
-  assert.equal(client.tasks.get(reload.tid)?.inputDraft, undefined);
+  assert.deepEqual(client.tasks.get(reload.tid)?.recoveredDrafts, []);
 }
 
 harnessTest(

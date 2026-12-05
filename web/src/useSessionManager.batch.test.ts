@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import { OverlayProvider } from "./overlay";
 import { h, render } from "preact";
@@ -23,8 +25,13 @@ import { isReplaying } from "./taskFrames";
 import { deepFreeze } from "./testing/deepFreeze";
 import { replayStream, type ReplayOperation } from "./testing/replayStreams";
 import type { TaskState } from "./types";
-import { useTaskManager, type TaskManager } from "./useSessionManager";
+import {
+  getLiveTaskForTest,
+  useTaskManager,
+  type TaskManager,
+} from "./useSessionManager";
 import { WriteBatch } from "./writeBatch";
+import { withTaskLinks } from "./test-support/taskLinks";
 
 beforeAll(() => {
   configureTreeSitterAssets(installedTreeSitterBytes);
@@ -36,19 +43,13 @@ const frames = new Map<number, FrameRequestCallback>();
 const addToast = vi.fn();
 let frameId = 0;
 let root: Element;
+let restoreDocumentHidden: () => void;
 let manager: TaskManager;
 let connection: InstanceType<typeof MockConnection>;
 
 const browserDocument = vi.hoisted(() => {
   vi.stubGlobal("CSS", { supports: () => false });
-  const document = {
-    hidden: false,
-    querySelector: () => null,
-    addEventListener: vi.fn(),
-    removeEventListener: vi.fn(),
-  };
-  vi.stubGlobal("document", document);
-  return document;
+  return { hidden: false };
 });
 
 vi.mock("preact-iso", () => ({
@@ -66,6 +67,7 @@ vi.mock("./outbox", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./outbox")>()),
   outbox: {
     all: () => [],
+    subscribe: () => () => {},
     byTid: () => [],
     acceptSend: vi.fn(),
     add: vi.fn(),
@@ -194,7 +196,24 @@ describe("task event batches", () => {
     path = "/source/project";
     vi.stubGlobal("location", { pathname: path });
     vi.stubGlobal("CSS", { supports: () => false });
-    vi.stubGlobal("document", browserDocument);
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    vi.stubGlobal("matchMedia", () => ({
+      matches: true,
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    const documentHidden = vi
+      .spyOn(document, "hidden", "get")
+      .mockImplementation(() => browserDocument.hidden);
+    restoreDocumentHidden = () => {
+      documentHidden.mockRestore();
+    };
     const session = new Map<string, string>();
     vi.stubGlobal("sessionStorage", {
       getItem: (key: string) => session.get(key) ?? null,
@@ -206,14 +225,8 @@ describe("task event batches", () => {
       return frameId;
     });
     vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
-    root = {
-      nodeType: 1,
-      namespaceURI: "http://www.w3.org/1999/xhtml",
-      firstChild: null,
-      childNodes: [],
-      insertBefore: vi.fn(),
-      removeChild: vi.fn(),
-    } as unknown as Element;
+    root = document.createElement("div");
+    document.body.appendChild(root);
 
     await act(() => {
       render(h(Probe, {}), root);
@@ -226,7 +239,9 @@ describe("task event batches", () => {
     await act(() => {
       render(null, root);
     });
+    root.remove();
     frames.clear();
+    restoreDocumentHidden();
     vi.unstubAllGlobals();
   });
 
@@ -969,7 +984,8 @@ describe("task event batches", () => {
     expect(task).toMatchObject({
       historyLoaded: true,
       historyWindowStart: 0,
-      inputDraft: "not-persisted",
+      recoveredDrafts: [{ seq: 1, text: "not-persisted" }],
+      recoveredDraftSeq: 1,
     });
     expect(
       task.blocks.get(task.itemIdMap.get("subscribed-assistant")!),
@@ -1159,8 +1175,8 @@ describe("task event batches", () => {
         historyRequests: index === 0 ? ["replace"] : [],
         messages: [{ uuid }],
       });
-      expect(currentTask().inputDraft).toBe(
-        index === 0 ? undefined : "unpersisted",
+      expect(currentTask().recoveredDrafts.map(({ text }) => text)).toEqual(
+        index === 0 ? [] : ["unpersisted"],
       );
     }
   });
@@ -1196,9 +1212,11 @@ describe("task event batches", () => {
     expect(connection.requestHistory).toHaveBeenCalledTimes(3);
     await route(false);
     await publishWindow();
-    expect(currentTask().inputDraft).toBeUndefined();
+    expect(currentTask().recoveredDrafts).toEqual([]);
     await publishWindow();
-    expect(currentTask().inputDraft).toBe("draft A");
+    expect(currentTask().recoveredDrafts.map(({ text }) => text)).toEqual([
+      "draft A",
+    ]);
     await route(true);
 
     await flush(() => {
@@ -1213,11 +1231,14 @@ describe("task event batches", () => {
     await publishWindow();
     await route(true);
     expect(manager.activeTaskId).toBe(String(tid));
-    expect(currentTask().inputDraft).toBe("draft A\n\ndraft B");
+    expect(currentTask().recoveredDrafts.map(({ text }) => text)).toEqual([
+      "draft A",
+      "draft B",
+    ]);
     await act(() => {
-      manager.clearInputDraft(tid);
+      manager.acknowledgeRecoveredDrafts(tid, 2);
     });
-    expect(currentTask().inputDraft).toBeUndefined();
+    expect(currentTask().recoveredDrafts).toEqual([]);
   });
 
   it.each([
@@ -1451,7 +1472,7 @@ describe("task event batches", () => {
       preReloadDrafts: undefined,
       historyRequests: [],
       historyReplyStarted: false,
-      inputDraft: undefined,
+      recoveredDrafts: [],
       sessionStatus: task.isProcessing ? task.sessionStatus : null,
     };
   }
@@ -1728,42 +1749,44 @@ describe("task event batches", () => {
     };
   }
 
-  function renderSession() {
+  function sessionView(acknowledge = manager.acknowledgeRecoveredDrafts) {
     const noop = () => {};
-    return renderToString(
-      h(OverlayProvider, {
-        children: h(SessionView, {
-          heicConversion: { available: false },
-          getHeicConversion: () => ({ available: false }),
-          task: currentTask(),
-          connectionStatus: "connected",
-          tasksLoading: false,
-          isActive: true,
-          onSend: noop,
-          onInterrupt: noop,
-          onKill: noop,
-          onCloseStdin: noop,
-          onResume: noop,
-          onFork: noop,
-          onUndo: noop,
-          onUndoConfirm: noop,
-          onUndoDismiss: noop,
-          onClearInputDraft: noop,
-          ordinaryDraftStore: manager.ordinaryDraftStore,
-          draftImageUploads: createDraftImageUploads(vi.fn()),
-          onAskUserDraftEdit: noop,
-          onAskUserDraftSave: noop,
-          onAskUserResponse: noop,
-          onPermissionDraftEdit: noop,
-          onPermissionDraftSave: noop,
-          onPermissionPromptResponse: noop,
-          onPermissionPromptCancelTimeout: noop,
-          theme: "dark",
-          onToggleTheme: noop,
-          onToggleSidebar: noop,
-        }),
+    return h(OverlayProvider, {
+      children: h(SessionView, {
+        heicConversion: { available: false },
+        getHeicConversion: () => ({ available: false }),
+        task: currentTask(),
+        connectionStatus: "connected",
+        tasksLoading: false,
+        isActive: true,
+        onSend: noop,
+        onInterrupt: noop,
+        onKill: noop,
+        onCloseStdin: noop,
+        onResume: noop,
+        onFork: noop,
+        onUndo: noop,
+        onUndoConfirm: noop,
+        onUndoDismiss: noop,
+        onAcknowledgeRecoveredDrafts: acknowledge,
+        ordinaryDraftStore: manager.ordinaryDraftStore,
+        draftImageUploads: createDraftImageUploads(vi.fn()),
+        onAskUserDraftEdit: noop,
+        onAskUserDraftSave: noop,
+        onAskUserResponse: noop,
+        onPermissionDraftEdit: noop,
+        onPermissionDraftSave: noop,
+        onPermissionPromptResponse: noop,
+        onPermissionPromptCancelTimeout: noop,
+        theme: "dark",
+        onToggleTheme: noop,
+        onToggleSidebar: noop,
       }),
-    );
+    });
+  }
+
+  function renderSession() {
+    return renderToString(sessionView());
   }
 
   it("clears the permission countdown while preserving a dirty local draft", async () => {
@@ -1925,6 +1948,180 @@ describe("task event batches", () => {
     }
   });
 
+  it.each([false, true])(
+    "keeps both withdrawal confirmations until acknowledged (staged replay: %s)",
+    async (staged) => {
+      await requestInitialHistory(3);
+      await publishWindow();
+      const first = "First withdrawn prompt";
+      const second = "Second withdrawn prompt";
+      await act(() => {
+        manager.send(currentTask().uuid, first);
+      });
+      const firstNonce = connection.sendMessage.mock.lastCall![2];
+      await act(() => {
+        manager.send(currentTask().uuid, second);
+      });
+      const secondNonce = connection.sendMessage.mock.lastCall![2];
+      await act(() => {
+        manager.unsendMessage(tid, firstNonce);
+        manager.unsendMessage(tid, secondNonce);
+      });
+      expect(connection.unsendMessage.mock.calls).toEqual([
+        [tid, firstNonce],
+        [tid, secondNonce],
+      ]);
+
+      const confirm = (nonce: string) => {
+        connection.onTaskMessage(tid, {
+          type: "user_message/consumed",
+          uuid: nonce,
+          consumed_as: "cancelled",
+          correlation_id: nonce,
+        });
+      };
+      const firstDraft = { seq: 1, text: first };
+      const secondDraft = { seq: 2, text: second };
+
+      if (!staged) {
+        await flush(() => {
+          confirm(firstNonce);
+          confirm(secondNonce);
+        });
+        expect(currentTask().recoveredDrafts).toEqual([
+          firstDraft,
+          secondDraft,
+        ]);
+        const acknowledge = vi.fn(manager.acknowledgeRecoveredDrafts);
+        const composerRoot = document.createElement("div");
+        document.body.appendChild(composerRoot);
+        try {
+          await act(() => {
+            render(withTaskLinks(sessionView(acknowledge)), composerRoot);
+          });
+          expect(composerRoot.querySelector("textarea")?.value).toBe(
+            `${second}\n\n${first}`,
+          );
+          expect(acknowledge).toHaveBeenCalledExactlyOnceWith(
+            tid,
+            secondDraft.seq,
+          );
+          expect(currentTask().recoveredDrafts).toEqual([]);
+          expect(getLiveTaskForTest!(tid)?.recoveredDrafts).toEqual([]);
+        } finally {
+          await act(() => {
+            render(null, composerRoot);
+          });
+          composerRoot.remove();
+        }
+        return;
+      }
+
+      await flush(() => {
+        confirm(firstNonce);
+      });
+      expect(currentTask().recoveredDrafts).toEqual([firstDraft]);
+      await act(() => {
+        manager.loadMoreHistory(tid);
+      });
+      await flush(() => {
+        startWindow(6, 1);
+      });
+      await flush(() => {
+        confirm(secondNonce);
+      });
+      expect(currentTask().recoveredDrafts).toEqual([firstDraft]);
+      expect(getLiveTaskForTest!(tid)?.recoveredDrafts).toEqual([
+        firstDraft,
+        secondDraft,
+      ]);
+
+      await act(() => {
+        manager.acknowledgeRecoveredDrafts(tid, firstDraft.seq);
+        manager.acknowledgeRecoveredDrafts(tid, firstDraft.seq);
+      });
+      expect(currentTask().recoveredDrafts).toEqual([firstDraft]);
+      await flush(() => {
+        connection.onTaskMessage(tid, historyUser("earlier"), 6);
+        endHistory();
+      });
+      expect(currentTask().recoveredDrafts).toEqual([secondDraft]);
+    },
+  );
+
+  it("leaves a typed composer draft unchanged when withdrawing an image-only message", async () => {
+    await requestInitialHistory(3);
+    await publishWindow();
+    const image = { id: "image", name: "image.png", media_type: "image/png" };
+    const draftImages = { images: [image], seq: 1 };
+    await act(() => {
+      connection.onControlMessage({
+        type: "draft_images_updated",
+        tid,
+        draft_images: draftImages,
+      });
+    });
+    const { outbox } = await import("./outbox");
+    vi.spyOn(outbox, "add").mockReturnValueOnce(true);
+    await act(() => {
+      manager.send(currentTask().uuid, "", [image]);
+    });
+    const [sentTid, content, nonce] = connection.sendMessage.mock.lastCall!;
+    expect(sentTid).toBe(tid);
+    expect(content).toEqual([{ type: "draft_image", id: image.id }]);
+
+    const composerRoot = document.createElement("div");
+    document.body.appendChild(composerRoot);
+    const display = () => {
+      render(withTaskLinks(sessionView()), composerRoot);
+    };
+    try {
+      await act(display);
+      const textarea = composerRoot.querySelector("textarea")!;
+      const typed = "Typed while waiting";
+      await act(() => {
+        manager.unsendMessage(tid, nonce);
+        textarea.value = typed;
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(connection.unsendMessage).toHaveBeenCalledWith(tid, nonce);
+      expect(manager.ordinaryDraftStore.read(currentTask().uuid)).toBe(typed);
+      await act(() => {
+        for (const [id, callback] of frames) {
+          frames.delete(id);
+          callback(0);
+        }
+      });
+      await flush(() => {
+        connection.onTaskMessage(tid, {
+          type: "user_message/consumed",
+          uuid: nonce,
+          consumed_as: "cancelled",
+          correlation_id: nonce,
+        });
+      });
+      const queued = currentTask().recoveredDrafts;
+      await act(display);
+
+      expect(textarea.value).toBe(typed);
+      expect(
+        currentTask().messages.some((message) => message.nonce === nonce),
+      ).toBe(false);
+      expect(currentTask().serverDraftImages).toEqual(draftImages);
+      expect(
+        composerRoot.querySelector(".image-previews img")?.getAttribute("src"),
+      ).toBe(`/api/draft-image?tid=${tid}&id=${image.id}`);
+      expect(queued).toEqual([]);
+      expect(currentTask().recoveredDrafts).toEqual([]);
+      expect(currentTask().recoveredDraftSeq).toBe(0);
+    } finally {
+      await act(() => {
+        render(null, composerRoot);
+      });
+      composerRoot.remove();
+    }
+  });
+
   it("restores a locally withdrawn prompt when the confirmation is replayed", async () => {
     await publishServerStatus(3);
     const text = "Restore my queued prompt";
@@ -1974,7 +2171,8 @@ describe("task event batches", () => {
     expect(currentTask()).toMatchObject({
       historyLoaded: false,
       historyReceived: 3,
-      inputDraft: text,
+      recoveredDrafts: [{ seq: 1, text: text }],
+      recoveredDraftSeq: 1,
     });
 
     const historyOperations = { fork: {}, undo: {} };
@@ -1990,7 +2188,8 @@ describe("task event batches", () => {
       historyLoaded: true,
       historyReceived: undefined,
       historyOperations,
-      inputDraft: text,
+      recoveredDrafts: [{ seq: 1, text: text }],
+      recoveredDraftSeq: 1,
     });
   });
 
@@ -2051,7 +2250,9 @@ describe("task event batches", () => {
         );
         endHistory();
       });
-      expect(currentTask().inputDraft).toBe(requester ? prompt : undefined);
+      expect(currentTask().recoveredDrafts.map(({ text }) => text)).toEqual(
+        requester ? [prompt] : [],
+      );
     },
   );
 
@@ -2093,7 +2294,9 @@ describe("task event batches", () => {
       };
       if (tab === "requesting tab") {
         await flush(confirm);
-        expect(currentTask().inputDraft).toBe(text);
+        expect(currentTask().recoveredDrafts.map(({ text }) => text)).toEqual([
+          text,
+        ]);
       } else {
         await requestInitialHistory(3);
         await flush(() => {
@@ -2101,7 +2304,7 @@ describe("task event batches", () => {
           confirm();
           endHistory();
         });
-        expect(currentTask().inputDraft).toBeUndefined();
+        expect(currentTask().recoveredDrafts).toEqual([]);
       }
     },
   );

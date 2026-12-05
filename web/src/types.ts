@@ -358,6 +358,8 @@ export interface ItemEnrichment {
 
 export type HistoryRequestKind = "replace" | "expand";
 
+export type RecoveredDraft = { readonly seq: number; readonly text: string };
+
 export interface TaskState {
   usageProfile?: string;
   uuid: string;
@@ -405,11 +407,10 @@ export interface TaskState {
    *  cycle. Set on the first task_reload that opens a cycle; cleared at the
    *  closing task_history_end. Untouched by intermediate reloads. */
   preReloadDrafts?: PreReloadDraft[];
-  /** Number of outstanding task_history_end replies expected for this task.
-   *  Incremented on every requestHistory send, decremented on every
-   *  task_history_end receive. Reconciliation runs when this transitions 1→0. */
-  /** Recovered draft text to inject into the input box once after a reload. */
-  inputDraft?: string;
+  /** Unsend and replay recoveries awaiting composer acknowledgement, oldest first. */
+  recoveredDrafts: readonly RecoveredDraft[];
+  /** Last sequence assigned by a recovery producer, retained after acknowledgement. */
+  recoveredDraftSeq: number;
   workspace?: string;
   projectPath?: string;
   /** Parent task ID (0 or undefined = no parent). */
@@ -498,6 +499,8 @@ export function makeTaskState(
   return {
     uuid: crypto.randomUUID(),
     serverDraftImages: { images: [], seq: 0 },
+    recoveredDrafts: [],
+    recoveredDraftSeq: 0,
     tid,
     status,
     messages: [],

@@ -88,7 +88,8 @@ function makeRichState(): TaskState {
     historyReceived: 5,
     historyRequests: ["replace", "replace"],
     preReloadDrafts: [{ text: "draft A", identities: [] }],
-    inputDraft: "draft B",
+    recoveredDrafts: [{ seq: 1, text: "draft B" }],
+    recoveredDraftSeq: 1,
     error: "stderr line",
     undoPending: {
       anchor: "u-1",
@@ -268,7 +269,9 @@ describe("history replay reset", () => {
         subject: "Failed to load session history",
       },
     });
-    expect(replayed.inputDraft).toBe("optimistic input");
+    expect(replayed.recoveredDrafts.map(({ text }) => text)).toEqual([
+      "optimistic input",
+    ]);
   });
 
   describe("Claude draft recovery", () => {
@@ -496,7 +499,7 @@ describe("history replay reset", () => {
       );
       expect(loaded.historyLoaded).toBe(true);
       expect(loaded.messages).toMatchObject([{ content }]);
-      expect(loaded.inputDraft).toBeUndefined();
+      expect(loaded.recoveredDrafts).toEqual([]);
     });
   });
 
@@ -600,7 +603,8 @@ describe("history replay reset", () => {
       historyReloadCycle: "awaiting",
       historyLoaded: false,
       historyReceived: 0,
-      inputDraft: "draft B",
+      recoveredDrafts: [{ seq: 1, text: "draft B" }],
+      recoveredDraftSeq: 1,
       preReloadDrafts: [{ text: "unpersisted", identities: ["unpersisted"] }],
     });
   });
@@ -993,6 +997,10 @@ it("snapshots only unconfirmed rows when history is unavailable", () => {
       user("u2"),
       user("p1", { ackState: 4 }),
       user("p2", { echoPending: true }),
+      user("blank", {
+        pending: true,
+        content: [{ type: "text", text: " \t\r\n" }],
+      }),
     ],
   };
   for (const reason of [
@@ -1066,15 +1074,16 @@ it("snapshots the suffix from the undo boundary", () => {
   ).toEqual(["u1", "u2", "u3", "p1"]);
 });
 
-it("preserves pending Claude recovery before an omitted submission", () => {
+it("reconciles an omitted Claude submission independently of a pending recovery", () => {
   expect(
     reconcileInputDraft({
       ...makeTaskState(1, true, true),
       driver: "claude",
-      inputDraft: "Withdrawn prompt",
+      recoveredDrafts: [{ seq: 1, text: "Withdrawn prompt" }],
+      recoveredDraftSeq: 1,
       preReloadDrafts: [{ text: "Omitted prompt", identities: ["omitted"] }],
     }),
-  ).toBe("Withdrawn prompt\n\nOmitted prompt");
+  ).toBe("Omitted prompt");
 });
 
 it.each([
@@ -1116,7 +1125,8 @@ it.each([
     const initial: TaskState = {
       ...makeTaskState(1, true, true),
       driver,
-      inputDraft: "Existing draft",
+      recoveredDrafts: [{ seq: 1, text: "Existing draft" }],
+      recoveredDraftSeq: 1,
     };
     const confirmed = reduceMessage(
       reduceMessage(initial, retained, 0),
@@ -1165,7 +1175,7 @@ it.each([
       1,
     );
     expect(reconcileInputDraft(replayed)).toBe(
-      "Existing draft\n\nRemoved prompt\n\nRetained prompt",
+      "Removed prompt\n\nRetained prompt",
     );
   },
 );
@@ -1274,7 +1284,8 @@ it("restores a legacy Claude undo suffix without matching replay identities", ()
       removed,
       { ...removed, id: "pending", nonce: "pending", pending: true },
     ],
-    inputDraft: "existing",
+    recoveredDrafts: [{ seq: 1, text: "existing" }],
+    recoveredDraftSeq: 1,
   };
   task.replacementEvents.set(
     2,
@@ -1292,5 +1303,5 @@ it("restores a legacy Claude undo suffix without matching replay identities", ()
         undo_anchor: "line:2",
       }),
     }),
-  ).toBe("existing\n\nrepeat\n\nrepeat");
+  ).toBe("repeat\n\nrepeat");
 });

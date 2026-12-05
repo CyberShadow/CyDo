@@ -5796,6 +5796,7 @@ describe("submission acknowledgement routing", () => {
         return h(InputBox, {
           tid,
           sessionId: current.uuid,
+          recoveredDrafts: current.recoveredDrafts,
           serverDraftImages: current.serverDraftImages,
           draftImageUploads,
           ordinaryDraftStore: published.ordinaryDraftStore,
@@ -6045,6 +6046,7 @@ describe("submission acknowledgement routing", () => {
         h(InputBox, {
           tid,
           sessionId: task.uuid,
+          recoveredDrafts: published.getByTid(tid)!.recoveredDrafts,
           serverDraftImages: published.getByTid(tid)!.serverDraftImages,
           draftImageUploads,
           ordinaryDraftStore: published.ordinaryDraftStore,
@@ -6172,7 +6174,7 @@ describe("submission acknowledgement routing", () => {
         receipt.reason,
       );
       const task = manager!.getByTid(tid)!;
-      expect(task.inputDraft).toBeUndefined();
+      expect(task.recoveredDrafts).toEqual([]);
       expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(text);
       const writeId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
       expect(writeId).not.toBe(entry.nonce);
@@ -6258,7 +6260,7 @@ describe("submission acknowledgement routing", () => {
         replyWithEmptyHistory(connection, tid);
       });
       const task = manager!.getByTid(tid)!;
-      expect(task.inputDraft).toBeUndefined();
+      expect(task.recoveredDrafts).toEqual([]);
       expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(expected);
       const writeId = requireWriteId(connection.saveDraft.mock.lastCall![3]);
       expect(writeId).not.toBe(nonce);
@@ -6718,8 +6720,8 @@ describe("submission acknowledgement routing", () => {
       }
     });
     const task = manager!.getByTid(tid)!;
-    expect(task.inputDraft).toBe(
-      outcome === "session ended with older input" ? olderText : undefined,
+    expect(task.recoveredDrafts.map(({ text }) => text)).toEqual(
+      outcome === "session ended with older input" ? [olderText] : [],
     );
     if (outcome === "acceptance") {
       expect(testState.outboxEntries).toEqual([]);
@@ -8138,7 +8140,7 @@ describe("submission acknowledgement routing", () => {
         historyRequests: [],
         historyReplyStarted: false,
         historyReloadCycle: undefined,
-        inputDraft: undefined,
+        recoveredDrafts: [],
         sessionStatus: reduced.isProcessing ? reduced.sessionStatus : null,
       };
       const final = manager!.getByTid(71)!;

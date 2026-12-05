@@ -190,7 +190,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         undoConfirm: vi.fn(),
         undoDismiss,
         dismissAttention: vi.fn(),
-        clearInputDraft: vi.fn(),
+        acknowledgeRecoveredDrafts: vi.fn(),
         setArchived: vi.fn(),
         taskSettings: new Map(),
         taskPrompts: {},

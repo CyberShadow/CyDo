@@ -186,13 +186,15 @@ function taskAfterExitReload(task: TaskState, pending: boolean): TaskState {
 }
 it("does not recover a confirmed prompt when an exited task has empty history", () => {
   const { task } = fixture();
-  expect(taskAfterExitReload(task, false).inputDraft).toBeUndefined();
+  expect(taskAfterExitReload(task, false).recoveredDrafts).toEqual([]);
 });
 
 it("rejects a composer while the InputBox draft recovery effect is pending", async () => {
   const { client, task } = fixture();
   const recovered = taskAfterExitReload(task, true);
-  expect(recovered.inputDraft).toBe("Recovered input");
+  expect(recovered.recoveredDrafts.map(({ text }) => text)).toEqual([
+    "Recovered input",
+  ]);
   const withReply = reduceTaskEvent(recovered, {
     type: "item/started",
     item_type: "text",

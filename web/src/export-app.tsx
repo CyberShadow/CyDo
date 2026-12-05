@@ -99,7 +99,7 @@ export function ExportApp() {
                 onUndo={noop}
                 onUndoConfirm={noop}
                 onUndoDismiss={noop}
-                onClearInputDraft={noop}
+                onAcknowledgeRecoveredDrafts={noop}
                 ordinaryDraftStore={ordinaryDraftStore}
                 onAskUserDraftEdit={noop}
                 onAskUserDraftSave={noop}

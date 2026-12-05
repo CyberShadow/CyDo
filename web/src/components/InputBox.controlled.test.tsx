@@ -204,7 +204,7 @@ describe("controlled InputBox", () => {
     mount("controlled text", 0, {
       sessionId: "ordinary-session",
       serverDraft: "ordinary server text",
-      inputDraft: "ordinary recovered text",
+      recoveredDrafts: [{ seq: 1, text: "ordinary recovered text" }],
       ordinaryDraftStore,
     });
 
@@ -591,6 +591,7 @@ describe("controlled InputBox", () => {
           disabled={false}
           sessionId="ordinary-image-session"
           tid={42}
+          recoveredDrafts={[]}
           ordinaryDraftStore={ordinaryDraftStore}
           serverDraftImages={serverDraftImages}
           draftImageUploads={draftImageUploads}
