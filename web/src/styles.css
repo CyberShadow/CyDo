@@ -4723,8 +4723,18 @@ div.task-panel-title .task-panel-title-control {
   left: 0;
   width: 100%;
   opacity: 0;
-  transition: opacity 2s ease;
+  transition:
+    opacity 2s ease,
+    display 2s allow-discrete;
   will-change: transform, opacity;
+}
+
+/* Stop painting and animating a pattern once its fade-out finishes. */
+.status-band:not([data-status="starting"], [data-status="working"])
+  > .sb-layer-working,
+.status-band:not([data-status="compacting"]) > .sb-layer-compacting,
+.status-band:not([data-status="ending"]) > .sb-layer-ending {
+  display: none;
 }
 
 .sb-compact-chars {
@@ -4752,6 +4762,10 @@ div.task-panel-title .task-panel-title-control {
 .status-band[data-status="compacting"] .sb-layer-compacting,
 .status-band[data-status="ending"] .sb-layer-ending {
   opacity: 1;
+
+  @starting-style {
+    opacity: 0;
+  }
 }
 
 @keyframes sb-scan-down {

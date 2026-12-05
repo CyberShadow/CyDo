@@ -721,6 +721,12 @@ export const locatorCases: LocatorCase[] = [
     undefined,
     "app",
   ),
+  hidden(
+    "app stylesheet hides an inactive status band pattern",
+    '<div class="status-band" data-status="working"><div id="target" class="sb-layer sb-layer-compacting">Text</div></div>',
+    undefined,
+    "app",
+  ),
   {
     name: "negative visibility rejects a markup-hidden match",
     html: '<b id="target" hidden>Text</b>',

@@ -5,6 +5,7 @@ export const stylesheetHidden = {
     ".sidebar-backdrop",
     ".task-panel-mobile-action",
     ".permission-prompt-form > .permission-prompt-tool-details:empty, .permission-prompt-input > .tool-input-formatted:empty",
+    '.status-band:not([data-status="starting"], [data-status="working"]) > .sb-layer-working, .status-band:not([data-status="compacting"]) > .sb-layer-compacting, .status-band:not([data-status="ending"]) > .sb-layer-ending',
   ],
   visibility: [".task-bar-id > :first-child:not(:only-child)"],
 } as const;
