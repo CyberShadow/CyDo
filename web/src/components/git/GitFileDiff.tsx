@@ -3,10 +3,11 @@ import type {
   GitDiffHunk,
   GitFileDiff as GitFileDiffData,
 } from "../../generated/protocol";
+import type { FileDiffSource } from "../../lib/fileDiff";
 import type { PatchHunk } from "../../lib/patches";
 import { useVisibleFetch } from "../../useVisibleFetch";
 import { useLocalFileAccess } from "../LocalFileContext";
-import { HunkDiffView } from "../diff/DiffView";
+import { FileDiffPreview } from "../file-preview/FileDiffPreview";
 
 function toPatchHunk(hunk: GitDiffHunk): PatchHunk {
   return {
@@ -16,6 +17,20 @@ function toPatchHunk(hunk: GitDiffHunk): PatchHunk {
     newLines: hunk.new_lines,
     lines: hunk.lines,
   };
+}
+
+export function fileDiffSourceFromGit(
+  diff: GitFileDiffData,
+): Extract<FileDiffSource, { kind: "texts" | "hunks" }> {
+  const hunks = diff.hunks.map(toPatchHunk);
+  return diff.texts
+    ? {
+        kind: "texts",
+        oldText: diff.texts.old_text,
+        newText: diff.texts.new_text,
+        hunks,
+      }
+    : { kind: "hunks", hunks };
 }
 
 async function parseDiff(response: Response): Promise<GitFileDiffData> {
@@ -61,9 +76,9 @@ function DiffContent({
   switch (diff.kind) {
     case "text":
       return (
-        <HunkDiffView
-          hunks={diff.hunks.map(toPatchHunk)}
-          filePath={file.path}
+        <FileDiffPreview
+          path={file.path}
+          source={fileDiffSourceFromGit(diff)}
         />
       );
     case "binary":

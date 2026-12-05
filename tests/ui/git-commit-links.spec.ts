@@ -1,4 +1,6 @@
 import { execFileSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   assistantText,
   enterSession,
@@ -11,10 +13,9 @@ test(
   "Markdown commit links expand to a commit card and file diff",
   async ({ page, backend }) => {
     // The e2e workspace starts with an "init" commit adding README.md.
-    const hash = execFileSync("git", ["rev-parse", "HEAD"], {
-      cwd: backend.wsDir,
-      encoding: "utf8",
-    }).trim();
+    const git = (...args: string[]) =>
+      execFileSync("git", args, { cwd: backend.wsDir, encoding: "utf8" }).trim();
+    const hash = git("rev-parse", "HEAD");
     const abbrev = hash.slice(0, 7);
 
     await enterSession(page);
@@ -53,5 +54,39 @@ test(
       .click();
     await expect(diffLine).toBeVisible();
     await expect(diffLine).toContainText("test");
+
+    await file.getByRole("button", { name: "Show rendered", exact: true }).click();
+    await expect(file.locator(".markdown-diff p")).toHaveText("test");
+    await expect(diffLine).toHaveCount(0);
+    const documentPath = "guide.md";
+    const document = (changed: string) =>
+      `# Guide introduction\n\nFirst section.\n\nSecond section.\n\n${changed}\n\nThird section.\n\nFourth section.\n\n## Guide conclusion\n`;
+    writeFileSync(join(backend.wsDir, documentPath), document("Old paragraph."));
+    git("add", "--", documentPath);
+    git("commit", "-qm", "Add guide");
+    writeFileSync(join(backend.wsDir, documentPath), document("Changed paragraph."));
+    git("add", "--", documentPath);
+    git("commit", "-qm", "Edit guide paragraph");
+    const editHash = git("rev-parse", "HEAD");
+
+    const editDescription = "guide paragraph change";
+    await sendMessage(page, `reply with "[${editDescription}](x-git-object:${editHash})"`);
+    const editReply = assistantText(page, editDescription);
+    await editReply.locator(".git-commit-chip .task-link-title").click();
+    const guide = editReply.locator(".git-commit-card .expandable-row").filter({
+      has: page.getByText(documentPath, { exact: true }),
+    });
+    await guide.getByRole("button", { name: "Expand guide.md", exact: true }).click();
+    const lineDiff = guide.locator(".diff-view");
+    await expect(lineDiff.locator(".diff-added")).toContainText("Changed paragraph.");
+    await expect(lineDiff).not.toContainText("Guide introduction");
+    await expect(lineDiff).not.toContainText("Guide conclusion");
+
+    await guide.getByRole("button", { name: "Show rendered", exact: true }).click();
+    const rendered = guide.locator(".markdown-diff");
+    await expect(rendered.getByRole("heading", { name: "Guide introduction" })).toBeVisible();
+    await expect(rendered.getByRole("heading", { name: "Guide conclusion" })).toBeVisible();
+    await expect(rendered).toContainText("Changed paragraph.");
+
   },
 );
