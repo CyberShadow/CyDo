@@ -208,7 +208,8 @@ removes edges that target it. At most one enabled edge per task type can
 set `default: true`. A pack overlay that moves the default between
 enabled edges must set `default: false` on the old edge and
 `default: true` on the new edge. CyDo ships with `agentic` as the
-default edge for `conversation`.
+default edge for `conversation`, `plan_mode`, `bug_mode`, and
+`write_mode`.
 
 CreateTask creates an independent top-level task. It defaults to a
 draft in the caller's project. If the call omits `entry_point`,

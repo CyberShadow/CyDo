@@ -505,13 +505,17 @@ unittest
 	import cydo.domain.task_types.definition : creatableEntryPointsOf;
 
 	auto packaged = loadTaskTypes(packagedTaskTypesPath());
-	auto conversationEntries = creatableEntryPointsOf(packaged.types, packaged.entryPoints, "conversation");
-	assert(conversationEntries.map!(entry => entry.target.name).array == ["agentic"]);
-	assert(conversationEntries[0].edge.default_);
 	foreach (ref type; packaged.types)
-		if (type.name != "conversation")
-			assert(creatableEntryPointsOf(packaged.types, packaged.entryPoints, type.name).length == 0,
-				type.name);
+	{
+		auto entries = creatableEntryPointsOf(packaged.types, packaged.entryPoints, type.name);
+		if (["conversation", "plan_mode", "bug_mode", "write_mode"].canFind(type.name))
+		{
+			assert(entries.map!(entry => entry.target.name).array == ["agentic"], type.name);
+			assert(entries[0].edge.default_, type.name);
+		}
+		else
+			assert(entries.length == 0, type.name);
+	}
 }
 
 version (unittest)

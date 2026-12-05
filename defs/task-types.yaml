@@ -210,6 +210,8 @@ task_types:
     model_class: large
     read_only: true
     output_type: []
+    creatable_entry_points:
+      agentic: { default: true }
     creatable_tasks:
       plan:
         prompt_template: prompts/plan.md
@@ -259,6 +261,8 @@ task_types:
     model_class: large
     read_only: true
     output_type: []
+    creatable_entry_points:
+      agentic: { default: true }
     creatable_tasks:
       bug:
         prompt_template: prompts/bug.md
@@ -307,6 +311,8 @@ task_types:
       cherry-pick or edit before switching.
     model_class: large
     output_type: []
+    creatable_entry_points:
+      agentic: { default: true }
     creatable_tasks:
       quick_research:
         prompt_template: prompts/quick_research.md
