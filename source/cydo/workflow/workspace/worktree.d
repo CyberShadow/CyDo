@@ -8,7 +8,8 @@ import std.file : exists, readText;
 import std.format : format;
 import std.logger : infof, errorf;
 import std.path : baseName, buildPath, dirName;
-import std.process : execute, pipeProcess, Redirect, wait;
+import std.process : Redirect, wait;
+import cydo.foundation.process : executeDetached, pipeDetached;
 import std.string : strip;
 import cydo.workflow.workspace.worktree_dedup : dedupWorktree;
 
@@ -91,13 +92,13 @@ private ArchiveRefState getArchiveRefState(string projectPath, int tid)
     // directory like $HOME) can't hold an archive ref at all; rev-parse would
     // bail with "not a git repository" (exit 128), so resolve to Missing before
     // the strict status check below treats non-0/1 exits as genuine git failures
-    auto insideWorkTree = execute(["git", "-C", projectPath, "rev-parse", "--is-inside-work-tree"]);
+    auto insideWorkTree = executeDetached(["git", "-C", projectPath, "rev-parse", "--is-inside-work-tree"]);
     if (insideWorkTree.status != 0)
         return ArchiveRefState.Missing;
 
     auto refName = format!"refs/cydo/worktree-archive/%d"(tid);
     auto cmd = ["git", "-C", projectPath, "rev-parse", "--verify", "--quiet", refName];
-    auto result = execute(cmd);
+    auto result = executeDetached(cmd);
     if (result.status == 0)
         return ArchiveRefState.Present;
     if (result.status == 1)
@@ -156,7 +157,7 @@ string worktreeBranchTip(string repoDir, int tid)
 {
     auto cmd = ["git", "-C", repoDir, "rev-parse", "--verify", "--quiet",
         "refs/heads/" ~ worktreeBranchName(tid) ~ "^{commit}"];
-    auto result = execute(cmd);
+    auto result = executeDetached(cmd);
     if (result.status == 0)
         return result.output.strip();
     if (result.status == 1)
@@ -177,14 +178,14 @@ WorktreeHeadStatus worktreeHeadStatus(string worktreePath, int worktreeTid)
     if (tip is null)
         return WorktreeHeadStatus.init;
     auto branchCmd = ["git", "-C", worktreePath, "branch", "--show-current"];
-    auto branch = execute(branchCmd);
+    auto branch = executeDetached(branchCmd);
     if (branch.status != 0)
         throwGitFailure("worktreeHeadStatus: branch --show-current", worktreeTid, branchCmd, branch.output);
     auto currentBranch = branch.output.strip();
     if (currentBranch.length != 0)
         return WorktreeHeadStatus(tip, currentBranch);
     auto headCmd = ["git", "-C", worktreePath, "rev-parse", "HEAD"];
-    auto head = execute(headCmd);
+    auto head = executeDetached(headCmd);
     if (head.status != 0)
         throwGitFailure("worktreeHeadStatus: rev-parse HEAD", worktreeTid, headCmd, head.output);
     return WorktreeHeadStatus(tip, currentBranch, head.output.strip());
@@ -194,7 +195,7 @@ private auto executeGitWithInput(string[] cmd, string input)
 {
     import std.typecons : tuple;
 
-    auto pipes = pipeProcess(cmd, Redirect.stdin | Redirect.stdout | Redirect.stderrToStdout);
+    auto pipes = pipeDetached(cmd, Redirect.stdin | Redirect.stdout | Redirect.stderrToStdout);
     pipes.stdin.write(input);
     pipes.stdin.close();
     auto output = pipes.stdout.byChunk(4096).join;
@@ -229,7 +230,7 @@ void addWorktree(string repoDir, int tid, string worktreePath, string commitish 
 
     string runGit(string context, string[] cmd)
     {
-        auto result = execute(cmd);
+        auto result = executeDetached(cmd);
         if (result.status != 0)
             throwGitFailure(context, tid, cmd, result.output);
         return result.output;
@@ -317,7 +318,7 @@ void archiveWorktree(string worktreePath, string projectPath, int tid)
 
     // Get current HEAD
     auto headCmd = ["git", "-C", worktreePath, "rev-parse", "HEAD"];
-    auto headResult = execute(headCmd);
+    auto headResult = executeDetached(headCmd);
     if (headResult.status != 0)
         throwGitFailure("archiveWorktree: rev-parse HEAD", tid, headCmd, headResult.output);
     string currentHead = headResult.output.strip();
@@ -325,7 +326,7 @@ void archiveWorktree(string worktreePath, string projectPath, int tid)
     auto branch = worktreeBranchName(tid);
     auto branchRef = "refs/heads/" ~ branch;
     auto symrefCmd = ["git", "-C", projectPath, "symbolic-ref", "-q", branchRef];
-    auto symrefResult = execute(symrefCmd);
+    auto symrefResult = executeDetached(symrefCmd);
     if (symrefResult.status == 0)
         throw new Exception(format!"archiveWorktree: branch '%s' is a symbolic ref for tid=%d; refusing to archive"(
             branch, tid));
@@ -336,7 +337,7 @@ void archiveWorktree(string worktreePath, string projectPath, int tid)
     if (branchTip !is null)
     {
         auto cmd = ["git", "-C", projectPath, "merge-base", "--is-ancestor", branchTip, currentHead];
-        auto result = execute(cmd);
+        auto result = executeDetached(cmd);
         if (result.status == 1)
             throw new Exception(format!"archiveWorktree: branch '%s' at %s has commits that are not in the worktree HEAD %s for tid=%d; put them into the worktree (or switch it back to %s) before archiving"(
                 branch, branchTip, currentHead, tid, branch));
@@ -346,11 +347,11 @@ void archiveWorktree(string worktreePath, string projectPath, int tid)
         import std.string : split, startsWith;
 
         auto listCmd = ["git", "-C", projectPath, "worktree", "list", "--porcelain", "-z"];
-        auto listResult = execute(listCmd);
+        auto listResult = executeDetached(listCmd);
         if (listResult.status != 0)
             throwGitFailure("archiveWorktree: worktree list", tid, listCmd, listResult.output);
         auto rootCmd = ["git", "-C", worktreePath, "rev-parse", "--show-toplevel"];
-        auto rootResult = execute(rootCmd);
+        auto rootResult = executeDetached(rootCmd);
         if (rootResult.status != 0)
             throwGitFailure("archiveWorktree: rev-parse --show-toplevel", tid, rootCmd, rootResult.output);
         auto checkoutRoot = rootResult.output[0 .. $ - 1]; // Strip only Git’s terminating newline.
@@ -367,16 +368,16 @@ void archiveWorktree(string worktreePath, string projectPath, int tid)
     }
 
     // Layer 1: staged changes (index differs from HEAD)
-    auto stagedDiff = execute(["git", "-C", worktreePath, "diff", "--cached", "--quiet"]);
+    auto stagedDiff = executeDetached(["git", "-C", worktreePath, "diff", "--cached", "--quiet"]);
     if (stagedDiff.status != 0)
     {
         auto treeCmd = ["git", "-C", worktreePath, "write-tree"];
-        auto treeResult = execute(treeCmd);
+        auto treeResult = executeDetached(treeCmd);
         if (treeResult.status != 0)
             throwGitFailure("archiveWorktree: write-tree (staged)", tid, treeCmd, treeResult.output);
         auto commitCmd = ["git", "-C", worktreePath, "commit-tree",
             treeResult.output.strip(), "-p", currentHead, "-m", "[cydo:archive:staged]"];
-        auto commitResult = execute(commitCmd);
+        auto commitResult = executeDetached(commitCmd);
         if (commitResult.status != 0)
             throwGitFailure("archiveWorktree: commit-tree (staged)", tid, commitCmd, commitResult.output);
         currentHead = commitResult.output.strip();
@@ -384,19 +385,19 @@ void archiveWorktree(string worktreePath, string projectPath, int tid)
 
     // Layer 2: unstaged tracked modifications
     auto addTrackedCmd = ["git", "-C", worktreePath, "add", "-u"];
-    auto addTrackedResult = execute(addTrackedCmd);
+    auto addTrackedResult = executeDetached(addTrackedCmd);
     if (addTrackedResult.status != 0)
         throwGitFailure("archiveWorktree: git add -u", tid, addTrackedCmd, addTrackedResult.output);
-    auto modifiedDiff = execute(["git", "-C", worktreePath, "diff", "--cached", "--quiet", currentHead]);
+    auto modifiedDiff = executeDetached(["git", "-C", worktreePath, "diff", "--cached", "--quiet", currentHead]);
     if (modifiedDiff.status != 0)
     {
         auto treeCmd = ["git", "-C", worktreePath, "write-tree"];
-        auto treeResult = execute(treeCmd);
+        auto treeResult = executeDetached(treeCmd);
         if (treeResult.status != 0)
             throwGitFailure("archiveWorktree: write-tree (modified)", tid, treeCmd, treeResult.output);
         auto commitCmd = ["git", "-C", worktreePath, "commit-tree",
             treeResult.output.strip(), "-p", currentHead, "-m", "[cydo:archive:modified]"];
-        auto commitResult = execute(commitCmd);
+        auto commitResult = executeDetached(commitCmd);
         if (commitResult.status != 0)
             throwGitFailure("archiveWorktree: commit-tree (modified)", tid, commitCmd, commitResult.output);
         currentHead = commitResult.output.strip();
@@ -404,19 +405,19 @@ void archiveWorktree(string worktreePath, string projectPath, int tid)
 
     // Layer 3: untracked files
     auto addAllCmd = ["git", "-C", worktreePath, "add", "-A"];
-    auto addAllResult = execute(addAllCmd);
+    auto addAllResult = executeDetached(addAllCmd);
     if (addAllResult.status != 0)
         throwGitFailure("archiveWorktree: git add -A", tid, addAllCmd, addAllResult.output);
-    auto untrackedDiff = execute(["git", "-C", worktreePath, "diff", "--cached", "--quiet", currentHead]);
+    auto untrackedDiff = executeDetached(["git", "-C", worktreePath, "diff", "--cached", "--quiet", currentHead]);
     if (untrackedDiff.status != 0)
     {
         auto treeCmd = ["git", "-C", worktreePath, "write-tree"];
-        auto treeResult = execute(treeCmd);
+        auto treeResult = executeDetached(treeCmd);
         if (treeResult.status != 0)
             throwGitFailure("archiveWorktree: write-tree (untracked)", tid, treeCmd, treeResult.output);
         auto commitCmd = ["git", "-C", worktreePath, "commit-tree",
             treeResult.output.strip(), "-p", currentHead, "-m", "[cydo:archive:untracked]"];
-        auto commitResult = execute(commitCmd);
+        auto commitResult = executeDetached(commitCmd);
         if (commitResult.status != 0)
             throwGitFailure("archiveWorktree: commit-tree (untracked)", tid, commitCmd, commitResult.output);
         currentHead = commitResult.output.strip();
@@ -433,7 +434,7 @@ void archiveWorktree(string worktreePath, string projectPath, int tid)
 
     // Remove the worktree
     auto removeCmd = ["git", "-C", projectPath, "worktree", "remove", "--force", worktreePath];
-    auto removeResult = execute(removeCmd);
+    auto removeResult = executeDetached(removeCmd);
     if (removeResult.status != 0)
     {
         errorf("archiveWorktree: worktree remove failed for tid=%d: cmd='%s' output='%s'",
@@ -478,7 +479,7 @@ void unarchiveWorktree(string projectPath, int tid, string worktreePath)
 
     // Get the tip SHA stored in the archive ref
     auto tipCmd = ["git", "-C", projectPath, "rev-parse", refName];
-    auto tipResult = execute(tipCmd);
+    auto tipResult = executeDetached(tipCmd);
     if (tipResult.status != 0)
         throwGitFailure("unarchiveWorktree: rev-parse ref", tid, tipCmd, tipResult.output);
     string tipSha = tipResult.output.strip();
@@ -486,7 +487,7 @@ void unarchiveWorktree(string projectPath, int tid, string worktreePath)
     // Walk at most 4 commits (3 archive layers + base)
     auto logCmd = ["git", "-C", projectPath, "log",
         "--max-count=4", "--format=%H%n%s", tipSha];
-    auto logResult = execute(logCmd);
+    auto logResult = executeDetached(logCmd);
     if (logResult.status != 0)
         throwGitFailure("unarchiveWorktree: git log", tid, logCmd, logResult.output);
 
@@ -523,13 +524,13 @@ void unarchiveWorktree(string projectPath, int tid, string worktreePath)
     // Restore staged layer: set index to staged tree, check out files to working tree
     if (stagedSha.length > 0)
     {
-        auto readTreeResult = execute(["git", "-C", worktreePath,
+        auto readTreeResult = executeDetached(["git", "-C", worktreePath,
             "read-tree", stagedSha ~ "^{tree}"]);
         if (readTreeResult.status != 0)
             throwGitFailure("unarchiveWorktree: read-tree staged", tid,
                 ["git", "-C", worktreePath, "read-tree", stagedSha ~ "^{tree}"], readTreeResult.output);
         auto checkoutCmd = ["git", "-C", worktreePath, "checkout-index", "-a", "-f"];
-        auto checkoutResult = execute(checkoutCmd);
+        auto checkoutResult = executeDetached(checkoutCmd);
         if (checkoutResult.status != 0)
             throwGitFailure("unarchiveWorktree: checkout-index", tid, checkoutCmd, checkoutResult.output);
     }
@@ -538,14 +539,14 @@ void unarchiveWorktree(string projectPath, int tid, string worktreePath)
     if (modifiedSha.length > 0)
     {
         string modifiedParent = stagedSha.length > 0 ? stagedSha : baseSha;
-        auto diffResult = execute(["git", "-C", worktreePath, "diff",
+        auto diffResult = executeDetached(["git", "-C", worktreePath, "diff",
             modifiedParent ~ ".." ~ modifiedSha]);
         if (diffResult.status != 0)
             throwGitFailure("unarchiveWorktree: diff (modified)", tid,
                 ["git", "-C", worktreePath, "diff", modifiedParent ~ ".." ~ modifiedSha], diffResult.output);
         if (diffResult.output.length > 0)
         {
-            auto applyPipes = pipeProcess(["git", "-C", worktreePath, "apply"], Redirect.stdin);
+            auto applyPipes = pipeDetached(["git", "-C", worktreePath, "apply"], Redirect.stdin);
             applyPipes.stdin.write(diffResult.output);
             applyPipes.stdin.close();
             auto applyStatus = wait(applyPipes.pid);
@@ -560,7 +561,7 @@ void unarchiveWorktree(string projectPath, int tid, string worktreePath)
     {
         string untrackedParent = modifiedSha.length > 0 ? modifiedSha :
             (stagedSha.length > 0 ? stagedSha : baseSha);
-        auto diffTreeResult = execute(["git", "-C", projectPath, "diff-tree",
+        auto diffTreeResult = executeDetached(["git", "-C", projectPath, "diff-tree",
             "--diff-filter=A", "--name-only", "-z", "-r", untrackedParent, untrackedSha]);
         if (diffTreeResult.status != 0)
             throwGitFailure("unarchiveWorktree: diff-tree", tid,
@@ -573,7 +574,7 @@ void unarchiveWorktree(string projectPath, int tid, string worktreePath)
         auto files = diffTreeResult.output.split("\0").filter!(f => f.length > 0).array;
         foreach (file; files)
         {
-            auto showResult = execute(["git", "-C", projectPath, "show",
+            auto showResult = executeDetached(["git", "-C", projectPath, "show",
                 untrackedSha ~ ":" ~ file]);
             if (showResult.status != 0)
                 throwGitFailure("unarchiveWorktree: git show '" ~ file ~ "'", tid,
@@ -586,7 +587,7 @@ void unarchiveWorktree(string projectPath, int tid, string worktreePath)
 
     // Delete the archive ref
     auto deleteRefCmd = ["git", "-C", projectPath, "update-ref", "-d", refName];
-    auto deleteRefResult = execute(deleteRefCmd);
+    auto deleteRefResult = executeDetached(deleteRefCmd);
     if (deleteRefResult.status != 0)
         throwGitFailure("unarchiveWorktree: update-ref -d", tid, deleteRefCmd, deleteRefResult.output);
 

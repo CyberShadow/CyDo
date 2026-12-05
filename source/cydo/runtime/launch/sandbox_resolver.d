@@ -9,7 +9,8 @@ import std.file : exists, isSymlink, readLink;
 import std.format : format;
 import std.logger : warningf;
 import std.path : buildNormalizedPath, dirName, expandTilde, isAbsolute, pathSplitter, relativePath;
-import std.process : environment, execute;
+import std.process : environment;
+import cydo.foundation.process : executeDetached;
 import std.string : lastIndexOf, strip;
 
 import ae.sys.file : realPath;
@@ -138,7 +139,7 @@ void grantGitMetadata(ref SandboxPaths paths, string checkoutPath, PathAccess ac
 {
 	foreach (flag; ["--git-dir", "--git-common-dir"])
 	{
-		auto result = execute(["git", "-C", checkoutPath, "rev-parse",
+		auto result = executeDetached(["git", "-C", checkoutPath, "rev-parse",
 			"--path-format=absolute", flag]);
 		auto metadataPath = result.output.strip;
 		enforce(result.status == 0 && metadataPath.length > 0 && isAbsolute(metadataPath),

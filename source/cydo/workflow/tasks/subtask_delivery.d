@@ -7,7 +7,7 @@ import std.conv : to;
 import std.exception : enforce;
 import std.file : exists;
 import std.logger : warningf;
-import std.process : execute;
+import cydo.foundation.process : executeDetached;
 import std.range : retro;
 import std.string : splitLines, strip;
 
@@ -142,7 +142,7 @@ private:
 				branch = worktreeBranchName(td.worktreeTid);
 				if (exists(worktree))
 				{
-					auto head = execute(["git", "-C", worktree, "rev-parse", "--verify", "--quiet", "HEAD"]);
+					auto head = executeDetached(["git", "-C", worktree, "rev-parse", "--verify", "--quiet", "HEAD"]);
 					enforce(head.status == 0 || head.status == 1,
 						"Failed to resolve worktree HEAD for task " ~ to!string(tid) ~ ": " ~ head.output.strip);
 					if (head.status != 0 || head.output.strip != branchTip)
@@ -185,7 +185,7 @@ private:
 			}
 			else
 			{
-				auto logResult = execute(["git", "-C", worktree,
+				auto logResult = executeDetached(["git", "-C", worktree,
 					"log", "--format=%H", td.taskStartHead ~ "..HEAD"]);
 				assert(logResult.status == 0,
 					"Failed to collect commits for task " ~ to!string(tid)

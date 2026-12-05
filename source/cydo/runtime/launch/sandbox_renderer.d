@@ -1664,7 +1664,7 @@ unittest // Helper jails hide the control socket with and without a runtime bind
 	import cydo.runtime.launch.helper_jail : HelperJail, buildHelperJailCommand;
 	import cydo.runtime.launch.sandbox_materialization : runtimeDir;
 	import std.file : rmdirRecurse, write;
-	import std.process : execute;
+	import cydo.foundation.process : executeDetached;
 	import std.socket : AddressFamily, Socket, SocketType, UnixAddress;
 	import std.uuid : randomUUID;
 
@@ -1728,7 +1728,7 @@ net.createConnection(path.join(control, "control.sock"))
 		jail.paths.require("/nix", PathAccess.ro, origin);
 		auto args = buildHelperJailCommand(jail,
 			[node, "-e", probe, runtime, bindRoot.length == 0 ? "false" : "true"], bwrap, runtimeBase);
-		auto result = execute(args);
+		auto result = executeDetached(args);
 		assert(result.status == 0, bindRoot ~ ": " ~ result.output);
 	}
 	writeln("Real bwrap helper jail socket launch passed");

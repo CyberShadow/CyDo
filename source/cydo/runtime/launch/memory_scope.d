@@ -16,7 +16,8 @@ import std.exception : enforce;
 import std.file : readText;
 import std.logger : infof;
 import std.path : absolutePath;
-import std.process : execute, thisProcessID;
+import std.process : thisProcessID;
+import cydo.foundation.process : executeDetached;
 import std.string : replace, split, strip, toLower;
 import std.typecons : Nullable;
 
@@ -108,7 +109,7 @@ string serviceUnitFromCgroup(string procSelfCgroup, uint uid)
 
 private string runSystemctl(string[] args)
 {
-	auto result = execute(args);
+	auto result = executeDetached(args);
 	enforce(result.status == 0, "systemctl failed: " ~ result.output.strip ~ serviceRemedy);
 	return result.output.strip;
 }

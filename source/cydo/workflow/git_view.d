@@ -6,7 +6,9 @@ import std.conv : to;
 import std.encoding : sanitize;
 import std.exception : enforce;
 import std.path : isAbsolute;
-import std.process : Config, environment, execute, pipeProcess, ProcessPipes, Redirect, tryWait, wait;
+import std.process : Config, environment, ProcessPipes, Redirect, tryWait, wait;
+version (unittest) import std.process : execute, pipeProcess;
+import cydo.foundation.process : pipeDetached;
 import std.range : empty;
 import std.string : representation, split, strip, toLower;
 
@@ -114,10 +116,9 @@ private final class GitProcess
 	this(string[] command, string failureMessage, Duration timeout = gitDeadline)
 	{
 		import core.sys.posix.fcntl : fcntl, F_GETFL, F_SETFL, O_NONBLOCK;
-		import core.sys.posix.unistd : setsid;
 		import std.exception : errnoEnforce;
-		pipes = pipeProcess(command, Redirect.stdin | Redirect.stdout | Redirect.stderr, hardenedGitEnvironment(),
-			Config(flags: Config.Flags.newEnv, preExecFunction: () @trusted => setsid() != -1));
+		pipes = pipeDetached(command, Redirect.stdin | Redirect.stdout | Redirect.stderr, hardenedGitEnvironment(),
+			Config.newEnv);
 		group = pipes.pid.processID;
 		scope (failure) close();
 		this.timeout = timeout;

@@ -26,7 +26,7 @@ string[] buildHelperJailCommand(const ref HelperJail jail, const string[] comman
 {
 	auto args = [bwrap, "--unshare-user", "--unshare-ipc", "--unshare-pid",
 		"--unshare-net", "--unshare-uts", "--unshare-cgroup", "--disable-userns",
-		"--die-with-parent", "--new-session", "--clearenv"];
+		"--die-with-parent", "--clearenv"];
 	args ~= ["--size", jail.tmpfsBytes.to!string, "--tmpfs", "/tmp"];
 	if (jail.stdinFile.length)
 		args ~= ["--file", "0", jail.stdinFile];
@@ -102,7 +102,7 @@ unittest
 	auto args = buildHelperJailCommand(jail, command, bwrap, runtime);
 	foreach (flag; ["--unshare-user", "--unshare-ipc", "--unshare-pid",
 		"--unshare-net", "--unshare-uts", "--unshare-cgroup", "--disable-userns",
-		"--die-with-parent", "--new-session", "--clearenv"])
+		"--die-with-parent", "--clearenv"])
 		assert(args.canFind(flag), flag);
 	foreach (flag; ["--share-net", "--proc", "--dev", "--bind", "/home", "/etc", "/run", "/sys"])
 		assert(!args.canFind(flag), flag);

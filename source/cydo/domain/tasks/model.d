@@ -71,9 +71,9 @@ ProjectRepoResolution resolveProjectRepo(string projectPath)
 	if (auto cached = projectPath in projectRepoResolutionCache)
 		return *cached;
 
-	import std.process : execute;
+	import cydo.foundation.process : executeDetached;
 	import std.string : chomp;
-	auto repoResult = execute(["git", "-C", projectPath, "rev-parse", "--show-toplevel"]);
+	auto repoResult = executeDetached(["git", "-C", projectPath, "rev-parse", "--show-toplevel"]);
 	auto repoRoot = repoResult.output.chomp("\n");
 	auto resolution = repoResult.status == 0 && repoRoot.length > 0
 		? ProjectRepoResolution(repoRoot, true)

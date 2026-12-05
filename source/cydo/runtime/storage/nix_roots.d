@@ -11,7 +11,8 @@ import std.algorithm : startsWith;
 import std.exception : errnoEnforce;
 import std.json : JSONType, parseJSON;
 import std.path : buildPath, dirName, isAbsolute;
-import std.process : pipe, spawnProcess, tryWait, wait, kill;
+import std.process : pipe, tryWait, wait, kill;
+import cydo.foundation.process : spawnDetached;
 import std.stdio : File;
 import std.string : fromStringz, indexOf, toStringz;
 import std.typecons : Nullable;
@@ -44,7 +45,7 @@ private CommandResult runNix(string executable, string target, int timeoutMs)
 {
 	auto stdoutPipe = pipe();
 	auto stderrPipe = pipe();
-	auto pid = spawnProcess([executable, "--extra-experimental-features", "nix-command",
+	auto pid = spawnDetached([executable, "--extra-experimental-features", "nix-command",
 		"path-info", "-S", "--json", "--json-format", "1", target],
 		File("/dev/null"), stdoutPipe.writeEnd, stderrPipe.writeEnd);
 	stdoutPipe.writeEnd.close();

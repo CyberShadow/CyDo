@@ -3,14 +3,16 @@ module cydo.agent.process;
 version (unittest) import cydo.foundation.testing : FixtureExitHandshake, HangGuard, TestDir;
 
 import core.sys.posix.signal : SIGKILL, SIGTERM;
-import core.sys.posix.unistd : close, dup, setsid;
+import core.sys.posix.unistd : close, dup;
 import core.time : Duration, MonoTime, seconds;
 
 import std.exception : enforce, errnoEnforce;
 import std.logger : infof, tracef, warningf;
 version (unittest) import std.logger.core : Logger;
 import std.path : baseName;
-import std.process : Pid, Pipe, Redirect, Config, spawnProcess, pipe, killProcess = kill;
+import std.process : Pid, Pipe, Redirect, Config, pipe, killProcess = kill;
+version (unittest) import std.process : spawnProcess;
+import cydo.foundation.process : spawnDetached;
 import std.stdio : File;
 import std.typecons : Nullable;
 
@@ -601,14 +603,13 @@ class AgentProcess
 					return setrlimit(resource, &limit) == 0;
 				}
 
-				return setsid() != -1
-					&& (preExec is null || preExec())
+				return (preExec is null || preExec())
 					&& apply(RLIMIT_AS, resourceLimits.addressSpace)
 					&& apply(RLIMIT_CPU, resourceLimits.cpuSeconds)
 					&& apply(RLIMIT_FSIZE, resourceLimits.fileSize);
 			};
 		}
-		pid = spawnProcess(
+		pid = spawnDetached(
 			args,
 			noStdin ? File("/dev/null") : stdinPipe.readEnd,
 			stdoutPipe.writeEnd,

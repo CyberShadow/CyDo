@@ -1243,7 +1243,8 @@ class ClaudeCodeAgent : Agent
 
 	RewindResult rewindFiles(string sessionId, string afterUuid, ProcessLaunch launch)
 	{
-		import std.process : Config, execute;
+		import std.process : Config;
+		import cydo.foundation.process : executeDetached;
 
 		enforce(launch.nativeHistoryProfile.driver == driver,
 			"Claude rewind launch does not carry a Claude history profile");
@@ -1284,7 +1285,7 @@ class ClaudeCodeAgent : Agent
 			procEnv["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] = "1";
 		}
 
-		auto result = execute(args, procEnv, Config.none, size_t.max,
+		auto result = executeDetached(args, procEnv, Config.none, size_t.max,
 			launch.workDir.length > 0 ? launch.workDir : null);
 
 		if (result.status != 0)
@@ -5059,6 +5060,46 @@ unittest
 		assert(diagnostic.type == "agent/unrecognized" && diagnostic.reason == "non-JSON output");
 		assert(events[0].raw == toJson(line));
 	}
+}
+
+version (linux)
+@("Claude file rewind starts its command in a new session")
+unittest
+{
+	import core.sys.posix.unistd : getsid;
+	import std.conv : octal;
+	import std.file : setAttributes, write;
+	import std.path : buildPath;
+	import std.string : split;
+
+	auto scratch = TestDir("claude-rewind-session");
+	auto executable = buildPath(scratch.path, "claude");
+	// Stand in for the CLI only to report the session observed after exec.
+	write(executable, "#!/bin/sh\n" ~ q"SH
+[ "$1" = --resume ] && [ "$2" = test-session ] &&
+	[ "$3" = --rewind-files ] && [ "$4" = test-message ] || exit 1
+IFS=' ' read -r pid comm state ppid pgid sid rest < /proc/self/stat || exit 1
+printf '%s %s\n' "$pid" "$sid"
+SH");
+	setAttributes(executable, octal!700);
+
+	auto agent = new ClaudeCodeAgent;
+	ProcessLaunch launch;
+	launch.executablePath = executable;
+	launch.nativeHistoryProfile = NativeHistoryProfile(agent.driver, scratch.path);
+	launch.cmdPrefix = buildCommandPrefix(launch.sandbox, launch.workDir);
+	auto result = agent.rewindFiles("test-session", "test-message", launch);
+	assert(result.success, result.output);
+
+	auto ids = result.output.split;
+	assert(ids.length == 2, result.output);
+	auto childPid = ids[0].to!int;
+	auto childSession = ids[1].to!int;
+	auto parentSession = getsid(0);
+	assert(parentSession > 0);
+	assert(childSession == childPid && childSession != parentSession,
+		format("Claude rewind PID %d has session %d (backend session %d)",
+			childPid, childSession, parentSession));
 }
 
 @("Claude native rewind rejects non-string queue bookkeeping fields")

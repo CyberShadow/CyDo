@@ -3,11 +3,13 @@ module cydo.agent.terminal;
 import core.stdc.config : c_long;
 import core.stdc.errno : EINVAL, errno, ESRCH;
 import core.sys.posix.signal : SIGKILL, SIGTERM, siginfo_t, signalProcess = kill;
-import core.sys.posix.unistd : close, dup, setsid;
+import core.sys.posix.unistd : close, dup;
 import core.sys.posix.sys.types : pid_t;
 
 import std.exception : errnoEnforce;
-import std.process : Pid, Config, spawnProcess, pipe, wait, killProcess = kill;
+import std.process : Pid, Config, pipe, wait, killProcess = kill;
+version (unittest) import std.process : spawnProcess;
+import cydo.foundation.process : spawnDetached;
 import std.stdio : File;
 
 import ae.net.asockets : DisconnectType, FileConnection;
@@ -74,13 +76,13 @@ class TerminalProcess
 		outputByteLimit_ = outputByteLimit;
 		auto outPipe = pipe();
 
-		pid = spawnProcess(
+		pid = spawnDetached(
 			args,
 			File("/dev/null"),
 			outPipe.writeEnd,
 			outPipe.writeEnd,
 			env,
-			ownProcessGroup ? Config(preExecFunction: () @trusted => setsid() != -1) : Config.none,
+			Config.none,
 			workDir.length > 0 ? workDir : null,
 		);
 		scope (failure) abortLaunch(pid, ownProcessGroup);
@@ -594,10 +596,9 @@ unittest
 	scope (exit) GC.enable();
 
 	auto output = pipe();
-	auto pid = spawnProcess([
+	auto pid = spawnDetached([
 		"/bin/sh", "-c", "sleep 60 >/dev/null 2>&1 & printf '%s\\n' \"$!\"; wait",
-	], File("/dev/null"), output.writeEnd, output.writeEnd, null,
-		Config(preExecFunction: () @trusted => setsid() != -1));
+	], File("/dev/null"), output.writeEnd, output.writeEnd, null);
 	output.writeEnd.close();
 	auto grandchild = output.readEnd.readln().strip().to!int;
 	assert(grandchild > 0 && !grandchildStopped(grandchild));

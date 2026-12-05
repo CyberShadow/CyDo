@@ -12,7 +12,7 @@ import std.conv : to;
 import std.exception : enforce;
 import std.file : FileException, readLink;
 import std.path : baseName, buildNormalizedPath, buildPath, isAbsolute;
-import std.process : execute;
+import cydo.foundation.process : executeDetached;
 import std.string : indexOf, fromStringz, lastIndexOf, split, toStringz;
 import std.traits : EnumMembers;
 
@@ -482,7 +482,7 @@ DiskUsageResult measureDiskUsage(DiskScanInput input,
 			"Cannot resolve fork base for " ~ input.forkWorktree);
 		enforce(input.forkRepository.length > 0,
 			"Cannot resolve fork repository for " ~ input.forkWorktree);
-		auto listing = execute(["git", "-C", input.forkRepository, "ls-tree",
+		auto listing = executeDetached(["git", "-C", input.forkRepository, "ls-tree",
 			"--full-tree", "-r", "-l", "-z", input.forkBaseSha]);
 		enforce(listing.status == 0, "Cannot list fork base for " ~ input.forkWorktree
 			~ " in " ~ input.forkRepository ~ ": " ~ listing.output);

@@ -4992,7 +4992,7 @@ class App
 	/// no suitable ancestor is found or git fails.
 	private string getWorktreeForkBaseHead(ref TaskData td)
 	{
-		import std.process : execute;
+		import cydo.foundation.process : executeDetached;
 		import std.string : strip;
 
 		string forkPath;
@@ -5016,7 +5016,7 @@ class App
 		if (forkPath.length == 0)
 			return "";
 
-		auto result = execute(["git", "-C", forkPath, "rev-parse", "HEAD"]);
+		auto result = executeDetached(["git", "-C", forkPath, "rev-parse", "HEAD"]);
 		if (result.status != 0)
 		{
 			warningf("getWorktreeForkBaseHead: git rev-parse HEAD failed in %s: %s", forkPath, result.output);
@@ -5062,7 +5062,7 @@ class App
 	{
 		import std.algorithm : min;
 		import std.file : exists;
-		import std.process : execute;
+		import cydo.foundation.process : executeDetached;
 		import std.string : strip;
 
 		auto td = &tasks[tid];
@@ -5094,11 +5094,11 @@ class App
 					bool hasCommits;
 					if (parentHead.length > 0)
 					{
-						auto logResult = execute(["git", "-C", wtPath, "log",
+						auto logResult = executeDetached(["git", "-C", wtPath, "log",
 							"--oneline", parentHead ~ "..HEAD"]);
 						hasCommits = logResult.status == 0 && logResult.output.strip.length > 0;
 					}
-					auto statusResult = execute(["git", "-C", wtPath, "status", "--porcelain"]);
+					auto statusResult = executeDetached(["git", "-C", wtPath, "status", "--porcelain"]);
 					bool hasDirtyChanges = statusResult.status != 0
 						|| statusResult.output.strip.length > 0;
 					if (!hasCommits && !hasDirtyChanges)
@@ -5114,7 +5114,7 @@ class App
 				}
 				{
 					auto wtPath = taskPathResolver.worktreePath(td);
-					auto statusResult = execute(["git", "-C", wtPath, "status", "--porcelain"]);
+					auto statusResult = executeDetached(["git", "-C", wtPath, "status", "--porcelain"]);
 					if (statusResult.status == 0 && statusResult.output.strip.length > 0)
 					{
 						missing ~= "commit (worktree has uncommitted changes"
@@ -5128,7 +5128,7 @@ class App
 						missing ~= "commit (could not determine parent HEAD)";
 						break;
 					}
-					auto logResult = execute(["git", "-C", wtPath, "log",
+					auto logResult = executeDetached(["git", "-C", wtPath, "log",
 						"--oneline", parentHead ~ "..HEAD"]);
 					if (logResult.status != 0 || logResult.output.strip.length == 0)
 						missing ~= "commit (no commits in this worktree that aren't already in "

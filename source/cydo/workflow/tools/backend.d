@@ -11,7 +11,7 @@ import std.datetime.systime : Clock, SysTime;
 import std.exception : enforce;
 import std.format : format;
 import std.logger : errorf, infof, tracef, warningf;
-import std.process : execute;
+import cydo.foundation.process : executeDetached;
 import std.string : strip;
 import std.typecons : Nullable;
 
@@ -496,11 +496,11 @@ public:
 				childTd.taskType) && childTd.hasWorktree)
 			{
 				string worktreePath;
-				typeof(execute(["git"])) headResult;
+				typeof(executeDetached(["git"])) headResult;
 				try
 				{
 					worktreePath = host_.worktreePath(childTd);
-					headResult = execute(["git", "-C", worktreePath, "rev-parse", "HEAD"]);
+					headResult = executeDetached(["git", "-C", worktreePath, "rev-parse", "HEAD"]);
 				}
 				catch (Exception e)
 				{

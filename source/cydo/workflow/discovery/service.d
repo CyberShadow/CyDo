@@ -10,7 +10,7 @@ import std.format : format;
 import std.json : parseJSON;
 import std.logger : tracef, warningf;
 import std.path : buildPath, isAbsolute, relativePath;
-import std.process : execute;
+import cydo.foundation.process : executeDetached;
 import std.stdio : File;
 
 import ae.net.asockets : onNextTick, socketManager;
@@ -177,7 +177,7 @@ class DiscoveryService
 		string[string] errorsByWorkspace;
 		foreach (ref ws; config.workspaces)
 		{
-			typeof(execute(string[].init)) result;
+			typeof(executeDetached(string[].init)) result;
 			try
 			{
 				auto sandbox = resolveSandboxForDiscovery(
@@ -189,7 +189,7 @@ class DiscoveryService
 					~ ["discover", ws.root, ws.name, ws.project_discovery.is_project,
 						ws.project_discovery.recurse_when]
 					~ ws.exclude;
-				result = execute(cmd);
+				result = executeDetached(cmd);
 			}
 			catch (Exception e)
 			{
@@ -674,6 +674,62 @@ private DiscoveryScanOutput testScanOutput(ScannedSessionRecord[] records)
 	DiscoveryScanOutput output;
 	output.records = records;
 	return output;
+}
+
+version (linux)
+@("Workspace discovery starts its command in a new session")
+unittest
+{
+	import core.sys.posix.unistd : getsid;
+	import std.conv : octal;
+	import std.file : readText, setAttributes, write;
+	import std.string : split;
+
+	import configy.attributes : SetInfo;
+	import cydo.foundation.testing : ScopedEnv;
+	import cydo.runtime.config : WorkspaceConfig;
+
+	auto scratch = TestDir("discovery-session");
+	auto observation = buildPath(scratch.path, "session");
+	auto wrapper = buildPath(scratch.path, "env");
+	// Observe the first process in the rendered command, before any sandbox
+	// setup. Return an empty discover result so the service completes normally.
+	write(wrapper, "#!/bin/sh\n" ~ q"SH
+[ "$1" = -C ] && [ "$2" = / ] &&
+	[ "$4" = "$7" ] && [ "$5" = sandbox-init ] && [ "$6" = -- ] &&
+	[ "$8" = discover ] || exit 1
+IFS=' ' read -r pid comm state ppid pgid sid rest < /proc/self/stat || exit 1
+printf '%s %s\n' "$pid" "$sid" > "${3#*=}" || exit 1
+printf '[]\n'
+SH");
+	setAttributes(wrapper, octal!700);
+	auto env = ScopedEnv(["PATH": scratch.path]);
+
+	CydoConfig config;
+	config.sandbox.isolate_filesystem = SetInfo!bool(false);
+	config.sandbox.isolate_processes = SetInfo!bool(false);
+	config.sandbox.isolate_environment = SetInfo!bool(false);
+	config.sandbox.env["CYDO_DISCOVERY_OBSERVATION"] = observation;
+	config.workspaces = [WorkspaceConfig(name: "session-test", root: scratch.path)];
+
+	string[string] reportedErrors;
+	DiscoveryTaskSnapshot[int] tasks;
+	auto service = new DiscoveryService(DiscoveryServiceHost(
+		snapshotTasks: () => tasks,
+		reportDiscoveryFailures: (string[string] errors) { reportedErrors = errors; },
+	));
+	service.discoverAllWorkspaces(config);
+	assert(reportedErrors.length == 0, reportedErrors.to!string);
+
+	auto ids = readText(observation).split;
+	assert(ids.length == 2);
+	auto childPid = ids[0].to!int;
+	auto childSession = ids[1].to!int;
+	auto parentSession = getsid(0);
+	assert(parentSession > 0);
+	assert(childSession == childPid && childSession != parentSession,
+		format("Discovery PID %d has session %d (backend session %d)",
+			childPid, childSession, parentSession));
 }
 
 unittest
