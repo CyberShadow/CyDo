@@ -2526,6 +2526,18 @@ describe("completion-aware task loading", () => {
     expect(search).not.toBeNull();
     expect(document.activeElement).toBe(search);
 
+    await act(() => {
+      search!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Alt",
+          altKey: true,
+          bubbles: true,
+        }),
+      );
+    });
+    const popup = container.querySelector(".search-popup")!;
+    expect(popup.classList.contains("alt-held")).toBe(true);
+
     state.serverError = { message: "Pending command error" };
     state.draftView = { ...draft, viewKey: "composition:remounted" };
     roots.render(h(App, {}), container);
@@ -2535,11 +2547,17 @@ describe("completion-aware task loading", () => {
     expect(composer).not.toBeNull();
     expect(document.activeElement).toBe(dialog!.querySelector("button"));
 
+    await act(() => {
+      document.activeElement!.dispatchEvent(
+        new KeyboardEvent("keyup", { key: "Alt", bubbles: true }),
+      );
+    });
     await pressSearchKey("Escape");
     expect(state.dismissServerError).toHaveBeenCalledOnce();
     state.serverError = null;
     roots.render(h(App, {}), container);
     expect(document.activeElement).toBe(search);
+    expect(popup.classList.contains("alt-held")).toBe(false);
 
     await pressSearchKey("Escape");
     expect(container.querySelector(".search-input")).toBeNull();
@@ -2843,6 +2861,12 @@ describe("completion-aware task loading", () => {
       expect(composer).not.toBeNull();
       expect(document.activeElement).toBe(composer);
 
+      const details = root.querySelector<HTMLButtonElement>(
+        firstPane + " .task-bar-panel-toggle",
+      )!;
+      details.focus();
+      expect(document.activeElement).toBe(details);
+
       mockScrolling(onTestFinished);
       coarse = true;
       await pressSearchKey("k");
@@ -2856,7 +2880,7 @@ describe("completion-aware task loading", () => {
       });
       expect(root.querySelector(".search-input")).toBeNull();
       expect(root.querySelector(firstPane + " textarea")).toBe(composer);
-      expect(document.activeElement).toBe(document.body);
+      expect(document.activeElement).toBe(details);
     });
 
     it("closes search before the Undo preview and preserves the Undo trigger", async ({
@@ -2871,12 +2895,18 @@ describe("completion-aware task loading", () => {
 
       await pressSearchKey("k");
       expect(document.activeElement).toBe(root.querySelector(".search-input"));
+      await act(() => {
+        root.querySelector<HTMLElement>(".search-footer")!.click();
+      });
+      expect(root.querySelector(".undo-menu")).toBe(menu);
+      expect(state.dismissUndo).not.toHaveBeenCalled();
+
       await pressSearchKey("Escape");
       roots.render(h(App, {}), root);
       expect(root.querySelector(".search-input")).toBeNull();
       expect(root.querySelector(".undo-menu")).toBe(menu);
       expect(state.dismissUndo).not.toHaveBeenCalled();
-      expect(document.activeElement).toBe(document.body);
+      expect(document.activeElement).toBe(menu);
 
       const trigger = root.querySelector(".undo-btn");
       await pressSearchKey("Escape");

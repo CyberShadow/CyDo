@@ -1,11 +1,5 @@
-import { useOverlay } from "../overlay";
-import {
-  useState,
-  useRef,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-} from "preact/hooks";
+import { Modal } from "../overlay";
+import { useState, useRef, useEffect, useMemo } from "preact/hooks";
 import type { TaskState } from "../types";
 import type { TypeInfo } from "../useSessionManager";
 import {
@@ -135,7 +129,6 @@ export function SearchPopup({
     return saved === "project" || saved === "workspace" ? saved : "global";
   });
   const [altHeld, setAltHeld] = useState(false);
-  const overlayRef = useOverlay();
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -173,11 +166,6 @@ export function SearchPopup({
   );
 
   const sel = Math.min(selectedIdx, shown.length - 1);
-
-  // Move focus before the browser dispatches any queued key event.
-  useLayoutEffect(() => {
-    inputRef.current?.focus();
-  }, []);
 
   // The Alt keyup never arrives if the window loses focus while it is held.
   useEffect(() => {
@@ -245,12 +233,6 @@ export function SearchPopup({
         return;
       }
     }
-
-    if (e.key === "Escape") {
-      // Search owns Escape so overlays underneath do not close too.
-      e.stopPropagation();
-      onClose();
-    }
   };
 
   const handleInputKeyDown = (e: KeyboardEvent) => {
@@ -268,125 +250,128 @@ export function SearchPopup({
   };
 
   return (
-    <div class="search-overlay" onClick={onClose} ref={overlayRef}>
-      <div
-        class={`search-popup${altHeld ? " alt-held" : ""}`}
-        onKeyDown={handlePopupKeyDown}
-        onKeyUp={(e) => {
-          if (e.key === "Alt") setAltHeld(false);
+    <Modal
+      class={`search-popup${altHeld ? " alt-held" : ""}`}
+      aria-label="Search sessions"
+      onClose={onClose}
+      onFocusOut={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setAltHeld(false);
+        }
+      }}
+      onKeyDown={handlePopupKeyDown}
+      onKeyUp={(e) => {
+        if (e.key === "Alt") setAltHeld(false);
+      }}
+    >
+      <input
+        ref={inputRef}
+        autofocus
+        class="search-input"
+        type="text"
+        placeholder="Search sessions..."
+        value={query}
+        onInput={(e) => {
+          setQuery(e.currentTarget.value);
+          setSelectedIdx(0);
         }}
-        onClick={(e) => {
-          e.stopPropagation();
-        }}
-      >
-        <input
-          ref={inputRef}
-          class="search-input"
-          type="text"
-          placeholder="Search sessions..."
-          value={query}
-          onInput={(e) => {
-            setQuery(e.currentTarget.value);
-            setSelectedIdx(0);
-          }}
-          onKeyDown={handleInputKeyDown}
-        />
-        <div class="search-results" ref={listRef}>
-          {shown.map((t, i) => {
-            const tier = taskAttentionTier(t);
-            return (
-              <a
-                key={t.uuid}
-                href={getTaskHref(t.tid)}
-                class={`search-result-item${i === sel ? " selected" : ""}${tier ? ` ${tier}` : ""}`}
-                onClick={(e: MouseEvent) => {
-                  if (!isPlainLeftClick(e)) return;
-                  e.preventDefault();
-                  onSelect(t.tid);
-                  onClose();
-                }}
-                onMouseMove={() => {
-                  setSelectedIdx(i);
+        onKeyDown={handleInputKeyDown}
+      />
+      <div class="search-results" ref={listRef}>
+        {shown.map((t, i) => {
+          const tier = taskAttentionTier(t);
+          return (
+            <a
+              key={t.uuid}
+              href={getTaskHref(t.tid)}
+              class={`search-result-item${i === sel ? " selected" : ""}${tier ? ` ${tier}` : ""}`}
+              onClick={(e: MouseEvent) => {
+                if (!isPlainLeftClick(e)) return;
+                e.preventDefault();
+                onSelect(t.tid);
+                onClose();
+              }}
+              onMouseMove={() => {
+                setSelectedIdx(i);
+              }}
+            >
+              <TaskAttentionIcon task={t} taskTypes={taskTypes} />
+              <span class="search-result-title">
+                {t.title || `Task ${t.tid}`}
+              </span>
+              {t.archived && (
+                <span
+                  class="task-type-icon task-type-icon-archive search-result-archived"
+                  title="Archived"
+                />
+              )}
+              {t.workspace && (
+                <span class="search-result-meta">{t.workspace}</span>
+              )}
+            </a>
+          );
+        })}
+        {hiddenCount > 0 && (
+          <div class="search-more">…and {hiddenCount} more</div>
+        )}
+        {shown.length === 0 && (
+          <div class="search-no-results">
+            {tasksLoaded
+              ? "No matching sessions"
+              : "More sessions are loading…"}
+          </div>
+        )}
+      </div>
+      <div class="search-footer">
+        <div class="search-options">
+          <label class="search-option" title="Include sub-tasks (Alt+S)">
+            <input
+              type="checkbox"
+              class="checkbox"
+              checked={includeSubtasks}
+              onChange={toggleIncludeSubtasks}
+            />
+            <span>
+              Include <span class="search-mnemonic">s</span>
+              ub-tasks
+            </span>
+          </label>
+          <label class="search-option" title="Include archived (Alt+A)">
+            <input
+              type="checkbox"
+              class="checkbox"
+              checked={includeArchived}
+              onChange={toggleIncludeArchived}
+            />
+            <span>
+              Include <span class="search-mnemonic">a</span>
+              rchived
+            </span>
+          </label>
+        </div>
+        {scopeContext && (
+          <div class="search-scope" role="group" aria-label="Search scope">
+            {scopeOptions.map(({ scope, label, shortcut }) => (
+              <button
+                key={scope}
+                type="button"
+                class="btn"
+                aria-pressed={effectiveScope === scope}
+                disabled={
+                  scope === "project" && scopeContext.projectPath === null
+                }
+                title={`${label} (Alt+${shortcut})`}
+                onClick={() => {
+                  chooseScope(scope);
                 }}
               >
-                <TaskAttentionIcon task={t} taskTypes={taskTypes} />
-                <span class="search-result-title">
-                  {t.title || `Task ${t.tid}`}
-                </span>
-                {t.archived && (
-                  <span
-                    class="task-type-icon task-type-icon-archive search-result-archived"
-                    title="Archived"
-                  />
-                )}
-                {t.workspace && (
-                  <span class="search-result-meta">{t.workspace}</span>
-                )}
-              </a>
-            );
-          })}
-          {hiddenCount > 0 && (
-            <div class="search-more">…and {hiddenCount} more</div>
-          )}
-          {shown.length === 0 && (
-            <div class="search-no-results">
-              {tasksLoaded
-                ? "No matching sessions"
-                : "More sessions are loading…"}
-            </div>
-          )}
-        </div>
-        <div class="search-footer">
-          <div class="search-options">
-            <label class="search-option" title="Include sub-tasks (Alt+S)">
-              <input
-                type="checkbox"
-                class="checkbox"
-                checked={includeSubtasks}
-                onChange={toggleIncludeSubtasks}
-              />
-              <span>
-                Include <span class="search-mnemonic">s</span>
-                ub-tasks
-              </span>
-            </label>
-            <label class="search-option" title="Include archived (Alt+A)">
-              <input
-                type="checkbox"
-                class="checkbox"
-                checked={includeArchived}
-                onChange={toggleIncludeArchived}
-              />
-              <span>
-                Include <span class="search-mnemonic">a</span>
-                rchived
-              </span>
-            </label>
+                <span class="search-mnemonic">{label[0]}</span>
+                {label.slice(1)}
+              </button>
+            ))}
           </div>
-          {scopeContext && (
-            <div class="search-scope" role="group" aria-label="Search scope">
-              {scopeOptions.map(({ scope, label, shortcut }) => (
-                <button
-                  key={scope}
-                  type="button"
-                  class="btn"
-                  aria-pressed={effectiveScope === scope}
-                  disabled={
-                    scope === "project" && scopeContext.projectPath === null
-                  }
-                  title={`${label} (Alt+${shortcut})`}
-                  onClick={() => {
-                    chooseScope(scope);
-                  }}
-                >
-                  <span class="search-mnemonic">{label[0]}</span>
-                  {label.slice(1)}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
+        )}
       </div>
-    </div>
+    </Modal>
   );
 }

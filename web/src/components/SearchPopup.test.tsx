@@ -3,7 +3,15 @@
 import { OverlayProvider } from "../overlay";
 import { options, render } from "preact";
 import { act } from "preact/test-utils";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
 import { makeTaskState, type TaskState } from "../types";
 import { compareTasksByAttention, type TaskWithTid } from "../taskAttention";
@@ -238,6 +246,68 @@ describe("SearchPopup", () => {
 
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(onDocumentKeyDown).not.toHaveBeenCalled();
+  });
+
+  it.each(["body", "dialog"])(
+    "consumes Escape from the %s after the search input loses focus",
+    (target) => {
+      const { onClose } = mount(new Map(), true);
+      const listener = vi.fn();
+      document.addEventListener("keydown", listener);
+      onTestFinished(() => {
+        document.removeEventListener("keydown", listener);
+      });
+
+      const dialog = container.querySelector("dialog")!;
+      searchInput().blur();
+      expect(document.activeElement).toBe(document.body);
+      keydown("Escape", {}, target === "body" ? document.body : dialog);
+
+      expect(onClose).toHaveBeenCalledOnce();
+      expect(listener).not.toHaveBeenCalled();
+    },
+  );
+
+  it("puts the search controls and results inside the named modal dialog", ({
+    onTestFinished,
+  }) => {
+    const showModal = vi.spyOn(HTMLDialogElement.prototype, "showModal");
+    onTestFinished(() => {
+      showModal.mockRestore();
+    });
+    mount(taskMap(...scopedTasks()), true, projectContext);
+
+    const dialog = container.querySelector("dialog")!;
+    expect(dialog.open).toBe(true);
+    expect(showModal).toHaveBeenCalledOnce();
+    expect(showModal.mock.contexts[0]).toBe(dialog);
+    expect(dialog.getAttribute("aria-label")).toBe("Search sessions");
+    for (const control of [
+      searchInput(),
+      subtasksCheckbox(),
+      archivedCheckbox(),
+      scopeButton("Project"),
+      scopeButton("Workspace"),
+      scopeButton("Global"),
+      row(1),
+    ]) {
+      expect(dialog.contains(control)).toBe(true);
+    }
+  });
+
+  it("closes on a backdrop click and stays open when clicking empty popup areas", () => {
+    const { onClose } = mount(makeTasks(100), true);
+    for (const selector of [
+      ".search-more",
+      ".search-footer",
+      ".search-results",
+    ]) {
+      container.querySelector<HTMLElement>(selector)!.click();
+      expect(onClose).not.toHaveBeenCalled();
+    }
+
+    container.querySelector("dialog")!.click();
+    expect(onClose).toHaveBeenCalledOnce();
   });
 
   it("handles popup shortcuts from focused footer controls", () => {

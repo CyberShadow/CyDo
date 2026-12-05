@@ -4902,25 +4902,12 @@ div.task-panel-title .task-panel-title-control {
 }
 
 /* Search popup (Ctrl+K) */
-.search-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.75);
-  z-index: 100;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-}
-
 .search-popup {
-  background: var(--bg-secondary);
-  border: 1px solid var(--border);
   width: 480px;
   max-width: calc(100vw - 32px);
   height: 400px;
   display: flex;
   flex-direction: column;
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
 }
 
 .search-input {

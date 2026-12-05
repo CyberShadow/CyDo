@@ -1,4 +1,4 @@
-import { useOverlay } from "../overlay";
+import { useModalOpen, useOverlay } from "../overlay";
 import type { RefObject } from "preact";
 import { useLayoutEffect, useRef } from "preact/hooks";
 import type { UndoPending } from "../types";
@@ -21,6 +21,7 @@ export function UndoMenu({
   onDismiss: () => void;
 }) {
   const overlayRef = useOverlay();
+  const isModalOpen = useModalOpen();
   const menuRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const menu = menuRef.current!;
@@ -66,7 +67,7 @@ export function UndoMenu({
     return () => {
       if (frame !== undefined) cancelAnimationFrame(frame);
     };
-  }, [buttonRef, onDismiss]);
+  }, [buttonRef, isModalOpen, onDismiss]);
 
   useLayoutEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -76,6 +77,7 @@ export function UndoMenu({
       }
     };
     const onClick = (event: MouseEvent) => {
+      if (isModalOpen()) return;
       const target = event.target as Node;
       if (
         !menuRef.current?.contains(target) &&
@@ -90,7 +92,7 @@ export function UndoMenu({
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("click", onClick, true);
     };
-  }, [buttonRef, onDismiss]);
+  }, [buttonRef, isModalOpen, onDismiss]);
 
   return (
     <div

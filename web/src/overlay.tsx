@@ -1,4 +1,9 @@
-import { createContext, type ComponentChildren, type JSX } from "preact";
+import {
+  createContext,
+  type ComponentChildren,
+  type FocusEventHandler,
+  type JSX,
+} from "preact";
 import {
   useCallback,
   useContext,
@@ -129,6 +134,7 @@ export function Modal({
   onClose: () => void;
   onKeyDown?: (event: KeyboardEvent) => void;
   onKeyUp?: (event: KeyboardEvent) => void;
+  onFocusOut?: FocusEventHandler<HTMLDialogElement>;
   children: ComponentChildren;
 }): JSX.Element {
   const { registerModal } = useOverlayContext();
