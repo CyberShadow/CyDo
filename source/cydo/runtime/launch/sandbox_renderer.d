@@ -341,22 +341,6 @@ ProcessLaunch prepareProcessLaunch(ResolvedSandbox sandbox,
 	return materializeProcessLaunch(sandbox, rule, profile, workDir, executable, prefixTempDir);
 }
 
-/// Return a launch clone with an additional runtime environment variable.
-/// Rebuild the clone from the unmaterialized sandbox so its profile paths,
-/// temporary files, executable, and prefix all reflect the overridden child env.
-ProcessLaunch withProcessLaunchEnv(ProcessLaunch launch, string key, string value)
-{
-	auto sandbox = launch.preProfileSandbox;
-	sandbox.env = launch.preProfileSandbox.env.dup;
-	// The source launch retains ownership of its baseline temporary files.
-	// Materialization records only resources created for this clone.
-	sandbox.tempFiles = null;
-	sandbox.env[key] = value;
-	auto profile = resolveNativeHistoryProfile(sandbox, launch.nativeHistoryRule);
-	return materializeProcessLaunch(sandbox, launch.nativeHistoryRule, profile,
-		launch.workDir, launch.requestedExecutable, launch.prefixTempDir);
-}
-
 private:
 
 ProcessLaunch materializeProcessLaunch(ResolvedSandbox sandbox,
@@ -770,49 +754,6 @@ unittest
 
 unittest
 {
-	import std.file : exists, rmdirRecurse;
-
-	ResolvedSandbox sandbox;
-	sandbox.isolate_filesystem = false;
-	sandbox.isolate_processes = false;
-	sandbox.isolate_environment = false;
-	sandbox.env["A"] = "1";
-	auto scratch = TestDir("sr");
-	auto profileRoot = buildPath(scratch.path, "profile");
-	auto rule = rendererTestNativeHistoryRule();
-	auto profile = rendererTestNativeHistoryProfile(sandbox, rule, profileRoot);
-
-	auto source = prepareProcessLaunch(sandbox, rule, profile, "/tmp/cydo-launch");
-	source.sandbox.tempFiles = ["/tmp/original-temp"];
-	auto sourcePaths = source.sandbox.paths.snapshot;
-	auto sourceTempFiles = source.sandbox.tempFiles.dup;
-	auto sourceEnv = source.sandbox.env.dup;
-	auto sourcePrefix = source.cmdPrefix.dup;
-
-	auto first = withProcessLaunchEnv(source, "B", "2");
-	auto second = withProcessLaunchEnv(source, "C", "3");
-	assert(source.sandbox.paths.snapshot == sourcePaths);
-	assert(source.sandbox.tempFiles == sourceTempFiles);
-	assert(source.sandbox.env == sourceEnv);
-	assert(source.cmdPrefix == sourcePrefix);
-	assert(("B" in source.sandbox.env) is null);
-	assert(("C" in source.sandbox.env) is null);
-	assert(first.sandbox.env["A"] == "1");
-	assert(first.sandbox.env["B"] == "2");
-	assert(second.sandbox.env["A"] == "1");
-	assert(second.sandbox.env["C"] == "3");
-	assert(first.sandbox.tempFiles.length == 0);
-	assert(second.sandbox.tempFiles.length == 0);
-	assert(first.cmdPrefix[0 .. 3] == ["env", "-C", "/tmp/cydo-launch"]);
-	assert(second.cmdPrefix[0 .. 3] == ["env", "-C", "/tmp/cydo-launch"]);
-	assert(first.cmdPrefix.canFind("A=1"));
-	assert(first.cmdPrefix.canFind("B=2"));
-	assert(second.cmdPrefix.canFind("A=1"));
-	assert(second.cmdPrefix.canFind("C=3"));
-}
-
-unittest
-{
 	import std.file : exists, mkdirRecurse, rmdirRecurse;
 	import std.path : buildPath;
 	import cydo.runtime.config : AgentDriver;
@@ -820,10 +761,7 @@ unittest
 	auto scratch = TestDir("sr");
 	auto root = scratch.path;
 	auto firstHome = buildPath(root, "first-home");
-	auto secondHome = buildPath(root, "second-home");
-	auto explicitProfile = buildPath(root, "explicit-profile");
 	mkdirRecurse(firstHome);
-	mkdirRecurse(secondHome);
 
 	auto rule = NativeHistoryRule(
 		AgentDriver.claude,
@@ -840,39 +778,12 @@ unittest
 	sandbox.env["HOME"] = firstHome;
 	auto sourceProfile = resolveNativeHistoryProfile(sandbox, rule);
 	auto source = prepareProcessLaunch(sandbox, rule, sourceProfile, "");
-	auto sourcePaths = source.sandbox.paths.snapshot;
-	auto sourceEnv = source.sandbox.env.dup;
-	auto sourcePrefix = source.cmdPrefix.dup;
 	auto oldStateFile = buildPath(firstHome, ".claude.json");
 	auto oldDataDir = buildPath(firstHome, ".local", "share", "claude");
 	assert(source.preProfileSandbox.paths.exact(sourceProfile.root).isNull);
 	assert(source.preProfileSandbox.paths.exact(oldStateFile).isNull);
 	assert(source.preProfileSandbox.paths.exact(oldDataDir).isNull);
 
-	auto homeOverride = withProcessLaunchEnv(source, "HOME", secondHome);
-	auto secondProfileRoot = buildPath(secondHome, ".claude");
-	assert(homeOverride.nativeHistoryProfile.root == secondProfileRoot);
-	assert(exists(secondProfileRoot));
-	assert(homeOverride.sandbox.paths.exact(sourceProfile.root).isNull);
-	assert(homeOverride.sandbox.paths.exact(oldStateFile).isNull);
-	assert(homeOverride.sandbox.paths.exact(oldDataDir).isNull);
-	assert(homeOverride.sandbox.paths.exact(secondProfileRoot).get.effectiveMode == PathMode.rw);
-	assert(homeOverride.sandbox.paths.exact(buildPath(secondHome, ".claude.json"))
-		.get.effectiveMode == PathMode.rw);
-	assert(homeOverride.sandbox.paths.exact(buildPath(secondHome, ".local", "share", "claude"))
-		.get.effectiveMode == PathMode.ro);
-
-	auto profileOverride = withProcessLaunchEnv(source, "CLAUDE_CONFIG_DIR", explicitProfile);
-	assert(profileOverride.nativeHistoryProfile.root == explicitProfile);
-	assert(exists(explicitProfile));
-	assert(profileOverride.sandbox.paths.exact(sourceProfile.root).isNull);
-	assert(profileOverride.sandbox.paths.exact(oldStateFile).get.effectiveMode == PathMode.rw);
-	assert(profileOverride.sandbox.paths.exact(oldDataDir).get.effectiveMode == PathMode.ro);
-
-	assert(source.nativeHistoryProfile.root == sourceProfile.root);
-	assert(source.sandbox.paths.snapshot == sourcePaths);
-	assert(source.sandbox.env == sourceEnv);
-	assert(source.cmdPrefix == sourcePrefix);
 	assert(source.sandbox.paths.exact(sourceProfile.root).get.effectiveMode == PathMode.rw);
 	assert(source.sandbox.paths.exact(oldStateFile).get.effectiveMode == PathMode.rw);
 	assert(source.sandbox.paths.exact(oldDataDir).get.effectiveMode == PathMode.ro);
@@ -880,52 +791,8 @@ unittest
 
 unittest
 {
-	import std.file : exists, mkdirRecurse, rmdirRecurse;
+	import std.file : mkdirRecurse, write;
 	import std.path : buildPath;
-	import cydo.runtime.config : AgentDriver;
-
-	auto scratch = TestDir("sr");
-	auto root = scratch.path;
-	auto home = buildPath(root, "home");
-	mkdirRecurse(home);
-	NativeHistoryRule[] rules = [
-		NativeHistoryRule(AgentDriver.codex, "CODEX_HOME", ".codex", null),
-		NativeHistoryRule(AgentDriver.copilot, "COPILOT_HOME", ".copilot", null),
-	];
-
-	foreach (rule; rules)
-	{
-		auto sourceRoot = buildPath(root, rule.profileEnvName ~ "-source");
-		auto overrideRoot = buildPath(root, rule.profileEnvName ~ "-override");
-		ResolvedSandbox sandbox;
-		sandbox.env["HOME"] = home;
-		sandbox.env[rule.profileEnvName] = sourceRoot;
-		auto sourceProfile = resolveNativeHistoryProfile(sandbox, rule);
-		auto source = prepareProcessLaunch(sandbox, rule, sourceProfile, "");
-		auto sourcePaths = source.sandbox.paths.snapshot;
-		auto sourceEnv = source.sandbox.env.dup;
-		auto sourceTempFiles = source.sandbox.tempFiles.dup;
-		auto sourcePrefix = source.cmdPrefix.dup;
-
-		auto clone = withProcessLaunchEnv(source, rule.profileEnvName, overrideRoot);
-		assert(clone.nativeHistoryProfile.root == overrideRoot);
-		assert(exists(overrideRoot));
-		assert(clone.sandbox.paths.exact(sourceRoot).isNull);
-		assert(clone.sandbox.paths.exact(overrideRoot).get.effectiveMode == PathMode.rw);
-		assert(source.sandbox.paths.exact(overrideRoot).isNull);
-		assert(source.nativeHistoryProfile.root == sourceRoot);
-		assert(source.sandbox.paths.snapshot == sourcePaths);
-		assert(source.sandbox.env == sourceEnv);
-		assert(source.sandbox.tempFiles == sourceTempFiles);
-		assert(source.cmdPrefix == sourcePrefix);
-	}
-}
-
-unittest
-{
-	import std.file : exists, mkdirRecurse, remove, rmdirRecurse, write;
-	import std.path : buildPath;
-	import cydo.runtime.launch.sandbox_paths : PathAccess;
 
 	auto scratch = TestDir("sr");
 	auto root = scratch.path;
@@ -981,10 +848,8 @@ unittest
 	auto profile = rendererTestNativeHistoryProfile(sandbox, rule,
 		buildPath(root, "profile"));
 	auto source = prepareProcessLaunch(sandbox, rule, profile, "");
-	auto sourcePaths = source.sandbox.paths.snapshot;
-	auto sourceTempFiles = source.sandbox.tempFiles.dup;
-	auto sourceEnv = source.sandbox.env.dup;
-	auto sourcePrefix = source.cmdPrefix.dup;
+	scope (exit) cleanup(source.sandbox);
+	auto sourcePrefix = source.cmdPrefix;
 	auto configuredPaths = [logicalHostMount, logicalSecondHostMount];
 	auto sourceMounts = plannedMountSubsequence(sourcePrefix, configuredPaths);
 	assert(sourceMounts == [
@@ -992,108 +857,45 @@ unittest
 		"--ro-bind", logicalSecondHostMount, logicalSecondHostMount,
 	]);
 
-	auto first = withProcessLaunchEnv(source, "B", "2");
-	auto second = withProcessLaunchEnv(source, "C", "3");
-	scope (exit)
+	size_t separator = sourcePrefix.length;
+	size_t firstMountStart = sourcePrefix.length;
+	size_t secondMountStart = sourcePrefix.length;
+	foreach (i; 0 .. sourcePrefix.length)
 	{
-		foreach (tempFile; source.sandbox.tempFiles)
-			if (exists(tempFile))
-				remove(tempFile);
-		foreach (tempFile; first.sandbox.tempFiles)
-			if (exists(tempFile))
-				remove(tempFile);
-		foreach (tempFile; second.sandbox.tempFiles)
-			if (exists(tempFile))
-				remove(tempFile);
-	}
-
-	assert(source.sandbox.paths.snapshot == sourcePaths);
-	assert(source.sandbox.tempFiles == sourceTempFiles);
-	assert(source.sandbox.env == sourceEnv);
-	assert(source.cmdPrefix == sourcePrefix);
-	assert(first.sandbox.paths.snapshot == sourcePaths);
-	assert(second.sandbox.paths.snapshot == sourcePaths);
-	assert(first.sandbox.env["A"] == "1");
-	assert(first.sandbox.env["B"] == "2");
-	assert(second.sandbox.env["A"] == "1");
-	assert(second.sandbox.env["C"] == "3");
-	assert(first.cmdPrefix.canFind(["--setenv", "A", "1"]));
-	assert(first.cmdPrefix.canFind(["--setenv", "B", "2"]));
-	assert(second.cmdPrefix.canFind(["--setenv", "A", "1"]));
-	assert(second.cmdPrefix.canFind(["--setenv", "C", "3"]));
-	assert(plannedMountSubsequence(first.cmdPrefix, configuredPaths) == sourceMounts);
-	assert(plannedMountSubsequence(second.cmdPrefix, configuredPaths) == sourceMounts);
-	size_t separator = first.cmdPrefix.length;
-	size_t firstMountStart = first.cmdPrefix.length;
-	size_t secondMountStart = first.cmdPrefix.length;
-	foreach (i; 0 .. first.cmdPrefix.length)
-	{
-		if (first.cmdPrefix[i] == "--")
+		if (sourcePrefix[i] == "--")
 		{
 			separator = i;
 		}
-		else if ((first.cmdPrefix[i] == "--ro-bind" || first.cmdPrefix[i] == "--bind")
-			&& i + 2 < first.cmdPrefix.length
-			&& first.cmdPrefix[i + 1] == logicalHostMount
-			&& first.cmdPrefix[i + 2] == logicalHostMount)
+		else if ((sourcePrefix[i] == "--ro-bind" || sourcePrefix[i] == "--bind")
+			&& i + 2 < sourcePrefix.length
+			&& sourcePrefix[i + 1] == logicalHostMount
+			&& sourcePrefix[i + 2] == logicalHostMount)
 			firstMountStart = i;
-		else if ((first.cmdPrefix[i] == "--ro-bind" || first.cmdPrefix[i] == "--bind")
-			&& i + 2 < first.cmdPrefix.length
-			&& first.cmdPrefix[i + 1] == logicalSecondHostMount
-			&& first.cmdPrefix[i + 2] == logicalSecondHostMount)
+		else if ((sourcePrefix[i] == "--ro-bind" || sourcePrefix[i] == "--bind")
+			&& i + 2 < sourcePrefix.length
+			&& sourcePrefix[i + 1] == logicalSecondHostMount
+			&& sourcePrefix[i + 2] == logicalSecondHostMount)
 			secondMountStart = i;
 	}
-	assert(separator < first.cmdPrefix.length);
+	assert(separator < sourcePrefix.length);
 	assert(firstMountStart < secondMountStart);
-	auto divergentFirstPrefix = first.cmdPrefix[0 .. separator].dup;
+	auto divergentFirstPrefix = sourcePrefix[0 .. separator].dup;
 	divergentFirstPrefix ~= ["--bind", logicalHostMount, logicalHostMount];
-	divergentFirstPrefix ~= first.cmdPrefix[separator .. $];
+	divergentFirstPrefix ~= sourcePrefix[separator .. $];
 	assert(plannedMountSubsequence(divergentFirstPrefix,
 		configuredPaths) != sourceMounts);
-	auto missingFirstPrefix = first.cmdPrefix[0 .. firstMountStart].dup;
-	missingFirstPrefix ~= first.cmdPrefix[firstMountStart + 3 .. $];
+	auto missingFirstPrefix = sourcePrefix[0 .. firstMountStart].dup;
+	missingFirstPrefix ~= sourcePrefix[firstMountStart + 3 .. $];
 	assert(plannedMountSubsequence(missingFirstPrefix, configuredPaths) != sourceMounts);
-	auto swappedFirstPrefix = first.cmdPrefix.dup;
+	auto swappedFirstPrefix = sourcePrefix.dup;
 	swappedFirstPrefix[firstMountStart .. firstMountStart + 3]
-		= first.cmdPrefix[secondMountStart .. secondMountStart + 3];
+		= sourcePrefix[secondMountStart .. secondMountStart + 3];
 	swappedFirstPrefix[secondMountStart .. secondMountStart + 3]
-		= first.cmdPrefix[firstMountStart .. firstMountStart + 3];
+		= sourcePrefix[firstMountStart .. firstMountStart + 3];
 	assert(plannedMountSubsequence(swappedFirstPrefix, configuredPaths) != sourceMounts);
 
 	auto repeatedSourcePrefix = buildCommandPrefix(source.sandbox, source.workDir);
-	auto repeatedFirstPrefix = buildCommandPrefix(first.sandbox, first.workDir);
-	auto repeatedSecondPrefix = buildCommandPrefix(second.sandbox, second.workDir);
 	assert(plannedMountSubsequence(repeatedSourcePrefix, configuredPaths) == sourceMounts);
-	assert(plannedMountSubsequence(repeatedFirstPrefix, configuredPaths) == sourceMounts);
-	assert(plannedMountSubsequence(repeatedSecondPrefix, configuredPaths) == sourceMounts);
-	assert(source.sandbox.paths.snapshot == sourcePaths);
-	assert(first.sandbox.paths.snapshot == sourcePaths);
-	assert(second.sandbox.paths.snapshot == sourcePaths);
-
-	auto sourceTempFilesBeforeMutation = source.sandbox.tempFiles.dup;
-	auto sourceEnvBeforeMutation = source.sandbox.env.dup;
-	auto secondTempFilesBeforeMutation = second.sandbox.tempFiles.dup;
-	auto secondEnvBeforeMutation = second.sandbox.env.dup;
-	auto derivedTempFile = buildPath(root, "derived-temp");
-	write(derivedTempFile, "");
-	first.sandbox.env["DERIVED_ONLY"] = "present";
-	first.sandbox.tempFiles ~= derivedTempFile;
-	first.sandbox.paths.require(logicalHostMount, PathAccess.rw,
-		SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
-			"derived launch", "derived write"));
-	assert(("B" in source.sandbox.env) is null);
-	assert(("C" in source.sandbox.env) is null);
-	assert(("DERIVED_ONLY" in source.sandbox.env) is null);
-	assert(source.sandbox.tempFiles == sourceTempFilesBeforeMutation);
-	assert(source.sandbox.env == sourceEnvBeforeMutation);
-	assert(second.sandbox.tempFiles == secondTempFilesBeforeMutation);
-	assert(second.sandbox.env == secondEnvBeforeMutation);
-	assert(first.sandbox.tempFiles.canFind(derivedTempFile));
-	assert(source.sandbox.paths.snapshot == sourcePaths);
-	assert(second.sandbox.paths.snapshot == sourcePaths);
-	assert(source.sandbox.paths.exact(logicalHostMount).get.effectiveMode == PathMode.ro);
-	assert(second.sandbox.paths.exact(logicalHostMount).get.effectiveMode == PathMode.ro);
-	assert(first.sandbox.paths.exact(logicalHostMount).get.effectiveMode == PathMode.rw);
 }
 
 unittest
@@ -1634,13 +1436,6 @@ version (linux) unittest // Scope wrapping preserves the sandbox command and sur
 	assert(launch.sandboxPrefix == envPrefix);
 	assert(launch.cmdPrefix == scopePart ~ launch.sandboxPrefix);
 	assert(launch.cmdPrefix == launch.wrapperPrefix ~ [cydoBinaryPath, "sandbox-init", "--"]);
-	auto clone = withProcessLaunchEnv(launch, "MARK", "clone");
-	scope (exit) cleanup(clone.sandbox);
-	assert(clone.sandboxPrefix.canFind("MARK=clone"));
-	assert(!clone.sandboxPrefix.canFind(systemdRun));
-	assert(clone.cmdPrefix == scopePart ~ clone.sandboxPrefix);
-	assert(clone.cmdPrefix == clone.wrapperPrefix ~ [cydoBinaryPath, "sandbox-init", "--"]);
-	assert(!clone.cmdPrefix.canFind("--exec-status-fd"));
 
 	foreach (unit, propertyValue; ["_cydo.service": "_cydo.service", "-cydo.service": "-cydo.service",
 		`cydo@a\x2db.service`: `cydo@a\\x2db.service`])
