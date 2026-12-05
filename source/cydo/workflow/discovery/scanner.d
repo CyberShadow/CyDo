@@ -2,6 +2,8 @@ module cydo.workflow.discovery.scanner;
 
 import cydo.runtime.config : ProjectDiscoveryConfig;
 
+import djinja.render : Render;
+
 import std.path : baseName, buildPath, relativePath;
 import std.file : exists, isDir, isSymlink, dirEntries, SpanMode;
 import std.logger : warningf;
@@ -52,21 +54,25 @@ private struct DiscoverCtx
 	bool is_project;
 }
 
-/// Evaluate a djinja expression string as a boolean.
-private bool evalExprBool(string expr, string dirPath,
-	uint depth, string relativePath, string dirName,
-	bool isProject = false)
+private Render compileExpression(string expr)
 {
 	import cydo.foundation.text.template_functions : loadTemplate;
-	import djinja.render : Render, registerFunction;
-	import uninode.serialization : serialize = serializeToUniNode;
-
-	_evalDirPath = dirPath;
+	import djinja.render : registerFunction;
 
 	auto renderer = new Render(loadTemplate(expr));
 	registerFunction!has_entry(renderer);
 	registerFunction!has_file(renderer);
 	registerFunction!has_dir(renderer);
+	return renderer;
+}
+
+private bool evalExprBool(Render renderer, string dirPath,
+	uint depth, string relativePath, string dirName,
+	bool isProject = false)
+{
+	import uninode.serialization : serialize = serializeToUniNode;
+
+	_evalDirPath = dirPath;
 
 	auto data = serialize(DiscoverCtx(cast(long) depth, relativePath, dirName, isProject));
 	string result = renderer.render(data);
@@ -123,14 +129,16 @@ DiscoveredProject[] discoverProjects(
 		? pdConfig.recurse_when
 		: "{{ not is_project and depth < 3 }}";
 
+	auto isProject = compileExpression(isProjectExpr);
+	auto recurseWhen = compileExpression(recurseWhenExpr);
 	DiscoveredProject[] results;
 
-	bool rootIsProject = evalExprBool(isProjectExpr, root, 0, ".", baseName(root));
+	bool rootIsProject = evalExprBool(isProject, root, 0, ".", baseName(root));
 	if (rootIsProject)
 		results ~= DiscoveredProject(name, root, baseName(root));
 
-	if (evalExprBool(recurseWhenExpr, root, 0, ".", baseName(root), rootIsProject))
-		scanDir(root, root, 1, exclude, name, isProjectExpr, recurseWhenExpr, results);
+	if (evalExprBool(recurseWhen, root, 0, ".", baseName(root), rootIsProject))
+		scanDir(root, root, 1, exclude, name, isProject, recurseWhen, results);
 
 	return results;
 }
@@ -141,7 +149,7 @@ DiscoveredProject[] discoverProjects(
 
 private void scanDir(string dir, string wsRoot, uint depth,
 	const(string)[] exclude, string wsName,
-	string isProjectExpr, string recurseWhenExpr,
+	Render isProject, Render recurseWhen,
 	ref DiscoveredProject[] results)
 {
 	if (depth >= HARD_DEPTH_CAP)
@@ -179,18 +187,58 @@ private void scanDir(string dir, string wsRoot, uint depth,
 
 			auto relPath = relativePath(entry.name, wsRoot);
 
-			bool isProj = evalExprBool(isProjectExpr, entry.name, depth, relPath, dirName);
+			bool isProj = evalExprBool(isProject, entry.name, depth, relPath, dirName);
 
 			if (isProj)
 				results ~= DiscoveredProject(wsName, entry.name, relPath);
 
-			if (evalExprBool(recurseWhenExpr, entry.name, depth, relPath, dirName, isProj))
+			if (evalExprBool(recurseWhen, entry.name, depth, relPath, dirName, isProj))
 				scanDir(entry.name, wsRoot, depth + 1, exclude, wsName,
-					isProjectExpr, recurseWhenExpr, results);
+					isProject, recurseWhen, results);
 		}
 	}
 	catch (Exception e)
 	{
 		warningf("scanDir: error scanning %s: %s", dir, e.msg);
 	}
+}
+
+@("Project discovery evaluates default and custom expressions across a directory tree")
+unittest
+{
+	import cydo.foundation.testing : TestDir;
+	import std.algorithm : map, sort;
+	import std.array : array;
+	import std.file : mkdirRecurse, symlink, write;
+	import std.typecons : tuple;
+
+	auto scratch = TestDir("discovery-scanner");
+	auto root = buildPath(scratch.path, "workspace");
+	auto child = buildPath(root, "child");
+	auto nested = buildPath(child, "nested");
+
+	foreach (project; [root, child, nested, buildPath(nested, "too-deep"),
+		buildPath(root, ".hidden"), buildPath(root, "excluded")])
+	{
+		mkdirRecurse(buildPath(project, ".git"));
+		write(buildPath(project, "project.marker"), "");
+	}
+	mkdirRecurse(buildPath(root, "missing-marker", ".git"));
+	auto gitFile = buildPath(root, "git-file");
+	mkdirRecurse(gitFile);
+	write(buildPath(gitFile, ".git"), "");
+	write(buildPath(gitFile, "project.marker"), "");
+	symlink(child, buildPath(root, "linked-project"));
+
+	string[] exclude = ["excluded"];
+	auto defaultProjects = discoverProjects(root, "test", exclude, ProjectDiscoveryConfig.init);
+	assert(defaultProjects.map!(p => tuple(p.name, p.path)).array ==
+		[tuple("workspace", root)]);
+
+	auto custom = ProjectDiscoveryConfig(
+		"{{ has_file('project.marker') and has_dir('.git') }}",
+		"{{ is_project and depth < 2 and (depth != 0 or (relative_path == '.' and name == 'workspace')) }}");
+	auto customProjects = discoverProjects(root, "test", exclude, custom);
+	assert(customProjects.map!(p => tuple(p.name, p.path)).array.sort().release ==
+		[tuple("child", child), tuple(buildPath("child", "nested"), nested), tuple("workspace", root)]);
 }
