@@ -2876,9 +2876,59 @@ class App
 				onRejected(e);
 		}
 
+		auto td = &tasks[tid];
+		auto textContent = extractContentText(blocks);
+		ContentBlock[] messageToSend;
+		string msgMeta;
+		SubmissionOutcome preparation;
+		try
+			preparation = preparePrompt({
+				if (source == MessageSource.user)
+					taskSessionRunner.preflightRetryableTaskLaunch(tid);
+				auto ep = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint);
+				auto epTemplate = ep is null ? null : ep.prompt_template;
+				renderSessionStartMessage(td, blocks, textContent, epTemplate, messageToSend, msgMeta);
+			});
+		catch (Exception e)
+		{
+			errorf("Failed to prepare prompt for task %d: %s", tid, e.toString());
+			preparation = SubmissionOutcome(e);
+		}
+		if (preparation.rejection !is null)
+		{
+			rejectInitialSubmission(preparation.rejection);
+			return resolve(preparation);
+		}
+		void commitAcceptedInitialSubmission(TaskData* accepted)
+		{
+			if (source == MessageSource.user || !accepted.firstSubmissionAccepted)
+				recordAcceptedDescription(accepted, textContent);
+			if (accepted.title.length == 0 && textContent.length > 0)
+			{
+				accepted.title = truncateTitle(textContent, 80);
+				persistence.setTitle(tid, accepted.title);
+				broadcastTitleUpdate(tid, accepted.title);
+				derivedTextJobs.generateTitle(tid, textContent);
+			}
+		}
+		try
+			materializePendingTask(tid);
+		catch (WorktreePreparationFailure e)
+		{
+			rejectInitialSubmission(e);
+			return resolve(SubmissionOutcome(e));
+		}
 		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.mainWork);
-		return prepareAndSubmitInitialMessage(tid, claim, blocks, source, browserNonce,
-			&rejectInitialSubmission, submitter).then((SubmissionOutcome outcome) {
+		return submitThroughWake((int wakeTid, TaskWakeWrite write) =>
+			taskSessionRunner.wakeSession(wakeTid, write,
+				onRejected: (Exception e) {
+					if (cast(SessionSubmissionCancelled) e || cast(TaskWakeFailed) e)
+						rejectInitialSubmission(e);
+				}),
+			tid, (AgentSession target) {
+			return sendTaskMessage(tid, target, claim, messageToSend, blocks, msgMeta,
+				browserNonce, true, &commitAcceptedInitialSubmission, source, browserNonce.length > 0, submitter);
+		}).then((SubmissionOutcome outcome) {
 			if (outcome.rejection !is null && !reported)
 				rejectInitialSubmission(outcome.rejection);
 			taskSessionRunner.settleClaim(tid, claim, outcome);
@@ -2962,51 +3012,6 @@ class App
 		msgMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
 			KnownSystemMessageKind.sessionStart, subject,
 			["task_description": textContent], "task_description");
-	}
-
-	private Promise!SubmissionOutcome prepareAndSubmitInitialMessage(int tid, TurnClaim claim, ContentBlock[] blocks,
-		MessageSource source, string browserNonce, void delegate(Exception) onRejected,
-		WebSocketAdapter submitter)
-	{
-		auto td = &tasks[tid];
-		auto textContent = extractContentText(blocks);
-		ContentBlock[] messageToSend;
-		string msgMeta;
-		auto preparation = preparePrompt({
-			if (source == MessageSource.user)
-				taskSessionRunner.preflightRetryableTaskLaunch(tid);
-			auto ep = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint);
-			auto epTemplate = ep is null ? null : ep.prompt_template;
-			renderSessionStartMessage(td, blocks, textContent, epTemplate, messageToSend, msgMeta);
-		});
-		if (preparation.rejection !is null)
-			return resolve(preparation);
-		void commitAcceptedInitialSubmission(TaskData* accepted)
-		{
-			if (source == MessageSource.user || !accepted.firstSubmissionAccepted)
-				recordAcceptedDescription(accepted, textContent);
-			if (accepted.title.length == 0 && textContent.length > 0)
-			{
-				accepted.title = truncateTitle(textContent, 80);
-				persistence.setTitle(tid, accepted.title);
-				broadcastTitleUpdate(tid, accepted.title);
-				derivedTextJobs.generateTitle(tid, textContent);
-			}
-		}
-		try
-			materializePendingTask(tid);
-		catch (WorktreePreparationFailure e)
-			return resolve(SubmissionOutcome(e));
-		return submitThroughWake((int wakeTid, TaskWakeWrite write) =>
-			taskSessionRunner.wakeSession(wakeTid, write,
-				onRejected: (Exception e) {
-					if (cast(SessionSubmissionCancelled) e || cast(TaskWakeFailed) e)
-						onRejected(e);
-				}),
-			tid, (AgentSession target) {
-			return sendTaskMessage(tid, target, claim, messageToSend, blocks, msgMeta,
-				browserNonce, true, &commitAcceptedInitialSubmission, source, browserNonce.length > 0, submitter);
-		});
 	}
 
 	private void handleRequestHistory(WebSocketAdapter ws, RequestHistory json)
@@ -3519,18 +3524,25 @@ class App
 		auto firstSubmission = !td.firstSubmissionAccepted;
 		if (firstSubmission)
 		{
-			auto preparation = preparePrompt({
-				taskSessionRunner.preflightRetryableTaskLaunch(tid);
-				string entryPointTemplate;
-				if (td.entryPoint.length > 0)
-				{
-					auto ep = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint);
-					if (ep !is null)
-						entryPointTemplate = ep.prompt_template;
-				}
-				renderSessionStartMessage(td, blocks, textContent, entryPointTemplate,
-					messageToSend, userMsgMeta);
-			});
+			SubmissionOutcome preparation;
+			try
+				preparation = preparePrompt({
+					taskSessionRunner.preflightRetryableTaskLaunch(tid);
+					string entryPointTemplate;
+					if (td.entryPoint.length > 0)
+					{
+						auto ep = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint);
+						if (ep !is null)
+							entryPointTemplate = ep.prompt_template;
+					}
+					renderSessionStartMessage(td, blocks, textContent, entryPointTemplate,
+						messageToSend, userMsgMeta);
+				});
+			catch (Exception e)
+			{
+				errorf("Failed to prepare prompt for task %d: %s", tid, e.toString());
+				preparation = SubmissionOutcome(e);
+			}
 			if (preparation.rejection !is null)
 				return PreparedBrowserSubmission(preparation: preparation);
 		}
@@ -4342,26 +4354,39 @@ class App
 		if (!taskAlive(tid))
 			return false;
 
-		auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
 		string systemPrompt;
-		auto preparation = preparePrompt({
-			systemPrompt = taskSystemPromptForMessage(td, typeDef, td.overrides.system_prompt_template);
-		});
-		if (preparation.rejection is null && systemPrompt.length == 0)
+		SubmissionOutcome preparation;
+		try
+			preparation = preparePrompt({
+				auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
+				systemPrompt = taskSystemPromptForMessage(td, typeDef, td.overrides.system_prompt_template);
+			});
+		catch (Exception e)
+		{
+			errorf("Failed to prepare prompt for task %d: %s", tid, e.toString());
+			preparation = SubmissionOutcome(e);
+		}
+		if (preparation.rejection !is null)
+		{
+			auto reason = preparation.rejection.msg;
+			// Publish after the compaction event reaches history and clients.
+			onNextTick(socketManager, {
+				historyPipeline.appendTaskDiagnostic(tid,
+					"Failed to deliver post-compaction reminder", reason);
+				broadcastTaskUpdate(tid);
+			});
 			return false;
+		}
+		if (systemPrompt.length == 0)
+			return false;
+
 		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.aside);
 		td.compactionReminderInFlight = true;
-		Promise!SubmissionOutcome submission;
-		if (preparation.rejection !is null)
-			submission = resolve(preparation);
-		else
-		{
-			auto reminder = buildPostCompactionReminder(td.taskType, systemPrompt);
-			auto reminderMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
-				KnownSystemMessageKind.postCompactionTaskModeReminder);
-			submission = sendPreparedTaskMessage(tid, sessionForTask(tid), claim, [ContentBlock("text", reminder)],
-				null, reminderMeta);
-		}
+		auto reminder = buildPostCompactionReminder(td.taskType, systemPrompt);
+		auto reminderMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
+			KnownSystemMessageKind.postCompactionTaskModeReminder);
+		auto submission = sendPreparedTaskMessage(tid, sessionForTask(tid), claim, [ContentBlock("text", reminder)],
+			null, reminderMeta);
 		submission.then((SubmissionOutcome outcome) {
 				scope(success) taskSessionRunner.settleClaim(tid, claim, outcome);
 				auto e = outcome.rejection;
@@ -4375,7 +4400,7 @@ class App
 					"Failed to deliver post-compaction reminder", e.msg);
 				broadcastTaskUpdate(tid);
 			}).except(&failFast).ignoreResult();
-		return preparation.rejection is null;
+		return true;
 	}
 
 	private bool tryGetArchiveTask(int tid, out ArchiveTaskSnapshot task)
@@ -20731,7 +20756,7 @@ unittest
 	checkedTestGit(["-C", project, "commit", "--allow-empty", "-qm", "init"]);
 
 	enum Sender { create, message, compaction }
-	void checkSender(string agentName, Sender sender, string role, string reason)
+	void checkSender(string agentName, Sender sender, string role, string reason, bool unexpected = false)
 	{
 		auto projectScratch = TestDir("a");
 		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
@@ -20742,6 +20767,11 @@ unittest
 		write(roleFile, "Valid role");
 		assert(app.taskTypeCatalog.getTaskTypesForProject(project).byName("test") !is null);
 		write(roleFile, role);
+		if (unexpected)
+			app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+				workspaces: () => app.config.workspaces,
+				taskDirTemplate: delegate string() { throw new Exception(reason); },
+			));
 		app.worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
 			getTask: (int tid) => tid in app.tasks,
 			taskDirFor: &app.taskPathResolver.resolveTaskDirForTask,
@@ -20755,6 +20785,18 @@ unittest
 		auto td = &app.tasks[tid];
 		td.agentName = agentName;
 		td.projectPath = project;
+		size_t stops;
+		if (unexpected)
+		{
+			td.status = TaskStatus.completed;
+			app.persistence.setStatus(tid, "completed");
+			td.processQueue = new TaskProcessQueue((ProcessState state) {
+				if (state == ProcessState.Dead)
+					stops++;
+				return resolve(state);
+			}, ProcessState.Alive);
+			assert(td.turns.quiescent && app.taskAlive(tid));
+		}
 
 		string subject;
 		onNextTick(socketManager, {
@@ -20801,6 +20843,12 @@ unittest
 			assert(task.worktreeTid == 0 && row.worktreeTid == 0);
 			assert(!exists(worktreePathForTaskDir(app.taskPathResolver.taskDir(task))));
 		}
+		else if (unexpected)
+		{
+			assert(task.status == TaskStatus.completed && row.status == "completed");
+			assert(task.turns.quiescent && stops == 0 && !task.processQueue.deadPending);
+			assert(app.taskAlive(tid) && app.sessionForTask(tid) is fixture.session);
+		}
 		else
 			assert(task.status == TaskStatus.active);
 		if (sender == Sender.message)
@@ -20828,7 +20876,111 @@ unittest
 		foreach (agentName; ["claude", "test"])
 			foreach (sender; [Sender.create, Sender.message, Sender.compaction])
 				checkSender(agentName, sender, role, reason);
+	checkSender("claude", Sender.compaction, "Valid role",
+		"Unexpected task directory failure during compaction", true);
 }
+
+version (unittest) private void testUnexpectedFirstPromptFailure(bool savedDraft)
+{
+	import std.algorithm : filter, find;
+
+	enum nonce = "00000000-0000-4000-8000-0000000000f4";
+	enum reason = "Unexpected task directory failure during prompt preparation";
+	enum prompt = "first message";
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.configureInitialSubmission(scratch.path);
+	auto app = fixture.app;
+	auto definitions = buildPath(scratch.path, "task-types.yaml");
+	write(definitions,
+		"user_entry_points:\n"
+		~ "  direct:\n"
+		~ "    task_type: test\n"
+		~ "    description: Direct\n"
+		~ "    prompt_template: prompts/start.md\n"
+		~ "task_types:\n"
+		~ "  test:\n"
+		~ "    model_class: large\n");
+	mkdirRecurse(buildPath(scratch.path, "prompts"));
+	write(buildPath(scratch.path, "prompts", "start.md"), "{{ task_description }}");
+	write(buildPath(scratch.path, "prompts", "blank.md"), "Blank prompt\n");
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, scratch.path, definitions, (string name) => true);
+	bool failPreparation = true;
+	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		getTask: (int tid) => tid in app.tasks,
+		workspaces: () => app.config.workspaces,
+		taskDirTemplate: () {
+			if (failPreparation)
+				throw new Exception(reason);
+			return app.taskDirTemplate;
+		},
+	));
+
+	auto create = testBrowserSubmission(0, prompt, nonce);
+	create.type = "create_task";
+	create.agent_name = "test";
+	create.workspace = "local";
+	create.project_path = scratch.path;
+	create.entry_point = "direct";
+	if (savedDraft)
+		create.content = JSONFragment.init;
+	app.handleWsMessage(fixture.socket, toJson(create));
+	drainNextTicks();
+
+	auto created = fixture.socket.sent.find!(frame => frame.canFind(`"type":"task_created"`));
+	assert(created.length > 0, "Expected the browser to receive a task ID");
+	auto tid = jsonParse!TaskCreatedMessage(created[0]).tid;
+	auto task = &app.tasks[tid];
+	auto send = testBrowserSubmission(tid, prompt, nonce);
+	if (savedDraft)
+	{
+		assert(task.status == TaskStatus.pending);
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "set_draft",
+			tid: tid, content: JSONFragment(toJson(prompt)))));
+		app.handleWsMessage(fixture.socket, toJson(send));
+		drainNextTicks();
+	}
+
+	auto rejected = fixture.socket.sent.filter!(frame => frame.canFind(`"type":"cydo/submission_rejected"`));
+	assert(!rejected.empty, "Expected a correlated submission rejection");
+	auto rejection = jsonParse!BrowserSubmissionRejectedEvent(rejected.front);
+	assert(rejection.tid == tid && rejection.correlation_id == nonce && rejection.reason == reason);
+	assert(rejection.kind == BrowserSubmissionRejectionKind.delivery_failed);
+	rejected.popFront();
+	assert(rejected.empty);
+	auto diagnostic = task.history.lastEventContents();
+	auto subject = savedDraft ? "Failed to submit message" : "Failed to submit initial message";
+	assert(diagnostic.canFind(subject) && diagnostic.canFind(reason), diagnostic);
+	assert(fixture.session.sendCalls == 0 && !task.firstSubmissionAccepted);
+	auto row = app.persistence.loadTasks().find!(row => row.tid == tid)[0];
+	if (savedDraft)
+	{
+		assert(task.status == TaskStatus.pending && row.status == "pending");
+		assert(task.draft == prompt && row.draft == prompt);
+		assert(nonce !in task.inFlightUiNonceLineage);
+
+		failPreparation = false;
+		app.handleWsMessage(fixture.socket, toJson(send));
+		drainNextTicks();
+		assert(fixture.session.sendCalls == 1, "The same submission should dispatch after preparation recovers");
+		fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		assert(task.firstSubmissionAccepted);
+	}
+	else
+	{
+		assert(task.status == TaskStatus.failed && row.status == "failed");
+		assert(task.resultText == reason);
+	}
+}
+
+@("Unexpected first prompt preparation failure marks a newly submitted task failed")
+unittest { testUnexpectedFirstPromptFailure(false); }
+
+@("Unexpected first prompt preparation failure leaves a saved draft retryable")
+unittest { testUnexpectedFirstPromptFailure(true); }
 
 @("Stopped task type writes preserve the entry point and carry compatible overrides")
 unittest
