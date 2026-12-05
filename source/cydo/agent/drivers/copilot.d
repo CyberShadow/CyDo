@@ -4757,7 +4757,18 @@ unittest
 		auto session = new CopilotSession(sdk, 1, "starting", "model", "/work");
 		sdk.registerSession("starting", session);
 		int[] exits;
-		session.onExit = (int status) { exits ~= status; };
+		string[] order;
+		EndingCause[] endings;
+		session.onEnding = (EndingCause cause, string reason) {
+			endings ~= cause;
+			order ~= "ending";
+		};
+		sdk.onReady({ assert(false, "disconnected SDK reached readiness"); },
+			(Exception) { order ~= "readiness failed"; });
+		session.onExit = (int status) {
+			exits ~= status;
+			order ~= "server exit";
+		};
 		ProcessLaunch launch;
 		launch.executablePath = "/dev/null";
 		auto oneShot = agent.completeOneShot("probe", "default", launch, "");
@@ -4793,6 +4804,9 @@ unittest
 		assert(sdk.state == SdkProcess.State.dead && connection.sentMessages.length == 0);
 		assert(failures == [diagnostic], toJson(failures));
 		assert(exits == [42] && session.startupFailure == diagnostic);
+		assert(order == ["ending", "readiness failed", "server exit"], toJson(order));
+		assert(endings == [ending == "pending ping" || ending == "answered ping"
+			? EndingCause.lost : EndingCause.startupFailed]);
 		auto warnings = log.messages.filter!(msg => msg.startsWith("Copilot SDK startup failed")).array;
 		assert(warnings == ["Copilot SDK startup failed (pid 0, state initializing): object.Exception: "
 			~ diagnostic], toJson(warnings));
@@ -5449,17 +5463,22 @@ unittest
 	auto root = scratch.path;
 	auto termMarker = buildPath(root, "term");
 	auto release = buildPath(root, "release");
+	auto ready = buildPath(root, "ready");
 	SdkProcess server;
 	auto handshake = new FixtureExitHandshake("Copilot SDK exit after writer loss", { server.kill(); });
 	scope (exit) handshake.dispose();
 	server = new SdkProcess(SandboxInitLaunch([], ["sh", "-c", q"SCRIPT
 trap 'touch "$1"; exit 42' TERM
 IFS= read -r ping || exit 1
+payload='{"jsonrpc":"2.0","id":1,"result":{"message":"ready","timestamp":0,"protocolVersion":2}}'
+printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
+while ! test -f "$4"; do :; done
 exec 0<&-
 echo "writer closed" >&2
 while ! test -f "$3"; do sleep 0.05; done
 printf x > "$2"
-SCRIPT", "writer-loss", termMarker, handshake.ackPath, release]), null, null, null);
+SCRIPT", "writer-loss", termMarker, handshake.ackPath, release, ready]), null, null, null);
+	server.onReady({ write(ready, ""); }, (Exception e) { assert(handshake.fired(), e.msg); });
 	auto session = new CopilotSession(server, 1, "broken-pipe", "test-model", "/test");
 	server.registerSession("broken-pipe", session);
 
@@ -5674,11 +5693,13 @@ unittest
 	import posix = core.sys.posix.unistd;
 	import std.exception : errnoEnforce;
 	import std.string : toStringz;
+	import std.file : write;
 	import std.path : buildPath;
 	import cydo.foundation.testing : FixtureExitHandshake;
 
 	auto scratch = TestDir("copilot-reap");
 	auto releasePipe = buildPath(scratch.path, "release");
+	auto ready = buildPath(scratch.path, "ready");
 	errnoEnforce(mkfifo(releasePipe.toStringz, S_IRUSR | S_IWUSR) == 0);
 	auto releaseFd = open(releasePipe.toStringz, O_RDWR | O_CLOEXEC);
 	errnoEnforce(releaseFd >= 0);
@@ -5691,8 +5712,16 @@ unittest
 	});
 	scope (exit) handshake.dispose();
 	owner = new SdkProcess(SandboxInitLaunch([], ["sh", "-c",
-		`IFS= read -r header; exec 3< "$1" 4> "$2"; (IFS= read -r release <&3 && test "$release" = x && printf x >&4) & exit 23`,
-		"reap-first", releasePipe, handshake.ackPath]), null, null, null);
+		q"SCRIPT
+IFS= read -r header || exit 1
+payload='{"jsonrpc":"2.0","id":1,"result":{"message":"ready","timestamp":0,"protocolVersion":2}}'
+printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
+while ! test -f "$3"; do :; done
+exec 3< "$1" 4> "$2"
+(IFS= read -r release <&3 && test "$release" = x && printf x >&4) &
+exit 23
+SCRIPT", "reap-first", releasePipe, handshake.ackPath, ready]), null, null, null);
+	owner.onReady({ write(ready, ""); }, (Exception e) { assert(handshake.fired(), e.msg); });
 	auto session = new CopilotSession(owner, 1, "reap-first", "test-model", "/work");
 	owner.registerSession("reap-first", session);
 	EndingCause[] endings, endingsAtExit;

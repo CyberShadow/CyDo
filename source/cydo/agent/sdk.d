@@ -18,7 +18,7 @@ import ae.utils.serialization.store : SerializedObject;
 private alias SO = SerializedObject!(immutable char);
 import ae.utils.promise : Promise, reject, resolve;
 
-import cydo.agent.session : EndingCause;
+import cydo.agent.session : EndingCause, StartupEndingHold;
 import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, FramingMode, ProcessEnding, ReadinessQueue,
 	SandboxInitLaunch, scheduleOwnerExit;
 
@@ -283,10 +283,10 @@ class SdkProcess
 			final switch (cause)
 			{
 			case ProcessEnding.transportLost:
-				beginRetiring(Retirement.transport, EndingCause.lost, "lost contact with the Copilot SDK: " ~ reason);
+				observeTransportEnding(EndingCause.lost, "lost contact with the Copilot SDK: " ~ reason);
 				break;
 			case ProcessEnding.reaped:
-				beginRetiring(Retirement.transport, EndingCause.exited, "Copilot SDK exited");
+				observeTransportEnding(EndingCause.exited, "Copilot SDK exited");
 				break;
 			}
 		};
@@ -307,6 +307,7 @@ class SdkProcess
 		else
 		{
 			state_ = State.ready;
+			startupEnding_.settle();
 			readiness_.open();
 		}
 	}
@@ -367,20 +368,36 @@ class SdkProcess
 			auto effective = process.kill();
 			assert(effective);
 		}
-		beginRetiring(Retirement.shutdown, EndingCause.requested, "killing Copilot SDK");
+		const started = beginRetiring(Retirement.shutdown);
+		if (startupEnding_.discard() || started)
+			announceEnding(EndingCause.requested, "killing Copilot SDK");
 		return true;
 	}
 
-	private bool beginRetiring(Retirement cause, EndingCause routeCause, string reason)
+	private bool beginRetiring(Retirement cause)
 	{
 		if (dead)
 			return false;
 		stateBeforeRetirement_ = state_;
 		state_ = State.retiring;
 		retirement_ = cause;
+		return true;
+	}
+
+	private StartupEndingHold startupEnding_;
+
+	private bool observeTransportEnding(EndingCause cause, string reason)
+	{
+		const started = beginRetiring(Retirement.transport);
+		if (started && startupEnding_.hold(cause, reason))
+			announceEnding(cause, reason);
+		return started;
+	}
+
+	private void announceEnding(EndingCause routeCause, string reason)
+	{
 		foreach (session; sessions.values)
 			session.beginEnding(routeCause, reason);
-		return true;
 	}
 
 	private void retire(Retirement cause, string detail = null)
@@ -395,7 +412,15 @@ class SdkProcess
 		if (detail.length)
 			reason ~= ": " ~ detail;
 		auto routeCause = cause == Retirement.startupFailure ? EndingCause.startupFailed : EndingCause.lost;
-		auto started = beginRetiring(cause, routeCause, reason);
+		bool started;
+		if (cause == Retirement.transport)
+			started = observeTransportEnding(routeCause, reason);
+		else
+		{
+			started = beginRetiring(cause);
+			if (startupEnding_.discard() || started)
+				announceEnding(routeCause, reason);
+		}
 		if (process !is null)
 			process.retire();
 		else if (started)
@@ -412,7 +437,7 @@ class SdkProcess
 
 	package(cydo.agent) void confirmedExit(int status)
 	{
-		beginRetiring(Retirement.transport, EndingCause.exited, "Copilot SDK exited");
+		observeTransportEnding(EndingCause.exited, "Copilot SDK exited");
 		if (exitQueued_)
 			return;
 		exitQueued_ = true;
@@ -423,6 +448,9 @@ class SdkProcess
 	{
 		import std.logger : warningf;
 
+		auto held = startupEnding_.settle();
+		if (!held.isNull)
+			announceEnding(held.get.cause, held.get.reason);
 		auto failure = startupError_ is null ? new Exception("Copilot SDK exited") : startupError_;
 		if (!readiness_.isOpen && (retirement_ == Retirement.transport || startupError_ !is null))
 			warningf("Copilot SDK startup failed (pid %s, state %s): %s: %s",
@@ -518,6 +546,7 @@ class SdkProcess
 			if (state_ != State.initializing)
 				return;
 			state_ = State.ready;
+			startupEnding_.settle();
 			readiness_.open();
 		})
 		.except((Exception e) {
@@ -554,8 +583,11 @@ version (unittest) package(cydo.agent) SdkProcess makeTestSdkProcess(
 version (unittest) private final class TestSdkExitHandler : SdkSessionHandler
 {
 	string[] startupErrors;
+	string[] order;
 	int[] exits;
 	void delegate() onEnding;
+	void delegate() onReaped;
+	EndingCause[] endings;
 	bool unexpectedCallback;
 
 	void handleEvent(SdkEvent) { unexpectedCallback = true; }
@@ -566,6 +598,7 @@ version (unittest) private final class TestSdkExitHandler : SdkSessionHandler
 	void handleStderr(string line) { unexpectedCallback = true; }
 	void handleServerExit(int status, Exception startupError)
 	{
+		order ~= "server exit";
 		if (startupError is null)
 			exits ~= status;
 		else
@@ -573,9 +606,16 @@ version (unittest) private final class TestSdkExitHandler : SdkSessionHandler
 	}
 	void beginEnding(EndingCause cause, string reason)
 	{
-		onEnding();
+		endings ~= cause;
+		order ~= "ending";
+		if (onEnding)
+			onEnding();
 	}
-	void notifyReaped() {}
+	void notifyReaped()
+	{
+		if (onReaped)
+			onReaped();
+	}
 }
 
 unittest
@@ -602,7 +642,7 @@ unittest
 		auto action = unsupportedVersion ? q"SH
 			payload='{"jsonrpc":"2.0","id":1,"result":{"message":"health check","timestamp":0,"protocolVersion":1}}'
 			printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
-SH" : "exec 1>&-\n";
+SH" : "exec 1>&-; while IFS= read -r line; do :; done; touch \"$1\"; exit 0\n";
 		auto server = new SdkProcess(SandboxInitLaunch(null, ["sh", "-c", "trap 'exit 42' TERM\nread -r header\n"
 			~ action ~ rpcChildSurvivalProbe, "test", marker, release]), null, null, "test-sdk");
 		auto fixture = new FixtureProcessCleanup(server.process, descendants: true);
@@ -615,16 +655,21 @@ SH" : "exec 1>&-\n";
 					write(release, "");
 			});
 		};
+		bool endingAtReap;
+		route.onReaped = { endingAtReap = route.endings.length != 0; };
 		server.registerSession("starting", route);
 		string[] errors;
 		bool ready;
 		server.onReady({ ready = true; },
-			(Exception e) { guard.cancel(); errors ~= e.msg; });
+			(Exception e) { guard.cancel(); errors ~= e.msg; route.order ~= "readiness failed"; });
 		socketManager.loop();
 
 		guard.assertNotFired();
 		assert(!ready && !route.unexpectedCallback);
+		assert(route.order == ["ending", "readiness failed", "server exit"], format("%s", route.order));
 		assert(route.exits.length == 0);
+		assert(route.endings == [unsupportedVersion ? EndingCause.startupFailed : EndingCause.lost]);
+		assert(endingAtReap == unsupportedVersion);
 		assert(errors.length == 1 && route.startupErrors == errors);
 		auto warnings = log.messages.filter!(msg => msg.startsWith("Copilot SDK startup failed")).array;
 		assert(warnings.length == 1, format("%s", log.messages));
@@ -638,4 +683,41 @@ SH" : "exec 1>&-\n";
 			assert(errors[0].startsWith("JSON-RPC connection closed: "));
 		assert(exists(marker), "the SDK child did not survive retirement");
 	}
+}
+
+@("Copilot SDK classifies a ping error delivered after reap")
+unittest
+{
+	import cydo.foundation.testing : HangGuard;
+	import std.file : write;
+	import std.format : format;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("sdk");
+	auto release = buildPath(scratch.path, "release");
+	auto server = new SdkProcess(SandboxInitLaunch(null, ["sh", "-c", q"SH
+		read -r header
+		(
+			while ! test -f "$1"; do :; done
+			payload='{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"ping refused"}}'
+			printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
+		) &
+		exit 1
+SH", "test", release]), null, null, "test-sdk");
+	auto guard = HangGuard("Copilot ping error after reap", { write(release, ""); });
+	scope (exit) guard.cancel();
+	auto route = new TestSdkExitHandler;
+	route.onReaped = { write(release, ""); };
+	server.registerSession("starting", route);
+	bool ready;
+	string[] errors;
+	server.onReady({ ready = true; }, (Exception e) { errors ~= e.msg; route.order ~= "readiness failed"; guard.cancel(); });
+	socketManager.loop();
+
+	guard.assertNotFired();
+	assert(!ready && !route.unexpectedCallback);
+	assert(route.order == ["ending", "readiness failed", "server exit"], format("%s", route.order));
+	assert(route.endings == [EndingCause.startupFailed]);
+	assert(route.exits.length == 0 && route.startupErrors == ["ping refused"]);
+	assert(errors == route.startupErrors);
 }
