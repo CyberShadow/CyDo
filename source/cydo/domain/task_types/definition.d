@@ -498,7 +498,7 @@ string formatCompactCreatableEntryPointToolSummary(TaskTypeDef[] types,
 // Loader
 // ---------------------------------------------------------------------------
 
-import dyaml.node : Node, NodeID, YAMLNull;
+import dyaml.node : Node, NodeID;
 
 /// Load task types from one or more YAML files, merging them in order
 /// (later files override earlier ones at the YAML level).
@@ -726,6 +726,31 @@ unittest // Null and empty mappings both preserve inherited task definitions.
 			"task_types:\n  conversation:" ~ value ~ "\n");
 		assert(composeTaskTypeLayers([base, overrideSource]) == inherited);
 	}
+}
+
+unittest // Null field overrides preserve inherited scalars and sequences.
+{
+	auto config = composeTaskTypeLayers([
+		TaskTypeLayerSource("base.yaml",
+			"task_types:\n  sample:\n    read_only: true\n    icon: base\n    output_type: [report]\n"),
+		TaskTypeLayerSource("overlay.yaml",
+			"task_types:\n  sample:\n    read_only: ~\n    icon: null\n    output_type:\n"),
+	]);
+	auto sample = config.types.byName("sample");
+	assert(sample !is null);
+	assert(sample.read_only);
+	assert(sample.icon == "base");
+	assert(sample.output_type == [OutputType.report]);
+}
+
+unittest // A mapping overlay fills in a null base definition.
+{
+	auto config = composeTaskTypeLayers([
+		TaskTypeLayerSource("base.yaml", "task_types:\n  sample:\n"),
+		TaskTypeLayerSource("overlay.yaml", "task_types:\n  sample:\n    icon: overlay\n"),
+	]);
+	auto sample = config.types.byName("sample");
+	assert(sample !is null && sample.icon == "overlay");
 }
 
 unittest // An absent layer is skipped while an existing dangling link is unreadable.
@@ -1227,19 +1252,20 @@ unittest // Preserve the text of a task-type entry point description.
 	assert(entryPoint.description == "no", entryPoint.description);
 }
 
-/// Merge mappings recursively, treating null as an empty mapping when paired
-/// with a mapping. Reject shape conflicts before another layer can hide them.
+/// Merge mappings recursively and preserve inherited values under null overlays.
+/// Reject shape conflicts before another layer can hide them.
 private Node deepMerge(Node base, Node overlay, string keyPath = "")
 {
+	enum nullTag = "tag:yaml.org,2002:null";
+	if (overlay.tag == nullTag)
+		return base;
 	auto baseMapping = base.nodeID == NodeID.mapping;
 	auto overlayMapping = overlay.nodeID == NodeID.mapping;
-	if (!baseMapping && !overlayMapping)
+	if (!baseMapping && !overlayMapping || base.tag == nullTag)
 		return overlay;
 	if (baseMapping != overlayMapping)
 	{
 		auto value = baseMapping ? overlay : base;
-		if (value.nodeID == NodeID.scalar && value == YAMLNull())
-			return baseMapping ? base : overlay;
 		throw new ConfigFileException(ConfigErrorKind.invalid, value.startMark.name,
 			atYamlNode(value, keyPath ~ ": expected a mapping"));
 	}

@@ -38,7 +38,9 @@ CyDo merges YAML from lowest to highest precedence in this order:
 5. `<project>/.cydo/task-types.yaml`
 
 Mappings merge by key. Later values override earlier scalars and
-sequences. Prefix pack names with numbers such as `10-` and `20-` to
+sequences. A null value (an empty value after the key, `~`, or `null`)
+leaves the earlier layer’s value in place. Only `enabled: false` removes
+an entry. Prefix pack names with numbers such as `10-` and `20-` to
 control their relative order. CyDo logs the YAML layer order and prompt
 search path on a successful load. If a layer prevents loading, CyDo logs
 a warning and keeps the last successfully loaded configuration for that
