@@ -2,6 +2,7 @@ module cydo.server.draft_images;
 
 import std.algorithm : any, canFind, filter;
 import std.array : array;
+import std.base64 : Base64;
 import std.uuid : UUIDParsingException, parseUUID;
 
 import ae.net.http.common : HttpStatusCode;
@@ -10,7 +11,7 @@ import ae.utils.promise.await : async, await;
 
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.tasks.model : TaskData;
-import cydo.protocol : DraftImage, DraftImageList, DraftImagesUpdatedMessage;
+import cydo.protocol : ContentBlock, DraftImage, DraftImageList, DraftImagesUpdatedMessage;
 import cydo.runtime.image.converter : HeicConverter, maxHeicInputBytes;
 import cydo.runtime.image.heif : sniffImageMediaType;
 
@@ -19,6 +20,11 @@ import cydo.web.transport : DraftImageUploadReady, DraftImageUploadResult;
 package(cydo):
 
 enum maxDraftImageBytes = maxHeicInputBytes;
+
+ContentBlock draftImageSubmissionBlock(DraftImage image, const(ubyte)[] bytes)
+{
+	return ContentBlock(type: "image", data: Base64.encode(bytes), media_type: image.media_type);
+}
 
 final class DraftImageService
 {
