@@ -238,6 +238,47 @@ it.each([
   },
 );
 
+it.each([
+  {
+    label: "1 file changed",
+    files: [modified],
+    total_files: 1,
+    total_added: 3,
+    total_deleted: 1,
+    hasBar: true,
+  },
+  {
+    label: "1 file changed",
+    files: [{ ...modified, binary: true, added: 0, deleted: 0 }],
+    total_files: 1,
+    total_added: 0,
+    total_deleted: 0,
+    hasBar: false,
+  },
+  {
+    label: "1002 files changed",
+    files: [modified],
+    total_files: 1002,
+    total_added: 1002,
+    total_deleted: 19,
+    hasBar: true,
+  },
+])(
+  "renders totals for $label ($total_added additions)",
+  async ({ label, hasBar, ...stats }) => {
+    const root = await loadCommit({ ...commit, ...stats });
+    const header = root.querySelector(".git-diffstat-header")!;
+    expect(header.firstElementChild?.textContent).toBe(label);
+    expect(header.querySelector(".git-diffstat-added")?.textContent).toBe(
+      `+${stats.total_added}`,
+    );
+    expect(header.querySelector(".git-diffstat-deleted")?.textContent).toBe(
+      `−${stats.total_deleted}`,
+    );
+    expect(header.querySelector(".git-diffstat-bar") !== null).toBe(hasBar);
+  },
+);
+
 it("renders changed-file summaries", async () => {
   const files: GitChangedFile[] = [
     { ...modified, status: "added", path: "new.ts" },

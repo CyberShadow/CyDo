@@ -94,6 +94,42 @@ function Person({ person }: { person: GitPerson }) {
   );
 }
 
+function DiffstatDeltas({
+  added,
+  deleted,
+}: {
+  added: number;
+  deleted: number;
+}) {
+  return (
+    <span class="git-diffstat-deltas">
+      <span class="git-diffstat-added">+{added}</span>{" "}
+      <span class="git-diffstat-deleted">−{deleted}</span>
+    </span>
+  );
+}
+
+function Diffstat({ view }: { view: GitCommitView }) {
+  const {
+    total_files: files,
+    total_added: added,
+    total_deleted: deleted,
+  } = view;
+  return (
+    <div class="git-diffstat-header">
+      <span>
+        {files} {files === 1 ? "file" : "files"} changed
+      </span>
+      <DiffstatDeltas added={added} deleted={deleted} />
+      {added + deleted > 0 && (
+        <span class="git-diffstat-bar" aria-hidden="true">
+          <span style={{ width: `${(100 * added) / (added + deleted)}%` }} />
+        </span>
+      )}
+    </div>
+  );
+}
+
 function CommitContent({ view }: { view: GitCommitView }) {
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -197,6 +233,7 @@ function CommitContent({ view }: { view: GitCommitView }) {
       )}
       {view.total_files > 0 && (
         <div class="git-commit-files">
+          <Diffstat view={view} />
           {view.files.map((file) => (
             <ChangedFile key={file.path} file={file} view={view} />
           ))}
@@ -224,7 +261,13 @@ function ChangedFile({
           ? undefined
           : resolvePosixPath(view.repository, file.path)
       }
-      summary={file.binary ? "binary" : `+${file.added} −${file.deleted}`}
+      summary={
+        file.binary ? (
+          "binary"
+        ) : (
+          <DiffstatDeltas added={file.added} deleted={file.deleted} />
+        )
+      }
       label={
         <>
           <span class="tool-subtitle-tag">{changeLetters[file.status]}</span>
