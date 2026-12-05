@@ -240,6 +240,7 @@ describe("task event batches", () => {
               ],
               default_agent: "",
               default_task_type: "",
+              discovery: "ready",
             },
           ],
         });

@@ -270,7 +270,7 @@ string generateAll() pure
 		out_ ~= generateStruct!S() ~ "\n";
 
 	static foreach (E; AliasSeq!(UsageColoring, SidebarOrder, SidebarSort, DirectoryEntryKind,
-		GitChangeStatus, GitFileDiffKind, GitReferenceStatus, TaskReloadReason))
+		GitChangeStatus, GitFileDiffKind, GitReferenceStatus, TaskReloadReason, WorkspaceDiscoveryState))
 		out_ ~= generateEnum!E() ~ "\n";
 	static foreach (S; AliasSeq!(ServerUsageUi, ServerSidebarUi, ServerHistoryUi, ServerUi,
 		HeicConversionStatus, ServerStatusMessage, ProjectInfo, WorkspaceInfo, WorkspacesListMessage,

@@ -25,6 +25,8 @@ function makeProjectMatch(
     project: {
       name: projectName,
       path: `/tmp/${workspaceName}/${projectName}`,
+      virtual: false,
+      exists: true,
     },
     tasks: [],
     active,
@@ -40,6 +42,9 @@ function makeWorkspaceGroup(
     workspace: {
       name: workspaceName,
       projects: projects.map(({ project }) => project),
+      default_agent: "",
+      default_task_type: "",
+      discovery: "ready",
     },
     projects,
   };
@@ -176,6 +181,7 @@ describe("WelcomePage", () => {
       ],
       default_agent: "",
       default_task_type: "",
+      discovery: "ready",
     };
   });
 
@@ -353,6 +359,7 @@ describe("WelcomePage", () => {
       ],
       default_agent: "",
       default_task_type: "",
+      discovery: "ready",
     };
     mount(new Map(), true);
 

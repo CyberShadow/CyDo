@@ -2,7 +2,7 @@ module cydo.workflow.discovery.service;
 
 version (unittest) import cydo.foundation.testing : TestDir;
 
-import std.algorithm : filter, startsWith;
+import std.algorithm : any, filter, map, startsWith;
 import std.array : array;
 import std.conv : to;
 import std.exception : enforce;
@@ -10,12 +10,12 @@ import std.file : exists, isFile;
 import std.format : format;
 import std.json : parseJSON;
 import std.logger : tracef, warningf;
-import std.path : buildPath, isAbsolute, relativePath;
+import std.path : buildPath, isAbsolute;
 import cydo.foundation.process : executeDetached;
 import std.stdio : File;
 
 import ae.net.asockets : onNextTick, socketManager;
-import ae.utils.promise : Promise, resolve;
+import ae.utils.promise : all, Promise, resolve;
 import ae.utils.promise.concurrency : threadAsync;
 
 import cydo.agent.resolver : isConfiguredAgentName, resolveConfiguredAgent;
@@ -23,12 +23,13 @@ import cydo.agent.contract : Agent, DiscoveredSession;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
+import cydo.workflow.discovery.scanner : discoveryProjectName;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 	ResolvedNativeHistoryContext;
-import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, TaskIsolationOverrides;
+import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, ResolvedSandbox, TaskIsolationOverrides;
 import cydo.runtime.launch.sandbox : buildCommandPrefix, cleanup, cydoBinaryPath,
 	resolveSandboxForDiscovery;
-import cydo.protocol : ProjectInfo, WorkspaceInfo;
+import cydo.protocol : ProjectInfo, WorkspaceDiscoveryState, WorkspaceInfo;
 
 package(cydo):
 
@@ -87,6 +88,7 @@ struct DiscoveryServiceHost
 		reconcileImportableTasks;
 	void delegate(WorkspaceInfo[] workspaces) broadcastWorkspaces;
 	void delegate(bool active) broadcastScanStatus;
+	void delegate() workspacesDiscovered;
 	void delegate(string driverName, string profileRoot, string sessionId)
 		deleteSessionMetaCacheEntry;
 	void delegate(string driverName, string profileRoot) deleteSessionMetaCacheGroup;
@@ -137,6 +139,20 @@ struct DiscoveryScanOutput
 	bool[string] failedGroupKeys;
 }
 
+struct WorkspaceDiscoveryJob
+{
+	string workspace;
+	string[] command;
+}
+
+struct WorkspaceDiscoveryOutcome
+{
+	string workspace;
+	bool ok;
+	string error;
+	ProjectInfo[] projects;
+}
+
 class DiscoveryService
 {
 	private DiscoveryServiceHost host_;
@@ -144,13 +160,23 @@ class DiscoveryService
 	private CydoConfig discoveryConfig_;
 	private bool scanInProgress_;
 	private ulong scanGeneration_;
+	private ulong discoveryGeneration_;
+	private bool discoveryInFlight_;
+	private bool sessionEnumerationRequested_;
+	private bool enumerationInFlight_;
+	private bool closed_;
+	private Promise!void[] workspacesSettledWaiters_;
 	private Promise!DiscoveryScanOutput delegate(DiscoveryScanInput) runScan_;
+	private Promise!(WorkspaceDiscoveryOutcome[]) delegate(WorkspaceDiscoveryJob[]) runDiscovery_;
 
 	this(DiscoveryServiceHost host,
-		Promise!DiscoveryScanOutput delegate(DiscoveryScanInput) runScan = null)
+		Promise!DiscoveryScanOutput delegate(DiscoveryScanInput) runScan = null,
+		Promise!(WorkspaceDiscoveryOutcome[]) delegate(WorkspaceDiscoveryJob[]) runDiscovery = null)
 	{
 		host_ = host;
 		runScan_ = runScan !is null ? runScan : (DiscoveryScanInput input) => runScanAsync(input);
+		runDiscovery_ = runDiscovery !is null ? runDiscovery
+			: (WorkspaceDiscoveryJob[] jobs) => runDiscoveryAsync(jobs);
 	}
 
 	@property ref WorkspaceInfo[] workspacesInfo()
@@ -163,77 +189,188 @@ class DiscoveryService
 		return scanInProgress_;
 	}
 
-	void beginScan()
+	void refresh(CydoConfig config)
 	{
-		setScanInProgress(true);
+		assert(!closed_);
+		sessionEnumerationRequested_ = true;
+		discoverWorkspaces(config);
 	}
 
-	void endScan()
+	void discoverWorkspaces(CydoConfig config)
 	{
-		setScanInProgress(false);
-	}
+		assert(!closed_);
+		auto generation = ++discoveryGeneration_;
+		discoveryInFlight_ = true;
 
-	void discoverAllWorkspaces(CydoConfig config)
-	{
+		string[string] previousRoots;
+		foreach (ref ws; discoveryConfig_.workspaces)
+			previousRoots[ws.name] = ws.root;
+		WorkspaceInfo[string] previousInfo;
+		foreach (ref wi; workspacesInfo_)
+			if (wi.discovery != WorkspaceDiscoveryState.pending)
+				previousInfo[wi.name] = wi;
+
 		discoveryConfig_ = config;
 		workspacesInfo_ = null;
-		string[string] errorsByWorkspace;
 		foreach (ref ws; config.workspaces)
 		{
-			typeof(executeDetached(string[].init)) result;
+			auto wi = WorkspaceInfo(ws.name, null, ws.default_agent, ws.default_task_type);
+			if (auto previous = ws.name in previousInfo)
+				if (previousRoots[ws.name] == ws.root)
+				{
+					wi.projects = previous.projects;
+					wi.discovery = previous.discovery;
+				}
+			workspacesInfo_ ~= wi;
+		}
+		refreshVirtualProjects();
+		updateScanStatus();
+
+		WorkspaceDiscoveryJob[] jobs;
+		ResolvedSandbox[] sandboxes;
+		WorkspaceDiscoveryOutcome[] prepFailures;
+		foreach (ref ws; config.workspaces)
+		{
 			try
 			{
 				auto sandbox = resolveSandboxForDiscovery(
 					config.sandbox, ws.sandbox, ws.root, ws.name);
 				sandbox.runtimeBase = host_.runtimeBase;
-				scope (exit) cleanup(sandbox);
-				auto cmdPrefix = buildCommandPrefix(sandbox, "/");
-				auto cmd = cmdPrefix ~ cydoBinaryPath
+				scope (failure) cleanup(sandbox);
+				auto cmd = buildCommandPrefix(sandbox, "/") ~ cydoBinaryPath
 					~ ["discover", ws.root, ws.name, ws.project_discovery.is_project,
 						ws.project_discovery.recurse_when]
 					~ ws.exclude;
-				result = executeDetached(cmd);
+				jobs ~= WorkspaceDiscoveryJob(ws.name, cmd);
+				sandboxes ~= sandbox;
 			}
 			catch (Exception e)
-			{
-				errorsByWorkspace[ws.name] = e.msg;
-				workspacesInfo_ ~= WorkspaceInfo(ws.name, null, ws.default_agent, ws.default_task_type);
-				continue;
-			}
-
-			if (result.status != 0)
-			{
-				errorsByWorkspace[ws.name] = format("exit %d: %s", result.status, result.output);
-				workspacesInfo_ ~= WorkspaceInfo(ws.name, null, ws.default_agent, ws.default_task_type);
-				continue;
-			}
-
-			ProjectInfo[] projInfos;
-			try
-			{
-				auto json = parseJSON(result.output);
-				foreach (entry; json.array)
-					projInfos ~= ProjectInfo(entry["name"].str,
-						canonicalProjectPath(entry["path"].str), false, true);
-			}
-			catch (Exception e)
-				warningf("Discovery JSON parse failed for workspace '%s': %s", ws.name, e.msg);
-
-			workspacesInfo_ ~= WorkspaceInfo(ws.name, projInfos, ws.default_agent, ws.default_task_type);
-
-			tracef("Workspace '%s' (%s): %d project(s)", ws.name, ws.root, projInfos.length);
-			foreach (ref p; projInfos)
-				tracef("  - %s (%s)", p.name, p.path);
+				prepFailures ~= WorkspaceDiscoveryOutcome(ws.name, false, e.msg);
 		}
-		injectVirtualProjects(config, host_.snapshotTasks());
-		host_.reportDiscoveryFailures(errorsByWorkspace);
+
+		runDiscovery_(jobs).then((WorkspaceDiscoveryOutcome[] outcomes) {
+			foreach (ref sandbox; sandboxes)
+				cleanup(sandbox);
+			if (generation != discoveryGeneration_)
+				return;
+
+			WorkspaceDiscoveryOutcome[string] byWorkspace;
+			foreach (ref outcome; outcomes)
+				byWorkspace[outcome.workspace] = outcome;
+			foreach (ref outcome; prepFailures)
+				byWorkspace[outcome.workspace] = outcome;
+
+			WorkspaceInfo*[string] infoByWorkspace;
+			foreach (ref wi; workspacesInfo_)
+				infoByWorkspace[wi.name] = &wi;
+
+			string[string] errorsByWorkspace;
+			foreach (ref ws; config.workspaces)
+			{
+				auto outcome = byWorkspace[ws.name];
+				if (!outcome.ok)
+					errorsByWorkspace[ws.name] = outcome.error;
+
+				auto current = ws.name in infoByWorkspace;
+				if (current is null)
+					continue;
+				auto wi = *current;
+				wi.projects = outcome.ok ? outcome.projects : null;
+				wi.discovery = outcome.ok ? WorkspaceDiscoveryState.ready : WorkspaceDiscoveryState.failed;
+
+				tracef("Workspace '%s' (%s): %d project(s)", ws.name, ws.root, wi.projects.length);
+				foreach (ref p; wi.projects)
+					tracef("  - %s (%s)", p.name, p.path);
+			}
+
+			refreshVirtualProjects();
+			host_.reportDiscoveryFailures(errorsByWorkspace);
+			host_.broadcastWorkspaces(workspacesInfo_);
+			host_.workspacesDiscovered();
+
+			auto settled = workspacesSettledWaiters_;
+			workspacesSettledWaiters_ = null;
+			foreach (waiter; settled)
+				waiter.fulfill();
+
+			discoveryInFlight_ = false;
+			if (sessionEnumerationRequested_)
+			{
+				sessionEnumerationRequested_ = false;
+				enumerateSessions();
+			}
+			updateScanStatus();
+		}, (Exception e) {
+			foreach (ref sandbox; sandboxes)
+				cleanup(sandbox);
+			if (generation == discoveryGeneration_)
+				throw e;
+		}).except(&failFast).ignoreResult();
 	}
 
-	void enumerateSessions()
+	Promise!T afterWorkspacesSettled(T)(Promise!T delegate() lookup)
+	{
+		return workspacesSettled().then(() {
+			// A reload can add a pending workspace before this continuation runs.
+			if (hasPendingWorkspaces())
+				return afterWorkspacesSettled(lookup);
+			return lookup();
+		});
+	}
+
+	private bool hasPendingWorkspaces() const
+	{
+		return workspacesInfo_.any!(wi => wi.discovery == WorkspaceDiscoveryState.pending);
+	}
+
+	private Promise!void workspacesSettled()
+	{
+		if (!hasPendingWorkspaces())
+			return resolve();
+
+		auto waiter = new Promise!void;
+		workspacesSettledWaiters_ ~= waiter;
+		return waiter;
+	}
+
+	void close()
+	{
+		++discoveryGeneration_;
+		++scanGeneration_;
+		closed_ = true;
+	}
+
+	private static Promise!(WorkspaceDiscoveryOutcome[]) runDiscoveryAsync(WorkspaceDiscoveryJob[] jobs)
+	{
+		return all(jobs.map!(job => threadAsync(() => runDiscoveryJob(job))).array);
+	}
+
+	private static WorkspaceDiscoveryOutcome runDiscoveryJob(WorkspaceDiscoveryJob job)
+	{
+		try
+		{
+			auto result = executeDetached(job.command);
+			if (result.status != 0)
+				return WorkspaceDiscoveryOutcome(job.workspace, false,
+					format("exit %d: %s", result.status, result.output));
+
+			ProjectInfo[] projects;
+			auto json = parseJSON(result.output);
+			foreach (entry; json.array)
+				projects ~= ProjectInfo(entry["name"].str,
+					canonicalProjectPath(entry["path"].str), false, true);
+			return WorkspaceDiscoveryOutcome(job.workspace, true, "", projects);
+		}
+		catch (Exception e)
+			return WorkspaceDiscoveryOutcome(job.workspace, false, e.msg);
+	}
+
+	private void enumerateSessions()
 	{
 		++scanGeneration_;
 		auto generation = scanGeneration_;
-		beginScan();
+		enumerationInFlight_ = true;
+		updateScanStatus();
 		auto groups = buildDiscoveryGroups();
 		auto knownSessionKeys = knownNativeSessionKeys(host_.snapshotTasks());
 
@@ -333,12 +470,16 @@ class DiscoveryService
 			refreshVirtualProjects();
 			host_.broadcastWorkspaces(workspacesInfo_);
 			if (generation == scanGeneration_)
-				endScan();
+			{
+				enumerationInFlight_ = false;
+				updateScanStatus();
+			}
 		}, (Exception e) {
 			if (generation != scanGeneration_)
 				return;
 			warningf("native session discovery scan failed: %s", e.msg);
-			endScan();
+			enumerationInFlight_ = false;
+			updateScanStatus();
 		}).except(&failFast).ignoreResult();
 	}
 
@@ -348,8 +489,9 @@ private:
 		onNextTick(socketManager, { throw e; });
 	}
 
-	void setScanInProgress(bool active)
+	void updateScanStatus()
 	{
+		auto active = discoveryInFlight_ || sessionEnumerationRequested_ || enumerationInFlight_;
 		if (scanInProgress_ == active)
 			return;
 		scanInProgress_ = active;
@@ -399,8 +541,8 @@ private:
 				if (projectPath == wsRoot || projectPath.startsWith(wsRoot ~ "/"))
 				{
 					matched = true;
-					auto relName = relativePath(projectPath, wsRoot);
-					auto vp = ProjectInfo(relName, projectPath, true, exists(projectPath));
+					auto vp = ProjectInfo(discoveryProjectName(projectPath, wsRoot),
+						projectPath, true, exists(projectPath));
 					bool found = false;
 					foreach (ref wi; workspacesInfo_)
 						if (wi.name == ws.name)
@@ -430,7 +572,7 @@ private:
 
 		if (synthWs is null)
 		{
-			workspacesInfo_ ~= WorkspaceInfo("", null, "", "");
+			workspacesInfo_ ~= WorkspaceInfo("", null, "", "", WorkspaceDiscoveryState.ready);
 			synthWs = &workspacesInfo_[$ - 1];
 		}
 
@@ -689,6 +831,406 @@ private DiscoveryScanOutput testScanOutput(ScannedSessionRecord[] records)
 	return output;
 }
 
+version (unittest)
+{
+	import cydo.runtime.config : WorkspaceConfig;
+
+	private CydoConfig testDiscoveryConfig(WorkspaceConfig[] workspaces)
+	{
+		import configy.attributes : SetInfo;
+
+		CydoConfig config;
+		config.sandbox.isolate_filesystem = SetInfo!bool(false);
+		config.sandbox.isolate_processes = SetInfo!bool(false);
+		config.sandbox.isolate_environment = SetInfo!bool(false);
+		config.workspaces = workspaces;
+		return config;
+	}
+
+	private class WorkspaceDiscoveryTest
+	{
+		DiscoveryTaskSnapshot[int] tasks;
+		WorkspaceDiscoveryJob[][] jobs;
+		Promise!(WorkspaceDiscoveryOutcome[])[] discoveries;
+		Promise!DiscoveryScanOutput[] enumerations;
+		WorkspaceInfo[][] broadcasts;
+		string[string][] failures;
+		bool[] scanStatuses;
+		string[] events;
+		DiscoveryService service;
+
+		this(Promise!(WorkspaceDiscoveryOutcome[]) delegate(WorkspaceDiscoveryJob[]) runner = null)
+		{
+			if (runner is null)
+				runner = (WorkspaceDiscoveryJob[] batch) {
+					jobs ~= batch;
+					auto completion = new Promise!(WorkspaceDiscoveryOutcome[]);
+					discoveries ~= completion;
+					return completion;
+				};
+			service = new DiscoveryService(DiscoveryServiceHost(
+				snapshotTasks: () => tasks,
+				snapshotNativeHistoryContexts: () => (ConfiguredNativeHistoryContext[]).init,
+				loadSessionMetaCache: () => (Persistence.CacheRow[]).init,
+				withMutationTransaction: (scope void delegate() work) { work(); },
+				reconcileImportableTasks: (ulong, ImportableTaskSpec[]) => ImportableReconciliationCommit.init,
+				broadcastWorkspaces: (WorkspaceInfo[] workspaces) {
+					broadcasts ~= workspaces.dup;
+					events ~= "workspaces";
+				},
+				broadcastScanStatus: (bool active) { scanStatuses ~= active; },
+				workspacesDiscovered: () { events ~= "discovered"; },
+				reportDiscoveryFailures: (string[string] errors) {
+					failures ~= errors;
+					events ~= "failures";
+				},
+			), (DiscoveryScanInput) {
+				events ~= "enumerate";
+				auto completion = new Promise!DiscoveryScanOutput;
+				enumerations ~= completion;
+				return completion;
+			}, runner);
+		}
+	}
+}
+
+@("Refresh publishes pending virtual projects and enumerates after discovery")
+unittest
+{
+	auto scratch = TestDir("discovery-startup");
+	auto ws1 = buildPath(scratch.path, "one");
+	auto ws2 = buildPath(scratch.path, "two");
+	auto path1 = buildPath(ws1, "project");
+	auto path2 = buildPath(ws2, "another");
+	auto test = new WorkspaceDiscoveryTest;
+	test.tasks[1] = DiscoveryTaskSnapshot(1, 0, "", "", "", "one", path1);
+	test.service.refresh(testDiscoveryConfig([
+		WorkspaceConfig(name: "one", root: ws1),
+		WorkspaceConfig(name: "two", root: ws2),
+	]));
+
+	assert(test.service.workspacesInfo == [
+		WorkspaceInfo("one", [ProjectInfo("project", path1, true, false)], "", "",
+			WorkspaceDiscoveryState.pending),
+		WorkspaceInfo("two", null, "", "", WorkspaceDiscoveryState.pending),
+	]);
+	assert(test.events.length == 0);
+	assert(test.enumerations.length == 0);
+	assert(test.scanStatuses == [true]);
+
+	auto project1 = ProjectInfo("project", path1, false, true);
+	auto project2 = ProjectInfo("another", path2, false, true);
+	test.discoveries[0].fulfill([
+		WorkspaceDiscoveryOutcome("one", true, "", [project1]),
+		WorkspaceDiscoveryOutcome("two", true, "", [project2]),
+	]);
+	socketManager.loop();
+
+	auto ready = [
+		WorkspaceInfo("one", [project1], "", "", WorkspaceDiscoveryState.ready),
+		WorkspaceInfo("two", [project2], "", "", WorkspaceDiscoveryState.ready),
+	];
+	assert(test.service.workspacesInfo == ready);
+	assert(test.broadcasts == [ready]);
+	assert(test.events == ["failures", "workspaces", "discovered", "enumerate"]);
+	assert(test.enumerations.length == 1);
+	assert(test.service.scanInProgress && test.scanStatuses == [true]);
+
+	test.enumerations[0].fulfill(DiscoveryScanOutput.init);
+	socketManager.loop();
+	assert(!test.service.scanInProgress && test.scanStatuses == [true, false]);
+}
+
+@("A persisted project at the workspace root keeps its name when discovery settles")
+unittest
+{
+	import cydo.workflow.discovery.scanner : discoverProjects;
+	import std.file : mkdirRecurse;
+	import std.path : baseName;
+
+	auto scratch = TestDir("discovery-root-project");
+	auto root = buildPath(scratch.path, "checkout");
+	mkdirRecurse(buildPath(root, ".git"));
+	auto workspace = WorkspaceConfig(name: "local", root: root);
+	auto test = new WorkspaceDiscoveryTest;
+	test.tasks[1] = DiscoveryTaskSnapshot(1, 0, "", "", "", workspace.name, root);
+	test.service.discoverWorkspaces(testDiscoveryConfig([workspace]));
+
+	auto discovered = discoverProjects(root, workspace.name, workspace.exclude,
+		workspace.project_discovery);
+	assert(discovered.length == 1 && discovered[0].path == root);
+	assert(discovered[0].name == baseName(root));
+	assert(test.service.workspacesInfo == [
+		WorkspaceInfo(workspace.name, [ProjectInfo(discovered[0].name, root, true, true)],
+			"", "", WorkspaceDiscoveryState.pending),
+	]);
+
+	auto project = ProjectInfo(discovered[0].name, root, false, true);
+	test.discoveries[0].fulfill([WorkspaceDiscoveryOutcome(workspace.name, true, "", [project])]);
+	socketManager.loop();
+	assert(test.service.workspacesInfo == [
+		WorkspaceInfo(workspace.name, [project], "", "", WorkspaceDiscoveryState.ready),
+	]);
+}
+
+@("Discovery publishes outcomes by workspace name after the current rows are reordered and filtered")
+unittest
+{
+	auto scratch = TestDir("discovery-reordered");
+	auto one = WorkspaceConfig(name: "one", root: buildPath(scratch.path, "one"));
+	auto two = WorkspaceConfig(name: "two", root: buildPath(scratch.path, "two"));
+	auto omitted = WorkspaceConfig(name: "omitted", root: buildPath(scratch.path, "omitted"));
+	auto orphan = buildPath(scratch.path, "orphan");
+	auto test = new WorkspaceDiscoveryTest;
+	test.tasks[1] = DiscoveryTaskSnapshot(1, 0, "", "", "", "", orphan);
+	test.service.discoverWorkspaces(testDiscoveryConfig([one, two, omitted]));
+	assert(test.service.workspacesInfo.length == 4);
+	auto synthetic = test.service.workspacesInfo[3];
+	assert(synthetic.name == "" && synthetic.projects == [ProjectInfo(orphan, orphan, true, false)]);
+	test.service.workspacesInfo = [
+		synthetic, test.service.workspacesInfo[1], test.service.workspacesInfo[0],
+	];
+
+	auto project = ProjectInfo("repo", buildPath(one.root, "repo"), false, true);
+	test.discoveries[0].fulfill([
+		WorkspaceDiscoveryOutcome("two", false, "scan failed"),
+		WorkspaceDiscoveryOutcome("omitted", true),
+		WorkspaceDiscoveryOutcome("one", true, "", [project]),
+	]);
+	socketManager.loop();
+
+	auto expected = [
+		WorkspaceInfo("two", null, "", "", WorkspaceDiscoveryState.failed),
+		WorkspaceInfo("one", [project], "", "", WorkspaceDiscoveryState.ready),
+		synthetic,
+	];
+	assert(test.service.workspacesInfo == expected);
+	assert(test.broadcasts == [expected]);
+	assert(test.failures == [["two": "scan failed"]]);
+}
+
+@("A stale discovery cannot publish its projects or errors")
+unittest
+{
+	auto scratch = TestDir("discovery-supersession");
+	auto test = new WorkspaceDiscoveryTest;
+	auto other = WorkspaceConfig(name: "other", root: buildPath(scratch.path, "other"));
+	test.service.discoverWorkspaces(testDiscoveryConfig([
+		WorkspaceConfig(name: "ws", root: scratch.path, default_agent: "claude"),
+		other,
+	]));
+	test.service.discoverWorkspaces(testDiscoveryConfig([
+		WorkspaceConfig(name: "ws", root: scratch.path, default_agent: "codex"),
+		other,
+	]));
+
+	auto project = ProjectInfo("current", buildPath(scratch.path, "current"), false, true);
+	test.discoveries[1].fulfill([
+		WorkspaceDiscoveryOutcome("ws", true, "", [project]),
+		WorkspaceDiscoveryOutcome("other", true),
+	]);
+	socketManager.loop();
+
+	auto ready = [
+		WorkspaceInfo("ws", [project], "codex", "", WorkspaceDiscoveryState.ready),
+		WorkspaceInfo("other", null, "", "", WorkspaceDiscoveryState.ready),
+	];
+	assert(test.service.workspacesInfo == ready);
+	assert(test.broadcasts == [ready]);
+	assert(test.failures.length == 1 && test.failures[0].length == 0);
+
+	auto stale = ProjectInfo("old", buildPath(scratch.path, "old"), false, true);
+	test.discoveries[0].fulfill([
+		WorkspaceDiscoveryOutcome("ws", true, "", [stale]),
+		WorkspaceDiscoveryOutcome("other", false, "stale failure"),
+	]);
+	socketManager.loop();
+	assert(test.service.workspacesInfo == ready);
+	assert(test.broadcasts == [ready]);
+	assert(test.events == ["failures", "workspaces", "discovered"]);
+	assert(test.enumerations.length == 0);
+}
+
+@("Reload inherits a refresh's enumeration in either discovery completion order")
+unittest
+{
+	auto scratch = TestDir("discovery-reload");
+	auto config = testDiscoveryConfig([WorkspaceConfig(name: "ws", root: scratch.path)]);
+	auto outcome = [WorkspaceDiscoveryOutcome("ws", true)];
+	foreach (reloadFirst; [false, true])
+	{
+		auto test = new WorkspaceDiscoveryTest;
+		test.service.refresh(config);
+		test.service.discoverWorkspaces(config);
+		assert(test.enumerations.length == 0 && test.scanStatuses == [true]);
+
+		if (!reloadFirst)
+		{
+			test.discoveries[0].fulfill(outcome);
+			socketManager.loop();
+			assert(test.enumerations.length == 0);
+			assert(test.events.length == 0);
+			assert(test.service.scanInProgress && test.scanStatuses == [true]);
+		}
+
+		test.discoveries[1].fulfill(outcome);
+		socketManager.loop();
+		assert(test.enumerations.length == 1);
+		assert(test.service.scanInProgress && test.scanStatuses == [true]);
+
+		if (reloadFirst)
+		{
+			test.discoveries[0].fulfill(outcome);
+			socketManager.loop();
+			assert(test.enumerations.length == 1);
+			assert(test.service.scanInProgress && test.scanStatuses == [true]);
+		}
+
+		test.enumerations[0].fulfill(DiscoveryScanOutput.init);
+		socketManager.loop();
+		assert(test.events == ["failures", "workspaces", "discovered", "enumerate", "workspaces"]);
+		assert(!test.service.scanInProgress && test.scanStatuses == [true, false]);
+	}
+}
+
+@("Rescan preserves results only for an unchanged workspace")
+unittest
+{
+	auto scratch = TestDir("discovery-rescan");
+	auto retained = WorkspaceConfig(name: "retained", root: buildPath(scratch.path, "retained"));
+	auto moved = WorkspaceConfig(name: "moved", root: buildPath(scratch.path, "old-root"));
+	auto removed = WorkspaceConfig(name: "removed", root: buildPath(scratch.path, "removed"));
+	auto added = WorkspaceConfig(name: "added", root: buildPath(scratch.path, "added"));
+	auto test = new WorkspaceDiscoveryTest;
+	test.service.discoverWorkspaces(testDiscoveryConfig([retained, moved, removed]));
+
+	auto retainedProject = ProjectInfo("repo", buildPath(retained.root, "repo"), false, true);
+	auto movedProject = ProjectInfo("repo", buildPath(moved.root, "repo"), false, true);
+	test.discoveries[0].fulfill([
+		WorkspaceDiscoveryOutcome("retained", true, "", [retainedProject]),
+		WorkspaceDiscoveryOutcome("moved", true, "", [movedProject]),
+		WorkspaceDiscoveryOutcome("removed", true),
+	]);
+	socketManager.loop();
+
+	moved.root = buildPath(scratch.path, "new-root");
+	test.service.discoverWorkspaces(testDiscoveryConfig([retained, moved, added]));
+	assert(test.service.workspacesInfo == [
+		WorkspaceInfo("retained", [retainedProject], "", "", WorkspaceDiscoveryState.ready),
+		WorkspaceInfo("moved", null, "", "", WorkspaceDiscoveryState.pending),
+		WorkspaceInfo("added", null, "", "", WorkspaceDiscoveryState.pending),
+	]);
+	assert(test.broadcasts.length == 1);
+	test.discoveries[1].fulfill([
+		WorkspaceDiscoveryOutcome("retained", true),
+		WorkspaceDiscoveryOutcome("moved", true),
+		WorkspaceDiscoveryOutcome("added", true),
+	]);
+	socketManager.loop();
+}
+
+@("Workspace settlement waits for the current pending workspace")
+unittest
+{
+	auto scratch = TestDir("discovery-settlement");
+	auto test = new WorkspaceDiscoveryTest;
+	auto config = testDiscoveryConfig([WorkspaceConfig(name: "ws", root: scratch.path)]);
+	test.service.discoverWorkspaces(config);
+
+	size_t settled;
+	test.service.workspacesSettled().then(() { ++settled; }).ignoreResult();
+	test.service.workspacesSettled().then(() { ++settled; }).ignoreResult();
+	socketManager.loop();
+	assert(settled == 0);
+
+	test.service.discoverWorkspaces(config);
+	test.discoveries[0].fulfill([WorkspaceDiscoveryOutcome("ws", true)]);
+	socketManager.loop();
+	assert(settled == 0);
+
+	test.discoveries[1].fulfill([WorkspaceDiscoveryOutcome("ws", true)]);
+	socketManager.loop();
+	assert(settled == 2);
+
+	test.service.discoverWorkspaces(config);
+	test.service.workspacesSettled().then(() { ++settled; }).ignoreResult();
+	assert(settled == 2);
+	socketManager.loop();
+	assert(settled == 3);
+	test.discoveries[2].fulfill([WorkspaceDiscoveryOutcome("ws", true)]);
+	socketManager.loop();
+}
+
+@("Workspace lookup waits again when a replacement scan starts before its continuation")
+unittest
+{
+	auto scratch = TestDir("discovery-lookup-reload");
+	auto workspace = WorkspaceConfig(name: "ws", root: scratch.path);
+	auto test = new WorkspaceDiscoveryTest;
+	test.service.discoverWorkspaces(testDiscoveryConfig([workspace]));
+
+	size_t lookups;
+	ProjectInfo[] result;
+	test.service.afterWorkspacesSettled!(ProjectInfo[])(() {
+		++lookups;
+		return resolve(test.service.workspacesInfo[0].projects);
+	}).then((ProjectInfo[] projects) { result = projects; }).ignoreResult();
+	socketManager.loop();
+	assert(lookups == 0);
+
+	auto oldProject = ProjectInfo("repo", buildPath(workspace.root, "repo"), false, true);
+	test.discoveries[0].fulfill([WorkspaceDiscoveryOutcome("ws", true, "", [oldProject])]);
+	// Run after the first scan publishes its results but before the lookup continuation.
+	onNextTick(socketManager, {
+		assert(test.service.workspacesInfo[0].discovery == WorkspaceDiscoveryState.ready);
+		workspace.root = buildPath(scratch.path, "replacement");
+		test.service.discoverWorkspaces(testDiscoveryConfig([workspace]));
+	});
+	socketManager.loop();
+	assert(test.service.workspacesInfo[0].discovery == WorkspaceDiscoveryState.pending);
+	assert(lookups == 0, "Lookup started while the replacement scan was pending");
+	assert(result is null);
+
+	auto newProject = ProjectInfo("repo", buildPath(workspace.root, "repo"), false, true);
+	test.discoveries[1].fulfill([WorkspaceDiscoveryOutcome("ws", true, "", [newProject])]);
+	socketManager.loop();
+	assert(lookups == 1);
+	assert(result == [newProject]);
+}
+
+@("Workspace lookup runs asynchronously when discovery is already settled")
+unittest
+{
+	auto test = new WorkspaceDiscoveryTest;
+	bool started;
+	int result;
+	test.service.afterWorkspacesSettled!int(() {
+		started = true;
+		return resolve(42);
+	}).then((int value) { result = value; }).ignoreResult();
+	assert(!started);
+	socketManager.loop();
+	assert(started);
+	assert(result == 42);
+}
+
+@("Closing during refresh suppresses completion callbacks and enumeration")
+unittest
+{
+	auto scratch = TestDir("discovery-close");
+	auto test = new WorkspaceDiscoveryTest;
+	test.service.refresh(testDiscoveryConfig([WorkspaceConfig(name: "ws", root: scratch.path)]));
+	assert(test.scanStatuses == [true]);
+	test.service.close();
+	test.discoveries[0].fulfill([WorkspaceDiscoveryOutcome("ws", false, "late failure")]);
+	socketManager.loop();
+
+	assert(test.events.length == 0);
+	assert(test.scanStatuses == [true]);
+	assert(test.enumerations.length == 0);
+	assert(test.service.workspacesInfo[0].discovery == WorkspaceDiscoveryState.pending);
+}
+
 version (linux)
 @("Workspace discovery starts its command in a new session")
 unittest
@@ -698,9 +1240,7 @@ unittest
 	import std.file : readText, setAttributes, write;
 	import std.string : split;
 
-	import configy.attributes : SetInfo;
 	import cydo.foundation.testing : ScopedEnv;
-	import cydo.runtime.config : WorkspaceConfig;
 
 	auto scratch = TestDir("discovery-session");
 	auto observation = buildPath(scratch.path, "session");
@@ -718,21 +1258,26 @@ SH");
 	setAttributes(wrapper, octal!700);
 	auto env = ScopedEnv(["PATH": scratch.path]);
 
-	CydoConfig config;
-	config.sandbox.isolate_filesystem = SetInfo!bool(false);
-	config.sandbox.isolate_processes = SetInfo!bool(false);
-	config.sandbox.isolate_environment = SetInfo!bool(false);
+	auto config = testDiscoveryConfig([WorkspaceConfig(name: "session-test", root: scratch.path)]);
 	config.sandbox.env["CYDO_DISCOVERY_OBSERVATION"] = observation;
-	config.workspaces = [WorkspaceConfig(name: "session-test", root: scratch.path)];
 
 	string[string] reportedErrors;
+	size_t reports;
 	DiscoveryTaskSnapshot[int] tasks;
 	auto service = new DiscoveryService(DiscoveryServiceHost(
 		snapshotTasks: () => tasks,
-		reportDiscoveryFailures: (string[string] errors) { reportedErrors = errors; },
+		broadcastWorkspaces: (WorkspaceInfo[]) {},
+		broadcastScanStatus: (bool) {},
+		workspacesDiscovered: () {},
+		reportDiscoveryFailures: (string[string] errors) {
+			++reports;
+			reportedErrors = errors;
+		},
 	));
-	service.discoverAllWorkspaces(config);
-	assert(reportedErrors.length == 0, reportedErrors.to!string);
+	service.discoverWorkspaces(config);
+	socketManager.loop();
+	assert(reports == 1 && reportedErrors.length == 0, reportedErrors.to!string);
+	assert(service.workspacesInfo[0].discovery == WorkspaceDiscoveryState.ready);
 
 	auto ids = readText(observation).split;
 	assert(ids.length == 2);
@@ -745,71 +1290,97 @@ SH");
 			childPid, childSession, parentSession));
 }
 
+@("Workspace preparation failure is reported without launching a job")
 unittest
 {
 	import std.algorithm : canFind;
-	import cydo.runtime.config : WorkspaceConfig;
 
+	auto workspace = WorkspaceConfig(name: "sandboxed", root: "relative-discovery-fixture",
+		default_agent: "codex", default_task_type: "review");
+	auto test = new WorkspaceDiscoveryTest;
+	test.service.discoverWorkspaces(testDiscoveryConfig([workspace]));
+	assert(test.jobs.length == 1 && test.jobs[0].length == 0);
+	test.discoveries[0].fulfill(null);
+	socketManager.loop();
 
-	WorkspaceConfig workspace;
-	workspace.name = "sandboxed";
-	workspace.root = "relative-discovery-fixture";
-	workspace.default_agent = "codex";
-	workspace.default_task_type = "review";
-	CydoConfig config;
-	config.workspaces = [workspace];
-
-	string[string] reportedErrors;
-	DiscoveryTaskSnapshot[int] tasks;
-	import cydo.foundation.testing : TestDir;
-	auto runtime = TestDir("rt");
-	auto service = new DiscoveryService(DiscoveryServiceHost(
-		runtimeBase: RuntimeDirBase(runtime.path, "cydo"),
-		snapshotTasks: () => tasks,
-		reportDiscoveryFailures: (string[string] errors) { reportedErrors = errors; },
-	));
-
-	service.discoverAllWorkspaces(config);
-
-	assert(service.workspacesInfo == [
-		WorkspaceInfo(workspace.name, null, workspace.default_agent, workspace.default_task_type),
+	assert(test.service.workspacesInfo == [
+		WorkspaceInfo("sandboxed", null, "codex", "review", WorkspaceDiscoveryState.failed),
 	]);
-	assert(reportedErrors.length == 1);
-	auto error = workspace.name in reportedErrors;
-	assert(error !is null);
-	assert((*error).canFind("path must be absolute"), *error);
+	assert(test.failures.length == 1 && test.failures[0].length == 1);
+	assert(test.failures[0]["sandboxed"].canFind("path must be absolute"));
 }
 
+@("Failed discovery removes previous projects and a successful rescan clears its notice")
 unittest
 {
-	DiscoveryTaskSnapshot[int] tasks;
-	auto service = new DiscoveryService(DiscoveryServiceHost(
-		snapshotTasks: () => tasks,
-		reportDiscoveryFailures: (string[string]) {},
-	));
+	auto scratch = TestDir("discovery-failure");
+	auto config = testDiscoveryConfig([WorkspaceConfig(name: "ws", root: scratch.path)]);
+	auto test = new WorkspaceDiscoveryTest;
+	auto project = ProjectInfo("repo", buildPath(scratch.path, "repo"), false, true);
+	test.service.discoverWorkspaces(config);
+	test.discoveries[0].fulfill([WorkspaceDiscoveryOutcome("ws", true, "", [project])]);
+	socketManager.loop();
+	assert(test.service.workspacesInfo[0].projects == [project]);
 
+	test.service.discoverWorkspaces(config);
+	test.discoveries[1].fulfill([WorkspaceDiscoveryOutcome("ws", false, "scan failed")]);
+	socketManager.loop();
+	assert(test.service.workspacesInfo == [
+		WorkspaceInfo("ws", null, "", "", WorkspaceDiscoveryState.failed),
+	]);
+	assert(test.failures.length == 2 && test.failures[1] == ["ws": "scan failed"]);
+
+	test.service.discoverWorkspaces(config);
+	test.discoveries[2].fulfill([WorkspaceDiscoveryOutcome("ws", true, "", [project])]);
+	socketManager.loop();
+	assert(test.service.workspacesInfo == [
+		WorkspaceInfo("ws", [project], "", "", WorkspaceDiscoveryState.ready),
+	]);
+	assert(test.failures.length == 3 && test.failures[2].length == 0);
+}
+
+@("Malformed discover JSON fails the workspace and reports the parser error")
+unittest
+{
+	import std.exception : collectException;
+
+	auto scratch = TestDir("discovery-json");
+	auto parseError = collectException(parseJSON("{"));
+	assert(parseError !is null);
+	auto test = new WorkspaceDiscoveryTest((WorkspaceDiscoveryJob[] jobs) {
+		assert(jobs.length == 1);
+		jobs[0].command = ["sh", "-c", "printf '{'"];
+		return DiscoveryService.runDiscoveryAsync(jobs);
+	});
+	test.service.discoverWorkspaces(testDiscoveryConfig([
+		WorkspaceConfig(name: "ws", root: scratch.path),
+	]));
+	socketManager.loop();
+
+	assert(test.service.workspacesInfo == [
+		WorkspaceInfo("ws", null, "", "", WorkspaceDiscoveryState.failed),
+	]);
+	assert(test.failures.length == 1 && test.failures[0] == ["ws": parseError.msg]);
+}
+
+@("Only root tasks contribute orphan virtual projects")
+unittest
+{
+	auto test = new WorkspaceDiscoveryTest;
 	auto scratch = TestDir("ds");
 	auto other = buildPath(scratch.path, "other");
 	auto worktree = buildPath(scratch.path, "worktree");
-	tasks[1] = DiscoveryTaskSnapshot(1, 0, "", "", "", "", other);
-	tasks[2] = DiscoveryTaskSnapshot(2, 1, "", "", "", "",
-		worktree);
+	test.tasks[1] = DiscoveryTaskSnapshot(1, 0, "", "", "", "", other);
+	test.tasks[2] = DiscoveryTaskSnapshot(2, 1, "", "", "", "", worktree);
 
-	CydoConfig config;
-	service.discoverAllWorkspaces(config);
+	test.service.discoverWorkspaces(CydoConfig.init);
+	test.discoveries[0].fulfill(null);
+	socketManager.loop();
 
-	bool foundOther = false;
-	bool foundWorktree = false;
-	foreach (ref wi; service.workspacesInfo)
-		foreach (ref pi; wi.projects)
-		{
-			if (pi.path == other)
-				foundOther = true;
-			if (pi.path == worktree)
-				foundWorktree = true;
-		}
-	assert(foundOther, "virtual project for root task path must exist");
-	assert(!foundWorktree, "virtual project for subtask worktree path must not exist");
+	assert(test.service.workspacesInfo == [
+		WorkspaceInfo("", [ProjectInfo(other, other, true, false)], "", "",
+			WorkspaceDiscoveryState.ready),
+	]);
 }
 
 unittest
@@ -955,6 +1526,7 @@ unittest
 	assert(cachedPaths[1] == bestEffortProjectPathIdentity(missing));
 }
 
+@("Virtual projects deduplicate symlink aliases")
 unittest
 {
 	import std.file : exists, mkdirRecurse, rmdirRecurse, symlink;
@@ -973,15 +1545,16 @@ unittest
 	DiscoveryTaskSnapshot[int] tasks;
 	tasks[1] = DiscoveryTaskSnapshot(1, 0, "", "", "", "", project);
 	tasks[2] = DiscoveryTaskSnapshot(2, 0, "", "", "", "", projectLink);
-	auto service = new DiscoveryService(DiscoveryServiceHost(
-		snapshotTasks: () => tasks,
-		reportDiscoveryFailures: (string[string]) {},
-	));
-
-	service.discoverAllWorkspaces(CydoConfig.init);
-	assert(service.workspacesInfo.length == 1);
-	assert(service.workspacesInfo[0].projects.length == 1);
-	assert(service.workspacesInfo[0].projects[0].path == canonicalProjectPath(project));
+	auto test = new WorkspaceDiscoveryTest;
+	test.tasks = tasks;
+	test.service.discoverWorkspaces(CydoConfig.init);
+	test.discoveries[0].fulfill(null);
+	socketManager.loop();
+	assert(test.service.workspacesInfo.length == 1);
+	assert(test.service.workspacesInfo[0].discovery == WorkspaceDiscoveryState.ready);
+	assert(test.service.workspacesInfo[0].projects.length == 1);
+	auto projectInfo = test.service.workspacesInfo[0].projects[0];
+	assert(projectInfo.virtual_ && projectInfo.path == canonicalProjectPath(project));
 }
 
 unittest

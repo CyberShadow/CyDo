@@ -398,6 +398,7 @@ async function bootstrapProject(): Promise<void> {
           ],
           default_agent: "agent",
           default_task_type: "entry",
+          discovery: "ready",
         },
         {
           name: "other",
@@ -411,6 +412,7 @@ async function bootstrapProject(): Promise<void> {
           ],
           default_agent: "agent",
           default_task_type: "entry",
+          discovery: "ready",
         },
       ],
     } satisfies ControlMessage);
@@ -466,6 +468,7 @@ function workspaceCatalog(): ControlMessage {
         ],
         default_agent: "",
         default_task_type: "",
+        discovery: "ready",
       },
     ],
   };
@@ -927,10 +930,17 @@ describe("submission acknowledgement routing", () => {
 
   it("keeps project catalog lookups bounded while typing a new-task draft", async () => {
     const projects = [
-      { name: "project", path: "/source-project" },
+      {
+        name: "project",
+        path: "/source-project",
+        virtual: false,
+        exists: true,
+      },
       ...Array.from({ length: 63 }, (_, index) => ({
         name: `project-${index}`,
         path: `/source-project-${index}`,
+        virtual: false,
+        exists: true,
       })),
     ];
     const projectFind = vi.spyOn(projects, "find");
@@ -948,6 +958,7 @@ describe("submission acknowledgement routing", () => {
             projects,
             default_agent: "agent",
             default_task_type: "entry",
+            discovery: "ready",
           },
         ],
       } satisfies ControlMessage);
@@ -1968,6 +1979,7 @@ describe("submission acknowledgement routing", () => {
             projects: [],
             default_agent: "replacement-agent",
             default_task_type: "replacement-entry",
+            discovery: "ready",
           },
         ],
       } satisfies ControlMessage);
@@ -2040,6 +2052,7 @@ describe("submission acknowledgement routing", () => {
             projects: [],
             default_agent: "",
             default_task_type: "",
+            discovery: "ready",
           },
         ],
       });
@@ -2083,6 +2096,7 @@ describe("submission acknowledgement routing", () => {
             projects: [],
             default_agent: "",
             default_task_type: "",
+            discovery: "ready",
           },
         ],
       });
@@ -2093,7 +2107,19 @@ describe("submission acknowledgement routing", () => {
   function publishRouteProjects(projects: { name: string; path: string }[]) {
     testState.connection!.onControlMessage?.({
       type: "workspaces_list",
-      workspaces: [{ name: "source", projects }],
+      workspaces: [
+        {
+          name: "source",
+          projects: projects.map((project) => ({
+            ...project,
+            virtual: false,
+            exists: true,
+          })),
+          default_agent: "",
+          default_task_type: "",
+          discovery: "ready",
+        },
+      ],
     });
   }
 
@@ -2549,6 +2575,7 @@ describe("submission acknowledgement routing", () => {
             projects: [],
             default_agent: "agent",
             default_task_type: "entry",
+            discovery: "ready",
           },
         ],
       } satisfies ControlMessage);
@@ -3380,6 +3407,7 @@ describe("submission acknowledgement routing", () => {
             ],
             default_agent: "agent",
             default_task_type: "",
+            discovery: "ready",
           },
         ],
       } satisfies ControlMessage);
@@ -8065,6 +8093,7 @@ describe("submission acknowledgement routing", () => {
             projects: [],
             default_agent: "",
             default_task_type: "",
+            discovery: "ready",
           },
         ],
       });

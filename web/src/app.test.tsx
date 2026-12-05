@@ -3129,6 +3129,7 @@ describe("completion-aware task loading", () => {
         ],
         default_agent: "",
         default_task_type: "",
+        discovery: "ready",
       },
       {
         name: "other",
@@ -3142,6 +3143,7 @@ describe("completion-aware task loading", () => {
         ],
         default_agent: "",
         default_task_type: "",
+        discovery: "ready",
       },
     ];
     roots.render(h(App, {}), container);

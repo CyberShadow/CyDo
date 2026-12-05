@@ -221,6 +221,9 @@ function viewFixture() {
       workspaces: [
         {
           name: workspace,
+          default_agent: "",
+          default_task_type: "",
+          discovery: "ready",
           projects: [
             {
               name: "My Project",

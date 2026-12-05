@@ -603,6 +603,7 @@ class App
 			withMutationTransaction: &withDiscoveryMutationTransaction,
 			reconcileImportableTasks: &reconcileImportableTasks,
 			broadcastWorkspaces: &broadcastDiscoveryWorkspaces,
+			workspacesDiscovered: &broadcastTaskTypeLists,
 			broadcastScanStatus: &broadcastDiscoveryScanStatus,
 			deleteSessionMetaCacheEntry: (string driverName, string profileRoot,
 				string sessionId) {
@@ -1102,13 +1103,12 @@ class App
 		jsonlTracker.onLineageInvalidated = &handleHistoryLineageInvalidated;
 		jsonlTracker.admitClaudeQueueRow = &admitClaudeQueueRow;
 		jsonlTracker.onClaudeTranscriptRow = &onClaudeTranscriptRow;
-		// Discover projects in all workspaces
-		discoveryService.discoverAllWorkspaces(config);
 
 		// Watch config file for hot-reload
 		configWatcher.start(config.ui.custom_css.path);
 
 		loadPersistedTasks();
+		discoveryService.refresh(config);
 
 		// Internal UNIX socket for MCP proxy calls (no auth required).
 		// Must run before resumeInFlightTasks so mcpSocketPath is set
@@ -1118,8 +1118,6 @@ class App
 		recoverLastActive();
 
 		resumeInFlightTasks();
-
-		discoveryService.enumerateSessions();
 
 		auto sslCert = serverEnv.tlsCert;
 		auto sslKey = serverEnv.tlsKey;
@@ -1164,6 +1162,7 @@ class App
 	{
 		infof("shutdown() called, cleaning up resources");
 		shuttingDown = true;
+		discoveryService.close();
 		derivedTextJobs.close();
 		foreach (ref task; tasks)
 			if (auto queue = task.processQueue)
@@ -5463,14 +5462,12 @@ class App
 
 		taskTypeCatalog.reloadProjects();
 		taskSessionRunner.invalidateUsageProfiles();
-		discoveryService.beginScan();
-		discoveryService.discoverAllWorkspaces(config);
-		clientHub.broadcast(buildAgentsList(snapshotAgentEntries(), config.default_agent));
+		discoveryService.discoverWorkspaces(config);
 		clientHub.broadcast(buildWorkspacesList(discoveryService.workspacesInfo));
+		clientHub.broadcast(buildAgentsList(snapshotAgentEntries(), config.default_agent));
 		broadcastTaskTypeLists();
 		broadcastServerStatus();
 		infof("Config reloaded successfully");
-		discoveryService.endScan();
 	}
 
 	private void broadcastServerStatus()
@@ -5548,10 +5545,8 @@ class App
 		tryReloadGlobalTaskTypes();
 		taskTypeCatalog.reloadProjects();
 		taskSessionRunner.invalidateUsageProfiles();
-		discoveryService.discoverAllWorkspaces(config);
-		clientHub.broadcast(buildWorkspacesList(discoveryService.workspacesInfo));
+		discoveryService.refresh(config);
 		broadcastTaskTypeLists();
-		discoveryService.enumerateSessions();
 	}
 
 	/// Read a prompt template file from the prompt search path and substitute variables.
@@ -6206,6 +6201,7 @@ version (unittest) private void withShutdownTestApp(void delegate(App) test)
 		auto configScratch = TestDir("a");
 		auto app = new App(configScratch.path);
 		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
+		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
 		app.derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
 			snapshotTaskIds: () => app.tasks.keys,
 		));
@@ -7173,6 +7169,7 @@ version (unittest) private final class GatedSubmissionFixture
 	this(string dbPath, string root)
 	{
 		app = new App(buildPath(root, "config"));
+		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
 		converter = new GatedFakeConverter;
 		app.heicConverter = converter;
 		app.submissionIntake = new SubmissionIntake(converter);

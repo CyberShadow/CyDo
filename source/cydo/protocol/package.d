@@ -245,7 +245,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 21;
+enum protocolRevision = 22;
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }
 
@@ -474,12 +474,20 @@ struct ProjectInfo
 	bool exists;      // false = directory no longer on disk (only meaningful when virtual_)
 }
 
+enum WorkspaceDiscoveryState : string
+{
+	pending = "pending",
+	ready = "ready",
+	failed = "failed",
+}
+
 struct WorkspaceInfo
 {
 	string name;
 	ProjectInfo[] projects;
 	string default_agent;   // per-workspace override, empty = use global
 	string default_task_type;    // per-workspace override, empty = use global
+	WorkspaceDiscoveryState discovery;
 }
 
 struct WorkspacesListMessage

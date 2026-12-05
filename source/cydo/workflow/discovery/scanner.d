@@ -21,6 +21,11 @@ struct DiscoveredProject
 	string name;        // path relative to workspace root (e.g., "cydo", "libs/ae")
 }
 
+package(cydo) string discoveryProjectName(string path, string workspaceRoot)
+{
+	return path == workspaceRoot ? baseName(path) : relativePath(path, workspaceRoot);
+}
+
 // ---------------------------------------------------------------------------
 // Djinja expression evaluation helpers
 // ---------------------------------------------------------------------------
@@ -135,7 +140,7 @@ DiscoveredProject[] discoverProjects(
 
 	bool rootIsProject = evalExprBool(isProject, root, 0, ".", baseName(root));
 	if (rootIsProject)
-		results ~= DiscoveredProject(name, root, baseName(root));
+		results ~= DiscoveredProject(name, root, discoveryProjectName(root, root));
 
 	if (evalExprBool(recurseWhen, root, 0, ".", baseName(root), rootIsProject))
 		scanDir(root, root, 1, exclude, name, isProject, recurseWhen, results);
@@ -185,7 +190,7 @@ private void scanDir(string dir, string wsRoot, uint depth,
 			if (excluded)
 				continue;
 
-			auto relPath = relativePath(entry.name, wsRoot);
+			auto relPath = discoveryProjectName(entry.name, wsRoot);
 
 			bool isProj = evalExprBool(isProject, entry.name, depth, relPath, dirName);
 
