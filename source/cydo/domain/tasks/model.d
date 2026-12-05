@@ -16,7 +16,7 @@ import ae.sys.data : Data;
 import ae.sys.dataset : DataVec;
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse;
 import ae.utils.promise : Promise, PromiseQueue, reject, resolve;
-import ae.utils.statequeue : LockingStateQueue, StateQueue;
+import ae.utils.statequeue : LockingStateQueue;
 
 import cydo.agent.contract : FileRevertPreview;
 import cydo.agent.session : BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
@@ -1611,8 +1611,8 @@ struct TaskData
 	UnsandboxedCommandExecution unsandboxedCommandExecution;
 	HistoryStore history;     // unified: JSONL file events + live stdout events
 	TaskProcessQueue processQueue;
-	StateQueue!ArchiveState* archiveQueue;
-	bool archiving;  // true while an archive/unarchive transition is in progress
+	bool archiving;  // true while an archive/unarchive request is queued or running
+	bool archivingTo;  // goal of the accepted request, valid only while archiving
 	Promise!ProcessState killPromise;  // non-null during active Dead transition
 	TurnLedger turns;
 	@property bool processing() const { return turns.busy && !hasPendingQuestion; }

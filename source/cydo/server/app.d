@@ -28,7 +28,6 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJso
 import ae.utils.promise : Promise, resolve, reject;
 import std.typecons : Nullable;
 import ae.utils.promise.concurrency : threadAsync;
-import ae.utils.statequeue : StateQueue;
 
 mixin SSLUseLib;
 
@@ -574,13 +573,7 @@ class App
 			},
 			broadcastTaskUpdate: &broadcastTaskUpdate,
 			sendError: &sendArchiveError,
-			setArchiveGoal: (int tid, ArchiveState goal) {
-				auto td = tid in tasks;
-				assert(td !is null, format!"Archive queue requested for missing task %d"(tid));
-				assert(td.archiveQueue !is null,
-					format!"Archive queue missing for task %d"(tid));
-				return td.archiveQueue.setGoal(goal);
-			},
+			markArchiveQueued: &markArchiveQueued,
 			pendingBatchParent: (int childTid) => workflowTools.pendingBatchParent(childTid),
 		));
 		worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
@@ -1001,7 +994,6 @@ class App
 			requestTaskDead: (int tid, void delegate() granted, EndMode mode) => taskSessionRunner.requestDead(tid, granted, mode),
 			waitForTaskExit: (int tid, void delegate() granted) => taskSessionRunner.waitForTaskExit(tid, granted),
 			wakeSession: (int tid, TaskWakeWrite write) => taskSessionRunner.wakeSession(tid, write),
-			makeArchiveQueueSF: &makeArchiveQueueSF,
 			persistence: () => &persistence,
 			deleteTask: &deleteWorkflowTask,
 			setAgentSessionId: (int tid, string agentSessionId) {
@@ -1329,10 +1321,6 @@ class App
 			tasks[rowTid].processQueue = new TaskProcessQueue(
 				makeProcessQueueSF(rowTid),
 				ProcessState.Dead,
-			);
-			tasks[rowTid].archiveQueue = new StateQueue!ArchiveState(
-				makeArchiveQueueSF(rowTid),
-				tasks[rowTid].archived ? ArchiveState.Archived : ArchiveState.Unarchived,
 			);
 
 			// Snapshot the JSONL byte size as the deferred-load watermark so that
@@ -3972,6 +3960,14 @@ class App
 		return snapshot;
 	}
 
+	private void markArchiveQueued(int tid, bool archived)
+	{
+		auto td = tid in tasks;
+		assert(td !is null);
+		td.archiving = true;
+		td.archivingTo = archived;
+	}
+
 	private bool updateArchiveTaskState(int tid, bool archived, bool archiving)
 	{
 		auto td = tid in tasks;
@@ -3986,6 +3982,7 @@ class App
 		}
 		td.archived = archived;
 		td.archiving = archiving;
+		td.archivingTo = archived;
 		return true;
 	}
 
@@ -4131,10 +4128,6 @@ class App
 				makeProcessQueueSF(tid),
 				ProcessState.Dead,
 			);
-			td.archiveQueue = new StateQueue!ArchiveState(
-				makeArchiveQueueSF(tid),
-				ArchiveState.Unarchived,
-			);
 			stagedTasks[tid] = move(td);
 			stagedRecords[tid] = spec.scanRecord;
 			created ~= tid;
@@ -4226,10 +4219,6 @@ class App
 		tasks[tid].processQueue = new TaskProcessQueue(
 			makeProcessQueueSF(tid),
 			ProcessState.Dead,
-		);
-		tasks[tid].archiveQueue = new StateQueue!ArchiveState(
-			makeArchiveQueueSF(tid),
-			ArchiveState.Unarchived,
 		);
 		return tid;
 	}
@@ -4502,14 +4491,6 @@ class App
 	private Promise!ProcessState delegate(ProcessState) makeProcessQueueSF(int tid)
 	{
 		return taskSessionRunner.makeProcessQueueSF(tid);
-	}
-
-	/// Returns an archive transition stateFunc bound to a specific tid.
-	/// Using a helper function (rather than an inline lambda in a foreach) avoids
-	/// the D closure-capture bug where all loop iterations share the same `tid`.
-	private Promise!ArchiveState delegate(ArchiveState) makeArchiveQueueSF(int tid)
-	{
-		return archiveManager.makeQueueStateFunc(tid);
 	}
 
 	private void sendBrowserSubmissionReceipt(WebSocketAdapter submitter, int tid,
@@ -20666,7 +20647,6 @@ unittest
 			return destination;
 		},
 		makeProcessQueueSF: delegate (int) { return delegate (ProcessState state) { return resolve(state); }; },
-		makeArchiveQueueSF: delegate (int) { return delegate (ArchiveState state) { return resolve(state); }; },
 		broadcastTaskCreated: (TaskCreatedMessage) {},
 		broadcastTaskUpdate: (int) {},
 		broadcastFocusHint: (int, int) {},

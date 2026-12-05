@@ -6616,14 +6616,13 @@ unittest
 				assert(tid == requestedTid);
 				errors ~= message;
 			},
-			setArchiveGoal: (int tid, ArchiveState goal) {
-				assert(goal == ArchiveState.Archived);
-				archiveGoals ~= tid;
-				return resolve();
-			},
 			pendingBatchParent: &b.pendingBatchParent,
 		);
-		auto manager = new ArchiveManager(host);
+		auto manager = new ArchiveManager(host, (plan) {
+			archiveGoals ~= plan.transitionTid;
+			assert(plan.goal == ArchiveState.Archived);
+			return resolve(plan.goal);
+		});
 
 		void assertArchiveRefused()
 		{

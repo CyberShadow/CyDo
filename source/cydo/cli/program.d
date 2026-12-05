@@ -21,7 +21,6 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJso
 import ae.utils.promise : Promise, resolve, reject;
 import std.typecons : Nullable;
 import ae.utils.promise.concurrency : threadAsync;
-import ae.utils.statequeue : StateQueue;
 
 mixin SSLUseLib;
 

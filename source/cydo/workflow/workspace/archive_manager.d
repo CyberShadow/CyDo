@@ -8,8 +8,9 @@ import std.format : format;
 import std.logger : errorf, infof, warningf;
 import std.path : buildPath;
 
+import ae.net.asockets : onNextTick, socketManager;
 import ae.net.http.websocket : WebSocketAdapter;
-import ae.utils.promise : Promise;
+import ae.utils.promise : Promise, resolve;
 import ae.utils.promise.concurrency : threadAsync;
 
 import cydo.runtime.launch.sandbox : sharedTmpBaseDir;
@@ -40,7 +41,7 @@ struct ArchiveManagerHost
 	void delegate(int tid, bool archived) persistArchived;
 	void delegate(int tid) broadcastTaskUpdate;
 	void delegate(WebSocketAdapter ws, int tid, string message) sendError;
-	Promise!void delegate(int tid, ArchiveState goal) setArchiveGoal;
+	void delegate(int tid, bool archived) markArchiveQueued;
 	int delegate(int childTid) pendingBatchParent;
 }
 
@@ -64,6 +65,14 @@ struct ArchiveExecutionPlan
 
 class ArchiveManager
 {
+	private struct ArchiveRequest
+	{
+		WebSocketAdapter ws;
+		int tid;
+		ArchiveState goal;
+	}
+
+	private ArchiveRequest[][int] rootQueues_;
 	private ArchiveManagerHost host_;
 	private Promise!ArchiveState delegate(ArchiveExecutionPlan) runPlan_;
 
@@ -94,14 +103,61 @@ class ArchiveManager
 			task.workspace,
 			task.projectPath,
 			host_.tryTaskDir(task.tid, task.workspace, task.projectPath));
-		if (task.archived == archived)
-			return;
-
 		if (task.archiving)
 		{
 			host_.sendError(ws, tid, "Archive operation already in progress");
 			return;
 		}
+
+		if (task.archived == archived)
+			return;
+
+		auto rootTid = findRootTid(tid);
+		auto request = ArchiveRequest(ws, tid, cast(ArchiveState) archived);
+		if (auto queue = rootTid in rootQueues_)
+		{
+			*queue ~= request;
+			host_.markArchiveQueued(tid, archived);
+			host_.broadcastTaskUpdate(tid);
+			infof("archive request queued: requestedTid=%d rootTid=%d goal=%s position=%d",
+				tid, rootTid, request.goal, queue.length);
+			return;
+		}
+		rootQueues_[rootTid] = [request];
+		runHead(rootTid);
+	}
+
+	private void runHead(int rootTid)
+	{
+		runRequest(rootQueues_[rootTid][0]).then(() {
+			auto queue = rootQueues_[rootTid][1 .. $];
+			if (queue.length == 0)
+				rootQueues_.remove(rootTid);
+			else
+			{
+				rootQueues_[rootTid] = queue;
+				runHead(rootTid);
+			}
+		}).except(&failFast);
+	}
+
+	private void failFast(Exception e)
+	{
+		onNextTick(socketManager, { throw e; });
+	}
+
+	private Promise!void runRequest(ArchiveRequest request)
+	{
+		auto tid = request.tid;
+		auto archived = request.goal == ArchiveState.Archived;
+		auto ws = request.ws;
+		ArchiveTaskSnapshot task;
+		if (!host_.tryGetTask(tid, task))
+		{
+			infof("archive request dropped: task missing: requestedTid=%d", tid);
+			return resolve();
+		}
+		assert(task.archived != archived);
 
 		if (archived)
 		{
@@ -109,8 +165,13 @@ class ArchiveManager
 			auto aliveTid = findInSubtree(tasks, tid, task => task.alive);
 			if (aliveTid >= 0)
 			{
+				if (task.archiving)
+				{
+					host_.updateTaskState(tid, task.archived, false);
+					host_.broadcastTaskUpdate(tid);
+				}
 				host_.sendError(ws, tid, format!"Cannot archive: task %d is still running"(aliveTid));
-				return;
+				return resolve();
 			}
 			int parentTid;
 			auto childTid = findInSubtree(tasks, tid, (ArchiveTaskSnapshot task) {
@@ -119,44 +180,43 @@ class ArchiveManager
 			});
 			if (childTid >= 0)
 			{
+				if (task.archiving)
+				{
+					host_.updateTaskState(tid, task.archived, false);
+					host_.broadcastTaskUpdate(tid);
+				}
 				host_.sendError(ws, tid,
 					format!"Task %d cannot be archived yet: its parent task %d has not received its result."
 						(childTid, parentTid));
-				return;
+				return resolve();
 			}
 		}
 
 		if (!host_.updateTaskState(tid, archived, true))
-			return;
+			return resolve();
 		host_.persistArchived(tid, archived);
 		host_.broadcastTaskUpdate(tid);
 
-		host_.setArchiveGoal(tid, archived ? ArchiveState.Archived : ArchiveState.Unarchived)
-			.then(() {
-				if (host_.updateTaskState(tid, archived, false))
-				{
-					infof("archive transition completed: requestedTid=%d goal=%s archived=%s archiving=false",
-						tid, archived ? "archived" : "unarchived",
-						archived ? "true" : "false");
-					host_.broadcastTaskUpdate(tid);
-				}
-			})
-			.except((Exception e) {
-				errorf("Archive transition failed for tid=%d: %s", tid, e.msg);
-				if (host_.updateTaskState(tid, !archived, false))
-				{
-					host_.persistArchived(tid, !archived);
-					errorf("archive transition rolled back: requestedTid=%d revertedArchived=%s archiving=false",
-						tid, !archived ? "true" : "false");
-					host_.broadcastTaskUpdate(tid);
-				}
-				host_.sendError(ws, tid, format!"Archive operation failed: %s"(e.msg));
-			});
-	}
-
-	Promise!ArchiveState delegate(ArchiveState) makeQueueStateFunc(int tid)
-	{
-		return (ArchiveState goal) => archiveTransition(tid, goal);
+		auto plan = buildExecutionPlan(tid, request.goal);
+		return runPlan_(plan).then((ArchiveState _) {
+			if (host_.updateTaskState(tid, archived, false))
+			{
+				infof("archive transition completed: requestedTid=%d goal=%s archived=%s archiving=false",
+					tid, archived ? "archived" : "unarchived",
+					archived ? "true" : "false");
+				host_.broadcastTaskUpdate(tid);
+			}
+		}, (Exception e) {
+			errorf("Archive transition failed for tid=%d: %s", tid, e.msg);
+			if (host_.updateTaskState(tid, !archived, false))
+			{
+				host_.persistArchived(tid, !archived);
+				errorf("archive transition rolled back: requestedTid=%d revertedArchived=%s archiving=false",
+					tid, !archived ? "true" : "false");
+				host_.broadcastTaskUpdate(tid);
+			}
+			host_.sendError(ws, tid, format!"Archive operation failed: %s"(e.msg));
+		});
 	}
 
 	int findRootTid(int tid)
@@ -165,12 +225,6 @@ class ArchiveManager
 	}
 
 private:
-	Promise!ArchiveState archiveTransition(int tid, ArchiveState goal)
-	{
-		auto plan = buildExecutionPlan(tid, goal);
-		return runPlan_(plan);
-	}
-
 	ArchiveExecutionPlan buildExecutionPlan(int tid, ArchiveState goal)
 	{
 		auto tasks = host_.snapshotTasks();
@@ -418,21 +472,17 @@ unittest
 		persistArchived: (int tid, bool archived) {},
 		broadcastTaskUpdate: (int tid) {},
 		sendError: (WebSocketAdapter ws, int tid, string message) {},
-		setArchiveGoal: null,
 		pendingBatchParent: (int childTid) => 0,
 	);
 
-	ArchiveManager manager;
-	host.setArchiveGoal = (int tid, ArchiveState goal) => manager.makeQueueStateFunc(tid)(goal)
-		.then((ArchiveState _) {});
-	manager = new ArchiveManager(host, (ArchiveExecutionPlan plan) {
+	auto manager = new ArchiveManager(host, (ArchiveExecutionPlan plan) {
 		runnerCalled = true;
 		capturedPlan = plan;
 		tasks = null;
 		return resolve(plan.goal);
 	});
 
-	tasks[1] = ArchiveTaskSnapshot(1, 0, true, false, false, "ws", "/repo");
+	tasks[1] = ArchiveTaskSnapshot(1, 0, false, false, false, "ws", "/repo");
 	tasks[2] = ArchiveTaskSnapshot(2, 1, false, false, false, "ws", "/repo");
 	foreach (tid; [1, 2])
 	{
@@ -441,8 +491,7 @@ unittest
 		mkdirRecurse(worktreePathForTaskDir(taskDir));
 	}
 
-	manager.makeQueueStateFunc(1)(ArchiveState.Archived)
-		.then((ArchiveState _) {}, (Exception e) { assert(false, e.msg); });
+	manager.handleSetArchived(null, 1, true);
 
 	assert(runnerCalled);
 	assert(capturedPlan.transitionTid == 1);
@@ -514,14 +563,10 @@ unittest
 		sendError: (WebSocketAdapter ws, int tid, string message) {
 			errors ~= message;
 		},
-		setArchiveGoal: null,
 		pendingBatchParent: (int childTid) => 0,
 	);
 
-	ArchiveManager manager;
-	host.setArchiveGoal = (int tid, ArchiveState goal) => manager.makeQueueStateFunc(tid)(goal)
-		.then((ArchiveState _) {});
-	manager = new ArchiveManager(host, (ArchiveExecutionPlan plan) {
+	auto manager = new ArchiveManager(host, (ArchiveExecutionPlan plan) {
 		runnerCalled = true;
 		return reject!ArchiveState(new Exception("boom"));
 	});
@@ -576,16 +621,13 @@ unittest
 		sendError: (WebSocketAdapter ws, int tid, string message) {
 			errors ~= message;
 		},
-		setArchiveGoal: null,
 		pendingBatchParent: (int childTid) => 0,
 	);
 
-	ArchiveManager manager;
-	host.setArchiveGoal = (int tid, ArchiveState goal) {
+	auto manager = new ArchiveManager(host, (ArchiveExecutionPlan plan) {
 		runnerCalled = true;
-		return manager.makeQueueStateFunc(tid)(goal).then((ArchiveState _) {});
-	};
-	manager = new ArchiveManager(host);
+		return resolve(plan.goal);
+	});
 
 	tasks[1] = ArchiveTaskSnapshot(1, 0, false, false, false, "ws", "/repo");
 	tasks[2] = ArchiveTaskSnapshot(2, 1, false, false, true, "ws", "/repo");
@@ -659,14 +701,10 @@ unittest
 		sendError: (WebSocketAdapter ws, int tid, string message) {
 			errors ~= message;
 		},
-		setArchiveGoal: null,
 		pendingBatchParent: (int childTid) => 0,
 	);
 
-	ArchiveManager manager;
-	host.setArchiveGoal = (int tid, ArchiveState goal) => manager.makeQueueStateFunc(tid)(goal)
-		.then((ArchiveState _) {});
-	manager = new ArchiveManager(host, (ArchiveExecutionPlan plan) {
+	auto manager = new ArchiveManager(host, (ArchiveExecutionPlan plan) {
 		try
 		{
 			foreach (op; plan.ops)
@@ -733,13 +771,12 @@ unittest
 			auto taskDir = tid in taskDirs;
 			return taskDir is null ? "" : *taskDir;
 		},
-		updateTaskState: (int tid, bool archived, bool archiving) => false,
+		updateTaskState: (int tid, bool archived, bool archiving) => (tid in tasks) !is null,
 		persistArchived: (int tid, bool archived) {},
 		broadcastTaskUpdate: (int tid) {},
 		sendError: (WebSocketAdapter ws, int tid, string message) {
 			assert(false, message);
 		},
-		setArchiveGoal: null,
 		pendingBatchParent: (int childTid) => 0,
 	);
 
@@ -753,9 +790,318 @@ unittest
 
 	tasks[1] = ArchiveTaskSnapshot(1, 0, false, false, false, "ws", repoDir);
 
-	manager.makeQueueStateFunc(1)(ArchiveState.Archived)
-		.then((ArchiveState _) {}, (Exception e) { assert(false, e.msg); });
+	manager.handleSetArchived(null, 1, true);
 	drainNextTicks();
 	assert(!exists(worktreePath));
 	assert(hasArchiveRef(repoDir, 1));
+}
+
+version (unittest)
+private class ArchiveQueueFixture
+{
+	import std.typecons : Tuple, tuple;
+
+	alias PlanCall = Tuple!(int, ArchiveState);
+	string repoDir;
+	ArchiveTaskSnapshot[int] tasks;
+	string[int] taskDirs;
+	PlanCall[] plans;
+	Tuple!(int, bool)[] writes;
+	Tuple!(int, string)[] errors;
+	bool[int] queuedGoals;
+	ArchiveManager manager;
+	PlanCall heldPlan;
+	Promise!void gate;
+
+	this(scope ref const(ScopedEnv) gitEnv, string path)
+	{
+		repoDir = setupArchiveManagerTestRepo(gitEnv, buildPath(path, "repo"));
+		auto host = ArchiveManagerHost(
+			sharedTmpBase: path,
+			tryGetTask: (int tid, out ArchiveTaskSnapshot task) {
+				auto current = tid in tasks;
+				if (current is null)
+					return false;
+				task = *current;
+				return true;
+			},
+			snapshotTasks: () => tasks.dup,
+			tryTaskDir: (int tid, string workspace, string projectPath) => taskDirs[tid],
+			updateTaskState: (int tid, bool archived, bool archiving) {
+				tasks[tid].archived = archived;
+				tasks[tid].archiving = archiving;
+				return true;
+			},
+			persistArchived: (int tid, bool archived) {
+				assert(tid in tasks);
+				writes ~= tuple(tid, archived);
+			},
+			broadcastTaskUpdate: (int tid) { assert(tid in tasks); },
+			sendError: (WebSocketAdapter ws, int tid, string message) {
+				errors ~= tuple(tid, message);
+			},
+			markArchiveQueued: (int tid, bool goal) {
+				tasks[tid].archiving = true;
+				queuedGoals[tid] = goal;
+			},
+			pendingBatchParent: (int tid) {
+				assert(tid in tasks);
+				return 0;
+			},
+		);
+		manager = new ArchiveManager(host, (ArchiveExecutionPlan plan) {
+			auto call = tuple(plan.transitionTid, plan.goal);
+			plans ~= call;
+			if (call == heldPlan)
+				return gate.then(() => manager.executeTransitionPlan(plan));
+			return manager.executeTransitionPlan(plan);
+		});
+	}
+
+	void addTask(int tid, int parentTid = 0)
+	{
+		import std.file : mkdirRecurse;
+		import std.path : dirName;
+
+		tasks[tid] = ArchiveTaskSnapshot(tid, parentTid, false, false, false, "ws", repoDir);
+		taskDirs[tid] = buildPath(repoDir.dirName, "task-" ~ tid.to!string);
+		mkdirRecurse(taskDirs[tid]);
+		checkedTestGit(["-C", repoDir, "worktree", "add", "--detach", worktreePath(tid)]);
+	}
+
+	string worktreePath(int tid)
+	{
+		return worktreePathForTaskDir(taskDirs[tid]);
+	}
+
+	bool registeredWorktree(int tid)
+	{
+		import std.algorithm.searching : canFind;
+
+		auto worktrees = checkedTestGit(["-C", repoDir, "worktree", "list", "--porcelain"]);
+		return worktrees.canFind("worktree " ~ worktreePath(tid) ~ "\n");
+	}
+
+	void request(int tid, bool archived)
+	{
+		manager.handleSetArchived(null, tid, archived);
+	}
+
+	void hold(int tid, ArchiveState goal)
+	{
+		heldPlan = tuple(tid, goal);
+		gate = new Promise!void;
+	}
+
+	void release()
+	{
+		gate.fulfill();
+		socketManager.loop();
+	}
+
+	void archiveOwner(int owner, int forkTid)
+	{
+		request(owner, true);
+		socketManager.loop();
+		assert(errors.length == 0);
+		assert(tasks[owner].archived && !tasks[owner].archiving);
+		assert(!tasks[forkTid].archived && !tasks[forkTid].archiving);
+		assert(!exists(worktreePath(owner)) && hasArchiveRef(repoDir, owner));
+		assert(!exists(worktreePath(forkTid)) && hasArchiveRef(repoDir, forkTid));
+		plans = null;
+		writes = null;
+	}
+}
+
+unittest // A fork archive waits for the owner's in-flight restore.
+{
+	import std.typecons : tuple;
+
+	enum owner = 1, forkTid = 2;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-owner-first");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(owner);
+	fixture.addTask(forkTid, owner);
+	fixture.archiveOwner(owner, forkTid);
+
+	auto restore = tuple(owner, ArchiveState.Unarchived);
+	auto archiveFork = tuple(forkTid, ArchiveState.Archived);
+	fixture.hold(owner, ArchiveState.Unarchived);
+	fixture.request(owner, false);
+	fixture.request(forkTid, true);
+	drainNextTicks();
+
+	assert(fixture.plans == [restore]);
+	assert(!fixture.tasks[forkTid].archived && fixture.tasks[forkTid].archiving);
+	assert(fixture.writes == [tuple(owner, false)]);
+	assert(fixture.queuedGoals[forkTid]);
+
+	fixture.release();
+	assert(fixture.errors.length == 0);
+	assert(fixture.plans == [restore, archiveFork]);
+	assert(fixture.writes == [tuple(owner, false), tuple(forkTid, true)]);
+	assert(!fixture.tasks[owner].archived && !fixture.tasks[owner].archiving);
+	assert(fixture.tasks[forkTid].archived && !fixture.tasks[forkTid].archiving);
+	assert(exists(fixture.worktreePath(owner)));
+	assert(!exists(fixture.worktreePath(forkTid)) && !fixture.registeredWorktree(forkTid));
+	assert(hasArchiveRef(fixture.repoDir, forkTid));
+}
+
+unittest // An owner restore waits for the fork archive and leaves the fork archived.
+{
+	import std.typecons : tuple;
+
+	enum owner = 1, forkTid = 2;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-fork-first");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(owner);
+	fixture.addTask(forkTid, owner);
+	fixture.archiveOwner(owner, forkTid);
+
+	auto archiveFork = tuple(forkTid, ArchiveState.Archived);
+	fixture.hold(forkTid, ArchiveState.Archived);
+	fixture.request(forkTid, true);
+	fixture.request(owner, false);
+	drainNextTicks();
+
+	assert(fixture.plans == [archiveFork]);
+	assert(fixture.tasks[owner].archived && fixture.tasks[owner].archiving);
+	assert(fixture.writes == [tuple(forkTid, true)]);
+
+	fixture.release();
+	assert(fixture.errors.length == 0);
+	assert(fixture.plans == [archiveFork, tuple(owner, ArchiveState.Unarchived)]);
+	assert(!fixture.tasks[owner].archived && !fixture.tasks[owner].archiving);
+	assert(exists(fixture.worktreePath(owner)) && fixture.registeredWorktree(owner));
+	assert(fixture.tasks[forkTid].archived && !fixture.tasks[forkTid].archiving);
+	assert(!exists(fixture.worktreePath(forkTid)) && !fixture.registeredWorktree(forkTid));
+	assert(hasArchiveRef(fixture.repoDir, forkTid));
+}
+
+unittest // Independent roots can finish while another root's plan is held.
+{
+	import std.typecons : tuple;
+
+	enum first = 1, second = 2;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-independent-roots");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(first);
+	fixture.addTask(second);
+
+	fixture.hold(first, ArchiveState.Archived);
+	fixture.request(first, true);
+	fixture.request(second, true);
+	socketManager.loop();
+
+	assert(fixture.plans == [tuple(first, ArchiveState.Archived), tuple(second, ArchiveState.Archived)]);
+	assert(fixture.tasks[first].archiving && exists(fixture.worktreePath(first)));
+	assert(fixture.tasks[second].archived && !fixture.tasks[second].archiving);
+	assert(!exists(fixture.worktreePath(second)) && hasArchiveRef(fixture.repoDir, second));
+
+	fixture.release();
+	assert(fixture.errors.length == 0);
+	assert(fixture.tasks[first].archived && !fixture.tasks[first].archiving);
+}
+
+unittest // A queued archive checks whether its subtree is running at the head.
+{
+	import std.typecons : tuple;
+
+	enum root = 1, child = 2, descendant = 3;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-queued-admission");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(root);
+	fixture.addTask(child, root);
+	fixture.addTask(descendant, child);
+
+	auto archiveRoot = tuple(root, ArchiveState.Archived);
+	fixture.hold(root, ArchiveState.Archived);
+	fixture.request(root, true);
+	fixture.request(child, true);
+	drainNextTicks();
+	assert(fixture.errors.length == 0);
+	assert(fixture.tasks[child].archiving);
+	fixture.tasks[descendant].alive = true;
+
+	fixture.release();
+	assert(fixture.errors == [tuple(child, "Cannot archive: task 3 is still running")]);
+	assert(!fixture.tasks[child].archived && !fixture.tasks[child].archiving);
+	assert(fixture.plans == [archiveRoot]);
+	assert(fixture.writes == [tuple(root, true)]);
+
+	fixture.request(root, false);
+	socketManager.loop();
+	assert(fixture.plans == [archiveRoot, tuple(root, ArchiveState.Unarchived)]);
+	assert(!fixture.tasks[root].archived && !fixture.tasks[root].archiving);
+	assert(exists(fixture.worktreePath(root)));
+	assert(fixture.errors.length == 1);
+}
+
+unittest // Either goal is rejected when a request for the task is already queued.
+{
+	import std.typecons : tuple;
+
+	enum root = 1, child = 2;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-queued-duplicate");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(root);
+	fixture.addTask(child, root);
+
+	fixture.hold(root, ArchiveState.Archived);
+	fixture.request(root, true);
+	fixture.request(child, true);
+	fixture.request(child, true);
+	fixture.request(child, false);
+	drainNextTicks();
+
+	auto duplicate = tuple(child, "Archive operation already in progress");
+	assert(fixture.errors == [duplicate, duplicate]);
+
+	fixture.release();
+	assert(fixture.errors == [duplicate, duplicate]);
+	assert(fixture.plans == [tuple(root, ArchiveState.Archived), tuple(child, ArchiveState.Archived)]);
+	assert(fixture.writes == [tuple(root, true), tuple(child, true)]);
+	assert(fixture.tasks[child].archived && !fixture.tasks[child].archiving);
+}
+
+unittest // A removed task is skipped and the next request still runs.
+{
+	import std.typecons : tuple;
+
+	enum root = 1, removed = 2, sibling = 3;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-queued-missing");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(root);
+	fixture.addTask(removed, root);
+	fixture.addTask(sibling, root);
+
+	auto archiveRoot = tuple(root, ArchiveState.Archived);
+	fixture.hold(root, ArchiveState.Archived);
+	fixture.request(root, true);
+	fixture.request(removed, true);
+	fixture.request(sibling, true);
+	drainNextTicks();
+	assert(fixture.tasks[removed].archiving && fixture.tasks[sibling].archiving);
+	assert(fixture.plans == [archiveRoot]);
+	fixture.tasks.remove(removed);
+	fixture.taskDirs.remove(removed);
+
+	fixture.release();
+	assert(fixture.errors.length == 0);
+	assert(fixture.plans == [archiveRoot, tuple(sibling, ArchiveState.Archived)]);
+	assert(fixture.writes == [tuple(root, true), tuple(sibling, true)]);
+	assert(fixture.tasks[sibling].archived && !fixture.tasks[sibling].archiving);
+
+	fixture.request(root, false);
+	socketManager.loop();
+	assert(fixture.plans == [archiveRoot, tuple(sibling, ArchiveState.Archived),
+		tuple(root, ArchiveState.Unarchived)]);
+	assert(!fixture.tasks[root].archived && !fixture.tasks[root].archiving);
+	assert(fixture.errors.length == 0);
 }

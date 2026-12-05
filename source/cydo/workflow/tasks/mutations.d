@@ -15,7 +15,6 @@ import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, resolve;
-import ae.utils.statequeue : StateQueue;
 
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 import cydo.agent.contract : Agent, FileRevertPreview,
@@ -25,7 +24,7 @@ import cydo.agent.drivers.codex : CodexAgent, CodexSession, ThreadForkOutcome;
 import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.storage.persistence : Durability, Persistence, createForkTask, logDraftWrite;
 import cydo.domain.task_types.definition : TaskTypeDef;
-import cydo.domain.tasks.model : ArchiveState, HistoryStore, NativeUndoState, ErrorMessage,
+import cydo.domain.tasks.model : HistoryStore, NativeUndoState, ErrorMessage,
 	TaskEnvelope, parseTaskEnvelope, ProcessState, TaskCreatedMessage, TaskData, TaskProcessQueue,
 	TaskStatus, TaskWakeWrite, UndoPreviewMessage,
 	UndoResultMessage, Watermark, WsMessage, watermarkFromPath;
@@ -96,7 +95,6 @@ struct TaskMutationServiceHost
 	Promise!void delegate(int tid, void delegate() granted, EndMode mode) requestTaskDead;
 	Promise!void delegate(int tid, void delegate() granted) waitForTaskExit;
 	Promise!void delegate(int tid, TaskWakeWrite write) wakeSession;
-	Promise!ArchiveState delegate(ArchiveState) delegate(int tid) makeArchiveQueueSF;
 
 	Persistence* delegate() persistence;
 	void delegate(int tid) deleteTask;
@@ -317,10 +315,6 @@ public:
 		child.processQueue = new TaskProcessQueue(
 			host_.makeProcessQueueSF(result.tid),
 			ProcessState.Dead,
-		);
-		child.archiveQueue = new StateQueue!ArchiveState(
-			host_.makeArchiveQueueSF(result.tid),
-			ArchiveState.Unarchived,
 		);
 		child.history.reset(watermarkFromPath(result.destinationPath));
 
@@ -823,8 +817,6 @@ private:
 					host_.setAgentSessionId(childTid, outcome.threadId);
 					currentChild.processQueue = new TaskProcessQueue(
 						host_.makeProcessQueueSF(childTid), ProcessState.Dead);
-					currentChild.archiveQueue = new StateQueue!ArchiveState(
-						host_.makeArchiveQueueSF(childTid), ArchiveState.Unarchived);
 					// The child's history is Codex's to serve, like its parent's.
 					currentChild.history.reset(Watermark.driverServed());
 
@@ -1603,10 +1595,6 @@ private:
 				host_.makeProcessQueueSF(backup.tid),
 				ProcessState.Dead,
 			);
-			backupTd.archiveQueue = new StateQueue!ArchiveState(
-				host_.makeArchiveQueueSF(backup.tid),
-				ArchiveState.Unarchived,
-			);
 			backupTd.history.reset(watermarkFromPath(backup.destinationPath));
 			host_.broadcastTaskCreated(TaskCreatedMessage("task_created",
 				backup.tid, td.workspace, td.projectPath, tid, "undo-backup"));
@@ -2119,7 +2107,6 @@ unittest
 		host.setTitle = (int id, string title) { persistence.setTitle(id, title); };
 		host.setRelationType = (int id, string relation) { persistence.setRelationType(id, relation); };
 		host.makeProcessQueueSF = (int) => (ProcessState state) => resolve(state);
-		host.makeArchiveQueueSF = (int) => (ArchiveState state) => resolve(state);
 		host.broadcastTaskCreated = (TaskCreatedMessage) {};
 		host.broadcastTaskUpdate = (int) {};
 
@@ -2733,7 +2720,6 @@ unittest
 	host.setTitle = (int, string) {};
 	host.setAgentSessionId = (int, string) {};
 	host.makeProcessQueueSF = &runner.makeProcessQueueSF;
-	host.makeArchiveQueueSF = (int) => (ArchiveState goal) => resolve(goal);
 	host.broadcastTaskCreated = (TaskCreatedMessage) {};
 	host.broadcastFocusHint = (int, int) {};
 	service = new TaskMutationService(host);
@@ -3021,7 +3007,6 @@ unittest
 			requestTaskDead: (int id, void delegate() granted, EndMode mode) => runner.requestDead(id, granted, mode),
 			wakeSession: (int id, TaskWakeWrite write) => runner.wakeSession(id, write),
 			makeProcessQueueSF: &runner.makeProcessQueueSF,
-			makeArchiveQueueSF: (int) => delegate(ArchiveState goal) => resolve(goal),
 			persistence: () => &db,
 			setRelationType: &db.setRelationType,
 			setTitle: &db.setTitle,
@@ -3264,7 +3249,6 @@ unittest
 		setRelationType: &persistence.setRelationType,
 		setTitle: &persistence.setTitle,
 		makeProcessQueueSF: (int) => delegate(ProcessState goal) => resolve(goal),
-		makeArchiveQueueSF: (int) => delegate(ArchiveState goal) => resolve(goal),
 		broadcastTaskCreated: (TaskCreatedMessage) {},
 		broadcastTaskUpdate: (int) {},
 		emitTaskReload: (int, TaskReloadReason, string) {},
@@ -3606,7 +3590,6 @@ unittest
 		setRelationType: (int id, string relation) { persistence.setRelationType(id, relation); },
 		setTitle: (int id, string title) { persistence.setTitle(id, title); },
 		makeProcessQueueSF: delegate (int) { return delegate (ProcessState state) { return resolve(state); }; },
-		makeArchiveQueueSF: delegate (int) { return delegate (ArchiveState state) { return resolve(state); }; },
 		broadcastTaskCreated: (TaskCreatedMessage) {},
 		broadcastTaskUpdate: (int) {},
 	));
@@ -3677,7 +3660,6 @@ unittest
 			setRelationType: (int id, string relation) { persistence.setRelationType(id, relation); },
 			setTitle: (int id, string title) { persistence.setTitle(id, title); },
 			makeProcessQueueSF: delegate (int) { return delegate (ProcessState state) { return resolve(state); }; },
-			makeArchiveQueueSF: delegate (int) { return delegate (ArchiveState state) { return resolve(state); }; },
 			broadcastTaskCreated: (TaskCreatedMessage) {},
 			broadcastTaskUpdate: (int) {},
 		));
@@ -3776,7 +3758,6 @@ unittest
 			setRelationType: &persistence.setRelationType,
 			setTitle: &persistence.setTitle,
 			makeProcessQueueSF: delegate (int) { return delegate (ProcessState state) { return resolve(state); }; },
-			makeArchiveQueueSF: delegate (int) { return delegate (ArchiveState state) { return resolve(state); }; },
 			broadcastTaskCreated: (TaskCreatedMessage) {},
 			broadcastTaskUpdate: (int) {},
 		));

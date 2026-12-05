@@ -28,7 +28,8 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 		td.processing, td.ending, td.turns.endRequested, canKill, killScope, td.needsAttention, td.hasPendingQuestion, td.notificationBody,
 		td.title, td.workspace, td.projectPath, td.parentTid, childCount, td.relationType,
 		td.creatorTid, cast(string) td.status,
-		td.taskType, td.entryPoint, td.agentName, driver, usageProfile, td.archived, td.archiving, td.draft, td.error,
+		td.taskType, td.entryPoint, td.agentName, driver, usageProfile,
+		td.archiving ? td.archivingTo : td.archived, td.archiving, td.draft, td.error,
 		stdTimeToUnixMillis(td.createdAt), stdTimeToUnixMillis(td.lastActive), td.overrides);
 }
 
@@ -364,6 +365,17 @@ unittest
 		personal);
 	auto codex = buildTaskTypesList([type], [entryPoint], "agentic", "work", "codex");
 	assert(codex.canFind(`"model_class":"large"`), codex);
+}
+
+unittest // A queued archive exposes its requested state in the task list.
+{
+	auto task = TaskData(1, "ws", "/repo");
+	task.archived = false;
+	task.archiving = true;
+	task.archivingTo = true;
+
+	auto entry = buildTaskEntry(task, 0, false, false, null, null);
+	assert(entry.archived && entry.archiving);
 }
 
 unittest
