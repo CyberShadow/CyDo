@@ -362,7 +362,10 @@ export function WelcomePage({
 
         return { workspace: ws, projects: matchingProjects };
       })
-      .filter((ws) => ws.projects.length > 0);
+      .filter(
+        ({ workspace, projects }) =>
+          projects.length > 0 || (!filterLower && workspace.name !== ""),
+      );
     filteredWorkspaces = sortFilteredWorkspaceGroups(
       filteredWorkspaces,
       filterLower,
@@ -380,7 +383,9 @@ export function WelcomePage({
 
   function handleFilterKeyDown(e: KeyboardEvent) {
     if (e.key === "Enter") {
-      const firstWorkspace = filteredWorkspaces[0];
+      const firstWorkspace = filteredWorkspaces.find(
+        ({ projects }) => projects.length > 0,
+      );
       const firstProject = firstWorkspace?.projects[0];
       if (firstWorkspace && firstProject) {
         onNavigateToProject(
@@ -456,6 +461,19 @@ export function WelcomePage({
       />
       {filteredWorkspaces.map(({ workspace: ws, projects }) => {
         const isCollapsed = collapsed.has(ws.name);
+        let discoveryMessage: string | undefined;
+        switch (ws.discovery) {
+          case "pending":
+            discoveryMessage = "Scanning projects…";
+            break;
+          case "failed":
+            discoveryMessage = "Project discovery failed";
+            break;
+          case "ready":
+            if (ws.projects.length === 0)
+              discoveryMessage = "No projects found";
+            break;
+        }
         return (
           <section class="workspace-group" key={ws.name}>
             <h2
@@ -547,6 +565,14 @@ export function WelcomePage({
                     </div>
                   );
                 })}
+              </div>
+            )}
+            {!isCollapsed && discoveryMessage && (
+              <div
+                class="project-card-empty"
+                role={ws.discovery === "pending" ? "status" : undefined}
+              >
+                {discoveryMessage}
               </div>
             )}
           </section>

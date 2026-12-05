@@ -3,7 +3,7 @@
 import { OverlayProvider } from "../overlay";
 import { h } from "preact";
 import { act } from "preact/test-utils";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
 import { makeTaskState, type TaskState } from "../types";
 import type { WorkspaceInfo } from "../useSessionManager";
@@ -143,20 +143,22 @@ describe("WelcomePage", () => {
   const roots = ownedRoots();
   let container: HTMLDivElement;
   let workspace: WorkspaceInfo;
+  const navigateToProject = vi.fn();
 
   const mount = (
     tasks: Map<string, TaskState>,
     tasksLoaded: boolean,
     attention = new Set<number>(),
+    workspaces = [workspace],
   ) => {
     roots.render(
       h(OverlayProvider, {
         children: h(WelcomePage, {
-          workspaces: [workspace],
+          workspaces,
           tasks,
           tasksLoaded,
           attention,
-          onNavigateToProject: () => {},
+          onNavigateToProject: navigateToProject,
           getProjectHref: () => "/workspace/project",
           getTaskHref: (id: string) => `/task/${id}`,
           taskTypes: [],
@@ -174,6 +176,7 @@ describe("WelcomePage", () => {
 
   beforeEach(() => {
     container = roots.create();
+    navigateToProject.mockClear();
     workspace = {
       name: "Workspace",
       projects: [
@@ -183,6 +186,97 @@ describe("WelcomePage", () => {
       default_task_type: "",
       discovery: "ready",
     };
+  });
+
+  it.each([
+    { discovery: "pending", message: "Scanning projects…" },
+    { discovery: "failed", message: "Project discovery failed" },
+    { discovery: "ready", message: "No projects found" },
+  ] as const)(
+    "shows an empty $discovery workspace",
+    ({ discovery, message }) => {
+      workspace.projects = [];
+      workspace.discovery = discovery;
+      mount(new Map(), true);
+
+      const group = container.querySelector("section.workspace-group")!;
+      expect(group.querySelector("h2")?.textContent).toBe("Workspace");
+      expect(group.textContent).toContain(message);
+      if (discovery === "pending") {
+        expect(group.querySelector('[role="status"]')?.textContent).toBe(
+          message,
+        );
+      }
+    },
+  );
+
+  it("shows a virtual project while its workspace is scanning", () => {
+    workspace.discovery = "pending";
+    workspace.projects = workspace.projects.map((project) => ({
+      ...project,
+      virtual: true,
+    }));
+    mount(new Map(), true);
+
+    const group = container.querySelector("section.workspace-group")!;
+    expect(group.querySelector(".project-card-title")?.textContent).toBe(
+      "Project",
+    );
+    expect(group.querySelector('[role="status"]')?.textContent).toBe(
+      "Scanning projects…",
+    );
+  });
+
+  it("hides status-only workspaces when filtering and opens the first project on Enter", async () => {
+    const previousState: unknown = window.history.state;
+    try {
+      mount(new Map(), true, new Set(), [
+        { ...workspace, name: "Scanning", discovery: "pending", projects: [] },
+        { ...workspace, name: "Failed", discovery: "failed", projects: [] },
+        { ...workspace, name: "Empty", projects: [] },
+        workspace,
+      ]);
+      const input = container.querySelector<HTMLInputElement>(
+        ".welcome-filter-input",
+      )!;
+      const pressEnter = () => {
+        input.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+        );
+      };
+      const groupTitles = () =>
+        Array.from(
+          container.querySelectorAll(".workspace-group h2"),
+          (title) => title.textContent,
+        );
+
+      expect(groupTitles()).toEqual([
+        "Scanning",
+        "Failed",
+        "Empty",
+        "Workspace",
+      ]);
+      await act(pressEnter);
+      expect(navigateToProject).toHaveBeenCalledExactlyOnceWith(
+        "Workspace",
+        "Project",
+      );
+      navigateToProject.mockClear();
+
+      await act(() => {
+        input.value = "proj";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+
+      expect(groupTitles()).toEqual(["Workspace"]);
+      await act(pressEnter);
+      expect(navigateToProject).toHaveBeenCalledExactlyOnceWith(
+        "Workspace",
+        "Project",
+      );
+    } finally {
+      window.history.replaceState(previousState, "");
+    }
   });
 
   it("shows a page loading status when the project has no known tasks", () => {

@@ -110,6 +110,7 @@ vi.mock("./connection", () => ({
     disconnect() {}
     undoTask = liveManager.undoTask;
     setTaskTitle() {}
+    requestTaskTypes() {}
   },
 }));
 
@@ -466,6 +467,80 @@ function expectPlaceholderFrame(
     connection === "disconnected" || connection === "connecting" ? 0 : 1,
   );
 }
+
+describe("project route discovery", () => {
+  const roots = ownedRoots();
+  const project = {
+    name: "project",
+    path: "/work/project",
+    exists: true,
+    virtual: false,
+  };
+
+  async function mountProjectRoute() {
+    const previousState: unknown = history.state;
+    const previousUrl = location.href;
+    onTestFinished(() => {
+      history.replaceState(previousState, "", previousUrl);
+    });
+    history.replaceState(null, "", "/workspace/project");
+    state.realNavigation = true;
+    liveManager.enabled = true;
+    const root = roots.create();
+    await act(() => {
+      render(h(App, {}), root);
+    });
+    return root;
+  }
+
+  async function publishWorkspace(
+    discovery: "pending" | "ready",
+    projects: (typeof project)[] = [],
+  ) {
+    await actStep(() => {
+      liveManager.receive!({
+        type: "workspaces_list",
+        workspaces: [
+          {
+            name: "workspace",
+            discovery,
+            projects,
+            default_agent: "",
+            default_task_type: "",
+          },
+        ],
+      });
+    });
+    await actPoll({
+      description: `the ${discovery} workspace snapshot`,
+      ready: () => liveManager.manager?.workspaces[0]?.discovery === discovery,
+    });
+  }
+
+  it("enables the composer when discovery finds the requested project", async () => {
+    const root = await mountProjectRoute();
+    const composer = () => root.querySelector<HTMLTextAreaElement>("textarea");
+    await publishWorkspace("pending");
+
+    expect(root.textContent).toContain("Scanning projects…");
+    expect(root.textContent).not.toContain("Project not found");
+    expect(composer()?.disabled).toBe(true);
+
+    await publishWorkspace("ready", [project]);
+
+    expect(composer()?.disabled).toBe(false);
+    expect(root.textContent).not.toContain("Scanning projects…");
+  });
+
+  it("shows a not-found message when discovery finishes without the requested project", async () => {
+    const root = await mountProjectRoute();
+    await publishWorkspace("ready");
+
+    expect(root.textContent).toContain(
+      "Project not found in workspace workspace",
+    );
+  });
+});
 
 describe("custom CSS", () => {
   const roots = ownedRoots();

@@ -92,11 +92,11 @@ test(
 );
 
 // ---------------------------------------------------------------------------
-// Test 4: discovery failure for non-existent workspace root is handled
+// Test 4: a missing workspace root is shown as empty
 // ---------------------------------------------------------------------------
 
 test(
-  "discovery failure for non-existent workspace root is handled gracefully",
+  "a non-existent workspace root is shown as empty",
   async ({ page }, testInfo) => {
 
     const { workDir, workerHome } = createWorkDir("fail");
@@ -114,7 +114,7 @@ test(
     );
 
     try {
-      // The backend must start successfully — discovery failure must not crash it.
+      // The backend must start even when a configured root is missing.
       await withBackendProcess(
         backendOptions(workDir, workerHome),
         async () => {
@@ -132,11 +132,17 @@ test(
             }),
           ).toBeVisible();
 
-          // The failing workspace is NOT rendered: zero projects → no workspace
-          // group element in the DOM (WelcomePage returns null when projects=[]).
+          // Discovery succeeds with zero projects when the root is missing.
+          const missingTitle = page.locator(".workspace-group-title", {
+            hasText: "badws",
+          });
+          const missingWorkspace = page.locator(".workspace-group").filter({
+            has: missingTitle,
+          });
+          await expect(missingTitle).toBeVisible();
           await expect(
-            page.locator(".workspace-group-title", { hasText: "badws" }),
-          ).not.toBeVisible();
+            missingWorkspace.getByText("No projects found", { exact: true }),
+          ).toBeVisible();
         },
         { baseURL: BACKEND_URL },
       );
@@ -516,7 +522,7 @@ test(
     const wsRoot = "/tmp/cydo-discover-depth";
     rmSync(wsRoot, { recursive: true, force: true });
 
-    // a/b/c/d — d has .git but is at depth 3 (a=1, b=2, c=3, d=4 inside c)
+    // a/b/c/d has .git at depth 4.
     initGitRepo(`${wsRoot}/a/b/c/d`);
 
     const configPath = `${workerHome}/.config/cydo/config.yaml`;
@@ -540,10 +546,16 @@ test(
         async () => {
           await page.goto(BACKEND_URL + "/");
 
-          // d is too deep — must not appear
+          const workspace = page.locator(".workspace-group").filter({
+            has: page.getByRole("heading", { name: "deep", exact: true }),
+          });
+          const deepProject = workspace.locator(
+            ".project-card-title[title='a/b/c/d']",
+          );
           await expect(
-            page.locator(".project-card-title", { hasText: "d" }),
-          ).not.toBeVisible();
+            workspace.getByText("No projects found", { exact: true }),
+          ).toBeVisible();
+          await expect(deepProject).not.toBeVisible();
 
           // Increase depth limit to 4: d IS reachable now
           writeTestConfig(
@@ -558,9 +570,7 @@ test(
             ].join("\n") + "\n",
           );
 
-          await expect(
-            page.locator(".project-card-title", { hasText: "d" }),
-          ).toBeVisible();
+          await expect(deepProject).toBeVisible();
         },
         { baseURL: BACKEND_URL },
       );

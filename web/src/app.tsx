@@ -547,6 +547,22 @@ function AppContent() {
     <span>Loading task…</span>
   );
 
+  let unresolvedProjectMessage: string | undefined;
+  if (draftView?.kind === "unresolved") {
+    const workspace = workspaces.find((ws) => ws.name === activeWorkspace);
+    switch (workspace?.discovery) {
+      case "pending":
+        unresolvedProjectMessage = "Scanning projects…";
+        break;
+      case "failed":
+        unresolvedProjectMessage = `Project discovery failed for workspace ${workspace.name}`;
+        break;
+      case "ready":
+        unresolvedProjectMessage = `Project not found in workspace ${workspace.name}`;
+        break;
+    }
+  }
+
   const placeholderBar = (
     <SystemBanner
       connectionStatus={connectionStatus}
@@ -609,6 +625,7 @@ function AppContent() {
                       heicConversion={heicConversion}
                       getHeicConversion={getHeicConversion}
                       draftView={draftView}
+                      unresolvedProjectMessage={unresolvedProjectMessage}
                       createdByTid={draftTask?.creatorTid}
                       archived={draftTask?.archived}
                       archiving={draftTask?.archiving}

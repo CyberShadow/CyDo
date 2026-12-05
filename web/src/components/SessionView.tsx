@@ -898,6 +898,7 @@ interface DraftSessionViewProps {
   heicConversion: HeicConversionStatus;
   getHeicConversion: () => HeicConversionStatus;
   draftView: DraftView;
+  unresolvedProjectMessage?: string;
   connectionStatus: ConnectionStatus;
   tasksLoading: boolean;
   entryPoints: EntryPointInfo[];
@@ -919,6 +920,7 @@ export function DraftSessionView({
   heicConversion,
   getHeicConversion,
   draftView,
+  unresolvedProjectMessage,
   connectionStatus,
   tasksLoading,
   entryPoints,
@@ -1064,7 +1066,10 @@ export function DraftSessionView({
     <>
       <SystemBanner
         tid={draftView.remoteTid ?? undefined}
-        title={hasDraftTitle(title) ? title : "New task"}
+        title={
+          unresolvedProjectMessage ??
+          (hasDraftTitle(title) ? title : "New task")
+        }
         createdByTid={
           settings && settingsDefaults && agent ? undefined : createdByTid
         }
