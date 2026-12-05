@@ -2927,7 +2927,9 @@ version (unittest) package(cydo) void withGitMetadataLaunchFixture(scope ref con
 	auto scratch = TestDir("gm");
 	auto root = scratch.path;
 
-	auto env = ScopedEnv(["HOME": buildPath(root, "home")]);
+	auto env = ScopedEnv([
+		"HOME": buildPath(root, "home"), "XDG_CONFIG_HOME": null, "GIT_CONFIG_GLOBAL": null,
+	]);
 
 	auto workspaceRoot = buildPath(root, "workspace");
 	auto primaryRepo = buildPath(workspaceRoot, "primary");
@@ -3234,7 +3236,7 @@ unittest
 {
 	import std.range : empty;
 	import std.file : dirEntries, mkdir, SpanMode, write;
-	import std.process : environment;
+	import cydo.runtime.launch.sandbox_materialization : runtimeDir;
 
 	auto gitEnv = testGitEnvironment();
 
@@ -3258,16 +3260,19 @@ unittest
 			runner.host_.bwrapCandidates = [bwrap];
 
 			auto prefixTemps = TestDir("op");
+			auto runtime = runtimeDir(runner.host_.runtimeBase);
 			auto command = runner.runSandboxedCommand(1,
 				["/bin/sh", "-c", "printf %s \"$PWD\""], prefixTemps.path);
-			assert(!dirEntries(prefixTemps.path, SpanMode.shallow).empty,
-				"The operation launch created no temporary files");
+			auto createdOverlay = !dirEntries(runtime, "cydo-gitconfig-*", SpanMode.shallow).empty;
 
 			auto result = waitForSandboxedCommand(command);
+			assert(createdOverlay, "The operation launch created no Git config overlay");
 			assert(result.status == 0, result.stderr);
 			assert(cast(string) result.stdout == fixture.linkedCheckout);
 			assert(dirEntries(prefixTemps.path, SpanMode.shallow).empty,
 				"The operation launch left temporary files");
+			assert(dirEntries(runtime, "cydo-gitconfig-*", SpanMode.shallow).empty,
+				"The operation launch left a Git config overlay");
 			assert(td.launch.nativeHistoryProfile.root.length == 0);
 		},
 		(int) => new SandboxedCommandTestAgent(), true);

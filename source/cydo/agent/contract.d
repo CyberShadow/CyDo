@@ -129,7 +129,7 @@ interface Agent
 	/// Drivers cannot write declarations and must never downgrade access.
 	void configureSandbox(ref SandboxPaths paths, ref string[string] env);
 
-	/// Git identity for commits made by this agent.
+	/// Opt-in Git identity for commits made by this agent.
 	@property string gitName();
 
 	/// ditto

@@ -17,8 +17,8 @@ import ae.sys.file : realPath;
 
 import cydo.runtime.config : PathMode;
 import cydo.web.control : prepareControlDirectory;
-import cydo.runtime.launch.sandbox_materialization : createGitConfigTempFile, createGroupTempFile,
-	createPasswdTempFile, cleanup, emptyFilePath;
+import cydo.runtime.launch.sandbox_materialization : createGitConfigOverlay, createGroupTempFile,
+	createPasswdTempFile, cleanup, emptyFilePath, globalGitConfigSources;
 import cydo.runtime.launch.environment : effectiveChildEnvValue,
 	isolatedChildHomeBaseline, resolveNativeHistoryProfile;
 import cydo.runtime.launch.sandbox_paths : PathAccess, PlannedSandboxMount, PlannedSandboxSymlink,
@@ -168,6 +168,7 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 
 	// A read-only parent mount still permits connecting to Unix sockets.
 	auto controlDir = prepareControlDirectory(sandbox.runtimeBase);
+	string gitOverlay;
 	if (sandbox.isolate_filesystem)
 	{
 		// Restricted mode: selective bind mounts
@@ -235,7 +236,9 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 		if (exists("/sys/fs/cgroup"))
 			builtinMounts["/sys/fs/cgroup"] = PathMode.rw;
 
-		auto plan = planMounts(sandbox.paths, builtinMounts, builtinSymlinks, controlDir, sharedTmpBind);
+		auto gitSources = globalGitConfigSources(sandbox);
+		auto plan = planMounts(sandbox.paths, builtinMounts, builtinSymlinks,
+			controlDir, sharedTmpBind, null, gitSources);
 
 		// An empty_dir is populated with child mounts before being made
 		// read-only. An empty_file remains a leaf.
@@ -281,14 +284,10 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 			args ~= ["--ro-bind", groupTmp, "/etc/group"];
 		}
 
-		// Git config injection
-		auto gitTmp = createGitConfigTempFile(sandbox.gitName, sandbox.gitEmail, prefixTempDir);
-		if (gitTmp.length > 0)
-		{
-			sandbox.tempFiles ~= gitTmp;
-			auto home = environment.get("HOME", "");
-			args ~= ["--ro-bind", gitTmp, buildPath(home, ".config/git/config")];
-		}
+		gitOverlay = createGitConfigOverlay(sandbox.runtimeBase, plan.visibleDefaultReadPaths,
+			sandbox.gitName, sandbox.gitEmail);
+		sandbox.tempFiles ~= gitOverlay;
+		args ~= ["--ro-bind", gitOverlay, gitOverlay];
 
 		foreach_reverse (entry; plan.mounts)
 			if (entry.mode == PathMode.empty_dir)
@@ -317,6 +316,9 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 
 	foreach (k, v; sandbox.env)
 		args ~= ["--setenv", k, v];
+
+	if (gitOverlay.length > 0)
+		args ~= ["--setenv", "GIT_CONFIG_GLOBAL", gitOverlay];
 
 	// Working directory
 	if (workDir.length > 0)
@@ -534,6 +536,11 @@ version (unittest) private size_t rendererSequenceCount(const string[] args,
 	return count;
 }
 
+version (unittest) private ScopedEnv rendererTestGitEnv(string home = null)
+{
+	return ScopedEnv(["HOME": home, "XDG_CONFIG_HOME": null, "GIT_CONFIG_GLOBAL": null]);
+}
+
 unittest
 {
 	import std.file : exists, rmdirRecurse;
@@ -544,6 +551,7 @@ unittest
 	sandbox.isolate_environment = false;
 	sandbox.env["CYDO_TEST_TOKEN"] = "value";
 	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
 	auto profileRoot = buildPath(scratch.path, "profile");
 	auto rule = rendererTestNativeHistoryRule();
 	auto profile = rendererTestNativeHistoryProfile(sandbox, rule, profileRoot);
@@ -566,6 +574,7 @@ unittest
 	import cydo.runtime.config : AgentDriver;
 
 	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
 	auto root = scratch.path;
 	auto fakeBwrap = buildPath(root, "bwrap");
 	auto home = buildPath(root, "home");
@@ -642,6 +651,7 @@ unittest
 	import cydo.runtime.config : AgentDriver;
 
 	auto sandboxRuntime = TestDir("rt");
+	auto gitEnv = rendererTestGitEnv();
 	ResolvedSandbox sandbox;
 	sandbox.isolate_filesystem = true;
 	sandbox.runtimeBase = RuntimeDirBase(sandboxRuntime.path, "cydo");
@@ -679,7 +689,7 @@ unittest
 	mkdirRecurse(home);
 	mkdirRecurse(readOnlyWorktree);
 	write(fakeBwrap, "");
-	auto env = ScopedEnv(["HOME": home]);
+	auto gitEnv = rendererTestGitEnv(home);
 
 	auto sandboxRuntime = TestDir("rt");
 	ResolvedSandbox sandbox;
@@ -711,15 +721,18 @@ unittest
 		assert(false, "profile writability rejection created prefix temp file: " ~ entry.name);
 }
 
-unittest
+unittest // Clean up prefix and overlay files when writing the overlay fails.
 {
 	import ae.sys.inotify : INotify;
-	import core.stdc.errno : EISDIR;
+	import core.stdc.errno : EFBIG;
+	import core.sys.posix.signal : SIG_IGN, SIGXFSZ, sigaction, sigaction_t, sigemptyset;
+	import core.sys.posix.sys.resource : RLIMIT_FSIZE, getrlimit, rlimit, setrlimit;
 	import cydo.foundation.platform.inotify : KernelINotify;
-	import std.exception : collectException;
-	import std.file : FileException, SpanMode, dirEntries, exists, mkdirRecurse, rmdirRecurse, write;
+	import std.array : replicate;
+	import std.exception : ErrnoException, collectException, errnoEnforce;
+	import cydo.runtime.launch.sandbox_materialization : runtimeDir;
+	import std.file : SpanMode, dirEntries, exists, mkdirRecurse, write;
 	import std.path : buildPath;
-	import std.process : environment;
 	import cydo.runtime.config : AgentDriver;
 
 	auto scratch = TestDir("sr");
@@ -733,16 +746,12 @@ unittest
 	auto profileRoot = buildPath(root, "profile");
 	auto retainedTemp = buildPath(root, "retained-temp");
 	mkdirRecurse(prefixTempDir);
-	auto gitConfig = buildPath(hostHome, ".config", "git", "config");
-	mkdirRecurse(gitConfig);
 	mkdirRecurse(childHome);
 	write(fakeBwrap, "");
 	write(retainedTemp, "retained");
 
-	auto env = ScopedEnv([
-		"HOME": hostHome,
-		"USER": "cydo-u5",
-	]);
+	auto gitEnv = rendererTestGitEnv(hostHome);
+	auto env = ScopedEnv(["USER": "cydo-u5"]);
 
 	auto sandboxRuntime = TestDir("rt");
 	ResolvedSandbox sandbox;
@@ -750,26 +759,55 @@ unittest
 	sandbox.bwrapCandidates = [fakeBwrap];
 	sandbox.isolate_filesystem = true;
 	sandbox.runtimeBase = RuntimeDirBase(sandboxRuntime.path, "cydo");
-	sandbox.gitName = "prefix cleanup";
 	sandbox.env["HOME"] = childHome;
 	sandbox.env["CODEX_HOME"] = profileRoot;
 	sandbox.tempFiles = [retainedTemp];
+	sandbox.gitName = replicate("a", 8192);
 	auto rule = NativeHistoryRule(AgentDriver.codex, "CODEX_HOME", ".codex", null);
 	auto profile = resolveNativeHistoryProfile(sandbox, rule);
-	auto error = () {
-		auto watch = new KernelINotify((int, in char[], INotify.Mask) {}, () {});
-		scope (exit) watch.close();
-		watch.add(prefixTempDir, INotify.Mask.create);
-		auto failure = collectException!FileException(
+	// Prepare the control directory before watching for the overlay.
+	prepareControlDirectory(sandbox.runtimeBase);
+	auto runtime = runtimeDir(sandbox.runtimeBase);
+
+	auto prefixWatch = new KernelINotify((int, in char[], INotify.Mask) {}, () {});
+	scope (exit) prefixWatch.close();
+	prefixWatch.add(prefixTempDir, INotify.Mask.create);
+	auto overlayWatch = new KernelINotify((int, in char[], INotify.Mask) {}, () {});
+	scope (exit) overlayWatch.close();
+	overlayWatch.add(runtime, INotify.Mask.create);
+
+	ErrnoException error;
+	{
+		sigaction_t ignoreSignal, previousSignal;
+		ignoreSignal.sa_handler = SIG_IGN;
+		sigemptyset(&ignoreSignal.sa_mask);
+		errnoEnforce(sigaction(SIGXFSZ, &ignoreSignal, &previousSignal) == 0, "Ignore SIGXFSZ");
+		scope (exit)
+			errnoEnforce(sigaction(SIGXFSZ, &previousSignal, null) == 0, "Restore SIGXFSZ");
+
+		rlimit previousLimit;
+		errnoEnforce(getrlimit(RLIMIT_FSIZE, &previousLimit) == 0, "Read file size limit");
+		auto limit = previousLimit;
+		limit.rlim_cur = 4096;
+		errnoEnforce(setrlimit(RLIMIT_FSIZE, &limit) == 0, "Limit file size for overlay write");
+		scope (exit)
+			errnoEnforce(setrlimit(RLIMIT_FSIZE, &previousLimit) == 0, "Restore file size limit");
+
+		error = collectException!ErrnoException(
 			prepareProcessLaunch(sandbox, rule, profile, "", "", prefixTempDir));
-		assert(watch.pendingBytes() > 0, "failed prefix materialization never allocated a temp file");
-		return failure;
-	}();
-	assert(error !is null, "Expected reading the Git config directory to fail");
-	assert(error.errno == EISDIR && error.msg.startsWith(gitConfig ~ ":"), error.msg);
+	}
+
+	assert(error !is null, "Expected writing the Git config overlay to fail");
+	assert(error.errno == EFBIG && error.msg.canFind(buildPath(runtime, "cydo-gitconfig-")),
+		error.msg);
+	assert(prefixWatch.pendingBytes() > 0, "Prefix materialization never created a passwd file");
+	assert(overlayWatch.pendingBytes() > 0, "Prefix materialization never created a Git config overlay");
 	assert(exists(retainedTemp));
 	foreach (entry; dirEntries(prefixTempDir, SpanMode.shallow))
 		assert(false, "failed prefix materialization leaked temp file: " ~ entry.name);
+	foreach (entry; dirEntries(runtime, SpanMode.shallow))
+		assert(entry.name == buildPath(runtime, "control"),
+			"failed prefix materialization leaked runtime file: " ~ entry.name);
 }
 
 unittest
@@ -779,6 +817,7 @@ unittest
 	import cydo.runtime.config : AgentDriver;
 
 	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
 	auto root = scratch.path;
 	auto firstHome = buildPath(root, "first-home");
 	mkdirRecurse(firstHome);
@@ -815,6 +854,7 @@ unittest
 	import std.path : buildPath;
 
 	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
 	auto root = scratch.path;
 
 	auto fakeBwrap = buildPath(root, "bwrap");
@@ -929,6 +969,7 @@ unittest
 	// worktree, git dirs); they must still be mounted at their physical paths
 	// with the traversed symlinks recreated, so planning happens at render time.
 	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
 	auto root = realPath(scratch.path);
 
 	// findBwrap only produces argv[0]; satisfy it in environments without a
@@ -985,6 +1026,7 @@ unittest
 	import std.process : execute;
 
 	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
 	auto binDir = scratch.path;
 	auto binPath = buildPath(binDir, "cydo-test-exec");
 	scope(exit)
@@ -1036,6 +1078,7 @@ private void checkTaskTmpdirRoundTrip(bool isolated, string[] command, string[] 
 		taskTmpHostPath;
 
 	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
 	auto root = scratch.path;
 	auto sharedTmp = buildPath(root, "shared");
 	auto hostTmp = taskTmpHostPath(sharedTmp, 7);
@@ -1118,6 +1161,7 @@ unittest
 	import std.path : buildPath;
 
 	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
 	auto root = scratch.path;
 
 	auto fakeBwrap = buildPath(root, "bwrap");
@@ -1199,6 +1243,7 @@ unittest
 	assert(exists("/nix/store"), "renderer /nix mount test requires /nix/store");
 
 	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
 	auto root = scratch.path;
 
 	auto fakeBwrap = buildPath(root, "bwrap");
@@ -1287,6 +1332,7 @@ unittest
 	import std.uuid : randomUUID;
 
 	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
 	auto root = scratch.path;
 
 	auto bin = buildPath(root, "bin");
@@ -1334,6 +1380,7 @@ unittest
 	}
 
 	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
 	auto root = scratch.path;
 
 	auto fakeBwrap = buildPath(root, "bwrap");
@@ -1393,6 +1440,7 @@ version (linux) unittest // Env and direct launches execute the rendered sandbox
 {
 	import std.process : execute;
 
+	auto gitEnv = rendererTestGitEnv();
 	ResolvedSandbox sandbox;
 	auto direct = buildCommandPrefix(sandbox, "");
 	assert(direct == [cydoBinaryPath, "sandbox-init", "--"]);
@@ -1415,6 +1463,7 @@ version (linux) unittest // Scope wrapping preserves the sandbox command and sur
 	import std.uuid : randomUUID;
 
 	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
 	auto bin = scratch.path;
 	auto env = ScopedEnv(["PATH": bin]);
 	auto systemdRun = buildPath(bin, "systemd-run");
@@ -1478,6 +1527,218 @@ version (linux) unittest // Scope wrapping preserves the sandbox command and sur
 	assert(error.msg.canFind("systemd-run") && error.msg.canFind("memory limits"), error.msg);
 }
 
+unittest // Replace an explicit global config only after rendering all sandbox environment values.
+{
+	import cydo.runtime.launch.sandbox_materialization : runtimeDir;
+	import std.file : write;
+
+	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
+	auto fakeBwrap = buildPath(scratch.path, "bwrap");
+	auto custom = buildPath(scratch.path, "gitconfig");
+	write(fakeBwrap, "");
+	write(custom, "");
+
+	ResolvedSandbox sandbox;
+	sandbox.bwrapCandidates = [fakeBwrap];
+	sandbox.accountDir = scratch.sub("etc");
+	sandbox.runtimeBase = RuntimeDirBase(scratch.path, "cydo");
+	sandbox.isolate_filesystem = true;
+	sandbox.env = ["GIT_CONFIG_GLOBAL": custom, "CYDO_TEST_GIT_CONFIG": "value"];
+	scope (exit) cleanup(sandbox);
+	auto args = buildSandboxPrefix(sandbox, "", "");
+	assert(sandbox.tempFiles.length == 1);
+	auto overlay = sandbox.tempFiles[0];
+	assert(dirName(overlay) == runtimeDir(sandbox.runtimeBase));
+	assert(exists(overlay));
+	assert(args.canFind(["--ro-bind", overlay, overlay]));
+	assert(args.canFind(["--ro-bind", custom, custom]));
+	assert(args[0 .. $ - 4].canFind(["--setenv", "GIT_CONFIG_GLOBAL", custom]));
+	assert(args[0 .. $ - 4].canFind(["--setenv", "CYDO_TEST_GIT_CONFIG", "value"]));
+	assert(args[$ - 4 .. $] == ["--setenv", "GIT_CONFIG_GLOBAL", overlay, "--"]);
+
+	cleanup(sandbox);
+	assert(!exists(overlay));
+
+	ResolvedSandbox unrestricted;
+	unrestricted.bwrapCandidates = sandbox.bwrapCandidates;
+	unrestricted.runtimeBase = sandbox.runtimeBase;
+	unrestricted.isolate_processes = true;
+	auto unrestrictedArgs = buildSandboxPrefix(unrestricted, "", "");
+	assert(unrestrictedArgs.canFind(["--dev-bind", "/", "/"]));
+	assert(!unrestrictedArgs.canFind(["--setenv", "GIT_CONFIG_GLOBAL"]));
+	assert(!unrestrictedArgs.canFind("--ro-bind"));
+	assert(unrestricted.tempFiles.length == 0);
+}
+
+unittest // Mount present default global configs at their original paths and skip missing files.
+{
+	import std.file : write;
+	import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
+
+	final class WarningLogger : Logger
+	{
+		string[] messages;
+
+		this()
+		{
+			super(LogLevel.warning);
+		}
+
+		override protected void writeLogMsg(ref LogEntry entry) @safe
+		{
+			messages ~= entry.msg;
+		}
+	}
+
+	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
+	auto fakeBwrap = buildPath(scratch.path, "bwrap");
+	auto home = scratch.sub("home");
+	auto homeConfig = buildPath(home, ".gitconfig");
+	auto xdgConfig = buildPath(home, ".config", "git", "config");
+	write(fakeBwrap, "");
+	write(homeConfig, "");
+
+	auto logger = new WarningLogger;
+	auto previousLogger = stdThreadLocalLog;
+	stdThreadLocalLog = logger;
+	scope (exit) stdThreadLocalLog = previousLogger;
+
+	foreach (present; [false, true])
+	{
+		if (present)
+		{
+			mkdirRecurse(dirName(xdgConfig));
+			write(xdgConfig, "");
+		}
+		ResolvedSandbox sandbox;
+		sandbox.bwrapCandidates = [fakeBwrap];
+		sandbox.accountDir = scratch.sub(present ? "etc-present" : "etc-missing");
+		sandbox.runtimeBase = RuntimeDirBase(scratch.path, "cydo");
+		sandbox.isolate_filesystem = true;
+		sandbox.isolate_environment = true;
+		sandbox.env["HOME"] = home;
+		scope (exit) cleanup(sandbox);
+		auto args = buildSandboxPrefix(sandbox, "", "");
+		assert(args.canFind(["--ro-bind", homeConfig, homeConfig]));
+		if (present)
+			assert(args.canFind(["--ro-bind", xdgConfig, xdgConfig]));
+		else
+			assert(!args.canFind(xdgConfig));
+	}
+	foreach (message; logger.messages)
+		assert(!message.canFind("skipping non-existent path") || !message.canFind(xdgConfig),
+			message);
+}
+
+unittest // Real Git resolves symlinked global configs and reads the overlay through a symlinked runtime base.
+{
+	import cydo.foundation.testing : externalTestsEnabled, requiredPin;
+	import std.file : symlink, write;
+	import std.process : execute;
+
+	if (!externalTestsEnabled("real bwrap Git config overlay"))
+		return;
+	findBwrap();
+	auto shell = resolveTestExecutable("bash");
+	auto git = requiredPin("CYDO_TEST_GIT_BIN");
+	auto scratch = TestDir("sr");
+	auto gitEnv = rendererTestGitEnv();
+	auto home = scratch.sub("home");
+	auto gitDir = buildPath(home, ".config", "git");
+	mkdirRecurse(gitDir);
+	auto identity = buildPath(home, "identity.inc");
+	auto editor = buildPath(gitDir, "editor.inc");
+	// Keep each relative include beside its symlink so using the target path would lose it.
+	auto homeConfigTarget = buildPath(scratch.sub("home-config-target"), "config");
+	auto xdgConfigTarget = buildPath(scratch.sub("xdg-config-target"), "config");
+	symlink(homeConfigTarget, buildPath(home, ".gitconfig"));
+	symlink(xdgConfigTarget, buildPath(gitDir, "config"));
+	write(homeConfigTarget,
+		"\xEF\xBB\xBF[include]\n\tpath = identity.inc\n# caf\xE9\n"
+		~ "[commit]\n\tgpgsign = true\n[user]\n\tsigningkey = HOSTKEY\n");
+	write(identity, "[user]\n\tname = Included User\n\temail = included@example.invalid\n");
+	write(xdgConfigTarget, "\xEF\xBB\xBF[include]\n\tpath = editor.inc\n");
+	write(editor, "[core]\n\teditor = included-editor\n");
+	auto emptyXdg = scratch.sub("empty-xdg");
+	auto runtimeAncestor = scratch.sub("runtime-ancestor");
+	auto runtime = buildPath(runtimeAncestor, "runtime");
+	auto physicalRuntime = scratch.sub("physical-runtime");
+	symlink(physicalRuntime, runtime);
+	auto etc = scratch.sub("etc");
+	auto origin = SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
+		home, "Git config overlay test");
+
+	foreach (scenario; ["included", "explicit", "custom-xdg"])
+	{
+		ResolvedSandbox sandbox;
+		sandbox.isolate_filesystem = true;
+		sandbox.isolate_environment = true;
+		sandbox.runtimeBase = RuntimeDirBase(runtime, "cydo");
+		sandbox.accountDir = etc;
+		sandbox.env = ["HOME": home, "GIT_CONFIG_NOSYSTEM": "1"];
+		sandbox.paths.set(runtimeAncestor, PathMode.ro, origin);
+		string author = "Included User <included@example.invalid>";
+		string expectedEditor = "included-editor";
+		if (scenario == "custom-xdg")
+		{
+			sandbox.paths.set(home, PathMode.ro, origin);
+			// Keep the default config readable through the link so reading it would set core.editor.
+			sandbox.paths.set(xdgConfigTarget, PathMode.ro, origin);
+			sandbox.paths.set(emptyXdg, PathMode.ro, origin);
+			sandbox.env["XDG_CONFIG_HOME"] = emptyXdg;
+			expectedEditor = "";
+		}
+		else
+		{
+			// Git opens these transitive includes itself, through user-declared mounts.
+			sandbox.paths.set(identity, PathMode.ro, origin);
+			sandbox.paths.set(editor, PathMode.ro, origin);
+		}
+		if (scenario == "explicit")
+		{
+			sandbox.gitName = `Override # name; "quoted" \ value`;
+			sandbox.gitEmail = "override@example.invalid";
+			author = sandbox.gitName ~ " <" ~ sandbox.gitEmail ~ ">";
+		}
+
+		registerTestExecutable(sandbox, cydoBinaryPath, origin);
+		registerTestExecutable(sandbox, shell, origin);
+		registerTestExecutable(sandbox, git, origin);
+		scope (exit) cleanup(sandbox);
+		auto args = buildCommandPrefix(sandbox, "/tmp");
+		assert(sandbox.tempFiles.length == 1);
+		auto overlay = sandbox.tempFiles[0];
+		assert(dirName(overlay) == buildPath(realPath(physicalRuntime), "cydo"), overlay);
+		assert(args.canFind(["--ro-bind", overlay, overlay]));
+		assert(args.canFind(["--setenv", "GIT_CONFIG_GLOBAL", overlay]));
+		auto result = execute(args ~ [shell, "-exc", `
+			git=$1
+			[[ $GIT_CONFIG_GLOBAL == "$4" ]]
+			author=$("$git" var GIT_AUTHOR_IDENT)
+			[[ $author == "$2 "* ]]
+			signing=$("$git" config --get commit.gpgsign)
+			[[ $signing == false ]]
+			key=$("$git" config --get user.signingkey)
+			[[ -z $key ]]
+			if [[ -n $3 ]]; then
+				editor=$("$git" config --get core.editor)
+				[[ $editor == "$3" ]]
+			else
+				status=0
+				"$git" config --get core.editor || status=$?
+				[[ $status == 1 ]]
+			fi
+			"$git" init --quiet /tmp/repo
+			"$git" -C /tmp/repo config --local user.name "Repo Local"
+			author=$("$git" -C /tmp/repo var GIT_AUTHOR_IDENT)
+			[[ $author == "Repo Local <"* ]]
+		`, "git-config-probe", git, author, expectedEditor, overlay]);
+		assert(result.status == 0, scenario ~ ": " ~ result.output);
+	}
+}
+
 unittest // An empty_dir can contain child binds while its own filesystem is read-only.
 {
 	import cydo.foundation.testing : externalTestsEnabled;
@@ -1495,7 +1756,7 @@ unittest // An empty_dir can contain child binds while its own filesystem is rea
 		tools ~= resolveTestExecutable(name);
 	auto scratch = TestDir("sr");
 	auto root = scratch.path;
-	auto env = ScopedEnv(["HOME": root]);
+	auto gitEnv = rendererTestGitEnv(root);
 	auto child = buildPath(root, "child");
 	write(child, "child contents");
 	auto link = buildPath(root, "linked");
@@ -1517,10 +1778,10 @@ unittest // An empty_dir can contain child binds while its own filesystem is rea
 	auto args = buildCommandPrefix(sandbox, "");
 	scope (exit) cleanup(sandbox);
 	auto result = execute(args ~ [shell, "-ec",
-		`test "$("$2" -A "$1" | "$3")" = "$(printf '.config\nchild\nlinked')" &&
+		`test "$("$2" -A "$1" | "$3")" = "$(printf 'child\nlinked')" &&
 		test "$("$4" "$1/linked")" = child &&
 		test "$("$5" "$1/linked")" = "child contents" &&
-		"$6" -q 'name = Empty directory test' "$1/.config/git/config" &&
+		"$6" -q 'name = "Empty directory test"' "$GIT_CONFIG_GLOBAL" &&
 		"$7" -e 'const assert = require("node:assert/strict");
 			const fs = require("node:fs");
 			assert.throws(() => fs.writeFileSync(process.argv[1], ""), { code: "EROFS" });' "$1/new"`,
@@ -1530,6 +1791,7 @@ unittest // An empty_dir can contain child binds while its own filesystem is rea
 }
 
 unittest // Bubblewrap hides the control socket even when its parent is mounted.
+// With a shared /tmp, the Git overlay is the only entry at the physical runtime path.
 {
 	import cydo.foundation.testing : externalTestsEnabled;
 	import std.stdio : writeln;
@@ -1552,6 +1814,7 @@ unittest // Bubblewrap hides the control socket even when its parent is mounted.
 
 	// The 47-byte /cu-XXXXXX/tmp/-XXXXXX/r/c/control/control.sock suffix leaves 60 bytes for the caller parent.
 	auto scratch = TestDir("");
+	auto gitEnv = rendererTestGitEnv();
 	auto root = scratch.path;
 	auto runtimeTarget = scratch.sub("r");
 	auto runtimeLink = buildPath(root, "l");
@@ -1659,7 +1922,12 @@ if (masked === "true") {
     assert.throws(() => fs.statSync(control), { code: "ENOENT" });
 }
 if (physicalRuntime) {
-    assert.throws(() => fs.statSync(physicalRuntime), { code: "ENOENT" });
+    const overlay = process.env.GIT_CONFIG_GLOBAL;
+    assert.equal(path.dirname(overlay), physicalRuntime);
+    assert.deepEqual(fs.readdirSync(physicalRuntime), [path.basename(overlay)]);
+    for (const entry of ["control", "mcp.sock", "visible"]) {
+        assert.throws(() => fs.statSync(path.join(physicalRuntime, entry)), { code: "ENOENT" });
+    }
     assert.equal(fs.readFileSync(path.join(control, "../visible"), "utf8"), "runtime contents");
 }
 net.createConnection(mcp).on("connect", function () {
@@ -1752,4 +2020,135 @@ net.createConnection(path.join(control, "control.sock"))
 		assert(result.status == 0, bindRoot ~ ": " ~ result.output);
 	}
 	writeln("Real bwrap helper jail socket launch passed");
+}
+
+unittest // Re-rendering Git config binds uses the current environment and leaves paths intact.
+{
+	import std.file : readText, remove, write;
+	import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
+
+	final class WarningLogger : Logger
+	{
+		string[] messages;
+
+		this()
+		{
+			super(LogLevel.warning);
+		}
+
+		override protected void writeLogMsg(ref LogEntry entry) @safe
+		{
+			messages ~= entry.msg;
+		}
+	}
+
+	auto scratch = TestDir("git-rerender");
+	auto gitEnv = rendererTestGitEnv();
+	auto root = realPath(scratch.path);
+	auto first = buildPath(root, "first");
+	auto second = buildPath(root, "second");
+	auto fakeBwrap = buildPath(root, "bwrap");
+	write(first, "");
+	write(second, "");
+	write(fakeBwrap, "");
+	auto logger = new WarningLogger;
+	auto previousLogger = stdThreadLocalLog;
+	stdThreadLocalLog = logger;
+	scope (exit) stdThreadLocalLog = previousLogger;
+
+	ResolvedSandbox sandbox;
+	sandbox.bwrapCandidates = [fakeBwrap];
+	sandbox.accountDir = scratch.sub("etc");
+	sandbox.runtimeBase = RuntimeDirBase(root, "cydo");
+	sandbox.isolate_filesystem = true;
+	sandbox.isolate_environment = true;
+	sandbox.env["GIT_CONFIG_GLOBAL"] = first;
+	sandbox.paths.set(first, PathMode.empty_file,
+		SandboxPathOrigin(SandboxPathOriginKind.globalConfig, "test", first));
+	auto before = sandbox.paths.snapshot;
+	scope (exit) cleanup(sandbox);
+
+	auto assertFirstMasked = (string[] args) {
+		assert(args.canFind(["--ro-bind", emptyFilePath(sandbox.runtimeBase), first]));
+		assert(!args.canFind(["--ro-bind", first, first]));
+		assert(sandbox.paths.snapshot == before);
+	};
+	auto args = buildSandboxPrefix(sandbox, "", "");
+	assertFirstMasked(args);
+	assert(!readText(sandbox.tempFiles[$ - 1]).canFind(first));
+
+	sandbox.env["GIT_CONFIG_GLOBAL"] = second;
+	args = buildSandboxPrefix(sandbox, "", "");
+	assertFirstMasked(args);
+	assert(args.canFind(["--ro-bind", second, second]));
+	assert(readText(sandbox.tempFiles[$ - 1]).canFind(second));
+
+	remove(second);
+	args = buildSandboxPrefix(sandbox, "", "");
+	assertFirstMasked(args);
+	assert(!args.canFind(["--ro-bind", second, second]));
+	assert(!readText(sandbox.tempFiles[$ - 1]).canFind(second));
+	foreach (message; logger.messages)
+		assert(!message.canFind("skipping non-existent path"), message);
+}
+
+unittest // Real Git respects writable targets, unreadable sources and masks.
+{
+	import core.sys.posix.unistd : getuid;
+	import cydo.foundation.testing : externalTestsEnabled, requiredPin;
+	import std.file : setAttributes, symlink, write;
+	import std.process : execute;
+
+	if (!externalTestsEnabled("real bwrap optional Git config binds"))
+		return;
+	findBwrap();
+	auto git = requiredPin("CYDO_TEST_GIT_BIN");
+	auto gitEnv = rendererTestGitEnv();
+	foreach (scenario; ["writable", "unreadable", "empty-file", "empty-dir", "tmpfs"])
+	{
+		if (scenario == "unreadable")
+			assert(getuid() != 0, "Unreadable Git fixture requires a non-root test runner");
+
+		auto scratch = TestDir("git-optional-bind");
+		auto home = scratch.sub("home");
+		auto xdg = scratch.sub("xdg/git");
+		auto homeConfig = buildPath(home, ".gitconfig");
+		auto target = buildPath(scratch.sub("dotfiles"), "config");
+		write(buildPath(xdg, "config"),
+			"[user]\nname = XDG User\nemail = xdg@example.invalid\n");
+		write(target, "[user]\nname = Home User\nemail = home@example.invalid\n");
+		symlink(target, homeConfig);
+
+		auto origin = SandboxPathOrigin(SandboxPathOriginKind.globalConfig, "test", scenario);
+		ResolvedSandbox sandbox;
+		sandbox.isolate_filesystem = true;
+		sandbox.isolate_environment = true;
+		sandbox.runtimeBase = RuntimeDirBase(scratch.path, "cydo");
+		sandbox.accountDir = scratch.sub("etc");
+		sandbox.env = ["HOME": home, "XDG_CONFIG_HOME": dirName(xdg), "GIT_CONFIG_NOSYSTEM": "1"];
+		string author = "XDG User <xdg@example.invalid>";
+		if (scenario == "writable")
+		{
+			sandbox.paths.set(target, PathMode.rw, origin);
+			author = "Home User <home@example.invalid>";
+		}
+		else if (scenario == "unreadable")
+			setAttributes(target, 0);
+		else
+			sandbox.paths.set(homeConfig, [
+				"empty-file": PathMode.empty_file,
+				"empty-dir": PathMode.empty_dir,
+				"tmpfs": PathMode.tmpfs,
+			][scenario], origin);
+
+		registerTestExecutable(sandbox, cydoBinaryPath, origin);
+		registerTestExecutable(sandbox, git, origin);
+		scope (exit) cleanup(sandbox);
+		auto args = buildCommandPrefix(sandbox, "/tmp");
+		if (scenario == "writable")
+			assert(args.canFind(["--bind", target, target]));
+		auto result = execute(args ~ [git, "var", "GIT_AUTHOR_IDENT"]);
+		assert(result.status == 0 && result.output.startsWith(author ~ " "),
+			scenario ~ ": " ~ result.output);
+	}
 }

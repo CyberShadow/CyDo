@@ -247,6 +247,7 @@ workspaces: {}
 #       env:
 #         EDITOR: vim
 #       git:
+#         agent_identity: false
 #         name: Example Workspace
 #         email: workspace@example.invalid
 #     permissions:
@@ -373,9 +374,23 @@ workspaces: {}
 
 ## git
 ## Purpose: Overrides the Git identity under filesystem isolation.
-## Type: Mapping with required name and email strings.
-## Default: Inherits each field, starting with the driver’s identity.
-## Notes: Each nonempty field overrides the same field in earlier layers.
+## Type: Mapping with optional name, email, and agent_identity fields.
+## Default: Uses the identity from the sandboxed Git's global config sources.
+## Notes: Each nonempty identity field overrides the same field in earlier layers.
+## CyDo includes the global files Git would normally read, typically
+## ~/.config/git/config (or $XDG_CONFIG_HOME/git/config) and ~/.gitconfig.
+## CyDo makes readable files visible where sandbox.paths does not cover them.
+## A mask hides the file or subtree. With ~: tmpfs, add ~/.gitconfig: ro
+## to expose that file explicitly. Unreadable sources are skipped.
+## Under filesystem isolation, GIT_CONFIG_GLOBAL points to a read-only
+## config that disables commit signing. This requires Git 2.32 or newer.
+## Writes with git config --global fail. To read host settings with
+## git config --global --get, add --includes. Unscoped reads include them
+## automatically. The overlay uses one of Git's 10 include levels.
+## Files included by the host configs must be visible in the sandbox.
+## HOME, XDG_CONFIG_HOME and GIT_CONFIG_GLOBAL reject .. components and //.
+## With shared /tmp, if a Git config symlink under /tmp changes its target
+## on the host, the next launch fails with a bubblewrap symlink error.
 # sandbox:
 #   git:
 #     name: Example User
@@ -388,7 +403,7 @@ workspaces: {}
 ## name
 ## Purpose: Sets the Git identity name.
 ## Type: String.
-## Default: Required in a git block. Use "" to inherit this field.
+## Default: Inherits this field when omitted or set to "".
 # sandbox:
 #   git:
 #     name: Example User
@@ -397,11 +412,21 @@ workspaces: {}
 ## email
 ## Purpose: Sets the Git identity email.
 ## Type: String.
-## Default: Required in a git block. Use "" to inherit this field.
+## Default: Inherits this field when omitted or set to "".
 # sandbox:
 #   git:
 #     name: Example User
 #     email: example@example.invalid
+
+## agent_identity
+## Purpose: Uses the Git identity supplied by the agent driver.
+## Type: Boolean.
+## Default: false.
+## Notes: The last explicit value wins in global, agent, then workspace order.
+## Explicit name and email fields still override the selected identity.
+# sandbox:
+#   git:
+#     agent_identity: true
 
 ## ---------------------------------------------------------------------------
 ## How to choose a sandbox path mode
@@ -521,6 +546,7 @@ workspaces: {}
 #   env:
 #     PATH: "{{ env.PATH }}"
 #   git:
+#     agent_identity: false
 #     name: Example User
 #     email: example@example.invalid
 # total_agent_memory: {max: 24G, high: 20G, swap_max: 0}
@@ -791,6 +817,7 @@ workspaces: {}
 #       env:
 #         EDITOR: vim
 #       git:
+#         agent_identity: false
 #         name: Example Agent
 #         email: agent@example.invalid
 #     model_aliases:

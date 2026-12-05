@@ -175,14 +175,17 @@ private:
 /// destination. A hidden host directory is masked where a bind would expose
 /// it. An optional prior bind represents a mount already emitted by the
 /// renderer, before any mounts in the plan. Renderer-specific validation
-/// runs on the resolved mounts before the planner applies masks.
+/// runs on the resolved mounts before the planner applies masks. The plan
+/// lists the regular readable files exposed by default reads. It adds a
+/// read-only bind only when no existing mount covers the file.
 public SandboxMountPlan planMounts(
 	const ref SandboxPaths paths,
 	const PathMode[string] builtinMounts,
 	const PlannedSandboxSymlink[] builtinSymlinks,
 	string hiddenHostDirectory = null,
 	PlannedSandboxMount priorBind = PlannedSandboxMount.init,
-	void function(const ref PlannedSandboxMount) validateMount = null)
+	void function(const ref PlannedSandboxMount) validateMount = null,
+	const string[] defaultReadPaths = null)
 {
 	string[string] symlinkTargets;
 	void recordSymlink(PlannedSandboxSymlink symlink)
@@ -247,19 +250,9 @@ public SandboxMountPlan planMounts(
 		foreach (ref mount; plan.mounts)
 			validateMount(mount);
 
-	if (hiddenHostDirectory.length)
+	auto hidden = hiddenHostDirectory.length ? realPath(hiddenHostDirectory) : null;
+	if (hidden.length)
 	{
-		auto hidden = realPath(hiddenHostDirectory);
-		const(PlannedSandboxMount)* coveringMount(string path)
-		{
-			const(PlannedSandboxMount)* covering;
-			foreach (ref mount; plan.mounts)
-				if ((path == mount.destination || isStrictlyInside(path, mount.destination))
-					&& (covering is null || mount.destination.length > covering.destination.length))
-					covering = &mount;
-			return covering;
-		}
-
 		void rejectNestedHostBind(string source)
 		{
 			enforce(!isStrictlyInside(source, hidden),
@@ -280,12 +273,12 @@ public SandboxMountPlan planMounts(
 				auto aliasPath = buildNormalizedPath(priorBind.destination,
 					relativePath(hidden, priorBind.source));
 				// The renderer emits the prior bind before regular mounts.
-				if (coveringMount(aliasPath) is null)
+				if (deepestCoveringMount(plan.mounts, aliasPath) is null)
 					priorMask = aliasPath;
 			}
 		}
 
-		auto covering = coveringMount(hidden);
+		auto covering = deepestCoveringMount(plan.mounts, hidden);
 		auto maskOrigin = SandboxPathOrigin(SandboxPathOriginKind.builtinDefault,
 			"renderer", hiddenHostDirectory);
 		if (covering !is null && isHostContent(covering.mode))
@@ -301,6 +294,38 @@ public SandboxMountPlan planMounts(
 			plan.mounts ~= PlannedSandboxMount("", priorMask, PathMode.empty_dir, [maskOrigin]);
 	}
 
+	defaultPaths: foreach (path; defaultReadPaths)
+	{
+		if (!isReadableRegularFile(path))
+			continue;
+		PlannedSandboxSymlink[] traversed;
+		auto destination = resolvePhysicalPath(path, (link) { traversed ~= link; });
+		foreach (link; traversed)
+		{
+			if (hidden.length && (link.location == hidden || isStrictlyInside(link.location, hidden)))
+				continue defaultPaths;
+			auto covering = deepestCoveringMount(plan.mounts, link.location);
+			if (covering !is null && !isHostContent(covering.mode))
+				continue defaultPaths;
+		}
+
+		if (hidden.length && (destination == hidden || isStrictlyInside(destination, hidden)))
+			continue;
+		auto covering = deepestCoveringMount(plan.mounts, destination);
+		if (covering !is null && !isHostContent(covering.mode))
+			continue;
+		if (covering is null)
+		{
+			plan.mounts ~= PlannedSandboxMount(destination, destination, PathMode.ro,
+				[SandboxPathOrigin(SandboxPathOriginKind.builtinDefault, "renderer", path)]);
+			if (validateMount !is null)
+				validateMount(plan.mounts[$ - 1]);
+		}
+		foreach (link; traversed)
+			recordSymlink(link);
+		plan.visibleDefaultReadPaths ~= path;
+	}
+
 	foreach (ref mount; plan.mounts)
 		sortAndDeduplicateOrigins(mount.origins);
 	plan.mounts.sort!((left, right) => left.destination.length != right.destination.length
@@ -312,6 +337,38 @@ public SandboxMountPlan planMounts(
 			plan.symlinks ~= PlannedSandboxSymlink(location, target);
 	plan.symlinks.sort!((left, right) => left.location < right.location);
 	return plan;
+}
+
+bool isReadableRegularFile(string path)
+{
+	import core.stdc.errno : EACCES, ENOENT, ENOTDIR, errno;
+	import core.sys.posix.sys.stat : S_ISREG, stat, stat_t;
+	import core.sys.posix.unistd : R_OK, access;
+	import std.exception : errnoEnforce;
+	import std.string : toStringz;
+
+	auto name = path.toStringz;
+	stat_t info;
+	if (stat(name, &info) == 0)
+	{
+		if (!S_ISREG(info.st_mode))
+			return false;
+		if (access(name, R_OK) == 0)
+			return true;
+	}
+	errnoEnforce(errno == ENOENT || errno == ENOTDIR || errno == EACCES,
+		"Cannot access default sandbox read path " ~ path);
+	return false;
+}
+
+const(PlannedSandboxMount)* deepestCoveringMount(const PlannedSandboxMount[] mounts, string path)
+{
+	const(PlannedSandboxMount)* covering;
+	foreach (ref mount; mounts)
+		if ((path == mount.destination || isStrictlyInside(path, mount.destination))
+			&& (covering is null || mount.destination.length > covering.destination.length))
+			covering = &mount;
+	return covering;
 }
 
 /// Resolve `logical` the way the host kernel does, reporting each symlink
@@ -466,8 +523,12 @@ void resolveGitIdentity(ref ResolvedSandbox result, string agentGitName, string 
 	GitIdentityConfig globalGit, GitIdentityConfig agentTypeGit,
 	GitIdentityConfig workspaceGit)
 {
-	result.gitName = agentGitName;
-	result.gitEmail = agentGitEmail;
+	bool agentIdentity;
+	overrideBool(agentIdentity, globalGit.agent_identity);
+	overrideBool(agentIdentity, agentTypeGit.agent_identity);
+	overrideBool(agentIdentity, workspaceGit.agent_identity);
+	result.gitName = agentIdentity ? agentGitName : null;
+	result.gitEmail = agentIdentity ? agentGitEmail : null;
 	if (globalGit.name.length > 0)
 		result.gitName = globalGit.name;
 	if (globalGit.email.length > 0)
@@ -800,6 +861,65 @@ unittest
 	assert(resolved.env["AGENT_ADDED"] == "present");
 	assert(resolved.gitName == "Agent Type Name");
 	assert(resolved.gitEmail == "workspace@example.com");
+}
+
+unittest // The default leaves Git's name and email unset.
+{
+	ResolvedSandbox resolved;
+	resolveGitIdentity(resolved, "Driver Name", "driver@example.com",
+		GitIdentityConfig.init, GitIdentityConfig.init, GitIdentityConfig.init);
+	assert(resolved.gitName.length == 0);
+	assert(resolved.gitEmail.length == 0);
+}
+
+unittest // A knob-only Git config can opt in or out at each layer.
+{
+	import cydo.runtime.config.yaml : loadConfigYaml, parseConfigNode;
+
+	enum path = "config.yaml";
+	auto optIn = parseConfigNode!SandboxConfig(
+		loadConfigYaml("git:\n  agent_identity: true\n", path), path).git;
+	auto optOut = parseConfigNode!SandboxConfig(
+		loadConfigYaml("git:\n  agent_identity: false\n", path), path).git;
+	auto unset = GitIdentityConfig.init;
+
+	void check(GitIdentityConfig global, GitIdentityConfig agent, GitIdentityConfig workspace,
+		string expectedName, string expectedEmail)
+	{
+		ResolvedSandbox resolved;
+		resolveGitIdentity(resolved, "Driver Name", "driver@example.com", global, agent, workspace);
+		assert(resolved.gitName == expectedName);
+		assert(resolved.gitEmail == expectedEmail);
+	}
+
+	check(optIn, unset, unset, "Driver Name", "driver@example.com");
+	check(optIn, optOut, unset, "", "");
+	check(optIn, optOut, optIn, "Driver Name", "driver@example.com");
+	check(unset, optIn, optOut, "", "");
+}
+
+unittest // An explicit field overrides either base without changing the other field.
+{
+	foreach (useDriverIdentity; [false, true])
+	{
+		GitIdentityConfig global;
+		global.agent_identity = SetInfo!bool(useDriverIdentity);
+
+		GitIdentityConfig workspace;
+		workspace.name = "Configured Name";
+		ResolvedSandbox resolved;
+		resolveGitIdentity(resolved, "Driver Name", "driver@example.com",
+			global, GitIdentityConfig.init, workspace);
+		assert(resolved.gitName == "Configured Name");
+		assert(resolved.gitEmail == (useDriverIdentity ? "driver@example.com" : ""));
+
+		workspace = GitIdentityConfig.init;
+		workspace.email = "configured@example.com";
+		resolveGitIdentity(resolved, "Driver Name", "driver@example.com",
+			global, GitIdentityConfig.init, workspace);
+		assert(resolved.gitName == (useDriverIdentity ? "Driver Name" : ""));
+		assert(resolved.gitEmail == "configured@example.com");
+	}
 }
 
 unittest
@@ -1473,4 +1593,188 @@ unittest
 	assert(parentFirstPlan[3].destination == cider);
 	assert(parentFirstPlan[3].source == cider);
 	assert(parentFirstPlan[3].mode == PathMode.always_rw);
+}
+
+unittest // Optional Git binds preserve physical host mounts and masks.
+{
+	import std.file : symlink, write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("optional-read");
+	auto logicalParent = realPath(scratch.sub("home"));
+	auto physicalParent = realPath(scratch.sub("dotfiles"));
+	auto logical = buildPath(logicalParent, ".gitconfig");
+	auto aliasPath = buildPath(logicalParent, "alias");
+	auto physical = buildPath(physicalParent, "config");
+	write(physical, "");
+	symlink(physical, logical);
+	symlink(physical, aliasPath);
+	auto link = PlannedSandboxSymlink(logical, physical);
+	auto origin = planTestOrigin(SandboxPathOriginKind.globalConfig, "test", physical);
+	SandboxPaths paths;
+	auto plan = (string[] defaults) => planMounts(paths, null, null, null,
+		PlannedSandboxMount.init, null, defaults);
+
+	foreach (mode; [PathMode.rw, PathMode.ro, PathMode.always_rw])
+	{
+		paths = SandboxPaths.init;
+		paths.set(physical, mode, origin);
+		auto before = paths.snapshot;
+		auto result = plan([logical]);
+		assertPlannedMountsEqual(result.mounts, plan(null).mounts);
+		assert(result.mounts.length == 1 && result.mounts[0].mode == mode);
+		assert(result.symlinks == [link]);
+		assert(result.visibleDefaultReadPaths == [logical]);
+		assertPlanViewsEqual(before, paths.snapshot);
+	}
+
+	paths = SandboxPaths.init;
+	paths.set(physicalParent, PathMode.rw, origin);
+	auto result = plan([logical]);
+	assertPlannedMountsEqual(result.mounts, plan(null).mounts);
+	assert(result.mounts.length == 1 && result.mounts[0].destination == physicalParent);
+	assert(result.symlinks == [link]);
+	assert(result.visibleDefaultReadPaths == [logical]);
+
+	paths = SandboxPaths.init;
+	paths.set(logicalParent, PathMode.rw, origin);
+	result = plan([logical]);
+	assert(result.mounts.length == 2);
+	assert(result.mounts[planMountIndex(result.mounts, physical)].mode == PathMode.ro);
+	assert(result.symlinks.length == 0);
+	assert(result.visibleDefaultReadPaths == [logical]);
+
+	foreach (mask; [
+		PlannedSandboxMount("", physical, PathMode.empty_file),
+		PlannedSandboxMount("", logical, PathMode.empty_file),
+		PlannedSandboxMount("", physicalParent, PathMode.tmpfs),
+		PlannedSandboxMount("", physicalParent, PathMode.empty_dir),
+		PlannedSandboxMount("", logicalParent, PathMode.tmpfs),
+	])
+	{
+		paths = SandboxPaths.init;
+		paths.set(mask.destination, mask.mode, origin);
+		result = plan([logical]);
+		auto withoutDefaults = plan(null);
+		assertPlannedMountsEqual(result.mounts, withoutDefaults.mounts);
+		assert(result.symlinks == withoutDefaults.symlinks);
+		assert(result.visibleDefaultReadPaths.length == 0);
+	}
+
+	paths = SandboxPaths.init;
+	result = plan([aliasPath, buildPath(logicalParent, "missing"), logical]);
+	assert(result.mounts.length == 1);
+	auto mount = result.mounts[0];
+	assert(mount.source == physical && mount.destination == physical && mount.mode == PathMode.ro);
+	assert(mount.origins == [planTestOrigin(SandboxPathOriginKind.builtinDefault, "renderer", aliasPath)]);
+	assert(result.symlinks == [link, PlannedSandboxSymlink(aliasPath, physical)]);
+	assert(result.visibleDefaultReadPaths == [aliasPath, logical]);
+}
+
+unittest // Optional reads require readable regular files and propagate symlink loops.
+{
+	import core.stdc.errno : ELOOP;
+	import core.sys.posix.unistd : getuid;
+	import std.exception : collectException, ErrnoException;
+	import std.file : setAttributes, symlink, write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("optional-read-access");
+	auto root = realPath(scratch.path);
+	auto file = buildPath(root, "file");
+	auto directory = realPath(scratch.sub("directory"));
+	auto directoryLink = buildPath(root, "directory-link");
+	auto unreadable = buildPath(root, "unreadable");
+	auto loop = buildPath(root, "loop");
+	write(file, "");
+	write(unreadable, "");
+	symlink(directory, directoryLink);
+	symlink("loop", loop);
+	assert(getuid() != 0, "Unreadable default read fixture requires a non-root test runner");
+	setAttributes(unreadable, 0);
+
+	SandboxPaths paths;
+	auto plan = (string[] defaults) => planMounts(paths, null, null, null,
+		PlannedSandboxMount.init, null, defaults);
+	auto result = plan([directory, directoryLink, buildPath(root, "missing"),
+		buildPath(file, "child"), unreadable, file]);
+	assert(result.visibleDefaultReadPaths == [file]);
+	assert(result.mounts.length == 1);
+	assert(result.mounts[0].source == file && result.mounts[0].destination == file
+		&& result.mounts[0].mode == PathMode.ro);
+	assert(result.symlinks.length == 0);
+
+	auto error = collectException!ErrnoException(plan([loop]));
+	assert(error !is null && error.errno == ELOOP, loop);
+}
+
+unittest // Optional reads cannot expose the control directory through a file or symlink.
+{
+	import std.exception : collectException;
+	import std.file : symlink, write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("optional-read-control");
+	auto root = realPath(scratch.path);
+	auto control = realPath(scratch.sub("control"));
+	auto privateFile = buildPath(control, "private");
+	auto insideLink = buildPath(control, "link");
+	auto publicFile = buildPath(root, "public");
+	write(privateFile, "");
+	write(publicFile, "");
+	symlink(publicFile, insideLink);
+
+	SandboxPaths paths;
+	auto defaults = [privateFile, insideLink];
+	auto unmounted = planMounts(paths, null, null, control, PlannedSandboxMount.init,
+		null, defaults);
+	assert(unmounted.visibleDefaultReadPaths.length == 0);
+	assert(unmounted.mounts.length == 0);
+	assert(unmounted.symlinks.length == 0);
+
+	auto origin = planTestOrigin(SandboxPathOriginKind.globalConfig, "test", root);
+	paths.set(root, PathMode.ro, origin);
+	auto result = planMounts(paths, null, null, control, PlannedSandboxMount.init,
+		null, defaults);
+	assert(result.visibleDefaultReadPaths.length == 0);
+	assert(result.symlinks.length == 0);
+	assert(result.mounts.length == 2);
+	auto mask = result.mounts[planMountIndex(result.mounts, control)];
+	assert(mask.source == "" && mask.mode == PathMode.empty_dir);
+
+	foreach (required; [false, true])
+	{
+		SandboxPaths invalid;
+		if (required)
+			invalid.require(privateFile, PathAccess.ro,
+				planTestOrigin(SandboxPathOriginKind.launchRequirement, "test", privateFile));
+		else
+			invalid.set(privateFile, PathMode.ro, origin);
+		auto error = collectException(planMounts(invalid, null, null, control));
+		assert(error !is null
+			&& error.msg == "Cannot bind a path inside the CyDo control directory: " ~ privateFile);
+	}
+}
+
+unittest // A shared temporary directory's projected control mask also blocks optional reads.
+{
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("optional-read-shared-tmp");
+	auto sharedTmp = realPath(scratch.sub("shared"));
+	auto control = realPath(scratch.sub("shared/control"));
+	// Use a private destination to model the renderer's prior bind on /tmp.
+	auto sandboxTmp = realPath(scratch.sub("tmp"));
+	auto projectedControl = realPath(scratch.sub("tmp/control"));
+	auto projectedConfig = buildPath(projectedControl, "config");
+	write(projectedConfig, "");
+
+	SandboxPaths paths;
+	auto priorBind = PlannedSandboxMount(sharedTmp, sandboxTmp, PathMode.rw);
+	auto result = planMounts(paths, null, null, control, priorBind, null, [projectedConfig]);
+	assert(result.visibleDefaultReadPaths.length == 0);
+	assert(result.mounts.length == 1);
+	auto mask = result.mounts[0];
+	assert(mask.destination == projectedControl && mask.source == "" && mask.mode == PathMode.empty_dir);
 }

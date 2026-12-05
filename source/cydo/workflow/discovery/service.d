@@ -1148,7 +1148,10 @@ unittest // Managed history in an inherited profile must not be offered again.
 	auto runtime = TestDir("rt");
 	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 
-	auto profileEnv = ScopedEnv(["CLAUDE_CONFIG_DIR": profileRoot]);
+	auto profileEnv = ScopedEnv([
+		"CLAUDE_CONFIG_DIR": profileRoot, "HOME": null,
+		"XDG_CONFIG_HOME": null, "GIT_CONFIG_GLOBAL": null,
+	]);
 
 	CydoConfig config;
 	config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));

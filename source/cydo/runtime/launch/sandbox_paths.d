@@ -84,6 +84,8 @@ struct SandboxMountPlan
 {
 	PlannedSandboxMount[] mounts;
 	PlannedSandboxSymlink[] symlinks;
+	/// Logical spellings of regular readable files exposed by default reads.
+	string[] visibleDefaultReadPaths;
 }
 
 /// Owns the normalized logical sandbox path namespace.

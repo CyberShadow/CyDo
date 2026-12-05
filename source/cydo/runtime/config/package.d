@@ -19,8 +19,9 @@ enum PathMode { ro, rw, always_rw, tmpfs, empty_dir, empty_file }
 
 struct GitIdentityConfig
 {
-	string name;
-	string email;
+	@Optional string name;
+	@Optional string email;
+	@Optional SetInfo!bool agent_identity;
 }
 
 /// Whether a task is offered the host command tool, and whether each call

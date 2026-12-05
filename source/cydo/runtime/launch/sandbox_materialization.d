@@ -2,16 +2,16 @@ module cydo.runtime.launch.sandbox_materialization;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
-import std.algorithm : canFind;
+import std.exception : enforce;
 import std.file : SpanMode, dirEntries, exists, isDir, isFile, readText,
 	remove, rmdirRecurse, tempDir, write;
 import std.logger : warningf;
-import std.path : buildPath, dirName;
+import std.path : buildPath, dirName, isAbsolute;
 import std.process : environment;
-import std.random : uniform;
 
 import core.sys.posix.unistd : getgid, getuid;
 
+import cydo.runtime.launch.environment : effectiveChildEnvValue;
 import cydo.runtime.launch.types : ResolvedSandbox, RuntimeDirBase;
 
 /// Remove temp files created during sandbox setup.
@@ -276,28 +276,76 @@ string createGroupTempFile(string accountDir, lazy string tempPath = tempDir())
 	return writeTempFile(tempPath, "cydo-group-", result);
 }
 
-/// Create a temp file with the host git config + identity overrides.
-string createGitConfigTempFile(string gitName, string gitEmail, lazy string tempPath = tempDir())
+/// Select the global config files Git would read in the child environment.
+string[] globalGitConfigSources(const ref ResolvedSandbox sandbox)
 {
-	if (gitName.length == 0 && gitEmail.length == 0)
-		return "";
+	auto global = effectiveChildEnvValue(sandbox, "GIT_CONFIG_GLOBAL");
+	if (global.present)
+	{
+		validateGitConfigSource("GIT_CONFIG_GLOBAL", global.value);
+		return [global.value];
+	}
 
-	auto home = environment.get("HOME", "");
-	auto gitConfigPath = buildPath(home, ".config/git/config");
+	auto home = effectiveChildEnvValue(sandbox, "HOME");
+	if (home.present)
+		validateGitConfigSource("HOME", home.value);
 
+	auto xdg = effectiveChildEnvValue(sandbox, "XDG_CONFIG_HOME");
+	string[] sources;
+	if (xdg.value.length > 0)
+	{
+		validateGitConfigSource("XDG_CONFIG_HOME", xdg.value);
+		sources ~= buildPath(xdg.value, "git", "config");
+	}
+	else if (home.present)
+		sources ~= buildPath(home.value, ".config", "git", "config");
+	if (home.present)
+		sources ~= buildPath(home.value, ".gitconfig");
+	return sources;
+}
+
+private void validateGitConfigSource(string variable, string value)
+{
+	import std.algorithm : canFind, splitter;
+
+	enforce(isAbsolute(value), "Effective " ~ variable ~ " must be an absolute path");
+	enforce(!value.canFind("//") && !value.splitter('/').canFind(".."),
+		"Effective " ~ variable ~ " path '" ~ value ~ "' must not contain '..' components or '//'");
+}
+
+pure string gitConfigOverlayContent(const string[] includes, string name, string email)
+{
 	string content;
-	if (exists(gitConfigPath))
-		content = readText(gitConfigPath);
+	if (includes.length > 0)
+	{
+		content = "[include]\n";
+		foreach (path; includes)
+			content ~= "\tpath = " ~ gitConfigQuote(path) ~ "\n";
+	}
 
-	content ~= "\n[user]\n";
-	if (gitName.length > 0)
-		content ~= "\tname = " ~ gitName ~ "\n";
-	if (gitEmail.length > 0)
-		content ~= "\temail = " ~ gitEmail ~ "\n";
-	content ~= "\tsigningkey =\n";
-	content ~= "[commit]\n\tgpgsign = false\n";
+	content ~= "[user]\n";
+	if (name.length > 0)
+		content ~= "\tname = " ~ gitConfigQuote(name) ~ "\n";
+	if (email.length > 0)
+		content ~= "\temail = " ~ gitConfigQuote(email) ~ "\n";
+	return content ~ "\tsigningkey =\n[commit]\n\tgpgsign = false\n";
+}
 
-	return writeTempFile(tempPath, "cydo-gitconfig-", content);
+string createGitConfigOverlay(RuntimeDirBase runtimeBase, const string[] includes,
+	string name, string email)
+{
+	import ae.sys.file : realPath;
+
+	auto physicalRuntime = realPath(runtimeDir(runtimeBase));
+	return writeTempFile(physicalRuntime, "cydo-gitconfig-",
+		gitConfigOverlayContent(includes, name, email));
+}
+
+private pure string gitConfigQuote(string value)
+{
+	import std.array : replace;
+
+	return "\"" ~ value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") ~ "\"";
 }
 
 private:
@@ -305,18 +353,26 @@ private:
 /// Write content to a temp file and return its path.
 string writeTempFile(string dir, string prefix, string content)
 {
-	import std.conv : to;
+	import core.sys.posix.stdlib : mkstemp;
+	import core.sys.posix.unistd : close, writeFd = write;
+	import std.exception : errnoEnforce;
 
-	// Generate a unique temp file path
-	string path;
-	foreach (_; 0 .. 100)
+	auto templateName = (buildPath(dir, prefix ~ "XXXXXX") ~ '\0').dup;
+	auto fd = mkstemp(templateName.ptr);
+	errnoEnforce(fd >= 0, "Create sandbox temporary file in " ~ dir);
+
+	auto path = templateName[0 .. $ - 1].idup;
+	scope (failure) remove(path);
 	{
-		path = buildPath(dir, prefix ~ to!string(uniform(0, int.max)));
-		if (!exists(path))
-			break;
+		scope (failure) close(fd);
+		while (content.length > 0)
+		{
+			auto written = writeFd(fd, content.ptr, content.length);
+			errnoEnforce(written > 0, "Write sandbox temporary file " ~ path);
+			content = content[written .. $];
+		}
 	}
-
-	write(path, content);
+	errnoEnforce(close(fd) == 0, "Close sandbox temporary file " ~ path);
 	return path;
 }
 
@@ -396,28 +452,121 @@ unittest
 	assert((getAttributes(target) & octal!7777) == octal!755);
 }
 
-unittest
+unittest // Select Git config sources from the effective child environment.
 {
-	import std.file : exists, mkdirRecurse, readText, remove, rmdirRecurse, write;
+	auto env = ScopedEnv(["HOME": "/h", "XDG_CONFIG_HOME": null, "GIT_CONFIG_GLOBAL": null]);
+	ResolvedSandbox sandbox;
+	enum defaults = ["/h/.config/git/config", "/h/.gitconfig"];
+	assert(globalGitConfigSources(sandbox) == defaults);
+
+	{
+		auto xdg = ScopedEnv(["XDG_CONFIG_HOME": "/x"]);
+		assert(globalGitConfigSources(sandbox) == ["/x/git/config", "/h/.gitconfig"]);
+		sandbox.isolate_environment = true;
+		assert(globalGitConfigSources(sandbox) == defaults);
+		sandbox.env["XDG_CONFIG_HOME"] = "/s";
+		assert(globalGitConfigSources(sandbox) == ["/s/git/config", "/h/.gitconfig"]);
+		sandbox.env["XDG_CONFIG_HOME"] = "";
+		assert(globalGitConfigSources(sandbox) == defaults);
+		sandbox.env["GIT_CONFIG_GLOBAL"] = "/g";
+		assert(globalGitConfigSources(sandbox) == ["/g"]);
+	}
+
+	sandbox.env.remove("GIT_CONFIG_GLOBAL");
+	sandbox.isolate_environment = false;
+	auto global = ScopedEnv(["GIT_CONFIG_GLOBAL": "/inherited"]);
+	assert(globalGitConfigSources(sandbox) == ["/inherited"]);
+}
+
+unittest // Reject source paths that cannot retain their meaning in an include.
+{
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+
+	ResolvedSandbox sandbox;
+	sandbox.isolate_environment = true;
+	sandbox.env["HOME"] = "/h";
+	foreach (path; ["relative", ""])
+	{
+		sandbox.env["GIT_CONFIG_GLOBAL"] = path;
+		auto error = collectException(globalGitConfigSources(sandbox));
+		assert(error !is null && error.msg.canFind("GIT_CONFIG_GLOBAL"));
+	}
+	sandbox.env.remove("GIT_CONFIG_GLOBAL");
+	foreach (path; ["relative", ""])
+	{
+		sandbox.env["HOME"] = path;
+		auto error = collectException(globalGitConfigSources(sandbox));
+		assert(error !is null && error.msg.canFind("HOME"));
+	}
+	sandbox.env["HOME"] = "/h";
+	sandbox.env["XDG_CONFIG_HOME"] = "relative";
+	auto error = collectException(globalGitConfigSources(sandbox));
+	assert(error !is null && error.msg.canFind("XDG_CONFIG_HOME"));
+}
+
+unittest // Identify the effective variable and value when rejecting noncanonical paths.
+{
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+
+	foreach (variable; ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"])
+		foreach (path; ["/config/../git", "/config//git"])
+		{
+			ResolvedSandbox sandbox;
+			sandbox.isolate_environment = true;
+			sandbox.env["HOME"] = "/home/test";
+			sandbox.env[variable] = path;
+
+			auto error = collectException(globalGitConfigSources(sandbox));
+			assert(error !is null, "Accepted " ~ variable ~ "=" ~ path);
+			assert(error.msg.canFind(variable) && error.msg.canFind(path), error.msg);
+		}
+}
+
+unittest // Preserve include order and quote paths and configured identities.
+{
+	auto content = gitConfigOverlayContent(["/first", "/a b\"c\nd"],
+		`a "b" \c #d ;e`, "test@example.invalid");
+	assert(content == "[include]\n\tpath = \"/first\"\n"
+		~ "\tpath = " ~ `"/a b\"c\nd"` ~ "\n"
+		~ "[user]\n\tname = " ~ `"a \"b\" \\c #d ;e"` ~ "\n"
+		~ "\temail = \"test@example.invalid\"\n\tsigningkey =\n[commit]\n\tgpgsign = false\n");
+}
+
+unittest // Generate only the identity fields supplied by the caller.
+{
+	enum signing = "\tsigningkey =\n[commit]\n\tgpgsign = false\n";
+	assert(gitConfigOverlayContent(null, "", "") == "[user]\n" ~ signing);
+	assert(gitConfigOverlayContent(null, "Name", "") == "[user]\n\tname = \"Name\"\n" ~ signing);
+	assert(gitConfigOverlayContent(null, "", "mail@example.invalid")
+		== "[user]\n\temail = \"mail@example.invalid\"\n" ~ signing);
+}
+
+unittest // Overlay generation does not inspect the host config's type, mode, or bytes.
+{
+	import std.file : mkdir, rmdir, setAttributes;
 
 	auto scratch = TestDir("sm");
-	auto home = scratch.path;
-	auto gitDir = buildPath(home, ".config", "git");
+	auto home = scratch.sub("home");
+	auto hostConfig = buildPath(home, ".gitconfig");
+	auto env = ScopedEnv(["HOME": home, "XDG_CONFIG_HOME": null, "GIT_CONFIG_GLOBAL": null]);
+	ResolvedSandbox sandbox;
+	auto runtime = RuntimeDirBase(scratch.path, "cydo");
+	auto render = () {
+		auto path = createGitConfigOverlay(runtime, globalGitConfigSources(sandbox), "", "");
+		scope (exit) remove(path);
+		return readText(path);
+	};
 
-	mkdirRecurse(gitDir);
-	write(buildPath(gitDir, "config"), "[core]\n\teditor = vim\n");
-
-	auto env = ScopedEnv(["HOME": home]);
-
-	auto path = createGitConfigTempFile("CyDo Test", "test@example.com");
-	scope(exit)
-		if (path.length > 0 && exists(path))
-			remove(path);
-
-	auto content = readText(path);
-	assert(content.canFind("[core]\n\teditor = vim\n"));
-	assert(content.canFind("\tname = CyDo Test\n"));
-	assert(content.canFind("\temail = test@example.com\n"));
-	assert(content.canFind("\tsigningkey =\n"));
-	assert(content.canFind("[commit]\n\tgpgsign = false\n"));
+	auto baseline = render();
+	mkdir(hostConfig);
+	assert(render() == baseline);
+	rmdir(hostConfig);
+	write(hostConfig, "[user]\n\tname = Host\n");
+	setAttributes(hostConfig, 0);
+	assert(render() == baseline);
+	remove(hostConfig);
+	write(hostConfig, "\xEF\xBB\xBF# caf\xE9\n");
+	assert(render() == baseline);
 }

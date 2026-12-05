@@ -613,6 +613,7 @@ unittest
 	import cydo.runtime.launch.sandbox : cleanup, prepareProcessLaunch;
 
 	auto scratch = TestDir("nh");
+	auto gitEnv = ScopedEnv(["HOME": null, "XDG_CONFIG_HOME": null, "GIT_CONFIG_GLOBAL": null]);
 	auto root = buildPath(scratch.path, "cydo-replay-native-history-launch");
 	auto runtime = TestDir("rt");
 	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
@@ -732,7 +733,7 @@ unittest
 		"HOME", "PATH", "NIX_PATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME",
 		"OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY", "COPILOT_GITHUB_TOKEN",
 		"GH_TOKEN", "GITHUB_TOKEN", "COPILOT_MODEL", "HTTPS_PROXY",
-		"NODE_TLS_REJECT_UNAUTHORIZED",
+		"NODE_TLS_REJECT_UNAUTHORIZED", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL",
 	];
 	string[string] overrides;
 	foreach (key; environmentKeys)

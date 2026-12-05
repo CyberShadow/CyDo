@@ -301,7 +301,10 @@ unittest // Export locates history in the profile inherited by a task's environm
 	auto projects = buildPath(profile, "projects", "project");
 	mkdirRecurse(projects);
 
-	auto profileEnv = ScopedEnv(["CLAUDE_CONFIG_DIR": profile]);
+	auto profileEnv = ScopedEnv([
+		"CLAUDE_CONFIG_DIR": profile, "HOME": null,
+		"XDG_CONFIG_HOME": null, "GIT_CONFIG_GLOBAL": null,
+	]);
 
 	CydoConfig config;
 	config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
