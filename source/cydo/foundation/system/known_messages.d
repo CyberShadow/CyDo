@@ -17,6 +17,7 @@ enum KnownSystemMessageKind
 	handoff,
 	subTaskResults,
 	restartNudge,
+	memoryKillResume,
 	postCompactionTaskModeReminder,
 	modeSwitch,
 	approveRetry,
@@ -60,6 +61,8 @@ string systemMessageSubject(KnownSystemMessageKind kind)
 		return "Sub-task results";
 	case KnownSystemMessageKind.restartNudge:
 		return "Restart nudge";
+	case KnownSystemMessageKind.memoryKillResume:
+		return "Agent killed for memory";
 	case KnownSystemMessageKind.postCompactionTaskModeReminder:
 		return "Post-compaction task mode reminder";
 	case KnownSystemMessageKind.modeSwitch:
@@ -322,6 +325,12 @@ bool tryKnownSystemMessageMatch(string subject, out KnownSystemMessageMatch matc
 		match.label = subject;
 		return true;
 	}
+	if (subject == systemMessageSubject(KnownSystemMessageKind.memoryKillResume))
+	{
+		match.kind = KnownSystemMessageKind.memoryKillResume;
+		match.label = subject;
+		return true;
+	}
 	if (subject == systemMessageSubject(KnownSystemMessageKind.postCompactionTaskModeReminder))
 	{
 		match.kind = KnownSystemMessageKind.postCompactionTaskModeReminder;
@@ -426,6 +435,7 @@ unittest
 		case KnownSystemMessageKind.worktreeBranchRequest:
 		case KnownSystemMessageKind.subTaskResults:
 		case KnownSystemMessageKind.restartNudge:
+		case KnownSystemMessageKind.memoryKillResume:
 		case KnownSystemMessageKind.postCompactionTaskModeReminder:
 		case KnownSystemMessageKind.approveRetry:
 		case KnownSystemMessageKind.backgroundWorkReminder:

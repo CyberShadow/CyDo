@@ -1,9 +1,10 @@
 import argparse
 import json
+import os
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from http.cookiejar import CookieJar
+from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 from threading import Event
 from urllib.parse import urlencode
@@ -15,7 +16,7 @@ from websockets.sync.client import connect
 HANG_TIMEOUT = 540
 
 
-def receive(ws, deadline):
+def receive(ws, deadline, *, allow_exit=False, allow_diagnostic=False):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("Timed out waiting for a matching CyDo message")
@@ -23,8 +24,8 @@ def receive(ws, deadline):
     if message.get("type") in ("error", "cydo/submission_rejected"):
         raise RuntimeError(message)
     event = message.get("event", {})
-    if event.get("type") == "process/exit" or (
-        event.get("type") == "cydo/task_diagnostic" and event["severity"] == "error"
+    if (event.get("type") == "process/exit" and not allow_exit) or (
+        not allow_diagnostic and event.get("type") == "cydo/task_diagnostic" and event["severity"] == "error"
     ):
         raise RuntimeError(message)
     return message
@@ -68,12 +69,18 @@ def observe_one_shot_cgroups(stop):
 
 def run(args):
     origin = "http://localhost:3940"
-    cookies = CookieJar()
-    login = Request(origin + "/auth/login",
-                    data=urlencode({"password": args.password}).encode(),
-                    headers={"Origin": origin})
-    with build_opener(HTTPCookieProcessor(cookies)).open(login, timeout=HANG_TIMEOUT):
-        session = next(cookie for cookie in cookies if cookie.name.startswith("cydo-session-"))
+    cookie_path = Path(os.environ["XDG_RUNTIME_DIR"]) / "cydo-vm-cookies.txt"
+    cookies = MozillaCookieJar(cookie_path)
+    if cookie_path.exists():
+        cookies.load(ignore_discard=True)
+    session = next((cookie for cookie in cookies if cookie.name.startswith("cydo-session-")), None)
+    if session is None:
+        login = Request(origin + "/auth/login",
+                        data=urlencode({"password": args.password}).encode(),
+                        headers={"Origin": origin})
+        with build_opener(HTTPCookieProcessor(cookies)).open(login, timeout=HANG_TIMEOUT):
+            session = next(cookie for cookie in cookies if cookie.name.startswith("cydo-session-"))
+        cookies.save(ignore_discard=True)
     with connect("ws://localhost:3940/ws", origin=origin, open_timeout=HANG_TIMEOUT,
                  additional_headers={"Cookie": f"{session.name}={session.value}"}) as ws:
         wait_for(ws, "tasks_list", complete=True)
@@ -94,6 +101,19 @@ def run(args):
             tid = args.tid
 
         ws.send(json.dumps({"type": "request_history", "tid": tid}))
+        if args.command == "history":
+            history = []
+            deadline = time.monotonic() + HANG_TIMEOUT
+            while True:
+                frame = receive(ws, deadline, allow_exit=True, allow_diagnostic=True)
+                if frame.get("tid") != tid:
+                    continue
+                if frame.get("type") == "task_history_end":
+                    return history
+                if frame.get("event"):
+                    history.append(frame["event"])
+                if frame.get("unconfirmedUserEvent"):
+                    history.append(frame["unconfirmedUserEvent"])
         wait_for(ws, "task_history_end", tid=tid)
         ws.send(json.dumps({
             "type": "message",
@@ -109,13 +129,19 @@ def run(args):
         completed = False
         deadline = time.monotonic() + HANG_TIMEOUT
         while not completed or (creating and len(titles) < 2):
-            message = receive(ws, deadline)
+            message = receive(ws, deadline, allow_exit=args.command == "kill-and-resume")
             if message.get("tid") != tid:
                 continue
             if message.get("type") == "title_update":
                 # The first update contains the provisional title from the prompt.
                 titles.append(message["title"])
             event = message.get("event", {})
+            if args.command == "kill-and-resume":
+                # Wait until this submission has reached the process it is meant to kill.
+                sent = message.get("unconfirmedUserEvent", event)
+                if sent.get("item_type") == "user_message" and sent.get("text") == args.text:
+                    return {"submitted": True}
+                continue
             match event.get("type"):
                 case "item/started" if event["item_type"] == "text":
                     text_items[event["item_id"]] = event.get("text", "")
@@ -149,6 +175,11 @@ create.add_argument("text")
 send = commands.add_parser("send")
 send.add_argument("tid", type=int)
 send.add_argument("text")
+kill = commands.add_parser("kill-and-resume")
+kill.add_argument("tid", type=int)
+kill.add_argument("text")
+history = commands.add_parser("history")
+history.add_argument("tid", type=int)
 args = parser.parse_args()
 if args.command == "create-and-send":
     stop = Event()

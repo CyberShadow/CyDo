@@ -16,6 +16,9 @@ import cydo.foundation.process : spawnDetached;
 import std.stdio : File;
 import std.typecons : Nullable;
 
+import cydo.runtime.launch.types : MemoryKill;
+version (linux) import cydo.runtime.launch.scope_holder : ScopeHolder;
+
 import ae.net.asockets : ConnectionAdapter, ConnectionState, DisconnectType,
     disconnectable, FileConnection, IConnection, LineBufferedAdapter,
 	onNextTick, socketManager;
@@ -35,6 +38,7 @@ struct SandboxInitLaunch
 	string[] wrapper;
 	string[] command;
 	Nullable!size_t bwrapIndex;
+	string memoryScopeSlice;
 }
 
 /// The command executable as requested, and the errno reported by sandbox-init.
@@ -430,8 +434,15 @@ class AgentProcess
 	private enum Phase { running, ending, exited }
 	private Phase phase_;
 	private TimerTask pipeDrainTimer;
+	version (linux) version (unittest) private void delegate() onLaunchSettledForTest;
 	private bool execStatusSettled = true;
 	private Nullable!ExecFailure execFailure_;
+	private Nullable!MemoryKill memoryKill_;
+	version (linux)
+	{
+		private string memoryScopeSlice;
+		private ScopeHolder scopeHolder;
+	}
 
 	void delegate(string line) onStdoutLine;
 	void delegate(string line) onStderrLine;
@@ -491,6 +502,7 @@ class AgentProcess
 				import std.exception : errnoEnforce;
 				import cydo.runtime.launch.sandbox_renderer : sandboxInitArgs;
 
+				memoryScopeSlice = launch.memoryScopeSlice;
 				advanceSetupPhase(phase, SetupPhase.execStatusPipe);
 				int[2] fds;
 				errnoEnforce(pipe2(fds, O_CLOEXEC) == 0, "Create exec status pipe");
@@ -743,6 +755,14 @@ class AgentProcess
 		asyncWait(pid, (int status) {
 			reaped = true;
 			exitStatus = status;
+			version (linux)
+			if (scopeHolder !is null)
+			{
+				memoryKill_ = scopeHolder.classifyAndRelease(status);
+				scopeHolder = null;
+				if (!memoryKill_.isNull)
+					infof("memory kill of %s pid %d: %s", label, registration.pid, memoryKill_.get);
+			}
 			if (onReaped)
 				onReaped();
 			beginEnding(ProcessEnding.reaped, "agent process exited");
@@ -771,8 +791,7 @@ class AgentProcess
 			if (received != 0)
 				execFailure_ = ExecFailure(executable, errorNumber);
 			execStatusSettled = true;
-			if (terminateRequested && launchSettled)
-				deliverTerminate();
+			settleLaunch();
 			tryFireExit();
 		};
 	}
@@ -802,8 +821,7 @@ class AgentProcess
 			bwrapReportState = BwrapReportState.settled;
 			if (report.length)
 				bwrapChild = parseBwrapChildPid(report);
-			if (terminateRequested && launchSettled)
-				deliverTerminate();
+			settleLaunch();
 		};
 	}
 
@@ -858,6 +876,12 @@ class AgentProcess
 	}
 
 	/// Available in and after the exit callback.
+	@property Nullable!MemoryKill memoryKill()
+	{
+		enforce(exited, "Memory kill is only available after process exit");
+		return memoryKill_;
+	}
+
 	@property Nullable!ExecFailure execFailure()
 	{
 		enforce(exited, "Exec failure is only available after exit");
@@ -1016,6 +1040,44 @@ class AgentProcess
 		if (bwrapReportState == BwrapReportState.pending)
 			return false;
 		return execStatusSettled;
+	}
+
+	private void settleLaunch()
+	{
+		if (!launchSettled)
+			return;
+		version (linux) attachScopeHolder();
+		if (terminateRequested)
+			deliverTerminate();
+		version (linux) version (unittest)
+			if (auto notify = onLaunchSettledForTest)
+			{
+				onLaunchSettledForTest = null;
+				notify();
+			}
+	}
+
+	version (linux)
+	private void attachScopeHolder()
+	{
+		import core.stdc.errno : ENODEV, ENOENT, ESRCH;
+		import std.exception : ErrnoException;
+
+		assert(scopeHolder is null);
+		if (memoryScopeSlice.length == 0 || reaped || !execFailure_.isNull)
+			return;
+		try
+			scopeHolder = ScopeHolder.attach(pid.processID, memoryScopeSlice, registration.label);
+		catch (ErrnoException e)
+		{
+			if (e.errno == ENOENT || e.errno == ESRCH || e.errno == ENODEV)
+				infof("scope holder attach skipped: %s", e.msg);
+			else
+				warningf("scope holder attach failed: %s", e.msg);
+		}
+		catch (Exception e)
+			warningf("scope holder attach failed for %s pid %d: %s",
+				registration.label, pid.processID, e.msg);
 	}
 
 	/// Called exactly once per requested terminate, when launchSettled first holds.
@@ -2279,4 +2341,67 @@ unittest
 	assert(parentSession > 0, "Unable to read the parent session ID");
 	assert(childSession == childPid, "The child must lead its own session");
 	assert(childSession != parentSession, "The child must leave the parent session");
+}
+
+version (linux)
+@("Agent launch continues when its memory scope cannot be verified")
+unittest
+{
+	import std.algorithm : startsWith;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
+
+	auto previousLog = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLog;
+	auto log = new DiagnosticTestLogger(LogLevel.warning);
+	stdThreadLocalLog = log;
+	withAgentProcessRegistryForTest({
+		auto launch = SandboxInitLaunch([], ["/bin/sh", "-c", "echo ready; read -r release; exit 23"]);
+		launch.memoryScopeSlice = "cydo-test.slice";
+		auto child = new AgentProcess(launch, logName: "unscoped agent");
+		auto fixture = new FixtureProcessCleanup(child);
+		auto guard = HangGuard("unscoped agent exit and registry drain", &fixture.kill);
+		scope (exit) guard.cancel();
+		string[] output;
+		int[] statuses;
+		bool drained;
+		child.onStdoutLine = (string line) {
+			output ~= line;
+			child.sendMessage("release");
+		};
+		child.onExit = (int status) {
+			statuses ~= status;
+			closeAgentProcesses().then({
+				drained = true;
+				guard.cancel();
+			}).ignoreResult();
+		};
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(output == ["ready"] && statuses == [23]);
+		assert(child.memoryKill.isNull && drained && liveAgentProcesses().length == 0);
+		assert(log.messages.length == 1
+			&& log.messages[0].startsWith("scope holder attach failed for unscoped agent pid"));
+	});
+}
+
+version (linux) version (unittest) package(cydo.agent)
+void attachMemoryScopeFixture(AgentProcess child, string root, string path,
+	void delegate() onAttached = null)
+{
+	import cydo.runtime.launch.scope_holder : attachScopeHolderFixture;
+	void attach()
+	{
+		assert(child.scopeHolder is null);
+		child.scopeHolder = attachScopeHolderFixture(root, path);
+		if (onAttached !is null)
+			onAttached();
+	}
+
+	if (child.launchSettled)
+		attach();
+	else
+	{
+		assert(onAttached !is null && child.onLaunchSettledForTest is null);
+		child.onLaunchSettledForTest = &attach;
+	}
 }

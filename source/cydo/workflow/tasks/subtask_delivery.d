@@ -71,6 +71,20 @@ public:
 
 	Promise!SubmissionOutcome sendSystemRestartNudge(int tid, AgentSession target, TurnClaim claim, bool retryToolCall)
 	{
+		auto nudgeBody = "Your session was interrupted by a harness restart. "
+				~ "Continue from where you left off. "
+				~ (retryToolCall
+					? "If you had a tool call in progress (Task, Handoff, SwitchMode, or any other tool), retry it. "
+					: "Your recorded CyDo work is still in progress or awaiting delivery. ")
+				~ "Background commands and monitors you had started are gone and will not report: "
+				~ "start again the ones you still need.";
+		return sendRecoveryMessage(tid, target, claim, KnownSystemMessageKind.restartNudge,
+			"Failed to deliver restart nudge", () => nudgeBody);
+	}
+
+	Promise!SubmissionOutcome sendRecoveryMessage(int tid, AgentSession target, TurnClaim claim,
+		KnownSystemMessageKind kind, string failureSubject, string delegate() render)
+	{
 		auto attempt = new Promise!SubmissionOutcome;
 		host_.onNextTick(() {
 			if (!host_.canWrite(tid, target) || !host_.taskAlive(tid))
@@ -79,27 +93,31 @@ public:
 				return;
 			}
 
-			auto nudgeBody = "Your session was interrupted by a harness restart. "
-				~ "Continue from where you left off. "
-				~ (retryToolCall
-					? "If you had a tool call in progress (Task, Handoff, SwitchMode, or any other tool), retry it. "
-					: "Your recorded CyDo work is still in progress or awaiting delivery. ")
-				~ "Background commands and monitors you had started are gone and will not report: "
-				~ "start again the ones you still need.";
+			void complete(SubmissionOutcome outcome)
+			{
+				if (outcome.rejection !is null && !outcome.cancelled)
+					handleRecoveryDeliveryFailure(tid, outcome.rejection, failureSubject);
+				attempt.fulfill(outcome);
+			}
+
+			string body;
+			try
+				body = render();
+			catch (Exception e)
+			{
+				complete(SubmissionOutcome(e));
+				return;
+			}
+
 			Promise!SubmissionOutcome submission;
 			try
-				submission = host_.sendKnownSystemMessage(tid, target, claim,
-					KnownSystemMessageKind.restartNudge, nudgeBody);
+				submission = host_.sendKnownSystemMessage(tid, target, claim, kind, body);
 			catch (Exception e)
 			{
 				attempt.reject(e);
 				return;
 			}
-			submission.then((SubmissionOutcome outcome) {
-				if (outcome.rejection !is null && !outcome.cancelled)
-					handleRecoveryDeliveryFailure(tid, outcome.rejection);
-				attempt.fulfill(outcome);
-			}).except(&attempt.reject).ignoreResult();
+			submission.then(&complete).except(&attempt.reject).ignoreResult();
 		});
 		return attempt;
 	}
@@ -204,7 +222,8 @@ private:
 		return result;
 	}
 
-	void handleRecoveryDeliveryFailure(int parentTid, Exception error)
+	void handleRecoveryDeliveryFailure(int parentTid, Exception error,
+		string subject = "Failed to deliver recovered sub-task results")
 	{
 		auto parent = requireTask(parentTid,
 			"Recovered delivery parent must exist when handling submission failure");
@@ -220,8 +239,7 @@ private:
 		else if (parent.status == TaskStatus.alive)
 			host_.transitionTask(parentTid, TaskStatus.alive, TaskStatus.waiting,
 				TaskNotificationChange.preserve);
-		host_.appendAndBroadcastRecoveryDeliveryDiagnostic(parentTid,
-			"Failed to deliver recovered sub-task results", error.msg);
+		host_.appendAndBroadcastRecoveryDeliveryDiagnostic(parentTid, subject, error.msg);
 	}
 
 	TaskData* requireTask(int tid, string message)

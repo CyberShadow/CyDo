@@ -66,6 +66,7 @@ def wait_scope_collected(scope):
 
 def wait_agent_gone(scope, pid):
     wait_scope_collected(scope)
+    machine.wait_until_succeeds(f"test ! -d /sys/fs/cgroup{slice_group}/{scope}", timeout=HANG_TIMEOUT)
     machine.fail(f"kill -0 {pid}")
 
 
@@ -74,7 +75,7 @@ def scope_in_instance_slice(cgroup):
     return cgroup.rsplit("/", 1)[-1]
 
 
-def session_scope():
+def session_scope(memory_high="infinity"):
     pid = int(value("pgrep -f '^([^ ]*/)?claude .*--input-format stream-json( |$)'"))
     assert value(f"readlink /proc/{pid}/exe").rsplit("/", 1)[-1] == "claude"
     cgroup = value(f"cat /proc/{pid}/cgroup")
@@ -82,7 +83,7 @@ def session_scope():
     group = cgroup.removeprefix("0::")
     expected = {
         "MemoryMax": "1073741824",
-        "MemoryHigh": "infinity",
+        "MemoryHigh": memory_high,
         "MemorySwapMax": "0",
         "OOMPolicy": "continue",
         "BindsTo": "cydo.service",
@@ -93,6 +94,78 @@ def session_scope():
     assert "cydo.service" in actual.pop("Before").split(), actual
     assert actual == expected, actual
     return pid, group, scope
+
+
+def scope_members(group):
+    return [int(pid) for pid in value(f"cat /sys/fs/cgroup{group}/cgroup.procs").split()]
+
+
+def executable(pid):
+    return value(f"readlink /proc/{pid}/exe").rsplit("/", 1)[-1]
+
+
+def subcommand(pid):
+    return value(f"cat /proc/{pid}/cmdline | tr '\\0' ' '").split()[1:2]
+
+
+def scope_holder(group):
+    holders = [pid for pid in scope_members(group) if subcommand(pid) == ["scope-holder"]]
+    assert len(holders) == 1, (group, holders)
+    return holders[0]
+
+
+def wait_holder_gone(pid):
+    machine.wait_until_succeeds(f"test ! -e /proc/{pid}", timeout=HANG_TIMEOUT)
+
+
+def assert_no_holders():
+    machine.fail("pgrep -f '^[^ ]+/cydo scope-holder$'")
+
+
+def assert_only_current_holder():
+    holder_pattern = "^[^ ]+/cydo scope-holder$"
+    main_pid = service_pid()
+    machine.wait_until_succeeds(
+        shlex.join(["pgrep", "-P", main_pid, "-f", holder_pattern]), timeout=HANG_TIMEOUT,
+    )
+    _, group, _ = session_scope()
+    assert value(shlex.join(["pgrep", "-f", holder_pattern])).splitlines() == [str(scope_holder(group))]
+
+
+def recovery_messages(tid):
+    messages = []
+    for event in client("history", tid):
+        if event.get("item_type") != "user_message" or event.get("pending"):
+            continue
+        # Read the native echo, whose text can be in structured content
+        # blocks. The pending browser echo is the same submission.
+        text = event.get("text") or "\n".join(
+            block["text"] for block in event.get("content", []) if block["type"] == "text"
+        )
+        if "Your agent process was killed for using too much memory" in text:
+            messages.append(text)
+    return messages
+
+
+def wait_for_recovery(tid, reason):
+    command = alice(shlex.join([
+        "python3", "/etc/cydo-vm/cydo-client.py", "--password", password, "history", str(tid),
+    ]))
+    machine.wait_until_succeeds(
+        command + " | grep -Fq " + shlex.quote(reason), timeout=HANG_TIMEOUT,
+    )
+    machine.wait_until_succeeds(
+        shlex.join([
+            "sqlite3", "/home/alice/.local/share/cydo/cydo.db",
+            f"SELECT status FROM tasks WHERE tid = {tid}",
+        ]) + " | grep -Fxq alive",
+        timeout=HANG_TIMEOUT,
+    )
+    messages = [message for message in recovery_messages(tid) if reason in message]
+    assert len(messages) == 1, messages
+    message, = messages
+    assert "Agent killed for memory" in message and "2 more time(s)" in message, message
+    assert task_status(tid) != "failed"
 
 
 def task_status(tid):
@@ -153,15 +226,21 @@ with subtest("session and one-shot scopes"):
     slice_group = properties(slice_name, "ControlGroup")["ControlGroup"]
     assert slice_group.endswith(f"/user@1000.service/cydo.slice/{slice_name}"), slice_group
     pid, group, scope = session_scope()
-    pids = sorted(map(int, value(f"cat /sys/fs/cgroup{group}/cgroup.procs").split()))
-    executables = [value(f"basename \"$(readlink /proc/{member}/exe)\"") for member in pids]
-    assert executables[0] == "bwrap" and "systemd-run" not in executables, executables
+    pids = scope_members(group)
+    executables = [executable(member) for member in pids]
+    assert executables.count("bwrap") == 1 and "systemd-run" not in executables, executables
+    assert pid in pids and any(subcommand(member) == ["sandbox-init"] for member in pids)
+    holder = scope_holder(group)
+    assert executable(holder) == "cydo"
+    assert value(f"awk '/^PPid:/ {{print $2}}' /proc/{holder}/status") == service_pid()
     one_shots = created["one_shot_cgroups"]
     assert one_shots.keys() == {"title", "suggestions"}, one_shots
     one_shot_scopes = {scope_in_instance_slice(cgroup) for cgroup in one_shots.values()}
     assert len(one_shot_scopes) == 2 and scope not in one_shot_scopes, one_shots
     for one_shot_scope in sorted(one_shot_scopes):
         wait_scope_collected(one_shot_scope)
+        assert not any("scope holder pid" in line and f"/{one_shot_scope} " in line
+                       for line in value(service_logs).splitlines()), one_shot_scope
     listed = f"find /sys/fs/cgroup{slice_group} -mindepth 1 -maxdepth 1 -name '*.scope' -printf '%f\\n'"
     machine.wait_until_succeeds(f'test "$({listed})" = {scope}', timeout=HANG_TIMEOUT)
 
@@ -175,6 +254,8 @@ with subtest("OOM containment and live reload"):
     machine.succeed(ctl(f"is-active {scope}"))
     events = dict(line.split() for line in value(f"cat /sys/fs/cgroup{group}/memory.events").splitlines())
     assert int(events["oom_kill"]) >= 1, events
+    assert scope_holder(group) == holder
+    assert not recovery_messages(tid)
     assert client("send", tid, 'reply with "still-alive"')["assistant_text"] == "still-alive"
     assert session_scope() == (pid, group, scope)
     logs = "_SYSTEMD_USER_UNIT=cydo.service"
@@ -191,15 +272,66 @@ with subtest("OOM containment and live reload"):
     assert "Config reload rejected" not in value(reload_logs)
     assert properties(scope, "MemoryMax")["MemoryMax"] == "1073741824"
 
+with subtest("kernel OOM of Claude resumes the task"):
+    # Let Claude start Bash first so that the allocator inherits Bash's
+    # original oom_score_adj. Then raise only Claude's score before allocating.
+    marker = "/home/alice/ws/proj/.kernel-oom-started"
+    gate = "/home/alice/ws/proj/.kernel-oom-go"
+    assert client("kill-and-resume", tid, f"run command touch {marker}; "
+                  f"while test ! -e {gate}; do sleep 0.1; done; head -c 2G /dev/zero | tail")["submitted"]
+    machine.wait_until_succeeds(f"test -e {marker}", timeout=HANG_TIMEOUT)
+    machine.succeed(alice(f"echo 1000 > /proc/{pid}/oom_score_adj; touch {gate}"))
+    wait_agent_gone(scope, pid)
+    wait_holder_gone(holder)
+    wait_for_recovery(tid, "The kernel OOM killer killed your process because "
+                          "this session reached its memory limit of 1G")
+    old_pid = pid
+    pid, group, scope = session_scope()
+    assert pid != old_pid
+    assert f"Killed process {old_pid} (claude)" in value("journalctl --no-pager -k")
+    assert re.search(r"memory kill of claude pid -?\d+: MemoryKill\(kernelTaskLimit,", value(service_logs))
+    assert client("send", tid, 'reply with "after-kernel-oom"')["assistant_text"] == "after-kernel-oom"
+
+
+with subtest("a confirmed idle Claude task recovers from two consecutive memory kills"):
+    messages_before_idle = recovery_messages(tid)
+    history = alice(shlex.join([
+        "python3", "/etc/cydo-vm/cydo-client.py", "--password", password, "history", str(tid),
+    ]))
+    for attempt in (1, 2):
+        assert task_status(tid) == "alive"
+        old_pid, old_group, old_scope = session_scope()
+        old_holder = scope_holder(old_group)
+        machine.succeed(alice(f"echo 1000 > /proc/{old_pid}/oom_score_adj"))
+        # Allocate inside the idle process's scope without submitting a turn.
+        allocator = (
+            f"set -e; echo $$ > /sys/fs/cgroup{old_group}/cgroup.procs; "
+            + "exec python3 -c " + shlex.quote("data = bytearray(2 * 1024**3)")
+        )
+        status, output = machine.execute("bash -c " + shlex.quote(allocator))
+        assert status == 137, (status, output)
+        wait_agent_gone(old_scope, old_pid)
+        wait_holder_gone(old_holder)
+        assert f"Killed process {old_pid} (claude)" in value("journalctl --no-pager -k")
+        diagnostic = f"resumed automatically ({attempt} of 3)"
+        machine.wait_until_succeeds(history + " | grep -Fq " + shlex.quote(diagnostic), timeout=HANG_TIMEOUT)
+        machine.wait_until_succeeds("pgrep -f '^[^ ]+/cydo scope-holder$'", timeout=HANG_TIMEOUT)
+        pid, group, scope = session_scope()
+        assert pid != old_pid and scope_holder(group) != old_holder
+        assert task_status(tid) == "alive"
+        messages_after_idle = recovery_messages(tid)
+        assert messages_after_idle == messages_before_idle, {
+            "before": messages_before_idle, "after": messages_after_idle,
+        }
+
+
 with subtest("graceful stop preserves the task"):
     assert session_scope() == (pid, group, scope)
-    scope_pids = sorted(map(int, value(f"cat /sys/fs/cgroup{group}/cgroup.procs").split()))
-    bwrap_pid = scope_pids[0]
-    assert value(f"basename \"$(readlink /proc/{bwrap_pid}/exe)\"") == "bwrap"
+    scope_pids = scope_members(group)
+    bwrap, = [member for member in scope_pids if executable(member) == "bwrap"]
     sandbox_init = [
         member for member in scope_pids
-        if member != bwrap_pid
-        and value(f"cat /proc/{member}/cmdline | tr '\\0' ' '").split()[1:2] == ["sandbox-init"]
+        if member != bwrap and subcommand(member) == ["sandbox-init"]
     ]
     assert len(sandbox_init) == 1, (scope_pids, sandbox_init)
     status = task_status(tid)
@@ -210,6 +342,7 @@ with subtest("graceful stop preserves the task"):
     # systemctl waits for the requested service job. With Before=cydo.service,
     # the propagated scope stop is ordered after that service stop job.
     wait_agent_gone(scope, pid)
+    assert_no_holders()
     assert task_status(tid) == status
     assert_graceful_shutdown(logs, before_stop, tid)
     messages = "\n".join(str(entry.get("MESSAGE")) for entry in journal(logs, f"--after-cursor={before_stop}"))
@@ -221,7 +354,8 @@ with subtest("explicit restart stops the old scope"):
     machine.succeed(ctl("start cydo.service"))
     machine.wait_for_open_port(3940)
     assert client("send", tid, 'reply with "after-restart"')["assistant_text"] == "after-restart"
-    pid, _, scope = session_scope()
+    pid, group, scope = session_scope()
+    old_holder = scope_holder(group)
     old_pid = service_pid()
     logs = f"_PID={old_pid}"
     before_restart = journal(logs)[-1]["__CURSOR"]
@@ -231,16 +365,20 @@ with subtest("explicit restart stops the old scope"):
     machine.succeed(ctl("is-active cydo.service"))
     assert service_pid() not in ("0", old_pid)
     wait_scope_collected(scope)
+    wait_holder_gone(old_holder)
     assert task_status(tid) == status
     assert_graceful_shutdown(logs, before_restart, tid)
     machine.wait_for_open_port(3940)
+    assert_only_current_holder()
 
 with subtest("crash stops the bound scope before automatic restart"):
     assert client("send", tid, 'reply with "after-explicit-restart"')["assistant_text"] == "after-explicit-restart"
-    pid, _, scope = session_scope()
+    pid, group, scope = session_scope()
+    old_holder = scope_holder(group)
     old_pid = service_pid()
     machine.succeed(ctl("kill --kill-whom=main --signal=SIGKILL cydo.service"))
     wait_agent_gone(scope, pid)
+    wait_holder_gone(old_holder)
     machine.wait_for_open_port(3940)
     machine.succeed(ctl("is-active cydo.service"))
     assert service_pid() not in ("0", old_pid)
@@ -248,6 +386,28 @@ with subtest("crash stops the bound scope before automatic restart"):
     scope_stop = timestamp(journal(f"USER_UNIT={scope}"), "Stopped ")
     service_start = timestamp(journal("USER_UNIT=cydo.service"), "Started ")
     assert scope_stop < service_start
+    assert_only_current_holder()
+
+with subtest("oomd kills the agent scope and the task resumes"):
+    machine.succeed(ctl("stop cydo.service"))
+    assert_no_holders()
+    machine.succeed(alice("sed -i 's/high: infinity/high: 256M/' ~/.config/cydo/config.yaml"))
+    machine.succeed(ctl("start cydo.service"))
+    machine.wait_for_open_port(3940)
+    assert client("send", tid, 'reply with "ready-for-oomd"')["assistant_text"] == "ready-for-oomd"
+    pid, group, scope = session_scope("268435456")
+    holder = scope_holder(group)
+    machine.succeed(ctl(f"set-property --runtime {slice_name} "
+                        "ManagedOOMMemoryPressure=kill ManagedOOMMemoryPressureLimit=10%"))
+    assert client("kill-and-resume", tid, "run command python3 /etc/static/cydo-vm/memory-churn.py")["submitted"]
+    wait_agent_gone(scope, pid)
+    wait_holder_gone(holder)
+    reason = "systemd-oomd killed every process of this session"
+    wait_for_recovery(tid, reason)
+    assert f"Killed {group} due to memory pressure" in value("journalctl --no-pager -u systemd-oomd")
+    machine.succeed(ctl("stop cydo.service"))
+    assert_no_holders()
+    machine.wait_until_succeeds(f'test -z "$({listed})"', timeout=HANG_TIMEOUT)
 
 environment = json.loads(value("cat /etc/cydo-vm/environment.json"))
 with subtest("limits require a user service"):
@@ -274,3 +434,12 @@ with subtest("transient user service accepts limits"):
     machine.wait_for_open_port(3941, timeout=HANG_TIMEOUT)
     machine.succeed(ctl("is-active cydo-dev.service"))
     machine.succeed(ctl("stop cydo-dev.service"))
+
+
+with subtest("all memory scopes are collected after their services stop"):
+    assert_no_holders()
+    cydo_group = shlex.quote("/sys/fs/cgroup" + slice_group.rsplit("/", 1)[0])
+    machine.wait_until_succeeds(
+        f"test ! -d {cydo_group} || test -z \"$(find {cydo_group} -mindepth 2 -maxdepth 2 -name 'run-*.scope' -print)\"",
+        timeout=HANG_TIMEOUT,
+    )

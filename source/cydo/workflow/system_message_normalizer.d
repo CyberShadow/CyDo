@@ -146,6 +146,7 @@ private:
 		case KnownSystemMessageKind.worktreeBranchRequest:
 		case KnownSystemMessageKind.subTaskResults:
 		case KnownSystemMessageKind.restartNudge:
+		case KnownSystemMessageKind.memoryKillResume:
 		case KnownSystemMessageKind.postCompactionTaskModeReminder:
 		case KnownSystemMessageKind.modeSwitch:
 			return false;

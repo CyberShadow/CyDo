@@ -1830,6 +1830,13 @@ public:
 		return subtaskResultDelivery_.sendSystemRestartNudge(tid, target, claim, retryToolCall);
 	}
 
+	Promise!SubmissionOutcome sendMemoryKillResume(int tid, AgentSession target, TurnClaim claim,
+		string delegate() render)
+	{
+		return subtaskResultDelivery_.sendRecoveryMessage(tid, target, claim,
+			KnownSystemMessageKind.memoryKillResume, "Failed to deliver memory resume message", render);
+	}
+
 	void failSessionQuestionsOnExit(int tid, bool plannedContinuation)
 	{
 		auto td = host_.getTask(tid);
@@ -2293,6 +2300,12 @@ private:
 	}
 
 public:
+	void unparkMailbox(int tid)
+	{
+		if (auto pending = tid in mailboxes_)
+			pending.unpark();
+	}
+
 	bool pump(int tid)
 	{
 		import std.array : join;

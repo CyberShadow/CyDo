@@ -280,6 +280,9 @@ Environment=CYDO_TLS_CERT=/path/to/fullchain.pem CYDO_TLS_KEY=/path/to/key.pem
 Uncaught errors are logged with a stack trace. Read the log with
 `journalctl --user -u cydo`. As a user service, CyDo can apply the
 `sandbox.memory` and `total_agent_memory` limits from `config.yaml`.
+With memory limits enabled, CyDo can automatically resume tasks after a
+recognized memory kill and uses the overridable `prompts/memory_kill_resume.md`
+template for the resume message.
 
 ### Running under systemd
 

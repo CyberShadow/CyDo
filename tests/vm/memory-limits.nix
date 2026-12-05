@@ -46,6 +46,13 @@ pkgs.testers.runNixOSTest {
       };
       environment.systemPackages = [ claude cydoTest pkgs.git pkgs.sqlite clientPython ];
 
+      systemd.oomd = {
+        enable = true;
+        enableRootSlice = false;
+        enableSystemSlice = false;
+        enableUserSlices = false;
+        settings.OOM.DefaultMemoryPressureDurationSec = "1s";
+      };
       systemd.services.mock-api = {
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
@@ -54,7 +61,7 @@ pkgs.testers.runNixOSTest {
         };
       };
       systemd.user.services.cydo = {
-        path = [ pkgs.bash claude pkgs.coreutils pkgs.git ];
+        path = [ pkgs.bash claude pkgs.coreutils pkgs.git pkgs.python3 ];
         environment = cydoEnv;
         serviceConfig = {
           ExecStart = "${cydoTest}/bin/cydo";
@@ -65,6 +72,14 @@ pkgs.testers.runNixOSTest {
       environment.etc = {
         "cydo-vm/config-base.yaml".source = testsSrc + "/lib/test-config-base.yaml";
         "cydo-vm/cydo-client.py".source = ./cydo-client.py;
+        "cydo-vm/memory-churn.py".text = ''
+          data = bytearray(500 * 1024**2)
+          while True:
+              for i in range(0, len(data), 4096):
+                  data[i] ^= 1
+              churn = bytearray(20 * 1024**2)
+              del churn
+        '';
         "cydo-vm/environment.json".text = builtins.toJSON envArgs;
       };
     };

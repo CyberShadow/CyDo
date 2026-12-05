@@ -1,5 +1,7 @@
 module cydo.workflow.tasks.mutations;
 
+import cydo.runtime.launch.types : MemoryKill;
+
 version (unittest) import cydo.foundation.testing : TestDir;
 
 import core.lifetime : move;
@@ -2892,6 +2894,9 @@ unittest
 		@property void onOutput(void delegate(TranslatedEvent)) {}
 		@property string startupFailure() { return null; }
 		@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
+		bool nativeSessionResumableAtExit;
+		@property bool nativeSessionResumable() { return nativeSessionResumableAtExit; }
+		@property Nullable!MemoryKill memoryKill() { return Nullable!MemoryKill.init; }
 		@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }
 		@property void onStderr(void delegate(string)) {}
 		@property void onExit(void delegate(int) callback) { exitCallback = callback; }

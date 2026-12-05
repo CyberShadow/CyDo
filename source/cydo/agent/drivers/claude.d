@@ -1,5 +1,7 @@
 module cydo.agent.drivers.claude;
 
+import cydo.runtime.launch.types : MemoryKill;
+
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import core.time : seconds;
@@ -131,7 +133,8 @@ class ClaudeCodeAgent : Agent
 			lastMcpConfigPath_, config,
 			(string sessionId, string cwd) {
 				registerLiveHistoryPath(sessionId, cwd, profile);
-			}, launch.bwrapIndex);
+			}, launch.bwrapIndex, launch.sandbox.memoryScope.isNull
+				? null : launch.sandbox.memoryScope.get.host.slice);
 	}
 
 	string extractResultText(string line)
@@ -2059,7 +2062,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	this(string executablePath, string resumeSessionId = null, string[] wrapperPrefix = null,
 		string mcpConfigPath = null, SessionConfig config = SessionConfig.init,
 		void delegate(string sessionId, string cwd) historyPathRegistrar = null,
-		Nullable!size_t bwrapIndex = Nullable!size_t.init)
+		Nullable!size_t bwrapIndex = Nullable!size_t.init, string memoryScopeSlice = null)
 	{
 		executablePath_ = executablePath;
 		agentName_ = config.agentName;
@@ -2068,7 +2071,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		resumeSessionId_ = resumeSessionId;
 
 		auto args = buildSessionArgs(executablePath, resumeSessionId, mcpConfigPath, config);
-		process = new AgentProcess(SandboxInitLaunch(wrapperPrefix, args, bwrapIndex), logName: "claude");
+		process = new AgentProcess(SandboxInitLaunch(wrapperPrefix, args, bwrapIndex, memoryScopeSlice), logName: "claude");
 
 		process.onEnding = (ProcessEnding cause, string reason) {
 			final switch (cause)
@@ -2352,6 +2355,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	@property string startupFailure() { return startupFailure_; }
 	@property TranslatedEvent startupFailureReport() { return startupFailureResult_; }
 	@property Nullable!ExecFailure execFailure() { return process.execFailure; }
+	@property bool nativeSessionResumable() { return nativeSessionId_.length > 0; }
+	@property Nullable!MemoryKill memoryKill() { return process.memoryKill; }
 
 	@property void onStderr(void delegate(string line) dg)
 	{

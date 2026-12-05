@@ -1,5 +1,7 @@
 module cydo.agent.drivers.codex;
 
+import cydo.runtime.launch.types : MemoryKill;
+
 version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 
 import core.time : seconds;
@@ -297,7 +299,7 @@ class CodexAgent : DriverServedHistoryAgent
 	private CodexSession makeSession(AppServerProcess server, int routeTid,
 		SessionConfig config, RouteOwnerKind ownerKind)
 	{
-		auto session = new CodexSession(server, routeTid, config, systemKeyword_);
+		auto session = new CodexSession(server, routeTid, config, systemKeyword_, ownerKind);
 		final switch (ownerKind)
 		{
 		case RouteOwnerKind.task:
@@ -549,7 +551,8 @@ class CodexAgent : DriverServedHistoryAgent
 		string[] codexArgs = [codexBin, "-c", "features.goals=false",
 			"app-server", "--listen", "stdio://"];
 		auto codexHome = launch.nativeHistoryProfile.root;
-		auto server = new AppServerProcess(SandboxInitLaunch(launch.wrapperPrefix, codexArgs, launch.bwrapIndex));
+		auto server = new AppServerProcess(SandboxInitLaunch(launch.wrapperPrefix, codexArgs, launch.bwrapIndex,
+			launch.sandbox.memoryScope.isNull ? null : launch.sandbox.memoryScope.get.host.slice));
 		serverPool[poolKey] = server;
 		AppServerStartupRequest startupRequest;
 		server.onShutdown_ = {
@@ -1531,13 +1534,17 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	package void delegate(string line) stderrHandler_;
 	private void delegate(int status) exitHandler_;
 	private Nullable!ExecFailure execFailure_;
+	private Nullable!MemoryKill memoryKill_;
+	private immutable RouteOwnerKind ownerKind;
 	private void delegate() toolCallsAbandonedHandler_;
 	private void delegate() revertAvailabilityChangedHandler_;
 
-	this(AppServerProcess server, int tid, SessionConfig config, string systemKeyword)
+	this(AppServerProcess server, int tid, SessionConfig config, string systemKeyword,
+		RouteOwnerKind ownerKind = RouteOwnerKind.task)
 	{
 		this.server = server;
 		this.tid = tid;
+		this.ownerKind = ownerKind;
 		this.alive_ = true;
 		this.output_ = new SessionOutput;
 		this.agentName_ = config.agentName;
@@ -2191,6 +2198,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		if (!alive_)
 			return;
 		execFailure_ = server.execFailure;
+		if (ownerKind == RouteOwnerKind.task)
+			memoryKill_ = server.memoryKill;
 		if (!ownerKilled && threadId.length == 0 && !closing_ && threadStartError_ is null)
 			threadStartError_ = new Exception("Codex app-server exited (status "
 				~ status.to!string ~ ") before the thread started");
@@ -2391,6 +2400,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	}
 
 	@property Nullable!ExecFailure execFailure() { return execFailure_; }
+	@property bool nativeSessionResumable() { return nativeSessionId_.length > 0; }
+	@property Nullable!MemoryKill memoryKill() { return memoryKill_; }
 
 	@property string startupFailure()
 	{
@@ -7612,4 +7623,181 @@ unittest
 		assert(errors == ["one-shot completion requires the task's Codex launch"]);
 	}
 	assert(startup.spawnAttempts == 0);
+}
+version (linux)
+@("Codex reports startup failure and memory attribution on exit during thread resume")
+unittest
+{
+	import cydo.agent.process : attachMemoryScopeFixture, FixtureProcessCleanup;
+	import cydo.foundation.testing : HangGuard;
+	import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
+	import std.file : mkdir, write;
+
+	auto env = ScopedEnv(["CODEX_API_KEY": "", "OPENAI_API_KEY": ""]);
+	auto scratch = TestDir("codex-resume-memory");
+	enum scopePath = "/run-app-server.scope";
+	auto dir = scratch.path ~ scopePath;
+	mkdir(dir);
+	auto events = dir ~ "/memory.events.local";
+	write(events, "oom 0\noom_kill 0\n");
+	write(dir ~ "/cgroup.procs", "");
+	auto release = buildPath(scratch.path, "release");
+
+	auto server = new AppServerProcess(SandboxInitLaunch([], ["sh", "-c", q"SH
+		read -r request || exit 10
+		case "$request" in *'"method":"initialize"'*'"id":1'*) ;; *) exit 11 ;; esac
+		printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{}}'
+		read -r request || exit 12
+		case "$request" in *'"method":"thread/resume"'*'"threadId":"persisted-thread"'*) ;; *) exit 13 ;; esac
+		echo resume-pending >&2
+		while ! test -f "$1"; do sleep 0.02; done
+		exit 137
+SH", "test-codex", release]));
+	auto agent = new CodexAgent;
+	agent.setSystemKeyword("SYSTEM");
+	auto session = agent.makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
+	agent.beginSession(server, session, 1, "persisted-thread", ProcessLaunch.init, SessionConfig.init);
+
+	server.startProcess(null);
+	auto child = __traits(getMember, server, "process");
+	auto fixture = new FixtureProcessCleanup(child, descendants: true);
+	auto guard = HangGuard("Codex attributed process exit during resume", &fixture.kill);
+	scope (exit) guard.cancel();
+	bool resumePending;
+	session.onStderr = (string line) {
+		assert(line == "resume-pending");
+		resumePending = true;
+		attachMemoryScopeFixture(child, scratch.path, scopePath, {
+			write(events, "oom 1\noom_kill 1\n");
+			write(release, "");
+		});
+	};
+	int[] exits;
+	session.onExit = (int status) {
+		guard.cancel();
+		exits ~= status;
+		assert(session.startupFailure.length > 0 && !session.nativeSessionResumable);
+		assert(session.execFailure.isNull);
+		assert(session.memoryKill.get == MemoryKill(MemoryKiller.kernelTaskLimit, 1));
+	};
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(resumePending && exits == [137]);
+}
+
+version (linux) version (unittest)
+private void testSharedCodexMemoryExit(bool oneShotFirst)
+{
+	import cydo.agent.process : attachMemoryScopeFixture, FixtureProcessCleanup;
+	import cydo.foundation.testing : HangGuard;
+	import cydo.runtime.launch.types : AgentMemoryScope, MemoryKiller;
+	import core.sys.posix.sys.stat : chmod;
+	import std.algorithm : startsWith;
+	import std.conv : octal;
+	import std.string : toStringz;
+	import std.file : mkdir, write;
+
+	auto env = ScopedEnv(["CODEX_API_KEY": "", "OPENAI_API_KEY": ""]);
+	auto scratch = TestDir("codex-shared-memory");
+	enum scopePath = "/run-app-server.scope";
+	auto dir = scratch.path ~ scopePath;
+	mkdir(dir);
+	auto events = dir ~ "/memory.events.local";
+	write(events, "oom 0\noom_kill 0\n");
+	write(dir ~ "/cgroup.procs", "");
+
+	ProcessLaunch launch;
+	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
+	launch.executablePath = buildPath(scratch.path, "app-server");
+	write(launch.executablePath, "#!/bin/sh\n" ~ q"SH
+		reply() {
+			id=${request#*'"id":'}
+			id=${id%%[!0-9]*}
+			test -n "$id" || exit 10
+			printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$1"
+		}
+		read -r request || exit 11
+		case "$request" in *'"method":"initialize"'*) reply '{}' ;; *) exit 12 ;; esac
+		while read -r request; do
+			case "$request" in
+				release) exit 137 ;;
+				*'"method":"thread/start"'*'"ephemeral":true'*)
+					reply '{"thread":{"id":"one-shot-thread"}}' ;;
+				*'"method":"thread/start"'*)
+					reply '{"thread":{"id":"task-thread"}}' ;;
+				*'"method":"turn/start"'*'"threadId":"one-shot-thread"'*)
+					reply '{"turn":{"id":"one-shot-turn"}}'
+					echo one-shot-in-flight >&2 ;;
+				*) exit 13 ;;
+			esac
+		done
+SH");
+	assert(chmod(launch.executablePath.toStringz, octal!755) == 0);
+	AgentMemoryScope memoryScope;
+	memoryScope.host.slice = "cydo-test.slice";
+	launch.sandbox.memoryScope = memoryScope;
+
+	auto agent = new CodexAgent;
+	agent.setSystemKeyword("SYSTEM");
+	SessionConfig config;
+	config.workspace = "shared";
+	string[] errors;
+	void openOneShot()
+	{
+		agent.completeOneShot("prompt", "small", launch, config.workspace)
+			.then((string) { assert(false, "the running turn cannot complete after owner exit"); },
+				(Exception error) { errors ~= error.msg; }).ignoreResult();
+	}
+
+	if (oneShotFirst)
+		openOneShot();
+	auto task = cast(CodexSession) agent.createSession(1, null, launch, config);
+	auto owner = task.server;
+	auto child = __traits(getMember, owner, "process");
+	auto fixture = new FixtureProcessCleanup(child, descendants: true);
+	auto guard = HangGuard("shared Codex memory exit", &fixture.kill);
+	scope (exit) guard.cancel();
+	if (!oneShotFirst)
+		openOneShot();
+	assert(agent.serverPool.length == 1 && agent.serverPool.values[0] is owner);
+	assert(__traits(getMember, child, "memoryScopeSlice") == memoryScope.host.slice);
+
+	string nativeId;
+	task.onNativeSessionStarted = (string id) { nativeId = id; };
+	bool turnInFlight;
+	task.onStderr = (string line) {
+		assert(line == "one-shot-in-flight" && !turnInFlight);
+		turnInFlight = true;
+		task.whenRouteReady().then({
+			assert(nativeId == "task-thread" && errors.length == 0);
+			attachMemoryScopeFixture(child, scratch.path, scopePath, {
+				write(events, "oom 1\noom_kill 1\n");
+				child.sendMessage("release");
+			});
+		}).ignoreResult();
+	};
+	int[] exits;
+	task.onExit = (int status) { exits ~= status; guard.cancel(); };
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(turnInFlight && exits == [137]);
+	assert(errors.length == 1 && errors[0].startsWith("codex app-server exited with status 137"));
+	assert(task.startupFailure.length == 0 && task.execFailure.isNull);
+	assert(task.memoryKill.get == MemoryKill(MemoryKiller.kernelTaskLimit, 1));
+	assert(nativeId == "task-thread" && task.nativeSessionResumable);
+	assert(agent.serverPool.length == 0);
+}
+
+version (linux)
+@("Codex task opens the shared scoped owner before a one-shot")
+unittest
+{
+	testSharedCodexMemoryExit(false);
+}
+
+version (linux)
+@("Codex one-shot opens the shared scoped owner before a task")
+unittest
+{
+	testSharedCodexMemoryExit(true);
 }

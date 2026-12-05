@@ -33,7 +33,7 @@ private UnitTestResult runUnitTests()
 {
 	version (linux)
 	{
-		if (Runtime.args.length > 1 && Runtime.args[1] == "sandbox-init")
+		if (Runtime.args.length > 1 && (Runtime.args[1] == "sandbox-init" || Runtime.args[1] == "scope-holder"))
 		{
 			import cydo.cli.program : run;
 			run(Runtime.args);

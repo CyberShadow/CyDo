@@ -1,5 +1,7 @@
 module cydo.agent.sdk;
 
+import cydo.runtime.launch.types : MemoryKill;
+
 version (unittest) import cydo.foundation.testing : TestDir;
 
 import std.exception : enforce;
@@ -307,6 +309,11 @@ class SdkProcess
 			state_ = State.ready;
 			readiness_.open();
 		}
+	}
+
+	@property Nullable!MemoryKill memoryKill()
+	{
+		return process is null ? Nullable!MemoryKill.init : process.memoryKill;
 	}
 
 	@property Nullable!ExecFailure execFailure()

@@ -451,6 +451,13 @@ static:
 			runSandboxInit(execStatusFd, command);
 		}
 
+		@("Hold a memory scope populated until stdin closes (internal).")
+		void scopeHolder()
+		{
+			import cydo.runtime.launch.scope_holder : runScopeHolder;
+			runScopeHolder();
+		}
+
 		@(`Convert a HEIC/HEIF still image from stdin to JPEG on stdout.`)
 		void convertImage()
 		{

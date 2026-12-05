@@ -1617,6 +1617,7 @@ struct TaskData
 	TurnLedger turns;
 	@property bool processing() const { return turns.busy && !hasPendingQuestion; }
 	bool hadTurnResult = false;    // true after first turn/result in this session lifetime
+	int memoryKillResumes;
 	bool lastTurnFailed = false;   // is_error of the most recent turn/result (terminal agent error)
 	/// An explicit Kill targets this session directly or through its shared owner.
 	bool sessionKilled;

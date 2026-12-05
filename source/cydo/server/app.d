@@ -1,5 +1,7 @@
 module cydo.server.app;
 
+import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
+
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
 
 import core.lifetime : move;
@@ -75,7 +77,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : YieldGate;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evaluateWorktreeBranchGate;
-import cydo.workflow.sessions.task_runner : HistoryOwner, TaskSessionLaunch, TaskSessionRunner,
+import cydo.workflow.sessions.task_runner : HistoryOwner, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes,
 	SandboxReadResult, SandboxReadStatus, SandboxReadReady, GitRoutes,
@@ -915,6 +917,7 @@ class App
 			onTaskTurnCompletedAlive: &onTaskTurnCompletedAlive,
 			sendBackgroundWorkReminder: &sendBackgroundWorkReminder,
 			pump: &workflowTools.pump,
+			unparkMailbox: &workflowTools.unparkMailbox,
 			hasLiveBatchOwner: &workflowTools.hasLiveBatchOwner,
 			hasPendingChildQuestion: &workflowTools.hasPendingChildQuestion,
 			sendPendingChildAnswerReminder: &workflowTools.sendPendingChildAnswerReminder,
@@ -967,6 +970,7 @@ class App
 			},
 			broadcastHistoryOperations: &scheduleHistoryOperations,
 			sendSystemRestartNudge: &workflowTools.sendSystemRestartNudge,
+			sendMemoryKillResume: &sendMemoryKillResume,
 			snapshotTaskIds: &snapshotTaskIdsForResume,
 			isSingletonTask: &isSingletonTask,
 			hasRestoredWork: &workflowTools.hasRestoredWork,
@@ -3733,6 +3737,8 @@ class App
 				break;
 			}
 
+			if (source == MessageSource.user)
+				accepted.memoryKillResumes = 0;
 			if (acceptedSubmissionMutation !is null)
 				acceptedSubmissionMutation(accepted);
 			accepted.turns.accept(claim);
@@ -4742,6 +4748,27 @@ class App
 				// The session is gone, and with it the work and the question.
 				warningf("Could not send background work reminder to tid=%d: %s", tid, e.msg);
 			}).except(&failFast).ignoreResult();
+	}
+
+	private Promise!SubmissionOutcome sendMemoryKillResume(int tid, AgentSession target,
+		TurnClaim claim, MemoryKillNotice notice)
+	{
+		import std.conv : to;
+
+		return workflowTools.sendMemoryKillResume(tid, target, claim, () {
+			auto totalMax = config.total_agent_memory.max;
+			auto killer = notice.attribution.killer;
+			return readPromptFile("prompts/memory_kill_resume.md", tasks[tid].projectPath, [
+				"killer": killer == MemoryKiller.oomd ? "oomd" : "kernel",
+				"limit": killer == MemoryKiller.kernelTaskLimit ? "task" : "shared",
+				"task_memory_max": notice.taskMemoryMax,
+				"total_agent_memory_max": totalMax.set ? totalMax.value.toDisplay() : "",
+				"oom_kills": notice.attribution.oomKills.to!string,
+				"attempt": notice.attempt.to!string,
+				"max_attempts": maxMemoryKillResumes.to!string,
+				"retries_left": (maxMemoryKillResumes - notice.attempt).to!string,
+			]);
+		});
 	}
 
 	private void cancelExitBackgroundWork(int tid)
@@ -6644,6 +6671,9 @@ version (unittest) private class GatedSubmissionSession : AgentSession, AbortedT
 	@property string startupFailure() { return startupFailure_; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	Nullable!ExecFailure execFailureForTest;
+	bool nativeSessionResumableAtExit;
+	@property bool nativeSessionResumable() { return nativeSessionResumableAtExit; }
+	@property Nullable!MemoryKill memoryKill() { return Nullable!MemoryKill.init; }
 	@property Nullable!ExecFailure execFailure() { return execFailureForTest; }
 	void delegate(string) stderrHandler;
 	@property void onStderr(void delegate(string line) dg) { stderrHandler = dg; }
@@ -20709,3 +20739,131 @@ unittest { testSubmissionThroughExit("accepted successor supersedes the deferred
 
 @("held End idle")
 unittest { testSubmissionThroughExit("held End idle"); }
+
+@("The memory recovery prompt renders attribution and retry wording and supports project overrides")
+unittest
+{
+	import std.algorithm : canFind;
+	import std.path : dirName;
+	import cydo.runtime.config.memory : MemorySize;
+	import cydo.runtime.launch.types : MemoryKill;
+
+	auto scratch = TestDir("memory-prompt");
+	auto project = buildPath(scratch.path, "project");
+	auto app = new App(buildPath(scratch.path, "config"));
+	auto bundled = repositoryTestPath("defs");
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, bundled,
+		buildPath(bundled, "task-types.yaml"), &isKnownPromptParityAgent);
+	enum tid = 1;
+	app.tasks[tid] = TaskData(tid, "local", project);
+	auto session = new GatedSubmissionSession;
+	string[] messages;
+	string[] diagnostics;
+	auto task = &app.tasks[tid];
+	auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int id) => id == tid ? task : null,
+		publishTaskSnapshot: (int id) { assert(id == tid); },
+		shuttingDown: () => true,
+	));
+	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
+		getTask: (int id) => id == tid ? task : null,
+		transitionTask: (int id, TaskStatus from, TaskStatus to, TaskNotificationChange change) {
+			assert(id == tid && task.status == from && to == TaskStatus.waiting);
+			task.status = to;
+		},
+		appendAndBroadcastRecoveryDeliveryDiagnostic: (int id, string subject, string body) {
+			assert(id == tid && subject == "Failed to deliver memory resume message");
+			diagnostics ~= body;
+		},
+		canWrite: (int id, AgentSession target) => id == tid && target is session,
+		taskAlive: (int id) => id == tid,
+		onNextTick: (void delegate() fn) => onNextTick(socketManager, fn),
+		sendKnownSystemMessage: (int id, AgentSession target, TurnClaim claim,
+			KnownSystemMessageKind kind, string body) {
+			assert(id == tid && target is session && kind == KnownSystemMessageKind.memoryKillResume);
+			messages ~= body;
+			return resolve(SubmissionOutcome());
+		},
+	));
+
+	string render(MemoryKiller killer, string taskMax = "", int attempt = 1)
+	{
+		auto before = messages.length;
+		app.sendMemoryKillResume(tid, session, null,
+			MemoryKillNotice(MemoryKill(killer, killer == MemoryKiller.oomd ? 0 : 1), taskMax, attempt))
+			.ignoreResult();
+		drainNextTicks();
+		assert(messages.length == before + 1);
+		return messages[$ - 1];
+	}
+
+	foreach (i, remaining; ["2 more time(s)", "1 more time(s)", "This was the last automatic resume"])
+	{
+		auto body = render(MemoryKiller.oomd, attempt: cast(int) i + 1);
+		assert(body.canFind("systemd-oomd killed every process") && body.canFind(remaining), body);
+	}
+	enum taskLimit = "this session reached its memory limit";
+	enum sharedLimit = "memory shared by all agents";
+	assert(render(MemoryKiller.kernelTaskLimit, "1G").canFind(taskLimit ~ " of 1G"));
+	assert(render(MemoryKiller.kernelTaskLimit).canFind(taskLimit ~ "."));
+	auto sharedBody = render(MemoryKiller.kernelSharedLimit);
+	assert(sharedBody.canFind(sharedLimit ~ " or the machine's memory"));
+	assert(sharedBody.canFind("killed for memory 1 time(s)"));
+	auto total = &app.config.total_agent_memory.max;
+	*total = typeof(*total)(MemorySize.fromString("2G"), true);
+	auto base = render(MemoryKiller.kernelSharedLimit);
+	assert(base.canFind(sharedLimit ~ " (2G)"));
+
+	auto overridePath = buildPath(project, ".cydo", "defs", "prompts", "memory_kill_resume.md");
+	mkdirRecurse(dirName(overridePath));
+	write(overridePath, "Project guidance\n\n{{default}}");
+	assert(render(MemoryKiller.kernelSharedLimit).canFind("Project guidance\n\n" ~ base));
+	foreach (index, malformed; ["{% if %}", "{{unknown_memory_variable}}"])
+	{
+		write(overridePath, malformed);
+		task.status = TaskStatus.active;
+		auto claim = task.turns.claim(TurnPurpose.mainWork);
+		auto before = messages.length;
+		bool settled;
+		app.sendMemoryKillResume(tid, session, claim, MemoryKillNotice(MemoryKill(MemoryKiller.oomd), "", 1))
+			.then((SubmissionOutcome outcome) {
+				assert(outcome.rejection !is null && !outcome.cancelled);
+				runner.settleClaim(tid, claim, outcome);
+				settled = true;
+			}).except((Exception e) { assert(false, e.msg); }).ignoreResult();
+		drainNextTicks();
+		assert(settled && task.turns.quiescent && task.status == TaskStatus.waiting);
+		assert(messages.length == before && diagnostics.length == index + 1);
+		assert(diagnostics[$ - 1].length > 0);
+	}
+
+}
+
+@("Only acceptance of a user submission resets the memory resume budget")
+unittest
+{
+	auto scratch = TestDir("memory-budget");
+	auto fixture = new GatedSubmissionFixture(buildPath(scratch.path, "fixture.sqlite"), scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.memoryKillResumes = 3;
+
+	foreach (index, source; [MessageSource.harness, MessageSource.user, MessageSource.user])
+	{
+		auto claim = task.turns.claim(TurnPurpose.mainWork);
+		app.sendTaskMessage(tid, fixture.session, claim, [ContentBlock("text", "follow-up")],
+			null, null, null, source: source).then((SubmissionOutcome outcome) {
+			app.taskSessionRunner.settleClaim(tid, claim, outcome);
+		}).ignoreResult();
+		assert(task.memoryKillResumes == 3);
+		if (index == 1)
+			fixture.session.reject(index, "submission rejected");
+		else
+			fixture.session.accept(index, AgentSubmissionReceipt.localEnqueued);
+		drainNextTicks();
+		assert(task.memoryKillResumes == (index == 2 ? 0 : 3));
+		task.turns.closeTurnForTest();
+	}
+}

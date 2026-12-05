@@ -1,5 +1,7 @@
 module cydo.agent.drivers.copilot;
 
+import cydo.runtime.launch.types : MemoryKill;
+
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import std.algorithm : canFind;
@@ -214,7 +216,8 @@ class CopilotAgent : Agent
 		import std.uuid : randomUUID;
 		auto sessionId = resumeSessionId.length > 0 ? resumeSessionId : randomUUID().toString();
 
-		auto server = new SdkProcess(SandboxInitLaunch(launch.wrapperPrefix, copilotArgs, launch.bwrapIndex), null, null, "copilot");
+		auto server = new SdkProcess(SandboxInitLaunch(launch.wrapperPrefix, copilotArgs, launch.bwrapIndex,
+			launch.sandbox.memoryScope.isNull ? null : launch.sandbox.memoryScope.get.host.slice), null, null, "copilot");
 		sharedSdkServer_ = server;
 		sharedWorkDir_ = workDir;
 		return attachSession(server, tid, sessionId, resumeSessionId, model,
@@ -1271,6 +1274,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	package void delegate(string line) stderrHandler_;
 	private void delegate(int status) exitHandler_;
 	private Nullable!ExecFailure execFailure_;
+	private Nullable!MemoryKill memoryKill_;
 	private void delegate() toolCallsAbandonedHandler_;
 
 	this(SdkProcess server, int tid, string sessionId, string model, string workDir,
@@ -1603,6 +1607,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	@property string startupFailure() { return startupFailure_; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	@property Nullable!ExecFailure execFailure() { return execFailure_; }
+	@property bool nativeSessionResumable() { return sessionReady_; }
+	@property Nullable!MemoryKill memoryKill() { return memoryKill_; }
 	@property void onStderr(void delegate(string line) dg) { stderrHandler_ = dg; }
 	@property void onExit(void delegate(int status) dg) { exitHandler_ = dg; }
 	@property void onToolCallsAbandoned(void delegate() dg) { toolCallsAbandonedHandler_ = dg; }
@@ -1885,7 +1891,10 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	void handleServerExit(int status, Exception startupError)
 	{
 		if (exitHandler_ !is null)
+		{
 			execFailure_ = server.execFailure;
+			memoryKill_ = server.memoryKill;
+		}
 		if (startupError !is null)
 			recordStartupFailure(startupError);
 		handleExit(status);
@@ -4592,9 +4601,10 @@ unittest
 	session.onNativeSessionStarted = (string sessionId) {
 		order ~= "native:" ~ sessionId;
 	};
-	assert(order == ["native:client-generated-id"]);
+	assert(order == ["native:client-generated-id"] && !session.nativeSessionResumable);
 
 	session.onSessionStarted("test-model", "/test/workdir");
+	assert(session.nativeSessionResumable);
 	assert(order == ["native:client-generated-id", "output"],
 		"Copilot must publish its native ID once before synthetic session/init");
 
@@ -5703,4 +5713,77 @@ unittest
 	handshake.assertComplete();
 	assert(endingsAtExit == [EndingCause.exited]);
 	assert(exits.length == 1 && !session.alive);
+}
+
+version (linux)
+@("Copilot reports startup failure and memory attribution on exit during SDK resume")
+unittest
+{
+	import cydo.agent.process : attachMemoryScopeFixture, FixtureProcessCleanup;
+	import cydo.foundation.testing : HangGuard;
+	import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
+	import std.file : mkdir, write;
+
+	foreach (phase; ["ping", "session.resume"])
+	{
+		auto scratch = TestDir("copilot-resume-memory");
+		enum scopePath = "/run-sdk.scope";
+		auto dir = scratch.path ~ scopePath;
+		mkdir(dir);
+		auto events = dir ~ "/memory.events.local";
+		write(events, "oom 0\noom_kill 0\n");
+		write(dir ~ "/cgroup.procs", "");
+		auto release = buildPath(scratch.path, "release");
+
+		auto server = new SdkProcess(SandboxInitLaunch([], ["bash", "-c", q"SH
+			read_frame() {
+				IFS= read -r header && IFS= read -r separator || return
+				length="${header#Content-Length: }"
+				IFS= read -r -N "${length%$'\r'}" request
+			}
+			send_frame() {
+				printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"
+			}
+			read_frame || exit 10
+			case "$request" in *'"method":"ping"'*'"id":1'*) ;; *) exit 11 ;; esac
+			if test "$2" = session.resume; then
+				send_frame '{"jsonrpc":"2.0","id":1,"result":{"message":"health check","timestamp":0,"protocolVersion":2}}'
+				read_frame || exit 12
+				case "$request" in *'"method":"auth.getStatus"'*'"id":2'*) ;; *) exit 13 ;; esac
+				send_frame '{"jsonrpc":"2.0","id":2,"result":{"isAuthenticated":true,"login":"test"}}'
+				read_frame || exit 14
+				case "$request" in *'"method":"session.resume"'*'"sessionId":"persisted-session"'*) ;; *) exit 15 ;; esac
+			fi
+			echo "$2" >&2
+			while ! test -f "$1"; do sleep 0.02; done
+			exit 137
+SH", "test-copilot", release, phase]), null, null, "copilot");
+		auto session = attachSession(server, 1, "persisted-session", "persisted-session",
+			"model", "/work", null, null, null, null, SessionConfig.init);
+		auto child = __traits(getMember, server, "process");
+		auto fixture = new FixtureProcessCleanup(child, descendants: true);
+		auto guard = HangGuard("Copilot attributed process exit during " ~ phase, &fixture.kill);
+		scope (exit) guard.cancel();
+
+		bool requestPending;
+		session.onStderr = (string line) {
+			assert(line == phase);
+			requestPending = true;
+			attachMemoryScopeFixture(child, scratch.path, scopePath, {
+				write(events, "oom 1\noom_kill 1\n");
+				write(release, "");
+			});
+		};
+		int[] exits;
+		session.onExit = (int status) {
+			guard.cancel();
+			exits ~= status;
+			assert(session.startupFailure.length > 0 && !session.nativeSessionResumable);
+			assert(session.execFailure.isNull);
+			assert(session.memoryKill.get == MemoryKill(MemoryKiller.kernelTaskLimit, 1));
+		};
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(requestPending && exits == [137]);
+	}
 }

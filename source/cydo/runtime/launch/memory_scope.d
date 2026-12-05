@@ -7,7 +7,7 @@ version (linux):
 import core.sys.posix.unistd : getuid;
 import cydo.runtime.config : CydoConfig, MemoryLimitsConfig, SandboxConfig;
 import cydo.runtime.launch.sandbox_renderer : resolveExecutablePath;
-import cydo.runtime.launch.types : AgentMemoryScope, AgentScopeHost, MemoryLimits, ResolvedSandbox;
+import cydo.runtime.launch.types : AgentMemoryScope, AgentScopeHost, MemoryEventCounts, MemoryLimits, ResolvedSandbox;
 import std.algorithm : canFind, endsWith, startsWith;
 import std.conv : to;
 import std.digest.sha : sha256Of;
@@ -87,14 +87,46 @@ private enum serviceRemedy = "\nMemory limits need CyDo to run as a systemd user
 	~ "`systemd-run --user --pty --same-dir --wait --collect --unit=cydo-dev "
 	~ "--setenv=… ./build/cydo`.";
 
-string serviceUnitFromCgroup(string procSelfCgroup, uint uid)
+private string unifiedCgroupPath(string procCgroup, string remedy = null)
 {
 	import std.string : splitLines;
 
-	auto lines = procSelfCgroup.splitLines();
+	auto lines = procCgroup.splitLines();
 	enforce(lines.length == 1 && lines[0].startsWith("0::/"),
-		"Memory limits require the cgroup v2 unified hierarchy" ~ serviceRemedy);
-	auto path = lines[0][3 .. $];
+		"Memory limits require the cgroup v2 unified hierarchy" ~ remedy);
+	return lines[0][3 .. $];
+}
+
+string agentScopeCgroupPath(string procPidCgroup, string slice)
+{
+	auto path = unifiedCgroupPath(procPidCgroup);
+	auto components = path.split("/");
+	enforce(components.length >= 3 && components[$ - 1].endsWith(".scope")
+		&& components[$ - 2] == slice, "Unexpected agent cgroup " ~ path);
+	return path;
+}
+
+MemoryEventCounts parseMemoryEventsLocal(string contents)
+{
+	import std.ascii : isDigit;
+	import std.algorithm : all;
+	import std.string : splitLines;
+
+	ulong[string] counts;
+	foreach (line; contents.splitLines())
+	{
+		auto fields = line.split();
+		enforce(fields.length == 2 && fields[1].all!isDigit && fields[0] !in counts,
+			"Invalid memory.events.local line: " ~ line);
+		counts[fields[0]] = fields[1].to!ulong;
+	}
+	enforce("oom" in counts && "oom_kill" in counts, "Missing local OOM counters");
+	return MemoryEventCounts(counts["oom"], counts["oom_kill"]);
+}
+
+string serviceUnitFromCgroup(string procSelfCgroup, uint uid)
+{
+	auto path = unifiedCgroupPath(procSelfCgroup, serviceRemedy);
 	auto components = path.split("/");
 	enforce(components.canFind("user@" ~ uid.to!string ~ ".service"),
 		"CyDo is not running under your systemd user manager (cgroup " ~ path ~ ")" ~ serviceRemedy);
@@ -324,4 +356,39 @@ unittest // Resetting the slice clears every memory limit and reports systemctl 
 	auto error = collectException(resetAgentSlice(slice));
 	assert(error !is null);
 	assert(error.msg.canFind("Failed to connect to bus"), error.msg);
+}
+
+@("Local memory events distinguish scope, ancestor, and userspace kills")
+unittest
+{
+	import std.exception : assertThrown;
+
+	assert(parseMemoryEventsLocal("low 0\nhigh 0\nmax 40\noom 1\noom_kill 1\noom_group_kill 0\n")
+		== MemoryEventCounts(1, 1));
+	assert(parseMemoryEventsLocal("low 0\nhigh 0\nmax 0\noom 0\noom_kill 1\noom_group_kill 0\n")
+		== MemoryEventCounts(0, 1));
+	assert(parseMemoryEventsLocal("low 0\nhigh 30\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n")
+		== MemoryEventCounts(0, 0));
+	foreach (invalid; ["oom 1\n", "oom 1\noom_kill 1\noom 0\n", "oom 1\noom_kill x\n"])
+		assertThrown(parseMemoryEventsLocal(invalid));
+}
+
+@("Agent cgroup must be a scope directly under the requested instance slice")
+unittest
+{
+	import std.exception : assertThrown;
+
+	enum slice = "cydo-abc.slice";
+	enum parent = "/user.slice/user-1000.slice/user@1000.service/";
+	enum path = parent ~ "cydo.slice/" ~ slice ~ "/run-r1.scope";
+	assert(agentScopeCgroupPath("0::" ~ path ~ "\n", slice) == path);
+	foreach (invalid; [
+		"0::" ~ parent ~ "cydo.slice/cydo-other.slice/run-r1.scope",
+		"0::" ~ parent ~ "cydo.slice/" ~ slice ~ "/run-r1.service",
+		"0::" ~ parent ~ "cydo.slice/" ~ slice ~ "/deep.slice/run-r1.scope",
+		"0::" ~ parent ~ "app.slice/run-r1.scope",
+		"2:memory:/agent\n1:name=systemd:/agent\n",
+		"0::/",
+	])
+		assertThrown(agentScopeCgroupPath(invalid, slice));
 }

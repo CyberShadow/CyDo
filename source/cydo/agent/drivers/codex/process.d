@@ -1,5 +1,7 @@
 module cydo.agent.drivers.codex.process;
 
+import cydo.runtime.launch.types : MemoryKill;
+
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import std.exception : enforce;
@@ -195,6 +197,11 @@ class AppServerProcess
 			return;
 		exitQueued_ = true;
 		scheduleOwnerExit({ fanout(status); });
+	}
+
+	@property Nullable!MemoryKill memoryKill()
+	{
+		return process is null ? Nullable!MemoryKill.init : process.memoryKill;
 	}
 
 	@property Nullable!ExecFailure execFailure()
@@ -789,4 +796,55 @@ unittest
 		assert(mineEvents.length == 1 && otherEvents.length == otherCount, params);
 		assert(jsonParse!JsonRpcRequest(mineEvents[0].raw).method == method);
 	}
+}
+
+version (linux)
+@("Both Codex routes observe the memory attribution captured at app-server reap")
+unittest
+{
+	import cydo.agent.drivers.codex : TestCodexConnection;
+	import cydo.agent.process : FixtureProcessCleanup, attachMemoryScopeFixture;
+	import cydo.foundation.testing : HangGuard;
+	import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
+	import std.file : mkdir, write;
+
+	auto scratch = TestDir("codex-memory");
+	enum scopePath = "/run-app-server.scope";
+	auto dir = scratch.path ~ scopePath;
+	mkdir(dir);
+	auto events = dir ~ "/memory.events.local";
+	write(events, "oom 3\noom_kill 4\n");
+	write(dir ~ "/cgroup.procs", "");
+
+	auto server = makeTestAppServerProcess(new TestCodexConnection);
+	server.process = new AgentProcess(["/bin/sh", "-c", "read -r go; exit 137"]);
+	auto fixture = new FixtureProcessCleanup(server.process);
+	auto guard = HangGuard("Codex task and operation exits after memory attribution", &fixture.kill);
+	scope (exit) guard.cancel();
+	attachMemoryScopeFixture(server.process, scratch.path, scopePath);
+	server.process.onExit = &server.confirmedExit;
+
+	Nullable!MemoryKill[] observations;
+	int[] statuses;
+	void onExit(int status)
+	{
+		statuses ~= status;
+		observations ~= server.memoryKill;
+		// Once the first route sees the result, replace the evidence. Both routes
+		// must receive the snapshot taken when the common process was reaped.
+		write(events, "oom 10\noom_kill 20\n");
+		if (observations.length == 2)
+			guard.cancel();
+	}
+	CodexSessionRouteTarget route;
+	route.onServerExit = &onExit;
+	server.registerSessionByTid(1, route);
+	server.registerOperationSessionByTid(server.reserveOperationRouteTid(), route);
+
+	write(events, "oom 4\noom_kill 5\n");
+	server.process.sendMessage("go");
+	socketManager.loop();
+	guard.assertNotFired();
+	auto expected = Nullable!MemoryKill(MemoryKill(MemoryKiller.kernelTaskLimit, 1));
+	assert(statuses == [137, 137] && observations == [expected, expected]);
 }

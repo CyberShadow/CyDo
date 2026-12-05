@@ -39,7 +39,7 @@ import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.sandbox_materialization : taskTmpAgentPath, taskTmpHostPath;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentSandboxConfig, AgentScopeHost, NativeHistoryProfile,
-	NativeHistoryRule, ProcessLaunch, TaskIsolationOverrides;
+	MemoryKill, MemoryKiller, NativeHistoryRule, ProcessLaunch, TaskIsolationOverrides;
 import launchSandbox = cydo.runtime.launch.sandbox;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 	HistoryAccess, LiveHistoryContext, LiveHistoryWatchResolution,
@@ -316,6 +316,34 @@ struct SandboxedCommandResult
 	string stderr;
 }
 
+enum maxMemoryKillResumes = 3;
+
+struct MemoryKillNotice
+{
+	MemoryKill attribution;
+	string taskMemoryMax;
+	int attempt;
+
+	string reason() const
+	{
+		final switch (attribution.killer)
+		{
+		case MemoryKiller.kernelTaskLimit:
+			return "Agent process killed by kernel OOM killer (task memory limit"
+				~ (taskMemoryMax.length ? " " ~ taskMemoryMax : "") ~ ")";
+		case MemoryKiller.kernelSharedLimit:
+			return "Agent process killed by kernel OOM killer (shared memory limit)";
+		case MemoryKiller.oomd:
+			return "Agent process killed by systemd-oomd (memory pressure)";
+		}
+	}
+}
+
+private struct Interruption
+{
+	Nullable!MemoryKillNotice memoryKill;
+}
+
 struct TaskSessionRunnerHost
 {
 	RuntimeDirBase runtimeBase;
@@ -344,6 +372,7 @@ struct TaskSessionRunnerHost
 	void delegate(int tid) publishTaskSnapshot;
 	void delegate(int tid) onTaskTurnCompletedAlive;
 	bool delegate(int tid) pump;
+	void delegate(int tid) unparkMailbox;
 	bool delegate(int tid) hasLiveBatchOwner;
 	bool delegate(int tid) hasPendingChildQuestion;
 	void delegate(int tid, string reason) failPresentedChildQuestions;
@@ -403,6 +432,7 @@ struct TaskSessionRunnerHost
 	void delegate(int tid) stopJsonlWatch;
 	void delegate(int tid) broadcastHistoryOperations;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, bool retryToolCall) sendSystemRestartNudge;
+	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, MemoryKillNotice notice) sendMemoryKillResume;
 	int[] delegate() snapshotTaskIds;
 	bool delegate(const TaskData* td) isSingletonTask;
 	bool delegate(int tid) hasRestoredWork;
@@ -596,6 +626,12 @@ class TaskSessionRunner
 		enum subject = "Process exited unexpectedly";
 		task.error = failureNote(task.error, subject);
 		applySessionFailure(task, task.error, subject);
+	}
+
+	private static string memoryKillLimitError(MemoryKillNotice notice)
+	{
+		return notice.reason() ~ "; automatic resume limit of "
+			~ maxMemoryKillResumes.to!string ~ " reached";
 	}
 
 	private void refuseYield(int tid, YieldGateFinding finding)
@@ -1772,6 +1808,24 @@ public:
 			current = host_.getTask(tid);
 			if (current is null)
 				return;
+			auto memoryKill = session.memoryKill;
+			bool memoryInterrupted = !explicitExit && !memoryKill.isNull
+				&& current.agentSessionId.length > 0
+				&& (current.agentSessionId == resumeSessionId || session.nativeSessionResumable)
+				&& (current.status == TaskStatus.active || current.status == TaskStatus.waiting
+					|| current.status == TaskStatus.alive);
+			// A handshake interrupted by an attributed kill can report a
+			// startup error even though the task has a resumable session.
+			bool reportStartupFailure = failedStartup && !memoryInterrupted;
+			bool memoryResume = memoryInterrupted && current.memoryKillResumes < maxMemoryKillResumes;
+			MemoryKillNotice notice;
+			if (memoryInterrupted)
+			{
+				auto scopeConfig = current.launch.sandbox.memoryScope;
+				auto max = scopeConfig.get.limits.max;
+				notice = MemoryKillNotice(memoryKill.get, max.isNull ? null : max.get.toDisplay(),
+					current.memoryKillResumes + 1);
+			}
 			cleanupTaskLaunch(current);
 			current.launch = ProcessLaunch.init;
 			current.unsandboxedCommandExecution = UnsandboxedCommandExecution.no;
@@ -1780,13 +1834,13 @@ public:
 
 			bool plannedContinuation = explicitExit && cleanExit
 				&& (current.pendingContinuation !is null || hasOnYield);
-			host_.failSessionQuestionsOnExit(tid, plannedContinuation);
+			host_.failSessionQuestionsOnExit(tid, plannedContinuation || memoryResume);
 
 			// A Codex revert settles and reloads its own history, even
 			// if the app-server exits before the request callback runs.
 			bool revertOwnsHistory = cast(CodexSession) session !is null
 				&& (current.undoStopInProgress || current.nativeUndoState == NativeUndoState.inFlight);
-			if (failedStartup)
+			if (reportStartupFailure)
 				resetFailedStartupHistory(tid);
 			else if (!revertOwnsHistory && !current.undoStopInProgress)
 			{
@@ -1803,7 +1857,7 @@ public:
 			bool intentionalExit = !failedStartup && explicitExit;
 			settleProcessExit(tid, current);
 
-			if (failedStartup)
+			if (reportStartupFailure)
 			{
 				if (!execFailure.isNull)
 					finalizeLaunchFailure(tid, execFailureMessage(execFailure.get),
@@ -1827,12 +1881,23 @@ public:
 
 			if (!intentionalExit && !exitKeepsStatus(current.status))
 			{
+				if (memoryResume)
+				{
+					current.error = null;
+					++current.memoryKillResumes;
+					resumeInterruptedTask(tid, Interruption(Nullable!MemoryKillNotice(notice)));
+					return;
+				}
+				if (memoryInterrupted)
+					current.error = memoryKillLimitError(notice);
 				applyUnexpectedExit(current);
 				host_.transitionTaskFrom(tid,
 					[TaskStatus.pending, TaskStatus.active, TaskStatus.alive,
 						TaskStatus.waiting], TaskStatus.failed,
 					TaskNotificationChange.preserve);
 				host_.recordChildTerminal(tid);
+				if (memoryInterrupted)
+					host_.appendTaskDiagnostic(tid, "Agent killed for memory", current.error);
 				return;
 			}
 
@@ -2095,19 +2160,30 @@ public:
 			infof("Resuming session %d/%d (tid=%d, agent=%s, status=%s)",
 				i + 1, toResume.length, tid, td.agentName, status);
 
-			// Retry advice applies only before a wait is recorded. An active
-			// task can owe restored results after another event released its
-			// carrier. Capture the restored-work decision before resuming.
-			// Before batch registration, already-active children have no
-			// batch destination. A child whose first prompt was never
-			// accepted starts fresh and receives the restart nudge.
-			bool restoredWork = (status == TaskStatus.active || status == TaskStatus.waiting)
-				&& host_.hasRestoredWork(tid);
-			if (status == TaskStatus.active
-				|| (status == TaskStatus.waiting && !restoredWork))
-				resumeActiveTask(tid, !restoredWork);
-			else
-				resumeTask(tid).ignoreResult();
+			resumeInterruptedTask(tid, Interruption.init);
+		}
+	}
+
+	private void resumeInterruptedTask(int tid, Interruption interruption)
+	{
+		auto status = requireTask(tid, "Interrupted task must exist").status;
+		// Active tasks can owe restored results after another event released
+		// their carrier. Capture restored work before waking the task.
+		bool restoredWork = (status == TaskStatus.active || status == TaskStatus.waiting)
+			&& host_.hasRestoredWork(tid);
+		if (status == TaskStatus.active || (status == TaskStatus.waiting && !restoredWork))
+			resumeActiveTask(tid, !restoredWork, interruption);
+		else if (interruption.memoryKill.isNull)
+			resumeTask(tid).ignoreResult();
+		else
+		{
+			auto notice = interruption.memoryKill.get;
+			wakeInterruptedSession(tid, interruption, target => resolve()).then(() {
+				host_.appendTaskDiagnostic(tid, "Agent killed for memory",
+					notice.reason() ~ "; resumed automatically (" ~ notice.attempt.to!string
+					~ " of " ~ maxMemoryKillResumes.to!string ~ ")");
+				host_.pump(tid);
+			}).ignoreResult();
 		}
 	}
 
@@ -2116,12 +2192,23 @@ public:
 		return wakeSession(tid, (AgentSession target) => resolve());
 	}
 
-	void resumeActiveTask(int tid, bool retryToolCall)
+	private Promise!void wakeInterruptedSession(int tid, Interruption interruption, TaskWakeWrite write)
+	{
+		return wakeSession(tid, (AgentSession target) {
+			if (!interruption.memoryKill.isNull)
+				host_.unparkMailbox(tid);
+			return write(target);
+		});
+	}
+
+	void resumeActiveTask(int tid, bool retryToolCall, Interruption interruption = Interruption.init)
 	{
 		auto task = requireTask(tid, "Restart nudge requires a live task");
 		auto claim = claimTurn(tid, task.turns.yielded ? TurnPurpose.gate : TurnPurpose.mainWork);
-		submitThroughWake((int wakeTid, TaskWakeWrite write) => wakeSession(wakeTid, write),
-			tid, target => host_.sendSystemRestartNudge(tid, target, claim, retryToolCall))
+		submitThroughWake((int wakeTid, TaskWakeWrite write) => wakeInterruptedSession(wakeTid, interruption, write),
+			tid, target => interruption.memoryKill.isNull
+				? host_.sendSystemRestartNudge(tid, target, claim, retryToolCall)
+				: host_.sendMemoryKillResume(tid, target, claim, interruption.memoryKill.get))
 			.then((SubmissionOutcome outcome) {
 				if (cast(TaskWakeFailed) outcome.rejection)
 					settleRecoveryWakeFailure(tid);
@@ -5055,6 +5142,10 @@ version (unittest) class YieldGateTestSession : AgentSession
 	@property void onOutput(void delegate(TranslatedEvent) callback) { outputCallback = callback; }
 	@property string startupFailure() { return null; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
+	Nullable!MemoryKill memoryKillAtExit;
+	bool nativeSessionResumableAtExit;
+	@property bool nativeSessionResumable() { return nativeSessionResumableAtExit; }
+	@property Nullable!MemoryKill memoryKill() { return memoryKillAtExit; }
 	@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }
 	void delegate(string) stderr;
 	@property void onStderr(void delegate(string) callback) { stderr = callback; }
@@ -7453,6 +7544,10 @@ version (unittest) private final class DeferredExitTestSession : AgentSession
 	Nullable!ExecFailure execFailureAtExit;
 	@property string startupFailure() { return failureAtExit; }
 	@property TranslatedEvent startupFailureReport() { return reportAtExit; }
+	Nullable!MemoryKill memoryKillAtExit;
+	bool nativeSessionResumableAtExit;
+	@property bool nativeSessionResumable() { return nativeSessionResumableAtExit; }
+	@property Nullable!MemoryKill memoryKill() { return memoryKillAtExit; }
 	@property Nullable!ExecFailure execFailure() { return execFailureAtExit; }
 	@property void onStderr(void delegate(string) callback) {}
 	@property void onExit(void delegate(int) callback) { exitCallback = callback; }
@@ -9093,4 +9188,361 @@ version (unittest) package(cydo) void withShutdownTestSession(
 			test(runner);
 			assert(*lifecycle == ["open", "close"]);
 		}, shuttingDown: true);
+}
+
+version (unittest) private final class MemoryExitFixture
+{
+	import cydo.runtime.config.memory : MemorySize;
+	import cydo.runtime.launch.types : AgentMemoryScope;
+
+	TaskData[int] tasks;
+	TaskSessionRunner runner;
+	DeferredExitTestAgent agent;
+	bool shuttingDown;
+	bool pendingQuestion;
+	MemoryKillNotice[] nudges;
+	string[] terminalResults;
+	string[] diagnostics;
+
+	this(string root, TaskStatus status, string nativeId = "existing-session")
+	{
+		auto fixture = GitMetadataLaunchFixture(root: root, workspaceRoot: root);
+		auto catalog = gitMetadataTaskCatalog(fixture, "task_types:\n  runner:\n    model_class: large\n");
+		agent = new DeferredExitTestAgent;
+		runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+			unrestrictedLaunchTestSandbox(), "", root);
+		with (runner.host_)
+		{
+			agentForTask = (int tid) => agent;
+			tryAgentForTask = agentForTask;
+			shuttingDown = () => this.shuttingDown;
+			publishTaskSnapshot = (int tid) {};
+			broadcastTask = (int tid, TranslatedEvent event) {};
+			hasLiveBatchOwner = (int tid) => true;
+			hasRestoredWork = (int tid) => false;
+			hasPendingChildQuestion = (int tid) => pendingQuestion;
+			sendPendingChildAnswerReminder = (int tid, AgentSession target) => false;
+			pump = (int tid) => false;
+			unparkMailbox = (int tid) {};
+			touchAndPersistLastActive = (int tid) {};
+			ensureHistoryLoadedForExit = (int tid) => Nullable!TaskHistoryResolution.init;
+			finalReconcileJsonlIfPresent = (int tid, Nullable!TaskHistoryResolution resolution) {};
+			ingestTranscriptRows = (int tid, const(string)[] rows) {};
+			stopJsonlWatch = (int tid) {};
+			failSessionQuestionsOnExit = (int tid, bool plannedContinuation) {
+				if (!plannedContinuation)
+					pendingQuestion = false;
+			};
+			failPendingPermissionPromptOnExit = (int tid) {};
+			cancelExitBackgroundWork = (int tid) {};
+			resetHistoryWatermarkAfterExit = (int tid) => false;
+			resetHistoryWatermarkOnly = (int tid) => false;
+			unsubscribeTaskHistorySubscribers = (int tid) {};
+			persistResultText = (int tid, string result) {};
+			transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange change) {
+				assert(tasks[tid].status == from);
+				tasks[tid].status = to;
+			};
+			transitionTaskFrom = (int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange change) {
+				import std.algorithm : canFind;
+				assert(from.canFind(tasks[tid].status));
+				tasks[tid].status = to;
+			};
+			recordChildTerminal = (int tid) {
+				terminalResults ~= tasks[tid].resultText;
+				return true;
+			};
+			appendTaskDiagnostic = (int tid, string subject, string body) {
+				diagnostics ~= subject ~ "\n" ~ body;
+			};
+			emitTaskReload = (int tid) {};
+			sendMemoryKillResume = (int tid, AgentSession target, TurnClaim claim, MemoryKillNotice notice) {
+				assert(target is runner.sessionForTask(tid));
+				nudges ~= notice;
+				tasks[tid].turns.accept(claim);
+				return resolve(SubmissionOutcome());
+			};
+		}
+		addTask(1, status, nativeId);
+	}
+
+	void addTask(int tid, TaskStatus status, string nativeId = "existing-session")
+	{
+		tasks[tid] = TaskData(tid, "local", "");
+		auto task = &tasks[tid];
+		task.taskType = "runner";
+		task.agentName = "claude";
+		task.agentSessionId = nativeId;
+		task.status = status;
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead);
+		runner.resumeTask(tid).ignoreResult();
+		drainNextTicks();
+		assert(runner.sessionForTask(tid) !is null);
+	}
+
+	@property TaskData* task() { return 1 in tasks; }
+
+	void exit(bool attributed = true, int tid = 1, bool nativeSessionConfirmed = true)
+	{
+		auto task = &tasks[tid];
+		auto session = cast(DeferredExitTestSession) runner.sessionForTask(tid);
+		assert(session !is null);
+		session.nativeSessionResumableAtExit = nativeSessionConfirmed;
+		if (attributed)
+		{
+			AgentMemoryScope memoryScope;
+			memoryScope.limits.max = MemorySize.fromString("1G");
+			task.launch.sandbox.memoryScope = memoryScope;
+			session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
+		}
+		session.exit(-9);
+		drainNextTicks();
+	}
+}
+
+@("An active task resumes for its first three memory kills and reports failure to its parent on the fourth")
+unittest
+{
+	import std.algorithm : canFind;
+	auto scratch = TestDir("memory-exit");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	fixture.pendingQuestion = true;
+	foreach (attempt; 1 .. 4)
+	{
+		fixture.exit();
+		assert(fixture.task.status == TaskStatus.active);
+		assert(fixture.agent.sessions.length == attempt + 1);
+		assert(fixture.task.memoryKillResumes == attempt);
+		assert(fixture.nudges.length == attempt);
+		assert(fixture.nudges[$ - 1] == MemoryKillNotice(MemoryKill(MemoryKiller.kernelTaskLimit, 1), "1G", attempt));
+		assert(fixture.pendingQuestion && fixture.terminalResults.length == 0);
+	}
+	fixture.exit();
+	assert(fixture.task.status == TaskStatus.failed && fixture.agent.sessions.length == 4);
+	assert(fixture.nudges.length == 3 && !fixture.pendingQuestion);
+	auto error = fixture.task.error;
+	assert(error.canFind("kernel OOM killer") && error.canFind("automatic resume limit of 3 reached"), error);
+	assert(fixture.terminalResults == [error] && fixture.task.resultText == error);
+	assert(fixture.diagnostics == ["Agent killed for memory\n" ~ error]);
+}
+
+@("A confirmed idle task can recover from startup errors caused by memory kills during resume")
+unittest
+{
+	import std.algorithm : canFind;
+	auto scratch = TestDir("memory-exit");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.alive);
+	fixture.exit();
+	foreach (attempt; 2 .. 4)
+	{
+		fixture.agent.sessions[$ - 1].failureAtExit = "Resume handshake disconnected";
+		fixture.exit(nativeSessionConfirmed: false);
+		assert(fixture.task.status == TaskStatus.alive && fixture.task.memoryKillResumes == attempt);
+		assert(fixture.agent.sessions.length == attempt + 1 && fixture.nudges.length == 0);
+		assert(fixture.agent.resumeId == fixture.task.agentSessionId);
+		assert(fixture.terminalResults.length == 0 && fixture.diagnostics.length == attempt);
+		assert(fixture.diagnostics[$ - 1].canFind("resumed automatically (" ~ attempt.to!string ~ " of 3)"));
+	}
+
+	fixture.agent.sessions[$ - 1].failureAtExit = "Resume handshake disconnected";
+	fixture.exit(nativeSessionConfirmed: false);
+	assert(fixture.task.status == TaskStatus.failed && fixture.task.memoryKillResumes == 3);
+	assert(fixture.agent.sessions.length == 4 && fixture.nudges.length == 0);
+	assert(fixture.task.error.canFind("kernel OOM killer") && fixture.task.error.canFind("automatic resume limit of 3 reached"));
+	assert(fixture.terminalResults == [fixture.task.error] && fixture.diagnostics.length == 4);
+	assert(fixture.diagnostics[$ - 1] == "Agent killed for memory\n" ~ fixture.task.error);
+}
+
+@("Replacing a memory-killed session retries parked delivery in normal turn order")
+unittest
+{
+	import cydo.domain.storage.persistence : PersistedBatch, QuestionRecord;
+	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
+	import cydo.mcp.payloads : TaskResult;
+	import cydo.workflow.tools.backend : WorkflowToolsHost;
+
+	import std.algorithm : canFind;
+
+	foreach (mode; ["unparked", "parked", "replacement refuses", "active turn"])
+	{
+		auto scratch = TestDir("memory-exit");
+		auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.waiting);
+		auto runner = fixture.runner;
+		auto original = runner.sessionForTask(1);
+		fixture.tasks[2] = TaskData(2, "local", "");
+		fixture.tasks[2].status = TaskStatus.completed;
+		enum report = "queued child report";
+		string[] attempts;
+		string[] refusals;
+		bool delivered;
+		auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+			getTask: (int tid) => tid in fixture.tasks,
+			loadTaskDeps: () => [PersistedBatch(1, 1, [2], [toJson(TaskResult(summary: report))])],
+			loadQuestions: () => cast(QuestionRecord[]) null,
+			shuttingDown: () => false,
+			wakeSession: (int tid, TaskWakeWrite write) => runner.wakeSession(tid, write),
+			broadcastTaskUpdate: (int tid) {},
+			appendAndBroadcastRecoveryDeliveryDiagnostic: (int tid, string subject, string error) {
+				assert(tid == 1);
+				refusals ~= error;
+			},
+			broadcastFocusHint: (int from, int to) {},
+			persistRemoveTaskBatch: (ulong batchId) { assert(batchId == 1); },
+			systemKeyword: () => "SYSTEM",
+			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
+				string[string] vars, string bodyVar) => "{}",
+			sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim,
+				const(ContentBlock)[] blocks, string meta, string nonce, void delegate(TaskData*) commit) {
+				assert(tid == 1 && target is runner.sessionForTask(tid));
+				assert(blocks.length == 1 && nonce == "batch:1" && blocks[0].text.canFind(report));
+				auto isOriginal = target is original;
+				auto label = isOriginal ? "original" : "replacement";
+				attempts ~= label;
+				if (isOriginal || mode == "replacement refuses")
+					return resolve(SubmissionOutcome(new Exception(label ~ " refused")));
+				delivered = true;
+				commit(fixture.task);
+				fixture.task.turns.accept(claim);
+				return resolve(SubmissionOutcome());
+			},
+		));
+		backend.rebuildWaits();
+		runner.host_.hasRestoredWork = &backend.hasRestoredWork;
+		runner.host_.pump = &backend.pump;
+		runner.host_.unparkMailbox = &backend.unparkMailbox;
+		if (mode != "unparked")
+		{
+			assert(backend.pump(1));
+			drainNextTicks();
+			assert(attempts == ["original"] && refusals == ["original refused"]);
+			assert(!backend.pump(1), "Original refusal must park the mailbox");
+		}
+		assert(backend.hasRestoredWork(1) && !delivered);
+
+		if (mode == "active turn")
+		{
+			auto userClaim = runner.claimTurn(1, TurnPurpose.mainWork);
+			runner.wakeSession(1, (AgentSession target) {
+				assert(target is original);
+				fixture.task.turns.accept(userClaim);
+				return resolve();
+			}).ignoreResult();
+			drainNextTicks();
+			fixture.agent.sessions[0].emit(TranslatedEvent(`{"type":"turn/working"}`, null));
+			assert(fixture.task.status == TaskStatus.active && fixture.task.turns.busy);
+		}
+
+		fixture.exit();
+		assert(fixture.task.memoryKillResumes == 1 && fixture.agent.sessions.length == 2);
+		if (mode == "active turn")
+		{
+			assert(fixture.nudges.length == 1 && fixture.task.turns.busy);
+			assert(attempts == ["original"] && !delivered);
+			runner.host_.startJsonlWatch = (int tid) {};
+			runner.host_.broadcastHistoryOperations = (int tid) {};
+			fixture.agent.sessions[1].emit(TranslatedEvent(`{"type":"turn/result","result":"Recovered"}`, null));
+			drainNextTicks();
+		}
+		else
+			assert(fixture.nudges.length == 0 && fixture.diagnostics.length == 1);
+		assert(attempts == (mode == "unparked" ? ["replacement"] : ["original", "replacement"]));
+		if (mode == "replacement refuses")
+		{
+			assert(!delivered && backend.hasRestoredWork(1));
+			assert(refusals == ["original refused", "replacement refused"]);
+			assert(!backend.pump(1), "Replacement refusal must park the mailbox again");
+		}
+		else
+			assert(delivered && !backend.hasRestoredWork(1));
+	}
+}
+
+@("A failed wake after a memory kill does not report a successful relaunch")
+unittest
+{
+	import std.algorithm : canFind;
+	auto scratch = TestDir("memory-exit");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.alive);
+	fixture.agent.createFailure = "replacement launch failed";
+	fixture.exit();
+	assert(fixture.task.status == TaskStatus.failed && fixture.agent.sessions.length == 1);
+	assert(fixture.terminalResults == ["replacement launch failed"]);
+	assert(fixture.diagnostics.length == 1);
+	assert(fixture.diagnostics[0].canFind("Failed to resume session"));
+	assert(!fixture.diagnostics[0].canFind("resumed automatically"));
+}
+
+@("Memory evidence preserves existing outcomes on requested, startup, and settled exits")
+unittest
+{
+	foreach (mode; ["killed", "requested", "undo", "shutdown", "startup", "completed", "failed"])
+	{
+		auto initial = mode == "completed" ? TaskStatus.completed
+			: mode == "failed" ? TaskStatus.failed : TaskStatus.active;
+		auto scratch = TestDir("memory-exit");
+		auto nativeId = mode == "startup" ? "" : "existing-session";
+		auto ordinary = new MemoryExitFixture(scratch.sub("ordinary"), initial, nativeId);
+		auto attributed = new MemoryExitFixture(scratch.sub("attributed"), initial, nativeId);
+		foreach (fixture; [ordinary, attributed])
+		{
+			fixture.task.sessionKilled = mode == "killed";
+			fixture.task.exitRequested = mode == "requested";
+			fixture.task.undoStopInProgress = mode == "undo";
+			fixture.shuttingDown = mode == "shutdown";
+			if (mode == "startup")
+				fixture.agent.sessions[0].failureAtExit = "Agent could not start";
+			fixture.exit(fixture is attributed, nativeSessionConfirmed: mode != "startup");
+			assert(fixture.agent.sessions.length == 1 && fixture.nudges.length == 0, mode);
+			assert(fixture.task.memoryKillResumes == 0, mode);
+		}
+		assert(attributed.task.status == ordinary.task.status, mode);
+		assert(attributed.task.error == ordinary.task.error, mode);
+		assert(attributed.task.resultText == ordinary.task.resultText, mode);
+		assert(attributed.terminalResults == ordinary.terminalResults, mode);
+		assert(attributed.diagnostics == ordinary.diagnostics, mode);
+	}
+}
+
+@("An exit without memory evidence retains the unexpected-exit failure")
+unittest
+{
+	auto scratch = TestDir("memory-exit");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	fixture.exit(false);
+	assert(fixture.task.status == TaskStatus.failed);
+	assert(fixture.terminalResults == ["Process exited unexpectedly"]);
+	assert(fixture.task.error == "Process exited unexpectedly" && fixture.nudges.length == 0);
+}
+
+
+@("An attributed exit before native init fails without spending a memory recovery attempt")
+unittest
+{
+	foreach (nativeId; ["", "provisional-native-id"])
+	{
+		auto scratch = TestDir("memory-exit");
+		auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "");
+		fixture.task.agentSessionId = nativeId;
+		fixture.exit(nativeSessionConfirmed: nativeId.length == 0);
+		assert(fixture.task.status == TaskStatus.failed && fixture.task.memoryKillResumes == 0);
+		assert(fixture.agent.sessions.length == 1 && fixture.nudges.length == 0);
+		assert(fixture.terminalResults == ["Process exited unexpectedly"]);
+	}
+}
+
+@("Two tasks consume independent memory recovery budgets")
+unittest
+{
+	auto scratch = TestDir("memory-exit");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	fixture.addTask(2, TaskStatus.active);
+
+	fixture.exit();
+	fixture.exit();
+	fixture.exit(tid: 2);
+	assert(fixture.tasks[1].memoryKillResumes == 2 && fixture.tasks[2].memoryKillResumes == 1);
+	assert(fixture.nudges[0].attempt == 1 && fixture.nudges[1].attempt == 2
+		&& fixture.nudges[2].attempt == 1);
+	assert(fixture.tasks[1].status == TaskStatus.active && fixture.tasks[2].status == TaskStatus.active);
+	assert(fixture.terminalResults.length == 0);
 }

@@ -7,6 +7,34 @@ import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.config : AgentDriver, MemorySize;
 
+struct MemoryEventCounts
+{
+	ulong oom, oomKill;
+}
+
+enum MemoryKiller { kernelTaskLimit, kernelSharedLimit, oomd }
+
+struct MemoryKill
+{
+	MemoryKiller killer;
+	ulong oomKills;
+}
+
+Nullable!MemoryKill classifyMemoryKill(int exitStatus, Nullable!MemoryEventCounts delta,
+	ulong oomdOoms, ulong baselineOomdOoms) pure
+{
+	import core.sys.posix.signal : SIGKILL;
+
+	if ((exitStatus == -SIGKILL || exitStatus == 128 + SIGKILL)
+		&& !delta.isNull && delta.get.oomKill > 0)
+		return Nullable!MemoryKill(MemoryKill(
+			delta.get.oom > 0 ? MemoryKiller.kernelTaskLimit : MemoryKiller.kernelSharedLimit,
+			delta.get.oomKill));
+	if (exitStatus == -SIGKILL && oomdOoms > baselineOomdOoms)
+		return Nullable!MemoryKill(MemoryKill(MemoryKiller.oomd));
+	return Nullable!MemoryKill.init;
+}
+
 struct AgentSandboxConfig
 {
 	void delegate(ref SandboxPaths paths, ref string[string] env) configureSandbox;
@@ -174,4 +202,35 @@ unittest
 	assigned.sandbox.paths.require(path, PathAccess.alwaysRw, copyOrigin);
 	assert(source.sandbox.paths.exact(path).get.effectiveMode == PathMode.ro);
 	assert(assigned.sandbox.paths.exact(path).get.effectiveMode == PathMode.always_rw);
+}
+
+@("Memory kill attribution requires the matching exit status and cgroup evidence")
+unittest
+{
+	alias Counts = Nullable!MemoryEventCounts;
+	alias Result = Nullable!MemoryKill;
+	struct Case
+	{
+		int status;
+		Counts delta;
+		ulong oomd;
+		Result expected;
+		ulong baselineOomd;
+	}
+	foreach (probe; [
+		Case(-9, Counts(MemoryEventCounts(1, 1)), 1,
+			Result(MemoryKill(MemoryKiller.kernelTaskLimit, 1))),
+		Case(137, Counts(MemoryEventCounts(0, 1)), 0,
+			Result(MemoryKill(MemoryKiller.kernelSharedLimit, 1))),
+		Case(-9, Counts(MemoryEventCounts(0, 0))),
+		Case(0, Counts(MemoryEventCounts(5, 5))),
+		Case(1, Counts(MemoryEventCounts(5, 5))),
+		Case(-9, Counts.init, 1, Result(MemoryKill(MemoryKiller.oomd))),
+		Case(-9, Counts.init, 4, Result.init, 4),
+		Case(-9, Counts.init, 0, Result.init, 4),
+		Case(-9, Counts.init, 5, Result(MemoryKill(MemoryKiller.oomd)), 4),
+		Case(137, Counts.init, 1),
+		Case(-15, Counts(MemoryEventCounts(1, 1))),
+	])
+		assert(classifyMemoryKill(probe.status, probe.delta, probe.oomd, probe.baselineOomd) == probe.expected);
 }

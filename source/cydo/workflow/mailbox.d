@@ -43,6 +43,11 @@ struct Mailbox
 		parkedAt_ = attempted;
 	}
 
+	void unpark()
+	{
+		parkedAt_ = ulong.max;
+	}
+
 	private bool offer(MailboxEvent event)
 	{
 		foreach (i, waiter; waiters_)

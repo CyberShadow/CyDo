@@ -1,5 +1,7 @@
 module cydo.agent.session;
 
+import cydo.runtime.launch.types : MemoryKill;
+
 import std.typecons : Nullable;
 
 import ae.utils.promise : Promise;
@@ -200,6 +202,9 @@ interface AgentSession
 
 	/// Exec failure, available when the session exits.
 	@property Nullable!ExecFailure execFailure();
+	/// True once the agent has confirmed the native session, including after process exit.
+	@property bool nativeSessionResumable();
+	@property Nullable!MemoryKill memoryKill();
 
 	/// Callback: called when the agent process exits.
 	@property void onExit(void delegate(int status) dg);

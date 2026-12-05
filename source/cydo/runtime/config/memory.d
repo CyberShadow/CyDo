@@ -82,6 +82,20 @@ struct MemorySize
 			return ulong.max - 1;
 	}
 
+	string toDisplay() const
+	{
+		import std.conv : to;
+
+		if (kind == Kind.bytes && amount > 0)
+			foreach_reverse (i, suffix; "KMGT")
+			{
+				auto unit = 1UL << (10 * (i + 1));
+				if (amount % unit == 0)
+					return (amount / unit).to!string ~ suffix;
+			}
+		return toSystemd();
+	}
+
 	string toSystemd() const
 	{
 		import std.conv : to;
@@ -187,4 +201,14 @@ version (linux) unittest // Numeric caps must stay below the kernel's unlimited 
 	assert(MemorySize.fromString(largest.to!string).toSystemd() == largest.to!string);
 	assertThrown(MemorySize.fromString((largest + 1).to!string));
 	assertThrown(MemorySize.fromString("8388608T"));
+}
+
+@("Memory sizes display the largest exact binary unit")
+unittest
+{
+	foreach (input, expected; [
+		"2048": "2K", "3145728": "3M", "1024M": "1G", "2048G": "2T",
+		"1536": "1536", "0": "0", "1536K": "1536K", "85%": "85%", "infinity": "infinity",
+	])
+		assert(MemorySize.fromString(input).toDisplay() == expected, input);
 }

@@ -1,0 +1,428 @@
+module cydo.runtime.launch.scope_holder;
+
+version (linux):
+
+import ae.sys.process : asyncWait;
+import core.stdc.errno : EINTR, ENODATA, ENODEV, ENOENT, ENOTSUP, ERANGE, errno;
+import core.sys.posix.fcntl : AT_FDCWD, O_CLOEXEC, O_DIRECTORY, O_RDONLY, O_WRONLY, open;
+import core.sys.posix.signal : SIGKILL;
+import core.sys.posix.unistd : _exit, close, read, write;
+import cydo.foundation.process : spawnDetached;
+import cydo.runtime.launch.memory_scope : agentScopeCgroupPath, parseMemoryEventsLocal;
+import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath;
+import cydo.runtime.launch.types : classifyMemoryKill, MemoryEventCounts, MemoryKill;
+import std.conv : to;
+import std.exception : ErrnoException, errnoEnforce;
+import std.format : format;
+import std.logger : infof, warningf;
+import std.process : Config, Pid, wait;
+version (unittest) import std.process : spawnProcess;
+import std.stdio : File;
+import std.string : toStringz;
+import std.typecons : Nullable;
+
+private extern (C) int openat(int, const(char)*, int, ...) nothrow @nogc;
+private extern (C) int pipe2(ref int[2], int) nothrow @nogc;
+private extern (C) ptrdiff_t fgetxattr(int, const(char)*, void*, size_t) nothrow @nogc;
+version (unittest) private extern (C) int setxattr(const(char)*, const(char)*, const(void)*, size_t, int);
+
+void runScopeHolder()
+{
+	char byteRead;
+	while (true)
+	{
+		auto count = read(0, &byteRead, 1);
+		if (count < 0 && errno == EINTR)
+			continue;
+		_exit(count == 0 ? 0 : 1);
+	}
+}
+
+private string readCgroupFile(int dir, const(char)* name)
+{
+	auto fd = openat(dir, name, O_RDONLY | O_CLOEXEC);
+	errnoEnforce(fd >= 0);
+	scope (exit) close(fd);
+
+	string contents;
+	char[4096] buffer;
+	while (true)
+	{
+		auto count = read(fd, buffer.ptr, buffer.length);
+		if (count < 0 && errno == EINTR)
+			continue;
+		errnoEnforce(count >= 0);
+		if (count == 0)
+			return contents;
+		contents ~= buffer[0 .. count];
+	}
+}
+
+private Nullable!ulong parseOomdOoms(const(char)[] value)
+{
+	import std.algorithm : all;
+	import std.ascii : isDigit;
+	import std.conv : ConvException;
+
+	if (value.length && value.all!isDigit)
+	{
+		try
+			return Nullable!ulong(value.to!ulong);
+		catch (ConvException e)
+			return Nullable!ulong.init;
+	}
+	return Nullable!ulong.init;
+}
+
+final class ScopeHolder
+{
+private:
+	enum cgroupRootPath = "/sys/fs/cgroup";
+	int dirFd;
+	int writer;
+	int pid;
+	string path;
+	MemoryEventCounts baseline;
+	ulong baselineOomdOoms;
+	version (unittest) bool fixtureCgroup;
+
+public:
+	static ScopeHolder attach(int agentPid, string slice, string label)
+	{
+		string path;
+		try
+		{
+			auto procFile = format("/proc/%d/cgroup", agentPid);
+			path = agentScopeCgroupPath(readCgroupFile(AT_FDCWD, procFile.toStringz), slice);
+			auto holder = attachAt(cgroupRootPath, path, label);
+			infof("scope holder pid %d joined %s for %s pid %d (baseline %s)",
+				holder.pid, path, label, agentPid, holder.baseline);
+			return holder;
+		}
+		catch (ErrnoException e)
+		{
+			throw new ErrnoException(format("%s pid %d cgroup %s: %s", label, agentPid, path, e.msg),
+				e.errno);
+		}
+	}
+
+	package static ScopeHolder attachAt(string cgroupRoot, string path, string label,
+		scope void delegate() beforeJoin = null, scope void delegate(int) beforeWait = null)
+	{
+		auto holder = new ScopeHolder;
+		version (unittest) holder.fixtureCgroup = cgroupRoot != cgroupRootPath;
+		holder.path = path;
+		holder.dirFd = open((cgroupRoot ~ path).toStringz, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		errnoEnforce(holder.dirFd >= 0, "Open agent scope");
+		scope (failure) close(holder.dirFd);
+
+		holder.readMemoryEvents();
+
+		int[2] lifetime;
+		errnoEnforce(pipe2(lifetime, O_CLOEXEC) == 0, "Create scope holder lifetime pipe");
+		holder.writer = lifetime[1];
+		Pid unregisteredChild;
+		// The lifetime writer must close before a synchronous wait.
+		scope (failure) if (unregisteredChild !is null) wait(unregisteredChild);
+		scope (failure) close(holder.writer);
+
+		File input;
+		try
+			input.fdopen(lifetime[0]);
+		catch (Exception e)
+		{
+			close(lifetime[0]);
+			throw e;
+		}
+		auto devNull = File("/dev/null", "w");
+		unregisteredChild = spawnDetached([cydoBinaryPath, "scope-holder"], input, devNull, devNull,
+			null, Config.newEnv, "/");
+		holder.pid = unregisteredChild.processID;
+		version (unittest)
+			if (beforeWait !is null)
+				beforeWait(holder.pid);
+		asyncWait(unregisteredChild, &holder.onHolderExit);
+		unregisteredChild = null;
+		input.close();
+
+		version (unittest)
+			if (beforeJoin !is null)
+				beforeJoin();
+		auto procs = openat(holder.dirFd, "cgroup.procs", O_WRONLY | O_CLOEXEC);
+		errnoEnforce(procs >= 0, "Open scope cgroup.procs");
+		scope (exit) close(procs);
+		auto holderPid = holder.pid.to!string;
+		errnoEnforce(write(procs, holderPid.ptr, holderPid.length) == holderPid.length,
+			"Move holder into agent scope");
+		// Exclude kills that occurred while the holder was being spawned.
+		holder.baseline = holder.readMemoryEvents();
+		holder.baselineOomdOoms = holder.readOomdOoms();
+		return holder;
+	}
+
+	Nullable!MemoryKill classifyAndRelease(int agentStatus)
+	{
+		scope (exit)
+		{
+			close(writer);
+			close(dirFd);
+		}
+
+		Nullable!MemoryEventCounts delta;
+		try
+		{
+			auto current = readMemoryEvents();
+			assert(current.oom >= baseline.oom && current.oomKill >= baseline.oomKill);
+			delta = MemoryEventCounts(current.oom - baseline.oom, current.oomKill - baseline.oomKill);
+		}
+		catch (ErrnoException e)
+		{
+			if (e.errno != ENOENT && e.errno != ENODEV)
+				throw e;
+			infof("scope holder pid %d: local memory events unavailable: %s", pid, e.msg);
+		}
+
+		auto oomdOoms = agentStatus == -SIGKILL ? readOomdOoms() : 0;
+		return classifyMemoryKill(agentStatus, delta, oomdOoms, baselineOomdOoms);
+	}
+
+private:
+	MemoryEventCounts readMemoryEvents()
+	{
+		return parseMemoryEventsLocal(readCgroupFile(dirFd, "memory.events.local"));
+	}
+
+	ulong readOomdOoms()
+	{
+		char[20] value;
+		auto length = fgetxattr(dirFd, "user.oomd_ooms", value.ptr, value.length);
+		if (length >= 0)
+		{
+			auto oomdOoms = parseOomdOoms(value[0 .. length]);
+			if (!oomdOoms.isNull)
+				return oomdOoms.get;
+			warningf("scope holder pid %d at %s: invalid user.oomd_ooms bytes %(%02x %)",
+				pid, path, cast(const(ubyte)[]) value[0 .. length]);
+		}
+		else if (errno == ERANGE)
+			warningf("scope holder pid %d at %s: user.oomd_ooms exceeds %d bytes",
+				pid, path, value.length);
+		else
+		{
+			version (unittest)
+				if (fixtureCgroup && errno == ENOTSUP)
+					return 0;
+			errnoEnforce(errno == ENODATA, "Read scope user.oomd_ooms");
+		}
+		return 0;
+	}
+
+	void onHolderExit(int status)
+	{
+		infof("scope holder pid %d exited with status %d", pid, status);
+	}
+}
+
+@("Malformed oomd attributes are absent")
+unittest
+{
+	assert(parseOomdOoms("1").get == 1);
+	assert(parseOomdOoms("18446744073709551615").get == ulong.max);
+	foreach (invalid; ["", "-1", "1\n", "1x", "18446744073709551616"])
+		assert(parseOomdOoms(invalid).isNull, invalid);
+}
+
+@("Scope holder exits according to its lifetime pipe")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import core.sys.posix.signal : kill;
+	import cydo.foundation.testing : HangGuard;
+	import std.process : pipe;
+
+	foreach (sendByte; [false, true])
+	{
+		auto lifetime = pipe();
+		auto devNull = File("/dev/null", "w");
+		auto child = spawnProcess([cydoBinaryPath, "scope-holder"], lifetime.readEnd, devNull, devNull);
+		lifetime.readEnd.close();
+		int status;
+		auto guard = HangGuard("scope-holder lifetime input", { kill(child.processID, SIGKILL); });
+		scope (exit) guard.cancel();
+		asyncWait(child, (int result) { status = result; guard.cancel(); });
+		if (sendByte)
+			lifetime.writeEnd.write("x");
+		lifetime.writeEnd.close();
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(status == (sendByte ? 1 : 0));
+	}
+}
+
+@("Scope attachment accounts for kernel events and reaps the holder on release or rollback")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import core.sys.posix.sched : sched_yield;
+	import core.time : MonoTime;
+	import core.sys.posix.signal : kill;
+	import core.sys.posix.unistd : getpid, getsid;
+	import cydo.runtime.launch.types : MemoryKiller;
+	import std.logger : Logger;
+	import cydo.foundation.testing : HangGuard, hangTimeout, TestDir;
+	import std.algorithm : endsWith;
+	import std.algorithm : canFind, map;
+	import std.array : array;
+	import std.exception : collectException;
+	import std.file : SpanMode, dirEntries, exists, mkdir, readLink, readText, write;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
+	import std.path : baseName;
+	import std.range : walkLength;
+
+	foreach (mode; ["release", "missing events", "missing procs", "holder killed", "pre-join kill"])
+	{
+		auto fixture = TestDir("scope-holder");
+		enum path = "/run-test.scope";
+		auto dir = fixture.path ~ path;
+		mkdir(dir);
+		auto events = dir ~ "/memory.events.local";
+		auto procs = dir ~ "/cgroup.procs";
+		if (mode != "missing events")
+			write(events, "oom 7\noom_kill 9\n");
+		if (mode != "missing procs")
+			write(procs, "");
+
+		auto previousLog = stdThreadLocalLog;
+		scope (exit) stdThreadLocalLog = previousLog;
+		class HolderExitLog : Logger
+		{
+			string[] exits;
+			void delegate() onHolderExit;
+			this() { super(LogLevel.info); }
+			override protected void writeLogMsg(ref LogEntry entry) @trusted
+			{
+				import std.algorithm : startsWith;
+				if (entry.msg.startsWith("scope holder pid ") && entry.msg.canFind(" exited with status "))
+				{
+					exits ~= entry.msg;
+					onHolderExit();
+				}
+			}
+		}
+		auto log = new HolderExitLog;
+		stdThreadLocalLog = log;
+		const fdCount = dirEntries("/proc/self/fd", SpanMode.shallow).walkLength;
+		const children = readText(format("/proc/self/task/%d/children", getpid()));
+		ScopeHolder holder;
+		int childPid;
+		auto guard = HangGuard(mode, {
+			if (childPid > 0) kill(childPid, SIGKILL);
+		});
+		scope (exit) guard.cancel();
+		log.onHolderExit = { guard.cancel(); };
+
+		void beforeJoin()
+		{
+			write(events, "oom 8\noom_kill 11\n");
+			// The Nix unit-test tmpfs can lack user xattrs. Exercise the
+			// real xattr when available and always check the kernel baseline.
+			auto result = setxattr(dir.toStringz, "user.oomd_ooms", "1".ptr, 1, 0);
+			errnoEnforce(result == 0 || errno == ENOTSUP);
+		}
+		auto failure = collectException!ErrnoException(holder = ScopeHolder.attachAt(fixture.path, path, mode,
+			mode == "pre-join kill" ? &beforeJoin : null));
+		if (mode == "missing events" || mode == "missing procs")
+			assert(failure && failure.errno == ENOENT, mode);
+		else
+			assert(!failure && holder, mode);
+		if (mode != "missing events")
+		{
+			auto spawned = readText(format("/proc/self/task/%d/children", getpid()));
+			import std.string : split;
+			foreach (pidText; spawned.split())
+				if (!children.split().canFind(pidText))
+					childPid = pidText.to!int;
+			assert(childPid > 0, mode);
+		}
+		if (holder)
+		{
+			assert(readText(procs).to!int == childPid);
+			auto proc = format("/proc/%d", childPid);
+			// exec can finish before the dynamic loader has closed its files.
+			// Observe the lifetime-pipe read before inspecting the holder's fds.
+			auto deadline = MonoTime.currTime + hangTimeout;
+			while (!readText(proc ~ "/wchan").endsWith("pipe_read"))
+			{
+				assert(MonoTime.currTime < deadline, "Scope holder did not block on its lifetime pipe");
+				sched_yield();
+			}
+			auto fds = dirEntries(proc ~ "/fd", SpanMode.shallow)
+				.map!(entry => entry.name.baseName).array;
+			assert(fds.length == 3 && fds.canFind("0") && fds.canFind("1") && fds.canFind("2"),
+				format("%s, fd 3: %s", fds, fds.canFind("3") ? readLink(proc ~ "/fd/3") : "absent"));
+			assert(readLink(proc ~ "/fd/1") == "/dev/null" && readLink(proc ~ "/fd/2") == "/dev/null");
+			assert(getsid(childPid) == childPid);
+			if (mode == "holder killed")
+			{
+				assert(kill(childPid, SIGKILL) == 0);
+				socketManager.loop();
+				guard.assertNotFired();
+			}
+			if (mode == "pre-join kill")
+				assert(holder.classifyAndRelease(-SIGKILL).isNull);
+			else
+			{
+				write(events, "oom 8\noom_kill 11\n");
+				auto attribution = holder.classifyAndRelease(137);
+				assert(attribution.get == MemoryKill(MemoryKiller.kernelTaskLimit, 2));
+			}
+		}
+		if (mode == "missing events")
+			guard.cancel();
+		socketManager.loop();
+		guard.assertNotFired();
+		if (childPid)
+		{
+			assert(log.exits == [format("scope holder pid %d exited with status %d",
+				childPid, mode == "holder killed" ? -SIGKILL : 0)], mode);
+			assert(!exists(format("/proc/%d", childPid)));
+		}
+		else
+			assert(log.exits.length == 0);
+		assert(dirEntries("/proc/self/fd", SpanMode.shallow).walkLength == fdCount, mode);
+	}
+}
+
+@("Scope holder wait setup failure reaps the child after closing its lifetime writer")
+unittest
+{
+	import core.stdc.errno : ECHILD, EMFILE;
+	import core.sys.posix.sys.wait : waitpid, WNOHANG;
+	import cydo.foundation.testing : TestDir;
+	import std.exception : collectException;
+	import std.file : SpanMode, dirEntries, mkdir, write;
+	import std.range : walkLength;
+
+	auto fixture = TestDir("scope-holder-wait-failure");
+	enum path = "/run-test.scope";
+	auto dir = fixture.path ~ path;
+	mkdir(dir);
+	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+	write(dir ~ "/cgroup.procs", "");
+	const fdCount = dirEntries("/proc/self/fd", SpanMode.shallow).walkLength;
+	int pid;
+	auto failure = collectException!ErrnoException(ScopeHolder.attachAt(fixture.path, path,
+		"wait failure", beforeWait: (int holderPid) {
+			pid = holderPid;
+			throw new ErrnoException("Register scope holder wait", EMFILE);
+		}));
+	assert(failure && failure.errno == EMFILE && pid > 0);
+	int status;
+	assert(waitpid(pid, &status, WNOHANG) == -1 && errno == ECHILD);
+	assert(dirEntries("/proc/self/fd", SpanMode.shallow).walkLength == fdCount);
+}
+
+version (unittest) package(cydo) ScopeHolder attachScopeHolderFixture(string root, string path)
+{
+	return ScopeHolder.attachAt(root, path, "test scope");
+}
