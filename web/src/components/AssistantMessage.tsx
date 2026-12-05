@@ -185,7 +185,7 @@ function ToolDenial({
       </span>
       {by === "classifier" && onApprove && (
         <button
-          class="approve-retry-btn"
+          class="btn approve-retry-btn"
           disabled={approved}
           onClick={() => {
             setApproved(true);

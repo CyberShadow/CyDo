@@ -1777,17 +1777,10 @@ button.task-bar-title {
   white-space: pre-wrap;
 }
 
-.approve-retry-btn {
-  background: var(--bg-secondary);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  padding: 4px 10px;
-  cursor: pointer;
-}
-
-.approve-retry-btn:hover:not(:disabled) {
-  border-color: var(--accent);
+.btn.approve-retry-btn {
+  padding: 2px 10px;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .tool-result-container .tool-result {
