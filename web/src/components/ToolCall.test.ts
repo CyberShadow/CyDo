@@ -2690,7 +2690,7 @@ describe("ToolCall asynchronous shell source tree", () => {
         );
       const root = roots.create();
 
-      for (const command of [first, second]) {
+      const show = (command: string) => {
         roots.render(
           h(
             HighlightGateContext.Provider,
@@ -2704,7 +2704,7 @@ describe("ToolCall asynchronous shell source tree", () => {
           ),
           root,
         );
-      }
+      };
 
       const complete = async (
         command: string,
@@ -2715,23 +2715,30 @@ describe("ToolCall asynchronous shell source tree", () => {
           await analyzeEmbedded(toolProgram("bash"), command);
         });
       };
-      const expectRendered = (command: string) => {
-        expect(
-          root.querySelector('[data-testid="source-tree-input"]')?.textContent,
-        ).toContain(command);
-      };
+      const rendered = () =>
+        root.querySelector('[data-testid="source-tree-input"]')?.textContent;
+      const waitForCommand = (command: string) =>
+        actPoll({
+          description: `structured shell source for ${command}`,
+          ready: () => rendered()?.includes(command) === true,
+        });
 
       try {
+        show(first);
         if (order === "in order") {
+          show(second);
           await complete(first, firstPending);
-          expectRendered(first);
-          await complete(second, secondPending);
-          expectRendered(second);
+          await waitForCommand(first);
+          await actStep(() => {
+            secondPending.resolve(successfulParse(second));
+          });
+          await waitForCommand(second);
         } else {
           await complete(second, secondPending);
-          expectRendered(second);
+          show(second);
+          expect(rendered()).toContain(second);
           await complete(first, firstPending);
-          expectRendered(second);
+          expect(rendered()).toContain(second);
         }
         expect(root.textContent).not.toContain(first);
       } finally {

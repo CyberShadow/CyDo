@@ -14,7 +14,9 @@ import {
   analyzeEmbedded,
   getCachedEmbeddedAnalysis,
 } from "../lib/embeddedFlow";
+import * as embeddedFlow from "../lib/embeddedFlow";
 import * as parser from "../lib/shellParser";
+import { shellTailRepair } from "../lib/shellTailRepair";
 import * as semanticApi from "../lib/shellSemantic";
 import type { SourceNode } from "../lib/sourceTree";
 import { buildSourceRenderPieces } from "../lib/sourceTreeRenderPlan";
@@ -1810,12 +1812,13 @@ it.for(["invalid", "in-flight", "evicted", "out-of-order", "null"] as const)(
         scenario === "invalid"
           ? "cat > pipe-invalid.ts <<'EOF'\nx"
           : `echo pipe-original-${scenario}`;
-      const latest =
-        scenario === "null"
-          ? "echo 'pipe-null"
-          : scenario === "invalid" || scenario === "evicted"
-            ? original
-            : `echo pipe-latest-${scenario}`;
+      const latest = {
+        invalid: original,
+        "in-flight": "cat > pipe-in-flight.ts <<'EOF'\nx",
+        evicted: original,
+        "out-of-order": "echo pipe-latest-out-of-order",
+        null: "echo 'pipe-null",
+      }[scenario];
       const older = "echo pipe-older-frame";
       type Mode = "streaming" | "final";
       const observe =
@@ -1851,21 +1854,71 @@ it.for(["invalid", "in-flight", "evicted", "out-of-order", "null"] as const)(
         getCachedEmbeddedAnalysis(program, latest, "final"),
       ).toBeUndefined();
 
+      const pendingText = scenario === "out-of-order" ? older : latest;
       const { calls, delays } = delayedShellParses(
-        scenario === "in-flight"
-          ? [latest, latest]
-          : scenario === "out-of-order"
-            ? [older, latest]
-            : [latest],
+        scenario === "in-flight" ? [pendingText, latest] : [pendingText],
       );
       try {
-        if (delays.length === 2) {
-          const pendingText = scenario === "in-flight" ? latest : older;
+        if (scenario === "in-flight" || scenario === "out-of-order") {
           await actStep(() => {
             show(pendingText, "streaming");
             expect(rendered()).toBe(previous);
           });
           expect(calls).toHaveBeenCalledWith(pendingText);
+
+          if (scenario === "out-of-order") {
+            const cached = await analyzeEmbedded(program, latest, "final");
+            observe.mockClear();
+            await actStep(() => {
+              show(latest, "final");
+              expect(observe.mock.calls[0]?.[0].analysis?.flow).toBe(cached);
+            });
+            const completed = rendered();
+            expect(completed?.text).toBe(latest);
+            await act(async () => {
+              delays[0]!.release();
+              await analyzeEmbedded(program, older, "streaming");
+            });
+            expect(rendered()).toBe(completed);
+            return;
+          }
+
+          observe.mockClear();
+          await actStep(() => {
+            show(latest, "final");
+            expect(rendered()).toBe(previous);
+          });
+          expect(
+            calls.mock.calls.filter(([text]) => text === latest),
+          ).toHaveLength(1);
+          await actStep(delays[0]!.release);
+          await poll({
+            description: "the repaired streaming tree while final is held",
+            ready: () => rendered()?.analysis?.flow.text === latest,
+          });
+          await poll({
+            description: "the queued final parse to start",
+            steps: 50,
+            ready: () =>
+              calls.mock.calls.filter(([text]) => text === latest).length === 2,
+          });
+          await actStep(delays[1]!.release);
+          await poll({
+            description: "the flat invalid final frame",
+            ready: () =>
+              rendered()?.text === latest && rendered()?.analysis === null,
+          });
+          const frames = observe.mock.calls.map(([frame]) => frame);
+          const streamingIndex = frames.findIndex(
+            (frame) => frame.analysis?.flow.text === latest,
+          );
+          expect(streamingIndex).toBeGreaterThanOrEqual(0);
+          expect(
+            frames
+              .slice(streamingIndex)
+              .every((frame) => frame.text === latest),
+          ).toBe(true);
+          return;
         }
 
         observe.mockClear();
@@ -1881,24 +1934,19 @@ it.for(["invalid", "in-flight", "evicted", "out-of-order", "null"] as const)(
         const flat = scenario === "invalid" || scenario === "null";
         await poll({
           description: "the completed final frame",
-          ready: () =>
-            rendered()?.text === latest &&
-            (rendered()?.analysis?.flow.text ?? null) ===
-              (flat ? null : latest),
+          ready: () => {
+            const frame = rendered();
+            return (
+              frame !== previous &&
+              frame?.text === latest &&
+              (frame.analysis?.flow.text ?? null) === (flat ? null : latest)
+            );
+          },
         });
         if (!flat) {
           expect(
             observe.mock.calls.every(([frame]) => frame.analysis !== null),
           ).toBe(true);
-        }
-
-        const completed = rendered();
-        if (delays.length === 2) {
-          await act(async () => {
-            delays[0]!.release();
-            await analyzeEmbedded(program, delays[0]!.command, "streaming");
-          });
-          expect(rendered()).toBe(completed);
         }
       } finally {
         for (const delay of delays) delay.release();
@@ -1906,6 +1954,147 @@ it.for(["invalid", "in-flight", "evicted", "out-of-order", "null"] as const)(
       }
     }),
 );
+
+it("skips superseded streaming source-tree frames", (context) =>
+  run(context, async ({ root, poll }) => {
+    const [first, second, third, latest] = ["a", "ab", "abc", "abcd"].map(
+      (body) => `cat > coalesced.md <<EOF\n# ${body}`,
+    ) as [string, string, string, string];
+    const { calls, delays } = delayedShellParses([first]);
+    const observe = vi.fn<(frame: ReturnType<typeof useSourceTree>) => void>();
+    function Probe({ text }: { text: string }) {
+      observe(useSourceTree("bash", text, "streaming"));
+      return null;
+    }
+
+    try {
+      for (const text of [first, second, third, latest]) {
+        expect(
+          getCachedEmbeddedAnalysis(toolProgram("bash"), text, "streaming"),
+        ).toBeUndefined();
+        await actStep(() => {
+          render(<Probe text={text} />, root);
+        });
+      }
+      expect(calls.mock.calls).toEqual([[first]]);
+      expect(observe.mock.calls.map(([frame]) => frame)).toEqual(
+        [first, second, third, latest].map((text) => ({
+          text,
+          analysis: null,
+        })),
+      );
+
+      await actStep(delays[0]!.release);
+      await poll({
+        description: "the latest streaming source tree",
+        ready: () => observe.mock.lastCall?.[0].analysis?.flow.text === latest,
+      });
+      expect(calls).toHaveBeenCalledWith(latest);
+      const skipped = [second, third].flatMap((text) => {
+        const { cut, closer } = shellTailRepair(text)!;
+        return [text, text.slice(0, cut) + closer];
+      });
+      for (const text of skipped) expect(calls).not.toHaveBeenCalledWith(text);
+    } finally {
+      delays[0]!.release();
+    }
+  }));
+
+it.for([
+  { name: "valid", latest: "echo burst-finished", flat: false },
+  { name: "invalid", latest: "cat > x.ts <<'EOF'\nx", flat: true },
+])(
+  "settles the $name final frame after a streaming burst",
+  ({ name, latest, flat }, context) =>
+    run(context, async ({ root, poll }) => {
+      const first = `echo burst-start-${name}`;
+      const { delays } = delayedShellParses([first]);
+      const analyses = vi.spyOn(embeddedFlow, "analyzeEmbedded");
+      const observe =
+        vi.fn<(frame: ReturnType<typeof useSourceTree>) => void>();
+      function Probe({
+        text,
+        mode,
+      }: {
+        text: string;
+        mode: "streaming" | "final";
+      }) {
+        observe(useSourceTree("bash", text, mode));
+        return null;
+      }
+
+      try {
+        for (const text of [first, `${first}-middle`, latest]) {
+          await actStep(() => {
+            render(<Probe text={text} mode="streaming" />, root);
+          });
+        }
+        await actStep(delays[0]!.release);
+        await poll({
+          description: "the last streaming tree",
+          ready: () =>
+            observe.mock.lastCall?.[0].analysis?.flow.text === latest,
+        });
+
+        const streaming = observe.mock.lastCall?.[0];
+        observe.mockClear();
+        analyses.mockClear();
+        await actStep(() => {
+          render(<Probe text={latest} mode="final" />, root);
+          if (!flat) {
+            const final = observe.mock.calls[0]?.[0];
+            expect(final).not.toBe(streaming);
+            expect(final?.analysis?.flow).toBe(streaming?.analysis?.flow);
+          }
+        });
+        if (flat) {
+          await poll({
+            description: "the flat invalid final frame",
+            ready: () => {
+              const frame = observe.mock.lastCall?.[0];
+              return frame?.text === latest && frame.analysis === null;
+            },
+          });
+        } else {
+          expect(analyses).not.toHaveBeenCalled();
+        }
+      } finally {
+        delays[0]!.release();
+      }
+    }),
+);
+
+it("drops a queued source-tree analysis on unmount", (context) =>
+  run(context, async ({ root }) => {
+    const first = "echo unmount-in-flight";
+    const queued = "echo unmount-queued";
+    const { calls, delays } = delayedShellParses([first]);
+    function Probe({ text }: { text: string }) {
+      useSourceTree("bash", text, "streaming");
+      return null;
+    }
+
+    try {
+      await actStep(() => {
+        render(<Probe text={first} />, root);
+      });
+      await actStep(() => {
+        render(<Probe text={queued} />, root);
+      });
+      expect(calls.mock.calls).toEqual([[first]]);
+      await actStep(() => {
+        render(null, root);
+      });
+      await act(async () => {
+        delays[0]!.release();
+        await analyzeEmbedded(toolProgram("bash"), first, "streaming");
+      });
+      await actStep();
+      expect(calls.mock.calls).toEqual([[first]]);
+    } finally {
+      delays[0]!.release();
+    }
+  }));
 
 it.for(["streaming", "final"] as const)(
   "renders a cached %s update on the first render",
@@ -1949,7 +2138,7 @@ it.for(["streaming", "final"] as const)(
 );
 
 it("shows and copies the latest raw command before any source-tree analysis completes", (context) =>
-  run(context, async ({ root }) => {
+  run(context, async ({ root, poll }) => {
     const first = "echo initial-raw";
     const appended = first + "-append";
     const raw = '[data-testid="shell-command-raw"]';
@@ -1973,6 +2162,7 @@ it("shows and copies the latest raw command before any source-tree analysis comp
     const pending = new Promise<void>((resolve) => {
       release = resolve;
     });
+    const analyses = vi.spyOn(embeddedFlow, "analyzeEmbedded");
     const load = parser.loadParsedShellDocument;
     const calls = vi
       .spyOn(parser, "loadParsedShellDocument")
@@ -1991,7 +2181,7 @@ it("shows and copies the latest raw command before any source-tree analysis comp
         expect(root.querySelector(raw)?.textContent).toBe(appended);
         expect(root.querySelector(treeSelector)).toBeNull();
       });
-      expect(calls).toHaveBeenCalledWith(appended);
+      expect(analyses).not.toHaveBeenCalledWith(program, appended, "streaming");
       expect(
         getCachedEmbeddedAnalysis(program, first, "streaming"),
       ).toBeUndefined();
@@ -1999,14 +2189,17 @@ it("shows and copies the latest raw command before any source-tree analysis comp
         getCachedEmbeddedAnalysis(program, appended, "streaming"),
       ).toBeUndefined();
       await expectCopiedCommand(root, appended, `.code-pre-wrap:has(> ${raw})`);
-    } finally {
-      await act(async () => {
-        release();
-        await Promise.all([
-          analyzeEmbedded(program, first, "streaming"),
-          analyzeEmbedded(program, appended, "streaming"),
-        ]);
+      await actStep(release);
+      await poll({
+        description: "the appended source tree",
+        ready: () =>
+          Array.from(
+            root.querySelectorAll(`${treeSelector} pre`),
+            (pre) => pre.textContent,
+          ).join("") === appended,
       });
+    } finally {
+      release();
       calls.mockRestore();
     }
   }));

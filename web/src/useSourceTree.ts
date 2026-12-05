@@ -7,6 +7,7 @@ import {
   type EmbeddedLanguage,
   type EmbeddedMode,
 } from "./lib/embeddedFlow";
+import { LatestOnlyRunner } from "./lib/latestOnlyRunner";
 import type { SourceNode } from "./lib/sourceTree";
 
 type SourceTreeAnalysis = {
@@ -44,6 +45,8 @@ export function useSourceTree(
   text: string,
   mode: EmbeddedMode = "final",
 ): SourceTreeFrame {
+  const runnerRef = useRef<LatestOnlyRunner>();
+  const runner = (runnerRef.current ??= new LatestOnlyRunner());
   const nextId = useRef(0);
   const request = useMemo(() => {
     const program = toolProgram(language);
@@ -62,7 +65,10 @@ export function useSourceTree(
 
   useEffect(() => {
     const { id, program, text, mode, cached } = request;
-    if (cached !== undefined) return;
+    if (cached !== undefined) {
+      runner.clear();
+      return;
+    }
     function complete(flow: FlowDocument | null) {
       setSettled((previous) =>
         id > (previous?.id ?? 0)
@@ -70,15 +76,22 @@ export function useSourceTree(
           : previous,
       );
     }
-    const settledCache = getCachedEmbeddedAnalysis(program, text, mode);
-    if (settledCache !== undefined) {
-      complete(settledCache);
-      return;
-    }
-    void analyzeEmbedded(program, text, mode).then(complete, () => {
-      complete(null);
+    runner.submit(async () => {
+      const settledCache = getCachedEmbeddedAnalysis(program, text, mode);
+      const flow =
+        settledCache === undefined
+          ? await analyzeEmbedded(program, text, mode).catch(() => null)
+          : settledCache;
+      complete(flow);
     });
-  }, [request]);
+  }, [request, runner]);
+
+  useEffect(
+    () => () => {
+      runner.dispose();
+    },
+    [runner],
+  );
 
   if (request.cached !== undefined && request.id > (settled?.id ?? 0)) {
     const frame = sourceTreeFrame(text, request.cached);
