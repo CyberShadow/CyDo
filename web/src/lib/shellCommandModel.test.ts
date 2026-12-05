@@ -423,6 +423,10 @@ it.each([
     "awk -f - <<EOF",
     { kind: "program", language: "awk", channel: "stdin", output: toolOutput },
   ],
+  [
+    "nix-instantiate --eval - <<EOF",
+    { kind: "program", language: "nix", channel: "stdin", output: toolOutput },
+  ],
 ])("routes the published heredoc for %s", async (header, sink) => {
   const document = await loadDocument(header + "\nprint(7)\nEOF");
   const flow = analyzeShellDocument(document, toolOutput);

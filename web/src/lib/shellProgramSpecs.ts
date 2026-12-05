@@ -8,7 +8,7 @@ type Arity =
 type Role =
   | { kind: "program"; repeat: "each" | "reject"; reason?: string }
   | { kind: "side-program" }
-  | { kind: "program-file"; stdinValues: readonly string[] }
+  | { kind: "program-file"; stdinValues: readonly string[]; repeat?: "reject" }
   | { kind: "operand-programs" };
 
 export type OptionSpec = Readonly<{
@@ -20,7 +20,7 @@ export type OptionSpec = Readonly<{
 }>;
 
 type CommandSyntax = Readonly<{
-  clusters: "none" | "getopt" | "expand";
+  clusters: "none" | "getopt" | "legacy";
   attachedValues: boolean;
   long: "double" | "single-or-double";
   longEquals: boolean;
@@ -161,11 +161,6 @@ const node: CommandSpec = {
   ],
   operands: script,
   stdinWhenNoProgram: true,
-};
-
-const rProgram: OptionSpec = {
-  ...program("each", "-e"),
-  arity: { kind: "value", pattern: /^\s*[^-\s]/ },
 };
 
 const shell: CommandSpec = {
@@ -828,9 +823,228 @@ const gawk: CommandSpec = {
   ],
 };
 
+const maxJobs: OptionSpec = {
+  names: ["-j", "--max-jobs"],
+  arity: { kind: "value", pattern: /^(?:auto|\+?[0-9]+)$/ },
+};
+
+const nixGlobals: readonly OptionSpec[] = [
+  ...flags(
+    "--debug",
+    "-L",
+    "--print-build-logs",
+    "--quiet",
+    "-v",
+    "--verbose",
+    "--offline",
+    "--refresh",
+    "--repair",
+    "--allow-import-from-derivation",
+    "--no-allow-import-from-derivation",
+    "--keep-going",
+    "--keep-failed",
+    "--fallback",
+    "--show-trace",
+  ),
+  value("--log-format"),
+  value("--extra-experimental-features"),
+  value("--experimental-features"),
+  maxJobs,
+  value("--cores"),
+  value("--max-silent-time"),
+  value("--timeout"),
+  value("--store"),
+  pair("--option"),
+];
+
+const nixBase: CommandSpec = {
+  language: "nix",
+  syntax: { ...getoptSyntax, permute: true, loneDash: "reject" },
+  options: nixGlobals,
+  operands: { kind: "none" },
+  stdinWhenNoProgram: false,
+};
+
+const nixInstallable: readonly OptionSpec[] = [
+  program("reject", "--expr"),
+  {
+    ...value("-f", "--file"),
+    role: { kind: "program-file", stdinValues: ["-"], repeat: "reject" },
+  },
+  pair("--arg"),
+  pair("--argstr"),
+  pair("--arg-from-file"),
+  value("--arg-from-stdin"),
+  value("--eval-store"),
+  value("-I", "--include"),
+  pair("--override-flake"),
+  pair("--override-input"),
+  value("--inputs-from"),
+  value("--output-lock-file"),
+  value("--reference-lock-file"),
+  value("--update-input"),
+  ...flags(
+    "--debugger",
+    "--impure",
+    "--commit-lock-file",
+    "--no-registries",
+    "--no-update-lock-file",
+    "--no-write-lock-file",
+    "--recreate-lock-file",
+  ),
+];
+
+const nixEnv: readonly OptionSpec[] = [
+  ...flags("-i", "--ignore-env"),
+  value("-k", "--keep-env-var"),
+  pair("-s", "--set-env-var"),
+  value("-u", "--unset-env-var"),
+];
+
+const nixCommandRest: OptionSpec = {
+  names: ["-c", "--command"],
+  arity: { kind: "rest" },
+};
+
+function nixCommand(...options: OptionSpec[]): CommandSpec {
+  return {
+    ...nixBase,
+    options: [...nixGlobals, ...nixInstallable, ...options],
+  };
+}
+
+const nix: CommandSpec = {
+  ...nixBase,
+  subcommands: {
+    globalOptions: nixGlobals,
+    commands: {
+      eval: nixCommand(
+        program("reject", "--apply"),
+        value("--write-to"),
+        ...flags("--json", "--no-pretty", "--pretty", "--raw", "--read-only"),
+      ),
+      build: nixCommand(
+        value("-o", "--out-link"),
+        value("--profile"),
+        ...flags(
+          "--dry-run",
+          "--json",
+          "--no-link",
+          "--no-pretty",
+          "--pretty",
+          "--print-out-paths",
+          "--rebuild",
+          "--stdin",
+        ),
+      ),
+      shell: nixCommand(nixCommandRest, ...nixEnv, ...flags("--stdin")),
+      develop: nixCommand(
+        nixCommandRest,
+        ...nixEnv,
+        value("--phase"),
+        value("--profile"),
+        pair("--redirect"),
+        ...flags(
+          "--build",
+          "--check",
+          "--configure",
+          "--install",
+          "--installcheck",
+          "--unpack",
+        ),
+      ),
+      run: nixCommand(...nixEnv),
+      log: nixCommand(),
+      "path-info": nixCommand(
+        value("--json-format"),
+        ...flags(
+          "--closure-size",
+          "-S",
+          "--human-readable",
+          "-h",
+          "--json",
+          "--no-pretty",
+          "--pretty",
+          "--sigs",
+          "--size",
+          "-s",
+          "--stdin",
+          "--all",
+          "--derivation",
+          "--recursive",
+          "-r",
+        ),
+      ),
+    },
+  },
+};
+
+const nixInstantiate: CommandSpec = {
+  language: "nix",
+  syntax: {
+    ...operandSyntax,
+    clusters: "legacy",
+    permute: true,
+    endOfOptions: [],
+  },
+  options: [
+    {
+      names: ["-E", "--expr"],
+      arity: { kind: "flag" },
+      role: { kind: "operand-programs" },
+    },
+    value("-A", "--attr"),
+    value("-I", "--include"),
+    value("--add-root"),
+    value("--log-format"),
+    maxJobs,
+    value("--cores"),
+    value("--max-silent-time"),
+    value("--timeout"),
+    value("--eval-store"),
+    value("--arg-from-stdin"),
+    pair("--arg"),
+    pair("--argstr"),
+    pair("--arg-from-file"),
+    pair("--option"),
+    ...flags(
+      "--parse",
+      "--eval",
+      "--strict",
+      "--raw",
+      "--json",
+      "--xml",
+      "--read-write-mode",
+      "-v",
+      "--verbose",
+      "--quiet",
+      "-Q",
+      "--no-build-output",
+      "-k",
+      "--keep-going",
+      "-K",
+      "--keep-failed",
+      "--fallback",
+      "--readonly-mode",
+      "--impure",
+      "--repair",
+    ),
+  ],
+  operands: { kind: "programs", from: 0, stdinValues: ["-"] },
+  operandsWithoutSelector: { kind: "none", stdinValues: ["-"] },
+  stdinWhenNoProgram: false,
+};
+
+const rProgram: OptionSpec = {
+  ...program("each", "-e"),
+  arity: { kind: "value", pattern: /^\s*[^-\s]/ },
+};
+
 export const PROGRAM_COMMANDS: Readonly<Record<string, CommandSpec>> = {
   jq,
   gh,
+  nix,
+  "nix-instantiate": nixInstantiate,
   awk,
   gawk,
   sqlite3,

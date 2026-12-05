@@ -693,6 +693,11 @@ describe("sourceTree projection parser", () => {
   it.each([
     ["sqlite3 db 'SELECT 1'", "sql", "SELECT 1"],
     ["awk -F: '{print $1}' f", "awk", "{print $1}"],
+
+    ["nix eval --impure --expr '1+1'", "nix", "1+1"],
+    ["python3 -c 'x' arg", "python", "x"],
+    ["perl -0pi -e 's/a/b/' f", "perl", "s/a/b/"],
+    ["node -e 'x' a b", "javascript", "x"],
     ["gawk -e '' 'BEGIN{print 3}'", "awk", "BEGIN{print 3}"],
   ])(
     "highlights only the program word in %s",
@@ -710,6 +715,11 @@ describe("sourceTree projection parser", () => {
       expect(embed.span).toEqual({ start, end: start + text.length });
     },
   );
+
+  it("rejects a Nix expression when the command tail is missing", async () => {
+    const source = "nix shell --expr '[]' --command";
+    expectPlainShell(await buildLoadedShellSourceTree(source), source);
+  });
 
   it("recognizes python -c double-quoted payload as python embed", async () => {
     const tree = await buildLoadedShellSourceTree('python -c "import json"');

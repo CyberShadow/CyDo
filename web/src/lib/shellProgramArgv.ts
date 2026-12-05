@@ -145,7 +145,14 @@ function optionTokens(spec: CommandSpec, word: string): OptionToken[] | null {
     const option = byName("-" + word.charAt(index));
     if (!option) return null;
     const rest = word.slice(index + 1);
-    if (option.arity.kind === "value" && syntax.clusters === "getopt" && rest) {
+    if (option.arity.kind === "values" && rest) return null;
+    if (option.arity.kind === "value" && rest) {
+      // Legacy Nix splits letters into separate short options before consuming values.
+      if (syntax.clusters === "legacy" && /^[A-Za-z]/.test(rest)) {
+        tokens.push({ option, attached: "-" + rest.charAt(0) });
+        index++;
+        continue;
+      }
       tokens.push({ option, attached: rest });
       break;
     }
@@ -159,6 +166,10 @@ function optionTokens(spec: CommandSpec, word: string): OptionToken[] | null {
     }
   }
   return tokens;
+}
+
+function optionValueCount(arity: OptionSpec["arity"]): number {
+  return arity.kind === "value" ? 1 : arity.kind === "values" ? arity.count : 0;
 }
 
 function validOptionValue(
@@ -246,12 +257,7 @@ function resolveArgv(
         }
       }
       if (attached === undefined) {
-        index +=
-          arity.kind === "value"
-            ? 1
-            : arity.kind === "values"
-              ? arity.count
-              : 0;
+        index += optionValueCount(arity);
         if (index >= argv.length) return reject("missing option value");
       }
       if (!validOptionValue(option, attached, argv[optionValue]))
@@ -278,6 +284,11 @@ function resolveArgv(
           const fileValue =
             attached ?? (word?.kind === "literal" ? word.value : undefined);
           if (fileValue?.trim() === "") return reject("empty program file");
+        }
+        if (role.repeat === "reject") {
+          if (seenPrograms.has(role))
+            return reject("repeated program-file option");
+          seenPrograms.add(role);
         }
         displaced = true;
         stdin ||=
@@ -386,6 +397,50 @@ export function resolveProgramCommand(
       } satisfies Resolution,
     };
   let start = (interpreterIndex ?? -1) + 1;
+  if (spec.subcommands?.globalOptions) {
+    const global = { ...spec, options: spec.subcommands.globalOptions };
+    while (start < argv.length) {
+      const word = argv[start]!;
+      if (
+        word.kind !== "literal" ||
+        !word.value.startsWith("-") ||
+        word.value === "-"
+      )
+        break;
+      const tokens = optionTokens(global, word.value);
+      if (tokens === null) {
+        return {
+          ...result,
+          resolution: {
+            kind: "rejected",
+            reason: "unknown global option",
+          } satisfies Resolution,
+        };
+      }
+      start++;
+      for (const { option, attached } of tokens) {
+        if (!validOptionValue(option, attached, argv[start])) {
+          return {
+            ...result,
+            resolution: {
+              kind: "rejected",
+              reason: "invalid global option value",
+            } satisfies Resolution,
+          };
+        }
+        if (attached === undefined) start += optionValueCount(option.arity);
+      }
+      if (start > argv.length) {
+        return {
+          ...result,
+          resolution: {
+            kind: "rejected",
+            reason: "missing global option value",
+          } satisfies Resolution,
+        };
+      }
+    }
+  }
   let commandSpec = spec;
   let group: SubcommandGroup | undefined = spec.subcommands;
   while (group !== undefined) {
