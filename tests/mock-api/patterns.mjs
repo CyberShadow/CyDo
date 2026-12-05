@@ -829,7 +829,7 @@ export function matchPattern(userText) {
   match = userText.match(/reply with "([^"]*)"/i);
   if (match) return { type: "text", text: match[1] };
 
-  if (/copilot text before tool/i.test(userText)) {
+  if (/text before tool/i.test(userText)) {
     return {
       type: "text_then_tool",
       text: "pre-tool-visible-text",

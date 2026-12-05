@@ -314,6 +314,7 @@ function streamToolUseResponse(
   toolName,
   input,
   model = "claude-sonnet-4-20250514",
+  text,
 ) {
   const msgId = nextMsgId();
   const toolId = nextToolId();
@@ -330,9 +331,23 @@ function streamToolUseResponse(
       usage: { input_tokens: 10, output_tokens: 1 },
     },
   });
+  const index = text === undefined ? 0 : 1;
+  if (text !== undefined) {
+    sseEvent(res, "content_block_start", {
+      type: "content_block_start",
+      index: 0,
+      content_block: { type: "text", text: "" },
+    });
+    sseEvent(res, "content_block_delta", {
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "text_delta", text },
+    });
+    sseEvent(res, "content_block_stop", { type: "content_block_stop", index: 0 });
+  }
   sseEvent(res, "content_block_start", {
     type: "content_block_start",
-    index: 0,
+    index,
     content_block: {
       type: "tool_use",
       id: toolId,
@@ -343,12 +358,12 @@ function streamToolUseResponse(
   });
   sseEvent(res, "content_block_delta", {
     type: "content_block_delta",
-    index: 0,
+    index,
     delta: { type: "input_json_delta", partial_json: JSON.stringify(input) },
   });
   sseEvent(res, "content_block_stop", {
     type: "content_block_stop",
-    index: 0,
+    index,
   });
   sseEvent(res, "message_delta", {
     type: "message_delta",
@@ -631,6 +646,24 @@ async function oaiStreamTextResponse(
     });
   }
   const outputIndex = reasoningSummary ? 1 : 0;
+  oaiStreamTextItem(res, msgId, text, outputIndex);
+  oaiSseEvent(res, "response.completed", {
+    type: "response.completed",
+    response: {
+      id: respId,
+      usage: {
+        input_tokens: 10,
+        input_tokens_details: null,
+        output_tokens: text.length,
+        output_tokens_details: null,
+        total_tokens: totalTokensOverride ?? 10 + text.length,
+      },
+    },
+  });
+  res.end();
+}
+
+function oaiStreamTextItem(res, msgId, text, outputIndex) {
   oaiSseEvent(res, "response.output_item.added", {
     type: "response.output_item.added",
     output_index: outputIndex,
@@ -655,20 +688,6 @@ async function oaiStreamTextResponse(
       content: [{ type: "output_text", text }],
     },
   });
-  oaiSseEvent(res, "response.completed", {
-    type: "response.completed",
-    response: {
-      id: respId,
-      usage: {
-        input_tokens: 10,
-        input_tokens_details: null,
-        output_tokens: text.length,
-        output_tokens_details: null,
-        total_tokens: totalTokensOverride ?? 10 + text.length,
-      },
-    },
-  });
-  res.end();
 }
 
 function oaiStreamLegacyMalformedTextResponse(res, text, totalTokensOverride) {
@@ -745,7 +764,13 @@ function oaiStreamShellCallResponseDelayed(res, command, delayMs) {
   }, delayMs);
 }
 
-function oaiStreamFunctionCallResponse(res, name, args, totalTokensOverride) {
+function oaiStreamFunctionCallResponse(
+  res,
+  name,
+  args,
+  totalTokensOverride,
+  text,
+) {
   const respId = nextRespId();
   const callId = nextCallId();
   const fn = splitResponsesFunctionName(name);
@@ -753,8 +778,12 @@ function oaiStreamFunctionCallResponse(res, name, args, totalTokensOverride) {
     type: "response.created",
     response: { id: respId },
   });
+  if (text !== undefined) {
+    oaiStreamTextItem(res, nextMsgId(), text, 0);
+  }
   oaiSseEvent(res, "response.output_item.done", {
     type: "response.output_item.done",
+    output_index: text === undefined ? 0 : 1,
     item: {
       type: "function_call",
       call_id: callId,
@@ -1265,6 +1294,14 @@ function handleResponses(req, res) {
         intent.text,
         intent.totalTokens,
         intent.reasoningSummary,
+      );
+    } else if (intent.type === "text_then_tool") {
+      oaiStreamFunctionCallResponse(
+        res,
+        "exec_command",
+        { cmd: intent.input.command },
+        undefined,
+        intent.text,
       );
     } else if (intent.type === "quick_yield_shell") {
       oaiStreamFunctionCallResponse(res, "exec_command", {
@@ -1870,6 +1907,8 @@ function handleMessages(req, res) {
       });
     } else if (intent.type === "text") {
       streamTextResponse(res, intent.text, model);
+    } else if (intent.type === "text_then_tool") {
+      streamToolUseResponse(res, "Bash", intent.input, model, intent.text);
     } else if (intent.type === "narration") {
       streamNarrationResponse(
         res,
