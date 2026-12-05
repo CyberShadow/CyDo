@@ -1648,6 +1648,21 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	private bool turnHasUserOpener_;
 	/// The request in flight that needs the thread to itself, if any.
 	private Promise!void threadRequest_;
+	// Null without a reservation, empty before adoption, then the adopted turn ID.
+	private Nullable!string compaction_;
+	private static final class CompactRequest
+	{
+		Promise!void acceptance;
+		bool accepted;
+		SessionOutput.Barrier barrier;
+
+		this()
+		{
+			acceptance = new Promise!void;
+			barrier = new SessionOutput.Barrier;
+		}
+	}
+	private CompactRequest compactRequest_;
 	private Exception threadStartError_;
 	private bool startupOutstanding_;
 	private bool closing_;
@@ -1680,6 +1695,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		string correlationId;
 		string wireId;
 		bool isContextBootstrap;
+		bool isCompactionReminder;
 		SubmissionOperation operation;
 		Promise!AgentSubmissionReceipt promise;
 		bool settled;
@@ -1689,7 +1705,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		bool cancelled;
 
 		this(const(ContentBlock)[] content, string text, string correlationId,
-			bool isContextBootstrap)
+			bool isContextBootstrap, bool isCompactionReminder = false)
 		{
 			this.content = content.dup;
 			this.text = text;
@@ -1698,6 +1714,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			if (!isContextBootstrap)
 				wireId = correlationId.length ? correlationId : randomUUID().toString();
 			this.isContextBootstrap = isContextBootstrap;
+			this.isCompactionReminder = isCompactionReminder;
 			this.operation = SubmissionOperation.queued;
 			this.promise = new Promise!AgentSubmissionReceipt;
 			this.echoBarrier = new SessionOutput.Barrier;
@@ -1711,6 +1728,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	private PendingMessage[] expectedEchoMessages_;
 	private bool[string] matchedUserEchoIds_;
 	private bool startInFlight_;
+	// Queued input waits for the reminder result even after turn/start is accepted.
+	private bool compactionReminderTurn_;
 
 	// Callbacks
 	private SessionOutput output_;
@@ -1720,7 +1739,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	private Nullable!MemoryKill memoryKill_;
 	private immutable RouteOwnerKind ownerKind;
 	private void delegate() toolCallsAbandonedHandler_;
-	private void delegate() revertAvailabilityChangedHandler_;
+	private void delegate() threadIdleChangedHandler_;
 	private void delegate() undoTurnChangedHandler_;
 
 	this(AppServerProcess server, int tid, SessionConfig config, string systemKeyword,
@@ -1858,7 +1877,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		}
 
 		server.registerSession(loadedThreadId, asRouteTarget());
-		updateRevertAvailability(() {
+		updateThreadIdle(() {
 			threadId = sessionId = loadedThreadId;
 			notifyNativeSessionStarted(threadId);
 			notifyRouteReady();
@@ -1913,6 +1932,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		{
 			// A message sent during a revert starts its turn on what remains.
 			if (threadId.length == 0 || startInFlight_ || threadRequest_ !is null
+				|| !compaction_.isNull || compactionReminderTurn_
 				|| (turnInProgress && activeTurnId_.length == 0))
 				return;
 			auto submission = pendingMessages_[0];
@@ -1927,7 +1947,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		foreach (i, candidate; inFlightMessages_)
 			if (candidate is submission)
 			{
-				updateRevertAvailability(() {
+				updateThreadIdle(() {
 					inFlightMessages_ = inFlightMessages_[0 .. i]
 						~ inFlightMessages_[i + 1 .. $];
 				});
@@ -1969,7 +1989,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	private void rejectQueuedMessages(Exception error)
 	{
 		auto queued = pendingMessages_;
-		updateRevertAvailability(() { pendingMessages_ = null; });
+		updateThreadIdle(() { pendingMessages_ = null; });
 		foreach (submission; queued)
 			rejectSubmission(submission, error);
 	}
@@ -1978,10 +1998,11 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	{
 		rejectQueuedMessages(error);
 		auto inFlight = inFlightMessages_;
-		updateRevertAvailability(() {
+		updateThreadIdle(() {
 			inFlightMessages_ = null;
 			expectedEchoMessages_ = null;
 			startInFlight_ = false;
+			compactionReminderTurn_ = false;
 			settleTurnStartWaiters();
 		});
 		foreach (submission; inFlight)
@@ -1993,8 +2014,9 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 
 	private void resetRejectedStart()
 	{
-		updateRevertAvailability(() {
+		updateThreadIdle(() {
 			startInFlight_ = false;
+			compactionReminderTurn_ = false;
 			turnInProgress = false;
 			activeTurnId_ = null;
 			activeItemId_ = null;
@@ -2053,7 +2075,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 
 	package(cydo) void noteLiveTurn(string turnId)
 	{
-		updateRevertAvailability(() { activeTurnId_ = turnId; });
+		updateThreadIdle(() { activeTurnId_ = turnId; });
 		assert(onLiveTurn !is null, "Codex live turn callback is not bound");
 		onLiveTurn(turnId);
 		settleTurnStartWaiters();
@@ -2088,7 +2110,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		enforce(threadRequestReady && noActiveOrInFlightTurn,
 			"Codex " ~ method ~ " requires a live, idle session");
 		auto request = new Promise!void;
-		updateRevertAvailability(() { threadRequest_ = request; });
+		updateThreadIdle(() { threadRequest_ = request; });
 		void settle(void delegate() how)
 		{
 			// The session has ended meanwhile, and settled it.
@@ -2133,6 +2155,64 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		return request;
 	}
 
+	/// Reserve the thread through the compact turn. The promise fulfils when
+	/// Codex accepts the compaction: its RPC succeeds or its turn starts.
+	Promise!void compactThread()
+	{
+		enforce(threadIdle, "Codex thread/compact/start requires a live, idle session");
+		auto request = new CompactRequest;
+		updateThreadIdle(() {
+			compactRequest_ = request;
+			compaction_ = "";
+		});
+		// The RPC response and turn/started can be read together. Publish work
+		// only after the caller has accepted its aside turn claim.
+		output_.hold(request.barrier);
+		void rejectCompaction(Exception error)
+		{
+			if (compactRequest_ !is request)
+				return;
+			assert(compaction_.get.length == 0);
+			updateThreadIdle(() {
+				compactRequest_ = null;
+				compaction_.nullify();
+			});
+			request.acceptance.reject(error);
+			output_.commit(request.barrier);
+			drainPendingMessages();
+		}
+		try
+		{
+			sendCodexRequest("thread/compact/start", toJson(ThreadCompactStartParams(threadId)))
+				.then((JsonRpcResponse response) {
+					if (compactRequest_ !is request)
+					{
+						assert(!response.isError || !request.accepted,
+							"Codex rejected a compaction it already started");
+						return;
+					}
+					if (response.isError)
+						return rejectCompaction(new Exception(response.error.get.message));
+					// confirmedExit defers onServerExit past the promise ticks.
+					// Leave an ack-only request pending for close to reject.
+					if (!inputClosed)
+						acceptCompaction(request);
+				}, &rejectCompaction).ignoreResult();
+		}
+		catch (Exception error)
+			rejectCompaction(error);
+		return request.acceptance;
+	}
+
+	private void acceptCompaction(CompactRequest request)
+	{
+		assert(compactRequest_ is request);
+		compactRequest_ = null;
+		request.accepted = true;
+		request.acceptance.fulfill();
+		output_.commit(request.barrier);
+	}
+
 	/// Cut the thread before `beforeTurnId`, the turn and everything after it.
 	/// Codex would interrupt a running turn to do it, so the session must be
 	/// idle. What remains of the thread is then all read from Codex again:
@@ -2140,7 +2220,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	Promise!void revertThread(string beforeTurnId)
 	{
 		enforce(beforeTurnId.length > 0, "Codex revert requires a turn");
-		enforce(canRevertThread, "Codex thread/revert requires a live, idle session");
+		enforce(threadIdle, "Codex thread/revert requires a live, idle session");
 		return sendThreadRequest("thread/revert",
 			toJson(ThreadRevertParams(threadId, beforeTurnId)), (JsonRpcResponse response) {
 				enforce(response.getResult!ThreadStartResult().thread.id == threadId,
@@ -2198,19 +2278,22 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		foreach (expected; expectedEchoMessages_)
 			assert(expected.wireId != submission.wireId,
 				"Codex duplicate expected user echo identity");
-		updateRevertAvailability(() {
+		updateThreadIdle(() {
 			pendingMessages_ = pendingMessages_[1 .. $];
 			inFlightMessages_ ~= submission;
 			expectedEchoMessages_ ~= submission;
 			if (submission.operation == SubmissionOperation.starting)
+			{
 				turnInProgress = true;
+				compactionReminderTurn_ = submission.isCompactionReminder;
+			}
 		});
 	}
 
 	private void acceptStart(PendingMessage submission, string turnId)
 	{
 		removeInFlightMessage(submission);
-		updateRevertAvailability(() {
+		updateThreadIdle(() {
 			noteLiveTurn(turnId);
 			startInFlight_ = false;
 		});
@@ -2352,6 +2435,15 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			output_.publish(TranslatedEvent(toJson(TurnWorkingEvent()), rawNotification));
 			return acceptStart(submission, turn.id);
 		}
+		if (!compaction_.isNull && compaction_.get.length == 0)
+		{
+			updateThreadIdle(() {
+				compaction_ = turn.id;
+				turnInProgress = true;
+			});
+			if (auto request = compactRequest_)
+				acceptCompaction(request);
+		}
 		noteLiveTurn(turn.id);
 		output_.publish(TranslatedEvent(toJson(TurnWorkingEvent()), rawNotification));
 		drainPendingMessages();
@@ -2359,12 +2451,26 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 
 	private void clearThreadRequest()
 	{
-		updateRevertAvailability(() { threadRequest_ = null; });
+		updateThreadIdle(() { threadRequest_ = null; });
 	}
 
 	private void closeThreadWork(string reason)
 	{
 		rejectUnsettledMessages(new Exception(reason ~ " before accepting message submission"));
+		auto compact = compactRequest_;
+		if (compact !is null)
+			assert(compaction_.get.length == 0);
+		updateThreadIdle(() {
+			compactRequest_ = null;
+			compaction_.nullify();
+		});
+		if (compact !is null)
+		{
+			compact.acceptance.reject(new Exception(reason ~ " during compaction"));
+			// No compact turn started. The barrier only holds other output
+			// and the exit callback.
+			output_.commit(compact.barrier);
+		}
 		if (auto request = threadRequest_)
 		{
 			clearThreadRequest();
@@ -2389,7 +2495,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		if (!ownerKilled && threadId.length == 0 && !closing_ && threadStartError_ is null)
 			threadStartError_ = new Exception("Codex app-server exited (status "
 				~ status.to!string ~ ") before the thread started");
-		updateRevertAvailability(() { alive_ = false; });
+		updateThreadIdle(() { alive_ = false; });
 		beginEnding(EndingCause.exited, "Codex app-server exited");
 		auto cb = exitHandler_;
 		exitHandler_ = null;
@@ -2402,6 +2508,19 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content, string correlationId = null,
 		bool isContextBootstrap = false, string nativeSubmissionUuid = null,
 		MessageSource source = MessageSource.harness)
+	{
+		return queueMessage(content, correlationId, isContextBootstrap, false);
+	}
+
+	/// Schedule the role reminder as the first, unsteerable turn after manual compaction.
+	package(cydo) Promise!AgentSubmissionReceipt sendCompactionReminder(const(ContentBlock)[] content)
+	{
+		assert(!compaction_.isNull);
+		return queueMessage(content, null, false, true);
+	}
+
+	private Promise!AgentSubmissionReceipt queueMessage(const(ContentBlock)[] content,
+		string correlationId, bool isContextBootstrap, bool isCompactionReminder)
 	{
 		if (inputClosed)
 			return reject!AgentSubmissionReceipt(new Exception(
@@ -2416,9 +2535,14 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		}
 
 		auto submission = new PendingMessage(content, text, correlationId,
-			isContextBootstrap);
+			isContextBootstrap, isCompactionReminder);
 
-		updateRevertAvailability(() { pendingMessages_ ~= submission; });
+		updateThreadIdle(() {
+			if (isCompactionReminder)
+				pendingMessages_ = [submission] ~ pendingMessages_;
+			else
+				pendingMessages_ ~= submission;
+		});
 		drainPendingMessages();
 		return submission.promise;
 	}
@@ -2443,9 +2567,9 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 
 	@property bool supportsImages() const { return false; }
 
-	private void updateRevertAvailability(scope void delegate() change)
+	private void updateThreadIdle(scope void delegate() change)
 	{
-		auto wasAvailable = canRevertThread;
+		auto wasAvailable = threadIdle;
 		string previousTurn;
 		auto wasBound = openNativeTurn(previousTurn);
 		change();
@@ -2456,15 +2580,15 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			if (wasBound != bound || previousTurn != turn)
 				undoTurnChangedHandler_();
 		}
-		auto callback = revertAvailabilityChangedHandler_;
-		if (callback && canRevertThread != wasAvailable)
+		auto callback = threadIdleChangedHandler_;
+		if (callback && threadIdle != wasAvailable)
 			output_.afterHeld(callback);
 	}
 
 	/// Whether the live thread can accept an idle-only operation changed.
-	@property void onRevertAvailabilityChanged(void delegate() dg)
+	@property void onThreadIdleChanged(void delegate() dg)
 	{
-		revertAvailabilityChangedHandler_ = dg;
+		threadIdleChangedHandler_ = dg;
 	}
 
 	/// Published separately from ordinary turn status, including while output is held.
@@ -2474,7 +2598,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		output_.onHoldChanged = callback;
 	}
 
-	@property bool canRevertThread()
+	@property bool threadIdle()
 	{
 		return threadRequestReady && betweenTurns;
 	}
@@ -2482,6 +2606,10 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	/// The open native turn, if it can be named for an Undo preview.
 	final bool openNativeTurn(out string turnId) const
 	{
+		// A compact reservation cannot be named before adoption or while
+		// its completion is still being published.
+		if (!compaction_.isNull && (!turnInProgress || activeTurnId_ != compaction_.get))
+			return false;
 		// A completion held behind an echo barrier has not reached history.
 		if (startInFlight_ || pendingMessages_.length || output_.hasHeldOutput
 			|| (turnInProgress && activeTurnId_.length == 0))
@@ -2503,7 +2631,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	private bool noActiveOrInFlightTurn() const
 	{
 		// inFlightMessages_ also covers startInFlight_.
-		return !turnInProgress && inFlightMessages_.length == 0;
+		return compaction_.isNull && !turnInProgress && inFlightMessages_.length == 0;
 	}
 
 	void interrupt()
@@ -2550,8 +2678,10 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 
 	void beginEnding(EndingCause cause, string reason)
 	{
-		if (ending_.begin(cause))
-			ending_.notify(reason);
+		updateThreadIdle(() {
+			if (ending_.begin(cause))
+				ending_.notify(reason);
+		});
 	}
 	private void finishClose(int status)
 	{
@@ -2560,7 +2690,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			server.unregisterSession(threadId, &onServerExit);
 		server.unregisterSessionByTid(tid, &onServerExit);
 		activeTurnId_ = null;
-		updateRevertAvailability(() { alive_ = false; });
+		updateThreadIdle(() { alive_ = false; });
 		assert(ending_.begun);
 		auto cb = exitHandler_;
 		exitHandler_ = null;
@@ -2653,7 +2783,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	@property bool alive() { return alive_; }
 	@property bool inputClosed()
 	{
-		return !alive_ || closing_ || (server !is null && server.inputClosed);
+		return !alive_ || ending_.begun || (server !is null && server.inputClosed);
 	}
 
 	// ----- Notification handling (routed by CodexServerRouter) -----
@@ -2793,8 +2923,9 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 
 	package void handleTurnCompleted(TurnCompletedParams params, string rawNotification)
 	{
-		updateRevertAvailability(() {
+		updateThreadIdle(() {
 			turnInProgress = false;
+			compactionReminderTurn_ = false;
 			activeTurnId_ = null;
 			turnHasUserOpener_ = false;
 			if (auto callback = toolCallsAbandonedHandler_)
@@ -2822,6 +2953,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			output_.publish(result);
 			lastResultText_ = null;
 		});
+		if (!compaction_.isNull && compaction_.get == params.turn.id)
+			output_.afterHeld(() { updateThreadIdle(() { compaction_.nullify(); }); });
 		drainPendingMessages();
 	}
 
@@ -2892,6 +3025,40 @@ version (unittest) package(cydo) CodexSession makeCodexSubmissionSessionForTest(
 		connection.respond(connection.takeRequest("turn/start"), response);
 		connection.disconnect("after turn/start reply", DisconnectType.graceful);
 		server.confirmedExit(status);
+	};
+	return session;
+}
+
+// Compact turn emitted by the pinned app server with the summary refused.
+version (unittest) package(cydo) enum failedCodexCompactTrace = [
+	`{"method":"turn/started","params":{"threadId":"01a24615-ad38-7930-940f-e99d1383f8da","turn":{"id":"01a24615-af67-77f1-b163-e2cb153d192f","rootTurnId":"01a24615-af67-77f1-b163-e2cb153d192f","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1796472156,"completedAt":null,"durationMs":null}},"emittedAtMs":1796472156042}`,
+	`{"method":"item/started","params":{"item":{"type":"contextCompaction","id":"01a24615-af92-7971-a657-dfadb6675ebe","startedAtMs":1796472156050,"completedAtMs":null},"threadId":"01a24615-ad38-7930-940f-e99d1383f8da","turnId":"01a24615-af67-77f1-b163-e2cb153d192f","startedAtMs":1796472156050},"emittedAtMs":1796472156050}`,
+	`{"method":"error","params":{"error":{"message":"{\"error\":{\"message\":\"COMPACT_PROBE_REFUSED\",\"type\":\"invalid_request_error\"}}","codexErrorInfo":"other","additionalDetails":null,"misalignment":null},"willRetry":false,"threadId":"01a24615-ad38-7930-940f-e99d1383f8da","turnId":"01a24615-af67-77f1-b163-e2cb153d192f"},"emittedAtMs":1796472156165}`,
+	`{"method":"turn/completed","params":{"threadId":"01a24615-ad38-7930-940f-e99d1383f8da","turn":{"id":"01a24615-af67-77f1-b163-e2cb153d192f","rootTurnId":"01a24615-af67-77f1-b163-e2cb153d192f","items":[],"itemsView":"notLoaded","status":"failed","error":{"message":"{\"error\":{\"message\":\"COMPACT_PROBE_REFUSED\",\"type\":\"invalid_request_error\"}}","codexErrorInfo":"other","additionalDetails":null,"misalignment":null},"startedAt":1796472156,"completedAt":1796472156,"durationMs":153}},"emittedAtMs":1796472156174}`,
+];
+
+version (unittest) package(cydo) CodexSession makeCodexCompactSessionForTest(int tid,
+	out void delegate(string[] lines, bool acknowledge) receive, out void delegate() eof)
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection);
+	auto session = new CodexAgent().makeSession(server, tid, SessionConfig.init, RouteOwnerKind.task);
+	session.onLiveTurn = (string) {};
+	ThreadStartResult started;
+	started.thread.id = "01a24615-ad38-7930-940f-e99d1383f8da";
+	session.onThreadStarted(started, null, "model", "/work", "");
+	receive = (string[] lines, bool acknowledge) {
+		auto request = connection.takeRequest("thread/compact/start");
+		if (acknowledge)
+			connection.respond(request, jsonParse!JsonRpcResponse(`{"result":{}}`));
+		foreach (line; lines)
+			connection.receiveNotification(line);
+	};
+	eof = {
+		connection.peerDisconnected("stdout EOF");
+		server.confirmedExit(0);
 	};
 	return session;
 }
@@ -4313,8 +4480,8 @@ unittest // Revert availability follows the held result and is inline without a 
 	{
 		auto test = new TestCodexEchoOrder;
 		test.observeTurn();
-		test.session.onRevertAvailabilityChanged = () {
-			assert(test.session.canRevertThread);
+		test.session.onThreadIdleChanged = () {
+			assert(test.session.threadIdle);
 			test.order ~= "revert available";
 		};
 		if (held)
@@ -5470,19 +5637,19 @@ unittest
 	connection = new TestCodexConnection;
 	session = attached(connection);
 	bool[] availability;
-	session.onRevertAvailabilityChanged = () { availability ~= session.canRevertThread; };
+	session.onThreadIdleChanged = () { availability ~= session.threadIdle; };
 	observe(session.correctAbortedToolCall("the call was accepted"));
 	inject = connection.takeRequest("thread/inject_items");
 	JsonRpcResponse refused;
 	refused.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "thread not found");
 	auto queuedAfterCorrection = new TestSubmissionOutcome(session.sendMessage(
 		[ContentBlock("text", "queued during correction")], "queued-correction"));
-	assert(availability == [false] && !session.canRevertThread);
+	assert(availability == [false] && !session.threadIdle);
 	connection.respond(inject, refused);
 	drainNextTicks();
 	assert(queuedAfterCorrection.rejectedCount == 1
 		&& queuedAfterCorrection.rejectionMessage == "thread not found");
-	assert(availability == [false, true] && session.canRevertThread);
+	assert(availability == [false, true] && session.threadIdle);
 	assert(outcomes == ["thread not found"] && connection.sentMessages.length == 0);
 
 	// thread/revert names the thread and the turn to cut before.
@@ -5494,7 +5661,7 @@ unittest
 	session.onLiveTurn = (string id) { reported ~= id; };
 	session.noteLiveTurn("turn-1");
 	observe(session.revertThread("turn-2"));
-	assert(!session.canRevertThread, "one thread request at a time");
+	assert(!session.threadIdle, "one thread request at a time");
 	auto revert = connection.takeRequest("thread/revert");
 	assert(jsonParse!ThreadRevertParams(toJson(revert.params))
 		== ThreadRevertParams("thread", "turn-2"));
@@ -5518,7 +5685,7 @@ unittest
 		result(`{"thread":{"id":"other"},"turns":[]}`));
 	drainNextTicks();
 	assert(outcomes == ["thread/revert returned a different thread"]);
-	assert(reported == ["turn-1"] && session.canRevertThread);
+	assert(reported == ["turn-1"] && session.threadIdle);
 	observe(session.revertThread("turn-9"));
 	auto rejectedRevert = connection.takeRequest("thread/revert");
 	string submissionFailure;
@@ -8034,6 +8201,297 @@ SH";
 			assert(endings == [EndingCause.startupFailed], mode);
 			assert(reasons == ["initialize refused"], mode);
 			assert(exits == [23], mode);
+		}
+	}
+}
+
+// Replay the standalone compact turn captured by the pinned app server.
+unittest
+{
+	import std.exception : assertThrown;
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : SessionStatusEvent, TurnResultEvent;
+
+	enum started = `{"method":"turn/started","params":{"threadId":"01a24512-0568-7041-bcb5-dfae97e00f7d","turn":{"id":"01a24512-06b2-7453-a457-14cf5b60f71d","rootTurnId":"01a24512-06b2-7453-a457-14cf5b60f71d","items":[],"itemsView":"notLoaded","status":"inProgress","error":null,"startedAt":1796455138,"completedAt":null,"durationMs":null}},"emittedAtMs":1796455138999}`;
+	enum itemStarted = `{"method":"item/started","params":{"item":{"type":"contextCompaction","id":"01a24512-06b9-7391-9af3-f4e3cbe00cad","startedAtMs":1796455139001,"completedAtMs":null},"threadId":"01a24512-0568-7041-bcb5-dfae97e00f7d","turnId":"01a24512-06b2-7453-a457-14cf5b60f71d","startedAtMs":1796455139001},"emittedAtMs":1796455139001}`;
+	enum itemCompleted = `{"method":"item/completed","params":{"item":{"type":"contextCompaction","id":"01a24512-06b9-7391-9af3-f4e3cbe00cad","startedAtMs":1796455139001,"completedAtMs":1796455139054},"threadId":"01a24512-0568-7041-bcb5-dfae97e00f7d","turnId":"01a24512-06b2-7453-a457-14cf5b60f71d","contentTokenCount":null,"completedAtMs":1796455139054},"emittedAtMs":1796455139055}`;
+	enum completed = `{"method":"turn/completed","params":{"threadId":"01a24512-0568-7041-bcb5-dfae97e00f7d","turn":{"id":"01a24512-06b2-7453-a457-14cf5b60f71d","rootTurnId":"01a24512-06b2-7453-a457-14cf5b60f71d","items":[],"itemsView":"notLoaded","status":"completed","error":null,"startedAt":1796455138,"completedAt":1796455139,"durationMs":63}},"emittedAtMs":1796455139061}`;
+	enum thread = "01a24512-0568-7041-bcb5-dfae97e00f7d";
+	enum turn = "01a24512-06b2-7453-a457-14cf5b60f71d";
+
+	foreach (queueDuring; [false, true])
+	{
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection);
+		auto session = new CodexAgent().makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
+		session.onLiveTurn = (string id) {};
+		string[] events;
+		string[] order;
+		@JSONPartial static struct EventType { string type; }
+		session.onOutput = (TranslatedEvent event) {
+			events ~= event.translated;
+			order ~= jsonParse!EventType(event.translated).type;
+		};
+		ThreadStartResult threadStart;
+		threadStart.thread.id = thread;
+		session.onThreadStarted(threadStart, null, "codex-mini-latest", "/work", "");
+		bool[] availability;
+		session.onThreadIdleChanged = () { availability ~= session.threadIdle; };
+
+		events = null;
+		order = null;
+		string openTurn;
+		assert(session.openNativeTurn(openTurn) && openTurn is null);
+		assert(session.threadIdle && session.betweenTurns);
+		session.compactThread().then(() { order ~= "ack"; }).ignoreResult();
+		assert(!session.threadIdle && !session.betweenTurns && availability == [false]);
+		assert(!session.openNativeTurn(openTurn));
+		assertThrown(session.compactThread());
+		auto request = connection.takeRequest("thread/compact/start");
+		assert(jsonParse!ThreadCompactStartParams(toJson(request.params)).threadId == thread);
+		if (queueDuring)
+			session.sendMessage([ContentBlock("text", "queued before acknowledgment")]).ignoreResult();
+		assert(connection.sentMessages.length == 0);
+
+		connection.respond(request, jsonParse!JsonRpcResponse(`{"result":{}}`));
+		if (!queueDuring)
+		{
+			drainNextTicks();
+			assert(order == ["ack"] && !session.threadIdle && availability == [false]);
+		}
+		connection.receiveNotification(started);
+		connection.receiveNotification(itemStarted);
+		if (queueDuring)
+			assert(order.length == 0, "Compact events arrived before the acknowledgment tick");
+		drainNextTicks();
+		assert(order == ["ack", "turn/working", "session/status"]);
+		assert(!session.threadIdle && session.turnInProgress && availability == [false]);
+		assert(session.openNativeTurn(openTurn) == !queueDuring);
+		if (!queueDuring)
+			assert(openTurn == turn);
+		assert(jsonParse!SessionStatusEvent(events[1]).status == "Compacting context...");
+		if (queueDuring)
+			session.sendMessage([ContentBlock("text", "queued during compaction")]).ignoreResult();
+		assert(connection.sentMessages.length == 0);
+		session.interrupt();
+		auto interrupt = connection.takeRequest("turn/interrupt");
+		assert(jsonParse!TurnInterruptParams(toJson(interrupt.params)).turnId == turn);
+		connection.respond(interrupt, jsonParse!JsonRpcResponse(`{"result":{}}`));
+
+		connection.receiveNotification(itemCompleted);
+		assert(connection.sentMessages.length == 0);
+		connection.receiveNotification(completed);
+		drainNextTicks();
+		assert(order == ["ack", "turn/working", "session/status",
+			"session/status", "session/compacted", "turn/result"]);
+		assert(jsonParse!SessionStatusEvent(events[2]).status.length == 0);
+		assert(!jsonParse!TurnResultEvent(events[$ - 1]).is_error);
+		if (queueDuring)
+		{
+			connection.takeRequest!TurnStartParams("turn/start", "queued before acknowledgment");
+			assert(availability == [false]);
+		}
+		else
+		{
+			assert(session.threadIdle && availability == [false, true]);
+			assert(session.openNativeTurn(openTurn) && openTurn is null);
+		}
+	}
+
+}
+
+@("Codex compaction settles before held output and exit across close windows")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+	import cydo.protocol : TurnResultEvent;
+
+	enum Input { pending, replyDeferred, turnBeforeReply, replyAndTurn, acceptedTurn,
+		acknowledged, closeOnAccept, running, completed, lateError, refused, refusedWithQueue }
+	enum Stop { none, end, exit, eof }
+	static struct Scenario { Input input; Stop stop; }
+	enum scenarios = [
+		Scenario(Input.pending, Stop.end),
+		Scenario(Input.pending, Stop.exit),
+		Scenario(Input.pending, Stop.eof),
+		Scenario(Input.replyDeferred, Stop.eof),
+		Scenario(Input.turnBeforeReply, Stop.end),
+		Scenario(Input.turnBeforeReply, Stop.eof),
+		Scenario(Input.replyAndTurn, Stop.eof),
+		Scenario(Input.acceptedTurn, Stop.end),
+		Scenario(Input.closeOnAccept, Stop.end),
+		Scenario(Input.acknowledged, Stop.end),
+		Scenario(Input.running, Stop.end),
+		Scenario(Input.completed, Stop.end),
+		Scenario(Input.lateError, Stop.none),
+		Scenario(Input.refused, Stop.none),
+		Scenario(Input.refusedWithQueue, Stop.none),
+	];
+
+	foreach (scenario; scenarios)
+	{
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection);
+		auto session = new CodexAgent().makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
+		session.onLiveTurn = (string) {};
+		ThreadStartResult threadStart;
+		threadStart.thread.id = "01a24615-ad38-7930-940f-e99d1383f8da";
+		session.onThreadStarted(threadStart, null, "model", "/work", "");
+
+		string[] order, rejections;
+		bool[] availability;
+		int[] exits;
+		TurnResultEvent[] results;
+		@JSONPartial static struct EventType { string type; }
+		session.onOutput = (TranslatedEvent event) {
+			auto type = jsonParse!EventType(event.translated).type;
+			order ~= type;
+			if (type == "turn/result")
+				results ~= jsonParse!TurnResultEvent(event.translated);
+		};
+		session.onExit = (int status) { exits ~= status; order ~= "exit"; };
+		session.onThreadIdleChanged = () { availability ~= session.threadIdle; };
+		session.compactThread().then(() {
+			order ~= "accept";
+			if (scenario.input == Input.closeOnAccept)
+				session.end(EndMode.finishTurn);
+		}, (Exception error) {
+			rejections ~= error.msg;
+			order ~= "reject";
+		}).ignoreResult();
+		auto request = connection.takeRequest("thread/compact/start");
+		assert(availability == [false]);
+
+		void acknowledge()
+		{
+			connection.respond(request, jsonParse!JsonRpcResponse(`{"result":{}}`));
+		}
+		void refuse()
+		{
+			connection.respond(request, jsonParse!JsonRpcResponse(
+				`{"error":{"code":-32603,"message":"compaction refused"}}`));
+		}
+		void replayFailure()
+		{
+			foreach (line; failedCodexCompactTrace)
+				connection.receiveNotification(line);
+		}
+
+		final switch (scenario.input)
+		{
+		case Input.pending: break;
+		case Input.replyDeferred: acknowledge(); break;
+		case Input.turnBeforeReply:
+		case Input.closeOnAccept:
+			replayFailure();
+			assert(order.length == 0);
+			break;
+		case Input.replyAndTurn:
+			acknowledge();
+			replayFailure();
+			assert(order.length == 0);
+			break;
+		case Input.acceptedTurn:
+			acknowledge();
+			drainNextTicks();
+			replayFailure();
+			break;
+		case Input.acknowledged:
+			acknowledge();
+			drainNextTicks();
+			break;
+		case Input.running:
+			connection.receiveNotification(failedCodexCompactTrace[0]);
+			drainNextTicks();
+			break;
+		case Input.completed:
+			replayFailure();
+			drainNextTicks();
+			assert(session.threadIdle && availability == [false, true]);
+			break;
+		case Input.lateError:
+			connection.receiveNotification(failedCodexCompactTrace[0]);
+			drainNextTicks();
+			refuse();
+			assertThrown!AssertError(drainNextTicks());
+			drainNextTicks();
+			assert(order == ["accept", "turn/working"] && rejections.length == 0);
+			continue;
+		case Input.refusedWithQueue:
+			session.sendMessage([ContentBlock("text", "queued during refusal")]).ignoreResult();
+			goto case Input.refused;
+		case Input.refused:
+			refuse();
+			drainNextTicks();
+			assert(order == ["reject"] && rejections == ["compaction refused"]);
+			assert(session.compaction_.isNull);
+			if (scenario.input == Input.refusedWithQueue)
+			{
+				connection.takeRequest!TurnStartParams("turn/start", "queued during refusal");
+				assert(!session.threadIdle && availability == [false]);
+			}
+			else
+				assert(session.threadIdle && availability == [false, true]);
+			continue;
+		}
+
+		const beforeEnding = availability.length;
+		if (scenario.input != Input.closeOnAccept)
+		{
+			final switch (scenario.stop)
+			{
+			case Stop.end: session.end(EndMode.finishTurn); break;
+			case Stop.eof:
+				connection.peerDisconnected("stdout EOF");
+				goto case Stop.exit;
+			case Stop.exit: server.confirmedExit(0); break;
+			case Stop.none: assert(false);
+			}
+		}
+		drainNextTicksAndDueTimers();
+		assert(exits == [0] && order[$ - 1] == "exit");
+		assert(session.compaction_.isNull && !session.threadIdle);
+		foreach (ready; availability[beforeEnding .. $])
+			assert(!ready);
+		auto expectedAvailability = scenario.input == Input.acceptedTurn || scenario.input == Input.completed
+			? [false, true, false] : [false];
+		assert(availability == expectedAvailability, toJson(availability));
+
+		if (scenario.input == Input.pending || scenario.input == Input.replyDeferred)
+		{
+			assert(order == ["reject", "exit"] && rejections.length == 1);
+			if (scenario.stop == Stop.end)
+				assert(rejections[0] == "Codex session closed during compaction");
+			else if (scenario.stop == Stop.eof && scenario.input == Input.pending)
+				assert(rejections[0] == "JSON-RPC connection closed: stdout EOF");
+			else
+				assert(rejections[0] == "Codex app-server exited during compaction");
+			assert(results.length == 0);
+		}
+		else
+		{
+			assert(rejections.length == 0 && order[0] == "accept");
+			if (scenario.input == Input.acknowledged)
+				assert(order == ["accept", "exit"]);
+			else if (scenario.input == Input.running)
+				assert(order == ["accept", "turn/working", "exit"]);
+			else
+			{
+				assert(order == ["accept", "turn/working", "session/status",
+					"cydo/task_diagnostic", "turn/result", "exit"], toJson(order));
+				assert(results.length == 1 && results[0].is_error);
+			}
+			if (scenario.input == Input.turnBeforeReply && scenario.stop == Stop.end)
+			{
+				auto beforeReply = order.length;
+				acknowledge();
+				drainNextTicks();
+				assert(order.length == beforeReply && rejections.length == 0);
+			}
 		}
 	}
 }

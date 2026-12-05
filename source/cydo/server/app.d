@@ -6350,7 +6350,7 @@ class App
 			|| taskSessionRunner.forkSourceOperationInProgress(tid))
 			return NativeSessionState.liveBusy;
 		if (auto codex = cast(CodexSession) session)
-			return codex.canRevertThread
+			return codex.threadIdle
 				? NativeSessionState.liveReady
 				: NativeSessionState.liveBusy;
 		return NativeSessionState.dead;
@@ -8449,7 +8449,7 @@ unittest
 			resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
 			whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) { ready(); },
 			servedHistoryMode: (int) => CodexHistoryMode.paginated,
-			nativeSessionState: (int) => session.canRevertThread
+			nativeSessionState: (int) => session.threadIdle
 				? NativeSessionState.liveReady : NativeSessionState.liveBusy,
 			sessionForTask: (int) => session,
 			writableSession: (int) => session,

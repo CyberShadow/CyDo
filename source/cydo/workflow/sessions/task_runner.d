@@ -1856,7 +1856,7 @@ public:
 
 		if (auto codex = cast(CodexSession) session)
 		{
-			codex.onRevertAvailabilityChanged = &publishSessionHistoryOperations;
+			codex.onThreadIdleChanged = &publishSessionHistoryOperations;
 			if (host_.publishUndoTurnChange)
 				codex.onUndoTurnChanged = () {
 					auto stored = tid in sessions_;

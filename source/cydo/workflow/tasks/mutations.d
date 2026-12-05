@@ -1254,7 +1254,7 @@ private:
 
 			auto turnId = codexTurnId(boundary);
 			auto session = cast(CodexSession) host_.writableSession(tid);
-			if (session !is null && session.canRevertThread)
+			if (session !is null && session.threadIdle)
 				(new CodexRevert(ws, tid, CodexRevertKind.live, boundary.anchor, session)).dispatch(session, turnId);
 			else
 			{
@@ -2563,7 +2563,7 @@ unittest
 			super(server, tid, config, systemKeyword);
 		}
 
-		override @property bool canRevertThread()
+		override @property bool threadIdle()
 		{
 			return idle;
 		}
@@ -3263,7 +3263,7 @@ unittest
 	loadHistory();
 	auto ending = revertAgent.sessions[$-1];
 	task.status = TaskStatus.active;
-	assert(ending.canRevertThread);
+	assert(ending.threadIdle);
 	runner.endTask(tid);
 	assert(!ending.closed && runner.writableSession(tid) is null);
 	auto endingPreview = previewAt("before:t2");

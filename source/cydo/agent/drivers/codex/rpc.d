@@ -110,6 +110,12 @@ struct ThreadRevertParams
 }
 
 @RPCFlatten @JSONPartial
+struct ThreadCompactStartParams
+{
+	string threadId;
+}
+
+@RPCFlatten @JSONPartial
 struct ThreadReadParams
 {
 	string threadId;
