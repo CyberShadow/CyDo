@@ -1257,25 +1257,25 @@ function LocalFileControls({
 let mermaidPromise: Promise<typeof import("mermaid")> | null = null;
 let mermaidCurrentTheme: string | null = null;
 
+async function initializeMermaid(
+  m: typeof import("mermaid"),
+  theme: "default" | "dark",
+) {
+  const initialize = m.default.initialize.bind(m.default) as unknown as (
+    options: Parameters<typeof m.default.initialize>[0],
+  ) => unknown;
+  await Promise.resolve(
+    initialize({ startOnLoad: false, suppressErrorRendering: true, theme }),
+  );
+  mermaidCurrentTheme = theme;
+  return m;
+}
+
 function getMermaid(theme: "default" | "dark") {
   if (!mermaidPromise) {
-    mermaidPromise = import("mermaid").then(async (m) => {
-      const initialize = m.default.initialize.bind(m.default) as unknown as (
-        options: Parameters<typeof m.default.initialize>[0],
-      ) => unknown;
-      await Promise.resolve(initialize({ startOnLoad: false, theme }));
-      mermaidCurrentTheme = theme;
-      return m;
-    });
+    mermaidPromise = import("mermaid").then((m) => initializeMermaid(m, theme));
   } else if (mermaidCurrentTheme !== theme) {
-    mermaidPromise = mermaidPromise.then(async (m) => {
-      const initialize = m.default.initialize.bind(m.default) as unknown as (
-        options: Parameters<typeof m.default.initialize>[0],
-      ) => unknown;
-      await Promise.resolve(initialize({ startOnLoad: false, theme }));
-      mermaidCurrentTheme = theme;
-      return m;
-    });
+    mermaidPromise = mermaidPromise.then((m) => initializeMermaid(m, theme));
   }
   return mermaidPromise;
 }

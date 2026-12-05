@@ -123,6 +123,7 @@ describe("MdastRenderer export fallback boundaries", () => {
       await waitForMermaid(root, ".mermaid-error-msg");
       expect(mermaid.initialize).toHaveBeenCalledWith({
         startOnLoad: false,
+        suppressErrorRendering: true,
         theme: "dark",
       });
       expect(mermaid.render).toHaveBeenCalledWith(
@@ -171,6 +172,7 @@ describe("MdastRenderer export fallback boundaries", () => {
       await waitForMermaid(root, ".mermaid-error-msg");
       expect(mermaid.initialize).toHaveBeenCalledWith({
         startOnLoad: false,
+        suppressErrorRendering: true,
         theme: "dark",
       });
       expect(mermaid.render).not.toHaveBeenCalled();
@@ -225,6 +227,7 @@ describe("MdastRenderer export fallback boundaries", () => {
       await waitForMermaid(root, ".mermaid-diagram svg");
       expect(mermaid.initialize).toHaveBeenCalledWith({
         startOnLoad: false,
+        suppressErrorRendering: true,
         theme: "dark",
       });
       expect(mermaid.render).toHaveBeenCalledWith(
@@ -253,6 +256,7 @@ describe("MdastRenderer export fallback boundaries", () => {
       await waitForMermaid(root, ".mermaid-error-msg");
       expect(mermaid.initialize).toHaveBeenLastCalledWith({
         startOnLoad: false,
+        suppressErrorRendering: true,
         theme: "default",
       });
       expect(mermaid.render).not.toHaveBeenCalled();
