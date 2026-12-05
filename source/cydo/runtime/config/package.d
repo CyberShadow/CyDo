@@ -357,7 +357,18 @@ CydoConfig loadConfig(string configDir, scope void delegate(string) onCustomCssP
 	CydoConfig config;
 	string text;
 	if (readConfigText(path, text))
-		config = parseConfigNode!CydoConfig(loadConfigYaml(text, path), path);
+	{
+		auto node = loadConfigYaml(text, path);
+		if (node.nodeID == NodeID.mapping)
+		{
+			auto workspaces = "workspaces" in node;
+			// Configy asserts when constructing a field path from an empty key.
+			if (workspaces && workspaces.nodeID == NodeID.mapping && workspaces.containsKey(""))
+				throw new ConfigFileException(ConfigErrorKind.invalid, path,
+					"workspace name must not be empty");
+		}
+		config = parseConfigNode!CydoConfig(node, path);
+	}
 	else
 		infof("No config file at %s; using defaults", path);
 
@@ -603,6 +614,8 @@ version (unittest)
 				"workspaces: {}\nunknown_key: true\n": "unknown_key",
 				"workspaces: {}\nsystem_keyword: ''\n": "system_keyword",
 				"workspaces: {}\nlog_level: verbose\n": "log_level",
+				("workspaces: {'': {root: '" ~ configDir ~ "'}}\n"):
+					"workspace name must not be empty",
 				("workspaces: {local: {root: '" ~ path ~ "'}}\n"):
 					"workspace root must be a directory",
 			];
