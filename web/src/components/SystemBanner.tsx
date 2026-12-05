@@ -6,6 +6,7 @@ import { canKillTask, canResumeTask } from "../taskStatus";
 import type { ComponentChildren } from "preact";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ConnectionStatus } from "../connection";
+import type { CompactOperation } from "../protocol";
 import type { SessionInfo } from "../types";
 import type { Theme } from "../useTheme";
 import fileViewerIcon from "../icons/file-viewer.svg?raw";
@@ -53,6 +54,8 @@ interface Props {
   alive?: boolean;
   canKill?: boolean;
   killScope?: string;
+  compact?: CompactOperation;
+  onCompact?: (instructions: string) => void;
   theme: Theme;
   onToggleTheme: () => void;
   onKill?: () => void;
@@ -110,6 +113,8 @@ export const SystemBanner = memo(function SystemBanner({
   alive,
   canKill,
   killScope,
+  compact,
+  onCompact,
   theme,
   onToggleTheme,
   onKill,
@@ -442,23 +447,10 @@ export const SystemBanner = memo(function SystemBanner({
           cost={cost}
           createdAt={createdAt}
           lastActive={lastActive}
-          mobileAction={
-            secondaryAction && (
-              <div class="task-panel-row">
-                <span>{alive ? "Force stop" : "Task list"}</span>
-                <div class="task-panel-title-control">
-                  {secondaryAction}
-                  <span class="task-settings-note">
-                    {alive
-                      ? "Kills the agent process (End finishes gracefully)"
-                      : archived
-                        ? "Show in the sidebar"
-                        : "Hide from the sidebar"}
-                  </span>
-                </div>
-              </div>
-            )
-          }
+          mobileAction={secondaryAction}
+          alive={alive}
+          compact={compact}
+          onCompact={onCompact}
           onClose={closePanel}
         />
       )}

@@ -518,7 +518,7 @@ async function expectRejectedTemplateInView(
   await expect
     .poll(() =>
       error.evaluate((alert) => {
-        const scrollport = alert.closest<HTMLElement>(".task-panel")!;
+        const scrollport = alert.closest<HTMLElement>(".task-panel-body")!;
         const innerBottom =
           scrollport.getBoundingClientRect().top +
           scrollport.clientTop +

@@ -110,6 +110,7 @@ interface SessionViewProps {
   onToggleOutline?: () => void;
   onCloseOutline?: () => void;
   onUnsend?: (tid: number, nonce: string) => void;
+  onCompactTask?: (tid: number, instructions: string) => void;
   onBackgroundToolCall?: (tid: number, toolUseId: string) => void;
   onApproveRetry?: (tid: number, toolName: string, input: unknown) => void;
   onUndoConfirm: (
@@ -220,6 +221,9 @@ function useSessionAutofocus() {
   return { focus, overlayOpen, isOverlayOpen };
 }
 
+const taskCompactOperation = (task: TaskState) =>
+  task.historyOperations?.compact;
+
 type Props = SessionViewProps &
   (
     | { exportMode: true; draftImageUploads?: never }
@@ -248,6 +252,7 @@ function SessionViewInner({
   onToggleOutline,
   onCloseOutline,
   onUnsend,
+  onCompactTask,
   onBackgroundToolCall,
   onApproveRetry,
   onUndoConfirm,
@@ -293,6 +298,7 @@ function SessionViewInner({
   getHeicConversion,
 }: Props) {
   const task = useTaskProjection(uuid, sessionChrome)!;
+  const compact = useTaskProjection(uuid, taskCompactOperation);
   const store = useTaskStore();
   const insertTextRef = useRef<((text: string) => void) | null>(null);
 
@@ -826,6 +832,14 @@ function SessionViewInner({
         resumable={task.resumable}
         resumeDisabledReason={task.browseOnly ? BROWSE_ONLY_REASON : undefined}
         onResume={task.historyLoaded ? handleResume : undefined}
+        compact={compact}
+        onCompact={
+          onCompactTask && !exportMode
+            ? (instructions) => {
+                onCompactTask(tid, instructions);
+              }
+            : undefined
+        }
         exportMode={exportMode}
       />
       {fileViewerState && (

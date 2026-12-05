@@ -431,6 +431,7 @@ function sweep(config: Configuration) {
               );
             });
           const uniqueInfo = new Set(infoLabels).size === infoLabels.length;
+          const scrollport = panel.querySelector(".task-panel-body")!;
           return {
             axis,
             mode: { panelWidth, stacked, renderedStacked },
@@ -444,7 +445,10 @@ function sweep(config: Configuration) {
             fit: controls.filter(({ ink, available }) => ink > available),
             labels,
             pairing,
-            overflow: panel.scrollWidth - panel.clientWidth,
+            overflow: {
+              panel: panel.scrollWidth - panel.clientWidth,
+              body: scrollport.scrollWidth - scrollport.clientWidth,
+            },
           };
         }, state);
         const fit = result.fit.filter(
@@ -466,7 +470,8 @@ function sweep(config: Configuration) {
           fit.length ||
           result.labels.length ||
           result.pairing.length ||
-          result.overflow > 0
+          result.overflow.panel > 0 ||
+          result.overflow.body > 0
         ) {
           failures.push({ state, width, ...result, fit });
         }
@@ -491,7 +496,9 @@ function sweep(config: Configuration) {
       fit: failures.filter(({ fit }) => fit.length).length,
       labels: failures.filter(({ labels }) => labels.length).length,
       pairing: failures.filter(({ pairing }) => pairing.length).length,
-      overflow: failures.filter(({ overflow }) => overflow > 0).length,
+      overflow: failures.filter(
+        ({ overflow }) => overflow.panel > 0 || overflow.body > 0,
+      ).length,
     };
     console.log(
       JSON.stringify({

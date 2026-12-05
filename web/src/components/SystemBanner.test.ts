@@ -369,6 +369,188 @@ describe("task bar", () => {
     });
   }
 
+  const taskPanel = (root: Element) => root.querySelector(".task-panel")!;
+  const taskHeader = (root: Element) =>
+    root.querySelector(".task-panel > header")!;
+  const headerCompact = (root: Element) =>
+    [...taskHeader(root).querySelectorAll("button")].find(
+      (button) => button.textContent === "Compact",
+    );
+  const compactionFocus = (root: Element) =>
+    root.querySelector<HTMLInputElement>('[aria-label="Compaction focus"]');
+
+  async function openTaskPanel(root: Element) {
+    await click(root.querySelector(".task-bar-panel-toggle")!);
+  }
+
+  it.each([
+    [true, "Kill"],
+    [false, "Archive"],
+  ] as const)(
+    "puts the mobile action in the header without Compact (alive=%s, action=%s)",
+    async (alive, action) => {
+      const root = roots.create();
+      roots.render(
+        bar({
+          tid: 42,
+          alive,
+          canKill: true,
+          onKill: vi.fn(),
+          onSetArchived: vi.fn(),
+        }),
+        root,
+      );
+      await openTaskPanel(root);
+      expect(headerCompact(root)).toBeUndefined();
+      expect(taskPanel(root).textContent).not.toMatch(/\bContext\b/);
+      const mobileActions = taskHeader(root).querySelector(
+        ".task-panel-mobile-action",
+      )!;
+      expect(mobileActions.textContent).toBe(action);
+    },
+  );
+
+  it("reveals the Claude focus field and submits trimmed instructions", async () => {
+    const root = roots.create();
+    const onCompact = vi.fn();
+    roots.render(
+      bar({
+        tid: 42,
+        alive: true,
+        compact: {
+          mechanism: "claude_command",
+          instructions: true,
+          ready: true,
+        },
+        onCompact,
+      }),
+      root,
+    );
+    await openTaskPanel(root);
+    expect(compactionFocus(root)).toBeNull();
+
+    await click(headerCompact(root)!);
+    expect(onCompact).not.toHaveBeenCalled();
+    const input = compactionFocus(root)!;
+    expect(input.placeholder).toBe("Focus (optional)");
+    const submit = input.form!.querySelector<HTMLButtonElement>(
+      'button[type="submit"]',
+    )!;
+    expect(submit.textContent).toBe("Compact");
+
+    await act(() => {
+      input.value = "  Keep test results  ";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click(submit);
+    expect(onCompact).toHaveBeenCalledExactlyOnceWith("Keep test results");
+    expect(taskPanel(root)).toBeNull();
+  });
+
+  it("preserves the focus draft while Compact is unavailable", async () => {
+    const root = roots.create();
+    const onCompact = vi.fn();
+    const render = (ready: boolean) => {
+      roots.render(
+        bar({
+          tid: 42,
+          alive: true,
+          compact: { mechanism: "claude_command", instructions: true, ready },
+          onCompact,
+        }),
+        root,
+      );
+    };
+
+    render(true);
+    await openTaskPanel(root);
+    await click(headerCompact(root)!);
+    const input = compactionFocus(root)!;
+    await act(() => {
+      input.value = "Keep the review findings";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    render(false);
+    const form = input.form!;
+    const submit = form.querySelector<HTMLButtonElement>('[type="submit"]')!;
+    expect(compactionFocus(root)).toBe(input);
+    expect(input.disabled).toBe(true);
+    expect(submit.disabled).toBe(true);
+    await act(() => {
+      form.dispatchEvent(
+        new Event("submit", { bubbles: true, cancelable: true }),
+      );
+    });
+    expect(onCompact).not.toHaveBeenCalled();
+
+    const close = taskHeader(root).querySelector<HTMLButtonElement>(
+      '[aria-label="Close task details"]',
+    )!;
+    close.focus();
+    render(true);
+    expect(compactionFocus(root)).toBe(input);
+    expect(input.disabled).toBe(false);
+    expect(input.value).toBe("Keep the review findings");
+    expect(document.activeElement).toBe(close);
+    await click(submit);
+    expect(onCompact).toHaveBeenCalledExactlyOnceWith(
+      "Keep the review findings",
+    );
+  });
+
+  it("compacts directly when focus instructions are unsupported", async () => {
+    const root = roots.create();
+    const onCompact = vi.fn();
+    roots.render(
+      bar({
+        tid: 42,
+        alive: true,
+        compact: { mechanism: "codex_native", ready: true },
+        onCompact,
+      }),
+      root,
+    );
+    await openTaskPanel(root);
+    expect(compactionFocus(root)).toBeNull();
+    await click(headerCompact(root)!);
+    expect(onCompact).toHaveBeenCalledExactlyOnceWith("");
+    expect(taskPanel(root)).toBeNull();
+    expect(compactionFocus(root)).toBeNull();
+  });
+
+  it.each([
+    [true, "Available when the agent is idle"],
+    [false, "Available while the task is running"],
+  ] as const)(
+    "disables Compact for alive=%s and shows the reason",
+    async (alive, reason) => {
+      const root = roots.create();
+      const onCompact = vi.fn();
+      roots.render(
+        bar({
+          tid: 42,
+          alive,
+          compact: {
+            mechanism: "claude_command",
+            instructions: true,
+            ready: false,
+          },
+          onCompact,
+        }),
+        root,
+      );
+      await openTaskPanel(root);
+      const button = headerCompact(root)!;
+      expect(button.disabled).toBe(true);
+      expect(button.title).toBe(reason);
+      expect(taskPanel(root).textContent).toContain(reason);
+      await click(button);
+      expect(compactionFocus(root)).toBeNull();
+      expect(onCompact).not.toHaveBeenCalled();
+    },
+  );
+
   async function typeTitle(input: HTMLInputElement, value: string) {
     await act(() => {
       input.value = value;

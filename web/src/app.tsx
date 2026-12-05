@@ -339,6 +339,7 @@ function AppContent() {
     loadAllHistory,
     unsendMessage,
     backgroundToolCall,
+    compactTask,
     approveRetry,
     undoConfirm,
     undoDismiss,
@@ -962,6 +963,7 @@ function AppContent() {
                           onLoadAllHistory={loadAllHistory}
                           onUnsend={unsendMessage}
                           onBackgroundToolCall={backgroundToolCall}
+                          onCompactTask={compactTask}
                           onApproveRetry={approveRetry}
                           onUndoConfirm={undoConfirm}
                           onUndoDismiss={undoDismiss}

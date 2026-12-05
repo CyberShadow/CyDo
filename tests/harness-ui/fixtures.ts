@@ -28,6 +28,31 @@ export async function enterSession(page: Page) {
   await expect(page.locator(".input-textarea:visible").first()).toBeEnabled();
 }
 
+export async function expectTaskSettingsScroll(
+  panel: Locator,
+  headerControls: Locator[],
+) {
+  const header = panel.locator(":scope > header");
+  const body = panel.locator(".task-panel-body");
+  const setting = panel.getByRole("combobox", { name: "Model", exact: true });
+
+  await body.evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+  });
+  const headerBottom = await header.evaluate(
+    (element) => element.getBoundingClientRect().bottom,
+  );
+  expect((await setting.boundingBox())!.y).toBeLessThan(headerBottom);
+  for (const control of headerControls) {
+    await expect(control).toBeInViewport({ ratio: 1 });
+  }
+  await setting.evaluate((element) => {
+    element.scrollIntoView({ block: "nearest" });
+  });
+  await expect(setting).toBeInViewport({ ratio: 1 });
+  expect((await setting.boundingBox())!.y).toBeGreaterThanOrEqual(headerBottom);
+}
+
 /** Scope per-task controls to this pane because other loaded panes stay mounted while hidden. */
 export function taskPane(page: Page, tid: number): Locator {
   return page.locator(`div[data-tid="${tid}"]`);

@@ -2,9 +2,11 @@ import closeIcon from "../icons/close.svg?raw";
 import { useOverlay } from "../overlay";
 import { TaskOrigin } from "./TaskOrigin";
 import type { ComponentChildren, Ref } from "preact";
-import { useId } from "preact/hooks";
+import { useId, useState } from "preact/hooks";
 import editIcon from "../icons/edit.svg?raw";
 import type { SessionInfo } from "../types";
+import type { CompactOperation } from "../protocol";
+import { CompactAction } from "./CompactAction";
 import { useCopyFeedback } from "./CopyButton";
 
 export function TaskId({ tid }: { tid: number }) {
@@ -47,6 +49,9 @@ interface Props {
   createdAt?: number;
   lastActive?: number;
   mobileAction: ComponentChildren;
+  alive?: boolean;
+  compact?: CompactOperation;
+  onCompact?: (instructions: string) => void;
   onClose: () => void;
 }
 
@@ -74,242 +79,304 @@ export function TaskPanel({
   createdAt,
   lastActive,
   mobileAction,
+  alive,
+  compact,
+  onCompact,
   onClose,
 }: Props) {
   const overlayRef = useOverlay();
   const titleInputId = useId();
+  const compactStripId = useId();
+  const compactReasonId = useId();
+  const [focusOpen, setFocusOpen] = useState(false);
+  const [focusDraft, setFocusDraft] = useState("");
+  const compactReason = alive
+    ? "Available when the agent is idle"
+    : "Available while the task is running";
+  const submitCompact =
+    onCompact &&
+    ((instructions: string) => {
+      onCompact(instructions);
+      onClose();
+    });
   return (
     <section ref={panelRef} class="task-panel" aria-label="Task details">
       <header ref={overlayRef}>
-        {tid === undefined ? (
-          "Draft"
-        ) : (
-          <>
-            Task <TaskId tid={tid} />
-          </>
-        )}
-        <button
-          class="close-btn"
-          type="button"
-          onClick={onClose}
-          aria-label="Close task details"
-        >
-          <span
-            class="action-icon"
-            aria-hidden="true"
-            dangerouslySetInnerHTML={{ __html: closeIcon }}
-          />
-        </button>
-      </header>
-      {(onSetTitle || createdByTid !== undefined) && (
-        <section class="task-panel-section">
-          <h3>General</h3>
-          {onSetTitle &&
-            (titleDraft === null ? (
-              <div class="task-panel-row task-panel-title">
-                <span>Title</span>
-                <div class="task-panel-title-control">
-                  <span>{title}</span>
-                  <button
-                    type="button"
-                    class="msg-action-btn"
-                    onClick={() => {
-                      onTitleDraftChange(title);
-                    }}
-                    aria-label="Edit title"
-                    title="Edit title"
-                  >
-                    <span
-                      class="action-icon"
-                      dangerouslySetInnerHTML={{ __html: editIcon }}
-                    />
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <form
-                class="task-panel-row task-panel-title"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  if (!titleSavePending) onSetTitle(titleDraft);
+        <div class="task-panel-header-row">
+          {tid === undefined ? (
+            <span class="task-panel-heading">Draft</span>
+          ) : (
+            <>
+              <span class="task-panel-heading">Task</span>
+              <TaskId tid={tid} />
+            </>
+          )}
+          <div class="task-panel-header-actions">
+            {compact && submitCompact && (
+              <button
+                type="button"
+                disabled={!compact.ready}
+                title={compact.ready ? undefined : compactReason}
+                aria-describedby={compact.ready ? undefined : compactReasonId}
+                aria-expanded={compact.instructions ? focusOpen : undefined}
+                aria-controls={
+                  compact.instructions && focusOpen ? compactStripId : undefined
+                }
+                onClick={() => {
+                  if (compact.instructions) setFocusOpen(!focusOpen);
+                  else submitCompact("");
                 }}
               >
-                <label for={titleInputId}>Title</label>
-                <div class="task-panel-title-control">
-                  <input
-                    id={titleInputId}
-                    ref={titleInputRef}
-                    class="text-input"
-                    type="text"
-                    value={titleDraft}
-                    title={titleDraft || undefined}
-                    onInput={(event) => {
-                      onTitleDraftChange(event.currentTarget.value);
-                    }}
-                  />
-                  <button type="submit" class="btn" disabled={titleSavePending}>
-                    {titleSavePending ? "Saving…" : "Save"}
-                  </button>
-                  <button
-                    type="button"
-                    class="btn"
-                    onClick={() => {
-                      onTitleDraftChange(null);
-                    }}
-                  >
-                    Cancel
-                  </button>
+                Compact
+              </button>
+            )}
+            {mobileAction && (
+              <div class="task-panel-mobile-action">{mobileAction}</div>
+            )}
+          </div>
+          <button
+            class="close-btn"
+            type="button"
+            onClick={onClose}
+            aria-label="Close task details"
+          >
+            <span
+              class="action-icon"
+              aria-hidden="true"
+              dangerouslySetInnerHTML={{ __html: closeIcon }}
+            />
+          </button>
+        </div>
+        {compact && submitCompact && compact.instructions && focusOpen && (
+          <CompactAction
+            id={compactStripId}
+            draft={focusDraft}
+            onDraftChange={setFocusDraft}
+            onCompact={submitCompact}
+            disabled={!compact.ready}
+            reasonId={!compact.ready ? compactReasonId : undefined}
+          />
+        )}
+        {compact && submitCompact && !compact.ready && (
+          <p
+            id={compactReasonId}
+            class="task-panel-compact-strip task-settings-note"
+          >
+            {compactReason}
+          </p>
+        )}
+      </header>
+      <div class="task-panel-body">
+        {(onSetTitle || createdByTid !== undefined) && (
+          <section class="task-panel-section">
+            <h3>General</h3>
+            {onSetTitle &&
+              (titleDraft === null ? (
+                <div class="task-panel-row task-panel-title">
+                  <span>Title</span>
+                  <div class="task-panel-title-control">
+                    <span>{title}</span>
+                    <button
+                      type="button"
+                      class="msg-action-btn"
+                      onClick={() => {
+                        onTitleDraftChange(title);
+                      }}
+                      aria-label="Edit title"
+                      title="Edit title"
+                    >
+                      <span
+                        class="action-icon"
+                        dangerouslySetInnerHTML={{ __html: editIcon }}
+                      />
+                    </button>
+                  </div>
                 </div>
-              </form>
-            ))}
-          {createdByTid !== undefined && (
-            <TaskOrigin creatorTid={createdByTid} />
-          )}
-        </section>
-      )}
-      {settings}
-      <section class="task-panel-section">
-        <h3>Info</h3>
-        <dl class="task-panel-info">
-          {agentName && (poolAgentLabel || !showAgentPicker) && (
-            <div class="task-panel-row">
-              <dt>Agent</dt>
-              <dd>
-                {poolAgentLabel ?? agentName}
-                {!poolAgentLabel &&
-                  agentDisplayName &&
-                  agentDisplayName.toLowerCase() !== agentName.toLowerCase() &&
-                  ` (${agentDisplayName})`}
-                {settingsUnavailable && (
-                  <p class="task-settings-note">{settingsUnavailable}</p>
-                )}
-              </dd>
-            </div>
-          )}
-          {taskType && !showTypePicker && (
-            <div class="task-panel-row">
-              <dt>Type</dt>
-              <dd>{taskType}</dd>
-            </div>
-          )}
-          {entryPoint && (
-            <div class="task-panel-row">
-              <dt>Entry point</dt>
-              <dd>{entryPoint}</dd>
-            </div>
-          )}
-          {cost !== undefined && (
-            <div class="task-panel-row">
-              <dt>Cost</dt>
-              <dd>${cost.toFixed(4)}</dd>
-            </div>
-          )}
-          {createdAt !== undefined && (
-            <div class="task-panel-row">
-              <dt>Created</dt>
-              <dd>{new Date(createdAt).toLocaleString()}</dd>
-            </div>
-          )}
-          {lastActive !== undefined && (
-            <div class="task-panel-row">
-              <dt>Last active</dt>
-              <dd>{new Date(lastActive).toLocaleString()}</dd>
-            </div>
-          )}
-        </dl>
-        {sessionInfo && (
-          <details>
-            <summary>Session</summary>
-            <dl class="task-panel-info task-panel-details">
+              ) : (
+                <form
+                  class="task-panel-row task-panel-title"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (!titleSavePending) onSetTitle(titleDraft);
+                  }}
+                >
+                  <label for={titleInputId}>Title</label>
+                  <div class="task-panel-title-control">
+                    <input
+                      id={titleInputId}
+                      ref={titleInputRef}
+                      class="text-input"
+                      type="text"
+                      value={titleDraft}
+                      title={titleDraft || undefined}
+                      onInput={(event) => {
+                        onTitleDraftChange(event.currentTarget.value);
+                      }}
+                    />
+                    <button
+                      type="submit"
+                      class="btn"
+                      disabled={titleSavePending}
+                    >
+                      {titleSavePending ? "Saving…" : "Save"}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn"
+                      onClick={() => {
+                        onTitleDraftChange(null);
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              ))}
+            {createdByTid !== undefined && (
+              <TaskOrigin creatorTid={createdByTid} />
+            )}
+          </section>
+        )}
+        {settings}
+        <section class="task-panel-section">
+          <h3>Info</h3>
+          <dl class="task-panel-info">
+            {agentName && (poolAgentLabel || !showAgentPicker) && (
               <div class="task-panel-row">
-                <dt>Session ID</dt>
-                <dd>{sessionInfo.sessionId}</dd>
+                <dt>Agent</dt>
+                <dd>
+                  {poolAgentLabel ?? agentName}
+                  {!poolAgentLabel &&
+                    agentDisplayName &&
+                    agentDisplayName.toLowerCase() !==
+                      agentName.toLowerCase() &&
+                    ` (${agentDisplayName})`}
+                  {settingsUnavailable && (
+                    <p class="task-settings-note">{settingsUnavailable}</p>
+                  )}
+                </dd>
               </div>
-              {sessionInfo.version && (
-                <div class="task-panel-row">
-                  <dt>Version</dt>
-                  <dd>{sessionInfo.version}</dd>
-                </div>
-              )}
+            )}
+            {taskType && !showTypePicker && (
               <div class="task-panel-row">
-                <dt>Directory</dt>
-                <dd>{sessionInfo.cwd}</dd>
+                <dt>Type</dt>
+                <dd>{taskType}</dd>
               </div>
-              {sessionInfo.model && (
-                <div class="task-panel-row">
-                  <dt>Model</dt>
-                  <dd>{sessionInfo.model}</dd>
-                </div>
-              )}
+            )}
+            {entryPoint && (
               <div class="task-panel-row">
-                <dt>Permissions</dt>
-                <dd>{sessionInfo.permission_mode}</dd>
+                <dt>Entry point</dt>
+                <dd>{entryPoint}</dd>
               </div>
-              {sessionInfo.api_key_source && (
+            )}
+            {cost !== undefined && (
+              <div class="task-panel-row">
+                <dt>Cost</dt>
+                <dd>${cost.toFixed(4)}</dd>
+              </div>
+            )}
+            {createdAt !== undefined && (
+              <div class="task-panel-row">
+                <dt>Created</dt>
+                <dd>{new Date(createdAt).toLocaleString()}</dd>
+              </div>
+            )}
+            {lastActive !== undefined && (
+              <div class="task-panel-row">
+                <dt>Last active</dt>
+                <dd>{new Date(lastActive).toLocaleString()}</dd>
+              </div>
+            )}
+          </dl>
+          {sessionInfo && (
+            <details>
+              <summary>Session</summary>
+              <dl class="task-panel-info task-panel-details">
                 <div class="task-panel-row">
-                  <dt>API Key</dt>
-                  <dd>{sessionInfo.api_key_source}</dd>
+                  <dt>Session ID</dt>
+                  <dd>{sessionInfo.sessionId}</dd>
                 </div>
-              )}
-              {sessionInfo.fast_mode_state &&
-                sessionInfo.fast_mode_state !== "off" && (
+                {sessionInfo.version && (
                   <div class="task-panel-row">
-                    <dt>Fast mode</dt>
-                    <dd>{sessionInfo.fast_mode_state}</dd>
+                    <dt>Version</dt>
+                    <dd>{sessionInfo.version}</dd>
                   </div>
                 )}
-              {sessionInfo.tools.length > 0 && (
                 <div class="task-panel-row">
-                  <dt>Tools ({sessionInfo.tools.length})</dt>
-                  <dd>{sessionInfo.tools.join(", ")}</dd>
+                  <dt>Directory</dt>
+                  <dd>{sessionInfo.cwd}</dd>
                 </div>
-              )}
-              {sessionInfo.skills && sessionInfo.skills.length > 0 && (
-                <div class="task-panel-row">
-                  <dt>Skills</dt>
-                  <dd>{sessionInfo.skills.join(", ")}</dd>
-                </div>
-              )}
-              {sessionInfo.mcp_servers &&
-                sessionInfo.mcp_servers.length > 0 && (
+                {sessionInfo.model && (
                   <div class="task-panel-row">
-                    <dt>MCP</dt>
+                    <dt>Model</dt>
+                    <dd>{sessionInfo.model}</dd>
+                  </div>
+                )}
+                <div class="task-panel-row">
+                  <dt>Permissions</dt>
+                  <dd>{sessionInfo.permission_mode}</dd>
+                </div>
+                {sessionInfo.api_key_source && (
+                  <div class="task-panel-row">
+                    <dt>API Key</dt>
+                    <dd>{sessionInfo.api_key_source}</dd>
+                  </div>
+                )}
+                {sessionInfo.fast_mode_state &&
+                  sessionInfo.fast_mode_state !== "off" && (
+                    <div class="task-panel-row">
+                      <dt>Fast mode</dt>
+                      <dd>{sessionInfo.fast_mode_state}</dd>
+                    </div>
+                  )}
+                {sessionInfo.tools.length > 0 && (
+                  <div class="task-panel-row">
+                    <dt>Tools ({sessionInfo.tools.length})</dt>
+                    <dd>{sessionInfo.tools.join(", ")}</dd>
+                  </div>
+                )}
+                {sessionInfo.skills && sessionInfo.skills.length > 0 && (
+                  <div class="task-panel-row">
+                    <dt>Skills</dt>
+                    <dd>{sessionInfo.skills.join(", ")}</dd>
+                  </div>
+                )}
+                {sessionInfo.mcp_servers &&
+                  sessionInfo.mcp_servers.length > 0 && (
+                    <div class="task-panel-row">
+                      <dt>MCP</dt>
+                      <dd>
+                        <pre class="detail-json">
+                          {JSON.stringify(sessionInfo.mcp_servers, null, 2)}
+                        </pre>
+                      </dd>
+                    </div>
+                  )}
+                {sessionInfo.agents && sessionInfo.agents.length > 0 && (
+                  <div class="task-panel-row">
+                    <dt>Agents</dt>
                     <dd>
                       <pre class="detail-json">
-                        {JSON.stringify(sessionInfo.mcp_servers, null, 2)}
+                        {JSON.stringify(sessionInfo.agents, null, 2)}
                       </pre>
                     </dd>
                   </div>
                 )}
-              {sessionInfo.agents && sessionInfo.agents.length > 0 && (
-                <div class="task-panel-row">
-                  <dt>Agents</dt>
-                  <dd>
-                    <pre class="detail-json">
-                      {JSON.stringify(sessionInfo.agents, null, 2)}
-                    </pre>
-                  </dd>
-                </div>
-              )}
-              {sessionInfo.plugins && sessionInfo.plugins.length > 0 && (
-                <div class="task-panel-row">
-                  <dt>Plugins</dt>
-                  <dd>
-                    <pre class="detail-json">
-                      {JSON.stringify(sessionInfo.plugins, null, 2)}
-                    </pre>
-                  </dd>
-                </div>
-              )}
-            </dl>
-          </details>
-        )}
-      </section>
-      {mobileAction && (
-        <div class="task-panel-section task-panel-mobile-action">
-          {mobileAction}
-        </div>
-      )}
+                {sessionInfo.plugins && sessionInfo.plugins.length > 0 && (
+                  <div class="task-panel-row">
+                    <dt>Plugins</dt>
+                    <dd>
+                      <pre class="detail-json">
+                        {JSON.stringify(sessionInfo.plugins, null, 2)}
+                      </pre>
+                    </dd>
+                  </div>
+                )}
+              </dl>
+            </details>
+          )}
+        </section>
+      </div>
     </section>
   );
 }

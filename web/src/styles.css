@@ -757,7 +757,8 @@ button.task-bar-title {
 .btn-banner-end,
 .btn-banner-stop,
 .btn-banner-archive,
-.btn-banner-resume {
+.btn-banner-resume,
+.task-panel-header-actions > button {
   background: none;
   border: 1px solid var(--border);
   color: var(--text-dim);
@@ -781,7 +782,8 @@ button.task-bar-title {
 .task-bar-outline[aria-pressed="true"],
 .task-bar-id:hover,
 .task-bar-panel-toggle:hover,
-.task-bar-panel-toggle[aria-expanded="true"] {
+.task-bar-panel-toggle[aria-expanded="true"],
+.task-panel-header-actions > button:enabled:hover {
   border-color: var(--accent);
   color: var(--accent);
 }
@@ -4078,35 +4080,70 @@ dialog.modal::backdrop {
   z-index: 50;
   max-height: 70vh;
   container: task-panel / inline-size;
-  overflow: auto;
-  scroll-padding-block: var(--task-panel-header-height)
-    var(--task-panel-section-inset);
+  display: flex;
+  flex-direction: column;
   background: var(--bg-secondary);
   border-bottom: 1px solid var(--border);
   box-shadow: 0 6px 16px var(--overlay-dark);
-  overscroll-behavior: contain;
   white-space: normal;
   overflow-wrap: anywhere;
 }
 
 .task-panel > header {
-  position: sticky;
-  inset-block-start: 0;
-  z-index: 1;
+  flex: none;
+}
+
+.task-panel-body {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block-end: var(--task-panel-section-inset);
+}
+
+.task-panel-header-row {
   block-size: var(--task-panel-header-height);
   padding: var(--task-panel-header-padding) 16px;
-  background: var(--bg-secondary);
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+.task-panel-heading {
   font-weight: 600;
 }
 
-.task-panel > header > .close-btn {
+.task-panel-header-actions {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  margin-inline-start: auto;
+}
+
+.task-panel-header-row > .close-btn {
   width: var(--icon-btn-size);
   height: var(--icon-btn-size);
-  margin-left: auto;
+}
+
+.task-panel-header-row button:not(.close-btn) {
+  height: var(--icon-btn-size);
+  padding: 0 6px;
+  font: inherit;
+}
+
+.task-panel-header-actions > button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.task-panel-compact-strip {
+  margin: 0;
+  padding: var(--task-panel-header-padding) 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.task-panel-compact-strip .text-input {
+  flex: 1;
+  min-width: 0;
 }
 
 .task-panel-row {
@@ -4944,8 +4981,7 @@ div.task-panel-title .task-panel-title-control {
   }
 
   .task-panel-mobile-action {
-    display: grid;
-    justify-items: start;
+    display: flex;
   }
 
   .hamburger-btn {
