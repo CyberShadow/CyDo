@@ -1398,11 +1398,8 @@ class ClaudeCodeAgent : Agent
 				status, responseText.length, stderrText.length);
 			if (status != 0)
 			{
-				auto msg = "claude exited with status " ~ status.to!string;
-				auto details = stderrText.strip();
-				if (details.length > 0)
-					msg ~= ": " ~ details;
-				promise.reject(new Exception(msg));
+				import cydo.agent.contract : oneShotFailure;
+				promise.reject(oneShotFailure("claude exited with status " ~ status.to!string, stderrText));
 			}
 			else
 			{

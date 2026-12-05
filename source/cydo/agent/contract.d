@@ -297,6 +297,78 @@ interface Agent
 		ProcessLaunch launch);
 }
 
+/// Build the exception for a failed one-shot, with a bounded agent diagnostic.
+Exception oneShotFailure(string summary, string detail)
+{
+	import std.array : appender, array;
+	import std.regex : ctRegex, replaceAll;
+	import std.string : strip;
+	import std.utf : UTFException, byDchar, decode, replacementDchar, toUTF8;
+
+	enum escapes = ctRegex!(
+		r"(?:\x1b\[|\u009b)[^@-~\x1b\x18\x1a\u009c]*(?:[@-~\x18\x1a\u009c]|$)?"
+		~ r"|(?:\x1b\]|\u009d)[^\x07\x1b\x18\x1a\u009c]*(?:\x1b\\|[\x07\x18\x1a\u009c])?"
+		~ r"|(?:\x1b[PX^_]|[\u0090\u0098\u009e\u009f])[^\x1b\x18\x1a\u009c]*(?:\x1b\\|[\x18\x1a\u009c])?"
+		~ r"|\x1b[ -/]*[0-~\x18\x1a\u009c]?"
+		~ r"|[\x00-\x08\x0b-\x1f\x7f-\u009f]");
+
+	auto decoded = appender!string;
+	for (size_t index; index < detail.length;)
+	{
+		auto firstByte = cast(ubyte) detail[index];
+		if (firstByte >= 0x80 && firstByte <= 0x9f)
+		{
+			decoded.put(cast(dchar) firstByte);
+			++index;
+			continue;
+		}
+
+		auto start = index;
+		try
+			decoded.put(decode(detail, index));
+		catch (UTFException)
+		{
+			decoded.put(replacementDchar);
+			index = start + 1;
+		}
+	}
+	auto clean = decoded.data.replaceAll(escapes, "").strip();
+	auto codePoints = clean.byDchar.array;
+	if (codePoints.length > 1000)
+		clean = "…" ~ codePoints[$ - 1000 .. $].toUTF8;
+	return new Exception(clean.length ? summary ~ ": " ~ clean : summary);
+}
+
+unittest
+{
+	import std.array : array, join;
+	import std.range : repeat;
+	import std.utf : validate;
+
+	auto detail = "é".repeat(1000).array.join ~ "z";
+	foreach (input, expected; [
+		"": "failed",
+		" \x1b[31mred\x1b[0m\x1b]title\a\x01\n\tline ": "failed: red\n\tline",
+		"\u009b31mred\u009b0m": "failed: red",
+		"\u009d0;title\u009c\x1b]0;title\u009cdiag\u0085\x7f": "failed: diag",
+		"\x1bPterminal data\x1b\\\x1b(Bdiag": "failed: diag",
+		"\x9b31mboom\x9b0m": "failed: boom",
+		"left\x9dtitle\x9cright": "failed: leftright",
+		"\x1b]title\x9cactual cause": "failed: actual cause",
+		"\x1b]title\xe2\x9cactual cause": "failed: actual cause",
+		"left\x1b$(Cright": "failed: leftright",
+		"éœ☃": "failed: éœ☃",
+		"\xff": "failed: \ufffd",
+		"start\xe2\x82": "failed: start\ufffd",
+		detail: "failed: …" ~ detail["é".length .. $],
+	])
+	{
+		auto message = oneShotFailure("failed", input).msg;
+		validate(message);
+		assert(message == expected, message);
+	}
+}
+
 struct DriverHistoryLaunch
 {
 	ProcessLaunch processLaunch;
