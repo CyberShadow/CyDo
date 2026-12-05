@@ -1,3 +1,4 @@
+import { shellArgumentWords } from "./shellFdTable";
 import { toolOutput } from "./contentFlow";
 import {
   ownsWholeCommand,
@@ -227,7 +228,6 @@ it.each([
     expect(shellInvocations(await loadDocument(source))).toMatchObject([
       {
         kind: "inline",
-        flagArgumentIndex: 0,
         payloadArgumentIndex: 1,
         interpreter: { language },
         payload: { text, quoteKind },
@@ -301,7 +301,18 @@ it.each([
     ],
   ],
   ["node -u", [unknown]],
-  ["python3 - -u", [unknown]],
+  // Like python3 - a b, the arguments after the stdin script marker are script argv.
+  [
+    "python3 - -u",
+    [
+      {
+        kind: "program",
+        language: "python",
+        channel: "stdin",
+        output: toolOutput,
+      },
+    ],
+  ],
   ["cat -", [output]],
   ["cat input >note.md", [unknown]],
   ["cat 2>note.md 1>&2", [note]],
@@ -395,7 +406,7 @@ it.each([
 });
 
 it.each([
-  "python3 -c 'print(7)' 2147483648>out",
+  "bash -c 'echo 7' 2147483648>out",
   "env X=1 2147483648<input python3 -c 'print(7)'",
 ])("counts recovered operands in the inline argv for %s", async (source) => {
   const document = await loadDocument(source);
@@ -463,5 +474,19 @@ it("routes a heredoc piped through tee with a relative device to an unknown sink
   );
   expect(analyzeShellDocument(document, toolOutput).sources[0]?.sinks).toEqual([
     unknown,
+  ]);
+});
+
+it("keeps the Python program before a recovered trailing operand", async () => {
+  const document = await loadDocument("python3 -c 'print(7)' 2147483648>out");
+  const command = document.commands[0]!;
+  const redirects = command.redirectIds.map((id) => document.redirects[id]!);
+  expect(shellArgumentWords(command.arguments, redirects)).toMatchObject([
+    { value: "-c" },
+    { value: "print(7)" },
+    { value: "2147483648" },
+  ]);
+  expect(shellInvocations(document)).toMatchObject([
+    { payload: { text: "print(7)" }, payloadArgumentIndex: 1 },
   ]);
 });

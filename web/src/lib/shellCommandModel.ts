@@ -1,12 +1,9 @@
+import { basename, parseCatOrTeeStage } from "./shellStreamModel";
 import {
-  basename,
-  resolveInterpreter,
-  parseCatOrTeeStage,
-  supportsInterpreterFlag,
-  usesInterpreterStdin,
+  resolveProgramCommand,
   type ParsedShellInterpreter,
   type ParsedShellInvocationPrefix,
-} from "./shellStreamModel";
+} from "./shellProgramArgv";
 import { toolOutput, type StreamSink } from "./contentFlow";
 import type { SourceProjection, SourceSpan } from "./sourceTree";
 import {
@@ -42,7 +39,6 @@ export type ShellInvocation = Readonly<{
   prefix: ParsedShellInvocationPrefix;
   interpreter: ParsedShellInterpreter;
   payload: ParsedShellPayload;
-  flagArgumentIndex: number;
   payloadArgumentIndex: number;
 }>;
 
@@ -149,41 +145,25 @@ export function shellInvocations(
       (id) => document.redirects[id]!,
     );
     const argv = shellArgumentWords(command.arguments, commandRedirectRecords);
-    const resolved = resolveInterpreter(command, argv, document.source);
-    if (resolved === null) continue;
-    const firstArgumentIndex = (resolved.interpreterIndex ?? -1) + 1;
-    const effectiveArguments = argv.slice(firstArgumentIndex);
-    const args = effectiveArguments;
-    if (args.length === 0) continue;
-    const flag = args[0]!;
-    if (
-      flag.kind !== "literal" ||
-      !supportsInterpreterFlag(resolved, flag.value)
-    ) {
-      continue;
-    }
-    if (args.length !== 2) continue;
-    const payloadArgument = args[1]!;
-    if (
-      payloadArgument.kind !== "literal" ||
-      !("projection" in payloadArgument)
-    )
-      continue;
+    const resolved = resolveProgramCommand(command, argv, document.source);
+    if (resolved?.resolution.kind !== "resolved") continue;
     if (commandRedirectRecords.some((redirect) => redirect.kind !== "file")) {
       continue;
     }
-    const payload = invocationPayload(payloadArgument);
-    const invocation: ShellInvocation = {
-      kind: "inline",
-      id: drafts.length,
-      commandId: command.id,
-      prefix: resolved.prefix,
-      interpreter: resolved.interpreter,
-      payload,
-      flagArgumentIndex: firstArgumentIndex,
-      payloadArgumentIndex: firstArgumentIndex + 1,
-    };
-    drafts.push(invocation);
+    for (const { argumentIndex } of resolved.resolution.programs) {
+      const argument = argv[argumentIndex]!;
+      if (argument.kind !== "literal" || !("projection" in argument))
+        throw new Error("Expected a literal program word");
+      drafts.push({
+        kind: "inline",
+        id: drafts.length,
+        commandId: command.id,
+        prefix: resolved.prefix,
+        interpreter: resolved.interpreter,
+        payload: invocationPayload(argument),
+        payloadArgumentIndex: argumentIndex,
+      });
+    }
   }
   return drafts;
 }
@@ -270,11 +250,12 @@ export function descriptorSinks(
       const heredoc = source?.kind === "heredoc" ? source : null;
       const redirects = owner.redirectIds.map((id) => document.redirects[id]!);
       const argv = shellArgumentWords(owner.arguments, redirects);
-      const resolved = resolveInterpreter(owner, argv, document.source);
+      const resolved = resolveProgramCommand(owner, argv, document.source);
       if (resolved !== null) {
         if (
           (heredoc?.header.arguments.length ?? 0) === 0 &&
-          usesInterpreterStdin(argv, resolved) &&
+          resolved.resolution.kind === "resolved" &&
+          resolved.resolution.stdin &&
           !suppressed.has(commandId)
         ) {
           sinks.push({

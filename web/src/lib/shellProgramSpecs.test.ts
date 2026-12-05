@@ -1,0 +1,28 @@
+import { expect, it } from "vitest";
+import { supportedHighlightLanguages } from "../highlightLanguages.mjs";
+import { PROGRAM_COMMANDS } from "./shellProgramSpecs";
+
+it.each(Object.entries(PROGRAM_COMMANDS))(
+  "%s has a valid program spec",
+  (_name, spec) => {
+    const names = spec.options.flatMap((option) => option.names);
+    expect(new Set(names).size).toBe(names.length);
+    for (const name of names) expect(name).toMatch(/^-/);
+    for (const { arity } of spec.options) {
+      if (arity.kind === "attached")
+        expect(arity.pattern.source).toMatch(/^\^/);
+    }
+    expect(supportedHighlightLanguages).toContain(spec.language);
+    expect(
+      spec.options.filter((option) => option.role?.kind === "operand-programs"),
+    ).toHaveLength(spec.operandsWithoutSelector === undefined ? 0 : 1);
+  },
+);
+
+it.each([
+  ["python", "python3"],
+  ["node", "nodejs"],
+])("%s and %s share a command spec", (name, alias) => {
+  expect(PROGRAM_COMMANDS[name]).toBeDefined();
+  expect(PROGRAM_COMMANDS[name]).toBe(PROGRAM_COMMANDS[alias]);
+});
