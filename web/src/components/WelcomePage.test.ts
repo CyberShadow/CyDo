@@ -327,6 +327,46 @@ describe("WelcomePage", () => {
     expect(loadingStatus()?.textContent).toBe("Loading tasks…");
   });
 
+  it("labels the empty-name workspace Other locations and toggles only its projects", async () => {
+    mount(new Map(), true, new Set(), [
+      workspace,
+      {
+        ...workspace,
+        name: "",
+        projects: [
+          {
+            name: "/outside/project",
+            path: "/outside/project",
+            virtual: true,
+            exists: true,
+          },
+        ],
+      },
+    ]);
+
+    const heading = Array.from(
+      container.querySelectorAll<HTMLHeadingElement>(".workspace-group-title"),
+    ).find((title) => title.textContent === "Other locations");
+    const visibleProjects = () =>
+      Array.from(
+        container.querySelectorAll<HTMLAnchorElement>(".project-card-title"),
+        (title) => title.title,
+      );
+
+    expect(heading?.textContent).toBe("Other locations");
+    expect(visibleProjects()).toEqual(["Project", "/outside/project"]);
+
+    await act(() => {
+      heading!.click();
+    });
+    expect(visibleProjects()).toEqual(["Project"]);
+
+    await act(() => {
+      heading!.click();
+    });
+    expect(visibleProjects()).toEqual(["Project", "/outside/project"]);
+  });
+
   it("shows the loading status when there are no projects", () => {
     workspace.projects = [];
     mount(new Map(), false);

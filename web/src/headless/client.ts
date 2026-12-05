@@ -277,20 +277,51 @@ export class HarnessClient {
     ];
   }
 
-  async createTask(
+  createTask(
     agentName: string,
     text: string,
     timeoutMs?: number,
     entryPoint = "agentic",
   ) {
+    return this.submitTask(
+      {
+        workspace: "local",
+        project_path: "/tmp/cydo-test-workspace",
+        agent_name: agentName,
+        entry_point: entryPoint,
+        content: [{ type: "text", text }],
+      },
+      timeoutMs,
+    );
+  }
+
+  createDraftTask(
+    agentName: string,
+    title: string,
+    workspace: string,
+    projectPath: string,
+  ) {
+    return this.submitTask({
+      workspace,
+      project_path: projectPath,
+      agent_name: agentName,
+      title,
+    });
+  }
+
+  refreshWorkspaces() {
+    this.send({ type: "refresh_workspaces" });
+  }
+
+  private async submitTask(
+    fields: Record<string, unknown>,
+    timeoutMs?: number,
+  ) {
     const correlation_id = crypto.randomUUID();
     this.send({
+      entry_point: "agentic",
+      ...fields,
       type: "create_task",
-      workspace: "local",
-      project_path: "/tmp/cydo-test-workspace",
-      entry_point: entryPoint,
-      agent_name: agentName,
-      content: [{ type: "text", text }],
       correlation_id,
     });
     const tid = await this.waitFor(

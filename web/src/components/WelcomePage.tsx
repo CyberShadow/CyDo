@@ -504,7 +504,7 @@ export function WelcomePage({
               }}
             >
               <Chevron open={!isCollapsed} />
-              {ws.name}
+              {ws.name || "Other locations"}
             </h2>
             {!isCollapsed && (
               <div class="project-cards">
