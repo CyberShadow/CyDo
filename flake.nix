@@ -980,6 +980,7 @@ EOF
           } @ cell:
           let
             testMatch = "${specFile}:${toString line}";
+            codexFileAuth = kind == "harness" && stem == "codex-file-auth";
             testRunner = {
               playwright = {
                 inputs = [ (playwrightForE2e pkgs) ];
@@ -1019,7 +1020,7 @@ EOF
             CLAUDE_CONFIG_DIR = "/tmp/claude-test-home";
 
             OPENAI_BASE_URL = "http://127.0.0.1:9000/v1";
-            OPENAI_API_KEY = "test-key-mock";
+            OPENAI_API_KEY = if codexFileAuth then "" else "test-key-mock";
             CODEX_API_KEY = "";
             CODEX_HOME = "/tmp/codex-test-home";
 
@@ -1063,9 +1064,27 @@ EOF
               name = "CyDo mock OpenAI"
               base_url = "http://127.0.0.1:9000/v1"
               wire_api = "responses"
-              requires_openai_auth = false
+              requires_openai_auth = ${if codexFileAuth then "true" else "false"}
               supports_websockets = false
               CODEXCFG
+              ${lib.optionalString codexFileAuth ''
+              sed -i '/^approval_policy/i cli_auth_credentials_store = "file"' "$CODEX_HOME/config.toml"
+              node --input-type=module <<'CODEXAUTH'
+              import { writeFileSync } from "node:fs";
+
+              writeFileSync(process.env.CODEX_HOME + "/auth.json", JSON.stringify({
+                auth_mode: "chatgpt",
+                tokens: {
+                  id_token: "eyJhbGciOiJub25lIn0.e30.mock-signature",
+                  access_token: "cydo-mock-chatgpt-access-token",
+                  refresh_token: "cydo-mock-chatgpt-refresh-token",
+                  account_id: "cydo-mock-chatgpt-account",
+                },
+                last_refresh: new Date().toISOString(),
+              }));
+              CODEXAUTH
+              export MOCK_OPENAI_REQUIRE_CHATGPT_AUTH=1
+              ''}
               mkdir -p $CODEX_HOME/shell_snapshots
 
               mkdir -p /tmp/cydo-test-workspace

@@ -44,6 +44,7 @@ struct ThreadStartParams
 	string sandbox;
 	@JSONOptional string developerInstructions;
 	@JSONOptional JSONFragment config;
+	@JSONOptional bool ephemeral;
 }
 
 @RPCFlatten @JSONPartial

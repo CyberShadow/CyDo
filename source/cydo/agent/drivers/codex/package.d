@@ -7,7 +7,7 @@ import core.time : seconds;
 import std.conv : to;
 import std.exception : enforce;
 import std.format : format;
-import std.logger : errorf, tracef, warningf;
+import std.logger : tracef, warningf;
 import std.path : buildPath, dirName, isAbsolute;
 import std.typecons : Nullable;
 
@@ -32,8 +32,8 @@ import cydo.foundation.system.framing : isSystemFramed;
 import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, DriverHistory, DriverHistoryLaunch,
 	DriverServedHistoryAgent, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, RewindResult, SessionConfig,
-	SessionMeta;
-import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, SandboxInitLaunch;
+	SessionMeta, oneShotFailure;
+import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.drivers.codex.app_server : CodexSessionRouteTarget;
 import cydo.agent.drivers.codex.history : readThreadHistory;
 public import cydo.agent.drivers.codex.process : AppServerProcess;
@@ -50,9 +50,9 @@ import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule,
 	ProcessLaunch;
-import cydo.runtime.launch.sandbox : cleanup, cydoBinaryDir, cydoBinaryPath, effectiveEnvValue,
+import cydo.runtime.launch.sandbox : cydoBinaryDir, cydoBinaryPath, effectiveEnvValue,
 	executableMountPaths, resolveExecutablePath;
-import launchSandbox = cydo.runtime.launch.sandbox;
+import cydo.agent.drivers.codex.oneshot : runCodexOneShot;
 import cydo.foundation.text.title : truncateTitle;
 
 // ---------------------------------------------------------------------------
@@ -243,10 +243,15 @@ class CodexAgent : DriverServedHistoryAgent
 		return devInstructions;
 	}
 
+	private static string poolWorkspace(string workspace)
+	{
+		return workspace.length ? workspace : "default";
+	}
+
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
 		SessionConfig config = SessionConfig.init)
 	{
-		auto workspace = config.workspace.length > 0 ? config.workspace : "default";
+		auto workspace = poolWorkspace(config.workspace);
 		auto server = getOrCreateServer(serverPoolKey(workspace, launch), launch);
 		auto session = makeSession(server, tid, config, RouteOwnerKind.task);
 		beginSession(server, session, tid, resumeSessionId, launch, config);
@@ -264,7 +269,7 @@ class CodexAgent : DriverServedHistoryAgent
 			"Codex fork source owner requires a source thread ID");
 		enforce(launch.nativeHistoryProfile.driver == driver,
 			"Codex fork source owner requires a Codex launch profile");
-		auto workspace = config.workspace.length > 0 ? config.workspace : "default";
+		auto workspace = poolWorkspace(config.workspace);
 		auto server = getOrCreateServer(serverPoolKey(workspace, launch), launch);
 		auto routeTid = server.reserveOperationRouteTid();
 		CodexSession session;
@@ -385,8 +390,7 @@ class CodexAgent : DriverServedHistoryAgent
 				enforce(launch.processLaunch.nativeHistoryProfile == profile,
 					"Codex history for session " ~ sessionId ~ " belongs to " ~ profile.root
 					~ " but the launch resolves to " ~ launch.processLaunch.nativeHistoryProfile.root);
-				auto workspace = launch.sessionConfig.workspace.length > 0
-					? launch.sessionConfig.workspace : "default";
+				auto workspace = poolWorkspace(launch.sessionConfig.workspace);
 				server = getOrCreateServer(serverPoolKey(workspace, launch.processLaunch),
 					launch.processLaunch);
 			}
@@ -1019,148 +1023,21 @@ class CodexAgent : DriverServedHistoryAgent
 		assert(agent.readSessionMeta(session).title == "Add a regression test.");
 	}
 
-	private string prepareIsolatedOneShotHome(ProcessLaunch launch)
-	{
-		import std.file : copy, exists, mkdirRecurse;
-		import std.uuid : randomUUID;
-
-		// Codex 0.139 roots its SQLite state runtime at CODEX_HOME.  Keep
-		// short-lived `codex exec` runs off the app-server's state database,
-		// while preserving the configured provider/auth settings.
-		auto codexHome = launch.nativeHistoryProfile.root;
-		auto oneShotHome = buildPath(codexHome, "oneshot", randomUUID().toString());
-		scope (failure)
-			removeOneShotHome(oneShotHome);
-		mkdirRecurse(oneShotHome);
-
-		auto configPath = buildPath(codexHome, "config.toml");
-		if (exists(configPath))
-			copy(configPath, buildPath(oneShotHome, "config.toml"));
-		mkdirRecurse(buildPath(oneShotHome, "shell_snapshots"));
-		return oneShotHome;
-	}
-
-	private static string[] buildOneShotArgs(string executablePath, string prompt,
-		string model, string effort, string[] cmdPrefix)
-	{
-		string[] codexArgs = [
-			executablePath,
-			"exec",
-			"--ephemeral",
-			"--skip-git-repo-check",
-			"-m", model,
-		];
-		// The TOML quotes are deliberate: `-c` parses the value as TOML and only
-		// falls back to a raw string literal on parse failure, so quoting makes
-		// the intent explicit.
-		if (effort.length > 0)
-			codexArgs ~= ["-c", `model_reasoning_effort="` ~ effort ~ `"`];
-		codexArgs ~= prompt;
-		return cmdPrefix !is null ? cmdPrefix ~ codexArgs : codexArgs;
-	}
-
-	unittest
-	{
-		import std.algorithm : canFind, countUntil;
-
-		// 24. -c is immediately followed by model_reasoning_effort="high" when
-		// effort is set; absent when it is not. prompt stays the final positional.
-		auto withEffort = buildOneShotArgs("codex", "hi", "gpt-5.6-sol", "high", null);
-		auto i = withEffort.countUntil("-c");
-		assert(i >= 0 && withEffort[i + 1] == `model_reasoning_effort="high"`);
-		assert(withEffort[$ - 1] == "hi");
-
-		auto withoutEffort = buildOneShotArgs("codex", "hi", "gpt-5.6-sol", "", null);
-		assert(!withoutEffort.canFind("-c"));
-		assert(withoutEffort[$ - 1] == "hi");
-	}
-
 	Promise!string completeOneShot(string prompt, string modelClass,
-		ProcessLaunch launch)
+		ProcessLaunch launch, string workspace)
 	{
-		import std.string : strip;
+		auto profile = launch.nativeHistoryProfile;
+		if (profile.driver != driver || !isAbsolute(profile.root))
+			return reject!string(oneShotFailure("one-shot completion requires the task's Codex launch", ""));
 
-		auto promise = new Promise!string;
-		string oneShotHome;
-		ProcessLaunch oneShotLaunch;
-		bool hasOneShotLaunch;
-		AgentProcess proc;
+		auto spec = resolveConfiguredModelSpec(modelClass);
+		AppServerProcess server;
 		try
-		{
-			oneShotHome = prepareIsolatedOneShotHome(launch);
-			oneShotLaunch = launchSandbox.withProcessLaunchEnv(launch, "CODEX_HOME",
-				oneShotHome);
-			hasOneShotLaunch = true;
-
-			auto spec = resolveConfiguredModelSpec(modelClass);
-			auto executablePath = oneShotLaunch.executablePath.length > 0
-				? oneShotLaunch.executablePath
-				: executableName(oneShotLaunch.sandbox.env);
-			auto args = buildOneShotArgs(executablePath, prompt, spec.model,
-				spec.effort, oneShotLaunch.cmdPrefix);
-
-			// When sandboxed, cmdPrefix carries the resolved env/cwd. Otherwise
-			// inherit the parent environment, matching AppServerProcess.
-			// --skip-git-repo-check avoids the "not inside a trusted directory"
-			// error when the process CWD is not a git repo root.
-			proc = new AgentProcess(args, noStdin: true,
-				mode: FramingMode.raw, logName: "codex-oneshot");
-		}
-		catch (Exception e)
-		{
-			if (hasOneShotLaunch)
-				cleanup(oneShotLaunch.sandbox);
-			removeOneShotHome(oneShotHome);
-			errorf("completeOneShot: failed to prepare or spawn codex: %s", e.msg);
-			promise.reject(new Exception("failed to prepare or spawn codex: " ~ e.msg));
-			return promise;
-		}
-
-		// When stdout is a pipe (not a TTY), codex exec writes only the final
-		// response text to stdout; all headers and diagnostics go to stderr.
-		string responseText;
-		string stderrText;
-
-		proc.onStdoutLine = (string chunk) {
-			responseText ~= chunk;
-		};
-
-		proc.onStderrLine = (string line) {
-			stderrText ~= line ~ "\n";
-		};
-
-		proc.onExit = (int status) {
-			cleanup(oneShotLaunch.sandbox);
-			removeOneShotHome(oneShotHome);
-
-			if (status != 0)
-			{
-				auto msg = "codex exited with status " ~ status.to!string;
-				if (stderrText.length > 0)
-					errorf("completeOneShot: %s\n%s", msg, stderrText);
-				promise.reject(new Exception(msg));
-			}
-			else
-			{
-				if (stderrText.length > 0)
-					warningf("codex oneshot stderr: %s", stderrText.strip());
-				promise.fulfill(responseText.strip());
-			}
-		};
-
-		return promise;
-	}
-
-	private void removeOneShotHome(string oneShotHome)
-	{
-		import std.file : exists, rmdirRecurse;
-
-		if (oneShotHome.length == 0 || !exists(oneShotHome))
-			return;
-		try
-			rmdirRecurse(oneShotHome);
-		catch (Exception e)
-			warningf("completeOneShot: failed to remove %s: %s", oneShotHome, e.msg);
+			server = getOrCreateServer(serverPoolKey(poolWorkspace(workspace), launch), launch);
+		catch (Exception error)
+			return reject!string(oneShotFailure("codex app-server is unavailable", error.msg));
+		return runCodexOneShot(server, prompt, spec.model, spec.effort,
+			launch.workDir.length ? launch.workDir : ".");
 	}
 }
 
@@ -1284,114 +1161,6 @@ unittest
 	agent.configureSandbox(ancestorPaths, ancestorEnv);
 	assert(ancestorPaths.exact(executableParent).get.effectiveMode == PathMode.rw);
 	assert(ancestorPaths.exact(executableDir).isNull);
-}
-
-unittest
-{
-	import std.algorithm : canFind;
-	import std.file : exists, mkdirRecurse, readText, rmdirRecurse, write;
-	import std.path : buildPath;
-	import std.process : environment;
-	import cydo.runtime.config : PathMode;
-	import cydo.runtime.launch.sandbox : cleanup, prepareProcessLaunch,
-		resolveNativeHistoryProfile;
-	import cydo.runtime.launch.types : ResolvedSandbox;
-
-	auto scratch = TestDir("cx");
-	auto root = scratch.path;
-	auto fakeBwrap = buildPath(root, "bwrap");
-	auto prefixTempDir = buildPath(root, "prefix-temps");
-	auto childHome = buildPath(root, "child-home");
-	auto suppliedProfile = buildPath(root, "supplied-profile");
-	auto hostProfile = buildPath(root, "host-profile");
-	mkdirRecurse(prefixTempDir);
-	mkdirRecurse(childHome);
-	mkdirRecurse(suppliedProfile);
-	mkdirRecurse(hostProfile);
-	write(fakeBwrap, "");
-	write(buildPath(suppliedProfile, "config.toml"), "provider = \"supplied\"\n");
-	write(buildPath(hostProfile, "config.toml"), "provider = \"host\"\n");
-
-	auto env = ScopedEnv([
-		"CODEX_HOME": hostProfile,
-		"HOME": childHome,
-	]);
-
-	auto agent = new CodexAgent();
-	auto rule = agent.nativeHistoryRule;
-	ResolvedSandbox sandbox;
-	sandbox.bwrapCandidates = [fakeBwrap];
-	auto runtime = TestDir("rt");
-	sandbox.runtimeBase = RuntimeDirBase(runtime.path, "cydo");
-	sandbox.isolate_filesystem = true;
-	sandbox.env["HOME"] = childHome;
-	sandbox.env["CODEX_HOME"] = suppliedProfile;
-	auto profile = resolveNativeHistoryProfile(sandbox, rule);
-	sandbox.gitName = "source clone ownership";
-	auto source = prepareProcessLaunch(sandbox, rule, profile, buildPath(root, "workdir"), prefixTempDir: prefixTempDir);
-	auto rendered = source.sandbox.tempFiles.dup;
-	assert(rendered.length == 1 && dirName(rendered[0]) == prefixTempDir && exists(rendered[0]));
-	bool sourceCleaned;
-	scope (exit)
-		if (!sourceCleaned)
-			cleanup(source.sandbox);
-	auto sourceOwnedTemp = buildPath(root, "source-owned-temp");
-	write(sourceOwnedTemp, "source-owned");
-	source.preProfileSandbox.tempFiles ~= sourceOwnedTemp;
-	source.sandbox.tempFiles ~= sourceOwnedTemp;
-	auto sourcePaths = source.sandbox.paths.snapshot;
-	auto sourceEnv = source.sandbox.env.dup;
-	auto sourceTempFiles = source.sandbox.tempFiles.dup;
-	auto sourcePrefix = source.cmdPrefix.dup;
-	auto sourcePreProfilePaths = source.preProfileSandbox.paths.snapshot;
-	auto sourcePreProfileEnv = source.preProfileSandbox.env.dup;
-	auto sourcePreProfileTempFiles = source.preProfileSandbox.tempFiles.dup;
-	assert(sourceTempFiles == rendered ~ sourceOwnedTemp);
-	assert(sourceTempFiles.canFind(sourceOwnedTemp));
-	assert(sourcePreProfileTempFiles.canFind(sourceOwnedTemp));
-
-	auto oneShotHome = agent.prepareIsolatedOneShotHome(source);
-	assert(dirName(oneShotHome) == buildPath(suppliedProfile, "oneshot"));
-	assert(exists(buildPath(oneShotHome, "shell_snapshots")));
-	assert(readText(buildPath(oneShotHome, "config.toml")) == "provider = \"supplied\"\n");
-	assert(!exists(buildPath(hostProfile, "oneshot")));
-
-	auto clone = launchSandbox.withProcessLaunchEnv(source, "CODEX_HOME", oneShotHome);
-	auto cloneTempFiles = clone.sandbox.tempFiles.dup;
-	assert(clone.nativeHistoryProfile.driver == AgentDriver.codex);
-	assert(clone.nativeHistoryProfile.root == oneShotHome);
-	assert(clone.sandbox.env["CODEX_HOME"] == oneShotHome);
-	assert(clone.sandbox.paths.exact(suppliedProfile).isNull);
-	assert(clone.sandbox.paths.exact(oneShotHome).get.effectiveMode == PathMode.rw);
-	assert(cloneTempFiles.length == 1 && dirName(cloneTempFiles[0]) == prefixTempDir);
-	foreach (tempFile; cloneTempFiles)
-		assert(!sourceTempFiles.canFind(tempFile));
-	assert(!cloneTempFiles.canFind(sourceOwnedTemp));
-	assert(clone.cmdPrefix != sourcePrefix);
-	assert(!clone.cmdPrefix.canFind(suppliedProfile));
-	assert(clone.cmdPrefix.canFind(oneShotHome));
-
-	assert(source.nativeHistoryProfile.driver == AgentDriver.codex);
-	assert(source.nativeHistoryProfile.root == suppliedProfile);
-	assert(source.sandbox.paths.snapshot == sourcePaths);
-	assert(source.sandbox.env == sourceEnv);
-	assert(source.sandbox.tempFiles == sourceTempFiles);
-	assert(source.cmdPrefix == sourcePrefix);
-	assert(source.preProfileSandbox.paths.snapshot == sourcePreProfilePaths);
-	assert(source.preProfileSandbox.env == sourcePreProfileEnv);
-	assert(source.preProfileSandbox.tempFiles == sourcePreProfileTempFiles);
-
-	cleanup(clone.sandbox);
-	foreach (tempFile; cloneTempFiles)
-		assert(!exists(tempFile));
-	foreach (tempFile; sourceTempFiles)
-		assert(exists(tempFile));
-	rmdirRecurse(oneShotHome);
-	assert(!exists(oneShotHome));
-	cleanup(source.sandbox);
-	sourceCleaned = true;
-	assert(!exists(sourceOwnedTemp));
-	assert(source.sandbox.tempFiles.length == 0);
 }
 
 unittest
@@ -1636,298 +1405,6 @@ unittest
 	connection.peerDisconnected("app-server disconnected");
 	drainNextTicks();
 	assert(disconnectedForkSettled && forkReplyBeforeDisconnectSettled);
-}
-
-unittest
-{
-	import ae.net.asockets : socketManager;
-	import std.algorithm : canFind;
-	import std.file : SpanMode, dirEntries, exists, mkdirRecurse, rmdirRecurse, tempDir, write;
-	import std.path : buildPath;
-	import std.process : environment, execute;
-	import cydo.runtime.launch.sandbox : cleanup, prepareProcessLaunch,
-		resolveNativeHistoryProfile;
-	import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
-		SandboxPathOriginKind;
-	import cydo.runtime.launch.types : ResolvedSandbox;
-
-	auto scratch = TestDir("cx");
-	auto root = scratch.path;
-	auto fakeBin = buildPath(root, "bin");
-	auto fakeBwrap = buildPath(fakeBin, "bwrap");
-	auto fakeCodex = buildPath(fakeBin, "codex");
-	auto prefixTempDir = scratch.sub("prefix");
-	auto hostHome = buildPath(root, "host-home");
-	auto childHome = buildPath(root, "child-home");
-	auto profileRoot = buildPath(root, "profile");
-	mkdirRecurse(fakeBin);
-	mkdirRecurse(buildPath(hostHome, ".config", "git"));
-	mkdirRecurse(childHome);
-	mkdirRecurse(profileRoot);
-	auto shell = environment.get("SHELL", "/bin/sh");
-	auto hostEnv = environment.toAA();
-	auto sleep = resolveExecutablePath("sleep", hostEnv);
-	assert(sleep.length > 0);
-	write(fakeBwrap, "#!" ~ shell ~ "\n"
-		~ "while [ \"$1\" != \"--\" ]; do shift; done\n"
-		~ "shift\n"
-		~ "exec \"$@\"\n");
-	write(fakeCodex, "#!" ~ shell ~ "\n"
-		~ "case \"$*\" in\n"
-		~ "*one-shot-failure*)\n"
-		~ "\t\"" ~ sleep ~ "\" 0.05\n"
-		~ "\tprintf 'one-shot failure\\n' >&2\n"
-		~ "\texit 17\n"
-		~ "\t;;\n"
-		~ "*)\n"
-		~ "\tprintf 'one-shot success\\n'\n"
-		~ "\t;;\n"
-		~ "esac\n");
-	assert(execute(["chmod", "+x", fakeBwrap]).status == 0);
-	assert(execute(["chmod", "+x", fakeCodex]).status == 0);
-
-	auto env = ScopedEnv([
-		"HOME": hostHome,
-	]);
-
-	auto agent = new CodexAgent();
-	auto rule = agent.nativeHistoryRule;
-	ResolvedSandbox sandbox;
-	sandbox.bwrapCandidates = [fakeBwrap];
-	auto runtime = TestDir("rt");
-	sandbox.runtimeBase = RuntimeDirBase(runtime.path, "cydo");
-	sandbox.isolate_filesystem = true;
-	sandbox.env["HOME"] = childHome;
-	sandbox.env["PATH"] = fakeBin;
-	sandbox.env["CODEX_HOME"] = profileRoot;
-	sandbox.gitName = "one-shot clone temp ownership";
-	sandbox.paths.require(root, PathAccess.rw,
-		SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
-			"one-shot clone temp ownership", "test root"));
-	auto profile = resolveNativeHistoryProfile(sandbox, rule);
-	auto source = prepareProcessLaunch(sandbox, rule, profile, "", fakeCodex, prefixTempDir);
-	bool sourceCleaned;
-	scope (exit)
-		if (!sourceCleaned)
-			cleanup(source.sandbox);
-	auto sourceOwnedTemp = buildPath(root, "source-owned-temp");
-	write(sourceOwnedTemp, "source-owned");
-	source.preProfileSandbox.tempFiles ~= sourceOwnedTemp;
-	source.sandbox.tempFiles ~= sourceOwnedTemp;
-	auto sourcePaths = source.sandbox.paths.snapshot;
-	auto sourceEnv = source.sandbox.env.dup;
-	auto sourceTempFiles = source.sandbox.tempFiles.dup;
-	auto sourcePrefix = source.cmdPrefix.dup;
-	auto sourcePreProfilePaths = source.preProfileSandbox.paths.snapshot;
-	auto sourcePreProfileEnv = source.preProfileSandbox.env.dup;
-	auto sourcePreProfileTempFiles = source.preProfileSandbox.tempFiles.dup;
-	assert(sourceTempFiles.canFind(sourceOwnedTemp));
-	assert(sourcePreProfileTempFiles.canFind(sourceOwnedTemp));
-	auto oneShotParent = buildPath(profileRoot, "oneshot");
-	string[] tempEntries()
-	{
-		string[] entries;
-		foreach (entry; dirEntries(prefixTempDir, SpanMode.shallow))
-			entries ~= entry.name;
-		return entries;
-	}
-	void assertSourceUnchanged()
-	{
-		assert(source.nativeHistoryProfile.driver == AgentDriver.codex);
-		assert(source.nativeHistoryProfile.root == profileRoot);
-		assert(source.sandbox.paths.snapshot == sourcePaths);
-		assert(source.sandbox.env == sourceEnv);
-		assert(source.sandbox.tempFiles == sourceTempFiles);
-		assert(source.cmdPrefix == sourcePrefix);
-		assert(source.preProfileSandbox.paths.snapshot == sourcePreProfilePaths);
-		assert(source.preProfileSandbox.env == sourcePreProfileEnv);
-		assert(source.preProfileSandbox.tempFiles == sourcePreProfileTempFiles);
-	}
-	void assertOneShotArtifactsRemoved(string outcome, const string[] tempEntriesBefore)
-	{
-		assert(exists(sourceOwnedTemp), outcome ~ " removed source-owned temp file");
-		foreach (tempFile; sourceTempFiles)
-			assert(exists(tempFile), outcome ~ " removed source temp file: " ~ tempFile);
-		if (exists(oneShotParent))
-			foreach (entry; dirEntries(oneShotParent, SpanMode.shallow))
-				assert(false, outcome ~ " leaked one-shot home: " ~ entry.name);
-		foreach (entry; dirEntries(prefixTempDir, SpanMode.shallow))
-			assert(tempEntriesBefore.canFind(entry.name),
-				outcome ~ " leaked clone prefix temp file: " ~ entry.name);
-		assertSourceUnchanged();
-	}
-
-	auto tempEntriesBeforeSuccess = tempEntries();
-	auto success = agent.completeOneShot("one-shot-success", "small", source);
-	assert(tempEntries().length > tempEntriesBeforeSuccess.length);
-	bool fulfilled;
-	bool successRejected;
-	bool baselineAtSuccess;
-	string response;
-	success.then((string result) {
-		fulfilled = true;
-		baselineAtSuccess = exists(sourceOwnedTemp);
-		response = result;
-	}).except((Exception) {
-		successRejected = true;
-	}).ignoreResult();
-	socketManager.loop();
-	assert(fulfilled);
-	assert(!successRejected);
-	assert(response == "one-shot success");
-	assert(baselineAtSuccess);
-	assertOneShotArtifactsRemoved("successful one-shot", tempEntriesBeforeSuccess);
-
-	auto tempEntriesBeforeFailure = tempEntries();
-	auto failure = agent.completeOneShot("one-shot-failure", "small", source);
-	assert(tempEntries().length > tempEntriesBeforeFailure.length);
-	bool failureFulfilled;
-	bool rejected;
-	bool baselineAtFailure;
-	failure.then((string) {
-		failureFulfilled = true;
-	}).except((Exception) {
-		rejected = true;
-		baselineAtFailure = exists(sourceOwnedTemp);
-	}).ignoreResult();
-	socketManager.loop();
-	assert(!failureFulfilled);
-	assert(rejected);
-	assert(baselineAtFailure);
-	assertOneShotArtifactsRemoved("nonzero one-shot", tempEntriesBeforeFailure);
-
-	cleanup(source.sandbox);
-	sourceCleaned = true;
-	assert(!exists(sourceOwnedTemp));
-	assert(source.sandbox.tempFiles.length == 0);
-}
-
-unittest
-{
-	import ae.net.asockets : socketManager;
-	import std.file : SpanMode, dirEntries, exists, mkdirRecurse, rmdirRecurse;
-	import std.path : buildPath;
-	import cydo.runtime.launch.types : NativeHistoryProfile, ProcessLaunch;
-
-	auto scratch = TestDir("cx");
-	auto root = scratch.path;
-	auto profileRoot = buildPath(root, "profile");
-	mkdirRecurse(buildPath(profileRoot, "config.toml"));
-
-	ProcessLaunch launch;
-	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, profileRoot);
-	auto handle = (new CodexAgent()).completeOneShot("prompt", "small", launch);
-	bool rejected;
-	handle.except((Exception e) {
-		rejected = true;
-	}).ignoreResult();
-	socketManager.loop();
-	assert(rejected);
-	auto oneShotParent = buildPath(profileRoot, "oneshot");
-	if (exists(oneShotParent))
-		foreach (entry; dirEntries(oneShotParent, SpanMode.shallow))
-			assert(false, "settings-copy failure leaked one-shot home: " ~ entry.name);
-}
-
-unittest
-{
-	import ae.net.asockets : socketManager;
-	import ae.sys.inotify : INotify;
-	import cydo.foundation.platform.inotify : KernelINotify;
-	import std.algorithm : canFind;
-	import std.file : SpanMode, dirEntries, exists, mkdirRecurse, rmdirRecurse, write;
-	import std.path : buildPath;
-	import std.process : environment;
-	import cydo.runtime.launch.sandbox : cleanup, prepareProcessLaunch,
-		resolveNativeHistoryProfile;
-	import cydo.runtime.launch.types : ResolvedSandbox;
-
-	auto scratch = TestDir("cx");
-	auto root = scratch.path;
-	auto etc = scratch.sub("etc");
-	write(buildPath(etc, "passwd"), "cydo-u5:x:1:1::/:/bin/sh\n");
-	auto fakeBwrap = buildPath(root, "bwrap");
-	auto prefixTempDir = buildPath(root, "prefix-temps");
-	auto hostHome = buildPath(root, "host-home");
-	auto childHome = buildPath(root, "child-home");
-	auto profileRoot = buildPath(root, "profile");
-	mkdirRecurse(prefixTempDir);
-	mkdirRecurse(hostHome);
-	mkdirRecurse(childHome);
-	mkdirRecurse(profileRoot);
-	write(fakeBwrap, "");
-	write(buildPath(profileRoot, "config.toml"), "provider = \"configured\"\n");
-
-	auto env = ScopedEnv([
-		"HOME": hostHome,
-		"USER": "cydo-u5",
-	]);
-
-	auto agent = new CodexAgent();
-	auto rule = agent.nativeHistoryRule;
-	ResolvedSandbox sandbox;
-	sandbox.accountDir = etc;
-	sandbox.bwrapCandidates = [fakeBwrap];
-	auto runtime = TestDir("rt");
-	sandbox.runtimeBase = RuntimeDirBase(runtime.path, "cydo");
-	sandbox.isolate_filesystem = true;
-	sandbox.env["HOME"] = childHome;
-	sandbox.env["CODEX_HOME"] = profileRoot;
-	auto profile = resolveNativeHistoryProfile(sandbox, rule);
-	auto source = prepareProcessLaunch(sandbox, rule, profile, "", prefixTempDir: prefixTempDir);
-	cleanup(source.sandbox);
-	source.preProfileSandbox.gitName = "clone materialization failure";
-	mkdirRecurse(buildPath(hostHome, ".config", "git", "config"));
-	auto sourceOwnedTemp = buildPath(root, "source-owned-temp");
-	write(sourceOwnedTemp, "source-owned");
-	source.preProfileSandbox.tempFiles ~= sourceOwnedTemp;
-	source.sandbox.tempFiles ~= sourceOwnedTemp;
-	auto sourcePaths = source.sandbox.paths.snapshot;
-	auto sourceEnv = source.sandbox.env.dup;
-	auto sourceTempFiles = source.sandbox.tempFiles.dup;
-	auto sourcePrefix = source.cmdPrefix.dup;
-	auto sourcePreProfilePaths = source.preProfileSandbox.paths.snapshot;
-	auto sourcePreProfileEnv = source.preProfileSandbox.env.dup;
-	auto sourcePreProfileTempFiles = source.preProfileSandbox.tempFiles.dup;
-	assert(sourceTempFiles.canFind(sourceOwnedTemp));
-	assert(sourcePreProfileTempFiles.canFind(sourceOwnedTemp));
-	bool sourceBaselineCleaned;
-	scope (exit)
-		if (!sourceBaselineCleaned)
-			cleanup(source.sandbox);
-
-	auto handle = () {
-		auto watch = new KernelINotify((int, in char[], INotify.Mask) {}, () {});
-		scope (exit) watch.close();
-		watch.add(prefixTempDir, INotify.Mask.create);
-		auto result = agent.completeOneShot("prompt", "small", source);
-		assert(watch.pendingBytes() > 0, "failed clone never allocated a prefix file");
-		return result;
-	}();
-	bool rejected;
-	handle.except((Exception e) {
-		rejected = true;
-	}).ignoreResult();
-	socketManager.loop();
-	assert(rejected);
-	assert(exists(sourceOwnedTemp));
-	assert(source.sandbox.paths.snapshot == sourcePaths);
-	assert(source.sandbox.env == sourceEnv);
-	assert(source.sandbox.tempFiles == sourceTempFiles);
-	assert(source.cmdPrefix == sourcePrefix);
-	assert(source.preProfileSandbox.paths.snapshot == sourcePreProfilePaths);
-	assert(source.preProfileSandbox.env == sourcePreProfileEnv);
-	assert(source.preProfileSandbox.tempFiles == sourcePreProfileTempFiles);
-	auto oneShotParent = buildPath(profileRoot, "oneshot");
-	if (exists(oneShotParent))
-		foreach (entry; dirEntries(oneShotParent, SpanMode.shallow))
-			assert(false, "clone materialization failure leaked one-shot home: " ~ entry.name);
-	foreach (entry; dirEntries(prefixTempDir, SpanMode.shallow))
-		assert(false, "clone materialization failure leaked prefix temp file: " ~ entry.name);
-	cleanup(source.sandbox);
-	sourceBaselineCleaned = true;
-	assert(!exists(sourceOwnedTemp));
-	assert(source.sandbox.tempFiles.length == 0);
 }
 
 private class AppServerStartupGate
@@ -8021,4 +7498,118 @@ unittest
 	auto request = test.connection.takeRequest!TurnStartParams("turn/start", "switched");
 	auto params = jsonParse!TurnStartParams(request.params.toJson());
 	assert(params.model == next.model.get && params.effort == next.effort.get);
+}
+
+version (unittest) private JsonRpcResponse oneShotPoolResult(string json)
+{
+	JsonRpcResponse response;
+	response.result = jsonParse!SO(json);
+	return response;
+}
+
+@("Codex one-shot uses the live task owner for named and default workspaces")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	auto env = ScopedEnv(["CODEX_API_KEY": cast(string) null, "OPENAI_API_KEY": null]);
+	foreach (workspace, completionWorkspace; ["w": "w", "": "default", "default": ""])
+	{
+		auto startup = TestCodexStartup.create();
+		AppServerProcess.spawnForTest = &startup.spawn;
+		scope (exit) AppServerProcess.spawnForTest = null;
+		ProcessLaunch launch;
+		launch.nativeHistoryProfile = startup.profile;
+		launch.executablePath = startup.workingExecutable;
+		SessionConfig config;
+		config.workspace = workspace;
+		auto task = cast(CodexSession) startup.agent.createSession(1, null, launch, config);
+		auto connection = startup.connection;
+		connection.respond(connection.takeRequest("initialize"), oneShotPoolResult("{}"));
+		drainNextTicks();
+		connection.respond(connection.takeRequest("thread/start"),
+			oneShotPoolResult(`{"thread":{"id":"task-thread"}}`));
+		drainNextTicks();
+		assert(task.server.hasThreadRouteForTest("task-thread"));
+
+		string[] errors;
+		startup.agent.completeOneShot("prompt", "small", launch, completionWorkspace)
+			.then((string) { assert(false, "the owner exits before the one-shot starts"); },
+				(Exception error) { errors ~= error.msg; }).ignoreResult();
+		drainNextTicks();
+		assert(startup.spawnAttempts == 1);
+		auto oneShot = connection.takeRequest("thread/start");
+		assert(jsonParse!ThreadStartParams(toJson(oneShot.params)).ephemeral);
+
+		connection.peerDisconnected("fixture cleanup");
+		task.server.confirmedExit(0);
+		drainNextTicksAndDueTimers();
+		assert(errors.length == 1 && startup.spawnAttempts == 1);
+	}
+}
+
+@("Codex one-shot starts and retires an owner when no task session exists")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+
+	auto env = ScopedEnv(["CODEX_API_KEY": cast(string) null, "OPENAI_API_KEY": null]);
+	auto startup = TestCodexStartup.create();
+	AppServerProcess.spawnForTest = &startup.spawn;
+	scope (exit) AppServerProcess.spawnForTest = null;
+	ProcessLaunch launch;
+	launch.nativeHistoryProfile = startup.profile;
+	launch.executablePath = startup.workingExecutable;
+
+	string[] replies, errors;
+	startup.agent.completeOneShot("prompt", "small", launch, "")
+		.then((string reply) { replies ~= reply; },
+			(Exception error) { errors ~= error.msg; }).ignoreResult();
+	assert(startup.spawnAttempts == 1 && startup.agent.serverPool.length == 1);
+	auto owner = startup.agent.serverPool.values[0];
+	auto connection = startup.connection;
+	connection.respond(connection.takeRequest("initialize"), oneShotPoolResult("{}"));
+	drainNextTicks();
+	connection.respond(connection.takeRequest("thread/start"),
+		oneShotPoolResult(`{"thread":{"id":"one-shot-thread"}}`));
+	drainNextTicks();
+	connection.respond(connection.takeRequest!TurnStartParams("turn/start", "prompt"),
+		oneShotPoolResult(`{"turn":{"id":"turn"}}`));
+	connection.receiveNotification(`{"method":"item/completed","params":{"threadId":"one-shot-thread",`
+		~ `"turnId":"turn","item":{"id":"message","type":"agentMessage","text":"Reply"}}}`);
+	connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"one-shot-thread",`
+		~ `"turn":{"id":"turn","status":"completed"}}}`);
+	drainNextTicks();
+	assert(replies == ["Reply"] && errors.length == 0);
+	connection.respond(connection.takeRequest("thread/unsubscribe"),
+		oneShotPoolResult(`{"status":"unsubscribed"}`));
+	assert(owner.state == AppServerProcess.State.retiring && startup.agent.serverPool.length == 0);
+	connection.peerDisconnected("fixture cleanup");
+	owner.confirmedExit(0);
+	drainNextTicksAndDueTimers();
+	assert(startup.spawnAttempts == 1);
+}
+
+@("Codex one-shot rejects an unmaterialized launch before spawning")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto startup = TestCodexStartup.create();
+	AppServerProcess.spawnForTest = &startup.spawn;
+	scope (exit) AppServerProcess.spawnForTest = null;
+
+	ProcessLaunch otherDriver, relativeRoot;
+	otherDriver.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.claude, "/profile");
+	relativeRoot.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, "relative");
+	foreach (launch; [ProcessLaunch.init, otherDriver, relativeRoot])
+	{
+		string[] errors;
+		startup.agent.completeOneShot("prompt", "small", launch, "")
+			.then((string) { assert(false, "an invalid launch cannot complete"); },
+				(Exception error) { errors ~= error.msg; }).ignoreResult();
+		drainNextTicks();
+		assert(errors == ["one-shot completion requires the task's Codex launch"]);
+	}
+	assert(startup.spawnAttempts == 0);
 }

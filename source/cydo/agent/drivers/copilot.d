@@ -901,7 +901,7 @@ class CopilotAgent : Agent
 	}
 
 	Promise!string completeOneShot(string prompt, string modelClass,
-		ProcessLaunch launch)
+		ProcessLaunch launch, string workspace)
 	{
 		import std.file : copy, exists, mkdirRecurse, rmdirRecurse;
 		import std.uuid : randomUUID;
@@ -4750,7 +4750,7 @@ unittest
 		session.onExit = (int status) { exits ~= status; };
 		ProcessLaunch launch;
 		launch.executablePath = "/dev/null";
-		auto oneShot = agent.completeOneShot("probe", "default", launch);
+		auto oneShot = agent.completeOneShot("probe", "default", launch, "");
 		string[] failures;
 		oneShot.then((string) { assert(false, "disconnected SDK became ready"); },
 			(Exception e) { failures ~= e.msg; }).ignoreResult();
@@ -4927,7 +4927,7 @@ unittest
 	ProcessLaunch launch;
 	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.copilot, root);
 	launch.executablePath = "/dev/null";
-	auto oneShot = agent.completeOneShot("probe", "default", launch);
+	auto oneShot = agent.completeOneShot("probe", "default", launch, "");
 	int rejected, ready, failed;
 	string[] waiterErrors;
 	oneShot.then((string) { assert(false); },

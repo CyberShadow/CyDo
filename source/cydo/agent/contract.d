@@ -293,8 +293,10 @@ interface Agent
 	SessionMeta readSessionMeta(const ref DiscoveredSession session);
 
 	/// Run a one-shot LLM completion using the supplied process launch context.
+	/// `workspace` is the workspace of the task's sessions. Drivers that host
+	/// one-shots on a task's pooled process use it with `launch` to select that process.
 	Promise!string completeOneShot(string prompt, string modelClass,
-		ProcessLaunch launch);
+		ProcessLaunch launch, string workspace);
 }
 
 /// Build the exception for a failed one-shot, with a bounded agent diagnostic.

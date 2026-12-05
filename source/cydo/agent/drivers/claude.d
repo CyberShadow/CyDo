@@ -1349,7 +1349,7 @@ class ClaudeCodeAgent : Agent
 	}
 
 	Promise!string completeOneShot(string prompt, string modelClass,
-		ProcessLaunch launch)
+		ProcessLaunch launch, string workspace)
 	{
 		import std.path : buildPath;
 		import std.process : environment;

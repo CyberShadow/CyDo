@@ -2071,6 +2071,15 @@ const server = createServer((req, res) => {
 
   // Responses API (OpenAI / Codex CLI)
   if (url.pathname === "/v1/responses" && req.method === "POST") {
+    if (
+      process.env.MOCK_OPENAI_REQUIRE_CHATGPT_AUTH === "1" &&
+      req.headers.authorization !== "Bearer cydo-mock-chatgpt-access-token"
+    ) {
+      log("[responses] rejected request without mock ChatGPT bearer token");
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Missing mock ChatGPT bearer token" } }));
+      return;
+    }
     handleResponses(req, res);
     return;
   }

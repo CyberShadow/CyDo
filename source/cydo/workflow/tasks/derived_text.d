@@ -116,7 +116,7 @@ public:
 		if (prompt.length == 0)
 			return;
 
-		auto titleHandle = host_.agentForTask(tid).completeOneShot(prompt, "small", td.launch);
+		auto titleHandle = host_.agentForTask(tid).completeOneShot(prompt, "small", td.launch, td.workspace);
 		td.titleGenHandle = titleHandle;
 		titleHandle.then((string title) {
 			auto task = host_.getTask(tid);
@@ -255,7 +255,7 @@ public:
 					traceId, td.history.length, td.history.generation)));
 		}
 
-		auto suggestHandle = host_.agentForTask(tid).completeOneShot(prompt, "small", td.launch);
+		auto suggestHandle = host_.agentForTask(tid).completeOneShot(prompt, "small", td.launch, td.workspace);
 		td.suggestGenHandle = suggestHandle;
 		void settle(TaskData* task)
 		{
@@ -364,7 +364,7 @@ unittest
 		Promise!string[] completions;
 
 		override Promise!string completeOneShot(string prompt, string modelClass,
-			ProcessLaunch launch)
+			ProcessLaunch launch, string workspace)
 		{
 			auto completion = new Promise!string;
 			completions ~= completion;
@@ -430,7 +430,7 @@ unittest
 		Promise!string completion;
 
 		override Promise!string completeOneShot(string prompt, string modelClass,
-			ProcessLaunch launch)
+			ProcessLaunch launch, string workspace)
 		{
 			completion = new Promise!string;
 			return completion;
@@ -600,7 +600,7 @@ unittest
 	{
 		Promise!string[] requests;
 
-		override Promise!string completeOneShot(string prompt, string modelClass, ProcessLaunch launch)
+		override Promise!string completeOneShot(string prompt, string modelClass, ProcessLaunch launch, string workspace)
 		{
 			auto result = new Promise!string;
 			requests ~= result;
@@ -659,7 +659,7 @@ unittest
 	{
 		Promise!string[string] jobs;
 
-		override Promise!string completeOneShot(string prompt, string modelClass, ProcessLaunch launch)
+		override Promise!string completeOneShot(string prompt, string modelClass, ProcessLaunch launch, string workspace)
 		{
 			assert(prompt !in jobs);
 			auto result = new Promise!string;

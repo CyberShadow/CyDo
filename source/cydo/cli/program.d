@@ -753,7 +753,9 @@ static:
 		bool failed;
 		try
 		{
-			auto handle = agent.completeOneShot(prompt, "small", launch);
+			// A concurrently running daemon owns its own app-server.
+			// This is equivalent to running codex by hand.
+			auto handle = agent.completeOneShot(prompt, "small", launch, "");
 			handle.then((string result) {
 				import std.stdio : writeln;
 				if (result.length == 0)
