@@ -307,8 +307,17 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       };
       return { ...task, undoPending };
     }
-    case "undo_result":
-      return msg.output ? { ...task, undoResult: msg.output } : task;
+    case "undo_result": {
+      const applying =
+        task.undoPending?.kind === "applying" &&
+        task.undoPending.requestId === msg.correlation_id;
+      if (!applying && !msg.output) return task;
+      return {
+        ...task,
+        undoPending: applying ? null : task.undoPending,
+        undoResult: msg.output || task.undoResult,
+      };
+    }
     case "ask_user_question":
     case "permission_prompt":
     case "permission_prompt_timeout_cancelled":

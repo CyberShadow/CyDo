@@ -1036,9 +1036,7 @@ class App
 			ensureHistoryLoaded: (int tid) {
 				historyPipeline.ensureHistoryLoaded(tid);
 			},
-			whenHistoryLoaded: (int tid, void delegate() ready) {
-				historyPipeline.whenHistoryLoaded(tid, ready);
-			},
+			whenHistoryLoaded: &historyPipeline.whenHistoryLoaded,
 			servedHistoryMode: &servedHistoryMode,
 			resolveTaskHistory: &resolveTaskHistory,
 			reportUnavailableHistory: &reportUnavailableHistory,
@@ -1053,6 +1051,8 @@ class App
 			historyOperationsChanged: &scheduleHistoryOperations,
 			readHistorySnapshot: (int tid, HistoryAccess access) =>
 				historyPipeline.readHistorySnapshot(tid, access),
+			validateHistorySnapshot: &historyPipeline.validateHistorySnapshot,
+			attachClaudeRewindPrefix: &jsonlTracker.attachClaudeRewindPrefix,
 			prepareHistoryForkDestination: &prepareHistoryForkDestination,
 			validateForkDestination: (const TaskData* td) { taskSessionRunner.forkDestinationReadOnly(td); },
 			invalidateJsonlLineage: (int tid) {
@@ -1063,9 +1063,6 @@ class App
 				jsonlTracker.invalidateLineage(tid);
 			},
 			resetSubmissionLineage: &resetSubmissionLineage,
-			startJsonlWatch: (int tid) {
-				jsonlTracker.startJsonlWatch(tid);
-			},
 			stopJsonlWatch: (int tid) {
 				jsonlTracker.stopJsonlWatch(tid);
 			},
@@ -1724,14 +1721,14 @@ class App
 			auto dryRun = "dry_run" in fields;
 			auto id = "correlation_id" in fields;
 			if (type is null || type.type != JSONType.string || type.str != "undo_task"
-				|| dryRun is null || dryRun.type != JSONType.true_
 				|| id is null || id.type != JSONType.string || id.str.length == 0)
 				throw e;
 			if (hasTid)
 				json.tid = cast(int) tid.integer;
-			json.dry_run = true;
+			json.dry_run = dryRun !is null && dryRun.type == JSONType.true_;
 			json.correlation_id = id.str;
-			TaskMutationService.rejectUndoTask(ws, json, "Invalid undo preview request");
+			TaskMutationService.rejectUndoTask(ws, json,
+				json.dry_run ? "Invalid undo preview request" : "Invalid undo request");
 			return;
 		}
 
@@ -3712,7 +3709,7 @@ class App
 
 	private void handleUndoTaskMsg(WebSocketAdapter ws, WsMessage json)
 	{
-		taskMutationService.handleUndoTaskMsg(ws, json);
+		taskMutationService.handleUndoTaskMsg((Data data) => clientHub.sendTo(ws, data), json);
 	}
 
 	private void handleEditMessage(WebSocketAdapter ws, WsMessage json)
@@ -14031,6 +14028,273 @@ unittest
 	}
 }
 
+@("Claude native undo waits for a separate marker after an in-flight queue removal")
+unittest { verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase.separateFrames); }
+
+@("Claude native undo admits a post-marker merge from the same frame once")
+unittest { verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase.sameFrame); }
+
+@("Claude native undo releases a queue reservation made before dispatch")
+unittest { verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase.reservedBeforeUndo); }
+
+@("Claude native undo blocks sends after an answered rewind exits without a marker")
+unittest { verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase.exitBeforeMarker); }
+
+@("Claude native undo is unverified when its mirror marker is missing on disk")
+unittest { verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase.markerMissingOnDisk); }
+
+@("Claude native undo returns to idle when Claude refuses the rewind")
+unittest { verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase.refusal); }
+
+version (unittest) private enum ClaudeUndoMirrorCase
+{
+	separateFrames, sameFrame, reservedBeforeUndo, exitBeforeMarker, markerMissingOnDisk, refusal,
+}
+
+version (unittest) private void verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase scenario)
+{
+	import std.algorithm : any, count;
+	import std.array : join;
+	import std.exception : collectException;
+	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
+	import cydo.agent.drivers.claude : ClaudeUndoTestSession;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.history.jsonl_store : HistoryForkDestination;
+
+	alias Scenario = ClaudeUndoMirrorCase;
+	enum sessionId = "attachment-session";
+	enum member = "00000000-0000-4000-8000-000000000001";
+	enum initial = `{"type":"user","uuid":"root","message":{"content":"first"}}` ~ "\n"
+		~ `{"type":"assistant","uuid":"retained","parentUuid":"root","message":{"id":"M","content":[{"type":"text","text":"retained"}]}}` ~ "\n";
+	enum abandoned = `{"type":"user","uuid":"dead","parentUuid":"retained","message":{"content":"abandoned"}}`;
+	enum enqueue = `{"type":"queue-operation","operation":"enqueue","content":"abandoned steering"}`;
+	enum removal = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"abandoned steering","commandUuid":"` ~ member ~ `"}`;
+	enum marker = `{"type":"last-prompt","leafUuid":"retained","lastPrompt":"<retained>","rewound":true,"cutUuid":"dead"}`;
+	enum canonical = "00000000-0000-4000-8000-000000000002";
+	enum merge = `{"type":"user","uuid":"` ~ canonical ~ `","parentUuid":"retained","mergedSendUuids":["`
+		~ member ~ `"],"message":{"role":"user","content":"merged"}}`;
+	enum before = initial ~ abandoned ~ "\n" ~ enqueue ~ "\n";
+	enum withRemoval = before ~ removal ~ "\n";
+	enum rewound = withRemoval ~ marker ~ "\n";
+
+	auto driver = ClaudeUndoTestSession(sessionId);
+	bool driverClosed, socketDisconnected;
+	scope(exit) if (!driverClosed) driver.close();
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	// Cancel the socket's idle timer before the driver's event loop drains.
+	scope(exit) if (!socketDisconnected) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto path = buildPath(scratch.path, sessionId ~ ".jsonl");
+	auto backup = buildPath(scratch.path, "backup.jsonl");
+	scope(exit) if (exists(backup)) remove(backup);
+	write(path, before);
+	scope(exit) remove(path);
+	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
+	app.taskSessionRunner = new GatedSubmissionRunner(driver.session, app);
+	auto td = &app.tasks[tid];
+	td.agentName = "claude";
+	td.agentSessionId = sessionId;
+	auto agent = app.agentsByName["claude"];
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path), sessionId, path);
+	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(access));
+	size_t reloads;
+	app.taskMutationService = new TaskMutationService(TaskMutationServiceHost(
+		getTask: (int id) => id in app.tasks,
+		putTask: (int id, TaskData task) { app.tasks[id] = move(task); },
+		persistence: () => &app.persistence,
+		setRelationType: &app.persistence.setRelationType,
+		setTitle: &app.persistence.setTitle,
+		resolveTaskHistory: &app.resolveTaskHistory,
+		readHistorySnapshot: &app.historyPipeline.readHistorySnapshot,
+		validateHistorySnapshot: &app.historyPipeline.validateHistorySnapshot,
+		attachClaudeRewindPrefix: &app.jsonlTracker.attachClaudeRewindPrefix,
+		nativeSessionState: &app.nativeSessionState,
+		writableSession: &app.taskSessionRunner.writableSession,
+		validateForkDestination: (const TaskData*) {},
+		prepareHistoryForkDestination: (int) => HistoryForkDestination("backup", backup),
+		makeProcessQueueSF: &app.taskSessionRunner.makeProcessQueueSF,
+		broadcastTaskCreated: (TaskCreatedMessage message) { app.clientHub.broadcast(toJson(message)); },
+		broadcastTaskUpdate: &app.broadcastTaskUpdate,
+		invalidateJsonlLineage: &app.jsonlTracker.invalidateLineage,
+		resetSubmissionLineage: &app.resetSubmissionLineage,
+		unsubscribeTaskHistorySubscribers: &app.clientHub.unsubscribeAll,
+		emitTaskReload: (int id, TaskReloadReason reason, string anchor) {
+			++reloads;
+			app.emitTaskReload(id, reason, anchor);
+		},
+	));
+	driver.session.onTranscriptRows = (const(string)[] rows) {
+		app.jsonlTracker.ingestMirrorRows(tid, rows);
+	};
+	void mirror(string[] rows...)
+	{
+		driver.line(`{"type":"transcript_mirror","filePath":` ~ toJson(path)
+			~ `,"entries":[` ~ rows.join(",") ~ "]}");
+	}
+
+	td.history.reset(watermarkFromPath(path));
+	const generation = td.history.generation;
+	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
+	app.historyPipeline.ensureHistoryLoaded(tid);
+	mirror(abandoned, enqueue);
+	if (scenario == Scenario.reservedBeforeUndo)
+	{
+		write(path, withRemoval);
+		mirror(removal);
+		auto reserved = collectException!ClaudeHistoryError(
+			app.jsonlTracker.claudeSendIdentities(tid).check(canonical, [member], 0));
+		assert(reserved !is null && reserved.msg.canFind("Claude merge member was already used"));
+	}
+
+	ulong[] mergeGenerations;
+	app.jsonlTracker.onClaudeTranscriptRow = (int id, string row, TranslatedEvent[] events) {
+		if (row == merge)
+			mergeGenerations ~= td.history.generation;
+		app.onClaudeTranscriptRow(id, row, events);
+	};
+
+	if (scenario == Scenario.exitBeforeMarker)
+	{
+		app.clientHub.remove(fixture.socket);
+		fixture.socket.disconnect("replace exit test socket", DisconnectType.requested);
+		fixture.socket = new SubmissionCaptureWebSocket((string payload) {
+			auto reply = jsonParse!TestPublicationProbe(payload);
+			if (reply.type == "error")
+			{
+				app.clientHub.remove(fixture.socket);
+				fixture.socket.disconnect("undo error received", DisconnectType.requested);
+				socketDisconnected = true;
+			}
+		});
+		app.clientHub.add(fixture.socket);
+		app.clientHub.subscribe(fixture.socket, tid);
+	}
+	enum undoCorrelation = "undo-confirmation";
+	app.handleWsMessage(fixture.socket, `{"type":"undo_task","tid":` ~ to!string(tid)
+		~ `,"anchor":"dead","revert_conversation":true,"correlation_id":"` ~ undoCorrelation ~ `"}`);
+	drainNextTicks();
+	assert(td.nativeUndoState == NativeUndoState.inFlight, fixture.socket.sent.join("\n"));
+
+	auto wireCount(string type)
+	{
+		return fixture.socket.sent.count!(payload => jsonParse!TestPublicationProbe(payload).type == type);
+	}
+
+	bool isDiagnostic(const(char)[] payload)
+	{
+		auto event = jsonParse!TestPublicationProbe(cast(string) payload).event;
+		return event.json !is null && jsonParse!TestPublicationProbe(event.json).type == "cydo/task_diagnostic";
+	}
+
+	enum success = `{"rewound":true,"targetMessageUuid":"dead"}`;
+	void assertAwaitingMarker()
+	{
+		assert(td.nativeUndoState == NativeUndoState.inFlight);
+		assert(td.history.generation == generation && reloads == 0);
+		assert(wireCount("undo_result") == 0 && wireCount("error") == 0);
+		assert(!td.history.anyEvent(&isDiagnostic));
+	}
+
+	final switch (scenario)
+	{
+	case Scenario.sameFrame:
+		write(path, rewound ~ merge ~ "\n");
+		driver.answer(success, false);
+		assertAwaitingMarker();
+		mirror(removal, marker, merge);
+		break;
+	case Scenario.separateFrames:
+	case Scenario.reservedBeforeUndo:
+		write(path, rewound);
+		driver.answer(success);
+		assertAwaitingMarker();
+		if (scenario == Scenario.separateFrames)
+		{
+			mirror(removal);
+			drainNextTicks();
+			assertAwaitingMarker();
+		}
+		mirror(marker);
+		// The new feed must allow this merge member before it is mirrored again.
+		app.jsonlTracker.claudeSendIdentities(tid).check(canonical, [member], 0);
+		write(path, rewound ~ merge ~ "\n");
+		mirror(merge);
+		break;
+	case Scenario.exitBeforeMarker:
+		driver.answer(success);
+		assertAwaitingMarker();
+		driver.close();
+		driverClosed = true;
+		break;
+	case Scenario.markerMissingOnDisk:
+	{
+		driver.answer(success);
+		assertAwaitingMarker();
+		// The test driver invokes the line handler directly. Forwarding the absent
+		// marker to the old feed can throw from the ordinary tracker path.
+		auto failure = collectException(mirror(marker));
+		if (failure !is null)
+			assert(failure.msg.canFind("Claude rewind mirror frame is missing from its transcript"), failure.msg);
+		break;
+	}
+	case Scenario.refusal:
+		driver.answer(`{"rewound":false,"reason":"target_not_found"}`);
+		break;
+	}
+	drainNextTicks();
+
+	if (scenario == Scenario.exitBeforeMarker || scenario == Scenario.markerMissingOnDisk
+		|| scenario == Scenario.refusal)
+	{
+		const refused = scenario == Scenario.refusal;
+		assert(td.nativeUndoState == (refused ? NativeUndoState.idle : NativeUndoState.unverified));
+		assert(td.history.generation == generation && reloads == 0);
+		assert(wireCount("task_reload") == 0 && wireCount("undo_result") == 0);
+		auto replies = fixture.socket.sent;
+		assert(replies.length > 0);
+		auto error = jsonParse!ErrorMessage(replies[$ - 1]);
+		assert(error.type == "error" && error.tid == tid
+			&& error.operation == "undo" && error.correlation_id == undoCorrelation);
+		assert(error.message.canFind(refused ? "Claude refused to rewind"
+			: "sends are blocked only in this running CyDo process"), error.message);
+		if (scenario == Scenario.markerMissingOnDisk)
+			assert(error.message.canFind("Claude rewind marker is missing from its transcript"), error.message);
+		if (scenario == Scenario.exitBeforeMarker)
+		{
+			assert(error.message.canFind("Claude exited before mirroring its rewind marker"), error.message);
+			auto sender = new SubmissionCaptureWebSocket;
+			scope(exit) sender.disconnect("test complete", DisconnectType.requested);
+			app.clientHub.add(sender);
+			app.clientHub.subscribe(sender, tid);
+			enum correlation = "00000000-0000-4000-8000-000000000003";
+			app.handleUserMessage(sender, WsMessage(type: "message", tid: tid, correlation_id: correlation));
+			assert(sender.sent.length == 2);
+			auto sendError = jsonParse!ErrorMessage(sender.sent[0]);
+			assert(sendError.message.canFind("sends are blocked only in this running CyDo process"));
+			auto receipt = jsonParse!SubmissionRejectionProbe(sender.sent[1]);
+			assert(receipt.type == "cydo/submission_rejected" && receipt.tid == tid
+				&& receipt.correlation_id == correlation && receipt.kind == "native_undo_refused");
+		}
+		return;
+	}
+
+	assert(td.nativeUndoState == NativeUndoState.idle);
+	assert(reloads == 1 && wireCount("task_reload") == 1 && wireCount("undo_result") == 1);
+	assert(td.history.generation == generation + 1);
+	assert(td.history.watermark.maxBytes == rewound.length);
+	assert(mergeGenerations == [td.history.generation]);
+	app.historyPipeline.ensureHistoryLoaded(tid);
+	assert(!fixture.socket.sent.any!(payload => isDiagnostic(payload)));
+	assert(!td.history.anyEvent(&isDiagnostic));
+	// A UUID reserved by a removal can be reused as a standalone prompt.
+	// Membership in an admitted merge forbids even standalone reuse.
+	auto used = collectException!ClaudeHistoryError(
+		app.jsonlTracker.claudeSendIdentities(tid).check(member, null, 0));
+	assert(used !is null && used.msg.canFind("Claude send UUID was already used"));
+}
+
 @("Claude context after native rewind matches pipeline replay at every captured split")
 unittest
 {
@@ -17427,8 +17691,9 @@ unittest
 			assert(error.type == "error" && error.tid == fixture.tid
 				&& error.message == (settingWrite ? command ~ " requires correlation_id"
 					: "Import this session before using task commands"), command);
-			if (dryRun)
-				assert(error.operation == "undo_preview" && error.correlation_id == "offer-undo");
+			if (command == "undo_task")
+				assert(error.operation == (dryRun ? "undo_preview" : "undo")
+					&& error.correlation_id == "offer-undo");
 			else
 			{
 				auto fields = parseJSON(socket.sent[$ - 1]).object;
@@ -17436,16 +17701,18 @@ unittest
 			}
 		}
 	}
+	foreach (dryRun; [true, false])
 	{
 		auto before = socket.sent.length;
 		app.handleWsMessage(socket, `{"type":"undo_task","tid":`
-			~ to!string(fixture.tid)
-			~ `,"unexpected_field":true,"dry_run":true,"correlation_id":"malformed-preview"}`);
+			~ to!string(fixture.tid) ~ `,"unexpected_field":true,"dry_run":`
+			~ to!string(dryRun) ~ `,"correlation_id":"malformed-undo"}`);
 		assert(socket.sent.length == before + 1);
 		auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 		assert(error.type == "error" && error.tid == fixture.tid
-			&& error.message == "Invalid undo preview request"
-			&& error.operation == "undo_preview" && error.correlation_id == "malformed-preview", socket.sent[$ - 1]);
+			&& error.message == (dryRun ? "Invalid undo preview request" : "Invalid undo request")
+			&& error.operation == (dryRun ? "undo_preview" : "undo")
+			&& error.correlation_id == "malformed-undo", socket.sent[$ - 1]);
 	}
 
 	assert(task.status == TaskStatus.importable && fixture.driverReads == 0);

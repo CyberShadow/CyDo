@@ -159,7 +159,10 @@ export async function previewUndo(
   );
   assert.equal(request.anchor, anchor, "dispatched undo preview anchor");
   const pending = client.tasks.get(tid)?.undoPending;
-  assert.ok(pending && pending.kind !== "requesting");
+  assert.ok(
+    pending && pending.kind === preview.count_unit,
+    "expected undo preview",
+  );
   assert.ok(
     Number.isSafeInteger(pending.messagesRemoved) &&
       pending.messagesRemoved > 0,

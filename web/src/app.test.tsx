@@ -15,6 +15,7 @@ import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { actPoll, actStep, ownedRoots } from "./test-support/preactAct";
 import { waitFor } from "./test-support/waitFor";
 import type { ControlledImageStore } from "./controlledImageStore";
+import { resetTaskForReload } from "./historyReplayReset";
 import type { ControlMessage } from "./protocol";
 import type { DraftViewSnapshot, TaskManager } from "./useSessionManager";
 import { makeTaskState, type TaskState, type UndoPending } from "./types";
@@ -2885,6 +2886,48 @@ describe("completion-aware task loading", () => {
       });
       return event;
     }
+
+    it("shows undo progress and disables the undo trigger while applying", ({
+      onTestFinished,
+    }) => {
+      mockScrolling(onTestFinished);
+      const { root } = mount({
+        kind: "applying",
+        anchor: preview.anchor,
+        retainsPrompt: preview.retainsPrompt,
+        requestId: "apply-request",
+      });
+
+      expect(
+        root.querySelector('.undo-progress-banner[role="status"]')?.textContent,
+      ).toBe("Undoing…");
+      expect(root.querySelector(".undo-result-banner")).toBeNull();
+      expect(
+        root.querySelector<HTMLButtonElement>(firstPane + " .undo-btn")
+          ?.disabled,
+      ).toBe(true);
+    });
+
+    it("keeps undo progress visible when history reload removes the target", ({
+      onTestFinished,
+    }) => {
+      mockScrolling(onTestFinished);
+      const { root, first } = mount({
+        kind: "applying",
+        anchor: preview.anchor,
+        retainsPrompt: preview.retainsPrompt,
+        requestId: "apply-request",
+      });
+      const indicator = () =>
+        root.querySelector(firstPane + ' .undo-progress-banner[role="status"]');
+      expect(indicator()?.textContent).toBe("Undoing…");
+
+      const reloading = resetTaskForReload(first, undefined);
+      state.tasks = new Map(state.tasks).set(first.uuid, reloading);
+      roots.render(h(App, {}), root);
+      expect(root.querySelector(firstPane + " .undo-btn")).toBeNull();
+      expect(indicator()?.textContent).toBe("Undoing…");
+    });
 
     it("leaves paste on a focused Undo preview out of the active composer", async ({
       onTestFinished,

@@ -273,6 +273,8 @@ export function resetTaskForReload(
       hasPendingQuestion: false,
     }),
     preReloadDrafts,
+    undoPending:
+      task.undoPending?.kind === "applying" ? task.undoPending : undefined,
     historyReloadCycle: "awaiting",
   };
 }

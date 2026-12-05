@@ -265,7 +265,12 @@ class HistoryEventPipeline
 
 	void whenHistoryLoaded(int tid, HistoryLoaded dg)
 	{
-		enqueueHistory(tid, dg);
+		whenHistoryLoaded(tid, dg, null);
+	}
+
+	void whenHistoryLoaded(int tid, HistoryLoaded dg, void delegate(string) fail)
+	{
+		enqueueHistory(tid, dg, null, null, fail);
 	}
 
 	private void enqueueHistory(int tid, HistoryLoaded dg, ResolveHistoryPreview resolvePreview = null,

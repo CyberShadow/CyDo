@@ -31,7 +31,10 @@ const filePreview = {
   },
 } satisfies UndoPending;
 
-function renderMenu(pending: UndoPending, needed = 60) {
+function renderMenu(
+  pending: Parameters<typeof UndoMenu>[0]["pending"],
+  needed = 60,
+) {
   const geometry = { listBottom: 300, rowTop: 200, rowBottom: 222 };
   const scrollIntoView = vi.fn();
   Object.defineProperty(Element.prototype, "scrollIntoView", {

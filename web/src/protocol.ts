@@ -417,7 +417,7 @@ export interface ErrorMessage {
   type: "error";
   message: string;
   tid?: number;
-  operation?: "undo_preview" | "request_history";
+  operation?: "undo_preview" | "undo" | "request_history";
   correlation_id?: string;
 }
 export type UndoCountUnit = "codex_turns" | "history_entries";
@@ -438,6 +438,7 @@ export interface UndoResultMessage {
   type: "undo_result";
   tid: number;
   output: string;
+  correlation_id?: string;
 }
 export interface SuggestionsUpdateMessage {
   type: "suggestions_update";

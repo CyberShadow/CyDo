@@ -263,6 +263,8 @@ describe("task promotion", () => {
       manager!.undoConfirm(42, true, false);
     });
 
+    const applyRequestId = latestUndoRequestId(connection);
+    expect(applyRequestId).not.toBe(requestId);
     expect(connection.undoTask).toHaveBeenLastCalledWith(
       42,
       "boundary-42",
@@ -270,7 +272,24 @@ describe("task promotion", () => {
       true,
       false,
       3,
+      applyRequestId,
     );
+    expect(manager!.getByTid(42)?.undoPending).toEqual({
+      kind: "applying",
+      anchor: "boundary-42",
+      retainsPrompt: false,
+      requestId: applyRequestId,
+    });
+
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "undo_result",
+        tid: 42,
+        output: "",
+        correlation_id: applyRequestId,
+      } satisfies ControlMessage);
+    });
+    expect(manager!.getByTid(42)?.undoPending).toBeNull();
   });
 
   it.each([true, false])(
@@ -316,9 +335,60 @@ describe("task promotion", () => {
         true,
         revertFiles,
         undefined,
+        latestUndoRequestId(connection),
       );
     },
   );
+
+  it("clears a confirmed undo only for a matching undo error", async () => {
+    const connection = await seedUndoTask();
+    await act(() => {
+      manager!.undoPreview(42, "boundary-42");
+    });
+    const previewRequestId = latestUndoRequestId(connection);
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "undo_preview",
+        tid: 42,
+        correlation_id: previewRequestId,
+        messages_removed: 1,
+        count_unit: "history_entries",
+        can_revert_files: false,
+      } satisfies ControlMessage);
+    });
+    await act(() => {
+      manager!.undoConfirm(42, true, false);
+    });
+    const applyRequestId = latestUndoRequestId(connection);
+    const pending = manager!.getByTid(42)?.undoPending;
+    expect(pending).toMatchObject({
+      kind: "applying",
+      requestId: applyRequestId,
+    });
+
+    const error = {
+      type: "error",
+      tid: 42,
+      message: "Undo failed",
+      operation: "undo",
+      correlation_id: applyRequestId,
+    } satisfies ControlMessage;
+    for (const unrelatedError of [
+      { ...error, correlation_id: previewRequestId },
+      { ...error, operation: undefined },
+    ]) {
+      await act(() => {
+        connection.onControlMessage?.(unrelatedError);
+      });
+      expect(manager!.getByTid(42)?.undoPending).toEqual(pending);
+    }
+
+    await act(() => {
+      connection.onControlMessage?.(error);
+    });
+    expect(manager!.getByTid(42)?.undoPending).toBeNull();
+    expect(manager!.serverError).toEqual({ tid: 42, message: error.message });
+  });
 
   it.each(["different request ID", "dismissed request"] as const)(
     "ignores a preview for a %s",

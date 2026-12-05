@@ -1940,6 +1940,15 @@ struct ToolPermissionRequest
 	JSONFragment input;
 }
 
+/// Claude may have changed its conversation, but CyDo could not follow the change.
+class ClaudeRewindUnconfirmed : Exception
+{
+	this(string message, Exception cause = null)
+	{
+		super(message, __FILE__, __LINE__, cause);
+	}
+}
+
 /// Claude Code session using stream-json protocol.
 class ClaudeCodeSession : AgentSession, UsageSource
 {
@@ -1993,6 +2002,16 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	}
 
 	private PendingControlRequest[string] pendingControlRequests_;
+	private struct PendingRewind
+	{
+		string requestId;
+		string target;
+		void delegate(string) atMarker;
+		Promise!JSONFragment promise;
+		bool answered;
+	}
+
+	private PendingRewind rewind_;
 	private Promise!void initialized_;
 	/// Whether this CLI version supports in-process `rewind_conversation`.
 	/// Unknown until the version is known and, for an unseen version, the
@@ -2184,9 +2203,16 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			case ProcessEnding.reaped: observeProcessEnding(EndingCause.exited, "Claude exited"); break;
 			}
 		};
-		process.onStdoutClosed = &settleStartupEnding;
 		process.onStdoutLine = (string line) {
 			translateLiveLine(line);
+		};
+
+		process.onStdoutClosed = () {
+			settleStartupEnding();
+			if (rewind_.answered)
+				finishRewind(new ClaudeRewindUnconfirmed("Claude exited before mirroring its rewind marker"));
+			else if (rewind_.promise !is null)
+				finishRewind(new Exception("Claude exited before answering"));
 		};
 
 		process.onStderrLine = (string line) {
@@ -2784,7 +2810,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	/// the latter itself and refuses a rewind racing a submission.
 	@property bool canRewindConversation()
 	{
-		return !inputClosed && !rewindSupported_.isNull && rewindSupported_.get && betweenTurns;
+		return !ending_.begun && !inputClosed && !rewindSupported_.isNull && rewindSupported_.get && betweenTurns;
 	}
 
 	private bool betweenTurns()
@@ -2836,15 +2862,10 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			});
 	}
 
-	/// Drop the user message `targetUuid` and everything after it from the
-	/// CLI's in-memory conversation (`rewind_conversation`). The CLI leaves
-	/// the abandoned rows in the session file; the next turn chains onto the
-	/// row preceding the target. `lastSeenUuid` names the latest user message
-	/// the caller knows of; the CLI refuses to rewind over later turns the
-	/// caller has not seen. Resolves to the UUID of the message the CLI
-	/// rewound to (it resolves targets by UUID prefix); rejects when the CLI
-	/// refused and left the conversation unchanged.
-	Promise!string rewindConversation(string targetUuid, string lastSeenUuid)
+	/// Resolve only after the accepted cut reaches the transcript mirror.
+	/// Apply the lineage change synchronously before forwarding later rows.
+	Promise!void rewindConversation(string targetUuid, string lastSeenUuid,
+		void delegate(string markerRow) atMarker)
 	{
 		static struct Request
 		{
@@ -2852,19 +2873,41 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			string target_message_uuid;
 			string last_seen_user_message_uuid;
 		}
+		assert(rewind_.promise is null);
+		if (ending_.begun)
+			return reject!void(new Exception("Claude session is ending"));
+		return sendControlRequest(Request("rewind_conversation", targetUuid, lastSeenUuid),
+			"Claude refused the control request", PendingRewind(target: targetUuid, atMarker: atMarker))
+			.then((JSONFragment) {});
+	}
+
+	private void finishRewind(Exception error = null)
+	{
+		auto completed = rewind_;
+		rewind_ = PendingRewind.init;
+		pendingControlRequests_.remove(completed.requestId);
+		if (error !is null)
+			completed.promise.reject(error);
+		else
+			completed.promise.fulfill(JSONFragment.init);
+	}
+
+	private void acceptRewindAnswer(JSONFragment body)
+	{
 		@JSONPartial static struct Response
 		{
-			bool rewound;
+			Nullable!bool rewound;
 			@JSONOptional string targetMessageUuid;
 			@JSONOptional string reason;
 		}
-		return sendControlRequest(Request("rewind_conversation", targetUuid, lastSeenUuid))
-			.then((JSONFragment fragment) {
-				auto response = jsonParse!Response(fragment.json);
-				if (!response.rewound)
-					throw new Exception("Claude refused to rewind: " ~ response.reason);
-				return response.targetMessageUuid;
-			});
+		auto response = jsonParse!Response(body.json);
+		enforce(!response.rewound.isNull, "Claude rewind response has no rewound flag");
+		if (!response.rewound.get)
+			return finishRewind(new Exception("Claude refused to rewind: " ~ response.reason));
+		if (response.targetMessageUuid != rewind_.target)
+			return finishRewind(new ClaudeRewindUnconfirmed(
+				"Claude rewound to " ~ response.targetMessageUuid ~ " instead of " ~ rewind_.target));
+		rewind_.answered = true;
 	}
 
 	/// Learn whether this CLI version supports `rewind_conversation`. An
@@ -2972,7 +3015,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	}
 
 	private Promise!JSONFragment sendControlRequest(Request)(Request request,
-		string refusal = "Claude refused the control request")
+		string refusal = "Claude refused the control request", PendingRewind rewind = PendingRewind.init)
 	{
 		if (inputClosed)
 			return reject!JSONFragment(new Exception("agent input is closed"));
@@ -2980,14 +3023,26 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 		static struct Envelope { string type; string request_id; Request request; }
 		auto requestId = randomUUID().toString();
+		string line;
+		try line = toJson(Envelope("control_request", requestId, request));
+		catch (Exception e) return reject!JSONFragment(e);
+
 		auto promise = new Promise!JSONFragment;
 		pendingControlRequests_[requestId] = PendingControlRequest(promise, refusal);
+		if (rewind.atMarker !is null)
+		{
+			rewind.requestId = requestId;
+			rewind.promise = promise;
+			rewind_ = rewind;
+		}
 		try
-			process.sendMessage(toJson(Envelope("control_request", requestId, request)));
+			process.sendMessage(line);
 		catch (Exception e)
 		{
-			pendingControlRequests_.remove(requestId);
-			return reject!JSONFragment(e);
+			if (requestId == rewind_.requestId)
+				finishRewind(new ClaudeRewindUnconfirmed("Could not send Claude rewind request: " ~ e.msg, e));
+			else if (pendingControlRequests_.remove(requestId))
+				promise.reject(e);
 		}
 		return promise;
 	}
@@ -3006,6 +3061,36 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			@JSONOptional string error;
 		}
 		@JSONPartial static struct Envelope { Body response; }
+		if (rewind_.promise !is null)
+		{
+			@JSONPartial static struct RequestId { string request_id; }
+			@JSONPartial static struct Routing { RequestId response; }
+			if (jsonParse!Routing(rawLine).response.request_id == rewind_.requestId)
+			{
+				try
+				{
+					enforce(!rewind_.answered, "Claude answered the rewind twice");
+					auto answer = jsonParse!Envelope(rawLine).response;
+					switch (answer.subtype)
+					{
+					case "success":
+						acceptRewindAnswer(answer.response);
+						break;
+					case "error":
+						enforce(answer.error !is null, "Claude rewind refusal has no error");
+						finishRewind(new Exception("Claude refused the control request: " ~ answer.error));
+						break;
+					default:
+						throw new Exception("Unexpected Claude rewind response subtype: " ~ answer.subtype);
+					}
+				}
+				catch (Exception e)
+				{
+					finishRewind(new ClaudeRewindUnconfirmed("Invalid Claude rewind response: " ~ e.msg, e));
+				}
+				return true;
+			}
+		}
 		auto answer = jsonParse!Envelope(rawLine).response;
 		if (auto toolUseId = answer.request_id in answeredPermissionRequests_)
 		{
@@ -3086,9 +3171,22 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			outputHandler(ev);
 	}
 
+	// Dropping a malformed live record is recoverable for ordinary streaming.
+	// An armed rewind must surface the fault to stdout's settlement guard.
+	private void reportLiveParseFailure(string context, Exception error)
+	{
+		if (rewind_.promise !is null)
+			throw error;
+		tracef("%s: %s", context, error.msg);
+	}
+
 	package(cydo) void translateLiveLine(string rawLine)
 	{
 		import std.datetime : Clock;
+
+		scope(failure)
+			if (rewind_.promise !is null)
+				finishRewind(new ClaudeRewindUnconfirmed("Claude stdout failed while waiting for its rewind marker"));
 		lineReceiptTs_ = AbsTime(Clock.currStdTime);
 		@JSONPartial static struct LiveProbe
 		{
@@ -3098,8 +3196,10 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		LiveProbe probe;
 		try
 			probe = jsonParse!LiveProbe(rawLine);
-		catch (Exception)
+		catch (Exception e)
 		{
+			if (rewind_.promise !is null)
+				finishRewind(new ClaudeRewindUnconfirmed("Invalid Claude stdout during rewind: " ~ e.msg, e));
 			if (startupFailure_.length > 0)
 				return;
 			import cydo.protocol : makeUnrecognizedEvent;
@@ -3159,7 +3259,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				init = jsonParse!InitProbe(rawLine);
 			catch (Exception e)
 			{
-				tracef("Claude native session init parse error: %s", e.msg);
+				reportLiveParseFailure("Claude native session init parse error", e);
 				return;
 			}
 			validateNativeSessionId(init.session_id);
@@ -3203,8 +3303,10 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			StartupResultProbe result;
 			try
 				result = jsonParse!StartupResultProbe(rawLine);
-			catch (Exception)
+			catch (Exception e)
 			{
+				if (rewind_.promise !is null)
+					throw e;
 				// The full translator already reports malformed results.
 				emitEvent(TranslatedEvent(translated, rawLine));
 				return;
@@ -3338,10 +3440,6 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		Entries entries;
 		frame.entries.read(&entries);
 		auto rows = entries.rows;
-		// Stdout line framing guarantees single-line entries.
-		foreach (row; rows)
-			enforce(row.startsWith('{'), "Claude transcript mirror entry must be a JSON object");
-
 		auto fileName = baseName(filePath);
 		auto parent = dirName(filePath);
 		if (freshBeforeInit)
@@ -3357,12 +3455,15 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		{
 			enforce(baseName(parent) == "subagents" && baseName(dirName(parent)) == sessionId,
 				"Claude transcript mirror path belongs to another session: " ~ filePath);
+			foreach (row; rows)
+				enforce(row.startsWith('{'), "Claude transcript mirror entry must be a JSON object");
 			return;
 		}
 
-		foreach (entry; rows)
+		string validateRow(string raw)
 		{
-			auto row = jsonParse!RowProbe(entry);
+			enforce(raw.startsWith('{'), "Claude transcript mirror entry must be a JSON object");
+			auto row = jsonParse!RowProbe(raw);
 			auto uuid = ClaudeCodeAgent.transcriptUuid(row.uuid);
 			// Claude can mirror bookkeeping before init. A UUID-bearing row
 			// would be silently skipped by the attach baseline.
@@ -3378,16 +3479,71 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				default:
 					break;
 			}
+			return row.type;
 		}
-		if (freshBeforeInit)
+
+		import cydo.agent.drivers.claude_branches : ClaudeRewindRow;
+
+		// Once the barrier is settled, feed any remaining batch back through
+		// ordinary frame validation before delivering it.
+		void deliverMirrorRows(string[] batch)
 		{
-			// Claude already appended these rows. The init callback attaches
-			// the feed and reads them from disk.
-			preInitMirrorSessionId_ = sessionId;
-			return;
+			foreach (i, raw; batch)
+			{
+				ClaudeRewindRow marker;
+				try
+				{
+					auto type = validateRow(raw);
+					if (rewind_.promise !is null && type == "last-prompt")
+						marker = jsonParse!ClaudeRewindRow(raw);
+				}
+				catch (Exception e)
+				{
+					if (rewind_.promise !is null)
+					{
+						finishRewind(new ClaudeRewindUnconfirmed("Invalid Claude transcript mirror during rewind: " ~ e.msg, e));
+						deliverMirrorRows(batch);
+					}
+					throw e;
+				}
+				if (!marker.rewound)
+					continue;
+
+				if (!rewind_.answered || marker.cutUuid != rewind_.target)
+				{
+					finishRewind(new ClaudeRewindUnconfirmed("Unexpected Claude rewind marker for " ~ marker.cutUuid));
+					return deliverMirrorRows(batch);
+				}
+
+				try
+				{
+					enforce(transcriptRowsHandler_ !is null, "Claude main transcript mirror requires a row handler");
+					if (i > 0)
+						transcriptRowsHandler_(batch[0 .. i]);
+					rewind_.atMarker(raw);
+				}
+				catch (Exception e)
+				{
+					finishRewind(new ClaudeRewindUnconfirmed("Could not follow Claude rewind marker: " ~ e.msg, e));
+					return deliverMirrorRows(batch[i .. $]);
+				}
+				finishRewind();
+				if (i + 1 < batch.length)
+					deliverMirrorRows(batch[i + 1 .. $]);
+				return;
+			}
+
+			if (freshBeforeInit)
+			{
+				// The init callback will attach the feed and read these rows from disk.
+				preInitMirrorSessionId_ = sessionId;
+				return;
+			}
+			enforce(transcriptRowsHandler_ !is null, "Claude main transcript mirror requires a row handler");
+			transcriptRowsHandler_(batch);
 		}
-		enforce(transcriptRowsHandler_ !is null, "Claude main transcript mirror requires a row handler");
-		transcriptRowsHandler_(rows);
+
+		deliverMirrorRows(rows);
 	}
 
 	private void translateStreamEventLive(string rawLine, JSONFragment event, JSONFragment abandonedBlocks)
@@ -3410,7 +3566,10 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		try
 			inner = jsonParse!StreamEvent(event.json);
 		catch (Exception e)
-		{ tracef("translateStreamEventLive: inner probe error: %s", e.msg); return; }
+		{
+			reportLiveParseFailure("translateStreamEventLive: inner probe error", e);
+			return;
+		}
 
 		if (currentMessageId_.length == 0 && (inner.type == "content_block_start"
 			|| inner.type == "content_block_delta" || inner.type == "content_block_stop"))
@@ -3430,7 +3589,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				}
 				catch (Exception e)
 				{
-					tracef("translateStreamEventLive: block_start error: %s", e.msg);
+					reportLiveParseFailure("translateStreamEventLive: block_start error", e);
 					return;
 				}
 				if (idx < 0 || idx > activeItemIds_.length)
@@ -3473,7 +3632,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				}
 				catch (Exception e)
 				{
-					tracef("translateStreamEventLive: block_delta error: %s", e.msg);
+					reportLiveParseFailure("translateStreamEventLive: block_delta error", e);
 					return;
 				}
 				if (idx < 0 || idx >= activeItemIds_.length)
@@ -3512,7 +3671,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				}
 				catch (Exception e)
 				{
-					tracef("translateStreamEventLive: block_stop error: %s", e.msg);
+					reportLiveParseFailure("translateStreamEventLive: block_stop error", e);
 					return;
 				}
 				if (idx < 0 || idx >= activeItemIds_.length)
@@ -3667,7 +3826,10 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		try
 			raw = jsonParse!ClaudeAssistant(rawLine);
 		catch (Exception e)
-		{ tracef("translateAssistantLive: parse error: %s", e.msg); return; }
+		{
+			reportLiveParseFailure("translateAssistantLive: parse error", e);
+			return;
+		}
 
 		if (raw.local_command_source.length)
 		{
@@ -3860,7 +4022,10 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		try
 			raw = jsonParse!ClaudeUser(rawLine);
 		catch (Exception e)
-		{ tracef("normalizeUserLive: parse error: %s", e.msg); return; }
+		{
+			reportLiveParseFailure("normalizeUserLive: parse error", e);
+			return;
+		}
 
 		if (raw.retracted_message_uuids.length)
 		{
@@ -3935,7 +4100,11 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			}
 			ContentItem[] items;
 			try items = jsonParse!(ContentItem[])(contentJson);
-			catch (Exception e) { tracef("normalizeUserLive: content parse error: %s", e.msg); return; }
+			catch (Exception e)
+			{
+				reportLiveParseFailure("normalizeUserLive: content parse error", e);
+				return;
+			}
 
 			// Collect user content blocks (text + image); emit tool_results separately.
 			ContentBlock[] userBlocks;
@@ -4550,6 +4719,393 @@ unittest
 		~ `"error":"Unsupported control request subtype: rewind_conversation"`);
 	assert(!older.rewindSupported_.get);
 	assert(!ClaudeCodeSession.rewindSupportByVersion_["probe-unsupported"]);
+}
+
+version (unittest)
+struct ClaudeUndoTestSession
+{
+	ClaudeCodeSession session;
+
+	this(string id, string[] wrapperPrefix = null)
+	{
+		session = new ClaudeCodeSession("true", wrapperPrefix: wrapperPrefix);
+		scope(failure) close();
+		answer(`{}`);
+		session.translateLiveLine(`{"type":"system","subtype":"init","session_id":"`
+			~ id ~ `","claude_code_version":"app-native-undo-test"}`);
+		if (session.pendingControlRequests_.length)
+			answer(`{"rewound":false,"reason":"target_not_found"}`);
+		line(`{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"`
+			~ id ~ `"}`);
+		assert(session.canRewindConversation);
+	}
+
+	void answer(string response, bool drain = true)
+	{
+		import cydo.foundation.testing : drainNextTicks;
+
+		assert(session.pendingControlRequests_.length == 1);
+		auto id = session.pendingControlRequests_.keys[0];
+		line(`{"type":"control_response","response":{"subtype":"success","request_id":"`
+			~ id ~ `","response":` ~ response ~ "}}");
+		if (drain)
+			drainNextTicks();
+	}
+
+	void line(string raw)
+	{
+		session.translateLiveLine(raw);
+	}
+
+	void close()
+	{
+		killAndAwaitExit(session);
+	}
+}
+
+version (unittest)
+{
+	private enum rewindTestTarget = "dead";
+	private enum rewindTestAnswer = `{"rewound":true,"targetMessageUuid":"dead"}`;
+	private enum rewindTestMarker = `{"type":"last-prompt","leafUuid":"root","rewound":true,"cutUuid":"dead","lastPrompt":"<root>" }`;
+	private enum rewindTestPre = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn"}`;
+	private enum rewindTestPost = `{"type":"cost-state"}`;
+
+	private void mirrorRewindTestRows(ref ClaudeUndoTestSession driver, string[] rows)
+	{
+		import std.array : join;
+
+		driver.line(`{"type":"transcript_mirror","filePath":"/test/rewind.jsonl","entries":[`
+			~ rows.join(",") ~ "]}");
+	}
+}
+
+@("Claude splits a mirror frame at the byte-exact rewind marker")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto driver = ClaudeUndoTestSession("rewind");
+	scope(exit) driver.close();
+	string[][] calls;
+	driver.session.onTranscriptRows = (const(string)[] rows) { calls ~= rows.dup; };
+	driver.session.rewindConversation(rewindTestTarget, rewindTestTarget,
+		(string marker) { calls ~= ["atMarker", marker]; })
+		.then(() { calls ~= ["fulfilled"]; }, (Exception e) { assert(false, e.msg); }).ignoreResult();
+
+	driver.answer(rewindTestAnswer);
+	assert(calls.length == 0);
+	mirrorRewindTestRows(driver, [rewindTestPre, rewindTestMarker, rewindTestPost]);
+	assert(calls == [[rewindTestPre], ["atMarker", rewindTestMarker], [rewindTestPost]]);
+	drainNextTicks();
+	assert(calls == [[rewindTestPre], ["atMarker", rewindTestMarker], [rewindTestPost], ["fulfilled"]]);
+}
+
+@("Claude forwards separate pre-marker mirror frames while rewind stays pending")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto driver = ClaudeUndoTestSession("rewind");
+	scope(exit) driver.close();
+	string[][] batches;
+	driver.session.onTranscriptRows = (const(string)[] rows) { batches ~= rows.dup; };
+	size_t markers, fulfilled;
+	driver.session.rewindConversation(rewindTestTarget, rewindTestTarget, (string) { markers++; })
+		.then(() { fulfilled++; }, (Exception e) { assert(false, e.msg); }).ignoreResult();
+
+	driver.answer(rewindTestAnswer);
+	mirrorRewindTestRows(driver, [rewindTestPre]);
+	mirrorRewindTestRows(driver, [rewindTestPost]);
+	drainNextTicks();
+	assert(batches == [[rewindTestPre], [rewindTestPost]]);
+	assert(markers == 0 && fulfilled == 0);
+
+	mirrorRewindTestRows(driver, [rewindTestMarker]);
+	drainNextTicks();
+	assert(markers == 1 && fulfilled == 1);
+	assert(batches == [[rewindTestPre], [rewindTestPost]]);
+}
+
+@("Claude rejects a mismatched rewind answer and forwards the later marker")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto driver = ClaudeUndoTestSession("rewind");
+	scope(exit) driver.close();
+	string[][] batches;
+	driver.session.onTranscriptRows = (const(string)[] rows) { batches ~= rows.dup; };
+	Exception failure;
+	driver.session.rewindConversation(rewindTestTarget, rewindTestTarget,
+		(string) { assert(false, "Mismatched rewind reached the marker callback"); })
+		.then(() { assert(false, "Mismatched rewind fulfilled"); },
+			(Exception e) { failure = e; }).ignoreResult();
+
+	driver.answer(`{"rewound":true,"targetMessageUuid":"other"}`);
+	assert(cast(ClaudeRewindUnconfirmed) failure !is null);
+	mirrorRewindTestRows(driver, [rewindTestMarker]);
+	drainNextTicks();
+	assert(batches == [[rewindTestMarker]]);
+}
+
+@("Claude settles malformed correlated rewind answers before exit")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (fields; [`"subtype":42`, `"subtype":"error","error":42`,
+		`"subtype":"error"`, `"subtype":"unexpected"`,
+		`"subtype":"success","response":{}`,
+		`"subtype":"success","response":{"rewound":true}`,
+		`"subtype":"success","response":{"rewound":"true"}`])
+	{
+		auto driver = ClaudeUndoTestSession("rewind");
+		scope(exit) driver.close();
+		Exception failure;
+		driver.session.rewindConversation(rewindTestTarget, rewindTestTarget,
+			(string) { assert(false, "Malformed rewind answer reached the marker callback"); })
+			.then(() { assert(false, "Malformed rewind answer fulfilled"); },
+				(Exception e) { failure = e; }).ignoreResult();
+
+		driver.line(`{"type":"control_response","response":{"request_id":"`
+			~ driver.session.rewind_.requestId ~ `",` ~ fields ~ "}}");
+		drainNextTicks();
+		assert(cast(ClaudeRewindUnconfirmed) failure !is null);
+		assert(driver.session.alive && driver.session.rewind_.promise is null);
+	}
+}
+
+@("Claude forwards every row when a rewind marker is early or names another cut")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (answered; [false, true])
+	{
+		auto driver = ClaudeUndoTestSession("rewind");
+		scope(exit) driver.close();
+		string[] forwarded;
+		driver.session.onTranscriptRows = (const(string)[] rows) { forwarded ~= rows; };
+		Exception failure;
+		driver.session.rewindConversation(rewindTestTarget, rewindTestTarget,
+			(string) { assert(false, "Unexpected rewind marker reached the marker callback"); })
+			.then(() { assert(false, "Unexpected rewind marker fulfilled"); },
+				(Exception e) { failure = e; }).ignoreResult();
+
+		enum wrongMarker = `{"type":"last-prompt","leafUuid":"root","rewound":true,"cutUuid":"other"}`;
+		if (answered)
+			driver.answer(rewindTestAnswer);
+		auto rows = [rewindTestPre, answered ? wrongMarker : rewindTestMarker, rewindTestPost];
+		mirrorRewindTestRows(driver, rows);
+		drainNextTicks();
+		assert(cast(ClaudeRewindUnconfirmed) failure !is null);
+		assert(forwarded == rows);
+	}
+}
+
+@("Claude forwards the marker and later rows when applying the rewind fails")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto driver = ClaudeUndoTestSession("rewind");
+	scope(exit) driver.close();
+	string[][] calls;
+	driver.session.onTranscriptRows = (const(string)[] rows) { calls ~= rows.dup; };
+	auto cause = new Exception("Could not read rewind prefix");
+	Exception failure;
+	driver.session.rewindConversation(rewindTestTarget, rewindTestTarget, (string marker) {
+		calls ~= [marker];
+		throw cause;
+	}).then(() { assert(false, "Failed rewind callback fulfilled"); },
+		(Exception e) { failure = e; }).ignoreResult();
+
+	driver.answer(rewindTestAnswer);
+	mirrorRewindTestRows(driver, [rewindTestPre, rewindTestMarker, rewindTestPost]);
+	drainNextTicks();
+	assert(cast(ClaudeRewindUnconfirmed) failure !is null && failure.next is cause);
+	assert(calls == [[rewindTestPre], [rewindTestMarker], [rewindTestMarker, rewindTestPost]]);
+}
+
+@("Claude validates a failed rewind's remaining rows as an ordinary mirror frame")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import std.exception : collectException;
+
+	foreach (answered; [false, true])
+	{
+		auto driver = ClaudeUndoTestSession("rewind");
+		scope(exit) driver.close();
+		string[][] batches;
+		driver.session.onTranscriptRows = (const(string)[] rows) { batches ~= rows.dup; };
+		auto cause = new Exception("Could not apply rewind");
+		Exception rejection;
+		driver.session.rewindConversation(rewindTestTarget, rewindTestTarget, (string) { throw cause; })
+			.then(() { assert(false, "Invalid rewind fulfilled"); },
+				(Exception e) { rejection = e; }).ignoreResult();
+
+		if (answered)
+			driver.answer(rewindTestAnswer);
+		auto rows = [rewindTestPre, rewindTestMarker, `{"type":"user"}`, rewindTestPost];
+		auto error = collectException(mirrorRewindTestRows(driver, rows));
+		drainNextTicks();
+
+		assert(error !is null && error.msg == "Claude transcript mirror user row has no UUID");
+		assert(cast(ClaudeRewindUnconfirmed) rejection !is null);
+		assert(rejection.next is (answered ? cause : null));
+		assert(batches == (answered ? [[rewindTestPre]] : null));
+	}
+}
+
+@("Claude forwards the marker and suffix when handling pre-marker rows fails")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto driver = ClaudeUndoTestSession("rewind");
+	scope(exit) driver.close();
+	auto cause = new Exception("Could not handle pre-marker rows");
+	string[][] batches;
+	driver.session.onTranscriptRows = (const(string)[] rows) {
+		batches ~= rows.dup;
+		if (rows == [rewindTestPre])
+			throw cause;
+	};
+	Exception failure;
+	driver.session.rewindConversation(rewindTestTarget, rewindTestTarget,
+		(string) { assert(false, "Failed pre-marker delivery reached the marker callback"); })
+		.then(() { assert(false, "Failed pre-marker delivery fulfilled"); },
+			(Exception e) { failure = e; }).ignoreResult();
+
+	driver.answer(rewindTestAnswer);
+	mirrorRewindTestRows(driver, [rewindTestPre, rewindTestMarker, rewindTestPost]);
+	drainNextTicks();
+	assert(cast(ClaudeRewindUnconfirmed) failure !is null && failure.next is cause);
+	assert(batches == [[rewindTestPre], [rewindTestMarker, rewindTestPost]]);
+}
+
+@("Claude keeps a completed rewind confirmed when validating or delivering its suffix fails")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import std.exception : collectException;
+
+	foreach (validSuffix; [false, true])
+	{
+		auto driver = ClaudeUndoTestSession("rewind");
+		scope(exit) driver.close();
+		bool switched, fulfilled, delivered;
+		driver.session.onTranscriptRows = (const(string)[] rows) {
+			assert(switched && rows == [rewindTestPost]);
+			assert(driver.session.rewind_.promise is null);
+			delivered = true;
+			throw new Exception("Post-marker delivery failed");
+		};
+		driver.session.rewindConversation(rewindTestTarget, rewindTestTarget,
+			(string marker) { assert(marker == rewindTestMarker); switched = true; })
+			.then(() { fulfilled = true; }, (Exception e) { assert(false, e.msg); }).ignoreResult();
+
+		driver.answer(rewindTestAnswer);
+		auto suffix = validSuffix ? rewindTestPost : `{"type":"user"}`;
+		auto failure = collectException(mirrorRewindTestRows(driver, [rewindTestMarker, suffix]));
+		drainNextTicks();
+		assert(failure !is null && failure.msg == (validSuffix
+			? "Post-marker delivery failed" : "Claude transcript mirror user row has no UUID"));
+		assert(switched && fulfilled && delivered == validSuffix);
+	}
+}
+
+@("Claude settles rewinds when stdout disconnects before the process exits")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (answered; [false, true])
+	{
+		auto driver = ClaudeUndoTestSession("rewind", ["sh", "-c", "exec sleep 60", "hold-open"]);
+		scope(exit) driver.close();
+		Exception failure;
+		driver.session.rewindConversation(rewindTestTarget, rewindTestTarget,
+			(string) { assert(false, "Unexpected rewind marker"); })
+			.then(() { assert(false, "Rewind fulfilled without a marker"); },
+				(Exception e) { failure = e; }).ignoreResult();
+		if (answered)
+			driver.answer(rewindTestAnswer);
+
+		driver.session.process.disconnectReadPipes("Test stdout transport loss");
+		drainNextTicks();
+		assert(!driver.session.process.exited && driver.session.process.canKill);
+		assert(driver.session.rewind_.promise is null && failure !is null);
+		assert((cast(ClaudeRewindUnconfirmed) failure !is null) == answered);
+
+		Exception retryFailure;
+		driver.session.rewindConversation(rewindTestTarget, rewindTestTarget,
+			(string) { assert(false, "Unexpected rewind marker"); })
+			.then(() { assert(false, "Rewind accepted after stdout disconnected"); },
+				(Exception e) { retryFailure = e; }).ignoreResult();
+		drainNextTicks();
+		assert(retryFailure !is null && driver.session.rewind_.promise is null);
+	}
+}
+
+@("Claude distinguishes exit before the rewind answer from exit before the marker")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (answered; [false, true])
+	{
+		auto driver = ClaudeUndoTestSession("rewind");
+		Exception failure;
+		driver.session.rewindConversation(rewindTestTarget, rewindTestTarget,
+			(string) { assert(false, "Exit reached the marker callback"); })
+			.then(() { assert(false, "Rewind without a marker fulfilled"); },
+				(Exception e) { failure = e; }).ignoreResult();
+
+		if (answered)
+			driver.answer(rewindTestAnswer);
+		driver.close();
+		drainNextTicks();
+		assert(failure !is null);
+		if (answered)
+			assert(cast(ClaudeRewindUnconfirmed) failure !is null);
+		else
+			assert(typeid(failure) == typeid(Exception) && failure.msg == "Claude exited before answering");
+	}
+}
+
+@("Claude waits for the rewind marker across mirror and non-mirror frames until exit")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto driver = ClaudeUndoTestSession("rewind");
+	bool closed;
+	scope(exit) if (!closed) driver.close();
+	string[][] batches;
+	driver.session.onTranscriptRows = (const(string)[] rows) { batches ~= rows.dup; };
+	Exception failure;
+	driver.session.rewindConversation(rewindTestTarget, rewindTestTarget,
+		(string) { assert(false, "Unmirrored marker reached the callback"); })
+		.then(() { assert(false, "Rewind without a marker fulfilled"); },
+			(Exception e) { failure = e; }).ignoreResult();
+
+	driver.answer(rewindTestAnswer);
+	driver.line(`{"type":"keep_alive"}`);
+	drainNextTicks();
+	assert(failure is null);
+	mirrorRewindTestRows(driver, [rewindTestPre]);
+	driver.line(`{"type":"keep_alive"}`);
+	drainNextTicks();
+	assert(batches == [[rewindTestPre]]);
+	assert(failure is null);
+
+	driver.close();
+	closed = true;
+	drainNextTicks();
+	assert(cast(ClaudeRewindUnconfirmed) failure !is null);
 }
 
 /// Stop a test session's process and run the event loop until ae has

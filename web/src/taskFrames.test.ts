@@ -184,6 +184,41 @@ it("updates undo counts while retaining the selected target and file options", (
   });
 });
 
+it("keeps a confirmed undo pending across a task reload", () => {
+  const undoPending = {
+    kind: "applying",
+    anchor: "line:12",
+    requestId: "apply-request",
+    retainsPrompt: true,
+  } as const;
+
+  const reloaded = applyTaskControl(
+    { ...makeTaskState(tid), undoPending },
+    { type: "task_reload", tid, reason: "undo" },
+  );
+
+  expect(reloaded.undoPending).toEqual(undoPending);
+});
+
+it.each([undefined, "preview-request"])(
+  "keeps a confirmed undo pending after a result with correlation ID %s",
+  (correlation_id) => {
+    const undoPending = {
+      kind: "applying",
+      anchor: "line:12",
+      requestId: "apply-request",
+      retainsPrompt: true,
+    } as const;
+
+    const task = applyTaskControl(
+      { ...makeTaskState(tid), undoPending },
+      { type: "undo_result", tid, output: "Reverted one turn", correlation_id },
+    );
+
+    expect(task.undoPending).toEqual(undoPending);
+  },
+);
+
 it.each<{
   frame: Extract<
     ControlMessage,

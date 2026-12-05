@@ -21,7 +21,7 @@ import ae.utils.promise : Promise, resolve;
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 import cydo.agent.contract : Agent, FileRevertPreview,
 	SessionConfig;
-import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession;
+import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, ClaudeRewindUnconfirmed;
 import cydo.agent.drivers.codex : CodexAgent, CodexSession, ThreadForkOutcome;
 import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.storage.persistence : Durability, Persistence, createForkTask, logDraftWrite;
@@ -66,11 +66,17 @@ private struct MutationReplySocket
 
 	static MutationReplySocket forUndo(MutationReply reply, WsMessage request)
 	{
-		return MutationReplySocket(reply, request.dry_run ? "undo_preview" : null,
-			request.dry_run ? request.correlation_id : null);
+		return MutationReplySocket(reply,
+			request.dry_run ? "undo_preview" : request.correlation_id is null ? null : "undo",
+			request.correlation_id);
 	}
 
 	void send(Data data) { reply(data); }
+
+	void sendUndoResult(int tid, string output)
+	{
+		send(Data(toJson(UndoResultMessage("undo_result", tid, output, correlationId)).representation));
+	}
 
 	void sendError(int tid, string message)
 	{
@@ -109,7 +115,7 @@ struct TaskMutationServiceHost
 		TaskNotificationChange notification) transitionTaskFrom;
 
 	void delegate(int tid) ensureHistoryLoaded;
-	void delegate(int tid, void delegate() ready) whenHistoryLoaded;
+	void delegate(int tid, void delegate() ready, void delegate(string) fail) whenHistoryLoaded;
 	ubyte delegate(int tid) servedHistoryMode;
 	TaskHistoryResolution delegate(int tid) resolveTaskHistory;
 	void delegate(int tid, const ref TaskHistoryResolution resolution)
@@ -121,10 +127,11 @@ struct TaskMutationServiceHost
 	NativeSessionState delegate(int tid) nativeSessionState;
 	void delegate(int tid) historyOperationsChanged;
 	HistorySnapshot delegate(int tid, HistoryAccess access) readHistorySnapshot;
+	HistorySnapshot delegate(int tid, HistoryAccess access, string bytes) validateHistorySnapshot;
+	void delegate(int tid, string prefix) attachClaudeRewindPrefix;
 	HistoryForkDestination delegate(int sourceTid) prepareHistoryForkDestination;
 	void delegate(int tid) invalidateJsonlLineage;
 	void delegate(int tid, Watermark wm) resetSubmissionLineage;
-	void delegate(int tid) startJsonlWatch;
 	void delegate(int tid) stopJsonlWatch;
 
 	void delegate(int tid) generateSuggestions;
@@ -332,11 +339,6 @@ public:
 			.sendError(request.tid, message);
 	}
 
-	void handleUndoTaskMsg(WebSocketAdapter ws, WsMessage json)
-	{
-		handleUndoTaskMsg((Data data) => ws.send(data), json);
-	}
-
 	void handleUndoTaskMsg(MutationReply reply, WsMessage json)
 	{
 		auto ws = MutationReplySocket.forUndo(reply, json);
@@ -344,8 +346,7 @@ public:
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
 		{
-			if (json.dry_run)
-				ws.sendError(tid, "Task not found");
+			ws.sendError(tid, "Task not found");
 			return;
 		}
 		if (td.agentSessionId.length == 0)
@@ -360,17 +361,17 @@ public:
 			return;
 		}
 
-		HistoryAccess access;
-		if (!requireHistoryAccess(ws, tid, "UUID not found in task history", access))
-			return;
-		auto ta = access.agent;
-		if (access.isDriverServed)
-		{
-			undoCodexTask(ws, tid, json, access);
-			return;
-		}
 		try
 		{
+			HistoryAccess access;
+			if (!requireHistoryAccess(ws, tid, "UUID not found in task history", access))
+				return;
+			auto ta = access.agent;
+			if (access.isDriverServed)
+			{
+				undoCodexTask(ws, tid, json, access);
+				return;
+			}
 			HistorySnapshotBoundary entry;
 			auto snapshot = host_.readHistorySnapshot(tid, access);
 			if (!snapshot.find(json.anchor, entry))
@@ -471,7 +472,7 @@ public:
 					break;
 			}
 		}
-		catch (ClaudeHistoryError error)
+		catch (Exception error)
 		{
 			ws.sendError(tid, "Undo failed: " ~ error.msg);
 		}
@@ -708,28 +709,6 @@ private:
 	{
 		import std.datetime : Clock;
 
-		auto td = host_.getTask(tid);
-		if (td is null)
-		{
-			if (operation !is null)
-				operation.closeStdin();
-			return;
-		}
-		assert(forkOwner !is null,
-			"Codex-native fork requires its exact live source owner");
-		enforce(childSpec.titleSuffix.length > 0 && childSpec.emptyTitle.length > 0
-			&& childSpec.relationType.length > 0 && childSpec.failurePrefix.length > 0,
-			"Codex-native child requires complete durable child metadata");
-		enforce(onMaterialized !is null,
-			"Codex-native child requires a completion continuation");
-
-		auto sourceWorkspace = td.workspace.idup;
-		auto sourceProjectPath = td.projectPath.idup;
-		auto sourceTitle = td.title.idup;
-		auto sourceDescription = td.description.idup;
-		auto sourceTaskType = td.taskType.idup;
-		auto sourceAgentName = td.agentName.idup;
-		auto sourceWorktreeTid = td.worktreeTid;
 		int childTid = -1;
 		ProcessLaunch childLaunch;
 		bool ownsChildLaunch;
@@ -760,12 +739,36 @@ private:
 			if (settled)
 				return;
 			settled = true;
+			scope(exit) ws.sendError(tid, childSpec.failurePrefix ~ ": " ~ message);
 			cleanupFailure();
 			if (onFailure)
 				onFailure();
-			ws.send(Data(toJson(ErrorMessage("error", childSpec.failurePrefix ~ ": " ~ message,
-				tid)).representation));
 		}
+
+		auto td = host_.getTask(tid);
+		if (td is null)
+		{
+			if (onFailure)
+				fail("Task not found");
+			else if (operation !is null)
+				operation.closeStdin();
+			return;
+		}
+		assert(forkOwner !is null,
+			"Codex-native fork requires its exact live source owner");
+		enforce(childSpec.titleSuffix.length > 0 && childSpec.emptyTitle.length > 0
+			&& childSpec.relationType.length > 0 && childSpec.failurePrefix.length > 0,
+			"Codex-native child requires complete durable child metadata");
+		enforce(onMaterialized !is null,
+			"Codex-native child requires a completion continuation");
+
+		auto sourceWorkspace = td.workspace.idup;
+		auto sourceProjectPath = td.projectPath.idup;
+		auto sourceTitle = td.title.idup;
+		auto sourceDescription = td.description.idup;
+		auto sourceTaskType = td.taskType.idup;
+		auto sourceAgentName = td.agentName.idup;
+		auto sourceWorktreeTid = td.worktreeTid;
 
 		try
 		{
@@ -874,10 +877,21 @@ private:
 			materializeCodexNativeChild(ws, tid, source, null, HistoryBoundaryKind.agent_turn,
 				codex, forkOwner, operation, childSpec,
 				(int childTid, string workspace, string projectPath) {
-					host_.broadcastTaskCreated(TaskCreatedMessage("task_created", childTid,
-						workspace, projectPath, tid, "undo-backup"));
-					host_.broadcastTaskUpdate(childTid);
-					continueUndo();
+					try
+					{
+						host_.broadcastTaskCreated(TaskCreatedMessage("task_created", childTid,
+							workspace, projectPath, tid, "undo-backup"));
+						host_.broadcastTaskUpdate(childTid);
+					}
+					catch (Exception e)
+					{
+						scope(exit) ws.sendError(tid, childSpec.failurePrefix ~ ": " ~ e.msg);
+						onFailure();
+						return;
+					}
+					try continueUndo();
+					catch (Exception e)
+						ws.sendError(tid, "Undo failed: " ~ e.msg);
 				}, onFailure);
 		}
 		if (owner !is null)
@@ -900,10 +914,9 @@ private:
 	{
 		void fail(string message)
 		{
+			scope(exit) ws.sendError(tid, failurePrefix ~ ": " ~ message);
 			if (onFailure)
 				onFailure();
-			ws.send(Data(toJson(ErrorMessage("error",
-				failurePrefix ~ ": " ~ message, tid)).representation));
 		}
 		CodexForkSourceOperation operation;
 		try
@@ -918,9 +931,9 @@ private:
 		}
 		operation.routeReady.then((CodexSession owner) {
 			run(owner, operation);
-		}, (Exception e) {
+		}).except((Exception e) {
+			scope(exit) fail(e.msg);
 			operation.closeStdin();
-			fail(e.msg);
 		}).ignoreResult();
 	}
 
@@ -1051,7 +1064,7 @@ private:
 					ws.send(Data(toJson(ErrorMessage("error", "Fork failed: " ~ e.msg, tid)).representation));
 				}).ignoreResult();
 			}
-		});
+		}, null);
 	}
 
 	/// Undo a Codex thread back to before the user message the client names:
@@ -1065,11 +1078,7 @@ private:
 		host_.whenHistoryLoaded(tid, () {
 			auto td = host_.getTask(tid);
 			if (td is null)
-			{
-				if (json.dry_run)
-					return fail("Task not found");
-				return;
-			}
+				return fail("Task not found");
 			HistoryBoundary boundary;
 			bool opensConversation;
 			int userBoundariesFrom;
@@ -1091,7 +1100,7 @@ private:
 			}
 			if (!json.revert_conversation)
 			{
-				ws.send(Data(toJson(UndoResultMessage("undo_result", tid, "")).representation));
+				ws.sendUndoResult(tid, "");
 				return;
 			}
 			if (td.nativeUndoState != NativeUndoState.idle)
@@ -1141,13 +1150,13 @@ private:
 				}
 				if (tookStop)
 					stopForCodexUndo(tid, &backUp, (Exception e) {
+						scope(exit) fail(e.msg);
 						backupFailed();
-						fail(e.msg);
 					});
 				else
 					backUp();
 			}
-		});
+		}, (string reason) => fail("Undo failed: " ~ reason));
 	}
 
 	enum CodexRevertKind { live, stopped, busy }
@@ -1194,44 +1203,48 @@ private:
 			assert(!settled_, "Codex revert settled twice");
 			settled_ = true;
 
-			if (operation_ !is null)
-				operation_.closeStdin();
-			if (kind_ == CodexRevertKind.live && failure !is null
-				&& host_.sessionForTask(tid) is live_ && live_.alive)
+			try
 			{
-				host_.requestTaskDead(tid, null, EndMode.cancelTurn).ignoreResult();
+				if (operation_ !is null)
+					operation_.closeStdin();
+				if (kind_ == CodexRevertKind.live && failure !is null
+					&& host_.sessionForTask(tid) is live_ && live_.alive)
+				{
+					host_.requestTaskDead(tid, null, EndMode.cancelTurn).ignoreResult();
+				}
+
+				auto task = host_.getTask(tid);
+				enforce(task !is null, "Task not found");
+				final switch (kind_)
+				{
+				case CodexRevertKind.live:
+					break;
+				case CodexRevertKind.stopped:
+					break;
+				case CodexRevertKind.busy:
+					finishCodexUndoStop(tid, failure !is null);
+					break;
+				}
+
+				if (failure is null)
+					task.completeVerifiedNativeUndoCleanup();
+				else
+					task.clearNativeUndoRefusalBeforeDispatch();
+
+				task.history.reset(Watermark.driverServed());
+				host_.historyOperationsChanged(tid);
+				host_.unsubscribeTaskHistorySubscribers(tid);
+				host_.emitTaskReload(tid, TaskReloadReason.undo, failure is null ? anchor_ : null);
+				if (kind_ == CodexRevertKind.busy && failure is null)
+					resumeAfterUndo(tid);
+				host_.broadcastTaskUpdate(tid);
 			}
-
-			auto task = host_.getTask(tid);
-			assert(task !is null, "Reverted Codex task must exist");
-			final switch (kind_)
-			{
-			case CodexRevertKind.live:
-				break;
-			case CodexRevertKind.stopped:
-				break;
-			case CodexRevertKind.busy:
-				finishCodexUndoStop(tid, failure !is null);
-				break;
-			}
-
+			catch (Exception e)
+				failure = e;
 			if (failure is null)
-				task.completeVerifiedNativeUndoCleanup();
+				ws_.sendUndoResult(tid, "");
 			else
-				task.clearNativeUndoRefusalBeforeDispatch();
-
-			task.history.reset(Watermark.driverServed());
-			host_.historyOperationsChanged(tid);
-			host_.unsubscribeTaskHistorySubscribers(tid);
-			host_.emitTaskReload(tid, TaskReloadReason.undo, failure is null ? anchor_ : null);
-			if (kind_ == CodexRevertKind.busy && failure is null)
-				resumeAfterUndo(tid);
-			host_.broadcastTaskUpdate(tid);
-			if (failure is null)
-				ws_.send(Data(toJson(UndoResultMessage("undo_result", tid, "")).representation));
-			else
-				ws_.send(Data(toJson(ErrorMessage("error", "Undo failed: " ~ failure.msg,
-					tid)).representation));
+				ws_.sendError(tid, "Undo failed: " ~ failure.msg);
 		}
 	}
 
@@ -1252,6 +1265,8 @@ private:
 	private void finishCodexUndoStop(int tid, bool failed)
 	{
 		auto task = host_.getTask(tid);
+		if (task is null)
+			return;
 		task.undoStopInProgress = false;
 		auto applyStopStatus = task.applyCodexUndoStopStatus;
 		task.applyCodexUndoStopStatus = null;
@@ -1267,7 +1282,8 @@ private:
 		if (auto live = host_.sessionForTask(tid))
 			live.invalidatePendingSubmittedMessages();
 		host_.unsubscribeTaskHistorySubscribers(tid);
-		host_.requestTaskDead(tid, granted, EndMode.cancelTurn).except(failed).ignoreResult();
+		try host_.requestTaskDead(tid, granted, EndMode.cancelTurn).except(failed).ignoreResult();
+		catch (Exception e) failed(e);
 	}
 
 	void stopAndRevertBusyCodexThread(CodexRevert revert, HistoryAccess access, string turnId)
@@ -1369,13 +1385,19 @@ private:
 	{
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
-			return;
+			return ws.sendError(tid, "Task not found");
 		auto transaction = new FallbackUndoTransaction((bool succeeded) {
 			finalizeFallbackUndo(tid, access, succeeded && json.revert_conversation ? json.anchor : null);
 		});
 		void delegate(string) failUndo = (string message) {
-			if (transaction.finalize(false))
-				ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
+			try
+			{
+				if (!transaction.finalize(false))
+					return;
+			}
+			catch (Exception e)
+				message ~= "; undo cleanup failed: " ~ e.msg;
+			ws.sendError(tid, message);
 		};
 
 
@@ -1413,7 +1435,14 @@ private:
 					return;
 				}
 				performUndoExecution(ws, tid, json, validatedBoundary, mechanism, access,
-					liveLaunch, snapshot, entry.firstLine, failUndo, () { transaction.finalize(); });
+					liveLaunch, snapshot, entry.firstLine, failUndo, () {
+						try transaction.finalize();
+						catch (Exception e)
+						{
+							ws.sendError(tid, "Undo failed: " ~ e.msg);
+							throw e;
+						}
+					});
 			}
 			catch (Exception e)
 			{
@@ -1438,20 +1467,17 @@ private:
 	}
 
 	/// Undo through the live Claude process (`rewind_files`,
-	/// `rewind_conversation`) instead of stopping and resuming it. The CLI
-	/// records the rewind in its session file without removing the undone
-	/// turns; history readers leave them out (Agent.inactiveHistoryLines).
+	/// `rewind_conversation`) instead of stopping and resuming it. Switch
+	/// lineage at the mirrored rewind marker, using the on-disk transcript
+	/// prefix through that marker.
 	void executeClaudeNativeUndo(MutationReplySocket ws, int tid, WsMessage json,
 		HistoryBoundary boundary, HistoryAccess access, const HistorySnapshot snapshot, ClaudeCodeSession session)
 	{
-		import core.time : msecs;
-		import std.algorithm : canFind;
-		import ae.sys.timing : setTimeout;
-		import ae.utils.promise : resolve;
+		import std.algorithm : canFind, splitter, startsWith;
 
 		void fail(string message)
 		{
-			ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
+			ws.sendError(tid, message);
 		}
 
 		auto lastUserId = json.revert_conversation ? snapshot.lastUserAnchor : null;
@@ -1468,11 +1494,12 @@ private:
 			: resolve(string.init);
 		files.then((string rewindOutput) {
 			auto td = host_.getTask(tid);
+			if (td is null)
+				return fail("Task not found");
 			if (!json.revert_conversation)
 			{
 				td.completeVerifiedNativeUndoCleanup();
-				ws.send(Data(toJson(UndoResultMessage("undo_result", tid,
-					rewindOutput)).representation));
+				ws.sendUndoResult(tid, rewindOutput);
 				return;
 			}
 			if (host_.writableSession(tid) !is session)
@@ -1481,75 +1508,56 @@ private:
 				fail("Session ended before the conversation rewind was sent");
 				return;
 			}
-			session.rewindConversation(boundary.anchor, lastUserId)
-				.then((string rewoundTo) {
-				auto current = host_.getTask(tid);
-				if (rewoundTo != boundary.anchor)
+			session.rewindConversation(boundary.anchor, lastUserId, (string markerRow) {
+				auto content = readCompleteJsonl(access.path);
+				enforce(content.startsWith(snapshot.content),
+					"Claude rewrote the pre-undo transcript");
+				size_t end = snapshot.content.length;
+				bool found;
+				foreach (line; content[end .. $].splitter('\n'))
 				{
-					current.markNativeUndoUnverified();
-					fail("Claude rewound to " ~ rewoundTo ~ " instead of " ~ boundary.anchor
-						~ "; sends are blocked only in this running CyDo process");
+					end += line.length + 1;
+					if (line == markerRow)
+					{
+						found = true;
+						break;
+					}
+				}
+				enforce(found, "Claude rewind marker is missing from its transcript");
+				auto prefix = content[0 .. end];
+				auto confirmed = host_.validateHistorySnapshot(tid, access, prefix);
+				HistorySnapshotBoundary active;
+				enforce(!confirmed.find(boundary.anchor, active),
+					"Claude rewind marker left the undo anchor active");
+
+				createUndoBackup(tid, access, snapshot.content, snapshot.completeRowCount);
+				trimPendingSteeringTexts(tid, confirmed);
+				host_.resetSubmissionLineage(tid, Watermark.atBytes(prefix.length));
+				host_.emitTaskReload(tid, TaskReloadReason.undo, boundary.anchor);
+				host_.attachClaudeRewindPrefix(tid, prefix);
+				host_.broadcastTaskUpdate(tid);
+			}).then(() {
+				auto task = host_.getTask(tid);
+				if (task is null)
+					return fail("Task not found");
+				task.completeVerifiedNativeUndoCleanup();
+				ws.sendUndoResult(tid, rewindOutput);
+			}, (Exception e) {
+				auto task = host_.getTask(tid);
+				if (task is null)
+					return fail(e.msg);
+				if (cast(ClaudeRewindUnconfirmed) e)
+				{
+					task.markNativeUndoUnverified();
+					fail(e.msg ~ "; sends are blocked only in this running CyDo process");
 					return;
 				}
-				void unconfirmed(string reason)
-				{
-					current.markNativeUndoUnverified();
-					fail("Claude rewound its conversation, but CyDo could not confirm it in the session file; sends are blocked only in this running CyDo process. "
-						~ reason);
-				}
-				void apply(const ref HistorySnapshot confirmed)
-				{
-					createUndoBackup(tid, access, snapshot.content, snapshot.completeRowCount);
-					trimPendingSteeringTexts(tid, confirmed);
-					host_.invalidateJsonlLineage(tid);
-					host_.resetSubmissionLineage(tid, Watermark.atBytes(confirmed.content.length));
-					host_.unsubscribeTaskHistorySubscribers(tid);
-					host_.emitTaskReload(tid, TaskReloadReason.undo, boundary.anchor);
-					host_.startJsonlWatch(tid);
-					host_.broadcastTaskUpdate(tid);
-					current.completeVerifiedNativeUndoCleanup();
-					ws.send(Data(toJson(UndoResultMessage("undo_result", tid,
-						rewindOutput)).representation));
-				}
-				// The CLI answers before its session writer flushes the
-				// rewind marker (it batches appends on a 100 ms timer), so
-				// wait for the file to record the rewind. The undone turns
-				// stay there as a rewound branch.
-				void awaitRecordedRewind(uint attemptsRemaining)
-				{
-					bool recorded;
-					HistorySnapshot confirmed;
-					try
-					{
-						confirmed = host_.readHistorySnapshot(tid, access);
-						HistorySnapshotBoundary active;
-						recorded = !confirmed.find(boundary.anchor, active);
-					}
-					catch (Exception e)
-						return unconfirmed(e.msg);
-					if (!recorded && attemptsRemaining == 0)
-						return unconfirmed("the session file does not record the rewind");
-					if (!recorded)
-					{
-						setTimeout({ awaitRecordedRewind(attemptsRemaining - 1); }, 10.msecs);
-						return;
-					}
-					try
-						apply(confirmed);
-					catch (Exception e)
-					{
-						current.markNativeUndoUnverified();
-						fail("Claude rewound its conversation, but CyDo failed to follow it; sends are blocked only in this running CyDo process. "
-							~ e.msg);
-					}
-				}
-				awaitRecordedRewind(500);
-			}, (Exception e) {
-				host_.getTask(tid).clearNativeUndoRefusalBeforeDispatch();
+				task.clearNativeUndoRefusalBeforeDispatch();
 				fail(e.msg);
 			}).ignoreResult();
 		}, (Exception e) {
-			host_.getTask(tid).clearNativeUndoRefusalBeforeDispatch();
+			if (auto task = host_.getTask(tid))
+				task.clearNativeUndoRefusalBeforeDispatch();
 			fail(e.msg);
 		}).ignoreResult();
 	}
@@ -1623,7 +1631,13 @@ private:
 
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
+		{
+			if (onFailure !is null)
+				onFailure("Task not found");
+			else
+				ws.sendError(tid, "Task not found");
 			return;
+		}
 
 		auto ta = access.agent;
 		assert(mechanism == HistoryOperationMechanism.jsonl,
@@ -1653,7 +1667,7 @@ private:
 				if (onFailure !is null)
 					onFailure("File revert failed: " ~ rewindResult.output);
 				else
-					ws.send(Data(toJson(ErrorMessage("error", "File revert failed: " ~ rewindResult.output, tid)).representation));
+					ws.sendError(tid, "File revert failed: " ~ rewindResult.output);
 				return;
 			}
 		}
@@ -1671,7 +1685,7 @@ private:
 	{
 		auto td = host_.getTask(tid);
 		if (tid < 0 || td is null)
-			return;
+			return ws.sendError(tid, "Task not found");
 		auto ta = access.agent;
 
 		if (json.revert_conversation)
@@ -1681,7 +1695,10 @@ private:
 		}
 
 		if (onSuccess !is null)
+		{
 			onSuccess();
+			ws.sendUndoResult(tid, rewindOutput);
+		}
 		else if (json.revert_conversation)
 		{
 			host_.invalidateJsonlLineage(tid);
@@ -1689,7 +1706,6 @@ private:
 			host_.unsubscribeTaskHistorySubscribers(tid);
 		}
 
-		ws.send(Data(toJson(UndoResultMessage("undo_result", tid, rewindOutput)).representation));
 		if (onFailure is null)
 			host_.emitTaskReload(tid, TaskReloadReason.undo, json.revert_conversation ? json.anchor : null);
 
@@ -1697,6 +1713,8 @@ private:
 			resumeAfterUndo(tid);
 
 		host_.broadcastTaskUpdate(tid);
+		if (onSuccess is null)
+			ws.sendUndoResult(tid, rewindOutput);
 	}
 }
 
@@ -1964,7 +1982,6 @@ unittest
 		unavailableReports++;
 	};
 	host.invalidateJsonlLineage = (int) { sideEffects++; assert(false); };
-	host.startJsonlWatch = (int) { sideEffects++; assert(false); };
 	host.unsubscribeTaskHistorySubscribers = (int) { sideEffects++; assert(false); };
 	host.emitTaskReload = (int, TaskReloadReason, string) { sideEffects++; assert(false); };
 	host.broadcastTaskUpdate = (int) { sideEffects++; assert(false); };
@@ -2049,7 +2066,7 @@ unittest
 	{
 		service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
 			anchor: "assistant", dry_run: dryRun, revert_conversation: true,
-			revert_files: true, correlation_id: "refused-preview"));
+			revert_files: true, correlation_id: dryRun ? "refused-preview" : "refused-confirmation"));
 	}
 	assert(replies.length == 2);
 	foreach (i, refusal; replies)
@@ -2057,8 +2074,8 @@ unittest
 		auto error = jsonParse!ErrorMessage(refusal);
 		assert(error.type == "error" && error.tid == tid);
 		assert(error.message == "File revert is unavailable for this history boundary");
-		assert(error.operation == (i == 0 ? "undo_preview" : null));
-		assert(error.correlation_id == (i == 0 ? "refused-preview" : null));
+		assert(error.operation == (i == 0 ? "undo_preview" : "undo"));
+		assert(error.correlation_id == (i == 0 ? "refused-preview" : "refused-confirmation"));
 	}
 	assert(sideEffects == 0 && readText(historyPath) == history);
 }
@@ -2350,9 +2367,10 @@ unittest
 	host.writableSession = host.sessionForTask;
 	host.historyOwner = (int) => alive ? HistoryOwner.bound : HistoryOwner.none;
 	host.resolveTaskHistory = (int) => TaskHistoryResolution.access(access);
-	host.whenHistoryLoaded = (int, void delegate() ready) {
+	host.whenHistoryLoaded = (int, void delegate() ready, void delegate(string) fail) {
 		assert(task.history.isLoaded);
-		ready();
+		try ready();
+		catch (Exception e) fail(e.msg);
 	};
 	host.servedHistoryMode = (int) => mode;
 	host.historyOperationsChanged = (int) {};
@@ -2391,7 +2409,11 @@ unittest
 	auto owner = new CodexForkSourceOwner(privateSession, access.sessionId);
 	auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
 	operation.attachOwner(owner);
-	bool openFails;
+	bool openFails, backupDestinationFails;
+	host.validateForkDestination = (const TaskData*) {
+		if (backupDestinationFails)
+			throw new Exception("backup destination unavailable");
+	};
 	host.openCodexForkSourceOperation = (int value, const ref HistoryAccess source) {
 		assert(!alive && value == tid && source.sessionId == access.sessionId);
 		if (openFails)
@@ -2431,6 +2453,35 @@ unittest
 		`{"type":"undo_preview","tid":72,"correlation_id":"preview-codex","messages_removed":2,"count_unit":"codex_turns","can_revert_files":false}`
 	]);
 	assert(effects.length == 0 && session.reverts.length == 0);
+
+	// Both stopped-operation startup and child materialization can fail
+	// while a confirmed undo holds the backup claim.
+	foreach (failToOpen; [true, false])
+	{
+		replies = null;
+		alive = false;
+		openFails = failToOpen;
+		auto request = undo("before:t2");
+		request.correlation_id = "confirm-codex";
+		service.handleUndoTaskMsg(reply, request);
+		if (!failToOpen)
+		{
+			assert(replies.length == 0 && task.nativeUndoState == NativeUndoState.backingUp);
+			backupDestinationFails = true;
+			__traits(getMember, privateSession, "threadId") = access.sessionId;
+			privateSession.notifyRouteReady();
+			drainNextTicks();
+			backupDestinationFails = false;
+		}
+		assert(task.nativeUndoState == NativeUndoState.idle);
+		assert(replies.length == 1, toJson(replies));
+		auto error = jsonParse!ErrorMessage(replies[0]);
+		assert(error.type == "error" && error.tid == tid && error.operation == "undo"
+			&& error.correlation_id == request.correlation_id);
+		assert(error.message == "Undo failed: pre-undo backup: " ~
+			(failToOpen ? "operation open failed" : "backup destination unavailable"));
+		assert(session.reverts.length == 0 && privateSession.reverts.length == 0);
+	}
 
 	alias Kind = TaskMutationService.CodexRevertKind;
 	enum Outcome { verified, rejected, exited, closed, dispatchFailure,

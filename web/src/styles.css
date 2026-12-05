@@ -2986,6 +2986,7 @@ dialog.modal::backdrop {
   margin-top: 4px;
 }
 
+.undo-progress-banner,
 .undo-result-banner {
   position: fixed;
   bottom: 80px;

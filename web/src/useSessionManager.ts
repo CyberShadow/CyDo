@@ -2815,9 +2815,9 @@ export function useTaskManager(
           const { tid, output } = msg;
           const t = findByTid(tid);
           if (!t) break;
+          const updated = applyTaskControl(t, msg);
+          if (updated !== t) commitTask(t.uuid, updated);
           if (output) {
-            const updated = applyTaskControl(t, msg);
-            commitTask(t.uuid, updated);
             const { uuid } = t;
             setTimeout(() => {
               const cur = liveStates.get(uuid);
@@ -2909,6 +2909,17 @@ export function useTaskManager(
             )
               break;
             commitTask(task.uuid, { ...task, undoPending: null }, "if-present");
+          } else if (operation === "undo" && tid !== undefined) {
+            const task = findByTid(tid);
+            if (
+              task?.undoPending?.kind === "applying" &&
+              task.undoPending.requestId === correlation_id
+            )
+              commitTask(
+                task.uuid,
+                { ...task, undoPending: null },
+                "if-present",
+              );
           } else if (operation === "request_history" && tid !== undefined) {
             const task = findByTid(tid);
             if (task)
@@ -3773,6 +3784,7 @@ export function useTaskManager(
     (tid: number, anchor: string) => {
       const requestId = crypto.randomUUID();
       const t = findByTid(tid);
+      if (t?.undoPending?.kind === "applying") return;
       if (t) {
         const boundary = [...t.replacementEvents.values()].find(
           (event): event is HistoryBoundaryEvent =>
@@ -3807,8 +3819,15 @@ export function useTaskManager(
   const undoConfirm = useCallback(
     (tid: number, revertConversation: boolean, revertFiles: boolean) => {
       const t = findByTid(tid);
-      if (!t?.undoPending || t.undoPending.kind === "requesting") return;
-      const pending = t.undoPending;
+      const pending = t?.undoPending;
+      if (
+        !t ||
+        !pending ||
+        pending.kind === "requesting" ||
+        pending.kind === "applying"
+      )
+        return;
+      const requestId = crypto.randomUUID();
       connRef.current?.undoTask(
         tid,
         pending.anchor,
@@ -3816,10 +3835,17 @@ export function useTaskManager(
         revertConversation,
         revertFiles,
         pending.kind === "codex_turns" ? pending.messagesRemoved : undefined,
+        requestId,
       );
-      // Clear undoPending
-      const updated = { ...t, undoPending: null };
-      commitTask(t.uuid, updated);
+      commitTask(t.uuid, {
+        ...t,
+        undoPending: {
+          kind: "applying",
+          anchor: pending.anchor,
+          retainsPrompt: pending.retainsPrompt,
+          requestId,
+        },
+      });
     },
     [commitTask],
   );
@@ -3827,7 +3853,7 @@ export function useTaskManager(
   const undoDismiss = useCallback(
     (tid: number) => {
       const t = findByTid(tid);
-      if (!t?.undoPending) return;
+      if (!t?.undoPending || t.undoPending.kind === "applying") return;
       const updated = { ...t, undoPending: null };
       commitTask(t.uuid, updated);
     },

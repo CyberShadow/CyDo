@@ -913,7 +913,8 @@ const MessageView = memo(
                 else onUndo(uuid);
               }}
               aria-haspopup="menu"
-              aria-expanded={!!undoMenu}
+              aria-expanded={!!undoMenu && undoMenu.kind !== "applying"}
+              disabled={undoMenu?.kind === "applying"}
               aria-label={undoLabel}
               title={undoLabel}
             >
@@ -927,14 +928,18 @@ const MessageView = memo(
               />
             </button>
           )}
-          {undoMenu && onUndo && onUndoSelect && onUndoDismiss && (
-            <UndoMenu
-              pending={undoMenu}
-              buttonRef={undoButtonRef}
-              onSelect={onUndoSelect}
-              onDismiss={onUndoDismiss}
-            />
-          )}
+          {undoMenu &&
+            undoMenu.kind !== "applying" &&
+            onUndo &&
+            onUndoSelect &&
+            onUndoDismiss && (
+              <UndoMenu
+                pending={undoMenu}
+                buttonRef={undoButtonRef}
+                onSelect={onUndoSelect}
+                onDismiss={onUndoDismiss}
+              />
+            )}
         </div>
         {editing ? (
           <div class="message user-message editing">

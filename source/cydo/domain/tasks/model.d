@@ -2434,6 +2434,7 @@ struct UndoResultMessage
 	string type = "undo_result";
 	int tid;
 	string output;
+	@JSONOptional string correlation_id;
 }
 
 struct DraftUpdatedMessage

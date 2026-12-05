@@ -326,6 +326,7 @@ interface UndoPendingBase {
 
 export type UndoPending =
   | (UndoPendingBase & { kind: "requesting"; requestId: string })
+  | (UndoPendingBase & { kind: "applying"; requestId: string })
   | (UndoPendingBase & {
       kind: UndoCountUnit;
       messagesRemoved: number;

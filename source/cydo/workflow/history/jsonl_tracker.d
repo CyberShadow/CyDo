@@ -729,7 +729,7 @@ struct JsonlTracker
 	}
 
 	private void attachClaudeFeed(int tid, LiveHistoryWatchTarget target, string content,
-		ClassifiedRow[] rows, bool[int] inactive)
+		ClassifiedRow[] rows, bool[int] inactive, bool exactFrontier = false)
 	{
 		import std.algorithm : count, min;
 
@@ -776,7 +776,7 @@ struct JsonlTracker
 		feed.historyGeneration = history.generation;
 		feed.attached = true;
 		feed.path = target.path;
-		feed.pastAttachRead = content.length == 0;
+		feed.pastAttachRead = exactFrontier || content.length == 0;
 		resetClaudePromptUuidVerdict(tid, *feed, rows, content.length);
 		if (claudeHistoryRejected(tid))
 			return;
@@ -1125,6 +1125,20 @@ struct JsonlTracker
 		events = events[0 .. count];
 		if (onClaudeTranscriptRow !is null && (delivered || events.length))
 			onClaudeTranscriptRow(tid, input.row, events);
+	}
+
+	/// The live stream has consumed every row through this rewind marker;
+	/// later frames are appended after it.
+	void attachClaudeRewindPrefix(int tid, string prefix)
+	{
+		import std.exception : enforce;
+
+		auto target = resolveLiveHistoryWatch(tid).requireTarget();
+		assert(target.context.agent.driver == AgentDriver.claude);
+		auto rows = classifyClaudeFileRows(prefix, target.path);
+		auto inactive = target.context.agent.inactiveHistoryLines(prefix, target.path);
+		attachClaudeFeed(tid, target, prefix, rows, inactive, true);
+		enforce(!claudeHistoryRejected(tid), "Claude rejected the confirmed rewind prefix");
 	}
 
 	/// Attach the Claude mirror feed or start watching the file for Copilot.
@@ -2646,6 +2660,92 @@ unittest
 
 	assert(stdoutErrors.length == 0, stdoutErrors.join("\n"));
 	assert(admitted == [active], "the rewind must admit the replacement and skip the abandoned row");
+}
+
+@("Claude rewind prefix waits for the mirror before delivering later queue rows")
+unittest
+{
+	import std.file : write;
+
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	enum prefix = `{"type":"user","uuid":"root","message":{"content":"first"}}` ~ "\n"
+		~ `{"type":"user","uuid":"dead","parentUuid":"root","message":{"content":"abandoned"}}` ~ "\n"
+		~ `{"type":"last-prompt","leafUuid":"root","rewound":true,"cutUuid":"dead"}` ~ "\n";
+	enum queued = `{"type":"queue-operation","operation":"enqueue","content":"after rewind"}`;
+	write(path, prefix ~ queued ~ "\n");
+
+	auto task = TaskData(1, "", "");
+	task.history.reset(Watermark.atBytes(prefix.length));
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, 1, new ClaudeCodeAgent, true);
+	tracker.resolveLiveHistoryWatch = (int) => LiveHistoryWatchResolution.target(
+		LiveHistoryWatchTarget(tracker.liveContexts[1], path));
+	tracker.onHistoryError = (int, string body) { assert(false, body); };
+	bool[] queueAdmissions;
+	string[] publishedQueueRows;
+	tracker.admitClaudeQueueRow = (int, string row, int, bool identityOnly, string) {
+		if (row == queued)
+			queueAdmissions ~= identityOnly;
+		return true;
+	};
+	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) {
+		if (row == queued)
+			publishedQueueRows ~= row;
+	};
+
+	tracker.attachClaudeRewindPrefix(1, prefix);
+	assert(queueAdmissions.length == 0 && publishedQueueRows.length == 0);
+	tracker.ingestMirrorRows(1, [queued]);
+	assert(queueAdmissions == [false]);
+	assert(publishedQueueRows == [queued]);
+}
+
+@("Claude rewind prefix reserves only active steering removals")
+unittest
+{
+	import std.array : join;
+	import std.file : write;
+
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	enum activeRemove = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"retained steering","commandUuid":"00000000-0000-4000-8000-000000000001"}`;
+	enum rewoundRemove = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"abandoned steering","commandUuid":"00000000-0000-4000-8000-000000000002"}`;
+	auto prefix = [
+		`{"type":"user","uuid":"root","message":{"content":"first"}}`,
+		`{"type":"queue-operation","operation":"enqueue","content":"retained steering"}`,
+		activeRemove,
+		`{"type":"assistant","uuid":"retained","parentUuid":"root","message":{"id":"m","content":[{"type":"text","text":"retained"}]}}`,
+		`{"type":"user","uuid":"dead","parentUuid":"retained","message":{"content":"abandoned"}}`,
+		`{"type":"queue-operation","operation":"enqueue","content":"abandoned steering"}`,
+		rewoundRemove,
+		`{"type":"last-prompt","leafUuid":"retained","rewound":true,"cutUuid":"dead"}`,
+	].join("\n") ~ "\n";
+	write(path, prefix);
+
+	auto task = TaskData(1, "", "");
+	task.history.reset(Watermark.atBytes(prefix.length));
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, 1, new ClaudeCodeAgent, true);
+	tracker.resolveLiveHistoryWatch = (int) => LiveHistoryWatchResolution.target(
+		LiveHistoryWatchTarget(tracker.liveContexts[1], path));
+	tracker.onHistoryError = (int, string body) { assert(false, body); };
+	string[] admittedRemovals;
+	tracker.admitClaudeQueueRow = (int, string row, int, bool identityOnly, string) {
+		if (row == activeRemove || row == rewoundRemove)
+		{
+			assert(identityOnly);
+			admittedRemovals ~= row;
+		}
+		return true;
+	};
+
+	tracker.attachClaudeRewindPrefix(1, prefix);
+	assert(admittedRemovals == [activeRemove]);
 }
 
 @("Claude rewind replaces an unpublished assistant boundary with its active span")

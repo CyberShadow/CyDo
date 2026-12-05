@@ -871,8 +871,14 @@ function SessionViewInner({
           />
         )}
       </div>
-      {task.undoResult && (
-        <div class="undo-result-banner">{task.undoResult}</div>
+      {task.undoPending?.kind === "applying" ? (
+        <div class="undo-progress-banner" role="status">
+          Undoing…
+        </div>
+      ) : (
+        task.undoResult && (
+          <div class="undo-result-banner">{task.undoResult}</div>
+        )
       )}
       <QuoteSelectionButton isActive={isActive} onQuote={quoteSelection} />
       {task.status === "importable" ? (

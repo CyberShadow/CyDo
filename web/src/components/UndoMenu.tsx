@@ -15,7 +15,7 @@ export function UndoMenu({
   onSelect,
   onDismiss,
 }: {
-  pending: UndoPending;
+  pending: Exclude<UndoPending, { kind: "applying" }>;
   buttonRef: RefObject<HTMLButtonElement>;
   onSelect: UndoSelection;
   onDismiss: () => void;
@@ -109,7 +109,9 @@ export function UndoMenu({
             : "Remove this message and later history?"}
         </div>
         {pending.kind === "requesting" ? (
-          <div class="undo-menu-loading">Loading…</div>
+          <div class="undo-menu-loading" role="status">
+            Loading…
+          </div>
         ) : (
           <>
             {pending.messagesRemoved > 0 && (
