@@ -531,19 +531,21 @@ static:
 			(string name) => isConfiguredAgentName(config, name));
 	}
 
-	@(`Dump agent context for a task type.`)
+	@(`Dump agent context for a task type. Without --workspace, workspace selection is approximated by the first containing root. The backend uses discovery, which honors exclusions and workspace order. Pass --workspace for an exact workspace preview.`)
 	void dumpContext(
 		Parameter!(string, "Task type name.") typeName,
 		Option!(string, "Project directory (defaults to the current Git checkout root).") project = null,
+		Option!(string, "Workspace name to preview.") workspace = null,
+		Option!(string, "Agent name to preview (defaults to the workspace or global default).") agent = null,
 	)
 	{
 		import cydo.cli.tasktype_context : runDumpContext;
 		string[] promptDirs;
+		string projectPath;
 		auto configDir = resolveConfigDir();
-		auto taskTypes = loadCliTaskTypes(configDir, resolveTaskTypesPath(), project, promptDirs);
+		auto taskTypes = loadCliTaskTypes(configDir, resolveTaskTypesPath(), project, promptDirs, &projectPath);
 		auto config = loadRuntimeConfig(configDir);
-		runDumpContext(taskTypes, promptDirs, typeName,
-			(string name) => isConfiguredAgentName(config, name));
+		runDumpContext(taskTypes, promptDirs, typeName, config, projectPath, workspace, agent);
 	}
 
 	@(`Check rendered MCP tool descriptions against the shared length policy.`)

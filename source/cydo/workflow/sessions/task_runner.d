@@ -54,7 +54,8 @@ import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessSt
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
-import cydo.domain.policy.unsandboxed_command : evaluateUnsandboxedCommandExecution, restrictivenessRank;
+import cydo.domain.policy.unsandboxed_command : effectiveUnsandboxedCommandExecution,
+	evaluateUnsandboxedCommandExecution, restrictivenessRank;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, appendYieldNote, appendYieldFailure, failureNote, checkYieldGates,
 	checkDiskCleanupGate, shouldEvaluateDiskCleanup, shouldRetryYieldGate;
 import cydo.runtime.storage.disk_usage : SharedTmpBaseline, snapshotSharedTmp;
@@ -1228,6 +1229,8 @@ public:
 		enforce(nativeHistoryContext.agent.driver == taskAgent.driver,
 			"Configured native history Agent does not match the task Agent driver");
 		auto sandbox = nativeHistoryContext.sandbox;
+		verdict = effectiveUnsandboxedCommandExecution(verdict,
+			sandbox.isolate_filesystem, sandbox.isolate_processes);
 		sandbox.bwrapCandidates = host_.bwrapCandidates;
 
 		if (td.hasWorktree && workDir.length > 0)
@@ -8501,6 +8504,7 @@ unittest
 	import configy.attributes : SetInfo;
 	import std.algorithm : canFind;
 	import std.exception : collectException;
+	import std.file : write;
 
 	auto gitEnv = testGitEnvironment();
 
@@ -8545,23 +8549,36 @@ unittest
 
 			tasks[1].taskType = "chat";
 			auto chat = defaultRunner.prepareTaskSessionLaunch(1, agent, types.byName("chat"));
-			assert(chat.sessionConfig.includeTools.canFind("UnsandboxedCommand"));
-			assert(tasks[1].unsandboxedCommandExecution == UnsandboxedCommandExecution.ask);
+			assert(!chat.sessionConfig.includeTools.canFind("UnsandboxedCommand"));
+			assert(tasks[1].unsandboxedCommandExecution == UnsandboxedCommandExecution.no);
 
 			tasks[1].taskType = "worker";
+			auto fakeBwrap = buildPath(fixture.root, "bwrap");
+			write(fakeBwrap, "");
+			auto bwrapCandidates = Nullable!(string[])([fakeBwrap]);
+			workspace.isolate_processes = SetInfo!bool(true);
 			workspace.unsandboxed_command_execution = SetInfo!string("ask");
 			auto overrideRunner = gitMetadataTestRunner(&tasks, catalog, fixture,
-				workspace, "", fixture.linkedCheckout);
+				workspace, "", fixture.linkedCheckout, bwrapCandidates: bwrapCandidates);
 			auto optedIn = overrideRunner.prepareTaskSessionLaunch(1, agent, types.byName("worker"));
 			assert(optedIn.sessionConfig.includeTools.canFind("UnsandboxedCommand"));
 			assert(tasks[1].unsandboxedCommandExecution == UnsandboxedCommandExecution.ask);
 
+			workspace.isolate_filesystem = SetInfo!bool(true);
+			workspace.allow_privileged_task_overrides = SetInfo!bool(true);
 			workspace.unsandboxed_command_execution = SetInfo!string("yes");
 			auto trustedRunner = gitMetadataTestRunner(&tasks, catalog, fixture,
-				workspace, "", fixture.linkedCheckout);
+				workspace, "", fixture.linkedCheckout, bwrapCandidates: bwrapCandidates);
 			auto trusted = trustedRunner.prepareTaskSessionLaunch(1, agent, types.byName("worker"));
+			launchSandbox.cleanup(trusted.processLaunch.sandbox);
 			assert(trusted.sessionConfig.includeTools.canFind("UnsandboxedCommand"));
 			assert(tasks[1].unsandboxedCommandExecution == UnsandboxedCommandExecution.yes);
+
+			tasks[1].overrides.isolate_filesystem = false;
+			tasks[1].overrides.isolate_processes = false;
+			auto unrestricted = trustedRunner.prepareTaskSessionLaunch(1, agent, types.byName("worker"));
+			assert(!unrestricted.sessionConfig.includeTools.canFind("UnsandboxedCommand"));
+			assert(tasks[1].unsandboxedCommandExecution == UnsandboxedCommandExecution.no);
 		});
 }
 

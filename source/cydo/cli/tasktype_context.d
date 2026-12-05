@@ -3,29 +3,64 @@ module cydo.cli.tasktype_context;
 import std.algorithm : filter, map;
 import std.array : join;
 import std.conv : to;
+import std.exception : enforce;
 import std.format : format;
 import std.stdio : stderr, write, writefln, writeln;
 import std.string : lineSplitter, strip;
 
+import cydo.agent.resolver : effectiveDefaultAgentName, isConfiguredAgentName, resolveConfiguredAgent;
+import cydo.cli.open_matching : pathIsUnderRoot;
 import cydo.domain.task_types.definition : ContinuationDef, CreatableTaskDef, TaskTypeConfig, TaskTypeDef,
 	UserEntryPointDef, SingletonDef, WorktreeMode, byName, computeReachesWorktree,
 	formatCompactSingletonToolSummary, singletonsOfferedTo, isInteractive,
 	computeReachesRequiredWorktree, computeTreeReadOnly, promptTemplateSource, renderPrompt, validateTaskTypes;
-import cydo.domain.policy.unsandboxed_command : evaluateUnsandboxedCommandExecution;
+import cydo.domain.policy.unsandboxed_command : effectiveUnsandboxedCommandExecution;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions, buildRenderedCydoToolsList;
-import cydo.runtime.config : UnsandboxedCommandExecution;
+import cydo.runtime.config : CydoConfig, SandboxConfig, UnsandboxedCommandExecution;
+import cydo.runtime.launch.sandbox_resolver : resolveIsolationFlags;
+import cydo.runtime.launch.types : ResolvedSandbox;
+import cydo.protocol : TaskOverrides;
+import cydo.workflow.sessions.task_runner : resolveTaskSandboxPolicy;
 
 private string renderDumpContextToolsSection(
 	TaskTypeConfig config,
 	string typeName,
+	ref CydoConfig runtimeConfig,
+	string project,
+	string workspaceOverride = null,
+	string agentOverride = null,
 )
 {
 	string rendered = "─── MCP Tools ───\n\n";
 	auto singletons = singletonsOfferedTo(config.types, config.entryPoints, config.singletons, typeName);
 	auto def = config.types.byName(typeName);
-	auto verdict = evaluateUnsandboxedCommandExecution(def.unsandboxed_command_execution,
-		"task type '" ~ typeName ~ "'", typeName,
-		isInteractive(config.types, config.entryPoints, typeName));
+	string workspaceName;
+	SandboxConfig workspaceSandbox;
+	foreach (ref workspace; runtimeConfig.workspaces)
+	{
+		bool matches = workspaceOverride !is null
+			? workspace.name == workspaceOverride
+			: project.length > 0 && pathIsUnderRoot(project, workspace.root);
+		if (matches)
+		{
+			workspaceName = workspace.name;
+			workspaceSandbox = workspace.sandbox;
+			break;
+		}
+	}
+	enforce(workspaceOverride is null || workspaceName.length > 0,
+		"Unknown workspace: '" ~ workspaceOverride ~ "'");
+
+	auto agentName = agentOverride !is null
+		? agentOverride : effectiveDefaultAgentName(runtimeConfig, workspaceName);
+	auto agent = resolveConfiguredAgent(runtimeConfig, agentName);
+	auto policy = resolveTaskSandboxPolicy(runtimeConfig, agentName, workspaceName, *def,
+		TaskOverrides.init, isInteractive(config.types, config.entryPoints, typeName));
+	ResolvedSandbox sandbox;
+	resolveIsolationFlags(sandbox, runtimeConfig.sandbox, agent.config.sandbox,
+		workspaceSandbox, policy.isolation);
+	auto verdict = effectiveUnsandboxedCommandExecution(policy.verdict,
+		sandbox.isolate_filesystem, sandbox.isolate_processes);
 	auto options = RenderedCydoToolsOptions(
 		includeUnsandboxedCommand: verdict != UnsandboxedCommandExecution.no,
 		includeCreateWorktree: computeReachesRequiredWorktree(config.types).get(typeName, false));
@@ -41,10 +76,10 @@ private string renderDumpContextToolsSection(
 }
 
 void runDumpContext(TaskTypeConfig config, string[] promptDirs, string typeName,
-	bool delegate(string) isConfiguredAgentName)
+	ref CydoConfig runtimeConfig, string project, string workspace, string agent)
 {
 	auto errors = validateTaskTypes(config.types, config.entryPoints, config.singletons,
-		isConfiguredAgentName, promptDirs);
+		(string name) => isConfiguredAgentName(runtimeConfig, name), promptDirs);
 	if (errors.length > 0)
 	{
 		foreach (e; errors)
@@ -64,6 +99,7 @@ void runDumpContext(TaskTypeConfig config, string[] promptDirs, string typeName,
 		return;
 	}
 	auto def = *defp;
+	auto toolsSection = renderDumpContextToolsSection(config, typeName, runtimeConfig, project, workspace, agent);
 
 	writefln("=== Agent Context for '%s' ===\n", typeName);
 
@@ -134,11 +170,13 @@ void runDumpContext(TaskTypeConfig config, string[] promptDirs, string typeName,
 		}
 	}
 
-	write(renderDumpContextToolsSection(config, typeName));
+	write(toolsSection);
 }
 
 unittest
 {
+	import configy.attributes : SetInfo;
+	import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig;
 	import std.algorithm : filter;
 	import cydo.domain.task_types.definition : CreatableEntryPointDef;
 	import std.array : array;
@@ -174,7 +212,9 @@ unittest
 	auto actual = buildRenderedCydoToolsList(types, entryPoints, "review",
 		formatCompactSingletonToolSummary(singletons));
 
-	auto rendered = renderDumpContextToolsSection(config, "review");
+	CydoConfig runtimeConfig;
+	runtimeConfig.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+	auto rendered = renderDumpContextToolsSection(config, "review", runtimeConfig, null);
 	assert(rendered.canFind("### Request"));
 	assert(rendered.canFind("- follow-up: Follow up on review."));
 	assert(rendered.canFind("─── MCP Tools ───"));
@@ -188,4 +228,81 @@ unittest
 	auto toolNames = actual.tools.map!(tool => tool.name).array;
 	assert(toolNames == ["Bash", "Task", "SwitchMode", "Handoff",
 		"AskUserQuestion", "Ask", "Answer", "Request", "CreateTask"]);
+}
+
+@("Dump-context uses the project's default agent and workspace sandbox policy")
+unittest
+{
+	import configy.attributes : SetInfo;
+	import cydo.foundation.platform.path : canonicalProjectPath;
+	import cydo.foundation.testing : TestDir;
+	import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, WorkspaceConfig;
+	import cydo.runtime.config.memory : MemorySize;
+	import std.algorithm : canFind;
+
+	auto scratch = TestDir("dump-context");
+	auto project = canonicalProjectPath(scratch.sub("workspace/project"));
+	auto config = TaskTypeConfig([TaskTypeDef(name: "worker", unsandboxed_command_execution: "no")]);
+	CydoConfig runtimeConfig;
+	runtimeConfig.default_agent = "claude";
+	runtimeConfig.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+	AgentConfig workspaceAgent;
+	workspaceAgent.driver = SetInfo!AgentDriver(AgentDriver.codex);
+	workspaceAgent.sandbox.isolate_processes = SetInfo!bool(true);
+	workspaceAgent.sandbox.unsandboxed_command_execution = SetInfo!string("ask");
+	runtimeConfig.agents["workspace-agent"] = workspaceAgent;
+	runtimeConfig.sandbox.isolate_filesystem = SetInfo!bool(false);
+	runtimeConfig.sandbox.isolate_processes = SetInfo!bool(false);
+	runtimeConfig.sandbox.isolate_environment = SetInfo!bool(true);
+	runtimeConfig.workspaces = [WorkspaceConfig(name: "local",
+		root: canonicalProjectPath(scratch.sub("workspace")), default_agent: "workspace-agent")];
+
+	enum heading = "### UnsandboxedCommand\n";
+	assert(renderDumpContextToolsSection(config, "worker", runtimeConfig, project).canFind(heading));
+
+	runtimeConfig.workspaces[0].sandbox.isolate_processes = SetInfo!bool(false);
+	runtimeConfig.workspaces[0].sandbox.memory.max = SetInfo!MemorySize(MemorySize.fromString("1G"));
+	assert(!renderDumpContextToolsSection(config, "worker", runtimeConfig, project).canFind(heading));
+
+	runtimeConfig.workspaces[0].sandbox.isolate_processes = SetInfo!bool(true);
+	runtimeConfig.workspaces[0].sandbox.unsandboxed_command_execution = SetInfo!string("no");
+	assert(!renderDumpContextToolsSection(config, "worker", runtimeConfig, project).canFind(heading));
+}
+
+@("Dump-context accepts explicit workspace and agent selections")
+unittest
+{
+	import configy.attributes : SetInfo;
+	import cydo.runtime.config : AgentConfig, AgentDriver, WorkspaceConfig;
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+
+	enum project = "/workspace/inner/repo";
+	enum heading = "### UnsandboxedCommand\n";
+	auto config = TaskTypeConfig([TaskTypeDef(name: "worker", unsandboxed_command_execution: "ask")]);
+	CydoConfig runtimeConfig;
+	runtimeConfig.default_agent = "claude";
+	runtimeConfig.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
+	AgentConfig isolatedAgent;
+	isolatedAgent.driver = SetInfo!AgentDriver(AgentDriver.codex);
+	isolatedAgent.sandbox.isolate_processes = SetInfo!bool(true);
+	runtimeConfig.agents["isolated"] = isolatedAgent;
+	runtimeConfig.sandbox.isolate_filesystem = SetInfo!bool(false);
+	runtimeConfig.sandbox.isolate_processes = SetInfo!bool(false);
+	runtimeConfig.workspaces = [
+		WorkspaceConfig(name: "outer", root: "/workspace", exclude: ["repo"]),
+		WorkspaceConfig(name: "inner", root: "/workspace/inner", default_agent: "isolated"),
+	];
+
+	assert(!renderDumpContextToolsSection(config, "worker", runtimeConfig, project).canFind(heading));
+	assert(renderDumpContextToolsSection(config, "worker", runtimeConfig, project, "inner").canFind(heading));
+	assert(renderDumpContextToolsSection(config, "worker", runtimeConfig, project, null, "isolated").canFind(heading));
+	assert(!renderDumpContextToolsSection(config, "worker", runtimeConfig, project, "inner", "claude").canFind(heading));
+
+	auto badWorkspace = collectException(
+		renderDumpContextToolsSection(config, "worker", runtimeConfig, project, "missing-workspace"));
+	assert(badWorkspace && badWorkspace.msg.canFind("Unknown workspace: 'missing-workspace'"));
+	auto badAgent = collectException(
+		renderDumpContextToolsSection(config, "worker", runtimeConfig, project, "inner", "missing-agent"));
+	assert(badAgent && badAgent.msg.canFind("Unknown configured agent: missing-agent"));
 }

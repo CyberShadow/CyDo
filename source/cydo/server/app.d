@@ -15204,8 +15204,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 {
 	import cydo.runtime.config : UnsandboxedCommandExecution;
 	import std.exception : collectException;
-	import std.file : tempDir;
-	import std.uuid : randomUUID;
+	import std.file : write;
 
 	enum tid = 41;
 	auto gitEnv = testGitEnvironment();
@@ -15216,6 +15215,8 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 	writePromptParityFixture(tmp);
 	auto projectPath = buildPath(tmp, "project");
 	mkdirRecurse(projectPath);
+	auto fakeBwrap = buildPath(tmp, "bwrap");
+	write(fakeBwrap, "");
 
 	auto env = ScopedEnv(["SHELL": "/bin/sh"]);
 
@@ -15223,7 +15224,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 	auto app = new App(configScratch.path);
 	auto sandbox = SandboxConfig(
 		isolate_filesystem: SetInfo!bool(false),
-		isolate_processes: SetInfo!bool(false),
+		isolate_processes: SetInfo!bool(true),
 		isolate_environment: SetInfo!bool(false),
 		unsandboxed_command_execution: SetInfo!string("ask"),
 	);
@@ -15250,6 +15251,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 
 	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 		runtimeBase: RuntimeDirBase(tmp, "cydo"),
+		bwrapCandidates: Nullable!(string[])([fakeBwrap]),
 		getTask: &getTask,
 		taskDir: (const TaskData* td) => buildPath(tmp, "task"),
 		outputPath: (const TaskData* td) => buildPath(tmp, "task", "output"),

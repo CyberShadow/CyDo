@@ -51,6 +51,13 @@ Pass `--project <path>` to select an existing directory explicitly. Outside
 a Git checkout, the commands load only shipped and user layers unless
 `--project` is supplied.
 
+For `cydo dump-context`, pass `--workspace <name>` for an exact preview
+of that workspace's settings and default agent. Without it, the CLI
+approximates workspace selection using the first configured workspace whose
+root contains the project. The backend selects the workspace by discovery,
+which honors exclusions and workspace order. Pass `--agent <name>` to preview
+a configured agent in either case.
+
 ### Automatic reload
 
 CyDo watches the user `config.yaml`, `task-types.yaml`, and `packs/`.
@@ -258,6 +265,9 @@ which runs a command in the user's shell on the host, outside the sandbox:
 - `no` omits the tool, and calls are rejected.
 - `ask` offers it, and the user must approve each call.
 - `yes` offers it, and calls run without approval.
+
+CyDo never offers this tool when both filesystem and process isolation are
+disabled for the task.
 
 The field accepts a Djinja expression with `task_type` and `interactive`. It
 defaults to `ask` for interactive task types and `no` for sub-agents. Operator

@@ -2,6 +2,12 @@ module cydo.domain.policy.unsandboxed_command;
 
 import cydo.runtime.config : UnsandboxedCommandExecution, parseUnsandboxedCommandExecution;
 
+UnsandboxedCommandExecution effectiveUnsandboxedCommandExecution(
+	UnsandboxedCommandExecution verdict, bool isolateFilesystem, bool isolateProcesses) pure
+{
+	return isolateFilesystem || isolateProcesses ? verdict : UnsandboxedCommandExecution.no;
+}
+
 int restrictivenessRank(UnsandboxedCommandExecution verdict) pure
 {
 	final switch (verdict)
@@ -67,4 +73,17 @@ unittest
 	alias Verdict = UnsandboxedCommandExecution;
 	assert(restrictivenessRank(Verdict.no) < restrictivenessRank(Verdict.ask));
 	assert(restrictivenessRank(Verdict.ask) < restrictivenessRank(Verdict.yes));
+}
+
+@("Either filesystem or process isolation preserves the unsandboxed command verdict")
+unittest
+{
+	alias Verdict = UnsandboxedCommandExecution;
+	foreach (verdict; [Verdict.no, Verdict.ask, Verdict.yes])
+	{
+		assert(effectiveUnsandboxedCommandExecution(verdict, false, false) == Verdict.no);
+		assert(effectiveUnsandboxedCommandExecution(verdict, true, false) == verdict);
+		assert(effectiveUnsandboxedCommandExecution(verdict, false, true) == verdict);
+		assert(effectiveUnsandboxedCommandExecution(verdict, true, true) == verdict);
+	}
 }
