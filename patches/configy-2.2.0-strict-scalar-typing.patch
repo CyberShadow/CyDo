@@ -1,0 +1,656 @@
+From 5c99d4276300825fd00dc58dfc99819bc6f9fd9e Mon Sep 17 00:00:00 2001
+From: CyDo contributors <cydo@localhost>
+Date: Sat, 5 Dec 2026 13:39:26 +0000
+Subject: [PATCH] Add opt-in strict YAML scalar typing
+
+Validate scalar tags before converting values and treat null fields as
+absent when strict scalar typing is enabled. Keep coercion as the
+default for existing callers.
+
+Treat a null named key field as absent during duplicate detection.
+Normalize null collection elements only when binding reaches field-wise
+struct parsing so wrappers do not hide null from custom hooks.
+
+CyDo vendors this patch against the configy 2.2.0 registry archive.
+When upgrading configy, update the archive hash, refresh the patch,
+and regenerate dub-lock.json with dub-to-nix.
+---
+ source/configy/exceptions.d |  43 ++++++++
+ source/configy/read.d       | 169 ++++++++++++++++++++++++-------
+ source/configy/test.d       | 194 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 371 insertions(+), 35 deletions(-)
+
+diff --git a/source/configy/exceptions.d b/source/configy/exceptions.d
+index b48da6b..1f34c8e 100644
+--- a/source/configy/exceptions.d
++++ b/source/configy/exceptions.d
+@@ -235,6 +235,49 @@ package final class TypeConfigException : ConfigException
+     }
+ }
+
++/// A strict scalar binding encountered an incompatible YAML tag or shape.
++public final class ScalarTagConfigException : ConfigException
++{
++    private string expected;
++    private string actual;
++
++    public this (Node node, string expected, string path)
++    {
++        import std.algorithm : startsWith;
++
++        super(path, Location.get(node));
++        enum prefix = "tag:yaml.org,2002:";
++        this.expected = expected;
++        auto tag = node.tag;
++        this.actual = tag.startsWith(prefix) ? "!!" ~ tag[prefix.length .. $] :
++            (tag.length ? tag : node.nodeTypeString());
++    }
++
++    protected override void formatMessage (
++        scope SinkType sink, in FormatSpec!char spec)
++        const scope @safe
++    {
++        formattedWrite(sink, "Expected a value tagged %s, but got %s",
++            this.expected, this.actual);
++    }
++}
++
++/// A required field was supplied with a YAML null value.
++public final class NullValueConfigException : ConfigException
++{
++    public this (string path, Location position)
++    {
++        super(path, position);
++    }
++
++    protected override void formatMessage (
++        scope SinkType sink, in FormatSpec!char spec)
++        const scope @safe
++    {
++        sink("required value is null. Quote the value if you meant a literal such as `~`.");
++    }
++}
++
+ /// Similar to a `TypeConfigException`, but specific to `Duration`
+ package final class DurationTypeConfigException : ConfigException
+ {
+diff --git a/source/configy/read.d b/source/configy/read.d
+index 4024c47..1fe6ee6 100644
+--- a/source/configy/read.d
++++ b/source/configy/read.d
+@@ -377,6 +377,8 @@ private void printException (scope ConfigException exc) @trusted
+         strict = Whether the parsing should reject unknown keys in the
+                  document, warn, or ignore them (default: `StrictMode.Error`)
+
++        scalarTyping = Whether scalar input must have a matching YAML tag
++
+     Throws:
+         `Exception` if parsing the config file failed.
+
+@@ -385,20 +387,24 @@ private void printException (scope ConfigException exc) @trusted
+
+ *******************************************************************************/
+
+-public T parseConfigFile (T) (in CLIArgs cmdln, StrictMode strict = StrictMode.Error)
++public T parseConfigFile (T) (
++    in CLIArgs cmdln, StrictMode strict = StrictMode.Error,
++    ScalarTyping scalarTyping = ScalarTyping.Coerce)
+ {
+     Node root = Loader.fromFile(cmdln.config_path).load();
+-    return parseConfig!T(cmdln, root, strict);
++    return parseConfig!T(cmdln, root, strict, scalarTyping);
+ }
+
+ /// ditto
+-public T parseConfigString (T) (string data, string path, StrictMode strict = StrictMode.Error)
++public T parseConfigString (T) (
++    string data, string path, StrictMode strict = StrictMode.Error,
++    ScalarTyping scalarTyping = ScalarTyping.Coerce)
+ {
+     CLIArgs cmdln = { config_path: path };
+     auto loader = Loader.fromString(data);
+     loader.name = path;
+     Node root = loader.load();
+-    return parseConfig!T(cmdln, root, strict);
++    return parseConfig!T(cmdln, root, strict, scalarTyping);
+ }
+
+ /*******************************************************************************
+@@ -413,6 +419,7 @@ public T parseConfigString (T) (string data, string path, StrictMode strict = St
+       cmdln = Command line arguments
+       node = The root node matching `T`
+       strict = Action to take when encountering unknown keys in the document
++      scalarTyping = Whether scalar input must have a matching YAML tag
+
+     Returns:
+       An instance of `T` filled with the content of `node`
+@@ -424,7 +431,8 @@ public T parseConfigString (T) (string data, string path, StrictMode strict = St
+ *******************************************************************************/
+
+ public T parseConfig (T) (
+-    in CLIArgs cmdln, Node node, StrictMode strict = StrictMode.Error)
++    in CLIArgs cmdln, Node node, StrictMode strict = StrictMode.Error,
++    ScalarTyping scalarTyping = ScalarTyping.Coerce)
+ {
+     static assert(is(T == struct), "`" ~ __FUNCTION__ ~
+                   "` should only be called with a `struct` type as argument, not: `" ~
+@@ -438,7 +446,7 @@ public T parseConfig (T) (
+                      strict == StrictMode.Warn ?
+                        strict.paint(Yellow) : strict.paintIf(!!strict, Green, Red));
+             return node.parseField!(StructFieldRef!T)(
+-                null, T.init, const(Context)(cmdln, strict));
++                null, T.init, const(Context)(cmdln, strict, scalarTyping));
+     case NodeID.sequence:
+     case NodeID.scalar:
+     case NodeID.invalid:
+@@ -463,6 +471,15 @@ public enum StrictMode
+     Ignore = 2,
+ }
+
++/// Scalar binding policy, independent of unknown-key handling.
++public enum ScalarTyping
++{
++    /// Use D-YAML's default conversions.
++    Coerce,
++    /// Require matching YAML tags and treat null struct fields as missing.
++    Strict,
++}
++
+ /// Used to pass around configuration
+ package struct Context
+ {
+@@ -471,6 +488,25 @@ package struct Context
+
+     ///
+     private StrictMode strict;
++
++    private ScalarTyping scalarTyping;
++}
++
++private enum yamlTagPrefix = "tag:yaml.org,2002:";
++
++private bool isStrictNull (Node node, in Context ctx)
++{
++    return ctx.scalarTyping == ScalarTyping.Strict &&
++        node.tag == yamlTagPrefix ~ "null";
++}
++
++/// Preserve the source mark when interpreting a null entry as an empty mapping.
++private Node emptyMappingAt (Node node)
++{
++    string[string] aa;
++    Node empty = aa;
++    __traits(getMember, empty, "startMark_") = node.startMark();
++    return empty;
+ }
+
+ /*******************************************************************************
+@@ -510,14 +546,16 @@ private TLFR.Type parseMapping (alias TLFR)
+                            FR.Name ~ "` or change that of `" ~ FR.FieldName ~ "`");
+     }
+
+-    if (ctx.strict != StrictMode.Ignore)
++    if (ctx.strict != StrictMode.Ignore || ctx.scalarTyping == ScalarTyping.Strict)
+     {
+         /// First, check that all the sections found in the mapping are present in the type
+         /// If not, the user might have made a typo.
+         immutable string[] fieldNames = [ FieldsName!(TLFR.Type) ];
+         foreach (const ref Node key, const ref Node value; node)
+         {
+-            if (!fieldNames.canFind(key.as!string))
++            if (ctx.scalarTyping == ScalarTyping.Strict)
++                key.requireTag!("str")(path, "!!str (string key)");
++            if (ctx.strict != StrictMode.Ignore && !fieldNames.canFind(key.as!string))
+             {
+                 if (ctx.strict == StrictMode.Warn)
+                 {
+@@ -532,7 +570,7 @@ private TLFR.Type parseMapping (alias TLFR)
+         }
+     }
+
+-    const enabledState = node.isMappingEnabled!(TLFR.Type)(path, defaultValue);
++    const enabledState = node.isMappingEnabled!(TLFR.Type)(path, defaultValue, ctx);
+
+     if (enabledState.field != EnabledState.Field.None)
+         dbgWrite("%s: Mapping is enabled: %s", TLFR.Type.stringof.paint(Cyan), (!!enabledState).paintBool());
+@@ -569,7 +607,8 @@ private TLFR.Type parseMapping (alias TLFR)
+             dbgWrite("Found %s (%s.%s) in `fieldDefaults`",
+                      FR.Name.paint(Cyan), path.paint(Cyan), FR.FieldName.paint(Cyan));
+
+-            if (ctx.strict && FR.FieldName in node)
++            auto duplicate = FR.FieldName in node;
++            if (ctx.strict && duplicate && !isStrictNull(*duplicate, ctx))
+                 throw new ConfigExceptionImpl("'Key' field is specified twice",
+                     path.addPath(FR.FieldName), Location.get(node));
+             return (*ptr).parseField!(FR)(path.addPath(FR.FieldName), default_, ctx)
+@@ -577,7 +616,8 @@ private TLFR.Type parseMapping (alias TLFR)
+                              FR.FieldName.paint(Cyan));
+         }
+
+-        if (auto ptr = FR.Name in node)
++        auto ptr = FR.Name in node;
++        if (ptr && !isStrictNull(*ptr, ctx))
+         {
+             dbgWrite("%s: YAML field is %s in node%s",
+                      FR.Name.paint(Cyan), "present".paint(Green),
+@@ -610,10 +650,15 @@ private TLFR.Type parseMapping (alias TLFR)
+         {
+             const npath = path.addPath(FR.Name);
+             string[string] aa;
+-            return Node(aa).parseMapping!(FR)(npath, default_, ctx, null);
++            auto empty = ptr ? emptyMappingAt(*ptr) : Node(aa);
++            return empty.parseMapping!(FR)(npath, default_, ctx, null);
+         }
+         else
++        {
++            if (ptr)
++                throw new NullValueConfigException(path.addPath(FR.Name), Location.get(*ptr));
+             throw new MissingKeyException(path.addPath(FR.Name), Location.get(node));
++        }
+     }
+
+     FR.Type convert (alias FR) ()
+@@ -695,7 +740,7 @@ private TLFR.Type parseMapping (alias TLFR)
+
+ *******************************************************************************/
+
+-package FR.Type parseField (alias FR)
++package FR.Type parseField (alias FR, bool collectionElement = false)
+     (Node node, string path, auto ref FR.Type defaultValue, in Context ctx)
+ {
+     if (node.nodeID == NodeID.invalid)
+@@ -705,7 +750,7 @@ package FR.Type parseField (alias FR)
+     // to peel the type
+     static if (is(FR.Type : SetInfo!FT, FT))
+         return FR.Type(
+-            parseField!(FieldRef!(FR.Type, "value"))(node, path, defaultValue, ctx),
++            parseField!(FieldRef!(FR.Type, "value"), collectionElement)(node, path, defaultValue, ctx),
+             true);
+
+     else static if (hasConverter!(FR.Ref))
+@@ -718,10 +763,10 @@ package FR.Type parseField (alias FR)
+     }
+
+     else static if (hasFromString!(FR.Type))
+-        return wrapConstruct(FR.Type.fromString(node.as!string), path, Location.get(node));
++        return wrapConstruct(FR.Type.fromString(node.parseStringHook(path, ctx)), path, Location.get(node));
+
+     else static if (hasStringCtor!(FR.Type))
+-        return wrapConstruct(FR.Type(node.as!string), path, Location.get(node));
++        return wrapConstruct(FR.Type(node.parseStringHook(path, ctx)), path, Location.get(node));
+
+     else static if (is(immutable(FR.Type) == immutable(core.time.Duration)))
+     {
+@@ -733,6 +778,10 @@ package FR.Type parseField (alias FR)
+
+     else static if (is(FR.Type == struct))
+     {
++        // The shorthand applies only after reaching field-wise struct binding.
++        static if (collectionElement)
++            if (isStrictNull(node, ctx))
++                node = emptyMappingAt(node);
+         if (node.nodeID != NodeID.mapping)
+             throw new TypeConfigException(node, "a mapping (object)", path);
+         return node.parseMapping!(FR)(path, defaultValue, ctx, null);
+@@ -743,10 +792,10 @@ package FR.Type parseField (alias FR)
+         // Use `string` type explicitly because `Variant` thinks
+         // `immutable(char)[]` (aka `string`) and `immutable(char[])`
+         // (aka `immutable(string)`) are not compatible.
+-        return node.parseScalar!(string)(path);
++        return node.parseScalar!(string)(path, ctx);
+     // Enum too, as their base type might be an array (including strings)
+     else static if (is(FR.Type == enum))
+-        return node.parseScalar!(FR.Type)(path);
++        return node.parseScalar!(FR.Type)(path, ctx);
+
+     else static if (is(FR.Type : E[K], E, K))
+     {
+@@ -757,11 +806,16 @@ package FR.Type parseField (alias FR)
+         // have initializers, hence their UX for config is less optimal.
+         return node.mapping().map!(
+                 (Node.Pair pair) {
++                    string entryPath()
++                    {
++                        if (ctx.scalarTyping == ScalarTyping.Strict &&
++                            pair.key.nodeID != NodeID.scalar)
++                            return format("%s[%s]", path, pair.key.nodeTypeString());
++                        return format("%s[%s]", path, pair.key.as!string);
++                    }
+                     return tuple(
+-                        pair.key.parseField!(NestedFieldRef!(K, FR))(
+-                            format("%s[%s]", path, pair.key.as!string), K.init, ctx),
+-                        pair.value.parseField!(NestedFieldRef!(E, FR))(
+-                            format("%s[%s]", path, pair.key.as!string), E.init, ctx));
++                        pair.key.parseField!(NestedFieldRef!(K, FR))(entryPath(), K.init, ctx),
++                        pair.value.parseField!(NestedFieldRef!(E, FR), true)(entryPath(), E.init, ctx));
+                 }).assocArray();
+
+     }
+@@ -783,6 +837,8 @@ package FR.Type parseField (alias FR)
+             string key = getUDAs!(FR.Ref, Key)[0].name;
+             return node.mapping().map!(
+                 (Node.Pair pair) {
++                    if (ctx.scalarTyping == ScalarTyping.Strict)
++                        pair.key.requireTag!("str")(path, "!!str (string key)");
+                     scope npath = path.addPath(pair.key.as!string);
+                     // Normal / expected path
+                     if (pair.value.nodeID == NodeID.mapping)
+@@ -798,11 +854,7 @@ package FR.Type parseField (alias FR)
+                     // In this instance, `values` is an empty mapping but might be
+                     // interpreted as a scalar.
+                     if (pair.value.type() == NodeType.null_) {
+-                        string[string] aa;
+-                        Node empty = aa;
+-                        // Ugly hack to keep the location information
+-                        __traits(getMember, empty, "startMark_") = pair.value.startMark();
+-                        return empty.parseMapping!(StructFieldRef!E)(npath,
++                        return emptyMappingAt(pair.value).parseMapping!(StructFieldRef!E)(npath,
+                             E.init, ctx, key.length ? [ key: pair.key ] : null);
+                     }
+
+@@ -833,7 +885,7 @@ package FR.Type parseField (alias FR)
+             // converted, or `sequence` will not iterate.
+             return validateLength(
+                 node.sequence.enumerate.map!(
+-                kv => kv.value.parseField!(NestedFieldRef!(E, FR))(
++                kv => kv.value.parseField!(NestedFieldRef!(E, FR), true)(
+                     format("%s[%s]", path, kv.index), E.init, ctx))
+                 .array()
+             );
+@@ -843,13 +895,45 @@ package FR.Type parseField (alias FR)
+     {
+         static assert (!is(FR.Type == union),
+                        "`union` are not supported. Use a converter instead");
+-        return node.parseScalar!(FR.Type)(path);
++        return node.parseScalar!(FR.Type)(path, ctx);
+     }
+ }
+
++/// Require one of the specified YAML scalar tags.
++private void requireTag (tags...)(Node node, lazy string path, string expected)
++{
++    if (node.nodeID == NodeID.scalar)
++        foreach (tag; tags)
++            if (node.tag == yamlTagPrefix ~ tag)
++                return;
++    throw new ScalarTagConfigException(node, expected, path);
++}
++
++/// String hooks retain D-YAML's original conversion in coercing mode.
++private string parseStringHook (Node node, string path, in Context ctx)
++{
++    if (ctx.scalarTyping == ScalarTyping.Strict)
++        node.requireTag!("str")(path, "!!str (string)");
++    return node.as!string;
++}
++
+ /// Parse a node as a scalar
+-private T parseScalar (T) (Node node, lazy string path)
++private T parseScalar (T) (Node node, lazy string path, in Context ctx)
+ {
++    if (ctx.scalarTyping == ScalarTyping.Strict)
++    {
++        static if (isSomeString!T || is(T == enum))
++            node.requireTag!("str")(path, "!!str (string)");
++        else static if (is(Unqual!T == bool))
++            node.requireTag!("bool")(path, "!!bool (boolean)");
++        else static if (isIntegral!T)
++            node.requireTag!("int")(path, "!!int (integer)");
++        else static if (isFloatingPoint!T)
++            node.requireTag!("float", "int")(path, "!!float (float) or !!int (integer)");
++        else
++            node.requireTag!("bool", "int", "float", "binary", "timestamp",
++                "str")(path, "a non-null standard YAML scalar tag");
++    }
+     if (node.nodeID != NodeID.scalar)
+         throw new TypeConfigException(node, "a value of type " ~ T.stringof, path);
+
+@@ -1011,7 +1095,7 @@ private template NameIs (string searching)
+
+ /// Returns whether or not the field has a `enabled` / `disabled` field,
+ /// and its value. If it does not, returns `true`.
+-private EnabledState isMappingEnabled (M) (Node node, string path, auto ref M default_)
++private EnabledState isMappingEnabled (M) (Node node, string path, auto ref M default_, in Context ctx)
+ {
+     import std.meta : Filter;
+
+@@ -1024,14 +1108,16 @@ private EnabledState isMappingEnabled (M) (Node node, string path, auto ref M de
+                        "`enabled` field `" ~ EMT[0].FieldName ~
+                        "` conflicts with `disabled` field `" ~ DMT[0].FieldName ~ "`");
+
+-        if (auto ptr = "enabled" in node)
+-            return EnabledState(EnabledState.Field.Enabled, (*ptr).parseScalar!(bool)(path.addPath("enabled")));
++        auto ptr = "enabled" in node;
++        if (ptr && !isStrictNull(*ptr, ctx))
++            return EnabledState(EnabledState.Field.Enabled, (*ptr).parseScalar!(bool)(path.addPath("enabled"), ctx));
+         return EnabledState(EnabledState.Field.Enabled, __traits(getMember, default_, EMT[0].FieldName));
+     }
+     else static if (DMT.length)
+     {
+-        if (auto ptr = "disabled" in node)
+-            return EnabledState(EnabledState.Field.Disabled, (*ptr).parseScalar!(bool)(path.addPath("disabled")));
++        auto ptr = "disabled" in node;
++        if (ptr && !isStrictNull(*ptr, ctx))
++            return EnabledState(EnabledState.Field.Disabled, (*ptr).parseScalar!(bool)(path.addPath("disabled"), ctx));
+         return EnabledState(EnabledState.Field.Disabled, __traits(getMember, default_, DMT[0].FieldName));
+     }
+     else
+@@ -1108,3 +1194,16 @@ unittest
+     static assert(!hasFieldWiseCtor!(StructFieldRef!PubKey));
+     static assert( hasStringCtor!PubKey);
+ }
++
++unittest
++{
++    import std.exception : assertThrown;
++
++    const ctx = Context(CLIArgs("strict.yaml"), StrictMode.Error, ScalarTyping.Strict);
++    auto timestamp = Loader.fromString("2020-01-01T00:00:00Z").load();
++    assert(timestamp.parseScalar!SysTime("timestamp", ctx) == timestamp.as!SysTime);
++    auto custom = Loader.fromString("!custom 2020-01-01").load();
++    assertThrown!ScalarTagConfigException(custom.parseScalar!SysTime("timestamp", ctx));
++    auto nullNode = Loader.fromString("~").load();
++    assertThrown!ScalarTagConfigException(nullNode.parseScalar!SysTime("timestamp", ctx));
++}
+diff --git a/source/configy/test.d b/source/configy/test.d
+index daaf503..caed6fb 100644
+--- a/source/configy/test.d
++++ b/source/configy/test.d
+@@ -1066,3 +1066,197 @@ unittest {
+     catch (ConfigException exc)
+         assert(exc.toString() == "/dev/null(2:2): variables[produtcion]: Invalid environment name used");
+ }
++
++/// Strict scalar tags, including both enum backing types and string hooks.
++unittest
++{
++    import std.exception : assertThrown;
++
++    static struct Config
++    {
++        enum Number { first, second }
++        enum Text : string { member = "underlying" }
++        static struct FromString
++        {
++            string text;
++            static FromString fromString(string text) { return FromString(text); }
++        }
++        static struct FromCtor
++        {
++            string text;
++            this(string text) { this.text = text; }
++        }
++        static struct FromYAML
++        {
++            string text;
++            static FromYAML fromYAML(scope ConfigParser!FromYAML parser)
++            {
++                return FromYAML(parser.parseAs!string);
++            }
++        }
++
++        @Optional string text;
++        Number number = Number.second;
++        @Optional Text symbol;
++        bool flag;
++        @Optional byte count;
++        double ratio = 0;
++        @Optional FromString hook;
++        @Optional FromCtor ctor;
++        @Optional FromYAML delegated;
++    }
++
++    auto parse(string yaml)
++    {
++        return parseConfigString!Config(yaml, "strict.yaml", StrictMode.Error, ScalarTyping.Strict);
++    }
++
++    auto parsed = parse(q"YAML
++text: "0123"
++number: first
++symbol: member
++flag: true
++count: 127
++ratio: 2
++hook: abc
++ctor: def
++delegated: ghi
++YAML");
++    assert(parsed.text == "0123" && parsed.number == Config.Number.first);
++    assert(parsed.symbol == Config.Text.member && parsed.flag && parsed.count == 127);
++    assert(parsed.ratio == 2 && parse("ratio: 2.5").ratio == 2.5);
++    assert(parsed.hook.text == "abc" && parsed.ctor.text == "def" && parsed.delegated.text == "ghi");
++    foreach (yaml; ["text: 123", "text: !custom 123", "number: 0", "symbol: true",
++        "flag: 1", "flag: 'true'", "count: true", "count: 1.0", "count: '1'",
++        "ratio: '2'", "hook: 1", "hook: [a]", "ctor: !custom abc", "ctor: {=: abc}",
++        "delegated: 1"])
++        assertThrown!ScalarTagConfigException(parse(yaml));
++    assertThrown!TypeConfigException(parse("count: 128"));
++    assertThrown!TypeConfigException(parse("symbol: underlying"));
++
++    auto coerce = parseConfigString!Config("text: ~\ncount: true\nhook: 42\nctor: 99", "coerce.yaml");
++    assert(coerce.text == "null" && coerce.count == 1);
++    assert(coerce.hook.text == "42" && coerce.ctor.text == "99");
++}
++
++/// Null presence, collection bodies, and key typing.
++unittest
++{
++    import std.exception : assertThrown, collectException;
++
++    static struct Entry
++    {
++        string name = "default";
++    }
++    static struct Named
++    {
++        string name;
++        string extra = "default";
++    }
++    static struct Enabled
++    {
++        bool enabled = true;
++        string text = "enabled default";
++    }
++    static struct Disabled
++    {
++        bool disabled;
++        string text = "disabled default";
++    }
++    static struct Hook
++    {
++        bool sawNull;
++
++        static Hook fromYAML(scope ConfigParser!Hook parser)
++        {
++            return Hook(parser.node.tag == "tag:yaml.org,2002:null");
++        }
++    }
++    static struct Config
++    {
++        string required;
++        string optional = "default";
++        SetInfo!int setInfo;
++        Entry nested;
++        Enabled enableSection;
++        Disabled disableSection;
++        @Optional Entry[] entries;
++        @Optional Hook[] hooks;
++        @Optional SetInfo!Hook[] wrappedHooks;
++        @Optional SetInfo!Hook[string] wrappedHookMap;
++        @Optional SetInfo!Entry[] wrappedEntries;
++        @Optional SetInfo!int[] wrappedInts;
++        @Optional Entry[string] map;
++        @Optional string[] texts;
++        @Optional string[string] stringKeys;
++        @Optional string[int] intKeys;
++        @Optional @Key() Entry[] labels;
++        @Optional @Key("name") Named[] named;
++    }
++
++    auto parse(string yaml, StrictMode mode = StrictMode.Error)
++    {
++        return parseConfigString!Config("required: ok\n" ~ yaml, "strict.yaml", mode, ScalarTyping.Strict);
++    }
++
++    auto parsed = parse(q"YAML
++optional: ~
++setInfo: null
++nested:
++enableSection: {enabled: null, text: present}
++disableSection: {disabled: null, text: present}
++entries: [null]
++hooks: [null]
++wrappedHooks: [null]
++wrappedHookMap: {key: null}
++wrappedEntries: [null]
++map: {key: null}
++intKeys: {1: abc}
++labels: {label: null}
++named: {key: null}
++YAML");
++    assert(parsed.optional == "default" && !parsed.setInfo.set && parsed.nested.name == "default");
++    assert(parsed.enableSection.enabled && parsed.enableSection.text == "present");
++    assert(!parsed.disableSection.disabled && parsed.disableSection.text == "present");
++    assert(parsed.hooks[0].sawNull);
++    assert(parsed.wrappedHooks[0].set && parsed.wrappedHooks[0].value.sawNull);
++    assert(parsed.wrappedHookMap["key"].set && parsed.wrappedHookMap["key"].value.sawNull);
++    assert(parsed.wrappedEntries[0].set && parsed.wrappedEntries[0].value.name == "default");
++    assert(parsed.entries[0].name == "default" && parsed.map["key"].name == "default");
++    assert(parsed.intKeys[1] == "abc" && parsed.labels[0].name == "default");
++    assert(parsed.named[0].name == "key" && parsed.named[0].extra == "default");
++
++    foreach (yaml; ["wrappedInts: [null]", "texts: [null]", "stringKeys: {k: null}", "stringKeys: {1: x}",
++        "intKeys: {'1': x}", "labels: {123: null}", "named: {!custom key: null}"])
++        assertThrown!ScalarTagConfigException(parse(yaml));
++    foreach (mode; [StrictMode.Error, StrictMode.Warn, StrictMode.Ignore])
++    {
++        assert(parse("named: {key: {name: null}}", mode).named[0].name == "key");
++        enum duplicate = "required: ok\nnamed: {key: {name: other}}";
++        enum nullName = "required: ok\nnamed: {key: {name: null}}";
++        if (mode == StrictMode.Error)
++        {
++            assert(parseConfigString!Config(duplicate, "strict.yaml", mode,
++                ScalarTyping.Strict).named[0].name == "key");
++            assert(parseConfigString!Config(nullName, "coerce.yaml", mode).named[0].name == "key");
++            assert(parseConfigString!Config(duplicate, "coerce.yaml", mode).named[0].name == "key");
++        }
++        else
++        {
++            assertThrown!ConfigException(parseConfigString!Config(duplicate, "strict.yaml",
++                mode, ScalarTyping.Strict));
++            assertThrown!ConfigException(parseConfigString!Config(nullName, "coerce.yaml", mode));
++            assertThrown!ConfigException(parseConfigString!Config(duplicate, "coerce.yaml", mode));
++        }
++
++        assertThrown!ScalarTagConfigException(parse("1: x", mode));
++        assertThrown!ScalarTagConfigException(parse("!custom optional: x", mode));
++        assertThrown!ScalarTagConfigException(parse("? [a, b]\n: x", mode));
++    }
++
++    auto err = collectException!NullValueConfigException(
++        parseConfigString!Config("required: ~", "strict.yaml", StrictMode.Error, ScalarTyping.Strict));
++    assert(err && err.path == "required");
++    assert(format("%s", err) ==
++        "strict.yaml(0:10): required: required value is null. Quote the value if you meant a literal such as `~`.", format("%s", err));
++}

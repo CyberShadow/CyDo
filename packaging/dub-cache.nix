@@ -1,4 +1,4 @@
-{ pkgs, version, dubBuildType
+{ pkgs, version, dubBuildType, preparePatchedConfigy
 , compiler ? pkgs.ldc
 , dubFlags ? []
 , nativeBuildInputs ? [ pkgs.pkg-config ]
@@ -7,9 +7,13 @@
 }:
 let
   # Use the real dependency declarations and build types with an empty main.
-  recipe = builtins.replaceStrings [ ''preGenerateCommands "sh scripts/generate-version.sh"'' ] [ "" ]
+  # Give the dummy executable a separate DUB cache key from the real CLI.
+  recipe = builtins.replaceStrings
+    [ ''name "cydo"'' ''preGenerateCommands "sh scripts/generate-version.sh"'' ]
+    [ ''name "cydo-dependency-cache"'' "" ]
     (builtins.readFile ../dub.sdl);
-  src = pkgs.runCommand "cydo-dub-cache-source" {
+  # The local package must have the same absolute path in both sandboxes.
+  src = pkgs.runCommand "source" {
     inherit recipe;
     passAsFile = [ "recipe" ];
   } ''
@@ -23,6 +27,7 @@ let
     pname = "cydo-dub-cache-${dubBuildType}";
     inherit version src dubBuildType compiler nativeBuildInputs buildInputs PKG_CONFIG_LIBDIR;
     dubLock = ../dub-lock.json;
+    postPatch = "${preparePatchedConfigy}";
     dontStrip = true;
     buildPhase = pkgs.lib.optionalString (dubBuildType == "unittest") ''
       runHook preBuild
@@ -33,6 +38,7 @@ let
       runHook preInstall
       mkdir -p "$out"
       cp -Tr "$DUB_HOME" "$out/.dub"
+      cp -Tr .deps "$out/.deps"
       runHook postInstall
     '';
   } // pkgs.lib.optionalAttrs (dubFlags != []) { inherit dubFlags; });
@@ -44,7 +50,8 @@ in
     # use the same DUB_HOME, including for generated dependency sources.
     export DUB_HOME="$NIX_BUILD_TOP/.dub"
     cp -Trp ${cache}/.dub "$DUB_HOME"
-    chmod -R +w "$DUB_HOME"
+    cp -Trp ${cache}/.deps .deps
+    chmod -R +w "$DUB_HOME" .deps
   '';
   passthru.dubCache = cache;
 }

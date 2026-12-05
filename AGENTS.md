@@ -8,6 +8,7 @@ For a general overview of the project and high-level direction, please see @docs
 
 All dependencies (D compiler, Node.js 22, npm, etc.) are provided by Nix.
 Use `nix develop -ic` to prefix commands, or enter `nix develop` interactively.
+Configy builds from `.deps/configy`, which the dev shell prepares from `patches/` (re-enter the shell after the patch changes).
 
 **One-time setup:**
 ```bash

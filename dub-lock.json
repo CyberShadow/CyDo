@@ -8,10 +8,6 @@
       "version": "1.7.0",
       "sha256": "02wcb22g09jd7yqi5fs9kcnh5n9qp2r54y2cb32s0hkrm9sna661"
     },
-    "configy": {
-      "version": "2.2.0",
-      "sha256": "0l461nflqc2kpv02y6abfnibcbw9jzbnp1pfkqlj6bifr8xbf1fi"
-    },
     "djinja": {
       "version": "e7a2cbe35aa793309f40e3c0328ef50689d13c52",
       "repository": "https://github.com/CyberShadow/djinja.git",

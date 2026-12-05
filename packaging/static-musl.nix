@@ -1,4 +1,4 @@
-{ pkgs, backendCommon }:
+{ pkgs, backendCommon, configy, preparePatchedConfigy }:
 let
   inherit (pkgs) lib;
   cross = pkgs.pkgsCross.musl64;
@@ -44,7 +44,7 @@ let
     buildInputs = [ ];
     PKG_CONFIG_LIBDIR = "${lib.getDev static.openssl}/lib/pkgconfig";
   };
-  dubCache = import ./dub-cache.nix (buildSettings // { inherit pkgs; inherit (backendCommon) version; });
+  dubCache = import ./dub-cache.nix (buildSettings // { inherit pkgs preparePatchedConfigy; inherit (backendCommon) version; });
 
   dubPackages = (lib.importJSON backendCommon.dubLock).dependencies;
   # ae and the OpenSSL binding publish their license notices in README.md.
@@ -69,7 +69,7 @@ let
     uninode = "LICENSE.md";
   };
 in
-assert builtins.attrNames dubLicenses == builtins.attrNames (removeAttrs dubPackages [ "silly" ]);
+assert builtins.attrNames dubLicenses == builtins.attrNames ((removeAttrs dubPackages [ "silly" ]) // { inherit configy; });
 pkgs.buildDubPackage (backendCommon // buildSettings // dubCache // {
   pname = "cydo-static-musl";
   nativeBuildInputs = buildSettings.nativeBuildInputs ++ [ pkgs.binutils pkgs.jq pkgs.unzip ];
@@ -95,7 +95,7 @@ pkgs.buildDubPackage (backendCommon // buildSettings // dubCache // {
     licenses="$out/share/licenses"
     mkdir -p "$licenses"
     ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: filename: ''
-      packageDir="$DUB_HOME/packages/${name}/${dubPackages.${name}.version}/${name}"
+      packageDir=${if name == "configy" then configy else ''"$DUB_HOME/packages/${name}/${dubPackages.${name}.version}/${name}"''}
       {
         printf '%s\n' '${name} (DUB)'
         ${lib.optionalString (filename == "README.md") ''

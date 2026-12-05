@@ -40,6 +40,7 @@ RSYNC_OPTS=(
     -av
     --delete
     --no-perms --no-owner --no-group
+    --filter='+ /.deps/***'
     --filter=':- .gitignore'
     --exclude='.cydo/'
     --exclude='.vagrant/'

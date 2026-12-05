@@ -12,3 +12,5 @@ result-*
 tests/test-results/
 
 /docs/operating-cydo.local.md
+
+/.deps/

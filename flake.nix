@@ -19,6 +19,7 @@
       version = "0.0.0";
       nativeDubCache = pkgs: dubBuildType: import ./packaging/dub-cache.nix {
         inherit pkgs version dubBuildType;
+        preparePatchedConfigy = preparePatchedConfigy pkgs;
       };
 
       lineTablesPostPatch = ''
@@ -131,6 +132,45 @@
         "harness-ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
         "ui/semantic-shell.spec.ts" = [ "harness-ui/semantic-shell-helpers.ts" ];
       };
+
+      patchedConfigy = pkgs: pkgs.stdenvNoCC.mkDerivation rec {
+        pname = "configy-patched";
+        version = "2.2.0";
+        src = pkgs.fetchurl {
+          name = "dub-configy-${version}.zip";
+          url = "mirror://dub/configy/${version}.zip";
+          sha256 = "0l461nflqc2kpv02y6abfnibcbw9jzbnp1pfkqlj6bifr8xbf1fi";
+        };
+        nativeBuildInputs = [ pkgs.unzip ];
+        patches = [ ./patches/configy-2.2.0-strict-scalar-typing.patch ];
+        patchFlags = [ "-p1" "--fuzz=0" ];
+        dontConfigure = true;
+        dontBuild = true;
+        dontFixup = true;
+        installPhase = ''
+          mkdir -p "$out"
+          cp -a . "$out/"
+        '';
+      };
+
+      # Dub writes the built library into the package directory. Install a
+      # writable copy once per patched source so re-entering the shell preserves it.
+      preparePatchedConfigy = pkgs: pkgs.writeShellScript "prepare-patched-configy" ''
+        set -e
+        source=${patchedConfigy pkgs}
+        packageDir="''${source##*/}"
+        if [[ $(readlink .deps/configy) == "$packageDir" ]]; then
+          exit 0
+        fi
+        mkdir -p .deps
+        if [[ ! -d ".deps/$packageDir" ]]; then
+          staging=$(mktemp -d .deps/configy.XXXXXXXX)
+          trap 'rm -rf -- "$staging"' EXIT
+          cp -R --no-preserve=mode "$source/." "$staging/"
+          mv -nT "$staging" ".deps/$packageDir"
+        fi
+        ln -sfnT "$packageDir" .deps/configy
+      '';
 
       backendFiles = lib.fileset.unions [
         ./source
@@ -447,6 +487,8 @@ EOF
 
           backendStaticMusl = import ./packaging/static-musl.nix {
             inherit pkgs backendCommon;
+            configy = patchedConfigy pkgs;
+            preparePatchedConfigy = preparePatchedConfigy pkgs;
           };
 
           releaseTarball = import ./packaging/release {
@@ -1716,6 +1758,8 @@ EOF
                 NIX_LOG_DIR="$CYDO_TEST_NIX_STATE_DIR/logs" \
                 ${nixForUnitTests}/bin/nix-store --load-db < ${nixFixtureClosure}/registration || exit 1
 
+              dub test --root=.deps/configy --skip-registry=all || exit 1
+
               # The builder inherits SIG_IGN for SIGPIPE, which would mask a missing runner initialization.
               env --default-signal=PIPE dub test --skip-registry=all --compiler=${lib.getExe pkgs.ldc}
             '' + ''
@@ -1939,6 +1983,15 @@ EOF
         in
         {
           default = pkgs.mkShell {
+            shellHook = ''
+              if ! (
+                projectRoot=$(git rev-parse --show-toplevel 2>/dev/null) &&
+                  cd "$projectRoot" && [[ -w . ]] && ${preparePatchedConfigy pkgs}
+              ); then
+                echo "warning: could not prepare .deps/configy in this Git checkout" >&2
+              fi
+            '';
+
             CYDO_PLAYWRIGHT_CORE = playwrightCore pkgs;
             FONTCONFIG_FILE = browserFontConfig pkgs;
             buildInputs = with pkgs; [
