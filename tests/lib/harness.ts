@@ -11,7 +11,7 @@ type AgentRestriction = [AgentType, ...AgentType[]];
 
 type Options = {
   backendEnv?: Record<string, string>;
-  cydoConfig?: (agentType: AgentType) => string;
+  cydoConfig?: string | ((agentType: AgentType) => string);
   backendReadiness?: { path: "/ws"; connection: "close" };
   allowUnknownAgentData?: boolean;
 } & (
@@ -102,7 +102,10 @@ export async function runHarness(file: string) {
       !options.except?.includes(agentType),
     `${title} excludes agent ${agentType}`,
   );
-  const cydoConfig = options.cydoConfig?.(agentType);
+  const cydoConfig =
+    typeof options.cydoConfig === "function"
+      ? options.cydoConfig(agentType)
+      : options.cydoConfig;
   // Match the per-test timeout in tests/playwright.config.ts.
   const timeoutMs = 600_000;
   const budget = new AbortController();
