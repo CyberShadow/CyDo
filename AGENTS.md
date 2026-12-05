@@ -60,8 +60,7 @@ from the git-tracked tree: `git add` new files before running them.
 
 Run screenshot scripts via `nix develop -ic` to use the flake's browser fonts.
 Capture the real app at a fixed viewport, in both themes for visual changes.
-Opening PNGs with the Read tool crashes sessions. Have a sub-task review
-the screenshots and check for missing glyphs.
+Check the screenshots for missing glyphs.
 
 **Branches:**
 
