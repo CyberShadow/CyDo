@@ -48,7 +48,7 @@ function countRenders() {
   const restoreRender = replaceProperty(hooks, "__r", (vnode: VNode) => {
     if (typeof vnode.type === "function") {
       const name = vnode.type.name.replace(
-        /^(Sidebar|SidebarItem|MessageView)2$/,
+        /^(Sidebar|SidebarItem|MessageView|SystemBanner|WelcomePage|SearchPopup)2$/,
         "$1",
       );
       renders.set(name, (renders.get(name) ?? 0) + 1);
@@ -80,6 +80,9 @@ function countRenders() {
       AppContent: renders.get("AppContent") ?? 0,
       Sidebar: renders.get("Sidebar") ?? 0,
       SidebarItem: renders.get("SidebarItem") ?? 0,
+      SystemBanner: renders.get("SystemBanner") ?? 0,
+      WelcomePage: renders.get("WelcomePage") ?? 0,
+      SearchPopup: renders.get("SearchPopup") ?? 0,
       TaskLink: renders.get("TaskLink") ?? 0,
       SessionViewInner: renders.get("SessionViewInner") ?? 0,
       MessageView: renders.get("MessageView") ?? 0,
@@ -94,6 +97,7 @@ function countRenders() {
 
 export async function mountAppForRenderCounts(path: string, app: VNode) {
   const previousPath = location.href;
+  const previousTitle = document.title;
   const previousState: unknown = history.state;
   history.replaceState(null, "", path);
   const frames = new Map<number, FrameRequestCallback>();
@@ -107,7 +111,7 @@ export async function mountAppForRenderCounts(path: string, app: VNode) {
     return frameId;
   });
   stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
-  stubIntersectionObserver(stubGlobal);
+  const observed = stubIntersectionObserver(stubGlobal);
   stubGlobal(
     "ResizeObserver",
     class {
@@ -143,6 +147,7 @@ export async function mountAppForRenderCounts(path: string, app: VNode) {
       });
     } finally {
       root.remove();
+      document.title = previousTitle;
       history.replaceState(previousState, "", previousPath);
       for (const restore of restoreStubs.reverse()) restore();
     }
@@ -167,9 +172,11 @@ export async function mountAppForRenderCounts(path: string, app: VNode) {
   function assertSetupCounts() {
     const counts = takeCounts();
     for (const [name, count] of Object.entries(counts))
-      expect(count, name).toBeGreaterThan(0);
+      if (name !== "WelcomePage" && name !== "SearchPopup") {
+        expect(count, name).toBeGreaterThan(0);
+      }
     return counts;
   }
 
-  return { root, flushPublication, takeCounts, assertSetupCounts };
+  return { root, flushPublication, takeCounts, assertSetupCounts, observed };
 }

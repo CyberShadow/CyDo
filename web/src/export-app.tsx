@@ -1,4 +1,5 @@
-import { TaskStoreContext } from "./useTaskStore";
+import { taskSnapshot } from "./taskProjections";
+import { TaskStoreContext, useTidProjection } from "./useTaskStore";
 import { OverlayProvider } from "./overlay";
 import { TaskRoutesContext } from "./components/TaskLink";
 import { useCallback, useMemo, useState } from "preact/hooks";
@@ -17,15 +18,13 @@ export function ExportApp() {
     store,
     activeTaskId,
     setActiveTaskId,
-    sidebarTasks,
+
     typeInfo,
     getTaskHref,
-    getByTid,
     exportLoadError,
     ordinaryDraftStore,
     heicConversion,
     getHeicConversion,
-    inputDraftTids,
     readInputDraft,
   } = useExportedTaskManager();
 
@@ -37,10 +36,14 @@ export function ExportApp() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   const activeTid = activeTaskId !== null ? parseInt(activeTaskId, 10) : NaN;
-  const active = !isNaN(activeTid) ? (getByTid(activeTid) ?? null) : null;
+  const active = useTidProjection(
+    Number.isNaN(activeTid) ? null : activeTid,
+    taskSnapshot,
+    store,
+  );
 
   const { outlineOpen, closeOutline, toggleOutline } = useOutlinePane(
-    active !== null && active.tid !== null,
+    active !== undefined && active.tid !== null,
   );
 
   const handleSidebarSelect = useCallback(
@@ -68,16 +71,12 @@ export function ExportApp() {
               <div class="sidebar-backdrop" onClick={handleCloseSidebar} />
             )}
             <Sidebar
-              tasks={sidebarTasks}
+              readInputDraft={readInputDraft}
               tasksLoading={false}
               activeTaskId={activeTaskId}
-              attention={new Set()}
-              inputDraftTids={inputDraftTids}
-              readInputDraft={readInputDraft}
               onSelectTask={handleSidebarSelect}
               showBackButton={false}
               getTaskHref={getTaskHref}
-              taskTypes={typeInfo}
               visible={sidebarOpen}
             />
             {active ? (

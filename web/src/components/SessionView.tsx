@@ -1,7 +1,6 @@
 import type { DraftImageUploads } from "../draftImageUploads";
 import { agentPickerReady } from "../draftReconciler";
 import { useOverlayOpen } from "../overlay";
-import type { GlobalAttention } from "./Sidebar";
 import { hasDraftTitle } from "../draftReconciler";
 import { TaskSettingsForm } from "./TaskSettingsForm";
 import { normalizeFilePath } from "../lib/localFileLinks";
@@ -130,7 +129,7 @@ interface SessionViewProps {
   theme: Theme;
   onToggleTheme: () => void;
   onToggleSidebar: () => void;
-  globalAttention?: GlobalAttention;
+
   titleSavePending?: boolean;
   settingsAgent?: AgentInfo;
   settingsAgents?: readonly AgentInfo[];
@@ -229,7 +228,7 @@ function SessionViewInner({
   theme,
   onToggleTheme,
   onToggleSidebar,
-  globalAttention,
+
   titleSavePending,
   settingsAgent,
   settingsAgents,
@@ -575,14 +574,15 @@ function SessionViewInner({
     };
   }, [isActive, isOverlayOpen]);
 
-  const toggleTaskChanges = () => {
-    if (fileViewerState) {
+  const filesOpen = fileViewerState !== null;
+  const toggleTaskChanges = useCallback(() => {
+    if (filesOpen) {
       closeFileViewer();
     } else {
       const path = firstTreePath([...task.trackedFiles.keys()]);
       if (path !== undefined) openFileViewer(path, "cumulative");
     }
-  };
+  }, [filesOpen, closeFileViewer, openFileViewer, task.trackedFiles]);
 
   const baseDir = task.sessionInfo?.cwd || null;
   const fileAccess = useMemo(
@@ -599,37 +599,43 @@ function SessionViewInner({
     settingsAllowedAgents !== undefined,
     settingsAgents ?? null,
   );
-  const sameDriverAgents =
-    settingsAgents?.filter(
-      (agent) =>
-        agent.driver === task.driver &&
-        settingsAllowedAgents?.includes(agent.name),
-    ) ?? [];
+  const sameDriverAgents = useMemo(
+    () =>
+      settingsAgents?.filter(
+        (agent) =>
+          agent.driver === task.driver &&
+          settingsAllowedAgents?.includes(agent.name),
+      ) ?? [],
+    [settingsAgents, task.driver, settingsAllowedAgents],
+  );
   const showAgentPicker = onExistingAgentChange !== undefined;
   const showSettings =
     canMutateHistory && settingsAgent && settings && onExistingOverridesChange;
 
   const savedAgent = task.agentName ?? task.sessionInfo?.agent_name;
-  const loadingAgentPicker =
-    canMutateHistory && showAgentPicker && !agentPolicyReady && savedAgent ? (
-      <section
-        class="task-settings-form"
-        role="group"
-        aria-label="Task settings"
-      >
-        <label class="task-panel-row task-settings-field">
-          <span class="task-settings-label">Agent</span>
-          <AgentPicker
-            agents={[]}
-            selected={savedAgent}
-            unlistedSelection={savedAgent}
-            disabled
-            className="text-input"
-            onChange={() => {}}
-          />
-        </label>
-      </section>
-    ) : undefined;
+  const loadingAgentPicker = useMemo(
+    () =>
+      canMutateHistory && showAgentPicker && !agentPolicyReady && savedAgent ? (
+        <section
+          class="task-settings-form"
+          role="group"
+          aria-label="Task settings"
+        >
+          <label class="task-panel-row task-settings-field">
+            <span class="task-settings-label">Agent</span>
+            <AgentPicker
+              agents={[]}
+              selected={savedAgent}
+              unlistedSelection={savedAgent}
+              disabled
+              className="text-input"
+              onChange={() => {}}
+            />
+          </label>
+        </section>
+      ) : undefined,
+    [canMutateHistory, showAgentPicker, agentPolicyReady, savedAgent],
+  );
 
   const agentWritePending = (settings?.edit.agent.pending.length ?? 0) > 0;
   const typeWritePending = (settings?.edit.taskType.pending.length ?? 0) > 0;
@@ -674,6 +680,126 @@ function SessionViewInner({
       ? settings.defaults.values
       : undefined;
 
+  const handleKill = useCallback(() => {
+    onKill(task.uuid);
+  }, [onKill, task.uuid]);
+  const handleCloseStdin = useCallback(() => {
+    onCloseStdin(task.uuid);
+  }, [onCloseStdin, task.uuid]);
+  const handleResume = useCallback(() => {
+    onResume(task.uuid);
+  }, [onResume, task.uuid]);
+  const handleSetTitle = useCallback(
+    (
+      title: string,
+      onResult: Parameters<NonNullable<typeof onSetTaskTitle>>[2],
+    ) => {
+      onSetTaskTitle?.(tid, title, onResult);
+    },
+    [onSetTaskTitle, tid],
+  );
+  const bannerPanel = useMemo(
+    () =>
+      task.tid === null
+        ? undefined
+        : {
+            open: settingsOpen,
+            onOpenChange: setSettingsOpen,
+            settingsUnavailable:
+              orphan && !loadingAgentPicker
+                ? "Task settings are unavailable because this agent is no longer configured."
+                : undefined,
+            showAgentPicker: Boolean(
+              (showSettings && showAgentPicker) || loadingAgentPicker,
+            ),
+            showTypePicker: Boolean(showSettings && typePicker),
+            settings: showSettings ? (
+              <TaskSettingsForm
+                mode="existing"
+                alive={task.alive}
+                processing={task.isProcessing}
+                switchPending={settings.edit.overrides.pending.length > 0}
+                defaults={settingsDefaults}
+                defaultsLoadingIdentity={loadingIdentity}
+                defaultsLoadingReason={
+                  loadingIdentity === "taskType"
+                    ? typeWritePending
+                      ? `Switching to ${settings.edit.desiredTaskType}…`
+                      : `Loading ${settings.edit.desiredTaskType}'s settings…`
+                    : agentWritePending
+                      ? `Switching to ${settings.edit.desiredAgent}…`
+                      : showAgentPicker || loadingIdentity === "agent"
+                        ? `Loading ${settings.edit.desiredAgent}'s settings…`
+                        : undefined
+                }
+                typePicker={typePicker}
+                agent={settingsAgent}
+                agentPicker={
+                  showAgentPicker
+                    ? {
+                        agents: sameDriverAgents,
+                        selected: settings.edit.desiredAgent,
+                        disabled:
+                          !agentPolicyReady ||
+                          sameDriverAgents.length === 0 ||
+                          (sameDriverAgents.length === 1 &&
+                            sameDriverAgents[0]?.name ===
+                              settings.edit.desiredAgent),
+                        unlistedSelection: !agentPolicyReady
+                          ? settings.edit.desiredAgent
+                          : settingsAllowedAgents?.includes(
+                                settings.edit.desiredAgent,
+                              )
+                            ? undefined
+                            : `${settings.edit.desiredAgent} (not allowed)`,
+                        onChange: (agentName) => {
+                          onExistingAgentChange(tid, agentName);
+                        },
+                      }
+                    : undefined
+                }
+                overrides={settings.edit.desiredOverrides}
+                prompts={
+                  settingsDefaults &&
+                  settings.edit.desiredOverrides.system_prompt_template ===
+                    settings.edit.observedOverrides.system_prompt_template
+                    ? settingsPrompts
+                    : undefined
+                }
+                errors={settings.edit.error ? [settings.edit.error] : []}
+                onOverridesChange={(overrides) => {
+                  onExistingOverridesChange(tid, overrides);
+                }}
+              />
+            ) : (
+              loadingAgentPicker
+            ),
+          },
+    [
+      task.tid,
+      settingsOpen,
+      orphan,
+      showSettings,
+      showAgentPicker,
+      loadingAgentPicker,
+      agentPolicyReady,
+      sameDriverAgents,
+      settingsAllowedAgents,
+      task.alive,
+      task.isProcessing,
+      settings,
+      settingsDefaults,
+      typePicker,
+      loadingIdentity,
+      typeWritePending,
+      agentWritePending,
+      settingsAgent,
+      onExistingAgentChange,
+      tid,
+      settingsPrompts,
+      onExistingOverridesChange,
+    ],
+  );
   const view = (
     <>
       <SystemBanner
@@ -685,83 +811,7 @@ function SessionViewInner({
           Object.keys(settings?.edit.desiredOverrides ?? task.overrides ?? {})
             .length > 0
         }
-        panel={
-          task.tid === null
-            ? undefined
-            : {
-                open: settingsOpen,
-                onOpenChange: setSettingsOpen,
-                settingsUnavailable:
-                  orphan && !loadingAgentPicker
-                    ? "Task settings are unavailable because this agent is no longer configured."
-                    : undefined,
-                showAgentPicker: Boolean(
-                  (showSettings && showAgentPicker) || loadingAgentPicker,
-                ),
-                showTypePicker: Boolean(showSettings && typePicker),
-                settings: showSettings ? (
-                  <TaskSettingsForm
-                    mode="existing"
-                    alive={task.alive}
-                    processing={task.isProcessing}
-                    switchPending={settings.edit.overrides.pending.length > 0}
-                    defaults={settingsDefaults}
-                    defaultsLoadingIdentity={loadingIdentity}
-                    defaultsLoadingReason={
-                      loadingIdentity === "taskType"
-                        ? typeWritePending
-                          ? `Switching to ${settings.edit.desiredTaskType}…`
-                          : `Loading ${settings.edit.desiredTaskType}'s settings…`
-                        : agentWritePending
-                          ? `Switching to ${settings.edit.desiredAgent}…`
-                          : showAgentPicker || loadingIdentity === "agent"
-                            ? `Loading ${settings.edit.desiredAgent}'s settings…`
-                            : undefined
-                    }
-                    typePicker={typePicker}
-                    agent={settingsAgent}
-                    agentPicker={
-                      showAgentPicker
-                        ? {
-                            agents: sameDriverAgents,
-                            selected: settings.edit.desiredAgent,
-                            disabled:
-                              !agentPolicyReady ||
-                              sameDriverAgents.length === 0 ||
-                              (sameDriverAgents.length === 1 &&
-                                sameDriverAgents[0]?.name ===
-                                  settings.edit.desiredAgent),
-                            unlistedSelection: !agentPolicyReady
-                              ? settings.edit.desiredAgent
-                              : settingsAllowedAgents?.includes(
-                                    settings.edit.desiredAgent,
-                                  )
-                                ? undefined
-                                : `${settings.edit.desiredAgent} (not allowed)`,
-                            onChange: (agentName) => {
-                              onExistingAgentChange(tid, agentName);
-                            },
-                          }
-                        : undefined
-                    }
-                    overrides={settings.edit.desiredOverrides}
-                    prompts={
-                      settingsDefaults &&
-                      settings.edit.desiredOverrides.system_prompt_template ===
-                        settings.edit.observedOverrides.system_prompt_template
-                        ? settingsPrompts
-                        : undefined
-                    }
-                    errors={settings.edit.error ? [settings.edit.error] : []}
-                    onOverridesChange={(overrides) => {
-                      onExistingOverridesChange(tid, overrides);
-                    }}
-                  />
-                ) : (
-                  loadingAgentPicker
-                ),
-              }
-        }
+        panel={bannerPanel}
         agentName={
           task.agentName ||
           task.sessionInfo?.agent_name ||
@@ -788,23 +838,16 @@ function SessionViewInner({
         killScope={task.killScope}
         theme={theme}
         onToggleTheme={onToggleTheme}
-        onKill={() => {
-          onKill(task.uuid);
-        }}
-        onCloseStdin={() => {
-          onCloseStdin(task.uuid);
-        }}
+        onKill={handleKill}
+        onCloseStdin={handleCloseStdin}
         titleSavePending={titleSavePending}
         onSetTitle={
           onSetTaskTitle && !exportMode && canMutateHistory && !orphan
-            ? (title, onResult) => {
-                onSetTaskTitle(tid, title, onResult);
-              }
+            ? handleSetTitle
             : undefined
         }
         taskType={task.taskType}
         onToggleSidebar={onToggleSidebar}
-        globalAttention={globalAttention}
         archived={task.archived}
         archiving={task.archiving}
         onSetArchived={
@@ -812,13 +855,7 @@ function SessionViewInner({
           onSetArchived && task.historyLoaded ? handleSetArchived : undefined
         }
         resumable={task.resumable}
-        onResume={
-          task.historyLoaded
-            ? () => {
-                onResume(task.uuid);
-              }
-            : undefined
-        }
+        onResume={task.historyLoaded ? handleResume : undefined}
         exportMode={exportMode}
       />
       {fileViewerState && (
@@ -1067,7 +1104,7 @@ interface DraftSessionViewProps {
   theme: Theme;
   onToggleTheme: () => void;
   onToggleSidebar: () => void;
-  globalAttention?: GlobalAttention;
+
   imageStore?: ControlledImageStore;
   draftImageUploads?: DraftImageUploads;
   serverDraftImages?: DraftImageList;
@@ -1092,7 +1129,7 @@ export function DraftSessionView({
   theme,
   onToggleTheme,
   onToggleSidebar,
-  globalAttention,
+
   imageStore,
   draftImageUploads,
   serverDraftImages,
@@ -1284,6 +1321,55 @@ export function DraftSessionView({
     }
   };
 
+  const bannerPanel = useMemo(
+    () => ({
+      draft: true,
+      open: settingsOpen,
+      onOpenChange: setSettingsOpen,
+      settings: settings ? (
+        <TaskSettingsForm
+          mode="draft"
+          alive={false}
+          defaults={settingsDefaults}
+          agent={settingsAgent}
+          title={settings.title}
+          createdByTid={createdByTid}
+          overrides={settings.overrides}
+          awaitingDraft={settings.remoteTid === null}
+          prompts={settings.prompts}
+          errors={settings.errors.filter(
+            (error) => error !== entryWriteError && error !== agentWriteError,
+          )}
+          blockedSendAttempt={blockedSendAttempt}
+          disabledReason={
+            draftView.disabled
+              ? "Task settings are unavailable while the draft is locked"
+              : !draftView.metadataReady
+                ? "Waiting for task settings to load"
+                : undefined
+          }
+          overridesLocked={settings.settingsLocked}
+          titleLocked={draftView.waiting}
+          onTitleChange={settings.onTitleChange}
+          onOverridesChange={settings.onOverridesChange}
+        />
+      ) : undefined,
+    }),
+    [
+      settingsOpen,
+      settings,
+      settingsDefaults,
+      settingsAgent,
+      createdByTid,
+      blockedSendAttempt,
+      entryWriteError,
+      agentWriteError,
+      draftView.disabled,
+      draftView.waiting,
+      draftView.metadataReady,
+    ],
+  );
+
   return (
     <>
       <SystemBanner
@@ -1301,40 +1387,7 @@ export function DraftSessionView({
           hasDraftTitle(title) ||
           Object.keys(settings?.serverSettings.overrides ?? {}).length > 0
         }
-        panel={{
-          draft: true,
-          open: settingsOpen,
-          onOpenChange: setSettingsOpen,
-          settings: settings ? (
-            <TaskSettingsForm
-              mode="draft"
-              alive={false}
-              defaults={settingsDefaults}
-              agent={settingsAgent}
-              title={settings.title}
-              createdByTid={createdByTid}
-              overrides={settings.overrides}
-              awaitingDraft={settings.remoteTid === null}
-              prompts={settings.prompts}
-              errors={settings.errors.filter(
-                (error) =>
-                  error !== entryWriteError && error !== agentWriteError,
-              )}
-              blockedSendAttempt={blockedSendAttempt}
-              disabledReason={
-                draftView.disabled
-                  ? "Task settings are unavailable while the draft is locked"
-                  : !draftView.metadataReady
-                    ? "Waiting for task settings to load"
-                    : undefined
-              }
-              overridesLocked={settings.settingsLocked}
-              titleLocked={draftView.waiting}
-              onTitleChange={settings.onTitleChange}
-              onOverridesChange={settings.onOverridesChange}
-            />
-          ) : undefined,
-        }}
+        panel={bannerPanel}
         agentName={agentName}
         agentDisplayName={agent?.display_name ?? agent?.driver}
         agentDriver={agent?.driver}
@@ -1346,7 +1399,6 @@ export function DraftSessionView({
         theme={theme}
         onToggleTheme={onToggleTheme}
         onToggleSidebar={onToggleSidebar}
-        globalAttention={globalAttention}
       />
       <div class="welcome-prompt">
         <div class="session-empty-inner">

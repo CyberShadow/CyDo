@@ -1,5 +1,7 @@
 /** @vitest-environment jsdom */
 
+import { withTaskLinks } from "../test-support/taskLinks";
+
 import { Modal, OverlayProvider } from "../overlay";
 import { h, options } from "preact";
 import { useState } from "preact/hooks";
@@ -49,15 +51,16 @@ describe("task bar", () => {
       ...props,
     });
   }
-  const bar = (props: BarProps = {}) =>
-    h(OverlayProvider, { children: h(Bar, props) });
+  const bar = (props: BarProps = {}, asking = false) => {
+    const task = { ...makeTaskState(1), hasPendingQuestion: asking };
+    return withTaskLinks(h(OverlayProvider, { children: h(Bar, props) }), {
+      tasks: new Map([[task.uuid, task]]),
+    });
+  };
 
   it("indicates on the sidebar toggle that a session needs an answer", () => {
     const root = roots.create();
-    roots.render(
-      bar({ onToggleSidebar: vi.fn(), globalAttention: "question" }),
-      root,
-    );
+    roots.render(bar({ onToggleSidebar: vi.fn() }, true), root);
 
     const toggle = root.querySelector(".hamburger-btn.has-question")!;
     expect(toggle.getAttribute("title")).toBe(
@@ -512,18 +515,20 @@ describe("task bar", () => {
   });
 
   function titleBarWithModal(onClose?: () => void) {
-    return h(OverlayProvider, {
-      children: [
-        h(Bar, { tid: 42, title: "Review task", onSetTitle: vi.fn() }),
-        onClose &&
-          h(Modal, {
-            class: "test-modal",
-            "aria-label": "Command error",
-            onClose,
-            children: h("button", { autofocus: true }, "Dismiss"),
-          }),
-      ],
-    });
+    return withTaskLinks(
+      h(OverlayProvider, {
+        children: [
+          h(Bar, { tid: 42, title: "Review task", onSetTitle: vi.fn() }),
+          onClose &&
+            h(Modal, {
+              class: "test-modal",
+              "aria-label": "Command error",
+              onClose,
+              children: h("button", { autofocus: true }, "Dismiss"),
+            }),
+        ],
+      }),
+    );
   }
 
   it.each(["button", "backdrop"])(

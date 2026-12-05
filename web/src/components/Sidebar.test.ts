@@ -1,7 +1,12 @@
 /** @vitest-environment jsdom */
 
+import { makeTaskState, type TaskState } from "../types";
+import { taskIndexKeys } from "../taskProjections";
+import { stubIntersectionObserver } from "../test-support/controlledIntersectionObserver";
+import { withTaskLinks } from "../test-support/taskLinks";
+
 import { h } from "preact";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
 
 import { computeStatusClass, isTaskWaiting } from "../taskStatus";
@@ -20,13 +25,13 @@ vi.hoisted(() => {
 });
 
 import {
-  buildTree,
+  AgentUsageContext,
+  buildTree as buildStructure,
   computeGlobalAttention,
-  flatTaskOrder,
+  flatTaskOrder as flatStructureOrder,
   flattenTree,
   Sidebar,
   shouldHandleSidebarAltArchive,
-  type SidebarTask,
 } from "./Sidebar";
 
 describe("computeGlobalAttention", () => {
@@ -68,20 +73,19 @@ describe("Sidebar Home button", () => {
   it("indicates that a session needs an answer", () => {
     const root = roots.create();
     roots.render(
-      h(Sidebar, {
-        tasks: [],
+      sidebar({
+        tasks: [task(1, { projectPath: "/other", hasPendingQuestion: true })],
+        activeWorkspace: "source",
+        activeProjectPath: "/current",
         tasksLoading: false,
         activeTaskId: null,
-        attention: new Set<number>(),
-        inputDraftTids: new Set<number>(),
-        readInputDraft: () => "",
+
         onSelectTask: vi.fn(),
         getTaskHref: (id) => `/task/${id}`,
-        taskTypes: [],
+
         showBackButton: true,
         onBack: vi.fn(),
         backHref: "/",
-        globalAttention: "question",
       }),
       root,
     );
@@ -140,30 +144,68 @@ describe("Sidebar archive click guard", () => {
   });
 });
 
-function task(tid: number, extra: Partial<SidebarTask> = {}): SidebarTask {
+function task(tid: number, extra: Partial<TaskState> = {}): TaskState {
   return {
-    tid,
-    alive: false,
-    canKill: false,
-    resumable: false,
-    isProcessing: false,
-    childCount: 0,
+    ...makeTaskState(tid),
+    status: "active",
     ...extra,
   };
 }
 
-function items(tasks: SidebarTask[], activeTaskId: string | null) {
-  return flattenTree(buildTree(tasks), activeTaskId, [], false).filter(
+function buildTree(
+  tasks: TaskState[],
+  config?: Parameters<typeof buildStructure>[1],
+) {
+  return buildStructure(
+    tasks.map((task) => taskIndexKeys.sidebar(task)!),
+    config,
+  );
+}
+
+function flatTaskOrder(
+  tasks: TaskState[],
+  config?: Parameters<typeof flatStructureOrder>[1],
+) {
+  return flatStructureOrder(
+    tasks.map((task) => taskIndexKeys.sidebar(task)!),
+    config,
+  );
+}
+
+function sidebar({
+  tasks = [],
+  agentUsage = {},
+  readInputDraft = () => "",
+  ...props
+}: Omit<Parameters<typeof Sidebar>[0], "readInputDraft"> & {
+  readInputDraft?: (tid: number) => string;
+  tasks?: TaskState[];
+  agentUsage?: import("preact").ContextType<typeof AgentUsageContext>;
+}) {
+  return withTaskLinks(
+    h(
+      AgentUsageContext.Provider,
+      { value: agentUsage },
+      h(Sidebar, { ...props, readInputDraft }),
+    ),
+    {
+      tasks: new Map(tasks.map((task) => [task.uuid, task])),
+    },
+  );
+}
+
+function items(tasks: TaskState[], activeTaskId: string | null) {
+  return flattenTree(buildTree(tasks), activeTaskId, false).filter(
     (item) => item.kind === "ordinary",
   );
 }
 
 function flatten(
-  tasks: SidebarTask[],
+  tasks: TaskState[],
   activeTaskId: string | null,
   tasksLoading: boolean,
 ) {
-  return flattenTree(buildTree(tasks), activeTaskId, [], tasksLoading);
+  return flattenTree(buildTree(tasks), activeTaskId, tasksLoading);
 }
 
 describe("Sidebar creation order", () => {
@@ -238,32 +280,30 @@ describe("Sidebar selected row scrolling", () => {
       tasks,
       tasksLoading: false,
       activeTaskId: null,
-      attention: new Set<number>(),
-      inputDraftTids: new Set<number>(),
-      readInputDraft: () => "",
+
       onSelectTask: vi.fn(),
       getTaskHref: (id: string) => `/task/${id}`,
-      taskTypes: [],
+
       ui: { sidebar: { order: "oldest_first" } } as const,
     };
-    roots.render(h(Sidebar, props), root);
+    roots.render(sidebar(props), root);
     const row = root.querySelector<HTMLElement>('[data-tid="2"]')!;
     const scrollIntoView = vi.fn();
     row.scrollIntoView = scrollIntoView;
 
     const selected = { ...props, activeTaskId: "2" };
-    roots.render(h(Sidebar, selected), root);
+    roots.render(sidebar(selected), root);
     expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({
       block: "nearest",
     });
     scrollIntoView.mockClear();
 
     const addedAbove = [task(1), ...tasks];
-    roots.render(h(Sidebar, { ...selected, tasks: addedAbove }), root);
+    roots.render(sidebar({ ...selected, tasks: addedAbove }), root);
     expect(scrollIntoView).not.toHaveBeenCalled();
 
     const addedBelow = [...addedAbove, task(4)];
-    roots.render(h(Sidebar, { ...selected, tasks: addedBelow }), root);
+    roots.render(sidebar({ ...selected, tasks: addedBelow }), root);
     expect(scrollIntoView).toHaveBeenCalledExactlyOnceWith({
       block: "nearest",
     });
@@ -276,17 +316,15 @@ describe("Sidebar newest-first rendering", () => {
   it("renders New Task first and follows it with tasks in reading order", () => {
     const root = roots.create();
     roots.render(
-      h(Sidebar, {
+      sidebar({
         tasks: [task(1), task(2, { parentTid: 1 }), task(3)],
         tasksLoading: false,
         activeTaskId: null,
-        attention: new Set<number>(),
-        inputDraftTids: new Set<number>(),
-        readInputDraft: () => "",
+
         onSelectTask: vi.fn(),
         onNewTask: vi.fn(),
         getTaskHref: (id) => `/task/${id}`,
-        taskTypes: [],
+
         ui: { sidebar: { order: "newest_first" } },
       }),
       root,
@@ -462,7 +500,6 @@ describe("Sidebar stale subtask collapsing", () => {
         return flattenTree(
           buildTree(tasks, { sort, order }),
           activeTaskId,
-          [],
           false,
           order === "newest_first",
         ).filter((item) => item.kind === "ordinary");
@@ -474,7 +511,7 @@ describe("Sidebar stale subtask collapsing", () => {
           items.map(({ id, depth, guides }) => [id, depth, guides]),
         ).toEqual(visible);
         expect(items.find(({ id }) => id === summary)).toMatchObject({
-          title: "(2 subtasks)",
+          summary: { title: "(2 subtasks)" },
           selectId: "1",
           attentionTids: hidden,
         });
@@ -491,7 +528,8 @@ describe("Sidebar stale subtask collapsing", () => {
 });
 
 describe("Sidebar subtask collapsing", () => {
-  const done = { status: "completed" };
+  const roots = ownedRoots();
+  const done = { status: "completed" } as const;
   const parentWithTwoDone = [
     task(1),
     task(2, { parentTid: 1, ...done }),
@@ -502,11 +540,11 @@ describe("Sidebar subtask collapsing", () => {
     const flat = items(parentWithTwoDone, null);
     expect(flat.map((i) => i.id)).toEqual(["1", "subtasks:1"]);
     const summary = flat[1]!;
-    expect(summary.title).toBe("(2 subtasks)");
+    expect(summary.summary?.title).toBe("(2 subtasks)");
     expect(summary.selectId).toBe("1");
     expect(summary.attentionTids).toEqual([2, 3]);
-    expect(summary.iconName).toBe("subtasks");
-    expect(summary.statusClass).toBe("completed");
+    expect(summary.summary?.iconName).toBe("subtasks");
+    expect(summary.summary?.statusClass).toBe("completed");
   });
 
   it("counts failed subtasks as stopped, graying the mixed-status icon", () => {
@@ -517,7 +555,7 @@ describe("Sidebar subtask collapsing", () => {
     ];
     const flat = items(tasks, null);
     expect(flat.map((i) => i.id)).toEqual(["1", "subtasks:1"]);
-    expect(flat[1]!.statusClass).toBe("");
+    expect(flat[1]!.summary?.statusClass).toBe("");
   });
 
   it("counts never-started (pending) subtasks as collapsible", () => {
@@ -535,7 +573,7 @@ describe("Sidebar subtask collapsing", () => {
       task(2, { parentTid: 1, status: "failed" }),
       task(3, { parentTid: 1, status: "failed" }),
     ];
-    expect(items(tasks, null)[1]!.statusClass).toBe("failed");
+    expect(items(tasks, null)[1]!.summary?.statusClass).toBe("failed");
   });
 
   it("expands subtasks when the parent is selected", () => {
@@ -621,6 +659,49 @@ describe("Sidebar subtask collapsing", () => {
     ]);
   });
 
+  it.each([
+    [
+      "an archived waiting child",
+      [
+        task(4, {
+          parentTid: 1,
+          archived: true,
+          status: "waiting",
+          hasPendingQuestion: true,
+        }),
+      ],
+    ],
+    [
+      "an unarchived waiting descendant of an archived child",
+      [
+        task(4, { parentTid: 1, archived: true, ...done }),
+        task(5, { parentTid: 4, status: "waiting", hasPendingQuestion: true }),
+      ],
+    ],
+  ])(
+    "keeps the folded summary asking for %s",
+    (_description, archivedBranch) => {
+      stubIntersectionObserver();
+      const root = roots.create();
+      roots.render(
+        sidebar({
+          tasks: [...parentWithTwoDone, ...archivedBranch],
+          activeTaskId: null,
+          tasksLoading: false,
+          onSelectTask: vi.fn(),
+          getTaskHref: (id) => `/task/${id}`,
+        }),
+        root,
+      );
+      const summary = root.querySelector(".sidebar-subtasks-summary.asking");
+      expect(summary?.textContent).toBe("(2 subtasks)");
+      expect(
+        summary?.querySelector(".task-type-icon-question.asking"),
+      ).not.toBeNull();
+      expect(root.querySelector(".sidebar-archive-node")).toBeNull();
+    },
+  );
+
   it("treats archived children as stopped and excludes them from the count", () => {
     const tasks = [
       task(1),
@@ -631,10 +712,10 @@ describe("Sidebar subtask collapsing", () => {
     const flat = items(tasks, null);
     expect(flat.map((i) => i.id)).toEqual(["1", "subtasks:1"]);
     const summary = flat[1]!;
-    expect(summary.title).toBe("(2 subtasks)");
+    expect(summary.summary?.title).toBe("(2 subtasks)");
     expect(summary.attentionTids).toEqual([4, 2, 3]);
     // The archived resumable task does not dilute the status vote.
-    expect(summary.statusClass).toBe("completed");
+    expect(summary.summary?.statusClass).toBe("completed");
   });
 });
 
@@ -745,7 +826,7 @@ describe("Sidebar child loading", () => {
     ).toEqual(["1", "archive:1", "3", "4", "2"]);
     expect(
       flat.find((item) => item.kind === "ordinary" && item.id === "archive:1"),
-    ).toMatchObject({ title: "Archive (2)" });
+    ).toMatchObject({ summary: { title: "Archive (2)" } });
     expect(flat.some((item) => item.kind === "loading")).toBe(false);
   });
 
@@ -787,13 +868,13 @@ describe("Sidebar child loading", () => {
     ).toEqual(["1", "archive:1", "3", "subtasks:3", "loading:1"]);
     expect(flat[1]).toMatchObject({
       kind: "ordinary",
-      title: "Archive (1)",
+      summary: { title: "Archive (1)" },
       depth: 1,
       guides: 1,
     });
     expect(flat[3]).toMatchObject({
       kind: "ordinary",
-      title: "(2 subtasks)",
+      summary: { title: "(2 subtasks)" },
       depth: 2,
       guides: 1,
     });
@@ -846,21 +927,18 @@ describe("Sidebar loading marker markup", () => {
   let container: HTMLDivElement;
 
   const mount = (
-    tasks: SidebarTask[],
+    tasks: TaskState[],
     tasksLoading: boolean,
     onSelect = vi.fn(),
   ) => {
     roots.render(
-      h(Sidebar, {
+      sidebar({
         tasks,
         tasksLoading,
         activeTaskId: null,
-        attention: new Set<number>(),
-        inputDraftTids: new Set<number>(),
-        readInputDraft: () => "",
+
         onSelectTask: onSelect,
         getTaskHref: (id: string) => `/task/${id}`,
-        taskTypes: [],
       }),
       container,
     );
@@ -945,17 +1023,14 @@ describe("Sidebar account strip", () => {
     tasks: [],
     tasksLoading: false,
     activeTaskId: null,
-    attention: new Set<number>(),
-    inputDraftTids: new Set<number>(),
-    readInputDraft: () => "",
+
     onSelectTask: vi.fn(),
     getTaskHref: (id: string) => `/task/${id}`,
-    taskTypes: [],
   };
 
   it("omits the account strip without account data and has no sidebar theme toggle", () => {
     const root = roots.create();
-    roots.render(h(Sidebar, props), root);
+    roots.render(sidebar(props), root);
     expect(root.querySelector(".sidebar")).not.toBeNull();
     expect(root.querySelector(".sidebar-account")).toBeNull();
     expect(root.querySelector(".sidebar .theme-toggle")).toBeNull();
@@ -963,15 +1038,36 @@ describe("Sidebar account strip", () => {
 
   it("places Claude usage and the login warning in the sidebar account strip", () => {
     const root = roots.create();
+    const scrollIntoView = Object.getOwnPropertyDescriptor(
+      Element.prototype,
+      "scrollIntoView",
+    );
+    Object.defineProperty(Element.prototype, "scrollIntoView", {
+      configurable: true,
+      value: () => {},
+    });
+    onTestFinished(() => {
+      if (scrollIntoView)
+        Object.defineProperty(
+          Element.prototype,
+          "scrollIntoView",
+          scrollIntoView,
+        );
+      else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
+    });
     roots.render(
-      h(Sidebar, {
+      sidebar({
         ...props,
-        claudeUsage: {
-          type: "agent_usage",
-          profile: "claude",
-          updated_at: 1_700_000_000,
-          credential_expires_at: "2020-01-01T00:00:00Z",
-          limits: { five_hour: { utilization: 42 } },
+        tasks: [task(1, { usageProfile: "claude" })],
+        activeTaskId: "1",
+        agentUsage: {
+          claude: {
+            type: "agent_usage",
+            profile: "claude",
+            updated_at: 1_700_000_000,
+            credential_expires_at: "2020-01-01T00:00:00Z",
+            limits: { five_hour: { utilization: 42 } },
+          },
         },
       }),
       root,
@@ -989,22 +1085,38 @@ describe("Sidebar account strip", () => {
 describe("Sidebar draft indicators and tooltips", () => {
   const roots = ownedRoots();
 
-  function mount(tasks: SidebarTask[], inputDraftTids: ReadonlySet<number>) {
+  function mount(
+    tasks: TaskState[],
+    inputDraftTids: ReadonlySet<number>,
+    readInputDraft: (tid: number) => string = () => "",
+  ) {
     const root = roots.create();
     roots.render(
-      h(Sidebar, {
-        tasks,
-        tasksLoading: false,
-        activeTaskId: null,
-        attention: new Set([3]),
-        inputDraftTids,
-        readInputDraft: () => "",
-        onSelectTask: vi.fn(),
-        getTaskHref: (id) => `/task/${id}`,
-        taskTypes: [
-          { name: "plan", icon: "plan-mode", allowed_agents: ["agent"] },
-        ],
-      }),
+      withTaskLinks(
+        h(Sidebar, {
+          tasksLoading: false,
+          activeTaskId: null,
+          readInputDraft,
+          onSelectTask: vi.fn(),
+          getTaskHref: (id) => `/task/${id}`,
+        }),
+        {
+          tasks: new Map(
+            tasks.map((task) => [
+              task.uuid,
+              {
+                ...task,
+                needsAttention: task.tid === 3,
+                ordinaryDraftPresent:
+                  task.tid !== null && inputDraftTids.has(task.tid),
+              },
+            ]),
+          ),
+          taskTypes: [
+            { name: "plan", icon: "plan-mode", allowed_agents: ["agent"] },
+          ],
+        },
+      ),
       root,
     );
     return root;
@@ -1044,6 +1156,28 @@ describe("Sidebar draft indicators and tooltips", () => {
       drafted.querySelector(".task-type-icon-draft-pencil"),
     ).not.toBeNull();
     expect(plain.querySelector(".task-type-icon-draft-pencil")).toBeNull();
+  });
+
+  it("shows the first hidden draft in folded subtree order", () => {
+    const root = mount(
+      [
+        task(1),
+        task(2, { parentTid: 1, status: "completed" }),
+        task(3, { parentTid: 1, status: "completed" }),
+        task(4, { parentTid: 1, archived: true, status: "completed" }),
+        task(5, { parentTid: 4, resumable: true }),
+      ],
+      new Set([2, 5]),
+      (tid) => `Draft for task ${tid}`,
+    );
+
+    const indicator = root.querySelector<HTMLElement>(
+      '[data-tid="subtasks:1"] .draft-indicator',
+    )!;
+    indicator.dispatchEvent(new Event("pointerenter"));
+
+    // The archive group is traversed before the completed siblings.
+    expect(indicator.title).toBe("Draft for task 5");
   });
 
   it("names the task type on ordinary and status icons", () => {

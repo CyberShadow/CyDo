@@ -79,7 +79,7 @@ export function TaskLink({
   return (
     <a
       class={`task-link task-link-${layout}${task?.tint ?? ""}`}
-      href={getTaskHref(String(tid), task ?? null)}
+      href={getTaskHref(String(tid), task)}
       data-markdown-destination={markdownDestination}
       data-testid={testId}
       title={title}

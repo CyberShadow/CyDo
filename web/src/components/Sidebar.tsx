@@ -1,17 +1,26 @@
 import { DraftIndicator } from "./TaskTypeIcon";
-import type { TaskState } from "../types";
+import { createContext } from "preact";
 import type { AgentUsageMessage, UiConfig } from "../protocol";
 import { AccountUsage } from "./AccountUsage";
-import { buildTree, flattenTree, type SidebarTask } from "../sidebarLayout";
+import { buildTree, flattenTree, projectSidebarTasks } from "../sidebarLayout";
 import { memo } from "preact/compat";
 import {
   useCallback,
+  useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "preact/hooks";
-import type { TypeInfo } from "../useSessionManager";
+import { parseTaskId, type TaskHref } from "../routing";
+import { useTaskRoutes } from "./TaskLink";
+import { useTaskIndex, useTidProjection } from "../useTaskStore";
+import {
+  attentionTids,
+  sidebarRow,
+  taskUsageProfile,
+  type AttentionKey,
+} from "../taskProjections";
 import { ensureIconStyles } from "./TaskTypeIcon";
 import { isPlainLeftClick } from "../utils";
 import relSubtaskIcon from "../icons/rel-subtask.svg?raw";
@@ -176,7 +185,7 @@ export type GlobalAttention = "question" | "attention" | null;
 
 export function computeGlobalAttention(
   tasks: Iterable<
-    Pick<TaskState, "projectPath" | "hasPendingQuestion" | "needsAttention">
+    Pick<AttentionKey, "projectPath" | "hasPendingQuestion" | "needsAttention">
   >,
   excludedProjectPath?: string,
 ): GlobalAttention {
@@ -200,17 +209,16 @@ const SidebarItem = memo(function SidebarItem({
   depth,
   guides,
   relationType,
-  statusClass,
-  title,
-  iconName,
-  taskType,
-  draftTid,
+  tid,
+  summaryDraftTid,
   readInputDraft,
+  summaryTitle,
+  summaryStatusClass,
+  summaryIconName,
+  summaryHasPendingQuestion,
   isArchive,
   isActive,
   hasAttention,
-  hasPendingQuestion,
-  archiving,
   href,
   selectId,
   onSelect,
@@ -220,22 +228,37 @@ const SidebarItem = memo(function SidebarItem({
   depth: number;
   guides: number;
   relationType?: string;
-  statusClass: string;
-  title: string;
-  iconName?: string;
-  taskType?: string;
-  draftTid?: number;
+  tid: number;
+  summaryDraftTid?: number;
   readInputDraft: (tid: number) => string;
+  summaryTitle?: string;
+  summaryStatusClass?: string;
+  summaryIconName?: string;
+  summaryHasPendingQuestion?: boolean;
   isArchive: boolean;
   isActive: boolean;
   hasAttention: boolean;
-  hasPendingQuestion: boolean;
-  archiving: boolean;
   href: string;
   selectId?: string;
   onSelect: (id: string) => void;
   onArchive?: (tid: number) => void;
 }) {
+  const row = useTidProjection(
+    summaryTitle === undefined ? tid : null,
+    sidebarRow,
+  );
+  const draftTid = row?.hasOrdinaryDraft ? tid : summaryDraftTid;
+  const { taskTypes } = useTaskRoutes();
+  const title = summaryTitle ?? (row?.title || `Task ${tid}`);
+  const statusClass = summaryStatusClass ?? row?.statusClass;
+  const hasPendingQuestion =
+    summaryHasPendingQuestion ?? row?.hasPendingQuestion;
+  const taskType = row?.taskType;
+  const archiving = !!row?.archiving;
+  const iconName = row
+    ? (taskTypes.find((type) => type.name === row.taskType)?.icon ??
+      row.taskType)
+    : summaryIconName;
   const treeConnectors = (
     <TreeConnectors
       depth={depth}
@@ -339,13 +362,11 @@ const SidebarItem = memo(function SidebarItem({
 // --- Sidebar component ---
 
 interface Props {
-  tasks: SidebarTask[];
+  readInputDraft: (tid: number) => string;
+  activeWorkspace?: string | null;
+  activeProjectPath?: string | null;
   tasksLoading: boolean;
   activeTaskId: string | null;
-  attention: Set<number>;
-  inputDraftTids: ReadonlySet<number>;
-  readInputDraft: (tid: number) => string;
-
   onSelectTask: (id: string) => void;
   onNewTask?: () => void;
   newTaskHref?: string;
@@ -354,23 +375,40 @@ interface Props {
   backHref?: string;
   projectName?: string;
   projectHref?: string;
-  getTaskHref: (id: string) => string;
-  taskTypes: TypeInfo[];
+  getTaskHref: TaskHref;
   visible?: boolean;
   onOpenSearch?: () => void;
   onArchive?: (tid: number) => void;
-  globalAttention?: GlobalAttention;
-  claudeUsage?: AgentUsageMessage;
   ui?: UiConfig;
 }
 
+export const AgentUsageContext = createContext<
+  Readonly<Record<string, AgentUsageMessage>>
+>({});
+
+function SidebarAccountUsage({
+  activeTaskId,
+  ui,
+}: Pick<Props, "activeTaskId" | "ui">) {
+  const agentUsage = useContext(AgentUsageContext);
+  const usageProfile = useTidProjection(
+    parseTaskId(activeTaskId),
+    taskUsageProfile,
+  );
+  return (
+    <AccountUsage
+      claudeUsage={usageProfile ? agentUsage[usageProfile] : undefined}
+      ui={ui}
+    />
+  );
+}
+
 export const Sidebar = memo(function Sidebar({
-  tasks,
+  readInputDraft,
+  activeWorkspace = null,
+  activeProjectPath = null,
   tasksLoading,
   activeTaskId,
-  attention,
-  inputDraftTids,
-  readInputDraft,
   onSelectTask,
   onNewTask,
   newTaskHref,
@@ -380,20 +418,53 @@ export const Sidebar = memo(function Sidebar({
   projectName,
   projectHref,
   getTaskHref,
-  taskTypes,
   visible,
   onOpenSearch,
   onArchive,
-  globalAttention,
-  claudeUsage,
   ui,
 }: Props) {
+  const structure = useTaskIndex("sidebar");
+  const draftTids = useMemo(
+    () =>
+      new Set(
+        Array.from(structure.values())
+          .filter((task) => task.hasOrdinaryDraft)
+          .map((task) => task.tid),
+      ),
+    [structure],
+  );
+  const attentionIndex = useTaskIndex("attention");
+  const attention = useMemo(
+    () => attentionTids(attentionIndex.values()),
+    [attentionIndex],
+  );
+  const asking = useMemo(() => {
+    const tids = new Set<number>();
+    for (const task of attentionIndex.values()) {
+      if (task.tid !== null && task.hasPendingQuestion) tids.add(task.tid);
+    }
+    return tids;
+  }, [attentionIndex]);
+  const globalAttention = useMemo(
+    () =>
+      activeProjectPath
+        ? computeGlobalAttention(attentionIndex.values(), activeProjectPath)
+        : null,
+    [attentionIndex, activeProjectPath],
+  );
   const config = ui?.sidebar;
   const newestFirst = config?.order === "newest_first";
-  const tree = useMemo(() => buildTree(tasks, config), [tasks, config]);
+  const tree = useMemo(
+    () =>
+      buildTree(
+        projectSidebarTasks(structure, activeWorkspace, activeProjectPath),
+        config,
+      ),
+    [structure, activeWorkspace, activeProjectPath, config],
+  );
   const flatItems = useMemo(
-    () => flattenTree(tree, activeTaskId, taskTypes, tasksLoading, newestFirst),
-    [tree, activeTaskId, taskTypes, tasksLoading, newestFirst],
+    () => flattenTree(tree, activeTaskId, tasksLoading, newestFirst),
+    [tree, activeTaskId, tasksLoading, newestFirst],
   );
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -519,7 +590,7 @@ export const Sidebar = memo(function Sidebar({
     return () => {
       observer.disconnect();
     };
-  }, [flatItems, attention, newestFirst]);
+  }, [flatItems, attention, asking, newestFirst]);
 
   return (
     <div class="sidebar">
@@ -619,7 +690,7 @@ export const Sidebar = memo(function Sidebar({
           )}
         </div>
       </div>
-      <AccountUsage claudeUsage={claudeUsage} ui={ui} />
+      <SidebarAccountUsage activeTaskId={activeTaskId} ui={ui} />
       <div
         class="sidebar-list-wrapper"
         data-glow-above={glowAbove === "none" ? undefined : glowAbove}
@@ -661,14 +732,17 @@ export const Sidebar = memo(function Sidebar({
                 depth={item.depth}
                 guides={item.guides}
                 relationType={item.relationType}
-                statusClass={item.statusClass}
-                title={item.title}
-                iconName={item.iconName}
-                taskType={item.taskType}
-                draftTid={(item.attentionTids ?? [item.tid]).find((tid) =>
-                  inputDraftTids.has(tid),
-                )}
+                tid={item.tid}
                 readInputDraft={readInputDraft}
+                summaryDraftTid={item.attentionTids?.find((tid) =>
+                  draftTids.has(tid),
+                )}
+                summaryTitle={item.summary?.title}
+                summaryStatusClass={item.summary?.statusClass}
+                summaryIconName={item.summary?.iconName}
+                summaryHasPendingQuestion={item.attentionTids?.some((tid) =>
+                  asking.has(tid),
+                )}
                 isArchive={item.isArchive}
                 isActive={item.id === activeTaskId}
                 hasAttention={
@@ -676,9 +750,7 @@ export const Sidebar = memo(function Sidebar({
                     ? item.attentionTids.some((tid) => attention.has(tid))
                     : attention.has(item.tid)
                 }
-                hasPendingQuestion={item.hasPendingQuestion}
-                archiving={item.archiving}
-                href={getTaskHref(item.selectId ?? item.id)}
+                href={getTaskHref(item.selectId ?? item.id, item.routeTask)}
                 selectId={item.selectId}
                 onSelect={handleSelect}
                 onArchive={handleArchive}

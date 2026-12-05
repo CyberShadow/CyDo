@@ -1,8 +1,8 @@
+import { ordinaryDraftIndicatorPresent } from "./taskProjections";
 import type { TaskTypeChangeChoice } from "./protocol";
 import type { WorkspaceInfo } from "./generated/protocol";
 import { useLayoutExternalStore } from "./useLayoutExternalStore";
 import { TaskStore, type TaskReader } from "./taskStore";
-import { taskInProject } from "./taskScope";
 import type { DraftImageUploads } from "./draftImageUploads";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
@@ -31,7 +31,6 @@ if (import.meta.hot) import.meta.hot.invalidate();
 
 import {
   useState,
-  useReducer,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -74,7 +73,6 @@ import {
 } from "./controlledImageStore";
 import {
   createOrdinaryDraftStore,
-  collectInputDraftTids,
   type OrdinaryDraftStore,
 } from "./ordinaryDraftStore";
 import type { HistoryRequestKind, TaskState, UndoPending } from "./types";
@@ -142,6 +140,7 @@ import {
   buildScopedHref,
   canonicalTaskRedirect,
   parseRoute,
+  parseTaskId,
   type TaskHref,
   type TaskRouteFields,
 } from "./routing";
@@ -286,7 +285,6 @@ export interface TaskManager {
   tasks: Map<string, TaskState>;
   store: TaskReader;
   ordinaryDraftStore: OrdinaryDraftStore;
-  inputDraftTids: ReadonlySet<number>;
   readInputDraft: (tid: number) => string;
   activeTaskId: string | null;
   getActiveTaskId: () => string | null;
@@ -369,27 +367,12 @@ export interface TaskManager {
   editRawEvent: (tid: number, seq: number, content: string) => void;
   draftView: DraftView | null;
   routeProjectNotFound: { workspace: string; projectName: string } | null;
-  sidebarTasks: Array<{
-    tid: number;
-    alive: boolean;
-    canKill: boolean;
-    resumable: boolean;
-    isProcessing: boolean;
-    ending?: boolean;
-    title?: string;
-    parentTid?: number;
-    childCount: number;
-    relationType?: string;
-    status?: string;
-    archived?: boolean;
-    taskType?: string;
-    hasPendingQuestion?: boolean;
-    hasMessages?: boolean;
-  }>;
   workspaces: WorkspaceInfo[];
   entryPoints: EntryPointInfo[];
   typeInfo: TypeInfo[];
-  taskAllowedAgents: (task: TaskState) => readonly string[] | undefined;
+  taskAllowedAgents: (
+    task: Pick<TaskState, "workspace" | "projectPath" | "taskType">,
+  ) => readonly string[] | undefined;
   agents: readonly AgentInfo[];
   defaultTaskType: string;
   activeWorkspace: string | null;
@@ -602,6 +585,8 @@ function projectedTitle(text: string): string | undefined {
   return text.trim().split("\n")[0]?.slice(0, 100) || undefined;
 }
 
+const emptyAgents: readonly AgentInfo[] = Object.freeze([]);
+
 // Mutable mirror of task states, keyed by uuid. Updated synchronously outside
 // Preact's render cycle so reducers and notification checks run immediately
 // when WebSocket messages arrive, even when Preact defers state updates in
@@ -647,6 +632,16 @@ function historyRequestBudget(task: TaskState): number | undefined {
     : Math.max(requested, task.historyLength - task.historyWindowStart);
 }
 
+function replayDraftFields(live: TaskState) {
+  return {
+    ordinaryDraftPresent: live.ordinaryDraftPresent,
+    serverDraft: live.serverDraft,
+    publishedReplay: {
+      draftIndicatorPresent: ordinaryDraftIndicatorPresent(live),
+    },
+  };
+}
+
 function useTaskPublication() {
   const [store] = useState(() => new TaskStore());
   const tasks = useLayoutExternalStore(
@@ -677,6 +672,21 @@ function useTaskPublication() {
       // separate flush before task_history_end closes an expansion.
       if (stagesHistoryReplay(next)) {
         stageReplay(uuid, next);
+        const published = store.getTask(uuid)!;
+        const draft = replayDraftFields(next);
+        if (
+          published.ordinaryDraftPresent !== draft.ordinaryDraftPresent ||
+          published.serverDraft !== draft.serverDraft ||
+          (published.publishedReplay
+            ? published.publishedReplay.draftIndicatorPresent
+            : ordinaryDraftIndicatorPresent(published)) !==
+            draft.publishedReplay.draftIndicatorPresent
+        ) {
+          store.publish(
+            [[uuid, publishState({ ...published, ...draft })]],
+            "if-present",
+          );
+        }
         return;
       }
       liveStates.set(uuid, next);
@@ -715,6 +725,7 @@ function useTaskPublication() {
           ) {
             state = {
               ...published,
+              ...replayDraftFields(live),
               historyTotal: live.historyTotal,
               historyReceived: live.historyReceived,
             };
@@ -763,19 +774,12 @@ function useTaskPublication() {
   return { tasks, store, ...operations };
 }
 
-/** Convert a string task id to a numeric tid; returns null for non-numeric strings. */
 function readBrowserRoute(): ReturnType<typeof parseRoute> {
   return parseRoute(location.pathname);
 }
 
 function getActiveTaskId(): string | null {
   return readBrowserRoute().tid;
-}
-
-export function parseTaskId(id: string | null): number | null {
-  if (id === null) return null;
-  const n = parseInt(id, 10);
-  return String(n) === id ? n : null;
 }
 
 function readLocalBuildId(): string {
@@ -809,17 +813,13 @@ export function useTaskManager(
     publishDirtyTasks,
     getPublishedTask,
   } = useTaskPublication();
-  const [inputDraftPresence, bumpInputDraftPresence] = useReducer(
-    (n: number) => n + 1,
-    0,
+  const [ordinaryDraftStore] = useState(() =>
+    createOrdinaryDraftStore((uuid, ordinaryDraftPresent) => {
+      const task = liveStates.get(uuid);
+      if (task && task.ordinaryDraftPresent !== ordinaryDraftPresent)
+        commitTask(uuid, { ...task, ordinaryDraftPresent }, "if-present");
+    }),
   );
-  const [ordinaryDraftStore] = useState(() => {
-    const store = createOrdinaryDraftStore();
-    store.observePresence(() => {
-      bumpInputDraftPresence(undefined);
-    });
-    return store;
-  });
   const readInputDraft = useCallback(
     (tid: number) => {
       const task = getPublishedTask(tid);
@@ -1013,15 +1013,8 @@ export function useTaskManager(
   // path also tracks changes to the route cache and its connection epoch.
   const activeRouteProjectPath = resolveRouteProject(parsed)?.projectPath;
   const getTaskHref = useCallback<TaskHref>(
-    (id, task) =>
-      routeHref(
-        taskRoute(
-          id,
-          task === undefined ? getPublishedTask : () => task ?? undefined,
-        ),
-      ),
+    (id, task) => routeHref(taskRoute(id, () => task)),
     [
-      getPublishedTask,
       routeHref,
       taskRoute,
       workspaces,
@@ -1192,8 +1185,8 @@ export function useTaskManager(
     (tid: number) => {
       const uuid = tidToUuid.get(tid);
       if (uuid === undefined) return;
-      ordinaryDraftStore.retire(uuid);
       removeTask(uuid);
+      ordinaryDraftStore.retire(uuid);
       tidToUuid.delete(tid);
       requestedHistoryRef.current.delete(uuid);
     },
@@ -1210,10 +1203,8 @@ export function useTaskManager(
       if (previousUuid !== undefined && previousUuid !== uuid)
         removeTaskIdentity(tid);
       tidToUuid.set(tid, uuid);
-      if (controlledOwnerByTidRef.current.has(tid))
-        ordinaryDraftStore.retire(uuid);
     },
-    [ordinaryDraftStore, removeTaskIdentity],
+    [removeTaskIdentity],
   );
 
   const applyDraftEvent = useCallback(
@@ -1513,11 +1504,15 @@ export function useTaskManager(
 
   const mergeRecoveredDraft = useCallback(
     (task: TaskState, text: string): string | undefined => {
-      const current = ordinaryDraftStore.ensure(
-        task.uuid,
-        task.serverDraft ?? "",
-      );
-      return text ? (current ? `${current}\n\n${text}` : text) : undefined;
+      const current =
+        ordinaryDraftStore.read(task.uuid) ?? task.serverDraft ?? "";
+      const draft = text
+        ? current
+          ? `${current}\n\n${text}`
+          : text
+        : undefined;
+      ordinaryDraftStore.ensure(task.uuid, draft ?? current);
+      return draft;
     },
     [ordinaryDraftStore],
   );
@@ -1756,7 +1751,7 @@ export function useTaskManager(
           case "restore-started-draft": {
             const task = findByTid(effect.tid);
             if (task) {
-              ordinaryDraftStore.ensure(task.uuid, task.serverDraft ?? "");
+              ordinaryDraftStore.ensure(task.uuid, effect.text);
               ordinaryDraftStore.write(task.uuid, effect.text);
               ordinaryDraftStore.save(task.uuid, (draft) =>
                 saveDraft(effect.tid, draft, "restore-started-draft"),
@@ -2026,13 +2021,18 @@ export function useTaskManager(
         : null;
       const task = findByTid(tid);
       if (task) {
-        const updated = applyTaskControl(task, msg);
-        commitTask(task.uuid, updated, "if-present");
         if (receipt.kind === "ordinary" && !ownerAtDrain)
           ordinaryDraftStore.applyRemote(task.uuid, {
             old_draft,
             new_draft,
           });
+        const updated = applyTaskControl(task, msg);
+        const ordinaryDraftPresent = ordinaryDraftStore.presence(task.uuid);
+        commitTask(
+          task.uuid,
+          { ...updated, ordinaryDraftPresent },
+          "if-present",
+        );
       }
       if (result) executeDraftEffects(result.effects);
     },
@@ -2145,6 +2145,7 @@ export function useTaskManager(
       bindTaskUuid(entry.tid, updated.uuid);
       const owner = controlledOwnerByTidRef.current.get(entry.tid);
       if (owner) {
+        ordinaryDraftStore.retire(updated.uuid, false);
         effects.push(
           ...applyDraftEvent({
             type: "task-observed",
@@ -2153,11 +2154,18 @@ export function useTaskManager(
           }).effects,
         );
       }
-      return { updated, effects };
+      return {
+        updated: {
+          ...updated,
+          ordinaryDraftPresent: ordinaryDraftStore.presence(updated.uuid),
+        },
+        effects,
+      };
     },
     [
       applyDraftEvent,
       bindTaskUuid,
+      ordinaryDraftStore,
       releaseTombstonedActivity,
       invalidateTaskPrompts,
       updateTaskSettings,
@@ -3347,8 +3355,8 @@ export function useTaskManager(
       cancelDraftTimers();
       if (controlledImageStore) resetControlledImageStore(controlledImageStore);
       draftImageUploads?.dispose();
-      ordinaryDraftStore.clear();
       clearTasks();
+      ordinaryDraftStore.clear();
       tidToUuid.clear();
       conn.disconnect();
     };
@@ -3447,7 +3455,7 @@ export function useTaskManager(
       }
       if (entry.recoveredDraft !== undefined) {
         const task = findByTid(entry.tid)!;
-        ordinaryDraftStore.ensure(task.uuid, task.serverDraft ?? "");
+        ordinaryDraftStore.ensure(task.uuid, entry.recoveredDraft);
         ordinaryDraftStore.write(task.uuid, entry.recoveredDraft);
         ordinaryDraftStore.save(task.uuid, (draft) =>
           saveDraft(entry.tid, draft, "recovery-replay"),
@@ -4141,21 +4149,17 @@ export function useTaskManager(
     [globalCatalogKey, projectTypeInfo, routeCatalogKey],
   );
 
-  const taskAllowedAgents = useCallback(
-    (task: TaskState) => {
+  const policyAgents = draftStateRef.current.metadata.agents;
+  const taskAllowedAgents = useCallback<TaskManager["taskAllowedAgents"]>(
+    (task) => {
       const types = projectTypeInfo.get(
         createProjectKey(task.workspace ?? "", task.projectPath ?? ""),
       );
-      if (
-        !agentPickerReady(
-          types !== undefined,
-          draftStateRef.current.metadata.agents,
-        )
-      )
+      if (!agentPickerReady(types !== undefined, policyAgents))
         return undefined;
       return types?.find(({ name }) => name === task.taskType)?.allowed_agents;
     },
-    [projectTypeInfo],
+    [projectTypeInfo, policyAgents],
   );
 
   const routeProjectNotFound =
@@ -4257,122 +4261,6 @@ export function useTaskManager(
     submitDraft,
   ]);
 
-  // Keep the sidebar projection in TID order. The tree sorts siblings.
-  const activitySort = ui.sidebar?.sort === "activity";
-  const prevSidebarTasksRef = useRef<{
-    activitySort: boolean;
-    tasks: import("./components/Sidebar").SidebarTask[];
-  }>({ activitySort: false, tasks: [] });
-  const prevInputDraftTidsRef = useRef<ReadonlySet<number>>(new Set());
-  const inputDraftTids = useMemo(() => {
-    const next = collectInputDraftTids(tasks.values(), ordinaryDraftStore);
-    const previous = prevInputDraftTidsRef.current;
-    if (
-      next.size === previous.size &&
-      [...next].every((tid) => previous.has(tid))
-    )
-      return previous;
-    prevInputDraftTidsRef.current = next;
-    return next;
-  }, [tasks, inputDraftPresence, ordinaryDraftStore]);
-
-  const sidebarTasks = useMemo(() => {
-    let filtered: Array<TaskState & { tid: number }> = [];
-    for (const task of tasks.values()) {
-      if (task.tid === null) {
-        throw new Error("Sidebar task must have a numeric tid");
-      }
-      filtered.push(task as TaskState & { tid: number });
-    }
-    if (activeWorkspace !== null && activeProject !== null) {
-      const activeProjectPath = findProjectPath(
-        workspaces,
-        activeWorkspace,
-        activeProject,
-      );
-      filtered =
-        activeProjectPath === null
-          ? []
-          : filtered.filter((t) =>
-              taskInProject(t, activeWorkspace, activeProjectPath),
-            );
-    }
-    const result = filtered
-      .sort((a, b) => a.tid - b.tid)
-      .map((t) => {
-        const owner = controlledOwnerByTidRef.current.get(t.tid);
-        const editor = owner && draftStateRef.current.editors[owner.editorId];
-        const text =
-          editor && editor.desired.kind !== "none"
-            ? editor.desired.text
-            : t.serverDraft;
-        return {
-          tid: t.tid,
-          ...(activitySort && { lastActive: t.lastActive }),
-          alive: t.alive,
-          canKill: t.canKill,
-          resumable: t.resumable,
-          isProcessing: t.isProcessing,
-          ending: t.ending,
-          endRequested: t.endRequested,
-          title:
-            t.title ||
-            (t.status === "pending" && t.messages.length === 0 && text
-              ? text.replace(/\s+/g, " ").trim().slice(0, 100)
-              : undefined),
-          parentTid: t.parentTid,
-          childCount: t.childCount,
-          relationType: t.relationType,
-          status: t.status,
-          archived: t.archived,
-          archiving: t.archiving,
-          taskType: t.taskType,
-          hasPendingQuestion: t.hasPendingQuestion,
-          hasMessages: t.messages.length > 0,
-        };
-      });
-
-    const prev = prevSidebarTasksRef.current;
-    if (
-      prev.activitySort === activitySort &&
-      prev.tasks.length === result.length &&
-      result.every((t, i) => {
-        const p = prev.tasks[i]!;
-        return (
-          t.tid === p.tid &&
-          (!activitySort || t.lastActive === p.lastActive) &&
-          t.alive === p.alive &&
-          t.canKill === p.canKill &&
-          t.resumable === p.resumable &&
-          t.isProcessing === p.isProcessing &&
-          t.ending === p.ending &&
-          t.endRequested === p.endRequested &&
-          t.title === p.title &&
-          t.parentTid === p.parentTid &&
-          t.childCount === p.childCount &&
-          t.relationType === p.relationType &&
-          t.status === p.status &&
-          t.archived === p.archived &&
-          t.archiving === p.archiving &&
-          t.taskType === p.taskType &&
-          t.hasPendingQuestion === p.hasPendingQuestion &&
-          t.hasMessages === p.hasMessages
-        );
-      })
-    ) {
-      return prev.tasks;
-    }
-    prevSidebarTasksRef.current = { activitySort, tasks: result };
-    return result;
-  }, [
-    tasks,
-    draftRevision,
-    activeWorkspace,
-    activeProject,
-    workspaces,
-    activitySort,
-  ]);
-
   const tasksLoaded =
     tasksListEpoch !== null &&
     tasksListEpoch === renderedConnectionEpoch &&
@@ -4432,14 +4320,12 @@ export function useTaskManager(
     editRawEvent,
     draftView,
     routeProjectNotFound,
-    sidebarTasks,
-    inputDraftTids,
     readInputDraft,
     workspaces,
     entryPoints: resolvedEntryPoints,
     typeInfo: resolvedTypeInfo,
     taskAllowedAgents,
-    agents: draftStateRef.current.metadata.agents ?? [],
+    agents: policyAgents ?? emptyAgents,
     defaultTaskType: draftStateRef.current.metadata.entryPoint ?? "",
     activeWorkspace,
     activeProject,
@@ -4489,16 +4375,4 @@ function findProjectName(
   if (!ws) return null;
   const proj = ws.projects.find((p) => p.path === projectPath);
   return proj?.name ?? null;
-}
-
-/** Find the absolute project path given workspace name and relative project name. */
-function findProjectPath(
-  workspaces: WorkspaceInfo[],
-  workspace: string,
-  projectName: string,
-): string | null {
-  const ws = workspaces.find((w) => w.name === workspace);
-  if (!ws) return null;
-  const proj = ws.projects.find((p) => p.name === projectName);
-  return proj?.path ?? null;
 }

@@ -1,11 +1,11 @@
-import { collectInputDraftTids } from "../ordinaryDraftStore";
+import { hasDraftText } from "../ordinaryDraftStore";
 import { createDraftImageUploads } from "../draftImageUploads";
 import { TaskStore } from "../taskStore";
 import { TaskStoreContext } from "../useTaskStore";
 import renderToString from "preact-render-to-string";
 import { OverlayProvider } from "../overlay";
 import { DevModeContext } from "../devMode";
-import { buildProjectHref } from "../routing";
+import { buildProjectHref, type TaskRouteFields } from "../routing";
 import {
   locatorView,
   navigationIdentity,
@@ -189,7 +189,20 @@ function taskMarkup(client: RenderClient, tid: number) {
     Array.from(tasks.values(), (task) => [task.uuid, task]),
   );
   const store = new TaskStore();
-  store.publish(tasksByUuid, "always");
+  store.publish(
+    Array.from(tasksByUuid, ([uuid, task]) => {
+      const draft = draftStore.read(uuid);
+      return [
+        uuid,
+        {
+          ...task,
+          ordinaryDraftPresent:
+            draft === undefined ? undefined : hasDraftText(draft),
+        },
+      ];
+    }),
+    "always",
+  );
   return renderToString(
     <OverlayProvider>
       <DevModeContext.Provider value={devMode}>
@@ -201,7 +214,7 @@ function taskMarkup(client: RenderClient, tid: number) {
             }}
           >
             <div class="app has-sidebar">
-              {sidebarMarkup(client, String(tid))}
+              {sidebarMarkup(String(tid), client)}
               <div data-tid={tid} style={{ display: "contents" }}>
                 {sessionMarkup}
               </div>
@@ -213,30 +226,17 @@ function taskMarkup(client: RenderClient, tid: number) {
   );
 }
 
-function sidebarMarkup(client: RenderClient, activeTaskId: string | null) {
-  // app.tsx:456–480 renders project-scoped tasks. The cell has one
-  // workspace/project and the reload starts without a selected task.
-  // Use the wide layout with no active filter, attention, or local expansion.
+function sidebarMarkup(
+  activeTaskId: string | null,
+  client: Pick<HarnessClient, "tasks" | "draftStore">,
+) {
+  // The headless cell has one workspace and project, so it uses the full
+  // sidebar index.
   return (
     <Sidebar
-      tasks={[...client.tasks]
-        .sort(([a], [b]) => a - b)
-        .map(([tid, task]) => ({
-          ...task,
-          tid,
-          hasMessages: task.messages.length > 0,
-        }))}
+      readInputDraft={(tid) => readInputDraft(client, tid)}
       tasksLoading={false}
       activeTaskId={activeTaskId}
-      attention={new Set()}
-      inputDraftTids={collectInputDraftTids(
-        client.tasks.values(),
-        client.draftStore,
-      )}
-      readInputDraft={(tid) => {
-        const task = client.tasks.get(tid)!;
-        return client.draftStore.read(task.uuid) ?? task.serverDraft ?? "";
-      }}
       onSelectTask={unexpectedInteraction}
       onNewTask={unexpectedInteraction}
       newTaskHref="/"
@@ -244,7 +244,6 @@ function sidebarMarkup(client: RenderClient, activeTaskId: string | null) {
       onBack={unexpectedInteraction}
       backHref="/"
       getTaskHref={getTaskHref}
-      taskTypes={[]}
       visible
       onOpenSearch={unexpectedInteraction}
       onArchive={unexpectedInteraction}
@@ -263,7 +262,7 @@ function latestWorkspaces(client: Pick<HarnessClient, "frames">) {
 
 function projectTaskHref(
   workspaces: ReturnType<typeof latestWorkspaces>,
-  task: ReturnType<HarnessClient["tasks"]["get"]>,
+  task: TaskRouteFields | undefined,
   tid: string,
 ) {
   const workspace = workspaces.find(({ name }) => name === task?.workspace);
@@ -275,6 +274,14 @@ function projectTaskHref(
     : undefined;
 }
 
+function readInputDraft(
+  client: Pick<HarnessClient, "tasks" | "draftStore">,
+  tid: number,
+) {
+  const task = client.tasks.get(tid)!;
+  return client.draftStore.read(task.uuid) ?? task.serverDraft ?? "";
+}
+
 function welcomeMarkup(
   client: Pick<HarnessClient, "frames" | "tasks" | "draftStore">,
 ) {
@@ -283,31 +290,32 @@ function welcomeMarkup(
     Array.from(client.tasks.values(), (task) => [task.uuid, task]),
   );
   const store = new TaskStore();
-  store.publish(tasksByUuid, "always");
+  store.publish(
+    Array.from(tasksByUuid, ([uuid, task]) => {
+      const draft = client.draftStore.read(uuid);
+      return [
+        uuid,
+        {
+          ...task,
+          ordinaryDraftPresent:
+            draft === undefined ? undefined : hasDraftText(draft),
+        },
+      ];
+    }),
+    "always",
+  );
   return renderToString(
     <TaskStoreContext.Provider value={store}>
       <OverlayProvider>
         <div class="app welcome-page-container">
           <WelcomePage
+            readInputDraft={(tid) => readInputDraft(client, tid)}
             workspaces={workspaces}
-            tasks={tasksByUuid}
             tasksLoaded
-            attention={new Set()}
-            inputDraftTids={collectInputDraftTids(
-              client.tasks.values(),
-              client.draftStore,
-            )}
-            readInputDraft={(tid) => {
-              const task = client.tasks.get(tid)!;
-              return (
-                client.draftStore.read(task.uuid) ?? task.serverDraft ?? ""
-              );
-            }}
             onNavigateToProject={unexpectedInteraction}
             getProjectHref={buildProjectHref}
-            getTaskHref={(id) =>
-              projectTaskHref(workspaces, client.tasks.get(Number(id)), id) ??
-              getTaskHref(id)
+            getTaskHref={(id, task) =>
+              projectTaskHref(workspaces, task, id) ?? getTaskHref(id)
             }
             taskTypes={[]}
             notices={{}}

@@ -1,5 +1,7 @@
 /** @vitest-environment jsdom */
 
+import { withTaskLinks } from "../test-support/taskLinks";
+
 import { OverlayProvider } from "../overlay";
 import { options, render } from "preact";
 import { act } from "preact/test-utils";
@@ -130,21 +132,33 @@ describe("SearchPopup", () => {
     const onSelect = vi.fn();
     const onClose = vi.fn();
     roots.render(
-      <OverlayProvider>
-        <SearchPopup
-          tasks={tasks}
-          tasksLoaded={tasksLoaded}
-          scopeContext={scopeContext}
-          taskTypes={[
-            { name: "plan", icon: "plan-mode", allowed_agents: ["agent"] },
-          ]}
-          inputDraftTids={inputDraftTids}
-          readInputDraft={() => ""}
-          onSelect={onSelect}
-          onClose={onClose}
-          getTaskHref={(tid) => `/task/${tid}`}
-        />
-      </OverlayProvider>,
+      withTaskLinks(
+        <OverlayProvider>
+          <SearchPopup
+            readInputDraft={() => ""}
+            tasksLoaded={tasksLoaded}
+            scopeContext={scopeContext}
+            taskTypes={[
+              { name: "plan", icon: "plan-mode", allowed_agents: ["agent"] },
+            ]}
+            onSelect={onSelect}
+            onClose={onClose}
+            getTaskHref={(tid) => `/task/${tid}`}
+          />
+        </OverlayProvider>,
+        {
+          tasks: new Map(
+            [...tasks].map(([uuid, task]) => [
+              uuid,
+              {
+                ...task,
+                ordinaryDraftPresent:
+                  task.tid !== null && inputDraftTids.has(task.tid),
+              },
+            ]),
+          ),
+        },
+      ),
       container,
     );
     return { onSelect, onClose };
@@ -368,6 +382,18 @@ describe("SearchPopup", () => {
       window.dispatchEvent(new Event("blur"));
     });
     expect(altHeld()).toBe(false);
+  });
+
+  it("shows a draft icon for a pending task with loaded messages", () => {
+    const task = scopedTask(42, {
+      historyLoaded: true,
+      messages: [
+        { id: "m1", type: "user", content: [{ type: "text", text: "Draft" }] },
+      ],
+    });
+    mount(taskMap(task), true);
+
+    expect(row(42).querySelector(".task-type-icon.draft")).not.toBeNull();
   });
 
   it("reports that more sessions are loading for an empty partial list", () => {
@@ -798,7 +824,15 @@ describe("SearchPopup", () => {
   );
 
   it("marks only the drafted search result", () => {
-    mount(makeTasks(2), true, null, new Set([2]));
+    mount(
+      taskMap(
+        scopedTask(1, { status: "completed" }),
+        scopedTask(2, { status: "completed" }),
+      ),
+      true,
+      null,
+      new Set([2]),
+    );
 
     expect(row(2).querySelector(".task-type-icon-draft-pencil")).not.toBeNull();
     expect(row(1).querySelector(".task-type-icon-draft-pencil")).toBeNull();
@@ -820,19 +854,19 @@ describe("SearchPopup", () => {
 
     void act(() => {
       render(
-        <OverlayProvider>
-          <SearchPopup
-            tasks={new Map()}
-            tasksLoaded
-            scopeContext={null}
-            taskTypes={[]}
-            inputDraftTids={new Set()}
-            readInputDraft={() => ""}
-            onSelect={vi.fn()}
-            onClose={vi.fn()}
-            getTaskHref={(tid) => `/task/${tid}`}
-          />
-        </OverlayProvider>,
+        withTaskLinks(
+          <OverlayProvider>
+            <SearchPopup
+              readInputDraft={() => ""}
+              tasksLoaded
+              scopeContext={null}
+              taskTypes={[]}
+              onSelect={vi.fn()}
+              onClose={vi.fn()}
+              getTaskHref={(tid) => `/task/${tid}`}
+            />
+          </OverlayProvider>,
+        ),
         popupRoot,
       );
 

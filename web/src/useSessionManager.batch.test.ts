@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { TaskStoreContext } from "./useTaskStore";
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import { OverlayProvider } from "./overlay";
 import { h, render } from "preact";
@@ -22,6 +23,7 @@ import { createDraftImageUploads } from "./draftImageUploads";
 import type { Connection } from "./connection";
 import { reduceMessage, replaceHistoryBoundary } from "./sessionReducer";
 import { isReplaying } from "./taskFrames";
+import { sidebarRow } from "./taskProjections";
 import { deepFreeze } from "./testing/deepFreeze";
 import { replayStream, type ReplayOperation } from "./testing/replayStreams";
 import type { TaskState } from "./types";
@@ -300,31 +302,20 @@ describe("task event batches", () => {
         });
       });
 
-    it("keeps the creation projection stable across an activity-only update", async () => {
-      await updateActivity(100);
-      const before = manager.sidebarTasks;
-      expect(before).toHaveLength(1);
-      expect(before[0]).not.toHaveProperty("lastActive");
+    it.each(["creation", "activity"] as const)(
+      "tracks activity in the sidebar index with %s sorting",
+      async (sort) => {
+        await updateActivity(100);
+        await setSort(sort);
+        const before = manager.store.index("sidebar");
+        expect([...before.values()]).toMatchObject([{ tid, lastActive: 100 }]);
 
-      await updateActivity(200);
-      expect(currentTask().lastActive).toBe(200);
-      expect(manager.sidebarTasks).toBe(before);
-    });
-
-    it("publishes activity changes during activity sort and omits activity again after switching back", async () => {
-      await updateActivity(100);
-      await setSort("activity");
-      const before = manager.sidebarTasks;
-      expect(before).toMatchObject([{ tid, lastActive: 100 }]);
-
-      await updateActivity(200);
-      expect(manager.sidebarTasks).not.toBe(before);
-      expect(manager.sidebarTasks).toMatchObject([{ tid, lastActive: 200 }]);
-
-      await setSort("creation");
-      expect(manager.sidebarTasks).toMatchObject([{ tid }]);
-      expect(manager.sidebarTasks[0]).not.toHaveProperty("lastActive");
-    });
+        await updateActivity(200);
+        const after = manager.store.index("sidebar");
+        expect(after).not.toBe(before);
+        expect([...after.values()]).toMatchObject([{ tid, lastActive: 200 }]);
+      },
+    );
   });
 
   it("keeps a newer AskUserQuestion pending when a stale response is sent", async () => {
@@ -805,6 +796,111 @@ describe("task event batches", () => {
       manager.loadAllHistory(tid);
     });
     expect(connection.requestHistory).toHaveBeenLastCalledWith(tid, "", 0, 0);
+  });
+
+  it("publishes ordinary draft presence while keeping partial expansion history hidden", async () => {
+    await requestInitialHistory(3);
+    await publishWindow();
+    const { uuid, messages } = currentTask();
+    const drafts = manager.ordinaryDraftStore;
+    drafts.ensure(uuid, "");
+    await act(() => {
+      manager.loadMoreHistory(tid);
+    });
+    await flush(() => {
+      startWindow(6, 2);
+      connection.onTaskMessage(tid, historyUser("earlier"), 6);
+    });
+
+    const hasOrdinaryDraft = () =>
+      manager.store.projectTid(tid, sidebarRow)?.hasOrdinaryDraft;
+    expect(hasOrdinaryDraft()).toBe(false);
+    for (const [draft, present] of [
+      ["Draft during history expansion", true],
+      ["", false],
+    ] as const) {
+      await act(() => {
+        drafts.write(uuid, draft);
+      });
+      expect(hasOrdinaryDraft()).toBe(present);
+      expect(currentTask()).toMatchObject({
+        historyRequests: ["expand"],
+        historyReceived: 1,
+      });
+      expect(currentTask().messages).toBe(messages);
+    }
+
+    await flush(() => {
+      connection.onTaskMessage(tid, historyUser("recent"), 9);
+      endHistory();
+    });
+    expect(currentTask().messages.map((message) => message.uuid)).toEqual([
+      "earlier",
+      "recent",
+    ]);
+    expect(hasOrdinaryDraft()).toBe(false);
+  });
+
+  it("publishes the server fallback during expansion when no composer owns the draft", async () => {
+    await requestInitialHistory(3);
+    await publishWindow();
+    const { uuid, messages } = currentTask();
+    expect(manager.ordinaryDraftStore.read(uuid)).toBeUndefined();
+    await act(() => {
+      manager.loadMoreHistory(tid);
+    });
+    await flush(() => {
+      startWindow(6, 2);
+    });
+    const present = () =>
+      manager.store.projectTid(tid, sidebarRow)?.hasOrdinaryDraft;
+    expect(present()).toBe(false);
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_updated",
+        task: {
+          tid,
+          child_count: 0,
+          alive: true,
+          resumable: false,
+          isProcessing: false,
+          status: "active",
+          draft: "server fallback",
+        },
+      });
+    });
+    expect(currentTask().messages).toBe(messages);
+    expect(manager.ordinaryDraftStore.read(uuid)).toBeUndefined();
+    expect(present()).toBe(true);
+    await flush(() => {
+      connection.onControlMessage({
+        type: "task_updated",
+        task: {
+          tid,
+          child_count: 0,
+          alive: false,
+          resumable: false,
+          isProcessing: false,
+          status: "pending",
+          draft: "server fallback",
+        },
+      });
+    });
+    expect(currentTask().messages).toBe(messages);
+    expect(present()).toBe(false);
+
+    await flush(() => {
+      connection.onTaskMessage(tid, historyUser("earlier"), 6);
+    });
+    expect(currentTask().messages).toBe(messages);
+    expect(present()).toBe(true);
+
+    await flush(() => {
+      connection.onTaskMessage(tid, historyUser("recent"), 9);
+      endHistory();
+    });
+    expect(currentTask().publishedReplay).toBeUndefined();
+    expect(present()).toBe(true);
   });
 
   it("publishes expansion progress while keeping the old messages until replay ends", async () => {
@@ -1726,38 +1822,42 @@ describe("task event batches", () => {
 
   function sessionView(acknowledge = manager.acknowledgeRecoveredDrafts) {
     const noop = () => {};
-    return h(OverlayProvider, {
-      children: h(SessionView, {
-        heicConversion: { available: false },
-        getHeicConversion: () => ({ available: false }),
-        task: currentTask(),
-        connectionStatus: "connected",
-        tasksLoading: false,
-        isActive: true,
-        onSend: noop,
-        onInterrupt: noop,
-        onKill: noop,
-        onCloseStdin: noop,
-        onResume: noop,
-        onFork: noop,
-        onUndo: noop,
-        onUndoConfirm: noop,
-        onUndoDismiss: noop,
-        onAcknowledgeRecoveredDrafts: acknowledge,
-        ordinaryDraftStore: manager.ordinaryDraftStore,
-        draftImageUploads: createDraftImageUploads(vi.fn()),
-        onAskUserDraftEdit: noop,
-        onAskUserDraftSave: noop,
-        onAskUserResponse: noop,
-        onPermissionDraftEdit: noop,
-        onPermissionDraftSave: noop,
-        onPermissionPromptResponse: noop,
-        onPermissionPromptCancelTimeout: noop,
-        theme: "dark",
-        onToggleTheme: noop,
-        onToggleSidebar: noop,
+    return h(
+      TaskStoreContext.Provider,
+      { value: manager.store },
+      h(OverlayProvider, {
+        children: h(SessionView, {
+          heicConversion: { available: false },
+          getHeicConversion: () => ({ available: false }),
+          task: currentTask(),
+          connectionStatus: "connected",
+          tasksLoading: false,
+          isActive: true,
+          onSend: noop,
+          onInterrupt: noop,
+          onKill: noop,
+          onCloseStdin: noop,
+          onResume: noop,
+          onFork: noop,
+          onUndo: noop,
+          onUndoConfirm: noop,
+          onUndoDismiss: noop,
+          onAcknowledgeRecoveredDrafts: acknowledge,
+          ordinaryDraftStore: manager.ordinaryDraftStore,
+          draftImageUploads: createDraftImageUploads(vi.fn()),
+          onAskUserDraftEdit: noop,
+          onAskUserDraftSave: noop,
+          onAskUserResponse: noop,
+          onPermissionDraftEdit: noop,
+          onPermissionDraftSave: noop,
+          onPermissionPromptResponse: noop,
+          onPermissionPromptCancelTimeout: noop,
+          theme: "dark",
+          onToggleTheme: noop,
+          onToggleSidebar: noop,
+        }),
       }),
-    });
+    );
   }
 
   function renderSession() {

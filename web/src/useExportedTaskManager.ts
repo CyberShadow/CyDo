@@ -2,13 +2,7 @@
 
 import { useLayoutExternalStore } from "./useLayoutExternalStore";
 import { TaskStore } from "./taskStore";
-import {
-  useState,
-  useEffect,
-  useRef,
-  useCallback,
-  useMemo,
-} from "preact/hooks";
+import { useState, useEffect, useRef, useCallback } from "preact/hooks";
 import type { TaskManager, TypeInfo } from "./useSessionManager";
 import type { AgnosticEvent } from "./protocol";
 import { makeTaskState } from "./types";
@@ -202,37 +196,10 @@ export function useExportedTaskManager(): TaskManager {
     [tasks],
   );
 
-  const sidebarTasks = useMemo(
-    () =>
-      Array.from(tasks.values())
-        .filter((t): t is TaskState & { tid: number } => t.tid !== null)
-        .sort((a, b) => a.tid - b.tid)
-        .map((t) => ({
-          tid: t.tid,
-          alive: t.alive,
-          canKill: t.canKill,
-          resumable: t.resumable,
-          isProcessing: t.isProcessing,
-          ending: t.ending,
-          title: t.title,
-          parentTid: t.parentTid,
-          childCount: t.childCount,
-          relationType: t.relationType,
-          status: t.status,
-          archived: t.archived,
-          archiving: t.archiving,
-          taskType: t.taskType,
-          hasPendingQuestion: t.hasPendingQuestion,
-          hasMessages: t.messages.length > 0,
-        })),
-    [tasks],
-  );
-
   return {
     tasks,
     store,
     ordinaryDraftStore,
-    inputDraftTids: new Set(),
     readInputDraft: () => "",
     activeTaskId,
     getActiveTaskId: () => activeTaskIdRef.current,
@@ -281,7 +248,6 @@ export function useExportedTaskManager(): TaskManager {
     editRawEvent: noop,
     draftView: null,
     routeProjectNotFound: null,
-    sidebarTasks,
     workspaces: [],
     entryPoints: [],
     typeInfo,

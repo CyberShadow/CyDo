@@ -11,12 +11,8 @@ test("sidebar re-renders are bounded during agent streaming", async ({
   page,
   agentType,
 }) => {
-
-  // Hook into Preact's render pipeline via __preactOptions to count Sidebar
-  // renders. Sidebar is memo-wrapped; when memo works, it only re-renders when
-  // sidebar-visible state (isProcessing, status, title) actually changes.
-  // Filter by a unique prop combination (immune to name-mangling in the build);
-  // skip the memo wrapper (type._forwarded) to avoid double-counting.
+  // Count renders of the named inner Sidebar component through Preact's
+  // render hook. The memo wrapper has a different name.
   await page.addInitScript(() => {
     const tracker = {
       active: false,
@@ -37,16 +33,7 @@ test("sidebar re-renders are bounded during agent streaming", async ({
         if (tracker.active) {
           const props = vnode?.props;
           const type = vnode?.type;
-          // Match the inner Sidebar render (not the memo wrapper).
-          // Prop names are preserved by JSX; _forwarded is set on the memo wrapper.
-          // "onArchive" + "globalAttention" + "tasks" uniquely identifies Sidebar.
-          if (
-            props &&
-            "tasks" in props &&
-            "onArchive" in props &&
-            "globalAttention" in props &&
-            !type?._forwarded
-          ) {
+          if (type?.name === "Sidebar" || type?.name === "Sidebar2") {
             tracker.sidebarRenders++;
             const changedProps: string[] = [];
             if (tracker.lastProps) {
@@ -94,8 +81,7 @@ test("sidebar re-renders are bounded during agent streaming", async ({
 
   // Workload: a tool-call message produces a stream of incremental events
   // (token deltas, tool calls, results, more tokens, status flips), each
-  // triggering a setTasks(new Map(prev)) in useSessionManager. This is the
-  // canonical "many tasks updates" scenario.
+  // publishing task state through the manager.
   await sendMessage(page, "run command echo sidebar-rerender");
   await expect(
     page.locator(".tool-result", { hasText: "sidebar-rerender" }),
@@ -116,18 +102,14 @@ test("sidebar re-renders are bounded during agent streaming", async ({
     };
   });
 
-  // Positive control: filter must have matched at least one render. If it's
-  // zero, the prop-shape filter or _forwarded sentinel has drifted from the
-  // real Sidebar component.
+  // Require a render to validate the component-name fingerprint.
   expect(
     result.renders,
-    "Filter matched no Sidebar renders during the workload — the test's " +
-      "prop-shape filter (tasks/onArchive/globalAttention) or " +
-      "memo-wrapper detection is stale.",
+    "No Sidebar renders matched the component-name fingerprint during the workload.",
   ).toBeGreaterThan(0);
 
   // BOUND derived empirically. One tool-call turn (after warm-up) produces:
-  //   - prop-change renders: tasks + attention transitions ~4
+  //   - sidebar and attention index transitions ~4
   //   - internal-state renders: Sidebar's own glowAbove/glowBelow ~4
   // Observed floor: 8. BOUND adds comfortable headroom above that.
   const BOUND = 12;

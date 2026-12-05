@@ -1,5 +1,9 @@
 /** @vitest-environment jsdom */
 
+import { draftBannerMetadata, sidebarRow } from "./taskProjections";
+import { projectSidebarTasks } from "./sidebarLayout";
+import { TaskStoreContext, useTidProjection } from "./useTaskStore";
+
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import { OverlayProvider } from "./overlay";
 import type { Connection } from "./connection";
@@ -365,37 +369,39 @@ let renderOrdinaryComposer:
 function ManagerProbe() {
   manager = useTaskManager(testState.addToast, imageStore, draftImageUploads);
   observedTasks?.add(manager.tasks);
-  if (renderOrdinaryComposer) return renderOrdinaryComposer(manager);
   const { draftView } = manager;
+  const draftTask = useTidProjection(
+    draftView?.remoteTid ?? null,
+    draftBannerMetadata,
+    manager.store,
+  );
+  if (renderOrdinaryComposer) return renderOrdinaryComposer(manager);
   if (!showDraftComposer || !draftView) return null;
-  const task =
-    draftView.remoteTid === null
-      ? undefined
-      : manager.getByTid(draftView.remoteTid);
-  return h(OverlayProvider, {
-    children: h(DraftSessionView, {
-      key: draftView.viewKey,
-      draftView,
-      taskDriver: task?.driver,
-      savedTypeAllowedAgents: task && manager.taskAllowedAgents(task),
-      imageStore,
-      draftImageUploads,
-      serverDraftImages:
-        draftView.remoteTid === null
-          ? undefined
-          : manager.getByTid(draftView.remoteTid)?.serverDraftImages,
-      heicConversion: manager.heicConversion,
-      getHeicConversion: manager.getHeicConversion,
-      connectionStatus: manager.connectionStatus,
-      tasksLoading: !manager.tasksLoaded,
-      entryPoints: manager.entryPoints,
-      agents: manager.agents,
-      theme: "dark",
-      onToggleTheme: () => {},
-      onToggleSidebar: () => {},
-      globalAttention: null,
+  return h(
+    TaskStoreContext.Provider,
+    { value: manager.store },
+    h(OverlayProvider, {
+      children: h(DraftSessionView, {
+        key: draftView.viewKey,
+        draftView,
+        imageStore,
+        draftImageUploads,
+        taskDriver: draftTask?.driver,
+        savedTypeAllowedAgents:
+          draftTask && manager.taskAllowedAgents(draftTask),
+        serverDraftImages: draftTask?.serverDraftImages,
+        heicConversion: manager.heicConversion,
+        getHeicConversion: manager.getHeicConversion,
+        connectionStatus: manager.connectionStatus,
+        tasksLoading: !manager.tasksLoaded,
+        entryPoints: manager.entryPoints,
+        agents: manager.agents,
+        theme: "dark",
+        onToggleTheme: () => {},
+        onToggleSidebar: () => {},
+      }),
     }),
-  });
+  );
 }
 
 function serverStatus(initialEvents = 500): ControlMessage {
@@ -911,10 +917,9 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       testState.connection!.onControlMessage?.(tasksList([snapshot]));
     });
-    const before = (await renderManager()).sidebarTasks;
-    expect(before).toEqual([
-      expect.objectContaining({ tid: 42, endRequested: false }),
-    ]);
+    const store = (await renderManager()).store;
+    const before = store.projectTid(42, sidebarRow);
+    expect(before?.statusClass).toBe("processing");
 
     await act(() => {
       testState.connection!.onControlMessage?.({
@@ -922,11 +927,9 @@ describe("submission acknowledgement routing", () => {
         task: { ...snapshot, end_requested: true },
       });
     });
-    const after = (await renderManager()).sidebarTasks;
+    const after = store.projectTid(42, sidebarRow);
     expect(after).not.toBe(before);
-    expect(after).toEqual([
-      expect.objectContaining({ tid: 42, endRequested: true }),
-    ]);
+    expect(after?.statusClass).toBe("ending");
   });
 
   it("keeps the sidebar project scope when selecting an importable session", async () => {
@@ -952,16 +955,26 @@ describe("submission acknowledgement routing", () => {
     });
 
     const projectView = await renderManager();
-    expect(projectView.sidebarTasks.map(({ tid }) => tid)).toEqual([42]);
+    expect(
+      projectSidebarTasks(
+        projectView.store.index("sidebar"),
+        projectView.activeWorkspace,
+        "/source-project",
+      ).map(({ tid }) => tid),
+    ).toEqual([42]);
 
-    const href = projectView.getTaskHref("42");
+    const href = projectView.getTaskHref("42", projectView.store.getByTid(42));
     Object.assign(testState.route, parseRoute(href));
     const sessionView = await renderManager();
 
     expect(sessionView.activeTaskId).toBe("42");
     expect({
       href,
-      sidebarTids: sessionView.sidebarTasks.map(({ tid }) => tid),
+      sidebarTids: projectSidebarTasks(
+        sessionView.store.index("sidebar"),
+        sessionView.activeWorkspace,
+        "/source-project",
+      ).map(({ tid }) => tid),
     }).toEqual({ href: "/source/project/task/42", sidebarTids: [42] });
   });
 
@@ -1149,7 +1162,13 @@ describe("submission acknowledgement routing", () => {
     expect(partial.tasksLoaded).toBe(false);
     expect(partial.getByTid(1)).toMatchObject({ childCount: 2 });
     expect(partial.getByTid(2)).toBeUndefined();
-    expect(partial.sidebarTasks).toEqual(
+    expect(
+      projectSidebarTasks(
+        partial.store.index("sidebar"),
+        partial.activeWorkspace,
+        "/source-project",
+      ),
+    ).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ tid: 1, childCount: 2 }),
       ]),
@@ -1931,10 +1950,15 @@ describe("submission acknowledgement routing", () => {
   });
 
   it("updates draft indicators from the initial snapshot and remote saves", async () => {
-    const { connection } = await seedOrdinaryTask(42, "x");
-    expect(manager!.inputDraftTids).toEqual(new Set([42]));
+    const { connection, task } = await seedOrdinaryTask(42, "x");
+    expect(manager!.store.projectTid(42, sidebarRow)?.hasOrdinaryDraft).toBe(
+      true,
+    );
     const readInputDraft = manager!.readInputDraft;
     expect(readInputDraft(42)).toBe("x");
+    const { store, ordinaryDraftStore } = manager!;
+    ordinaryDraftStore.ensure(task.uuid, "x");
+    const versionBeforeClear = store.version;
 
     await act(() => {
       connection.onControlMessage?.({
@@ -1944,8 +1968,16 @@ describe("submission acknowledgement routing", () => {
         new_draft: "",
       } satisfies ControlMessage);
     });
-    expect(manager!.inputDraftTids).toEqual(new Set());
+    expect(manager!.store.projectTid(42, sidebarRow)?.hasOrdinaryDraft).toBe(
+      false,
+    );
     expect(readInputDraft(42)).toBe("");
+    expect(store.version).toBe(versionBeforeClear + 1);
+    expect(store.getByTid(42)).toMatchObject({
+      serverDraft: undefined,
+      ordinaryDraftPresent: false,
+    });
+    const versionBeforeSave = store.version;
 
     await act(() => {
       connection.onControlMessage?.({
@@ -1955,9 +1987,16 @@ describe("submission acknowledgement routing", () => {
         new_draft: "y",
       } satisfies ControlMessage);
     });
-    expect(manager!.inputDraftTids).toEqual(new Set([42]));
+    expect(manager!.store.projectTid(42, sidebarRow)?.hasOrdinaryDraft).toBe(
+      true,
+    );
     expect(manager!.readInputDraft).toBe(readInputDraft);
     expect(readInputDraft(42)).toBe("y");
+    expect(store.version).toBe(versionBeforeSave + 1);
+    expect(store.getByTid(42)).toMatchObject({
+      serverDraft: "y",
+      ordinaryDraftPresent: true,
+    });
   });
 
   it("updates draft indicators on local blankness changes before saving", async () => {
@@ -1968,8 +2007,8 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       ordinaryDraftStore.write(task.uuid, "a");
     });
-    const { inputDraftTids } = manager!;
-    expect(inputDraftTids).toEqual(new Set([42]));
+    const inputDraftRow = manager!.store.projectTid(42, sidebarRow);
+    expect(inputDraftRow?.hasOrdinaryDraft).toBe(true);
     expect(readInputDraft(42)).toBe("a");
 
     const afterFirstWrite = manager;
@@ -1977,13 +2016,15 @@ describe("submission acknowledgement routing", () => {
       ordinaryDraftStore.write(task.uuid, "ab");
     });
     expect(manager).toBe(afterFirstWrite);
-    expect(manager!.inputDraftTids).toBe(inputDraftTids);
+    expect(manager!.store.projectTid(42, sidebarRow)).toBe(inputDraftRow);
     expect(readInputDraft(42)).toBe("ab");
 
     await act(() => {
       ordinaryDraftStore.write(task.uuid, "");
     });
-    expect(manager!.inputDraftTids).toEqual(new Set());
+    expect(manager!.store.projectTid(42, sidebarRow)?.hasOrdinaryDraft).toBe(
+      false,
+    );
     expect(testState.connection!.saveDraft).not.toHaveBeenCalled();
   });
 
@@ -3413,6 +3454,46 @@ describe("submission acknowledgement routing", () => {
       });
     });
     expect(manager!.agents).toBe(roster);
+  });
+
+  it("updates the sidebar projection before the persisted draft save is sent", async () => {
+    const view = await seedPreCatalogPersistedDraft(
+      persistedSnapshot(95, "old text"),
+    );
+    const connection = testState.connection!;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    await act(() => {
+      view.onTextChange("new text");
+    });
+    expect(manager!.store.projectTid(95, sidebarRow)?.title).toBe("new text");
+    expect(manager!.getByTid(95)?.serverDraft).toBe("old text");
+
+    await act(() => {
+      vi.advanceTimersByTime(499);
+    });
+    expect(connection.saveDraft).not.toHaveBeenCalled();
+    expect(manager!.getByTid(95)?.serverDraft).toBe("old text");
+
+    await act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+      95,
+      "new text",
+      "controlled-edit",
+      fieldWriteId(),
+    );
+    expect(manager!.getByTid(95)?.serverDraft).toBe("old text");
+
+    await act(() =>
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: persistedSnapshot(95, "new text"),
+      }),
+    );
+    expect(manager!.store.projectTid(95, sidebarRow)?.title).toBe("new text");
+    expect(manager!.store.getByTid(95)?.serverDraft).toBe("new text");
   });
 
   it("admits the persisted draft when a rejecting catalog arrives first", async () => {
@@ -5381,9 +5462,11 @@ describe("submission acknowledgement routing", () => {
       expect({
         taskStatus: closed.getByTid(tid)?.status,
         serverDraft: closed.getByTid(tid)?.serverDraft,
-        sidebarContainsTask: closed.sidebarTasks.some(
-          (task) => task.tid === tid,
-        ),
+        sidebarContainsTask: projectSidebarTasks(
+          closed.store.index("sidebar"),
+          closed.activeWorkspace,
+          "/source-project",
+        ).some((task) => task.tid === tid),
         deleteCalls: connection.deleteTask.mock.calls,
         controlledEditorOpen: closed.draftView !== null,
         imagesRetained: imageStore.entries.has(recovered.editorId),
@@ -8159,6 +8242,7 @@ describe("submission acknowledgement routing", () => {
           expect(progress).toEqual({
             ...start,
             historyReceived: offset + chunk.length,
+            publishedReplay: { draftIndicatorPresent: false },
           });
           expect(progress.messages).toBe(start.messages);
           expect(progress.blocks).toBe(start.blocks);
@@ -8478,7 +8562,8 @@ describe("submission acknowledgement routing", () => {
       "survive-reconnect",
     );
 
-    const beforeRejection = manager!.tasks;
+    const beforeRejection = manager!.store.getByTid(903)!;
+    const versionBeforeRejection = manager!.store.version;
     await act(() => {
       connection.onControlMessage?.({
         type: "cydo/submission_rejected",
@@ -8488,7 +8573,11 @@ describe("submission acknowledgement routing", () => {
         reason: "rejected on new connection",
       } satisfies ControlMessage);
     });
-    expect(manager!.tasks).toBe(beforeRejection);
+    expect(manager!.store.version).toBe(versionBeforeRejection + 1);
+    expect(manager!.store.getByTid(903)).toEqual({
+      ...beforeRejection,
+      ordinaryDraftPresent: true,
+    });
     expect(testState.outboxEntries).toMatchObject([
       { nonce: "survive-reconnect", recoveredDraft: "replay after reset" },
     ]);
@@ -8923,6 +9012,29 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
   });
 
+  it("retires the ordinary draft override in a same-UUID controlled snapshot", async () => {
+    await prepareEditableDraft();
+    const { store, ordinaryDraftStore } = manager!;
+    const task = store.getByTid(71)!;
+    ordinaryDraftStore.ensure(task.uuid, "ordinary local");
+    expect(store.getByTid(71)?.ordinaryDraftPresent).toBe(true);
+    const versionBeforeSnapshot = store.version;
+
+    await act(() => {
+      testState.connection!.onControlMessage?.({
+        type: "task_updated",
+        task: persistedSnapshot(71, "draft to delete"),
+      });
+    });
+
+    expect(ordinaryDraftStore.read(task.uuid)).toBeUndefined();
+    expect(store.getByTid(71)).toMatchObject({
+      uuid: task.uuid,
+      ordinaryDraftPresent: undefined,
+    });
+    expect(store.version).toBe(versionBeforeSnapshot + 1);
+  });
+
   it("does not resurrect an accepted controlled peer draft after submit and remount", async () => {
     await prepareEditableDraft();
     const connection = testState.connection!;
@@ -8957,12 +9069,14 @@ describe("submission acknowledgement routing", () => {
     const released = (await renderManager()).getByTid(71);
     if (!released) throw new Error("Expected released ordinary task");
     expect(manager!.ordinaryDraftStore.read(released.uuid)).toBeUndefined();
-    expect(
-      manager!.ordinaryDraftStore.ensure(
-        released.uuid,
-        released.serverDraft ?? "",
-      ),
-    ).toBe("");
+    await act(() => {
+      expect(
+        manager!.ordinaryDraftStore.ensure(
+          released.uuid,
+          released.serverDraft ?? "",
+        ),
+      ).toBe("");
+    });
     expect(manager!.ordinaryDraftStore.read(released.uuid)).toBe("");
   });
 
@@ -9071,12 +9185,14 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.draftView).toBeNull();
     expect(manager!.ordinaryDraftStore.read(released.uuid)).toBeUndefined();
     expect(manager!.getByTid(71)?.serverDraft).toBeUndefined();
-    expect(
-      manager!.ordinaryDraftStore.ensure(
-        released.uuid,
-        manager!.getByTid(71)?.serverDraft ?? "",
-      ),
-    ).toBe("");
+    await act(() => {
+      expect(
+        manager!.ordinaryDraftStore.ensure(
+          released.uuid,
+          manager!.getByTid(71)?.serverDraft ?? "",
+        ),
+      ).toBe("");
+    });
   });
 
   it("routes an ordinary receipt to controlled ownership created earlier in the same rAF", async () => {

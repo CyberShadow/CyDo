@@ -1,3 +1,4 @@
+import { hasDraftText } from "./ordinaryDraftStore";
 import { computeStatusClass } from "./taskStatus";
 import type { TaskState } from "./types";
 
@@ -20,13 +21,22 @@ const statusLabels: Record<string, string> = {
   draft: "Draft",
 };
 
+function taskStatusClass(task: TaskState) {
+  return computeStatusClass({
+    alive: task.alive,
+    isProcessing: task.isProcessing,
+    ending: task.ending,
+    endRequested: task.endRequested,
+    resumable: task.resumable,
+    status: task.status,
+    hasMessages: task.messages.length > 0,
+  });
+}
+
 export function taskLinkStatus(task: TaskState): TaskLinkStatus | undefined {
   if (task.hasPendingQuestion) return { tone: "asking", label: "Asking" };
   if (task.needsAttention) return { tone: "alive", label: "Needs attention" };
-  const tone = computeStatusClass({
-    ...task,
-    hasMessages: task.messages.length > 0,
-  });
+  const tone = taskStatusClass(task);
   if (!tone) return undefined;
   const label = statusLabels[tone];
   if (!label) throw new Error(`Unexpected task status class: ${tone}`);
@@ -51,7 +61,127 @@ export function linkView(task: TaskState) {
   };
 }
 
+export function ordinaryDraftIndicatorPresent(task: TaskState) {
+  return (
+    task.tid !== null &&
+    taskStatusClass(task) !== "draft" &&
+    (task.ordinaryDraftPresent ?? hasDraftText(task.serverDraft ?? ""))
+  );
+}
+
+function hasOrdinaryDraft(task: TaskState) {
+  if (!task.publishedReplay) return ordinaryDraftIndicatorPresent(task);
+  const { draftIndicatorPresent } = task.publishedReplay;
+  if (typeof draftIndicatorPresent !== "boolean")
+    throw new Error("Published replay requires draft indicator presence");
+  return draftIndicatorPresent;
+}
+
+export function taskSummary(task: TaskState) {
+  return {
+    uuid: task.uuid,
+    tid: task.tid,
+    title: task.title,
+    status: task.status,
+    alive: task.alive,
+    canKill: task.canKill,
+    resumable: task.resumable,
+    isProcessing: task.isProcessing,
+    ending: task.ending,
+    endRequested: task.endRequested,
+    needsAttention: task.needsAttention,
+    hasPendingQuestion: task.hasPendingQuestion,
+    archived: task.archived,
+    archiving: task.archiving,
+    taskType: task.taskType,
+    workspace: task.workspace,
+    projectPath: task.projectPath,
+    parentTid: task.parentTid,
+    childCount: task.childCount,
+    relationType: task.relationType,
+    lastActive: task.lastActive,
+    createdAt: task.createdAt,
+    serverDraft: task.serverDraft,
+    hasOrdinaryDraft: hasOrdinaryDraft(task),
+    usageProfile: task.usageProfile,
+    creatorTid: task.creatorTid,
+    hasMessages: task.messages.length > 0,
+  };
+}
+
+export type TaskSummary = ReturnType<typeof taskSummary>;
+
+// Catalog icons retain the status classification of the full task snapshot,
+// where the presence of loaded messages is not a status input.
+export function catalogStatusClass(
+  task: Parameters<typeof computeStatusClass>[0],
+) {
+  return computeStatusClass({ ...task, hasMessages: undefined });
+}
+
+export function sidebarRow(task: TaskState) {
+  const hasMessages = task.messages.length > 0;
+  return {
+    title:
+      task.title ||
+      (task.status === "pending" && !hasMessages && task.serverDraft
+        ? task.serverDraft.replace(/\s+/g, " ").trim().slice(0, 100)
+        : undefined),
+    statusClass: taskStatusClass(task),
+    taskType: task.taskType,
+    hasPendingQuestion: task.hasPendingQuestion,
+    archiving: task.archiving,
+    hasOrdinaryDraft: hasOrdinaryDraft(task),
+  };
+}
+
+export function isFoldEligible(status: TaskState["status"]) {
+  return status === "completed" || status === "failed" || status === "pending";
+}
+
+function sidebarKey(task: TaskState) {
+  if (task.tid === null) return undefined;
+  const includeFoldDetails = task.archived || isFoldEligible(task.status);
+  return {
+    tid: task.tid,
+    parentTid: task.parentTid,
+    relationType: task.relationType,
+    archived: task.archived,
+    status: task.status,
+    workspace: task.workspace,
+    projectPath: task.projectPath,
+    childCount: task.childCount,
+    lastActive: task.lastActive,
+    hasOrdinaryDraft: hasOrdinaryDraft(task),
+    statusClass: includeFoldDetails ? taskStatusClass(task) : undefined,
+    hasPendingQuestion: includeFoldDetails
+      ? task.hasPendingQuestion
+      : undefined,
+  };
+}
+
+export const taskSnapshot = (task: TaskState) => task;
+
+export function draftBannerMetadata(task: TaskState) {
+  return {
+    creatorTid: task.creatorTid,
+    driver: task.driver,
+    taskType: task.taskType,
+    workspace: task.workspace,
+    projectPath: task.projectPath,
+    serverDraftImages: task.serverDraftImages,
+    archived: task.archived,
+    archiving: task.archiving,
+  };
+}
+
+export const taskUsageProfile = (task: TaskState) => task.usageProfile;
+export const taskNeedsAttention = (task: TaskState) => task.needsAttention;
+export const taskTitle = (task: TaskState) => task.title;
+
 export const taskIndexKeys = {
+  sidebar: sidebarKey,
+  catalog: taskSummary,
   panes: (task: TaskState) => ({
     uuid: task.uuid,
     tid: task.tid,
@@ -69,3 +199,13 @@ export const taskIndexKeys = {
     hasPendingQuestion: task.hasPendingQuestion,
   }),
 };
+
+export type AttentionKey = ReturnType<typeof taskIndexKeys.attention>;
+
+export function attentionTids(tasks: Iterable<AttentionKey>): Set<number> {
+  const tids = new Set<number>();
+  for (const task of tasks) {
+    if (task.needsAttention && task.tid !== null) tids.add(task.tid);
+  }
+  return tids;
+}

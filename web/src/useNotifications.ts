@@ -1,14 +1,16 @@
 // Browser notification support and sidebar attention tracking.
 //
 // Attention state is owned by the backend (needsAttention field on tasks).
-// The frontend derives the attention set from the tasks map.
+// The frontend derives the attention set from the attention index.
 //
 // A SharedWorker maintains its own WebSocket connection and watches for
 // needsAttention transitions in tasks_list to create browser Notifications
 // reliably even when all tabs are backgrounded/frozen.
 
-import { useEffect, useMemo, useRef } from "preact/hooks";
-import type { TaskState } from "./types";
+import { useEffect, useRef } from "preact/hooks";
+import { useTidProjection } from "./useTaskStore";
+import { taskNeedsAttention } from "./taskProjections";
+import { parseTaskId } from "./routing";
 
 // ---------------------------------------------------------------------------
 // SharedWorker — detects needsAttention transitions for browser Notifications
@@ -124,50 +126,34 @@ function startWorker() {
 }
 
 // ---------------------------------------------------------------------------
-// React hook — permission, attention set derivation, auto-dismiss, worker
+// Notification effects — auto-dismiss and worker
 // ---------------------------------------------------------------------------
 
-export function useNotifications(
-  activeTaskId: string | null,
-  tasks: Map<string, TaskState>,
-  onDismiss?: (tid: number) => void,
-  getByTid?: (tid: number) => TaskState | undefined,
-): Set<number> {
-  // Derive attention set from tasks map
-  const prevAttentionRef = useRef<Set<number>>(new Set());
-  const attention = useMemo(() => {
-    const set = new Set<number>();
-    for (const t of tasks.values()) {
-      if (t.needsAttention && t.tid !== null) set.add(t.tid);
-    }
-    const prev = prevAttentionRef.current;
-    if (set.size === prev.size && [...set].every((tid) => prev.has(tid))) {
-      return prev;
-    }
-    prevAttentionRef.current = set;
-    return set;
-  }, [tasks]);
-
+export function NotificationEffects({
+  activeTaskId,
+  onDismiss,
+}: {
+  activeTaskId: string | null;
+  onDismiss: (tid: number) => void;
+}) {
   // Auto-dismiss: when viewing a task with attention and tab is focused
   const onDismissRef = useRef(onDismiss);
   onDismissRef.current = onDismiss;
 
+  const tid = parseTaskId(activeTaskId);
+  const activeNeedsAttention = useTidProjection(tid, taskNeedsAttention);
   useEffect(() => {
-    if (activeTaskId === null) return;
-    const tid = parseInt(activeTaskId, 10);
-    if (isNaN(tid)) return;
-    const t = getByTid ? getByTid(tid) : undefined;
-    if (!t?.needsAttention) return;
+    if (tid === null || !activeNeedsAttention) return;
 
     const dismiss = () => {
-      if (document.hasFocus()) onDismissRef.current?.(tid);
+      if (document.hasFocus()) onDismissRef.current(tid);
     };
     dismiss(); // dismiss immediately if focused
     window.addEventListener("focus", dismiss);
     return () => {
       window.removeEventListener("focus", dismiss);
     };
-  }, [activeTaskId, tasks]);
+  }, [tid, activeNeedsAttention]);
 
   // Start SharedWorker and report focus state
   useEffect(() => {
@@ -189,7 +175,7 @@ export function useNotifications(
     };
   }, []);
 
-  return attention;
+  return null;
 }
 
 export function requestNotificationPermissionFromGesture() {

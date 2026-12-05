@@ -1,13 +1,15 @@
 import { DraftIndicator } from "./TaskTypeIcon";
+import type { TaskHref } from "../routing";
 import { Modal } from "../overlay";
 import { useState, useRef, useEffect, useMemo } from "preact/hooks";
 import type { TaskState } from "../types";
+import type { TaskSummary } from "../taskProjections";
+import { useTaskIndex } from "../useTaskStore";
 import type { TypeInfo } from "../useSessionManager";
 import {
   compareTasksByAttention,
   taskAttentionTier,
   TaskAttentionIcon,
-  type TaskWithTid,
 } from "../taskAttention";
 import {
   taskInProject,
@@ -29,16 +31,13 @@ const scopeOptions = [
 ] as const;
 
 interface Props {
-  inputDraftTids: ReadonlySet<number>;
   readInputDraft: (tid: number) => string;
-
-  tasks: Map<string, TaskState>;
   tasksLoaded: boolean;
   scopeContext: ScopeContext | null;
   onSelect: (tid: number) => void;
   onClose: () => void;
   taskTypes: TypeInfo[];
-  getTaskHref: (tid: number) => string;
+  getTaskHref: TaskHref;
 }
 
 function isPlainLeftClick(e: MouseEvent): boolean {
@@ -52,7 +51,12 @@ function isPlainLeftClick(e: MouseEvent): boolean {
   );
 }
 
-export function selectSearchResults(
+export function selectSearchResults<
+  TaskWithTid extends Pick<
+    TaskState,
+    "tid" | "title" | "parentTid" | "archived" | "workspace" | "projectPath"
+  > & { tid: number },
+>(
   sortedTasks: readonly TaskWithTid[],
   {
     query,
@@ -112,13 +116,11 @@ export function selectSearchResults(
 }
 
 export function SearchPopup({
-  tasks,
   tasksLoaded,
   scopeContext,
   onSelect,
   onClose,
   taskTypes,
-  inputDraftTids,
   readInputDraft,
   getTaskHref,
 }: Props) {
@@ -138,11 +140,12 @@ export function SearchPopup({
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
+  const tasks = useTaskIndex("catalog");
   // Exclude virtual drafts from the searchable tasks.
   const sortedTasks = useMemo(
     () =>
       Array.from(tasks.values())
-        .filter((t): t is TaskWithTid => t.tid !== null)
+        .filter((t): t is TaskSummary & { tid: number } => t.tid !== null)
         .sort(compareTasksByAttention),
     [tasks],
   );
@@ -289,7 +292,7 @@ export function SearchPopup({
           return (
             <a
               key={t.uuid}
-              href={getTaskHref(t.tid)}
+              href={getTaskHref(String(t.tid), t)}
               class={`search-result-item${i === sel ? " selected" : ""}${tier ? ` ${tier}` : ""}`}
               onClick={(e: MouseEvent) => {
                 if (!isPlainLeftClick(e)) return;
@@ -305,7 +308,7 @@ export function SearchPopup({
               <span class="search-result-title">
                 {t.title || `Task ${t.tid}`}
               </span>
-              {inputDraftTids.has(t.tid) && (
+              {t.hasOrdinaryDraft && (
                 <DraftIndicator tid={t.tid} readInputDraft={readInputDraft} />
               )}
               {t.archived && (

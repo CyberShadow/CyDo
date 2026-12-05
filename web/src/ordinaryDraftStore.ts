@@ -1,5 +1,4 @@
-import { computeStatusClass } from "./taskStatus";
-import type { RecoveredDraft, TaskState } from "./types";
+import type { RecoveredDraft } from "./types";
 import type { DraftUpdatedMessage } from "./protocol";
 
 export type OrdinaryDraftUpdate = Pick<
@@ -11,10 +10,9 @@ export type OrdinaryDraftListener = (text: string) => void;
 type SaveDraft = (text: string) => boolean;
 
 export interface OrdinaryDraftStore {
-  /** Observe blankness changes and removal of entries. */
-  observePresence(listener: () => void): void;
   ensure(taskUuid: string, initialText: string): string;
   read(taskUuid: string): string | undefined;
+  presence(taskUuid: string): boolean | undefined;
   write(taskUuid: string, text: string): void;
   discard(taskUuid: string): void;
   save(taskUuid: string, save: SaveDraft): void;
@@ -26,7 +24,7 @@ export interface OrdinaryDraftStore {
     listener: OrdinaryDraftListener,
     onRetire?: () => void,
   ): () => void;
-  retire(taskUuid: string): void;
+  retire(taskUuid: string, publishPresence?: boolean): void;
   clear(): void;
 }
 
@@ -55,25 +53,7 @@ export function applyRecoveredInputDraft(
     : recoveredValue;
 }
 
-const hasText = (text: string) => /\S/.test(text);
-
-export function collectInputDraftTids(
-  tasks: Iterable<TaskState>,
-  store: Pick<OrdinaryDraftStore, "read">,
-): Set<number> {
-  const tids = new Set<number>();
-  for (const task of tasks) {
-    if (task.tid === null) continue;
-    if (
-      computeStatusClass({ ...task, hasMessages: task.messages.length > 0 }) ===
-      "draft"
-    )
-      continue;
-    if (hasText(store.read(task.uuid) ?? task.serverDraft ?? ""))
-      tids.add(task.tid);
-  }
-  return tids;
-}
+export const hasDraftText = (text: string) => /\S/.test(text);
 
 export function abbreviateDraft(draft: string): string {
   const text = draft.trim();
@@ -93,8 +73,9 @@ export function abbreviateDraft(draft: string): string {
   return preview.length < text.length ? preview + "…" : preview;
 }
 
-export function createOrdinaryDraftStore(): OrdinaryDraftStore {
-  let onPresenceChange: (() => void) | undefined;
+export function createOrdinaryDraftStore(
+  onPresenceChange?: (uuid: string, present: boolean | undefined) => void,
+): OrdinaryDraftStore {
   const entries = new Map<string, Entry>();
 
   const entryFor = (taskUuid: string) => {
@@ -108,12 +89,6 @@ export function createOrdinaryDraftStore(): OrdinaryDraftStore {
   };
 
   return {
-    observePresence(listener) {
-      if (onPresenceChange)
-        throw new Error("Ordinary draft presence already has an observer");
-      onPresenceChange = listener;
-    },
-
     ensure(taskUuid, initialText) {
       // Callers seed with the server draft, preserving the effective text.
       const existing = entries.get(taskUuid);
@@ -124,6 +99,7 @@ export function createOrdinaryDraftStore(): OrdinaryDraftStore {
         recoveryPending: false,
         listener: null,
       });
+      onPresenceChange?.(taskUuid, hasDraftText(initialText));
       return initialText;
     },
 
@@ -131,21 +107,26 @@ export function createOrdinaryDraftStore(): OrdinaryDraftStore {
       return entries.get(taskUuid)?.text;
     },
 
+    presence(taskUuid) {
+      const entry = entries.get(taskUuid);
+      return entry && hasDraftText(entry.text);
+    },
+
     write(taskUuid, text) {
       const entry = entryFor(taskUuid);
-      const presenceChanged = hasText(entry.text) !== hasText(text);
+      const presenceChanged = hasDraftText(entry.text) !== hasDraftText(text);
       entry.text = text;
       entry.listener?.(text);
-      if (presenceChanged) onPresenceChange?.();
+      if (presenceChanged) onPresenceChange?.(taskUuid, hasDraftText(text));
     },
 
     discard(taskUuid) {
       const entry = entryFor(taskUuid);
-      const presenceChanged = hasText(entry.text);
+      const presenceChanged = hasDraftText(entry.text);
       entry.text = "";
       entry.recoveryPending = false;
       entry.listener?.("");
-      if (presenceChanged) onPresenceChange?.();
+      if (presenceChanged) onPresenceChange?.(taskUuid, false);
     },
 
     save(taskUuid, save) {
@@ -162,11 +143,11 @@ export function createOrdinaryDraftStore(): OrdinaryDraftStore {
         entry.recoveredSeq = seq;
       }
       if (next === current) return false;
-      const presenceChanged = hasText(current) !== hasText(next);
+      const presenceChanged = hasDraftText(current) !== hasDraftText(next);
       entry.text = next;
       entry.recoveryPending = true;
       entry.listener?.(next);
-      if (presenceChanged) onPresenceChange?.();
+      if (presenceChanged) onPresenceChange?.(taskUuid, hasDraftText(next));
       return true;
     },
 
@@ -176,7 +157,8 @@ export function createOrdinaryDraftStore(): OrdinaryDraftStore {
     },
 
     applyRemote(taskUuid, { old_draft, new_draft }) {
-      const entry = entries.get(taskUuid) ?? {
+      const existing = entries.get(taskUuid);
+      const entry = existing ?? {
         text: old_draft,
         recoveredSeq: 0,
         recoveryPending: false,
@@ -188,11 +170,9 @@ export function createOrdinaryDraftStore(): OrdinaryDraftStore {
         (entry.recoveryPending || entry.text !== "")
       )
         return false;
-      const presenceChanged = hasText(entry.text) !== hasText(new_draft);
       entry.text = new_draft;
       entry.recoveryPending = false;
       entry.listener?.(new_draft);
-      if (presenceChanged) onPresenceChange?.();
       return true;
     },
 
@@ -211,18 +191,20 @@ export function createOrdinaryDraftStore(): OrdinaryDraftStore {
       };
     },
 
-    retire(taskUuid) {
+    retire(taskUuid, publishPresence = true) {
       const entry = entries.get(taskUuid);
       entries.delete(taskUuid);
       entry?.onRetire?.();
-      if (entry) onPresenceChange?.();
+      if (entry && publishPresence) onPresenceChange?.(taskUuid, undefined);
     },
 
     clear() {
-      const retired = [...entries.values()];
+      const retired = [...entries];
       entries.clear();
-      for (const entry of retired) entry.onRetire?.();
-      if (retired.length) onPresenceChange?.();
+      for (const [uuid, entry] of retired) {
+        entry.onRetire?.();
+        onPresenceChange?.(uuid, undefined);
+      }
     },
   };
 }

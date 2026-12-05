@@ -1,8 +1,12 @@
 import { TaskIcon, ensureIconStyles } from "./components/TaskTypeIcon";
-import { computeStatusClass } from "./taskStatus";
+import { catalogStatusClass } from "./taskProjections";
 import type { TaskState } from "./types";
 import type { TypeInfo } from "./useSessionManager";
 
+type AttentionOrder = Pick<
+  TaskState,
+  "needsAttention" | "hasPendingQuestion" | "lastActive"
+> & { tid: number };
 export type TaskWithTid = TaskState & { tid: number };
 export type AttentionTier = "asking" | "attention" | null;
 
@@ -17,8 +21,8 @@ export function taskAttentionTier(
 const tierRank = { asking: 2, attention: 1 };
 
 export function compareTasksByAttention(
-  a: TaskWithTid,
-  b: TaskWithTid,
+  a: AttentionOrder,
+  b: AttentionOrder,
 ): number {
   const aTier = taskAttentionTier(a);
   const bTier = taskAttentionTier(b);
@@ -33,7 +37,8 @@ export function TaskAttentionIcon({
   task,
   taskTypes,
 }: {
-  task: TaskState;
+  task: Pick<TaskState, "taskType" | "needsAttention" | "hasPendingQuestion"> &
+    Parameters<typeof catalogStatusClass>[0];
   taskTypes: TypeInfo[];
 }) {
   ensureIconStyles();
@@ -57,7 +62,7 @@ export function TaskAttentionIcon({
     <TaskIcon
       taskType={task.taskType}
       taskTypes={taskTypes}
-      class={computeStatusClass(task) || undefined}
+      class={catalogStatusClass(task) || undefined}
     />
   );
 }

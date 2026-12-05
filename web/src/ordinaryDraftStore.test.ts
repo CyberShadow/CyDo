@@ -1,10 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   abbreviateDraft,
-  collectInputDraftTids,
   createOrdinaryDraftStore,
 } from "./ordinaryDraftStore";
-import { makeTaskState } from "./types";
 
 describe("OrdinaryDraftStore", () => {
   it("initializes missing entries from their first hydration value", () => {
@@ -149,15 +147,27 @@ describe("OrdinaryDraftStore", () => {
 
 describe("ordinary draft presence", () => {
   function observe() {
-    const store = createOrdinaryDraftStore();
     const notify = vi.fn();
-    store.observePresence(notify);
+    const store = createOrdinaryDraftStore(notify);
     return { store, notify };
   }
+
+  it("establishes local presence when an entry is first seeded", () => {
+    const { store, notify } = observe();
+    store.ensure("saved", "draft");
+    store.ensure("saved", "different seed");
+    store.ensure("blank", " \t");
+
+    expect(notify.mock.calls).toEqual([
+      ["saved", true],
+      ["blank", false],
+    ]);
+  });
 
   it("notifies only when a local write changes blankness", () => {
     const { store, notify } = observe();
     store.ensure("task", "");
+    notify.mockClear();
     store.write("task", "a");
     expect(notify).toHaveBeenCalledTimes(1);
 
@@ -174,6 +184,7 @@ describe("ordinary draft presence", () => {
   it("notifies when the first recovery fills a blank entry", () => {
     const { store, notify } = observe();
     store.ensure("task", "");
+    notify.mockClear();
 
     store.recover("task", [{ seq: 1, text: "first" }]);
     expect(notify).toHaveBeenCalledTimes(1);
@@ -182,17 +193,25 @@ describe("ordinary draft presence", () => {
     expect(notify).toHaveBeenCalledTimes(1);
   });
 
-  it("notifies for accepted remote updates that change blankness", () => {
+  it("leaves remote presence publication to the receipt handler", () => {
     const { store, notify } = observe();
 
-    store.applyRemote("task", { old_draft: "", new_draft: "x" });
-    expect(notify).toHaveBeenCalledTimes(1);
-    store.applyRemote("task", { old_draft: "x", new_draft: "y" });
-    expect(notify).toHaveBeenCalledTimes(1);
-    store.applyRemote("task", { old_draft: "x", new_draft: "" });
-    expect(notify).toHaveBeenCalledTimes(1);
-    store.applyRemote("task", { old_draft: "y", new_draft: "" });
-    expect(notify).toHaveBeenCalledTimes(2);
+    expect(store.applyRemote("task", { old_draft: "", new_draft: "x" })).toBe(
+      true,
+    );
+    expect(store.presence("task")).toBe(true);
+    expect(store.applyRemote("task", { old_draft: "x", new_draft: "y" })).toBe(
+      true,
+    );
+    expect(store.applyRemote("task", { old_draft: "x", new_draft: "" })).toBe(
+      false,
+    );
+    expect(store.presence("task")).toBe(true);
+    expect(store.applyRemote("task", { old_draft: "y", new_draft: "" })).toBe(
+      true,
+    );
+    expect(store.presence("task")).toBe(false);
+    expect(notify).not.toHaveBeenCalled();
   });
 
   it("notifies when entries are removed", () => {
@@ -200,65 +219,16 @@ describe("ordinary draft presence", () => {
     store.ensure("first", "draft");
     store.ensure("second", "");
     store.ensure("third", "another draft");
+    notify.mockClear();
     store.retire("missing");
     expect(notify).not.toHaveBeenCalled();
 
     store.retire("first");
     expect(notify).toHaveBeenCalledTimes(1);
     store.clear();
-    expect(notify).toHaveBeenCalledTimes(2);
+    expect(notify).toHaveBeenCalledTimes(3);
     store.clear();
-    expect(notify).toHaveBeenCalledTimes(2);
-  });
-
-  it("rejects a second observer", () => {
-    const { store } = observe();
-    expect(() => {
-      store.observePresence(vi.fn());
-    }).toThrow();
-  });
-});
-
-describe("collectInputDraftTids", () => {
-  it("uses the local text when present and falls back to the server draft", () => {
-    const tasks = [
-      { ...makeTaskState(1), status: "completed", serverDraft: "stale" },
-      { ...makeTaskState(2), status: "completed" },
-      { ...makeTaskState(3), status: "completed", serverDraft: "saved" },
-      { ...makeTaskState(4), status: "completed", serverDraft: " \t\n" },
-    ] as const;
-    const store = createOrdinaryDraftStore();
-    store.ensure(tasks[0].uuid, "");
-    store.ensure(tasks[1].uuid, "local");
-
-    expect(collectInputDraftTids(tasks, store)).toEqual(new Set([2, 3]));
-  });
-
-  it("excludes unstarted pending tasks and tasks without a tid", () => {
-    const pending = { ...makeTaskState(1), serverDraft: "draft" };
-    const started = {
-      ...makeTaskState(2),
-      serverDraft: "follow-up",
-      messages: [
-        {
-          id: "initial",
-          type: "user" as const,
-          content: [{ type: "text" as const, text: "initial prompt" }],
-        },
-      ],
-    };
-    const unidentified = {
-      ...makeTaskState(null),
-      status: "completed" as const,
-      serverDraft: "draft",
-    };
-
-    expect(
-      collectInputDraftTids(
-        [pending, started, unidentified],
-        createOrdinaryDraftStore(),
-      ),
-    ).toEqual(new Set([2]));
+    expect(notify).toHaveBeenCalledTimes(3);
   });
 });
 

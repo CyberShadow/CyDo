@@ -6,8 +6,9 @@ import type { TaskIndexName, TaskReader } from "./taskStore";
 
 export const TaskStoreContext = createContext<TaskReader | null>(null);
 
-export function useTaskStore(): TaskReader {
-  const store = useContext(TaskStoreContext);
+export function useTaskStore(explicitStore?: TaskReader): TaskReader {
+  const contextStore = useContext(TaskStoreContext);
+  const store = explicitStore ?? contextStore;
   if (!store) throw new Error("Missing TaskStoreContext provider");
   return store;
 }
@@ -23,14 +24,18 @@ export function useTaskProjection<Value>(
 }
 
 export function useTidProjection<Value>(
-  tid: number,
+  tid: number | null,
   projector: TaskProjector<Value>,
+  reader?: TaskReader,
 ) {
-  const store = useTaskStore();
-  return useLayoutExternalStore(store.subscribeTid(tid), () =>
-    store.projectTid(tid, projector),
+  const store = useTaskStore(reader);
+  return useLayoutExternalStore(
+    tid === null ? subscribeNothing : store.subscribeTid(tid),
+    () => (tid === null ? undefined : store.projectTid(tid, projector)),
   );
 }
+
+const subscribeNothing = () => () => {};
 
 export function useTaskIndex<Name extends TaskIndexName>(name: Name) {
   const store = useTaskStore();

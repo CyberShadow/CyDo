@@ -1,5 +1,7 @@
 /** @vitest-environment jsdom */
 
+import { withTaskLinks } from "../test-support/taskLinks";
+
 import { OverlayProvider } from "../overlay";
 import { h } from "preact";
 import { act } from "preact/test-utils";
@@ -153,25 +155,37 @@ describe("WelcomePage", () => {
     inputDraftTids = new Set<number>(),
   ) => {
     roots.render(
-      h(OverlayProvider, {
-        children: h(WelcomePage, {
-          workspaces,
-          tasks,
-          tasksLoaded,
-          attention,
-          inputDraftTids,
-          readInputDraft: () => "",
-          onNavigateToProject: navigateToProject,
-          getProjectHref: () => "/workspace/project",
-          getTaskHref: (id: string) => `/task/${id}`,
-          taskTypes: [
-            { name: "plan", icon: "plan-mode", allowed_agents: ["agent"] },
-          ],
-          notices: {},
-          onRefreshWorkspaces: () => {},
-          scanState: "idle",
+      withTaskLinks(
+        h(OverlayProvider, {
+          children: h(WelcomePage, {
+            workspaces,
+            readInputDraft: () => "",
+            tasksLoaded,
+            onNavigateToProject: navigateToProject,
+            getProjectHref: () => "/workspace/project",
+            getTaskHref: (id: string) => `/task/${id}`,
+            taskTypes: [
+              { name: "plan", icon: "plan-mode", allowed_agents: ["agent"] },
+            ],
+            notices: {},
+            onRefreshWorkspaces: () => {},
+            scanState: "idle",
+          }),
         }),
-      }),
+        {
+          tasks: new Map(
+            [...tasks].map(([uuid, task]) => [
+              uuid,
+              {
+                ...task,
+                ordinaryDraftPresent:
+                  task.tid !== null && inputDraftTids.has(task.tid),
+                needsAttention: task.tid !== null && attention.has(task.tid),
+              },
+            ]),
+          ),
+        },
+      ),
       container,
     );
   };
@@ -282,6 +296,30 @@ describe("WelcomePage", () => {
     } finally {
       window.history.replaceState(previousState, "");
     }
+  });
+
+  it("shows a draft icon for a pending task with loaded messages", () => {
+    const task: TaskState = {
+      ...makeTaskState(
+        42,
+        false,
+        false,
+        "Draft",
+        true,
+        workspace.name,
+        "/project",
+      ),
+      messages: [
+        { id: "m1", type: "user", content: [{ type: "text", text: "Draft" }] },
+      ],
+    };
+    mount(new Map([[task.uuid, task]]), true);
+
+    expect(
+      container.querySelector(
+        '.project-card-sessions a[href$="/task/42"] .task-type-icon.draft',
+      ),
+    ).not.toBeNull();
   });
 
   it("shows a page loading status when the project has no known tasks", () => {
@@ -660,8 +698,8 @@ describe("WelcomePage", () => {
         workspace: "Workspace",
         projectPath: "/project",
       },
-      makeTaskState(3),
-      makeTaskState(4),
+      { ...makeTaskState(3), status: "completed" as const },
+      { ...makeTaskState(4), status: "completed" as const },
     ];
     mount(
       new Map(tasks.map((task) => [task.uuid, task])),
@@ -682,6 +720,33 @@ describe("WelcomePage", () => {
       expect(row(draftedTid).querySelector(pencil)).not.toBeNull();
       expect(row(plainTid).querySelector(pencil)).toBeNull();
     }
+  });
+
+  it("names the task type on attention icons in project and Legacy rows", () => {
+    const tasks = [
+      {
+        ...makeTaskState(1, true),
+        taskType: "plan",
+        workspace: "Workspace",
+        projectPath: "/project",
+      },
+      { ...makeTaskState(2, true), taskType: "plan" },
+    ];
+    mount(
+      new Map(tasks.map((task) => [task.uuid, task])),
+      true,
+      new Set([1, 2]),
+    );
+
+    const icons = Array.from(
+      container.querySelectorAll(
+        ".project-card-sessions .task-type-icon-check",
+      ),
+    );
+    expect(icons.map((icon) => icon.getAttribute("title"))).toEqual([
+      "plan — needs attention",
+      "plan — needs attention",
+    ]);
   });
 
   it("names the task type on a project card row", () => {

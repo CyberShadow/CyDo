@@ -4,8 +4,9 @@ import type { TaskState } from "./types";
 type Listener = () => void;
 type Subscribe = (listener: Listener) => () => void;
 export type TaskIndexName = keyof typeof taskIndexKeys;
-type IndexKey<Name extends TaskIndexName> = ReturnType<
-  (typeof taskIndexKeys)[Name]
+type IndexKey<Name extends TaskIndexName> = Exclude<
+  ReturnType<(typeof taskIndexKeys)[Name]>,
+  undefined
 >;
 
 class Channel {
@@ -79,17 +80,18 @@ class TaskIndex<Key> {
   private snapshotVersion = -1;
   private snapshot: ReadonlyMap<string, Key> = new Map();
 
-  constructor(private readonly key: (task: TaskState) => Key) {}
+  constructor(private readonly key: (task: TaskState) => Key | undefined) {}
 
   install(uuid: string, task: TaskState): boolean {
     const key = this.key(task);
+    if (key === undefined) return this.remove(uuid);
     if (shallowEqual(this.keys.get(uuid), key)) return false;
     this.keys.set(uuid, key);
     return true;
   }
 
-  remove(uuid: string): void {
-    this.keys.delete(uuid);
+  remove(uuid: string): boolean {
+    return this.keys.delete(uuid);
   }
 
   clear(): void {
@@ -138,6 +140,8 @@ export class TaskStore implements TaskReader {
   private readonly indexes: {
     [Name in TaskIndexName]: TaskIndex<IndexKey<Name>>;
   } = {
+    sidebar: new TaskIndex(taskIndexKeys.sidebar),
+    catalog: new TaskIndex(taskIndexKeys.catalog),
     panes: new TaskIndex(taskIndexKeys.panes),
     attention: new TaskIndex(taskIndexKeys.attention),
   };
@@ -291,9 +295,10 @@ export class TaskStore implements TaskReader {
     this.projections.delete(uuid);
     this.queue(this.taskChannels.get(uuid));
     for (const index of Object.values(this.indexes)) {
-      index.remove(uuid);
-      index.invalidate();
-      this.queue(index.channel);
+      if (index.remove(uuid)) {
+        index.invalidate();
+        this.queue(index.channel);
+      }
     }
     this.notify();
   }

@@ -1,6 +1,8 @@
 import { useModalOpen } from "../overlay";
+import { memo } from "preact/compat";
+import { computeGlobalAttention } from "./Sidebar";
+import { useTaskIndex } from "../useTaskStore";
 import { canKillTask, canResumeTask } from "../taskStatus";
-import type { GlobalAttention } from "./Sidebar";
 import type { ComponentChildren } from "preact";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ConnectionStatus } from "../connection";
@@ -56,7 +58,7 @@ interface Props {
   onCloseStdin?: () => void;
   taskType?: string;
   onToggleSidebar?: () => void;
-  globalAttention?: GlobalAttention;
+
   archived?: boolean;
   archiving?: boolean;
   onSetArchived?: () => void;
@@ -76,7 +78,7 @@ export function isCompactingStatus(status: string): boolean {
   return lower.includes("compact") && !lower.includes("compacted");
 }
 
-export function SystemBanner({
+export const SystemBanner = memo(function SystemBanner({
   isActive = true,
   sessionInfo,
   tid,
@@ -111,7 +113,7 @@ export function SystemBanner({
   onCloseStdin,
   taskType,
   onToggleSidebar,
-  globalAttention,
+
   archived,
   archiving,
   onSetArchived,
@@ -119,6 +121,8 @@ export function SystemBanner({
   onResume,
   exportMode,
 }: Props) {
+  const attention = useTaskIndex("attention");
+  const globalAttention = computeGlobalAttention(attention.values());
   if (onToggleSidebar && globalAttention) ensureIconStyles();
   const panelVisible = isActive && panel?.open;
   const panelToggleLabel = modified
@@ -440,4 +444,4 @@ export function SystemBanner({
       <ThemeToggle theme={theme} onToggle={onToggleTheme} />
     </div>
   );
-}
+});

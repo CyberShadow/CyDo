@@ -4,7 +4,10 @@ export type TaskRouteFields = Partial<
   Pick<TaskState, "workspace" | "projectPath" | "status">
 >;
 
-export type TaskHref = (id: string, task?: TaskRouteFields | null) => string;
+export type TaskHref = (
+  id: string,
+  task: TaskRouteFields | undefined,
+) => string;
 
 // URL construction/decoding for the `/<workspace>/<project>/...` route family.
 
@@ -116,4 +119,11 @@ export function canonicalTaskRedirect(args: {
     return null;
   }
   return taskPath(taskWorkspace, taskProject, tid);
+}
+
+/** Convert a canonical numeric task ID to its TID. */
+export function parseTaskId(id: string | null): number | null {
+  if (id === null) return null;
+  const n = parseInt(id, 10);
+  return String(n) === id ? n : null;
 }

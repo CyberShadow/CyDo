@@ -1,5 +1,7 @@
 /** @vitest-environment jsdom */
 
+import { withTaskLinks } from "../test-support/taskLinks";
+
 import { describe, expect, it, vi } from "vitest";
 import { OverlayProvider } from "../overlay";
 import { ownedRoots } from "../test-support/preactAct";
@@ -18,15 +20,17 @@ describe("task lifecycle controls", () => {
   }) => {
     const root = roots.create();
     roots.render(
-      <OverlayProvider>
-        <SystemBanner
-          {...state}
-          connectionStatus="connected"
-          tasksLoading={false}
-          theme="dark"
-          onToggleTheme={() => {}}
-        />
-      </OverlayProvider>,
+      withTaskLinks(
+        <OverlayProvider>
+          <SystemBanner
+            {...state}
+            connectionStatus="connected"
+            tasksLoading={false}
+            theme="dark"
+            onToggleTheme={() => {}}
+          />
+        </OverlayProvider>,
+      ),
       root,
     );
     return root;

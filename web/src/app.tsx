@@ -1,6 +1,19 @@
-import { TaskStoreContext } from "./useTaskStore";
 import { createDraftImageUploads } from "./draftImageUploads";
 import { uploadDraftImage } from "./draftImages";
+import type { TaskState } from "./types";
+import { memo } from "preact/compat";
+import {
+  attentionTids,
+  draftBannerMetadata,
+  taskIndexKeys,
+  taskTitle,
+} from "./taskProjections";
+import { projectSidebarTasks } from "./sidebarLayout";
+import {
+  TaskStoreContext,
+  useTaskIndex,
+  useTidProjection,
+} from "./useTaskStore";
 import { Modal, OverlayProvider } from "./overlay";
 import { TaskRoutesContext } from "./components/TaskLink";
 import { AccountMenu } from "./components/AccountMenu";
@@ -15,16 +28,17 @@ import {
   useState,
 } from "preact/hooks";
 import { Router, Route } from "preact-iso";
-import { parseTaskId, useTaskManager } from "./useSessionManager";
-import { useNotifications } from "./useNotifications";
+import { useTaskManager } from "./useSessionManager";
+import { parseTaskId } from "./routing";
+import { NotificationEffects } from "./useNotifications";
 import { useToast } from "./useToast";
 import { useErrorCapture } from "./useErrorOverlay";
 import { useOutlinePane } from "./useOutlinePane";
 import { useTheme, ThemeContext } from "./useTheme";
 import { DevModeContext } from "./devMode";
 import {
+  AgentUsageContext,
   Sidebar,
-  computeGlobalAttention,
   flatTaskOrder,
 } from "./components/Sidebar";
 import { DraftSessionView, SessionView } from "./components/SessionView";
@@ -48,6 +62,49 @@ function shortProjectName(projectName: string): string {
   const slash = projectName.lastIndexOf("/");
   return slash === -1 ? projectName : projectName.slice(slash + 1);
 }
+
+const DocumentTitleSync = memo(function DocumentTitleSync({
+  activeTaskId,
+  activeProject,
+  activeProjectPath,
+}: {
+  activeTaskId: string | null;
+  activeProject: string | null;
+  activeProjectPath: string | null;
+}) {
+  const title = useTidProjection(parseTaskId(activeTaskId), taskTitle);
+  const attention = useTaskIndex("attention");
+  const count = useMemo(() => {
+    let count = 0;
+    for (const task of attention.values()) {
+      if (
+        task.needsAttention &&
+        (activeProjectPath
+          ? task.projectPath === activeProjectPath
+          : task.tid !== null)
+      )
+        count++;
+    }
+    return count;
+  }, [attention, activeProjectPath]);
+
+  useEffect(() => {
+    const prefix = count > 0 ? `(${count}) ` : "";
+    const scopedTitle =
+      title ||
+      (activeTaskId === null && activeProject
+        ? shortProjectName(activeProject)
+        : null);
+    document.title = scopedTitle
+      ? `${prefix}${scopedTitle} — CyDo`
+      : `${prefix}CyDo`;
+    if ("setAppBadge" in navigator) {
+      // App badge is optional and may be blocked by browser/OS policy.
+      void navigator.setAppBadge(count).catch(() => {});
+    }
+  }, [title, activeTaskId, activeProject, count]);
+  return null;
+});
 
 function AppContent() {
   const [controlledImageStore] = useState(createControlledImageStore);
@@ -84,6 +141,7 @@ function AppContent() {
     dismissAttention,
     acknowledgeRecoveredDrafts,
     ordinaryDraftStore,
+    readInputDraft,
     pendingTitleSaves,
     taskSettings,
     taskPrompts,
@@ -106,9 +164,6 @@ function AppContent() {
     editRawEvent,
     draftView,
     routeProjectNotFound,
-    sidebarTasks,
-    inputDraftTids,
-    readInputDraft,
     workspaces,
     entryPoints,
     typeInfo,
@@ -157,14 +212,16 @@ function AppContent() {
   );
   const browserTaskId = getActiveTaskId();
   const tasksLoading = connected && !tasksLoaded;
-  const continuationPredecessors = useMemo(() => {
+  const { continuationPredecessors, tasksByTid } = useMemo(() => {
     const predecessors = new Set<number>();
+    const tasksByTid = new Map<number, TaskState>();
     for (const task of tasks.values()) {
+      if (task.tid !== null) tasksByTid.set(task.tid, task);
       if (task.relationType === "continuation" && task.parentTid) {
         predecessors.add(task.parentTid);
       }
     }
-    return predecessors;
+    return { continuationPredecessors: predecessors, tasksByTid };
   }, [tasks]);
   const previousConnectedRef = useRef(connected);
   useLayoutEffect(() => {
@@ -214,12 +271,6 @@ function AppContent() {
   );
 
   const { theme, toggleTheme } = useTheme();
-  const attention = useNotifications(
-    activeTaskId,
-    tasks,
-    dismissAttention,
-    getByTid,
-  );
   useErrorCapture(addToast);
 
   const [showSearch, setShowSearch] = useState(false);
@@ -230,14 +281,11 @@ function AppContent() {
   }, []);
 
   const activeTid = parseTaskId(activeTaskId);
-  const active = activeTid !== null ? (getByTid(activeTid) ?? null) : null;
+  const active =
+    useTidProjection(activeTid, taskIndexKeys.panes, store) ?? null;
   const activeTaskPaneRenderable =
     active !== null &&
-    !(
-      active.status === "pending" &&
-      active.messages.length === 0 &&
-      !active.isProcessing
-    ) &&
+    !active.pendingEmpty &&
     !(draftView?.kind === "resolved" && draftView.remoteTid === active.tid);
 
   const { outlineOpen, closeOutline, toggleOutline } = useOutlinePane(
@@ -245,13 +293,12 @@ function AppContent() {
   );
 
   const draftTid = draftView?.kind === "resolved" ? draftView.remoteTid : null;
-  const draftTask = draftTid !== null ? getByTid(draftTid) : undefined;
-  const setDraftArchived =
-    draftTid !== null && draftTask
-      ? () => {
-          setArchived(draftTid, !draftTask.archived);
-        }
-      : undefined;
+  const draftTask = useTidProjection(draftTid, draftBannerMetadata, store);
+  const handleDraftArchive = useCallback(() => {
+    if (draftTid === null) return;
+    const task = store.getByTid(draftTid);
+    if (task) setArchived(draftTid, !task.archived);
+  }, [draftTid, store, setArchived]);
 
   // Resolve active project path for attention scoping
   const activeProjectPath = useMemo(() => {
@@ -269,50 +316,6 @@ function AppContent() {
       workspaceProjectPaths: ws?.projects.map((p) => p.path) ?? [],
     };
   }, [activeWorkspace, activeProjectPath, workspaces]);
-
-  const globalAttention = useMemo(
-    () => computeGlobalAttention(tasks.values()),
-    [tasks],
-  );
-  const otherProjectAttention = useMemo(
-    () =>
-      activeProjectPath
-        ? computeGlobalAttention(tasks.values(), activeProjectPath)
-        : null,
-    [tasks, activeProjectPath],
-  );
-
-  useEffect(() => {
-    let count: number;
-    if (activeProjectPath) {
-      count = 0;
-      for (const t of tasks.values()) {
-        if (t.needsAttention && t.projectPath === activeProjectPath) count++;
-      }
-    } else {
-      count = attention.size;
-    }
-    const prefix = count > 0 ? `(${count}) ` : "";
-    const scopedTitle = active?.title
-      ? active.title
-      : activeTaskId === null && activeProject
-        ? shortProjectName(activeProject)
-        : null;
-    document.title = scopedTitle
-      ? `${prefix}${scopedTitle} — CyDo`
-      : `${prefix}CyDo`;
-    if ("setAppBadge" in navigator) {
-      // App badge is optional and may be blocked by browser/OS policy.
-      void navigator.setAppBadge(count).catch(() => {});
-    }
-  }, [
-    active?.title,
-    activeProject,
-    activeProjectPath,
-    activeTaskId,
-    attention.size,
-    tasks,
-  ]);
 
   const handleSearchClose = useCallback(() => {
     setShowSearch(false);
@@ -347,15 +350,13 @@ function AppContent() {
 
   const searchPopup = showSearch && (
     <SearchPopup
-      inputDraftTids={inputDraftTids}
       readInputDraft={readInputDraft}
       scopeContext={searchScopeContext}
-      tasks={tasks}
       tasksLoaded={tasksLoaded}
       taskTypes={typeInfo}
       onSelect={handleSearchSelect}
       onClose={handleSearchClose}
-      getTaskHref={(tid) => getTaskHref(String(tid))}
+      getTaskHref={getTaskHref}
     />
   );
 
@@ -363,6 +364,15 @@ function AppContent() {
   if (activeWorkspace === null && activeTaskId === null) {
     return (
       <TaskStoreContext.Provider value={store}>
+        <NotificationEffects
+          activeTaskId={activeTaskId}
+          onDismiss={dismissAttention}
+        />
+        <DocumentTitleSync
+          activeTaskId={activeTaskId}
+          activeProject={activeProject}
+          activeProjectPath={activeProjectPath}
+        />
         <TaskRoutesContext.Provider value={taskRoutes}>
           <DevModeContext.Provider value={devMode}>
             <ThemeContext.Provider value={theme}>
@@ -373,12 +383,9 @@ function AppContent() {
                 </div>
                 {connected ? (
                   <WelcomePage
-                    workspaces={workspaces}
-                    tasks={tasks}
-                    tasksLoaded={tasksLoaded}
-                    attention={attention}
-                    inputDraftTids={inputDraftTids}
                     readInputDraft={readInputDraft}
+                    workspaces={workspaces}
+                    tasksLoaded={tasksLoaded}
                     taskTypes={typeInfo}
                     notices={mergedNotices}
                     onNavigateToProject={navigateToProject}
@@ -423,6 +430,8 @@ function AppContent() {
     const handler = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "A") {
         e.preventDefault();
+        const active =
+          activeTid === null ? undefined : store.getByTid(activeTid);
         if (active && active.tid !== null) {
           setArchived(active.tid, !active.archived);
         }
@@ -432,13 +441,15 @@ function AppContent() {
     return () => {
       document.removeEventListener("keydown", handler);
     };
-  }, [active, setArchived]);
+  }, [activeTid, store, setArchived]);
 
   // Ctrl+Shift+E: end session (close stdin)
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "E") {
         e.preventDefault();
+        const active =
+          activeTid === null ? undefined : store.getByTid(activeTid);
         if (active?.alive) {
           closeStdin(active.uuid);
         }
@@ -448,7 +459,7 @@ function AppContent() {
     return () => {
       document.removeEventListener("keydown", handler);
     };
-  }, [active, closeStdin]);
+  }, [activeTid, store, closeStdin]);
 
   // Alt+Up / Alt+Down: navigate between sidebar sessions (including New Task)
   // Alt+Shift+Up / Alt+Shift+Down: jump to next/prev session with attention
@@ -467,7 +478,14 @@ function AppContent() {
         return;
       }
       if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
-      const order = flatTaskOrder(sidebarTasks, ui.sidebar);
+      const order = flatTaskOrder(
+        projectSidebarTasks(
+          store.index("sidebar"),
+          activeWorkspace,
+          activeProjectPath,
+        ),
+        ui.sidebar,
+      );
       const visual =
         ui.sidebar?.order === "newest_first"
           ? [null, ...order]
@@ -477,6 +495,7 @@ function AppContent() {
       const dir = e.key === "ArrowUp" ? -1 : 1;
       if (e.shiftKey) {
         // Jump to next/prev task with attention, wrapping around.
+        const attention = attentionTids(store.index("attention").values());
         let next: string | undefined;
         for (let i = 1; i <= len; i++) {
           const candidate =
@@ -512,11 +531,12 @@ function AppContent() {
       document.removeEventListener("keydown", handler);
     };
   }, [
-    sidebarTasks,
     ui.sidebar,
     activeTaskId,
     setActiveTaskId,
-    attention,
+    store,
+    activeWorkspace,
+    activeProjectPath,
     handleNewTask,
     navigateHome,
   ]);
@@ -593,12 +613,20 @@ function AppContent() {
       theme={theme}
       onToggleTheme={toggleTheme}
       onToggleSidebar={toggleSidebar}
-      globalAttention={globalAttention}
     />
   );
 
   return (
     <TaskStoreContext.Provider value={store}>
+      <NotificationEffects
+        activeTaskId={activeTaskId}
+        onDismiss={dismissAttention}
+      />
+      <DocumentTitleSync
+        activeTaskId={activeTaskId}
+        activeProject={activeProject}
+        activeProjectPath={activeProjectPath}
+      />
       <TaskRoutesContext.Provider value={taskRoutes}>
         <DevModeContext.Provider value={devMode}>
           <ThemeContext.Provider value={theme}>
@@ -609,42 +637,36 @@ function AppContent() {
               {!connected &&
                 (signedOut || connectionNotice) &&
                 connectionOverlay}
-              <Sidebar
-                tasks={sidebarTasks}
-                tasksLoading={tasksLoading}
-                activeTaskId={activeTaskId}
-                attention={attention}
-                inputDraftTids={inputDraftTids}
-                readInputDraft={readInputDraft}
-                onSelectTask={handleSidebarSelect}
-                onNewTask={handleSidebarNewTask}
-                newTaskHref={
-                  activeWorkspace && activeProject
-                    ? getProjectHref(activeWorkspace, activeProject)
-                    : "/"
-                }
-                showBackButton={true}
-                onBack={navigateHome}
-                backHref="/"
-                projectName={activeProject || undefined}
-                projectHref={
-                  activeWorkspace && activeProject
-                    ? getProjectHref(activeWorkspace, activeProject)
-                    : undefined
-                }
-                getTaskHref={getTaskHref}
-                taskTypes={typeInfo}
-                visible={sidebarOpen}
-                onOpenSearch={connected ? handleOpenSearch : undefined}
-                onArchive={handleSidebarArchive}
-                globalAttention={otherProjectAttention}
-                claudeUsage={
-                  active?.usageProfile
-                    ? agentUsage[active.usageProfile]
-                    : undefined
-                }
-                ui={ui}
-              />
+              <AgentUsageContext.Provider value={agentUsage}>
+                <Sidebar
+                  readInputDraft={readInputDraft}
+                  activeWorkspace={activeWorkspace}
+                  activeProjectPath={activeProjectPath}
+                  tasksLoading={tasksLoading}
+                  activeTaskId={activeTaskId}
+                  onSelectTask={handleSidebarSelect}
+                  onNewTask={handleSidebarNewTask}
+                  newTaskHref={
+                    activeWorkspace && activeProject
+                      ? getProjectHref(activeWorkspace, activeProject)
+                      : "/"
+                  }
+                  showBackButton={true}
+                  onBack={navigateHome}
+                  backHref="/"
+                  projectName={activeProject || undefined}
+                  projectHref={
+                    activeWorkspace && activeProject
+                      ? getProjectHref(activeWorkspace, activeProject)
+                      : undefined
+                  }
+                  getTaskHref={getTaskHref}
+                  visible={sidebarOpen}
+                  onOpenSearch={connected ? handleOpenSearch : undefined}
+                  onArchive={handleSidebarArchive}
+                  ui={ui}
+                />
+              </AgentUsageContext.Provider>
               {connected ? (
                 <>
                   {draftView && (
@@ -664,7 +686,9 @@ function AppContent() {
                         createdByTid={draftTask?.creatorTid}
                         archived={draftTask?.archived}
                         archiving={draftTask?.archiving}
-                        onSetArchived={setDraftArchived}
+                        onSetArchived={
+                          draftTask ? handleDraftArchive : undefined
+                        }
                         connectionStatus={connectionStatus}
                         tasksLoading={tasksLoading}
                         entryPoints={entryPoints}
@@ -673,14 +697,9 @@ function AppContent() {
                         theme={theme}
                         onToggleTheme={toggleTheme}
                         onToggleSidebar={toggleSidebar}
-                        globalAttention={globalAttention}
                         imageStore={controlledImageStore}
                         draftImageUploads={draftImageUploads}
-                        serverDraftImages={
-                          draftView.remoteTid === null
-                            ? undefined
-                            : getByTid(draftView.remoteTid)?.serverDraftImages
-                        }
+                        serverDraftImages={draftTask?.serverDraftImages}
                       />
                     </div>
                   )}
@@ -720,7 +739,7 @@ function AppContent() {
                               relationType: task.relationType,
                             },
                             continuationPredecessors,
-                            getByTid,
+                            (tid) => tasksByTid.get(tid),
                           )
                         : undefined;
                       const agent = agents.find(
@@ -770,7 +789,6 @@ function AppContent() {
                             theme={theme}
                             onToggleTheme={toggleTheme}
                             onToggleSidebar={toggleSidebar}
-                            globalAttention={globalAttention}
                             titleSavePending={pendingTitleSaves.has(task.tid)}
                             onSetTaskTitle={setTaskTitle}
                             settingsAgent={agent}

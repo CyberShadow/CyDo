@@ -1,7 +1,9 @@
 import closeIcon from "../icons/close.svg?raw";
+import type { TaskHref } from "../routing";
 import { useOverlayOpen } from "../overlay";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { TaskState } from "../types";
+import { catalogStatusClass, type TaskSummary } from "../taskProjections";
+import { useTaskIndex } from "../useTaskStore";
 import type { WorkspaceInfo, TypeInfo } from "../useSessionManager";
 import type { Notice } from "../protocol";
 import { DraftIndicator, TaskIcon, ensureIconStyles } from "./TaskTypeIcon";
@@ -9,25 +11,19 @@ import {
   compareTasksByAttention,
   taskAttentionTier,
   TaskAttentionIcon,
-  type TaskWithTid,
 } from "../taskAttention";
-import { computeStatusClass } from "../taskStatus";
 import { isInteractiveTarget, relativeTime } from "../utils";
 import { NoticeBar } from "./NoticeBar";
 import { LogoBanner } from "./LogoBanner";
 import { RefreshWorkspacesButton } from "./RefreshWorkspacesButton";
 
 interface Props {
-  workspaces: WorkspaceInfo[];
-  tasks: Map<string, TaskState>;
-  tasksLoaded: boolean;
-  attention: Set<number>;
-  inputDraftTids: ReadonlySet<number>;
   readInputDraft: (tid: number) => string;
-
+  workspaces: WorkspaceInfo[];
+  tasksLoaded: boolean;
   onNavigateToProject: (workspace: string, projectName: string) => void;
   getProjectHref: (workspace: string, projectName: string) => string;
-  getTaskHref: (id: string) => string;
+  getTaskHref: TaskHref;
   taskTypes: TypeInfo[];
   notices: Record<string, Notice>;
   onRefreshWorkspaces: () => void;
@@ -43,7 +39,7 @@ function projectKey(workspace: string, path: string): string {
 
 type ProjectMatch = {
   project: WorkspaceInfo["projects"][number];
-  tasks: TaskState[];
+  tasks: TaskSummary[];
   active: boolean;
   maxLastActive: number;
 };
@@ -129,7 +125,6 @@ function writeWelcomeFilterHistoryValue(filter: string): void {
 }
 
 function ActiveSessions({
-  inputDraftTids,
   readInputDraft,
   tasks,
   filter,
@@ -139,20 +134,19 @@ function ActiveSessions({
   collapsed,
   onToggleCollapsed,
 }: {
-  tasks: Map<string, TaskState>;
+  tasks: ReadonlyMap<string, TaskSummary>;
   filter: string;
-  inputDraftTids: ReadonlySet<number>;
   readInputDraft: (tid: number) => string;
 
   taskTypes: TypeInfo[];
   workspaces: WorkspaceInfo[];
-  getTaskHref: (id: string) => string;
+  getTaskHref: TaskHref;
   collapsed: boolean;
   onToggleCollapsed: () => void;
 }) {
   const filterLower = filter.toLowerCase();
   const activeTasks = useMemo(() => {
-    const result: TaskWithTid[] = [];
+    const result: (TaskSummary & { tid: number })[] = [];
     for (const t of tasks.values()) {
       const includeInActiveSessions =
         t.alive ||
@@ -202,7 +196,7 @@ function ActiveSessions({
             return (
               <a
                 key={t.uuid}
-                href={getTaskHref(String(t.tid))}
+                href={getTaskHref(String(t.tid), t)}
                 class={`active-sessions-row${tier ? ` ${tier}` : ""}`}
               >
                 <span class="active-sessions-icon">
@@ -211,7 +205,7 @@ function ActiveSessions({
                 <span class="active-sessions-title" title={title}>
                   {title}
                 </span>
-                {inputDraftTids.has(t.tid) && (
+                {t.hasOrdinaryDraft && (
                   <DraftIndicator tid={t.tid} readInputDraft={readInputDraft} />
                 )}
                 <span class="active-sessions-meta">
@@ -235,12 +229,9 @@ function ActiveSessions({
 }
 
 export function WelcomePage({
-  workspaces,
-  tasks,
-  tasksLoaded,
-  attention,
-  inputDraftTids,
   readInputDraft,
+  workspaces,
+  tasksLoaded,
   onNavigateToProject,
   getProjectHref,
   getTaskHref,
@@ -249,6 +240,7 @@ export function WelcomePage({
   onRefreshWorkspaces,
   scanState,
 }: Props) {
+  const tasks = useTaskIndex("catalog");
   ensureIconStyles();
   const [filter, setFilter] = useState(() =>
     typeof window === "undefined"
@@ -305,7 +297,7 @@ export function WelcomePage({
     // Group tasks by workspace and project path.
     // Tasks with a stored workspace are pinned to that workspace.
     // Tasks without (importable/legacy) appear in all matching workspaces.
-    const tasksByProject = new Map<string | symbol, TaskState[]>();
+    const tasksByProject = new Map<string | symbol, TaskSummary[]>();
     for (const t of tasks.values()) {
       if (t.parentTid) continue;
 
@@ -341,7 +333,7 @@ export function WelcomePage({
 
     const projectStats = new Map<
       string | symbol,
-      { tasks: TaskState[]; active: boolean; maxLastActive: number }
+      { tasks: TaskSummary[]; active: boolean; maxLastActive: number }
     >();
     for (const [key, projectTasks] of tasksByProject) {
       projectTasks.sort(
@@ -414,8 +406,8 @@ export function WelcomePage({
     }
   }
 
-  function renderTaskDot(t: TaskState) {
-    const statusClass = computeStatusClass(t);
+  function renderTaskDot(t: TaskSummary) {
+    const statusClass = catalogStatusClass(t);
     return (
       <TaskIcon
         taskType={t.taskType}
@@ -474,7 +466,6 @@ export function WelcomePage({
       <ActiveSessions
         tasks={tasks}
         filter={filter}
-        inputDraftTids={inputDraftTids}
         readInputDraft={readInputDraft}
         taskTypes={taskTypes}
         workspaces={workspaces}
@@ -565,12 +556,10 @@ export function WelcomePage({
                             key={t.uuid}
                             href={`${getProjectHref(ws.name, proj.name)}/task/${t.tid}`}
                             class={`sidebar-item${
-                              t.tid !== null && attention.has(t.tid)
-                                ? " attention"
-                                : ""
+                              t.needsAttention ? " attention" : ""
                             }`}
                           >
-                            {t.tid !== null && attention.has(t.tid) ? (
+                            {t.needsAttention ? (
                               <span
                                 class="task-type-icon task-type-icon-check alive"
                                 title={
@@ -587,7 +576,7 @@ export function WelcomePage({
                             >
                               {t.title || `Task ${t.tid}`}
                             </span>
-                            {t.tid !== null && inputDraftTids.has(t.tid) && (
+                            {t.tid !== null && t.hasOrdinaryDraft && (
                               <DraftIndicator
                                 tid={t.tid}
                                 readInputDraft={readInputDraft}
@@ -636,14 +625,12 @@ export function WelcomePage({
                   {filteredUngrouped.map((t) => (
                     <a
                       key={t.uuid}
-                      href={getTaskHref(String(t.tid))}
+                      href={getTaskHref(String(t.tid), t)}
                       class={`sidebar-item${
-                        t.tid !== null && attention.has(t.tid)
-                          ? " attention"
-                          : ""
+                        t.needsAttention ? " attention" : ""
                       }`}
                     >
-                      {t.tid !== null && attention.has(t.tid) ? (
+                      {t.needsAttention ? (
                         <span
                           class="task-type-icon task-type-icon-check alive"
                           title={
@@ -659,7 +646,7 @@ export function WelcomePage({
                       >
                         {t.title || `Task ${t.tid}`}
                       </span>
-                      {t.tid !== null && inputDraftTids.has(t.tid) && (
+                      {t.tid !== null && t.hasOrdinaryDraft && (
                         <DraftIndicator
                           tid={t.tid}
                           readInputDraft={readInputDraft}

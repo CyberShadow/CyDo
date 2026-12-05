@@ -1,32 +1,29 @@
-import type { TypeInfo } from "./useSessionManager";
+import type { TaskRouteFields } from "./routing";
 import type { SidebarUiConfig } from "./protocol";
-import { computeStatusClass } from "./taskStatus";
+import { isFoldEligible, taskIndexKeys } from "./taskProjections";
+import { taskInProject } from "./taskScope";
 
-export interface SidebarTask {
-  tid: number;
-  lastActive?: number;
-  alive: boolean;
-  canKill: boolean;
-  resumable: boolean;
-  isProcessing: boolean;
-  ending?: boolean;
-  endRequested?: boolean;
-  title?: string;
-  parentTid?: number;
-  childCount: number;
-  relationType?: string;
-  status?: string;
-  archived?: boolean;
-  archiving?: boolean;
-  isArchiveNode?: boolean;
-  taskType?: string;
-  hasPendingQuestion?: boolean;
-  hasMessages?: boolean;
+export type SidebarTask = NonNullable<ReturnType<typeof taskIndexKeys.sidebar>>;
+
+export function projectSidebarTasks(
+  index: ReadonlyMap<string, SidebarTask>,
+  workspace: string | null,
+  projectPath: string | null,
+): SidebarTask[] {
+  return [...index.values()]
+    .filter(
+      (task) =>
+        workspace === null ||
+        (projectPath !== null && taskInProject(task, workspace, projectPath)),
+    )
+    .sort((a, b) => a.tid - b.tid);
 }
 
 interface TreeNode {
   id: string;
-  task: SidebarTask;
+  task: Pick<SidebarTask, "tid" | "childCount"> & Partial<SidebarTask>;
+  group?: "Archive" | "Import";
+  routeTask?: TaskRouteFields;
   children: TreeNode[];
   knownChildCount: number;
 }
@@ -58,17 +55,9 @@ function insertArchiveNodes(nodes: TreeNode[]): TreeNode[] {
     }
     const archiveNode: TreeNode = {
       id: `archive:${node.task.tid}`,
-      task: {
-        tid: 0,
-        alive: false,
-        canKill: false,
-        resumable: false,
-        isProcessing: false,
-        title: "Archive",
-        childCount: 0,
-        status: "completed",
-        isArchiveNode: true,
-      },
+      routeTask: node.task,
+      group: "Archive",
+      task: { tid: 0, childCount: 0 },
       children: archived,
       knownChildCount: 0,
     };
@@ -118,17 +107,8 @@ export function buildTree(
   if (archivedRoots.length > 0) {
     const archiveRoot: TreeNode = {
       id: "archive",
-      task: {
-        tid: 0,
-        alive: false,
-        canKill: false,
-        resumable: false,
-        isProcessing: false,
-        title: "Archive",
-        childCount: 0,
-        status: "completed",
-        isArchiveNode: true,
-      },
+      group: "Archive",
+      task: { tid: 0, childCount: 0 },
       children: archivedRoots,
       knownChildCount: 0,
     };
@@ -139,23 +119,14 @@ export function buildTree(
   const importableRoots = tree.filter((n) => n.task.status === "importable");
   if (importableRoots.length > 0) {
     // Separate archive/group nodes from non-importable regular tasks
-    const groupNodes = tree.filter((n) => n.task.isArchiveNode);
+    const groupNodes = tree.filter((n) => n.group);
     const regularNonImportable = tree.filter(
-      (n) => !n.task.isArchiveNode && n.task.status !== "importable",
+      (n) => !n.group && n.task.status !== "importable",
     );
     const importRoot: TreeNode = {
       id: "import",
-      task: {
-        tid: 0,
-        alive: false,
-        canKill: false,
-        resumable: false,
-        isProcessing: false,
-        title: "Import",
-        childCount: 0,
-        status: "completed",
-        isArchiveNode: true,
-      },
+      group: "Import",
+      task: { tid: 0, childCount: 0 },
       children: importableRoots,
       knownChildCount: 0,
     };
@@ -206,13 +177,13 @@ interface OrdinaryFlatItem {
   depth: number;
   guides: number; // bitmask: bit i set = vertical line at depth i
   relationType?: string;
-  statusClass: string;
-  title: string;
-  iconName?: string;
-  taskType?: string;
   isArchive: boolean;
-  hasPendingQuestion: boolean;
-  archiving: boolean;
+  routeTask: TaskRouteFields | undefined;
+  summary?: {
+    title: string;
+    iconName?: string;
+    statusClass: string;
+  };
   // Collapsed "(X subtasks)" summary row: selecting it navigates to this
   // task id (the parent), and attention and draft markers aggregate over these hidden tids.
   selectId?: string;
@@ -228,10 +199,13 @@ interface LoadingFlatItem {
 
 export type FlatItem = OrdinaryFlatItem | LoadingFlatItem;
 
-function collectTasks(node: TreeNode, skipArchived: boolean): SidebarTask[] {
-  const out: SidebarTask[] = [];
+function collectTasks(
+  node: TreeNode,
+  skipArchived: boolean,
+): TreeNode["task"][] {
+  const out: TreeNode["task"][] = [];
   function walk(n: TreeNode) {
-    if (n.task.isArchiveNode) {
+    if (n.group) {
       if (skipArchived) return;
     } else {
       out.push(n.task);
@@ -244,21 +218,16 @@ function collectTasks(node: TreeNode, skipArchived: boolean): SidebarTask[] {
 
 // Statuses safe to fold away: finished work and never-started tasks.
 // Anything in flight (alive, processing, waiting, asking, interrupted) is not.
-function isCollapsible(t: SidebarTask): boolean {
-  return (
-    t.status === "completed" || t.status === "failed" || t.status === "pending"
-  );
-}
-
 function hasIncompleteChildren(node: TreeNode, tasksLoading: boolean): boolean {
   return tasksLoading && node.task.childCount > node.knownChildCount;
 }
 
 function subtreeCollapsible(node: TreeNode, tasksLoading: boolean): boolean {
-  if (node.task.isArchiveNode) return true;
+  if (node.group) return true;
   return (
     !hasIncompleteChildren(node, tasksLoading) &&
-    isCollapsible(node.task) &&
+    node.task.status !== undefined &&
+    isFoldEligible(node.task.status) &&
     node.children.every((child) => subtreeCollapsible(child, tasksLoading))
   );
 }
@@ -266,7 +235,6 @@ function subtreeCollapsible(node: TreeNode, tasksLoading: boolean): boolean {
 export function flattenTree(
   tree: TreeNode[],
   activeTaskId: string | null,
-  taskTypes: TypeInfo[],
   tasksLoading: boolean,
   newestFirst = false,
 ): FlatItem[] {
@@ -275,22 +243,20 @@ export function flattenTree(
   function walk(node: TreeNode, depth: number, guides: number) {
     const t = node.task;
 
-    if (t.isArchiveNode) {
-      const groupLabel =
-        t.title === "Import"
-          ? `Import (${node.children.length})`
-          : `Archive (${node.children.length})`;
+    if (node.group) {
+      const groupLabel = `${node.group} (${node.children.length})`;
       items.push({
         kind: "ordinary",
         id: node.id,
         tid: t.tid,
         depth,
         guides,
-        statusClass: "",
-        title: groupLabel,
+        summary: {
+          title: groupLabel,
+          statusClass: "",
+        },
         isArchive: true,
-        hasPendingQuestion: false,
-        archiving: false,
+        routeTask: node.routeTask,
       });
       const isExpanded =
         node.id === activeTaskId ||
@@ -308,7 +274,6 @@ export function flattenTree(
       return;
     }
 
-    const typeInfo = taskTypes.find((tt) => tt.name === t.taskType);
     items.push({
       kind: "ordinary",
       id: node.id,
@@ -316,13 +281,8 @@ export function flattenTree(
       depth,
       guides,
       relationType: t.relationType,
-      statusClass: computeStatusClass(t),
-      title: t.title || `Task ${t.tid}`,
-      iconName: typeInfo?.icon ?? t.taskType,
-      taskType: typeInfo?.name ?? t.taskType,
       isArchive: false,
-      hasPendingQuestion: !!t.hasPendingQuestion,
-      archiving: !!t.archiving,
+      routeTask: t,
     });
 
     const hasLoadingChild = hasIncompleteChildren(node, tasksLoading);
@@ -349,7 +309,7 @@ export function flattenTree(
         run.some(
           (c) => c.id === activeTaskId || hasDescendant(c, activeTaskId),
         );
-      const realCount = run.filter((c) => !c.task.isArchiveNode).length;
+      const realCount = run.filter((c) => !c.group).length;
       if (realCount >= 2 && !selectionInRun) collapsed = run;
     }
     const shown = newestFirst
@@ -362,7 +322,7 @@ export function flattenTree(
       const statuses = new Set(
         collapsed
           .flatMap((c) => collectTasks(c, true))
-          .map((h) => computeStatusClass(h)),
+          .map((h) => h.statusClass ?? ""),
       );
       items.push({
         kind: "ordinary",
@@ -371,12 +331,13 @@ export function flattenTree(
         tid: t.tid,
         depth: depth + 1,
         guides: isLast ? guides : guides | (1 << depth),
-        statusClass: statuses.size === 1 ? [...statuses][0]! : "",
-        title: `(${collapsed.filter((c) => !c.task.isArchiveNode).length} subtasks)`,
-        iconName: "subtasks",
+        summary: {
+          statusClass: statuses.size === 1 ? [...statuses][0]! : "",
+          title: `(${collapsed.filter((c) => !c.group).length} subtasks)`,
+          iconName: "subtasks",
+        },
         isArchive: false,
-        hasPendingQuestion: hidden.some((h) => h.hasPendingQuestion),
-        archiving: false,
+        routeTask: t,
         attentionTids: hidden.map((h) => h.tid),
       });
     }

@@ -9,6 +9,7 @@ export function withTaskLinks(
   {
     getTaskHref = (id: string) => `/task/${id}`,
     tasks = new Map<string, TaskState>(),
+    taskTypes = [] as import("../useSessionManager").TypeInfo[],
   } = {},
 ) {
   const store = new TaskStore();
@@ -21,7 +22,7 @@ export function withTaskLinks(
       <TaskRoutesContext.Provider
         value={{
           getTaskHref,
-          taskTypes: [],
+          taskTypes,
         }}
       >
         {children}

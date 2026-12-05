@@ -242,6 +242,65 @@ it("keeps an index snapshot stable when its keys are unchanged", () => {
   expect(attentionListener).not.toHaveBeenCalled();
 });
 
+it("publishes a mixed batch without adding unbound tasks to Sidebar", () => {
+  const store = new TaskStore();
+  const bound = makeTaskState(1);
+  const unbound = { ...makeTaskState(null), needsAttention: true };
+  const listener = vi.fn(() => {
+    expect(store.version).toBe(1);
+    expect(store.getByTid(1)).toBe(bound);
+    expect(store.getTask(unbound.uuid)).toBe(unbound);
+    expect(store.allTasksSnapshot()).toEqual(
+      new Map([entry(bound), entry(unbound)]),
+    );
+    expect([...store.index("sidebar").keys()]).toEqual([bound.uuid]);
+    expect(store.index("attention").get(unbound.uuid)).toMatchObject({
+      tid: null,
+      needsAttention: true,
+    });
+    expect(store.index("catalog").get(unbound.uuid)?.tid).toBeNull();
+    expect(store.index("panes").get(unbound.uuid)?.tid).toBeNull();
+  });
+  store.subscribeTask(unbound.uuid)(listener);
+  store.subscribeTid(1)(listener);
+  store.subscribeIndex("sidebar")(listener);
+  store.subscribeIndex("catalog")(listener);
+  store.subscribeIndex("attention")(listener);
+
+  store.publish([entry(bound), entry(unbound)], "always");
+
+  expect(listener).toHaveBeenCalledTimes(1);
+});
+
+it("notifies Sidebar when an existing task binds and unbinds its TID", () => {
+  const store = new TaskStore();
+  const unbound = makeTaskState(null);
+  const bound = { ...unbound, tid: 2 };
+  const sidebar = vi.fn(() => store.index("sidebar").get(unbound.uuid)?.tid);
+  const byTid = vi.fn(() => store.getByTid(2));
+  store.subscribeIndex("sidebar")(sidebar);
+  store.subscribeTid(2)(byTid);
+
+  store.publish([entry(unbound)], "always");
+  expect(store.version).toBe(1);
+  expect(sidebar).not.toHaveBeenCalled();
+  expect(byTid).not.toHaveBeenCalled();
+
+  store.publish([entry(bound)], "if-present");
+  expect(store.version).toBe(2);
+  expect(store.getTask(bound.uuid)).toBe(bound);
+  expect(store.index("catalog").get(bound.uuid)?.tid).toBe(2);
+  expect(sidebar).toHaveNthReturnedWith(1, 2);
+  expect(byTid).toHaveNthReturnedWith(1, bound);
+
+  store.publish([entry(unbound)], "if-present");
+  expect(store.version).toBe(3);
+  expect(store.getTask(unbound.uuid)).toBe(unbound);
+  expect(store.index("catalog").get(unbound.uuid)?.tid).toBeNull();
+  expect(sidebar).toHaveNthReturnedWith(2, undefined);
+  expect(byTid).toHaveNthReturnedWith(2, undefined);
+});
+
 it("releases channels for retired task keys after the last consumer unsubscribes", () => {
   const store = new TaskStore();
   for (let tid = 1; tid <= 1000; tid++) {

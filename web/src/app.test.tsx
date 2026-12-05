@@ -1,5 +1,9 @@
 /** @vitest-environment jsdom */
 
+import { useContext } from "preact/hooks";
+import { useTidProjection } from "./useTaskStore";
+import { taskUsageProfile } from "./taskProjections";
+
 import { TaskStore } from "./taskStore";
 import type { Connection, ConnectionStatus } from "./connection";
 import {
@@ -43,9 +47,7 @@ const state = vi.hoisted(() => ({
   agents: [] as TaskManager["agents"],
   ui: {} as TaskManager["ui"],
   customCss: undefined as string | undefined,
-  sidebarTasks: [] as TaskManager["sidebarTasks"],
   attention: new Set<number>(),
-  inputDraftTids: new Set<number>(),
   readInputDraft: () => "",
   setActiveTaskId: vi.fn(),
   navigateToProject: vi.fn(),
@@ -138,11 +140,6 @@ vi.mock("./useSessionManager", async (importOriginal) => {
     });
   };
   return {
-    parseTaskId: (id: string | null) => {
-      if (id === null) return null;
-      const tid = parseInt(id, 10);
-      return String(tid) === id ? tid : null;
-    },
     useTaskManager: (...args: Parameters<typeof actual.useTaskManager>) => {
       if (liveManager.enabled) {
         liveManager.manager = actual.useTaskManager(...args);
@@ -150,12 +147,22 @@ vi.mock("./useSessionManager", async (importOriginal) => {
       }
       const { path, route } = useLocation();
       const store = new TaskStore();
-      store.publish(state.tasks, "always");
+      store.publish(
+        [...state.tasks].map(([uuid, task]) => [
+          uuid,
+          {
+            ...task,
+            needsAttention:
+              task.needsAttention ||
+              (task.tid !== null && state.attention.has(task.tid)),
+          },
+        ]),
+        "always",
+      );
       return {
         tasks: state.tasks,
         store,
         agentUsage: state.agentUsage,
-        inputDraftTids: state.inputDraftTids,
         readInputDraft: state.readInputDraft,
         ordinaryDraftStore: (state.ordinaryDraftStore ??=
           createOrdinaryDraftStore()),
@@ -216,7 +223,6 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         editRawEvent: vi.fn(),
         draftView: state.draftView,
         routeProjectNotFound: null,
-        sidebarTasks: state.sidebarTasks,
         workspaces: state.workspaces,
         entryPoints: state.entryPoints,
         typeInfo: [],
@@ -285,19 +291,27 @@ vi.mock("preact-iso", async (importOriginal) => {
   };
 });
 
-vi.mock("./components/Sidebar", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./components/Sidebar")>()),
-  Sidebar: (
-    props: Parameters<typeof import("./components/Sidebar").Sidebar>[0],
-  ) => {
-    componentProps.sidebar.push({
-      tasksLoading: props.tasksLoading,
-      propNames: Object.keys(props),
-      claudeUsage: props.claudeUsage,
-    });
-    return null;
-  },
-}));
+vi.mock("./components/Sidebar", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./components/Sidebar")>();
+  return {
+    ...actual,
+    Sidebar: (
+      props: Parameters<typeof import("./components/Sidebar").Sidebar>[0],
+    ) => {
+      const agentUsage = useContext(actual.AgentUsageContext);
+      const profile = useTidProjection(
+        props.activeTaskId === null ? null : Number(props.activeTaskId),
+        taskUsageProfile,
+      );
+      componentProps.sidebar.push({
+        tasksLoading: props.tasksLoading,
+        propNames: Object.keys(props),
+        claudeUsage: profile ? agentUsage[profile] : undefined,
+      });
+      return null;
+    },
+  };
+});
 
 vi.mock("./components/SessionView", async (importOriginal) => {
   const actual =
@@ -361,7 +375,7 @@ vi.mock("./useToast", () => ({
 }));
 
 vi.mock("./useNotifications", () => ({
-  useNotifications: () => state.attention,
+  NotificationEffects: () => null,
   requestNotificationPermissionFromGesture: vi.fn(),
 }));
 
@@ -397,7 +411,6 @@ beforeEach(() => {
   state.tasksLoaded = true;
   state.ui = {};
   state.customCss = undefined;
-  state.sidebarTasks = [];
   state.attention = new Set();
   state.setActiveTaskId.mockClear();
   state.navigateToProject.mockClear();
@@ -2412,17 +2425,31 @@ describe("sidebar keyboard navigation", () => {
   beforeEach(() => {
     state.activeWorkspace = "workspace";
     state.activeProject = "project";
-    state.sidebarTasks = [1, 2, 3, 4, 5].map((tid) => ({
-      tid,
-      lastActive: [0, 5, 50, 10, 20, 40][tid],
-      parentTid: tid === 2 || tid === 3 ? 1 : undefined,
-      status: "completed",
-      alive: false,
-      canKill: false,
-      resumable: false,
-      isProcessing: false,
-      childCount: tid === 1 ? 2 : 0,
-    }));
+    state.workspaces = [
+      {
+        name: "workspace",
+        default_agent: "",
+        default_task_type: "",
+        discovery: "ready",
+        projects: [
+          { name: "project", path: "/project", virtual: false, exists: true },
+        ],
+      },
+    ];
+    state.tasks = new Map(
+      [1, 2, 3, 4, 5].map((tid) => {
+        const task = {
+          ...makeTaskState(tid),
+          workspace: "workspace",
+          projectPath: "/project",
+          lastActive: [0, 5, 50, 10, 20, 40][tid],
+          parentTid: tid === 2 || tid === 3 ? 1 : undefined,
+          status: "completed" as const,
+          childCount: tid === 1 ? 2 : 0,
+        };
+        return [task.uuid, task];
+      }),
+    );
   });
 
   it.each([
