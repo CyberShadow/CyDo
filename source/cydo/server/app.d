@@ -3180,8 +3180,7 @@ class App
 				persistence.setDraft(tid, "");
 				acceptanceClearedDrafts[tid] = draftHash(oldDraft);
 				logDraftWrite(tid, accepted.status, "acceptance-clear", oldDraft, "");
-				auto draftData = Data(toJson(DraftUpdatedMessage("draft_updated", tid, oldDraft, "")).representation);
-				clientHub.sendToSubscribed(tid, draftData);
+				clientHub.broadcast(toJson(DraftUpdatedMessage("draft_updated", tid, oldDraft, "")));
 			}
 		}
 		return PreparedBrowserSubmission(messageToSend, userMsgMeta, &commitAcceptedBrowserSubmission);

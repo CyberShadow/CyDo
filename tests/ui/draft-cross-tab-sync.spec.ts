@@ -7,6 +7,8 @@ import {
   responseTimeout,
   assistantText,
   currentTaskTid,
+  defaultBackendDbPath,
+  queryLiveBackendDb,
 } from "./fixtures";
 import type { Page } from "./fixtures";
 
@@ -956,4 +958,55 @@ test("an active task sender adopts a later peer update", async ({
   await expect(inputB).toHaveValue(textA);
 
   await contextB.close();
+});
+
+test("a submitted draft stays cleared when another tab opens the task", async ({
+  page,
+  agentType,
+}) => {
+  const sender = installPassiveObserver(page);
+  const peer = await page.context().newPage();
+  const receiver = installPassiveObserver(peer);
+  await enterSession(page);
+  await enterSession(peer);
+
+  const reply = "cross-tab-submission-accepted";
+  const prompt = `Please reply with "${reply}"`;
+  const tid = await createPersistedDraft(page, sender, prompt);
+  await expectDraftPropagation(sender, receiver, tid, "", prompt, 0, 0);
+
+  const storedDraft = () =>
+    queryLiveBackendDb<{ draft: string }>(
+      defaultBackendDbPath,
+      `SELECT draft FROM tasks WHERE tid = ${tid}`,
+    );
+  await sendMessage(page, prompt);
+  await expect(assistantText(page, reply)).toBeVisible({
+    timeout: responseTimeout(agentType),
+  });
+  expect(storedDraft()).toEqual([{ draft: "" }]);
+  expect(receiver.outbound("request_history", { tid })).toHaveLength(0);
+
+  await peer.clock.install();
+  const beforeOpen = receiver.mark();
+  await selectPersistedDraft(peer, tid);
+  const peerInput = peer.locator(".input-textarea:visible");
+  await expect(assistantText(peer, reply)).toBeVisible();
+  await expect(peerInput).toBeEnabled();
+  // Let any mount-triggered draft save reach the socket before checking it.
+  await peer.clock.runFor(500);
+  expect.soft(await peerInput.inputValue()).toBe("");
+
+  await page.reload();
+  await expect(assistantText(page, reply)).toBeVisible();
+  expect
+    .soft(await page.locator(".input-textarea:visible").inputValue())
+    .toBe("");
+  expect.soft(storedDraft()).toEqual([{ draft: "" }]);
+  expect(
+    receiver
+      .outbound("set_draft", { tid, since: beforeOpen })
+      .map(({ frame }) => frame.content),
+  ).not.toContain(prompt);
+  await peer.close();
 });
