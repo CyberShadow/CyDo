@@ -36,6 +36,16 @@ let
       -L-L${lib.getLib static.zlib}/lib "$@"
   '';
 
+  buildSettings = {
+    inherit compiler;
+    dubBuildType = "release-checked";
+    dubFlags = [ "--arch=${triple}" ];
+    nativeBuildInputs = [ pkgs.pkg-config cc pkgs.lld ];
+    buildInputs = [ ];
+    PKG_CONFIG_LIBDIR = "${lib.getDev static.openssl}/lib/pkgconfig";
+  };
+  dubCache = import ./dub-cache.nix (buildSettings // { inherit pkgs; inherit (backendCommon) version; });
+
   dubPackages = (lib.importJSON backendCommon.dubLock).dependencies;
   # ae and the OpenSSL binding publish their license notices in README.md.
   readmeLicenses = {
@@ -60,17 +70,12 @@ let
   };
 in
 assert builtins.attrNames dubLicenses == builtins.attrNames (removeAttrs dubPackages [ "silly" ]);
-pkgs.buildDubPackage (backendCommon // {
+pkgs.buildDubPackage (backendCommon // buildSettings // dubCache // {
   pname = "cydo-static-musl";
-  inherit compiler;
-  dubBuildType = "release-checked";
-  dubFlags = [ "--arch=${triple}" ];
-  nativeBuildInputs = [ pkgs.pkg-config pkgs.binutils pkgs.jq pkgs.unzip cc pkgs.lld ];
-  buildInputs = [ ];
+  nativeBuildInputs = buildSettings.nativeBuildInputs ++ [ pkgs.binutils pkgs.jq pkgs.unzip ];
   dontStrip = false;
   meta = backendCommon.meta // { platforms = [ "x86_64-linux" ]; };
 
-  PKG_CONFIG_LIBDIR = "${lib.getDev static.openssl}/lib/pkgconfig";
   postInstall = ''
     programHeaders=$(readelf -lW "$out/bin/cydo")
     dynamicSection=$(readelf -dW "$out/bin/cydo")

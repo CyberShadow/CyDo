@@ -17,6 +17,9 @@
       # Nix errors when forcing revCount for an implicit clean shallow checkout.
       releaseVersion = if self ? revCount then "0.0.${toString self.revCount}" else null;
       version = "0.0.0";
+      nativeDubCache = pkgs: dubBuildType: import ./packaging/dub-cache.nix {
+        inherit pkgs version dubBuildType;
+      };
 
       forAllSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ];
       pkgsFor = system: import nixpkgs {
@@ -391,7 +394,7 @@ EOF
             };
           };
 
-          protocol-codegen = pkgs.buildDubPackage {
+          protocol-codegen = pkgs.buildDubPackage (nativeDubCache pkgs "debug" // {
             pname = "cydo-protocol-codegen";
             inherit version;
             src = backendSrc;
@@ -403,7 +406,7 @@ EOF
 
             buildPhase = ''
               runHook preBuild
-              dub build cydo:protocol-codegen --skip-registry=all
+              dub build cydo:protocol-codegen --skip-registry=all "''${dubFlags[@]}"
               runHook postBuild
             '';
 
@@ -413,9 +416,9 @@ EOF
               install -Dm755 build/cydo_protocol-codegen $out/bin/protocol-codegen
               runHook postInstall
             '';
-          };
+          });
 
-          backend = pkgs.buildDubPackage (backendCommon // {
+          backend = pkgs.buildDubPackage (backendCommon // nativeDubCache pkgs "release-checked" // {
             dubBuildType = "release-checked";
           });
 
@@ -429,7 +432,7 @@ EOF
             defs = ./defs;
           };
 
-          backendDebug = pkgs.buildDubPackage (backendCommon // {
+          backendDebug = pkgs.buildDubPackage (backendCommon // nativeDubCache pkgs "debug" // {
             dubBuildType = "debug";
           });
 
@@ -1633,7 +1636,7 @@ EOF
           unittests = let
             nixForUnitTests = pkgs.nixVersions.latest;
             nixFixtureClosure = pkgs.closureInfo { rootPaths = [ pkgs.hello ]; };
-          in pkgs.buildDubPackage {
+          in pkgs.buildDubPackage (nativeDubCache pkgs "unittest" // {
             pname = "cydo-unittests";
             inherit version;
             src = lib.fileset.toSource {
@@ -1671,7 +1674,7 @@ EOF
                 ${nixForUnitTests}/bin/nix-store --load-db < ${nixFixtureClosure}/registration || exit 1
 
               # The builder inherits SIG_IGN for SIGPIPE, which would mask a missing runner initialization.
-              env --default-signal=PIPE dub test --skip-registry=all
+              env --default-signal=PIPE dub test --skip-registry=all --compiler=${lib.getExe pkgs.ldc}
             '' + ''
               runHook postBuild
             '';
@@ -1681,7 +1684,7 @@ EOF
               touch $out
               runHook postInstall
             '';
-          };
+          });
           release-build = self.packages.${system}.default;
           sandbox-init = pkgs.runCommand "cydo-sandbox-init-test" {
             nativeBuildInputs = [ pkgs.bubblewrap pkgs.python3 ];
