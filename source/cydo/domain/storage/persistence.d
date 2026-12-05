@@ -5,6 +5,7 @@ version (unittest) import cydo.foundation.testing : TestDir;
 import ae.sys.database : Database;
 import ae.sys.dataset : DataVec;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
+import cydo.protocol : DraftImage;
 
 package(cydo) ubyte[32] draftHash(string text)
 {
@@ -257,6 +258,12 @@ struct Persistence
 			"DELETE FROM session_meta_cache WHERE driver = 'claude';",
 			// Migration 38: Copilot metadata now uses workspace titles and modification times.
 			"DELETE FROM session_meta_cache WHERE driver = 'copilot';",
+			// Migration 39: persist composer draft images and remove them with their task.
+			"CREATE TABLE draft_images (" ~
+				"seq INTEGER PRIMARY KEY AUTOINCREMENT, tid INTEGER NOT NULL, id TEXT NOT NULL, " ~
+				"name TEXT NOT NULL, media_type TEXT NOT NULL, data BLOB NOT NULL, UNIQUE (tid, id));" ~
+			"CREATE TRIGGER draft_images_task_delete AFTER DELETE ON tasks " ~
+				"BEGIN DELETE FROM draft_images WHERE tid = OLD.tid; END;",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -600,6 +607,52 @@ struct Persistence
 		db.stmt!"UPDATE tasks SET draft = COALESCE(?, '') WHERE tid = ?".exec(draft, tid);
 	}
 
+	long addDraftImage(int tid, string id, string name, string mediaType, const(ubyte)[] data)
+	{
+		db.stmt!"INSERT INTO draft_images (tid, id, name, media_type, data) VALUES (?, ?, ?, ?, ?)"
+			.exec(tid, id, name, mediaType, data);
+		return db.db.lastInsertRowID;
+	}
+
+	long draftImageSequence()
+	{
+		foreach (long seq; db.stmt!"SELECT seq FROM sqlite_sequence WHERE name = 'draft_images'".iterate())
+			return seq;
+		return 0;
+	}
+
+	void removeDraftImages(int tid, const string[] ids)
+	{
+		foreach (id; ids)
+			db.stmt!"DELETE FROM draft_images WHERE tid = ? AND id = ?".exec(tid, id);
+	}
+
+	struct StoredDraftImage
+	{
+		DraftImage meta;
+		ubyte[] data;
+	}
+
+	auto loadDraftImage(int tid, string id)
+	{
+		import std.typecons : Nullable, nullable;
+
+		Nullable!StoredDraftImage image;
+		foreach (string name, string mediaType, ubyte[] data;
+			db.stmt!"SELECT name, media_type, data FROM draft_images WHERE tid = ? AND id = ?".iterate(tid, id))
+			image = nullable(StoredDraftImage(DraftImage(id, name, mediaType), data));
+		return image;
+	}
+
+	DraftImage[][int] loadDraftImageMetadata()
+	{
+		DraftImage[][int] images;
+		foreach (int tid, string id, string name, string mediaType;
+			db.stmt!"SELECT tid, id, name, media_type FROM draft_images ORDER BY tid, seq".iterate())
+			images[tid] ~= DraftImage(id, name, mediaType);
+		return images;
+	}
+
 	struct DeletedTaskDraft
 	{
 		string status;
@@ -874,7 +927,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 39);
+	assert(userVersion == 40);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -986,7 +1039,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 39);
+	assert(userVersion == 40);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -1026,7 +1079,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 39);
+	assert(userVersion == 40);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 3, "/workspace", "Other session", true)]);
 }
@@ -1046,6 +1099,7 @@ unittest
 			"/workspace", "Copilot title", true);
 		legacy.upsertSessionMetaCache("codex", "/profiles/one", "same-id", 3,
 			"/workspace", "Codex title", true);
+		dropDraftImageSchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 37;");
 	}
 
@@ -1053,7 +1107,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 39);
+	assert(userVersion == 40);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("codex", "/profiles/one", "same-id", 3, "/workspace", "Codex title", true)]);
 }
@@ -1074,6 +1128,7 @@ unittest
 			"/workspace", "Stale Copilot title", true);
 		legacy.upsertSessionMetaCache("codex", "/profiles/one", "same-id", 3,
 			"/workspace", "Codex title", true);
+		dropDraftImageSchema(legacy);
 		legacy.db.db.exec("PRAGMA user_version = 38;");
 	}
 
@@ -1081,7 +1136,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 39);
+	assert(userVersion == 40);
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
 	assert(rows == [
@@ -1192,7 +1247,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 39);
+	assert(userVersion == 40);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1603,7 +1658,7 @@ unittest
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
-		assert(userVersion == 39);
+		assert(userVersion == 40);
 
 		auto rows = upgraded.loadTasks();
 		assert(rows.length == 1);
@@ -1665,8 +1720,16 @@ unittest // Accepted empty submissions survive a restart and legacy history mark
 }
 
 version (unittest)
+private void dropDraftImageSchema(ref Persistence persistence)
+{
+	persistence.db.db.exec("DROP TRIGGER draft_images_task_delete;");
+	persistence.db.db.exec("DROP TABLE draft_images;");
+}
+
+version (unittest)
 private void dropImportableIdentitySchema(ref Persistence persistence)
 {
+	dropDraftImageSchema(persistence);
 	persistence.db.db.exec("DROP INDEX tasks_importable_session;");
 	persistence.db.db.exec("ALTER TABLE tasks DROP COLUMN native_driver;");
 	persistence.db.db.exec("ALTER TABLE tasks DROP COLUMN native_profile_root;");
@@ -1707,7 +1770,7 @@ unittest
 	int[] versions;
 	foreach (int value; migrated.db.stmt!"PRAGMA user_version".iterate())
 		versions ~= value;
-	assert(versions == [39]);
+	assert(versions == [40]);
 }
 
 @("Importable tasks round-trip their identity and metadata")
@@ -1765,4 +1828,133 @@ unittest
 	auto promoted = persistence.loadTasks();
 	assertThrown(persistence.updateImportableTask(tid, "/unexpected", "test", "Unexpected", 78));
 	assert(persistence.loadTasks() == promoted);
+}
+
+@("Draft images round-trip bytes and list metadata in append order")
+unittest
+{
+	auto persistence = Persistence(":memory:", Durability.fast);
+	auto tid = persistence.createTask();
+	auto first = DraftImage("z", "first.png", "image/png");
+	auto second = DraftImage("a", "second.webp", "image/webp");
+	ubyte[] firstBytes = [0x89, 0x00, 0xff];
+	ubyte[] secondBytes = [0xff, 0x00, 0x80];
+	assert(persistence.draftImageSequence() == 0);
+	auto firstSeq = persistence.addDraftImage(tid, first.id, first.name, first.media_type, firstBytes);
+	auto secondSeq = persistence.addDraftImage(tid, second.id, second.name, second.media_type, secondBytes);
+	assert(firstSeq > 0 && secondSeq > firstSeq);
+	assert(persistence.draftImageSequence() == secondSeq);
+
+	assert(persistence.loadDraftImageMetadata()[tid] == [first, second]);
+	auto loadedFirst = persistence.loadDraftImage(tid, first.id);
+	assert(!loadedFirst.isNull && loadedFirst.get.meta == first && loadedFirst.get.data == firstBytes);
+	auto loadedSecond = persistence.loadDraftImage(tid, second.id);
+	assert(!loadedSecond.isNull && loadedSecond.get.meta == second && loadedSecond.get.data == secondBytes);
+}
+
+@("Removing draft images is scoped to the task and ignores missing ids")
+unittest
+{
+	auto persistence = Persistence(":memory:", Durability.fast);
+	auto tid = persistence.createTask();
+	auto otherTid = persistence.createTask();
+	persistence.addDraftImage(tid, "first", "first.png", "image/png", [1]);
+	persistence.addDraftImage(tid, "second", "second.png", "image/png", [2]);
+	persistence.addDraftImage(tid, "remaining", "remaining.png", "image/png", [3]);
+	persistence.addDraftImage(otherTid, "first", "other.png", "image/png", [4]);
+
+	persistence.removeDraftImages(tid, ["first", "missing", "second"]);
+
+	assert(persistence.loadDraftImage(tid, "first").isNull);
+	assert(persistence.loadDraftImage(tid, "second").isNull);
+	assert(persistence.loadDraftImageMetadata() == [
+		tid: [DraftImage("remaining", "remaining.png", "image/png")],
+		otherTid: [DraftImage("first", "other.png", "image/png")],
+	]);
+}
+
+@("Adding a duplicate draft image id throws and preserves the original")
+unittest
+{
+	import ae.sys.sqlite3 : SQLiteException;
+	import std.exception : assertThrown;
+
+	auto persistence = Persistence(":memory:", Durability.fast);
+	auto tid = persistence.createTask();
+	auto original = DraftImage("same", "original.png", "image/png");
+	persistence.addDraftImage(tid, original.id, original.name, original.media_type, [1]);
+	assertThrown!SQLiteException(
+		persistence.addDraftImage(tid, original.id, "replacement.webp", "image/webp", [2]));
+
+	auto loaded = persistence.loadDraftImage(tid, original.id);
+	assert(!loaded.isNull && loaded.get.meta == original && loaded.get.data == [1]);
+	assert(persistence.loadDraftImageMetadata()[tid] == [original]);
+}
+
+@("Deleting tasks through either path removes only their draft images")
+unittest
+{
+	auto persistence = Persistence(":memory:", Durability.fast);
+	auto apiTid = persistence.createTask();
+	auto rawTid = persistence.createTask();
+	auto remainingTid = persistence.createTask();
+	auto image = DraftImage("shared", "draft.png", "image/png");
+	foreach (tid; [apiTid, rawTid, remainingTid])
+		persistence.addDraftImage(tid, image.id, image.name, image.media_type, [1]);
+
+	persistence.deleteTask(apiTid);
+	assert(persistence.loadDraftImageMetadata() == [rawTid: [image], remainingTid: [image]]);
+
+	persistence.db.stmt!"DELETE FROM tasks WHERE tid = ?".exec(rawTid);
+	assert(persistence.loadDraftImageMetadata() == [remainingTid: [image]]);
+}
+
+@("Migration 39 adds draft image storage to an existing version 39 database")
+unittest
+{
+	import ae.sys.database : selectValue;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("db");
+	auto path = buildPath(scratch.path, "fixture.sqlite");
+	int tid;
+	{
+		auto legacy = Persistence(path, Durability.fast);
+		dropDraftImageSchema(legacy);
+		legacy.db.db.exec("PRAGMA user_version = 39;");
+		tid = legacy.createTask("workspace", "/project");
+		legacy.setTitle(tid, "Existing task");
+	}
+
+	auto migrated = Persistence(path, Durability.fast);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 40);
+	auto tasks = migrated.loadTasks();
+	assert(tasks.length == 1 && tasks[0].tid == tid && tasks[0].title == "Existing task");
+	assert(migrated.loadDraftImageMetadata().length == 0);
+
+	auto image = DraftImage("draft", "draft.png", "image/png");
+	migrated.addDraftImage(tid, image.id, image.name, image.media_type, [1]);
+	assert(migrated.loadDraftImageMetadata() == [tid: [image]]);
+}
+
+@("Draft image sequence survives removal and reopening")
+unittest
+{
+	import std.path : buildPath;
+
+	auto scratch = TestDir("db");
+	auto path = buildPath(scratch.path, "draft-image-seq.sqlite");
+	int tid;
+	long lastSeq;
+	{
+		auto persistence = Persistence(path, Durability.fast);
+		tid = persistence.createTask();
+		lastSeq = persistence.addDraftImage(tid, "first", "first.png", "image/png", [1]);
+		persistence.removeDraftImages(tid, ["first"]);
+		assert(persistence.draftImageSequence() == lastSeq);
+	}
+	auto reopened = Persistence(path, Durability.fast);
+	assert(reopened.draftImageSequence() == lastSeq);
+	auto nextSeq = reopened.addDraftImage(tid, "second", "second.png", "image/png", [2]);
+	assert(nextSeq > lastSeq && reopened.draftImageSequence() == nextSeq);
 }

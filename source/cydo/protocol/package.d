@@ -1272,6 +1272,13 @@ struct RequestHistory
 	@JSONOptional int start_before;
 }
 
+struct DraftImage
+{
+	string id;
+	string name;
+	string media_type;
+}
+
 struct SetDraftRequest
 {
 	string type = "set_draft";
