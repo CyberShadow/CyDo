@@ -11,11 +11,12 @@ version (unittest) import std.process : execute, pipeProcess;
 import cydo.foundation.process : pipeDetached;
 import std.range : empty;
 import std.string : representation, split, strip, toLower;
+import std.typecons : Nullable;
 
 import ae.utils.json : jsonParse, toJson;
 import ae.utils.promise : Promise;
 import cydo.protocol : GitChangedFile, GitChangeStatus, GitCommitView, GitDiffHunk, GitFileDiff,
-	GitFileDiffKind, GitMessageReference, GitPerson, GitCommitSubjectsRequest, GitCommitSubjects,
+	GitFileDiffKind, GitFileTexts, GitMessageReference, GitPerson, GitCommitSubjectsRequest, GitCommitSubjects,
 	GitCommitSubject, GitReferenceStatus;
 import cydo.runtime.launch.sandbox : cydoBinaryPath, resolveExecutablePath;
 import cydo.workflow.sessions.task_runner : SandboxedCommandResult;
@@ -23,6 +24,7 @@ import cydo.workflow.show : showMaxBytes;
 
 private enum maxCommitObjectBytes = 1024 * 1024;
 private enum maxDiffBytes = 1024 * 1024;
+private enum maxTextBytes = 256 * 1024;
 private enum maxChangedFiles = 1000;
 private enum maxMessageCandidates = 64;
 private enum maxBatchReferences = 64;
@@ -323,6 +325,17 @@ private final class GitProcess
 	string line(ref size_t budget)
 	{
 		return token('\n', budget);
+	}
+
+	string batchBody(size_t length)
+	{
+		while (buffered.length <= length && !eof)
+			fill();
+		requireFormat(buffered.length > length && buffered[length] == '\n',
+			"malformed git cat-file body");
+		auto body = buffered[0 .. length];
+		buffered = buffered[length + 1 .. $];
+		return body;
 	}
 
 	T record(T)(scope T delegate() read)
@@ -1264,6 +1277,32 @@ private bool matchesTreeEntry(TreeEntry entry, string mode, string oid)
 	return entry.mode.empty || entry.mode == "040000" ? mode == "000000" : entry.mode == mode && entry.oid == oid;
 }
 
+private GitFileTexts readGitFileTexts(string[] git, GitCommitFileQuery query, Duration timeout)
+{
+	string input;
+	foreach (oid; [query.oldOid, query.newOid])
+		if (oid != zeroOid)
+			input ~= oid ~ "\n";
+
+	return collect(git ~ ["cat-file", "--batch"], "git could not read file blobs", (GitProcess process) {
+		string readBlob(string oid)
+		{
+			if (oid == zeroOid)
+				return "";
+			size_t headerBudget = 128;
+			auto reply = parseObjectReply(oid, process.line(headerBudget));
+			requireFormat(reply.type == "blob", "expected git blob");
+			if (reply.size > maxTextBytes)
+				throw new GitOutputLimit();
+			return sanitize(process.batchBody(reply.size));
+		}
+
+		// The texts are raw blobs, even when the patch uses textconv.
+		auto oldText = readBlob(query.oldOid);
+		return GitFileTexts(oldText, readBlob(query.newOid));
+	}, input, timeout);
+}
+
 GitFileDiff readGitFileDiff(string gitPath, GitCommitFileQuery query,
 	size_t diffCap = maxDiffBytes, Duration timeout = gitDeadline)
 {
@@ -1315,10 +1354,22 @@ GitFileDiff readGitFileDiff(string gitPath, GitCommitFileQuery query,
 	auto process = new GitProcess(command, "git could not read file patch", timeout);
 	scope (exit) process.close();
 	process.closeInput();
+	GitFileDiff diff;
 	try
-		return exchange(process, () => parseFilePatch(process, query, oldPath, diffCap));
+		diff = exchange(process, () => parseFilePatch(process, query, oldPath, diffCap));
 	catch (GitOutputLimit)
 		return GitFileDiff(GitFileDiffKind.too_large);
+
+	if (diff.kind == GitFileDiffKind.text && query.oldMode != "160000" && query.newMode != "160000")
+	{
+		try
+			diff.texts = Nullable!GitFileTexts(readGitFileTexts(git, query, timeout));
+		catch (GitOutputLimit)
+		{
+			// Keep the line diff when either side exceeds the text budget.
+		}
+	}
+	return diff;
 }
 
 private GitFileDiff parseFilePatch(GitProcess process, GitCommitFileQuery query, string oldPath, size_t budget)
@@ -2222,6 +2273,54 @@ unittest // Required Git strings remain strings even when the source text is emp
 	assert(patch["hunks"][0]["lines"][0].type == JSONType.string);
 }
 
+unittest // A Markdown diff includes complete blob texts alongside the existing patch.
+{
+	auto fixture = GitViewTestRepo("sha1");
+	enum outsideContext = "# Café\n\n";
+	enum context = "first\nsecond\nthird\n";
+	enum before = outsideContext ~ context ~ "before\n";
+	enum after = outsideContext ~ context ~ "after\n";
+	fixture.put("README.md", before);
+	fixture.commit("Original document");
+	fixture.put("README.md", after);
+	auto diff = fixture.diff(fixture.commit("Edit document"), "README.md");
+	assert(diff.kind == GitFileDiffKind.text);
+	assert(diff.hunks == [GitDiffHunk(3, 4, 3, 4, [" first", " second", " third", "-before", "+after"])]);
+	assert(!diff.texts.isNull && diff.texts.get == GitFileTexts(before, after));
+	auto decoded = jsonParse!GitFileDiff(toJson(diff));
+	assert(!decoded.texts.isNull && decoded.texts.get == diff.texts.get);
+}
+
+unittest // A blob over the text cap leaves the line diff available.
+{
+	import std.array : replicate;
+	import std.json : JSONType, parseJSON;
+
+	auto fixture = GitViewTestRepo("sha1");
+	auto context = "line\n".replicate(maxTextBytes / 5);
+	fixture.put("large.md", context ~ "old\n");
+	fixture.commit("Original document");
+	fixture.put("large.md", context ~ "new!\n");
+	auto diff = fixture.diff(fixture.commit("Edit document"), "large.md");
+	auto start = maxTextBytes / 5 - 2;
+	assert(diff.kind == GitFileDiffKind.text);
+	assert(diff.hunks == [GitDiffHunk(start, 4, start, 4, [" line", " line", " line", "-old", "+new!"])]);
+	assert(diff.texts.isNull);
+
+	auto wire = toJson(diff);
+	auto value = parseJSON(wire);
+	auto texts = "texts" in value.object;
+	assert(texts is null || texts.type == JSONType.null_);
+	auto decoded = jsonParse!GitFileDiff(wire);
+	assert(decoded.kind == diff.kind && decoded.hunks == diff.hunks && decoded.texts.isNull);
+}
+
+unittest // Legacy git diff responses can omit the blob texts.
+{
+	auto diff = jsonParse!GitFileDiff(`{"kind":"text","hunks":[]}`);
+	assert(diff.kind == GitFileDiffKind.text && diff.hunks.empty && diff.texts.isNull);
+}
+
 unittest // File and directory changes select the exact listed paths in either direction.
 {
 	import std.exception : collectException;
@@ -2334,9 +2433,10 @@ unittest // A file-to-gitlink type change includes the subproject commit.
 	fixture.git("update-index", "--cacheinfo", "160000," ~ parent ~ ",x");
 	fixture.git("commit", "-m", "Gitlink");
 	auto commit = fixture.git("rev-parse", "HEAD");
-	auto hunks = fixture.diff(commit, "x").hunks;
-	assert(hunks.length == 2 && hunks[0].lines == ["-file contents"]
-		&& hunks[1].lines == ["+Subproject commit " ~ parent]);
+	auto diff = fixture.diff(commit, "x");
+	assert(diff.hunks.length == 2 && diff.hunks[0].lines == ["-file contents"]
+		&& diff.hunks[1].lines == ["+Subproject commit " ~ parent]);
+	assert(diff.texts.isNull);
 }
 
 unittest // Nested repositories and diff config cannot change the path basis or patch framing.
@@ -2400,6 +2500,8 @@ unittest // Real commit listings and per-file patches include rename, binary and
 	fixture.put("removed", "delete me\n");
 	auto rootCommit = fixture.commit("Root");
 	auto root = fixture.view(rootCommit[0 .. 12]);
+	auto added = fixture.diff(rootCommit, "removed");
+	assert(!added.texts.isNull && added.texts.get == GitFileTexts("", "delete me\n"));
 	assert(root.hash == rootCommit && root.parents.length == 0 && root.total_files == 4);
 	foreach (file; root.files)
 		assert(file.status == GitChangeStatus.added && file.deleted == 0);
@@ -2428,10 +2530,15 @@ unittest // Real commit listings and per-file patches include rename, binary and
 	assert(rename.kind == GitFileDiffKind.text);
 	assert(rename.hunks == [GitDiffHunk(1, 4, 1, 4,
 		[" stable first line", " stable second line", " stable third line", "-before", "+after"])]);
-	assert(fixture.diff(change, "binary").kind == GitFileDiffKind.binary);
+	assert(!rename.texts.isNull && rename.texts.get == GitFileTexts(context ~ "before\n", context ~ "after\n"));
+	auto binary = fixture.diff(change, "binary");
+	assert(binary.kind == GitFileDiffKind.binary && binary.texts.isNull);
 	assert(fixture.diff(change, "modify", null, 1).kind == GitFileDiffKind.too_large);
-	assert(fixture.diff(change, "mode").kind == GitFileDiffKind.no_content_change);
-	assert(fixture.diff(change, "removed").hunks == [GitDiffHunk(1, 1, 0, 0, ["-delete me"])]);
+	auto mode = fixture.diff(change, "mode");
+	assert(mode.kind == GitFileDiffKind.no_content_change && mode.texts.isNull);
+	auto removed = fixture.diff(change, "removed");
+	assert(removed.hunks == [GitDiffHunk(1, 1, 0, 0, ["-delete me"])]);
+	assert(!removed.texts.isNull && removed.texts.get == GitFileTexts("delete me\n", ""));
 	auto abbreviated = collectException(readGitFileDiff("/no-git", GitCommitFileQuery(fixture.repo, change[0 .. 8], "new",
 		"100644", "100644", change, change)));
 	assert(abbreviated && abbreviated.msg.canFind("full lowercase SHA-1"));

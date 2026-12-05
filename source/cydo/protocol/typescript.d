@@ -274,7 +274,7 @@ string generateAll() pure
 		out_ ~= generateEnum!E() ~ "\n";
 	static foreach (S; AliasSeq!(ServerUsageUi, ServerSidebarUi, ServerHistoryUi, ServerUi,
 		HeicConversionStatus, ServerStatusMessage, DirectoryEntry, DirectoryListing,
-		GitPerson, GitChangedFile, GitMessageReference, GitCommitView, GitDiffHunk, GitFileDiff,
+		GitPerson, GitChangedFile, GitMessageReference, GitCommitView, GitDiffHunk, GitFileTexts, GitFileDiff,
 		GitCommitReference, GitCommitSubjectsRequest, GitCommitSubject, GitCommitSubjects, TaskReloadMessage))
 		out_ ~= generateStruct!S() ~ "\n";
 

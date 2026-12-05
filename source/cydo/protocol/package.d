@@ -377,10 +377,17 @@ struct GitDiffHunk
 	string[] lines;
 }
 
+struct GitFileTexts
+{
+	string old_text;
+	string new_text;
+}
+
 struct GitFileDiff
 {
 	GitFileDiffKind kind;
 	GitDiffHunk[] hunks;
+	@JSONOptional Nullable!GitFileTexts texts;
 }
 
 struct GitCommitReference
