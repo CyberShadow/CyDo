@@ -257,7 +257,7 @@ export type DraftEvent =
     }
   | {
       type: "project-catalog";
-      projectPath: string;
+      project: ProjectIdentity;
       catalog: readonly EntryPointInfo[];
     }
   | {
@@ -429,13 +429,11 @@ export function reduceDraft(state: DraftState, event: DraftEvent): DraftResult {
     case "attach-new-task":
       return attachNewTask(state, event);
     case "project-catalog": {
-      const previous = state.metadata.catalogs.get(event.projectPath);
+      const key = projectKeyOf(event.project);
+      const previous = state.metadata.catalogs.get(key);
       if (JSON.stringify(previous) === JSON.stringify(event.catalog))
         return { state, effects: [] };
-      const catalogs = new Map(state.metadata.catalogs).set(
-        event.projectPath,
-        event.catalog,
-      );
+      const catalogs = new Map(state.metadata.catalogs).set(key, event.catalog);
       return updateDraftMetadata(state, { ...state.metadata, catalogs });
     }
     case "workspace-draft-defaults": {
@@ -546,7 +544,7 @@ export function projectDraftDefaults(
   project: ProjectIdentity,
 ): { entryPoint: string; agent: string } | null {
   const policy = state.metadata.projects.get(projectKeyOf(project));
-  const catalog = state.metadata.catalogs.get(project.projectPath);
+  const catalog = state.metadata.catalogs.get(projectKeyOf(project));
   if (!policy || !catalog) return null;
   const preference = policy.entryPoint ?? state.metadata.entryPoint;
   const agent = policy.agent ?? state.metadata.agent;
@@ -564,7 +562,7 @@ function catalogLists(
   project: ProjectIdentity,
   entryPoint: string | null,
 ): boolean {
-  const catalog = state.metadata.catalogs.get(project.projectPath);
+  const catalog = state.metadata.catalogs.get(projectKeyOf(project));
   return catalog?.some((candidate) => candidate.name === entryPoint) ?? false;
 }
 

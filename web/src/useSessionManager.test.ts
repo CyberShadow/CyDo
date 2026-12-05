@@ -1,3 +1,5 @@
+import { createProjectKey } from "./draftReconciler";
+
 import { taskStateFromEntry } from "./taskFrames";
 import { describe, expect, it, vi } from "vitest";
 import { makeTaskState } from "./types";
@@ -190,7 +192,7 @@ describe("draft projection validation", () => {
   const projected = { ...task, title: form.text, agentName: form.agent };
   const catalog = new Map([
     [
-      task.projectPath,
+      createProjectKey(task.workspace ?? "", task.projectPath),
       [
         {
           name: form.entryPoint,
@@ -245,7 +247,10 @@ describe("draft projection validation", () => {
     ).toThrow("Draft projection requires project 71");
   });
 
-  it.each([new Map(), new Map([["/project", []]])])(
+  it.each([
+    new Map(),
+    new Map([[createProjectKey(task.workspace ?? "", task.projectPath), []]]),
+  ])(
     "keeps the task type when its unlisted entry point matches the task",
     (catalog) => {
       expect(projectDraftTask(task, 71, form, catalog)).toMatchObject({
@@ -261,7 +266,9 @@ describe("draft projection validation", () => {
         task,
         71,
         { ...form, entryPoint: "different" },
-        new Map([["/project", []]]),
+        new Map([
+          [createProjectKey(task.workspace ?? "", task.projectPath), []],
+        ]),
       ),
     ).toThrow("Draft projection entry point does not match task 71");
   });

@@ -495,6 +495,8 @@ async function bootstrapProject(): Promise<void> {
     } satisfies ControlMessage);
     testState.connection!.onControlMessage?.({
       type: "task_types_list",
+      workspace: "",
+      project_path: "",
       entry_points: [
         {
           name: "entry",
@@ -509,6 +511,7 @@ async function bootstrapProject(): Promise<void> {
     } satisfies ControlMessage);
     testState.connection!.onControlMessage?.({
       type: "project_task_types_list",
+      workspace: "source",
       project_path: "/source-project",
       entry_points: [
         {
@@ -551,9 +554,14 @@ function workspaceCatalog(): ControlMessage {
   };
 }
 
-function globalTaskTypes(entryPoint: string, taskType: string): ControlMessage {
+function globalTaskTypes(
+  entryPoint: string,
+  taskType: string,
+): Extract<ControlMessage, { type: "task_types_list" }> {
   return {
     type: "task_types_list",
+    workspace: "",
+    project_path: "",
     entry_points: [
       {
         name: `global-${entryPoint}`,
@@ -574,6 +582,7 @@ function projectTaskTypes(
 ): ControlMessage {
   return {
     type: "project_task_types_list",
+    workspace: "source",
     project_path: "/source-project",
     entry_points: [
       {
@@ -2969,7 +2978,10 @@ describe("submission acknowledgement routing", () => {
     });
 
     await renderManager();
-    expect(connection.requestTaskTypes).toHaveBeenCalledWith("/source-project");
+    expect(connection.requestTaskTypes).toHaveBeenCalledWith(
+      "source",
+      "/source-project",
+    );
 
     const waitingForMetadata = (await renderManager()).draftView;
     if (!waitingForMetadata || waitingForMetadata.kind !== "resolved") {
@@ -3131,6 +3143,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "project_task_types_list",
+        workspace: "source",
         project_path: "/source-project",
         entry_points: [
           {
@@ -3274,6 +3287,7 @@ describe("submission acknowledgement routing", () => {
 
   const catalogWithoutEntry = {
     type: "project_task_types_list",
+    workspace: "source",
     project_path: "/source-project",
     entry_points: [],
     type_info: [],
@@ -3559,12 +3573,14 @@ describe("submission acknowledgement routing", () => {
       metadataReady: false,
     });
     expect(testState.connection!.requestTaskTypes).toHaveBeenCalledWith(
+      "source",
       "/source-project",
     );
 
     await act(() => {
       testState.connection!.onControlMessage?.({
         type: "project_task_types_list",
+        workspace: "source",
         project_path: "/source-project",
         entry_points: [
           {
@@ -3593,7 +3609,20 @@ describe("submission acknowledgement routing", () => {
     });
     await act(() => {
       testState.connection!.onControlMessage?.({
+        ...globalTaskTypes("other-project-entry", "other-project-task"),
+        workspace: "source",
+        project_path: "",
+      } satisfies ControlMessage);
+    });
+    expect((await renderManager()).draftView).toMatchObject({
+      kind: "resolved",
+      metadataReady: false,
+    });
+    await act(() => {
+      testState.connection!.onControlMessage?.({
         type: "task_types_list",
+        workspace: "",
+        project_path: "",
         entry_points: [
           {
             name: "global-entry",
@@ -3685,6 +3714,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "project_task_types_list",
+        workspace: "other",
         project_path: "/other-project",
         entry_points: [
           {
@@ -3727,6 +3757,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "project_task_types_list",
+        workspace: "other",
         project_path: "/other-project",
         entry_points: [
           {
@@ -3786,7 +3817,10 @@ describe("submission acknowledgement routing", () => {
     });
     await renderManager();
     expect(connection.requestTaskTypes).toHaveBeenCalledTimes(1);
-    expect(connection.requestTaskTypes).toHaveBeenCalledWith("/source-project");
+    expect(connection.requestTaskTypes).toHaveBeenCalledWith(
+      "source",
+      "/source-project",
+    );
 
     await act(() => {
       connection.onControlMessage?.(globalTaskTypes("entry-b", "type-b"));
@@ -3846,7 +3880,10 @@ describe("submission acknowledgement routing", () => {
     });
     await renderManager();
     expect(connection.requestTaskTypes).toHaveBeenCalledTimes(1);
-    expect(connection.requestTaskTypes).toHaveBeenCalledWith("/source-project");
+    expect(connection.requestTaskTypes).toHaveBeenCalledWith(
+      "source",
+      "/source-project",
+    );
 
     await act(() => {
       connection.onControlMessage?.(globalTaskTypes("entry-b", "type-b"));
@@ -3893,6 +3930,7 @@ describe("submission acknowledgement routing", () => {
     });
     await renderManager();
     expect(connection.requestTaskTypes).toHaveBeenLastCalledWith(
+      "source",
       "/source-project",
     );
 
@@ -7270,6 +7308,7 @@ describe("submission acknowledgement routing", () => {
               }
             : {
                 type: "project_task_types_list",
+                workspace: "source",
                 project_path: "/source-project",
                 entry_points: [],
                 type_info: [],
@@ -7369,6 +7408,7 @@ describe("submission acknowledgement routing", () => {
           change === null
             ? {
                 type: "project_task_types_list",
+                workspace: "source",
                 project_path: snapshot.project_path!,
                 entry_points: [],
                 type_info: [],
@@ -8337,6 +8377,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "project_task_types_list",
+        workspace: "source",
         project_path: "/source-project",
         entry_points: [
           {

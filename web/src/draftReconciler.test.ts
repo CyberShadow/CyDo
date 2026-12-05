@@ -139,7 +139,7 @@ function editorTrace(initial = createDraftState()) {
         ...effects,
         ...dispatch({
           type: "project-catalog",
-          projectPath: project.projectPath,
+          project,
           catalog: catalog.map((name) => ({
             name,
             task_type: name,
@@ -1741,7 +1741,7 @@ describe("project metadata and ownership handoff", () => {
       const trace = editorTrace();
       const catalog = (name: string): DraftEvent => ({
         type: "project-catalog",
-        projectPath: project.projectPath,
+        project,
         catalog: [
           {
             name,

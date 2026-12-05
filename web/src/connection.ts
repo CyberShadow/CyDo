@@ -565,9 +565,13 @@ export class Connection {
     this.send(JSON.stringify({ type: "edit_raw_event", tid, seq, content }));
   }
 
-  requestTaskTypes(projectPath: string) {
+  requestTaskTypes(workspace: string, projectPath: string) {
     this.send(
-      JSON.stringify({ type: "request_task_types", project_path: projectPath }),
+      JSON.stringify({
+        type: "request_task_types",
+        workspace,
+        project_path: projectPath,
+      }),
     );
   }
 

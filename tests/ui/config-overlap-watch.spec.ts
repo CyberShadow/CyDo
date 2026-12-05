@@ -4,7 +4,12 @@ import type { SpawnOptions } from "node:child_process";
 import { test, expect } from "../playwright-fixtures";
 import { execFileSync } from "child_process";
 import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import type { AgentType } from "../lib/agent";
 import { writeTestConfig } from "../lib/config";
+import type {
+  ProjectTaskTypesListMessage,
+  TaskTypesListMessage,
+} from "../../web/src/protocol";
 
 const BACKEND_PORT =
   process.env.CYDO_TEST_PORT ?? process.env.CYDO_LISTEN_PORT ?? "3940";
@@ -46,17 +51,27 @@ function initGitRepo(dir: string): void {
   execFileSync("git", ["-C", dir, "commit", "-qm", "init"]);
 }
 
-function writeConfig(configPath: string, workspaceRoot: string): void {
+function writeConfig(
+  configPath: string,
+  workspaceRoot: string,
+  agentType: AgentType,
+): void {
   writeTestConfig(
     configPath,
     [
+      `default_agent: ${agentType}`,
+      "agents:",
+      `  ${agentType}: { driver: ${agentType} }`,
+      `  alternate: { driver: ${agentType} }`,
       "workspaces:",
       "  parent:",
       `    root: ${workspaceRoot}`,
+      `    default_agent: ${agentType}`,
       "    project_discovery:",
       '      recurse_when: "{{ not is_project and depth < 2 }}"',
       "  nested:",
       `    root: ${workspaceRoot}/repo/`,
+      "    default_agent: alternate",
     ].join("\n") + "\n",
   );
 }
@@ -64,13 +79,16 @@ function writeConfig(configPath: string, workspaceRoot: string): void {
 function writeConfigWithoutNested(
   configPath: string,
   workspaceRoot: string,
+  agentType: AgentType,
 ): void {
   writeTestConfig(
     configPath,
     [
+      `default_agent: ${agentType}`,
       "workspaces:",
       "  parent:",
       `    root: ${workspaceRoot}`,
+      `    default_agent: ${agentType}`,
       "    project_discovery:",
       '      recurse_when: "{{ not is_project and depth < 2 }}"',
     ].join("\n") + "\n",
@@ -88,39 +106,43 @@ function decodeWebSocketData(data: unknown): string {
   return String(data);
 }
 
-async function requestProjectTaskTypes(projectPath: string): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
+async function requestProjectTaskTypes(
+  workspace: string,
+  projectPath: string,
+): Promise<ProjectTaskTypesListMessage> {
+  return new Promise<ProjectTaskTypesListMessage>((resolve, reject) => {
     const ws = new WebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/ws`);
     ws.binaryType = "arraybuffer";
     let settled = false;
     const timeout = setTimeout(() => {
       settled = true;
       ws.close();
-      reject(new Error(`Timed out waiting for task types for ${projectPath}`));
+      reject(
+        new Error(
+          `Timed out waiting for task types for ${workspace}: ${projectPath}`,
+        ),
+      );
     }, hangTimeout);
 
     ws.addEventListener("open", () => {
       ws.send(
         JSON.stringify({
           type: "request_task_types",
+          workspace,
           project_path: projectPath,
         }),
       );
     });
 
     ws.addEventListener("message", (ev) => {
-      const msg = JSON.parse(decodeWebSocketData(ev.data)) as {
-        type?: string;
-        project_path?: string;
-      };
-      if (
-        msg.type === "project_task_types_list" &&
-        msg.project_path !== undefined
-      ) {
+      const msg = JSON.parse(
+        decodeWebSocketData(ev.data),
+      ) as ProjectTaskTypesListMessage;
+      if (msg.type === "project_task_types_list") {
         settled = true;
         clearTimeout(timeout);
         ws.close();
-        resolve(msg.project_path);
+        resolve(msg);
       }
     });
 
@@ -147,7 +169,9 @@ async function requestProjectTaskTypes(projectPath: string): Promise<string> {
   });
 }
 
-async function requestInvalidProjectTaskTypes(projectPath: string): Promise<void> {
+async function requestInvalidProjectTaskTypes(
+  projectPath: string,
+): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const ws = new WebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/ws`);
     ws.binaryType = "arraybuffer";
@@ -155,11 +179,21 @@ async function requestInvalidProjectTaskTypes(projectPath: string): Promise<void
     const timeout = setTimeout(() => {
       settled = true;
       ws.close();
-      reject(new Error(`Timed out waiting for invalid project error for ${projectPath}`));
+      reject(
+        new Error(
+          `Timed out waiting for invalid project error for ${projectPath}`,
+        ),
+      );
     }, hangTimeout);
 
     ws.addEventListener("open", () => {
-      ws.send(JSON.stringify({ type: "request_task_types", project_path: projectPath }));
+      ws.send(
+        JSON.stringify({
+          type: "request_task_types",
+          workspace: "parent",
+          project_path: projectPath,
+        }),
+      );
     });
 
     ws.addEventListener("message", (ev) => {
@@ -179,7 +213,11 @@ async function requestInvalidProjectTaskTypes(projectPath: string): Promise<void
     ws.addEventListener("error", () => {
       settled = true;
       clearTimeout(timeout);
-      reject(new Error(`WebSocket error while requesting task types for ${projectPath}`));
+      reject(
+        new Error(
+          `WebSocket error while requesting task types for ${projectPath}`,
+        ),
+      );
     });
 
     ws.addEventListener("close", () => {
@@ -250,6 +288,7 @@ async function requestInvalidTaskCreation(projectPath: string): Promise<void> {
 async function rewriteConfigAndWaitForReload(
   configPath: string,
   workspaceRoot: string,
+  agentType: AgentType,
 ): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const ws = new WebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/ws`);
@@ -262,7 +301,7 @@ async function rewriteConfigAndWaitForReload(
     }, hangTimeout);
 
     ws.addEventListener("open", () => {
-      writeConfigWithoutNested(configPath, workspaceRoot);
+      writeConfigWithoutNested(configPath, workspaceRoot, agentType);
     });
 
     ws.addEventListener("message", (ev) => {
@@ -304,86 +343,154 @@ async function expectBackendAlive(backend: { readonly exitCode: number | null })
   expect(backend.exitCode, "CyDo backend should still be running").toBeNull();
 }
 
-test(
-  "config reload removing overlapping workspace does not crash project watch registration",
-  async ({}, testInfo) => {
+test("config reload removing overlapping workspace does not crash project watch registration", async ({ agentType }, testInfo) => {
+  const suffix = `overlap-watch-${testInfo.workerIndex}`;
+  const { workDir, workerHome } = createWorkDir(suffix);
+  const workspaceRoot = `/tmp/cydo-overlap-watch-${testInfo.workerIndex}`;
+  const repoPath = `${workspaceRoot}/repo`;
+  const configPath = `${workerHome}/.config/cydo/config.yaml`;
 
-    const suffix = `overlap-watch-${testInfo.workerIndex}`;
-    const { workDir, workerHome } = createWorkDir(suffix);
-    const workspaceRoot = `/tmp/cydo-overlap-watch-${testInfo.workerIndex}`;
-    const repoPath = `${workspaceRoot}/repo`;
-    const configPath = `${workerHome}/.config/cydo/config.yaml`;
+  rmSync(workspaceRoot, { recursive: true, force: true });
+  initGitRepo(repoPath);
+  mkdirSync(`${repoPath}/.cydo`, { recursive: true });
+  writeFileSync(
+    `${repoPath}/.cydo/task-types.yaml`,
+    `task_types:
+  blank:
+    model_class: "{{ 'small' if agent == '${agentType}' else 'large' }}"
+`,
+  );
+  writeFileSync(
+    `${workerHome}/.config/cydo/task-types.yaml`,
+    `task_types:
+  blank:
+    model_class: "{{ 'small' if agent == '${agentType}' else 'large' }}"
+`,
+  );
+  writeConfig(configPath, workspaceRoot, agentType);
 
+  try {
+    await withBackendProcess(
+      backendOptions(workDir, workerHome),
+      async (backend) => {
+        const outsidePath = `${workDir}/outside`;
+        initGitRepo(outsidePath);
+        mkdirSync(`${outsidePath}/.cydo`, { recursive: true });
+        const ws = new WebSocket(`${BACKEND_URL.replace(/^http/, "ws")}/ws`);
+        ws.binaryType = "arraybuffer";
+        const keys = [
+          { workspace: "parent", project_path: repoPath, initial: "small" },
+          { workspace: "nested", project_path: repoPath, initial: "large" },
+          { workspace: "", project_path: repoPath, initial: "small" },
+          { workspace: "", project_path: outsidePath, initial: "large" },
+        ];
+        const snapshots: ProjectTaskTypesListMessage[] = [];
+        const globalSnapshots: TaskTypesListMessage[] = [];
+        ws.addEventListener("message", (event) => {
+          const message = JSON.parse(decodeWebSocketData(event.data));
+          if (message.type === "project_task_types_list") snapshots.push(message);
+          if (message.type === "task_types_list") globalSnapshots.push(message);
+        });
+        const readClasses = (key: (typeof keys)[number]) =>
+          snapshots
+            .filter(({ workspace, project_path }) =>
+              workspace === key.workspace && project_path === key.project_path,
+            )
+            .map(({ entry_points }) =>
+              entry_points.find(({ name }) => name === "blank")?.model_class,
+            );
+        try {
+          writeFileSync(`${outsidePath}/.cydo/task-types.yaml`,
+            "task_types: {blank: {model_class: large}}\n");
+          await expect.poll(() => ws.readyState).toBe(WebSocket.OPEN);
+          for (const { workspace, project_path } of keys) {
+            ws.send(JSON.stringify({
+              type: "request_task_types", workspace, project_path: `${project_path}/`,
+            }));
+          }
+          for (const key of keys)
+            await expect.poll(() => readClasses(key)).toEqual([key.initial]);
+
+          for (const path of [repoPath, outsidePath])
+            writeFileSync(`${path}/.cydo/task-types.yaml`,
+              "task_types: {blank: {model_class: medium}}\n");
+          for (const key of keys)
+            await expect.poll(() => readClasses(key).at(-1)).toBe("medium");
+
+          const scopedGlobalClasses = () =>
+            globalSnapshots
+              .filter(({ workspace, project_path }) => workspace === "nested" && project_path === "")
+              .map(({ entry_points }) => entry_points.find(({ name }) => name === "blank")?.model_class);
+          ws.send(JSON.stringify({
+            type: "request_task_types", workspace: "nested", project_path: "",
+          }));
+          await expect.poll(scopedGlobalClasses).toEqual(["large"]);
+
+          const previousCounts = keys.map((key) => readClasses(key).length);
+          await rewriteConfigAndWaitForReload(configPath, workspaceRoot, agentType);
+          await expect.poll(() => scopedGlobalClasses().at(-1)).toBe("small");
+          expect(globalSnapshots.some(({ workspace, project_path }) =>
+            workspace === "" && project_path === "",
+          )).toBe(true);
+          for (const [index, key] of keys.entries()) {
+            await expect.poll(() => readClasses(key).length).toBeGreaterThan(previousCounts[index]!);
+            expect(readClasses(key).at(-1)).toBe("medium");
+          }
+        } finally {
+          ws.close();
+        }
+        await expectBackendAlive(backend);
+      },
+      { baseURL: BACKEND_URL },
+    );
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
     rmSync(workspaceRoot, { recursive: true, force: true });
-    initGitRepo(repoPath);
-    mkdirSync(`${repoPath}/.cydo`, { recursive: true });
-    writeConfig(configPath, workspaceRoot);
+  }
+});
 
-    try {
-      await withBackendProcess(
-        backendOptions(workDir, workerHome),
-        async (backend) => {
+test("opening symlinked project then canonical project path keeps one project watch", async ({ agentType }, testInfo) => {
+  const suffix = `symlink-watch-${testInfo.workerIndex}`;
+  const { workDir, workerHome } = createWorkDir(suffix);
+  const realWorkspaceRoot = `/tmp/cydo-symlink-watch-real-${testInfo.workerIndex}`;
+  const symlinkWorkspaceRoot = `/tmp/cydo-symlink-watch-link-${testInfo.workerIndex}`;
+  const realRepoPath = `${realWorkspaceRoot}/repo`;
+  const symlinkRepoPath = `${symlinkWorkspaceRoot}/repo`;
+  const configPath = `${workerHome}/.config/cydo/config.yaml`;
 
-          await requestProjectTaskTypes(`${repoPath}/`);
-          await expectBackendAlive(backend);
+  rmSync(realWorkspaceRoot, { recursive: true, force: true });
+  rmSync(symlinkWorkspaceRoot, { recursive: true, force: true });
+  initGitRepo(realRepoPath);
+  mkdirSync(`${realRepoPath}/.cydo`, { recursive: true });
+  symlinkSync(realWorkspaceRoot, symlinkWorkspaceRoot);
+  writeConfig(configPath, realWorkspaceRoot, agentType);
 
-          await rewriteConfigAndWaitForReload(configPath, workspaceRoot);
-          await requestProjectTaskTypes(repoPath);
-          await expectBackendAlive(backend);
-        },
-        { baseURL: BACKEND_URL },
-      );
-    } finally {
-      rmSync(workDir, { recursive: true, force: true });
-      rmSync(workspaceRoot, { recursive: true, force: true });
-    }
-  },
-);
+  try {
+    await withBackendProcess(
+      backendOptions(workDir, workerHome),
+      async (backend) => {
+        const { project_path: symlinkResponsePath } =
+          await requestProjectTaskTypes("parent", symlinkRepoPath);
+        expect(symlinkResponsePath).toBe(realRepoPath);
+        await expectBackendAlive(backend);
 
-test(
-  "opening symlinked project then canonical project path keeps one project watch",
-  async ({}, testInfo) => {
-    const suffix = `symlink-watch-${testInfo.workerIndex}`;
-    const { workDir, workerHome } = createWorkDir(suffix);
-    const realWorkspaceRoot = `/tmp/cydo-symlink-watch-real-${testInfo.workerIndex}`;
-    const symlinkWorkspaceRoot = `/tmp/cydo-symlink-watch-link-${testInfo.workerIndex}`;
-    const realRepoPath = `${realWorkspaceRoot}/repo`;
-    const symlinkRepoPath = `${symlinkWorkspaceRoot}/repo`;
-    const configPath = `${workerHome}/.config/cydo/config.yaml`;
-
-    rmSync(realWorkspaceRoot, { recursive: true, force: true });
+        const { project_path: realResponsePath } =
+          await requestProjectTaskTypes("parent", realRepoPath);
+        expect(realResponsePath).toBe(symlinkResponsePath);
+        await expectBackendAlive(backend);
+      },
+      { baseURL: BACKEND_URL },
+    );
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
     rmSync(symlinkWorkspaceRoot, { recursive: true, force: true });
-    initGitRepo(realRepoPath);
-    mkdirSync(`${realRepoPath}/.cydo`, { recursive: true });
-    symlinkSync(realWorkspaceRoot, symlinkWorkspaceRoot);
-    writeConfig(configPath, realWorkspaceRoot);
-
-    try {
-      await withBackendProcess(
-        backendOptions(workDir, workerHome),
-        async (backend) => {
-
-          const symlinkResponsePath = await requestProjectTaskTypes(symlinkRepoPath);
-          expect(symlinkResponsePath).toBe(realRepoPath);
-          await expectBackendAlive(backend);
-
-          const realResponsePath = await requestProjectTaskTypes(realRepoPath);
-          expect(realResponsePath).toBe(symlinkResponsePath);
-          await expectBackendAlive(backend);
-        },
-        { baseURL: BACKEND_URL },
-      );
-    } finally {
-      rmSync(workDir, { recursive: true, force: true });
-      rmSync(symlinkWorkspaceRoot, { recursive: true, force: true });
-      rmSync(realWorkspaceRoot, { recursive: true, force: true });
-    }
-  },
-);
+    rmSync(realWorkspaceRoot, { recursive: true, force: true });
+  }
+});
 
 test(
   "creating a task through a symlink emits the canonical project path",
-  async ({}, testInfo) => {
+  async ({ agentType }, testInfo) => {
     const suffix = `symlink-create-${testInfo.workerIndex}`;
     const { workDir, workerHome } = createWorkDir(suffix);
     const realWorkspaceRoot = `/tmp/cydo-symlink-create-real-${testInfo.workerIndex}`;
@@ -397,7 +504,7 @@ test(
     initGitRepo(realRepoPath);
     mkdirSync(`${realRepoPath}/.cydo`, { recursive: true });
     symlinkSync(realWorkspaceRoot, symlinkWorkspaceRoot);
-    writeConfig(configPath, realWorkspaceRoot);
+    writeConfig(configPath, realWorkspaceRoot, agentType);
 
     try {
       await withBackendProcess(
@@ -492,7 +599,7 @@ test(
 
 test(
   "invalid project task type request does not stop backend",
-  async ({}, testInfo) => {
+  async ({ agentType }, testInfo) => {
     const suffix = `invalid-project-watch-${testInfo.workerIndex}`;
     const { workDir, workerHome } = createWorkDir(suffix);
     const workspaceRoot = `/tmp/cydo-invalid-project-watch-${testInfo.workerIndex}`;
@@ -503,7 +610,7 @@ test(
     rmSync(workspaceRoot, { recursive: true, force: true });
     mkdirSync(workspaceRoot, { recursive: true });
     writeFileSync(regularFilePath, "file\n");
-    writeConfig(configPath, workspaceRoot);
+    writeConfig(configPath, workspaceRoot, agentType);
 
     try {
       await withBackendProcess(

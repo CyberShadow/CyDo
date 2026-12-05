@@ -7,6 +7,8 @@ import std.logger : warningf;
 import std.regex : matchFirst, regex;
 
 import ae.utils.json : toJson;
+import ae.utils.serialization.json : JsonOptions, encodeJson = toJson;
+import ae.utils.serialization.serialization : SerializerOptions;
 
 import cydo.domain.tasks.model : AgentInfoEntry, AgentsListMessage, EntryPointEntry,
 	NoticesListMessage, Notice, ProjectTaskTypesListMessage,
@@ -166,6 +168,9 @@ alias TaskSettingsDefaultsScope = TaskSettingsDefaults delegate(
 	TaskTypeDef type, string edgeTemplate, bool interactive, string workspace, string agentName,
 	string modelClass);
 
+private enum taskTypesSerializer = SerializerOptions(
+	SerializerOptions.NullHandling.asEmpty);
+
 string buildTaskTypesList(
 	TaskTypeDef[] types,
 	UserEntryPointDef[] entryPoints,
@@ -177,8 +182,10 @@ string buildTaskTypesList(
 )
 {
 	TypeInfoEntry[] typeInfo;
-	return toJson(TaskTypesListMessage(
+	return encodeJson!(JsonOptions.init, taskTypesSerializer)(TaskTypesListMessage(
 		"task_types_list",
+		workspace,
+		"",
 		buildEntryPointEntries(types, entryPoints, workspace, defaultAgent, agents, settingsDefaults, typeInfo),
 		typeInfo,
 		defaultTaskType,
@@ -196,8 +203,9 @@ string buildTaskTypesListForProject(
 )
 {
 	TypeInfoEntry[] typeInfo;
-	return toJson(ProjectTaskTypesListMessage(
+	return encodeJson!(JsonOptions.init, taskTypesSerializer)(ProjectTaskTypesListMessage(
 		"project_task_types_list",
+		workspace,
 		projectPath,
 		buildEntryPointEntries(types, entryPoints, workspace, defaultAgent, agents, settingsDefaults, typeInfo),
 		typeInfo,

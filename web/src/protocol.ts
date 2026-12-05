@@ -370,6 +370,8 @@ export interface AgentInfo {
 
 export interface TaskTypesListMessage {
   type: "task_types_list";
+  workspace: string;
+  project_path: string;
   entry_points: EntryPointInfo[];
   type_info: {
     name: string;
@@ -379,6 +381,7 @@ export interface TaskTypesListMessage {
 }
 export interface ProjectTaskTypesListMessage {
   type: "project_task_types_list";
+  workspace: string;
   project_path: string;
   entry_points: EntryPointInfo[];
   type_info: {

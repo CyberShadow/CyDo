@@ -128,11 +128,6 @@ class ConfigWatcher
 		baseline_[target] = owned_[target];
 	}
 
-	string[] watchedProjects()
-	{
-		return projects_.keys;
-	}
-
 private:
 	Scope[] scopes()
 	{

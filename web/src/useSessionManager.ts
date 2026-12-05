@@ -570,7 +570,7 @@ export function projectDraftTask(
   const projectPath = task.projectPath;
   if (!projectPath) throw new Error(`Draft projection requires project ${tid}`);
   const entryPoint = catalogs
-    .get(projectPath)
+    .get(createProjectKey(task.workspace ?? "", projectPath))
     ?.find((candidate) => candidate.name === form.entryPoint);
   let taskType: string;
   if (entryPoint) {
@@ -861,8 +861,6 @@ export function useTaskManager(
   const [scanState, setScanState] = useState<"idle" | "requested" | "scanning">(
     "idle",
   );
-  const [entryPoints, setEntryPoints] = useState<EntryPointInfo[]>([]);
-  const [typeInfo, setTypeInfo] = useState<TypeInfo[]>([]);
   const [projectTypeInfo, setProjectTypeInfo] = useState<
     Map<string, TypeInfo[]>
   >(new Map());
@@ -1322,9 +1320,10 @@ export function useTaskManager(
   }, [controlledImageStore, drainControlledEntry]);
 
   const entryPointFor = useCallback(
-    (projectPath: string, entryPointName: string) => {
-      const candidates =
-        draftStateRef.current.metadata.catalogs.get(projectPath);
+    (workspace: string, projectPath: string, entryPointName: string) => {
+      const candidates = draftStateRef.current.metadata.catalogs.get(
+        createProjectKey(workspace, projectPath),
+      );
       if (!candidates) {
         throw new Error(`Project entry points unavailable for ${projectPath}`);
       }
@@ -1845,7 +1844,11 @@ export function useTaskManager(
       >,
     ) => {
       assertResolvedDraftForm(desired);
-      const entryPoint = entryPointFor(projectPath, desired.entryPoint);
+      const entryPoint = entryPointFor(
+        workspace,
+        projectPath,
+        desired.entryPoint,
+      );
       const submitting = desired.kind === "submitting";
       const title = submitting
         ? undefined
@@ -2357,30 +2360,28 @@ export function useTaskManager(
           setScanState(msg.scanning ? "scanning" : "idle");
           break;
         }
-        case "task_types_list": {
-          invalidatePanelCatalog();
-          setEntryPoints(msg.entry_points);
-          setTypeInfo(msg.type_info);
-          const entryPoint = msg.default_task_type ?? "";
-          executeDraftEffects(
-            applyDraftEvent({ type: "global-draft-defaults", entryPoint })
-              .effects,
-          );
-          break;
-        }
+        case "task_types_list":
         case "project_task_types_list": {
-          const { project_path, entry_points, type_info } = msg;
-          invalidatePanelCatalog(project_path);
+          const { workspace, project_path, entry_points, type_info } = msg;
+          invalidatePanelCatalog(project_path || undefined);
+          if (!workspace && !project_path && msg.type === "task_types_list") {
+            executeDraftEffects(
+              applyDraftEvent({
+                type: "global-draft-defaults",
+                entryPoint: msg.default_task_type ?? "",
+              }).effects,
+            );
+          }
           executeDraftEffects(
             applyDraftEvent({
               type: "project-catalog",
-              projectPath: project_path,
+              project: { workspace, projectPath: project_path },
               catalog: entry_points,
             }).effects,
           );
           setProjectTypeInfo((prev) => {
             const next = new Map(prev);
-            next.set(project_path, type_info);
+            next.set(createProjectKey(workspace, project_path), type_info);
             return next;
           });
           break;
@@ -3249,8 +3250,6 @@ export function useTaskManager(
         requestedProjectTypesRef.current.clear();
         workspacesRef.current = [];
         setWorkspaces([]);
-        setEntryPoints([]);
-        setTypeInfo([]);
         setTaskPrompts({});
         setProjectTypeInfo(new Map());
         setTasksListEpoch(null);
@@ -3495,23 +3494,18 @@ export function useTaskManager(
   // Project task types are keyed by the canonical workspace metadata path,
   // which only exists after the workspace bootstrap has arrived.
   useEffect(() => {
-    if (!connected || !routeDraftProject?.projectPath) return;
-    if (projectEntryPoints.has(routeDraftProject.projectPath)) return;
+    if (!connected || routeDraftProject?.projectPath === undefined) return;
+    const { workspace, projectPath } = routeDraftProject;
+    const projectKey = createProjectKey(workspace, projectPath);
+    if (projectEntryPoints.has(projectKey)) return;
     const epoch = renderedConnectionEpoch;
     if (!isCurrentOpenEpoch(epoch)) return;
-    if (
-      requestedProjectTypesRef.current.get(routeDraftProject.projectPath) ===
-      epoch
-    )
-      return;
+    if (requestedProjectTypesRef.current.get(projectKey) === epoch) return;
     const connection = connRef.current;
     if (!connection) return;
-    connection.requestTaskTypes(routeDraftProject.projectPath);
+    connection.requestTaskTypes(workspace, projectPath);
     if (isCurrentOpenEpoch(epoch))
-      requestedProjectTypesRef.current.set(
-        routeDraftProject.projectPath,
-        epoch,
-      );
+      requestedProjectTypesRef.current.set(projectKey, epoch);
   }, [
     connected,
     routeDraftProject,
@@ -4103,23 +4097,28 @@ export function useTaskManager(
     [],
   );
 
-  const resolvedEntryPoints = useMemo(() => {
-    const projectPath = routeDraftProject?.projectPath;
-    if (projectPath) {
-      const projectEps = projectEntryPoints.get(projectPath);
-      if (projectEps) return [...projectEps];
-    }
-    return entryPoints;
-  }, [entryPoints, projectEntryPoints, routeDraftProject]);
-
-  const resolvedTypeInfo = useMemo(() => {
-    const projectPath = routeDraftProject?.projectPath;
-    if (projectPath) {
-      const projectTi = projectTypeInfo.get(projectPath);
-      if (projectTi) return projectTi;
-    }
-    return typeInfo;
-  }, [projectTypeInfo, routeDraftProject, typeInfo]);
+  const globalCatalogKey = createProjectKey("", "");
+  const routeCatalogKey = routeDraftProject
+    ? createProjectKey(
+        routeDraftProject.workspace,
+        routeDraftProject.projectPath,
+      )
+    : globalCatalogKey;
+  const resolvedEntryPoints = useMemo(
+    () => [
+      ...(projectEntryPoints.get(routeCatalogKey) ??
+        projectEntryPoints.get(globalCatalogKey) ??
+        []),
+    ],
+    [globalCatalogKey, projectEntryPoints, routeCatalogKey],
+  );
+  const resolvedTypeInfo = useMemo(
+    () =>
+      projectTypeInfo.get(routeCatalogKey) ??
+      projectTypeInfo.get(globalCatalogKey) ??
+      [],
+    [globalCatalogKey, projectTypeInfo, routeCatalogKey],
+  );
 
   const draftView = useMemo<DraftView | null>(() => {
     if (!routeDraftProject) return null;

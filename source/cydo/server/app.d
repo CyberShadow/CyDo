@@ -371,6 +371,7 @@ class App
 	}
 	private ulong nextDraftConnectionId;
 	private DraftConnection[WebSocketAdapter] draftConnections;
+	private bool[WebSocketAdapter][string][string] taskTypeSubscribers;
 	private ubyte[32][int] acceptanceClearedDrafts;
 	private bool[int] pendingHistoryOperations;
 	private bool[int] liveModelWrites;
@@ -1274,7 +1275,7 @@ class App
 			heicConverter.status,
 		).representation));
 		ws.send(Data(buildWorkspacesList(discoveryService.workspacesInfo).representation));
-		ws.send(Data(globalTaskTypesSnapshot("").representation));
+		serveTaskTypes(ws, "", "");
 		ws.send(Data(buildAgentsList(snapshotAgentEntries(), config.default_agent).representation));
 		auto taskListPackets = buildCurrentTasksListPackets();
 		foreach (packet; taskListPackets)
@@ -1293,6 +1294,19 @@ class App
 			infof("draft-connection event=close conn=%d build=%s type=%s reason=%s",
 				connection.id, connection.buildId, type, reason);
 			draftConnections.remove(ws);
+		}
+		foreach (projectPath; taskTypeSubscribers.keys)
+		{
+			auto workspaces = &taskTypeSubscribers[projectPath];
+			foreach (workspace; workspaces.keys)
+			{
+				auto subscribers = &(*workspaces)[workspace];
+				(*subscribers).remove(ws);
+				if (subscribers.length == 0)
+					(*workspaces).remove(workspace);
+			}
+			if (workspaces.length == 0)
+				taskTypeSubscribers.remove(projectPath);
 		}
 		clientHub.remove(ws);
 	}
@@ -1625,15 +1639,6 @@ class App
 			break;
 		}
 		return false;
-	}
-
-	private string workspaceNameForProjectPath(string projectPath)
-	{
-		foreach (ref wi; discoveryService.workspacesInfo)
-			foreach (ref project; wi.projects)
-				if (project.path == projectPath)
-					return wi.name;
-		return "";
 	}
 
 	private void discoveredWorkspacesForProjectPath(string projectPath, ref bool[string] names)
@@ -5623,7 +5628,7 @@ class App
 		infof("Project config changed for %s, reloading task types...", projectPath);
 		taskTypeCatalog.reloadProject(projectPath);
 		taskSessionRunner.invalidateUsageProfiles();
-		clientHub.broadcast(projectTaskTypesSnapshot(projectPath));
+		broadcastTaskTypesForPath(projectPath);
 	}
 
 	private void onUserTaskTypesChanged()
@@ -5651,30 +5656,38 @@ class App
 		return true;
 	}
 
-	private string globalTaskTypesSnapshot(string workspace)
-	{
-		auto types = taskTypeCatalog.getTaskTypes();
-		auto entryPoints = taskTypeCatalog.getEntryPoints();
-		return buildTaskTypesList(types, entryPoints, config.default_task_type, workspace,
-			defaultAgentName(workspace), configuredAgentNames(),
-			resolveSnapshotSettings(taskTypeCatalog.promptSearchPath("")));
-	}
-
-	private string projectTaskTypesSnapshot(string projectPath)
+	private string taskTypesSnapshot(string workspace, string projectPath)
 	{
 		auto types = taskTypeCatalog.getTaskTypesForProject(projectPath);
 		auto entryPoints = taskTypeCatalog.getEntryPointsForProject(projectPath);
-		auto workspace = workspaceNameForProjectPath(projectPath);
-		return buildTaskTypesListForProject(projectPath, types, entryPoints, workspace,
-			defaultAgentName(workspace), configuredAgentNames(),
-			resolveSnapshotSettings(taskTypeCatalog.promptSearchPath(projectPath)));
+		auto settings = resolveSnapshotSettings(taskTypeCatalog.promptSearchPath(projectPath));
+		auto agent = defaultAgentName(workspace);
+		auto agents = configuredAgentNames();
+		return projectPath.length
+			? buildTaskTypesListForProject(projectPath, types, entryPoints, workspace, agent, agents, settings)
+			: buildTaskTypesList(types, entryPoints, config.default_task_type, workspace, agent, agents, settings);
+	}
+
+	private void serveTaskTypes(WebSocketAdapter ws, string workspace, string projectPath)
+	{
+		taskTypeSubscribers[projectPath][workspace][ws] = true;
+		clientHub.sendTo(ws, Data(taskTypesSnapshot(workspace, projectPath).representation));
+	}
+
+	private void broadcastTaskTypesForPath(string projectPath)
+	{
+		foreach (workspace, subscribers; taskTypeSubscribers.get(projectPath, null))
+		{
+			auto payload = Data(taskTypesSnapshot(workspace, projectPath).representation);
+			foreach (ws; subscribers.keys)
+				clientHub.sendTo(ws, payload);
+		}
 	}
 
 	private void broadcastTaskTypeLists()
 	{
-		clientHub.broadcast(globalTaskTypesSnapshot(""));
-		foreach (projectPath; configWatcher.watchedProjects())
-			clientHub.broadcast(projectTaskTypesSnapshot(projectPath));
+		foreach (projectPath; taskTypeSubscribers.keys)
+			broadcastTaskTypesForPath(projectPath);
 	}
 
 	private void handleRefreshWorkspacesMsg()
@@ -5865,11 +5878,9 @@ class App
 
 	private void handleRequestTaskTypesMsg(WebSocketAdapter ws, WsMessage json)
 	{
-		if (json.project_path.length == 0)
-			ws.send(Data(globalTaskTypesSnapshot(json.workspace).representation));
-		else
+		string projectPath;
+		if (json.project_path.length)
 		{
-			string projectPath;
 			try
 				projectPath = canonicalProjectPath(json.project_path);
 			catch (Exception)
@@ -5878,8 +5889,8 @@ class App
 					"Project path must be an existing directory")).representation));
 				return;
 			}
-			ws.send(Data(projectTaskTypesSnapshot(projectPath).representation));
 		}
+		serveTaskTypes(ws, json.workspace, projectPath);
 	}
 
 	private AgentInfoEntry[] snapshotAgentEntries()
