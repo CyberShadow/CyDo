@@ -1,7 +1,7 @@
 // Agent-agnostic protocol types.
 //
-// Agnostic event types are generated from D structs in source/cydo/agent/protocol.d.
-// Run `npm run generate` in web/ to regenerate web/src/generated/protocol.ts.
+// Agnostic event types are generated from D structs in source/cydo/protocol/package.d.
+// Run `npm run generate` in web/ to create the untracked ./generated/protocol module.
 
 // ---------------------------------------------------------------------------
 // Generated event types (re-exported from ./generated/protocol)

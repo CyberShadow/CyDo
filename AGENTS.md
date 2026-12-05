@@ -46,7 +46,7 @@ environment inputs set them through `ScopedEnv` or `sandbox.env`.
 
 Besides the e2e tests, the checks are `unittests`, `frontend-unit-tests`,
 `locator-parity`,
-`typecheck`, `lint`, `lint-css`, `format`, `protocol-types-fresh`,
+`typecheck`, `lint`, `lint-css`, `format`,
 `tool-descriptions`, `sandbox-init`, `assistant-selector-guard`, `image-jail`,
 `release-notes`, `release-smoke`, `release-build`, `gai-recorder` and `vm-memory-limits`. Run the VM check with
 `nix build -L .#checks.x86_64-linux.vm-memory-limits`.
@@ -177,7 +177,7 @@ All source in `web/src/`. Pure functional components with hooks.
 
 - `useSessionManager.ts` — Central custom hook: WebSocket connection, session state map, message dispatch
 - `sessionReducer.ts` — Pure reducers for processing Claude output into display state
-- Protocol DTOs are authored in `source/cydo/protocol/package.d`, generated into `web/src/generated/protocol.ts`, and assembled into the frontend event union in `protocol.ts`
+- Protocol DTOs in `source/cydo/protocol/package.d` generate the untracked module `web/src/generated/protocol.ts`. Nix builds the module, and `npm run dev`, `npm run build`, `npm run build:export` and `npm test` in `web/` regenerate it locally. In a fresh worktree, run `npm run generate` in `web/` after `npm ci` before using `tsc`, ESLint or an editor. The frontend event union is assembled in `web/src/protocol.ts`.
 - The protocol fingerprint is derived automatically from the generated types and `protocolRevision`. Bump the revision for changes to field or value semantics, message ordering or the handshake, browser-to-server `WsMessage` requests, or fields parsed by hand in `web/src/connection.ts` or `web/src/frameDispatch.ts`, then run `npm run generate`.
 - `connection.ts` — WebSocket client class
 - `ansi.ts` — ANSI escape sequence parser for colored Bash output

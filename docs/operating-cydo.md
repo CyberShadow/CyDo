@@ -85,7 +85,7 @@ requests.
   the dispatch switch in [app.d](../source/cydo/server/app.d), and typed request
   DTOs in [protocol/package.d](../source/cydo/protocol/package.d).
 - Server events are documented in [protocol/package.d](../source/cydo/protocol/package.d)
-  and emitted as types in [generated/protocol.ts](../web/src/generated/protocol.ts).
+  and emitted as TypeScript types at build time by [protocol/typescript.d](../source/cydo/protocol/typescript.d).
   See [protocol.ts](../web/src/protocol.ts) for the frontend event union.
 
 Find the request's `type:` in `connection.ts`, then read its handler in

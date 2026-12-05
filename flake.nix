@@ -141,10 +141,10 @@
       ];
       backendSrc = lib.fileset.toSource { root = ./.; fileset = backendFiles; };
 
-      frontendSrc = lib.fileset.toSource {
+      frontendFiles = lib.fileset.toSource {
         root = ./web;
         fileset = lib.fileset.unions [
-          ./web/src
+          (lib.fileset.difference ./web/src (lib.fileset.maybeMissing ./web/src/generated))
           ./web/public
           ./web/scripts
           ./web/index.html
@@ -397,6 +397,16 @@ EOF
               platforms = platforms.linux;
             };
           };
+
+          protocolTypes = pkgs.runCommand "cydo-protocol-ts" { nativeBuildInputs = [ protocol-codegen ]; } ''
+            protocol-codegen "$out"
+          '';
+
+          frontendSrc = pkgs.runCommand "cydo-frontend-source" { } ''
+            cp -r ${frontendFiles}/. "$out"
+            chmod u+w "$out/src"
+            install -Dm644 ${protocolTypes} "$out/src/generated/protocol.ts"
+          '';
 
           protocol-codegen = pkgs.buildDubPackage (nativeDubCache pkgs "debug" // {
             pname = "cydo-protocol-codegen";
@@ -832,7 +842,7 @@ EOF
           };
         in
         {
-          inherit frontend exportCdnFixtures backend backendDebug protocol-codegen codex-cli copilot-cli copilot-extracted cydo cydoDebug cydoTest service fake-bwrap screenshots;
+          inherit frontend frontendSrc exportCdnFixtures backend backendDebug protocol-codegen codex-cli copilot-cli copilot-extracted cydo cydoDebug cydoTest service fake-bwrap screenshots;
           default = cydo;
         } // lib.optionalAttrs (system == "x86_64-linux") {
           inherit backendStaticMusl releaseTarball;
@@ -841,6 +851,7 @@ EOF
       checks = forAllSystems (system:
         let
           pkgs = pkgsFor system;
+          frontendSrc = self.packages.${system}.frontendSrc;
           cydoDebug = self.packages.${system}.cydoDebug;
           cydoTest = self.packages.${system}.cydoTest;
           backendDebug = self.packages.${system}.backendDebug;
@@ -1837,28 +1848,6 @@ EOF
             buildPhase = ''
               runHook preBuild
               npm run lint:css
-              runHook postBuild
-            '';
-
-            installPhase = ''
-              touch $out
-            '';
-          };
-          protocol-types-fresh = pkgs.stdenv.mkDerivation {
-            pname = "cydo-protocol-types-fresh";
-            inherit version;
-            src = frontendSrc;
-
-            nativeBuildInputs = [ self.packages.${system}.protocol-codegen ];
-
-            buildPhase = ''
-              runHook preBuild
-              protocol-codegen generated-fresh.ts
-              if ! diff -u src/generated/protocol.ts generated-fresh.ts; then
-                echo ""
-                echo "Protocol types are stale — run \`npm run generate\` in web/ and commit the result."
-                exit 1
-              fi
               runHook postBuild
             '';
 

@@ -230,7 +230,6 @@ git clone https://github.com/CyberShadow/CyDo.git
 cd CyDo
 dub build
 npm --prefix web ci
-npm --prefix web run generate
 npm --prefix web run build
 build/cydo init
 build/cydo
@@ -314,8 +313,9 @@ Run `nix develop` to get the build dependencies and
 Use the build steps above for first-run setup. `dub run` starts the backend at
 http://localhost:3940. Set the sign-in password with `build/cydo passwd`.
 For frontend hot reload, use `npm --prefix web run dev`.
-Regenerate protocol types after changing the shared D definitions in
-`source/cydo/protocol/`. Run the full test suite with `nix flake check`.
+Frontend dev, build, export build and test commands generate the protocol types
+from the shared D definitions. Run `npm --prefix web run generate` before using
+an editor or `tsc` in a fresh worktree. Run the full test suite with `nix flake check`.
 
 ## Configuration
 
