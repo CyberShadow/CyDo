@@ -2851,16 +2851,6 @@ button.task-bar-title {
   background: var(--accent-dim);
 }
 
-.modal-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.5);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 100;
-}
-
 /* Modal dialogs */
 dialog.modal {
   margin: auto;
@@ -4491,23 +4481,12 @@ div.task-panel-title .task-panel-title-control {
   outline-offset: -1px;
 }
 
-.auth-sessions-overlay {
-  top: 0;
-  right: 0;
-  bottom: 0;
-  left: 0;
-  z-index: 502;
-}
-
 .auth-sessions {
   width: 34rem;
-  max-width: calc(100% - 24px);
-  max-height: calc(100% - 24px);
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
   overflow-y: auto;
   padding: 16px;
-  border: 1px solid var(--border);
-  background: var(--bg);
-  color: var(--text);
 }
 
 .auth-sessions > header {
