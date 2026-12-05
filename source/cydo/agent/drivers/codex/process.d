@@ -17,7 +17,7 @@ import ae.net.asockets : DisconnectType, socketManager;
 version (unittest) import ae.net.asockets : IConnection, onNextTick;
 
 import cydo.foundation.version_info : cydoVersion;
-import cydo.agent.session : EndingCause;
+import cydo.agent.session : EndingCause, StartupEndingHold;
 import cydo.agent.drivers.codex.app_server;
 import cydo.agent.drivers.codex.rpc;
 import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, ProcessEnding, ReadinessQueue,
@@ -123,10 +123,10 @@ class AppServerProcess
 			final switch (cause)
 			{
 			case ProcessEnding.transportLost:
-				beginRetiring(Retirement.transport, EndingCause.lost, "lost contact with the Codex app-server: " ~ reason);
+				observeTransportEnding(EndingCause.lost, "lost contact with the Codex app-server: " ~ reason);
 				break;
 			case ProcessEnding.reaped:
-				beginRetiring(Retirement.transport, EndingCause.exited, "Codex app-server exited");
+				observeTransportEnding(EndingCause.exited, "Codex app-server exited");
 				break;
 			}
 		};
@@ -192,7 +192,7 @@ class AppServerProcess
 
 	package void confirmedExit(int status)
 	{
-		beginRetiring(Retirement.transport, EndingCause.exited, "Codex app-server exited");
+		observeTransportEnding(EndingCause.exited, "Codex app-server exited");
 		if (exitQueued_)
 			return;
 		exitQueued_ = true;
@@ -340,11 +340,14 @@ class AppServerProcess
 			auto effective = process.kill();
 			assert(effective);
 		}
-		if (!killed && !beginRetiring(Retirement.kill, EndingCause.lost, "killing Codex app-server"))
+		const started = beginRetiring(Retirement.kill);
+		if (!killed)
 		{
 			retirement_ = Retirement.kill;
 			notifySharedKill();
 		}
+		if (startupEnding_.discard() || started)
+			announceEnding(EndingCause.lost, "killing Codex app-server");
 		if (queued)
 			confirmedExit(143);
 		return true;
@@ -365,7 +368,7 @@ class AppServerProcess
 				route.sharedKill();
 	}
 
-	private bool beginRetiring(Retirement cause, EndingCause routeCause, string reason)
+	private bool beginRetiring(Retirement cause)
 	{
 		if (dead)
 			return false;
@@ -376,25 +379,42 @@ class AppServerProcess
 			notifySharedKill();
 		if (onShutdown_)
 			onShutdown_();
+		return true;
+	}
+
+	private StartupEndingHold startupEnding_;
+
+	private bool observeTransportEnding(EndingCause cause, string reason)
+	{
+		const started = beginRetiring(Retirement.transport);
+		if (started && startupEnding_.hold(cause, reason))
+			announceEnding(cause, reason);
+		return started;
+	}
+
+	private void announceEnding(EndingCause routeCause, string reason)
+	{
 		foreach (session; allSessions())
 			if (session.beginEnding !is null)
 				session.beginEnding(routeCause, reason);
-		return true;
 	}
 
 	private void retire(Retirement cause, string detail = null)
 	{
-		string reason;
-		switch (cause)
+		bool started;
+		if (cause == Retirement.transport)
+			started = observeTransportEnding(EndingCause.lost, "lost contact with the Codex app-server: " ~ detail);
+		else
 		{
-			case Retirement.transport: reason = "lost contact with the Codex app-server"; break;
-			case Retirement.startupFailure: reason = "Codex app-server startup failed"; break;
-			default: reason = "shutting down"; break;
+			started = beginRetiring(cause);
+			if (startupEnding_.discard() || started)
+			{
+				if (cause == Retirement.startupFailure)
+					announceEnding(EndingCause.startupFailed, detail);
+				else
+					announceEnding(EndingCause.lost, "shutting down");
+			}
 		}
-		if (detail.length)
-			reason ~= ": " ~ detail;
-		auto routeCause = cause == Retirement.startupFailure ? EndingCause.startupFailed : EndingCause.lost;
-		auto started = beginRetiring(cause, routeCause, reason);
 		if (process !is null)
 			process.retire();
 		else if (started)
@@ -508,11 +528,15 @@ class AppServerProcess
 		if (state_ != State.initializing && state_ != State.authenticating)
 			return;
 		state_ = State.ready;
+		startupEnding_.settle();
 		readiness_.open();
 	}
 
 	private void fanout(int status)
 	{
+		auto held = startupEnding_.settle();
+		if (!held.isNull)
+			announceEnding(held.get.cause, held.get.reason);
 		auto failure = readinessError_ is null ? new Exception("Codex app-server exited") : readinessError_;
 		if (!readiness_.isOpen && (retirement_ == Retirement.transport || readinessError_ !is null))
 			warningf("Codex app-server startup failed (pid %s, state %s): %s: %s",
@@ -604,6 +628,7 @@ version (unittest) package AppServerProcess makeTestAppServerProcess(
 	else
 	{
 		server.state_ = AppServerProcess.State.ready;
+		server.startupEnding_.settle();
 		server.readiness_.open();
 	}
 	return server;
@@ -650,13 +675,14 @@ unittest
 	import cydo.foundation.testing : HangGuard;
 	import std.file : exists, write;
 	import std.path : buildPath;
+	import std.format : format;
 	import std.string : startsWith;
 
 	auto scratch = TestDir("rpc");
 	auto marker = buildPath(scratch.path, "marker");
 	auto release = buildPath(scratch.path, "release");
 	auto server = new AppServerProcess(SandboxInitLaunch(null, ["sh", "-c",
-		`trap 'exit 42' TERM; read -r request; exec 1>&-;` ~ rpcChildSurvivalProbe,
+		`trap 'exit 42' TERM; read -r request; exec 1>&-; while IFS= read -r line; do :; done;` ~ rpcChildSurvivalProbe,
 		"test", marker, release]));
 	auto fixture = new FixtureProcessCleanup;
 	auto guard = HangGuard("Codex startup eviction, child exit and gate release", &fixture.kill);
@@ -666,6 +692,17 @@ unittest
 	auto pid = 0;
 	bool aliveAtEviction;
 	bool reapedAtGateRelease;
+	CodexSessionRouteTarget route;
+	route.onReaped = { order ~= "reaped"; };
+	route.beginEnding = (EndingCause cause, string reason) {
+		assert(cause == EndingCause.lost);
+		order ~= "ending";
+	};
+	route.onServerExit = (int status) {
+		assert(status == 0);
+		order ~= "server exit";
+	};
+	server.registerSessionByTid(1, route);
 	server.onShutdown_ = {
 		if (guard.fired())
 			return;
@@ -692,7 +729,7 @@ unittest
 
 	guard.assertNotFired();
 	assert(aliveAtEviction && reapedAtGateRelease);
-	assert(order == ["evicted", "gate released", "readiness failed"]);
+	assert(order == ["evicted", "reaped", "ending", "gate released", "readiness failed", "server exit"], format("%s", order));
 	assert(errors.length == 1 && errors[0].startsWith("JSON-RPC connection closed: "));
 	assert(exists(marker));
 }

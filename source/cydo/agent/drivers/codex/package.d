@@ -6363,11 +6363,21 @@ unittest
 		if (cause == Cause.initializeEOF)
 			connection.takeRequest("initialize");
 		int[] exits;
+		string[] order;
 		CodexSessionRouteTarget route;
 		EndingCause[] endings;
-		route.beginEnding = (EndingCause ending, string reason) { endings ~= ending; };
-		route.onServerExit = (int status) { exits ~= status; };
+		route.beginEnding = (EndingCause ending, string reason) {
+			endings ~= ending;
+			order ~= "ending";
+		};
+		route.onServerExit = (int status) {
+			exits ~= status;
+			order ~= "server exit";
+		};
 		server.registerSessionByTid(1, route);
+		if (cause == Cause.initializeEOF)
+			server.onReady({ assert(false, "disconnected server reached readiness"); },
+				(Exception) { order ~= "readiness failed"; });
 		auto reservation = server.reserveOperationRouteTid();
 		int expected;
 		final switch (cause)
@@ -6383,7 +6393,8 @@ unittest
 			.then((JsonRpcResponse) { assert(false, "retired server answered a request"); },
 				(Exception e) { rejected ~= e.msg; }).ignoreResult();
 		assert(server.dead && connection.sentMessages.length == 0);
-		server.shutdown();
+		if (cause != Cause.initializeEOF)
+			server.shutdown();
 		server.confirmedExit(cause == Cause.readyEOF || cause == Cause.initializeEOF ? 7 : 0);
 		server.confirmedExit(99);
 		assert(exits.length == 0);
@@ -6391,6 +6402,8 @@ unittest
 
 		assert(rejected == ["Codex app-server is not running"] && exits == [expected]);
 		assert(endings == [EndingCause.lost]);
+		if (cause == Cause.initializeEOF)
+			assert(order == ["ending", "readiness failed", "server exit"], format("%s", order));
 		assertThrown!Exception(server.registerSessionByTid(2, route));
 		server.cancelOperationRouteReservation(reservation);
 	}
@@ -7800,4 +7813,116 @@ version (linux)
 unittest
 {
 	testSharedCodexMemoryExit(true);
+}
+
+@("Codex classifies an initialize refusal around process loss")
+unittest
+{
+	import core.time : Duration;
+	import ae.sys.timing : setTimeout;
+	import cydo.foundation.testing : HangGuard;
+	import std.file : write;
+	import std.path : buildPath;
+
+	foreach (mode; ["refusal", "reap", "stdin", "kill"])
+	{
+		auto scratch = TestDir("cx");
+		auto release = buildPath(scratch.path, "release");
+		auto script = q"SH
+			IFS= read -r initialize || exit 2
+			refuse() {
+				printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"initialize refused"}}'
+			}
+			if test "$2" = refusal; then
+				refuse
+				while ! test -f "$1"; do :; done
+				exit 23
+			fi
+			exec 0<&-
+			(
+				while ! test -f "$1"; do :; done
+				refuse
+			) &
+			if test "$2" = reap; then exit 23; fi
+			echo 'stdin closed' >&2
+			while ! test -f "$1"; do :; done
+			exit 23
+SH";
+		auto agent = new CodexAgent;
+		ProcessLaunch launch;
+		launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
+		launch.executablePath = "/unused/codex";
+		launch.wrapperPrefix = ["sh", "-c", script, "startup-error", release, mode];
+		auto owner = agent.getOrCreateServer("test", launch);
+		auto guard = HangGuard("Codex initialize error after " ~ mode, { write(release, ""); });
+		scope (exit) guard.cancel();
+
+		EndingCause[] endings;
+		string[] reasons, errors;
+		int[] exits;
+		bool ready, reaped, heldAtWriterLoss, rejected, killed;
+		size_t endingsAtExit;
+		void releaseAfterInputCloses()
+		{
+			if (guard.fired())
+				return;
+			if (!owner.inputClosed)
+			{
+				setTimeout(&releaseAfterInputCloses, Duration.zero);
+				return;
+			}
+			heldAtWriterLoss = endings.length == 0;
+			owner.sendRequest("test/after-writer-loss", "{}").then(
+				(JsonRpcResponse) {}, (Exception) { rejected = true; }).ignoreResult();
+			if (mode == "kill")
+				killed = owner.kill();
+			write(release, "");
+		}
+		CodexSessionRouteTarget route;
+		route.onReaped = {
+			reaped = true;
+			if (mode == "reap")
+				write(release, "");
+		};
+		route.emitStderr = (string line) {
+			assert(line == "stdin closed");
+			owner.sendRequest("test/writer-loss", "{}").ignoreResult();
+			setTimeout(&releaseAfterInputCloses, Duration.zero);
+		};
+		route.beginEnding = (EndingCause cause, string reason) {
+			endings ~= cause;
+			reasons ~= reason;
+			if (mode == "refusal")
+			{
+				assert(!reaped && exits.length == 0);
+				assert(cause == EndingCause.startupFailed && reason == "initialize refused");
+				write(release, "");
+			}
+		};
+		route.onServerExit = (int status) {
+			endingsAtExit = endings.length;
+			exits ~= status;
+			guard.cancel();
+		};
+		owner.registerSessionByTid(1, route);
+		owner.onReady({ ready = true; }, (Exception e) { errors ~= e.msg; });
+		socketManager.loop();
+
+		guard.assertNotFired();
+		assert(!ready && reaped && endingsAtExit == 1 && exits.length == 1, mode);
+		assert(errors == ["initialize refused"], mode);
+		if (mode == "stdin" || mode == "kill")
+			assert(heldAtWriterLoss && rejected, mode);
+		if (mode == "kill")
+		{
+			assert(killed && endings == [EndingCause.lost]);
+			assert(reasons == ["killing Codex app-server"]);
+		}
+		else
+		{
+			assert(endings == [EndingCause.startupFailed], mode);
+			assert(reasons == ["initialize refused"], mode);
+			assert(exits == [23], mode);
+		}
+	}
 }
