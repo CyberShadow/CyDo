@@ -29,6 +29,21 @@ const unsupportedScript = (
 ) => ({ ok: false, code: "unsupported_command", reason });
 const unsupportedHeredoc = unsupportedScript("unsupported heredoc command");
 
+it.each([
+  ["sqlite3 db <<'EOF'\nSELECT 1;\nEOF", unsupportedHeredoc],
+  ["psql <<EOF\nSELECT 1;\nEOF", unsupportedHeredoc],
+  ["jq '.x' f", unsupportedScript()],
+])("keeps the classifier result for %s", async (command, expected) => {
+  await expect(parseShellSemantic(command)).resolves.toEqual(expected);
+});
+
+it("keeps the cat write before a SQLite command", async () => {
+  const result = await parseShellSemantic(
+    "cat >f <<EOF\nbody\nEOF\nsqlite3 f.db 'x'",
+  );
+  expect(result).toMatchObject({ ok: true, value: { kind: "write" } });
+});
+
 const all = { type: "all" } as const;
 const nl = {
   kind: "nl",

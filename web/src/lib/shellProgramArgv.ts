@@ -267,7 +267,7 @@ function resolveArgv(
         if (attached !== undefined) return reject("attached program value");
         if (role.kind === "program") {
           if (role.repeat === "reject" && seenPrograms.has(role))
-            return reject("repeated program option");
+            return reject(role.reason ?? "repeated program option");
           seenPrograms.add(role);
           displaced = true;
         }
@@ -307,7 +307,7 @@ function resolveArgv(
     ? spec.operands
     : (spec.operandsWithoutSelector ?? spec.operands);
   let noProgram = !displaced;
-  if (!displaced) {
+  if (!displaced || spec.programsAlongsideOptions) {
     switch (layout.kind) {
       case "script": {
         const first = operands[0];
@@ -338,7 +338,7 @@ function resolveArgv(
         if (layout.kind === "programs") {
           const selected = ordinary.slice(layout.from);
           programs.push(...selected);
-          noProgram = selected.length === 0;
+          noProgram &&= selected.length === 0;
         }
         break;
       }

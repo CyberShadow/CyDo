@@ -398,6 +398,27 @@ it.each([
       output: toolOutput,
     },
   ],
+  [
+    "sqlite3 db <<'EOF'",
+    { kind: "program", language: "sql", channel: "stdin", output: toolOutput },
+  ],
+  ["sqlite3 db 'x' <<EOF", unknown],
+  [
+    "psql -f - <<EOF",
+    { kind: "program", language: "sql", channel: "stdin", output: toolOutput },
+  ],
+  ["psql -c x <<EOF", unknown],
+  [
+    "python3 -I - <<EOF",
+    {
+      kind: "program",
+      language: "python",
+      channel: "stdin",
+      output: toolOutput,
+    },
+  ],
+  ["jq -n <<EOF", unknown],
+  ["Rscript <<EOF", unknown],
 ])("routes the published heredoc for %s", async (header, sink) => {
   const document = await loadDocument(header + "\nprint(7)\nEOF");
   const flow = analyzeShellDocument(document, toolOutput);

@@ -40,6 +40,7 @@ describe("hasProgramStdinBlock", () => {
       "/run/current-system/sw/bin/zsh -lc \"python - <<'PY'\nprint('x')\nPY\"",
       true,
     ],
+    ["sqlite3 db <<'EOF'\nSELECT 1;\nEOF", true],
     ["bash <<SH\necho hi\nSH", true],
     ["cat > f.py <<EOF\nprint(1)\nEOF", false],
     ["python3 -c 'print(1)'", false],
@@ -688,6 +689,23 @@ describe("sourceTree projection parser", () => {
     expect(embed.content.text).toBe(text);
     expect(embed.span).toEqual({ start, end: start + text.length });
   });
+
+  it.each([["sqlite3 db 'SELECT 1'", "sql", "SELECT 1"]])(
+    "highlights only the program word in %s",
+    async (command, language, text) => {
+      const tree = await buildLoadedShellSourceTree(command);
+      const embeds = tree.segments.filter(
+        (segment) => segment.kind === "embed",
+      );
+      expect(embeds).toHaveLength(1);
+      const [embed] = embeds;
+      assert(embed);
+      const start = command.indexOf(text);
+      expect(embed.content.language).toBe(language);
+      expect(embed.content.text).toBe(text);
+      expect(embed.span).toEqual({ start, end: start + text.length });
+    },
+  );
 
   it("recognizes python -c double-quoted payload as python embed", async () => {
     const tree = await buildLoadedShellSourceTree('python -c "import json"');

@@ -2569,7 +2569,16 @@ describe("ToolCall Copilot view output", () => {
 });
 
 describe("ToolCall asynchronous shell source tree", () => {
-  warmHighlighting("bash", "python", "markdown", "d", "diff", "xml", "text");
+  warmHighlighting(
+    "bash",
+    "python",
+    "markdown",
+    "d",
+    "diff",
+    "xml",
+    "text",
+    "sql",
+  );
   const roots = ownedRoots();
 
   function joinStructuredHighlight(root: HTMLElement) {
@@ -2776,6 +2785,22 @@ describe("ToolCall asynchronous shell source tree", () => {
       root.querySelector('[data-testid="source-projected-inline"]')
         ?.textContent,
     ).toBe(".a");
+  });
+
+  it("highlights stdin SQL in a semantic shell script", async () => {
+    const command = "sqlite3 db <<'EOF'\nSELECT 1;\nEOF";
+    const root = roots.create();
+    await analyzeEmbedded(toolProgram("bash"), command);
+    mountedShellInput(root, command);
+    await actPoll({
+      description: "SQL heredoc tokens",
+      ready: () =>
+        Array.from(
+          root.querySelectorAll(
+            '[data-testid="semantic-shell-script"] pre span[style*="color"]',
+          ),
+        ).some((span) => span.textContent === "SELECT"),
+    });
   });
   it("renders CRLF heredoc prefix, rich body, and suffix as separate blocks", async () => {
     const command = "python3 - <<EOF\r\nprint(1)\r\nEOF";

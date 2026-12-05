@@ -6,7 +6,7 @@ type Arity =
   | { kind: "rest" };
 
 type Role =
-  | { kind: "program"; repeat: "each" | "reject" }
+  | { kind: "program"; repeat: "each" | "reject"; reason?: string }
   | { kind: "side-program" }
   | { kind: "program-file"; stdinValues: readonly string[] }
   | { kind: "operand-programs" };
@@ -57,6 +57,7 @@ export type CommandSpec = Readonly<{
   operands: OperandLayout;
   operandsWithoutSelector?: OperandLayout;
   stdinWhenNoProgram: boolean;
+  programsAlongsideOptions?: true;
   stdinArgv?: readonly (readonly string[])[];
   subcommands?: Readonly<{ globalOptions: readonly OptionSpec[] | null }> &
     SubcommandGroup;
@@ -517,9 +518,255 @@ const gh: CommandSpec = {
   },
 };
 
+const sqliteSyntax = {
+  ...defaultSyntax,
+  long: "single-or-double",
+  permute: true,
+} as const;
+
+const sqlOperands = { kind: "programs", from: 1 } as const;
+
+function sqlOptions(options: readonly OptionSpec[]): OptionSpec[] {
+  return options.map((option) => ({
+    ...option,
+    names: option.names.flatMap((name) => [name, "-" + name]),
+  }));
+}
+
+const sqlCommand: OptionSpec = {
+  ...value("-cmd"),
+  role: { kind: "side-program" },
+  emptyProgram: "ignore",
+};
+
+const sqlite3: CommandSpec = {
+  language: "sql",
+  syntax: sqliteSyntax,
+  options: sqlOptions([
+    sqlCommand,
+    ...flags(
+      "-append",
+      "-ascii",
+      "-bail",
+      "-batch",
+      "-box",
+      "-column",
+      "-csv",
+      "-deserialize",
+      "-echo",
+      "-header",
+      "-noheader",
+      "-html",
+      "-ifexists",
+      "-interactive",
+      "-json",
+      "-line",
+      "-list",
+      "-markdown",
+      "-memtrace",
+      "-nofollow",
+      "-noinit",
+      "-no-rowid-in-view",
+      "-pcachetrace",
+      "-quote",
+      "-readonly",
+      "-safe",
+      "-stats",
+      "-table",
+      "-tabs",
+      "-unsafe-testing",
+      "-vfstrace",
+      "-zip",
+    ),
+    ...[
+      "-escape",
+      "-init",
+      "-maxsize",
+      "-mmap",
+      "-newline",
+      "-nonce",
+      "-nullvalue",
+      "-screenwidth",
+      "-separator",
+      "-vfs",
+      "-cmdline-edit",
+    ].map((name) => value(name)),
+    pair("-lookaside"),
+    pair("-pagecache"),
+  ]),
+  operands: sqlOperands,
+  stdinWhenNoProgram: true,
+};
+
+const psql: CommandSpec = {
+  language: "sql",
+  syntax: { ...getoptSyntax, longEquals: true, permute: true },
+  options: [
+    program("each", "-c", "--command"),
+    {
+      ...value("-f", "--file"),
+      role: { kind: "program-file", stdinValues: ["-"] },
+    },
+    value("-d", "--dbname"),
+    value("-h", "--host"),
+    value("-p", "--port"),
+    value("-U", "--username"),
+    value("-v", "--set", "--variable"),
+    value("-F", "--field-separator"),
+    value("-R", "--record-separator"),
+    value("-P", "--pset"),
+    value("-T", "--table-attr"),
+    value("-o", "--output"),
+    value("-L", "--log-file"),
+    ...flags(
+      "-X",
+      "--no-psqlrc",
+      "-1",
+      "--single-transaction",
+      "-a",
+      "--echo-all",
+      "-b",
+      "--echo-errors",
+      "-e",
+      "--echo-queries",
+      "-E",
+      "--echo-hidden",
+      "-n",
+      "--no-readline",
+      "-q",
+      "--quiet",
+      "-s",
+      "--single-step",
+      "-S",
+      "--single-line",
+      "-A",
+      "--no-align",
+      "--csv",
+      "-H",
+      "--html",
+      "-t",
+      "--tuples-only",
+      "-x",
+      "--expanded",
+      "-z",
+      "--field-separator-zero",
+      "-0",
+      "--record-separator-zero",
+      "-w",
+      "--no-password",
+      "-W",
+      "--password",
+    ),
+  ],
+  operands: { kind: "none", max: 2 },
+  stdinWhenNoProgram: true,
+};
+
+const mysql: CommandSpec = {
+  language: "sql",
+  syntax: {
+    ...operandSyntax,
+    attachedValues: true,
+    longEquals: true,
+    permute: true,
+  },
+  options: [
+    {
+      ...value("-e", "--execute"),
+      // MariaDB concatenates repeated execute values into a single program.
+      role: {
+        kind: "program",
+        repeat: "reject",
+        reason: "repeated program option concatenates SQL",
+      },
+    },
+    {
+      names: ["-p", "--password"],
+      arity: { kind: "attached", pattern: /^.*/s },
+    },
+    value("-u", "--user"),
+    value("-h", "--host"),
+    value("-P", "--port"),
+    value("-D", "--database"),
+    value("-S", "--socket"),
+    value("--protocol"),
+    ...flags(
+      "--no-defaults",
+      "-B",
+      "--batch",
+      "-N",
+      "--skip-column-names",
+      "-r",
+      "--raw",
+      "-s",
+      "--silent",
+      "-t",
+      "--table",
+      "-v",
+      "--verbose",
+      "-f",
+      "--force",
+    ),
+  ],
+  operands: { kind: "none", max: 1 },
+  stdinWhenNoProgram: true,
+};
+
+const duckdb: CommandSpec = {
+  language: "sql",
+  syntax: { ...sqliteSyntax, endOfOptions: [] },
+  options: sqlOptions([
+    sqlCommand,
+    program("each", "-c", "-s"),
+    { ...value("-f"), role: { kind: "program-file", stdinValues: [] } },
+    ...flags(
+      "-ascii",
+      "-bail",
+      "-batch",
+      "-box",
+      "-column",
+      "-csv",
+      "-dark-mode",
+      "-echo",
+      "-header",
+      "-html",
+      "-interactive",
+      "-json",
+      "-jsonlines",
+      "-light-mode",
+      "-line",
+      "-list",
+      "-markdown",
+      "-no-init",
+      "-noheader",
+      "-quote",
+      "-readonly",
+      "-safe",
+      "-table",
+      "-unredacted",
+      "-unsigned",
+    ),
+    ...[
+      "-init",
+      "-newline",
+      "-nullvalue",
+      "-separator",
+      "-storage-version",
+    ].map((name) => value(name)),
+  ]),
+  operands: sqlOperands,
+  programsAlongsideOptions: true,
+  stdinWhenNoProgram: true,
+};
+
 export const PROGRAM_COMMANDS: Readonly<Record<string, CommandSpec>> = {
   jq,
   gh,
+  sqlite3,
+  psql,
+  mysql,
+  mariadb: mysql,
+  duckdb,
   python,
   python3: python,
   node,
