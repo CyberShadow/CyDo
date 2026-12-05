@@ -465,7 +465,6 @@ function OrdinaryInputBox({
   heicConversion,
   getHeicConversion,
   sessionId,
-  tid,
   inputDraft,
   onInputDraftConsumed,
   serverDraft,
@@ -488,15 +487,29 @@ function OrdinaryInputBox({
   const textareaRef = inputRef ?? internalRef;
   const textRef = useRef(text);
   const draftActive = useRef(false);
-  const userEdited = useRef(false);
-  const serverDraftRef = useRef(serverDraft);
-  serverDraftRef.current = serverDraft;
 
-  const applyText = useCallback((next: string) => {
-    if (next !== textRef.current) userEdited.current = false;
-    textRef.current = next;
-    setText(next);
-  }, []);
+  const saveDraftDebounced = useMemo(
+    () =>
+      debounce((trigger: DraftSaveTrigger) => {
+        if (draftActive.current) onSaveDraft?.(textRef.current, trigger);
+      }, 500),
+    [onSaveDraft],
+  );
+  const saveRecovery = useCallback(() => {
+    if (onSaveDraft)
+      ordinaryDraftStore.saveRecovery(sessionId, (draft) =>
+        onSaveDraft(draft, "recovery"),
+      );
+  }, [onSaveDraft, ordinaryDraftStore, sessionId]);
+  const applyText = useCallback(
+    (next: string) => {
+      if (next !== textRef.current) saveDraftDebounced.cancel();
+      textRef.current = next;
+      setText(next);
+      saveRecovery();
+    },
+    [saveDraftDebounced, saveRecovery],
+  );
 
   const writeText = useCallback(
     (next: string) => {
@@ -524,38 +537,6 @@ function OrdinaryInputBox({
     sessionId,
   );
 
-  const saveDraft = useCallback(
-    (draft: string, trigger: DraftSaveTrigger, edited = userEdited.current) => {
-      if (onSaveDraft?.(draft, trigger) && !edited) {
-        // FNV-1a over UTF-16 code units keeps the warning synchronous.
-        let hash = 2166136261;
-        for (let i = 0; i < draft.length; i++) {
-          hash = Math.imul(hash ^ draft.charCodeAt(i), 16777619);
-        }
-        console.warn("draft-save-without-input", {
-          tid,
-          trigger,
-          draftLength: draft.length,
-          draftHash: (hash >>> 0).toString(16).padStart(8, "0"),
-          editorLength: textRef.current.length,
-          storeLength: ordinaryDraftStore.read(sessionId)?.length,
-          serverLength: serverDraftRef.current?.length,
-          active: draftActive.current,
-        });
-      }
-    },
-    [onSaveDraft, ordinaryDraftStore, sessionId, tid],
-  );
-
-  const saveDraftDebounced = useMemo(
-    () =>
-      debounce((trigger: DraftSaveTrigger) => {
-        if (draftActive.current) saveDraft(textRef.current, trigger);
-      }, 500),
-    [saveDraft],
-  );
-  const previousOnSaveDraft = useRef(onSaveDraft);
-
   useLayoutEffect(() => {
     const flushDraft = () => {
       saveDraftDebounced.flush("pagehide");
@@ -574,32 +555,17 @@ function OrdinaryInputBox({
     draftActive.current = true;
     window.addEventListener("pagehide", flushDraft);
 
-    const previous = previousOnSaveDraft.current;
-    previousOnSaveDraft.current = onSaveDraft;
-    if (textRef.current) {
-      if (!previous && onSaveDraft) saveDraft(textRef.current, "registration");
-      else saveDraftDebounced("mount");
-    }
-
     return () => {
       saveDraftDebounced.flush("unmount");
       invalidate();
       unregister();
     };
     // The snapshot seeds a new owner. Remote updates reach the registered listener.
-  }, [
-    applyText,
-    onSaveDraft,
-    ordinaryDraftStore,
-    saveDraft,
-    saveDraftDebounced,
-    sessionId,
-  ]);
+  }, [applyText, ordinaryDraftStore, saveDraftDebounced, sessionId]);
 
   const handleChange = (next: string) => {
-    if (!draftActive.current) return;
+    if (!draftActive.current || next === textRef.current) return;
     writeText(next);
-    userEdited.current = true;
     saveDraftDebounced("edit");
   };
 
@@ -669,11 +635,13 @@ function OrdinaryInputBox({
     if (!draftActive.current) return;
     const trimmed = text.trim();
     if (!trimmed && images.length === 0) return;
-    const edited = userEdited.current;
-    writeText("");
+    if (textRef.current) {
+      writeText("");
+      onSaveDraft?.("", "submit-clear");
+    } else {
+      saveDraftDebounced.flush("submit-clear");
+    }
     setImages([]);
-    saveDraftDebounced.cancel();
-    saveDraft("", "submit-clear", edited);
     sendMessage(trimmed, images.length > 0 ? images : undefined);
     textareaRef.current?.focus();
   };
@@ -767,7 +735,7 @@ function OrdinaryInputBox({
           handleChange((event.target as HTMLTextAreaElement).value);
         }}
         onBlur={() => {
-          saveDraft(textRef.current, "blur");
+          saveDraftDebounced.flush("blur");
         }}
         onKeyDown={handleKeyDown}
         onPaste={onPaste}

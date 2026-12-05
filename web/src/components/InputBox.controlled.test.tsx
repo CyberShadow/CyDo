@@ -464,9 +464,10 @@ describe("controlled InputBox", () => {
     }
   });
 
-  it("keeps ordinary image reads enabled", async () => {
+  it("sends an ordinary image-only message without saving draft text", async () => {
     const imageReader = mockImageReader();
     const sent: Array<{ text: string; images?: ImageAttachment[] }> = [];
+    const saveDraft = vi.fn(() => true);
     try {
       void act(() => {
         render(
@@ -481,6 +482,7 @@ describe("controlled InputBox", () => {
             disabled={false}
             sessionId="ordinary-image-session"
             ordinaryDraftStore={createOrdinaryDraftStore()}
+            onSaveDraft={saveDraft}
           />,
           container,
         );
@@ -498,6 +500,7 @@ describe("controlled InputBox", () => {
       expect(sent).toHaveLength(1);
       expect(sent[0]?.text).toBe("");
       expect(sent[0]?.images).toHaveLength(1);
+      expect(saveDraft).not.toHaveBeenCalled();
     } finally {
       imageReader.restore();
     }

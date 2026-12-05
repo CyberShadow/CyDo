@@ -12,6 +12,7 @@ export interface OrdinaryDraftStore {
   read(taskUuid: string): string | undefined;
   write(taskUuid: string, text: string): void;
   recover(taskUuid: string, text: string): void;
+  saveRecovery(taskUuid: string, save: (text: string) => boolean): void;
   applyRemote(taskUuid: string, update: OrdinaryDraftUpdate): boolean;
   register(
     taskUuid: string,
@@ -25,6 +26,7 @@ export interface OrdinaryDraftStore {
 type Entry = {
   text: string;
   recovered: boolean;
+  recoveryPending: boolean;
   listener: OrdinaryDraftListener | null;
   onRetire?: () => void;
 };
@@ -55,6 +57,7 @@ export function createOrdinaryDraftStore(): OrdinaryDraftStore {
       entries.set(taskUuid, {
         text: initialText,
         recovered: false,
+        recoveryPending: false,
         listener: null,
       });
       return initialText;
@@ -68,6 +71,7 @@ export function createOrdinaryDraftStore(): OrdinaryDraftStore {
       const entry = entryFor(taskUuid);
       entry.text = text;
       entry.recovered = false;
+      entry.recoveryPending = false;
       entry.listener?.(text);
     },
 
@@ -81,18 +85,29 @@ export function createOrdinaryDraftStore(): OrdinaryDraftStore {
       if (next === entry.text) return;
       entry.text = next;
       entry.recovered = true;
+      entry.recoveryPending = true;
       entry.listener?.(next);
+    },
+
+    saveRecovery(taskUuid, save) {
+      const entry = entryFor(taskUuid);
+      if (entry.recoveryPending && save(entry.text))
+        entry.recoveryPending = false;
     },
 
     applyRemote(taskUuid, { old_draft, new_draft }) {
       const entry = entries.get(taskUuid) ?? {
         text: old_draft,
         recovered: false,
+        recoveryPending: false,
         listener: null,
       };
       entries.set(taskUuid, entry);
       if (entry.text !== "" && entry.text !== old_draft) return false;
-      if (entry.text !== new_draft) entry.recovered = false;
+      if (entry.text !== new_draft) {
+        entry.recovered = false;
+        entry.recoveryPending = false;
+      }
       entry.text = new_draft;
       entry.listener?.(new_draft);
       return true;
