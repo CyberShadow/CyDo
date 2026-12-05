@@ -56,6 +56,7 @@ import cydo.workflow.tasks.subtask_delivery : SubtaskResultDelivery,
 	SubtaskResultDeliveryHost, renderBatchResults;
 
 import cydo.workflow.workspace.worktree : worktreeBranchName;
+import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.worktree_allocator : WorktreePreparationFailure, createWorktreeUnavailableReason;
 
 package(cydo):
@@ -6080,9 +6081,9 @@ version (unittest) private class CreateWorktreeTestFixture
 			getTask: &getTask,
 			persistWorktreeTid: (int tid, int owner) { persisted[tid] = owner; },
 			findRootTid: (int tid) => tid,
-			taskDir: (const TaskData* td) => taskDir,
+			taskDirFor: (int tid, string workspace, string projectPath) => taskDir,
 			worktreePath: (const TaskData* td) => worktree,
-		));
+		), new TreeTurns);
 		backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 			validateContinuationLaunch: (const TaskData*, const TaskTypeDef, const TaskOverrides) {},
 			validateStoredTemplateOverrides: (const TaskData*, const TaskOverrides, bool) {},
@@ -6217,10 +6218,10 @@ unittest
 	auto b = f.makeBackend();
 	auto allocator = new WorktreeAllocator(WorktreeAllocatorHost(
 		getTask: b.host_.getTask,
-		taskDir: &taskDir,
+		taskDirFor: (int tid, string workspace, string projectPath) => buildPath(root, tid.to!string),
 		worktreePath: &worktreePath,
 		persistWorktreeTid: (int, int) {},
-	));
+	), new TreeTurns);
 	b.host_.setupWorktreeForEdge = &allocator.setupForEdge;
 	int[] sent;
 	b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
@@ -6257,10 +6258,10 @@ unittest
 	auto ownerFailure = new Exception("worktree ownership write failed");
 	auto failingAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
 		getTask: b.host_.getTask,
-		taskDir: &taskDir,
+		taskDirFor: (int tid, string workspace, string projectPath) => buildPath(root, tid.to!string),
 		worktreePath: &worktreePath,
 		persistWorktreeTid: (int, int) { throw ownerFailure; },
-	));
+	), new TreeTurns);
 	b.host_.setupWorktreeForEdge = &failingAllocator.setupForEdge;
 	auto launch = b.handleCreateTask("1", new RecordingEnricher, 0, "write failure", "child", "prompt");
 	assert(collectException(launch.launch()) is ownerFailure);
@@ -6632,7 +6633,6 @@ unittest
 			markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
 			pendingBatchParent: &b.pendingBatchParent,
 		);
-		import cydo.workflow.workspace.tree_turns : TreeTurns;
 		auto manager = new ArchiveManager(host, new TreeTurns, (plan) {
 			archiveGoals ~= plan.transitionTid;
 			assert(plan.goal == ArchiveState.Archived);
@@ -8744,12 +8744,12 @@ unittest
 			f.taskTypes[0].continuations["continue"].worktree = WorktreeMode.fork;
 			auto allocator = new WorktreeAllocator(WorktreeAllocatorHost(
 				getTask: b.host_.getTask,
-				taskDir: (const TaskData* task) => buildPath(taskRoot, task.tid.to!string),
+				taskDirFor: (int tid, string workspace, string projectPath) => buildPath(taskRoot, tid.to!string),
 				persistWorktreeTid: (int tid, int ownerTid) {
 					assert(failure == Failure.ownership && tid == 3 && ownerTid == 3);
 					throw ownerError;
 				},
-			));
+			), new TreeTurns);
 			b.host_.setupWorktreeForEdge = &allocator.setupForEdge;
 		}
 

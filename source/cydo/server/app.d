@@ -587,9 +587,9 @@ class App
 				persistence.setWorktreeTid(tid, worktreeTid);
 			},
 			findRootTid: &findRootTid,
-			taskDir: &taskPathResolver.taskDir,
+			taskDirFor: &taskPathResolver.resolveTaskDirForTask,
 			worktreePath: &taskPathResolver.worktreePath,
-		));
+		), treeTurns);
 		discoveryService = new DiscoveryService(DiscoveryServiceHost(
 			runtimeBase: runtimeBase,
 			snapshotTasks: &snapshotDiscoveryTasks,
@@ -9754,9 +9754,9 @@ unittest
 		findRootTid: (int lookupTid) {
 			return fixture.app.findRootTid(lookupTid);
 		},
-		taskDir: (const TaskData* task) => fixture.app.taskPathResolver.taskDir(task),
+		taskDirFor: &fixture.app.taskPathResolver.resolveTaskDirForTask,
 		worktreePath: (const TaskData* task) => fixture.app.taskPathResolver.worktreePath(task),
-	));
+	), new TreeTurns);
 	fixture.app.taskLifecycle = TaskLifecycle(
 		getTask: (int lookupTid) {
 			auto task = lookupTid in fixture.app.tasks;
@@ -19180,9 +19180,9 @@ unittest
 		write(roleFile, role);
 		app.worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
 			getTask: (int tid) => tid in app.tasks,
-			taskDir: &app.taskPathResolver.taskDir,
+			taskDirFor: &app.taskPathResolver.resolveTaskDirForTask,
 			persistWorktreeTid: &app.persistence.setWorktreeTid,
-		));
+		), new TreeTurns);
 		auto tid = fixture.tid;
 		int launches;
 		auto runner = new GatedSubmissionRunner(fixture.session, fixture.app, sender != Sender.compaction);
