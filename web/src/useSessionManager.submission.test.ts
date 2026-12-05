@@ -4,21 +4,28 @@ import { taskStateFromEntry } from "./taskFrames";
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import { OverlayProvider } from "./overlay";
 import type { Connection } from "./connection";
+import { InputBox } from "./components/InputBox";
+import {
+  createDraftImageUploads,
+  type DraftImageUploader,
+  type DraftImageUploads,
+} from "./draftImageUploads";
+import type { DraftImageUploadResponse } from "./protocol";
 import { DraftSessionView } from "./components/SessionView";
 import { TaskSettingsForm } from "./components/TaskSettingsForm";
 import renderToString from "preact-render-to-string";
 import { actPoll } from "./test-support/preactAct";
 import { waitFor } from "./test-support/waitFor";
 import { DRAFT_SAVE_DELAY_MS } from "./draftReconciler";
-import { h, render } from "preact";
+import { h, render, type ComponentChildren } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createControlledImageStore,
   type ControlledImageStore,
 } from "./controlledImageStore";
-import { isPendingSend, type OutboxEntry } from "./outbox";
-import type { AgnosticEvent, ControlMessage } from "./protocol";
+import { isPendingSend, outbox, type OutboxEntry } from "./outbox";
+import type { AgnosticEvent, ContentBlock, ControlMessage } from "./protocol";
 import { parseRoute } from "./routing";
 import { reduceMessage, replaceHistoryBoundary } from "./sessionReducer";
 import { replayStream, type ReplayOperation } from "./testing/replayStreams";
@@ -46,7 +53,9 @@ const testState = vi.hoisted(() => {
     hidden: true,
     animationFrames: new Map<number, (timestamp: number) => void>(),
     nextAnimationFrame: 0,
+    useRealOutbox: false,
     outboxEntries: [] as OutboxEntry[],
+    outboxListeners: new Set<() => void>(),
     outbox: {
       all: vi.fn(),
       add: vi.fn(),
@@ -54,7 +63,13 @@ const testState = vi.hoisted(() => {
       acceptSend: vi.fn(),
       acknowledgeDraft: vi.fn(),
       removeForTask: vi.fn(),
+      forgetAcceptedDraftImages: vi.fn(),
       byTid: vi.fn(),
+      hiddenDraftImageIds: vi.fn(),
+      subscribe: vi.fn((listener: () => void) => {
+        state.outboxListeners.add(listener);
+        return () => state.outboxListeners.delete(listener);
+      }),
     },
     route: {
       workspace: "source" as string | null,
@@ -90,6 +105,7 @@ const testState = vi.hoisted(() => {
       createTask: ReturnType<typeof vi.fn>;
       deleteTask: ReturnType<typeof vi.fn>;
       saveDraft: ReturnType<typeof vi.fn>;
+      removeDraftImages: ReturnType<typeof vi.fn>;
       sendMessage: ReturnType<typeof vi.fn>;
       requestTaskTypes: ReturnType<typeof vi.fn>;
       requestHistory: ReturnType<typeof vi.fn>;
@@ -165,20 +181,27 @@ const testState = vi.hoisted(() => {
       );
       state.outboxEntries.push(entry);
     }
+    for (const listener of state.outboxListeners) listener();
+    return true;
   });
   state.outbox.remove.mockImplementation((nonce: string) => {
     state.outboxEntries = state.outboxEntries.filter(
       (entry) => entry.nonce !== nonce,
     );
+    for (const listener of state.outboxListeners) listener();
   });
   state.outbox.acceptSend.mockImplementation((tid: number, nonce: string) => {
-    state.outboxEntries = state.outboxEntries.filter(
+    const previous = state.outboxEntries;
+    state.outboxEntries = previous.filter(
       (entry) =>
         entry.tid !== tid ||
         entry.nonce !== nonce ||
         entry.recoveredDraft !== undefined ||
         entry.cancelledWithAttachments,
     );
+    if (previous.length !== state.outboxEntries.length) {
+      for (const listener of state.outboxListeners) listener();
+    }
   });
   state.outbox.acknowledgeDraft.mockImplementation(
     (tid: number, nonce: string) => {
@@ -202,6 +225,16 @@ const testState = vi.hoisted(() => {
   state.outbox.byTid.mockImplementation((tid: number) =>
     state.outboxEntries.filter((entry) => entry.tid === tid),
   );
+  state.outbox.hiddenDraftImageIds.mockImplementation((tid: number) => {
+    const ids = new Set<string>();
+    for (const entry of state.outbox.byTid(tid) as OutboxEntry[]) {
+      if (!isPendingSend(entry) || !Array.isArray(entry.content)) continue;
+      for (const block of entry.content as ContentBlock[]) {
+        if (block.type === "draft_image") ids.add(block.id!);
+      }
+    }
+    return ids;
+  });
   return Object.assign(state, {
     renderedPath,
     navigateBrowser: (path: string) => {
@@ -246,6 +279,7 @@ vi.mock("./connection", () => {
     readonly setAgentName = vi.fn();
     readonly setTaskType = vi.fn<Connection["setTaskType"]>();
     readonly saveDraft = vi.fn();
+    readonly removeDraftImages = vi.fn();
     readonly sendMessage = vi.fn();
     readonly requestTaskTypes = vi.fn();
     readonly requestHistory = vi.fn(() => true);
@@ -258,10 +292,20 @@ vi.mock("./connection", () => {
   return { Connection: MockConnection };
 });
 
-vi.mock("./outbox", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./outbox")>()),
-  outbox: testState.outbox,
-}));
+vi.mock("./outbox", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./outbox")>();
+  return {
+    ...actual,
+    outbox: new Proxy(testState.outbox, {
+      get(mock, method): unknown {
+        return Reflect.get(
+          testState.useRealOutbox ? actual.outbox : mock,
+          method,
+        );
+      },
+    }),
+  };
+});
 
 import {
   getLiveTaskForTest,
@@ -273,6 +317,7 @@ let manager: TaskManager | null = null;
 let root: HTMLDivElement;
 let showDraftComposer: boolean;
 let imageStore: ControlledImageStore;
+let draftImageUploads: DraftImageUploads;
 
 function seedEditorImage(editorId: string) {
   const entry = {
@@ -296,9 +341,14 @@ function seedEditorImage(editorId: string) {
 
 let observedTasks: Set<TaskManager["tasks"]> | undefined;
 
+let renderOrdinaryComposer:
+  | ((manager: TaskManager) => ComponentChildren)
+  | undefined;
+
 function ManagerProbe() {
-  manager = useTaskManager(testState.addToast, imageStore);
+  manager = useTaskManager(testState.addToast, imageStore, draftImageUploads);
   observedTasks?.add(manager.tasks);
+  if (renderOrdinaryComposer) return renderOrdinaryComposer(manager);
   const { draftView } = manager;
   if (!showDraftComposer || !draftView) return null;
   return h(OverlayProvider, {
@@ -321,14 +371,14 @@ function ManagerProbe() {
   });
 }
 
-function serverStatus(): ControlMessage {
+function serverStatus(initialEvents = 500): ControlMessage {
   return {
     type: "server_status",
     protocol_fingerprint: PROTOCOL_FINGERPRINT,
     dev_mode: false,
     build_id: "",
     ui: {
-      history: { initial_events: 500 },
+      history: { initial_events: initialEvents },
       usage: { coloring: "pace", remaining: false },
       sidebar: { order: "oldest_first", sort: "creation" },
     },
@@ -783,14 +833,22 @@ describe("submission acknowledgement routing", () => {
     for (const method of Object.values(testState.outbox)) method.mockClear();
     manager = null;
     showDraftComposer = false;
+    renderOrdinaryComposer = undefined;
     root = document.createElement("div");
     imageStore = createControlledImageStore();
+    draftImageUploads = createDraftImageUploads(vi.fn<DraftImageUploader>());
   });
 
   afterEach(async () => {
     await act(() => {
       render(null, root);
     });
+    if (testState.useRealOutbox) {
+      outbox.removeForTask(901);
+      localStorage.removeItem("cydo.outbox.v1");
+      localStorage.removeItem("cydo.outbox.accepted-draft-images.v1");
+      testState.useRealOutbox = false;
+    }
     vi.useRealTimers();
     testState.hidden = true;
     testState.animationFrames.clear();
@@ -4904,61 +4962,581 @@ describe("submission acknowledgement routing", () => {
     }
   });
 
-  it("names the rejected ordinary attachment from the outbox and restores the text", async () => {
-    await renderManager();
-    const connection = testState.connection!;
-    const prompt = "retry this photo";
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "task_updated",
-        task: activeSnapshot(901),
+  describe("ordinary draft image uploads", () => {
+    const tid = 901;
+    const task = activeSnapshot(tid);
+    const image = { id: "photo", name: "photo.png", media_type: "image/png" };
+    const pending = {
+      id: image.id,
+      name: image.name,
+      mediaType: image.media_type,
+      dataURL: "data:image/png;base64,aQ==",
+      file: new Blob(["i"], { type: image.media_type }),
+    };
+    const empty = { images: [], seq: 0 };
+    const stored = { images: [image], seq: 1 };
+
+    function publishedView() {
+      return draftImageUploads.view(
+        tid,
+        manager!.getByTid(tid)!.serverDraftImages,
+        new Set(),
+      );
+    }
+
+    async function startUpload() {
+      let finishUpload!: (result: DraftImageUploadResponse) => void;
+      const response = new Promise<DraftImageUploadResponse>((resolve) => {
+        finishUpload = resolve;
       });
-      const task = manager!.getByTid(901)!;
-      manager!.send(task.uuid, prompt, [
-        {
-          id: "png",
-          name: "first.png",
-          dataURL: "data:image/png;base64,cA==",
-          base64: "cA==",
-          mediaType: "image/png",
-        },
-        {
-          id: "heic",
-          name: "IMG.HEIC",
-          dataURL: "data:image/heic;base64,aQ==",
-          base64: "aQ==",
-          mediaType: "image/heic",
-        },
+      const upload = vi.fn<DraftImageUploader>(() => response);
+      draftImageUploads = createDraftImageUploads(upload);
+      await bootstrapProject();
+      const connection = testState.connection!;
+      await act(() => {
+        connection.onControlMessage?.(tasksList([task]));
+        draftImageUploads.start(tid, [pending]);
+      });
+      const [, , signal] = upload.mock.calls[0]!;
+      expect(signal.aborted).toBe(false);
+      expect(publishedView().pending).toEqual([pending]);
+      return { connection, finishUpload, signal };
+    }
+
+    it("keeps an in-flight upload pending through reconnect", async () => {
+      const { connection, signal } = await startUpload();
+      await act(() => connection.onStatusChange?.("disconnected"));
+      expect(manager!.getByTid(tid)).toBeUndefined();
+      expect(signal.aborted).toBe(false);
+
+      await act(() => {
+        connection.onStatusChange?.("connected");
+        connection.onControlMessage?.(workspaceCatalog());
+        connection.onControlMessage?.(tasksList([task]));
+      });
+      expect(signal.aborted).toBe(false);
+      expect(publishedView().pending).toEqual([pending]);
+    });
+
+    it.each(["task_deleted", "missing from reconnect snapshot"] as const)(
+      "aborts and forgets an upload when its task is %s",
+      async (retirement) => {
+        const { connection, signal } = await startUpload();
+        if (retirement === "task_deleted") {
+          await act(() =>
+            connection.onControlMessage?.({ type: "task_deleted", tid }),
+          );
+        } else {
+          await act(() => connection.onStatusChange?.("disconnected"));
+          expect(signal.aborted).toBe(false);
+          await act(() => {
+            connection.onStatusChange?.("connected");
+            connection.onControlMessage?.(workspaceCatalog());
+            connection.onControlMessage?.(tasksList([], false));
+          });
+          expect(signal.aborted).toBe(false);
+          await act(() => connection.onControlMessage?.(tasksList([])));
+        }
+        expect(manager!.getByTid(tid)).toBeUndefined();
+        expect(signal.aborted).toBe(true);
+        expect(draftImageUploads.view(tid, empty, new Set()).pending).toEqual(
+          [],
+        );
+      },
+    );
+
+    it("requests removal of a cancelled upload once per connection without a mounted composer", async () => {
+      const { connection } = await startUpload();
+      const update = {
+        type: "draft_images_updated",
+        tid,
+        draft_images: stored,
+      } satisfies ControlMessage;
+      await act(() => {
+        draftImageUploads.cancel(tid, image.id);
+      });
+      expect(connection.removeDraftImages).not.toHaveBeenCalled();
+
+      await act(() => connection.onControlMessage?.(update));
+      expect(publishedView().persisted).toEqual([]);
+      await act(() => connection.onControlMessage?.(update));
+      expect(connection.removeDraftImages.mock.calls).toEqual([
+        [tid, [image.id]],
+      ]);
+
+      await act(() => connection.onStatusChange?.("disconnected"));
+      await act(() => {
+        connection.onStatusChange?.("connected");
+        connection.onControlMessage?.(workspaceCatalog());
+        connection.onControlMessage?.(
+          tasksList([{ ...task, draft_images: stored }]),
+        );
+      });
+      expect(connection.removeDraftImages.mock.calls).toEqual([
+        [tid, [image.id]],
+        [tid, [image.id]],
+      ]);
+      expect(publishedView().persisted).toEqual([]);
+    });
+
+    it("removes a cancelled upload once when its POST settles during reconnect", async () => {
+      const { connection, finishUpload } = await startUpload();
+      await act(() => {
+        draftImageUploads.cancel(tid, image.id);
+      });
+      expect(connection.removeDraftImages).not.toHaveBeenCalled();
+
+      await act(async () => {
+        connection.onStatusChange?.("disconnected");
+        connection.onStatusChange?.("connected");
+        connection.onControlMessage?.(workspaceCatalog());
+        connection.onControlMessage?.(
+          tasksList([{ ...task, draft_images: stored }]),
+        );
+        expect(connection.removeDraftImages).not.toHaveBeenCalled();
+
+        // Resolve the POST before act flushes the replacement subscription.
+        finishUpload({ image, seq: stored.seq });
+        await Promise.resolve();
+        expect(connection.removeDraftImages.mock.calls).toEqual([
+          [tid, [image.id]],
+        ]);
+      });
+
+      expect(connection.removeDraftImages.mock.calls).toEqual([
+        [tid, [image.id]],
+      ]);
+      expect(publishedView().persisted).toEqual([]);
+    });
+
+    it("keeps the preview pending until the live image list is published", async () => {
+      testState.route.tid = String(tid);
+      const { connection, finishUpload } = await startUpload();
+      const historyEvent = (seq: number) =>
+        connection.onTaskMessage?.(
+          tid,
+          {
+            type: "item/started",
+            item_id: `history-${seq}`,
+            item_type: "user_message",
+            content: [{ type: "text", text: `earlier message ${seq}` }],
+          },
+          seq,
+        );
+      await act(() => connection.onControlMessage?.(serverStatus(1)));
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_history_start",
+          tid,
+          total: 1,
+          window_start: 1,
+          history_length: 2,
+          user_before_window: true,
+        });
+        historyEvent(2);
+        connection.onControlMessage?.({ type: "task_history_end", tid });
+      });
+      await act(() => {
+        manager!.loadMoreHistory(tid);
+        connection.onControlMessage?.({
+          type: "task_history_start",
+          tid,
+          total: 2,
+          window_start: 0,
+          history_length: 2,
+          user_before_window: false,
+        });
+      });
+      testState.hidden = false;
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "draft_images_updated",
+          tid,
+          draft_images: stored,
+        });
+      });
+      expect(getLiveTaskForTest!(tid)?.serverDraftImages).toEqual(stored);
+      expect(manager!.getByTid(tid)?.serverDraftImages).toEqual(empty);
+
+      // HTTP completion triggers reconciliation while the list is staged during history replay.
+      await act(() => {
+        finishUpload({ image, seq: stored.seq });
+      });
+      expect(publishedView()).toEqual({ persisted: [], pending: [pending] });
+
+      historyEvent(1);
+      historyEvent(2);
+      connection.onControlMessage?.({ type: "task_history_end", tid });
+      await flushAnimationFrames();
+      expect(publishedView()).toEqual({ persisted: [image], pending: [] });
+    });
+  });
+
+  describe("ordinary sends with shared outbox storage", () => {
+    const tid = 901;
+    const image = { id: "png", name: "photo.png", media_type: "image/png" };
+    const storageKey = "cydo.outbox.v1";
+    const ledgerKey = "cydo.outbox.accepted-draft-images.v1";
+    const task = { ...activeSnapshot(tid), isProcessing: false };
+    const taskWithImage = {
+      ...task,
+      draft_images: { images: [image], seq: 1 },
+    };
+    const button = () => root.querySelector<HTMLButtonElement>(".btn-send")!;
+    const textarea = () => root.querySelector("textarea")!;
+    const previews = () => root.querySelectorAll(".image-preview img");
+
+    async function openComposer(snapshot = taskWithImage) {
+      testState.useRealOutbox = true;
+      await bootstrapProject();
+      const connection = testState.connection!;
+      await act(() => connection.onControlMessage?.(tasksList([snapshot])));
+      renderOrdinaryComposer = (published) => {
+        const current = published.getByTid(tid);
+        if (!current) return null;
+        return h(InputBox, {
+          tid,
+          sessionId: current.uuid,
+          serverDraftImages: current.serverDraftImages,
+          draftImageUploads,
+          ordinaryDraftStore: published.ordinaryDraftStore,
+          heicConversion: published.heicConversion,
+          getHeicConversion: published.getHeicConversion,
+          disabled: false,
+          isProcessing: current.isProcessing,
+          onInterrupt: () => {},
+          onSend: (text, attachments) => {
+            published.send(current.uuid, text, attachments);
+          },
+          onSaveDraft: (text, trigger) =>
+            published.saveDraft(tid, text, trigger),
+        });
+      };
+      await renderManager();
+      return connection;
+    }
+
+    async function typePrompt(prompt: string) {
+      await act(() => {
+        textarea().value = prompt;
+        textarea().dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+
+    function failWritesTo(...keys: string[]) {
+      const setItem = localStorage.setItem.bind(localStorage);
+      return vi
+        .spyOn(Storage.prototype, "setItem")
+        .mockImplementation((key, value) => {
+          if (keys.includes(key))
+            throw new DOMException("outbox quota", "QuotaExceededError");
+          setItem(key, value);
+        });
+    }
+
+    it("does not replay a peer-cancelled send and restores the image preview", async () => {
+      const connection = await openComposer();
+      expect(previews()).toHaveLength(1);
+      await act(() => {
+        button().click();
+      });
+      const [submitted] = outbox.byTid(tid);
+      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        [{ type: "draft_image", id: image.id }],
+        submitted!.nonce,
+      );
+      expect(previews()).toHaveLength(0);
+
+      await act(() => connection.onStatusChange?.("disconnected"));
+      await act(() => {
+        const oldValue = localStorage.getItem(storageKey);
+        const newValue = JSON.stringify([
+          { ...submitted, cancelledWithAttachments: true },
+        ]);
+        localStorage.setItem(storageKey, newValue);
+        window.dispatchEvent(
+          new StorageEvent("storage", {
+            key: storageKey,
+            oldValue,
+            newValue,
+            storageArea: localStorage,
+          }),
+        );
+      });
+
+      await act(() => {
+        connection.onStatusChange?.("connected");
+        connection.onControlMessage?.(serverStatus());
+        connection.onControlMessage?.(workspaceCatalog());
+        connection.onControlMessage?.(tasksList([taskWithImage]));
+      });
+      expect.soft(connection.sendMessage).toHaveBeenCalledTimes(1);
+      expect(previews()).toHaveLength(1);
+    });
+
+    it("drops a deleted task's send and ledger after storage recovers at reconnect", async () => {
+      const connection = await openComposer();
+      await act(() => {
+        button().click();
+      });
+      const [submitted] = outbox.byTid(tid);
+      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        [{ type: "draft_image", id: image.id }],
+        submitted!.nonce,
+      );
+      const pending = localStorage.getItem(storageKey);
+      expect(JSON.parse(pending!)).toEqual([submitted]);
+      const ledger = JSON.stringify({ [tid]: ["previously-accepted"] });
+      localStorage.setItem(ledgerKey, ledger);
+
+      const quota = failWritesTo(storageKey, ledgerKey);
+      try {
+        await act(() =>
+          connection.onControlMessage?.({ type: "task_deleted", tid }),
+        );
+        expect(manager!.getByTid(tid)).toBeUndefined();
+        expect(localStorage.getItem(storageKey)).toBe(pending);
+        expect(localStorage.getItem(ledgerKey)).toBe(ledger);
+      } finally {
+        quota.mockRestore();
+      }
+
+      await act(() => connection.onStatusChange?.("disconnected"));
+      await act(() => {
+        connection.onStatusChange?.("connected");
+        connection.onControlMessage?.(serverStatus());
+        connection.onControlMessage?.(workspaceCatalog());
+        connection.onControlMessage?.(tasksList([]));
+      });
+      expect(connection.sendMessage).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual([]);
+      expect(JSON.parse(localStorage.getItem(ledgerKey)!)).not.toHaveProperty(
+        String(tid),
+      );
+    });
+
+    it("restores the draft and allows retry when an image send cannot be stored", async () => {
+      const connection = await openComposer();
+      const prompt = "retry this photo";
+      await typePrompt(prompt);
+      const messages = manager!.getByTid(tid)!.messages;
+      const quota = failWritesTo(storageKey);
+      try {
+        await act(() => {
+          button().click();
+        });
+
+        expect.soft(connection.sendMessage).not.toHaveBeenCalled();
+        expect.soft(previews()).toHaveLength(1);
+        expect.soft(button().disabled).toBe(false);
+        expect.soft(textarea().value).toBe(prompt);
+        expect
+          .soft(manager!.serverError?.message)
+          .toBe(
+            "Could not send: browser storage is full or unavailable. Free storage and send again.",
+          );
+        expect.soft(manager!.getByTid(tid)!.messages).toEqual(messages);
+        expect.soft(manager!.getByTid(tid)!.isProcessing).toBe(false);
+        expect(localStorage.getItem(storageKey)).toBeNull();
+      } finally {
+        quota.mockRestore();
+      }
+
+      await act(() => {
+        button().click();
+      });
+      const content = [
+        { type: "text", text: prompt },
+        { type: "draft_image", id: image.id },
+      ];
+      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        content,
+        expect.any(String),
+      );
+      const nonce: unknown = connection.sendMessage.mock.calls[0]![2];
+      expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual([
+        expect.objectContaining({ tid, nonce, content }),
       ]);
     });
 
-    const [submitted] = testState.outboxEntries;
-    expect(submitted?.attachmentNames).toEqual(["first.png", "IMG.HEIC"]);
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "cydo/submission_rejected",
-        correlation_id: submitted!.nonce,
-        tid: 901,
-        kind: "attachment_rejected",
-        attachment: 1,
-        reason: "Conversion failed",
+    it("still sends text when its outbox entry cannot be stored", async () => {
+      const connection = await openComposer({
+        ...task,
+        draft_images: { images: [], seq: 0 },
       });
+      const prompt = "text only";
+      await typePrompt(prompt);
+      const quota = failWritesTo(storageKey);
+      try {
+        await act(() => {
+          button().click();
+        });
+        expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
+          tid,
+          [{ type: "text", text: prompt }],
+          expect.any(String),
+        );
+        expect(localStorage.getItem(storageKey)).toBeNull();
+      } finally {
+        quota.mockRestore();
+      }
     });
-
-    const task = manager!.getByTid(901)!;
-    expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(prompt);
-    expect(testState.outboxEntries).toMatchObject([
-      {
-        cancelledWithAttachments: true,
-        attachmentNames: ["first.png", "IMG.HEIC"],
-      },
-      { recoveredDraft: prompt },
-    ]);
-    expect(testState.outboxEntries.some(isPendingSend)).toBe(false);
-    expect(manager!.serverError?.message).toBe(
-      "Could not send IMG.HEIC: Conversion failed",
-    );
   });
+
+  it.each(["acceptance", "rejection"] as const)(
+    "stores ordinary attachment references in display order and reconciles previews after %s",
+    async (outcome) => {
+      testState.useRealOutbox = true;
+      const prompt = "retry this photo";
+      const tid = 901;
+      if (outcome === "acceptance") testState.route.tid = String(tid);
+      await bootstrapProject();
+      const connection = testState.connection!;
+      const images = [
+        { id: "png", name: "first.png", media_type: "image/png" },
+        { id: "heic", name: "IMG.HEIC", media_type: "image/jpeg" },
+      ];
+      const stored = { images, seq: images.length };
+      const consumed = { images: [], seq: stored.seq };
+      const historyEvent = (seq: number) => {
+        connection.onTaskMessage?.(
+          tid,
+          {
+            type: "item/started",
+            item_id: `history-${seq}`,
+            item_type: "user_message",
+            content: [{ type: "text", text: `earlier message ${seq}` }],
+          },
+          seq,
+        );
+      };
+      await act(() => {
+        connection.onControlMessage?.(serverStatus(1));
+        connection.onControlMessage?.(
+          tasksList([{ ...activeSnapshot(tid), draft_images: stored }]),
+        );
+      });
+      if (outcome === "acceptance") {
+        expect(connection.requestHistory).toHaveBeenCalledWith(tid, "", 1, 0);
+        await act(() => {
+          connection.onControlMessage?.({
+            type: "task_history_start",
+            tid,
+            total: 1,
+            window_start: 1,
+            history_length: 2,
+            user_before_window: true,
+          });
+          historyEvent(2);
+          connection.onControlMessage?.({ type: "task_history_end", tid });
+        });
+      }
+      const task = manager!.getByTid(tid)!;
+      const previews = () =>
+        Array.from(root.querySelectorAll(".image-preview img"), (image) =>
+          image.getAttribute("src"),
+        );
+      const urls = images.map(
+        ({ id }) => `/api/draft-image?tid=${tid}&id=${id}`,
+      );
+      renderOrdinaryComposer = (published) =>
+        h(InputBox, {
+          tid,
+          sessionId: task.uuid,
+          serverDraftImages: published.getByTid(tid)!.serverDraftImages,
+          draftImageUploads,
+          ordinaryDraftStore: published.ordinaryDraftStore,
+          heicConversion: published.heicConversion,
+          getHeicConversion: published.getHeicConversion,
+          disabled: false,
+          isProcessing: false,
+          onInterrupt: () => {},
+          onSend: (text, attachments) => {
+            published.send(task.uuid, text, attachments);
+          },
+        });
+      await renderManager();
+      expect(previews()).toEqual(urls);
+      await act(() => {
+        const input = root.querySelector("textarea")!;
+        input.value = prompt;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(() => {
+        root.querySelector<HTMLButtonElement>(".btn-send")!.click();
+      });
+
+      const [submitted] = outbox.byTid(tid);
+      expect(submitted?.attachmentNames).toEqual(["first.png", "IMG.HEIC"]);
+      expect(submitted?.content).toEqual([
+        { type: "text", text: prompt },
+        { type: "draft_image", id: "png" },
+        { type: "draft_image", id: "heic" },
+      ]);
+      expect(previews()).toEqual([]);
+
+      if (outcome === "acceptance") {
+        await act(() => {
+          manager!.loadMoreHistory(tid);
+          connection.onControlMessage?.({
+            type: "task_history_start",
+            tid,
+            total: 2,
+            window_start: 0,
+            history_length: 2,
+            user_before_window: false,
+          });
+        });
+        testState.hidden = false;
+        await act(() => {
+          connection.onControlMessage?.({
+            type: "draft_images_updated",
+            tid,
+            draft_images: consumed,
+          });
+        });
+        expect(getLiveTaskForTest!(tid)?.serverDraftImages).toEqual(consumed);
+        expect(manager!.getByTid(tid)?.serverDraftImages).toEqual(stored);
+
+        await act(() => {
+          acceptSubmission(tid, submitted!.nonce, prompt);
+        });
+        await flushAnimationFrames();
+        expect(outbox.byTid(tid)).toEqual([]);
+        expect(manager!.getByTid(tid)?.serverDraftImages).toEqual(stored);
+        expect(previews()).toEqual([]);
+
+        historyEvent(1);
+        historyEvent(2);
+        connection.onControlMessage?.({ type: "task_history_end", tid });
+        await flushAnimationFrames();
+        expect(manager!.getByTid(tid)?.serverDraftImages).toEqual(consumed);
+        expect(previews()).toEqual([]);
+        return;
+      }
+
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "cydo/submission_rejected",
+          correlation_id: submitted!.nonce,
+          tid,
+          kind: "attachment_rejected",
+          attachment: 1,
+          reason: "image is no longer in the draft",
+        });
+      });
+
+      expect(manager!.ordinaryDraftStore.read(task.uuid)).toBe(prompt);
+      expect(outbox.byTid(tid).some(isPendingSend)).toBe(false);
+      expect(manager!.serverError?.message).toBe(
+        "Could not send IMG.HEIC: image is no longer in the draft",
+      );
+      expect(previews()).toEqual(urls);
+    },
+  );
 
   it.each([false, true])(
     "restores a session-ended draft once with reload first = %s",
@@ -5671,13 +6249,15 @@ describe("submission acknowledgement routing", () => {
         {
           id: "image",
           name: "image.png",
-          dataURL: "data:image/png;base64,aQ==",
-          base64: "aQ==",
-          mediaType: "image/png",
+          media_type: "image/png",
         },
       ]);
     });
     const entry = testState.outboxEntries[0]!;
+    expect(entry.content).toEqual([
+      { type: "text", text },
+      { type: "draft_image", id: "image" },
+    ]);
     const { nonce } = entry;
     await act(() => {
       connection.onControlMessage?.({

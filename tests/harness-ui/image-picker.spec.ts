@@ -4,6 +4,7 @@ import {
   enterSession,
   responseTimeout,
   assistantText,
+  sendMessage,
 } from "./fixtures";
 
 const TINY_PNG_BASE64 =
@@ -15,6 +16,11 @@ test(
   { tag: "@claude-only" },
   async ({ page, agentType }) => {
     await enterSession(page);
+    await sendMessage(page, 'reply with "composer ready"');
+    await expect(assistantText(page, "composer ready")).toBeVisible({
+      timeout: responseTimeout(agentType),
+    });
+    await expect(page.locator(".btn-stop:visible")).toHaveCount(0);
 
     const chooser = page.waitForEvent("filechooser");
     await page.getByRole("button", { name: "Attach images" }).click();
@@ -31,7 +37,7 @@ test(
       .filter({ hasText: prompt });
     const image = message.locator(".user-image");
 
-    await expect(preview).toBeVisible();
+    await expect(preview).toHaveAttribute("src", /^\/api\/draft-image\?/);
     await page.locator(".input-textarea:visible").first().fill(prompt);
     await page.locator(".btn-send:visible").first().click();
 

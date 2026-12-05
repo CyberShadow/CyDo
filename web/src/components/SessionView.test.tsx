@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { createDraftImageUploads } from "../draftImageUploads";
 import { OverlayProvider } from "../overlay";
 import type { ComponentProps } from "preact";
 import { act } from "preact/test-utils";
@@ -57,6 +58,8 @@ beforeAll(() => {
   configureTreeSitterAssets(installedTreeSitterBytes);
 });
 
+const draftImageUploads = createDraftImageUploads(() => new Promise(() => {}));
+
 function session(
   state: Partial<TaskState> = {},
   exportMode = false,
@@ -65,7 +68,9 @@ function session(
     typeof SessionView
   >["onBackgroundToolCall"],
   createdByTid?: number,
-  props: Partial<ComponentProps<typeof SessionView>> = {},
+  props: Partial<
+    Omit<ComponentProps<typeof SessionView>, "exportMode" | "draftImageUploads">
+  > = {},
 ) {
   return withTaskLinks(
     <OverlayProvider>
@@ -77,7 +82,9 @@ function session(
         connectionStatus="connected"
         tasksLoading={false}
         isActive={true}
-        exportMode={exportMode}
+        {...(exportMode
+          ? ({ exportMode: true } as const)
+          : { draftImageUploads })}
         addToast={addToast}
         onBackgroundToolCall={onBackgroundToolCall}
         onSend={() => {}}

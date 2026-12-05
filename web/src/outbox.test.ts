@@ -1,12 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { outbox } from "./outbox";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { isPendingSend, outbox } from "./outbox";
 
 const entries = new Map<string, string>();
+const getItem = vi.fn((key: string) => entries.get(key) ?? null);
 const setItem = vi.fn((key: string, value: string) => entries.set(key, value));
 
 Object.defineProperty(globalThis, "localStorage", {
   value: {
-    getItem: (key: string) => entries.get(key) ?? null,
+    getItem,
     setItem,
   },
 });
@@ -15,6 +16,135 @@ describe("outbox task reload", () => {
   beforeEach(() => {
     entries.clear();
     setItem.mockClear();
+  });
+
+  afterEach(() => {
+    outbox.removeForTask(1);
+  });
+
+  const ledgerKey = "cydo.outbox.accepted-draft-images.v1";
+  const storageKey = "cydo.outbox.v1";
+  const imageSend = {
+    tid: 1,
+    nonce: "image-send",
+    content: [{ type: "draft_image", id: "image-1" }],
+    createdAt: 1,
+  };
+
+  it("stops hiding and replaying a send after a peer cancels it", async () => {
+    vi.resetModules();
+    const { outbox: peer } = await import("./outbox");
+    outbox.add(imageSend);
+
+    const cancelled = { ...imageSend, cancelledWithAttachments: true } as const;
+    peer.add(cancelled);
+
+    expect(peer.byTid(1)).toEqual([cancelled]);
+    expect.soft(outbox.byTid(1).filter(isPendingSend)).toEqual([]);
+    expect(outbox.hiddenDraftImageIds(1)).toEqual(new Set());
+  });
+
+  it("sees a peer's acceptance and keeps the accepted image hidden", async () => {
+    vi.resetModules();
+    const { outbox: peer } = await import("./outbox");
+    outbox.add(imageSend);
+
+    peer.acceptSend(1, imageSend.nonce);
+
+    expect(peer.byTid(1)).toEqual([]);
+    expect(outbox.hiddenDraftImageIds(1)).toEqual(new Set(["image-1"]));
+    expect(outbox.byTid(1)).toEqual([]);
+  });
+
+  it("keeps an image hidden when a peer accepts between storage reads", () => {
+    entries.set(storageKey, JSON.stringify([imageSend]));
+    getItem.mockImplementationOnce((key) => {
+      const beforeSettlement = entries.get(key) ?? null;
+      entries.set(ledgerKey, JSON.stringify({ 1: ["image-1"] }));
+      entries.set(storageKey, "[]");
+      return beforeSettlement;
+    });
+
+    expect(outbox.hiddenDraftImageIds(1)).toEqual(new Set(["image-1"]));
+  });
+
+  it("keeps an accepted image hidden by writing the ledger before removing its send", () => {
+    outbox.add(imageSend);
+    setItem.mockClear();
+
+    const listener = vi.fn(() => ({
+      pending: outbox.byTid(1),
+      hidden: [...outbox.hiddenDraftImageIds(1)],
+    }));
+    const unsubscribe = outbox.subscribe(listener);
+    try {
+      outbox.acceptSend(1, imageSend.nonce);
+      outbox.acceptSend(1, imageSend.nonce);
+
+      expect(setItem.mock.calls).toEqual([
+        [ledgerKey, JSON.stringify({ 1: ["image-1"] })],
+        [storageKey, "[]"],
+      ]);
+      expect(listener).toHaveBeenCalledOnce();
+      expect(listener).toHaveReturnedWith({ pending: [], hidden: ["image-1"] });
+      expect(outbox.hiddenDraftImageIds(2)).toEqual(new Set());
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("keeps a send pending when the acceptance ledger write fails and settles it on retry", () => {
+    outbox.add(imageSend);
+    setItem.mockClear();
+    setItem.mockImplementationOnce(() => {
+      throw new DOMException("ledger quota", "QuotaExceededError");
+    });
+
+    outbox.acceptSend(1, imageSend.nonce);
+
+    expect(setItem.mock.calls.map(([key]) => key)).toEqual([ledgerKey]);
+    expect(JSON.parse(entries.get(storageKey)!)).toEqual([imageSend]);
+    expect(entries.has(ledgerKey)).toBe(false);
+    expect.soft(outbox.byTid(1)).toEqual([imageSend]);
+    expect(outbox.hiddenDraftImageIds(1)).toEqual(new Set(["image-1"]));
+
+    outbox.acceptSend(1, imageSend.nonce);
+
+    expect(outbox.byTid(1)).toEqual([]);
+    expect.soft(JSON.parse(entries.get(storageKey)!)).toEqual([]);
+    expect(entries.get(ledgerKey)).toBe(JSON.stringify({ 1: ["image-1"] }));
+  });
+
+  it("excludes rejected images from the acceptance ledger", () => {
+    outbox.add(imageSend);
+    const recovery = { ...imageSend, content: [], recoveredDraft: "try again" };
+    outbox.add(recovery);
+    outbox.acceptSend(1, imageSend.nonce);
+
+    expect(outbox.byTid(1)).toEqual([recovery]);
+    expect(outbox.hiddenDraftImageIds(1)).toEqual(new Set());
+  });
+
+  it("reads pending image references from the legacy array record", () => {
+    entries.set(storageKey, JSON.stringify([imageSend]));
+
+    expect(outbox.byTid(1)).toEqual([imageSend]);
+    expect(outbox.hiddenDraftImageIds(1)).toEqual(new Set(["image-1"]));
+    expect(setItem).not.toHaveBeenCalled();
+
+    outbox.acceptSend(1, imageSend.nonce);
+    expect(JSON.parse(entries.get(storageKey)!)).toEqual([]);
+    expect(JSON.parse(entries.get(ledgerKey)!)).toEqual({ 1: ["image-1"] });
+  });
+
+  it("writes the legacy array for an explicit removal even when there is no entry", () => {
+    outbox.remove("missing");
+    outbox.removeForTask(41);
+
+    expect(setItem.mock.calls).toEqual([
+      [storageKey, "[]"],
+      [storageKey, "[]"],
+    ]);
   });
 
   it("only settles a matching task and entry kind without writing on misses", () => {

@@ -1,8 +1,12 @@
+import type { ContentBlock } from "./protocol";
+
 // The shared outbox owns each unresolved send until acceptance, a claimed
 // rejection, or task deletion. A recovered draft remains until acknowledged.
-// History reloads leave these entries available to every tab.
+// Shared storage is the only record. Sends carrying image refs must be
+// stored before transmission.
 
 const STORAGE_KEY = "cydo.outbox.v1";
+const ACCEPTED_IMAGES_KEY = "cydo.outbox.accepted-draft-images.v1";
 
 export interface OutboxEntry {
   tid: number;
@@ -20,23 +24,44 @@ export function isPendingSend(entry: OutboxEntry): boolean {
 
 type Listener = () => void;
 const listeners = new Set<Listener>();
+type AcceptedImages = Record<number, string[]>;
 
-function read(): OutboxEntry[] {
+function readStorage<T>(key: string, empty: T): T {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return [];
-    return JSON.parse(raw) as OutboxEntry[];
+    const raw = localStorage.getItem(key);
+    if (raw) return JSON.parse(raw) as T;
   } catch {
-    return [];
+    // Storage can be unavailable.
+  }
+  return empty;
+}
+
+function writeStorage(key: string, record: unknown): boolean {
+  try {
+    localStorage.setItem(key, JSON.stringify(record));
+    return true;
+  } catch (e) {
+    console.warn("[outbox] localStorage write failed:", e);
+    return false;
   }
 }
 
-function write(entries: OutboxEntry[]): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(entries));
-  } catch (e) {
-    console.warn("[outbox] localStorage write failed:", e);
-  }
+function storedEntries() {
+  const entries = readStorage<OutboxEntry[]>(STORAGE_KEY, []);
+  return Array.isArray(entries) ? entries : [];
+}
+
+export function displayedSendContent<Block extends Pick<ContentBlock, "type">>(
+  content: Block[],
+): Block[] {
+  return content.filter((block) => block.type !== "draft_image");
+}
+
+function draftImageIds(entry: OutboxEntry): string[] {
+  if (!Array.isArray(entry.content)) return [];
+  return (entry.content as ContentBlock[]).flatMap((block) =>
+    block.type === "draft_image" ? [block.id!] : [],
+  );
 }
 
 function notify(): void {
@@ -44,20 +69,28 @@ function notify(): void {
 }
 
 function removeMatching(matches: (entry: OutboxEntry) => boolean): void {
-  const entries = read();
+  const entries = storedEntries();
   const remaining = entries.filter((entry) => !matches(entry));
   if (remaining.length === entries.length) return;
-  write(remaining);
+  writeStorage(STORAGE_KEY, remaining);
   notify();
 }
 
-export const outbox = {
-  all(): OutboxEntry[] {
-    return read();
-  },
+function forgetAcceptedImages(missing: (tid: number) => boolean): boolean {
+  const stored = Object.entries(
+    readStorage<AcceptedImages>(ACCEPTED_IMAGES_KEY, {}),
+  );
+  const remaining = stored.filter(([tid]) => !missing(Number(tid)));
+  if (remaining.length === stored.length) return false;
+  writeStorage(ACCEPTED_IMAGES_KEY, Object.fromEntries(remaining));
+  return true;
+}
 
-  add(...additions: OutboxEntry[]): void {
-    let entries = read();
+export const outbox = {
+  all: storedEntries,
+
+  add(...additions: OutboxEntry[]): boolean {
+    let entries = storedEntries();
     for (const entry of additions) {
       entries = entries.filter(
         (e) =>
@@ -70,21 +103,30 @@ export const outbox = {
       );
       entries.push(entry);
     }
-    write(entries);
+    const saved = writeStorage(STORAGE_KEY, entries);
     notify();
+    return saved;
   },
 
   remove(nonce: string): void {
-    const entries = read().filter((entry) => entry.nonce !== nonce);
-    write(entries);
+    const entries = storedEntries().filter((entry) => entry.nonce !== nonce);
+    writeStorage(STORAGE_KEY, entries);
     notify();
   },
 
   acceptSend(tid: number, nonce: string): void {
-    removeMatching(
-      (entry) =>
-        entry.tid === tid && entry.nonce === nonce && isPendingSend(entry),
-    );
+    const matches = (entry: OutboxEntry) =>
+      entry.tid === tid && entry.nonce === nonce && isPendingSend(entry);
+    const entry = storedEntries().find(matches);
+    if (!entry) return;
+    const ids = draftImageIds(entry);
+    if (ids.length > 0) {
+      // Keep accepted IDs for peers with older published image lists.
+      const ledger = readStorage<AcceptedImages>(ACCEPTED_IMAGES_KEY, {});
+      ledger[tid] = [...new Set([...(ledger[tid] ?? []), ...ids])];
+      if (!writeStorage(ACCEPTED_IMAGES_KEY, ledger)) return;
+    }
+    removeMatching(matches);
   },
 
   acknowledgeDraft(tid: number, nonce: string): void {
@@ -97,21 +139,47 @@ export const outbox = {
   },
 
   removeForTask(tid: number, keepRecoveredDraft = false): void {
-    const entries = read().filter(
+    const entries = storedEntries().filter(
       (entry) =>
         entry.tid !== tid ||
         (keepRecoveredDraft && entry.recoveredDraft !== undefined),
     );
-    write(entries);
+    writeStorage(STORAGE_KEY, entries);
+    if (!keepRecoveredDraft) forgetAcceptedImages((key) => key === tid);
     notify();
   },
 
+  forgetAcceptedDraftImages(missing: (tid: number) => boolean): void {
+    if (forgetAcceptedImages(missing)) notify();
+  },
+
   byTid(tid: number): OutboxEntry[] {
-    return read().filter((e) => e.tid === tid);
+    return storedEntries().filter((e) => e.tid === tid);
+  },
+
+  hiddenDraftImageIds(tid: number): ReadonlySet<string> {
+    // Acceptance writes the ledger before removing the entry. Read entries
+    // first so either the pending entry or the updated ledger hides each ID.
+    const hidden = new Set<string>();
+    for (const entry of storedEntries()) {
+      if (entry.tid !== tid || !isPendingSend(entry)) continue;
+      for (const id of draftImageIds(entry)) hidden.add(id);
+    }
+    const ledger = readStorage<AcceptedImages>(ACCEPTED_IMAGES_KEY, {});
+    for (const id of ledger[tid] ?? []) hidden.add(id);
+    return hidden;
   },
 
   subscribe(fn: Listener): () => void {
     listeners.add(fn);
-    return () => listeners.delete(fn);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === STORAGE_KEY || event.key === ACCEPTED_IMAGES_KEY) fn();
+    };
+    const browser = typeof window === "undefined" ? undefined : window;
+    browser?.addEventListener("storage", onStorage);
+    return () => {
+      listeners.delete(fn);
+      browser?.removeEventListener("storage", onStorage);
+    };
   },
 };

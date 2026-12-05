@@ -1,3 +1,5 @@
+import { createDraftImageUploads } from "./draftImageUploads";
+import { uploadDraftImage } from "./draftImages";
 import { Modal, OverlayProvider } from "./overlay";
 import { TaskLinkContext } from "./components/TaskLink";
 import { AccountMenu } from "./components/AccountMenu";
@@ -48,6 +50,9 @@ function shortProjectName(projectName: string): string {
 
 function AppContent() {
   const [controlledImageStore] = useState(createControlledImageStore);
+  const [draftImageUploads] = useState(() =>
+    createDraftImageUploads(uploadDraftImage),
+  );
   const { toasts, addToast, dismissToast, clearToasts } = useToast();
   const {
     tasks,
@@ -87,6 +92,7 @@ function AppContent() {
     setTaskTitle,
     setArchived,
     saveDraft,
+    removeDraftImages,
     editAskUserDraft,
     saveAskUserDraft,
     sendAskUserResponse,
@@ -126,7 +132,7 @@ function AppContent() {
     getByTid,
     refreshWorkspaces,
     scanState,
-  } = useTaskManager(addToast, controlledImageStore);
+  } = useTaskManager(addToast, controlledImageStore, draftImageUploads);
   useLayoutEffect(() => {
     if (customCss === undefined) return;
     const style = document.createElement("style");
@@ -718,6 +724,8 @@ function AppContent() {
                           tasksLoading={tasksLoading}
                           isActive={isActive}
                           onSend={send}
+                          onRemoveDraftImages={removeDraftImages}
+                          draftImageUploads={draftImageUploads}
                           onInterrupt={interrupt}
                           onKill={kill}
                           onCloseStdin={closeStdin}

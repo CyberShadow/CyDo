@@ -12,6 +12,11 @@ import {
   resetControlledImageStore,
 } from "../controlledImageStore";
 import { InputBox } from "./InputBox";
+import {
+  createDraftImageUploads,
+  type DraftImageUploader,
+} from "../draftImageUploads";
+import type { DraftImageList } from "../protocol";
 import type { ImageAttachment } from "../useSessionManager";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 
@@ -466,26 +471,39 @@ describe("controlled InputBox", () => {
 
   it("sends an ordinary image-only message without saving draft text", async () => {
     const imageReader = mockImageReader();
-    const sent: Array<{ text: string; images?: ImageAttachment[] }> = [];
+    const onSend = vi.fn();
+    const uploadDraftImage = vi.fn<DraftImageUploader>(
+      (_tid, { id, name, mediaType }) =>
+        Promise.resolve({
+          image: { id, name, media_type: mediaType },
+          seq: 1,
+        }),
+    );
+    const draftImageUploads = createDraftImageUploads(uploadDraftImage);
+    const ordinaryDraftStore = createOrdinaryDraftStore();
     const saveDraft = vi.fn(() => true);
+    const renderOrdinary = (serverDraftImages: DraftImageList) => {
+      render(
+        <InputBox
+          heicConversion={{ available: false }}
+          getHeicConversion={() => ({ available: false })}
+          onSend={onSend}
+          onInterrupt={() => {}}
+          isProcessing={false}
+          disabled={false}
+          sessionId="ordinary-image-session"
+          tid={42}
+          ordinaryDraftStore={ordinaryDraftStore}
+          serverDraftImages={serverDraftImages}
+          draftImageUploads={draftImageUploads}
+          onSaveDraft={saveDraft}
+        />,
+        container,
+      );
+    };
     try {
-      void act(() => {
-        render(
-          <InputBox
-            heicConversion={{ available: false }}
-            getHeicConversion={() => ({ available: false })}
-            onSend={(text, images) => {
-              sent.push({ text, images });
-            }}
-            onInterrupt={() => {}}
-            isProcessing={false}
-            disabled={false}
-            sessionId="ordinary-image-session"
-            ordinaryDraftStore={createOrdinaryDraftStore()}
-            onSaveDraft={saveDraft}
-          />,
-          container,
-        );
+      await act(() => {
+        renderOrdinary({ images: [], seq: 0 });
       });
       await updateInput(() => {
         pasteImage(textarea());
@@ -494,12 +512,15 @@ describe("controlled InputBox", () => {
       await waitFor(() => {
         expect(container.querySelectorAll(".image-preview")).toHaveLength(1);
       });
+      const [, { id, name, mediaType }] = uploadDraftImage.mock.calls[0]!;
+      const images = [{ id, name, media_type: mediaType }];
+      await act(() => {
+        renderOrdinary({ images, seq: 1 });
+      });
       await updateInput(() => {
         send().click();
       });
-      expect(sent).toHaveLength(1);
-      expect(sent[0]?.text).toBe("");
-      expect(sent[0]?.images).toHaveLength(1);
+      expect(onSend).toHaveBeenCalledExactlyOnceWith("", images);
       expect(saveDraft).not.toHaveBeenCalled();
     } finally {
       imageReader.restore();

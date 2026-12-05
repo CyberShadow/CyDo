@@ -16,6 +16,7 @@ import {
 } from "vitest";
 import { configureTreeSitterAssets } from "./lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "./test-support/treeSitterAssets";
+import { createDraftImageUploads } from "./draftImageUploads";
 import type { Connection } from "./connection";
 import { reduceMessage, replaceHistoryBoundary } from "./sessionReducer";
 import { isReplaying } from "./taskFrames";
@@ -69,6 +70,8 @@ vi.mock("./outbox", async (importOriginal) => ({
     acceptSend: vi.fn(),
     add: vi.fn(),
     removeForTask: vi.fn(),
+    forgetAcceptedDraftImages: vi.fn(),
+    hiddenDraftImageIds: () => new Set<string>(),
   },
 }));
 
@@ -1747,6 +1750,7 @@ describe("task event batches", () => {
           onUndoDismiss: noop,
           onClearInputDraft: noop,
           ordinaryDraftStore: manager.ordinaryDraftStore,
+          draftImageUploads: createDraftImageUploads(vi.fn()),
           onAskUserDraftEdit: noop,
           onAskUserDraftSave: noop,
           onAskUserResponse: noop,

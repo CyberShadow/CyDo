@@ -1,3 +1,4 @@
+import type { DraftImageUploads } from "../draftImageUploads";
 import { useOverlayOpen } from "../overlay";
 import type { GlobalAttention } from "./Sidebar";
 import { hasDraftTitle } from "../draftReconciler";
@@ -30,6 +31,7 @@ import type {
 } from "../useSessionManager";
 import type {
   AskUserQuestionDraftAnswer,
+  DraftImage,
   HeicConversionStatus,
   Notice,
   PermissionPromptDraft,
@@ -62,12 +64,13 @@ import {
 import { requestNotificationPermissionFromGesture } from "../useNotifications";
 import { LogoBanner } from "./LogoBanner";
 
-interface Props {
+interface SessionViewProps {
   task: TaskState;
   connectionStatus: ConnectionStatus;
   tasksLoading: boolean;
   isActive: boolean;
-  onSend: (uuid: string, text: string, images?: ImageAttachment[]) => void;
+  onSend: (uuid: string, text: string, images?: readonly DraftImage[]) => void;
+  onRemoveDraftImages?: (tid: number, ids: string[]) => void;
   onInterrupt: (uuid: string) => void;
   onKill: (uuid: string) => void;
   onCloseStdin: (uuid: string) => void;
@@ -147,7 +150,6 @@ interface Props {
   onSuggestionFeedback?: (tid: number, traceId: string, note: string) => void;
   onEditRawEvent?: (tid: number, seq: number, content: string) => void;
   agentDisplayName?: string;
-  exportMode?: boolean;
   subtaskEnd?: SubtaskEnd;
   createdByTid?: number;
   heicConversion: HeicConversionStatus;
@@ -182,12 +184,20 @@ function useSessionAutofocus() {
   return { focus, overlayOpen, isOverlayOpen };
 }
 
+type Props = SessionViewProps &
+  (
+    | { exportMode: true; draftImageUploads?: never }
+    | { exportMode?: false; draftImageUploads: DraftImageUploads }
+  );
+
 function SessionViewInner({
   task,
   connectionStatus,
   tasksLoading,
   isActive,
   onSend,
+  onRemoveDraftImages,
+  draftImageUploads,
   onInterrupt,
   onKill,
   onCloseStdin,
@@ -322,7 +332,7 @@ function SessionViewInner({
     };
   }, [isActive, onUndoDismiss, tid]);
   const handleSend = useCallback(
-    (text: string, images?: ImageAttachment[]) => {
+    (text: string, images?: readonly DraftImage[]) => {
       requestNotificationPermissionFromGesture();
       onSend(task.uuid, text, images);
     },
@@ -957,6 +967,9 @@ function SessionViewInner({
             inputDraft={task.inputDraft}
             onInputDraftConsumed={handleInputDraftConsumed}
             serverDraft={task.serverDraft}
+            serverDraftImages={task.serverDraftImages}
+            onRemoveDraftImages={onRemoveDraftImages}
+            draftImageUploads={draftImageUploads}
             ordinaryDraftStore={ordinaryDraftStore}
             onSaveDraft={onSaveDraft ? handleSaveDraft : undefined}
             inputRef={inputRef}

@@ -10,14 +10,37 @@ import {
   retireControlledImage,
 } from "../controlledImageStore";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
+import {
+  createDraftImageUploads,
+  type DraftImageUploader,
+  type DraftImageUploads,
+} from "../draftImageUploads";
+import { DraftImageUploadRefused } from "../draftImages";
 import { DevModeContext } from "../devMode";
 import * as imageSniff from "../imageSniff";
-import type { HeicConversionStatus } from "../protocol";
+import { outbox } from "../outbox";
+import type {
+  DraftImage,
+  DraftImageList,
+  DraftImageUploadResponse,
+  HeicConversionStatus,
+} from "../protocol";
 import { InputBox } from "./InputBox";
 
 vi.hoisted(() => vi.stubGlobal("CSS", { supports: () => false }));
 
 let container: HTMLDivElement;
+const tid = 71;
+const uploadPending = () => new Promise<DraftImageUploadResponse>(() => {});
+let draftImageUploads: DraftImageUploads;
+const draftImage = {
+  id: "stored",
+  name: "stored.png",
+  media_type: "image/png",
+} satisfies DraftImage;
+let ordinaryDraftStore: ReturnType<typeof createOrdinaryDraftStore>;
+const sendButton = () =>
+  container.querySelector<HTMLButtonElement>(".btn-send")!;
 const png = () => new File(["image"], "photo.png", { type: "image/png" });
 const heic = () => new File(["image"], "photo.heic", { type: "image/heic" });
 const picker = () =>
@@ -27,7 +50,10 @@ const attach = () =>
     'button[aria-label="Attach images"]',
   )!;
 const previews = () => container.querySelectorAll(".image-preview img");
-const chips = () => container.querySelectorAll(".image-preview-label");
+const chips = () =>
+  [...container.querySelectorAll(".image-preview-label")].filter((label) =>
+    label.textContent.startsWith("HEIC "),
+  );
 const heicBytes = "\0\0\0\x10ftypheic\0\0\0\0";
 const untypedHeic = (name = "IMG_0001.HEIC") => new File([heicBytes], name);
 const available = { available: true };
@@ -36,6 +62,8 @@ let currentConversion: HeicConversionStatus;
 const status = () => container.querySelector('[role="status"]');
 
 beforeEach(() => {
+  ordinaryDraftStore = createOrdinaryDraftStore();
+  draftImageUploads = createDraftImageUploads(uploadPending);
   container = document.createElement("div");
   document.body.appendChild(container);
 });
@@ -45,6 +73,9 @@ afterEach(() => {
     render(null, container);
   });
   container.remove();
+  draftImageUploads.dispose();
+  outbox.removeForTask(tid);
+  outbox.removeForTask(tid + 1);
   vi.restoreAllMocks();
 });
 
@@ -59,6 +90,9 @@ function mount(
     heicConversion?: HeicConversionStatus;
     getHeicConversion?: () => HeicConversionStatus;
     imageStore?: ReturnType<typeof createControlledImageStore>;
+    serverDraftImages?: DraftImageList;
+    onRemoveDraftImages?: (tid: number, ids: string[]) => void;
+    onSend?: (text: string, images?: readonly DraftImage[]) => void;
   } = {},
 ) {
   currentConversion = options.heicConversion ?? unavailable;
@@ -76,8 +110,10 @@ function mount(
         <InputBox
           {...common}
           sessionId={options.sessionId ?? "session"}
-          ordinaryDraftStore={createOrdinaryDraftStore()}
-          onSend={() => {}}
+          tid={tid}
+          ordinaryDraftStore={ordinaryDraftStore}
+          draftImageUploads={draftImageUploads}
+          onSend={options.onSend ?? (() => {})}
         />
       ) : (
         <InputBox
@@ -174,6 +210,366 @@ it.each(modes)("previews picked images in the %s composer", async (mode) => {
   });
 });
 
+const beforeInsert: DraftImageList = { images: [], seq: 10 };
+const afterRemoval: DraftImageList = { images: [], seq: 11 };
+
+function holdUpload() {
+  let resolve!: (value: DraftImageUploadResponse) => void;
+  let reject!: (reason: Error) => void;
+  const response = new Promise<DraftImageUploadResponse>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  const upload = vi.fn<DraftImageUploader>(() => response);
+  draftImageUploads = createDraftImageUploads(upload);
+
+  return {
+    async attach() {
+      const file = png();
+      pick(file);
+      await vi.waitFor(() => {
+        expect(upload).toHaveBeenCalledOnce();
+        expectPendingUpload();
+      });
+      const [uploadTid, image, signal] = upload.mock.calls[0]!;
+      expect(uploadTid).toBe(tid);
+      expect(image.file).toBe(file);
+      const stored = {
+        id: image.id,
+        name: image.name,
+        media_type: image.mediaType,
+      };
+      const list = { images: [stored], seq: 11 };
+      return {
+        signal,
+        stored,
+        list,
+        succeed: () =>
+          act(async () => {
+            resolve({ image: stored, seq: list.seq });
+            await response;
+          }),
+        fail: (reason: Error) =>
+          act(async () => {
+            reject(reason);
+            await response.catch(() => undefined);
+          }),
+      };
+    },
+  };
+}
+
+function expectPendingUpload() {
+  expect(previews()).toHaveLength(1);
+  expect(previews()[0]?.getAttribute("src")).toMatch(/^data:image\/png;/);
+  expect(sendButton().disabled).toBe(true);
+}
+
+function enterText(text: string) {
+  return act(() => {
+    const input = container.querySelector("textarea")!;
+    input.value = text;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+function removePreview() {
+  return act(() => {
+    container
+      .querySelector<HTMLButtonElement>('[aria-label="Remove image"]')!
+      .click();
+  });
+}
+
+it("keeps an upload pending across composer remount until the image is published", async () => {
+  const uploader = holdUpload();
+  const onSend = vi.fn();
+  mount("ordinary", { onSend, serverDraftImages: beforeInsert });
+  const upload = await uploader.attach();
+
+  await act(() => {
+    render(null, container);
+  });
+  expect(upload.signal.aborted).toBe(false);
+  mount("ordinary", { onSend, serverDraftImages: beforeInsert });
+  expectPendingUpload();
+
+  await upload.succeed();
+  expectPendingUpload();
+  mount("ordinary", { onSend, serverDraftImages: upload.list });
+  expect(previews()).toHaveLength(1);
+  expect(previews()[0]?.getAttribute("src")).toBe(
+    `/api/draft-image?tid=${tid}&id=${upload.stored.id}`,
+  );
+  expect(sendButton().disabled).toBe(false);
+  await act(() => {
+    sendButton().click();
+  });
+  expect(onSend).toHaveBeenCalledExactlyOnceWith("", [upload.stored]);
+});
+
+it("blocks Send after HTTP success when the published snapshot predates the insert", async () => {
+  const uploader = holdUpload();
+  const onSend = vi.fn();
+  const prompt = "Describe this photo";
+  mount("ordinary", { onSend, serverDraftImages: { images: [], seq: 9 } });
+  await enterText(prompt);
+  const upload = await uploader.attach();
+
+  mount("ordinary", { onSend, serverDraftImages: beforeInsert });
+  await upload.succeed();
+  expectPendingUpload();
+  await act(() => {
+    sendButton().click();
+  });
+  expect(onSend).not.toHaveBeenCalled();
+
+  mount("ordinary", { onSend, serverDraftImages: upload.list });
+  expect(sendButton().disabled).toBe(false);
+  await act(() => {
+    sendButton().click();
+  });
+  expect(onSend).toHaveBeenCalledExactlyOnceWith(prompt, [upload.stored]);
+});
+
+it("clears the preview when HTTP success follows a snapshot taken after peer removal", async () => {
+  const uploader = holdUpload();
+  mount("ordinary", { serverDraftImages: beforeInsert });
+  await enterText("Send without the removed photo");
+  const upload = await uploader.attach();
+
+  mount("ordinary", { serverDraftImages: afterRemoval });
+  expectPendingUpload();
+  await upload.succeed();
+  expect(previews()).toHaveLength(0);
+  expect(sendButton().disabled).toBe(false);
+});
+
+it("clears the preview when a snapshot taken after peer removal follows HTTP success", async () => {
+  const uploader = holdUpload();
+  mount("ordinary", { serverDraftImages: beforeInsert });
+  await enterText("Send without the removed photo");
+  const upload = await uploader.attach();
+
+  await upload.succeed();
+  expectPendingUpload();
+  mount("ordinary", { serverDraftImages: afterRemoval });
+  expect(previews()).toHaveLength(0);
+  expect(sendButton().disabled).toBe(false);
+});
+
+function reconcilePublishedList(
+  list: DraftImageList,
+  requestRemoval: (tid: number, ids: string[]) => void,
+) {
+  draftImageUploads.reconcile(
+    (candidate) => (candidate === tid ? list : undefined),
+    1,
+    requestRemoval,
+  );
+}
+
+it("hides and removes a cancelled upload that reaches the server after remount", async () => {
+  const uploader = holdUpload();
+  const onSend = vi.fn();
+  const requestRemoval = vi.fn();
+  mount("ordinary", {
+    onSend,
+    onRemoveDraftImages: requestRemoval,
+    serverDraftImages: beforeInsert,
+  });
+  const upload = await uploader.attach();
+
+  await removePreview();
+  expect(upload.signal.aborted).toBe(true);
+  expect(previews()).toHaveLength(0);
+  expect(requestRemoval).not.toHaveBeenCalled();
+
+  await act(() => {
+    render(null, container);
+  });
+  await upload.fail(new DOMException("Aborted", "AbortError"));
+  mount("ordinary", {
+    onSend,
+    onRemoveDraftImages: requestRemoval,
+    serverDraftImages: upload.list,
+  });
+  expect(previews()).toHaveLength(0);
+  reconcilePublishedList(upload.list, requestRemoval);
+  expect(requestRemoval).toHaveBeenCalledExactlyOnceWith(tid, [
+    upload.stored.id,
+  ]);
+
+  const prompt = "Send without the cancelled photo";
+  await enterText(prompt);
+  await act(() => {
+    sendButton().click();
+  });
+  expect(onSend).toHaveBeenCalledExactlyOnceWith(prompt, undefined);
+
+  mount("ordinary", { onSend, serverDraftImages: afterRemoval });
+  reconcilePublishedList(afterRemoval, requestRemoval);
+  // Query the earlier list to detect a leftover cancellation marker.
+  expect(draftImageUploads.view(tid, upload.list, new Set()).persisted).toEqual(
+    [upload.stored],
+  );
+});
+
+it("excludes an upload cancelled after HTTP success while server removal is outstanding", async () => {
+  const uploader = holdUpload();
+  const onSend = vi.fn();
+  const requestRemoval = vi.fn();
+  mount("ordinary", {
+    onSend,
+    onRemoveDraftImages: requestRemoval,
+    serverDraftImages: beforeInsert,
+  });
+  const prompt = "Send without the cancelled photo";
+  await enterText(prompt);
+  const upload = await uploader.attach();
+
+  await upload.succeed();
+  expectPendingUpload();
+  await removePreview();
+  expect(previews()).toHaveLength(0);
+  expect(requestRemoval).not.toHaveBeenCalled();
+
+  mount("ordinary", {
+    onSend,
+    onRemoveDraftImages: requestRemoval,
+    serverDraftImages: upload.list,
+  });
+  expect(previews()).toHaveLength(0);
+  reconcilePublishedList(upload.list, requestRemoval);
+  expect(requestRemoval).toHaveBeenCalledExactlyOnceWith(tid, [
+    upload.stored.id,
+  ]);
+  expect(sendButton().disabled).toBe(false);
+  await act(() => {
+    sendButton().click();
+  });
+  expect(onSend).toHaveBeenCalledExactlyOnceWith(prompt, undefined);
+
+  mount("ordinary", { onSend, serverDraftImages: afterRemoval });
+  reconcilePublishedList(afterRemoval, requestRemoval);
+  expect(draftImageUploads.view(tid, upload.list, new Set()).persisted).toEqual(
+    [upload.stored],
+  );
+});
+
+it("shows a server refusal received while the composer was unmounted", async () => {
+  const uploader = holdUpload();
+  mount("ordinary", { serverDraftImages: beforeInsert });
+  const upload = await uploader.attach();
+
+  await act(() => {
+    render(null, container);
+  });
+  await upload.fail(
+    new DraftImageUploadRefused("Image exceeds the upload limit"),
+  );
+  mount("ordinary", { serverDraftImages: beforeInsert });
+
+  expect(previews()).toHaveLength(0);
+  expect(status()?.textContent).toContain(
+    "photo.png cannot be attached: Image exceeds the upload limit",
+  );
+});
+
+it("shows the upload refusal with the server reason", async () => {
+  const reason = "The selected image exceeds the upload limit";
+  draftImageUploads = createDraftImageUploads(() =>
+    Promise.reject(new Error(reason)),
+  );
+  mount("ordinary");
+  pick(png());
+
+  await vi.waitFor(() => {
+    expect(status()?.textContent).toContain("photo.png");
+    expect(status()?.textContent).toContain(reason);
+  });
+  expect(previews()).toHaveLength(0);
+});
+
+it("blocks button and keyboard submission while a file is uploading", async () => {
+  const onSend = vi.fn();
+  mount("ordinary", { onSend });
+  const input = container.querySelector("textarea")!;
+  await act(() => {
+    input.value = "Describe this photo";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(sendButton().disabled).toBe(false);
+  pick(png());
+  await vi.waitFor(() => {
+    expect(previews()).toHaveLength(1);
+  });
+
+  expect(sendButton().disabled).toBe(true);
+  await act(() => {
+    sendButton().click();
+    input.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+    );
+  });
+  expect(onSend).not.toHaveBeenCalled();
+  expect(input.value).toBe("Describe this photo");
+});
+
+it("hides only the persisted images referenced by unsettled sends for this task", async () => {
+  const peerImage = { ...draftImage, id: "peer" };
+  mount("ordinary", {
+    serverDraftImages: { images: [draftImage, peerImage], seq: 2 },
+  });
+  const sources = () =>
+    Array.from(previews(), (image) => image.getAttribute("src"));
+  const firstUrl = `/api/draft-image?tid=${tid}&id=${draftImage.id}`;
+  const peerUrl = `/api/draft-image?tid=${tid}&id=${peerImage.id}`;
+  const entry = {
+    tid,
+    nonce: "photo-send",
+    content: [{ type: "draft_image", id: draftImage.id }],
+    createdAt: 0,
+  };
+  expect(sources()).toEqual([firstUrl, peerUrl]);
+  await act(() => {
+    outbox.add({ ...entry, tid: tid + 1, nonce: "other-send" });
+  });
+  expect(sources()).toEqual([firstUrl, peerUrl]);
+  await act(() => {
+    outbox.add(entry);
+  });
+  expect(sources()).toEqual([peerUrl]);
+  await act(() => {
+    outbox.add({ ...entry, cancelledWithAttachments: true });
+  });
+  expect(sources()).toEqual([firstUrl, peerUrl]);
+});
+
+it("keeps a removed persisted image visible until the server updates the draft", async () => {
+  const onRemoveDraftImages = vi.fn();
+  mount("ordinary", {
+    onRemoveDraftImages,
+    serverDraftImages: { images: [draftImage], seq: 1 },
+  });
+  expect(previews()).toHaveLength(1);
+  await act(() => {
+    container
+      .querySelector<HTMLButtonElement>('[aria-label="Remove image"]')!
+      .click();
+  });
+  expect(onRemoveDraftImages).toHaveBeenCalledExactlyOnceWith(tid, [
+    draftImage.id,
+  ]);
+  expect(previews()).toHaveLength(1);
+
+  mount("ordinary", {
+    onRemoveDraftImages,
+    serverDraftImages: { images: [], seq: 1 },
+  });
+  expect(previews()).toHaveLength(0);
+});
+
 it("names every refused file in a mixed selection after the valid image loads", async () => {
   mount("ordinary");
   pick(
@@ -211,17 +607,20 @@ it("clears a refusal when sending a text-only suggestion", async () => {
         onInterrupt={() => {}}
         sessionId="session"
         ordinaryDraftStore={createOrdinaryDraftStore()}
+        draftImageUploads={draftImageUploads}
+        tid={tid}
+        serverDraftImages={{ images: [draftImage], seq: 1 }}
         onSend={onSend}
         suggestions={[suggestion]}
       />,
       container,
     );
   });
-  pick(heic(), png());
+  pick(heic());
   await waitFor(() => {
-    expect(previews()).toHaveLength(1);
+    expect(status()?.textContent).toContain("photo.heic");
   });
-  expect(status()?.textContent).toContain("photo.heic");
+  expect(previews()).toHaveLength(1);
 
   void act(() => {
     container.querySelector<HTMLButtonElement>(".btn-suggestion")!.click();
@@ -823,6 +1222,7 @@ function mountSuggestionFlag(
           onInterrupt={() => {}}
           sessionId="session"
           ordinaryDraftStore={createOrdinaryDraftStore()}
+          draftImageUploads={draftImageUploads}
           onSend={() => {}}
           suggestions={["Describe the project", "Review the changes"]}
           suggestionsTraceId={traceId}
@@ -887,4 +1287,73 @@ it("enables feedback again when a new suggestion trace is shown", async () => {
 
   mountSuggestionFlag(true, "trace-2", onFeedback);
   expect(suggestionFlag().disabled).toBe(false);
+});
+
+it("keeps a peer's accepted image hidden before the local server list catches up", async () => {
+  const storageKey = "cydo.outbox.v1";
+  const entry = {
+    tid,
+    nonce: "peer-send",
+    content: [{ type: "draft_image", id: draftImage.id }],
+    createdAt: 0,
+  };
+  const onSend = vi.fn();
+  mount("ordinary", {
+    onSend,
+    serverDraftImages: { images: [draftImage], seq: 1 },
+  });
+  expect(previews()).toHaveLength(1);
+
+  const pendingValue = JSON.stringify([entry]);
+  await act(() => {
+    localStorage.setItem(storageKey, pendingValue);
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: storageKey,
+        newValue: pendingValue,
+        storageArea: localStorage,
+      }),
+    );
+  });
+  expect(previews()).toHaveLength(0);
+
+  const oldValue = localStorage.getItem(storageKey);
+  const ledgerKey = "cydo.outbox.accepted-draft-images.v1";
+  const acceptedValue = JSON.stringify({ [tid]: [draftImage.id] });
+  await act(() => {
+    localStorage.setItem(ledgerKey, acceptedValue);
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: ledgerKey,
+        newValue: acceptedValue,
+        storageArea: localStorage,
+      }),
+    );
+    localStorage.setItem(storageKey, "[]");
+    window.dispatchEvent(
+      new StorageEvent("storage", {
+        key: storageKey,
+        oldValue,
+        newValue: "[]",
+        storageArea: localStorage,
+      }),
+    );
+  });
+  expect(outbox.byTid(tid)).toEqual([]);
+  expect(previews()).toHaveLength(0);
+
+  const input = container.querySelector("textarea")!;
+  await act(() => {
+    input.value = "send without the consumed image";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(() => {
+    sendButton().click();
+  });
+  expect(onSend).toHaveBeenCalledExactlyOnceWith(
+    "send without the consumed image",
+    undefined,
+  );
+  mount("ordinary", { onSend, serverDraftImages: { images: [], seq: 1 } });
+  expect(previews()).toHaveLength(0);
 });

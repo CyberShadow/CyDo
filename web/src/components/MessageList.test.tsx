@@ -447,6 +447,46 @@ it.each([true, false])(
   },
 );
 
+it.each(["hi", ""])(
+  "omits pending draft image references from the outbox placeholder with text %j",
+  (text) => {
+    const root = roots.create();
+    const tid = 7;
+    const nonce = "pending-photo";
+    outbox.add({
+      tid,
+      nonce,
+      content: [
+        ...(text ? [{ type: "text", text }] : []),
+        { type: "draft_image", id: "x" },
+      ],
+      createdAt: 1,
+    });
+    try {
+      roots.render(
+        <DevModeContext.Provider value={true}>
+          <MessageListWithTaskLinks
+            taskTid={tid}
+            messages={[]}
+            replacementEvents={new Map()}
+            blocks={new Map()}
+            isProcessing={false}
+            bandStatus=""
+          />
+        </DevModeContext.Provider>,
+        root,
+      );
+
+      const placeholder = root.querySelector("#msg-outbox-pending-photo");
+      expect(placeholder).not.toBeNull();
+      if (text) expect(placeholder?.textContent).toContain(text);
+      expect(root.querySelector(".unknown-block")).toBeNull();
+    } finally {
+      outbox.remove(nonce);
+    }
+  },
+);
+
 describe("MessageList sub-task end footer", () => {
   it.each([
     {

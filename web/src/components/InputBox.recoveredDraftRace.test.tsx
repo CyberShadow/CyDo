@@ -2,6 +2,7 @@
  * @vitest-environment jsdom
  * @vitest-environment-options { "pretendToBeVisual": true }
  */
+import { createDraftImageUploads } from "../draftImageUploads";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { options, render } from "preact";
 import { act } from "preact/test-utils";
@@ -59,6 +60,8 @@ interface MountOptions {
   onSaveDraft?: (draft: string, trigger: DraftSaveTrigger) => boolean;
 }
 
+const draftImageUploads = createDraftImageUploads(() => new Promise(() => {}));
+
 function ordinaryInput(
   store: OrdinaryDraftStore,
   sent: string[],
@@ -80,6 +83,7 @@ function ordinaryInput(
       inputDraft={options.inputDraft}
       onInputDraftConsumed={() => {}}
       ordinaryDraftStore={store}
+      draftImageUploads={draftImageUploads}
       onSaveDraft={options.onSaveDraft}
     />
   );

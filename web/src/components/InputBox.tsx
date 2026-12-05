@@ -11,9 +11,16 @@ import {
 } from "preact/hooks";
 import type { DraftSaveTrigger } from "../connection";
 import { useDevMode } from "../devMode";
+import { draftImageUrl, type PendingImage } from "../draftImages";
+import type { DraftImageUploads } from "../draftImageUploads";
+import { outbox } from "../outbox";
 import type { ImageAttachment } from "../draftReconciler";
 import { isHeicType, sniffImageType } from "../imageSniff";
-import type { HeicConversionStatus } from "../protocol";
+import type {
+  DraftImage,
+  DraftImageList,
+  HeicConversionStatus,
+} from "../protocol";
 import {
   invalidateControlledImageEntry,
   publishControlledImageEntry,
@@ -39,7 +46,10 @@ interface CommonProps {
 
 interface OrdinaryProps extends CommonProps {
   mode?: "ordinary";
-  onSend: (text: string, images?: ImageAttachment[]) => void;
+  onSend: (text: string, images?: readonly DraftImage[]) => void;
+  serverDraftImages?: DraftImageList;
+  draftImageUploads: DraftImageUploads;
+  onRemoveDraftImages?: (tid: number, ids: string[]) => void;
   sessionId: string;
   tid?: number;
   inputDraft?: string;
@@ -98,6 +108,8 @@ function useImageAttachments(
   resetToken?: number,
   imageStore?: ControlledImageStore,
   imageKey?: string,
+  onAccepted?: (images: PendingImage[]) => void,
+  onBatchStart?: () => void,
 ) {
   const imageEntry =
     imageStore && imageKey !== undefined && resetToken !== undefined
@@ -163,6 +175,13 @@ function useImageAttachments(
     setIsDragging(false);
   }, [enabled, imageEntry, resetToken, imageKey]);
 
+  useLayoutEffect(
+    () => () => {
+      localGeneration.current++;
+    },
+    [],
+  );
+
   const clearRefusals = () => {
     if (imageEntry) {
       if (imageStore!.entries.get(imageKey!) !== imageEntry) return;
@@ -213,6 +232,7 @@ function useImageAttachments(
         : generation === localGeneration.current;
 
     clearRefusals();
+    onBatchStart?.();
     const batch = await Promise.all(
       Array.from(files, async (file) => ({
         file,
@@ -243,7 +263,7 @@ function useImageAttachments(
     const conversion = getHeicConversion();
     const unsupported: string[] = [];
     const refused: string[] = [];
-    const attachments: ImageAttachment[] = [];
+    const attachments: PendingImage[] = [];
     for (const { file, type, dataURL } of results) {
       if (type === undefined || dataURL === null) {
         refused.push(`Could not read ${file.name}.`);
@@ -261,7 +281,7 @@ function useImageAttachments(
           id: crypto.randomUUID(),
           name: file.name,
           dataURL: `data:${type};base64,${base64}`,
-          base64,
+          file,
           mediaType: type,
         });
       } else {
@@ -274,15 +294,29 @@ function useImageAttachments(
         : "JPEG, PNG, GIF, or WebP";
       refused.push(`Cannot attach ${unsupported.join(", ")}. Use ${formats}.`);
     }
+    if (onAccepted) {
+      setLocalRefusals((previous) => [...previous, ...refused]);
+      onAccepted(attachments);
+      return;
+    }
+    const inlineImages = attachments.map(
+      ({ id, name, dataURL, mediaType }) => ({
+        id,
+        name,
+        dataURL,
+        mediaType,
+        base64: dataURL.split(",")[1]!,
+      }),
+    );
     if (entry) {
       publishControlledImageEntry(
         entry,
-        [...entry.images, ...attachments],
+        [...entry.images, ...inlineImages],
         [...entry.refusals, ...refused],
       );
       return;
     }
-    setImages((previous) => [...previous, ...attachments]);
+    setImages((previous) => [...previous, ...inlineImages]);
     setLocalImagesGeneration(generation);
     setLocalRefusals((previous) => [...previous, ...refused]);
   };
@@ -404,7 +438,10 @@ function ImagePreviews({
   onRemove,
   disabled = false,
 }: {
-  images: ImageAttachment[];
+  images: readonly (Pick<
+    ImageAttachment,
+    "id" | "name" | "dataURL" | "mediaType"
+  > & { uploading?: boolean })[];
   onRemove: (id: string) => void;
   disabled?: boolean;
 }) {
@@ -417,6 +454,9 @@ function ImagePreviews({
             <span class="image-preview-label">HEIC {image.name}</span>
           ) : (
             <img src={image.dataURL} alt="Attached" />
+          )}
+          {image.uploading && (
+            <span class="image-preview-label">Uploading…</span>
           )}
           <button
             class="close-btn image-preview-remove"
@@ -457,10 +497,11 @@ export function InputBox(props: InputBoxProps) {
   return props.mode === "controlled" ? (
     <ControlledInputBox {...props} />
   ) : (
-    <OrdinaryInputBox {...props} />
+    <OrdinaryInputBox key={props.sessionId} {...props} />
   );
 }
 
+const emptyDraftImageList: DraftImageList = { images: [], seq: 0 };
 function OrdinaryInputBox({
   onSend,
   onInterrupt,
@@ -470,9 +511,13 @@ function OrdinaryInputBox({
   heicConversion,
   getHeicConversion,
   sessionId,
+  tid,
   inputDraft,
   onInputDraftConsumed,
   serverDraft,
+  serverDraftImages = emptyDraftImageList,
+  draftImageUploads,
+  onRemoveDraftImages,
   ordinaryDraftStore,
   onSaveDraft,
   inputRef,
@@ -523,24 +568,60 @@ function OrdinaryInputBox({
     [ordinaryDraftStore, sessionId],
   );
 
+  const [, setImageVersion] = useState(0);
+  useLayoutEffect(() => {
+    const refresh = () => {
+      setImageVersion((version) => version + 1);
+    };
+    const unsubscribeUploads = draftImageUploads.subscribe(refresh);
+    const unsubscribeOutbox = outbox.subscribe(refresh);
+    return () => {
+      unsubscribeUploads();
+      unsubscribeOutbox();
+    };
+  }, [draftImageUploads]);
+
+  const imageView = () =>
+    tid === undefined
+      ? { persisted: [], pending: [] }
+      : draftImageUploads.view(
+          tid,
+          serverDraftImages,
+          outbox.hiddenDraftImageIds(tid),
+        );
+  const { persisted: images, pending } = imageView();
+  const uploading = pending.length > 0;
   const {
-    images,
-    setImages,
     isDragging,
     addFiles,
-    refusals,
-    clearRefusals,
+    refusals: intakeRefusals,
+    clearRefusals: clearIntakeRefusals,
     onPaste,
     onDragOver,
     onDragLeave,
     onDrop,
   } = useImageAttachments(
-    !disabled && !ending,
+    !disabled && !ending && tid !== undefined,
     getHeicConversion,
     undefined,
     undefined,
     sessionId,
+    (accepted) => {
+      if (tid === undefined) throw new Error("Cannot upload without a task");
+      draftImageUploads.start(tid, accepted);
+    },
+    () => {
+      if (tid !== undefined) draftImageUploads.clearRefusals(tid);
+    },
   );
+  const refusals =
+    tid === undefined
+      ? intakeRefusals
+      : [...intakeRefusals, ...draftImageUploads.refusals(tid)];
+  const clearRefusals = () => {
+    clearIntakeRefusals();
+    if (tid !== undefined) draftImageUploads.clearRefusals(tid);
+  };
 
   useLayoutEffect(() => {
     const flushDraft = () => {
@@ -632,13 +713,16 @@ function OrdinaryInputBox({
   }, [inputDraft, onInputDraftConsumed, ordinaryDraftStore, sessionId]);
 
   const sendMessage: OrdinaryProps["onSend"] = (...args) => {
+    if (uploading || disabled || ending) return;
     clearRefusals();
     onSend(...args);
   };
 
   const send = () => {
-    if (!draftActive.current) return;
+    if (!draftActive.current || uploading || disabled || ending) return;
     const trimmed = text.trim();
+    const { persisted: images, pending } = imageView();
+    if (pending.length > 0) return;
     if (!trimmed && images.length === 0) return;
     if (textRef.current) {
       writeText("");
@@ -646,7 +730,6 @@ function OrdinaryInputBox({
     } else {
       saveDraftDebounced.flush("submit-clear");
     }
-    setImages([]);
     sendMessage(trimmed, images.length > 0 ? images : undefined);
     textareaRef.current?.focus();
   };
@@ -677,6 +760,7 @@ function OrdinaryInputBox({
               <button
                 key={suggestion}
                 class="btn btn-suggestion"
+                disabled={uploading}
                 draggable
                 onDragStart={(event) => {
                   event.dataTransfer!.setData("text/plain", suggestion);
@@ -719,10 +803,22 @@ function OrdinaryInputBox({
           </div>
         )}
       <ImagePreviews
-        images={images}
+        images={[
+          ...images.map(({ id, name, media_type }) => ({
+            id,
+            name,
+            mediaType: media_type,
+            dataURL: draftImageUrl(tid!, id),
+          })),
+          ...pending.map((image) => ({ ...image, uploading: true })),
+        ]}
         disabled={disabled}
         onRemove={(id) => {
-          setImages((previous) => previous.filter((image) => image.id !== id));
+          if (pending.some((image) => image.id === id)) {
+            draftImageUploads.cancel(tid!, id);
+          } else {
+            onRemoveDraftImages?.(tid!, [id]);
+          }
         }}
       />
       {refusals.length > 0 && (
@@ -750,7 +846,7 @@ function OrdinaryInputBox({
       />
       <AttachButton
         key="attach"
-        disabled={disabled || !!ending}
+        disabled={disabled || !!ending || tid === undefined}
         heicAvailable={heicConversion.available}
         onFiles={addFiles}
       />
@@ -763,7 +859,12 @@ function OrdinaryInputBox({
         key="send"
         class="btn btn-send"
         onClick={send}
-        disabled={disabled || !!ending || (!text.trim() && images.length === 0)}
+        disabled={
+          disabled ||
+          !!ending ||
+          uploading ||
+          (!text.trim() && images.length === 0)
+        }
       >
         Send
       </button>

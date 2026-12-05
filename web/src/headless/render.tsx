@@ -1,4 +1,5 @@
 import { collectInputDraftTids } from "../ordinaryDraftStore";
+import { createDraftImageUploads } from "../draftImageUploads";
 import renderToString from "preact-render-to-string";
 import { OverlayProvider } from "../overlay";
 import { DevModeContext } from "../devMode";
@@ -164,6 +165,7 @@ function taskMarkup(client: RenderClient, tid: number) {
       onUndoDismiss={unexpectedInteraction}
       onClearInputDraft={unexpectedInteraction}
       ordinaryDraftStore={draftStore}
+      draftImageUploads={createDraftImageUploads(unexpectedInteraction)}
       onSaveDraft={unexpectedInteraction}
       theme="dark"
       onToggleTheme={unexpectedInteraction}

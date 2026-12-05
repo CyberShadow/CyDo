@@ -1,6 +1,7 @@
 import type { TaskTypeChangeChoice } from "./protocol";
 import type { WorkspaceInfo } from "./generated/protocol";
 import { taskInProject } from "./taskScope";
+import type { DraftImageUploads } from "./draftImageUploads";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
   TaskOverrides,
@@ -53,6 +54,7 @@ import type {
   ControlMessage,
   ContentBlock,
   AskUserQuestionDraftAnswer,
+  DraftImage,
   DraftUpdatedMessage,
   PermissionPromptDraft,
   Notice,
@@ -91,7 +93,12 @@ import {
 import { deepFreeze } from "./testing/deepFreeze";
 import { permissionAwaitingAgent } from "./permissionHandoff";
 import { WriteBatch } from "./writeBatch";
-import { isPendingSend, outbox, type OutboxEntry } from "./outbox";
+import {
+  displayedSendContent,
+  isPendingSend,
+  outbox,
+  type OutboxEntry,
+} from "./outbox";
 import {
   canonicalUserTextFromContentAndMeta,
   canonicalUserTextFromDisplayMessage,
@@ -170,7 +177,7 @@ function stageSubmissionRecovery(
   draft: string | undefined,
 ) {
   const attachments = (entry.content as ContentBlock[]).some(
-    (block) => block.type === "image",
+    (block) => block.type === "image" || block.type === "draft_image",
   );
   const recovery: OutboxEntry[] = [];
   if (attachments) recovery.push({ ...entry, cancelledWithAttachments: true });
@@ -283,7 +290,8 @@ export interface TaskManager {
   connectionStatus: ConnectionStatus;
   signedOut: boolean;
   tasksLoaded: boolean;
-  send: (uuid: string, text: string, images?: ImageAttachment[]) => void;
+  send: (uuid: string, text: string, images?: readonly DraftImage[]) => void;
+  removeDraftImages?: (tid: number, ids: string[]) => void;
   interrupt: (uuid: string) => void;
   kill: (uuid: string) => void;
   closeStdin: (uuid: string) => void;
@@ -812,6 +820,7 @@ export function useTaskManager(
     message: string,
   ) => void,
   controlledImageStore?: ControlledImageStore,
+  draftImageUploads?: DraftImageUploads,
 ): TaskManager {
   const [workspacesReceived, setWorkspacesReceived] = useState(false);
   const [connectionStatus, setConnectionStatus] =
@@ -1360,56 +1369,23 @@ export function useTaskManager(
       nonce: string,
       options?: { attachmentNames?: string[] },
     ) => {
-      outbox.add({
+      const stored = outbox.add({
         tid,
         nonce,
         content,
         createdAt: Date.now(),
         ...options,
       });
+      if (!stored && content.some((block) => block.type === "draft_image")) {
+        return false;
+      }
       if (outboxReplayedEpochRef.current !== openConnectionEpochRef.current) {
         outboxAttemptedNoncesRef.current.add(nonce);
       }
       connRef.current?.sendMessage(tid, content, nonce);
+      return true;
     },
     [],
-  );
-
-  const sendRealTask = useCallback(
-    (uuid: string, text: string, images?: readonly ImageAttachment[]) => {
-      const task = liveStates.get(uuid);
-      if (!task || task.tid === null) {
-        throw new Error(`Cannot send to missing real task ${uuid}`);
-      }
-      const content = buildContentBlocks(text, images);
-      const displayContent =
-        content as import("./protocol").AssistantContentBlock[];
-      const nonce = crypto.randomUUID();
-      sendMessageAttempt(task.tid, content, nonce, {
-        attachmentNames: images?.map(({ name }) => name),
-      });
-      const msgIdCounter = task.msgIdCounter + 1;
-      const updated: TaskState = {
-        ...task,
-        msgIdCounter,
-        messages: [
-          ...task.messages,
-          {
-            id: `opt-${msgIdCounter}`,
-            type: "user",
-            content: displayContent,
-            ackState: 4,
-            pending: true,
-            nonce,
-            isProvisional: true,
-          },
-        ],
-        isProcessing: true,
-        suggestions: undefined,
-      };
-      commitTask(uuid, updated);
-    },
-    [sendMessageAttempt, commitTask],
   );
 
   const [pendingTitleSaves, setPendingTitleSaves] = useState<
@@ -1494,6 +1470,75 @@ export function useTaskManager(
     console.error("Server error:", message, "tid:", tid);
     setServerError({ message, tid });
   }, []);
+
+  const mergeRecoveredDraft = useCallback(
+    (task: TaskState, text: string): string | undefined => {
+      const current = ordinaryDraftStore.ensure(
+        task.uuid,
+        task.serverDraft ?? "",
+      );
+      return text ? (current ? `${current}\n\n${text}` : text) : undefined;
+    },
+    [ordinaryDraftStore],
+  );
+
+  const sendRealTask = useCallback(
+    (uuid: string, text: string, images?: readonly DraftImage[]) => {
+      const task = liveStates.get(uuid);
+      if (!task || task.tid === null) {
+        throw new Error(`Cannot send to missing real task ${uuid}`);
+      }
+      const content = [
+        ...(text ? [{ type: "text", text }] : []),
+        ...(images ?? []).map(({ id }) => ({ type: "draft_image", id })),
+      ];
+      const displayContent = displayedSendContent(content);
+      const nonce = crypto.randomUUID();
+      const sent = sendMessageAttempt(task.tid, content, nonce, {
+        attachmentNames: images?.map(({ name }) => name),
+      });
+      if (!sent) {
+        const draft = mergeRecoveredDraft(task, text);
+        if (draft !== undefined) {
+          ordinaryDraftStore.write(uuid, draft);
+          saveDraft(task.tid, draft, "recovery");
+        }
+        showServerError(
+          "Could not send: browser storage is full or unavailable. Free storage and send again.",
+          task.tid,
+        );
+        return;
+      }
+      const msgIdCounter = task.msgIdCounter + 1;
+      const updated: TaskState = {
+        ...task,
+        msgIdCounter,
+        messages: [
+          ...task.messages,
+          {
+            id: `opt-${msgIdCounter}`,
+            type: "user",
+            content: displayContent,
+            ackState: 4,
+            pending: true,
+            nonce,
+            isProvisional: true,
+          },
+        ],
+        isProcessing: true,
+        suggestions: undefined,
+      };
+      commitTask(uuid, updated);
+    },
+    [
+      sendMessageAttempt,
+      mergeRecoveredDraft,
+      ordinaryDraftStore,
+      saveDraft,
+      showServerError,
+      commitTask,
+    ],
+  );
 
   const executeDraftEffects = useCallback(
     (effects: readonly DraftEffect[]) => {
@@ -2494,15 +2539,7 @@ export function useTaskManager(
             const text = canonicalUserTextFromContentAndMeta(
               entry.content as ContentBlock[],
             );
-            const current = ordinaryDraftStore.ensure(
-              task.uuid,
-              task.serverDraft ?? "",
-            );
-            const draft = text
-              ? current
-                ? `${current}\n\n${text}`
-                : text
-              : undefined;
+            const draft = mergeRecoveredDraft(task, text);
             stageSubmissionRecovery(entry, draft);
             if (draft !== undefined) {
               ordinaryDraftStore.write(task.uuid, draft);
@@ -2656,6 +2693,7 @@ export function useTaskManager(
           const result = editorId
             ? applyDraftEvent({ type: "task-deleted", editorId, tid })
             : null;
+          draftImageUploads?.forgetTask(tid);
           outbox.removeForTask(tid);
           if (taskSettingsRef.current.has(tid))
             updateTaskSettings(tid, undefined);
@@ -2804,12 +2842,14 @@ export function useTaskManager(
       executeDraftEffects,
       materializeDraftTask,
       removeTaskIdentity,
+      draftImageUploads,
       updateTaskSettings,
       invalidatePanelCatalog,
       applyTaskSnapshotEntry,
       requestHistory,
       requestTaskHistory,
       recoverSubmission,
+      mergeRecoveredDraft,
       ordinaryDraftStore,
       saveDraft,
       showServerError,
@@ -3189,6 +3229,7 @@ export function useTaskManager(
         { kind: "control", msg },
         msg.type === "task_write_result" ||
           msg.type === "cydo/submission_rejected" ||
+          msg.type === "draft_images_updated" ||
           (msg.type === "task_deleted" && outbox.byTid(msg.tid).length > 0),
       );
     };
@@ -3204,6 +3245,7 @@ export function useTaskManager(
       flushPendingDraftSaves("controlled-teardown");
       cancelDraftTimers();
       if (controlledImageStore) resetControlledImageStore(controlledImageStore);
+      draftImageUploads?.dispose();
       ordinaryDraftStore.clear();
       clearTasks();
       tidToUuid.clear();
@@ -3212,6 +3254,7 @@ export function useTaskManager(
   }, [
     clearTasks,
     controlledImageStore,
+    draftImageUploads,
     handleTaskMessage,
     handleDraftUpdatedMessage,
     handleControlMessage,
@@ -3290,6 +3333,9 @@ export function useTaskManager(
       return;
     if (outboxReplayedEpochRef.current === epoch) return;
     outboxReplayedEpochRef.current = epoch;
+    const taskIsMissing = (tid: number) => !tidToUuid.has(tid);
+    outbox.forgetAcceptedDraftImages(taskIsMissing);
+    draftImageUploads?.forgetMissingTasks(taskIsMissing);
     const entries = outbox.all();
     let dropped = 0;
     for (const entry of entries) {
@@ -3330,6 +3376,7 @@ export function useTaskManager(
     tasksListEpoch,
     renderedConnectionEpoch,
     isCurrentOpenEpoch,
+    draftImageUploads,
     ordinaryDraftStore,
     saveDraft,
     requestTaskHistory,
@@ -3510,11 +3557,38 @@ export function useTaskManager(
   );
 
   const send = useCallback(
-    (uuid: string, text: string, images?: ImageAttachment[]) => {
+    (uuid: string, text: string, images?: readonly DraftImage[]) => {
       sendRealTask(uuid, text, images);
     },
     [sendRealTask],
   );
+
+  const removeDraftImages = useCallback((tid: number, ids: string[]) => {
+    connRef.current?.removeDraftImages(tid, ids);
+  }, []);
+
+  useEffect(() => {
+    if (!draftImageUploads) return;
+    const reconcile = () => {
+      const epoch = openConnectionEpochRef.current;
+      if (!isCurrentOpenEpoch(epoch) || tasksListEpochRef.current !== epoch)
+        return;
+      draftImageUploads.reconcile(
+        (tid) => getPublishedTask(tid)?.serverDraftImages,
+        epoch,
+        removeDraftImages,
+      );
+    };
+    reconcile();
+    return draftImageUploads.subscribe(reconcile);
+  }, [
+    tasks,
+    tasksListEpoch,
+    getPublishedTask,
+    isCurrentOpenEpoch,
+    removeDraftImages,
+    draftImageUploads,
+  ]);
 
   const interrupt = useCallback((uuid: string) => {
     const tid = liveStates.get(uuid)?.tid ?? null;
@@ -4105,6 +4179,7 @@ export function useTaskManager(
     signedOut,
     tasksLoaded,
     send,
+    removeDraftImages,
     interrupt,
     kill,
     closeStdin,

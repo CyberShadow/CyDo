@@ -1,4 +1,5 @@
 import type {
+  RemoveDraftImagesRequest,
   RequestHistory,
   SetAskUserDraftRequest,
   SetDraftRequest,
@@ -464,6 +465,15 @@ export class Connection {
       content: draft,
       correlation_id,
       trigger,
+    };
+    return this.send(JSON.stringify(request));
+  }
+
+  removeDraftImages(tid: number, ids: string[]) {
+    const request: RemoveDraftImagesRequest = {
+      type: "remove_draft_images",
+      tid,
+      ids,
     };
     return this.send(JSON.stringify(request));
   }

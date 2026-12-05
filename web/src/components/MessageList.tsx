@@ -20,7 +20,12 @@ import type {
 } from "../types";
 import type { SubtaskEnd } from "../subtaskResultParent";
 import type { AgnosticEvent, TurnEndReason } from "../protocol";
-import { isPendingSend, outbox, type OutboxEntry } from "../outbox";
+import {
+  displayedSendContent,
+  isPendingSend,
+  outbox,
+  type OutboxEntry,
+} from "../outbox";
 import { submissionIdentities } from "../userText";
 import { hasAnsi, renderAnsi } from "../ansi";
 import { ContextDisclosure } from "./ContextDisclosure";
@@ -1038,7 +1043,7 @@ function isUnsendable(msg: DisplayMessage): boolean {
 
 function makeOutboxPlaceholder(entry: OutboxEntry): DisplayMessage {
   const content = Array.isArray(entry.content)
-    ? (entry.content as DisplayMessage["content"])
+    ? displayedSendContent(entry.content as DisplayMessage["content"])
     : [{ type: "text" as const, text: String(entry.content) }];
   return {
     id: `outbox-${entry.nonce}`,
