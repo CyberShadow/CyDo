@@ -1,6 +1,6 @@
 import { TaskStoreContext } from "./useTaskStore";
 import { OverlayProvider } from "./overlay";
-import { TaskLinkContext } from "./components/TaskLink";
+import { TaskRoutesContext } from "./components/TaskLink";
 import { useCallback, useMemo, useState } from "preact/hooks";
 import { useExportedTaskManager } from "./useExportedTaskManager";
 import { useOutlinePane } from "./useOutlinePane";
@@ -14,7 +14,6 @@ const noop = () => {
 
 export function ExportApp() {
   const {
-    tasks,
     store,
     activeTaskId,
     setActiveTaskId,
@@ -30,9 +29,9 @@ export function ExportApp() {
     readInputDraft,
   } = useExportedTaskManager();
 
-  const taskLinks = useMemo(
-    () => ({ tasks, getTask: getByTid, getTaskHref, taskTypes: typeInfo }),
-    [tasks, getByTid, getTaskHref, typeInfo],
+  const taskRoutes = useMemo(
+    () => ({ getTaskHref, taskTypes: typeInfo }),
+    [getTaskHref, typeInfo],
   );
   const { theme, toggleTheme } = useTheme();
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -62,7 +61,7 @@ export function ExportApp() {
 
   return (
     <TaskStoreContext.Provider value={store}>
-      <TaskLinkContext.Provider value={taskLinks}>
+      <TaskRoutesContext.Provider value={taskRoutes}>
         <ThemeContext.Provider value={theme}>
           <div class={`app has-sidebar${sidebarOpen ? " sidebar-open" : ""}`}>
             {sidebarOpen && (
@@ -136,7 +135,7 @@ export function ExportApp() {
             )}
           </div>
         </ThemeContext.Provider>
-      </TaskLinkContext.Provider>
+      </TaskRoutesContext.Provider>
     </TaskStoreContext.Provider>
   );
 }

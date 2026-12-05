@@ -1,7 +1,7 @@
 import { TaskStore } from "../taskStore";
 import { TaskStoreContext } from "../useTaskStore";
 import type { ComponentChild } from "preact";
-import { TaskLinkContext } from "../components/TaskLink";
+import { TaskRoutesContext } from "../components/TaskLink";
 import type { TaskState } from "../types";
 
 export function withTaskLinks(
@@ -18,16 +18,14 @@ export function withTaskLinks(
   );
   return (
     <TaskStoreContext.Provider value={store}>
-      <TaskLinkContext.Provider
+      <TaskRoutesContext.Provider
         value={{
-          tasks,
-          getTask: (tid) => tasks.get(String(tid)),
           getTaskHref,
           taskTypes: [],
         }}
       >
         {children}
-      </TaskLinkContext.Provider>
+      </TaskRoutesContext.Provider>
     </TaskStoreContext.Provider>
   );
 }

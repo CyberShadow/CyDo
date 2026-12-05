@@ -117,7 +117,7 @@ if (typeof document === "undefined") {
     }),
   });
 }
-const [{ SessionView }, { Sidebar }, { TaskLinkContext }, { WelcomePage }] =
+const [{ SessionView }, { Sidebar }, { TaskRoutesContext }, { WelcomePage }] =
   await Promise.all([
     import("../components/SessionView"),
     import("../components/Sidebar"),
@@ -129,10 +129,9 @@ const unexpectedInteraction = () => {
   throw new Error("The render probe cannot invoke browser event handlers");
 };
 
-function getTaskHref(...args: unknown[]) {
-  const [id] = args;
-  if (args.length !== 1 || typeof id !== "string" || id.length === 0)
-    throw new Error("Expected one task ID in the render probe route");
+function getTaskHref(id: string) {
+  if (id.length === 0)
+    throw new Error("Expected a task ID in the render probe route");
   return "/task/" + id;
 }
 
@@ -195,10 +194,8 @@ function taskMarkup(client: RenderClient, tid: number) {
     <OverlayProvider>
       <DevModeContext.Provider value={devMode}>
         <TaskStoreContext.Provider value={store}>
-          <TaskLinkContext.Provider
+          <TaskRoutesContext.Provider
             value={{
-              tasks: tasksByUuid,
-              getTask: (taskTid) => tasks.get(taskTid),
               getTaskHref,
               taskTypes: [],
             }}
@@ -209,7 +206,7 @@ function taskMarkup(client: RenderClient, tid: number) {
                 {sessionMarkup}
               </div>
             </div>
-          </TaskLinkContext.Provider>
+          </TaskRoutesContext.Provider>
         </TaskStoreContext.Provider>
       </DevModeContext.Provider>
     </OverlayProvider>,

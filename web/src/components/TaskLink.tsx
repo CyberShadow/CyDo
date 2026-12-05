@@ -1,54 +1,23 @@
 import { createContext, type ComponentChildren } from "preact";
 import { useContext } from "preact/hooks";
-import type { TaskState } from "../types";
+import type { TaskHref } from "../routing";
 import type { TypeInfo } from "../useSessionManager";
-import { computeStatusClass } from "../taskStatus";
+import { linkView, type TaskLinkStatus } from "../taskProjections";
+import { useTidProjection } from "../useTaskStore";
 import { TaskIcon } from "./TaskTypeIcon";
 
-export interface TaskLinkDirectory {
-  tasks: Map<string, TaskState>;
-  getTask: (tid: number) => TaskState | undefined;
-  getTaskHref: (id: string) => string;
+interface TaskRoutes {
+  getTaskHref: TaskHref;
   taskTypes: TypeInfo[];
 }
 
-export const TaskLinkContext = createContext<TaskLinkDirectory | null>(null);
+export const TaskRoutesContext = createContext<TaskRoutes | null>(null);
 
-export function useTaskLinks(): TaskLinkDirectory {
-  const directory = useContext(TaskLinkContext);
-  if (directory === null)
-    throw new Error("Task link rendered outside TaskLinkContext");
-  return directory;
-}
-
-interface TaskLinkStatus {
-  tone: string;
-  label: string;
-}
-
-const statusLabels: Record<string, string> = {
-  processing: "Running",
-  waiting: "Waiting",
-  alive: "Active",
-  ending: "Ending",
-  failed: "Failed",
-  resumable: "Stopped",
-  importable: "Importable",
-  completed: "Done",
-  draft: "Draft",
-};
-
-export function taskLinkStatus(task: TaskState): TaskLinkStatus | undefined {
-  if (task.hasPendingQuestion) return { tone: "asking", label: "Asking" };
-  if (task.needsAttention) return { tone: "alive", label: "Needs attention" };
-  const tone = computeStatusClass({
-    ...task,
-    hasMessages: task.messages.length > 0,
-  });
-  if (!tone) return undefined;
-  const label = statusLabels[tone];
-  if (!label) throw new Error(`Unexpected task status class: ${tone}`);
-  return { tone, label };
+export function useTaskRoutes(): TaskRoutes {
+  const routes = useContext(TaskRoutesContext);
+  if (routes === null)
+    throw new Error("Task link rendered outside TaskRoutesContext");
+  return routes;
 }
 
 export function TaskIdentity({
@@ -104,18 +73,13 @@ export function TaskLink({
   title?: string;
   taskType?: string;
 }) {
-  const { getTask, getTaskHref, taskTypes } = useTaskLinks();
-  const task = getTask(tid);
+  const { getTaskHref, taskTypes } = useTaskRoutes();
+  const task = useTidProjection(tid, linkView);
   const title = titleOverride ?? task?.title ?? `Task #${tid}`;
-  const tint = task?.hasPendingQuestion
-    ? " asking"
-    : task?.needsAttention
-      ? " attention"
-      : "";
   return (
     <a
-      class={`task-link task-link-${layout}${tint}`}
-      href={getTaskHref(String(tid))}
+      class={`task-link task-link-${layout}${task?.tint ?? ""}`}
+      href={getTaskHref(String(tid), task ?? null)}
       data-markdown-destination={markdownDestination}
       data-testid={testId}
       title={title}
@@ -124,7 +88,7 @@ export function TaskLink({
         taskType={typeOverride ?? task?.taskType}
         taskTypes={taskTypes}
         title={title}
-        status={task && taskLinkStatus(task)}
+        status={task?.tone ? { tone: task.tone, label: task.label } : undefined}
         chevron={true}
       />
     </a>

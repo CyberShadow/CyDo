@@ -142,6 +142,8 @@ import {
   buildScopedHref,
   canonicalTaskRedirect,
   parseRoute,
+  type TaskHref,
+  type TaskRouteFields,
 } from "./routing";
 
 const IMAGE_OUTBOX_WRITE_ERROR =
@@ -407,7 +409,7 @@ export interface TaskManager {
   navigateHome: () => void;
   navigateToProject: (workspace: string, projectName: string) => void;
   getProjectHref: (workspace: string, projectName: string) => string;
-  getTaskHref: (id: string) => string;
+  getTaskHref: TaskHref;
   getByTid: (tid: number) => TaskState | undefined;
   refreshWorkspaces: () => void;
   scanState: "idle" | "requested" | "scanning";
@@ -931,7 +933,7 @@ export function useTaskManager(
   }, [path, rememberRouteProject]);
 
   const taskContext = useCallback(
-    (t: TaskState | undefined): [string | null, string | null] => {
+    (t: TaskRouteFields | undefined): [string | null, string | null] => {
       if (!t?.projectPath) return [null, null];
       if (t.status === "importable") {
         const project = resolveRouteProject(readBrowserRoute());
@@ -974,7 +976,7 @@ export function useTaskManager(
   const taskRoute = useCallback(
     (
       id: string,
-      lookupTask: (tid: number) => TaskState | undefined,
+      lookupTask: (tid: number) => TaskRouteFields | undefined,
     ): ReturnType<typeof parseRoute> => {
       if (id === "archive" || id === "import") {
         return { ...readBrowserRoute(), tid: id };
@@ -1007,9 +1009,26 @@ export function useTaskManager(
     [],
   );
 
-  const getTaskHref = useCallback(
-    (id: string) => routeHref(taskRoute(id, getPublishedTask)),
-    [getPublishedTask, routeHref, taskRoute],
+  // Importable tasks can inherit the browser's project scope. The resolved
+  // path also tracks changes to the route cache and its connection epoch.
+  const activeRouteProjectPath = resolveRouteProject(parsed)?.projectPath;
+  const getTaskHref = useCallback<TaskHref>(
+    (id, task) =>
+      routeHref(
+        taskRoute(
+          id,
+          task === undefined ? getPublishedTask : () => task ?? undefined,
+        ),
+      ),
+    [
+      getPublishedTask,
+      routeHref,
+      taskRoute,
+      workspaces,
+      activeWorkspace,
+      activeProject,
+      activeRouteProjectPath,
+    ],
   );
 
   const navigate = useCallback(

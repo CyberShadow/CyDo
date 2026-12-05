@@ -3523,10 +3523,10 @@ describe("CyDo call target link", () => {
     expect(root.querySelector(".tool-input-formatted")).toBeNull();
   });
 
-  it("requires TaskLinkContext for an explicit-tid Ask", () => {
+  it("requires TaskRoutesContext for an explicit-tid Ask", () => {
     expect(() =>
       renderToString(h(ToolCall, { ...props, name: "Ask", input: { tid: 7 } })),
-    ).toThrow(/TaskLinkContext/);
+    ).toThrow(/TaskRoutesContext/);
   });
 
   it("renders the result task link independently of the header target", () => {

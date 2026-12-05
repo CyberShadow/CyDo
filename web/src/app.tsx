@@ -2,7 +2,7 @@ import { TaskStoreContext } from "./useTaskStore";
 import { createDraftImageUploads } from "./draftImageUploads";
 import { uploadDraftImage } from "./draftImages";
 import { Modal, OverlayProvider } from "./overlay";
-import { TaskLinkContext } from "./components/TaskLink";
+import { TaskRoutesContext } from "./components/TaskLink";
 import { AccountMenu } from "./components/AccountMenu";
 import { ThemeToggle } from "./components/ThemeToggle";
 import {
@@ -151,9 +151,9 @@ function AppContent() {
     };
   }, [customCss]);
 
-  const taskLinks = useMemo(
-    () => ({ tasks, getTask: getByTid, getTaskHref, taskTypes: typeInfo }),
-    [tasks, getByTid, getTaskHref, typeInfo],
+  const taskRoutes = useMemo(
+    () => ({ getTaskHref, taskTypes: typeInfo }),
+    [getTaskHref, typeInfo],
   );
   const browserTaskId = getActiveTaskId();
   const tasksLoading = connected && !tasksLoaded;
@@ -363,7 +363,7 @@ function AppContent() {
   if (activeWorkspace === null && activeTaskId === null) {
     return (
       <TaskStoreContext.Provider value={store}>
-        <TaskLinkContext.Provider value={taskLinks}>
+        <TaskRoutesContext.Provider value={taskRoutes}>
           <DevModeContext.Provider value={devMode}>
             <ThemeContext.Provider value={theme}>
               <div class="app welcome-page-container">
@@ -405,7 +405,7 @@ function AppContent() {
               </div>
             </ThemeContext.Provider>
           </DevModeContext.Provider>
-        </TaskLinkContext.Provider>
+        </TaskRoutesContext.Provider>
       </TaskStoreContext.Provider>
     );
   }
@@ -599,7 +599,7 @@ function AppContent() {
 
   return (
     <TaskStoreContext.Provider value={store}>
-      <TaskLinkContext.Provider value={taskLinks}>
+      <TaskRoutesContext.Provider value={taskRoutes}>
         <DevModeContext.Provider value={devMode}>
           <ThemeContext.Provider value={theme}>
             <div class={`app has-sidebar${sidebarOpen ? " sidebar-open" : ""}`}>
@@ -843,7 +843,7 @@ function AppContent() {
             </div>
           </ThemeContext.Provider>
         </DevModeContext.Provider>
-      </TaskLinkContext.Provider>
+      </TaskRoutesContext.Provider>
     </TaskStoreContext.Provider>
   );
 }

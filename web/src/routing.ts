@@ -1,3 +1,11 @@
+import type { TaskState } from "./types";
+
+export type TaskRouteFields = Partial<
+  Pick<TaskState, "workspace" | "projectPath" | "status">
+>;
+
+export type TaskHref = (id: string, task?: TaskRouteFields | null) => string;
+
 // URL construction/decoding for the `/<workspace>/<project>/...` route family.
 
 export function encodeProjectName(projectName: string): string {

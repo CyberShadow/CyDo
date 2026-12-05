@@ -1,8 +1,12 @@
 // @vitest-environment jsdom
+import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
+import { taskLinkStatus } from "../taskProjections";
+import { TaskStore } from "../taskStore";
 import { makeTaskState, type TaskState } from "../types";
-import { TaskLink, TaskLinkContext, taskLinkStatus } from "./TaskLink";
+import { TaskStoreContext } from "../useTaskStore";
+import { TaskLink, TaskRoutesContext } from "./TaskLink";
 
 describe("taskLinkStatus", () => {
   const cases: [
@@ -78,25 +82,32 @@ describe("TaskLink", () => {
 
   function mountChip(initialTask?: TaskState) {
     const root = roots.create();
-    const chip = <TaskLink tid={7} layout="chip" testId="target-task" />;
-    let tasks: Map<string, TaskState>;
-    const getTask = (tid: number) => tasks.get(String(tid));
+    const store = new TaskStore();
     const getTaskHref = (id: string) => `/workspace/task/${id}`;
 
-    function publish(task?: TaskState) {
-      tasks = task ? new Map([["7", task]]) : new Map<string, TaskState>();
-      roots.render(
-        <TaskLinkContext.Provider
-          value={{ tasks, getTask, getTaskHref, taskTypes: [] }}
-        >
-          {chip}
-        </TaskLinkContext.Provider>,
-        root,
-      );
+    function publish(task: TaskState) {
+      return act(() => {
+        store.publish([[task.uuid, task]], "always");
+      });
     }
 
-    publish(initialTask);
-    return { root, publish };
+    if (initialTask) store.publish([[initialTask.uuid, initialTask]], "always");
+    roots.render(
+      <TaskStoreContext.Provider value={store}>
+        <TaskRoutesContext.Provider value={{ getTaskHref, taskTypes: [] }}>
+          <TaskLink tid={7} layout="chip" testId="target-task" />
+        </TaskRoutesContext.Provider>
+      </TaskStoreContext.Provider>,
+      root,
+    );
+    return {
+      root,
+      publish,
+      clear: () =>
+        act(() => {
+          store.clear();
+        }),
+    };
   }
 
   it("renders the known task's identity and status in a single anchor", () => {
@@ -130,14 +141,27 @@ describe("TaskLink", () => {
     expect(anchor.querySelector(".task-link-status")).toBeNull();
   });
 
-  it("updates the status in place when the task finishes", () => {
+  it("updates a missing link when its tid is published, cleared, and reused", async () => {
+    const { root, publish, clear } = mountChip();
+    const linkTitle = () => root.querySelector(".task-link-title")?.textContent;
+
+    expect(linkTitle()).toBe("Task #7");
+    await publish(runningTask);
+    expect(linkTitle()).toBe(title);
+    await clear();
+    expect(linkTitle()).toBe("Task #7");
+    await publish(makeTaskState(7, true, false, "Replacement task"));
+    expect(linkTitle()).toBe("Replacement task");
+  });
+
+  it("updates the status in place when the task finishes", async () => {
     const { root, publish } = mountChip(runningTask);
     const anchor = root.querySelector("a")!;
     expect(anchor.querySelector(".task-link-status")?.textContent).toBe(
       "Running",
     );
 
-    publish({
+    await publish({
       ...runningTask,
       alive: false,
       isProcessing: false,

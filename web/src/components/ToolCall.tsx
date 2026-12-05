@@ -2,7 +2,7 @@ import {
   TaskIdentity,
   TaskLink,
   TaskLinkCaption,
-  useTaskLinks,
+  useTaskRoutes,
 } from "./TaskLink";
 import { parseCreatedTaskResult } from "../cydoToolResults";
 import {
@@ -596,7 +596,7 @@ function TaskSpecsInput({
   tasks: NonNullable<ReturnType<typeof decodeTaskSpec>>[];
   spawnedTids?: ReadonlyMap<number, number>;
 }) {
-  const { taskTypes } = useTaskLinks();
+  const { taskTypes } = useTaskRoutes();
   return (
     <Fragment>
       {tasks.map(({ taskType, description, prompt, rest }, i) => {
