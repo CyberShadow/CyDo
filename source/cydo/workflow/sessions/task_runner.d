@@ -664,7 +664,7 @@ class TaskSessionRunner
 	private void runEndGates(int tid)
 	{
 		auto task = requireTask(tid, "End gates require a live task");
-		if (task.lastTurnFailed || task.nativeUndoBlocksDelivery)
+		if (task.turns.failed || task.nativeUndoBlocksDelivery)
 			return endTask(tid);
 		auto session = sessionForTask(tid);
 		ulong token;
@@ -764,7 +764,7 @@ class TaskSessionRunner
 			statusWasAlreadyTarget = true;
 			deliveredPendingSubTask = host_.recordChildTerminal(tid);
 		}
-		else if (exitCode == 0 && !current.lastTurnFailed && host_.hasLiveBatchOwner(tid))
+		else if (exitCode == 0 && !current.turns.failed && host_.hasLiveBatchOwner(tid))
 			deliveredPendingSubTask = host_.finalizeCompletedSubTask(tid);
 		else
 		{
@@ -1568,7 +1568,7 @@ public:
 		td.sessionKilled = false;
 		td.exitRequested = false;
 		td.hadTurnResult = false;
-		td.lastTurnFailed = false;
+		td.turns.resetOutcome();
 		td.ending = false;
 		td.clearLastSessionStatus();
 		td.turnWorkingTs = 0;
@@ -1725,16 +1725,19 @@ public:
 				return;
 			}
 
+			auto purpose = current.turns.resultPurpose;
 			auto turnText = taskAgent.extractResultText(ev.translated);
-			current.lastTurnFailed = isErrorTurnResult(ev.translated);
+			// A delivered question retains its existing error and close semantics.
+			bool preservesOutcome = purpose == TurnPurpose.aside && !current.turns.resultHadQuestionDelivery;
+			bool failed = !preservesOutcome && isErrorTurnResult(ev.translated);
 			bool hasOnYield = taskHasOnYield(current);
 			bool batchWaiting = host_.hasLiveBatchOwner(tid);
 			bool awaited = batchWaiting && current.pendingContinuation is null && !hasOnYield;
-			auto failureReason = current.lastTurnFailed
+			auto failureReason = failed
 				? turnFailureReason(ev.translated, turnText) : null;
-			bool failedYield = inYieldGateWindow(current) && current.lastTurnFailed && awaited;
+			bool failedYield = inYieldGateWindow(current) && failed && awaited;
 			bool wasBusy = current.turns.busy;
-			auto purpose = current.turns.turnResult(TurnResult(failureReason, failedYield, batchWaiting));
+			current.turns.turnResult(TurnResult(failureReason, failedYield, batchWaiting));
 			if (wasBusy && current.turns.quiescent)
 				host_.publishTaskSnapshot(tid);
 			if (current.status == TaskStatus.failed)
@@ -1753,12 +1756,12 @@ public:
 					host_.failPresentedChildQuestions(tid, failureReason);
 				settleFailedOutcome(tid, failureReason, failedTurnSubject);
 			}
-			else if (current.lastTurnFailed && inYieldGateWindow(current))
+			else if (failed && inYieldGateWindow(current))
 			{
 				applySessionFailure(current, failureReason, failedTurnSubject);
 				host_.persistResultText(tid, current.resultText);
 			}
-			else if (current.lastTurnFailed)
+			else if (failed)
 				current.resultText = turnText;
 			else final switch (purpose)
 			{
@@ -2109,7 +2112,7 @@ public:
 			}
 
 			bool consumerWaiting = host_.hasLiveBatchOwner(tid);
-			if (cleanExit && consumerWaiting && !current.lastTurnFailed)
+			if (cleanExit && consumerWaiting && !current.turns.failed)
 			{
 				beginYieldWindow(current);
 				ulong token;
@@ -2157,7 +2160,7 @@ public:
 	{
 		if (exitKeepsStatus(task.status))
 			return true;
-		auto targetStatus = exitCode == 0 && !task.lastTurnFailed
+		auto targetStatus = exitCode == 0 && !task.turns.failed
 			? TaskStatus.completed : TaskStatus.failed;
 		if (exitCode != 0 && !task.wasKilledByUser && inYieldGateWindow(task))
 			applyUnexpectedExit(task);
@@ -2396,7 +2399,9 @@ public:
 		if (host_.shuttingDown() || sessionEnding(tid) || host_.pump(tid))
 			return;
 		auto owed = current.turns.takeResult();
-		auto result = owed.get(TurnResult(failedTurnSubject, false, host_.hasLiveBatchOwner(tid)));
+		auto result = owed.get(TurnResult(current.turns.failureReason,
+			false, host_.hasLiveBatchOwner(tid)));
+		bool failed = result.failureReason.length > 0;
 		assert(!(current.turns.userOwned && result.batchWaiting), "A user-owned session has no batch consumer");
 
 		auto session = sessionForTask(tid);
@@ -2425,7 +2430,7 @@ public:
 		// it left running) and a failed turn are final regardless.
 		auto running = session.backgroundWork;
 		if (running.length > 0 && current.pendingContinuation is null
-			&& !current.lastTurnFailed)
+			&& !failed)
 		{
 			if (current.turns.remindBackgroundWork(running))
 			{
@@ -2446,11 +2451,11 @@ public:
 		bool completesOnIdle = !consumerWaiting && current.relationType == "subtask" && !current.turns.userOwned
 			&& !host_.shuttingDown();
 		// An accepted continuation owns the turn result and any owed question.
-		if (!result.failedYield && current.lastTurnFailed && current.pendingContinuation is null
+		if (!result.failedYield && failed && current.pendingContinuation is null
 			&& (consumerWaiting || completesOnIdle) && host_.hasPendingChildQuestion(tid))
 			host_.failPresentedChildQuestions(tid, result.failureReason);
 
-		bool canRemind = !current.lastTurnFailed && current.pendingContinuation is null
+		bool canRemind = !failed && current.pendingContinuation is null
 			&& (completesOnIdle || consumerWaiting || current.turns.endRequested);
 		if (canRemind && host_.sendPendingChildAnswerReminder(tid, session))
 		{
@@ -2459,9 +2464,9 @@ public:
 		}
 		if (consumerWaiting)
 		{
-			if (awaited && current.lastTurnFailed && !result.failedYield)
+			if (awaited && failed && !result.failedYield)
 				settleFailedOutcome(tid, result.failureReason, failedTurnSubject);
-			else if (awaited && !current.lastTurnFailed)
+			else if (awaited && !failed)
 				beginYieldWindow(current);
 			// Terminal cleanup can claim a mailbox delivery during settlement.
 			if (current.turns.quiescent)
@@ -5181,6 +5186,7 @@ version (unittest) class YieldGateTestSession : AgentSession
 	void delegate(int) exitCallback;
 	int stdinCloses;
 	int submissions;
+	BackgroundWork[] runningBackgroundWork;
 
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content,
 		string correlationId = null, bool isContextBootstrap = false,
@@ -5229,7 +5235,7 @@ version (unittest) class YieldGateTestSession : AgentSession
 	@property bool toolCallsSurviveStdinClose() { return false; }
 	@property bool alive() { return true; }
 	@property bool inputClosed() { return stdinClosed; }
-	@property const(BackgroundWork)[] backgroundWork() { return null; }
+	@property const(BackgroundWork)[] backgroundWork() { return runningBackgroundWork; }
 
 	void result(bool failed = false, string text = "done",
 		string errorFields = `"subtype":"error","is_error":true,"errors":["first detail","π second detail"]`)
@@ -5349,7 +5355,7 @@ unittest
 			assert(task.status == statusBeforeResult && completions == 0);
 			assert(task.processQueue.deadPending);
 			assert(mailboxPumps == 0 && agent.session.submissions == 0);
-			assert(task.hadTurnResult && task.lastTurnFailed && task.resultText == "failed");
+			assert(task.hadTurnResult && task.turns.failed && task.resultText == "failed");
 			TaskStatus exitStatus;
 			runner.applyStoppedTaskStatus(1, task, 0,
 				(int, TaskStatus[], TaskStatus target, TaskNotificationChange) {
@@ -5358,6 +5364,114 @@ unittest
 			assert(exitStatus == TaskStatus.failed);
 			drainNextTicks();
 			assert(agent.session.stdinCloses == 1);
+		});
+}
+
+@("End after an aside uses the settled failure of the main turn")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-end-after-aside",
+		(GitMetadataLaunchFixture fixture) {
+			auto catalog = gitMetadataTaskCatalog(fixture,
+				"task_types:\n  runner:\n    model_class: large\n");
+			TaskData[int] tasks;
+			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
+			auto task = &tasks[1];
+			task.taskType = "runner";
+			task.agentName = "claude";
+			task.status = TaskStatus.alive;
+			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+				unrestrictedLaunchTestSandbox(), fixture.linkedCheckout, fixture.linkedCheckout);
+			scope (exit) runner.cleanupTaskLaunch(task);
+			auto agent = new YieldGateTestAgent;
+			configureControllableSessionHost(runner.host_, agent);
+			int completions;
+			with (runner.host_)
+			{
+				hasLiveBatchOwner = (int tid) => false;
+				pump = (int tid) => false;
+				onTaskTurnCompletedAlive = (int tid) { ++completions; };
+				sendBackgroundWorkReminder = (int tid, AgentSession, const(BackgroundWork)[]) {
+					assert(false, "A failed task must not be reminded before End");
+				};
+			}
+			task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1));
+			runner.resumeTask(1).ignoreResult();
+			drainNextTicks();
+
+			agent.session.runningBackgroundWork = [BackgroundWork.init];
+			task.turns.observeTurn();
+			agent.session.result(true, "main failure");
+			assert(completions == 1 && task.turns.failed && !task.processQueue.deadPending);
+
+			task.turns.accept(runner.claimTurn(1, TurnPurpose.aside));
+			runner.requestTaskEnd(1);
+			assert(task.turns.endRequested && !task.processQueue.deadPending);
+			agent.session.result(true, "aside failure");
+			assert(task.processQueue.deadPending && task.resultText == "main failure");
+			TaskStatus exitStatus;
+			runner.applyStoppedTaskStatus(1, task, 0,
+				(int, TaskStatus[], TaskStatus target, TaskNotificationChange) {
+					exitStatus = target;
+				});
+			assert(exitStatus == TaskStatus.failed);
+			drainNextTicks();
+			assert(agent.session.endModes == [EndMode.finishTurn]);
+		});
+}
+
+@("an aside result while the session is ending keeps the main outcome")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-aside-result-while-ending",
+		(GitMetadataLaunchFixture fixture) {
+			auto catalog = gitMetadataTaskCatalog(fixture,
+				"task_types:\n  runner:\n    model_class: large\n");
+			foreach (mainFailed; [false, true])
+			{
+				TaskData[int] tasks;
+				tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
+				auto task = &tasks[1];
+				task.taskType = "runner";
+				task.agentName = "claude";
+				task.status = TaskStatus.alive;
+				auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+					unrestrictedLaunchTestSandbox(), fixture.linkedCheckout, fixture.linkedCheckout);
+				scope (exit) runner.cleanupTaskLaunch(task);
+				auto agent = new YieldGateTestAgent;
+				configureControllableSessionHost(runner.host_, agent);
+				with (runner.host_)
+				{
+					hasLiveBatchOwner = (int tid) => false;
+					pump = (int tid) => false;
+					onTaskTurnCompletedAlive = (int tid) {};
+					persistResultText = (int tid, string text) {};
+				}
+				task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1));
+				runner.resumeTask(1).ignoreResult();
+				drainNextTicks();
+
+				auto report = mainFailed ? "main failure" : "main report";
+				task.turns.observeTurn();
+				agent.session.result(mainFailed, report);
+				assert(task.turns.quiescent && task.turns.failed == mainFailed);
+				task.turns.accept(runner.claimTurn(1, TurnPurpose.aside));
+				runner.requestTaskEnd(1);
+				runner.requestTaskEnd(1);
+				assert(task.processQueue.deadPending && runner.sessionEnding(1));
+
+				agent.session.result(!mainFailed, mainFailed ? "" : "COMPACT_PROBE_REFUSED");
+				assert(task.resultText == report && task.turns.failed == mainFailed);
+				TaskStatus exitStatus;
+				runner.applyStoppedTaskStatus(1, task, 0,
+					(int, TaskStatus[], TaskStatus target, TaskNotificationChange) {
+						exitStatus = target;
+					});
+				assert(exitStatus == (mainFailed ? TaskStatus.failed : TaskStatus.completed));
+				drainNextTicks();
+			}
 		});
 }
 

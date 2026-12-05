@@ -679,7 +679,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 							PendingContinuation.Kind.switchMode, "next");
 					agent.session.result(true);
 					socketManager.loop();
-					assert(tasks[1].lastTurnFailed);
+					assert(tasks[1].turns.failed);
 					auto afterFirstError = reminders.length;
 					if (!agent.session.stdinClosed)
 					{

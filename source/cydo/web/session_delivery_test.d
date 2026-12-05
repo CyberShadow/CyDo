@@ -56,7 +56,7 @@ version (unittest) private struct RecordedYieldProbe
 	RecordedSwitch modeSwitch;
 	bool missingSwitchTemplate;
 	bool blankSwitchFailure;
-	bool failedFirstTurn;
+	bool failedFirstTurn, failedAside;
 	bool deferredFirstFailure, deferredGateFailure, refusedCleanupDelivery;
 	bool queuedAsk;
 	bool presentedAsk;
@@ -542,7 +542,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			assert(reminders == 1 && !agent.session.stdinClosed && refused.length == 0);
 			assert(!Persistence(dbPath, Durability.fast).loadTasks()[1].yielded);
 			answerOwed = false;
-			agent.session.result(false, "second turn");
+			agent.session.result(probe.failedAside, "second turn");
 		}
 		if (probe.restartBeforeExit)
 		{
@@ -1005,6 +1005,13 @@ unittest
 
 @("a turn after an answer reminder preserves the report before any yield refusal")
 unittest { assertRecordedYield([], [], "main report"); }
+
+@("a failing aside without a delivered question preserves the awaiting consumer's report")
+unittest
+{
+	assertRecordedYield([], [], "main report", false, RecordedYieldEnd.success,
+		RecordedYieldProbe(failedAside: true));
+}
 
 @("a failing gate turn records an error outcome with the original report")
 unittest
@@ -1728,7 +1735,7 @@ unittest
 			task.resultText = failure;
 			lifecycle.applyTransition(1, [TaskStatus.alive], TaskStatus.failed,
 				TaskNotificationChange.preserve);
-			assert(!task.lastTurnFailed);
+			assert(!task.turns.failed);
 		}
 
 		bool stopped;
@@ -1765,7 +1772,7 @@ unittest
 				"Codex busy undo must preserve history until the revert settles");
 			if (settledFailure)
 			{
-				assert(exitCodes == [0] && !task.lastTurnFailed);
+				assert(exitCodes == [0] && !task.turns.failed);
 				assert(task.status == TaskStatus.failed && task.applyCodexUndoStopStatus !is null);
 				task.history.noteLiveNativeTurn("turn-before-revert");
 				rejectBusyCodexRevertForTest(task);

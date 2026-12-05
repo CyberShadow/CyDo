@@ -1924,6 +1924,7 @@ public:
 
 		host_.persistRemindQuestion(qid);
 		auto claim = host_.claimTurn(tid, TurnPurpose.aside);
+		claim.bindQuestionDelivery();
 		auto q = &questions_[qid];
 		q.reminded = true;
 		auto childTid = q.askerTid;
@@ -2660,6 +2661,7 @@ public:
 						["message": q.text], "message");
 					nonce = (followUp ? "follow-up:" : "question:")
 						~ q.qid.to!string;
+					claim.bindQuestionDelivery();
 					questionAskers ~= q.askerTid;
 					break;
 				case MailboxEvent.Kind.answer:

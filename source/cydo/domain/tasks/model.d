@@ -1254,13 +1254,19 @@ enum TurnPurpose
 
 final class TurnClaim
 {
-	private bool settled_, accepted_;
+	private bool settled_, accepted_, questionDelivery_;
 	private TurnPurpose purpose_;
 
 	void bindPurpose(TurnPurpose purpose)
 	{
 		assert(!settled_);
 		purpose_ = purpose;
+	}
+
+	void bindQuestionDelivery()
+	{
+		assert(!settled_);
+		questionDelivery_ = true;
 	}
 
 	@property bool accepted() const { return accepted_; }
@@ -1275,14 +1281,22 @@ struct TurnResult
 struct TurnLedger
 {
 	private size_t pending_;
-	private bool turnOpen_;
+	private bool turnOpen_, questionDelivered_;
 	private bool userOwned_; // Set on reopen, kept through detach, cleared when the task finishes.
 	private TurnPurpose turnPurpose_;
 	private bool yielded_;
 	private bool endRequested_;
 	private TurnClaim endGateClaim_;
-	// Owed idle effects are replaced by the next result or dropped on detach.
-	private Nullable!TurnResult owed_;
+	private string failureReason_;
+	// Completion effects are consumed by idle settlement. The outcome stays
+	// available through both idle settlement and process exit.
+	private struct IdleEffects { bool failedYield, batchWaiting; }
+	private Nullable!IdleEffects owed_;
+
+	@property string failureReason() const { return failureReason_; }
+	@property bool failed() const { return failureReason_.length > 0; }
+
+	void resetOutcome() { failureReason_ = null; }
 	private bool[string] remindedBackgroundWork_;
 
 	@property bool quiescent() const { return pending_ == 0 && !turnOpen_; }
@@ -1325,6 +1339,7 @@ struct TurnLedger
 		if (!turnOpen_ || claim.purpose_ > turnPurpose_)
 			turnPurpose_ = claim.purpose_;
 		turnOpen_ = true;
+		questionDelivered_ |= claim.questionDelivery_;
 	}
 
 	bool release(TurnClaim claim)
@@ -1345,13 +1360,27 @@ struct TurnLedger
 		return wasClosed;
 	}
 
+	@property bool resultHadQuestionDelivery() const { return turnOpen_ && questionDelivered_; }
+
+	@property TurnPurpose resultPurpose() const
+	{
+		return turnOpen_ ? turnPurpose_ : TurnPurpose.mainWork;
+	}
+
 	TurnPurpose turnResult(TurnResult result)
 	{
-		auto purpose = turnOpen_ ? turnPurpose_ : TurnPurpose.mainWork;
+		auto purpose = resultPurpose;
 		assert(purpose != TurnPurpose.gate || yielded_ || endRequested_,
 			"A gate turn belongs to a yielded assignment or a held End");
+		if (purpose != TurnPurpose.aside || questionDelivered_)
+		{
+			failureReason_ = result.failureReason;
+			owed_ = IdleEffects(result.failedYield, result.batchWaiting);
+		}
+		else if (owed_.isNull)
+			owed_ = IdleEffects(false, result.batchWaiting);
 		turnOpen_ = false;
-		owed_ = result;
+		questionDelivered_ = false;
 		return purpose;
 	}
 
@@ -1368,17 +1397,25 @@ struct TurnLedger
 	Nullable!TurnResult takeResult()
 	{
 		assert(quiescent);
-		auto result = owed_;
+		auto effects = owed_;
 		owed_.nullify();
-		return result;
+		if (effects.isNull)
+			return Nullable!TurnResult.init;
+		return Nullable!TurnResult(TurnResult(failureReason_, effects.get.failedYield,
+			effects.get.batchWaiting));
 	}
-	version (unittest) void closeTurnForTest() { turnOpen_ = false; }
+	version (unittest) void closeTurnForTest()
+	{
+		turnOpen_ = false;
+		questionDelivered_ = false;
+	}
 
 	bool detach()
 	{
 		if (endGateClaim_ !is null) release(endGateClaim_);
 		bool wasOpen = turnOpen_;
 		turnOpen_ = false;
+		questionDelivered_ = false;
 		owed_.nullify();
 		remindedBackgroundWork_ = null;
 		endRequested_ = false;
@@ -1587,6 +1624,10 @@ unittest
 	ledger.detach();
 	assert(ledger.busy && ledger.release(c) && ledger.takeResult().isNull);
 	ledger.turnResult(first);
+	ledger.accept(ledger.claim(TurnPurpose.aside));
+	ledger.turnResult(TurnResult.init);
+	assert(ledger.takeResult().get == first);
+	ledger.turnResult(first);
 	ledger.accept(ledger.claim(TurnPurpose.mainWork));
 	ledger.turnResult(second);
 	assert(ledger.takeResult().get == second);
@@ -1693,7 +1734,6 @@ struct TaskData
 	@property bool processing() const { return turns.busy && !hasPendingQuestion; }
 	bool hadTurnResult = false;    // true after first turn/result in this session lifetime
 	int memoryKillResumes;
-	bool lastTurnFailed = false;   // is_error of the most recent turn/result (terminal agent error)
 	/// An explicit Kill targets this session directly or through its shared owner.
 	bool sessionKilled;
 	bool wasKilledByUser = false;  // set when user explicitly kills via stop button
