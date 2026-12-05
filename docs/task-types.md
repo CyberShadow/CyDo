@@ -231,12 +231,66 @@ the created task's header.
 
 On a stopped task, the task details panel lets you switch to another configured agent that uses the same driver. If the task has a saved session, the new agent must use the same native history location. The change takes effect when you resume. Isolation changes must also preserve the native history location of a saved session.
 
+## Sandbox Paths
+
+Use `sandbox.paths` to configure mounts by path. Global, agent, and workspace
+settings apply in that order. A later declaration for the same path replaces
+the earlier one.
+
+| Mode | Effect |
+| --- | --- |
+| `ro` | Bind host content read-only with device access disabled. |
+| `rw` | Bind host content read-write with device access disabled. Task read-only changes this to `ro`. |
+| `always_rw` | Bind host content read-write even in read-only tasks, with device access disabled. |
+| `dev` | Bind a host character device, block device, or directory read-write with device access enabled. Host permissions govern device and file access. |
+| `tmpfs` | Overlay the path with a writable temporary filesystem. |
+| `empty_dir` | Hide host content behind a read-only empty directory. |
+| `empty_file` | Hide host content behind a read-only empty file. |
+
+A `dev` declaration follows symlinks to the physical path at launch and
+recreates the configured symlink in the sandbox. CyDo warns and skips missing
+paths. Discovery read-only and exact read-only caps turn `dev` into `ro`,
+which makes device nodes visible but unopenable. With
+`isolate_filesystem: false`, the host filesystem already exposes device nodes,
+so `dev` has no effect.
+
+### GPU access
+
+For AMD ROCm or HIP, expose the render node and `/dev/kfd` with `dev`.
+Mount `/sys` read-only so the runtime can follow topology symlinks. For
+Mesa or Vulkan, expose the render node and sysfs, including `/sys/dev/char`
+and `/sys/bus/pci`. On NixOS, also expose `/run/opengl-driver` read-only
+for the driver files. For example, an AMD workspace on NixOS can use this
+configuration.
+
+```yaml
+sandbox:
+  paths:
+    /dev/dri/renderD128: dev
+    /dev/kfd: dev
+    /sys: ro
+    /run/opengl-driver: ro
+```
+
+For NVIDIA, expose the relevant GPU node (such as `/dev/nvidia0`),
+`/dev/nvidiactl`, `/dev/nvidia-uvm`, `/dev/nvidia-uvm-tools`, and
+`/dev/nvidia-caps` with `dev`. The host must provide the UVM nodes before
+launch because the sandbox cannot run setuid `nvidia-modprobe`.
+The sandbox's proc mount provides `/proc/driver/nvidia`.
+
+The host user needs permission to open the devices. Host supplementary
+groups and device ACLs still apply. The sandbox's `/etc/group` lists only the
+primary group, so tools such as `rocminfo` may warn about group membership
+even when the user can open the device.
+
 ## Read-Only Mode
 
 When `read_only: true`, the sandbox mounts the project directory as read-only
-(`ro` instead of `rw`). The agent keeps all tools — Bash, Write, Edit, etc. —
-but filesystem writes to the project tree are denied by the kernel. A writable
-`/tmp` is available for scratch work (test programs, temporary files).
+by default (`ro` instead of `rw`). The agent keeps all tools, including Bash,
+Write, and Edit. The kernel denies writes on read-only mounts. Paths declared
+`always_rw` or `dev` stay writable where host permissions allow, including
+ordinary files under directories mounted with `dev`. A writable `/tmp` is
+available for scratch work.
 
 This enforces role discipline (plan agents don't accidentally implement, review
 agents don't make fixes) while still allowing agents to run commands, compile
@@ -244,8 +298,9 @@ code, or write throwaway test programs to verify theories.
 
 At the sandbox-path level, task read-only is a transform that runs after
 declarations and before agent requirements. It changes declared/effective
-ordinary `rw` to `ro`, while leaving `always_rw` and masks (`tmpfs`,
-`empty_dir`, and `empty_file`) unchanged. Later exact agent, task, Git, MCP,
+ordinary `rw` to `ro` and preserves masks (`tmpfs`, `empty_dir`, and
+`empty_file`). Task read-only keeps `dev` just as it keeps `always_rw`. A
+read-only task still has access to the device. Later exact agent, task, Git, MCP,
 or memory requirements can restore a task-reduced compatible write or create a
 child mount beneath an ancestor mask. Exact hard caps for the base and active
 worktrees remain read-only. An exact explicit user `ro` or mask at a mandatory

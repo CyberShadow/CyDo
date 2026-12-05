@@ -253,6 +253,9 @@ private string[] buildSandboxPrefix(ref ResolvedSandbox sandbox, string workDir,
 				case PathMode.always_rw:
 					args ~= ["--bind", entry.source, entry.destination];
 					break;
+				case PathMode.dev:
+					args ~= ["--dev-bind", entry.source, entry.destination];
+					break;
 				case PathMode.tmpfs:
 				case PathMode.empty_dir:
 					args ~= ["--tmpfs", entry.destination];
@@ -391,7 +394,8 @@ void materializeNativeHistoryProfile(ref ResolvedSandbox sandbox,
 			rule.profileEnvName, "native history profile root"));
 	auto rootView = sandbox.paths.exact(profile.root);
 	enforce(!rootView.isNull && (rootView.get.effectiveMode == PathMode.rw
-		|| rootView.get.effectiveMode == PathMode.always_rw),
+		|| rootView.get.effectiveMode == PathMode.always_rw
+		|| rootView.get.effectiveMode == PathMode.dev),
 		"Native history launch profile root is capped read-only by sandbox configuration: "
 		~ profile.root);
 
@@ -2151,4 +2155,49 @@ unittest // Real Git respects writable targets, unreadable sources and masks.
 		assert(result.status == 0 && result.output.startsWith(author ~ " "),
 			scenario ~ ": " ~ result.output);
 	}
+}
+
+unittest // Selective device mounts render inside the synthetic /dev.
+{
+	import std.file : write;
+
+	auto scratch = TestDir("sr");
+	auto fakeBwrap = buildPath(scratch.path, "bwrap");
+	write(fakeBwrap, "");
+	enum device = "/dev/null";
+
+	ResolvedSandbox sandbox;
+	sandbox.bwrapCandidates = [fakeBwrap];
+	sandbox.runtimeBase = RuntimeDirBase(scratch.sub("runtime"), "cydo");
+	sandbox.paths.set(device, PathMode.dev,
+		SandboxPathOrigin(SandboxPathOriginKind.globalConfig, "renderer", device));
+	auto deviceBind = ["--dev-bind", device, device];
+
+	sandbox.isolate_filesystem = true;
+	auto isolatedArgs = buildSandboxPrefix(sandbox, "", "");
+	assert(rendererSequenceCount(isolatedArgs, deviceBind) == 1);
+	assert(rendererSequenceIndex(isolatedArgs, ["--dev", "/dev"])
+		< rendererSequenceIndex(isolatedArgs, deviceBind));
+	assert(!isolatedArgs.canFind(["--remount-ro", device]));
+
+	sandbox.isolate_filesystem = false;
+	sandbox.isolate_processes = true;
+	auto sharedArgs = buildSandboxPrefix(sandbox, "", "");
+	assert(sharedArgs.canFind(["--dev-bind", "/", "/"]));
+	assert(!sharedArgs.canFind(device));
+}
+
+unittest // An explicitly device-mounted native history directory stays writable.
+{
+	auto scratch = TestDir("sr");
+	auto profileRoot = scratch.sub("profile");
+	ResolvedSandbox sandbox;
+	sandbox.isolate_filesystem = true;
+	auto rule = rendererTestNativeHistoryRule();
+	auto profile = rendererTestNativeHistoryProfile(sandbox, rule, profileRoot);
+	sandbox.paths.set(profileRoot, PathMode.dev,
+		SandboxPathOrigin(SandboxPathOriginKind.globalConfig, "renderer", profileRoot));
+
+	materializeNativeHistoryProfile(sandbox, rule, profile);
+	assert(sandbox.paths.exact(profileRoot).get.effectiveMode == PathMode.dev);
 }

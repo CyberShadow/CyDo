@@ -5,7 +5,8 @@ version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 import std.algorithm : canFind, sort, startsWith;
 import std.array : join;
 import std.exception : enforce;
-import std.file : isSymlink, readLink;
+import core.sys.posix.sys.stat : S_ISBLK, S_ISCHR, S_ISDIR;
+import std.file : getAttributes, isSymlink, readLink;
 import std.format : format;
 import std.logger : warningf;
 import std.path : buildNormalizedPath, dirName, expandTilde, isAbsolute, pathSplitter, relativePath;
@@ -247,9 +248,18 @@ public SandboxMountPlan planMounts(
 		plan.mounts ~= PlannedSandboxMount(destination, destination, mode,
 			[SandboxPathOrigin(SandboxPathOriginKind.builtinDefault, "renderer", hostPath)]);
 	}
-	if (validateMount !is null)
-		foreach (ref mount; plan.mounts)
+	foreach (ref mount; plan.mounts)
+	{
+		if (mount.mode == PathMode.dev)
+		{
+			auto attributes = getAttributes(mount.source);
+			enforce(S_ISCHR(attributes) || S_ISBLK(attributes) || S_ISDIR(attributes),
+				format("sandbox dev mount %s must be a character device, block device, or directory (origins %s)",
+					mount.source, describeOrigins(mount.origins)));
+		}
+		if (validateMount !is null)
 			validateMount(mount);
+	}
 
 	auto hidden = hiddenHostDirectory.length ? realPath(hiddenHostDirectory) : null;
 	if (hidden.length)
@@ -423,6 +433,7 @@ private bool isExposedByHostMount(const PlannedSandboxMount[] mounts, string loc
 		case PathMode.ro:
 		case PathMode.rw:
 		case PathMode.always_rw:
+		case PathMode.dev:
 			return true;
 		case PathMode.tmpfs:
 		case PathMode.empty_dir:
@@ -437,7 +448,7 @@ private bool isExposedByHostMount(const PlannedSandboxMount[] mounts, string loc
 private bool isHostContent(PathMode mode)
 {
 	return mode == PathMode.ro || mode == PathMode.rw
-		|| mode == PathMode.always_rw;
+		|| mode == PathMode.always_rw || mode == PathMode.dev;
 }
 
 package(cydo.runtime.launch) bool isStrictlyInside(string path, string ancestor)
@@ -1813,4 +1824,108 @@ unittest // A shared temporary directory's projected control mask also blocks op
 	assert(result.mounts.length == 1);
 	auto mask = result.mounts[0];
 	assert(mask.destination == projectedControl && mask.source == "" && mask.mode == PathMode.empty_dir);
+}
+
+unittest // Device mounts use physical paths and preserve the configured alias.
+{
+	import std.file : symlink;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("sv");
+	auto directory = realPath(scratch.sub("devices"));
+	auto aliasPath = buildPath(realPath(scratch.sub("by-path")), "test-device");
+	enum node = "/dev/null";
+	auto origin = planTestOrigin(SandboxPathOriginKind.workspaceConfig,
+		"device workspace", aliasPath);
+	symlink(node, aliasPath);
+
+	foreach (devicePath; [node, aliasPath])
+	{
+		SandboxPaths paths;
+		paths.set(devicePath, PathMode.dev, origin);
+		paths.set(directory, PathMode.dev, origin);
+		auto plan = planMounts(paths, null, null);
+		assert(plan.mounts.length == 2);
+		foreach (destination; [node, directory])
+		{
+			auto mount = plan.mounts[planMountIndex(plan.mounts, destination)];
+			assert(mount.source == destination);
+			assert(mount.mode == PathMode.dev);
+		}
+		if (devicePath == aliasPath)
+			assert(plan.symlinks == [PlannedSandboxSymlink(aliasPath, node)]);
+		else
+			assert(plan.symlinks.length == 0);
+	}
+}
+
+unittest // A dangling device alias is warned about and skipped with or without a read-only cap.
+{
+	import std.file : symlink;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("sv");
+	auto root = realPath(scratch.path);
+	auto aliasPath = buildPath(root, "device-alias");
+	auto intermediate = buildPath(root, "intermediate");
+	symlink(buildPath(root, "missing-device"), intermediate);
+	symlink(intermediate, aliasPath);
+
+	auto origin = planTestOrigin(SandboxPathOriginKind.workspaceConfig,
+		"device workspace", aliasPath);
+
+	auto previousLogger = stdThreadLocalLog;
+	scope(exit) stdThreadLocalLog = previousLogger;
+	auto warningLogger = new PlanWarningLogger;
+	stdThreadLocalLog = warningLogger;
+
+	void assertSkipped(ref SandboxPaths paths, PathMode expectedMode, string context)
+	{
+		assert(paths.exact(aliasPath).get.effectiveMode == expectedMode, context);
+		warningLogger.messages = null;
+
+		auto plan = planMounts(paths, null, null);
+		assert(plan.mounts.length == 0, context);
+		assert(plan.symlinks.length == 0, context);
+		assert(warningLogger.messages.length == 1, context);
+		assert(warningLogger.messages[0].canFind("sandbox: skipping non-existent path"),
+			context);
+		assert(warningLogger.messages[0].canFind(aliasPath), context);
+	}
+
+	SandboxPaths uncapped;
+	uncapped.set(aliasPath, PathMode.dev, origin);
+	assertSkipped(uncapped, PathMode.dev, "uncapped");
+
+	SandboxPaths discoveryCapped;
+	discoveryCapped.set(aliasPath, PathMode.dev, origin);
+	discoveryCapped.applyDiscoveryReadOnly(planTestOrigin(
+		SandboxPathOriginKind.discoveryReadOnly, "discovery", "discovery read-only"));
+	assertSkipped(discoveryCapped, PathMode.ro, "discovery-capped");
+
+	SandboxPaths exactCapped;
+	exactCapped.set(aliasPath, PathMode.dev, origin);
+	exactCapped.restrictExactToReadOnly(aliasPath, planTestOrigin(
+		SandboxPathOriginKind.exactReadOnly, "exact", "exact read-only"));
+	assertSkipped(exactCapped, PathMode.ro, "exact-capped");
+}
+
+unittest // An invalid device declaration identifies the config that supplied it.
+{
+	import std.exception : collectException;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("sv");
+	auto file = buildPath(realPath(scratch.path), "regular-file");
+	write(file, "");
+	auto origin = planTestOrigin(SandboxPathOriginKind.workspaceConfig,
+		"device workspace", "configured device entry");
+	SandboxPaths paths;
+	paths.set(file, PathMode.dev, origin);
+
+	auto error = collectException(planMounts(paths, null, null));
+	assert(error !is null);
+	foreach (fragment; [file, "dev", origin.scope_, origin.detail])
+		assert(error.msg.canFind(fragment), error.msg);
 }

@@ -194,7 +194,7 @@ struct SandboxPaths
 		if (!ancestor.isNull)
 		{
 			auto mode = ancestor.get.effectiveMode;
-			if (mode == PathMode.rw || mode == PathMode.always_rw)
+			if (isHostContent(mode) && mode != PathMode.ro)
 				return;
 		}
 		require(path, PathAccess.ro, origin);
@@ -217,7 +217,7 @@ struct SandboxPaths
 		foreach (ref entry; entries_)
 		{
 			auto mode = effectiveMode(entry);
-			if (mode == PathMode.rw || mode == PathMode.always_rw)
+			if (isHostContent(mode) && mode != PathMode.ro)
 				entry.finalReadOnlyBy = Nullable!SandboxPathOrigin(origin);
 		}
 	}
@@ -422,6 +422,7 @@ private bool isHostContent(PathMode mode)
 	case PathMode.ro:
 	case PathMode.rw:
 	case PathMode.always_rw:
+	case PathMode.dev:
 		return true;
 	case PathMode.tmpfs:
 	case PathMode.empty_dir:
@@ -452,6 +453,7 @@ private int pathModeAccessStrength(PathMode mode)
 	case PathMode.ro: return 0;
 	case PathMode.rw: return 1;
 	case PathMode.always_rw: return 2;
+	case PathMode.dev: return 3;
 	case PathMode.tmpfs:
 	case PathMode.empty_dir:
 	case PathMode.empty_file:
@@ -525,6 +527,7 @@ private string pathModeName(PathMode mode)
 	case PathMode.ro: return "ro";
 	case PathMode.rw: return "rw";
 	case PathMode.always_rw: return "always_rw";
+	case PathMode.dev: return "dev";
 	case PathMode.tmpfs: return "tmpfs";
 	case PathMode.empty_dir: return "empty_dir";
 	case PathMode.empty_file: return "empty_file";
@@ -562,6 +565,8 @@ version (unittest)
 	private PathMode expectedRequirementMode(PathMode declaration,
 		PathAccess access)
 	{
+		if (declaration == PathMode.dev)
+			return PathMode.dev;
 		if (!isHostContent(declaration))
 			return pathModeForAccess(access);
 		return strongerHostMode(declaration, pathModeForAccess(access));
@@ -706,12 +711,23 @@ version (unittest)
 		assert(winning.declaration.get.origin.kind
 			== SandboxPathOriginKind.workspaceConfig);
 		assert(winning.declaration.get.origin.scope_ == "workspace-layer");
+
+		foreach (replacement; [PathMode.ro, PathMode.rw, PathMode.empty_file])
+		{
+			SandboxPaths device;
+			device.applyConfigLayer(["/dev/test": PathMode.dev], global);
+			assert(device.exact("/dev/test").get.effectiveMode == PathMode.dev);
+			device.applyConfigLayer(["/dev/./test": replacement],
+				testOrigin(SandboxPathOriginKind.workspaceConfig, "workspace-layer", ""));
+			assert(device.snapshot.length == 1);
+			assert(device.exact("/dev/test").get.effectiveMode == replacement);
+		}
 	}
 
 	unittest
 	{
 		auto modes = [PathMode.ro, PathMode.rw, PathMode.always_rw,
-			PathMode.tmpfs, PathMode.empty_dir, PathMode.empty_file];
+			PathMode.dev, PathMode.tmpfs, PathMode.empty_dir, PathMode.empty_file];
 		auto accesses = [PathAccess.ro, PathAccess.rw, PathAccess.alwaysRw];
 		auto builtin = testOrigin(SandboxPathOriginKind.builtinDefault,
 			"builtin", "builtin-default");
@@ -852,7 +868,7 @@ version (unittest)
 	unittest
 	{
 		auto modes = [PathMode.ro, PathMode.rw, PathMode.always_rw,
-			PathMode.tmpfs, PathMode.empty_dir, PathMode.empty_file];
+			PathMode.dev, PathMode.tmpfs, PathMode.empty_dir, PathMode.empty_file];
 		auto declared = testOrigin(SandboxPathOriginKind.builtinDefault,
 			"declared", "declared");
 		auto task = testOrigin(SandboxPathOriginKind.taskReadOnly,
@@ -876,19 +892,18 @@ version (unittest)
 			discoveryPaths.set("/discovery", mode, declared);
 			discoveryPaths.applyDiscoveryReadOnly(discovery);
 			auto discoveryView = discoveryPaths.exact("/discovery").get;
-			auto discoveryExpected = mode == PathMode.rw || mode == PathMode.always_rw
-				? PathMode.ro : mode;
-			assert(discoveryView.effectiveMode == discoveryExpected);
-			assert(discoveryView.finalReadOnlyBy.isNull
-				== !(mode == PathMode.rw || mode == PathMode.always_rw));
+			auto discoveryShouldCap = mode == PathMode.rw || mode == PathMode.always_rw
+				|| mode == PathMode.dev;
+			assert(discoveryView.effectiveMode == (discoveryShouldCap ? PathMode.ro : mode));
+			assert(discoveryView.finalReadOnlyBy.isNull == !discoveryShouldCap);
 
 			SandboxPaths exactPaths;
 			exactPaths.set("/exact", mode, declared);
 			exactPaths.restrictExactToReadOnly("/exact", exact);
 			auto exactView = exactPaths.exact("/exact").get;
-			assert(exactView.effectiveMode
-				== (isHostContent(mode) ? PathMode.ro : mode));
-			assert(exactView.finalReadOnlyBy.isNull == !isHostContent(mode));
+			auto exactCapped = discoveryShouldCap || mode == PathMode.ro;
+			assert(exactView.effectiveMode == (exactCapped ? PathMode.ro : mode));
+			assert(exactView.finalReadOnlyBy.isNull == !exactCapped);
 		}
 
 		auto userRw = testOrigin(SandboxPathOriginKind.globalConfig,
@@ -955,6 +970,11 @@ version (unittest)
 		nearestAlwaysRw.set("/tree", PathMode.always_rw, declaration);
 		nearestAlwaysRw.requireReadVisible("/tree/child", requirement);
 		assert(nearestAlwaysRw.exact("/tree/child").isNull);
+
+		SandboxPaths nearestDev;
+		nearestDev.set("/tree", PathMode.dev, declaration);
+		nearestDev.requireReadVisible("/tree/child", requirement);
+		assert(nearestDev.exact("/tree/child").isNull);
 
 		SandboxPaths nearerRo;
 		nearerRo.set("/tree", PathMode.rw, declaration);

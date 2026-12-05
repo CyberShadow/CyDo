@@ -339,11 +339,15 @@ workspaces: {}
 ##   ro: read-only access.
 ##   rw: write access subject to task rules.
 ##   always_rw: survives the ordinary task read-only downgrade.
+##   dev: mounts a host device node or directory read-write with device access.
+##     Read-only tasks retain device access and can write files under mounted
+##     directories where host permissions allow.
 ##   tmpfs: disposable memory-backed storage.
 ##   empty_dir: an empty directory.
 ##   empty_file: an empty file.
 ## Notes: Discovery and exact checkout/worktree caps can make always_rw
-##   read-only. Use nonempty absolute paths after tilde expansion. A leading
+##   and dev read-only. The ro mode disables opening device nodes.
+##   Use nonempty absolute paths after tilde expansion. A leading
 ##   "//", a trailing slash on a path other than "/", and any ".." component
 ##   are invalid. Interior repeated separators and "." normalize away.
 ##   Conflicting aliases for the same path in one layer are invalid.
@@ -435,7 +439,8 @@ workspaces: {}
 ## 1. Decide whether to share the original path or hide its contents.
 ## 2. Use ro, rw, or always_rw to share existing contents with the access
 ##    you need.
-## 3. Use tmpfs, empty_dir, or empty_file to mask existing contents. The
+## 3. Use dev to expose device nodes, such as a GPU render node.
+## 4. Use tmpfs, empty_dir, or empty_file to mask existing contents. The
 ##    mount point must exist, even for a temporary mount.
 
 # sandbox:
@@ -540,6 +545,7 @@ workspaces: {}
 #     /usr/share: ro
 #     ~/work/cydo-scratch: rw
 #     /var/cache/cydo: always_rw
+#     /dev/dri/renderD128: dev
 #     /run/cydo: tmpfs
 #     /var/empty: empty_dir
 #     /var/empty-file: empty_file

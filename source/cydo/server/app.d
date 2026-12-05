@@ -15586,6 +15586,7 @@ unittest
 	case PathMode.ro:
 	case PathMode.rw:
 	case PathMode.always_rw:
+	case PathMode.dev:
 		break;
 	case PathMode.tmpfs:
 	case PathMode.empty_dir:
@@ -15603,6 +15604,7 @@ unittest
 	case PathMode.ro:
 	case PathMode.rw:
 	case PathMode.always_rw:
+	case PathMode.dev:
 		break;
 	case PathMode.tmpfs:
 	case PathMode.empty_dir:
@@ -15621,6 +15623,7 @@ unittest
 	case PathMode.ro:
 	case PathMode.rw:
 	case PathMode.always_rw:
+	case PathMode.dev:
 		break;
 	case PathMode.tmpfs:
 	case PathMode.empty_dir:

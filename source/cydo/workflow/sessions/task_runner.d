@@ -191,6 +191,8 @@ private PathAccess pathAccessFor(PathMode mode)
 		return PathAccess.ro;
 	case PathMode.rw:
 		return PathAccess.rw;
+	case PathMode.dev:
+		// Keep Git metadata writable without enabling device access there.
 	case PathMode.always_rw:
 		return PathAccess.alwaysRw;
 	case PathMode.tmpfs:
@@ -1291,6 +1293,7 @@ public:
 				case PathMode.ro:
 				case PathMode.rw:
 				case PathMode.always_rw:
+				case PathMode.dev:
 					break;
 				case PathMode.tmpfs:
 				case PathMode.empty_dir:

@@ -15,7 +15,7 @@ import std.typecons : Nullable;
 public import cydo.runtime.config.memory : MemoryLimitsConfig, MemorySize, memoryLimitingInUse;
 public import cydo.runtime.config.paths : configPath;
 
-enum PathMode { ro, rw, always_rw, tmpfs, empty_dir, empty_file }
+enum PathMode { ro, rw, always_rw, tmpfs, empty_dir, empty_file, dev }
 
 struct GitIdentityConfig
 {

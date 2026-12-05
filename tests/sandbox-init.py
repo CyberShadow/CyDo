@@ -5,6 +5,7 @@ import json
 import os
 import select
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -116,6 +117,18 @@ def report_pid_and_check_status_fd():
         raise AssertionError("test driver closed stdin before releasing the agent")
 
 
+def open_bound_device():
+    path = "/dev/cydo-test-null"
+    assert stat.S_ISCHR(os.stat(path).st_mode)
+    try:
+        with open(path, "rb") as device:
+            assert device.read(1) == b""
+    except PermissionError as error:
+        print(error.errno)
+    else:
+        print("opened")
+
+
 class SandboxInitTests(unittest.TestCase):
     def sandbox(self, *command, init_launcher=()):
         return launch(*PID_NAMESPACE, *init_launcher, CYDO, "sandbox-init", "--", *command)
@@ -151,6 +164,18 @@ class SandboxInitTests(unittest.TestCase):
         with self.agent(leave_background_process) as process:
             self.wait_until_ready(process)
             self.assert_exit(process, 0, b"x")
+
+    def test_device_bind_controls_open(self):
+        for flag, expected in (("--dev-bind", "opened"), ("--ro-bind", str(errno.EACCES))):
+            with self.subTest(flag=flag), launch(
+                *PID_NAMESPACE[:-1], "--dev", "/dev",
+                flag, "/dev/null", "/dev/cydo-test-null", "--remount-ro", "/dev",
+                "--", CYDO, "sandbox-init", "--",
+                sys.executable, __file__, "--agent", "open_bound_device",
+            ) as process:
+                stdout, stderr = process.communicate(timeout=HANG_TIMEOUT)
+                self.assertEqual(process.returncode, 0, stderr.decode(errors="replace"))
+                self.assertEqual(stdout.decode().strip(), expected)
 
     def test_propagates_exit_code(self):
         with self.sandbox(sys.executable, "-c", "raise SystemExit(37)") as process:
