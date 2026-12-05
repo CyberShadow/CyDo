@@ -353,6 +353,38 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     driver: "copilot",
     sample: { intent: "Sample intent" },
   },
+  "pi/bash": { name: "bash", driver: "pi", sample: { command: shell.command } },
+  "pi/read": {
+    name: "read",
+    driver: "pi",
+    sample: { path: "/sample/read.txt" },
+  },
+  "pi/write": {
+    name: "write",
+    driver: "pi",
+    sample: { path: "/sample/write.txt", content: "sample file content" },
+    derived: { content: preview },
+  },
+  "pi/edit": {
+    name: "edit",
+    driver: "pi",
+    sample: {
+      path: "/sample/edit.txt",
+      edits: [{ oldText: "old", newText: "new" }],
+    },
+    nested: ["edits.0"],
+    derived: {
+      "edits.0.oldText": editSide(".diff-removed", "- "),
+      "edits.0.newText": editSide(".diff-added", "+ "),
+    },
+  },
+  "pi/grep": { name: "grep", driver: "pi", sample: search },
+  "pi/find": {
+    name: "find",
+    driver: "pi",
+    sample: { pattern: "*.sample", path: "/sample/search" },
+  },
+  "pi/ls": { name: "ls", driver: "pi", sample: { path: "/sample/search" } },
   "cydo:Bash": { name: "Bash", toolServer: "cydo", sample: shell },
   "cydo:UnsandboxedCommand": {
     name: "UnsandboxedCommand",

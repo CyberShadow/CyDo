@@ -159,6 +159,7 @@ const isShellTool = (
     toolServer,
     "claude/Bash",
     "copilot/bash",
+    "pi/bash",
     "codex/commandExecution",
     "codex/local_shell_call",
     "codex/exec_command",
@@ -172,7 +173,14 @@ const isFileWriteTool = (
   driver?: string,
   toolServer?: string,
 ): boolean =>
-  toolIs(name, driver, toolServer, "claude/Write", "codex/fileChange");
+  toolIs(
+    name,
+    driver,
+    toolServer,
+    "claude/Write",
+    "codex/fileChange",
+    "pi/write",
+  );
 
 function extractShellInputCommand(
   input: Record<string, unknown>,
@@ -276,8 +284,15 @@ function getToolCallFilePaths(
     addPath(input.file_path);
   }
   addPath(
-    toolIs(name, driver, toolServer, "copilot/view") &&
-      typeof input.path === "string"
+    toolIs(
+      name,
+      driver,
+      toolServer,
+      "copilot/view",
+      "pi/read",
+      "pi/edit",
+      "pi/write",
+    ) && typeof input.path === "string"
       ? input.path
       : null,
   );
@@ -418,9 +433,11 @@ function renderSourceTreeCommand(
 function ReadResult({
   content,
   filePath,
+  stripLineNumberGutter,
 }: {
   content: string;
   filePath: string;
+  stripLineNumberGutter: boolean;
 }) {
   const format = detectRenderableFormat(filePath);
   const lang = langFromPath(filePath);
@@ -429,8 +446,9 @@ function ReadResult({
   const parsed = Array.from(
     splitOutputRows(content),
     ({ text, terminator }) => {
-      const prefix =
-        text.match(/^(?:[^\S\r\n]*\d+[\u2192\t]|\d+\.[^\S\r\n])/)?.[0] ?? "";
+      const prefix = stripLineNumberGutter
+        ? (text.match(/^(?:[^\S\r\n]*\d+[\u2192\t]|\d+\.[^\S\r\n])/)?.[0] ?? "")
+        : "";
       return { prefix, code: text.slice(prefix.length), terminator };
     },
   );
@@ -1362,19 +1380,49 @@ const editView: ToolInputView = (fields, { result }) => {
   };
 };
 
-const writeView: ToolInputView = (fields) => {
-  const filePath = fields.take("file_path", text);
-  const content = fields.take("content", string);
-  if (filePath === undefined || content === undefined) return null;
+const writeView =
+  (pathField: "file_path" | "path"): ToolInputView =>
+  (fields) => {
+    const filePath = fields.take(pathField, text);
+    const content = fields.take("content", string);
+    if (filePath === undefined || content === undefined) return null;
+    return {
+      subtitle: <PathDisplay path={filePath} />,
+      body: (
+        <FileContentPreview
+          filePath={filePath}
+          content={content}
+          defaultSource={false}
+        />
+      ),
+    };
+  };
+
+const decodePiEdit = object((fields) => {
+  const oldText = fields.take("oldText", string);
+  const newText = fields.take("newText", string);
+  if (oldText === undefined || newText === undefined) return undefined;
+  return { oldText, newText };
+});
+
+const piEditView: ToolInputView = (fields, { result }) => {
+  const path = fields.take("path", text);
+  const edits = fields.take("edits", arrayOf(decodePiEdit, { nonEmpty: true }));
+  if (path === undefined || edits === undefined) return null;
   return {
-    subtitle: <PathDisplay path={filePath} />,
-    body: (
-      <FileContentPreview
-        filePath={filePath}
-        content={content}
-        defaultSource={false}
-      />
-    ),
+    subtitle: <PathDisplay path={path} />,
+    body: edits.map(({ oldText, newText, rest }, index) => (
+      <div key={index} class="pi-edit">
+        <EditInput
+          oldString={oldText}
+          newString={newText}
+          filePath={path}
+          replaceAll={false}
+          result={result}
+        />
+        {Object.keys(rest).length > 0 && formatGenericInput(rest)}
+      </div>
+    )),
   };
 };
 
@@ -1519,26 +1567,28 @@ const shellView =
     };
   };
 
-const readView: ToolInputView = (fields) => {
-  const path = fields.take("file_path", text);
-  if (path === undefined) return null;
-  const offset = fields.take("offset", number);
-  const limit = fields.take("limit", number);
-  const range =
-    offset !== undefined
-      ? `(${offset}–${limit === undefined ? "" : offset + limit - 1})`
-      : limit !== undefined
-        ? `(first ${limit} lines)`
-        : undefined;
-  return {
-    subtitle: (
-      <Fragment>
-        <PathDisplay path={path} />
-        {range && subtitleText(range)}
-      </Fragment>
-    ),
+const readView =
+  (pathField: "file_path" | "path"): ToolInputView =>
+  (fields) => {
+    const path = fields.take(pathField, text);
+    if (path === undefined) return null;
+    const offset = fields.take("offset", number);
+    const limit = fields.take("limit", number);
+    const range =
+      offset !== undefined
+        ? `(${offset}–${limit === undefined ? "" : offset + limit - 1})`
+        : limit !== undefined
+          ? `(first ${limit} lines)`
+          : undefined;
+    return {
+      subtitle: (
+        <Fragment>
+          <PathDisplay path={path} />
+          {range && subtitleText(range)}
+        </Fragment>
+      ),
+    };
   };
-};
 
 const decodeRange = arrayOf(number);
 const copilotView: ToolInputView = (fields) => {
@@ -1558,31 +1608,37 @@ const copilotView: ToolInputView = (fields) => {
   };
 };
 
-const fileSearchView: ToolInputView = (fields) => {
-  const pattern = fields.take("pattern", text);
-  if (pattern === undefined) return null;
-  const glob = fields.take("glob", text);
-  const path = fields.take("path", text);
-  return {
-    subtitle: (
-      <Fragment>
-        <code class="tool-subtitle-pattern">{pattern}</code>
-        {glob && (
-          <Fragment>
-            {" in "}
-            <code class="tool-subtitle-pattern">{glob}</code>
-          </Fragment>
-        )}
-        {path && (
-          <Fragment>
-            {" in "}
-            <PathDisplay path={path} />
-          </Fragment>
-        )}
-      </Fragment>
-    ),
+const fileSearchView =
+  (allowPathOnly = false): ToolInputView =>
+  (fields) => {
+    const pattern = fields.take("pattern", text);
+    if (pattern === undefined && !allowPathOnly) return null;
+    const glob = fields.take("glob", text);
+    const path = fields.take("path", text);
+    if (pattern === undefined)
+      return path === undefined
+        ? null
+        : { subtitle: <PathDisplay path={path} /> };
+    return {
+      subtitle: (
+        <Fragment>
+          <code class="tool-subtitle-pattern">{pattern}</code>
+          {glob && (
+            <Fragment>
+              {" in "}
+              <code class="tool-subtitle-pattern">{glob}</code>
+            </Fragment>
+          )}
+          {path && (
+            <Fragment>
+              {" in "}
+              <PathDisplay path={path} />
+            </Fragment>
+          )}
+        </Fragment>
+      ),
+    };
   };
-};
 
 const sendMessageView: ToolInputView = (fields) => {
   const type = fields.take("type", text);
@@ -1783,7 +1839,7 @@ export const toolInputViews: Readonly<Record<string, ToolInputView>> = {
   "codex/local_shell_call": shellView(),
   "codex/exec_command": shellView(),
   "claude/Edit": editView,
-  "claude/Write": writeView,
+  "claude/Write": writeView("file_path"),
   "claude/TodoWrite": todoView,
   "claude/AskUserQuestion": askQuestionView(nativeAskAnswers),
   "claude/ExitPlanMode": markdownView("plan"),
@@ -1792,9 +1848,9 @@ export const toolInputViews: Readonly<Record<string, ToolInputView>> = {
   "claude/WebSearch": textSubtitle("query"),
   "claude/WebFetch": webFetchView,
   "claude/Bash": shellView("bash"),
-  "claude/Read": readView,
-  "claude/Glob": fileSearchView,
-  "claude/Grep": fileSearchView,
+  "claude/Read": readView("file_path"),
+  "claude/Glob": fileSearchView(),
+  "claude/Grep": fileSearchView(),
   "claude/SendMessage": sendMessageView,
   "claude/Skill": skillView,
   "claude/TaskCreate": taskCreateView,
@@ -1808,9 +1864,16 @@ export const toolInputViews: Readonly<Record<string, ToolInputView>> = {
   "copilot/task": taskPromptView("subagent_type", "agent_type"),
   "copilot/bash": shellView(),
   "copilot/view": copilotView,
-  "copilot/glob": fileSearchView,
-  "copilot/grep": fileSearchView,
+  "copilot/glob": fileSearchView(),
+  "copilot/grep": fileSearchView(),
   "copilot/report_intent": textSubtitle("intent"),
+  "pi/bash": shellView(),
+  "pi/read": readView("path"),
+  "pi/write": writeView("path"),
+  "pi/edit": piEditView,
+  "pi/grep": fileSearchView(),
+  "pi/find": fileSearchView(),
+  "pi/ls": fileSearchView(true),
   "cydo:Bash": shellView(),
   "cydo:UnsandboxedCommand": shellView("unsandboxed"),
   "cydo:AskUserQuestion": askQuestionView(cydoAskAnswers),
@@ -2163,6 +2226,8 @@ function formatTaskStopResult(
 const defaultExpandedTools = new Set([
   "claude/Edit",
   "claude/Write",
+  "pi/edit",
+  "pi/write",
   "codex/fileChange",
   "codex/apply_patch",
   "codex/exec",
@@ -2190,10 +2255,12 @@ const defaultExpandedTools = new Set([
   "claude/TaskUpdate",
   "claude/NotebookEdit",
   "copilot/bash",
+  "pi/bash",
 ]);
 const defaultExpandedResults = new Set([
   "claude/Bash",
   "copilot/bash",
+  "pi/bash",
   "cydo:UnsandboxedCommand",
   "cydo:Bash", // Copilot calls CyDo's cydo-Bash MCP tool, which arrives as name="Bash", toolServer="cydo"
   "codex/commandExecution",
@@ -2489,7 +2556,7 @@ export const ToolCall = memo(
       toolIs(name, driver, toolServer, "claude/Read") &&
       typeof input.file_path === "string"
         ? input.file_path
-        : toolIs(name, driver, toolServer, "copilot/view") &&
+        : toolIs(name, driver, toolServer, "copilot/view", "pi/read") &&
             typeof input.path === "string"
           ? input.path
           : null;
@@ -2506,7 +2573,14 @@ export const ToolCall = memo(
       ? getCydoTaskResultItems(result)
       : null;
     const useReadHighlight =
-      toolIs(name, driver, toolServer, "claude/Read", "copilot/view") &&
+      toolIs(
+        name,
+        driver,
+        toolServer,
+        "claude/Read",
+        "copilot/view",
+        "pi/read",
+      ) &&
       filePath &&
       resultText != null &&
       !result!.isError;
@@ -2670,7 +2744,10 @@ export const ToolCall = memo(
       ? formatBashResult(bashResult, onViewFile)
       : null;
     const resultImagesElement =
-      !useReadHighlight && result ? renderResultImages(result.content) : null;
+      result &&
+      (!useReadHighlight || toolIs(name, driver, toolServer, "pi/read"))
+        ? renderResultImages(result.content)
+        : null;
 
     const hasResultContent =
       result != null &&
@@ -2814,7 +2891,7 @@ export const ToolCall = memo(
               testId="cydo-call-target-open"
             />
           )}
-          {(toolIs(name, driver, toolServer, "claude/Edit") ||
+          {(toolIs(name, driver, toolServer, "claude/Edit", "pi/edit") ||
             toolIs(name, driver, toolServer, "codex/apply_patch") ||
             isFileWriteTool(name, driver, toolServer)) &&
             viewPaths.length > 0 &&
@@ -2881,7 +2958,7 @@ export const ToolCall = memo(
             {resultOpen && (
               <LocalFileContext.Provider value={null}>
                 <div class="tool-result-container">
-                  {!useReadHighlight && resultImagesElement}
+                  {resultImagesElement}
                   {bashBackgroundNotice ? (
                     <SmartResultPre
                       content={bashBackgroundNotice}
@@ -2900,6 +2977,7 @@ export const ToolCall = memo(
                       <ReadResult
                         content={semanticShellStdout}
                         filePath={semanticShellRead.filePath}
+                        stripLineNumberGutter={driver !== "pi"}
                       />
                     </div>
                   ) : semanticShellDiffStdout != null ? (
@@ -3000,7 +3078,11 @@ export const ToolCall = memo(
                     <ExecCommandResult content={resultText} />
                   ) : useReadHighlight ? (
                     <LocalFileContext.Provider value={localFileAccess}>
-                      <ReadResult content={resultText} filePath={filePath} />
+                      <ReadResult
+                        content={resultText}
+                        filePath={filePath}
+                        stripLineNumberGutter={driver !== "pi"}
+                      />
                     </LocalFileContext.Provider>
                   ) : useWebSearchResult ? (
                     <WebSearchResult

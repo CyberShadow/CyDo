@@ -434,6 +434,13 @@ describe("tool input views", () => {
     );
   });
 
+  it("shows the Pi read path in the subtitle", () => {
+    const root = roots.create();
+    const path = "/repo/docs/notes.txt";
+    renderInput(root, { name: "read", driver: "pi", sample: { path } });
+    expect(root.querySelector(".tool-subtitle-path")?.textContent).toBe(path);
+  });
+
   it.each(["claude/Bash", "cydo:Bash", "cydo:UnsandboxedCommand"])(
     "%s renders the command unlabeled",
     (key) => {
@@ -514,6 +521,7 @@ describe("tool input views", () => {
           "changes.0": ".filechange-change",
           "changes.0.kind":
             ".filechange-change .tool-input-field:has(> .field-label)",
+          "edits.0": ".pi-edit",
           "todos.0": ".todo-list > div:has(> .todo-item)",
           "questions.0": ".ask-question",
           "questions.0.options.0": ".ask-question .ask-option",
@@ -2204,12 +2212,15 @@ describe("ToolCall semantic shell output", () => {
   async function mountDefaultResult(
     command: string,
     result: ToolResult,
-    driver: "claude" | "codex" = "claude",
+    driver: "claude" | "codex" | "pi" = "claude",
   ): Promise<HTMLDivElement> {
     const root = roots.create();
+    const name = { claude: "Bash", codex: "commandExecution", pi: "bash" }[
+      driver
+    ];
     roots.render(
       h(ToolCall, {
-        name: driver === "claude" ? "Bash" : "commandExecution",
+        name,
         driver,
         toolUseId: result.toolUseId,
         input: { command },
@@ -2224,7 +2235,7 @@ describe("ToolCall semantic shell output", () => {
   async function mountResult(
     command: string,
     result: ToolResult,
-    driver: "claude" | "codex" = "claude",
+    driver: "claude" | "codex" | "pi" = "claude",
   ): Promise<HTMLDivElement> {
     const root = await mountDefaultResult(command, result, driver);
     if (!root.querySelector(".tool-result-container")) {
@@ -2232,6 +2243,25 @@ describe("ToolCall semantic shell output", () => {
     }
     return root;
   }
+
+  it("renders Pi bash command output through the shell view", async () => {
+    const command = "git show HEAD:docs/example.md";
+    const root = await mountResult(
+      command,
+      makeResult({}, [
+        { type: "text", text: "# Pi bash output\n\n3. Keep the marker\n" },
+      ]),
+      "pi",
+    );
+    expect(
+      root.querySelector('[data-testid="semantic-shell-read"] h1')?.textContent,
+    ).toBe("Pi bash output");
+    expect(
+      root.querySelector(
+        '[data-testid="semantic-shell-read"] ol[start="3"] > li',
+      )?.textContent,
+    ).toBe("Keep the marker");
+  });
 
   it("shows the background notice when a running semantic write is backgrounded", async () => {
     const root = roots.create();
@@ -2602,6 +2632,100 @@ describe("ToolCall semantic shell output", () => {
     ).toBeNull();
     expect(root.querySelector("pre.tool-result")?.textContent).toBe(svg);
     expect(root.querySelector('[title="Show rendered"]')).not.toBeNull();
+  });
+});
+
+describe("ToolCall Pi read output", () => {
+  const roots = ownedRoots();
+
+  it("renders numbered Markdown and copies the original Pi read text", async () => {
+    const content = "3. Keep the first item\n4. Keep the second item\n";
+    const root = roots.create();
+    const result = makeResult({}, [{ type: "text", text: content }]);
+    await act(() => {
+      roots.render(
+        h(
+          HighlightGateContext.Provider,
+          { value: false },
+          h(ToolCall, {
+            name: "read",
+            driver: "pi",
+            toolUseId: result.toolUseId,
+            input: { path: "checklist.md" },
+            result,
+          }),
+        ),
+        root,
+      );
+    });
+    if (!root.querySelector(".tool-result-container")) {
+      await act(() => {
+        root.querySelector<HTMLElement>(".tool-result-header")!.click();
+      });
+    }
+    const expanded = root.querySelector(".tool-result-container")!;
+    expect(expanded.querySelector("ol")?.getAttribute("start")).toBe("3");
+    expect(
+      Array.from(
+        expanded.querySelectorAll("ol > li"),
+        (item) => item.textContent,
+      ),
+    ).toEqual(["Keep the first item", "Keep the second item"]);
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    try {
+      await act(() => {
+        expanded
+          .querySelector<HTMLButtonElement>('[title="Show source"]')!
+          .click();
+      });
+      expect(expanded.querySelector("pre")?.textContent).toBe(content);
+      await act(() => {
+        expanded
+          .querySelector<HTMLButtonElement>('[title="Copy to clipboard"]')!
+          .click();
+      });
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(content);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows both the note and image from a successful read", async () => {
+    // Pi 1.8.0 read of a 2×2 PNG returns the note and the image together.
+    const note = "Read image file [image/png]";
+    const data =
+      "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAAC0lEQVR42mNgAAEAAAYAAW0oEC8AAAAASUVORK5CYII=";
+    const result = makeResult({}, [
+      { type: "text", text: note },
+      { type: "image", media_type: "image/png", data },
+    ]);
+    const root = roots.create();
+    await act(() => {
+      roots.render(
+        h(ToolCall, {
+          name: "read",
+          driver: "pi",
+          toolUseId: result.toolUseId,
+          input: { path: "fixture.png" },
+          result,
+        }),
+        root,
+      );
+    });
+    if (!root.querySelector(".tool-result-container")) {
+      await act(() => {
+        root.querySelector<HTMLElement>(".tool-result-header")!.click();
+      });
+    }
+    const expanded = root.querySelector(".tool-result-container");
+    expect(expanded?.textContent).toContain(note);
+    const images = expanded?.querySelectorAll(".tool-result-images img");
+    expect(images).toHaveLength(1);
+    expect(images?.[0]?.getAttribute("src")).toBe(
+      `data:image/png;base64,${data}`,
+    );
   });
 });
 
