@@ -2667,41 +2667,71 @@ describe("ToolCall asynchronous shell source tree", () => {
     await joinStructuredHighlight(root);
   });
 
-  it("ignores a stale completion when the command changes", async () => {
-    const first = "printf stale-command";
-    const second = "printf current-command";
-    const firstPending = deferred<ParseResult>();
-    const secondPending = deferred<ParseResult>();
-    const load = vi
-      .spyOn(shellParser, "loadParsedShellDocument")
-      .mockImplementation((command) =>
-        command === first ? firstPending.promise : secondPending.promise,
-      );
-    const root = roots.create();
+  it.each(["in order", "out of order"] as const)(
+    "renders the newest completed command when parses finish %s",
+    async (order) => {
+      const first = `printf 'first ${order}'`;
+      const second = `printf 'second ${order}'`;
+      const firstPending = deferred<ParseResult>();
+      const secondPending = deferred<ParseResult>();
+      const load = vi
+        .spyOn(shellParser, "loadParsedShellDocument")
+        .mockImplementation((command) =>
+          command === first ? firstPending.promise : secondPending.promise,
+        );
+      const root = roots.create();
 
-    mountedShellInput(root, first);
-    mountedShellInput(root, second);
+      for (const command of [first, second]) {
+        roots.render(
+          h(
+            HighlightGateContext.Provider,
+            { value: false },
+            h(ToolCall, {
+              name: "Bash",
+              driver: "claude",
+              toolUseId: "tool-ordered-shell",
+              input: { command },
+            }),
+          ),
+          root,
+        );
+      }
 
-    await act(async () => {
-      firstPending.resolve(successfulParse(first));
-      await analyzeEmbedded(toolProgram("bash"), first);
-    });
-    // The superseded parse has no separate consumption signal. Check for an unexpected render.
-    expect(root.querySelector('[data-testid="source-tree-input"]')).toBeNull();
-    expect(root.querySelector(".write-content")?.textContent).toContain(second);
+      const complete = async (
+        command: string,
+        pending: typeof firstPending,
+      ) => {
+        await act(async () => {
+          pending.resolve(successfulParse(command));
+          await analyzeEmbedded(toolProgram("bash"), command);
+        });
+      };
+      const expectRendered = (command: string) => {
+        expect(
+          root.querySelector('[data-testid="source-tree-input"]')?.textContent,
+        ).toContain(command);
+      };
 
-    await act(async () => {
-      secondPending.resolve(successfulParse(second));
-      await analyzeEmbedded(toolProgram("bash"), second);
-    });
-    await joinStructuredHighlight(root);
-    expect(
-      root.querySelector('[data-testid="source-tree-input"]'),
-    ).not.toBeNull();
-    expect(root.textContent).toContain(second);
-    expect(root.textContent).not.toContain(first);
-    load.mockRestore();
-  });
+      try {
+        if (order === "in order") {
+          await complete(first, firstPending);
+          expectRendered(first);
+          await complete(second, secondPending);
+          expectRendered(second);
+        } else {
+          await complete(second, secondPending);
+          expectRendered(second);
+          await complete(first, firstPending);
+          expectRendered(second);
+        }
+        expect(root.textContent).not.toContain(first);
+      } finally {
+        firstPending.resolve(successfulParse(first));
+        secondPending.resolve(successfulParse(second));
+        load.mockRestore();
+      }
+    },
+  );
 
   it.each([
     ["cat > README.md <<EOF\n# Title\nEOF", "semantic-shell-write"],

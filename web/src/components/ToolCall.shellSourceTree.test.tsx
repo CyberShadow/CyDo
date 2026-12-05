@@ -3,7 +3,11 @@ import { render } from "preact";
 import { act } from "preact/test-utils";
 import { beforeAll, expect, it, vi } from "vitest";
 import * as treeSitter from "web-tree-sitter";
-import { renderHighlightedSource, tokenize } from "../highlight";
+import {
+  HighlightGateContext,
+  renderHighlightedSource,
+  tokenize,
+} from "../highlight";
 import { buildFlowSourceTree } from "../lib/contentFlow";
 import {
   toolProgram,
@@ -77,7 +81,11 @@ const pythonBody = 'print("a")';
 const pythonHeredoc = `python3 - <<'PY'\n${pythonBody}\nPY`;
 const treeSelector = '[data-testid="source-tree-input"]';
 
-async function expectCopiedCommand(root: HTMLElement, command: string) {
+async function expectCopiedCommand(
+  root: HTMLElement,
+  command: string,
+  container = treeSelector,
+) {
   const writeText = vi
     .fn<(text: string) => Promise<void>>()
     .mockResolvedValue(undefined);
@@ -90,7 +98,7 @@ async function expectCopiedCommand(root: HTMLElement, command: string) {
     await actStep(() => {
       root
         .querySelector<HTMLButtonElement>(
-          `${treeSelector} > button[title="Copy to clipboard"]`,
+          `${container} > button[title="Copy to clipboard"]`,
         )!
         .click();
     });
@@ -1654,31 +1662,26 @@ it("keeps a rich heredoc visible across uncached streaming deltas", (context) =>
       const frames = [
         {
           command: partial,
-          pending: [header, "a", "A\n" + partial.slice(first.length)],
+          pending: [header, "a", "A\n"],
           ready: [header, "a", secondHeader, "par"],
         },
         {
           command: complete,
-          pending: [
-            header,
-            "a",
-            secondHeader,
-            "par",
-            complete.slice(partial.length),
-          ],
+          pending: [header, "a", secondHeader, "par"],
           ready: [header, "a", secondHeader, "partial", "B"],
         },
       ];
+      let renderedCommand = first;
       for (const { command, pending, ready } of frames) {
         expect(
           getCachedEmbeddedAnalysis(program, command, "streaming"),
         ).toBeUndefined();
         await actStep(() => {
           show(command);
-          checkFrame(command, pending);
+          checkFrame(renderedCommand, pending);
         });
         await act(async () => {
-          checkFrame(command, pending);
+          checkFrame(renderedCommand, pending);
           delays.get(command)!.release();
           await analyzeEmbedded(program, command, "streaming");
         });
@@ -1691,6 +1694,7 @@ it("keeps a rich heredoc visible across uncached streaming deltas", (context) =>
         await actStep(() => {
           checkFrame(command, ready);
         });
+        renderedCommand = command;
       }
     } finally {
       for (const delay of delays.values()) delay.release();
@@ -1778,67 +1782,146 @@ it("keeps a completed file heredoc highlighted while classifying a streaming app
     }
   }));
 
-it("reports null while analyzing an uncached non-prefix edit", (context) =>
-  run(context, async ({ root, poll }) => {
-    const original = "cat > original.md <<'EOF'\n# Original\nEOF";
-    const edited = original.replace("Original", "Edited");
-    const observe = vi.fn<(result: ReturnType<typeof useSourceTree>) => void>();
-    function Probe({ command }: { command: string }) {
-      observe(useSourceTree("bash", command, "final"));
-      return null;
-    }
-
-    await actStep(() => {
-      render(<Probe command={original} />, root);
-    });
-    await poll({
-      description: "the original hook result",
-      ready: () => observe.mock.lastCall?.[0]?.flow.text === original,
-    });
-
+function delayedShellParses(commands: readonly string[]) {
+  const delays = commands.map((command) => {
     let release!: () => void;
     const pending = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const load = parser.loadParsedShellDocument;
-    const delayed = vi
-      .spyOn(parser, "loadParsedShellDocument")
-      .mockImplementation(async (command) => {
-        await pending;
-        return load(command);
-      });
-    try {
-      expect(
-        getCachedEmbeddedAnalysis(toolProgram("bash"), edited),
-      ).toBeUndefined();
-      observe.mockClear();
-      await actStep(() => {
-        render(<Probe command={edited} />, root);
-        expect(observe).toHaveBeenLastCalledWith(null);
-      });
-      expect(delayed).toHaveBeenCalledWith(edited);
-      expect(observe.mock.calls.every(([value]) => value === null)).toBe(true);
+    return { command, pending, release };
+  });
+  const queued = [...delays];
+  const load = parser.loadParsedShellDocument;
+  const calls = vi
+    .spyOn(parser, "loadParsedShellDocument")
+    .mockImplementation(async (command) => {
+      const index = queued.findIndex((delay) => delay.command === command);
+      if (index >= 0) await queued.splice(index, 1)[0]!.pending;
+      return load(command);
+    });
+  return { calls, delays };
+}
 
-      await actStep(release);
-      await poll({
-        description: "the edited hook result",
-        ready: () => observe.mock.lastCall?.[0]?.flow.text === edited,
-      });
-    } finally {
-      release();
-    }
-  }));
-
-it.for([
-  ["invalid unchanged input", "cat > hook-invalid.ts <<'EOF'\nx", "", false],
-  ["valid unchanged input", "echo hook-valid", "", true],
-  ["invalid appended input", "cat > hook-append.ts <<'EOF'\nx", "y", false],
-] as const)(
-  "settles the source tree in final mode for %s",
-  ([, command, suffix, valid], context) =>
+it.for(["invalid", "in-flight", "evicted", "out-of-order", "null"] as const)(
+  "settles source-tree frames in order for %s",
+  (scenario, context) =>
     run(context, async ({ root, poll }) => {
+      const original =
+        scenario === "invalid"
+          ? "cat > pipe-invalid.ts <<'EOF'\nx"
+          : `echo pipe-original-${scenario}`;
+      const latest =
+        scenario === "null"
+          ? "echo 'pipe-null"
+          : scenario === "invalid" || scenario === "evicted"
+            ? original
+            : `echo pipe-latest-${scenario}`;
+      const older = "echo pipe-older-frame";
+      type Mode = "streaming" | "final";
       const observe =
-        vi.fn<(result: ReturnType<typeof useSourceTree>) => void>();
+        vi.fn<(frame: ReturnType<typeof useSourceTree>) => void>();
+      function Probe({ text, mode }: { text: string; mode: Mode }) {
+        observe(useSourceTree("bash", text, mode));
+        return null;
+      }
+
+      const show = (text: string, mode: Mode) => {
+        render(<Probe text={text} mode={mode} />, root);
+      };
+      const rendered = () => observe.mock.lastCall?.[0];
+      const program = toolProgram("bash");
+      await actStep(() => {
+        show(original, "streaming");
+      });
+      await poll({
+        description: "the original streaming tree",
+        ready: () => rendered()?.analysis?.flow.text === original,
+      });
+      const previous = rendered();
+
+      if (scenario === "evicted") {
+        for (let index = 0; index < 8; index++)
+          await analyzeEmbedded(
+            program,
+            `echo pipe-eviction-${index}`,
+            "final",
+          );
+      }
+      expect(
+        getCachedEmbeddedAnalysis(program, latest, "final"),
+      ).toBeUndefined();
+
+      const { calls, delays } = delayedShellParses(
+        scenario === "in-flight"
+          ? [latest, latest]
+          : scenario === "out-of-order"
+            ? [older, latest]
+            : [latest],
+      );
+      try {
+        if (delays.length === 2) {
+          const pendingText = scenario === "in-flight" ? latest : older;
+          await actStep(() => {
+            show(pendingText, "streaming");
+            expect(rendered()).toBe(previous);
+          });
+          expect(calls).toHaveBeenCalledWith(pendingText);
+        }
+
+        observe.mockClear();
+        await actStep(() => {
+          show(latest, "final");
+          expect(rendered()).toBe(previous);
+        });
+        expect(calls).toHaveBeenCalledWith(latest);
+        await act(async () => {
+          delays.at(-1)!.release();
+          await analyzeEmbedded(program, latest, "final");
+        });
+        const flat = scenario === "invalid" || scenario === "null";
+        await poll({
+          description: "the completed final frame",
+          ready: () =>
+            rendered()?.text === latest &&
+            (rendered()?.analysis?.flow.text ?? null) ===
+              (flat ? null : latest),
+        });
+        if (!flat) {
+          expect(
+            observe.mock.calls.every(([frame]) => frame.analysis !== null),
+          ).toBe(true);
+        }
+
+        const completed = rendered();
+        if (delays.length === 2) {
+          await act(async () => {
+            delays[0]!.release();
+            await analyzeEmbedded(program, delays[0]!.command, "streaming");
+          });
+          expect(rendered()).toBe(completed);
+        }
+      } finally {
+        for (const delay of delays) delay.release();
+        calls.mockRestore();
+      }
+    }),
+);
+
+it.for(["streaming", "final"] as const)(
+  "renders a cached %s update on the first render",
+  (mode, context) =>
+    run(context, async ({ root }) => {
+      const first = `cat > cached-${mode}.ts <<'EOF'\nx`;
+      const next = mode === "final" ? first : first + "y";
+      const program = toolProgram("bash");
+      const streaming = await analyzeEmbedded(program, first, "streaming");
+      const cached = await analyzeEmbedded(program, next, mode);
+      expect(streaming).not.toBeNull();
+      if (mode === "final") expect(cached).toBeNull();
+      else expect(cached?.text).toBe(next);
+
+      const observe =
+        vi.fn<(frame: ReturnType<typeof useSourceTree>) => void>();
       function Probe({
         text,
         mode,
@@ -1851,45 +1934,82 @@ it.for([
       }
 
       await actStep(() => {
-        render(<Probe text={command} mode="streaming" />, root);
-      });
-      await poll({
-        description: "the streaming source tree",
-        ready: () => observe.mock.lastCall?.[0]?.flow.text === command,
+        render(<Probe text={first} mode="streaming" />, root);
+        expect(observe.mock.calls[0]?.[0].analysis?.flow).toBe(streaming);
       });
 
-      const finalText = command + suffix;
-      const program = toolProgram("bash");
-      if (valid) {
-        for (let index = 0; index < 8; index++)
-          await analyzeEmbedded(program, `echo eviction-${index}`, "final");
-        expect(
-          getCachedEmbeddedAnalysis(program, finalText, "final"),
-        ).toBeUndefined();
-      }
       observe.mockClear();
       await actStep(() => {
-        render(<Probe text={finalText} mode="final" />, root);
-        expect(observe.mock.lastCall?.[0]?.flow.text ?? null).toBe(
-          valid ? finalText : null,
-        );
+        render(<Probe text={next} mode={mode} />, root);
+        const firstFrame = observe.mock.calls[0]?.[0];
+        expect(firstFrame?.text).toBe(next);
+        expect(firstFrame?.analysis?.flow ?? null).toBe(cached);
       });
-      await poll({
-        description: "the settled final analysis",
-        ready: () =>
-          getCachedEmbeddedAnalysis(program, finalText, "final") !== undefined,
-      });
-      expect(
-        observe.mock.calls.map(([value]) => value?.flow.text ?? null),
-      ).toEqual(
-        Array.from(observe.mock.calls, () => (valid ? finalText : null)),
-      );
-      if (!valid)
-        expect(
-          getCachedEmbeddedAnalysis(program, finalText, "final"),
-        ).toBeNull();
     }),
 );
+
+it("shows and copies the latest raw command before any source-tree analysis completes", (context) =>
+  run(context, async ({ root }) => {
+    const first = "echo initial-raw";
+    const appended = first + "-append";
+    const raw = '[data-testid="shell-command-raw"]';
+    const program = toolProgram("bash");
+    const show = (command: string) => {
+      render(
+        <HighlightGateContext.Provider value={false}>
+          <ToolCall
+            name="Bash"
+            driver="claude"
+            toolUseId="tool-stream-initial-raw"
+            input={{ command }}
+            streaming
+          />
+        </HighlightGateContext.Provider>,
+        root,
+      );
+    };
+
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const load = parser.loadParsedShellDocument;
+    const calls = vi
+      .spyOn(parser, "loadParsedShellDocument")
+      .mockImplementation(async (command) => {
+        if (command === first || command === appended) await pending;
+        return load(command);
+      });
+    try {
+      await actStep(() => {
+        show(first);
+        expect(root.querySelector(raw)?.textContent).toBe(first);
+      });
+      expect(calls).toHaveBeenCalledWith(first);
+      await actStep(() => {
+        show(appended);
+        expect(root.querySelector(raw)?.textContent).toBe(appended);
+        expect(root.querySelector(treeSelector)).toBeNull();
+      });
+      expect(calls).toHaveBeenCalledWith(appended);
+      expect(
+        getCachedEmbeddedAnalysis(program, first, "streaming"),
+      ).toBeUndefined();
+      expect(
+        getCachedEmbeddedAnalysis(program, appended, "streaming"),
+      ).toBeUndefined();
+      await expectCopiedCommand(root, appended, `.code-pre-wrap:has(> ${raw})`);
+    } finally {
+      await act(async () => {
+        release();
+        await Promise.all([
+          analyzeEmbedded(program, first, "streaming"),
+          analyzeEmbedded(program, appended, "streaming"),
+        ]);
+      });
+      calls.mockRestore();
+    }
+  }));
 
 it("renders and copies an open streaming heredoc and shows raw input on completion", (context) =>
   run(context, async ({ root, poll }) => {
@@ -1930,7 +2050,11 @@ it("renders and copies an open streaming heredoc and shows raw input on completi
 
     await actStep(() => {
       show(false);
+      expect(root.querySelector(raw)).toBeNull();
+    });
+    await poll({
+      description: "raw command after final analysis",
+      ready: () => root.querySelector(raw)?.textContent === command,
     });
     expect(root.querySelector(treeSelector)).toBeNull();
-    expect(root.querySelector(raw)?.textContent).toBe(command);
   }));

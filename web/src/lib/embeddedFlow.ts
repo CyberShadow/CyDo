@@ -146,11 +146,6 @@ async function attachChildren(
 }
 
 const bashCache = new AsyncLruCache<FlowDocument | null>(8);
-const finalBashFlows = new WeakSet<FlowDocument>();
-
-export function isFinalBashFlow(flow: FlowDocument): boolean {
-  return finalBashFlows.has(flow);
-}
 
 function loadBashParse(text: string): Promise<ParseResult | null> {
   return loadParsedShellDocument(text).catch(() => null);
@@ -188,9 +183,7 @@ async function finishBash(
       },
     };
   });
-  const finalFlow = { ...document, sources };
-  finalBashFlows.add(finalFlow);
-  return finalFlow;
+  return { ...document, sources };
 }
 
 async function loadStreamingBash(

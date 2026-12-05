@@ -1,9 +1,8 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { buildFlowSourceTree, type FlowDocument } from "./lib/contentFlow";
 import {
   analyzeEmbedded,
   getCachedEmbeddedAnalysis,
-  isFinalBashFlow,
   toolProgram,
   type EmbeddedLanguage,
   type EmbeddedMode,
@@ -15,106 +14,76 @@ type SourceTreeAnalysis = {
   tree: SourceNode;
 };
 
-function sourceTreeAnalysis(
-  flow: FlowDocument | null,
-): SourceTreeAnalysis | null {
-  return flow === null ? null : { flow, tree: buildFlowSourceTree(flow) };
-}
-
-type SourceTreeState = {
-  language: EmbeddedLanguage;
-  mode: EmbeddedMode;
-  text: string | null;
+type SourceTreeFrame = {
+  text: string;
   analysis: SourceTreeAnalysis | null;
 };
 
-function cachedSourceTree(
-  language: EmbeddedLanguage,
-  text: string | null,
-  mode: EmbeddedMode,
-): SourceTreeAnalysis | null {
-  if (text === null) return null;
-  const cached = getCachedEmbeddedAnalysis(toolProgram(language), text, mode);
-  return sourceTreeAnalysis(cached ?? null);
+function sourceTreeFrame(
+  text: string,
+  flow: FlowDocument | null,
+): SourceTreeFrame {
+  return {
+    text,
+    analysis: flow === null ? null : { flow, tree: buildFlowSourceTree(flow) },
+  };
 }
 
 export function useSourceTree(
   language: "bash",
-  text: string | null,
+  text: string,
   mode: EmbeddedMode,
-): SourceTreeAnalysis | null;
+): SourceTreeFrame;
 export function useSourceTree(
   language: Exclude<EmbeddedLanguage, "bash">,
-  text: string | null,
+  text: string,
   mode?: "final",
-): SourceTreeAnalysis | null;
+): SourceTreeFrame;
 export function useSourceTree(
   language: EmbeddedLanguage,
-  text: string | null,
+  text: string,
   mode: EmbeddedMode = "final",
-): SourceTreeAnalysis | null {
-  const [state, setState] = useState<SourceTreeState>(() => ({
-    language,
-    mode,
-    text,
-    analysis: cachedSourceTree(language, text, mode),
-  }));
-
-  useEffect(() => {
-    if (text === null) {
-      setState({ language, mode, text, analysis: null });
-      return;
-    }
-    const cached = getCachedEmbeddedAnalysis(toolProgram(language), text, mode);
-    if (cached !== undefined) {
-      setState({
-        language,
-        mode,
-        text,
-        analysis: sourceTreeAnalysis(cached),
-      });
-      return;
-    }
-
-    let active = true;
-    void analyzeEmbedded(toolProgram(language), text, mode).then(
-      (flow) => {
-        if (active) {
-          setState({
-            language,
-            mode,
-            text,
-            analysis: sourceTreeAnalysis(flow),
-          });
-        }
-      },
-      () => {
-        if (active) setState({ language, mode, text, analysis: null });
-      },
-    );
-    return () => {
-      active = false;
+): SourceTreeFrame {
+  const nextId = useRef(0);
+  const request = useMemo(() => {
+    const program = toolProgram(language);
+    return {
+      id: ++nextId.current,
+      program,
+      text,
+      mode,
+      cached: getCachedEmbeddedAnalysis(program, text, mode),
     };
   }, [language, text, mode]);
+  const [settled, setSettled] = useState<{
+    id: number;
+    frame: SourceTreeFrame;
+  } | null>(null);
 
-  if (state.language === language && state.text === text) {
-    if (state.mode === mode) return state.analysis;
-    if (
-      mode === "final" &&
-      state.analysis !== null &&
-      isFinalBashFlow(state.analysis.flow)
-    )
-      return state.analysis;
+  useEffect(() => {
+    const { id, program, text, mode, cached } = request;
+    if (cached !== undefined) return;
+    function complete(flow: FlowDocument | null) {
+      setSettled((previous) =>
+        id > (previous?.id ?? 0)
+          ? { id, frame: sourceTreeFrame(text, flow) }
+          : previous,
+      );
+    }
+    const settledCache = getCachedEmbeddedAnalysis(program, text, mode);
+    if (settledCache !== undefined) {
+      complete(settledCache);
+      return;
+    }
+    void analyzeEmbedded(program, text, mode).then(complete, () => {
+      complete(null);
+    });
+  }, [request]);
+
+  if (request.cached !== undefined && request.id > (settled?.id ?? 0)) {
+    const frame = sourceTreeFrame(text, request.cached);
+    setSettled({ id: request.id, frame });
+    return frame;
   }
-  if (text === null) return null;
-  const cached = getCachedEmbeddedAnalysis(toolProgram(language), text, mode);
-  if (cached !== undefined) return sourceTreeAnalysis(cached);
-  if (
-    state.language === language &&
-    state.mode === mode &&
-    state.analysis !== null &&
-    text.startsWith(state.analysis.flow.text)
-  )
-    return sourceTreeAnalysis({ ...state.analysis.flow, text });
-  return null;
+  return settled?.frame ?? sourceTreeFrame(text, null);
 }

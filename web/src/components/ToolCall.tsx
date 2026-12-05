@@ -326,16 +326,17 @@ function EditInput({
 }
 
 function ExecInput({ script }: { script: string }) {
-  const tree = useSourceTree("codex-code-mode", script, "final")?.tree ?? null;
+  const { text, analysis } = useSourceTree("codex-code-mode", script, "final");
+  const tree = analysis?.tree ?? null;
   const { tokens, pending } = useHighlight(
-    tree === null ? script : null,
+    tree === null ? text : null,
     "javascript",
   );
   return tree !== null ? (
     renderSourceTreeCommand(tree)
   ) : (
-    <CodePre class={highlightClass(pending, "write-content")} copyText={script}>
-      {renderHighlightedSource(script, tokens)}
+    <CodePre class={highlightClass(pending, "write-content")} copyText={text}>
+      {renderHighlightedSource(text, tokens)}
     </CodePre>
   );
 }
@@ -350,17 +351,13 @@ function ShellCommandInput({
   streaming: boolean;
 }) {
   const semantic = useShellSemantic(semanticCommand);
-  const parsedSourceTree = useSourceTree(
+  const { text, analysis: parsedSourceTree } = useSourceTree(
     "bash",
     displayCommand,
     streaming ? "streaming" : "final",
   );
-  const rootHighlight = useHighlight(displayCommand, "bash");
+  const rootHighlight = useHighlight(text, "bash");
   if (parsedSourceTree) {
-    if (parsedSourceTree.tree.text !== displayCommand)
-      throw new Error(
-        "Bash source tree text does not match the highlighted command",
-      );
     const rendered = renderSourceTreeCommand(
       parsedSourceTree.tree,
       rootHighlight,
@@ -384,10 +381,10 @@ function ShellCommandInput({
   return (
     <CodePre
       class={highlightClass(rootHighlight.pending, "write-content")}
-      copyText={displayCommand}
+      copyText={text}
       testId="shell-command-raw"
     >
-      {renderHighlightedSource(displayCommand, rootHighlight.tokens)}
+      {renderHighlightedSource(text, rootHighlight.tokens)}
     </CodePre>
   );
 }

@@ -6,11 +6,7 @@ import {
   type FlowDocument,
   type FlowSource,
 } from "../lib/contentFlow";
-import {
-  analyzeEmbedded,
-  isFinalBashFlow,
-  toolProgram,
-} from "../lib/embeddedFlow";
+import { analyzeEmbedded, toolProgram } from "../lib/embeddedFlow";
 import { loadParsedShellDocument } from "../lib/shellParser";
 import { shellFlowDocument } from "../lib/shellSourceTree";
 import { shellTailRepair } from "../lib/shellTailRepair";
@@ -43,7 +39,7 @@ function projectFlowSource(source: FlowSource) {
 }
 
 async function expectAuthoredPayloads(flow: FlowDocument, prefix: string) {
-  if (flow.sources.length === 0 || isFinalBashFlow(flow)) return;
+  if (flow.sources.length === 0) return;
   const repair = shellTailRepair(prefix)!;
   const candidate = prefix.slice(0, repair.cut) + repair.closer;
   const parsed = await loadParsedShellDocument(candidate);
@@ -92,10 +88,11 @@ export function captureShellFixtures(suite: keyof typeof baseline) {
       for (let end = 0; end <= source.length; end++) {
         const prefix = source.slice(0, end);
         const flow = await analyzeEmbedded(program, prefix, "streaming");
+        const final = await analyzeEmbedded(program, prefix, "final");
         if (flow !== null) {
           expect(flow.text, JSON.stringify(prefix)).toBe(prefix);
           expectSourceBounds(flow, prefix);
-          await expectAuthoredPayloads(flow, prefix);
+          if (flow !== final) await expectAuthoredPayloads(flow, prefix);
           expect(
             buildSourceRenderPieces(buildFlowSourceTree(flow))
               .map((piece) =>
@@ -105,7 +102,6 @@ export function captureShellFixtures(suite: keyof typeof baseline) {
             JSON.stringify(prefix),
           ).toBe(prefix);
         }
-        const final = await analyzeEmbedded(program, prefix, "final");
         digest.update(JSON.stringify(final, canonical) + "\n");
       }
       const key = createHash("sha256").update(source).digest("hex");
