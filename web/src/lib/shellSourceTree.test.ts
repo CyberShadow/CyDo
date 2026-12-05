@@ -674,6 +674,21 @@ describe("sourceTree projection parser", () => {
     expect(prepareEmbedProjection(wrapper)!()(0)).toBe(wrapper.span.start);
   });
 
+  it.each([
+    ["jq -r '.a' f.json", ".a"],
+    ["gh api x --jq '.y'", ".y"],
+  ])("projects the jq program in %s", async (command, text) => {
+    const tree = await buildLoadedShellSourceTree(command);
+    const embeds = tree.segments.filter((segment) => segment.kind === "embed");
+    expect(embeds).toHaveLength(1);
+    const [embed] = embeds;
+    assert(embed);
+    const start = command.indexOf(text);
+    expect(embed.content.language).toBe("jq");
+    expect(embed.content.text).toBe(text);
+    expect(embed.span).toEqual({ start, end: start + text.length });
+  });
+
   it("recognizes python -c double-quoted payload as python embed", async () => {
     const tree = await buildLoadedShellSourceTree('python -c "import json"');
     const embed = findFirstEmbed(tree.segments);

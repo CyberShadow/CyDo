@@ -2760,6 +2760,23 @@ describe("ToolCall asynchronous shell source tree", () => {
     },
   );
 
+  it("highlights a projected inline jq program", async () => {
+    const command = "jq -r '.a' f";
+    const root = roots.create();
+    await analyzeEmbedded(toolProgram("bash"), command);
+    mountedShellInput(root, command);
+    await actPoll({
+      description: "inline jq tokens",
+      ready: () =>
+        root.querySelector(
+          '[data-testid="source-projected-inline"] span[style*="color"]',
+        ) !== null,
+    });
+    expect(
+      root.querySelector('[data-testid="source-projected-inline"]')
+        ?.textContent,
+    ).toBe(".a");
+  });
   it("renders CRLF heredoc prefix, rich body, and suffix as separate blocks", async () => {
     const command = "python3 - <<EOF\r\nprint(1)\r\nEOF";
     const raw = renderToString(

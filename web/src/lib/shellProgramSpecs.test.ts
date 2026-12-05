@@ -3,9 +3,29 @@ import {
   customHighlightLanguages,
   supportedHighlightLanguages,
 } from "../highlightLanguages.mjs";
-import { PROGRAM_COMMANDS } from "./shellProgramSpecs";
+import {
+  PROGRAM_COMMANDS,
+  type CommandSpec,
+  type SubcommandGroup,
+} from "./shellProgramSpecs";
 
-it.each(Object.entries(PROGRAM_COMMANDS))(
+function* allSpecs(
+  commands: Readonly<Record<string, CommandSpec | SubcommandGroup>>,
+  prefix = "",
+): Generator<[string, CommandSpec]> {
+  for (const [command, spec] of Object.entries(commands)) {
+    const name = prefix + command;
+    if ("commands" in spec) {
+      yield* allSpecs(spec.commands, name + " ");
+    } else {
+      yield [name, spec];
+      if (spec.subcommands)
+        yield* allSpecs(spec.subcommands.commands, name + " ");
+    }
+  }
+}
+
+it.each([...allSpecs(PROGRAM_COMMANDS)])(
   "%s has a valid program spec",
   (_name, spec) => {
     const names = spec.options.flatMap((option) => option.names);

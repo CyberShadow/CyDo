@@ -5,6 +5,7 @@ import {
   PROGRAM_COMMANDS,
   type CommandSpec,
   type OptionSpec,
+  type SubcommandGroup,
 } from "./shellProgramSpecs";
 
 type ParsedShellEnvironmentAssignment = Readonly<{
@@ -384,8 +385,30 @@ export function resolveProgramCommand(
         reason: "POSIXLY_CORRECT assignment",
       } satisfies Resolution,
     };
-  return {
-    ...result,
-    resolution: resolveArgv(spec, argv, (interpreterIndex ?? -1) + 1),
-  };
+  let start = (interpreterIndex ?? -1) + 1;
+  let commandSpec = spec;
+  let group: SubcommandGroup | undefined = spec.subcommands;
+  while (group !== undefined) {
+    const word = argv[start++];
+    const found: CommandSpec | SubcommandGroup | undefined =
+      word?.kind === "literal" && Object.hasOwn(group.commands, word.value)
+        ? group.commands[word.value]
+        : undefined;
+    if (found === undefined) {
+      return {
+        ...result,
+        resolution: {
+          kind: "rejected",
+          reason: "unknown subcommand",
+        } satisfies Resolution,
+      };
+    }
+    if ("commands" in found) {
+      group = found;
+    } else {
+      commandSpec = found;
+      group = undefined;
+    }
+  }
+  return { ...result, resolution: resolveArgv(commandSpec, argv, start) };
 }

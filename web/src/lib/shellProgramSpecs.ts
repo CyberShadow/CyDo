@@ -46,6 +46,10 @@ type OperandLayout =
     }
   | { kind: "none"; max?: number; stdinValues?: readonly string[] };
 
+export type SubcommandGroup = Readonly<{
+  commands: Readonly<Record<string, CommandSpec | SubcommandGroup>>;
+}>;
+
 export type CommandSpec = Readonly<{
   language: string;
   syntax: CommandSyntax;
@@ -54,6 +58,8 @@ export type CommandSpec = Readonly<{
   operandsWithoutSelector?: OperandLayout;
   stdinWhenNoProgram: boolean;
   stdinArgv?: readonly (readonly string[])[];
+  subcommands?: Readonly<{ globalOptions: readonly OptionSpec[] | null }> &
+    SubcommandGroup;
   programArgvPrefixes?: readonly (readonly string[])[];
 }>;
 
@@ -69,6 +75,10 @@ const defaultSyntax = {
 
 const operandSyntax = { ...defaultSyntax, loneDash: "operand" } as const;
 const getoptSyntax = { ...operandSyntax, clusters: "getopt" } as const;
+
+function pair(...names: string[]): OptionSpec {
+  return { names, arity: { kind: "values", count: 2 } };
+}
 
 const script = { kind: "script", stdinValues: ["-"] } as const;
 
@@ -186,7 +196,330 @@ const shell: CommandSpec = {
   ],
 };
 
+const jq: CommandSpec = {
+  language: "jq",
+  syntax: { ...getoptSyntax, permute: true },
+  options: [
+    ...flags(
+      "-n",
+      "--null-input",
+      "-R",
+      "--raw-input",
+      "-s",
+      "--slurp",
+      "-c",
+      "--compact-output",
+      "-r",
+      "--raw-output",
+      "--raw-output0",
+      "-j",
+      "--join-output",
+      "-a",
+      "--ascii-output",
+      "-S",
+      "--sort-keys",
+      "-C",
+      "--color-output",
+      "-M",
+      "--monochrome-output",
+      "--tab",
+      "--unbuffered",
+      "--stream",
+      "--stream-errors",
+      "--seq",
+      "--args",
+      "--jsonargs",
+      "-e",
+      "--exit-status",
+    ),
+    {
+      names: ["-f", "--from-file"],
+      arity: { kind: "flag" },
+      role: { kind: "program-file", stdinValues: [] },
+    },
+    value("-L", "--library-path"),
+    value("--indent"),
+    pair("--arg"),
+    pair("--argjson"),
+    pair("--slurpfile"),
+    pair("--rawfile"),
+  ],
+  operands: { kind: "program", index: 0 },
+  stdinWhenNoProgram: false,
+};
+
+const ghBase: CommandSpec = {
+  language: "jq",
+  syntax: { ...getoptSyntax, longEquals: true, permute: true },
+  options: [],
+  operands: { kind: "none" },
+  stdinWhenNoProgram: false,
+};
+
+function ghCommand(...options: OptionSpec[]): CommandSpec {
+  return { ...ghBase, options: [program("reject", "-q", "--jq"), ...options] };
+}
+
+const gh: CommandSpec = {
+  ...ghBase,
+  subcommands: {
+    globalOptions: null,
+    commands: {
+      api: ghCommand(
+        attached("--allow-escape-sequences", /^(?:true|false)$/),
+        value("--cache"),
+        value("-F", "--field"),
+        value("-H", "--header"),
+        value("--hostname"),
+        attached("-i", /^=(?:true|false)$|^/),
+        attached("--include", /^(?:true|false)$/),
+        value("--input"),
+        value("-X", "--method"),
+        attached("--paginate", /^(?:true|false)$/),
+        value("-p", "--preview"),
+        value("-f", "--raw-field"),
+        attached("--silent", /^(?:true|false)$/),
+        attached("--slurp", /^(?:true|false)$/),
+        value("-t", "--template"),
+        attached("--verbose", /^(?:true|false)$/),
+      ),
+      run: {
+        commands: {
+          view: ghCommand(
+            value("-a", "--attempt"),
+            attached("--exit-status", /^(?:true|false)$/),
+            value("-j", "--job"),
+            value("--json"),
+            attached("--log", /^(?:true|false)$/),
+            attached("--log-failed", /^(?:true|false)$/),
+            value("-t", "--template"),
+            attached("-v", /^=(?:true|false)$|^/),
+            attached("--verbose", /^(?:true|false)$/),
+            attached("-w", /^=(?:true|false)$|^/),
+            attached("--web", /^(?:true|false)$/),
+            value("-R", "--repo"),
+          ),
+          list: ghCommand(
+            attached("-a", /^=(?:true|false)$|^/),
+            attached("--all", /^(?:true|false)$/),
+            value("-b", "--branch"),
+            value("-c", "--commit"),
+            value("--created"),
+            value("-e", "--event"),
+            value("--json"),
+            value("-L", "--limit"),
+            value("-s", "--status"),
+            value("-t", "--template"),
+            value("-u", "--user"),
+            value("-w", "--workflow"),
+            value("-R", "--repo"),
+          ),
+        },
+      },
+      pr: {
+        commands: {
+          view: ghCommand(
+            attached("-c", /^=(?:true|false)$|^/),
+            attached("--comments", /^(?:true|false)$/),
+            value("--json"),
+            value("-t", "--template"),
+            attached("-w", /^=(?:true|false)$|^/),
+            attached("--web", /^(?:true|false)$/),
+            value("-R", "--repo"),
+          ),
+          list: ghCommand(
+            value("--app"),
+            value("-a", "--assignee"),
+            value("-A", "--author"),
+            value("-B", "--base"),
+            attached("-d", /^=(?:true|false)$|^/),
+            attached("--draft", /^(?:true|false)$/),
+            value("-H", "--head"),
+            value("--json"),
+            value("-l", "--label"),
+            value("-L", "--limit"),
+            value("-S", "--search"),
+            value("-s", "--state"),
+            value("-t", "--template"),
+            attached("-w", /^=(?:true|false)$|^/),
+            attached("--web", /^(?:true|false)$/),
+            value("-R", "--repo"),
+          ),
+          checks: ghCommand(
+            attached("--fail-fast", /^(?:true|false)$/),
+            value("-i", "--interval"),
+            value("--json"),
+            attached("--required", /^(?:true|false)$/),
+            value("-t", "--template"),
+            attached("--watch", /^(?:true|false)$/),
+            attached("-w", /^=(?:true|false)$|^/),
+            attached("--web", /^(?:true|false)$/),
+            value("-R", "--repo"),
+          ),
+        },
+      },
+      issue: {
+        commands: {
+          view: ghCommand(
+            attached("-c", /^=(?:true|false)$|^/),
+            attached("--comments", /^(?:true|false)$/),
+            value("--json"),
+            value("-t", "--template"),
+            attached("-w", /^=(?:true|false)$|^/),
+            attached("--web", /^(?:true|false)$/),
+            value("-R", "--repo"),
+          ),
+          list: ghCommand(
+            value("--app"),
+            value("-a", "--assignee"),
+            value("-A", "--author"),
+            value("--json"),
+            value("-l", "--label"),
+            value("-L", "--limit"),
+            value("--mention"),
+            value("-m", "--milestone"),
+            value("-S", "--search"),
+            value("-s", "--state"),
+            value("-t", "--template"),
+            value("--type"),
+            attached("-w", /^=(?:true|false)$|^/),
+            attached("--web", /^(?:true|false)$/),
+            value("-R", "--repo"),
+          ),
+        },
+      },
+      search: {
+        commands: {
+          issues: ghCommand(
+            value("--app"),
+            attached("--archived", /^(?:true|false)$/),
+            value("--assignee"),
+            value("--author"),
+            value("--closed"),
+            value("--commenter"),
+            value("--comments"),
+            value("--created"),
+            attached("--include-prs", /^(?:true|false)$/),
+            value("--interactions"),
+            value("--involves"),
+            value("--json"),
+            value("--label"),
+            value("--language"),
+            value("-L", "--limit"),
+            attached("--locked", /^(?:true|false)$/),
+            value("--match"),
+            value("--mentions"),
+            value("--milestone"),
+            attached("--no-assignee", /^(?:true|false)$/),
+            attached("--no-label", /^(?:true|false)$/),
+            attached("--no-milestone", /^(?:true|false)$/),
+            attached("--no-project", /^(?:true|false)$/),
+            value("--order"),
+            value("--owner"),
+            value("--project"),
+            value("--reactions"),
+            value("-R", "--repo"),
+            value("--search-type"),
+            value("--sort"),
+            value("--state"),
+            value("--team-mentions"),
+            value("-t", "--template"),
+            value("--updated"),
+            value("--visibility"),
+            attached("-w", /^=(?:true|false)$|^/),
+            attached("--web", /^(?:true|false)$/),
+          ),
+          prs: ghCommand(
+            value("--app"),
+            attached("--archived", /^(?:true|false)$/),
+            value("--assignee"),
+            value("--author"),
+            value("-B", "--base"),
+            value("--checks"),
+            value("--closed"),
+            value("--commenter"),
+            value("--comments"),
+            value("--created"),
+            attached("--draft", /^(?:true|false)$/),
+            value("-H", "--head"),
+            value("--interactions"),
+            value("--involves"),
+            value("--json"),
+            value("--label"),
+            value("--language"),
+            value("-L", "--limit"),
+            attached("--locked", /^(?:true|false)$/),
+            value("--match"),
+            value("--mentions"),
+            attached("--merged", /^(?:true|false)$/),
+            value("--merged-at"),
+            value("--milestone"),
+            attached("--no-assignee", /^(?:true|false)$/),
+            attached("--no-label", /^(?:true|false)$/),
+            attached("--no-milestone", /^(?:true|false)$/),
+            attached("--no-project", /^(?:true|false)$/),
+            value("--order"),
+            value("--owner"),
+            value("--project"),
+            value("--reactions"),
+            value("-R", "--repo"),
+            value("--review"),
+            value("--review-requested"),
+            value("--reviewed-by"),
+            value("--sort"),
+            value("--state"),
+            value("--team-mentions"),
+            value("-t", "--template"),
+            value("--updated"),
+            value("--visibility"),
+            attached("-w", /^=(?:true|false)$|^/),
+            attached("--web", /^(?:true|false)$/),
+          ),
+          code: ghCommand(
+            value("--extension"),
+            value("--filename"),
+            value("--json"),
+            value("--language"),
+            value("-L", "--limit"),
+            value("--match"),
+            value("--owner"),
+            value("-R", "--repo"),
+            value("--size"),
+            value("-t", "--template"),
+            attached("-w", /^=(?:true|false)$|^/),
+            attached("--web", /^(?:true|false)$/),
+          ),
+        },
+      },
+      repo: {
+        commands: {
+          view: ghCommand(
+            value("-b", "--branch"),
+            value("--json"),
+            value("-t", "--template"),
+            attached("-w", /^=(?:true|false)$|^/),
+            attached("--web", /^(?:true|false)$/),
+          ),
+        },
+      },
+      release: {
+        commands: {
+          view: ghCommand(
+            value("--json"),
+            value("-t", "--template"),
+            attached("-w", /^=(?:true|false)$|^/),
+            attached("--web", /^(?:true|false)$/),
+            value("-R", "--repo"),
+          ),
+        },
+      },
+    },
+  },
+};
+
 export const PROGRAM_COMMANDS: Readonly<Record<string, CommandSpec>> = {
+  jq,
+  gh,
   python,
   python3: python,
   node,
