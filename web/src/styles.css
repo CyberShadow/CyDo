@@ -2814,7 +2814,7 @@ button.task-bar-title {
   color: var(--error);
 }
 
-/* Eye icon button on tool header — absolutely positioned so it doesn't
+/* File viewer button on tool header — absolutely positioned so it doesn't
    change the header's height when shown on hover. */
 .tool-view-file {
   display: none;

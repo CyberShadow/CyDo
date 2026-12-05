@@ -5,7 +5,7 @@ import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { ConnectionStatus } from "../connection";
 import type { SessionInfo } from "../types";
 import type { Theme } from "../useTheme";
-import filesIcon from "../icons/copy.svg?raw";
+import fileViewerIcon from "../icons/file-viewer.svg?raw";
 import hamburgerIcon from "../icons/hamburger.svg?raw";
 import { TaskId, TaskPanel } from "./TaskPanel";
 import { ThemeToggle } from "./ThemeToggle";
@@ -301,7 +301,7 @@ export function SystemBanner({
           <span
             class="action-icon"
             aria-hidden="true"
-            dangerouslySetInnerHTML={{ __html: filesIcon }}
+            dangerouslySetInnerHTML={{ __html: fileViewerIcon }}
           />
           <span class="task-bar-desktop">Files {trackedFileCount}</span>
         </button>

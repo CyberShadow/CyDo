@@ -1,5 +1,5 @@
 import type { ComponentChildren } from "preact";
-import viewFileIcon from "../icons/view-file.svg?raw";
+import fileViewerIcon from "../icons/file-viewer.svg?raw";
 import {
   highlightClass,
   langFromPath,
@@ -115,7 +115,7 @@ export function ViewFileButton({
     >
       <span
         class="action-icon"
-        dangerouslySetInnerHTML={{ __html: viewFileIcon }}
+        dangerouslySetInnerHTML={{ __html: fileViewerIcon }}
       />
     </button>
   );

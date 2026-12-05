@@ -1,4 +1,4 @@
-import viewFileIcon from "../../icons/view-file.svg?raw";
+import fileViewerIcon from "../../icons/file-viewer.svg?raw";
 
 import type { LocalFileAccess } from "../LocalFileContext";
 
@@ -21,7 +21,7 @@ export function OpenInFileViewerButton({
     >
       <span
         class="action-icon"
-        dangerouslySetInnerHTML={{ __html: viewFileIcon }}
+        dangerouslySetInnerHTML={{ __html: fileViewerIcon }}
       />
     </button>
   );
