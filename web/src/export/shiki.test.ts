@@ -1,3 +1,4 @@
+import jqGrammar from "../vendor/jq-grammar/jq.tmLanguage.json";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const jsdelivrRoot = {
@@ -78,12 +79,11 @@ describe("export Shiki adapter", () => {
       .fn()
       .mockResolvedValueOnce({ module: rootModule, candidate: jsdelivrRoot });
     const shiki = await importShiki(loader);
-    const registration = { name: "custom" };
 
     const created = (await shiki.createHighlighter({
       themes: [],
     })) as unknown as FakeHighlighter;
-    await created.loadLanguage("javascript", registration);
+    await created.loadLanguage("javascript", jqGrammar);
 
     expect(loader).toHaveBeenCalledTimes(1);
     expect(loader).toHaveBeenCalledWith("shiki-root", [
@@ -91,10 +91,7 @@ describe("export Shiki adapter", () => {
       unpkgRoot,
     ]);
     expect(rootModule.createHighlighter).toHaveBeenCalledWith({ themes: [] });
-    expect(originalLoadLanguage).toHaveBeenCalledWith(
-      "javascript",
-      registration,
-    );
+    expect(originalLoadLanguage).toHaveBeenCalledWith("javascript", jqGrammar);
   });
 
   it("uses generated jsDelivr language candidates for a primary root", async () => {

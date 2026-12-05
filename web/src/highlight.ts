@@ -7,6 +7,7 @@ import type { Highlighter } from "shiki";
 import { getTokenStyleObject } from "@shikijs/core";
 import { createContext, h, Fragment } from "preact";
 import { useContext, useState, useEffect } from "preact/hooks";
+import jqGrammar from "./vendor/jq-grammar/jq.tmLanguage.json";
 import { langFromPath } from "./highlightLanguages.mjs";
 import { useCurrentTheme } from "./useTheme";
 import { splitOutputRows } from "./lib/outputPlan";
@@ -31,6 +32,10 @@ function getHighlighter(): Promise<Highlighter> {
   return highlighterPromise;
 }
 
+const customLanguages: Readonly<Record<string, typeof jqGrammar>> = {
+  jq: jqGrammar,
+};
+
 const loadedLangs = new Set<string>();
 
 export async function tokenize(
@@ -47,7 +52,11 @@ export async function tokenize(
   }
   if (!loadedLangs.has(lang)) {
     try {
-      await hl.loadLanguage(lang as Parameters<Highlighter["loadLanguage"]>[0]);
+      await hl.loadLanguage(
+        (Object.hasOwn(customLanguages, lang)
+          ? customLanguages[lang]
+          : lang) as Parameters<Highlighter["loadLanguage"]>[0],
+      );
       loadedLangs.add(lang);
     } catch (e) {
       console.warn(`Shiki: failed to load language "${lang}"`, e);

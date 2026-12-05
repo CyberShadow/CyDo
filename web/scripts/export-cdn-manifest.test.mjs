@@ -352,6 +352,8 @@ describe("export CDN manifest", () => {
     expect(Object.keys(runtimeManifest.shikiLanguages)).toEqual(
       supportedHighlightLanguages,
     );
+    expect(runtimeManifest.shikiLanguages).toHaveProperty("awk");
+    expect(runtimeManifest.shikiLanguages).not.toHaveProperty("jq");
     expect(jsdelivrScope["@shikijs/themes/github-light"]).toMatch(
       /^https:\/\/cdn\.jsdelivr\.net\/npm\/@shikijs\/themes@[^/]+\/dist\/github-light\.mjs$/,
     );

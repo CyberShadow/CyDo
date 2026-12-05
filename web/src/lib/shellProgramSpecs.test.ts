@@ -1,5 +1,8 @@
 import { expect, it } from "vitest";
-import { supportedHighlightLanguages } from "../highlightLanguages.mjs";
+import {
+  customHighlightLanguages,
+  supportedHighlightLanguages,
+} from "../highlightLanguages.mjs";
 import { PROGRAM_COMMANDS } from "./shellProgramSpecs";
 
 it.each(Object.entries(PROGRAM_COMMANDS))(
@@ -12,7 +15,10 @@ it.each(Object.entries(PROGRAM_COMMANDS))(
       if (arity.kind === "attached")
         expect(arity.pattern.source).toMatch(/^\^/);
     }
-    expect(supportedHighlightLanguages).toContain(spec.language);
+    expect([
+      ...supportedHighlightLanguages,
+      ...customHighlightLanguages,
+    ]).toContain(spec.language);
     expect(
       spec.options.filter((option) => option.role?.kind === "operand-programs"),
     ).toHaveLength(spec.operandsWithoutSelector === undefined ? 0 : 1);

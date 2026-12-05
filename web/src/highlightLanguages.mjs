@@ -57,6 +57,8 @@ export const EXT_TO_LANG = Object.freeze({
   ".r": "r",
   ".R": "r",
   ".pl": "perl",
+  ".awk": "awk",
+  ".jq": "jq",
   ".clj": "clojure",
   ".scala": "scala",
   ".proto": "protobuf",
@@ -74,13 +76,17 @@ export const FILENAME_TO_LANG = Object.freeze({
   "CMakeLists.txt": "cmake",
 });
 
+export const customHighlightLanguages = Object.freeze(["jq"]);
+
 export const supportedHighlightLanguages = Object.freeze(
   [
     ...new Set([
       ...Object.values(EXT_TO_LANG),
       ...Object.values(FILENAME_TO_LANG),
     ]),
-  ].sort(),
+  ]
+    .filter((language) => !customHighlightLanguages.includes(language))
+    .sort(),
 );
 
 export function langFromPath(filePath) {

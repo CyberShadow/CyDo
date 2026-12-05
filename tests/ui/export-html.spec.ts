@@ -390,6 +390,18 @@ async function expectRawRust(page: Page): Promise<void> {
   expect(await rust.locator('span[style*="color"]').count()).toBe(0);
 }
 
+async function expectRichJq(page: Page): Promise<void> {
+  const jq = page.locator('[data-testid="assistant-text"] pre.language-jq code');
+  await expect(jq).toContainText(".a | select(.b)");
+  await expectColored(jq);
+}
+
+async function expectRawJq(page: Page): Promise<void> {
+  const jq = page.locator('[data-testid="assistant-text"] pre.language-jq code');
+  await expect(jq).toContainText(".a | select(.b)");
+  expect(await jq.locator('span[style*="color"]').count()).toBe(0);
+}
+
 async function expectRichMermaid(page: Page): Promise<void> {
   await expect(
     page.locator('[data-testid="assistant-text"] .mermaid-diagram svg'),
@@ -431,6 +443,7 @@ test(
       });
       await expectStructuredShell(page);
       await expectRichRust(page);
+      await expectRichJq(page);
       await expectRichMermaid(page);
 
       await expect(
@@ -519,6 +532,7 @@ test(
 
       await expectStructuredShell(page);
       await expectRichRust(page);
+      await expectRichJq(page);
       await expectRichMermaid(page);
       assertActionCorrespondence(navigation.routeState);
       expectNoUnknownHttps(navigation.routeState);
@@ -608,6 +622,7 @@ test(
 
       await expectStructuredShell(page);
       await expectRichRust(page);
+      await expectRichJq(page);
       await expectRichMermaid(page);
       assertActionCorrespondence(navigation.routeState);
       expectNoUnknownHttps(navigation.routeState);
@@ -656,6 +671,7 @@ test(
 
       await expectStructuredShell(page);
       await expectRichRust(page);
+      await expectRichJq(page);
       await expectRichMermaid(page);
       assertActionCorrespondence(navigation.routeState);
       expectNoUnknownHttps(navigation.routeState);
@@ -700,6 +716,7 @@ test(
 
       await expectRawShell(page);
       await expectRichRust(page);
+      await expectRichJq(page);
       await expectRichMermaid(page);
       assertActionCorrespondence(navigation.routeState);
       expectNoUnknownHttps(navigation.routeState);
@@ -751,6 +768,7 @@ test(
 
       await expectRawShell(page);
       await expectRawRust(page);
+      await expectRawJq(page);
       await expectRawMermaid(page);
       assertActionCorrespondence(navigation.routeState);
       expectNoUnknownHttps(navigation.routeState);
@@ -774,6 +792,7 @@ test(
       ).toBe(true);
       await expectOnlyDiagnostics(navigation.diagnostics, [
         ...expectedUrls.map(() => expectedBlockedResource),
+        expectedShikiExhaustion,
         expectedShikiExhaustion,
         expectedShikiExhaustion,
         (diagnostic) =>

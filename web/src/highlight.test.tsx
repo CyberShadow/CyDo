@@ -230,3 +230,18 @@ describe("useHighlight", () => {
     }
   });
 });
+
+it("tokenizes jq and awk with Shiki", async () => {
+  vi.doUnmock("shiki");
+  await import("./test-support/shikiFullTokenization");
+  const { tokenize } = await importHighlight();
+
+  for (const [source, language] of [
+    [".a | select(.b)", "jq"],
+    ["{ print $1 }", "awk"],
+  ] as const) {
+    const tokens = (await tokenize(source, language))?.flat() ?? [];
+    expect(tokens.map((token) => token.content).join("")).toBe(source);
+    expect(new Set(tokens.map((token) => token.color)).size).toBeGreaterThan(1);
+  }
+});

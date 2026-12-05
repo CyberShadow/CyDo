@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // khroma publishes its MIT license text without a package.json license field.
 const licenseOverrides = new Map([["khroma@2.1.0", "MIT"]]);
@@ -58,6 +59,14 @@ for (const packageId of licenseOverrides.keys()) {
   if (!usedLicenseOverrides.has(packageId)) {
     throw new Error(`Unused license override for ${packageId}`);
   }
+}
+
+const vendor = fileURLToPath(new URL("../src/vendor/", import.meta.url));
+for (const directory of readdirSync(vendor).sort()) {
+  const path = join(vendor, directory);
+  if (!readdirSync(path).includes("LICENSE")) continue;
+  const license = readFileSync(join(path, "LICENSE"), "utf8").trimEnd();
+  notices.push(`vendored: ${directory}\n\n${license}`);
 }
 
 writeFileSync(output, notices.join("\n\n") + "\n");
