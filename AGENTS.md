@@ -156,6 +156,7 @@ Playwright e2e specs live in `tests/harness-ui/`, `tests/ui/`, and
 ## Architecture
 
 To operate the running CyDo server from a task (sign in, list/drive tasks), see `docs/operating-cydo.md`.
+Design within the [operating assumptions](docs/assumptions.md). Cases they exclude are out of scope. Fail fast where cheap and add no recovery machinery for them.
 
 CyDo wraps Claude Code CLI (`claude --input-format stream-json --output-format stream-json`) and other agentic coding software (Codex, Copilot) in a web UI with WebSocket-based real-time streaming, multi-session management, and SQLite persistence.
 

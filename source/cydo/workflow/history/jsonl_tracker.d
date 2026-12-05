@@ -38,6 +38,10 @@ import cydo.workflow.history.native_history : LiveHistoryContext,
 	TaskHistoryResolution,
 	TaskHistoryResolutionKind;
 
+/// The Claude feed relies on the operating assumptions in docs/assumptions.md,
+/// especially "The mirror follows the file", "A rewind marker follows its
+/// rewind_conversation response", and "Exit is a barrier". It rejects inputs
+/// that violate these assumptions.
 struct JsonlTracker
 {
 	private static bool boundaryHasCheckpoint(AgentDriver driver,
