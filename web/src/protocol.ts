@@ -68,6 +68,7 @@ export type {
   TaskPromptsMessage,
   TaskSettingsDefaults,
   TaskSettingsMessage,
+  TaskTypeChangeChoice,
 } from "./generated/protocol";
 
 import type {

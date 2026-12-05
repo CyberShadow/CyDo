@@ -24,6 +24,7 @@ interface Props {
     settings?: ComponentChildren;
     settingsUnavailable?: string;
     showAgentPicker?: boolean;
+    showTypePicker?: boolean;
     draft?: boolean;
   };
   title?: string;
@@ -367,6 +368,7 @@ export function SystemBanner({
           settings={panel.settings}
           settingsUnavailable={panel.settingsUnavailable}
           showAgentPicker={panel.showAgentPicker}
+          showTypePicker={panel.showTypePicker}
           panelRef={panelRef}
           title={title ?? ""}
           titleDraft={titleDraft}

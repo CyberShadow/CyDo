@@ -99,6 +99,7 @@ const testState = vi.hoisted(() => {
       requestTaskSettings: ReturnType<typeof vi.fn>;
       setEntryPoint: ReturnType<typeof vi.fn>;
       setAgentName: ReturnType<typeof vi.fn>;
+      setTaskType: ReturnType<typeof vi.fn<Connection["setTaskType"]>>;
     } | null,
   };
   // The browser location changes synchronously; the router's render may lag.
@@ -243,6 +244,7 @@ vi.mock("./connection", () => {
     readonly requestTaskSettings = vi.fn();
     readonly setEntryPoint = vi.fn();
     readonly setAgentName = vi.fn();
+    readonly setTaskType = vi.fn<Connection["setTaskType"]>();
     readonly saveDraft = vi.fn();
     readonly sendMessage = vi.fn();
     readonly requestTaskTypes = vi.fn();
@@ -6071,6 +6073,8 @@ describe("submission acknowledgement routing", () => {
           type: "task_settings",
           tid,
           agent_name: snapshot.agent_name!,
+          task_type: input === "task type" ? "other" : snapshot.task_type!,
+          task_types: { options: [] },
           defaults: freshDefaults,
           overrides: {},
         });
@@ -6112,6 +6116,7 @@ describe("submission acknowledgement routing", () => {
       await renderManager();
       const connection = testState.connection!;
       const tid = 901;
+      const typeChoice = { options: ["before", "another"] };
       const snapshot = {
         ...activeSnapshot(tid),
         task_type: "before",
@@ -6133,6 +6138,8 @@ describe("submission acknowledgement routing", () => {
           type: "task_settings",
           tid,
           agent_name: snapshot.agent_name,
+          task_type: snapshot.task_type,
+          task_types: typeChoice,
           defaults,
           overrides: snapshot.overrides,
         });
@@ -6158,31 +6165,61 @@ describe("submission acknowledgement routing", () => {
       });
       const invalidated = await renderManager();
       expect(invalidated.taskSettings.get(tid)?.defaults).toBeUndefined();
+      expect(invalidated.taskSettings.get(tid)?.loadingIdentity).toBe(
+        change && "task_type" in change
+          ? "taskType"
+          : change && "agent_name" in change
+            ? "agent"
+            : undefined,
+      );
       expect(invalidated.taskSettings.get(tid)?.edit.desiredOverrides).toEqual(
         snapshot.overrides,
       );
       expect(invalidated.taskPrompts[tid]).toBeUndefined();
+
+      if (change === null || "task_type" in change) {
+        expect(invalidated.taskSettings.get(tid)?.typeChoice).toEqual(
+          change === null
+            ? undefined
+            : { ...typeChoice, taskType: snapshot.task_type },
+        );
+      }
 
       const freshDefaults = { ...defaults, model: "new-model" };
       const currentAgent =
         change && "agent_name" in change
           ? change.agent_name!
           : snapshot.agent_name;
+      const currentType =
+        change && "task_type" in change
+          ? change.task_type!
+          : snapshot.task_type;
+      expect(invalidated.taskSettings.get(tid)?.edit.observedTaskType).toBe(
+        currentType,
+      );
+      const refreshedChoice = { options: [currentType, "another"] };
       await act(() => {
         connection.onControlMessage?.({
           type: "task_settings",
           tid,
           agent_name: currentAgent,
+          task_type: currentType,
+          task_types: refreshedChoice,
           defaults: freshDefaults,
           overrides: snapshot.overrides,
         });
       });
-      if (currentAgent !== snapshot.agent_name) {
+      if (
+        currentAgent !== snapshot.agent_name ||
+        currentType !== snapshot.task_type
+      ) {
         await act(() => {
           connection.onControlMessage?.({
             type: "task_settings",
             tid,
             agent_name: snapshot.agent_name,
+            task_type: snapshot.task_type,
+            task_types: { options: [] },
             defaults,
             overrides: {},
           });
@@ -6191,11 +6228,70 @@ describe("submission acknowledgement routing", () => {
       const refreshed = (await renderManager()).taskSettings.get(tid)!;
       expect(refreshed.defaults).toEqual({
         agentName: currentAgent,
+        taskType: currentType,
         values: freshDefaults,
       });
+      expect(refreshed.typeChoice).toEqual({
+        ...refreshedChoice,
+        taskType: currentType,
+      });
+      expect(refreshed.loadingIdentity).toBeUndefined();
       expect(refreshed.edit.observedOverrides).toEqual(snapshot.overrides);
     },
   );
+
+  it("correlates type writes and restores the observed type after rejection", async () => {
+    const manager = await renderManager();
+    const connection = testState.connection!;
+    const tid = 901;
+    const task = { ...persistedSnapshot(tid), status: "completed" } as const;
+    await act(() => {
+      connection.onControlMessage?.({ type: "task_updated", task });
+      connection.onControlMessage?.({
+        type: "task_settings",
+        tid,
+        agent_name: "agent",
+        task_type: "blank",
+        task_types: { options: ["blank", "write_mode"] },
+        defaults,
+        overrides: {},
+      });
+    });
+    await act(() => {
+      manager.onExistingTaskTypeChange(tid, "write_mode");
+    });
+    expect(connection.setTaskType).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      "write_mode",
+      expect.any(String),
+    );
+    const correlation_id = connection.setTaskType.mock.lastCall![2];
+    expect(correlation_id).not.toBe("");
+    expect(
+      (await renderManager()).taskSettings.get(tid)?.edit.desiredTaskType,
+    ).toBe("write_mode");
+
+    const error = "End the task to change type";
+    await act(() =>
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid,
+        correlation_id,
+        error,
+        error_field: "task_type",
+      }),
+    );
+    expect((await renderManager()).taskSettings.get(tid)?.edit).toMatchObject({
+      desiredTaskType: "blank",
+      error: { field: "task_type", message: error },
+    });
+
+    await act(() => {
+      manager.onExistingTaskTypeChange(tid, "write_mode");
+    });
+    expect(connection.setTaskType).toHaveBeenCalledTimes(2);
+    expect(connection.setTaskType.mock.lastCall![2]).not.toBe(correlation_id);
+  });
 
   it("routes panel title results to the global error or the save callback", async () => {
     const manager = await renderManager();

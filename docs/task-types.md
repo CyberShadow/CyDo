@@ -231,6 +231,8 @@ the created task's header.
 
 On a stopped task, the task details panel lets you switch to another configured agent that uses the same driver. If the task has a saved session, the new agent must use the same native history location. The change takes effect when you resume. Isolation changes must also preserve the native history location of a saved session.
 
+On a stopped interactive task that has started, use the Task type section of the task details panel to choose another interactive type. Destinations that require a worktree are available only when the task already has one. Overrides follow the SwitchMode carry rules, and the original entry point stays fixed. CyDo sends no message to the agent. On resume, the agent receives the new type's system prompt and tools. Codex cannot change type because it cannot receive a new system prompt on resume.
+
 ## Sandbox Paths
 
 Use `sandbox.paths` to configure mounts by path. Global, agent, and workspace

@@ -2385,6 +2385,21 @@ public:
 			pending.unpark();
 	}
 
+	TaskTypeChange prepareContinuationChange(const TaskData* task, TaskTypeDef previous,
+		TaskTypeDef destination, string[] dirs)
+	{
+		auto entry = host_.entryPointsForProject(task.projectPath).byName(task.entryPoint);
+		auto entryTemplate = entry is null ? null : entry.prompt_template;
+		auto usesPromptTemplate = !task.firstSubmissionAccepted;
+		if (!task.overrides.prompt_template.isNull || !task.overrides.system_prompt_template.isNull)
+			host_.validateStoredTemplateOverrides(task, task.overrides, usesPromptTemplate);
+		auto change = TaskTypeChange(task.overrides, previous, destination, dirs,
+			entryTemplate, entryTemplate, usesPromptTemplate);
+		if (change.carry.kept != TaskOverrides.init)
+			host_.validateContinuationLaunch(task, destination, change.carry.kept);
+		return change;
+	}
+
 	bool pump(int tid)
 	{
 		import std.array : join;
@@ -2708,21 +2723,6 @@ private:
 		recordChildTerminal(tid);
 	}
 
-	TaskTypeChange prepareContinuationChange(const TaskData* task, TaskTypeDef previous,
-		TaskTypeDef destination, string[] dirs)
-	{
-		auto entry = host_.entryPointsForProject(task.projectPath).byName(task.entryPoint);
-		auto entryTemplate = entry is null ? null : entry.prompt_template;
-		auto usesPromptTemplate = !task.firstSubmissionAccepted;
-		if (!task.overrides.prompt_template.isNull || !task.overrides.system_prompt_template.isNull)
-			host_.validateStoredTemplateOverrides(task, task.overrides, usesPromptTemplate);
-		auto change = TaskTypeChange(task.overrides, previous, destination, dirs,
-			entryTemplate, entryTemplate, usesPromptTemplate);
-		if (change.carry.kept != TaskOverrides.init)
-			host_.validateContinuationLaunch(task, destination, change.carry.kept);
-		return change;
-	}
-
 	/// `acceptedSwitchMode`: the result of the SwitchMode call that asked for
 	/// this continuation, when the agent's session ended without receiving it.
 	void executeContinuation(int tid, ContinuationDef contDef,
@@ -2778,11 +2778,9 @@ private:
 
 			auto modeSwitchMsgSubject = modeSwitchSubject(
 				sourceTaskType, edgeName);
-			string[] reasons;
-			foreach (drop; change.carry.dropped)
-				reasons ~= drop.field ~ " (" ~ drop.reason ~ ")";
+			auto reasons = taskTypeChangeResetReasons(change);
 			if (reasons.length > 0)
-				modeSwitchMsgSubject ~= " reset: " ~ reasons.join(", ");
+				modeSwitchMsgSubject ~= " reset: " ~ reasons;
 			auto contMeta = host_.buildKnownSystemMessageMeta(
 				KnownSystemMessageKind.modeSwitch,
 				modeSwitchMsgSubject, null, null);
@@ -2795,7 +2793,7 @@ private:
 				td.resultText = "";
 				if (reasons.length)
 					infof("Continuation: tid=%d %s → %s reset overrides: %s",
-						id, sourceTaskType, td.taskType, reasons.join(", "));
+						id, sourceTaskType, td.taskType, reasons);
 				activate();
 				host_.emitTaskReload(id, TaskReloadReason.continuation);
 				submitInitialTaskMessage(id, KnownSystemMessageKind.modeSwitch,
@@ -10472,4 +10470,12 @@ unittest // Queued CreateWorktree cannot recreate the implicit root checkout aft
 		&& results[0].text == "CreateWorktree: Task 1 was archived while this call was waiting",
 		results[0].text);
 	fixture.assertRestoresDirtyCheckout();
+}
+
+string taskTypeChangeResetReasons(ref const TaskTypeChange change)
+{
+	string[] reasons;
+	foreach (ref drop; change.carry.dropped)
+		reasons ~= drop.field ~ " (" ~ drop.reason ~ ")";
+	return reasons.join(", ");
 }

@@ -1590,6 +1590,32 @@ const liveModelAgent = {
   supports_live_model_change: true,
 };
 
+it("locks both identity pickers while a stopped task is processing", () => {
+  const { root, select } = mount({
+    mode: "existing",
+    alive: false,
+    processing: true,
+    typePicker: {
+      options: ["blank", "write_mode"],
+      selected: "blank",
+      onChange: vi.fn(),
+    },
+    agentPicker: {
+      agents: [liveModelAgent, { ...liveModelAgent, name: "work" }],
+      selected: "claude",
+      onChange: vi.fn(),
+    },
+  });
+  for (const field of ["Type", "Agent"]) {
+    const control = select(field);
+    expect(control.disabled).toBe(true);
+    const reason = root.ownerDocument.getElementById(
+      control.getAttribute("aria-describedby")!,
+    );
+    expect(reason?.textContent).toBe("End the task to change");
+  }
+});
+
 it("allows only model and effort edits on an idle live task", () => {
   const { root, button, input, select } = mount({
     mode: "existing",

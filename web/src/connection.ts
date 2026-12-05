@@ -297,9 +297,14 @@ export class Connection {
     this.send(JSON.stringify({ type: "request_task_settings", tid }));
   }
 
-  setTaskType(tid: number, taskType: string) {
+  setTaskType(tid: number, taskType: string, correlation_id: string) {
     this.send(
-      JSON.stringify({ type: "set_task_type", tid, task_type: taskType }),
+      JSON.stringify({
+        type: "set_task_type",
+        tid,
+        task_type: taskType,
+        correlation_id,
+      }),
     );
   }
 

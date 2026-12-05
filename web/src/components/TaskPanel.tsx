@@ -27,6 +27,7 @@ interface Props {
   settings?: ComponentChildren;
   settingsUnavailable?: string;
   showAgentPicker?: boolean;
+  showTypePicker?: boolean;
   panelRef: Ref<HTMLElement>;
   title: string;
   /** The unsaved title while the title is being edited, null otherwise. */
@@ -53,6 +54,7 @@ export function TaskPanel({
   settings,
   settingsUnavailable,
   showAgentPicker,
+  showTypePicker,
   panelRef,
   title,
   titleDraft,
@@ -171,7 +173,7 @@ export function TaskPanel({
               </dd>
             </div>
           )}
-          {taskType && (
+          {taskType && !showTypePicker && (
             <div class="task-panel-row">
               <dt>Type</dt>
               <dd>{taskType}</dd>

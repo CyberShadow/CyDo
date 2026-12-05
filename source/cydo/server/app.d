@@ -72,7 +72,7 @@ import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
 	SystemMessageNormalizerHost;
 import cydo.workflow.tasks.derived_text : DerivedTextJobs, DerivedTextJobsHost;
 import cydo.workflow.tasks.mutations : TaskMutationService, TaskMutationServiceHost;
-import cydo.workflow.tools.backend : UserTaskSpec, WorkflowToolsBackend, WorkflowToolsHost;
+import cydo.workflow.tools.backend : taskTypeChangeResetReasons, UserTaskSpec, WorkflowToolsBackend, WorkflowToolsHost;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
@@ -93,7 +93,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : Agent;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage;
-import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, WorkspaceInfo;
+import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent,
@@ -121,7 +121,7 @@ import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBa
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
 import cydo.domain.task_types.definition : DjinjaTemplate, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
-	isInteractive, loadProjectMemory, readProjectMemory,
+	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
 import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.foundation.system.framing : isSystemFramed, prependTaskFraming, validateTemplateSource;
@@ -1728,7 +1728,7 @@ class App
 		}
 
 		const settingWrite = json.type == "set_entry_point" || json.type == "set_agent_name"
-			|| json.type == "set_task_title" || json.type == "set_task_overrides";
+			|| json.type == "set_task_title" || json.type == "set_task_overrides" || json.type == "set_task_type";
 		if (settingWrite && json.correlation_id.length == 0)
 		{
 			ws.send(Data(toJson(ErrorMessage("error", json.type ~ " requires correlation_id", json.tid)).representation));
@@ -1848,16 +1848,80 @@ class App
 		clientHub.sendTo(ws, Data(toJson(event).representation));
 	}
 
+	private TaskTypeChangeChoice taskTypeChangeChoice(const TaskData* td)
+	{
+		TaskTypeChangeChoice choice;
+		if (!td.firstSubmissionAccepted)
+			return choice;
+		auto types = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
+		auto entries = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
+		choice.options = taskTypeChangeDestinations(types, entries, td.taskType, td.hasWorktree);
+		choice.refusal = taskTypeChangeAgentRefusal(td);
+		return choice;
+	}
+
+	private string taskTypeChangeAgentRefusal(const TaskData* td)
+	{
+		if (!isConfiguredAgentName(config, td.agentName))
+			return "Agent '" ~ td.agentName
+				~ "' is no longer configured; CyDo can't tell whether it can take a new system prompt";
+		if (!agentForTask(td.tid).supportsDeveloperPrompt)
+			return "Agent '" ~ td.agentName
+				~ "' can't receive a new system prompt when its session resumes, so this task's type can't change.";
+		return null;
+	}
+
 	private void handleSetTaskTypeMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto td = tid in tasks;
-		if (tid < 0 || td is null || taskAlive(tid) || json.task_type.length == 0) return;
-		auto type = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(json.task_type);
-		if (type is null) return;
-		auto error = setTaskTypeFromBrowser(tid, td, type, "", "");
-		if (error.length)
-			ws.send(Data(toJson(ErrorMessage("error", error, tid)).representation));
+		auto destination = json.task_type;
+		void reject(string error) { finishTaskWrite(ws, json, error, "task_type"); }
+
+		if (tid < 0 || td is null)
+			return reject("Task does not exist");
+		if (destination.length == 0)
+			return reject("Unknown task type: ");
+		if (destination == td.taskType)
+			return finishTaskWrite(ws, json);
+		if (taskAlive(tid))
+			return reject("End the task to change type");
+		if (!td.firstSubmissionAccepted)
+			return reject("Choose an entry point to change a draft's type");
+		if (auto refusal = taskTypeLoadRefusal(td.projectPath))
+			return reject(refusal);
+
+		if (auto refusal = taskTypeChangeAgentRefusal(td))
+			return reject(refusal);
+
+		auto types = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
+		auto entries = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
+		auto interactive = taskTypeChangeInteractiveSet(types, entries);
+		auto source = td.taskType;
+		auto previous = types.byName(source);
+		if (source !in interactive || previous is null)
+			return reject("Only interactive tasks can change type; '" ~ source ~ "' is not one");
+
+		if (auto refusal = taskTypeChangeDestinationRefusal(types, entries, interactive,
+			destination, td.hasWorktree))
+			return reject(refusal);
+
+		TaskTypeChange change;
+		try
+		{
+			change = workflowTools.prepareContinuationChange(td, *previous,
+				*types.byName(destination), taskTypeCatalog.promptSearchPath(td.projectPath));
+		}
+		catch (Exception e)
+			return reject(e.msg);
+
+		change.commit(td, tid, &persistence.setTaskType,
+			(int id, TaskOverrides overrides) { persistence.setOverrides(id, toJson(overrides)); },
+			&broadcastTaskUpdate);
+		auto reasons = taskTypeChangeResetReasons(change);
+		infof("Type change: tid=%d %s → %s (user)%s", tid, source, destination,
+			reasons.length ? " reset overrides: " ~ reasons : "");
+		finishTaskWrite(ws, json);
 	}
 
 	private string setTaskTypeFromBrowser(int tid, TaskData* td,
@@ -2119,8 +2183,8 @@ class App
 			auto defaults = resolveTaskSettingsDefaults(def, ep is null ? null : ep.prompt_template,
 				types.isInteractive(entryPoints, td.taskType), td.workspace, td.agentName, agent, modelClass,
 				taskTypeCatalog.promptSearchPath(td.projectPath));
-			ws.send(Data(toJson(TaskSettingsMessage(tid: json.tid, agent_name: td.agentName, defaults: defaults,
-				overrides: td.overrides)).representation));
+			ws.send(Data(toJson(TaskSettingsMessage(tid: json.tid, agent_name: td.agentName, task_type: td.taskType,
+				task_types: taskTypeChangeChoice(td), defaults: defaults, overrides: td.overrides)).representation));
 		}
 		catch (Exception e)
 			ws.send(Data(toJson(ErrorMessage("error", e.msg, json.tid)).representation));
@@ -2204,6 +2268,8 @@ class App
 			return finishTaskWrite(ws, json, "Unknown entry point: ");
 		if (td.entryPoint == json.entry_point)
 			return finishTaskWrite(ws, json);
+		if (td.firstSubmissionAccepted)
+			return finishTaskWrite(ws, json, "The entry point is fixed once the task has started; change its type instead");
 		if (taskAlive(tid))
 			return finishTaskWrite(ws, json, "End the task to change entry point");
 		auto ep = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(json.entry_point);
@@ -10551,7 +10617,7 @@ unittest
 			expectResult(WsMessage(type: "set_entry_point", correlation_id: "settings-test", tid: tid, entry_point: entry),
 				null, "Unknown entry point: " ~ entry);
 		const before = rowFor(tid);
-		foreach (command; ["set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides"])
+		foreach (command; ["set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides", "set_task_type"])
 		{
 			fixture.socket.sent = null;
 			fixture.app.handleWsMessage(fixture.socket, toJson(WsMessage(type: command, tid: tid)));
@@ -10568,7 +10634,7 @@ unittest
 		expectResult(WsMessage(type: "set_agent_name", tid: tid, agent_name: ""),
 			null, "Unknown agent: ");
 		fixture.app.tasks[tid].status = TaskStatus.importable;
-		foreach (command; ["set_draft", "set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides"])
+		foreach (command; ["set_draft", "set_task_title", "set_agent_name", "set_entry_point", "set_task_overrides", "set_task_type"])
 			expectResult(WsMessage(type: command, tid: tid), null, "Import this session before using task commands");
 	}
 
@@ -10949,7 +11015,7 @@ unittest
 		assert(error.system_prompt == error.first_message);
 	}
 
-	// Clearing the entry point while retaining its type drops an amendment that needs its default.
+	// Removing the entry point from the catalog leaves a stored amendment without its default.
 	{
 		draft.correlation_id = "same-type-entry-point-removal";
 		fixture.app.handleWsMessage(fixture.socket, toJson(draft));
@@ -10969,18 +11035,40 @@ unittest
 			fixture.app.handleWsMessage(fixture.socket, toJson(request));
 			assert(fixture.socket.sent.length == 1);
 			auto preview = jsonParse!TaskPromptsMessage(fixture.socket.sent[0]);
-			assert(preview.first_message.outcome == TaskPromptOutcome.rendered);
 			return preview;
 		}
 		assert(readPreview().first_message.text.canFind("Amendment: Review request: " ~ description));
 
-		fixture.app.handleWsMessage(fixture.socket,
-			toJson(WsMessage(type: "set_task_type", tid: tid, task_type: "direct_test")));
+		auto definitions = buildPath(defs, "task-types.yaml");
+		import std.file : readText;
+		auto original = readText(definitions);
+		auto removed = "  isolated:\n"
+			~ "    task_type: direct_test\n"
+			~ "    description: Isolated\n"
+			~ "    prompt_template: prompts/start.md\n"
+			~ "    worktree: require\n";
+		scope (exit)
+		{
+			write(definitions, original);
+			fixture.app.taskTypeCatalog.reloadGlobal();
+			fixture.app.taskTypeCatalog.reloadProjects();
+		}
+		import std.array : replace;
+		write(definitions, original.replace(removed, "")
+			.replace("creatable_entry_points: { isolated: {} }", "creatable_entry_points: { isolated_alias: {} }"));
+		fixture.app.taskTypeCatalog.reloadGlobal();
+		fixture.app.taskTypeCatalog.reloadProjects();
 		auto row = rowFor(tid);
-		assert(row.entryPoint.length == 0 && row.taskType == "direct_test");
-		assert(jsonParse!TaskOverrides(row.overrides) == TaskOverrides.init);
+		assert(row.entryPoint == "isolated" && row.taskType == "direct_test");
+		assert(jsonParse!TaskOverrides(row.overrides) == amendment.overrides);
+		auto diagnostic = readPreview().first_message;
+		assert(diagnostic.outcome == TaskPromptOutcome.diagnostic);
+		assert(diagnostic.message.canFind("extends {{ default }}, but nothing further down the prompt search path"), diagnostic.message);
 
+		amendment.overrides = TaskOverrides.init;
+		fixture.app.handleWsMessage(fixture.socket, toJson(amendment));
 		auto after = readPreview();
+		assert(after.first_message.outcome == TaskPromptOutcome.rendered);
 		assert(after.first_message.text.canFind(description));
 		assert(!after.first_message.text.canFind("Amendment:") && !after.first_message.text.canFind("Review request:"));
 		auto sendIndex = fixture.session.sendCalls;
@@ -17384,7 +17472,7 @@ unittest
 			assert(socket.sent.length == before + 1, command);
 			auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 			const settingWrite = command == "set_entry_point" || command == "set_agent_name"
-				|| command == "set_task_title";
+				|| command == "set_task_title" || command == "set_task_type";
 			assert(error.type == "error" && error.tid == fixture.tid
 				&& error.message == (settingWrite ? command ~ " requires correlation_id"
 					: "Import this session before using task commands"), command);
@@ -19316,8 +19404,8 @@ unittest
 				checkSender(agentName, sender, role, reason);
 }
 
-version (unittest) private void testWebSocketTaskTypeChange(TaskStatus status,
-	WsMessage request, string expectedEntryPoint)
+@("Stopped task type writes preserve the entry point and carry compatible overrides")
+unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
@@ -19325,61 +19413,252 @@ version (unittest) private void testWebSocketTaskTypeChange(TaskStatus status,
 	auto app = fixture.app;
 	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	app.config.workspaces = [WorkspaceConfig(name: "local", root: tempDir())];
-	app.taskSessionRunner = new GatedSubmissionRunner(null, app);
 	auto defs = repositoryTestPath("defs");
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
 		(string name) => true);
 	app.taskTypeCatalog.reloadGlobal();
+	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: (int id) => id in app.tasks,
+		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
+		validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
+		validateContinuationLaunch: &app.validateContinuationLaunch,
+	));
+	auto runner = new GatedSubmissionRunner(fixture.session, app, true);
+	app.taskSessionRunner = runner;
+	size_t launches;
+	runner.onLaunch = (int) { launches++; };
 	auto tid = fixture.tid;
 	auto task = &app.tasks[tid];
-	task.status = status;
-	task.agentName = "test";
+	task.status = TaskStatus.completed;
+	task.agentName = "claude";
 	task.taskType = "blank";
 	task.entryPoint = "blank";
-	task.description = status == TaskStatus.pending ? "" : "existing description";
-	task.firstSubmissionAccepted = status != TaskStatus.pending;
 	task.overrides = jsonParse!TaskOverrides(
 		`{"model_class":"small","system_prompt_template":"Previous role","allow_native_subagents":true}`);
-	app.persistence.setStatus(tid, cast(string) status);
+	app.persistence.setStatus(tid, cast(string) task.status);
 	app.persistence.setTaskType(tid, task.taskType);
 	app.persistence.setEntryPoint(tid, task.entryPoint);
-	app.persistence.setDescription(tid, task.description);
 	app.persistence.setOverrides(tid, toJson(task.overrides));
-
-	enum destination = "conversation";
-	auto definition = app.taskTypeCatalog.getTaskTypesForProject(task.projectPath).byName(destination);
-	assert(definition !is null && definition.creatable_tasks.length > 0);
-	auto expectedOverrides = TaskOverrides.init;
-	expectedOverrides.model_class = "small";
 
 	auto observer = new SubmissionCaptureWebSocket();
 	scope (exit) observer.disconnect("test complete", DisconnectType.requested);
 	app.clientHub.add(observer);
 	app.clientHub.subscribe(observer, tid);
-	request.tid = tid;
-	app.handleWsMessage(fixture.socket, toJson(request));
 
+	auto request = WsMessage(type: "set_task_type", tid: tid,
+		correlation_id: "type-change", task_type: "conversation");
+	auto sendCalls = fixture.session.sendCalls;
+	auto historyTail = task.history.lastEventContents().idup;
+	void unchanged(WsMessage write, string error = null, string field = "task_type")
+	{
+		auto before = app.persistence.loadTasks()[0];
+		auto type = task.taskType;
+		auto overrides = task.overrides;
+		fixture.socket.sent = null;
+		app.handleWsMessage(fixture.socket, toJson(write));
+		assert(fixture.socket.sent.length == 1);
+		assertTaskWriteResult(fixture.socket.sent[0], write, error);
+		if (error !is null && field !is null)
+			assert(jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]).error_field == field);
+		assert(observer.sent.length == 0);
+		auto after = app.persistence.loadTasks()[0];
+		assert(after.taskType == before.taskType && after.entryPoint == before.entryPoint
+			&& after.overrides == before.overrides);
+		assert(task.taskType == type && task.entryPoint == "blank" && task.overrides == overrides);
+	}
+
+	auto invalid = request;
+	invalid.tid = tid + 1;
+	unchanged(invalid, "Task does not exist");
+	invalid = request;
+	invalid.task_type = "";
+	unchanged(invalid, "Unknown task type: ");
+	invalid.task_type = "blank";
+	unchanged(invalid);
+
+	invalid.correlation_id = null;
+	fixture.socket.sent = null;
+	app.handleWsMessage(fixture.socket, toJson(invalid));
+	assert(fixture.socket.sent.length == 1);
+	assert(jsonParse!ErrorMessage(fixture.socket.sent[0]).message == "set_task_type requires correlation_id");
+	assert(observer.sent.length == 0);
+
+	app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, app);
+	unchanged(request, "End the task to change type");
+	app.taskSessionRunner = runner;
+	task.firstSubmissionAccepted = false;
+	unchanged(request, "Choose an entry point to change a draft's type");
+	task.firstSubmissionAccepted = true;
+
+	task.agentName = "test";
+	enum codexRefusal = "Agent 'test' can't receive a new system prompt when its session resumes, so this task's type can't change.";
+	unchanged(request, codexRefusal);
+	task.agentName = "absent";
+	unchanged(request, "Agent 'absent' is no longer configured; CyDo can't tell whether it can take a new system prompt");
+	task.agentName = "claude";
+	task.taskType = "plan";
+	unchanged(request, "Only interactive tasks can change type; 'plan' is not one");
+
+	TaskSettingsMessage settings()
+	{
+		fixture.socket.sent = null;
+		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "request_task_settings", tid: tid)));
+		assert(fixture.socket.sent.length == 1);
+		auto result = jsonParse!TaskSettingsMessage(fixture.socket.sent[0]);
+		assert(result.type == "task_settings" && result.tid == tid && result.task_type == task.taskType);
+		return result;
+	}
+	assert(settings().task_types.options.length == 0);
+	task.taskType = "blank";
+	auto choices = ["blank", "conversation", "plan_mode", "bug_mode", "write_mode"];
+	assert(settings().task_types.options == choices);
+	task.agentName = "test";
+	auto codexSettings = settings();
+	assert(codexSettings.task_types.options == choices && codexSettings.task_types.refusal == codexRefusal);
+	task.agentName = "claude";
+
+	invalid = request;
+	invalid.task_type = "missing";
+	unchanged(invalid, "Unknown task type: missing");
+	invalid.task_type = "plan";
+	unchanged(invalid, "Task type 'plan' is not interactive");
+	invalid.task_type = "isolated";
+	unchanged(invalid, "Task type 'isolated' needs a worktree, and this task has none");
+
+	{
+		auto catalog = app.taskTypeCatalog;
+		scope (exit) app.taskTypeCatalog = catalog;
+		import std.file : write;
+
+		auto config = buildPath(projectScratch.path, "single-type.yaml");
+		write(config,
+			"user_entry_points:\n  blank:\n    description: Blank\n    worktree: require\n    prompt_template: prompts/blank.md\n"
+			~ "task_types:\n  blank:\n    model_class: large\n");
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, config, (string name) => true);
+		app.taskTypeCatalog.reloadGlobal();
+		assert(settings().task_types.options == ["blank"]);
+		auto sameType = request;
+		sameType.task_type = "blank";
+		unchanged(sameType);
+		unchanged(request, "Unknown task type: conversation");
+	}
+
+	auto saved = task.overrides;
+	task.overrides.isolate_environment = false;
+	app.persistence.setOverrides(tid, toJson(task.overrides));
+	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
+	auto refusal = privilegedTaskOverrideError(task.overrides, task.agentName, task.workspace, false,
+		usesPromptTemplate: false);
+	assert(refusal.length > 0);
+	unchanged(request, refusal);
+	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
+	task.overrides = saved;
+	app.persistence.setOverrides(tid, toJson(saved));
+
+	unchanged(WsMessage(type: "set_entry_point", tid: tid, correlation_id: "entry-change", entry_point: "agentic"),
+		"The entry point is fixed once the task has started; change its type instead", null);
+
+	fixture.socket.sent = null;
+	app.handleWsMessage(fixture.socket, toJson(request));
+	drainNextTicks();
 	auto row = app.persistence.loadTasks()[0];
-	assert(row.tid == tid && row.taskType == destination && row.entryPoint == expectedEntryPoint);
-	assert(jsonParse!TaskOverrides(row.overrides) == expectedOverrides,
-		request.type ~ " must persist only the carried model class");
-	assert(observer.sent.length == 1, request.type ~ " must broadcast the change");
+	assert(row.tid == tid && row.taskType == "conversation" && row.entryPoint == "blank");
+	auto expectedOverrides = TaskOverrides.init;
+	expectedOverrides.model_class = "small";
+	assert(jsonParse!TaskOverrides(row.overrides) == expectedOverrides);
+	assert(observer.sent.length == 1);
 	auto update = jsonParse!TaskUpdatedMessage(observer.sent[0]);
 	assert(update.type == "task_updated" && update.task.tid == tid
-		&& update.task.task_type == destination && update.task.entry_point == expectedEntryPoint
+		&& update.task.task_type == "conversation" && update.task.entry_point == "blank"
 		&& update.task.overrides == expectedOverrides);
+	assert(fixture.socket.sent.length == 2);
+	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+	assert(task.history.lastEventContents() == historyTail);
+	assert(fixture.session.sendCalls == sendCalls && launches == 0);
 }
 
-unittest // The legacy type command carries compatible overrides on a pending task.
+@("A child batch wakes its stopped parent after the parent changes type")
+unittest
 {
-	testWebSocketTaskTypeChange(TaskStatus.pending,
-		WsMessage(type: "set_task_type", task_type: "conversation"), "");
-}
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto defs = repositoryTestPath("defs");
+	app.config.workspaces = [WorkspaceConfig(name: "local", root: scratch.path)];
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
+		(string name) => true);
+	app.taskTypeCatalog.reloadGlobal();
 
-unittest // The entry point command carries compatible overrides on a stopped task.
-{
-	testWebSocketTaskTypeChange(TaskStatus.completed,
-		WsMessage(type: "set_entry_point", correlation_id: "settings-test", entry_point: "agentic"), "agentic");
+	auto parent = &app.tasks[tid];
+	parent.agentName = "claude";
+	parent.status = TaskStatus.completed;
+	parent.taskType = "conversation";
+	parent.entryPoint = "agentic";
+	app.persistence.setTaskType(tid, parent.taskType);
+	app.persistence.setEntryPoint(tid, parent.entryPoint);
+	app.persistence.setStatus(tid, cast(string) parent.status);
+	auto runner = new GatedSubmissionRunner(fixture.session, app, true);
+	app.taskSessionRunner = runner;
+	parent.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead);
+	size_t launches;
+	runner.onLaunch = (int launchedTid) {
+		assert(launchedTid == tid && parent.taskType == "blank");
+		launches++;
+	};
+
+	auto child = app.persistence.createTask();
+	app.tasks[child] = TaskData(child, "local", parent.projectPath);
+	app.tasks[child].parentTid = tid;
+	app.tasks[child].status = TaskStatus.active;
+	app.persistence.addTaskDep(tid, child, 1, 0);
+
+	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: (int id) => id in app.tasks,
+		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
+		loadTaskDeps: &app.persistence.loadTaskDeps,
+		loadQuestions: &app.persistence.loadQuestions,
+		persistTaskDepResult: &app.persistence.setTaskDepResult,
+		persistRemoveTaskBatch: &app.persistence.removeTaskBatch,
+		outputPath: (const TaskData*) => "",
+		taskProducesCommitOutput: (string projectPath, string taskTypeName) => false,
+		shuttingDown: () => false,
+		wakeSession: &app.wakeWorkflowTask,
+		broadcastTaskUpdate: &app.broadcastTaskUpdate,
+		broadcastFocusHint: (int, int) {},
+		systemKeyword: () => "SYSTEM",
+		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "{}",
+		sendPreparedKnownSystemMessage: (int id, AgentSession target, TurnClaim claim,
+			const(ContentBlock)[] blocks, string meta, string nonce, void delegate(TaskData*) commit) {
+			assert(id == tid && target is fixture.session);
+			return target.sendMessage(blocks, nonce).then((AgentSubmissionReceipt) {
+				commit(parent);
+				parent.turns.accept(claim);
+				return SubmissionOutcome();
+			});
+		},
+	));
+	app.workflowTools.rebuildWaits();
+	assert(app.workflowTools.pendingBatchParent(child) == tid);
+	auto request = WsMessage(type: "set_task_type", tid: tid,
+		correlation_id: "change-with-child", task_type: "blank");
+	fixture.socket.sent = null;
+	app.handleWsMessage(fixture.socket, toJson(request));
+	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+	drainNextTicks();
+	assert(parent.taskType == "blank" && parent.entryPoint == "agentic");
+	assert(launches == 0 && fixture.session.sendCalls == 0);
+
+	app.tasks[child].status = TaskStatus.completed;
+	app.tasks[child].resultText = "batch result after type change";
+	assert(app.workflowTools.recordChildTerminal(child));
+	drainNextTicks();
+	assert(launches == 1 && fixture.session.sendCalls == 1);
+	assert(extractContentText(fixture.session.contents[0]).canFind("batch result after type change"));
+	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(app.persistence.loadTaskDeps().length == 0);
 }
 
 unittest // A deferred first submission uses the override after its type and entry point are removed.

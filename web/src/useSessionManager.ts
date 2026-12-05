@@ -1,3 +1,4 @@
+import type { TaskTypeChangeChoice } from "./protocol";
 import type { WorkspaceInfo } from "./generated/protocol";
 import { taskInProject } from "./taskScope";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
@@ -9,11 +10,14 @@ import type {
 import {
   change,
   changeAgent,
+  changeTaskType,
   existingTaskSettings,
   observe,
   observeAgent,
+  observeTaskType,
   settle,
   settleAgent,
+  settleTaskType,
   type ExistingTaskSettings,
 } from "./existingTaskSettings";
 // Custom hook: WebSocket connection, rAF message buffering, task state, and user actions.
@@ -248,7 +252,13 @@ export interface DraftViewSnapshot extends DraftViewBase {
 export type DraftView = UnresolvedDraftView | DraftViewSnapshot;
 
 export interface TaskPanelSettings {
-  defaults?: { agentName: string; values: TaskSettingsDefaults };
+  defaults?: {
+    agentName: string;
+    taskType: string;
+    values: TaskSettingsDefaults;
+  };
+  typeChoice?: TaskTypeChangeChoice & { taskType: string };
+  loadingIdentity?: "agent" | "taskType";
   catalogRevision?: number;
   edit: ExistingTaskSettings;
 }
@@ -257,6 +267,7 @@ export interface TaskManager {
   taskSettings: ReadonlyMap<number, TaskPanelSettings>;
   taskPrompts: Readonly<Record<number, TaskPromptsMessage>>;
   requestTaskSettings: (tid: number) => void;
+  onExistingTaskTypeChange: (tid: number, taskType: string) => void;
   onExistingAgentChange: (tid: number, agentName: string) => void;
   onExistingOverridesChange: (tid: number, overrides: TaskOverrides) => void;
   tasks: Map<string, TaskState>;
@@ -1411,7 +1422,11 @@ export function useTaskManager(
           tid: number;
           recoveryNonce?: string;
         }
-      | { kind: "panel-settings"; tid: number; field: "overrides" | "agent" }
+      | {
+          kind: "panel-settings";
+          tid: number;
+          field: "overrides" | "agent" | "taskType";
+        }
       | {
           kind: "panel-title";
           tid: number;
@@ -1897,6 +1912,8 @@ export function useTaskManager(
         updated.set(tid, {
           ...settings,
           defaults: undefined,
+          loadingIdentity: undefined,
+          typeChoice: undefined,
           catalogRevision: (settings.catalogRevision ?? 0) + 1,
         });
       }
@@ -1929,10 +1946,15 @@ export function useTaskManager(
         existing,
         tidToUuid.get(entry.tid),
       );
+      const loadingIdentity =
+        existing?.taskType !== updated.taskType
+          ? "taskType"
+          : existing?.agentName !== updated.agentName
+            ? "agent"
+            : undefined;
       const defaultsChanged =
-        existing?.taskType !== updated.taskType ||
+        loadingIdentity !== undefined ||
         existing?.entryPoint !== updated.entryPoint ||
-        existing?.agentName !== updated.agentName ||
         existing?.workspace !== updated.workspace ||
         existing?.projectPath !== updated.projectPath ||
         (existing?.status === "importable") !==
@@ -1948,14 +1970,20 @@ export function useTaskManager(
       }
       const settings = taskSettingsRef.current.get(entry.tid);
       if (settings) {
-        const edit = observeAgent(
-          observe(settings.edit, updated.overrides ?? {}),
-          updated.agentName ?? "",
+        const edit = observeTaskType(
+          observeAgent(
+            observe(settings.edit, updated.overrides ?? {}),
+            updated.agentName ?? "",
+          ),
+          updated.taskType ?? "",
         );
         if (defaultsChanged || edit !== settings.edit)
           updateTaskSettings(entry.tid, {
             ...settings,
             defaults: defaultsChanged ? undefined : settings.defaults,
+            loadingIdentity: defaultsChanged
+              ? loadingIdentity
+              : settings.loadingIdentity,
             edit,
           });
       }
@@ -2118,12 +2146,18 @@ export function useTaskManager(
                 edit:
                   owner.field === "agent"
                     ? settleAgent(settings.edit, msg.correlation_id, msg.error)
-                    : settle(
-                        settings.edit,
-                        msg.correlation_id,
-                        msg.error,
-                        msg.error_field,
-                      ),
+                    : owner.field === "taskType"
+                      ? settleTaskType(
+                          settings.edit,
+                          msg.correlation_id,
+                          msg.error,
+                        )
+                      : settle(
+                          settings.edit,
+                          msg.correlation_id,
+                          msg.error,
+                          msg.error_field,
+                        ),
               });
               break;
             }
@@ -2332,14 +2366,28 @@ export function useTaskManager(
         }
         case "task_settings": {
           const task = findByTid(msg.tid);
-          if (task?.agentName !== msg.agent_name) break;
+          if (
+            task?.agentName !== msg.agent_name ||
+            task.taskType !== msg.task_type
+          )
+            break;
           const previous = taskSettingsRef.current.get(msg.tid);
           updateTaskSettings(msg.tid, {
             ...previous,
-            defaults: { agentName: msg.agent_name, values: msg.defaults },
+            defaults: {
+              agentName: msg.agent_name,
+              taskType: msg.task_type,
+              values: msg.defaults,
+            },
+            typeChoice: { ...msg.task_types, taskType: msg.task_type },
+            loadingIdentity: undefined,
             edit: previous
               ? observe(previous.edit, msg.overrides)
-              : existingTaskSettings(msg.overrides, msg.agent_name),
+              : existingTaskSettings(
+                  msg.overrides,
+                  msg.agent_name,
+                  msg.task_type,
+                ),
           });
           break;
         }
@@ -3657,6 +3705,27 @@ export function useTaskManager(
     [updateTaskSettings],
   );
 
+  const onExistingTaskTypeChange = useCallback(
+    (tid: number, taskType: string) => {
+      const settings = taskSettingsRef.current.get(tid)!;
+      const { state, write } = changeTaskType(
+        settings.edit,
+        taskType,
+        crypto.randomUUID(),
+      );
+      if (!write) return;
+      const conn = connRef.current!;
+      writeOwnersRef.current.set(write.id, {
+        kind: "panel-settings",
+        tid,
+        field: "taskType",
+      });
+      updateTaskSettings(tid, { ...settings, edit: state });
+      conn.setTaskType(tid, write.taskType, write.id);
+    },
+    [updateTaskSettings],
+  );
+
   const setTaskTitle = useCallback(
     (tid: number, title: string, onResult: (success: boolean) => void) => {
       for (const owner of writeOwnersRef.current.values()) {
@@ -4023,6 +4092,7 @@ export function useTaskManager(
     taskPrompts,
     requestTaskSettings,
     onExistingAgentChange,
+    onExistingTaskTypeChange,
     onExistingOverridesChange,
     setTaskTitle,
     setArchived,

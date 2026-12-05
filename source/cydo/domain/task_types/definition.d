@@ -297,6 +297,88 @@ bool[string] interactiveTypeSet(TaskTypeDef[] types, UserEntryPointDef[] entryPo
 	return result;
 }
 
+/// Type changes in the task panel use public entry points as their roots.
+/// System-only entry points cannot make a type eligible as a source or destination.
+bool[string] taskTypeChangeInteractiveSet(TaskTypeDef[] types, UserEntryPointDef[] entryPoints)
+{
+	return interactiveTypeSet(types, entryPoints.filter!(entry => !entry.system).array);
+}
+
+string taskTypeChangeDestinationRefusal(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
+	bool[string] interactive, string destination, bool hasWorktree)
+{
+	if (types.byName(destination) is null)
+		return "Unknown task type: " ~ destination;
+	if (destination !in interactive)
+		return "Task type '" ~ destination ~ "' is not interactive";
+	if (hasWorktree)
+		return null;
+
+	bool hasEntryPoint;
+	foreach (ref entry; entryPoints)
+	{
+		if (entry.resolvedType != destination)
+			continue;
+		if (entry.worktree == WorktreeMode.inherit)
+			return null;
+		hasEntryPoint = true;
+	}
+	return hasEntryPoint ? "Task type '" ~ destination ~ "' needs a worktree, and this task has none" : null;
+}
+
+string[] taskTypeChangeDestinations(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
+	string source, bool hasWorktree)
+{
+	auto interactive = taskTypeChangeInteractiveSet(types, entryPoints);
+	if (source !in interactive || types.byName(source) is null)
+		return null;
+	string[] options;
+	foreach (ref type; types)
+		if (type.name == source
+			|| !taskTypeChangeDestinationRefusal(types, entryPoints, interactive, type.name, hasWorktree).length)
+			options ~= type.name;
+	return options;
+}
+
+unittest // Shipped destinations follow YAML order and the task's worktree availability.
+{
+	auto config = loadTaskTypes(packagedTaskTypesPath());
+	auto destinations = ["blank", "conversation", "plan_mode", "bug_mode", "write_mode"];
+	assert(taskTypeChangeDestinations(config.types, config.entryPoints, "blank", false) == destinations);
+	assert(taskTypeChangeDestinations(config.types, config.entryPoints, "blank", true) == destinations ~ "isolated");
+	foreach (source; ["plan", "integrator"])
+		assert(taskTypeChangeDestinations(config.types, config.entryPoints, source, true).length == 0);
+}
+
+unittest // Entry point worktree requirements and keep-context reachability determine destinations.
+{
+	auto types = [
+		TaskTypeDef(name: "start", continuations: [
+			"change": ContinuationDef(task_type: "continuation", keep_context: true),
+			"missing": ContinuationDef(task_type: "missing", keep_context: true),
+		]),
+		TaskTypeDef(name: "mixed"),
+		TaskTypeDef(name: "forked"),
+		TaskTypeDef(name: "continuation"),
+		TaskTypeDef(name: "internal"),
+	];
+	auto entries = [
+		UserEntryPointDef(name: "start"),
+		UserEntryPointDef(name: "required", task_type: "mixed", worktree: WorktreeMode.require),
+		UserEntryPointDef(name: "inherited", task_type: "mixed", worktree: WorktreeMode.inherit),
+		UserEntryPointDef(name: "forked", worktree: WorktreeMode.fork),
+		UserEntryPointDef(name: "internal", system: true),
+	];
+	assert(taskTypeChangeDestinations(types, entries, "start", false) == ["start", "mixed", "continuation"]);
+	assert(taskTypeChangeDestinations(types, entries, "start", true) == ["start", "mixed", "forked", "continuation"]);
+	assert(taskTypeChangeDestinations(types, entries, "forked", false)
+		== ["start", "mixed", "forked", "continuation"]);
+	assert(taskTypeChangeDestinations(types, entries, "missing", false).length == 0);
+	assert(taskTypeChangeDestinations(types, entries, "internal", true).length == 0);
+	assert(taskTypeChangeDestinationRefusal(types, entries, taskTypeChangeInteractiveSet(types, entries),
+		"internal", true) == "Task type 'internal' is not interactive");
+}
+
 /// Returns true if the given type name is in the interactive cluster.
 /// These types are all permitted to call AskUserQuestion.
 bool isInteractive(TaskTypeDef[] types, UserEntryPointDef[] entryPoints, string typeName)

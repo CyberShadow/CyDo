@@ -23,9 +23,12 @@ import { resetTaskForHistoryReplay } from "../historyReplayReset";
 import { makeTaskState, type TaskState } from "../types";
 import {
   changeAgent,
+  changeTaskType,
   existingTaskSettings,
   observeAgent,
+  observeTaskType,
   settleAgent,
+  settleTaskType,
 } from "../existingTaskSettings";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 
@@ -998,8 +1001,8 @@ describe("existing task details", () => {
     system_prompt_template: null,
   };
   const settings = {
-    defaults: { agentName: settingsAgent.name, values: defaults },
-    edit: existingTaskSettings({ effort: "high" }, "claude"),
+    defaults: { agentName: settingsAgent.name, taskType: "", values: defaults },
+    edit: existingTaskSettings({ effort: "high" }, "claude", ""),
   };
 
   function clickDetails(root: HTMLElement) {
@@ -1089,7 +1092,9 @@ describe("existing task details", () => {
       const render = (
         agent: typeof settingsAgent | typeof peer,
         edit: typeof settings.edit,
-        cachedDefaults?: { agentName: string; values: typeof defaults },
+        cachedDefaults?: NonNullable<
+          ComponentProps<typeof SessionView>["settings"]
+        >["defaults"],
       ) => {
         roots.render(
           session(
@@ -1162,6 +1167,7 @@ describe("existing task details", () => {
         expectLoading(peer.name, "Loading work's settings…");
         render(peer, accepted, {
           agentName: peer.name,
+          taskType: "",
           values: { ...defaults, model: "work-model" },
         });
         expect(picker.value).toBe(peer.name);
@@ -1202,6 +1208,250 @@ describe("existing task details", () => {
       expect(document.activeElement).toBe(picker);
     },
   );
+
+  it("shows loading beside Agent after an agent change with both pickers", async () => {
+    const root = roots.create();
+    const peer = { ...settingsAgent, name: "work" };
+    const previous = existingTaskSettings({}, settingsAgent.name, "blank");
+    const pending = changeAgent(previous, peer.name, "agent-write").state;
+    const edit = settleAgent(observeAgent(pending, peer.name), "agent-write");
+    roots.render(
+      session(
+        {
+          status: "completed",
+          agentName: peer.name,
+          driver: "claude",
+          taskType: "blank",
+        },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        {
+          settingsAgents: [settingsAgent, peer],
+          settingsAgent: peer,
+          onExistingAgentChange: vi.fn(),
+          onExistingTaskTypeChange: vi.fn(),
+          onExistingOverridesChange: vi.fn(),
+          settings: {
+            edit,
+            loadingIdentity: "agent",
+            typeChoice: { taskType: "blank", options: ["blank", "write_mode"] },
+          },
+        },
+      ),
+      root,
+    );
+    await clickDetails(root);
+    const loading = root.querySelector(".task-settings-form [role='status']");
+    expect(loading?.textContent).toBe("Loading work's settings…");
+    expect(
+      loading?.closest(".task-settings-field")?.querySelector("select")?.id,
+    ).toMatch(/-agent$/);
+    expect(
+      root
+        .querySelector('select[id$="-task-type"]')
+        ?.closest(".task-settings-field")
+        ?.querySelector("[role='status']"),
+    ).toBeNull();
+  });
+
+  function renderTypeSettings(
+    root: HTMLDivElement,
+    {
+      alive = false,
+      choiceTaskType = "blank",
+      options = ["blank", "write_mode", "conversation"],
+      refusal,
+      edit = existingTaskSettings({}, "claude", "blank"),
+      onExistingTaskTypeChange = vi.fn(),
+    }: {
+      alive?: boolean;
+      choiceTaskType?: string;
+      options?: string[];
+      refusal?: string;
+      edit?: typeof settings.edit;
+      onExistingTaskTypeChange?: ComponentProps<
+        typeof SessionView
+      >["onExistingTaskTypeChange"];
+    } = {},
+  ) {
+    roots.render(
+      session(
+        {
+          status: "completed",
+          agentName: "claude",
+          driver: "claude",
+          taskType: edit.observedTaskType,
+          alive,
+        },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        {
+          settingsAgent,
+          settings: {
+            defaults: { ...settings.defaults, taskType: choiceTaskType },
+            typeChoice: { taskType: choiceTaskType, options, refusal },
+            edit,
+          },
+          onExistingTaskTypeChange,
+          onExistingOverridesChange: vi.fn(),
+        },
+      ),
+      root,
+    );
+  }
+
+  const typeSelect = (root: HTMLElement) =>
+    Array.from(root.querySelectorAll("select")).find((select) =>
+      Array.from(select.labels).some(
+        (label) => label.textContent.trim() === "Type",
+      ),
+    );
+
+  it("lists the server's task type choices and forwards the selected type", async () => {
+    const root = roots.create();
+    const onExistingTaskTypeChange = vi.fn();
+    const options = ["blank", "write_mode", "conversation"];
+    renderTypeSettings(root, { options, onExistingTaskTypeChange });
+    await clickDetails(root);
+    const picker = typeSelect(root)!;
+    expect(picker.labels[0]?.textContent).toBe("Type");
+    expect(Array.from(picker.options, (option) => option.value)).toEqual(
+      options,
+    );
+    expect(picker.disabled).toBe(false);
+    expect(root.querySelector(".task-panel-info")?.textContent).not.toContain(
+      "Type",
+    );
+    await act(() => {
+      picker.value = "write_mode";
+      picker.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(onExistingTaskTypeChange).toHaveBeenCalledExactlyOnceWith(
+      7,
+      "write_mode",
+    );
+  });
+
+  it.each([
+    { alive: true, reason: "End the task to change" },
+    {
+      refusal: "The agent cannot receive a new system prompt",
+      reason: "The agent cannot receive a new system prompt",
+    },
+  ])(
+    "locks the task type picker with the reason $reason",
+    async ({ reason, ...props }) => {
+      const root = roots.create();
+      renderTypeSettings(root, props);
+      await clickDetails(root);
+      const picker = typeSelect(root)!;
+      expect(picker.disabled).toBe(true);
+      expect(picker.closest(".task-settings-field")?.textContent).toContain(
+        reason,
+      );
+    },
+  );
+
+  it.each([[], ["blank"]].map((options) => ({ options })))(
+    "shows the static type for choices $options",
+    async ({ options }) => {
+      const root = roots.create();
+      renderTypeSettings(root, { options });
+      await clickDetails(root);
+      expect(typeSelect(root)).toBeUndefined();
+      const info = root.querySelector(".task-panel-info")?.textContent;
+      expect(info).toContain("Type");
+      expect(info).toContain("blank");
+    },
+  );
+
+  it("shows an observed SwitchMode destination missing from the cached choices", async () => {
+    const root = roots.create();
+    const options = ["blank", "write_mode"];
+    renderTypeSettings(root, { options });
+    await clickDetails(root);
+    const picker = typeSelect(root)!;
+    const edit = observeTaskType(
+      existingTaskSettings({}, "claude", "blank"),
+      "isolated",
+    );
+    renderTypeSettings(root, { options, edit });
+    expect(typeSelect(root)).toBe(picker);
+    expect(picker.value).toBe("isolated");
+    expect(picker.disabled).toBe(true);
+    expect(
+      picker.parentElement?.querySelector('[role="status"]')?.textContent,
+    ).toBe("Loading isolated's settings…");
+  });
+
+  it("locks a cached worktree exemption until the new type's choices arrive", async () => {
+    const root = roots.create();
+    const options = ["blank", "write_mode", "isolated"];
+    const initial = existingTaskSettings({}, "claude", "isolated");
+    renderTypeSettings(root, {
+      choiceTaskType: "isolated",
+      options,
+      edit: initial,
+    });
+    await clickDetails(root);
+    const picker = typeSelect(root)!;
+    const pending = changeTaskType(initial, "blank", "type").state;
+    const edit = settleTaskType(observeTaskType(pending, "blank"), "type");
+    renderTypeSettings(root, { choiceTaskType: "isolated", options, edit });
+    expect(typeSelect(root)).toBe(picker);
+    expect(picker.value).toBe("blank");
+    expect(picker.disabled).toBe(true);
+    renderTypeSettings(root, { options: ["blank", "write_mode"], edit });
+    expect(typeSelect(root)).toBe(picker);
+    expect(picker.disabled).toBe(false);
+    expect(Array.from(picker.options, (option) => option.value)).toEqual([
+      "blank",
+      "write_mode",
+    ]);
+  });
+
+  it("disables override controls while a type change is pending", async () => {
+    const root = roots.create();
+    const edit = changeTaskType(
+      existingTaskSettings({}, "claude", "blank"),
+      "write_mode",
+      "type",
+    ).state;
+    renderTypeSettings(root, { edit });
+    await clickDetails(root);
+    const picker = typeSelect(root)!;
+    expect(picker.value).toBe("write_mode");
+    expect(picker.closest(".task-settings-field")?.textContent).toContain(
+      "Switching to write_mode…",
+    );
+    expect(picker.disabled).toBe(false);
+    expect(
+      root.querySelector<HTMLSelectElement>('select[id$="-model_class"]')
+        ?.disabled,
+    ).toBe(true);
+  });
+
+  it("renders a rejected type write beside the picker", async () => {
+    const root = roots.create();
+    const { state } = changeTaskType(
+      existingTaskSettings({}, "claude", "blank"),
+      "write_mode",
+      "type",
+    );
+    const message =
+      "Task type 'write_mode' needs a worktree, and this task has none";
+    renderTypeSettings(root, { edit: settleTaskType(state, "type", message) });
+    await clickDetails(root);
+    const picker = typeSelect(root)!;
+    expect(picker.value).toBe("blank");
+    expect(picker.closest(".task-settings-field")?.textContent).toContain(
+      message,
+    );
+  });
 
   it("keeps the import preview details and opens the editor only after import", async () => {
     const root = roots.create();
@@ -1366,7 +1616,7 @@ describe("existing task details", () => {
       },
     );
     const savedOverride = { system_prompt_template: "Saved template source" };
-    const edit = existingTaskSettings(savedOverride, "claude");
+    const edit = existingTaskSettings(savedOverride, "claude", "");
     const render = (desiredOverrides: typeof edit.desiredOverrides) => {
       roots.render(
         session({}, false, undefined, undefined, undefined, {
@@ -1374,6 +1624,7 @@ describe("existing task details", () => {
           settings: {
             defaults: {
               agentName: settingsAgent.name,
+              taskType: "",
               values: {
                 ...defaults,
                 allow_privileged_overrides: true,

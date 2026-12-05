@@ -5,6 +5,7 @@ import type {
   AskUserQuestionSubmittedAnswer,
   PermissionPromptDraft,
   ControlMessage,
+  TaskOverrides,
 } from "../protocol";
 import { canonicalUserTextFromDisplayMessage } from "../userText";
 import type { TaskState } from "../types";
@@ -274,13 +275,18 @@ export class HarnessClient {
     ];
   }
 
-  async createTask(agentName: string, text: string, timeoutMs?: number) {
+  async createTask(
+    agentName: string,
+    text: string,
+    timeoutMs?: number,
+    entryPoint = "agentic",
+  ) {
     const correlation_id = crypto.randomUUID();
     this.send({
       type: "create_task",
       workspace: "local",
       project_path: "/tmp/cydo-test-workspace",
-      entry_point: "agentic",
+      entry_point: entryPoint,
       agent_name: agentName,
       content: [{ type: "text", text }],
       correlation_id,
@@ -292,6 +298,45 @@ export class HarnessClient {
     );
     this.createdTasks.delete(correlation_id);
     return tid;
+  }
+
+  setTaskType(tid: number, taskType: string) {
+    return this.writeTaskSettings(tid, {
+      type: "set_task_type",
+      task_type: taskType,
+    });
+  }
+
+  setTaskOverrides(tid: number, overrides: TaskOverrides) {
+    return this.writeTaskSettings(tid, {
+      type: "set_task_overrides",
+      overrides,
+    });
+  }
+
+  private async writeTaskSettings(
+    tid: number,
+    write:
+      | { type: "set_task_type"; task_type: string }
+      | { type: "set_task_overrides"; overrides: TaskOverrides },
+  ): Promise<{ error?: string }> {
+    const correlation_id = crypto.randomUUID();
+    const firstFrame = this.frames.length;
+    this.send({ ...write, tid, correlation_id });
+    const result = await this.waitFor(`${write.type} result`, () =>
+      this.frames
+        .slice(firstFrame)
+        .find(
+          (
+            frame,
+          ): frame is Extract<ControlMessage, { type: "task_write_result" }> =>
+            "type" in frame &&
+            frame.type === "task_write_result" &&
+            frame.tid === tid &&
+            frame.correlation_id === correlation_id,
+        ),
+    );
+    return { error: result.error };
   }
 
   sendMessage(tid: number, text: string) {

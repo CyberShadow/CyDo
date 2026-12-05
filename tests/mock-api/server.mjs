@@ -1496,6 +1496,7 @@ function handleMessages(req, res) {
           messageCount: messages.length,
           stream: parsed.stream ?? null,
           userText: extractLastUserText(messages),
+          systemText: textBlocks(parsed.system),
           lastUserTextBlocks: textBlocks(users.at(-1)?.content),
           priorUserTextBlocks: users
             .slice(0, -1)

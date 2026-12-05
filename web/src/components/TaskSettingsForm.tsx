@@ -17,6 +17,13 @@ import type {
 interface TaskSettingsFields {
   overrides: TaskOverrides;
   agent: AgentInfo;
+  typePicker?: {
+    options: readonly string[];
+    selected: string;
+    refusal?: string;
+    refreshing?: boolean;
+    onChange: (name: string) => void;
+  };
   agentPicker?: {
     agents: readonly AgentInfo[];
     selected: string;
@@ -29,6 +36,7 @@ interface TaskSettingsFields {
   switchPending?: boolean;
   disabledReason?: string;
   defaultsLoadingReason?: string;
+  defaultsLoadingIdentity?: "agent" | "taskType";
   awaitingDraft?: boolean;
   prompts?: TaskPromptsMessage;
   errors: readonly TaskSettingsError[];
@@ -72,7 +80,7 @@ function fieldTitle(value: string, reason?: string) {
 }
 
 export function existingFieldStatus(
-  field: keyof TaskOverrides | "agent",
+  field: keyof TaskOverrides | "agent" | "task_type",
   {
     alive,
     processing,
@@ -87,8 +95,11 @@ export function existingFieldStatus(
     driverDisplayName: string;
   },
 ): "enabled" | { disabled: string } {
+  if (field === "agent" || field === "task_type")
+    return alive || processing
+      ? { disabled: "End the task to change" }
+      : "enabled";
   if (!alive) return "enabled";
-  if (field === "agent") return { disabled: "End the task to change" };
   if (field !== "model_class" && field !== "effort")
     return { disabled: "End the task to change settings" };
   if (!supportsLive)
@@ -198,6 +209,7 @@ export function TaskSettingsForm({
   overrides,
   agent,
   agentPicker,
+  typePicker,
   title = "",
   createdByTid,
   mode,
@@ -206,6 +218,7 @@ export function TaskSettingsForm({
   switchPending = false,
   disabledReason,
   defaultsLoadingReason = "Loading task settings…",
+  defaultsLoadingIdentity,
   awaitingDraft,
   prompts,
   errors,
@@ -266,8 +279,9 @@ export function TaskSettingsForm({
   }, [modelWriteError]);
   const id = useId();
   const effortList = `${id}-efforts`;
-  const fieldLock = (field: keyof TaskOverrides | "agent") => {
-    if (defaultsLoading && field !== "agent") return defaultsLoadingReason;
+  const fieldLock = (field: keyof TaskOverrides | "agent" | "task_type") => {
+    if (defaultsLoading && field !== "agent" && field !== "task_type")
+      return defaultsLoadingReason;
     if (overridesLocked)
       return "Overrides are locked while the draft change is pending";
     const status = existingFieldStatus(field, {
@@ -527,7 +541,7 @@ export function TaskSettingsForm({
       </p>
     ));
   const renderInlineErrors = (
-    field: keyof TaskOverrides | "title" | "agent",
+    field: keyof TaskOverrides | "title" | "agent" | "task_type",
   ) => {
     inlineErrorFields.add(field);
     return renderErrors(errors.filter((item) => item.field === field));
@@ -584,7 +598,10 @@ export function TaskSettingsForm({
     </div>
   );
 
+  const typeReason = typePicker?.refusal || fieldLock("task_type");
   const agentReason = fieldLock("agent");
+  const showTypeLoading =
+    defaultsLoadingIdentity === "taskType" && typePicker !== undefined;
   const loadingNote = loadingReasonId && (
     <p id={loadingReasonId} class="task-settings-note" role="status">
       {defaultsLoadingReason}
@@ -621,6 +638,45 @@ export function TaskSettingsForm({
           )}
         </section>
       )}
+      {mode === "existing" && typePicker && (
+        <section class="task-panel-section">
+          <h3>Task type</h3>
+          <div class="task-panel-row task-settings-field">
+            <label class="task-settings-label" for={`${id}-task-type`}>
+              Type
+            </label>
+            <select
+              id={`${id}-task-type`}
+              class="text-input"
+              value={typePicker.selected}
+              aria-describedby={
+                typePicker.refreshing
+                  ? loadingReasonId
+                  : typeReason
+                    ? `${id}-task-type-reason`
+                    : undefined
+              }
+              disabled={typePicker.refreshing || Boolean(typeReason)}
+              onChange={(event) => {
+                typePicker.onChange(event.currentTarget.value);
+              }}
+            >
+              {typePicker.options.map((option) => (
+                <option key={option} value={option}>
+                  {option}
+                </option>
+              ))}
+            </select>
+            {typeReason && (
+              <p id={`${id}-task-type-reason`} class="task-settings-note">
+                {typeReason}
+              </p>
+            )}
+            {showTypeLoading && loadingNote}
+            {renderInlineErrors("task_type")}
+          </div>
+        </section>
+      )}
       <section class="task-panel-section">
         <h3>{agentPicker ? "Agent & model" : "Model & effort"}</h3>
         {agentPicker && (
@@ -641,7 +697,7 @@ export function TaskSettingsForm({
                 {agentReason}
               </p>
             )}
-            {loadingNote}
+            {!showTypeLoading && loadingNote}
             {renderInlineErrors("agent")}
           </div>
         )}
@@ -679,7 +735,7 @@ export function TaskSettingsForm({
             ))}
             <option value="custom">Custom</option>
           </select>
-          {!agentPicker && loadingNote}
+          {!agentPicker && !showTypeLoading && loadingNote}
           {customModel && (
             <SettingsText
               mode={mode}

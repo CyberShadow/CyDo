@@ -123,6 +123,7 @@ interface Props {
   titleSavePending?: boolean;
   settingsAgent?: AgentInfo;
   settingsAgents?: readonly AgentInfo[];
+  onExistingTaskTypeChange?: (tid: number, taskType: string) => void;
   onExistingAgentChange?: (tid: number, agentName: string) => void;
   settings?: TaskPanelSettings;
   settingsPrompts?: TaskPromptsMessage;
@@ -212,6 +213,7 @@ function SessionViewInner({
   settingsAgent,
   settingsAgents,
   onExistingAgentChange,
+  onExistingTaskTypeChange,
   settings,
   settingsPrompts,
   requestTaskSettings,
@@ -541,10 +543,45 @@ function SessionViewInner({
     canMutateHistory && settingsAgent && settings && onExistingOverridesChange;
 
   const agentWritePending = (settings?.edit.agent.pending.length ?? 0) > 0;
+  const typeWritePending = (settings?.edit.taskType.pending.length ?? 0) > 0;
+  const identityWritePending = agentWritePending || typeWritePending;
+  const typeChoice = settings?.typeChoice;
+  const observedTaskType = settings?.edit.observedTaskType;
+  const typeChoiceStale =
+    typeChoice !== undefined && typeChoice.taskType !== observedTaskType;
+  const loadingIdentity =
+    typeWritePending || typeChoiceStale
+      ? "taskType"
+      : agentWritePending
+        ? "agent"
+        : settings?.loadingIdentity;
+  const typePicker =
+    settings &&
+    typeChoice &&
+    typeChoice.options.length > 1 &&
+    onExistingTaskTypeChange
+      ? {
+          options:
+            typeChoiceStale &&
+            !typeChoice.options.includes(settings.edit.observedTaskType)
+              ? [...typeChoice.options, settings.edit.observedTaskType]
+              : typeChoice.options,
+          selected: typeChoiceStale
+            ? settings.edit.observedTaskType
+            : settings.edit.desiredTaskType,
+          refusal: typeChoiceStale ? undefined : typeChoice.refusal,
+          refreshing: typeChoiceStale,
+          onChange: (taskType: string) => {
+            onExistingTaskTypeChange(tid, taskType);
+          },
+        }
+      : undefined;
   const settingsDefaults =
     settings &&
-    !agentWritePending &&
-    settings.defaults?.agentName === settings.edit.desiredAgent
+    !identityWritePending &&
+    !typeChoiceStale &&
+    settings.defaults?.agentName === settings.edit.desiredAgent &&
+    settings.defaults.taskType === settings.edit.desiredTaskType
       ? settings.defaults.values
       : undefined;
 
@@ -569,6 +606,7 @@ function SessionViewInner({
                   ? "Task settings are unavailable because this agent is no longer configured."
                   : undefined,
                 showAgentPicker: Boolean(showSettings && showAgentPicker),
+                showTypePicker: Boolean(showSettings && typePicker),
                 settings: showSettings && (
                   <TaskSettingsForm
                     mode="existing"
@@ -576,13 +614,19 @@ function SessionViewInner({
                     processing={task.isProcessing}
                     switchPending={settings.edit.overrides.pending.length > 0}
                     defaults={settingsDefaults}
+                    defaultsLoadingIdentity={loadingIdentity}
                     defaultsLoadingReason={
-                      agentWritePending
-                        ? `Switching to ${settings.edit.desiredAgent}…`
-                        : showAgentPicker
-                          ? `Loading ${settings.edit.desiredAgent}'s settings…`
-                          : undefined
+                      loadingIdentity === "taskType"
+                        ? typeWritePending
+                          ? `Switching to ${settings.edit.desiredTaskType}…`
+                          : `Loading ${settings.edit.desiredTaskType}'s settings…`
+                        : agentWritePending
+                          ? `Switching to ${settings.edit.desiredAgent}…`
+                          : showAgentPicker || loadingIdentity === "agent"
+                            ? `Loading ${settings.edit.desiredAgent}'s settings…`
+                            : undefined
                     }
+                    typePicker={typePicker}
                     agent={settingsAgent}
                     agentPicker={
                       showAgentPicker

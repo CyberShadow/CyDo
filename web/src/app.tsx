@@ -82,6 +82,7 @@ function AppContent() {
     requestTaskSettings,
     onExistingOverridesChange,
     onExistingAgentChange,
+    onExistingTaskTypeChange,
     setTaskTitle,
     setArchived,
     saveDraft,
@@ -733,6 +734,7 @@ function AppContent() {
                           requestTaskSettings={requestTaskSettings}
                           onExistingOverridesChange={onExistingOverridesChange}
                           onExistingAgentChange={onExistingAgentChange}
+                          onExistingTaskTypeChange={onExistingTaskTypeChange}
                           settingsAgents={agents}
                           onSetArchived={setArchived}
                           onAskUserDraftEdit={editAskUserDraft}

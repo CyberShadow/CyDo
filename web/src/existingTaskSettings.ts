@@ -17,12 +17,16 @@ export interface ExistingTaskSettings {
   agent: FieldSync<string>;
   desiredAgent: string;
   observedAgent: string;
+  taskType: FieldSync<string>;
+  desiredTaskType: string;
+  observedTaskType: string;
   error: TaskSettingsError | null;
 }
 
 export function existingTaskSettings(
   overrides: TaskOverrides,
   agentName: string,
+  taskType: string,
 ): ExistingTaskSettings {
   return {
     overrides: fieldSync(overrides),
@@ -31,6 +35,9 @@ export function existingTaskSettings(
     agent: fieldSync(agentName),
     desiredAgent: agentName,
     observedAgent: agentName,
+    taskType: fieldSync(taskType),
+    desiredTaskType: taskType,
+    observedTaskType: taskType,
     error: null,
   };
 }
@@ -84,49 +91,75 @@ export function observe(
   return { ...state, overrides, desiredOverrides, observedOverrides: incoming };
 }
 
-export function changeAgent(
-  state: ExistingTaskSettings,
-  value: string,
-  id: string,
+const identities = {
+  agent: {
+    desired: "desiredAgent",
+    observed: "observedAgent",
+    errorField: "agent",
+  },
+  taskType: {
+    desired: "desiredTaskType",
+    observed: "observedTaskType",
+    errorField: "task_type",
+  },
+} as const;
+
+function identityEditor<Write>(
+  key: keyof typeof identities,
+  createWrite: (id: string, value: string) => Write,
 ) {
-  if (!dirty(state.agent, value)) return { state };
+  const { desired, observed, errorField } = identities[key];
   return {
-    state: {
-      ...state,
-      agent: sendField(state.agent, id, value),
-      desiredAgent: value,
-      error: null,
+    change: (state: ExistingTaskSettings, value: string, id: string) => {
+      if (!dirty(state[key], value)) return { state };
+      return {
+        state: {
+          ...state,
+          [key]: sendField(state[key], id, value),
+          [desired]: value,
+          error: null,
+        },
+        write: createWrite(id, value),
+      };
     },
-    write: { id, agentName: value },
+    settle: (
+      state: ExistingTaskSettings,
+      id: string,
+      error?: string,
+    ): ExistingTaskSettings => {
+      const { sync, superseded } = settleField(state[key], id, error);
+      if (error === undefined || superseded) return { ...state, [key]: sync };
+      return {
+        ...state,
+        [key]: rebaseField(sync, state[observed]),
+        [desired]: state[observed],
+        error: { field: errorField, message: error },
+      };
+    },
+    observe: (
+      state: ExistingTaskSettings,
+      incoming: string,
+    ): ExistingTaskSettings => {
+      if (incoming === state[observed]) return state;
+      const [sync, value] = observeField(
+        state[key],
+        state[desired],
+        incoming,
+        state[observed],
+        false,
+      );
+      return { ...state, [key]: sync, [desired]: value, [observed]: incoming };
+    },
   };
 }
 
-export function settleAgent(
-  state: ExistingTaskSettings,
-  id: string,
-  error?: string,
-): ExistingTaskSettings {
-  const { sync, superseded } = settleField(state.agent, id, error);
-  if (error === undefined || superseded) return { ...state, agent: sync };
-  return {
-    ...state,
-    agent: rebaseField(sync, state.observedAgent),
-    desiredAgent: state.observedAgent,
-    error: { field: "agent", message: error },
-  };
-}
-
-export function observeAgent(
-  state: ExistingTaskSettings,
-  incoming: string,
-): ExistingTaskSettings {
-  if (incoming === state.observedAgent) return state;
-  const [agent, desiredAgent] = observeField(
-    state.agent,
-    state.desiredAgent,
-    incoming,
-    state.observedAgent,
-    false,
-  );
-  return { ...state, agent, desiredAgent, observedAgent: incoming };
-}
+export const {
+  change: changeAgent,
+  settle: settleAgent,
+  observe: observeAgent,
+} = identityEditor("agent", (id, agentName) => ({ id, agentName }));
+export const {
+  change: changeTaskType,
+  settle: settleTaskType,
+  observe: observeTaskType,
+} = identityEditor("taskType", (id, taskType) => ({ id, taskType }));

@@ -255,6 +255,7 @@ export function useExportedTaskManager(): TaskManager {
     requestTaskSettings: () => {},
     onExistingOverridesChange: () => {},
     onExistingAgentChange: () => {},
+    onExistingTaskTypeChange: () => {},
     pendingTitleSaves: new Set<number>(),
     setTaskTitle: noop,
     setArchived: noop,

@@ -61,11 +61,19 @@ struct TaskSettingsDefaults
 	@JSONOptional string error;
 }
 
+struct TaskTypeChangeChoice
+{
+	string[] options;
+	@JSONOptional string refusal;
+}
+
 struct TaskSettingsMessage
 {
 	string type = "task_settings";
 	int tid;
 	string agent_name;
+	string task_type;
+	TaskTypeChangeChoice task_types;
 	TaskSettingsDefaults defaults;
 	TaskOverrides overrides;
 }
@@ -245,7 +253,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 22;
+enum protocolRevision = 23;
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }
 

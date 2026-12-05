@@ -290,6 +290,7 @@ string generateAll() pure
 	out_ ~= generateStruct!PermissionPromptTimeoutCancelledMessage() ~ "\n";
 	out_ ~= generateStruct!TaskOverrides() ~ "\n";
 	out_ ~= generateStruct!TaskSettingsDefaults() ~ "\n";
+	out_ ~= generateStruct!TaskTypeChangeChoice() ~ "\n";
 	out_ ~= generateStruct!TaskSettingsMessage() ~ "\n";
 	out_ ~= generateStruct!TaskWriteResultMessage() ~ "\n";
 	static foreach (Variant; TaskPromptPreview.Variants)
