@@ -8865,6 +8865,7 @@ describe("submission acknowledgement routing", () => {
     const { connection, task } = await seedOrdinaryTask();
     manager!.ordinaryDraftStore.ensure(task.uuid, "local A");
 
+    expect(manager!.tasks.has(task.uuid)).toBe(true);
     await act(() => {
       testState.uuid = "replacement-uuid";
       connection.onControlMessage?.({
@@ -8878,15 +8879,19 @@ describe("submission acknowledgement routing", () => {
       const replacement = manager!.getByTid(42);
       if (!replacement) throw new Error("Expected replacement task");
       expect(manager!.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
+    });
+    const replaced = manager!.getByTid(42)!;
+    expect(replaced.uuid).toBe("replacement-uuid");
+    expect(manager!.tasks.has(replaced.uuid)).toBe(true);
+    expect(manager!.tasks.has(task.uuid)).toBe(false);
 
-      manager!.ordinaryDraftStore.ensure(replacement.uuid, "local B");
+    await act(() => {
+      manager!.ordinaryDraftStore.ensure(replaced.uuid, "local B");
       connection.onControlMessage?.({
         type: "task_deleted",
         tid: 42,
       } satisfies ControlMessage);
-      expect(
-        manager!.ordinaryDraftStore.read(replacement.uuid),
-      ).toBeUndefined();
+      expect(manager!.ordinaryDraftStore.read(replaced.uuid)).toBeUndefined();
 
       connection.onControlMessage?.({
         type: "task_updated",
@@ -8904,11 +8909,17 @@ describe("submission acknowledgement routing", () => {
     const { task } = await seedOrdinaryTask(71, "ordinary A");
     manager!.ordinaryDraftStore.ensure(task.uuid, "ordinary local");
 
+    expect(manager!.tasks.has(task.uuid)).toBe(true);
     const correlationId = await prepareCreatingDraft();
     await act(() => {
       acknowledgeSubmission(71, correlationId);
     });
 
+    expect(manager!.getByTid(71)?.uuid).not.toBe(task.uuid);
+    expect(manager!.tasks.has(task.uuid)).toBe(false);
+    expect(
+      [...manager!.tasks.values()].filter((published) => published.tid === 71),
+    ).toHaveLength(1);
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
   });
 

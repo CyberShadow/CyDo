@@ -1192,18 +1192,6 @@ export function useTaskManager(
     [ordinaryDraftStore],
   );
 
-  const bindTaskUuid = useCallback(
-    (tid: number, uuid: string) => {
-      const previousUuid = tidToUuid.get(tid);
-      if (previousUuid !== undefined && previousUuid !== uuid)
-        ordinaryDraftStore.retire(previousUuid);
-      tidToUuid.set(tid, uuid);
-      if (controlledOwnerByTidRef.current.has(tid))
-        ordinaryDraftStore.retire(uuid);
-    },
-    [ordinaryDraftStore],
-  );
-
   const removeTaskIdentity = useCallback(
     (tid: number) => {
       const uuid = tidToUuid.get(tid);
@@ -1219,6 +1207,18 @@ export function useTaskManager(
   const drainControlledEntryRef = useRef<(editorId: EditorId) => void>(() => {
     throw new Error("Controlled image drain is not installed");
   });
+
+  const bindTaskUuid = useCallback(
+    (tid: number, uuid: string) => {
+      const previousUuid = tidToUuid.get(tid);
+      if (previousUuid !== undefined && previousUuid !== uuid)
+        removeTaskIdentity(tid);
+      tidToUuid.set(tid, uuid);
+      if (controlledOwnerByTidRef.current.has(tid))
+        ordinaryDraftStore.retire(uuid);
+    },
+    [ordinaryDraftStore, removeTaskIdentity],
+  );
 
   const applyDraftEvent = useCallback(
     (event: DraftEvent) => {
