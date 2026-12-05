@@ -45,3 +45,25 @@ task 62064). Both used the pinned Pi 1.8.0 CLI against a local provider fixture.
 | `aborted-tool.jsonl` | 62064 `recheck/abort.exited.jsonl` |
 | `rpc-main.ndjson` | 62059 `pi-verified/main.stdout.ndjson` |
 | `rpc-steering.ndjson` | 62064 `recheck/steering.stdout.ndjson` |
+
+`rpc-image-started.ndjson` and `rpc-image-queued.ndjson` preserve the
+Pi 1.8.0 RPC records from the round-two verification task (62352),
+`images-end/pi-live.log` and `queued-image/pi-live.log`. They contain
+the original 4096×64 PNG prompt and the corresponding 2000×31 PNG
+echo for an idle prompt and a queued steer.
+
+`switch-correction.jsonl` is the Pi 1.8.0 `custom_message` row from
+round-two verification (62352), `live/switch-after.jsonl`. In the unit
+fixture the RPC peer binds its parent and content to the test journal
+and the actual correction command.
+
+Task 62735 recorded the following unmodified Pi 1.8.0 captures and journals
+with `node record-pi-captures.mjs <pinned-pi> <output>`.
+
+| Fixture | Capture |
+| --- | --- |
+| `rpc-retained-redrive.ndjson` | 62735 `captures/rpc-retained-redrive.ndjson`, clear and resend A and B after Stop |
+| `rpc-retained-redrive-image.ndjson` | 62735 `captures/rpc-retained-redrive-image.ndjson`, same sequence with B's original PNG |
+| `rpc-retained-fresh-abort.ndjson` | 62735 `captures/rpc-retained-fresh-abort.ndjson`, C starts before retained A and B remains queued |
+| `rpc-retained-fresh-abort.session.jsonl` | 62735 `captures/rpc-retained-fresh-abort.session.jsonl`, native order run, C, A |
+| `rpc-retained-redrive.session.jsonl` | 62735 `captures/rpc-retained-redrive.session.jsonl`, native order run, A, B |

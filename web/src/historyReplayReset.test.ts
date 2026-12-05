@@ -1,5 +1,6 @@
 import { applyTaskControl, reduceTaskEvent } from "./taskFrames";
 import { describe, expect, it } from "vitest";
+import type { ItemStartedEvent } from "./protocol";
 import { reduceMessage } from "./sessionReducer";
 import {
   beginTaskHistoryReplay,
@@ -272,6 +273,103 @@ describe("history replay reset", () => {
     expect(replayed.recoveredDrafts.map(({ text }) => text)).toEqual([
       "optimistic input",
     ]);
+  });
+
+  describe("Pi draft recovery", () => {
+    const delivered: ItemStartedEvent = {
+      type: "item/started",
+      item_type: "user_message",
+      item_id: "delivered",
+      content: [{ type: "text", text: "delivered prompt" }],
+    };
+    const undeliveredText = "undelivered steer";
+
+    function liveTask(): TaskState {
+      const task: TaskState = {
+        ...makeTaskState(1, true, true),
+        driver: "pi",
+        historyLoaded: true,
+        messages: [
+          {
+            id: "local-1",
+            type: "user",
+            content: [{ type: "text", text: "delivered prompt" }],
+            nonce: "c1",
+            correlationId: "c1",
+            ackState: 2,
+            pending: true,
+            isProvisional: true,
+          },
+          {
+            id: "local-2",
+            type: "user",
+            content: [{ type: "text", text: undeliveredText }],
+            nonce: "c2",
+            correlationId: "c2",
+            ackState: 2,
+            pending: true,
+            isProvisional: true,
+          },
+        ],
+      };
+      const echoed = reduceTaskEvent(task, {
+        ...delivered,
+        browser_nonce: "c1",
+        correlation_id: "c1",
+      });
+      expect(echoed.messages).toHaveLength(2);
+      const settled = echoed.messages.find(
+        (message) => message.id === "local-1",
+      );
+      expect(settled?.correlationId).toBe("c1");
+      expect(settled?.ackState).toBeUndefined();
+      return echoed;
+    }
+
+    function reload(task: TaskState): TaskState {
+      const reloading = applyTaskControl(task, {
+        type: "task_reload",
+        tid: 1,
+        reason: "exit",
+      });
+      const start = applyTaskControl(
+        { ...reloading, historyRequests: ["replace"] },
+        {
+          type: "task_history_start",
+          tid: 1,
+          total: 1,
+          window_start: 0,
+          history_length: 1,
+          user_before_window: false,
+        },
+      );
+      return applyTaskControl(
+        reduceTaskEvent(start, {
+          ...delivered,
+          is_replay: true,
+        }),
+        { type: "task_history_end", tid: 1 },
+      );
+    }
+
+    it("restores only the acknowledged steer missing from the journal", () => {
+      const loaded = reload(liveTask());
+      expect(loaded.historyLoaded).toBe(true);
+      expect(loaded.messages).toMatchObject([{ content: delivered.content }]);
+      expect(loaded.recoveredDrafts.map(({ text }) => text)).toEqual([
+        undeliveredText,
+      ]);
+    });
+
+    it("excludes a cancelled steer from the reload draft", () => {
+      const cancelled = reduceTaskEvent(liveTask(), {
+        type: "user_message/consumed",
+        consumed_as: "cancelled",
+        uuid: "c2",
+        correlation_id: "c2",
+      });
+      expect(reload(cancelled).recoveredDrafts).toEqual([]);
+    });
   });
 
   describe("Claude draft recovery", () => {

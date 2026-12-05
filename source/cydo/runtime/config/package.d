@@ -70,7 +70,7 @@ struct SandboxConfig
 	@Optional SetInfo!string unsandboxed_command_execution;
 }
 
-enum AgentDriver { claude, codex, copilot }
+enum AgentDriver { claude, codex, copilot, pi }
 
 /// Whether a driver has any mechanism for the `effort` launch parameter.
 /// The *values* are not validated — they pass through to the CLI, which owns
@@ -82,6 +82,7 @@ bool driverSupportsEffort(AgentDriver driver)
 		case AgentDriver.claude:  return true;   // `--effort <value>`
 		case AgentDriver.codex:   return true;   // `model_reasoning_effort` config key
 		case AgentDriver.copilot: return false;  // no reasoning-effort knob
+		case AgentDriver.pi:      return true;   // RPC set_thinking_level
 	}
 }
 

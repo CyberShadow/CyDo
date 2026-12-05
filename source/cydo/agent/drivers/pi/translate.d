@@ -89,6 +89,12 @@ TranslatedEvent[] translateMessage(AgentMessage message, string messageId, strin
 				emit(ItemCompletedEvent(item_id: id, text: block.thinking));
 				break;
 			case "toolCall":
+				if (!block.id.length || !block.name.length)
+				{
+					if (message.stopReason != "aborted" && message.stopReason != "error")
+						unrecognized("Pi completed a tool call without an ID or name");
+					break;
+				}
 				auto item = ItemStartedEvent(item_id: block.id, item_type: "tool_use",
 					input: block.arguments, extras: extras);
 				decomposeToolName(block.name, item.name, item.tool_server, item.tool_source);

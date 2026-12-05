@@ -680,7 +680,7 @@ workspaces: {}
 ## Type: Driver name string.
 ## Default: Inferred if the entry name is a built-in driver name. Required for
 ##   custom names.
-## Accepted values: claude, codex, copilot.
+## Accepted values: claude, codex, copilot, pi.
 # agents:
 #   claude-auto:
 #     driver: claude
@@ -849,6 +849,8 @@ workspaces: {}
 #     driver: copilot
 #     model_aliases:
 #       large: claude-sonnet
+#   custom-pi:
+#     driver: pi
 ## cydo-init: complete-example end
 
 ## ===========================================================================

@@ -42,7 +42,8 @@ import cydo.workflow.history.native_history : HistoryAccess,
 import cydo.foundation.text.jsonl : completeJsonlPrefix;
 import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBoundary, loadTaskHistoryContent;
 import cydo.domain.tasks.history_operations : HistoryOperations;
-import cydo.workflow.history.operations : HistoryBoundaryEvent;
+import cydo.workflow.history.operations : HistoryBoundaryEvent,
+	UnjournaledSubmissionRecovery, unjournaledSubmissionRecovery;
 import cydo.workflow.history.window : ReplayWindow, selectReplayWindow;
 
 package(cydo):
@@ -556,6 +557,8 @@ class HistoryEventPipeline
 			return;
 		}
 
+		const recoverHistoryRows = ta !is null
+			&& unjournaledSubmissionRecovery(ta.driver) == UnjournaledSubmissionRecovery.historyRows;
 		bool hasQueueOps = false;
 		int userMsgFromJsonl = 0;
 		// Queue rows close the open API message before queue events (Rule E).
@@ -713,7 +716,7 @@ class HistoryEventPipeline
 					}
 					throw new ClaudeHistoryError("Claude queue echo did not translate to a user message", lineNum, "message.content");
 				}
-				if (ta.isHistoryPrompt(line))
+				if (recoverHistoryRows && ta.isHistoryPrompt(line))
 					userMsgFromJsonl++;
 				return stripTransientStatus(replay.translateHistoryLine(line, lineNum));
 			}, replay.finishHistoryReplay);
@@ -813,7 +816,7 @@ class HistoryEventPipeline
 				buildOrphanAgentBody(td.agentName,
 					host_.configuredAgentNames is null ? null : host_.configuredAgentNames()));
 
-		if (!hasQueueOps && td.pendingSubmissions.length > userMsgFromJsonl)
+		if (recoverHistoryRows && !hasQueueOps && td.pendingSubmissions.length > userMsgFromJsonl)
 		{
 			import std.datetime : Clock;
 			foreach (submission; td.pendingSubmissions[cast(size_t) userMsgFromJsonl .. $])
@@ -1645,7 +1648,7 @@ private:
 unittest
 {
 	auto body = HistoryEventPipeline.buildOrphanAgentBody("missing-agent",
-		["work-claude", "codex", "copilot"]);
+		["work-claude", "codex", "copilot", "pi"]);
 	assert(body.canFind("`missing-agent`"));
 	assert(body.canFind("`work-claude`"));
 	assert(body.canFind("`codex`"));
@@ -2637,6 +2640,77 @@ unittest
 	assert(frame.tid == tid && frame.seq == 0 && frame.event.json == stored.event.json);
 	assert(frame.event.json.canFind("accepted prompt"));
 	assert(readText(path).canFind("accepted prompt"));
+}
+
+version (unittest) private void assertPiJournalPrompts(string journal, string[] accepted, string[] expected)
+{
+	import cydo.agent.drivers.pi : PiAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import std.file : write;
+
+	auto dir = TestDir("pipeline");
+	auto path = buildPath(dir.path, "pi-session.jsonl");
+	write(path, journal);
+	auto agent = new PiAgent;
+	enum tid = 1;
+	auto task = TaskData(tid, "local", dir.path);
+	task.agentSessionId = "01a24823-2ab5-7261-9524-d163e12d615c";
+	foreach (text; accepted)
+		task.pendingSubmissions ~= PendingSubmission(text, null);
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, dir.path),
+		task.agentSessionId, path);
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int id) => &task,
+		resolveTaskHistory: (int id) => TaskHistoryResolution.access(access),
+		broadcastHistoryOperations: (int id) {},
+		injectAgentNameIntoSessionInit: (string event, string agentName) => event,
+		normalizeKnownSystemMessageMeta: (string event, int id) => event,
+	));
+
+	void checkPrompts()
+	{
+		bool loaded;
+		pipeline.whenHistoryLoaded(tid, () { loaded = true; });
+		assert(loaded && task.history.isLoaded);
+		string[] prompts;
+		foreach (seq; 0 .. task.history.length)
+		{
+			auto frame = jsonParse!TaskEventEnvelope(cast(string) task.history[seq].toGC());
+			auto probe = jsonParse!HistoryBoundaryEvent(frame.event.json);
+			if (probe.type != "item/started" || probe.item_type != "user_message")
+				continue;
+			auto prompt = jsonParse!ItemStartedEvent(frame.event.json);
+			assert(prompt.content.length == 1 && prompt.content[0].type == "text");
+			prompts ~= prompt.content[0].text;
+		}
+		assert(prompts == expected, toJson(prompts));
+	}
+
+	auto watermark = Watermark.atBytes(journal.length);
+	task.history.reset(watermark);
+	checkPrompts();
+	task.history.reload(watermark);
+	checkPrompts();
+}
+
+@("Pi loads and reloads delivered prompts in journal order")
+unittest
+{
+	assertPiJournalPrompts(import("pi/rpc-retained-fresh-abort.session.jsonl"),
+		["run", "A", "B", "C"], ["run", "C", "A"]);
+}
+
+@("Pi omits an accepted steer when the journal has only the run prompt")
+unittest
+{
+	import std.array : join;
+	import std.range : take;
+	import std.string : lineSplitter;
+
+	enum capture = import("pi/rpc-retained-fresh-abort.session.jsonl");
+	// Stop the capture after the first aborted response, before C and A arrive.
+	auto journal = capture.lineSplitter.take(6).join("\n") ~ "\n";
+	assertPiJournalPrompts(journal, ["run", "A"], ["run"]);
 }
 
 version (unittest) package(cydo) final class DriverHistoryPipelineFixture

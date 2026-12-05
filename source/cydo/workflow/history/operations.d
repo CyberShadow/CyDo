@@ -11,7 +11,7 @@ import cydo.workflow.history.native_history : HistoryAccess;
 
 enum UnjournaledSubmissionRecovery { historyRows, reloadDraft }
 
-/// Claude and Copilot journals can lag delivery. Codex records what
+/// Claude and Copilot journals can lag delivery. Codex and Pi record what
 /// was delivered, so the browser recovers undelivered sends by correlation.
 UnjournaledSubmissionRecovery unjournaledSubmissionRecovery(AgentDriver driver)
 {
@@ -21,6 +21,7 @@ UnjournaledSubmissionRecovery unjournaledSubmissionRecovery(AgentDriver driver)
 	case AgentDriver.copilot:
 		return UnjournaledSubmissionRecovery.historyRows;
 	case AgentDriver.codex:
+	case AgentDriver.pi:
 		return UnjournaledSubmissionRecovery.reloadDraft;
 	}
 }
@@ -38,6 +39,7 @@ bool supportsRawEventEditing(Agent agent)
 	case AgentDriver.copilot:
 		return HistoryAccess.driverServingHistory(agent) is null;
 	case AgentDriver.codex:
+	case AgentDriver.pi:
 		return false;
 	}
 }
@@ -75,6 +77,9 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 		else
 			result.undo.first_user = result.undo.user;
 		result.fork.first_user = result.fork.user;
+		return result;
+
+	case AgentDriver.pi:
 		return result;
 
 	case AgentDriver.codex:
@@ -295,4 +300,21 @@ unittest
 	assert(unjournaledSubmissionRecovery(AgentDriver.claude) == Recovery.historyRows);
 	assert(unjournaledSubmissionRecovery(AgentDriver.codex) == Recovery.reloadDraft);
 	assert(unjournaledSubmissionRecovery(AgentDriver.copilot) == Recovery.historyRows);
+	assert(unjournaledSubmissionRecovery(AgentDriver.pi) == Recovery.reloadDraft);
+}
+
+@("Pi history disables mutations and persisted boundaries in every session state")
+unittest
+{
+	import cydo.agent.drivers.pi : PiAgent;
+	import std.traits : EnumMembers;
+
+	foreach (state; [EnumMembers!NativeSessionState])
+		assert(selectHistoryOperations(AgentDriver.pi, state, 0) == HistoryOperations.init);
+
+	auto pi = new PiAgent;
+	assert(!supportsMessageEditing(pi));
+	assert(!supportsRawEventEditing(pi));
+	assert(!pi.supportsFileRevert);
+	assert(!hasPersistedBoundaryOperations(AgentDriver.pi));
 }

@@ -68,7 +68,11 @@ export function mergeReloadDrafts(
   return [...drafts.values()];
 }
 
-function codexReloadIdentities(message: DisplayMessage): string[] {
+function recoversDraftsByCorrelation(driver: TaskState["driver"]): boolean {
+  return driver === "codex" || driver === "pi";
+}
+
+function correlationReloadIdentities(message: DisplayMessage): string[] {
   return message.correlationId ? [`correlation:${message.correlationId}`] : [];
 }
 
@@ -119,7 +123,7 @@ export function snapshotUserDrafts(
           canonicalUserTextFromDisplayMessage(message),
         identities: [
           ...submissionIdentities(message),
-          ...codexReloadIdentities(message),
+          ...correlationReloadIdentities(message),
         ],
         removedByUndo: true,
       }),
@@ -128,8 +132,8 @@ export function snapshotUserDrafts(
       const identities =
         task.driver === "claude"
           ? submissionIdentities(message)
-          : task.driver === "codex"
-            ? codexReloadIdentities(message)
+          : recoversDraftsByCorrelation(task.driver)
+            ? correlationReloadIdentities(message)
             : [];
       // Ordinary reload can recover only sends with a settling identity.
       if (identities.length === 0) return [];
@@ -153,8 +157,11 @@ export function reconcileInputDraft(task: TaskState): string | undefined {
       if (task.driver === "claude") {
         for (const identity of submissionIdentities(message))
           replayedIdentities.add(identity);
-      } else if (task.driver === "codex" && message.correlationId) {
-        for (const identity of codexReloadIdentities(message))
+      } else if (
+        recoversDraftsByCorrelation(task.driver) &&
+        message.correlationId
+      ) {
+        for (const identity of correlationReloadIdentities(message))
           replayedIdentities.add(identity);
       }
     }

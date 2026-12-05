@@ -330,7 +330,7 @@ version (unittest) private void writeProjectTaskTypes(string projectPath, string
 
 version (unittest) private bool isKnownTestAgent(string name)
 {
-	return ["claude", "codex", "copilot"].canFind(name);
+	return ["claude", "codex", "copilot", "pi"].canFind(name);
 }
 
 unittest

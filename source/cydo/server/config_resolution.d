@@ -138,6 +138,24 @@ unittest
 	assert(config.agents["codex"].driver.value == AgentDriver.codex);
 }
 
+@("A named Pi agent takes the place of the synthesized entry and can be selected explicitly")
+unittest
+{
+	import cydo.agent.resolver : createConfiguredAgent;
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	enum yaml = "workspaces: {}\nagents: {mine: {driver: pi}}\n";
+	auto config = parseYamlConfigString!CydoConfig(yaml, "/dev/null");
+	resolveConfig(config);
+	assert(("pi" in config.agents) is null);
+	assert(createConfiguredAgent(config, "mine").driver == AgentDriver.pi);
+	assert(config.default_agent == "claude");
+
+	config = parseYamlConfigString!CydoConfig(yaml ~ "default_agent: mine\n", "/dev/null");
+	resolveConfig(config);
+	assert(config.default_agent == "mine");
+}
+
 unittest
 {
 	CydoConfig config;

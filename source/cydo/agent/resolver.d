@@ -479,7 +479,7 @@ unittest
 	import std.exception : assertThrown;
 	import cydo.runtime.config : AgentDriver;
 
-	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot])
+	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot, AgentDriver.pi])
 	{
 		auto agent = createAgentByDriver(driver);
 		assertThrown!AssertError(agent.extractAssistantText(
@@ -503,7 +503,7 @@ unittest
 	import std.exception : assertThrown;
 	import cydo.runtime.config : AgentDriver;
 
-	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot])
+	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot, AgentDriver.pi])
 	{
 		auto agent = createAgentByDriver(driver);
 		assertThrown!AssertError(agent.extractResultText(
@@ -521,7 +521,7 @@ unittest
 {
 	import cydo.runtime.config : AgentDriver;
 
-	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot])
+	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot, AgentDriver.pi])
 	{
 		auto agent = createAgentByDriver(driver);
 		assert(agent.extractResultText(`{"result":"legacy reply","type":"result"}`)
@@ -538,7 +538,7 @@ unittest
 	import std.exception : assertThrown;
 	import cydo.runtime.config : AgentDriver;
 
-	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot])
+	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot, AgentDriver.pi])
 	{
 		auto agent = createAgentByDriver(driver);
 		assertThrown!AssertError(agent.isTurnResult(

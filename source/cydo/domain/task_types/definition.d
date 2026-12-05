@@ -2716,7 +2716,7 @@ unittest
 
 version (unittest) private bool isKnownTestAgent(string name)
 {
-	return ["claude", "codex", "copilot"].canFind(name);
+	return ["claude", "codex", "copilot", "pi"].canFind(name);
 }
 
 version (unittest) private bool isConfiguredCustomTestAgent(string name)

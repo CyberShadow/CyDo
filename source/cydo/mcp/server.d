@@ -205,6 +205,8 @@ class McpServerImpl : McpProtocol
 
 	Promise!void notificationsCancelled(CancelledParams params)
 	{
+		// The Pi bridge relies on an honoured cancel sending no response.
+		// A cancel that arrives after completion cannot retract the reply.
 		auto id = params.requestId.toJson();
 		if (auto entry = id in inFlight)
 		{

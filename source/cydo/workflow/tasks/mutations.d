@@ -3020,45 +3020,46 @@ unittest
 	assert(reply.type == "undo_result" && reply.tid == tid);
 }
 
+version (unittest) private final class MutationTestSocket : WebSocketAdapter
+{
+	import ae.net.asockets : ConnectionState, DisconnectType, IConnection;
+	import ae.sys.dataset : joinData;
+
+	string[] replies;
+
+	this()
+	{
+		super(new class IConnection
+		{
+			void delegate(string, DisconnectType) disconnectHandler;
+
+			@property ConnectionState state() { return ConnectionState.connected; }
+			void send(scope Data[] data, int priority) {}
+			void disconnect(string reason, DisconnectType type) { disconnectHandler(reason, type); }
+			@property void handleConnect(void delegate() callback) {}
+			@property void handleReadData(void delegate(Data) callback) {}
+			@property void handleDisconnect(void delegate(string, DisconnectType) callback)
+			{
+				disconnectHandler = callback;
+			}
+			@property void handleBufferFlushed(void delegate() callback) {}
+		});
+	}
+
+	override void send(scope Data[] data, int priority)
+	{
+		replies ~= cast(string) data.joinData().toGC();
+	}
+}
+
 @("Message editing refuses an unbound history owner and leaves the transcript intact")
 unittest
 {
 	import std.file : write;
 	import std.path : buildPath;
 
-	import ae.net.asockets : ConnectionState, DisconnectType, IConnection;
-	import ae.sys.dataset : joinData;
-
+	import ae.net.asockets : DisconnectType;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-
-	static class EditReplySocket : WebSocketAdapter
-	{
-		string[] replies;
-
-		this()
-		{
-			super(new class IConnection
-			{
-				void delegate(string, DisconnectType) disconnectHandler;
-
-				@property ConnectionState state() { return ConnectionState.connected; }
-				void send(scope Data[] data, int priority) {}
-				void disconnect(string reason, DisconnectType type) { disconnectHandler(reason, type); }
-				@property void handleConnect(void delegate() callback) {}
-				@property void handleReadData(void delegate(Data) callback) {}
-				@property void handleDisconnect(void delegate(string, DisconnectType) callback)
-				{
-					disconnectHandler = callback;
-				}
-				@property void handleBufferFlushed(void delegate() callback) {}
-			});
-		}
-
-		override void send(scope Data[] data, int priority)
-		{
-			replies ~= cast(string) data.joinData().toGC();
-		}
-	}
 
 	auto scratch = TestDir("mu");
 	auto path = buildPath(scratch.path, "history.jsonl");
@@ -3080,7 +3081,7 @@ unittest
 		emitTaskReload: (int, TaskReloadReason, string) {},
 		broadcastTaskUpdate: (int) {},
 	));
-	auto socket = new EditReplySocket;
+	auto socket = new MutationTestSocket;
 	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
 	service.handleEditMessage(socket, WsMessage(type: "edit_message", tid: tid,
 		anchor: "user-id", content: JSONFragment(toJson("replacement"))));
@@ -3089,6 +3090,52 @@ unittest
 	auto reply = jsonParse!ErrorMessage(socket.replies[0]);
 	assert(reply.type == "error" && reply.tid == tid
 		&& reply.message == "Stop the session before editing messages");
+}
+
+@("Pi mutation handlers reject even a supplied history boundary")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+	import cydo.agent.drivers.pi : PiAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("pi-mutation");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	enum original = import("pi/aborted-tool.jsonl");
+	write(path, original);
+	enum tid = 1;
+	auto task = TaskData(tid, "local", scratch.path);
+	task.agentSessionId = "session";
+	auto agent = new PiAgent;
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path),
+		task.agentSessionId, path);
+	auto snapshot = HistorySnapshot(original, null,
+		[HistorySnapshotBoundary(HistoryBoundary("prompt", HistoryBoundaryKind.user, "checkpoint"),
+			false, 2, 2)]);
+	auto service = new TaskMutationService(TaskMutationServiceHost(
+		getTask: (int id) => id == tid ? &task : null,
+		historyOwner: (int) => HistoryOwner.none,
+		nativeSessionState: (int) => NativeSessionState.dead,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		readHistorySnapshot: (int, HistoryAccess) => snapshot,
+	));
+
+	auto socket = new MutationTestSocket;
+	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
+	service.handleForkTaskMsg(socket, WsMessage(type: "fork_task", tid: tid, anchor: "prompt"));
+	MutationReply reply = (Data data) { socket.replies ~= cast(string) data.toGC(); };
+	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid, anchor: "prompt",
+		dry_run: true, revert_conversation: true));
+	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid, anchor: "prompt",
+		revert_conversation: true, revert_files: true));
+	service.handleEditMessage(socket, WsMessage(type: "edit_message", tid: tid, anchor: "prompt"));
+	service.handleEditRawEvent(socket, WsMessage(type: "edit_raw_event", tid: tid, seq: 0));
+	assert(socket.replies.length == 5);
+	foreach (raw; socket.replies)
+		assert(jsonParse!ErrorMessage(raw).type == "error");
+	assert(readText(path) == original);
 }
 
 @("Claude undo preview ignores an unterminated rewind marker")

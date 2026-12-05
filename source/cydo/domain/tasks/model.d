@@ -2037,7 +2037,7 @@ struct TaskData
 	}
 
 	/// Accepted submissions in send order, retained across history resets to
-	/// reconstruct unflushed user messages in histories without queue records.
+	/// reconstruct unflushed user messages for historyRows drivers without queue records.
 	PendingSubmission[] pendingSubmissions;
 	string error;  // last stderr text on non-zero exit; cleared on restart
 }

@@ -1558,6 +1558,14 @@ public:
 			rebindable(sharedBaseline), sharedTmpRun);
 	}
 
+	version (unittest) package(cydo) void installControllableSession(int tid, AgentSession session,
+		Agent agent, NativeHistoryProfile profile, string resumeId)
+	{
+		auto launch = TaskSessionLaunch(ProcessLaunch(nativeHistoryProfile: profile), SessionConfig.init);
+		auto sharedTmpRun = sharedTmpRuns_.start(launch.processLaunch.sandbox.sharedTmpPath, tid, (int) => 0);
+		installTaskSession(tid, StartedTaskSession(session, agent, launch, resumeId, sharedTmpRun: sharedTmpRun));
+	}
+
 	private void installTaskSession(int tid, StartedTaskSession started)
 	{
 		auto td = requireTask(tid, "Task must exist before installing session");
@@ -2704,6 +2712,10 @@ private:
 				installHint = "`npm install -g @openai/codex`";
 				break;
 			case AgentDriver.copilot:
+				break;
+			case AgentDriver.pi:
+				import cydo.agent.drivers.pi.rpc : piTestedVersion;
+				installHint = "`npm install -g @earendil-works/pi-coding-agent@" ~ piTestedVersion ~ "`";
 				break;
 			}
 		auto location = failure.executable.canFind('/') ? "" : " on `PATH`";
@@ -5258,10 +5270,10 @@ version (unittest) final class FollowUpExitRunner : TaskSessionRunner
 	}
 }
 
-version (unittest) void configureControllableSessionHost(
-	ref TaskSessionRunnerHost host, YieldGateTestAgent agent)
+version (unittest) package(cydo) void configureControllableSessionHost(
+	ref TaskSessionRunnerHost host, Agent agent)
 {
-	host.agentForTask = (int tid) => cast(Agent) agent;
+	host.agentForTask = (int tid) => agent;
 	host.tryAgentForTask = host.agentForTask;
 	host.broadcastTask = (int tid, TranslatedEvent event) {};
 	host.publishTaskSnapshot = (int tid) {};

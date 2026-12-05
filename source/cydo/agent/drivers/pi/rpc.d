@@ -18,6 +18,7 @@ enum CommandType : string
 {
 	prompt = "prompt",
 	abort = "abort",
+	clear_queue = "clear_queue",
 	get_state = "get_state",
 	get_available_models = "get_available_models",
 	set_model = "set_model",
@@ -58,6 +59,7 @@ struct Request(CommandType command)
 }
 
 alias Abort = Request!(CommandType.abort);
+alias ClearQueue = Request!(CommandType.clear_queue);
 alias GetState = Request!(CommandType.get_state);
 alias GetAvailableModels = Request!(CommandType.get_available_models);
 alias SetModel = Request!(CommandType.set_model);
@@ -113,6 +115,13 @@ alias GetEntries = Request!(CommandType.get_entries);
 @JSONPartial struct PromptReply
 {
 	string disposition;
+	JSONExtras extras;
+}
+
+@JSONPartial struct ClearQueueReply
+{
+	string[] steering;
+	string[] followUp;
 	JSONExtras extras;
 }
 
@@ -563,6 +572,8 @@ private bool knownReply(string command, JSONFragment data)
 		@JSONPartial static struct LevelProbe { string level; }
 		return parseJSON(data.json).type == JSONType.null_
 			|| isThinkingLevel(jsonParse!LevelProbe(data.json).level);
+	case "clear_queue":
+		return jsonParse!ClearQueueReply(data.json).extras.length == 0;
 	case "abort", "set_thinking_level":
 		return true;
 	default:
@@ -743,7 +754,10 @@ unittest
 		import("pi/rpc-queue-duplicate-hinted.ndjson"),
 		import("pi/rpc-queue-image-interleaving.ndjson"),
 		import("pi/rpc-queue-duplicate-race.ndjson"),
-		import("pi/rpc-startup-placeholder.ndjson")])
+		import("pi/rpc-startup-placeholder.ndjson"),
+		import("pi/rpc-retained-redrive.ndjson"),
+		import("pi/rpc-retained-redrive-image.ndjson"),
+		import("pi/rpc-retained-fresh-abort.ndjson")])
 		foreach (line; jsonlRows(fixture))
 		{
 			switch (jsonParse!FixtureType(line).type)
@@ -756,6 +770,9 @@ unittest
 				continue;
 			case "abort":
 				assert(jsonParse!Abort(line).id.length, line);
+				continue;
+			case "clear_queue":
+				assert(jsonParse!ClearQueue(line).id.length, line);
 				continue;
 			case "get_entries":
 				assert(jsonParse!GetEntries(line).id.length, line);
@@ -814,6 +831,9 @@ unittest
 				foreach (entry; entries.entries)
 					assertEntryExtras(entry);
 				break;
+			case "clear_queue":
+				assert(jsonParse!ClearQueueReply(record.data.json).extras.length == 0, line);
+				break;
 			case "prompt", "steer":
 				assert(jsonParse!PromptReply(record.data.json).extras.length == 0, line);
 				break;
@@ -838,7 +858,8 @@ unittest
 	import std.array : join;
 	import std.range : front, popFront;
 
-	foreach (fixture; [import("pi/branched.jsonl"), import("pi/retries.jsonl"), import("pi/aborted-tool.jsonl")])
+	foreach (fixture; [import("pi/branched.jsonl"), import("pi/retries.jsonl"), import("pi/aborted-tool.jsonl"),
+		import("pi/rpc-retained-redrive.session.jsonl"), import("pi/rpc-retained-fresh-abort.session.jsonl")])
 	{
 		auto rows = jsonlRows(fixture);
 		assert(parseHeader(rows.front).extras.length == 0);

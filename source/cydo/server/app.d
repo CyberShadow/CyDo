@@ -11221,6 +11221,7 @@ unittest
 	config.agents["copilot"].sandbox.unsandboxed_command_execution = SetInfo!string.init;
 	config.workspaces[0].sandbox.unsandboxed_command_execution = SetInfo!string("ask", true);
 
+
 	{
 		import cydo.foundation.testing : ScopedEnv;
 		auto missing = ScopedEnv(["CYDO_COPILOT_BIN": "/nonexistent/cydo-copilot"]);
@@ -15469,7 +15470,7 @@ unittest
 
 version (unittest) private bool isKnownPromptParityAgent(string name)
 {
-	return ["claude", "codex", "copilot"].canFind(name);
+	return ["claude", "codex", "copilot", "pi"].canFind(name);
 }
 
 version (unittest) private void writePromptParityFixture(string root)
@@ -20974,18 +20975,216 @@ unittest
 	}
 }
 
+@("An unavailable Pi executable is disabled in the picker")
 unittest
 {
-	import cydo.domain.task_types.definition : ContinuationDef;
+	import cydo.foundation.testing : ScopedEnv;
+	import cydo.server.config_resolution : resolveConfig;
+	import std.algorithm : find;
 
-	foreach (replace; [false, true])
+	auto scratch = TestDir("pi-picker");
+	auto app = new App(scratch.path);
+	resolveConfig(app.config);
+	foreach (overridePath; [null, buildPath(scratch.path, "missing-pi")])
+	{
+		auto missing = ScopedEnv(["CYDO_PI_BIN": overridePath, "PATH": scratch.path]);
+		auto pi = app.snapshotAgentEntries().find!(agent => agent.name == "pi");
+		assert(pi.length > 0);
+		assert(pi[0].driver == "pi" && !pi[0].is_available);
+		assert(app.config.default_agent == "claude");
+	}
+}
+
+@("Pi can retry the same task after End or model selection fails before a journal exists")
+unittest
+{
+	import cydo.agent.drivers.pi : PiAgent;
+	import cydo.agent.drivers.pi.session : FakePi;
+	import cydo.protocol : translatedEventHead;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+	import std.file : exists, write;
+
+	foreach (rejectModel; [false, true])
+	{
+		auto scratch = TestDir("pi-journalless-retry");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = tid in app.tasks;
+		task.agentName = "pi";
+		auto agent = new PiAgent;
+		auto profile = NativeHistoryProfile(AgentDriver.pi, scratch.path);
+		string[] persistedIds;
+		int initialized;
+		TaskSessionRunnerHost host = TaskSessionRunnerHost(
+			getTask: (int id) => id in app.tasks,
+			taskTypeCatalog: app.taskTypeCatalog,
+			hasPendingChildQuestion: (int) => false,
+			hasLiveBatchOwner: (int) => false,
+			pump: (int) => false,
+			sendPendingChildAnswerReminder: (int, AgentSession) => false,
+			onTaskTurnCompletedAlive: (int) {},
+			recordChildTerminal: (int) => false,
+			persistResultText: &app.persistence.setResultText,
+			transitionTaskFrom: &app.transitionTask,
+			resetHistoryWatermarkOnly: (int) => false,
+			unsubscribeTaskHistorySubscribers: (int) {},
+			appendTaskDiagnostic: (int id, string subject, string body) {},
+			setAgentSessionId: (int id, string nativeId) {
+				assert(id == tid);
+				persistedIds ~= nativeId;
+			});
+		configureControllableSessionHost(host, agent);
+		host.broadcastTask = (int id, TranslatedEvent event) {
+			if (translatedEventHead(event.translated).type == "session/init")
+				++initialized;
+		};
+		auto runner = new TaskSessionRunner(host);
+		app.taskSessionRunner = runner;
+
+		FakePi launch(string journal, string model = null)
+		{
+			auto peer = new FakePi(SessionConfig(model: model), journal, task.agentSessionId.length > 0);
+			task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+			runner.installControllableSession(tid, peer.session, agent, profile, task.agentSessionId);
+			return peer;
+		}
+
+		auto prospective = buildPath(scratch.path, "first.jsonl");
+		auto first = launch(prospective, rejectModel ? "missing" : null);
+		if (rejectModel)
+		{
+			first.state();
+			first.reply("get_available_models", `{"models":[{"provider":"anthropic","id":"fixture"}]}`);
+			assert(first.session.startupFailure == "Pi model missing is missing or ambiguous. Available models: anthropic/fixture");
+		}
+		else
+		{
+			runner.endTask(tid);
+			drainNextTicks();
+			first.finishStartup();
+			assert(initialized == 1);
+		}
+		assert(first.closed && !exists(prospective) && initialized == (rejectModel ? 0 : 1));
+		first.exit(0);
+		assert(runner.sessionForTask(tid) is null && task.agentSessionId.length == 0 && persistedIds.length == 0);
+
+		auto journal = buildPath(scratch.path, "second.jsonl");
+		auto second = launch(journal);
+		second.finishStartup();
+		second.start("Retry on the same task");
+		assert(!task.agentSessionId.length && !persistedIds.length);
+		// Pi writes the first conversation entry after the echo and before the next reply.
+		write(journal, `{"type":"session","version":3,"id":"session","cwd":` ~ toJson(scratch.path)
+			~ `,"timestamp":"2026-12-05T00:00:00Z"}` ~ "\n"
+			~ `{"type":"message","id":"prompt","parentId":null,"timestamp":"2026-12-05T00:00:01Z",`
+			~ `"message":{"role":"user","content":[{"type":"text","text":"Retry on the same task"}]}}` ~ "\n");
+		// Registration completes before any assistant event arrives.
+		assert(second.command.type == "get_entries" && task.agentSessionId.length == 0);
+		second.verifyHistory();
+		assert(task.agentSessionId == "session" && persistedIds == ["session"]);
+		second.event(`{"type":"message_start","message":{"role":"assistant","content":[]}}`);
+		second.settle(false);
+		second.verifyHistory();
+		second.exit(0);
+		assert(runner.sessionForTask(tid) is null && persistedIds == ["session"]);
+	}
+}
+
+unittest
+{
+	import cydo.agent.drivers.pi : PiAgent;
+	import cydo.agent.drivers.pi.rpc : classify, RecordType;
+	import cydo.agent.drivers.pi.session : FakePi;
+	import cydo.domain.task_types.definition : ContinuationDef;
+	import cydo.protocol : translatedEventHead;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+	import std.array : array, join;
+	import std.file : readText, write;
+	import std.path : buildPath;
+	import std.string : lineSplitter, startsWith;
+
+	foreach (mode; ["same", "replace", "pi", "pi-correction-error"])
 	{
 		auto projectScratch = TestDir("a");
 		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		auto tid = fixture.tid;
 		auto app = fixture.app;
-		auto source = fixture.session;
+		auto replace = mode == "replace";
+		FakePi initialPi, pi;
+		WorkflowToolsBackend backend;
+		size_t piExits;
+		AgentSession source = fixture.session;
+		auto journal = buildPath(projectScratch.path, "pi-session.jsonl");
+		enum original = import("pi/aborted-tool.jsonl");
+		enum correctionError = `{"type":"extension_error","extensionPath":"command:cydo-correct-nonce","event":"command","error":"could not append correction"}`;
+		auto correctionFails = mode == "pi-correction-error";
+		int correctionErrors;
+		string diagnostic;
+		if (mode == "pi" || correctionFails)
+		{
+			write(journal, original);
+			initialPi = new FakePi(SessionConfig.init, journal, true);
+			source = initialPi.session;
+			auto agent = new PiAgent;
+			auto profile = NativeHistoryProfile(AgentDriver.pi, projectScratch.path);
+			agent.registerHistoryPath("session", journal, profile);
+			app.tasks[tid].agentSessionId = "session";
+			app.tasks[tid].agentName = "pi";
+			app.config.agents["pi"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.pi, true));
+			app.agentsByName["pi"] = agent;
+			auto host = TaskSessionRunnerHost(
+				getTask: (int lookupTid) => lookupTid in app.tasks,
+				taskTypeCatalog: app.taskTypeCatalog,
+				hasPendingChildQuestion: (int) => false,
+				hasLiveBatchOwner: (int) => false,
+				pump: (int) => false,
+				sendPendingChildAnswerReminder: (int, AgentSession) => false,
+				onTaskTurnCompletedAlive: (int) {},
+				recordChildTerminal: (int) => false,
+				persistResultText: &app.persistence.setResultText,
+				transitionTaskFrom: &app.transitionTask,
+			);
+			configureControllableSessionHost(host, agent);
+			host.ensureHistoryLoadedForExit = &app.historyPipeline.ensureHistoryLoadedForExit;
+			host.finalReconcileJsonlIfPresent = &app.jsonlTracker.finalReconcileJsonlIfPresent;
+			host.stopJsonlWatch = &app.jsonlTracker.stopJsonlWatch;
+			app.jsonlTracker.resolveTaskHistory = &app.resolveTaskHistory;
+			host.broadcastTask = (int id, TranslatedEvent event) {
+				auto type = translatedEventHead(event.translated).type;
+				if (type == "agent/unrecognized")
+				{
+					assert(correctionFails && event.raw == correctionError, event.raw);
+					++correctionErrors;
+				}
+				if (type == "process/exit")
+					++piExits;
+			};
+			TaskSessionRunner runner;
+			auto entries = original.lineSplitter.array[1 .. $].join(",");
+			void launchPeer(FakePi peer)
+			{
+				app.tasks[tid].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+				runner.installControllableSession(tid, peer.session, agent, profile, "session");
+				peer.finishStartup(`{"entries":[` ~ entries ~ `],"leafId":"98af3cae"}`);
+			}
+			host.spawnContinuation = (int lookupTid) {
+				assert(lookupTid == tid && runner.sessionForTask(tid) is null && piExits == 1);
+				onNextTick(socketManager, {
+					pi = new FakePi(SessionConfig.init, journal, true);
+					source = pi.session;
+					launchPeer(pi);
+					backend.spawnContinuation(tid);
+				});
+			};
+			runner = new TaskSessionRunner(host);
+			app.taskSessionRunner = runner;
+			launchPeer(initialPi);
+		}
 		auto replacement = new GatedSubmissionSession;
 		TaskTypeDef originalType, nextType;
 		originalType.name = "test";
@@ -20996,7 +21195,7 @@ unittest
 		originalType.continuations["keep"] = continuation;
 		auto types = [originalType, nextType];
 		int corrections, failures;
-		auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 			getTask: (int lookupTid) => lookupTid in app.tasks,
 			shuttingDown: () => false,
 			taskTypesForProject: (string path) => types,
@@ -21024,24 +21223,83 @@ unittest
 			},
 			sendTaskMessage: (int lookupTid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
 				const(ContentBlock)[] broadcastContent, string meta, string nonce, void delegate(TaskData*) commit) {
-				assert(target is source && source.corrections == ["correction"]);
+				assert(target is source);
+				if (pi is null) assert(fixture.session.corrections == ["correction"]);
 				return app.sendTaskMessage(lookupTid, target, claim, blocks, broadcastContent, meta, nonce, acceptedSubmissionMutation: commit);
 			},
 			persistResultText: (int taskId, string result) { ++failures; },
+			transitionTaskFrom: &app.transitionTask,
+			appendTaskDiagnostic: (int taskId, string subject, string body) {
+				assert(taskId == tid && subject == "Continuation failed");
+				diagnostic = body;
+			},
 			onNextTick: (void delegate() callback) { callback(); },
 		));
 		auto switchResult = backend.handleSwitchMode(tid.to!string, "keep");
 		assert(!switchResult.isError);
-		backend.spawnContinuation(tid);
+		if (initialPi !is null)
+		{
+			app.taskSessionRunner.endTask(tid);
+			drainNextTicks();
+			assert(initialPi.closed);
+			initialPi.exit(0);
+			assert(pi !is null && piExits == 1);
+		}
+		else
+			backend.spawnContinuation(tid);
 		drainNextTicks();
 		assert(corrections == 1 && failures == 0 && app.tasks[tid].status == TaskStatus.active);
 		assert(replacement.corrections.length == 0 && replacement.sendCalls == 0);
-		if (replace)
-			assert(source.corrections.length == 0 && source.sendCalls == 0);
+		if (pi !is null)
+		{
+			enum correctionCommand = "/cydo-correct-nonce ";
+			assert(pi.command.message == correctionCommand ~ "correction");
+			assert(readText(journal) == original);
+			if (correctionFails)
+			{
+				auto written = pi.writes.length;
+				pi.receiveBatch([correctionError, pi.replyLine(pi.command, `{"disposition":"handled"}`)], (index) {
+					assert(pi.writes.length == written);
+				});
+				drainNextTicks();
+				assert(correctionErrors == 1 && app.tasks[tid].status == TaskStatus.failed);
+				assert(diagnostic == "Pi correction failed: could not append correction", diagnostic);
+				assert(pi.writes.length == written && readText(journal) == original);
+				pi.exit(0);
+				assert(piExits == 2 && app.taskSessionRunner.sessionForTask(tid) is null);
+				continue;
+			}
+			auto row = pi.appendCorrectionAndReply(journal, "98af3cae");
+			assert(pi.command.type == "prompt" && !pi.command.message.startsWith(correctionCommand));
+			auto continuationPrompt = pi.command.message;
+			pi.reply("prompt", `{"disposition":"started"}`);
+			pi.echo(continuationPrompt);
+			app.taskSessionRunner.endTask(tid);
+			drainNextTicks();
+			foreach (line; import("pi/rpc-main.ndjson").lineSplitter)
+			{
+				auto record = classify(line).record;
+				if (record.message.role != "assistant")
+					continue;
+				if (record.type == RecordType.message_start || record.type == RecordType.message_end)
+					pi.event(line);
+				if (record.type == RecordType.message_end && record.message.stopReason == "stop")
+					break;
+			}
+			pi.event(`{"type":"agent_settled","aborted":false}`);
+			pi.reply("get_entries", `{"entries":[` ~ row ~ `],"leafId":"60a84e66"}`);
+			assert(pi.closed);
+			pi.exit(0);
+			assert(piExits == 2 && app.taskSessionRunner.sessionForTask(tid) is null);
+			auto after = readText(journal);
+			assert(after == original ~ row ~ "\n");
+		}
+		else if (replace)
+			assert(fixture.session.corrections.length == 0 && fixture.session.sendCalls == 0);
 		else
 		{
-			assert(source.corrections == ["correction"] && source.sendCalls == 1);
-			source.accept(0, AgentSubmissionReceipt.appServerAccepted);
+			assert(fixture.session.corrections == ["correction"] && fixture.session.sendCalls == 1);
+			fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
 			drainNextTicks();
 		}
 	}

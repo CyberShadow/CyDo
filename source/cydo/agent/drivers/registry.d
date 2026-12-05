@@ -20,6 +20,9 @@ immutable agentRegistry = [
 	AgentRegistration("copilot", "Copilot",
 		function Agent() { import cydo.agent.drivers.copilot : CopilotAgent; return new CopilotAgent(); },
 	),
+	AgentRegistration("pi", "Pi",
+		function Agent() { import cydo.agent.drivers.pi : PiAgent; return new PiAgent(); },
+	),
 ];
 
 bool isRegisteredAgent(string name)

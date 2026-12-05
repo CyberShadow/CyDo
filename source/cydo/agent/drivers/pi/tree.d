@@ -117,12 +117,6 @@ int[] inactiveLines(string content)
 	MessageRole message;
 }
 
-bool isPrompt(string line)
-{
-	return jsonParse!TypeProbe(line).type == "message"
-		&& jsonParse!WorkRecord(line).message.role == "user";
-}
-
 Nullable!AbsTime workRecordTime(string line)
 {
 	if (jsonParse!TypeProbe(line).type != "message")
