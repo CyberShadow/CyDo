@@ -9,6 +9,22 @@ import cydo.protocol : HistoryBoundary, HistoryBoundaryKind;
 import cydo.runtime.config : AgentDriver;
 import cydo.workflow.history.native_history : HistoryAccess;
 
+enum UnjournaledSubmissionRecovery { historyRows, reloadDraft }
+
+/// Claude and Copilot journals can lag delivery. Codex records what
+/// was delivered, so the browser recovers undelivered sends by correlation.
+UnjournaledSubmissionRecovery unjournaledSubmissionRecovery(AgentDriver driver)
+{
+	final switch (driver)
+	{
+	case AgentDriver.claude:
+	case AgentDriver.copilot:
+		return UnjournaledSubmissionRecovery.historyRows;
+	case AgentDriver.codex:
+		return UnjournaledSubmissionRecovery.reloadDraft;
+	}
+}
+
 bool supportsMessageEditing(Agent agent)
 {
 	return agent.supportsJsonlMessageEditing && supportsRawEventEditing(agent);
@@ -16,7 +32,14 @@ bool supportsMessageEditing(Agent agent)
 
 bool supportsRawEventEditing(Agent agent)
 {
-	return HistoryAccess.driverServingHistory(agent) is null;
+	final switch (agent.driver)
+	{
+	case AgentDriver.claude:
+	case AgentDriver.copilot:
+		return HistoryAccess.driverServingHistory(agent) is null;
+	case AgentDriver.codex:
+		return false;
+	}
 }
 
 /// `historyMode` is what the driver said of the history it served, 0 when it
@@ -26,8 +49,10 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 	NativeSessionState session, ubyte historyMode)
 {
 	HistoryOperations result;
-	if (driver != AgentDriver.codex)
+	final switch (driver)
 	{
+	case AgentDriver.claude:
+	case AgentDriver.copilot:
 		result.fork.user = HistoryOperationMechanism.jsonl;
 		result.fork.agent_turn = HistoryOperationMechanism.jsonl;
 		result.undo.user = HistoryOperationMechanism.jsonl;
@@ -51,21 +76,32 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 			result.undo.first_user = result.undo.user;
 		result.fork.first_user = result.fork.user;
 		return result;
-	}
 
-	// Codex forks before a user turn or through an agent turn. A running
-	// turn blocks forks, while undo stops it before reverting.
-	if (session != NativeSessionState.liveBusy)
-	{
-		result.fork.user = HistoryOperationMechanism.codex_native;
-		result.fork.agent_turn = HistoryOperationMechanism.codex_native;
+	case AgentDriver.codex:
+		// Codex forks before a user turn or through an agent turn. A running
+		// turn blocks forks, while undo stops it before reverting.
+		if (session != NativeSessionState.liveBusy)
+		{
+			result.fork.user = HistoryOperationMechanism.codex_native;
+			result.fork.agent_turn = HistoryOperationMechanism.codex_native;
+		}
+		// Codex reverts only the threads it keeps a history index of.
+		if (historyMode != CodexHistoryMode.legacy)
+			result.undo.user = HistoryOperationMechanism.codex_native;
+		result.fork.first_user = HistoryOperationMechanism.none;
+		result.undo.first_user = result.undo.user;
+		return result;
 	}
-	// Codex reverts only the threads it keeps a history index of.
-	if (historyMode != CodexHistoryMode.legacy)
-		result.undo.user = HistoryOperationMechanism.codex_native;
-	result.fork.first_user = HistoryOperationMechanism.none;
-	result.undo.first_user = result.undo.user;
-	return result;
+}
+
+bool hasPersistedBoundaryOperations(AgentDriver driver)
+{
+	auto operations = selectHistoryOperations(driver, NativeSessionState.dead, 0);
+	foreach (kinds; [operations.fork, operations.undo])
+		foreach (mechanism; kinds.tupleof)
+			if (mechanism == HistoryOperationMechanism.jsonl)
+				return true;
+	return false;
 }
 
 /// The fields that identify a user message and its optional history boundary.
@@ -115,6 +151,51 @@ HistoryOperationMechanism operationMechanism(const HistoryBoundary boundary,
 	if (boundary.kind == HistoryBoundaryKind.provisional_user)
 		return kinds.provisional_user;
 	return kinds.agent_turn;
+}
+
+@("History operation selection preserves existing driver behavior")
+unittest
+{
+	import std.traits : EnumMembers;
+	import std.format : format;
+
+	alias Kinds = HistoryOperationKinds;
+	alias Ops = HistoryOperations;
+	alias Mechanism = HistoryOperationMechanism;
+	enum none = Mechanism.none;
+	enum jsonl = Mechanism.jsonl;
+	enum codex = Mechanism.codex_native;
+	enum claude = Mechanism.claude_native;
+
+	// Expected results in dead, liveReady, liveBusy order.
+	enum jsonlFork = Kinds(jsonl, jsonl, none, jsonl);
+	enum codexFork = Kinds(codex, none, none, codex);
+	enum codexUndo = Kinds(codex, codex, none, none);
+	enum claudeInactive = Ops(jsonlFork, Kinds(jsonl, none, jsonl, jsonl));
+	enum claudeExpected = [claudeInactive,
+		Ops(jsonlFork, Kinds(claude, claude, jsonl, jsonl)), claudeInactive];
+	enum copilotExpected = Ops(jsonlFork, jsonlFork);
+	enum codexIndexedExpected = [Ops(codexFork, codexUndo),
+		Ops(codexFork, codexUndo), Ops(Kinds.init, codexUndo)];
+	enum codexLegacyExpected = [Ops(codexFork, Kinds.init),
+		Ops(codexFork, Kinds.init), Ops.init];
+
+	foreach (index, session; [EnumMembers!NativeSessionState])
+	{
+		foreach (mode; [ubyte(0), cast(ubyte) CodexHistoryMode.legacy,
+			cast(ubyte) CodexHistoryMode.paginated])
+		{
+			auto codexExpected = mode == CodexHistoryMode.legacy
+				? codexLegacyExpected[index] : codexIndexedExpected[index];
+			foreach (driverIndex, driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot])
+			{
+				auto expected = [claudeExpected[index], codexExpected, copilotExpected][driverIndex];
+				auto actual = selectHistoryOperations(driver, session, mode);
+				assert(actual == expected, format!"%s, %s, mode %s: expected %s, got %s"(
+					driver, session, mode, expected, actual));
+			}
+		}
+	}
 }
 
 unittest
@@ -205,4 +286,13 @@ unittest
 	auto codex = new CodexAgent();
 	assert(!supportsMessageEditing(codex));
 	assert(!supportsRawEventEditing(codex));
+}
+
+@("Unjournaled submission recovery is explicit for each driver")
+unittest
+{
+	alias Recovery = UnjournaledSubmissionRecovery;
+	assert(unjournaledSubmissionRecovery(AgentDriver.claude) == Recovery.historyRows);
+	assert(unjournaledSubmissionRecovery(AgentDriver.codex) == Recovery.reloadDraft);
+	assert(unjournaledSubmissionRecovery(AgentDriver.copilot) == Recovery.historyRows);
 }

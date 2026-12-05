@@ -37,6 +37,7 @@ import cydo.workflow.history.native_history : LiveHistoryContext,
 	HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget,
 	TaskHistoryResolution,
 	TaskHistoryResolutionKind;
+import cydo.workflow.history.operations : hasPersistedBoundaryOperations;
 
 /// The Claude feed relies on the operating assumptions in docs/assumptions.md,
 /// especially "The mirror follows the file", "A rewind marker follows its
@@ -237,16 +238,18 @@ struct JsonlTracker
 			else if (p.type == "turn/stop" && !p.is_sidechain && p.parent_tool_use_id.length == 0)
 				kind = PersistedHistoryBoundaryKind.agent_turn;
 			else return;
+			auto context = tid in liveContexts;
+			if (context is null || !hasPersistedBoundaryOperations(context.agent.driver))
+				return;
 			if (tid !in boundaryState)
 				boundaryState[tid] = BoundaryReconcileState.init;
 			if (kind == PersistedHistoryBoundaryKind.user && p.is_meta
-				&& requireLiveContext(tid).agent.driver == AgentDriver.claude)
+				&& context.agent.driver == AgentDriver.claude)
 				return;
 			auto uuid = ClaudeCodeAgent.transcriptUuid(p.uuid);
 			auto identity = uuid.length > 0 ? uuid : p.item_id;
-			auto context = tid in liveContexts;
 			if (kind == PersistedHistoryBoundaryKind.user && uuid.length
-				&& context !is null && context.agent.driver == AgentDriver.claude)
+				&& context.agent.driver == AgentDriver.claude)
 			{
 				if (auto feed = tid in claudeFeeds)
 					if (feed.promptUuids.ambiguous(uuid))
@@ -258,7 +261,7 @@ struct JsonlTracker
 			}
 
 			if (kind == PersistedHistoryBoundaryKind.agent_turn
-				&& requireLiveContext(tid).agent.driver == AgentDriver.claude)
+				&& context.agent.driver == AgentDriver.claude)
 			{
 				assert(identity.length > 0, "Claude live turn/stop requires the API message id");
 				assert(p.api_block_count >= 0, "Claude live turn/stop requires the API block count");
@@ -1151,6 +1154,9 @@ struct JsonlTracker
 		if (tid in jsonlWatches)
 			return;
 		auto resolution = resolveLiveHistoryWatch(tid);
+		if (resolution.kind == LiveHistoryWatchResolutionKind.noLiveBinding
+			|| !hasPersistedBoundaryOperations(resolution.requireContext().agent.driver))
+			return;
 		final switch (resolution.kind)
 		{
 		case LiveHistoryWatchResolutionKind.noLiveBinding:
@@ -2909,26 +2915,37 @@ unittest
 unittest
 {
 	import cydo.agent.drivers.codex : CodexAgent;
+
+	JsonlTracker tracker;
+	setTestLiveContext(tracker, 1, new CodexAgent());
+	tracker.historyGeneration = (int) => 0;
+	tracker.noteLiveBoundaryCandidate(1, 1,
+		`{"type":"item/started","item_type":"user_message","item_id":"codex-id"}`);
+	tracker.noteLiveBoundaryCandidate(1, 2, `{"type":"turn/stop"}`);
+	auto state = 1 in tracker.boundaryState;
+	foreach (kind; [PersistedHistoryBoundaryKind.user, PersistedHistoryBoundaryKind.agent_turn])
+		assert(state is null || kind !in state.liveByKind || state.liveByKind[kind].length == 0,
+			"Codex supplies its own anchors and must leave no live JSONL boundary candidates");
+}
+
+unittest
+{
 	import cydo.agent.drivers.copilot : CopilotAgent;
-	foreach (driver; ["codex", "copilot"])
-	{
-		JsonlTracker tracker;
-		if (driver == "codex") setTestLiveContext(tracker, 1, new CodexAgent());
-		else setTestLiveContext(tracker, 1, new CopilotAgent());
-		tracker.historyGeneration = (int) => 0;
-		string[] resolved;
-			tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
-				resolved ~= boundary.anchor;
-			};
-			auto anchor = driver == "codex" ? "line:2" : "copilot-id";
-			tracker.boundaryState[1] = JsonlTracker.BoundaryReconcileState.init;
-		tracker.boundaryState[1].persistedByKind[PersistedHistoryBoundaryKind.agent_turn] ~=
-			JsonlTracker.PersistedBoundaryCandidate(PersistedHistoryBoundary(anchor,
-				PersistedHistoryBoundaryKind.agent_turn, null), false, 0);
-		tracker.noteLiveBoundaryCandidate(1, 1, driver == "codex"
-			? `{"type":"turn/stop"}` : `{"type":"turn/stop","uuid":"copilot-id"}`);
-		assert(resolved == [anchor]);
-	}
+
+	JsonlTracker tracker;
+	setTestLiveContext(tracker, 1, new CopilotAgent());
+	tracker.historyGeneration = (int) => 0;
+	string[] resolved;
+	tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
+		resolved ~= boundary.anchor;
+	};
+	auto anchor = "copilot-id";
+	tracker.boundaryState[1] = JsonlTracker.BoundaryReconcileState.init;
+	tracker.boundaryState[1].persistedByKind[PersistedHistoryBoundaryKind.agent_turn] ~=
+		JsonlTracker.PersistedBoundaryCandidate(PersistedHistoryBoundary(anchor,
+			PersistedHistoryBoundaryKind.agent_turn, null), false, 0);
+	tracker.noteLiveBoundaryCandidate(1, 1, `{"type":"turn/stop","uuid":"copilot-id"}`);
+	assert(resolved == [anchor]);
 }
 
 @("Claude live reconciliation absorbs history rows belonging to one root message")

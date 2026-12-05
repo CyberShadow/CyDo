@@ -22,8 +22,8 @@ import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, SessionC
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	resolveUnsandboxedCommandExecution;
-import cydo.agent.session : AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
-	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
+import cydo.agent.session : AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
+	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
 	checkToolDescriptionViolations;
@@ -2591,9 +2591,10 @@ private:
 		auto binding = tid in liveHistoryBindings_;
 		if (binding is null || (*binding).sessionId.length == 0)
 			return;
-		// A driver-served history is not a file of CyDo's to correct; such an
-		// agent is told at the continuation (AbortedToolCallCorrection).
-		if (HistoryAccess.driverServingHistory((*binding).agent) !is null)
+		// In-conversation correction belongs to the session. Driver-served
+		// history also has no file for CyDo to repair.
+		if (cast(AbortedToolCallCorrection) (*binding).owner !is null
+			|| HistoryAccess.driverServingHistory((*binding).agent) !is null)
 			return;
 
 		string toolName;
