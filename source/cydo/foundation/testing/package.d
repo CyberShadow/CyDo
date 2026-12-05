@@ -8,16 +8,27 @@ import ae.sys.timing : TimerTask, setTimeout;
 
 enum hangTimeout = 540.seconds;
 
-bool fixtureProcessStopped(int pid)
+bool fixtureProcessStopped(int pid, bool includePendingKill = false)
 {
 	import core.stdc.errno : ENOENT, ESRCH;
-	import std.conv : to;
+	import core.sys.posix.signal : SIGKILL;
+	import std.conv : parse, to;
 	import std.file : FileException, readText;
-	import std.string : lastIndexOf;
+	import std.string : lastIndexOf, lineSplitter, strip;
+	import std.algorithm : startsWith;
 
 	try
 	{
-		auto stat = readText("/proc/" ~ pid.to!string ~ "/stat");
+		auto proc = "/proc/" ~ pid.to!string;
+		if (includePendingKill)
+			foreach (line; readText(proc ~ "/status").lineSplitter)
+				if (line.startsWith("SigPnd:", "ShdPnd:"))
+				{
+					auto mask = line["SigPnd:".length .. $].strip();
+					if (mask.parse!ulong(16) & (1UL << (SIGKILL - 1)))
+						return true;
+				}
+		auto stat = readText(proc ~ "/stat");
 		// The command name is parenthesized and may itself contain ')'.
 		return stat[stat.lastIndexOf(") ") + 2] == 'Z';
 	}
@@ -40,12 +51,12 @@ struct HangGuard
 
 	@disable this(this);
 
-	this(string pending, void delegate() unblock)
+	this(string pending, void delegate() unblock, bool daemon = false)
 	{
-		this(pending, unblock, hangTimeout);
+		this(pending, unblock, hangTimeout, daemon);
 	}
 
-	package this(string pending, void delegate() unblock, Duration timeout)
+	package this(string pending, void delegate() unblock, Duration timeout, bool daemon = false)
 	{
 		this.pending = pending;
 		auto expired = new bool;
@@ -54,6 +65,7 @@ struct HangGuard
 			*expired = true;
 			unblock();
 		}, timeout);
+		timer.daemon = daemon;
 	}
 
 	void cancel()
@@ -435,6 +447,27 @@ unittest
 
 	guard.assertNotFired();
 	assert(mainTimer.pendingTasks().array == pendingTimers, "Cancelling HangGuard leaked a timer");
+	assert(!unblocked);
+}
+
+unittest
+{
+	import std.array : array;
+
+	import ae.sys.timing : mainTimer;
+
+	auto pendingTimers = mainTimer.pendingTasks().array;
+	bool unblocked;
+	auto guard = HangGuard("daemon checkpoint", { unblocked = true; }, true);
+	scope (exit) guard.cancel();
+
+	assert(!mainTimer.hasNonDaemonTasks(), "Daemon HangGuard would keep the event loop alive");
+	assert(mainTimer.pendingTasks().array.length == pendingTimers.length + 1,
+		"Daemon HangGuard did not stay armed");
+	guard.assertNotFired();
+
+	guard.cancel();
+	assert(mainTimer.pendingTasks().array == pendingTimers, "Cancelling daemon HangGuard leaked a timer");
 	assert(!unblocked);
 }
 

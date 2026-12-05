@@ -121,13 +121,18 @@ Promise!FilterOutput runBoundedFilter(string[] command,
 version (Posix) version (unittest)
 {
 	import ae.utils.promise.await : awaitSync;
-	import core.time : msecs;
+	import core.sys.posix.signal : kill, SIGKILL;
+	import core.sys.posix.sys.types : pid_t;
+	import core.time : Duration, msecs;
+	import cydo.foundation.testing : fixtureProcessStopped, HangGuard, hangTimeout;
 	import std.exception : collectException;
 	import std.typecons : Nullable, nullable;
 
+	private enum size_t testOutputBytes = 32 * 1024 * 1024;
+
 	private FilterLimits testLimits()
 	{
-		return FilterLimits(ProcessResourceLimits.init, MonoTime.currTime + 15.seconds, 32 * 1024 * 1024);
+		return FilterLimits(ProcessResourceLimits.init, MonoTime.currTime + hangTimeout, testOutputBytes);
 	}
 
 	unittest
@@ -159,116 +164,161 @@ version (Posix) version (unittest)
 		assert(failure !is null && failure.kind == FilterFailureKind.failed);
 	}
 
-	private void assertStopsWithInheritedPipes(string workload, FilterLimits limits,
-		FilterFailureKind expected, Duration deadline)
-	{
-		import core.stdc.errno : errno, ESRCH;
-		import core.sys.posix.signal : kill, SIGKILL;
-		import core.sys.posix.sys.types : pid_t;
-		import std.conv : to;
-		import std.file : exists, readText, remove, tempDir;
-		import std.path : buildPath;
-		import std.string : lineSplitter;
-		import std.uuid : randomUUID;
+	// Keep the report FIFO open until both lines are written. The descendant must
+	// not inherit the writer or the read cannot reach EOF.
+	private enum reportLeader = `exec 4>"$1"; printf '%s\n' "$$" >&4 || exit; `;
+	private enum reportDescendant = `printf '%s\n' "$!" >&4 || exit; exec 4>&-; `;
 
+	private void killFixtureGroup(ref pid_t processGroup)
+	{
+		auto ownedGroup = processGroup;
+		processGroup = 0;
+		if (ownedGroup > 0)
+			kill(-ownedGroup, SIGKILL);
+	}
+
+	private Promise!FilterOutput startFilterWithPidHandshake(string script,
+		immutable(ubyte)[] input, Duration timeout, size_t outputBytes, ref pid_t[2] pids)
+	{
+		import core.stdc.errno : EAGAIN, EINTR, errno;
+		import core.sys.posix.fcntl : open, O_CLOEXEC, O_NONBLOCK, O_RDONLY;
+		import core.sys.posix.poll : poll, pollfd, POLLIN;
+		import core.sys.posix.sys.stat : mkfifo, S_IRUSR, S_IWUSR;
+		import core.sys.posix.unistd : close, getpgid, read;
+		import std.conv : to;
+		import std.exception : errnoEnforce;
+		import std.path : buildPath;
+		import std.string : indexOf, splitLines, toStringz;
 		auto scratch = TestDir("bf");
-		auto pidFile = buildPath(scratch.path, "pids");
-		scope (exit)
+		auto pidFifo = buildPath(scratch.path, "pids");
+		auto path = pidFifo.toStringz;
+		errnoEnforce(mkfifo(path, S_IRUSR | S_IWUSR) == 0, "creating the filter PID FIFO");
+		auto fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		errnoEnforce(fd >= 0, "opening the filter PID FIFO");
+		scope (exit) close(fd);
+
+		auto result = runBoundedFilter(["sh", "-c", reportLeader ~ script, "test", pidFifo], input,
+			FilterLimits(ProcessResourceLimits.init, MonoTime.currTime + timeout, outputBytes));
+		scope (failure)
 		{
-			if (exists(pidFile))
+			import ae.net.asockets : socketManager;
+
+			result.ignoreResult();
+			killFixtureGroup(pids[0]);
+			socketManager.loop();
+		}
+		// The ae kill timer can fire once the event loop starts. Read the PIDs first.
+		auto deadline = MonoTime.currTime + hangTimeout;
+		pollfd reader = {fd: fd, events: POLLIN};
+		char[] report;
+		char[64] buffer;
+		while (true)
+		{
+			auto remaining = (deadline - MonoTime.currTime).total!"msecs";
+			auto ready = poll(&reader, 1, remaining > 0 ? cast(int) remaining : 0);
+			if (ready < 0 && errno == EINTR)
+				continue;
+			errnoEnforce(ready >= 0, "polling the filter PID FIFO");
+			assert(ready > 0, "timed out waiting for the filter PID FIFO");
+			auto count = read(fd, buffer.ptr, buffer.length);
+			if (count < 0 && (errno == EAGAIN || errno == EINTR))
+				continue;
+			errnoEnforce(count >= 0, "reading the filter PID FIFO");
+			if (count == 0)
+				break;
+			report ~= buffer[0 .. count];
+			if (pids[0] == 0)
 			{
-				auto pids = readText(pidFile).lineSplitter;
-				if (!pids.empty)
-					pids.popFront();
-				if (!pids.empty)
-					kill(pids.front.to!pid_t, SIGKILL);
-				remove(pidFile);
+				auto newline = report.indexOf('\n');
+				if (newline >= 0)
+				{
+					auto leader = report[0 .. newline].to!pid_t;
+					assert(leader > 0 && getpgid(leader) == leader, "the filter must report its group leader");
+					pids[0] = leader;
+				}
 			}
 		}
+		auto lines = report.splitLines;
+		assert(lines.length == 2 && pids[0] > 0, "the filter must report exactly two PIDs");
+		auto descendant = lines[1].to!pid_t;
+		assert(descendant > 0 && descendant != pids[0] && getpgid(descendant) == pids[0],
+			"the reported descendant must belong to the filter group");
+		pids[1] = descendant;
+		return result;
+	}
 
-		enum setup = `sleep 30 & printf '%s\n%s\n' "$$" "$!" > "$1"; `;
-		auto start = MonoTime.currTime;
-		auto failure = collectException!FilterFailure(runBoundedFilter(
-			["sh", "-c", setup ~ workload, "test", pidFile], null, limits).awaitSync());
+	private void assertStopsWithInheritedPipes(string workload, FilterFailureKind expected,
+		Duration timeout = hangTimeout, size_t outputBytes = testOutputBytes)
+	{
+		import core.stdc.errno : errno, ESRCH;
+
+		pid_t[2] pids;
+		scope (exit) killFixtureGroup(pids[0]);
+
+		enum setup = `sleep infinity 4>&- & ` ~ reportDescendant;
+		auto result = startFilterWithPidHandshake(setup ~ workload, null, timeout, outputBytes, pids);
+		auto observation = observeFilter(result, pids[0]);
+		auto failure = cast(FilterFailure) observation.failure;
 		assert(failure !is null && failure.kind == expected);
-		assert(MonoTime.currTime - start < deadline, "the filter must settle while inherited pipes remain open");
-		auto pids = readText(pidFile).lineSplitter;
-		auto pid = pids.front.to!pid_t;
-		assert(kill(pid, 0) == -1 && errno == ESRCH, "the launched child must be reaped");
-		pids.popFront();
-		assert(kill(pids.front.to!pid_t, 0) == 0, "the descendant must outlive the filter");
+		assert(kill(pids[0], 0) == -1 && errno == ESRCH, "the launched child must be reaped");
+		assert(!fixtureProcessStopped(pids[1], includePendingKill: true), "the descendant must outlive the filter");
 	}
 
 	unittest
 	{
-		auto limits = FilterLimits(ProcessResourceLimits.init, MonoTime.currTime + 20.seconds, 1024 * 1024);
-		assertStopsWithInheritedPipes("head -c 40M /dev/zero && exec sleep 30",
-			limits, FilterFailureKind.tooLarge, 3.seconds);
+		assertStopsWithInheritedPipes("head -c 40M /dev/zero && exec sleep infinity",
+			FilterFailureKind.tooLarge, outputBytes: 1024 * 1024);
 	}
 
 	unittest
 	{
-		auto limits = FilterLimits(ProcessResourceLimits.init, MonoTime.currTime + 200.msecs, testLimits.outputBytes);
-		assertStopsWithInheritedPipes("exec sleep 30", limits, FilterFailureKind.timedOut, 2.seconds);
+		assertStopsWithInheritedPipes("exec sleep infinity", FilterFailureKind.timedOut, timeout: 200.msecs);
 	}
 
 	private struct FilterObservation
 	{
 		immutable(ubyte)[] output;
 		Exception failure;
-		Duration settled;
-		Duration drained;
 	}
 
-	private FilterObservation observeFilter(string[] command,
-		immutable(ubyte)[] input, FilterLimits limits)
+	private FilterObservation observeFilter(Promise!FilterOutput result, ref pid_t processGroup)
 	{
 		import ae.net.asockets : socketManager;
 
+		auto guard = HangGuard("the filter to settle and drain",
+			{ killFixtureGroup(processGroup); }, daemon: true);
+		scope (exit) guard.cancel();
+
 		FilterObservation observation;
-		auto start = MonoTime.currTime;
-		runBoundedFilter(command, input, limits).then((FilterOutput output) {
+		bool settled;
+		result.then((FilterOutput output) {
 			observation.output = output.bytes;
-			observation.settled = MonoTime.currTime - start;
+			settled = true;
 		}).except((Exception failure) {
 			observation.failure = failure;
-			observation.settled = MonoTime.currTime - start;
+			settled = true;
 		}).ignoreResult();
 		socketManager.loop();
-		observation.drained = MonoTime.currTime - start;
+		guard.assertNotFired();
+		assert(settled, "the filter must settle before the event loop drains");
 		return observation;
 	}
 
 	private void assertStopsWithDescendant(string workload, string descendantRedirections,
-		FilterLimits limits, Nullable!FilterFailureKind expected, Duration deadline = 2.seconds)
+		Nullable!FilterFailureKind expected, Duration timeout = hangTimeout,
+		size_t outputBytes = testOutputBytes)
 	{
 		import core.stdc.errno : errno, ESRCH;
-		import core.sys.posix.signal : kill, SIGKILL;
-		import core.sys.posix.sys.types : pid_t;
-		import std.conv : to;
-		import std.file : exists, readText, remove, tempDir;
-		import std.path : buildPath;
-		import std.string : splitLines;
-		import std.uuid : randomUUID;
 
-		auto scratch = TestDir("bf");
-		auto pidFile = buildPath(scratch.path, "pids");
-		scope (exit)
-		{
-			if (exists(pidFile))
-			{
-				auto pids = readText(pidFile).splitLines;
-				if (pids.length == 2)
-					kill(pids[1].to!pid_t, SIGKILL);
-				remove(pidFile);
-			}
-		}
+		pid_t[2] pids;
+		scope (exit) killFixtureGroup(pids[0]);
 
-		auto script = "exec 3<&0; sleep 10 <&3 3<&-"
+		auto script = "exec 3<&0; sleep infinity <&3 3<&-"
 			~ descendantRedirections
-			~ ` & printf '%s\n%s\n' "$$" "$!" > "$1"; ` ~ workload;
-		auto observation = observeFilter(["sh", "-c", script, "test", pidFile],
-			new immutable(ubyte)[4 * 1024 * 1024], limits);
+			~ ` 4>&- & ` ~ reportDescendant ~ workload;
+		auto input = new immutable(ubyte)[4 * 1024 * 1024];
+		auto result = startFilterWithPidHandshake(script, input, timeout, outputBytes, pids);
+		auto observation = observeFilter(result, pids[0]);
 		if (expected.isNull)
 			assert(observation.failure is null && cast(string) observation.output == "ok");
 		else
@@ -276,29 +326,25 @@ version (Posix) version (unittest)
 			auto failure = cast(FilterFailure) observation.failure;
 			assert(failure !is null && failure.kind == expected.get);
 		}
-		assert(observation.settled < deadline, "the filter must settle before the descendant exits");
-		auto pids = readText(pidFile).splitLines;
-		assert(kill(pids[0].to!pid_t, 0) == -1 && errno == ESRCH, "the launched child must be reaped");
-		assert(observation.drained < deadline, "the event loop must drain before the descendant exits");
-		assert(kill(pids[1].to!pid_t, 0) == 0, "the descendant must outlive the filter");
+		assert(kill(pids[0], 0) == -1 && errno == ESRCH, "the launched child must be reaped");
+		assert(!fixtureProcessStopped(pids[1], includePendingKill: true), "the descendant must outlive the filter");
 	}
 
 	unittest
 	{
-		assertStopsWithDescendant("head -c 8192 /dev/zero; exec sleep 30", "",
-			FilterLimits(ProcessResourceLimits.init, MonoTime.currTime + 20.seconds, 1024), nullable(FilterFailureKind.tooLarge));
+		assertStopsWithDescendant("head -c 8192 /dev/zero; exec sleep infinity", "",
+			nullable(FilterFailureKind.tooLarge), outputBytes: 1024);
 	}
 
 	unittest
 	{
-		assertStopsWithDescendant("exec sleep 30", "",
-			FilterLimits(ProcessResourceLimits.init, MonoTime.currTime + 300.msecs, testLimits.outputBytes),
-			nullable(FilterFailureKind.timedOut));
+		assertStopsWithDescendant("exec sleep infinity", "",
+			nullable(FilterFailureKind.timedOut), timeout: 300.msecs);
 	}
 
 	unittest
 	{
-		assertStopsWithDescendant("printf ok", " >/dev/null 2>&1", testLimits, Nullable!FilterFailureKind.init);
+		assertStopsWithDescendant("printf ok", " >/dev/null 2>&1", Nullable!FilterFailureKind.init);
 	}
 
 	unittest
@@ -308,20 +354,18 @@ version (Posix) version (unittest)
 
 		// Daemon timers do not keep the loop alive, so also inspect the timer queue.
 		auto pendingTimers = mainTimer.pendingTasks().array;
-		auto limits = FilterLimits(ProcessResourceLimits.init, MonoTime.currTime + 30.seconds, testLimits.outputBytes);
-		assertStopsWithDescendant("printf ok", " </dev/null >/dev/null", limits,
-			Nullable!FilterFailureKind.init, 4.seconds);
+		assertStopsWithDescendant("printf ok", " </dev/null >/dev/null", Nullable!FilterFailureKind.init);
 		assert(mainTimer.pendingTasks().array == pendingTimers, "stderr drain fallback leaked a timer");
 	}
 
 	unittest
 	{
 		auto scratch = TestDir("bf");
-		auto observation = observeFilter([scratch.path ~ "/missing-filter"],
-			new immutable(ubyte)[4 * 1024 * 1024], testLimits);
+		pid_t noGroup;
+		auto observation = observeFilter(runBoundedFilter([scratch.path ~ "/missing-filter"],
+			new immutable(ubyte)[4 * 1024 * 1024], testLimits), noGroup);
 		auto failure = cast(FilterFailure) observation.failure;
 		assert(failure !is null && failure.kind == FilterFailureKind.failed);
-		assert(observation.settled < 1.seconds && observation.drained < 1.seconds);
 	}
 
 	unittest
@@ -330,12 +374,12 @@ version (Posix) version (unittest)
 			[ "${#v}" -eq 200000000 ] && printf '%s' "${#v}"`;
 		auto command = ["sh", "-c", script];
 		auto limits = FilterLimits(ProcessResourceLimits(64 * 1024 * 1024, 0, 0),
-			MonoTime.currTime + 30.seconds, testLimits.outputBytes);
+			MonoTime.currTime + hangTimeout, testLimits.outputBytes);
 		auto failure = collectException!FilterFailure(
 			runBoundedFilter(command, null, limits).awaitSync());
 		assert(failure !is null && failure.kind == FilterFailureKind.failed);
 
-		limits.resources = ProcessResourceLimits.init;
+		limits = testLimits();
 		assert(cast(string) runBoundedFilter(command, null, limits).awaitSync().bytes == "200000000");
 	}
 
