@@ -690,7 +690,11 @@ describe("sourceTree projection parser", () => {
     expect(embed.span).toEqual({ start, end: start + text.length });
   });
 
-  it.each([["sqlite3 db 'SELECT 1'", "sql", "SELECT 1"]])(
+  it.each([
+    ["sqlite3 db 'SELECT 1'", "sql", "SELECT 1"],
+    ["awk -F: '{print $1}' f", "awk", "{print $1}"],
+    ["gawk -e '' 'BEGIN{print 3}'", "awk", "BEGIN{print 3}"],
+  ])(
     "highlights only the program word in %s",
     async (command, language, text) => {
       const tree = await buildLoadedShellSourceTree(command);

@@ -419,6 +419,10 @@ it.each([
   ],
   ["jq -n <<EOF", unknown],
   ["Rscript <<EOF", unknown],
+  [
+    "awk -f - <<EOF",
+    { kind: "program", language: "awk", channel: "stdin", output: toolOutput },
+  ],
 ])("routes the published heredoc for %s", async (header, sink) => {
   const document = await loadDocument(header + "\nprint(7)\nEOF");
   const flow = analyzeShellDocument(document, toolOutput);
