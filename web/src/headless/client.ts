@@ -484,6 +484,10 @@ export class HarnessClient {
     return correlation_id;
   }
 
+  compactTask(tid: number, instructions?: string) {
+    this.send({ type: "compact_task", tid, instructions });
+  }
+
   setAskUserDraft(tid: number, draft: AskUserQuestionDraftAnswer[]) {
     const task = this.tasks.get(tid)!;
     const pending = task.pendingAskUser!;

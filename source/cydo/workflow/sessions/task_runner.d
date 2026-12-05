@@ -318,6 +318,7 @@ struct TaskSessionLaunch
 {
 	ProcessLaunch processLaunch;
 	SessionConfig sessionConfig;
+	bool allowPrivilegedTaskOverrides;
 }
 
 struct SandboxedCommandResult
@@ -454,13 +455,17 @@ struct TaskSessionRunnerHost
 	TaskTypeCatalog taskTypeCatalog;
 }
 
-private struct LiveHistoryBinding
+package(cydo) struct LiveHistoryBinding
 {
 	AgentSession owner;
 	Agent agent;
 	NativeHistoryProfile profile;
 	string sessionId;
 	bool resuming;
+	string agentName;
+	// Prompt override authorization for this native session was resolved at launch.
+	bool allowPrivilegedTaskOverrides;
+	bool manualClaudeCompaction;
 }
 
 private enum LaunchOwnership { task, operation }
@@ -830,6 +835,13 @@ class TaskSessionRunner
 		return queue.requestAlive(&grant, onRejected, owner !is null);
 	}
 
+	private void publishMappedSessionHistoryOperations(int tid, AgentSession session)
+	{
+		if (session !is null && sessionForTask(tid) is session &&
+			host_.broadcastHistoryOperations !is null && !host_.shuttingDown())
+			host_.broadcastHistoryOperations(tid);
+	}
+
 	private void codexOwnerKilled(int tid, AgentSession session)
 	{
 		auto current = host_.getTask(tid);
@@ -841,17 +853,27 @@ class TaskSessionRunner
 		EndMode mode = EndMode.finishTurn, bool intentional = true, bool userEnd = false)
 	{
 		auto task = requireTask(tid, "Task must exist when requesting exit");
-		if (sessionForTask(tid) !is null)
+		auto session = sessionForTask(tid);
+		if (session !is null)
 			task.exitRequested |= intentional;
-		return task.processQueue.requestDead(granted, true,
+		auto wasEnding = sessionEnding(tid);
+		auto pending = task.processQueue.requestDead(granted, true,
 			TaskProcessQueue.DeadIntent(mode, userEnd), task.sessionIncarnation);
+		if (!wasEnding)
+			publishMappedSessionHistoryOperations(tid, session);
+		return pending;
 	}
 
 	Promise!void waitForTaskExit(int tid, void delegate() granted)
 	{
 		auto task = requireTask(tid, "Task must exist when waiting for exit");
-		return task.processQueue.requestDead(granted, false,
+		auto session = sessionForTask(tid);
+		auto wasEnding = sessionEnding(tid);
+		auto pending = task.processQueue.requestDead(granted, false,
 			TaskProcessQueue.DeadIntent.init, task.sessionIncarnation);
+		if (!wasEnding)
+			publishMappedSessionHistoryOperations(tid, session);
+		return pending;
 	}
 
 	AgentSession sessionForTask(int tid)
@@ -879,6 +901,12 @@ class TaskSessionRunner
 			return HistoryOwner.bound;
 		}
 		return session is null ? HistoryOwner.none : HistoryOwner.unbound;
+	}
+
+	package(cydo) LiveHistoryBinding* liveHistoryBinding(int tid, AgentSession owner)
+	{
+		auto binding = tid in liveHistoryBindings_;
+		return binding !is null && binding.owner is owner ? binding : null;
 	}
 
 	void invalidateUsageProfiles()
@@ -1522,7 +1550,11 @@ public:
 			checkToolDescriptionViolations(td.taskType, buildRenderedCydoToolsList(sessionTools)));
 		sessionConfig.agentName = selected.name.stored;
 
-		return TaskSessionLaunch(processLaunch, sessionConfig);
+		// Codex embeds the role in the user message after manual compaction.
+		// Its live session must keep the policy under which it was launched.
+		const allowPrivilegedTaskOverrides = ownership == LaunchOwnership.task && taskAgent.driver == AgentDriver.codex
+			&& resolveAllowPrivilegedTaskOverrides(*host_.currentConfig(), selected.name.require(), td.workspace);
+		return TaskSessionLaunch(processLaunch, sessionConfig, allowPrivilegedTaskOverrides);
 	}
 
 	immutable(SharedTmpBaseline) sharedTmpBaseline(int tid)
@@ -1640,7 +1672,10 @@ public:
 			enforce(launch.processLaunch.nativeHistoryProfile.driver == taskAgent.driver,
 				"Native session launch profile does not match the launch Agent");
 			liveHistoryBindings_[tid] = LiveHistoryBinding(session, taskAgent,
-				launch.processLaunch.nativeHistoryProfile, sessionId, resumeSessionId.length > 0);
+				launch.processLaunch.nativeHistoryProfile, sessionId, resumeSessionId.length > 0,
+				launch.sessionConfig.agentName, launch.allowPrivilegedTaskOverrides);
+			if (taskAgent.driver == AgentDriver.claude || taskAgent.driver == AgentDriver.codex)
+				publishMappedSessionHistoryOperations(tid, session);
 			if (!host_.shuttingDown())
 			{
 				if (!wasBound)
@@ -1695,6 +1730,8 @@ public:
 
 			if (!taskAgent.isTurnResult(ev.translated))
 				return;
+			if (auto binding = liveHistoryBinding(tid, session))
+				binding.manualClaudeCompaction = false;
 
 			current = host_.getTask(tid);
 			if (current is null)
@@ -1793,6 +1830,7 @@ public:
 			if (task !is null && task.ending && sessionForTask(tid) is session)
 				host_.publishTaskSnapshot(tid);
 		};
+
 		session.onEnding = (EndingCause cause, string reason) {
 			auto stored = tid in sessions_;
 			if (stored is null || *stored !is session)
@@ -1823,6 +1861,7 @@ public:
 			}
 			if (cause != EndingCause.requested && !current.wasKilledByUser)
 				endSessionToolCalls(tid, session);
+			publishMappedSessionHistoryOperations(tid, session);
 			host_.publishTaskSnapshot(tid);
 		};
 
@@ -1850,16 +1889,9 @@ public:
 				lastStderr = line;
 		};
 
-		void publishSessionHistoryOperations()
-		{
-			auto stored = tid in sessions_;
-			if (stored !is null && *stored is session && !host_.shuttingDown())
-				host_.broadcastHistoryOperations(tid);
-		}
-
 		if (auto codex = cast(CodexSession) session)
 		{
-			codex.onThreadIdleChanged = &publishSessionHistoryOperations;
+			codex.onThreadIdleChanged = () => publishMappedSessionHistoryOperations(tid, session);
 			if (host_.publishUndoTurnChange)
 				codex.onUndoTurnChanged = () {
 					auto stored = tid in sessions_;
@@ -1869,7 +1901,7 @@ public:
 			codex.onSharedKill = () => codexOwnerKilled(tid, session);
 			codex.onStartupWait = (string line) { showProcessText(line); };
 			if (resumeSessionId.length > 0)
-				publishSessionHistoryOperations();
+				publishMappedSessionHistoryOperations(tid, session);
 		}
 		if (auto source = cast(PlanUsageSource) session)
 		{
@@ -1892,7 +1924,7 @@ public:
 				host_.decidePreToolUse(tid, req.toolName, req.input);
 			claude.onToolPermissionRequestWithdrawn = (string toolUseId) =>
 				host_.withdrawToolPermissionPrompt(tid, toolUseId);
-			claude.onIdleOperationsChanged = &publishSessionHistoryOperations;
+			claude.onIdleOperationsChanged = () => publishMappedSessionHistoryOperations(tid, session);
 			claude.onTranscriptRows = (const(string)[] rows) {
 				auto stored = tid in sessions_;
 				if (stored is null || *stored !is session)

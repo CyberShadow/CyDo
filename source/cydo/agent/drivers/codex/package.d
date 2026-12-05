@@ -2598,6 +2598,11 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		output_.onHoldChanged = callback;
 	}
 
+	@property bool manualCompactionInProgress() const
+	{
+		return !compaction_.isNull;
+	}
+
 	@property bool threadIdle()
 	{
 		return threadRequestReady && betweenTurns;

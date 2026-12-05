@@ -2326,6 +2326,7 @@ struct WsMessage
 	string note;
 	@JSONOptional JSONFragment trigger;
 	@JSONOptional Nullable!TaskOverrides selection_overrides;
+	@JSONOptional string instructions;
 }
 
 struct TaskCreatedMessage

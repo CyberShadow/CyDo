@@ -66,8 +66,8 @@ import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 	TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory,
 	UnavailableHistoryKind, resolveNativeHistoryContext;
 import cydo.workflow.history.abbrev : MessageTextFields, messageText;
-import cydo.domain.tasks.history_operations : HistoryOperations, NativeSessionState;
-import cydo.workflow.history.operations : selectHistoryOperations, supportsMessageEditing, supportsRawEventEditing;
+import cydo.domain.tasks.history_operations : CompactOperation, CompactionMechanism, HistoryOperations, NativeSessionState;
+import cydo.workflow.history.operations : compactionMechanism, selectHistoryOperations, supportsMessageEditing, supportsRawEventEditing;
 import cydo.runtime.logging : installRobustLogger;
 import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
 	SystemMessageNormalizerHost;
@@ -81,7 +81,7 @@ import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evaluateWorktreeBranchGate;
-import cydo.workflow.sessions.task_runner : HistoryOwner, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
+import cydo.workflow.sessions.task_runner : HistoryOwner, LiveHistoryBinding, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
 	SandboxReadResult, SandboxReadStatus, SandboxReadReady, GitRoutes,
@@ -1797,6 +1797,7 @@ class App
 			case "interrupt":         handleInterruptMsg(json); break;
 			case "unsend_message":    handleUnsendMessage(ws, json); break;
 			case "background_tool_call": handleBackgroundToolCallMsg(ws, json); break;
+			case "compact_task":      handleCompactTaskMsg(ws, json); break;
 			case "close_stdin":       handleCloseStdinMsg(json); break;
 			case "kill":              handleKillMsg(json); break;
 			case "dismiss_attention": handleDismissAttention(json); break;
@@ -3087,8 +3088,14 @@ class App
 	private void validateStoredTemplateOverrides(const TaskData* td, const TaskOverrides overrides,
 		bool usesPromptTemplate, string candidate, string* errorField = null)
 	{
-		auto error = privilegedTaskOverrideError(overrides, candidate, td.workspace,
-			resolveAllowPrivilegedTaskOverrides(config, viewAgentName(config, candidate), td.workspace),
+		validateTemplateOverrides(overrides, usesPromptTemplate, candidate, td.workspace,
+			resolveAllowPrivilegedTaskOverrides(config, viewAgentName(config, candidate), td.workspace), errorField);
+	}
+
+	private static void validateTemplateOverrides(const TaskOverrides overrides, bool usesPromptTemplate,
+		string agentName, string workspace, lazy bool allowed, string* errorField = null)
+	{
+		auto error = privilegedTaskOverrideError(overrides, agentName, workspace, allowed,
 			usesPromptTemplate: usesPromptTemplate, errorField: errorField);
 		if (error !is null)
 			throw new PrivilegedTaskOverrideRefusal(error);
@@ -3850,6 +3857,75 @@ class App
 		}).ignoreResult();
 	}
 
+	private void handleCompactTaskMsg(WebSocketAdapter ws, WsMessage json)
+	{
+		auto tid = json.tid;
+		void refuse(string reason)
+		{
+			ws.send(Data(toJson(ErrorMessage("error", reason, tid)).representation));
+		}
+		if (tid !in tasks)
+			return refuse("Task is no longer available");
+		auto target = sessionForTask(tid);
+		auto binding = taskSessionRunner.liveHistoryBinding(tid, target);
+		// Compact resolves only the live session's history. A startup or stopped
+		// task can still have history resolved through its configured agent.
+		auto resolution = binding is null ? TaskHistoryResolution.noSession() : resolveTaskHistory(tid);
+		auto operation = resolvedHistoryOperationsForTask(tid, resolution).compact;
+		if (!operation.ready)
+		{
+			if (resolution.kind == TaskHistoryResolutionKind.access
+				&& operation.mechanism == CompactionMechanism.none)
+				return refuse("This agent can't compact its context");
+			return refuse("Context can only be compacted while the agent is running and idle");
+		}
+		if (json.instructions.length > 0 && !operation.instructions)
+			return refuse("This agent can't compact with focus instructions");
+
+		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.aside);
+		if (auto claude = cast(ClaudeCodeSession) target)
+		{
+			assert(operation.mechanism == CompactionMechanism.claude_command);
+			binding.manualClaudeCompaction = true;
+			auto text = ClaudeCodeSession.compactCommand(json.instructions);
+			sendPreparedTaskMessage(tid, claude, claim, [ContentBlock("text", text)],
+				acceptedSubmissionMutation: (TaskData*) { activateRunningTurn(tid, false); },
+				source: MessageSource.user, compactAgent: binding.agent)
+				.then((SubmissionOutcome outcome) {
+					taskSessionRunner.settleClaim(tid, claim, outcome);
+					if (outcome.rejection !is null)
+					{
+						if (auto current = taskSessionRunner.liveHistoryBinding(tid, claude))
+							current.manualClaudeCompaction = false;
+						scheduleHistoryOperations(tid);
+						refuse(outcome.rejection.msg);
+					}
+				}).except(&failFast).ignoreResult();
+		}
+		else
+		{
+			auto codex = cast(CodexSession) target;
+			assert(codex !is null && operation.mechanism == CompactionMechanism.codex_native);
+			startCodexCompaction(tid, codex, claim, &refuse);
+		}
+	}
+
+	private void startCodexCompaction(int tid, CodexSession codex, TurnClaim claim,
+		void delegate(string) refuse)
+	{
+		codex.compactThread().then(() {
+			// The output barrier keeps exit and unmapping behind acceptance.
+			assert(sessionForTask(tid) is codex, "Compact acceptance lost its mapped session");
+			tasks[tid].turns.accept(claim);
+			if (!taskSessionRunner.sessionEnding(tid))
+				activateRunningTurn(tid, false);
+			broadcastTaskUpdate(tid);
+		}, (Exception error) {
+			taskSessionRunner.settleClaim(tid, claim, SubmissionOutcome(error));
+			refuse(error.msg);
+		}).except(&failFast).ignoreResult();
+	}
+
 	private void handleCloseStdinMsg(WsMessage json)
 	{
 		auto tid = json.tid;
@@ -4230,7 +4306,7 @@ class App
 		bool isContextBootstrap = false,
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
 		MessageSource source = MessageSource.harness, bool browserOriginated = false,
-		WebSocketAdapter submitter = null)
+		WebSocketAdapter submitter = null, Agent compactAgent = null, bool manualCodexReminder = false)
 	{
 		import std.algorithm : min, filter;
 		import std.array : array;
@@ -4247,7 +4323,7 @@ class App
 
 		Agent agent;
 		try
-			agent = agentForTask(tid);
+			agent = compactAgent is null ? agentForTask(tid) : compactAgent;
 		catch (TaskAgentUnavailable e)
 		{
 			if (!browserOriginated)
@@ -4298,8 +4374,15 @@ class App
 		}
 		Promise!AgentSubmissionReceipt submission;
 		try
-			submission = target.sendMessage(toSend, nonce, isContextBootstrap,
-				nativeSubmissionUuid, source);
+			if (manualCodexReminder)
+			{
+				auto codex = cast(CodexSession) target;
+				assert(codex !is null && compactAgent !is null);
+				submission = codex.sendCompactionReminder(toSend);
+			}
+			else
+				submission = target.sendMessage(toSend, nonce, isContextBootstrap,
+					nativeSubmissionUuid, source);
 		catch (Exception e)
 		{
 			releaseReservation();
@@ -4390,12 +4473,18 @@ class App
 	}
 
 	private string renderTaskRolePrompt(const TaskData* td, TaskTypeDef* typeDef,
-		Nullable!string sourceOverride, TaskTemplateSource* sourceUsed = null)
+		Nullable!string sourceOverride, TaskTemplateSource* sourceUsed = null,
+		const(LiveHistoryBinding)* live = null)
 	{
 		if (typeDef is null && sourceOverride.isNull)
 			return null;
 
-		validateStoredTemplateOverrides(td, TaskOverrides(system_prompt_template: sourceOverride), false);
+		auto overrides = TaskOverrides(system_prompt_template: sourceOverride);
+		if (live is null)
+			validateStoredTemplateOverrides(td, overrides, false);
+		else
+			validateTemplateOverrides(overrides, false, live.agentName, td.workspace,
+				live.allowPrivilegedTaskOverrides);
 		auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
 		auto taskTypes = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
 		auto singletons = singletonsOfferedTo(taskTypes,
@@ -4521,12 +4610,29 @@ class App
 		if (!taskAlive(tid))
 			return false;
 
+		auto target = sessionForTask(tid);
+		auto codex = cast(CodexSession) target;
+		auto binding = taskSessionRunner.liveHistoryBinding(tid, target);
+		const manual = (binding !is null && binding.manualClaudeCompaction)
+			|| (codex !is null && codex.manualCompactionInProgress);
+		Agent compactAgent;
+		if (manual)
+		{
+			assert(binding !is null);
+			compactAgent = binding.agent;
+			if (compactAgent.supportsDeveloperPrompt)
+				return false;
+		}
+
 		string systemPrompt;
 		SubmissionOutcome preparation;
 		try
 			preparation = preparePrompt({
 				auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
-				systemPrompt = taskSystemPromptForMessage(td, typeDef, td.overrides.system_prompt_template);
+				if (compactAgent is null)
+					systemPrompt = taskSystemPromptForMessage(td, typeDef, td.overrides.system_prompt_template);
+				else
+					systemPrompt = renderTaskRolePrompt(td, typeDef, td.overrides.system_prompt_template, live: binding);
 			});
 		catch (Exception e)
 		{
@@ -4552,8 +4658,9 @@ class App
 		auto reminder = buildPostCompactionReminder(td.taskType, systemPrompt);
 		auto reminderMeta = systemMessageNormalizer.buildKnownSystemMessageMeta(
 			KnownSystemMessageKind.postCompactionTaskModeReminder);
-		auto submission = sendPreparedTaskMessage(tid, sessionForTask(tid), claim, [ContentBlock("text", reminder)],
-			null, reminderMeta);
+		auto submission = sendPreparedTaskMessage(tid, target, claim, [ContentBlock("text", reminder)],
+			null, reminderMeta, compactAgent: compactAgent,
+			manualCodexReminder: manual && codex !is null);
 		submission.then((SubmissionOutcome outcome) {
 				scope(success) taskSessionRunner.settleClaim(tid, claim, outcome);
 				auto e = outcome.rejection;
@@ -6356,13 +6463,38 @@ class App
 		return NativeSessionState.dead;
 	}
 
+	private CompactOperation liveCompactOperation(int tid, AgentSession session, const(LiveHistoryBinding)* binding)
+	{
+		auto canCompact = binding !is null && !binding.manualClaudeCompaction
+			&& taskSessionRunner.canWrite(tid, session)
+			&& !tasks[tid].nativeUndoBlocksDelivery
+			&& !taskSessionRunner.forkSourceOperationInProgress(tid);
+		if (auto claude = cast(ClaudeCodeSession) session)
+			return CompactOperation(CompactionMechanism.claude_command, true, canCompact && claude.idle);
+		if (auto codex = cast(CodexSession) session)
+			return CompactOperation(CompactionMechanism.codex_native, false, canCompact && codex.threadIdle);
+		return CompactOperation.init;
+	}
+
 	private HistoryOperations historyOperationsForTask(int tid, Agent agent)
 	{
 		auto operations = selectHistoryOperations(agent.driver,
 			nativeSessionState(tid), servedHistoryMode(tid));
 		operations.edit_message = supportsMessageEditing(agent);
 		operations.edit_raw_event = supportsRawEventEditing(agent);
-		if (auto codex = cast(CodexSession) sessionForTask(tid))
+		auto session = sessionForTask(tid);
+		if (session !is null)
+			operations.compact = liveCompactOperation(tid, session, taskSessionRunner.liveHistoryBinding(tid, session));
+		else
+		{
+			auto configured = taskAgent(tid).agent;
+			if (configured !is null)
+			{
+				auto mechanism = compactionMechanism(configured.driver);
+				operations.compact = CompactOperation(mechanism, mechanism == CompactionMechanism.claude_command, false);
+			}
+		}
+		if (auto codex = cast(CodexSession) session)
 		{
 			string turn;
 			if (!codex.openNativeTurn(turn))
@@ -6371,6 +6503,13 @@ class App
 				operations.codex_undo_state = turn.length ? "turn:" ~ turn : "idle";
 		}
 		return operations;
+	}
+
+	private HistoryOperations resolvedHistoryOperationsForTask(int tid, const ref TaskHistoryResolution resolution)
+	{
+		return resolution.kind == TaskHistoryResolutionKind.access
+			? historyOperationsForTask(tid, resolution.requireAccess().agent)
+			: HistoryOperations.init;
 	}
 
 	/// Drivers, the runner and history loads can all signal in one transition.
@@ -6404,9 +6543,7 @@ class App
 		if (shuttingDown || tid !in tasks || !clientHub.hasSubscribers(tid))
 			return;
 		auto resolution = resolveTaskHistory(tid);
-		auto operations = resolution.kind == TaskHistoryResolutionKind.access
-			? historyOperationsForTask(tid, resolution.requireAccess().agent)
-			: HistoryOperations.init;
+		auto operations = resolvedHistoryOperationsForTask(tid, resolution);
 		clientHub.sendHistoryOperations(tid, operations, undoHistoryAppended);
 	}
 
@@ -8738,6 +8875,185 @@ unittest
 		assert(results.length == 1 && !results[0].isError);
 		assert(results[0].text.canFind(earlierChild ? "Earlier child result" : "Child result"));
 		app.workflowTools.onToolCallDelivered(tid.to!string, results[0]);
+	}
+}
+
+@("Compact refuses a writable Claude session before its native history is bound")
+unittest
+{
+	import cydo.agent.drivers.claude : killAndAwaitExit;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	auto session = new ClaudeCodeSession("true",
+		wrapperPrefix: ["sh", "-c", "exec sleep 60", "hold-open"]);
+	scope (exit)
+	{
+		fixture.socket.disconnect("test complete", DisconnectType.requested);
+		killAndAwaitExit(session);
+	}
+
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	app.taskSessionRunner = new GatedSubmissionRunner(session, app);
+	app.tasks[tid].status = TaskStatus.alive;
+	assert(session.idle && app.taskSessionRunner.canWrite(tid, session));
+	assert(app.taskSessionRunner.historyOwner(tid) == HistoryOwner.unbound);
+	auto operations = app.historyOperationsForTask(tid, app.agentsByName["claude"]);
+	assert(operations.compact.mechanism == CompactionMechanism.claude_command);
+	assert(!operations.compact.ready);
+
+	app.handleCompactTaskMsg(fixture.socket, WsMessage(type: "compact_task", tid: tid));
+	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
+	assert(error.type == "error" && error.tid == tid);
+	assert(error.message == "Context can only be compacted while the agent is running and idle");
+	assert(app.tasks[tid].turns.quiescent);
+}
+
+@("Compact refuses an idle bound Claude session after its transcript disappears")
+unittest
+{
+	import std.file : remove, write;
+	import cydo.agent.drivers.claude : ClaudeUndoTestSession;
+	import cydo.domain.tasks.model : HistoryOperationsMessage;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+
+	enum sessionId = "compact-session";
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto driver = ClaudeUndoTestSession(sessionId, ["sh", "-c", "exec sleep 60", "hold-open"]);
+	scope (exit)
+	{
+		fixture.socket.disconnect("test complete", DisconnectType.requested);
+		app.tasks.remove(tid);
+		driver.close();
+	}
+
+	auto task = &app.tasks[tid];
+	task.status = TaskStatus.alive;
+	task.agentName = "claude";
+	task.agentSessionId = sessionId;
+	auto agent = app.agentsByName["claude"];
+	auto profile = NativeHistoryProfile(agent.driver, scratch.path);
+	auto transcript = buildPath(scratch.sub("projects"), sessionId ~ ".jsonl");
+	write(transcript, "");
+	agent.registerHistoryPath(sessionId, transcript, profile);
+	auto host = TaskSessionRunnerHost(getTask: (int id) => id in app.tasks);
+	configureControllableSessionHost(host, agent);
+	auto runner = new TaskSessionRunner(host);
+	app.taskSessionRunner = runner;
+	runner.installControllableSession(tid, driver.session, agent, profile, sessionId);
+
+	auto sent = fixture.socket.sent.length;
+	app.scheduleHistoryOperations(tid);
+	drainNextTicks();
+	assert(fixture.socket.sent.length == sent + 1);
+	auto ready = jsonParse!HistoryOperationsMessage(fixture.socket.sent[sent++]);
+	assert(ready.type == "history_operations" && ready.tid == tid);
+	assert(ready.history_operations.compact.ready);
+
+	remove(transcript);
+	assert(driver.session.idle && runner.canWrite(tid, driver.session));
+	assert(runner.liveHistoryBinding(tid, driver.session) !is null);
+	assert(task.turns.quiescent);
+	app.scheduleHistoryOperations(tid);
+	drainNextTicks();
+	assert(fixture.socket.sent.length == sent + 1);
+	auto unavailable = jsonParse!HistoryOperationsMessage(fixture.socket.sent[sent++]);
+	assert(unavailable.type == "history_operations" && unavailable.tid == tid);
+	assert(unavailable.history_operations.compact == CompactOperation.init);
+
+	app.handleCompactTaskMsg(fixture.socket, WsMessage(type: "compact_task", tid: tid));
+	assert(fixture.socket.sent.length == sent + 1);
+	auto error = jsonParse!ErrorMessage(fixture.socket.sent[sent]);
+	assert(error.type == "error" && error.tid == tid);
+	assert(error.message == "Context can only be compacted while the agent is running and idle");
+	assert(task.turns.quiescent);
+}
+
+@("Codex compaction accepts native work while ending and releases an unstarted claim")
+unittest
+{
+	import cydo.agent.drivers.codex : failedCodexCompactTrace, makeCodexCompactSessionForTest;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.protocol : TurnResultEvent;
+
+	@JSONPartial static struct EventType { @JSONOptional string type; }
+	enum Scenario { nativeTurnThenEof, endBeforeTurn, ack }
+	foreach (scenario; [Scenario.nativeTurnThenEof, Scenario.endBeforeTurn, Scenario.ack])
+	{
+		auto projectScratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		task.status = TaskStatus.alive;
+
+		void delegate(string[], bool) receive;
+		void delegate() eof;
+		auto session = makeCodexCompactSessionForTest(tid, receive, eof);
+		app.taskSessionRunner = new GatedSubmissionRunner(session, app);
+		int[] exits;
+		session.onExit = (int status) {
+			exits ~= status;
+			app.taskSessionRunner = new GatedSubmissionRunner(null, app);
+		};
+		TurnResultEvent[] results;
+		session.onOutput = (TranslatedEvent event) {
+			if (translatedEventAs!EventType(event.translated).type != "turn/result")
+				return;
+			assert(task.turns.turnOpen && task.turns.turnPurpose == TurnPurpose.aside);
+			assert(task.status == TaskStatus.alive && exits.length == 0);
+			results ~= translatedEventAs!TurnResultEvent(event.translated);
+		};
+		auto claim = app.taskSessionRunner.claimTurn(tid, TurnPurpose.aside);
+		app.startCodexCompaction(tid, session, claim, (string message) {
+			WebSocketAdapter ws = fixture.socket;
+			ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
+		});
+
+		final switch (scenario)
+		{
+		case Scenario.nativeTurnThenEof:
+			receive(failedCodexCompactTrace.dup, false);
+			task.ending = true;
+			eof();
+			break;
+		case Scenario.endBeforeTurn:
+			receive(null, false);
+			task.ending = true;
+			session.end(EndMode.finishTurn);
+			break;
+		case Scenario.ack:
+			receive(null, true);
+			break;
+		}
+		drainNextTicksAndDueTimers();
+		ErrorMessage[] errors;
+		foreach (line; fixture.socket.sent)
+			if (jsonParse!EventType(line).type == "error")
+				errors ~= jsonParse!ErrorMessage(line);
+		final switch (scenario)
+		{
+		case Scenario.nativeTurnThenEof:
+			assert(claim.accepted && task.turns.turnPurpose == TurnPurpose.aside);
+			assert(results.length == 1 && results[0].is_error);
+			assert(task.status == TaskStatus.alive && exits == [0] && errors.length == 0);
+			break;
+		case Scenario.endBeforeTurn:
+			assert(!claim.accepted && task.turns.quiescent && results.length == 0);
+			assert(errors.length == 1 && errors[0].tid == tid);
+			assert(errors[0].message == "Codex session closed during compaction" && exits == [0]);
+			break;
+		case Scenario.ack:
+			assert(claim.accepted && task.turns.turnPurpose == TurnPurpose.aside);
+			assert(task.status == TaskStatus.active && errors.length == 0 && exits.length == 0);
+			break;
+		}
 	}
 }
 
@@ -15585,8 +15901,8 @@ version (unittest) private enum ClaudeUndoMirrorCase
 
 version (unittest) private void verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase scenario)
 {
-	import std.algorithm : any, count;
-	import std.array : join;
+	import std.algorithm : any, count, filter;
+	import std.array : array, join;
 	import std.exception : collectException;
 	import cydo.domain.tasks.model : UndoPreviewMessage;
 	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
@@ -15647,6 +15963,7 @@ version (unittest) private void verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCas
 		attachClaudeRewindPrefix: &app.jsonlTracker.attachClaudeRewindPrefix,
 		sessionForTask: &app.sessionForTask,
 		nativeSessionState: &app.nativeSessionState,
+		historyOperationsChanged: &app.scheduleHistoryOperations,
 		writableSession: &app.taskSessionRunner.writableSession,
 		validateForkDestination: (const TaskData*) {},
 		prepareHistoryForkDestination: (int) => HistoryForkDestination("backup", backup),
@@ -15793,9 +16110,10 @@ version (unittest) private void verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCas
 		assert(td.nativeUndoState == (refused ? NativeUndoState.idle : NativeUndoState.unverified));
 		assert(td.history.generation == generation && reloads == 0);
 		assert(wireCount("task_reload") == 0 && wireCount("undo_result") == 0);
-		auto replies = fixture.socket.sent;
-		assert(replies.length > 0);
-		auto error = jsonParse!ErrorMessage(replies[$ - 1]);
+		auto errors = fixture.socket.sent
+			.filter!(payload => jsonParse!TestPublicationProbe(payload).type == "error").array;
+		assert(errors.length == 1);
+		auto error = jsonParse!ErrorMessage(errors[0]);
 		assert(error.type == "error" && error.tid == tid
 			&& error.operation == "undo" && error.correlation_id == undoCorrelation);
 		assert(error.message.canFind(refused ? "Claude refused to rewind"
@@ -19666,7 +19984,7 @@ unittest
 	auto socket = fixture.base.socket;
 	auto message = WsMessage(tid: fixture.tid, workspace: "local");
 	foreach (command; ["create_task", "message", "resume", "interrupt", "unsend_message",
-		"background_tool_call", "close_stdin", "kill", "dismiss_attention", "fork_task", "undo_task",
+		"background_tool_call", "compact_task", "close_stdin", "kill", "dismiss_attention", "fork_task", "undo_task",
 		"edit_message", "edit_raw_event", "set_archived", "set_draft", "delete_task",
 		"ask_user_response", "set_ask_user_draft", "set_permission_draft", "permission_prompt_response", "permission_prompt_cancel_timeout",
 		"approve_retry", "refresh_workspaces",

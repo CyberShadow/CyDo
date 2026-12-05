@@ -986,6 +986,59 @@ describe("Connection client behavior", () => {
     expect(errors[0]).toContain("Failed to parse WebSocket message");
   });
 
+  it("validates the optional compact operation policy", () => {
+    const conn = new Connection();
+    const controls = vi.fn();
+    const errors = vi.fn();
+    conn.onControlMessage = controls;
+    conn.onClientError = errors;
+    conn.connect();
+    const socket = completeHandshake(MockWebSocket.instances[0]!);
+    const message = {
+      type: "history_operations",
+      tid: 1,
+      history_operations: { fork: {}, undo: {} },
+    };
+    for (const compact of [
+      undefined,
+      { mechanism: "claude_command", instructions: true, ready: true },
+      { mechanism: "codex_native" },
+      { mechanism: "codex_native", instructions: false, ready: false },
+    ]) {
+      const policy = {
+        ...message,
+        history_operations: {
+          ...message.history_operations,
+          ...(compact === undefined ? {} : { compact }),
+        },
+      };
+      socket.emitMessage(JSON.stringify(policy));
+      expect(controls).toHaveBeenLastCalledWith(policy);
+    }
+    expect(errors).not.toHaveBeenCalled();
+    controls.mockClear();
+
+    const malformed = [
+      null,
+      [],
+      "codex_native",
+      {},
+      { mechanism: "none" },
+      { mechanism: "claude_command", instructions: "true" },
+      { mechanism: "codex_native", ready: null },
+    ];
+    for (const compact of malformed) {
+      socket.emitMessage(
+        JSON.stringify({
+          ...message,
+          history_operations: { ...message.history_operations, compact },
+        }),
+      );
+    }
+    expect(errors).toHaveBeenCalledTimes(malformed.length);
+    expect(controls).not.toHaveBeenCalled();
+  });
+
   it.each(["edit_message", "edit_raw_event"])(
     "requires %s to be a boolean when present",
     (field) => {

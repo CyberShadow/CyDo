@@ -1163,6 +1163,22 @@ function handleResponses(req, res) {
       return;
     }
 
+    if (
+      isCydoTaskReminderText(userText) &&
+      intentText?.includes("COMPACT_UNDO_REMINDER_FAILURE_FIXTURE")
+    ) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          error: {
+            type: "invalid_request_error",
+            message: "COMPACT_UNDO_REMINDER_REFUSED",
+          },
+        }),
+      );
+      return;
+    }
+
     // Terminal usage-limit failure: Codex maps a 429 with
     // {"error":{"type":"usage_limit_reached"}} to a fatal UsageLimitReached
     // turn error (no retries).
@@ -1173,6 +1189,15 @@ function handleResponses(req, res) {
           error: { type: "usage_limit_reached", resets_at: null },
         }),
       );
+      return;
+    }
+
+    if (
+      userText?.includes("CONTEXT CHECKPOINT COMPACTION") &&
+      input.some((item) => extractUserTextSpan(item)?.includes("COMPACT_FAILURE_FIXTURE"))
+    ) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "COMPACT_PROBE_REFUSED", type: "invalid_request_error" } }));
       return;
     }
 
@@ -1408,6 +1433,14 @@ function userPromptText(content) {
     )
   ) {
     index += 3;
+  }
+  // A continuation summary can be the first block of the message that
+  // carries the next real prompt.
+  if (
+    texts[index]?.trimStart().startsWith("This session is being continued from a previous conversation") &&
+    index + 1 < texts.length
+  ) {
+    return texts.at(-1);
   }
   return texts[index];
 }
@@ -1676,6 +1709,14 @@ function handleMessages(req, res) {
       console.log(`[mock-api] ${answer} stream=${parsed.stream}`);
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       streamTextResponse(res, answer, model);
+      return;
+    }
+    if (
+      userText?.startsWith("CRITICAL: Respond with TEXT ONLY.") &&
+      userText.includes("COMPACT_FAILURE_FIXTURE")
+    ) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ type: "error", error: { message: "COMPACT_PROBE_REFUSED", type: "invalid_request_error" } }));
       return;
     }
     if (!parsed.stream) {

@@ -134,6 +134,8 @@ test("completed messages are not recreated when new messages arrive", { tag: "@c
         },
         edit_message: true,
         edit_raw_event: true,
+        // The idle live session accepts `/compact` with focus instructions.
+        compact: { mechanism: "claude_command", instructions: true, ready: true },
       });
     },
   ).toPass({ timeout });

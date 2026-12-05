@@ -3,11 +3,22 @@ module cydo.workflow.history.operations;
 import ae.utils.json : JSONOptional, JSONPartial;
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.codex.history : CodexHistoryMode;
-import cydo.domain.tasks.history_operations : HistoryOperation, HistoryOperationKinds,
+import cydo.domain.tasks.history_operations : CompactOperation, CompactionMechanism, HistoryOperation, HistoryOperationKinds,
 	HistoryOperationMechanism, HistoryOperations, NativeSessionState;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind;
 import cydo.runtime.config : AgentDriver;
 import cydo.workflow.history.native_history : HistoryAccess;
+
+CompactionMechanism compactionMechanism(AgentDriver driver)
+{
+	final switch (driver)
+	{
+	case AgentDriver.claude: return CompactionMechanism.claude_command;
+	case AgentDriver.codex: return CompactionMechanism.codex_native;
+	case AgentDriver.copilot:
+	case AgentDriver.pi: return CompactionMechanism.none;
+	}
+}
 
 enum UnjournaledSubmissionRecovery { historyRows, reloadDraft }
 
@@ -317,4 +328,20 @@ unittest
 	assert(!supportsRawEventEditing(pi));
 	assert(!pi.supportsFileRevert);
 	assert(!hasPersistedBoundaryOperations(AgentDriver.pi));
+}
+
+unittest
+{
+	import ae.utils.json : toJson;
+	import std.json : parseJSON;
+
+	assert(compactionMechanism(AgentDriver.claude) == CompactionMechanism.claude_command);
+	assert(compactionMechanism(AgentDriver.codex) == CompactionMechanism.codex_native);
+	assert(compactionMechanism(AgentDriver.copilot) == CompactionMechanism.none);
+	assert(compactionMechanism(AgentDriver.pi) == CompactionMechanism.none);
+	HistoryOperations operations;
+	assert("compact" !in parseJSON(toJson(operations)).object);
+	operations.compact = CompactOperation(compactionMechanism(AgentDriver.claude), true, true);
+	assert(parseJSON(toJson(operations))["compact"] ==
+		parseJSON(`{"mechanism":"claude_command","instructions":true,"ready":true}`));
 }

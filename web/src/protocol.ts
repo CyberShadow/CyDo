@@ -410,12 +410,19 @@ export interface HistoryOperationKinds {
   provisional_user?: HistoryOperationMechanism;
   agent_turn?: HistoryOperationMechanism;
 }
+export type CompactionMechanism = "claude_command" | "codex_native";
+export interface CompactOperation {
+  mechanism: CompactionMechanism;
+  instructions?: boolean;
+  ready?: boolean;
+}
 export interface HistoryOperations {
   fork: HistoryOperationKinds;
   undo: HistoryOperationKinds;
   edit_message?: boolean;
   edit_raw_event?: boolean;
   codex_undo_state?: string;
+  compact?: CompactOperation;
 }
 export interface HistoryOperationsMessage {
   type: "history_operations";

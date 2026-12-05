@@ -385,6 +385,10 @@ export class Connection {
     );
   }
 
+  compactTask(tid: number, instructions?: string) {
+    this.send(JSON.stringify({ type: "compact_task", tid, instructions }));
+  }
+
   sendInterrupt(tid: number) {
     this.send(JSON.stringify({ type: "interrupt", tid }));
   }

@@ -356,6 +356,7 @@ export interface TaskManager {
   loadAllHistory: (tid: number) => void;
   unsendMessage: (tid: number, nonce: string) => void;
   backgroundToolCall: (tid: number, toolUseId: string) => void;
+  compactTask: (tid: number, instructions?: string) => void;
   /** Overrule the auto mode classifier's denial of a tool call and let the
    *  agent retry it. */
   approveRetry: (tid: number, toolName: string, input: unknown) => void;
@@ -4072,6 +4073,9 @@ export function useTaskManager(
   const backgroundToolCall = useCallback((tid: number, toolUseId: string) => {
     connRef.current?.backgroundToolCall(tid, toolUseId);
   }, []);
+  const compactTask = useCallback((tid: number, instructions?: string) => {
+    connRef.current?.compactTask(tid, instructions);
+  }, []);
 
   const approveRetry = useCallback(
     (tid: number, toolName: string, input: unknown) => {
@@ -4546,6 +4550,7 @@ export function useTaskManager(
     loadAllHistory,
     unsendMessage,
     backgroundToolCall,
+    compactTask,
     approveRetry,
     undoConfirm,
     undoDismiss,

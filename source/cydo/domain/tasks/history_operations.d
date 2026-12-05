@@ -18,6 +18,16 @@ struct HistoryOperationKinds
 	@JSONOptional HistoryOperationMechanism agent_turn;
 }
 
+/// How the task's agent compacts its context on request.
+enum CompactionMechanism { none, claude_command, codex_native }
+
+struct CompactOperation
+{
+	CompactionMechanism mechanism;
+	@JSONOptional bool instructions;
+	@JSONOptional bool ready;
+}
+
 struct HistoryOperations
 {
 	HistoryOperationKinds fork;
@@ -26,4 +36,5 @@ struct HistoryOperations
 	@JSONOptional bool edit_raw_event;
 	/// The mapped Codex session's open-turn snapshot for Undo invalidation.
 	@JSONOptional string codex_undo_state;
+	@JSONOptional CompactOperation compact;
 }

@@ -1304,6 +1304,22 @@ private:
 		}, (string reason) => fail("Undo failed: " ~ reason));
 	}
 
+	void beginConfirmedNativeUndo(int tid)
+	{
+		host_.getTask(tid).beginConfirmedNativeUndo();
+		host_.historyOperationsChanged(tid);
+	}
+
+	void finishConfirmedNativeUndo(int tid, bool verified)
+	{
+		auto task = host_.getTask(tid);
+		if (verified)
+			task.completeVerifiedNativeUndoCleanup();
+		else
+			task.clearNativeUndoRefusalBeforeDispatch();
+		host_.historyOperationsChanged(tid);
+	}
+
 	enum CodexRevertKind { live, stopped, busy }
 
 	final class CodexRevert
@@ -1323,8 +1339,7 @@ private:
 			kind_ = kind;
 			live_ = live;
 			anchor_ = anchor;
-			host_.getTask(tid).beginConfirmedNativeUndo();
-			host_.historyOperationsChanged(tid);
+			beginConfirmedNativeUndo(tid);
 		}
 
 		void attach(CodexForkSourceOperation operation)
@@ -1643,7 +1658,7 @@ private:
 		}
 
 		auto lastUserId = json.revert_conversation ? snapshot.lastUserAnchor : null;
-		host_.getTask(tid).beginConfirmedNativeUndo();
+		beginConfirmedNativeUndo(tid);
 		auto files = json.revert_files
 			? session.rewindFiles(boundary.checkpoint_uuid).then(
 				(string output) => output,
@@ -1660,13 +1675,13 @@ private:
 				return fail("Task not found");
 			if (!json.revert_conversation)
 			{
-				td.completeVerifiedNativeUndoCleanup();
+				finishConfirmedNativeUndo(tid, true);
 				ws.sendUndoResult(tid, rewindOutput);
 				return;
 			}
 			if (host_.writableSession(tid) !is session)
 			{
-				td.clearNativeUndoRefusalBeforeDispatch();
+				finishConfirmedNativeUndo(tid, false);
 				fail("Session ended before the conversation rewind was sent");
 				return;
 			}
@@ -1677,7 +1692,7 @@ private:
 					requireSourceAgent(td, "Undo failed");
 				catch (TaskAgentUnavailable e)
 				{
-					td.clearNativeUndoRefusalBeforeDispatch();
+					finishConfirmedNativeUndo(tid, false);
 					fail("Undo failed: " ~ e.msg);
 					return;
 				}
@@ -1715,7 +1730,7 @@ private:
 				auto task = host_.getTask(tid);
 				if (task is null)
 					return fail("Task not found");
-				task.completeVerifiedNativeUndoCleanup();
+				finishConfirmedNativeUndo(tid, true);
 				ws.sendUndoResult(tid, rewindOutput);
 				if (backupFailure.length > 0)
 					reportUnavailableSourceAgent(tid, "Undo backup failed", backupFailure);
@@ -1729,12 +1744,12 @@ private:
 					fail(e.msg ~ "; sends are blocked only in this running CyDo process");
 					return;
 				}
-				task.clearNativeUndoRefusalBeforeDispatch();
+				finishConfirmedNativeUndo(tid, false);
 				fail(e.msg);
 			}).ignoreResult();
 		}, (Exception e) {
-			if (auto task = host_.getTask(tid))
-				task.clearNativeUndoRefusalBeforeDispatch();
+			if (host_.getTask(tid) !is null)
+				finishConfirmedNativeUndo(tid, false);
 			fail(e.msg);
 		}).ignoreResult();
 	}
@@ -4140,6 +4155,7 @@ unittest
 		getTask: (int) => &task, injectAgentNameIntoSessionInit: (string event, string) => event));
 	CydoConfig config;
 	string[] diagnostics, replies;
+	NativeUndoState[] publishedUndoStates;
 	bool updated;
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		getTask: (int) => &task,
@@ -4169,6 +4185,7 @@ unittest
 			assert(reason == TaskReloadReason.undo && anchor == "second");
 		},
 		attachClaudeRewindPrefix: (int, string prefix) { assert(prefix == original ~ rewind); },
+		historyOperationsChanged: (int) { publishedUndoStates ~= task.nativeUndoState; },
 		broadcastTaskUpdate: (int) { updated = true; },
 	));
 	auto request = WsMessage(type: "undo_task", tid: 1, anchor: "second", revert_conversation: true);
@@ -4204,6 +4221,7 @@ unittest
 	assert(diagnostics.length == 1
 		&& diagnostics[0] == "Undo backup failed: Unknown configured agent: rewind-claude");
 	assert(task.nativeUndoState == NativeUndoState.idle && updated);
+	assert(publishedUndoStates == [NativeUndoState.inFlight, NativeUndoState.idle]);
 	assert(task.pendingSubmissions == [PendingSubmission("keep", "first")]);
 	assert(task.history.lineage > originalLineage);
 	assert(task.history.watermark == Watermark.atBytes((original ~ rewind).length));

@@ -9,12 +9,30 @@ function isHistoryOperationsMessage(raw: Record<string, unknown>): boolean {
   )
     return false;
   const operations = raw.history_operations as Record<string, unknown>;
-  const { edit_message, edit_raw_event } = operations;
+  const { edit_message, edit_raw_event, compact } = operations;
   if (
     (edit_message !== undefined && typeof edit_message !== "boolean") ||
     (edit_raw_event !== undefined && typeof edit_raw_event !== "boolean")
   )
     return false;
+  if (compact !== undefined) {
+    if (
+      typeof compact !== "object" ||
+      compact === null ||
+      Array.isArray(compact)
+    )
+      return false;
+    const { mechanism, instructions, ready } = compact as Record<
+      string,
+      unknown
+    >;
+    if (
+      (mechanism !== "claude_command" && mechanism !== "codex_native") ||
+      (instructions !== undefined && typeof instructions !== "boolean") ||
+      (ready !== undefined && typeof ready !== "boolean")
+    )
+      return false;
+  }
   return ["fork", "undo"].every((operation) => {
     const kinds = operations[operation];
     return (

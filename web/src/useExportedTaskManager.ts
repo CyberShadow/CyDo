@@ -216,6 +216,7 @@ export function useExportedTaskManager(): TaskManager {
     loadAllHistory: noop,
     unsendMessage: noop,
     backgroundToolCall: noop,
+    compactTask: noop,
     approveRetry: noop,
     undoConfirm: noop,
     undoDismiss: noop,
