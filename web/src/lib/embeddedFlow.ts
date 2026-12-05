@@ -86,26 +86,23 @@ function bashKey(
   return JSON.stringify([mode, text, bindingKey(stdout), bindingKey(stderr)]);
 }
 
-function* pendingChildren(
-  document: FlowDocument,
-  closedSources?: ReadonlySet<FlowSource>,
-): Generator<PendingChild> {
+export function childProgram(source: FlowSource): ProgramSink {
+  const programs = source.sinks.filter((sink) => sink.kind === "program");
+  const first = programs[0]!;
+  const output = { ...first.output };
+  for (const { output: binding } of programs.slice(1)) {
+    if (bindingKey(output.stdout) !== bindingKey(binding.stdout))
+      output.stdout = unknownOutput.stdout;
+    if (bindingKey(output.stderr) !== bindingKey(binding.stderr))
+      output.stderr = unknownOutput.stderr;
+  }
+  return { ...first, output };
+}
+
+function* pendingChildren(document: FlowDocument): Generator<PendingChild> {
   for (const { source, language } of pendingProgramSources(document)) {
-    if (
-      (closedSources === undefined || closedSources.has(source)) &&
-      Object.hasOwn(registry, language)
-    ) {
-      const programs = source.sinks.filter((sink) => sink.kind === "program");
-      const first = programs[0]!;
-      const output = { ...first.output };
-      for (const { output: binding } of programs.slice(1)) {
-        if (bindingKey(output.stdout) !== bindingKey(binding.stdout))
-          output.stdout = unknownOutput.stdout;
-        if (bindingKey(output.stderr) !== bindingKey(binding.stderr))
-          output.stderr = unknownOutput.stderr;
-      }
-      yield { source, program: { ...first, output } };
-    }
+    if (Object.hasOwn(registry, language))
+      yield { source, program: childProgram(source) };
   }
 }
 
@@ -134,11 +131,16 @@ function withChildren(
 async function attachChildren(
   document: FlowDocument,
   sources: Iterable<PendingChild>,
+  closedSources?: ReadonlySet<FlowSource>,
 ): Promise<FlowDocument> {
   const children = new Map<FlowSource, FlowDocument>();
   await Promise.all(
     Array.from(sources, async ({ source, program }) => {
-      const child = await analyzeEmbedded(program, source.value.text, "final");
+      const mode =
+        program.language === "bash" && closedSources?.has(source) === false
+          ? "streaming"
+          : "final";
+      const child = await analyzeEmbedded(program, source.value.text, mode);
       if (child !== null) children.set(source, child);
     }),
   );
@@ -206,9 +208,10 @@ async function loadStreamingBash(
             if (syntaxEnd <= cut) closedSources.add(source);
           },
         );
-        // Clipping preserves the identity of sources whose syntax ends by cut.
+        // Closed sources retain their identity through clipping, so membership
+        // distinguishes them from sources closed by the repair.
         const flow = clipFlowSources(shell, cut, text);
-        return attachChildren(flow, pendingChildren(flow, closedSources));
+        return attachChildren(flow, pendingChildren(flow), closedSources);
       }
     }
   }

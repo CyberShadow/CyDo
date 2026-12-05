@@ -1,9 +1,13 @@
-import { captureShellFixtures } from "../test-support/shellPrefixFixtures";
+import {
+  captureShellFixtures,
+  expectSourceBounds,
+} from "../test-support/shellPrefixFixtures";
 import { assert, beforeAll, expect, it, vi } from "vitest";
 import { Parser } from "web-tree-sitter";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import {
   toolProgram,
+  childProgram,
   analyzeEmbedded as loadEmbedded,
   getCachedEmbeddedAnalysis,
   pendingProgramSources,
@@ -42,6 +46,7 @@ ${markdown}"""
 i = s.index("## Section")
 s = s[:i] + note.lstrip("\\n") + "\\n" + s[i:]
 open(p, 'w').write(s)`;
+const nestedPythonScript = 'open("a.md","w").write("# hi")';
 const pythonHeredoc = `python3 - <<'EOF'\n${pythonScript}\nEOF`;
 const pythonSource = {
   value: { text: pythonScript },
@@ -918,16 +923,13 @@ it.each(streamingShellCases)(
   },
 );
 
-it("previews an open Python argument as a leaf", async () => {
+it("previews an incomplete Python argument", async () => {
   const flow = await analyzeEmbedded(
     toolProgram("bash"),
     streamingShellCases[2][1],
     "streaming",
   );
   assert(flow);
-  expect(flow.sources).toMatchObject([
-    { value: { text: "print(" }, child: null },
-  ]);
   const embed = buildFlowSourceTree(flow).segments.find(
     ({ kind }) => kind === "embed",
   );
@@ -954,46 +956,183 @@ it("previews an open TypeScript heredoc without a synthetic newline", async () =
   });
 });
 
-it("keeps a streaming Python heredoc a leaf until the real terminator arrives", async () => {
-  const body = "python - <<PY\nopen('x.md','w').write('# x')";
-  const program = toolProgram("bash");
-  for (const suffix of ["", "\n", "\nP"]) {
-    const source = body + suffix;
-    const flow = await analyzeEmbedded(program, source, "streaming");
-    expect(flow?.sources, JSON.stringify(source)).toMatchObject([
+it("renders an inner Markdown heredoc while its Bash argument is open", async () => {
+  const script = "cat > a.md <<EOF\n# hi";
+  const command = `bash -c '${script}`;
+  captureShellFixture(command + "\nEOF\n'");
+  const flow = await loadEmbedded(toolProgram("bash"), command, "streaming");
+  const child = flow?.sources[0]?.child;
+  assert(child);
+  expect(child).toMatchObject({
+    language: "bash",
+    text: script,
+    sources: [
       {
+        layout: "block",
         origin: { construct: "heredoc-body" },
-        sinks: [{ kind: "program", language: "python" }],
-        child: null,
+        value: { text: "# hi" },
+        sinks: [{ kind: "file", path: "a.md", mode: "overwrite" }],
       },
-    ]);
-  }
-  for (const suffix of ["\nPY", "\nPY\necho 'tail"]) {
+    ],
+  });
+  expect(buildSourceRenderPieces(buildFlowSourceTree(child))).toContainEqual(
+    expect.objectContaining({
+      kind: "rich",
+      mode: "rich-markdown",
+      text: "# hi",
+    }),
+  );
+});
+
+it("shows a file fragment before the Python heredoc terminator arrives", async () => {
+  const program = toolProgram("bash");
+  const body = "python - <<PY\nopen('x.md','w').write('# x')";
+  for (const suffix of ["", "\n", "\nP", "\nPY", "\nPY\necho 'tail"]) {
     const flow = await analyzeEmbedded(program, body + suffix, "streaming");
-    const heredoc = flow?.sources.find(
-      ({ origin }) => origin.construct === "heredoc-body",
-    );
-    expect(heredoc?.child, JSON.stringify(suffix)).toMatchObject({
-      language: "python",
-      sources: [{ value: { text: "# x" } }],
+    expect(
+      flow?.sources.find(({ origin }) => origin.construct === "heredoc-body"),
+    ).toMatchObject({
+      child: { language: "python", sources: [{ value: { text: "# x" } }] },
     });
   }
 });
 
-it("attaches Python children once their payload closes during streaming", async () => {
-  const payload = 'open("stream.md", "w").write("# Streamed")';
-  const open = `python -c '${payload}`;
-  const program = toolProgram("bash");
-  const pending = await analyzeEmbedded(program, open, "streaming");
-  expect(pending?.sources).toMatchObject([
-    { value: { text: payload }, child: null },
+it("renders the Markdown write in an open Python heredoc", async () => {
+  const command = pythonHeredoc.slice(0, -"\nEOF".length);
+  const flow = await analyzeEmbedded(toolProgram("bash"), command, "streaming");
+  const child = flow?.sources[0]?.child;
+  assert(child);
+  expect(child).toMatchObject(pythonSource.child);
+  const embed = buildFlowSourceTree(child).segments.find(
+    (segment) => segment.kind === "embed" && segment.content.text === markdown,
+  );
+  expect(embed).toMatchObject({ content: { language: "markdown" } });
+});
+
+it("keeps Python source spans in bounds mid-statement in an open heredoc", async () => {
+  const command = pythonHeredoc.slice(0, -"s)\nEOF".length);
+  const flow = await analyzeEmbedded(toolProgram("bash"), command, "streaming");
+  assert(flow?.sources[0]?.child);
+  expectSourceBounds(flow, command);
+});
+
+const pythonArgument = 'open("stream.md", "w").write("# Streamed")';
+
+it("attaches Python children while their argument streams", async () => {
+  const flow = await analyzeEmbedded(
+    toolProgram("bash"),
+    `python -c '${pythonArgument}`,
+    "streaming",
+  );
+  expect(flow?.sources).toMatchObject([
+    {
+      value: { text: pythonArgument },
+      child: {
+        language: "python",
+        sources: [
+          {
+            value: { text: "# Streamed" },
+            sinks: [{ kind: "file-fragment", path: "stream.md" }],
+          },
+        ],
+      },
+    },
   ]);
+});
+
+it("attaches Python inside an open heredoc inside an open Bash argument", async () => {
+  const flow = await analyzeEmbedded(
+    toolProgram("bash"),
+    `bash -c 'python3 - <<EOF\n${nestedPythonScript}`,
+    "streaming",
+  );
+  expect(flow?.sources[0]?.child).toMatchObject({
+    language: "bash",
+    sources: [
+      {
+        origin: { construct: "heredoc-body" },
+        child: {
+          language: "python",
+          text: nestedPythonScript,
+          sources: [
+            {
+              value: { text: "# hi" },
+              sinks: [{ kind: "file-fragment", path: "a.md" }],
+            },
+          ],
+        },
+      },
+    ],
+  });
+});
+
+it("attaches Python children once their payload closes during streaming", async () => {
+  const open = `python -c '${pythonArgument}`;
+  const program = toolProgram("bash");
   for (const suffix of ["'", "'; echo 'tail"]) {
     const closed = await analyzeEmbedded(program, open + suffix, "streaming");
     expect(closed?.sources[0]?.child, JSON.stringify(suffix)).toMatchObject({
       language: "python",
       sources: [{ value: { text: "# Streamed" } }],
     });
+  }
+});
+
+const unfinishedBash = 'echo "a';
+
+it("repairs an open Bash argument without caching the result as final", async () => {
+  const flow = await analyzeEmbedded(
+    toolProgram("bash"),
+    `bash -c '${unfinishedBash}`,
+    "streaming",
+  );
+  const source = flow?.sources[0];
+  assert(source?.child);
+  expect(source.child).toMatchObject({
+    language: "bash",
+    text: unfinishedBash,
+    sources: [
+      { origin: { construct: "echo-arguments" }, value: { text: "a" } },
+    ],
+  });
+  const program = childProgram(source);
+  expect(getCachedEmbeddedAnalysis(program, unfinishedBash, "final")).not.toBe(
+    source.child,
+  );
+  await expect(
+    loadEmbedded(program, unfinishedBash, "final"),
+  ).resolves.toBeNull();
+});
+
+it("leaves a closed Bash argument with invalid syntax in final mode", async () => {
+  const command = `bash -c '${unfinishedBash}'; echo 'tail`;
+  const repair = vi.spyOn(shellTailRepair, "shellTailRepair");
+  try {
+    const flow = await analyzeEmbedded(
+      toolProgram("bash"),
+      command,
+      "streaming",
+    );
+    expect(flow?.sources[0]).toMatchObject({
+      value: { text: unfinishedBash },
+      child: null,
+    });
+    expect(repair).toHaveBeenCalledWith(command);
+    expect(repair).not.toHaveBeenCalledWith(unfinishedBash);
+  } finally {
+    repair.mockRestore();
+  }
+});
+
+it.each([
+  ["Markdown splice", pythonScript],
+  ["nested Markdown write", nestedPythonScript],
+])("analyses every Python prefix of a %s", async (_label, script) => {
+  for (let end = 0; end <= script.length; end++) {
+    const prefix = script.slice(0, end);
+    const flow = await analyzeEmbedded(toolProgram("python"), prefix, "final");
+    expect(flow?.text, JSON.stringify(prefix)).toBe(prefix);
+    expectSourceBounds(flow!, prefix);
   }
 });
 

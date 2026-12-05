@@ -2,11 +2,18 @@ import { createHash } from "node:crypto";
 import { afterAll, expect } from "vitest";
 import {
   buildFlowSourceTree,
-  toolOutput,
+  clipFlowSources,
   type FlowDocument,
   type FlowSource,
+  type ProcessOutput,
+  type ProgramSink,
 } from "../lib/contentFlow";
-import { analyzeEmbedded, toolProgram } from "../lib/embeddedFlow";
+import {
+  analyzeEmbedded,
+  childProgram,
+  toolProgram,
+  type EmbeddedMode,
+} from "../lib/embeddedFlow";
 import { loadParsedShellDocument } from "../lib/shellParser";
 import { shellFlowDocument } from "../lib/shellSourceTree";
 import { shellTailRepair } from "../lib/shellTailRepair";
@@ -15,10 +22,13 @@ import { buildSourceRenderPieces } from "../lib/sourceTreeRenderPlan";
 import baseline from "./fixtures/shellPrefixBaseline.json";
 
 // Each source hash maps to the digest of its ordered final prefix results
-// from the unchanged analyzer at 65682ccc1.
+// before changes to streaming analysis. The initial entries were captured
+// at 65682ccc1 and the nested-streaming additions at 71b3d6dfd.
 
-function expectSourceBounds(flow: FlowDocument, prefix: string) {
+export function expectSourceBounds(flow: FlowDocument, prefix: string) {
   for (const { span, value, child } of flow.sources) {
+    expect(span.start, JSON.stringify(prefix)).toBeGreaterThanOrEqual(0);
+    expect(span.end, JSON.stringify(prefix)).toBeGreaterThanOrEqual(span.start);
     expect(span.end, JSON.stringify(prefix)).toBeLessThanOrEqual(
       flow.text.length,
     );
@@ -38,17 +48,45 @@ function projectFlowSource(source: FlowSource) {
   })?.();
 }
 
-async function expectAuthoredPayloads(flow: FlowDocument, prefix: string) {
-  if (flow.sources.length === 0) return;
-  const repair = shellTailRepair(prefix)!;
-  const candidate = prefix.slice(0, repair.cut) + repair.closer;
+async function loadRepair(text: string, output: ProcessOutput) {
+  const original = await loadParsedShellDocument(text);
+  if (original.ok || !("completePrefix" in original)) return null;
+  const repair = shellTailRepair(text);
+  if (repair === null) return null;
+  const candidate = text.slice(0, repair.cut) + repair.closer;
   const parsed = await loadParsedShellDocument(candidate);
-  expect(parsed.ok, JSON.stringify(prefix)).toBe(true);
-  if (!parsed.ok) throw new Error("Expected the repair candidate to parse");
-  const decoded = shellFlowDocument(parsed.document, toolOutput);
+  if (!parsed.ok) return null;
+
+  const closedSources = new Set<FlowSource>();
+  const decoded = shellFlowDocument(
+    parsed.document,
+    output,
+    text,
+    (source, syntaxEnd) => {
+      if (syntaxEnd <= repair.cut) closedSources.add(source);
+    },
+  );
+  return {
+    cut: repair.cut,
+    candidate,
+    decoded,
+    closedSources,
+    clipped: clipFlowSources(decoded, repair.cut, text),
+  };
+}
+
+function expectAuthoredPayloads(
+  flow: FlowDocument,
+  {
+    cut,
+    candidate,
+    decoded,
+  }: NonNullable<Awaited<ReturnType<typeof loadRepair>>>,
+) {
+  const prefix = flow.text;
   for (const source of flow.sources) {
     const { span, value } = source;
-    expect(span.end, JSON.stringify(prefix)).toBeLessThanOrEqual(repair.cut);
+    expect(span.end, JSON.stringify(prefix)).toBeLessThanOrEqual(cut);
     const authored = prefix.slice(span.start, span.end);
     expect(candidate.slice(span.start, span.end)).toBe(authored);
     expect(projectFlowSource(source)?.(value.text.length)).toBe(span.end);
@@ -67,6 +105,50 @@ async function expectAuthoredPayloads(flow: FlowDocument, prefix: string) {
     expect(value.text, JSON.stringify(prefix)).toBe(
       reference?.value.text.slice(0, value.text.length),
     );
+  }
+}
+
+async function expectStreamingProjection(
+  flow: FlowDocument,
+  program: ProgramSink,
+  mode: EmbeddedMode,
+  prefix: string,
+) {
+  const repair =
+    flow.language === "bash" && mode === "streaming"
+      ? await loadRepair(flow.text, program.output)
+      : null;
+  if (repair) expectAuthoredPayloads(flow, repair);
+  expect(
+    buildSourceRenderPieces(buildFlowSourceTree(flow))
+      .map((piece) => (piece.kind === "rich" ? piece.sourceText : piece.text))
+      .join(""),
+    JSON.stringify(prefix),
+  ).toBe(flow.text);
+  // Attaching children preserves source order. The repaired shell identifies
+  // which parent sources closed in authored text, independent of flow caching.
+  if (repair) {
+    expect(
+      flow.sources.map(({ span }) => span),
+      JSON.stringify(prefix),
+    ).toEqual(repair.clipped.sources.map(({ span }) => span));
+  }
+  for (const [index, source] of flow.sources.entries()) {
+    const { child } = source;
+    if (child) {
+      const childMode =
+        child.language === "bash" &&
+        repair &&
+        !repair.closedSources.has(repair.clipped.sources[index]!)
+          ? "streaming"
+          : "final";
+      await expectStreamingProjection(
+        child,
+        childProgram(source),
+        childMode,
+        prefix,
+      );
+    }
   }
 }
 
@@ -92,15 +174,7 @@ export function captureShellFixtures(suite: keyof typeof baseline) {
         if (flow !== null) {
           expect(flow.text, JSON.stringify(prefix)).toBe(prefix);
           expectSourceBounds(flow, prefix);
-          if (flow !== final) await expectAuthoredPayloads(flow, prefix);
-          expect(
-            buildSourceRenderPieces(buildFlowSourceTree(flow))
-              .map((piece) =>
-                piece.kind === "rich" ? piece.sourceText : piece.text,
-              )
-              .join(""),
-            JSON.stringify(prefix),
-          ).toBe(prefix);
+          await expectStreamingProjection(flow, program, "streaming", prefix);
         }
         digest.update(JSON.stringify(final, canonical) + "\n");
       }
