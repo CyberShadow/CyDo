@@ -8,6 +8,28 @@ import ae.sys.timing : TimerTask, setTimeout;
 
 enum hangTimeout = 540.seconds;
 
+bool fixtureProcessStopped(int pid)
+{
+	import core.stdc.errno : ENOENT, ESRCH;
+	import std.conv : to;
+	import std.file : FileException, readText;
+	import std.string : lastIndexOf;
+
+	try
+	{
+		auto stat = readText("/proc/" ~ pid.to!string ~ "/stat");
+		// The command name is parenthesized and may itself contain ')'.
+		return stat[stat.lastIndexOf(") ") + 2] == 'Z';
+	}
+	catch (FileException e)
+	{
+		// procfs can return ESRCH if the process is reaped during the read.
+		if (e.errno == ENOENT || e.errno == ESRCH)
+			return true;
+		throw e;
+	}
+}
+
 /// Cancel at the terminal checkpoint and on scope exit. After the loop,
 /// assertNotFired before checking the result. Unblock only releases fixtures.
 struct HangGuard

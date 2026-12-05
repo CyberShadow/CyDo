@@ -297,7 +297,7 @@ unittest
 			return;
 		readiness.cancel();
 		grandchild = output[0 .. newline].to!int;
-		assert(grandchild > 0 && !grandchildStopped(grandchild), "expected a running grandchild");
+		assert(grandchild > 0 && !fixtureProcessStopped(grandchild), "expected a running grandchild");
 		assert(terminal.alive && openPidfds() == baseline + 1);
 		terminal.forceKill();
 		assert(!exited && openPidfds() == baseline);
@@ -331,35 +331,16 @@ version (unittest) private size_t openPidfds()
 		.count!(entry => readLink(entry.name) == "anon_inode:[pidfd]");
 }
 
-version (unittest) private bool grandchildStopped(int grandchild)
-{
-	import core.stdc.errno : ENOENT;
-	import std.conv : to;
-	import std.file : FileException, readText;
-	import std.string : lastIndexOf;
-
-	try
-	{
-		auto stat = readText("/proc/" ~ grandchild.to!string ~ "/stat");
-		// The command name is parenthesized and may itself contain ')'.
-		return stat[stat.lastIndexOf(") ") + 2] == 'Z';
-	}
-	catch (FileException e)
-	{
-		// procfs can return ESRCH if the process is reaped during the read.
-		if (e.errno == ENOENT || e.errno == ESRCH)
-			return true;
-		throw e;
-	}
-}
+version (unittest) import cydo.foundation.testing : fixtureProcessStopped;
 
 version (unittest) private void waitForGrandchildToStop(int grandchild)
 {
 	import core.thread : Thread;
-	import core.time : MonoTime, msecs, seconds;
+	import core.time : MonoTime, msecs;
+	import cydo.foundation.testing : hangTimeout;
 
-	auto deadline = MonoTime.currTime + 2.seconds;
-	while (!grandchildStopped(grandchild))
+	auto deadline = MonoTime.currTime + hangTimeout;
+	while (!fixtureProcessStopped(grandchild))
 	{
 		assert(MonoTime.currTime < deadline, "the signalled grandchild is still running");
 		Thread.sleep(10.msecs);
@@ -398,7 +379,7 @@ static foreach (forceFallback; [false, true]) unittest
 			return;
 		readiness.cancel();
 		grandchild = output[0 .. newline].to!int;
-		assert(grandchild > 0 && !grandchildStopped(grandchild));
+		assert(grandchild > 0 && !fixtureProcessStopped(grandchild));
 		assert(!terminal.done, "expected the grandchild to hold the output pipe open");
 		assert(openPidfds() == baseline + 1);
 		terminal.forceKill();
@@ -426,70 +407,92 @@ static foreach (forceFallback; [false, true]) unittest
 unittest
 {
 	import core.memory : GC;
-	import core.time : msecs, seconds;
+	import core.time : msecs;
 	import std.array : split;
 	import std.conv : to;
 	import std.string : indexOf;
 	import ae.net.asockets : socketManager;
-	import ae.sys.timing : TimerTask, setInterval, setTimeout;
+	import ae.sys.timing : TimerTask, setInterval;
+	import cydo.foundation.testing : HangGuard;
 
 	GC.disable();
 	scope (exit) GC.enable();
 	auto baseline = openPidfds();
 
 	// Both grandchildren close the output pipe. Only the second ignores SIGTERM.
-	// The leader waits for the sensitive child in its trap, so completion
+	// The leader ignores SIGTERM and waits for the sensitive child, so completion
 	// requires SIGTERM to reach that child before any escalation can occur.
 	auto terminal = new TerminalProcess([
 		"/bin/sh", "-c",
-		"sleep 60 >/dev/null 2>&1 & sensitive=$!; " ~
-		"trap '' TERM; sleep 60 >/dev/null 2>&1 & " ~
-		"trap 'wait \"$sensitive\"; trap - TERM; kill -TERM \"$$\"' TERM; " ~
-		"printf '%s %s\\n' \"$sensitive\" \"$!\"; wait",
+		"sleep infinity >/dev/null 2>&1 & sensitive=$!; " ~
+		"trap '' TERM; sleep infinity >/dev/null 2>&1 & " ~
+		"printf '%s %s\\n' \"$sensitive\" \"$!\"; wait \"$sensitive\"; trap - TERM; kill -TERM \"$$\"",
 	], null, "", 1024, true);
 	int sensitive;
 	int grandchild;
-	scope (failure)
+	bool killIssued;
+	bool readPids()
 	{
-		if (sensitive > 0 && !grandchildStopped(sensitive))
-			signalProcess(sensitive, SIGKILL);
-		if (grandchild > 0 && !grandchildStopped(grandchild))
-			signalProcess(grandchild, SIGKILL);
-	}
-
-	TimerTask readiness;
-	readiness = setInterval({
 		auto output = terminal.output();
 		auto newline = output.indexOf('\n');
 		if (newline < 0)
-			return;
-		readiness.cancel();
+			return false;
 		auto pids = output[0 .. newline].split();
 		assert(pids.length == 2);
 		sensitive = pids[0].to!int;
 		grandchild = pids[1].to!int;
-		assert(sensitive > 0 && !grandchildStopped(sensitive));
-		assert(grandchild > 0 && !grandchildStopped(grandchild));
+		return true;
+	}
+
+	scope (failure)
+	{
+		terminal.forceKill();
+		if (sensitive > 0 && !fixtureProcessStopped(sensitive))
+			signalProcess(sensitive, SIGKILL);
+		if (grandchild > 0 && !fixtureProcessStopped(grandchild))
+			signalProcess(grandchild, SIGKILL);
+		if (sensitive > 0)
+			waitForGrandchildToStop(sensitive);
+		if (grandchild > 0)
+			waitForGrandchildToStop(grandchild);
+	}
+
+	TimerTask readiness;
+	readiness = setInterval({
+		if (!readPids())
+			return;
+		readiness.cancel();
+		assert(sensitive > 0 && !fixtureProcessStopped(sensitive));
+		assert(grandchild > 0 && !fixtureProcessStopped(grandchild));
 		assert(openPidfds() == baseline + 1);
 		terminal.kill();
+		killIssued = true;
 	}, 10.msecs);
 	scope (exit) if (readiness.isWaiting()) readiness.cancel();
 
-	bool exited;
-	auto watchdog = setTimeout({
-		assert(false, "timed out waiting for onExit after kill");
-	}, 5.seconds);
-	scope (exit) if (watchdog.isWaiting()) watchdog.cancel();
+	bool exitedAfterKill;
+	auto guard = HangGuard("onExit after kill", {
+		if (readiness.isWaiting()) readiness.cancel();
+		terminal.forceKill();
+	});
+	scope (exit) guard.cancel();
 	terminal.onExit = {
-		assert(terminal.done && terminal.exitSignal() == "SIGTERM");
-		assert(openPidfds() == baseline);
-		exited = true;
-		watchdog.cancel();
+		if (readiness.isWaiting())
+		{
+			readiness.cancel();
+			readPids();
+		}
+		exitedAfterKill = killIssued;
+		guard.cancel();
 	};
 	scope (exit) terminal.onExit = null;
 	socketManager.loop();
 
-	assert(exited, "kill did not complete the terminal");
+	guard.assertNotFired();
+	assert(terminal.done && terminal.exitSignal() == "SIGTERM");
+	assert(openPidfds() == baseline);
+	assert(sensitive > 0 && grandchild > 0, "the terminal exited before reporting both PIDs");
+	assert(exitedAfterKill, "onExit must follow the fixture kill");
 	waitForGrandchildToStop(sensitive);
 	waitForGrandchildToStop(grandchild);
 	terminal.forceKill();
@@ -515,7 +518,7 @@ unittest
 	assert(openPidfds() == baseline + 1);
 
 	int grandchild;
-	scope (exit) if (grandchild > 0 && !grandchildStopped(grandchild))
+	scope (exit) if (grandchild > 0 && !fixtureProcessStopped(grandchild))
 		signalProcess(grandchild, SIGKILL);
 	auto watchdog = setTimeout({
 		assert(false, "timed out waiting for natural terminal completion");
@@ -530,13 +533,13 @@ unittest
 	scope (exit) terminal.onExit = null;
 	socketManager.loop();
 
-	assert(grandchild > 0 && !grandchildStopped(grandchild));
+	assert(grandchild > 0 && !fixtureProcessStopped(grandchild));
 	terminal.forceKill();
 	auto deadline = MonoTime.currTime + 200.msecs;
 	do
 	{
 		Thread.sleep(10.msecs);
-		assert(!grandchildStopped(grandchild), "forceKill stopped a released survivor");
+		assert(!fixtureProcessStopped(grandchild), "forceKill stopped a released survivor");
 	}
 	while (MonoTime.currTime < deadline);
 }
@@ -601,8 +604,8 @@ unittest
 	], File("/dev/null"), output.writeEnd, output.writeEnd, null);
 	output.writeEnd.close();
 	auto grandchild = output.readEnd.readln().strip().to!int;
-	assert(grandchild > 0 && !grandchildStopped(grandchild));
-	scope (failure) if (!grandchildStopped(grandchild))
+	assert(grandchild > 0 && !fixtureProcessStopped(grandchild));
+	scope (failure) if (!fixtureProcessStopped(grandchild))
 		signalProcess(grandchild, SIGKILL);
 
 	abortLaunch(pid, true);
