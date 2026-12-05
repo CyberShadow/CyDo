@@ -1,11 +1,16 @@
 import { vi } from "vitest";
 
-export function stubIntersectionObserver() {
+export function stubIntersectionObserver(
+  install: (
+    key: "IntersectionObserver",
+    value: unknown,
+  ) => void = vi.stubGlobal,
+) {
   const observed = new Map<
     Element,
     (isIntersecting: boolean, time?: number) => void
   >();
-  vi.stubGlobal(
+  install(
     "IntersectionObserver",
     class {
       private targets = new Set<Element>();

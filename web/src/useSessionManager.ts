@@ -1,5 +1,7 @@
 import type { TaskTypeChangeChoice } from "./protocol";
 import type { WorkspaceInfo } from "./generated/protocol";
+import { useLayoutExternalStore } from "./useLayoutExternalStore";
+import { TaskStore, type TaskReader } from "./taskStore";
 import { taskInProject } from "./taskScope";
 import type { DraftImageUploads } from "./draftImageUploads";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
@@ -280,6 +282,7 @@ export interface TaskManager {
   onExistingAgentChange: (tid: number, agentName: string) => void;
   onExistingOverridesChange: (tid: number, overrides: TaskOverrides) => void;
   tasks: Map<string, TaskState>;
+  store: TaskReader;
   ordinaryDraftStore: OrdinaryDraftStore;
   inputDraftTids: ReadonlySet<number>;
   readInputDraft: (tid: number) => string;
@@ -643,26 +646,19 @@ function historyRequestBudget(task: TaskState): number | undefined {
 }
 
 function useTaskPublication() {
-  const [tasks, setTasks] = useState(new Map<string, TaskState>());
-  const publishedTasksRef = useRef(tasks);
+  const [store] = useState(() => new TaskStore());
+  const tasks = useLayoutExternalStore(
+    store.subscribeAll,
+    store.allTasksSnapshot,
+  );
   const operations = useMemo(() => {
-    const publish = (
-      update: (previous: Map<string, TaskState>) => Map<string, TaskState>,
-    ) => {
-      const previous = publishedTasksRef.current;
-      const next = update(previous);
-      if (next === previous) return;
-      publishedTasksRef.current = next;
-      setTasks(next);
-    };
-
     const publishState = (state: TaskState) =>
       import.meta.env.DEV || import.meta.env.MODE === "test"
         ? deepFreeze(state)
         : state;
 
     const stageReplay = (uuid: string, next: TaskState) => {
-      if (!isReplaying(next) || !publishedTasksRef.current.has(uuid))
+      if (!isReplaying(next) || !store.getTask(uuid))
         throw new Error(`Cannot stage replay for task ${uuid}`);
       liveStates.set(uuid, next);
       sealTask(uuid);
@@ -683,11 +679,8 @@ function useTaskPublication() {
       }
       liveStates.set(uuid, next);
       sealTask(uuid);
-      publish((previous) => {
-        if (publication === "if-present" && !previous.has(uuid))
-          return previous;
-        return new Map(previous).set(uuid, publishState(next));
-      });
+      if (publication === "if-present" && !store.getTask(uuid)) return;
+      store.publish([[uuid, publishState(next)]], publication);
     };
 
     const commitTasks = (entries: Map<string, TaskState>) => {
@@ -695,70 +688,53 @@ function useTaskPublication() {
         liveStates.set(uuid, state);
         sealTask(uuid);
       }
-      publish((previous) => {
-        const next = new Map(previous);
-        for (const [uuid, state] of entries)
-          next.set(uuid, publishState(state));
-        return next;
-      });
+      store.publish(
+        Array.from(entries, ([uuid, state]) => [uuid, publishState(state)]),
+        "always",
+      );
     };
 
     const publishDirtyTasks = (dirty: Set<string>) => {
       if (dirty.size === 0) return;
-      publish((previous) => {
-        let next = previous;
-        for (const uuid of dirty) {
-          const live = liveStates.get(uuid);
-          if (!live || (!taskBatches.has(uuid) && !stagesHistoryReplay(live)))
-            continue;
+      const entries: [string, TaskState][] = [];
+      for (const uuid of dirty) {
+        const live = liveStates.get(uuid);
+        if (!live || (!taskBatches.has(uuid) && !stagesHistoryReplay(live)))
+          continue;
 
-          let state: TaskState;
-          if (isReplaying(live)) {
-            const published = previous.get(uuid);
-            if (!published)
-              throw new Error(`Missing published replay task ${uuid}`);
-            // Rule 4: the composer's permission handoff is derived from timeline and must be current while loading.
-            if (
-              permissionAwaitingAgent(live) ===
-              permissionAwaitingAgent(published)
-            ) {
-              state = {
-                ...published,
-                historyTotal: live.historyTotal,
-                historyReceived: live.historyReceived,
-              };
-            } else {
-              sealTask(uuid);
-              state = live;
-            }
+        let state: TaskState;
+        if (isReplaying(live)) {
+          const published = store.getTask(uuid);
+          if (!published)
+            throw new Error(`Missing published replay task ${uuid}`);
+          // Rule 4: the composer's permission handoff is derived from timeline and must be current while loading.
+          if (
+            permissionAwaitingAgent(live) === permissionAwaitingAgent(published)
+          ) {
+            state = {
+              ...published,
+              historyTotal: live.historyTotal,
+              historyReceived: live.historyReceived,
+            };
           } else {
             sealTask(uuid);
             state = live;
           }
-
-          if (next === previous) next = new Map(previous);
-          next.set(uuid, publishState(state));
+        } else {
+          sealTask(uuid);
+          state = live;
         }
-        return next;
-      });
+        entries.push([uuid, publishState(state)]);
+      }
+      store.publish(entries, "always");
     };
 
-    const getPublishedTask = (tid: number) => {
-      const uuid = tidToUuid.get(tid);
-      return uuid === undefined
-        ? undefined
-        : publishedTasksRef.current.get(uuid);
-    };
+    const getPublishedTask = (tid: number) => store.getByTid(tid);
 
     /** Hide a task pending deletion while retaining its live state. */
     const unpublishTask = (uuid: string) => {
       sealTask(uuid);
-      publish((previous) => {
-        if (!previous.has(uuid)) return previous;
-        const next = new Map(previous);
-        next.delete(uuid);
-        return next;
-      });
+      store.unpublish(uuid);
     };
 
     const removeTask = (uuid: string) => {
@@ -769,7 +745,7 @@ function useTaskPublication() {
     const clearTasks = () => {
       for (const uuid of taskBatches.keys()) sealTask(uuid);
       liveStates.clear();
-      publish(() => new Map());
+      store.clear();
     };
 
     return {
@@ -781,8 +757,8 @@ function useTaskPublication() {
       publishDirtyTasks,
       getPublishedTask,
     };
-  }, [setTasks]);
-  return { tasks, ...operations };
+  }, [store]);
+  return { tasks, store, ...operations };
 }
 
 /** Convert a string task id to a numeric tid; returns null for non-numeric strings. */
@@ -822,6 +798,7 @@ export function useTaskManager(
   const connected = connectionStatus === "connected" && workspacesReceived;
   const {
     tasks,
+    store,
     commitTask,
     commitTasks,
     unpublishTask,
@@ -4377,14 +4354,6 @@ export function useTaskManager(
     activitySort,
   ]);
 
-  const getProjectedByTid = useCallback(
-    (tid: number) => {
-      if (tombstoneTidToEditorRef.current.has(tid)) return undefined;
-      return getPublishedTask(tid);
-    },
-    [getPublishedTask],
-  );
-
   const tasksLoaded =
     tasksListEpoch !== null &&
     tasksListEpoch === renderedConnectionEpoch &&
@@ -4395,6 +4364,7 @@ export function useTaskManager(
     dispatchDraftIntentForTest:
       import.meta.env.MODE === "test" ? dispatchDraftIntent : undefined,
     tasks,
+    store,
     ordinaryDraftStore,
     activeTaskId,
     getActiveTaskId,
@@ -4472,7 +4442,7 @@ export function useTaskManager(
     navigateToProject,
     getProjectHref,
     getTaskHref,
-    getByTid: getProjectedByTid,
+    getByTid: getPublishedTask,
     refreshWorkspaces: () => {
       setScanState("requested");
       connRef.current?.refreshWorkspaces();

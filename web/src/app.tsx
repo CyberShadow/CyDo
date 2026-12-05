@@ -1,3 +1,4 @@
+import { TaskStoreContext } from "./useTaskStore";
 import { createDraftImageUploads } from "./draftImageUploads";
 import { uploadDraftImage } from "./draftImages";
 import { Modal, OverlayProvider } from "./overlay";
@@ -56,6 +57,7 @@ function AppContent() {
   const { toasts, addToast, dismissToast, clearToasts } = useToast();
   const {
     tasks,
+    store,
     activeTaskId,
     getActiveTaskId,
     setActiveTaskId,
@@ -360,49 +362,51 @@ function AppContent() {
   // Welcome page: no workspace selected (on /)
   if (activeWorkspace === null && activeTaskId === null) {
     return (
-      <TaskLinkContext.Provider value={taskLinks}>
-        <DevModeContext.Provider value={devMode}>
-          <ThemeContext.Provider value={theme}>
-            <div class="app welcome-page-container">
-              <div class="welcome-corner-controls">
-                {connected && authEnabled && <AccountMenu />}
-                <ThemeToggle theme={theme} onToggle={toggleTheme} />
+      <TaskStoreContext.Provider value={store}>
+        <TaskLinkContext.Provider value={taskLinks}>
+          <DevModeContext.Provider value={devMode}>
+            <ThemeContext.Provider value={theme}>
+              <div class="app welcome-page-container">
+                <div class="welcome-corner-controls">
+                  {connected && authEnabled && <AccountMenu />}
+                  <ThemeToggle theme={theme} onToggle={toggleTheme} />
+                </div>
+                {connected ? (
+                  <WelcomePage
+                    workspaces={workspaces}
+                    tasks={tasks}
+                    tasksLoaded={tasksLoaded}
+                    attention={attention}
+                    inputDraftTids={inputDraftTids}
+                    readInputDraft={readInputDraft}
+                    taskTypes={typeInfo}
+                    notices={mergedNotices}
+                    onNavigateToProject={navigateToProject}
+                    getProjectHref={getProjectHref}
+                    getTaskHref={getTaskHref}
+                    onRefreshWorkspaces={refreshWorkspaces}
+                    scanState={scanState}
+                  />
+                ) : (
+                  connectionOverlay
+                )}
+                {searchPopup}
+                {serverError && (
+                  <CommandErrorDialog
+                    message={serverError.message}
+                    onDismiss={dismissServerError}
+                  />
+                )}
+                <Toast
+                  toasts={toasts}
+                  onDismiss={dismissToast}
+                  onClearAll={clearToasts}
+                />
               </div>
-              {connected ? (
-                <WelcomePage
-                  workspaces={workspaces}
-                  tasks={tasks}
-                  tasksLoaded={tasksLoaded}
-                  attention={attention}
-                  inputDraftTids={inputDraftTids}
-                  readInputDraft={readInputDraft}
-                  taskTypes={typeInfo}
-                  notices={mergedNotices}
-                  onNavigateToProject={navigateToProject}
-                  getProjectHref={getProjectHref}
-                  getTaskHref={getTaskHref}
-                  onRefreshWorkspaces={refreshWorkspaces}
-                  scanState={scanState}
-                />
-              ) : (
-                connectionOverlay
-              )}
-              {searchPopup}
-              {serverError && (
-                <CommandErrorDialog
-                  message={serverError.message}
-                  onDismiss={dismissServerError}
-                />
-              )}
-              <Toast
-                toasts={toasts}
-                onDismiss={dismissToast}
-                onClearAll={clearToasts}
-              />
-            </div>
-          </ThemeContext.Provider>
-        </DevModeContext.Provider>
-      </TaskLinkContext.Provider>
+            </ThemeContext.Provider>
+          </DevModeContext.Provider>
+        </TaskLinkContext.Provider>
+      </TaskStoreContext.Provider>
     );
   }
 
@@ -594,244 +598,253 @@ function AppContent() {
   );
 
   return (
-    <TaskLinkContext.Provider value={taskLinks}>
-      <DevModeContext.Provider value={devMode}>
-        <ThemeContext.Provider value={theme}>
-          <div class={`app has-sidebar${sidebarOpen ? " sidebar-open" : ""}`}>
-            {sidebarOpen && (
-              <div class="sidebar-backdrop" onClick={handleCloseSidebar} />
-            )}
-            {!connected && (signedOut || connectionNotice) && connectionOverlay}
-            <Sidebar
-              tasks={sidebarTasks}
-              tasksLoading={tasksLoading}
-              activeTaskId={activeTaskId}
-              attention={attention}
-              inputDraftTids={inputDraftTids}
-              readInputDraft={readInputDraft}
-              onSelectTask={handleSidebarSelect}
-              onNewTask={handleSidebarNewTask}
-              newTaskHref={
-                activeWorkspace && activeProject
-                  ? getProjectHref(activeWorkspace, activeProject)
-                  : "/"
-              }
-              showBackButton={true}
-              onBack={navigateHome}
-              backHref="/"
-              projectName={activeProject || undefined}
-              projectHref={
-                activeWorkspace && activeProject
-                  ? getProjectHref(activeWorkspace, activeProject)
-                  : undefined
-              }
-              getTaskHref={getTaskHref}
-              taskTypes={typeInfo}
-              visible={sidebarOpen}
-              onOpenSearch={connected ? handleOpenSearch : undefined}
-              onArchive={handleSidebarArchive}
-              globalAttention={otherProjectAttention}
-              claudeUsage={
-                active?.usageProfile
-                  ? agentUsage[active.usageProfile]
-                  : undefined
-              }
-              ui={ui}
-            />
-            {connected ? (
-              <>
-                {draftView && (
-                  <div key={draftView.viewKey} style={{ display: "contents" }}>
-                    <DraftSessionView
-                      heicConversion={heicConversion}
-                      getHeicConversion={getHeicConversion}
-                      draftView={draftView}
-                      unresolvedProjectMessage={unresolvedProjectMessage}
-                      taskDriver={draftTask?.driver}
-                      savedTypeAllowedAgents={
-                        draftTask && taskAllowedAgents(draftTask)
-                      }
-                      createdByTid={draftTask?.creatorTid}
-                      archived={draftTask?.archived}
-                      archiving={draftTask?.archiving}
-                      onSetArchived={setDraftArchived}
-                      connectionStatus={connectionStatus}
-                      tasksLoading={tasksLoading}
-                      entryPoints={entryPoints}
-                      agents={agents}
-                      notices={mergedNotices}
-                      theme={theme}
-                      onToggleTheme={toggleTheme}
-                      onToggleSidebar={toggleSidebar}
-                      globalAttention={globalAttention}
-                      imageStore={controlledImageStore}
-                      draftImageUploads={draftImageUploads}
-                      serverDraftImages={
-                        draftView.remoteTid === null
-                          ? undefined
-                          : getByTid(draftView.remoteTid)?.serverDraftImages
-                      }
-                    />
-                  </div>
-                )}
-                {Array.from(tasks.values())
-                  .filter((t) => {
-                    if (
-                      draftView?.kind === "resolved" &&
-                      draftView.remoteTid === t.tid
-                    )
-                      return false;
-                    if (
-                      t.status === "pending" &&
-                      t.messages.length === 0 &&
-                      !t.isProcessing
-                    )
-                      return false;
-                    return (
-                      t.everLoaded ||
-                      t.historyLoaded ||
-                      String(t.tid) === activeTaskId ||
-                      String(t.tid) === browserTaskId
-                    );
-                  })
-                  .map((task) => {
-                    if (task.tid === null) {
-                      throw new Error("Task pane requires a numeric tid");
-                    }
-                    const isActive =
-                      String(task.tid) === activeTaskId ||
-                      String(task.tid) === browserTaskId;
-                    const resultParentTid = tasksLoaded
-                      ? subtaskResultParent(
-                          {
-                            tid: task.tid,
-                            status: task.status,
-                            parentTid: task.parentTid,
-                            relationType: task.relationType,
-                          },
-                          continuationPredecessors,
-                          getByTid,
-                        )
-                      : undefined;
-                    const agent = agents.find(
-                      ({ name }) =>
-                        name ===
-                        (task.agentName || task.sessionInfo?.agent_name),
-                    );
-                    return (
-                      <div
-                        key={task.uuid}
-                        data-tid={task.tid}
-                        style={{ display: isActive ? "contents" : "none" }}
-                      >
-                        <SessionView
-                          addToast={addToast}
-                          heicConversion={heicConversion}
-                          getHeicConversion={getHeicConversion}
-                          task={task}
-                          createdByTid={task.creatorTid}
-                          connectionStatus={connectionStatus}
-                          tasksLoading={tasksLoading}
-                          isActive={isActive}
-                          onSend={send}
-                          draftImageUploads={draftImageUploads}
-                          onInterrupt={interrupt}
-                          onKill={kill}
-                          onCloseStdin={closeStdin}
-                          onResume={resume}
-                          onPromote={promote}
-                          onFork={fork}
-                          onUndo={undoPreview}
-                          onLoadMoreHistory={loadMoreHistory}
-                          onLoadAllHistory={loadAllHistory}
-                          outlineOpen={outlineOpen}
-                          onToggleOutline={toggleOutline}
-                          onCloseOutline={closeOutline}
-                          onUnsend={unsendMessage}
-                          onBackgroundToolCall={backgroundToolCall}
-                          onApproveRetry={approveRetry}
-                          onUndoConfirm={undoConfirm}
-                          onUndoDismiss={undoDismiss}
-                          onAcknowledgeRecoveredDrafts={
-                            acknowledgeRecoveredDrafts
-                          }
-                          ordinaryDraftStore={ordinaryDraftStore}
-                          onSaveDraft={saveDraft}
-                          theme={theme}
-                          onToggleTheme={toggleTheme}
-                          onToggleSidebar={toggleSidebar}
-                          globalAttention={globalAttention}
-                          titleSavePending={pendingTitleSaves.has(task.tid)}
-                          onSetTaskTitle={setTaskTitle}
-                          settingsAgent={agent}
-                          settings={taskSettings.get(task.tid)}
-                          settingsPrompts={taskPrompts[task.tid]}
-                          requestTaskSettings={requestTaskSettings}
-                          onExistingOverridesChange={onExistingOverridesChange}
-                          onExistingAgentChange={onExistingAgentChange}
-                          onExistingTaskTypeChange={onExistingTaskTypeChange}
-                          settingsAgents={agents}
-                          settingsAllowedAgents={taskAllowedAgents(task)}
-                          onSetArchived={setArchived}
-                          onAskUserDraftEdit={editAskUserDraft}
-                          onAskUserDraftSave={saveAskUserDraft}
-                          onAskUserResponse={sendAskUserResponse}
-                          onPermissionDraftEdit={editPermissionDraft}
-                          onPermissionDraftSave={savePermissionDraft}
-                          onPermissionPromptResponse={
-                            sendPermissionPromptResponse
-                          }
-                          onPermissionPromptCancelTimeout={
-                            sendPermissionPromptCancelTimeout
-                          }
-                          onEditMessage={editMessage}
-                          onSuggestionFeedback={sendSuggestionFeedback}
-                          onEditRawEvent={editRawEvent}
-                          agentDisplayName={
-                            agent?.display_name ?? agent?.driver
-                          }
-                          subtaskEnd={
-                            resultParentTid === undefined
-                              ? undefined
-                              : {
-                                  parentTid: resultParentTid,
-                                  failed: task.status === "failed",
-                                }
-                          }
-                        />
-                      </div>
-                    );
-                  })}
-                {!draftView && !activeTaskPaneRenderable && (
-                  <>
-                    {placeholderBar}
-                    <div class="session-empty">
-                      <div class="session-empty-inner">
-                        {placeholderContent}
-                      </div>
+    <TaskStoreContext.Provider value={store}>
+      <TaskLinkContext.Provider value={taskLinks}>
+        <DevModeContext.Provider value={devMode}>
+          <ThemeContext.Provider value={theme}>
+            <div class={`app has-sidebar${sidebarOpen ? " sidebar-open" : ""}`}>
+              {sidebarOpen && (
+                <div class="sidebar-backdrop" onClick={handleCloseSidebar} />
+              )}
+              {!connected &&
+                (signedOut || connectionNotice) &&
+                connectionOverlay}
+              <Sidebar
+                tasks={sidebarTasks}
+                tasksLoading={tasksLoading}
+                activeTaskId={activeTaskId}
+                attention={attention}
+                inputDraftTids={inputDraftTids}
+                readInputDraft={readInputDraft}
+                onSelectTask={handleSidebarSelect}
+                onNewTask={handleSidebarNewTask}
+                newTaskHref={
+                  activeWorkspace && activeProject
+                    ? getProjectHref(activeWorkspace, activeProject)
+                    : "/"
+                }
+                showBackButton={true}
+                onBack={navigateHome}
+                backHref="/"
+                projectName={activeProject || undefined}
+                projectHref={
+                  activeWorkspace && activeProject
+                    ? getProjectHref(activeWorkspace, activeProject)
+                    : undefined
+                }
+                getTaskHref={getTaskHref}
+                taskTypes={typeInfo}
+                visible={sidebarOpen}
+                onOpenSearch={connected ? handleOpenSearch : undefined}
+                onArchive={handleSidebarArchive}
+                globalAttention={otherProjectAttention}
+                claudeUsage={
+                  active?.usageProfile
+                    ? agentUsage[active.usageProfile]
+                    : undefined
+                }
+                ui={ui}
+              />
+              {connected ? (
+                <>
+                  {draftView && (
+                    <div
+                      key={draftView.viewKey}
+                      style={{ display: "contents" }}
+                    >
+                      <DraftSessionView
+                        heicConversion={heicConversion}
+                        getHeicConversion={getHeicConversion}
+                        draftView={draftView}
+                        unresolvedProjectMessage={unresolvedProjectMessage}
+                        taskDriver={draftTask?.driver}
+                        savedTypeAllowedAgents={
+                          draftTask && taskAllowedAgents(draftTask)
+                        }
+                        createdByTid={draftTask?.creatorTid}
+                        archived={draftTask?.archived}
+                        archiving={draftTask?.archiving}
+                        onSetArchived={setDraftArchived}
+                        connectionStatus={connectionStatus}
+                        tasksLoading={tasksLoading}
+                        entryPoints={entryPoints}
+                        agents={agents}
+                        notices={mergedNotices}
+                        theme={theme}
+                        onToggleTheme={toggleTheme}
+                        onToggleSidebar={toggleSidebar}
+                        globalAttention={globalAttention}
+                        imageStore={controlledImageStore}
+                        draftImageUploads={draftImageUploads}
+                        serverDraftImages={
+                          draftView.remoteTid === null
+                            ? undefined
+                            : getByTid(draftView.remoteTid)?.serverDraftImages
+                        }
+                      />
                     </div>
-                  </>
-                )}
-                {searchPopup}
-                {serverError && (
-                  <CommandErrorDialog
-                    message={serverError.message}
-                    onDismiss={dismissServerError}
+                  )}
+                  {Array.from(tasks.values())
+                    .filter((t) => {
+                      if (
+                        draftView?.kind === "resolved" &&
+                        draftView.remoteTid === t.tid
+                      )
+                        return false;
+                      if (
+                        t.status === "pending" &&
+                        t.messages.length === 0 &&
+                        !t.isProcessing
+                      )
+                        return false;
+                      return (
+                        t.everLoaded ||
+                        t.historyLoaded ||
+                        String(t.tid) === activeTaskId ||
+                        String(t.tid) === browserTaskId
+                      );
+                    })
+                    .map((task) => {
+                      if (task.tid === null) {
+                        throw new Error("Task pane requires a numeric tid");
+                      }
+                      const isActive =
+                        String(task.tid) === activeTaskId ||
+                        String(task.tid) === browserTaskId;
+                      const resultParentTid = tasksLoaded
+                        ? subtaskResultParent(
+                            {
+                              tid: task.tid,
+                              status: task.status,
+                              parentTid: task.parentTid,
+                              relationType: task.relationType,
+                            },
+                            continuationPredecessors,
+                            getByTid,
+                          )
+                        : undefined;
+                      const agent = agents.find(
+                        ({ name }) =>
+                          name ===
+                          (task.agentName || task.sessionInfo?.agent_name),
+                      );
+                      return (
+                        <div
+                          key={task.uuid}
+                          data-tid={task.tid}
+                          style={{ display: isActive ? "contents" : "none" }}
+                        >
+                          <SessionView
+                            addToast={addToast}
+                            heicConversion={heicConversion}
+                            getHeicConversion={getHeicConversion}
+                            task={task}
+                            createdByTid={task.creatorTid}
+                            connectionStatus={connectionStatus}
+                            tasksLoading={tasksLoading}
+                            isActive={isActive}
+                            onSend={send}
+                            draftImageUploads={draftImageUploads}
+                            onInterrupt={interrupt}
+                            onKill={kill}
+                            onCloseStdin={closeStdin}
+                            onResume={resume}
+                            onPromote={promote}
+                            onFork={fork}
+                            onUndo={undoPreview}
+                            onLoadMoreHistory={loadMoreHistory}
+                            onLoadAllHistory={loadAllHistory}
+                            outlineOpen={outlineOpen}
+                            onToggleOutline={toggleOutline}
+                            onCloseOutline={closeOutline}
+                            onUnsend={unsendMessage}
+                            onBackgroundToolCall={backgroundToolCall}
+                            onApproveRetry={approveRetry}
+                            onUndoConfirm={undoConfirm}
+                            onUndoDismiss={undoDismiss}
+                            onAcknowledgeRecoveredDrafts={
+                              acknowledgeRecoveredDrafts
+                            }
+                            ordinaryDraftStore={ordinaryDraftStore}
+                            onSaveDraft={saveDraft}
+                            theme={theme}
+                            onToggleTheme={toggleTheme}
+                            onToggleSidebar={toggleSidebar}
+                            globalAttention={globalAttention}
+                            titleSavePending={pendingTitleSaves.has(task.tid)}
+                            onSetTaskTitle={setTaskTitle}
+                            settingsAgent={agent}
+                            settings={taskSettings.get(task.tid)}
+                            settingsPrompts={taskPrompts[task.tid]}
+                            requestTaskSettings={requestTaskSettings}
+                            onExistingOverridesChange={
+                              onExistingOverridesChange
+                            }
+                            onExistingAgentChange={onExistingAgentChange}
+                            onExistingTaskTypeChange={onExistingTaskTypeChange}
+                            settingsAgents={agents}
+                            settingsAllowedAgents={taskAllowedAgents(task)}
+                            onSetArchived={setArchived}
+                            onAskUserDraftEdit={editAskUserDraft}
+                            onAskUserDraftSave={saveAskUserDraft}
+                            onAskUserResponse={sendAskUserResponse}
+                            onPermissionDraftEdit={editPermissionDraft}
+                            onPermissionDraftSave={savePermissionDraft}
+                            onPermissionPromptResponse={
+                              sendPermissionPromptResponse
+                            }
+                            onPermissionPromptCancelTimeout={
+                              sendPermissionPromptCancelTimeout
+                            }
+                            onEditMessage={editMessage}
+                            onSuggestionFeedback={sendSuggestionFeedback}
+                            onEditRawEvent={editRawEvent}
+                            agentDisplayName={
+                              agent?.display_name ?? agent?.driver
+                            }
+                            subtaskEnd={
+                              resultParentTid === undefined
+                                ? undefined
+                                : {
+                                    parentTid: resultParentTid,
+                                    failed: task.status === "failed",
+                                  }
+                            }
+                          />
+                        </div>
+                      );
+                    })}
+                  {!draftView && !activeTaskPaneRenderable && (
+                    <>
+                      {placeholderBar}
+                      <div class="session-empty">
+                        <div class="session-empty-inner">
+                          {placeholderContent}
+                        </div>
+                      </div>
+                    </>
+                  )}
+                  {searchPopup}
+                  {serverError && (
+                    <CommandErrorDialog
+                      message={serverError.message}
+                      onDismiss={dismissServerError}
+                    />
+                  )}
+                  <Toast
+                    toasts={toasts}
+                    onDismiss={dismissToast}
+                    onClearAll={clearToasts}
                   />
-                )}
-                <Toast
-                  toasts={toasts}
-                  onDismiss={dismissToast}
-                  onClearAll={clearToasts}
-                />
-              </>
-            ) : (
-              placeholderBar
-            )}
-          </div>
-        </ThemeContext.Provider>
-      </DevModeContext.Provider>
-    </TaskLinkContext.Provider>
+                </>
+              ) : (
+                placeholderBar
+              )}
+            </div>
+          </ThemeContext.Provider>
+        </DevModeContext.Provider>
+      </TaskLinkContext.Provider>
+    </TaskStoreContext.Provider>
   );
 }
 

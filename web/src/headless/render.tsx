@@ -1,5 +1,7 @@
 import { collectInputDraftTids } from "../ordinaryDraftStore";
 import { createDraftImageUploads } from "../draftImageUploads";
+import { TaskStore } from "../taskStore";
+import { TaskStoreContext } from "../useTaskStore";
 import renderToString from "preact-render-to-string";
 import { OverlayProvider } from "../overlay";
 import { DevModeContext } from "../devMode";
@@ -184,26 +186,31 @@ function taskMarkup(client: RenderClient, tid: number) {
       getHeicConversion={() => heicConversion}
     />
   );
+  const tasksByUuid = new Map(
+    Array.from(tasks.values(), (task) => [task.uuid, task]),
+  );
+  const store = new TaskStore();
+  store.publish(tasksByUuid, "always");
   return renderToString(
     <OverlayProvider>
       <DevModeContext.Provider value={devMode}>
-        <TaskLinkContext.Provider
-          value={{
-            tasks: new Map(
-              [...tasks.values()].map((task) => [task.uuid, task]),
-            ),
-            getTask: (taskTid) => tasks.get(taskTid),
-            getTaskHref,
-            taskTypes: [],
-          }}
-        >
-          <div class="app has-sidebar">
-            {sidebarMarkup(client, String(tid))}
-            <div data-tid={tid} style={{ display: "contents" }}>
-              {sessionMarkup}
+        <TaskStoreContext.Provider value={store}>
+          <TaskLinkContext.Provider
+            value={{
+              tasks: tasksByUuid,
+              getTask: (taskTid) => tasks.get(taskTid),
+              getTaskHref,
+              taskTypes: [],
+            }}
+          >
+            <div class="app has-sidebar">
+              {sidebarMarkup(client, String(tid))}
+              <div data-tid={tid} style={{ display: "contents" }}>
+                {sessionMarkup}
+              </div>
             </div>
-          </div>
-        </TaskLinkContext.Provider>
+          </TaskLinkContext.Provider>
+        </TaskStoreContext.Provider>
       </DevModeContext.Provider>
     </OverlayProvider>,
   );
@@ -275,37 +282,44 @@ function welcomeMarkup(
   client: Pick<HarnessClient, "frames" | "tasks" | "draftStore">,
 ) {
   const workspaces = latestWorkspaces(client);
+  const tasksByUuid = new Map(
+    Array.from(client.tasks.values(), (task) => [task.uuid, task]),
+  );
+  const store = new TaskStore();
+  store.publish(tasksByUuid, "always");
   return renderToString(
-    <OverlayProvider>
-      <div class="app welcome-page-container">
-        <WelcomePage
-          workspaces={workspaces}
-          tasks={
-            new Map([...client.tasks.values()].map((task) => [task.uuid, task]))
-          }
-          tasksLoaded
-          attention={new Set()}
-          inputDraftTids={collectInputDraftTids(
-            client.tasks.values(),
-            client.draftStore,
-          )}
-          readInputDraft={(tid) => {
-            const task = client.tasks.get(tid)!;
-            return client.draftStore.read(task.uuid) ?? task.serverDraft ?? "";
-          }}
-          onNavigateToProject={unexpectedInteraction}
-          getProjectHref={buildProjectHref}
-          getTaskHref={(id) =>
-            projectTaskHref(workspaces, client.tasks.get(Number(id)), id) ??
-            getTaskHref(id)
-          }
-          taskTypes={[]}
-          notices={{}}
-          onRefreshWorkspaces={unexpectedInteraction}
-          scanState="idle"
-        />
-      </div>
-    </OverlayProvider>,
+    <TaskStoreContext.Provider value={store}>
+      <OverlayProvider>
+        <div class="app welcome-page-container">
+          <WelcomePage
+            workspaces={workspaces}
+            tasks={tasksByUuid}
+            tasksLoaded
+            attention={new Set()}
+            inputDraftTids={collectInputDraftTids(
+              client.tasks.values(),
+              client.draftStore,
+            )}
+            readInputDraft={(tid) => {
+              const task = client.tasks.get(tid)!;
+              return (
+                client.draftStore.read(task.uuid) ?? task.serverDraft ?? ""
+              );
+            }}
+            onNavigateToProject={unexpectedInteraction}
+            getProjectHref={buildProjectHref}
+            getTaskHref={(id) =>
+              projectTaskHref(workspaces, client.tasks.get(Number(id)), id) ??
+              getTaskHref(id)
+            }
+            taskTypes={[]}
+            notices={{}}
+            onRefreshWorkspaces={unexpectedInteraction}
+            scanState="idle"
+          />
+        </div>
+      </OverlayProvider>
+    </TaskStoreContext.Provider>,
   );
 }
 

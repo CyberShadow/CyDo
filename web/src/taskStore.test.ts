@@ -1,0 +1,280 @@
+import { expect, it, vi } from "vitest";
+import { TaskStore } from "./taskStore";
+import { makeTaskState, type TaskState } from "./types";
+
+function entry(task: TaskState): [string, TaskState] {
+  return [task.uuid, task];
+}
+
+it("publishes all three snapshots before notifying each affected listener once", () => {
+  const store = new TaskStore();
+  const previous = [1, 2, 3].map((tid) => makeTaskState(tid));
+  store.publish(previous.map(entry), "always");
+  const next = previous.map((task) => ({ ...task, historyLoaded: true }));
+  const shared = vi.fn(() => {
+    for (const task of next) expect(store.getTask(task.uuid)).toBe(task);
+  });
+  const listeners = next.map((task) => {
+    const listener = vi.fn(() => {
+      for (const snapshot of next)
+        expect(store.getByTid(snapshot.tid!)).toBe(snapshot);
+    });
+    store.subscribeTask(task.uuid)(listener);
+    store.subscribeTask(task.uuid)(shared);
+    store.subscribeTid(task.tid!)(shared);
+    return listener;
+  });
+  store.subscribeIndex("panes")(shared);
+  const version = store.version;
+
+  store.publish(next.map(entry), "always");
+
+  for (const listener of [...listeners, shared])
+    expect(listener).toHaveBeenCalledTimes(1);
+  expect(store.version).toBe(version + 1);
+});
+
+it("ignores an if-present publication for an absent uuid", () => {
+  const store = new TaskStore();
+  const task = makeTaskState(1);
+  const listener = vi.fn();
+  store.subscribeTask(task.uuid)(listener);
+  store.subscribeTid(1)(listener);
+  store.subscribeIndex("panes")(listener);
+  store.subscribeAll(listener);
+  const version = store.version;
+
+  store.publish([entry(task)], "if-present");
+
+  expect(store.getTask(task.uuid)).toBeUndefined();
+  expect(store.getByTid(1)).toBeUndefined();
+  expect(listener).not.toHaveBeenCalled();
+  expect(store.version).toBe(version);
+});
+
+it("notifies uuid, tid and index subscribers when a task is unpublished", () => {
+  const store = new TaskStore();
+  const task = makeTaskState(1);
+  store.publish([entry(task)], "always");
+  const byUuid = vi.fn(() => store.getTask(task.uuid));
+  const byTid = vi.fn(() => store.getByTid(1));
+  const panes = vi.fn(() => store.index("panes").has(task.uuid));
+  const attention = vi.fn(() => store.index("attention").has(task.uuid));
+  expect(store.index("panes").has(task.uuid)).toBe(true);
+  expect(store.index("attention").has(task.uuid)).toBe(true);
+  store.subscribeTask(task.uuid)(byUuid);
+  store.subscribeTid(1)(byTid);
+  store.subscribeIndex("panes")(panes);
+  store.subscribeIndex("attention")(attention);
+
+  store.unpublish(task.uuid);
+
+  for (const listener of [byUuid, byTid]) {
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveReturnedWith(undefined);
+  }
+  for (const listener of [panes, attention]) {
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener).toHaveReturnedWith(false);
+  }
+});
+
+it("notifies a tid subscriber when clear removes its task and publish restores it", () => {
+  const store = new TaskStore();
+  const task = makeTaskState(1);
+  store.publish([entry(task)], "always");
+  const observed: (TaskState | undefined)[] = [];
+  store.subscribeTid(1)(() => observed.push(store.getByTid(1)));
+
+  store.clear();
+  store.publish([entry(task)], "always");
+
+  expect(observed).toHaveLength(2);
+  expect(observed[0]).toBeUndefined();
+  expect(observed[1]).toBe(task);
+});
+
+it("keeps updated keys in place and appends reinserted keys", () => {
+  const store = new TaskStore();
+  const first = makeTaskState(1);
+  const second = makeTaskState(2);
+  const third = makeTaskState(3);
+  const order = () => {
+    const uuids: string[] = [];
+    store.forEachTask((_task, uuid) => uuids.push(uuid));
+    return uuids;
+  };
+  store.publish([entry(first), entry(second)], "always");
+
+  store.publish(
+    [entry(third), entry({ ...first, historyLoaded: true })],
+    "always",
+  );
+  expect(order()).toEqual([first.uuid, second.uuid, third.uuid]);
+  expect([...store.index("panes").keys()]).toEqual(order());
+
+  store.unpublish(first.uuid);
+  store.publish([entry(first)], "always");
+  expect(order()).toEqual([second.uuid, third.uuid, first.uuid]);
+  expect([...store.index("panes").keys()]).toEqual(order());
+});
+
+it("rejects publishing a second uuid for an already published tid", () => {
+  const store = new TaskStore();
+  const first = makeTaskState(1);
+  const second = makeTaskState(1);
+  store.publish([entry(first)], "always");
+
+  expect(() => {
+    store.publish([entry(second)], "always");
+  }).toThrow(/tid 1/);
+  expect(store.getByTid(1)).toBe(first);
+  expect(store.getTask(second.uuid)).toBeUndefined();
+});
+
+it("delivers a publication made inside a listener after that listener returns", () => {
+  const store = new TaskStore();
+  const first = makeTaskState(1);
+  const second = makeTaskState(2);
+  const observed: string[] = [];
+  store.subscribeTask(first.uuid)(() => {
+    observed.push("first start");
+    store.publish([entry(second)], "always");
+    observed.push("first end");
+  });
+  store.subscribeTask(second.uuid)(() => {
+    expect(store.getTask(second.uuid)).toBe(second);
+    observed.push("second");
+  });
+
+  store.publish([entry(first)], "always");
+
+  expect(observed).toEqual(["first start", "first end", "second"]);
+});
+
+it("passes the cached projection until the task is unpublished or cleared", () => {
+  const store = new TaskStore();
+  const task = makeTaskState(1);
+  const project = vi.fn<(task: TaskState, previous?: string) => string>(
+    (task) => task.uuid,
+  );
+  store.publish([entry(task)], "always");
+  const first = store.project(task.uuid, project);
+  expect(project).toHaveBeenLastCalledWith(task, undefined);
+
+  const next = { ...task, historyLoaded: true };
+  store.publish([entry(next)], "always");
+  store.project(task.uuid, project);
+  expect(project).toHaveBeenLastCalledWith(next, first);
+
+  store.unpublish(task.uuid);
+  store.publish([entry(task)], "always");
+  store.project(task.uuid, project);
+  expect(project).toHaveBeenLastCalledWith(task, undefined);
+
+  store.clear();
+  store.publish([entry(next)], "always");
+  store.project(task.uuid, project);
+  expect(project).toHaveBeenLastCalledWith(next, undefined);
+});
+
+it("keeps new Map projections distinct", () => {
+  const store = new TaskStore();
+  const task = makeTaskState(1);
+  const project = (task: TaskState) =>
+    new Map([["historyLoaded", task.historyLoaded]]);
+  store.publish([entry(task)], "always");
+  const first = store.project(task.uuid, project);
+
+  store.publish([entry({ ...task, historyLoaded: true })], "always");
+  const next = store.project(task.uuid, project);
+  expect(next).not.toBe(first);
+  expect(next?.get("historyLoaded")).toBe(true);
+});
+
+it("shares one projection evaluation per snapshot and reuses shallow-equal results", () => {
+  const store = new TaskStore();
+  const task = { ...makeTaskState(1), title: "Original" };
+  const titleView = ({ title }: TaskState) => ({ title });
+  const byUuid = () => store.project(task.uuid, titleView);
+  const byTid = () => store.projectTid(1, titleView);
+  const first = vi.fn(byUuid);
+  const second = vi.fn(byUuid);
+  const third = vi.fn(byTid);
+  store.subscribeTask(task.uuid)(first);
+  store.subscribeTask(task.uuid)(second);
+  store.subscribeTid(1)(third);
+
+  store.publish([entry(task)], "always");
+  const original = byUuid();
+  expect(original).toEqual({ title: "Original" });
+  expect(store.projectionEvaluations?.get(titleView.name)).toBe(1);
+
+  store.publish([entry({ ...task, historyLoaded: true })], "always");
+  expect(store.projectionEvaluations?.get(titleView.name)).toBe(2);
+
+  store.publish([entry({ ...task, title: "Renamed" })], "always");
+  const renamed = byTid();
+  expect(renamed).toEqual({ title: "Renamed" });
+  expect(store.projectionEvaluations?.get(titleView.name)).toBe(3);
+  for (const subscriber of [first, second, third]) {
+    expect(subscriber).toHaveBeenCalledTimes(3);
+    expect(subscriber.mock.results[0]?.value).toBe(original);
+    expect(subscriber.mock.results[1]?.value).toBe(original);
+    expect(subscriber.mock.results[2]?.value).toBe(renamed);
+  }
+});
+
+it("keeps an index snapshot stable when its keys are unchanged", () => {
+  const store = new TaskStore();
+  const task = makeTaskState(1);
+  store.publish([entry(task)], "always");
+  const attention = store.index("attention");
+  const attentionListener = vi.fn();
+  store.subscribeIndex("attention")(attentionListener);
+  const next = { ...task, historyLoaded: true };
+
+  store.publish([entry(next)], "always");
+
+  expect(store.getTask(task.uuid)).toBe(next);
+  expect(store.index("panes").get(task.uuid)?.historyLoaded).toBe(true);
+  expect(store.index("attention")).toBe(attention);
+  expect(attentionListener).not.toHaveBeenCalled();
+});
+
+it("releases channels for retired task keys after the last consumer unsubscribes", () => {
+  const store = new TaskStore();
+  for (let tid = 1; tid <= 1000; tid++) {
+    const task = makeTaskState(tid);
+    const stopTask = store.subscribeTask(task.uuid)(() => {});
+    const stopTid = store.subscribeTid(tid)(() => {});
+    store.publish([entry(task)], "always");
+    store.unpublish(task.uuid);
+    stopTask();
+    stopTid();
+  }
+  expect(store["taskChannels"].size).toBe(0);
+  expect(store["tidChannels"].size).toBe(0);
+});
+
+it("reuses a TID subscription across removal and channel recreation", () => {
+  const store = new TaskStore();
+  const task = makeTaskState(1);
+  const subscribe = store.subscribeTid(1);
+  const listener = vi.fn();
+  const stop = subscribe(listener);
+  expect(store.subscribeTid(1)).toBe(subscribe);
+  store.publish([entry(task)], "always");
+  store.clear();
+  expect(listener).toHaveBeenCalledTimes(2);
+  stop();
+
+  const later = vi.fn();
+  const stopLater = store.subscribeTid(1)(later);
+  const stopAgain = subscribe(listener);
+  store.publish([entry(task)], "always");
+  expect(listener).toHaveBeenCalledTimes(3);
+  expect(later).toHaveBeenCalledTimes(1);
+  stopAgain();
+  stopLater();
+});

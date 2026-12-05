@@ -372,45 +372,20 @@ describe("task event batches", () => {
     );
   });
 
-  it("publishes one tasks map for 200 events and matches sequential reduction", async () => {
+  it("publishes once for 200 events and matches sequential reduction", async () => {
     const events: ReplayEvent[] = [];
     for (const operation of replayStream("claude", 42)) {
       if (operation.kind === "event") events.push(operation);
       if (events.length === 200) break;
     }
     const expected = events.reduce(reduceEvent, currentTask());
-    const before = manager.tasks;
-    const copies = new Set<unknown>([before]);
-
-    // Preact can coalesce renders even if the updater copies the map for
-    // every event. Follow copies of the publication map during the flush.
-    const NativeMap = Map;
-    vi.stubGlobal(
-      "Map",
-      new Proxy(NativeMap, {
-        construct(target, args: unknown[], newTarget) {
-          const map = Reflect.construct(target, args, newTarget) as Map<
-            string,
-            TaskState
-          >;
-          const source = args[0];
-          if (copies.has(source)) copies.add(map);
-          return map;
-        },
-      }),
-    );
-    try {
-      await flush(() => {
-        events.forEach(deliver);
-      });
-    } finally {
-      globalThis.Map = NativeMap;
-    }
+    const before = manager.store.version;
+    await flush(() => {
+      events.forEach(deliver);
+    });
 
     expect(currentTask()).toEqual(expected);
-    expect(manager.tasks).not.toBe(before);
-    expect(copies.has(manager.tasks)).toBe(true);
-    expect(copies.size - 1).toBe(1);
+    expect(manager.store.version - before).toBe(1);
   });
 
   it("applies later events, boundary replacements and acks after freezing each publication", async () => {

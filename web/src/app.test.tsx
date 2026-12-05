@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 
+import { TaskStore } from "./taskStore";
 import type { Connection, ConnectionStatus } from "./connection";
 import {
   h,
@@ -148,8 +149,11 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         return liveManager.manager;
       }
       const { path, route } = useLocation();
+      const store = new TaskStore();
+      store.publish(state.tasks, "always");
       return {
         tasks: state.tasks,
+        store,
         agentUsage: state.agentUsage,
         inputDraftTids: state.inputDraftTids,
         readInputDraft: state.readInputDraft,

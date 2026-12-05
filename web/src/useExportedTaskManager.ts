@@ -1,5 +1,7 @@
 // Static task manager for exported HTML files — no WebSocket, no live updates.
 
+import { useLayoutExternalStore } from "./useLayoutExternalStore";
+import { TaskStore } from "./taskStore";
 import {
   useState,
   useEffect,
@@ -121,7 +123,11 @@ const noop = () => {
 };
 
 export function useExportedTaskManager(): TaskManager {
-  const [tasks, setTasks] = useState<Map<string, TaskState>>(new Map());
+  const [store] = useState(() => new TaskStore());
+  const tasks = useLayoutExternalStore(
+    store.subscribeAll,
+    store.allTasksSnapshot,
+  );
   const [ordinaryDraftStore] = useState(createOrdinaryDraftStore);
   const [activeTaskId, setActiveTaskIdState] = useState<string | null>(null);
   const activeTaskIdRef = useRef<string | null>(null);
@@ -138,7 +144,7 @@ export function useExportedTaskManager(): TaskManager {
     const data = parsed.data;
     try {
       const taskMap = buildTasksFromExportData(data);
-      setTasks(taskMap);
+      store.publish(taskMap, "always");
       setExportLoadError(null);
       if (data.typeInfo) setTypeInfo(data.typeInfo);
 
@@ -160,9 +166,9 @@ export function useExportedTaskManager(): TaskManager {
       }
     } catch {
       setExportLoadError("Failed to load embedded export data.");
-      setTasks(new Map());
+      store.clear();
     }
-  }, []);
+  }, [store]);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -224,6 +230,7 @@ export function useExportedTaskManager(): TaskManager {
 
   return {
     tasks,
+    store,
     ordinaryDraftStore,
     inputDraftTids: new Set(),
     readInputDraft: () => "",
