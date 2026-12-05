@@ -5,11 +5,12 @@ version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 import std.algorithm : canFind, sort, startsWith;
 import std.array : join;
 import std.exception : enforce;
-import std.file : exists, isSymlink, readLink;
+import std.file : isSymlink, readLink;
 import std.format : format;
 import std.logger : warningf;
 import std.path : buildNormalizedPath, dirName, expandTilde, isAbsolute, pathSplitter, relativePath;
 import std.process : environment;
+import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.foundation.process : executeDetached;
 import std.string : lastIndexOf, strip;
 
@@ -207,7 +208,7 @@ public SandboxMountPlan planMounts(
 	size_t[string] destinationIndexes;
 	foreach (view; paths.snapshot)
 	{
-		if (!exists(view.path))
+		if (existingPathAttributes(view.path) == 0)
 		{
 			warningf("sandbox: skipping non-existent path: %s", view.path);
 			continue;
@@ -376,8 +377,6 @@ const(PlannedSandboxMount)* deepestCoveringMount(const PlannedSandboxMount[] mou
 string resolvePhysicalPath(string logical,
 	scope void delegate(PlannedSandboxSymlink) onSymlink)
 {
-	// Terminates: mirrors the host resolution of `logical`, whose full
-	// resolvability the caller proved with exists().
 	string current; // physical path so far; "" is the root
 	auto remaining = pathComponents(logical);
 	while (remaining.length)
@@ -1510,6 +1509,43 @@ unittest
 	assert(warningLogger.messages[0].canFind("sandbox: skipping non-existent path"));
 	assert(warningLogger.messages[0].canFind(missing));
 	assertPlanViewsEqual(snapshotBeforePlanning, paths.snapshot);
+}
+
+unittest // Dangling configured aliases are skipped for both host bind modes.
+{
+	import std.file : symlink;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("sv");
+	auto root = realPath(scratch.path);
+	auto missing = buildPath(root, "missing");
+	auto oneHop = buildPath(root, "one-hop");
+	auto twoHops = buildPath(root, "two-hops");
+	symlink(missing, oneHop);
+	symlink(oneHop, twoHops);
+
+	auto previousLogger = stdThreadLocalLog;
+	scope(exit) stdThreadLocalLog = previousLogger;
+	auto warningLogger = new PlanWarningLogger;
+	stdThreadLocalLog = warningLogger;
+
+	foreach (mode; [PathMode.ro, PathMode.rw])
+		foreach (aliasPath; [oneHop, twoHops])
+		{
+			auto context = format("%s alias %s", mode, aliasPath);
+			SandboxPaths paths;
+			paths.set(aliasPath, mode, planTestOrigin(
+				SandboxPathOriginKind.workspaceConfig, "workspace", aliasPath));
+			warningLogger.messages = null;
+
+			auto plan = planMounts(paths, null, null);
+			assert(plan.mounts.length == 0, context);
+			assert(plan.symlinks.length == 0, context);
+			assert(warningLogger.messages.length == 1, context);
+			assert(warningLogger.messages[0].canFind("sandbox: skipping non-existent path"),
+				context);
+			assert(warningLogger.messages[0].canFind(aliasPath), context);
+		}
 }
 
 unittest
