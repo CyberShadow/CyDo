@@ -413,7 +413,7 @@ test("MCP tools work after backend restart", async ({ page, backend }) => {
   // Scope to the tool result section to avoid matching duplicates elsewhere.
   await expect(
     page
-      .locator(".tool-result-section")
+      .locator("[data-testid='tool-result']")
       .getByText("sub-task-done", { exact: true }),
   ).toBeVisible();
 });

@@ -20,6 +20,7 @@ import type {
   TaskOverrides,
   UndoCountUnit,
 } from "./protocol";
+import type { CarrierWait } from "./generated/protocol";
 import type { PatchHunk } from "./lib/patches";
 
 export type { HistoryBoundary } from "./protocol";
@@ -348,6 +349,7 @@ export function itemBlockKey(messageId: string, itemId: string): string {
 }
 
 export interface ItemEnrichment {
+  waiting?: CarrierWait;
   targetTid?: number;
   spawnedTids?: ReadonlyMap<number, number>;
 }

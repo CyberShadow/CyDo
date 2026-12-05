@@ -335,7 +335,7 @@ describe("ToolCall context footer", () => {
     );
     const tool = root.querySelector(".tool-call")!;
     const footer = tool.querySelector("details.context-disclosure-footer")!;
-    const result = tool.querySelector(".tool-result-section")!;
+    const result = tool.querySelector("[data-testid='tool-result']")!;
     const header = result.querySelector<HTMLElement>(".tool-result-header")!;
     const stdout = () => result.querySelector(".tool-result-container");
     expect(footer.querySelector("summary")?.textContent).toBe(

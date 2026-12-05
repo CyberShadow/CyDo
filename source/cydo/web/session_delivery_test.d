@@ -243,7 +243,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			backend.rebuildWaits();
 		}
 		else
-			backend.registerBatchAndAwait("1", [LaunchedTask(2)], new ToolCallCancellation)
+			backend.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(2)], new ToolCallCancellation)
 				.then((McpResult result) { delivered ~= result; }).ignoreResult();
 
 		void queueNestedResult()
@@ -509,7 +509,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		else if (probe.deferredFirstFailure)
 		{
 			McpResult answer;
-			backend.handleAsk("3", null, "question for child", 2, new ToolCallCancellation)
+			backend.handleAsk("3", new RecordingEnricher, "question for child", 2, new ToolCallCancellation)
 				.then((McpResult result) { answer = result; }).ignoreResult();
 			drainNextTicks();
 			assert(backend.hasPendingChildQuestion(2));
@@ -670,7 +670,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			{
 				if (probe.queuedAsk)
 					child.turns.observeTurn();
-				backend.handleAsk("3", null, "question for child", 2, new ToolCallCancellation)
+				backend.handleAsk("3", new RecordingEnricher, "question for child", 2, new ToolCallCancellation)
 					.then((McpResult answer) { answers ~= answer; }).ignoreResult();
 				drainNextTicks();
 				qid = persistence.loadQuestions()[0].qid;
@@ -886,7 +886,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			enum reply = "follow-up answer";
 			auto failedSession = agent.session;
 			McpResult[] answers;
-			backend.handleAsk("3", null, question, 2, new ToolCallCancellation)
+			backend.handleAsk("3", new RecordingEnricher, question, 2, new ToolCallCancellation)
 				.then((McpResult answer) { answers ~= answer; }).ignoreResult();
 			drainNextTicks();
 			assert(child.status == TaskStatus.active && agent.session !is failedSession);

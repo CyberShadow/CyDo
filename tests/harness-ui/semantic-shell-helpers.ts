@@ -14,7 +14,7 @@ export function toolCallForCommand(
 export async function expandResultIfHidden(resultHeader: Locator) {
   await resultHeader.evaluate((header) => {
     const container = header
-      .closest(".tool-result-section")
+      .closest("[data-testid='tool-result']")
       ?.querySelector(".tool-result-container");
     if (container instanceof HTMLElement) return;
     (header as HTMLElement).click();

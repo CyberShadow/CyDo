@@ -155,7 +155,7 @@ test(
       has: page.locator(".tool-name", { hasText: "Task" }),
     });
     await expect(
-      taskTool.locator('.tool-result-section a[data-testid="cydo-task-spec-open"]').first(),
+      taskTool.locator('[data-testid="tool-result"] a[data-testid="cydo-task-spec-open"]').first(),
     ).toBeVisible();
     await expect(taskTool).toContainText(markdownItem);
     await expect(
@@ -174,7 +174,7 @@ test(
       has: page.locator(".tool-name", { hasText: "Task" }),
     });
     await expect(
-      replayedTaskTool.locator('.tool-result-section a[data-testid="cydo-task-spec-open"]').first(),
+      replayedTaskTool.locator('[data-testid="tool-result"] a[data-testid="cydo-task-spec-open"]').first(),
     ).toBeVisible();
     await expect(replayedTaskTool).toContainText(markdownItem);
     await expect(

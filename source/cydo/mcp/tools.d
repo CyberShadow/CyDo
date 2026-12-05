@@ -301,8 +301,8 @@ interface ToolsBackend
 	Promise!void acquireTreeTurn(string callerTid);
 	void releaseTreeTurn(string callerTid);
 	string worktreeCallerArchiveError(string callerTid);
-	Promise!McpResult registerBatchAndAwait(string callerTid, LaunchedTask[] launchedTasks,
-		ToolCallCancellation cancellation);
+	Promise!McpResult registerBatchAndAwait(string callerTid, ToolCallEnricher call,
+		LaunchedTask[] launchedTasks, ToolCallCancellation cancellation);
 	Promise!McpResult handleAsk(string callerTid, ToolCallEnricher call, string message, int targetTid,
 		ToolCallCancellation cancellation);
 	Promise!McpResult handleAnswer(string callerTid, ToolCallEnricher call, int qid, string message);
@@ -428,7 +428,7 @@ class CydoToolsImpl : CydoTools
 			auto launched = new LaunchedTask[tasks.length];
 			foreach (i, launch; launches)
 				launched[i] = launch();
-			batch = app.registerBatchAndAwait(callerTid, launched, cancellation);
+			batch = app.registerBatchAndAwait(callerTid, call, launched, cancellation);
 		}
 		return batch.await();
 	}
@@ -540,8 +540,8 @@ unittest
 		void releaseTreeTurn(string callerTid) { assert(0, "unexpected call"); }
 		string worktreeCallerArchiveError(string callerTid) { assert(0, "unexpected call"); }
 
-		Promise!McpResult registerBatchAndAwait(string callerTid, LaunchedTask[] launchedTasks,
-			ToolCallCancellation cancellation)
+		Promise!McpResult registerBatchAndAwait(string callerTid, ToolCallEnricher call,
+			LaunchedTask[] launchedTasks, ToolCallCancellation cancellation)
 		{
 			assert(0, "unexpected call");
 		}

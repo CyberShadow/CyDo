@@ -417,7 +417,7 @@ harnessTest(
     // master resume.spec.ts:388
     await expect(
       view
-        .locator(".tool-result-section")
+        .locator("[data-testid='tool-result']")
         .getByText("sub-task-done", { exact: true }),
     ).toBeVisible();
   },

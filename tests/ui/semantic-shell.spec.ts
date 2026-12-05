@@ -144,12 +144,12 @@ test(
   "semantic shell: result expansion checks presence atomically",
   async ({ page }) => {
     await page.setContent(`
-    <div class="tool-result-section">
+    <div class="tool-result-section" data-testid="tool-result">
       <button class="tool-result-header" type="button">result</button>
     </div>
   `);
     await page.evaluate(() => {
-      const section = document.querySelector(".tool-result-section");
+      const section = document.querySelector("[data-testid='tool-result']");
       const header = section?.querySelector(".tool-result-header");
       if (
         !(section instanceof HTMLElement) ||
@@ -173,7 +173,7 @@ test(
     await expect(page.locator(".tool-result-container")).toHaveCount(1);
     await expect
       .poll(() =>
-        page.locator(".tool-result-section").getAttribute("data-clicks"),
+        page.locator("[data-testid='tool-result']").getAttribute("data-clicks"),
       )
       .toBe("1");
 
@@ -182,7 +182,7 @@ test(
     await expect(page.locator(".tool-result-container")).toHaveCount(1);
     await expect
       .poll(() =>
-        page.locator(".tool-result-section").getAttribute("data-clicks"),
+        page.locator("[data-testid='tool-result']").getAttribute("data-clicks"),
       )
       .toBe("1");
   },

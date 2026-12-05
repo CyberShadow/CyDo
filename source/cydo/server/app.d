@@ -113,7 +113,7 @@ import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
 import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, resolveIsolationFlags;
-version (unittest) import cydo.workflow.tools.backend : awaitTestMailboxEvent, makeTestWorkflowToolsBackend;
+version (unittest) import cydo.workflow.tools.backend : RecordingEnricher, awaitTestMailboxEvent, makeTestWorkflowToolsBackend;
 
 version (unittest) import cydo.runtime.image.converter : UnavailableHeicConverter;
 import cydo.server.attachment_intake : AttachmentRejection, SubmissionIntake, needsNormalization;
@@ -8484,7 +8484,7 @@ unittest
 	));
 
 	McpResult[] results;
-	app.workflowTools.handleAsk(asker.to!string, null, "question for pending task", target, new ToolCallCancellation)
+	app.workflowTools.handleAsk(asker.to!string, new RecordingEnricher, "question for pending task", target, new ToolCallCancellation)
 		.then((McpResult result) { results ~= result; }).ignoreResult();
 	drainNextTicks();
 	auto questions = app.persistence.loadQuestions();
@@ -11919,7 +11919,6 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 {
 	import std.algorithm : canFind, endsWith, find, startsWith;
 	import cydo.protocol : AnswerResult;
-	import cydo.workflow.tools.backend : RecordingEnricher;
 	import cydo.domain.tasks.model : PendingContinuation;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 

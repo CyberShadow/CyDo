@@ -2185,6 +2185,20 @@ describe("cydo/item_enriched reducer", () => {
     );
   });
 
+  it("adds the target enrichment to the owning assistant's raw source", () => {
+    const before = startAnswer(makeState(), "answer");
+    const target = {
+      type: "cydo/item_enriched",
+      item_id: "answer",
+      target_tid: 7,
+    } as const;
+    const after = reduceMessage(before, target);
+    expect(after.messages.at(-1)?.rawSource).toEqual([
+      before.messages.at(-1)?.rawSource,
+      target,
+    ]);
+  });
+
   it("retains separate enrichments when two turns reuse an item id", () => {
     const itemId = "answer";
     const first = startAnswer(makeState(), itemId);
@@ -2283,6 +2297,46 @@ describe("spawned child enrichment", () => {
       spawned_child: { spec_index: specIndex, child_tid: childTid },
     });
   }
+
+  it("replaces a Task's waiting snapshot while preserving its spawned child links", () => {
+    const started = recordChild(startTask(makeState(), "task"), "task", 0, 3);
+    const first = {
+      type: "cydo/item_enriched" as const,
+      item_id: "task",
+      waiting: {
+        batches: [{ batch_id: 3, running: [3, 4], finished: 0 }],
+        questions: [],
+        queued_events: 0,
+      },
+    };
+    const update = {
+      ...first,
+      waiting: {
+        ...first.waiting,
+        batches: [{ batch_id: 3, running: [4], finished: 1 }],
+      },
+    };
+    const itemKey = started.itemIdMap.get("task")!;
+    const waiting = reduceMessage(started, first);
+    expect(waiting.itemEnrichments.get(itemKey)?.waiting).toEqual(
+      first.waiting,
+    );
+    const updated = reduceMessage(waiting, update);
+    expect(updated.itemEnrichments.get(itemKey)).toEqual({
+      spawnedTids: new Map([[0, 3]]),
+      waiting: update.waiting,
+    });
+    expect(updated.messages.at(-1)?.rawSource).toEqual([
+      expect.objectContaining({ type: "item/started", item_id: "task" }),
+      {
+        type: "cydo/item_enriched",
+        item_id: "task",
+        spawned_child: { spec_index: 0, child_tid: 3 },
+      },
+      first,
+      update,
+    ]);
+  });
 
   it("attributes interleaved children to parallel Task calls by item id", () => {
     const started = startTask(startTask(makeState(), "first"), "second");

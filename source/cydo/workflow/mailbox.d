@@ -20,7 +20,31 @@ struct Mailbox
 	@property ulong pushes() const { return pushes_; }
 	@property bool parked() const { return parkedAt_ == pushes_; }
 
-	MailboxEvent[] events;
+	private MailboxEvent[] events_;
+	private void delegate() onQueueChanged_;
+
+	this(void delegate() onQueueChanged)
+	{
+		onQueueChanged_ = onQueueChanged;
+	}
+
+	@property inout(MailboxEvent)[] events() inout { return events_; }
+
+	private void setEvents(MailboxEvent[] events)
+	{
+		auto changed = events_.length != events.length;
+		events_ = events;
+		if (changed && onQueueChanged_ !is null)
+			onQueueChanged_();
+	}
+
+	MailboxEvent[] drain()
+	{
+		auto drained = events_;
+		setEvents(null);
+		return drained;
+	}
+
 	private struct Waiter
 	{
 		Promise!MailboxEvent promise;
@@ -33,7 +57,7 @@ struct Mailbox
 	{
 		++pushes_;
 		if (!offer(event))
-			events ~= event;
+			setEvents(events_ ~ event);
 	}
 
 	// A refusal parks only until a genuine push after the attempted sequence.
@@ -67,16 +91,16 @@ struct Mailbox
 		foreach (event; taken)
 			if (!offer(event))
 				remaining ~= event;
-		events = remaining ~ events;
+		setEvents(remaining ~ events_);
 	}
 
 	Promise!MailboxEvent take(bool delegate(in MailboxEvent) accepts)
 	{
-		foreach (i, event; events)
+		foreach (i, event; events_)
 		{
 			if (!accepts(event))
 				continue;
-			events = events[0 .. i] ~ events[i + 1 .. $];
+			setEvents(events_[0 .. i] ~ events_[i + 1 .. $]);
 			return resolve(event);
 		}
 		auto promise = new Promise!MailboxEvent;
@@ -88,10 +112,10 @@ struct Mailbox
 	{
 		MailboxEvent[] remaining;
 		bool removed;
-		foreach (event; events)
+		foreach (event; events_)
 			if (pred(event)) removed = true;
 			else remaining ~= event;
-		events = remaining;
+		setEvents(remaining);
 		return removed;
 	}
 
@@ -103,7 +127,7 @@ struct Mailbox
 	}
 
 	bool hasWaiter() const { return waiters_.length != 0; }
-	bool empty() const { return events.length == 0; }
+	bool empty() const { return events_.length == 0; }
 }
 
 unittest
@@ -177,7 +201,8 @@ unittest
 	auto second = MailboxEvent(MailboxEvent.Kind.question, qid: 2);
 	auto answer = MailboxEvent(MailboxEvent.Kind.answer, qid: 3);
 	auto batch = MailboxEvent(MailboxEvent.Kind.batch, batchId: 1);
-	mailbox.events = [first, second, answer, batch];
+	foreach (event; [first, second, answer, batch])
+		mailbox.push(event);
 	MailboxEvent[] received;
 	mailbox.take((in MailboxEvent e) => e.kind != MailboxEvent.Kind.question)
 		.then((MailboxEvent e) { received ~= e; }).ignoreResult();

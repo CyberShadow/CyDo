@@ -2,7 +2,7 @@ module cydo.workflow.tools.session_integration_test;
 
 version (unittest):
 
-import cydo.workflow.tools.backend : makeTestWorkflowToolsBackend;
+import cydo.workflow.tools.backend : RecordingEnricher, makeTestWorkflowToolsBackend;
 import cydo.domain.tasks.model : receiveForTest, withTestProcessQueue;
 import cydo.foundation.testing : ScopedEnv, repositoryTestPath, testGitEnvironment, TestDir;
 import std.conv : to;
@@ -531,7 +531,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 
 				backend.rebuildWaits();
 				McpResult askResult;
-				backend.handleAsk("2", null, question, 1, new ToolCallCancellation)
+				backend.handleAsk("2", new RecordingEnricher, question, 1, new ToolCallCancellation)
 					.then((McpResult result) { askResult = result; }).ignoreResult();
 				socketManager.loop();
 				assert(presented.length == 1 && presented[0].canFind(question));

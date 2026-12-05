@@ -130,7 +130,9 @@ final class LiveToolCall : ToolCallEnricher
 	{
 		assert(!settled_, "Enrichment from a settled tool call");
 		assert(enrichment.item_id.length == 0
-			&& (enrichment.target_tid != 0 || enrichment.spawned_child != enrichment.spawned_child.init));
+			&& (enrichment.target_tid != 0
+				|| enrichment.spawned_child != enrichment.spawned_child.init
+				|| !enrichment.waiting.isNull));
 		enrichment.item_id = itemId_;
 		if (cancellation_.cancelled)
 			return;
@@ -481,6 +483,20 @@ unittest
 	f.calls.toolStarted(99, "x", f.generation);
 	f.calls.turnEnded(99);
 	assert(f.calls.scopes_.length == 0);
+}
+
+@("A waiting-only enrichment is published with the live item ID")
+unittest
+{
+	import std.typecons : Nullable;
+	import cydo.protocol : CarrierWait, WaitingBatch;
+
+	auto f = new LiveToolCallsFixture;
+	f.calls.openTask(1);
+	f.calls.toolStarted(1, "x", f.generation);
+	auto waiting = Nullable!CarrierWait(CarrierWait([WaitingBatch(2, [2, 3], 0)], null, 0));
+	f.registerX().enrich(CydoItemEnrichedEvent(waiting: waiting));
+	assert(f.events[1] == [CydoItemEnrichedEvent(item_id: "x", waiting: waiting)]);
 }
 
 debug unittest

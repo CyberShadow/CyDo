@@ -23,7 +23,7 @@ it("reads the direct output of a call with a matching direct header", async () =
     <div class="tool-call">
       <div class="tool-header"><span class="tool-name">mcp__cydo__Task</span></div>
       <div class="tool-content">Task input</div>
-      <div class="tool-result-section">Task output</div>
+      <div class="tool-result-section" data-testid="tool-result">Task output</div>
     </div>
   `);
 
@@ -37,7 +37,7 @@ it("does not use a nested Ask output as the enclosing Task output", async () => 
       <div class="tool-content">
         <div class="tool-call">
           <div class="tool-header"><span class="tool-name">Ask</span></div>
-          <div class="tool-result-section">Ask output</div>
+          <div class="tool-result-section" data-testid="tool-result">Ask output</div>
         </div>
       </div>
     </div>
@@ -53,7 +53,7 @@ it("does not qualify a parent call by its nested Task header", async () => {
       <div class="tool-content">
         <div class="tool-header"><span class="tool-name">Task</span></div>
       </div>
-      <div class="tool-result-section">Ask output</div>
+      <div class="tool-result-section" data-testid="tool-result">Ask output</div>
     </div>
   `);
 

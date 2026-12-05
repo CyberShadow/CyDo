@@ -18,6 +18,7 @@ import type {
   AskUserQuestionResultAnswer,
   ItemPermissionStage,
 } from "../protocol";
+import type { CarrierWait } from "../generated/protocol";
 import type {
   ItemEnrichment,
   NativeTaskRun,
@@ -2329,6 +2330,111 @@ export function ToolCallLabel({
   );
 }
 
+function addsCarrierWaitDetails(
+  toolKey: string,
+  waiting: CarrierWait,
+  { spawnedTids, targetTid }: ItemEnrichment,
+): boolean {
+  const { batches, questions, queued_events } = waiting;
+  if (queued_events > 0) return true;
+  switch (toolKey) {
+    case "cydo:Task": {
+      if (batches.length !== 1 || questions.length !== 0) return true;
+      const spawned = new Set(spawnedTids?.values());
+      return !batches[0]!.running.every((tid) => spawned.has(tid));
+    }
+    case "cydo:Ask":
+    case "cydo:Request":
+      return (
+        batches.length !== 0 ||
+        questions.length !== 1 ||
+        questions[0]!.target_tid !== targetTid
+      );
+    default:
+      return true;
+  }
+}
+
+function CarrierWaitSection({
+  waiting,
+  answer,
+}: {
+  waiting: CarrierWait;
+  answer: boolean;
+}) {
+  const { batches, questions, queued_events } = waiting;
+  return (
+    <div class="tool-result-section tool-waiting" data-testid="cydo-waiting">
+      <div class="tool-result-label">
+        {answer ? "Answer delivered, still waiting on" : "Waiting on"}
+      </div>
+      <div class="tool-result-container">
+        {batches.map(({ batch_id, running, finished }) => {
+          const progress = (
+            <span>
+              · {finished} of {running.length + finished} finished
+            </span>
+          );
+          return (
+            <div key={batch_id} data-testid="cydo-waiting-running">
+              Sub-tasks running:
+              {running.map((tid, index) => {
+                const link = (
+                  <TaskLink
+                    layout="chip"
+                    tid={tid}
+                    testId="cydo-waiting-task-link"
+                  />
+                );
+                return (
+                  <Fragment key={tid}>
+                    {" "}
+                    {index === running.length - 1 ? (
+                      <span class="tool-waiting-chip-group">
+                        {link}
+                        {progress}
+                      </span>
+                    ) : (
+                      link
+                    )}
+                  </Fragment>
+                );
+              })}
+              {running.length === 0 && <> {progress}</>}
+            </div>
+          );
+        })}
+        {questions.map(({ qid, target_tid }) => (
+          <div key={qid} data-testid="cydo-waiting-question">
+            <span class="tool-waiting-chip-group">
+              <span>Answer to question {qid} from</span>
+              <TaskLink
+                layout="chip"
+                tid={target_tid}
+                testId="cydo-waiting-task-link"
+              />
+            </span>
+          </div>
+        ))}
+        {queued_events > 0 && (
+          <div data-testid="cydo-waiting-queued">
+            {queued_events} queued {queued_events === 1 ? "event" : "events"}{" "}
+            this call does not take
+          </div>
+        )}
+        {batches.length === 0 &&
+          questions.length === 0 &&
+          queued_events === 0 && (
+            <div>
+              No outstanding sub-tasks or questions; waiting for incoming
+              questions
+            </div>
+          )}
+      </div>
+    </div>
+  );
+}
+
 export const ToolCall = memo(
   function ToolCall({
     name,
@@ -2754,8 +2860,16 @@ export const ToolCall = memo(
           )}
         {inputOpen && inputView.body}
         {children}
+        {!result &&
+          enrichment?.waiting &&
+          addsCarrierWaitDetails(qKey, enrichment.waiting, enrichment) && (
+            <CarrierWaitSection
+              waiting={enrichment.waiting}
+              answer={qKey === "cydo:Answer"}
+            />
+          )}
         {result && hasResultContent && (
-          <div class="tool-result-section">
+          <div class="tool-result-section" data-testid="tool-result">
             <div
               class="tool-result-header"
               onClick={() => {

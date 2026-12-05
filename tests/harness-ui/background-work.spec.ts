@@ -259,7 +259,7 @@ test(
       await expect(background).toHaveCount(0);
       await expect(
         call
-          .locator(".tool-result-section")
+          .locator("[data-testid='tool-result']")
           .getByText(/manually backgrounded by user/),
       ).toBeVisible();
       await expect(clock).toBeVisible();

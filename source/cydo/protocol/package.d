@@ -1155,6 +1155,30 @@ struct ItemEnrichmentSpawnedChild
 	int child_tid;
 }
 
+/// A Task batch whose results the waiting task has not received.
+struct WaitingBatch
+{
+	ulong batch_id;  /// tid of the batch's first child
+	int[] running;   /// children without a recorded result, in request order
+	int finished;    /// children whose result is recorded
+}
+
+/// A question the waiting task asked that has no answer yet.
+struct WaitingQuestion
+{
+	int qid;
+	int target_tid;
+}
+
+/// What a blocked Task, Ask, Answer or Request call is waiting on.
+/// Describes the whole task: any blocked call returns any mailbox event.
+struct CarrierWait
+{
+	WaitingBatch[] batches;       /// incomplete batches, oldest first
+	WaitingQuestion[] questions;  /// open questions, by qid
+	int queued_events;            /// undelivered mailbox events this call does not take
+}
+
 /// cydo/item_enriched — CyDo-side metadata about one agent tool call.
 /// item_id is the agent tool-call ID. The event lives in in-memory history.
 struct CydoItemEnrichedEvent
@@ -1165,6 +1189,8 @@ struct CydoItemEnrichedEvent
 	@JSONOptional int target_tid;
 	/// A child created by a cydo:Task call.
 	@JSONOptional ItemEnrichmentSpawnedChild spawned_child;
+	/// Latest snapshot of what this blocked call waits on. Sent again on each change.
+	@JSONOptional Nullable!CarrierWait waiting;
 }
 
 /// Parse an ISO 8601 timestamp with whole seconds or three fractional digits,

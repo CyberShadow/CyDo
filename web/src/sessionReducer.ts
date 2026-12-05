@@ -1549,6 +1549,26 @@ function reduceItemDelta(
   return t;
 }
 
+function appendItemRawSource(
+  b: WriteBatch,
+  t: SessionState,
+  blockKey: string,
+  event: unknown,
+  seq?: number,
+): void {
+  const messages = t.messages;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.blockIds?.includes(blockKey)) {
+      t.messages = b.array(messages);
+      const updatedMsg = b.object(m);
+      t.messages[i] = updatedMsg;
+      appendRawSource(b, updatedMsg, event, seq);
+      return;
+    }
+  }
+}
+
 function reduceItemCompleted(
   b: WriteBatch,
   s: SessionState,
@@ -1582,18 +1602,7 @@ function reduceItemCompleted(
   updated.extras = mergeExtras(block.extras, getExtras(event));
   if (isToolUse) updated.input = input;
 
-  // Append to rawSource of the parent message
-  const messages = t.messages;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]!;
-    if (m.blockIds?.includes(blockKey)) {
-      t.messages = b.array(messages);
-      const updatedMsg = b.object(m);
-      t.messages[i] = updatedMsg;
-      appendRawSource(b, updatedMsg, event, seq);
-      break;
-    }
-  }
+  appendItemRawSource(b, t, blockKey, event, seq);
 
   if (isToolUse) {
     updateEditStatusByToolUseId(
@@ -2282,7 +2291,7 @@ function reduceEvent(
     }
 
     case "cydo/item_enriched":
-      return reduceItemEnriched(b, s, msg);
+      return reduceItemEnriched(b, s, msg, seq);
 
     default:
       return reduceParseError(
@@ -2301,14 +2310,19 @@ function reduceItemEnriched(
   b: WriteBatch,
   s: SessionState,
   event: CydoItemEnrichedEvent,
+  seq?: number,
 ): SessionState {
-  const { item_id, target_tid, spawned_child } = event;
+  const { item_id, target_tid, spawned_child, waiting } = event;
   const blockKey = s.itemIdMap.get(item_id);
   if (blockKey === undefined && s.historyWindowStart > 0) return s;
   if (blockKey === undefined || s.blocks.get(blockKey)?.type !== "tool_use") {
     throw new Error(`Cannot enrich unknown or non-tool item ${item_id}`);
   }
-  if (target_tid === undefined && spawned_child === undefined) {
+  if (
+    target_tid === undefined &&
+    spawned_child === undefined &&
+    waiting == null
+  ) {
     throw new Error(`Empty enrichment for item ${item_id}`);
   }
   const existing = s.itemEnrichments.get(blockKey);
@@ -2337,6 +2351,8 @@ function reduceItemEnriched(
     spawnedTids.set(spawned_child.spec_index, spawned_child.child_tid);
     enrichment.spawnedTids = spawnedTids;
   }
+  if (waiting != null) enrichment.waiting = waiting;
+  appendItemRawSource(b, t, blockKey, event, seq);
   return t;
 }
 

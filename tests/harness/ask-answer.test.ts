@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect } from "../../web/src/headless/locator";
 import type { HarnessClient } from "../../web/src/headless/client";
 import type {
+  CydoItemEnrichedEvent,
   ItemResultEvent,
   ItemStartedEvent,
 } from "../../web/src/generated/protocol";
@@ -386,7 +387,23 @@ harnessTest(
     await expect(
       ask.locator('[data-testid="cydo-call-target-open"]'),
     ).toHaveAttribute("href", /\/task\/1$/);
-    await expect(ask.locator(".tool-result-section")).toHaveCount(0);
+    await expect(ask.locator('[data-testid="tool-result"]')).toHaveCount(0);
+    const waiting = await client.waitFor(
+      `task ${child} cydo:Ask waiting snapshot`,
+      () => {
+        const [call] = client.toolBlocks(child, "cydo:Ask");
+        if (!call?.itemId || call.result) return;
+        const task = client.tasks.get(child)!;
+        return task.itemEnrichments.get(task.itemIdMap.get(call.itemId)!)
+          ?.waiting;
+      },
+    );
+    assert.deepEqual(waiting, {
+      batches: [],
+      questions: [{ qid, target_tid: parent }],
+      queued_events: 0,
+    });
+    await expect(ask.locator('[data-testid="cydo-waiting"]')).toHaveCount(0);
     client.sendMessage(parent, `call answer ${qid} use approach A`);
     await waitForItem(client, parent, "cydo:Answer", {
       status: "success",
@@ -729,7 +746,50 @@ harnessTest(
     await expect(
       view.locator('.sidebar-item[data-tid="1"] .task-type-icon.waiting'),
     ).toBeVisible();
+
+    // New waiting-on behavior, added independently of the master port.
+    const taskCall = client.toolBlocks(parent, "cydo:Task").at(-1);
+    assert.ok(taskCall);
+    const task = client.tasks.get(parent)!;
+    const taskMessage = task.messages.find((message) =>
+      message.blockIds?.some((key) => task.blocks.get(key) === taskCall),
+    );
+    assert.ok(Array.isArray(taskMessage?.rawSource));
+    const initialWait = (taskMessage.rawSource as CydoItemEnrichedEvent[]).find(
+      (event) =>
+        event.type === "cydo/item_enriched" &&
+        event.item_id === taskCall.itemId &&
+        event.waiting,
+    );
+    assert.deepEqual(initialWait?.waiting?.batches, [
+      { batch_id: 2, running: [2, 3], finished: 0 },
+    ]);
+
+    const answerWait = () =>
+      currentMessageList(taskView(client, parent)).locator(
+        '[data-testid="cydo-waiting"]',
+      );
+    async function expectAnswerWait() {
+      const waiting = answerWait();
+      await expect(waiting).toContainText("Answer delivered, still waiting on");
+      const running = waiting.locator('[data-testid="cydo-waiting-running"]');
+      await expect(running).toContainText("1 of 2 finished");
+      await expect(running.locator("a.task-link-chip")).toHaveCount(1);
+      await expect(running.locator("a.task-link-chip")).toHaveAttribute(
+        "href",
+        "/task/2",
+      );
+    }
+
+    await expectAnswerWait();
+    client.disconnect();
+    await client.reconnect();
+    await client.reloadHistory(parent);
+    await expectAnswerWait();
+
     await killTask(client, 2);
+    await waitForItem(client, parent, "cydo:Answer", { tid: 2 });
+    await expect(answerWait()).toHaveCount(0);
   },
 );
 

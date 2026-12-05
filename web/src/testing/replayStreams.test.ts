@@ -46,6 +46,7 @@ const commonCases = [
   "cydo/item_enriched",
   "cydo/item_enriched:spawned_child",
   "cydo/item_enriched:target_tid",
+  "cydo/item_enriched:waiting",
   "process/stderr:consecutive",
   "agent/unrecognized",
   "agent/notice",
@@ -92,6 +93,7 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
             cases.add("cydo/item_enriched:spawned_child");
           if (event.target_tid !== undefined)
             cases.add("cydo/item_enriched:target_tid");
+          if (event.waiting != null) cases.add("cydo/item_enriched:waiting");
           break;
         case "item/started":
           cases.add(`item/started:${event.item_type}`);
@@ -250,6 +252,8 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
             const previousSpecs = previous?.spawnedTids?.size ?? 0;
             state = reduceMessage(state, event, seq, ts);
             const enrichment = state.itemEnrichments.get(key);
+            if (event.waiting)
+              expect(enrichment?.waiting).toEqual(event.waiting);
             if (event.spawned_child) {
               const { spec_index, child_tid } = event.spawned_child;
               expect(enrichment?.spawnedTids?.size).toBe(previousSpecs + 1);

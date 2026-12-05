@@ -14,5 +14,5 @@ export function toolResult(view: ProbeView, name: "Task" | "Ask" | "Answer") {
       }),
     })
     .last()
-    .locator(":scope > .tool-result-section");
+    .locator(":scope > [data-testid='tool-result']");
 }

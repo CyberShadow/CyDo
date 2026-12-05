@@ -1,5 +1,6 @@
 module cydo.workflow.batch.registry;
 
+import std.algorithm : sort;
 import std.format : format;
 
 import cydo.mcp : McpResult;
@@ -81,6 +82,16 @@ public:
 	{
 		auto batch = handle.batchId in batches_;
 		return batch !is null && batch.parentTid == handle.parentTid;
+	}
+
+	BatchHandle[] handlesOf(int parentTid) const
+	{
+		BatchHandle[] handles;
+		foreach (id, ref batch; batches_)
+			if (batch.parentTid == parentTid)
+				handles ~= BatchHandle(parentTid, id);
+		sort!((a, b) => a.batchId < b.batchId)(handles);
+		return handles;
 	}
 
 	bool hasBatches(int parentTid) const
@@ -245,4 +256,15 @@ unittest
 	auto results = registry.envelope(handle);
 	assert(results.length == 2);
 	assert(results[0].text == "A" && results[1].text == "B");
+}
+
+@("Batch handles belong to the requested parent and are sorted by ID")
+unittest
+{
+	BatchRegistry registry;
+	auto newer = registry.rebuild(1, 8, [8]);
+	registry.rebuild(2, 5, [5]);
+	auto older = registry.rebuild(1, 3, [3, 4]);
+	assert(registry.handlesOf(1) == [older, newer]);
+	assert(registry.handlesOf(99).length == 0);
 }

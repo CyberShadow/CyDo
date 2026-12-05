@@ -305,6 +305,21 @@ export function* replayStream(
       item_id: task,
       spawned_child: { spec_index: 1, child_tid: 2 * turn + 3 },
     });
+    yield* emit({
+      type: "cydo/item_enriched",
+      item_id: task,
+      waiting: {
+        batches: [
+          {
+            batch_id: 2 * turn + 2,
+            running: [2 * turn + 2, 2 * turn + 3],
+            finished: 0,
+          },
+        ],
+        questions: [],
+        queued_events: 0,
+      },
+    });
     yield* emit({ type: "task/started", task_id: task, tool_use_id: task });
     yield* emit({ type: "task/updated", task_id: task, status: "running" });
     yield* emit({

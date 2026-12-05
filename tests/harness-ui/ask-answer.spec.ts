@@ -265,6 +265,7 @@ test("Ask/Answer: child asks parent, parent answers", async ({
   agentType,
 }) => {
   const observedTaskResults = observeTaskResultItems(page);
+  const observedTaskEvents = observeTaskEvents(page);
 
   await enterSession(page);
 
@@ -320,12 +321,53 @@ test("Ask/Answer: child asks parent, parent answers", async ({
     .getByTestId("cydo-call-target-open");
   await expect(pendingAskTarget).toBeVisible();
   await expect(pendingAskTarget).toHaveAttribute("href", /\/task\/1$/);
+  const pendingAsk = page
+    .locator('[style*="display: contents"] .message-list .tool-call')
+    .filter({ has: page.getByTestId("cydo-call-target-open") });
+  await expect(pendingAsk.getByTestId("tool-result")).toHaveCount(0);
+  const askStarted = await waitForTaskEvent(
+    observedTaskEvents,
+    ({ tid, event }) =>
+      tid === 2 &&
+      event.type === "item/started" &&
+      event.item_type === "tool_use" &&
+      event.name === "Ask" &&
+      event.tool_server === "cydo",
+  );
+  const askItemId = askStarted.event.item_id;
+  expect(askItemId).toEqual(expect.any(String));
+  const askWaiting = await waitForTaskEvent(
+    observedTaskEvents,
+    ({ tid, event }) =>
+      tid === askStarted.tid &&
+      event.type === "cydo/item_enriched" &&
+      event.item_id === askItemId &&
+      event.waiting != null,
+    { sinceIndex: askStarted.index + 1 },
+  );
+  expect(askWaiting.event.waiting).toEqual({
+    batches: [],
+    questions: [{ qid: capturedQid, target_tid: 1 }],
+    queued_events: 0,
+  });
+  expect(askWaiting.seq).toEqual(expect.any(Number));
+  const messageId = await pendingAsk.evaluate(
+    (call) => call.closest(".message-wrapper")!.id,
+  );
+  const wrapper = currentMessageList(page).locator(
+    `[id=${JSON.stringify(messageId)}]`,
+  );
+  const sourceButton = wrapper.locator(":scope > .message-actions .view-source-btn");
+  await sourceButton.press("Enter");
   await expect(
-    page
-      .locator('[style*="display: contents"] .message-list .tool-call')
-      .filter({ has: page.getByTestId("cydo-call-target-open") })
-      .locator(".tool-result-section"),
-  ).toHaveCount(0);
+    wrapper
+      .locator(".source-view .source-event-seq", {
+        hasText: new RegExp(`^${askWaiting.seq}$`),
+      }),
+  ).toBeVisible();
+  await sourceButton.press("Enter");
+  await expect(pendingAsk).toBeVisible();
+  await expect(pendingAsk.getByTestId("cydo-waiting")).toHaveCount(0);
 
   await openTask(page, 1);
   // Parent answers the pending question using the observed qid.

@@ -1764,7 +1764,7 @@ describe("CyDo task result headers", () => {
       ]);
 
       const card = container.querySelector(
-        ".tool-result-section .cydo-task-spec",
+        "[data-testid='tool-result'] .cydo-task-spec",
       )!;
       expect(
         card
@@ -1795,7 +1795,7 @@ describe("CyDo task result headers", () => {
     ]);
 
     const card = container.querySelector(
-      ".tool-result-section .cydo-task-spec",
+      "[data-testid='tool-result'] .cydo-task-spec",
     )!;
     const header = card.querySelector(".cydo-task-spec-header");
     expect(header?.querySelector(".tool-subtitle-tag")?.textContent).toBe(
@@ -1828,7 +1828,9 @@ describe("CyDo task result headers", () => {
     stylesheet.textContent = styles.replace(/^@import .*;$/gm, "");
     root.appendChild(stylesheet);
 
-    const field = root.querySelector(".tool-result-section .tool-input-field")!;
+    const field = root.querySelector(
+      "[data-testid='tool-result'] .tool-input-field",
+    )!;
     expect(field.querySelector(".field-label")?.textContent).toBe(label);
     const value = field.querySelector(".field-value")!;
     expect(value.textContent.trim()).toBe(multilineResult);
@@ -3278,6 +3280,160 @@ describe("callTargetTid", () => {
   });
 });
 
+describe("CyDo carrier wait", () => {
+  const roots = ownedRoots();
+  const selector = '[data-testid="cydo-waiting"]';
+  const empty = { batches: [], questions: [], queued_events: 0 };
+  const batches = [{ batch_id: 2, running: [3, 4], finished: 1 }];
+  const questions = [{ qid: 42, target_tid: 7 }];
+  const calls = {
+    Task: {
+      input: {
+        tasks: ["First", "Second", "Third"].map((description) => ({
+          description,
+          prompt: "Proceed",
+        })),
+      },
+      enrichment: {
+        spawnedTids: new Map([
+          [0, 3],
+          [1, 4],
+          [2, 5],
+        ]),
+      },
+    },
+    Ask: {
+      input: { tid: -1, message: "Can I proceed?" },
+      enrichment: { targetTid: 7 },
+    },
+    Request: {
+      input: { to: "integrator", message: "Can I proceed?" },
+      enrichment: { targetTid: 7 },
+    },
+    Answer: {
+      input: { qid: 41, message: "Proceed" },
+      enrichment: { targetTid: 7 },
+    },
+  };
+
+  function renderWait(
+    waiting: NonNullable<ItemEnrichment["waiting"]>,
+    name: keyof typeof calls = "Task",
+    result?: ToolResult,
+  ) {
+    const root = roots.create();
+    const { input, enrichment } = calls[name];
+    roots.render(
+      withTaskLinks(
+        h(ToolCall, {
+          name,
+          toolServer: "cydo",
+          driver: "claude",
+          toolUseId: "carrier",
+          input,
+          enrichment: { ...enrichment, waiting },
+          result,
+        }),
+      ),
+      root,
+    );
+    return root.querySelector(selector);
+  }
+
+  it("hides the wait when Task is waiting only on its own batch", () => {
+    expect(renderWait({ ...empty, batches })).toBeNull();
+  });
+
+  it("shows running child links and the finished count when Task also has an open question", () => {
+    const row = renderWait({ ...empty, batches, questions })?.querySelector(
+      '[data-testid="cydo-waiting-running"]',
+    );
+    expect(row?.textContent).toContain("1 of 3 finished");
+    expect(
+      Array.from(row!.querySelectorAll("a.task-link-chip"), (link) =>
+        link.getAttribute("href"),
+      ),
+    ).toEqual(["/task/3", "/task/4"]);
+  });
+
+  it("shows the wait when Task is waiting on a second batch", () => {
+    expect(
+      renderWait({
+        ...empty,
+        batches: [...batches, { batch_id: 3, running: [6], finished: 0 }],
+      }),
+    ).not.toBeNull();
+  });
+
+  it("hides the wait when Ask is waiting only on its own question", () => {
+    expect(renderWait({ ...empty, questions }, "Ask")).toBeNull();
+  });
+
+  it("shows the wait when Task or Ask has queued events alongside its own request", () => {
+    expect(renderWait({ ...empty, batches, queued_events: 1 })).not.toBeNull();
+    expect(
+      renderWait({ ...empty, questions, queued_events: 1 }, "Ask"),
+    ).not.toBeNull();
+  });
+
+  it("shows the wait when Ask has one question targeting another task", () => {
+    expect(
+      renderWait({ ...empty, questions: [{ qid: 42, target_tid: 8 }] }, "Ask"),
+    ).not.toBeNull();
+  });
+
+  it("hides the wait when Request is waiting only on its own question", () => {
+    expect(renderWait({ ...empty, questions }, "Request")).toBeNull();
+  });
+
+  it("shows the wait when a single Task batch includes a child the call did not spawn", () => {
+    expect(
+      renderWait({
+        ...empty,
+        batches: [{ batch_id: 2, running: [3, 6], finished: 0 }],
+      }),
+    ).not.toBeNull();
+  });
+
+  it("shows that a blocked Answer has delivered its reply", () => {
+    expect(
+      renderWait({ ...empty, questions }, "Answer")?.textContent,
+    ).toContain("Answer delivered, still waiting on");
+  });
+
+  it("shows the question ID and target link when Ask is also waiting on a batch", () => {
+    const row = renderWait(
+      { ...empty, batches, questions },
+      "Ask",
+    )?.querySelector('[data-testid="cydo-waiting-question"]');
+    expect(row?.textContent).toContain("Answer to question 42 from");
+    expect(row?.querySelector("a.task-link-chip")?.getAttribute("href")).toBe(
+      "/task/7",
+    );
+  });
+
+  it("counts queued events", () => {
+    const row = renderWait({ ...empty, queued_events: 2 })?.querySelector(
+      '[data-testid="cydo-waiting-queued"]',
+    );
+    expect(row?.textContent).toBe("2 queued events this call does not take");
+  });
+
+  it("describes an empty wait", () => {
+    expect(renderWait(empty)?.textContent).toContain(
+      "No outstanding sub-tasks or questions; waiting for incoming questions",
+    );
+  });
+
+  it("hides the wait once the tool result arrives", () => {
+    const waiting = { ...empty, batches, questions };
+    expect(renderWait(waiting)).not.toBeNull();
+    expect(
+      renderWait(waiting, "Task", { toolUseId: "carrier", content: "" }),
+    ).toBeNull();
+  });
+});
+
 describe("CyDo call target link", () => {
   const roots = ownedRoots();
   const targetLink = '.tool-header [data-testid="cydo-call-target-open"]';
@@ -3320,7 +3476,7 @@ describe("CyDo call target link", () => {
       expect(root.querySelector(".tool-header")?.textContent).not.toMatch(
         /Asked|Delivered|Answered by|Question from|Open\x20task/,
       );
-      expect(root.querySelector(".tool-result-section")).toBeNull();
+      expect(root.querySelector("[data-testid='tool-result']")).toBeNull();
     },
   );
 
@@ -3400,7 +3556,7 @@ describe("CyDo call target link", () => {
     expect(
       root
         .querySelector(
-          '.tool-result-section [data-testid="cydo-task-spec-open"]',
+          '[data-testid="tool-result"] [data-testid="cydo-task-spec-open"]',
         )
         ?.getAttribute("href"),
     ).toBe("/task/8");

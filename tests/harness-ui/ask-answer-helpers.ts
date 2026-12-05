@@ -2,6 +2,7 @@ import { expect, sendMessage } from "./fixtures";
 import type { Locator, Page } from "@playwright/test";
 import { getCydoTaskResultItems } from "../../web/src/toolResultFields";
 import type { ToolResultContent } from "../../web/src/types";
+import type { CarrierWait } from "../../web/src/generated/protocol";
 
 export type TaskResultItem = Record<string, unknown>;
 export type TaskCreatedEventLike = {
@@ -27,6 +28,7 @@ export type TaskEventLike = ItemResultEventLike & {
   is_synthetic?: boolean;
   is_meta?: boolean;
   correlation_id?: string;
+  waiting?: CarrierWait | null;
 };
 export type ObservedTaskEvent = {
   index: number;
