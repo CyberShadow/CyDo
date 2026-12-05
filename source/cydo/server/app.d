@@ -6097,13 +6097,6 @@ class App
 				a = createConfiguredAppAgent(config, name);
 
 			auto execPath = resolveExecutablePath(a.executableName(env), env);
-			// Honor CYDO_<DRIVER>_BIN env-var fallback when the resolved path
-			// is empty. Mirrors the launch-time fallback used for testing.
-			if (execPath.length == 0)
-			{
-				auto fallbackVar = "CYDO_" ~ to!string(driver).toUpper ~ "_BIN";
-				execPath = environment.get(fallbackVar, "");
-			}
 
 			// Display name resolution priority:
 			//   1. ac.display_name (user-configured override)
@@ -11227,6 +11220,14 @@ unittest
 	config.workspaces[0].default_agent = "claude";
 	config.agents["copilot"].sandbox.unsandboxed_command_execution = SetInfo!string.init;
 	config.workspaces[0].sandbox.unsandboxed_command_execution = SetInfo!string("ask", true);
+
+	{
+		import cydo.foundation.testing : ScopedEnv;
+		auto missing = ScopedEnv(["CYDO_COPILOT_BIN": "/nonexistent/cydo-copilot"]);
+		auto entries = fixture.app.snapshotAgentEntries();
+		auto copilot = entries.find!(agent => agent.name == "copilot");
+		assert(copilot.length > 0 && !copilot[0].is_available);
+	}
 
 	auto agentEntries = fixture.app.snapshotAgentEntries();
 	foreach (name, driver; ["claude": "claude", "copilot": "copilot", "test": "codex"])
