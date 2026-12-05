@@ -334,6 +334,10 @@ private:
 		}
 		else if (when != flush_.when)
 			flush_.restart(when);
+
+		version (unittest)
+			assert(flush_.when == dirty_.byValue.minElement,
+				"flush timer was not armed at the earliest dirty deadline");
 	}
 
 	void flush()
@@ -745,10 +749,56 @@ unittest // Creating a rejected stylesheet reloads the candidate without another
 	assert(rejected && applied, "Creating the stylesheet did not repair the rejected config");
 }
 
+version (unittest) private final class WatcherTestLifetime
+{
+	import core.sys.posix.unistd : close;
+
+	private ConfigWatcher watcher;
+	private TimerTask[] timers;
+	int fd = -1;
+
+	void start(ConfigWatcher active)
+	{
+		watcher = active;
+		watcher.start();
+	}
+
+	void stop()
+	{
+		auto armed = watcher.flush_;
+		scope (exit) if (armed !is null && armed.isWaiting()) armed.cancel();
+		watcher.stop();
+		watcher = null;
+		assert(armed is null || !armed.isWaiting(), "stopping the watcher left its flush timer armed");
+	}
+
+	void defer(void delegate() callback, Duration delay)
+	{
+		timers ~= setTimeout(callback, delay);
+	}
+
+	void closeFile()
+	{
+		auto result = close(fd);
+		fd = -1;
+		assert(result == 0);
+	}
+
+	void dispose()
+	{
+		scope (exit) if (fd >= 0) closeFile();
+		foreach (timer; timers)
+			if (timer.isWaiting())
+				timer.cancel();
+		if (watcher !is null && watcher.kernel_ !is null)
+			stop();
+	}
+}
+
 unittest // Config reloads observe completed saves and settled removals.
 {
 	import core.sys.posix.fcntl : O_CREAT, O_EXCL, O_WRONLY, open;
-	import core.sys.posix.unistd : close, writeFd = write;
+	import core.sys.posix.unistd : writeFd = write;
 	import std.conv : octal;
 	import core.time : MonoTime;
 	import std.file : mkdirRecurse, remove, rename, rmdirRecurse, symlink, tempDir, write;
@@ -757,6 +807,7 @@ unittest // Config reloads observe completed saves and settled removals.
 
 	import ae.net.asockets : socketManager;
 
+	import cydo.foundation.testing : HangGuard, hangTimeout;
 	import cydo.server.config_resolution : loadRuntimeConfig;
 
 	auto scratch = TestDir("cw");
@@ -768,31 +819,34 @@ unittest // Config reloads observe completed saves and settled removals.
 	enum initial = "workspaces: {}\ndefault_agent: codex\n";
 	enum replacement = "workspaces: {}\ndefault_agent: copilot\n";
 	enum grace = 60.msecs;
-	enum prompt = 40.msecs;
+	alias Scope = ConfigWatcher.Scope;
+	alias Kind = ConfigWatcher.Kind;
 	auto defaults = loadRuntimeConfig(configDir);
 	auto moved = buildPath(root, "moved.yaml");
 	auto staged = buildPath(dirName(path), "replacement.yaml");
 	auto target = buildPath(root, "target.yaml");
 	ConfigWatcher watcher;
-	TimerTask delivery;
+	void delegate() afterRemoval;
+	WatcherTestLifetime activeCheck;
 
-	void afterEvent(bool settled, void delegate() next)
+	void expectDeadline(Kind kind, Duration delay, void delegate(MonoTime) next = null)
 	{
-		assert(watcher.kernel_.pendingBytes() > 0);
-		void checkDelivery()
-		{
-			auto flush = watcher.flush_;
-			auto ready = settled ? flush is null
-				: flush !is null && flush.when > MonoTime.currTime();
-			if (watcher.kernel_.pendingBytes() == 0 && ready)
-			{
-				delivery = null;
-				next();
-			}
-			else
-				delivery = setTimeout(&checkDelivery, 1.msecs);
-		}
-		delivery = setTimeout(&checkDelivery, 0.msecs);
+		assert(watcher.batchObserver_ is null);
+		watcher.batchObserver_ = (_, now) {
+			watcher.batchObserver_ = null;
+			auto deadline = Scope(kind) in watcher.dirty_;
+			assert(deadline !is null && *deadline == now + delay,
+				kind == Kind.config && delay == Duration.zero
+					? "completed config save was deferred"
+					: "incorrect deadline for incomplete save or removal");
+			if (next !is null)
+				next(*deadline);
+		};
+	}
+
+	void beforeGrace(void delegate() next)
+	{
+		expectDeadline(Kind.config, hangTimeout, (_) { next(); });
 	}
 
 	void check(string operation, bool initiallyPresent, bool[] expected,
@@ -802,7 +856,13 @@ unittest // Config reloads observe completed saves and settled removals.
 			write(path, initial);
 
 		bool[] present;
-		MonoTime started, completed;
+		MonoTime removalDeadline;
+		bool completed;
+		auto fixture = new WatcherTestLifetime;
+		activeCheck = fixture;
+		scope (exit) fixture.dispose();
+		auto guard = HangGuard(operation ~ " callbacks", &fixture.stop);
+		scope (exit) guard.cancel();
 		watcher = new ConfigWatcher(configDir, ConfigWatcherHost({
 			auto notified = MonoTime.currTime();
 			auto found = exists(path);
@@ -812,28 +872,35 @@ unittest // Config reloads observe completed saves and settled removals.
 			auto config = loadRuntimeConfig(configDir);
 			if (found)
 			{
-				assert(completed >= started, operation ~ ": callback before the save completed");
-				assert(notified - completed < prompt, operation ~ ": completed save was deferred");
+				assert(completed, operation ~ ": callback before the save completed");
 				assert(config.default_agent == "copilot", operation ~ ": replacement did not load");
 			}
 			else
 			{
-				assert(notified - started >= grace, operation ~ ": removal was reported during grace");
+				assert(removalDeadline != MonoTime.init && notified >= removalDeadline,
+					operation ~ ": removal was reported before its grace deadline");
 				assert(config == defaults, operation ~ ": removal did not load startup defaults");
 			}
-		}, null, null), grace);
-		watcher.start();
+			if (present.length == expected.length)
+			{
+				guard.cancel();
+				// Check for duplicates after all expected callbacks have arrived.
+				fixture.defer(&fixture.stop, grace);
+			}
+			else
+				afterRemoval();
+		}, null, null), expected[0] ? hangTimeout : grace);
+		fixture.start(watcher);
 
-		started = MonoTime.currTime();
-		change(() { completed = MonoTime.currTime(); });
-		// Keep listening beyond the last possible grace timeout to catch duplicates.
-		setTimeout({
-			if (delivery !is null)
-				delivery.cancel();
-			watcher.stop();
-		}, grace * 5);
+		if (!expected[0])
+			expectDeadline(Kind.config, grace, (deadline) { removalDeadline = deadline; });
+		change(() {
+			completed = true;
+			expectDeadline(Kind.config, Duration.zero);
+		});
 		socketManager.loop();
-		assert(delivery is null, operation ~ ": first event did not settle");
+		guard.assertNotFired();
+		assert(watcher.batchObserver_ is null, operation ~ ": missing save or removal batch");
 		assert(present == expected, operation ~ ": missing callback");
 		if (exists(path))
 			remove(path);
@@ -844,14 +911,14 @@ unittest // Config reloads observe completed saves and settled removals.
 
 	check("unlink and replace within grace", true, [true], (markComplete) {
 		remove(path);
-		afterEvent(false, {
+		beforeGrace({
 			markComplete();
 			write(path, replacement);
 		});
 	});
 	check("rename away and replace within grace", true, [true], (markComplete) {
 		rename(path, moved);
-		afterEvent(false, {
+		beforeGrace({
 			markComplete();
 			write(path, replacement);
 		});
@@ -859,17 +926,17 @@ unittest // Config reloads observe completed saves and settled removals.
 	check("completed write then rename away in the same batch", true, [true], (markComplete) {
 		write(path, initial);
 		rename(path, moved);
-		afterEvent(false, {
+		beforeGrace({
 			markComplete();
 			write(path, replacement);
 		});
 	});
 	check("unlink and replace after grace", true, [false, true], (markComplete) {
 		remove(path);
-		afterEvent(true, {
+		afterRemoval = {
 			markComplete();
 			write(path, replacement);
-		});
+		};
 	});
 
 	check("atomic rename over config", true, [true], (markComplete) {
@@ -881,27 +948,26 @@ unittest // Config reloads observe completed saves and settled removals.
 		markComplete();
 		write(path, replacement);
 	});
-	void finishReplacement(int fd, void delegate() markComplete)
+	void finishReplacement(void delegate() markComplete)
 	{
-		afterEvent(false, {
-			auto written = writeFd(fd, replacement.ptr, replacement.length);
+		beforeGrace({
+			auto written = writeFd(activeCheck.fd, replacement.ptr, replacement.length);
 			assert(written == replacement.length);
 			markComplete();
-			auto closed = close(fd);
-			assert(closed == 0);
+			activeCheck.closeFile();
 		});
 	}
 
 	check("create and write before closing", false, [true], (markComplete) {
 		// Keep the descriptor open across event-loop turns.
-		auto fd = open(path.toStringz(), O_WRONLY | O_CREAT | O_EXCL, octal!600);
-		assert(fd >= 0);
-		finishReplacement(fd, markComplete);
+		activeCheck.fd = open(path.toStringz(), O_WRONLY | O_CREAT | O_EXCL, octal!600);
+		assert(activeCheck.fd >= 0);
+		finishReplacement(markComplete);
 	});
 	check("create symlink then write its target", false, [true], (markComplete) {
 		write(target, initial);
 		symlink(target, path);
-		afterEvent(false, {
+		beforeGrace({
 			markComplete();
 			write(target, replacement);
 		});
@@ -910,55 +976,84 @@ unittest // Config reloads observe completed saves and settled removals.
 	symlink(target, path);
 	check("a detached symlink target cannot complete its replacement", false, [true], (markComplete) {
 		remove(path);
-		auto fd = open(path.toStringz(), O_WRONLY | O_CREAT | O_EXCL, octal!600);
-		assert(fd >= 0);
+		activeCheck.fd = open(path.toStringz(), O_WRONLY | O_CREAT | O_EXCL, octal!600);
+		assert(activeCheck.fd >= 0);
 		write(target, initial);
-		finishReplacement(fd, markComplete);
+		finishReplacement(markComplete);
 	});
 
-	auto userYaml = userTaskTypesPath(configDir);
-	write(userYaml, "old");
-	MonoTime saved, userDeadline;
-	string[] notifications;
-	watcher = new ConfigWatcher(configDir, ConfigWatcherHost({
-		assert(MonoTime.currTime() - saved < prompt, "config save was deferred");
-		notifications ~= "config";
-	}, null, {
-		assert(!exists(userYaml));
-		assert(MonoTime.currTime() >= userDeadline, "user removal was reported during grace");
-		notifications ~= "user";
-	}), grace);
-	watcher.start();
-	remove(userYaml);
-	afterEvent(false, {
-		userDeadline = watcher.flush_.when;
-		saved = MonoTime.currTime();
-		write(path, replacement);
-	});
-	setTimeout({
-		if (delivery !is null)
-			delivery.cancel();
-		watcher.stop();
-	}, grace * 5);
-	socketManager.loop();
-	assert(delivery is null);
-	assert(notifications == ["config", "user"]);
+	// The long-grace case reaches the re-arm even if delivery is delayed.
+	foreach (leaveRemovalPending; [false, true])
+	{
+		auto fixture = new WatcherTestLifetime;
+		scope (exit) fixture.dispose();
+		auto userYaml = userTaskTypesPath(configDir);
+		write(userYaml, "old");
+		auto removalGrace = leaveRemovalPending ? hangTimeout : grace;
+		MonoTime userDeadline;
+		bool configNotified, userNotified;
+		auto mixedGuard = HangGuard("config save and user removal callbacks", &fixture.stop);
+		scope (exit) mixedGuard.cancel();
+		void finishMixed()
+		{
+			// If both deadlines have passed, one flush can report either scope first.
+			if (configNotified && userNotified)
+			{
+				mixedGuard.cancel();
+				fixture.defer(&fixture.stop, grace);
+			}
+		}
+		watcher = new ConfigWatcher(configDir, ConfigWatcherHost({
+			assert(!configNotified, "extra config callback");
+			configNotified = true;
+			if (leaveRemovalPending)
+			{
+				assert(!userNotified && watcher.flush_ !is null && watcher.flush_.when == userDeadline,
+					"the user removal must still be armed at its grace deadline");
+				mixedGuard.cancel();
+				fixture.stop();
+			}
+			else
+				finishMixed();
+		}, null, {
+			assert(!userNotified, "extra user callback");
+			assert(!exists(userYaml));
+			assert(MonoTime.currTime() >= userDeadline, "user removal was reported during grace");
+			userNotified = true;
+			finishMixed();
+		}), removalGrace);
+		fixture.start(watcher);
+		expectDeadline(Kind.userTaskTypes, removalGrace, (deadline) {
+			userDeadline = deadline;
+			expectDeadline(Kind.config, Duration.zero);
+			write(path, replacement);
+		});
+		remove(userYaml);
+		socketManager.loop();
+		mixedGuard.assertNotFired();
+		assert(watcher.batchObserver_ is null);
+		assert(configNotified && userNotified == !leaveRemovalPending);
+	}
 
+	auto stopping = new WatcherTestLifetime;
+	scope (exit) stopping.dispose();
+	auto stopGuard = HangGuard("pending removal before stopping the watcher", &stopping.stop);
+	scope (exit) stopGuard.cancel();
 	watcher = new ConfigWatcher(configDir, ConfigWatcherHost({
 		assert(false, "stopped watcher delivered a pending removal");
-	}, null, null), grace);
-	watcher.start();
+	}, null, null), hangTimeout);
+	stopping.start(watcher);
+	beforeGrace({
+		stopping.defer({
+			assert(watcher.flush_ !is null, "removal has no pending flush");
+			stopping.stop();
+			stopGuard.cancel();
+		}, 0.msecs);
+	});
 	remove(path);
-	afterEvent(false, &watcher.stop);
-	setTimeout({
-		if (delivery !is null)
-		{
-			delivery.cancel();
-			watcher.stop();
-		}
-	}, grace * 2);
 	socketManager.loop();
-	assert(delivery is null);
+	stopGuard.assertNotFired();
+	assert(watcher.batchObserver_ is null);
 	assert(watcher.flush_ is null);
 }
 
@@ -966,7 +1061,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 {
 	import core.sys.posix.fcntl : O_CREAT, O_EXCL, O_TRUNC, O_WRONLY, open;
 	import core.sys.posix.sys.stat : fchmod;
-	import core.sys.posix.unistd : close, writeFd = write;
+	import core.sys.posix.unistd : writeFd = write;
 	import std.conv : octal;
 	import std.file : mkdir, mkdirRecurse, FileException, readText, remove, rename, rmdir, setAttributes,
 		rmdirRecurse, symlink, tempDir, write;
@@ -976,12 +1071,14 @@ version (unittest) private void testWatchAttribution(bool structural)
 
 	import ae.net.asockets : socketManager;
 	import cydo.domain.task_types.catalog : TaskTypeCatalog;
+	import cydo.foundation.testing : HangGuard, hangTimeout;
 
 	alias Mask = INotify.Mask;
 	alias Scope = ConfigWatcher.Scope;
 	alias Kind = ConfigWatcher.Kind;
 	alias Event = ConfigWatcher.WatchEvent;
-	enum grace = 500.msecs;
+	enum settledGrace = 500.msecs;
+	Duration grace;
 	enum content = "written";
 	enum absent = "<absent>";
 	enum { untouched = -1, complete, incomplete, pending }
@@ -994,7 +1091,8 @@ version (unittest) private void testWatchAttribution(bool structural)
 	Scope[4] scopes;
 	MonoTime[4] deadlines;
 	ConfigWatcher watcher;
-	int dirWd, fd;
+	int dirWd;
+	WatcherTestLifetime fixture;
 
 	int wd(string directory)
 	{
@@ -1036,24 +1134,27 @@ version (unittest) private void testWatchAttribution(bool structural)
 
 	void hold(string path)
 	{
-		fd = open(path.toStringz(), O_WRONLY | O_CREAT | O_EXCL, octal!600);
-		assert(fd >= 0);
+		fixture.fd = open(path.toStringz(), O_WRONLY | O_CREAT | O_EXCL, octal!600);
+		assert(fixture.fd >= 0);
 	}
 
 	void finish(string path, int descriptor, int[] classes)
 	{
-		setTimeout({
+		fixture.defer({
 			batch([Event(descriptor, baseName(path), Mask.closeWrite)], classes);
-			auto written = writeFd(fd, content.ptr, content.length);
+			auto written = writeFd(fixture.fd, content.ptr, content.length);
 			assert(written == content.length);
-			auto closed = close(fd);
-			assert(closed == 0);
+			fixture.closeFile();
 		}, 1.msecs);
 	}
 
-	void run(string name, void delegate() setup, void delegate() mutate, string[][] expected)
+	void run(string name, void delegate() setup, void delegate() mutate, string[][] expected,
+		bool completeWithinGrace = false)
 	{
 		row = name;
+		fixture = new WatcherTestLifetime;
+		scope (exit) fixture.dispose();
+		grace = completeWithinGrace ? hangTimeout : settledGrace;
 		auto scratch = TestDir("cw");
 		root = scratch.path;
 		dir = buildPath(root, "config");
@@ -1090,13 +1191,19 @@ version (unittest) private void testWatchAttribution(bool structural)
 		}
 		auto snapshot = catalog is null ? null : catalog.getTaskTypesForProject(other);
 
+		size_t remaining;
+		foreach (values; expected)
+			remaining += values.length;
+		auto guard = HangGuard(row ~ " callbacks", &fixture.stop);
+		scope (exit) guard.cancel();
+
 		void record(int i)
 		{
 			assert(i < expected.length && reads[i].length < expected[i].length,
 				format("%s: extra callback for %s", row, scopes[i]));
 			auto now = MonoTime.currTime();
-			assert(now >= deadlines[i] && now - deadlines[i] < grace,
-				format("%s: callback outside its deadline window for %s", row, scopes[i]));
+			assert(now >= deadlines[i],
+				format("%s: callback before its deadline for %s", row, scopes[i]));
 			string value;
 			try
 				value = readText(paths[i]);
@@ -1109,6 +1216,17 @@ version (unittest) private void testWatchAttribution(bool structural)
 			assert(value == expected[i][reads[i].length],
 				format("%s: unexpected contents for %s: %s", row, scopes[i], value));
 			reads[i] ~= value;
+			if (name == "D1" && reads[C] == [absent] && reads[U] == [absent])
+			{
+				batch([Event(dirWd, baseName(cfg), Mask.create),
+					Event(dirWd, baseName(cfg), Mask.closeWrite)], [complete]);
+				write(cfg, content);
+			}
+			if (--remaining == 0)
+			{
+				guard.cancel();
+				fixture.defer(&fixture.stop, settledGrace);
+			}
 		}
 
 		watcher = new ConfigWatcher(dir, ConfigWatcherHost(
@@ -1121,7 +1239,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 			},
 			{ record(U); },
 		), grace);
-		watcher.start();
+		fixture.start(watcher);
 		watcher.ensureProjectWatch(project);
 		if (name != "F1" && name != "F2")
 			watcher.ensureProjectWatch(other);
@@ -1129,13 +1247,11 @@ version (unittest) private void testWatchAttribution(bool structural)
 		// Start the test window after registration so existing project watches
 		// have observed the whole window.
 		batch([Event(wd(project), "warmup", Mask.closeWrite)], [], {
-			setTimeout(mutate, 0.msecs);
+			fixture.defer(mutate, 0.msecs);
 		});
 		write(buildPath(project, "warmup"), content);
-		setTimeout({
-			watcher.stop();
-		}, name == "D1" ? 3 * grace : 2 * grace);
 		socketManager.loop();
+		guard.assertNotFired();
 		assert(watcher.batchObserver_ is null, row ~ ": missing observed batch");
 		foreach (i, observed; reads)
 			assert(observed == (i < expected.length ? expected[i] : null),
@@ -1160,14 +1276,14 @@ version (unittest) private void testWatchAttribution(bool structural)
 				next[i] = complete;
 				batch([Event(descriptor, baseName(path), Mask.closeWrite),
 					Event(descriptor, baseName(path), Mask.movedFrom)], first, {
-					setTimeout({
+					fixture.defer({
 						batch([Event(descriptor, baseName(path), Mask.closeWrite)], next);
 						write(path, content);
 					}, 1.msecs);
 				});
 				write(path, "first");
 				rename(path, away);
-			}, [i == C ? [content] : [], i == U ? [content] : [], i == P ? [content] : []]);
+			}, [i == C ? [content] : [], i == U ? [content] : [], i == P ? [content] : []], completeWithinGrace: true);
 		}
 
 		run("A2", { write(cfg, "old"); }, {
@@ -1184,7 +1300,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 				auto attrib = Event(dirWd, baseName(cfg), Mask.attrib);
 				void chmodOpenFile()
 				{
-					auto result = fchmod(fd, octal!640);
+					auto result = fchmod(fixture.fd, octal!640);
 					assert(result == 0);
 				}
 				void finishWrite()
@@ -1193,7 +1309,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 				}
 				if (split)
 					batch([create], [incomplete], {
-						setTimeout({
+						fixture.defer({
 							batch([attrib], [pending], &finishWrite, true);
 							chmodOpenFile();
 						}, 1.msecs);
@@ -1203,7 +1319,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 				hold(cfg);
 				if (!split)
 					chmodOpenFile();
-			}, [[content]]);
+			}, [[content]], completeWithinGrace: true);
 		}
 
 		run("chmod settled config", { write(cfg, content); }, {
@@ -1220,17 +1336,17 @@ version (unittest) private void testWatchAttribution(bool structural)
 
 		void truncateConfig()
 		{
-			fd = open(cfg.toStringz(), O_WRONLY | O_TRUNC);
-			assert(fd >= 0);
+			fixture.fd = open(cfg.toStringz(), O_WRONLY | O_TRUNC);
+			assert(fixture.fd >= 0);
 		}
 
 		run("truncate and chmod in one batch", { write(cfg, "old"); }, {
 			batch([Event(dirWd, baseName(cfg), Mask.modify), Event(dirWd, baseName(cfg), Mask.attrib)],
 				[incomplete], { finish(cfg, dirWd, [complete]); }, true);
 			truncateConfig();
-			auto result = fchmod(fd, octal!640);
+			auto result = fchmod(fixture.fd, octal!640);
 			assert(result == 0);
-		}, [[content]]);
+		}, [[content]], completeWithinGrace: true);
 
 		run("completed save then truncate in one batch", { write(cfg, "old"); }, {
 			auto modify = Event(dirWd, baseName(cfg), Mask.modify);
@@ -1238,7 +1354,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 				[incomplete], { finish(cfg, dirWd, [complete]); });
 			write(cfg, "first");
 			truncateConfig();
-		}, [[content]]);
+		}, [[content]], completeWithinGrace: true);
 
 		foreach (multiWrite; [false, true])
 		{
@@ -1248,11 +1364,10 @@ version (unittest) private void testWatchAttribution(bool structural)
 				truncateConfig();
 				foreach (part; multiWrite ? ["writ", "ten"] : [content])
 				{
-					auto written = writeFd(fd, part.ptr, part.length);
+					auto written = writeFd(fixture.fd, part.ptr, part.length);
 					assert(written == part.length);
 				}
-				auto closed = close(fd);
-				assert(closed == 0);
+				fixture.closeFile();
 			}, [[content]]);
 		}
 
@@ -1287,7 +1402,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 				[incomplete], { finish(target, dirWd, [complete]); });
 			rename(staged, cfg);
 			hold(target);
-		}, [[content]]);
+		}, [[content]], completeWithinGrace: true);
 
 		run("B3", { write(user, "old"); }, {
 			batch([Event(dirWd, baseName(cfg), Mask.create), Event(dirWd, baseName(user), Mask.closeWrite)],
@@ -1337,7 +1452,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 					symlink(target, projectYaml);
 					write(target, content);
 				}
-			}, [[], [], [content]]);
+			}, [[], [], [content]], completeWithinGrace: holdOpen);
 		}
 
 		foreach (i; 0 .. 3)
@@ -1358,7 +1473,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 				remove(cfg);
 				hold(cfg);
 				write(target, content);
-			}, [[content], i == 2 ? [content] : []]);
+			}, [[content], i == 2 ? [content] : []], completeWithinGrace: true);
 		}
 
 		run("C4", {
@@ -1395,11 +1510,6 @@ version (unittest) private void testWatchAttribution(bool structural)
 			auto oldWd = dirWd;
 			dirWd = wd(dir);
 			assert(dirWd != oldWd && oldWd !in watcher.interest_);
-			setTimeout({
-				batch([Event(dirWd, baseName(cfg), Mask.create),
-					Event(dirWd, baseName(cfg), Mask.closeWrite)], [complete]);
-				write(cfg, content);
-			}, grace + 10.msecs);
 		}, true);
 		rmdir(dir);
 		mkdir(dir);
@@ -1414,7 +1524,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 			[untouched, untouched, incomplete], {
 				auto descriptor = wd(projectDir);
 				assert(descriptor != previous);
-				setTimeout({
+				fixture.defer({
 					batch([Event(descriptor, baseName(projectYaml), Mask.closeWrite)],
 						[untouched, untouched, complete]);
 					write(projectYaml, content);
@@ -1422,7 +1532,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 			});
 		rmdirRecurse(projectDir);
 		mkdir(projectDir);
-	}, [[], [], [content]]);
+	}, [[], [], [content]], completeWithinGrace: true);
 
 	foreach (removeTarget; [false, true])
 	{
@@ -1444,14 +1554,14 @@ version (unittest) private void testWatchAttribution(bool structural)
 			{
 				batch([Event(dirWd, baseName(cfg), Mask.create)], [incomplete], {
 					auto descriptor = wd(dirName(target));
-					setTimeout({
+					fixture.defer({
 						batch([Event(descriptor, baseName(target), Mask.closeWrite)], [complete]);
 						write(target, content);
 					}, 1.msecs);
 				});
 				symlink(target, cfg);
 			}
-		}, [[removeTarget ? absent : content]]);
+		}, [[removeTarget ? absent : content]], completeWithinGrace: !removeTarget);
 	}
 
 	foreach (i; 0 .. 3)
@@ -1478,7 +1588,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 			rename(staged, pack);
 			if (i == 1)
 				hold(paths[scopeIndex]);
-		}, [[], scopeIndex == U ? [content] : [], scopeIndex == P ? [content] : []]);
+		}, [[], scopeIndex == U ? [content] : [], scopeIndex == P ? [content] : []], completeWithinGrace: i == 1);
 	}
 
 	foreach (register; [false, true])
@@ -1532,7 +1642,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 
 	run("G3", { write(user, "old"); }, {
 		batch([Event(dirWd, baseName(user), Mask.remove)], [untouched, incomplete], {
-			setTimeout({
+			fixture.defer({
 				batch([Event(dirWd, baseName(cfg), Mask.closeWrite)], [complete, pending]);
 				write(cfg, content);
 			}, 1.msecs);
