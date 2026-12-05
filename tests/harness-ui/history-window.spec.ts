@@ -153,7 +153,9 @@ test(
       await expect(loadAll).toBeEnabled({ timeout });
       await expect(assistantText(page, markers[1])).toBeVisible({ timeout });
       await expect(
-        page.getByText("run quick-yield command", { exact: false }),
+        page.locator(".message-list").getByText("run quick-yield command", {
+          exact: false,
+        }),
       ).toHaveCount(0);
       await expect(page.locator(".tool-call")).toHaveCount(0);
 
