@@ -1,3 +1,4 @@
+import { applyClaudeEdit } from "../lib/claudeEdit";
 import * as preact from "preact";
 import { Fragment } from "preact";
 import type { CSSProperties, PointerEventHandler } from "preact";
@@ -253,20 +254,14 @@ function resolveEditContent(
       typeof input.old_string === "string" ? input.old_string : "";
     const newString =
       typeof input.new_string === "string" ? input.new_string : "";
-    let contentAfter: string;
-    if (input.replace_all) {
-      contentAfter = contentBefore.split(oldString).join(newString);
-    } else {
-      const idx = contentBefore.indexOf(oldString);
-      if (idx >= 0) {
-        contentAfter =
-          contentBefore.slice(0, idx) +
-          newString +
-          contentBefore.slice(idx + oldString.length);
-      } else {
-        contentAfter = contentBefore;
-      }
-    }
+    // Keep the viewer's no-op behavior until it tracks unknown content.
+    const contentAfter =
+      applyClaudeEdit(
+        contentBefore,
+        oldString,
+        newString,
+        Boolean(input.replace_all),
+      ) ?? contentBefore;
     const hunks =
       trStructuredPatch ?? computeHunksFromStrings(contentBefore, contentAfter);
     return {

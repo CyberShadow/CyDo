@@ -387,3 +387,74 @@ describe("Bash structured hunk resolution", () => {
     ).toBeNull();
   });
 });
+
+it("keeps an applied Claude edit and its recorded hunks when reconstructed text is stale", () => {
+  const path = "/workspace/guide.md";
+  const tracked: TrackedFile = {
+    path,
+    edits: [
+      {
+        toolUseId: "write",
+        messageId: "one",
+        filePath: path,
+        type: "write",
+        op: "write",
+        status: "applied",
+        source: "claude-tool",
+        payload: { mode: "full_content", content: "previous snapshot\n" },
+      },
+      {
+        toolUseId: "edit",
+        messageId: "two",
+        filePath: path,
+        type: "edit",
+        op: "update",
+        status: "applied",
+        source: "claude-tool",
+      },
+    ],
+  };
+  const structuredPatch = [
+    {
+      oldStart: 1,
+      oldLines: 1,
+      newStart: 1,
+      newLines: 1,
+      lines: ["-replaced outside CyDo", "+edited by Claude"],
+    },
+  ];
+  const blocks = new Map<string, Block>([
+    [
+      "edit",
+      {
+        itemId: "edit",
+        type: "tool_use",
+        text: "",
+        completed: true,
+        creationOrder: 1,
+        input: {
+          file_path: path,
+          old_string: "replaced outside CyDo",
+          new_string: "edited by Claude",
+        },
+        result: {
+          toolUseId: "edit",
+          content: "",
+          toolResult: {
+            originalFile: "replaced outside CyDo\n",
+            structuredPatch,
+          },
+        },
+      },
+    ],
+  ]);
+  const resolved = resolveFileContent(tracked, blocks, new Map())!;
+  const edit = resolved.resolved.get(1);
+  const snapshot = {
+    complete: true,
+    fragments: [{ startLine: 1, lines: ["previous snapshot", ""] }],
+  };
+  expect(edit?.sourceBefore).toEqual(snapshot);
+  expect(edit?.sourceAfter).toEqual(snapshot);
+  expect(edit?.patchHunks).toEqual(structuredPatch);
+});

@@ -46,7 +46,8 @@ import { CodePre } from "./CopyButton";
 import checkIcon from "../icons/check.svg?raw";
 import errorIcon from "../icons/error.svg?raw";
 import questionIcon from "../icons/question.svg?raw";
-import { DiffView, HunkDiffView } from "./diff/DiffView";
+import { applyClaudeEdit } from "../lib/claudeEdit";
+import { FileDiffPreview } from "./file-preview/FileDiffPreview";
 import { DiffResult } from "./diff/DiffResult";
 import { ResultImages } from "./ResultImages";
 import { ResultPre } from "./ResultPre";
@@ -54,8 +55,6 @@ import {
   FileContentPreview,
   SvgPreview,
 } from "./file-preview/FileContentPreview";
-import { MarkdownDiffPreview } from "./file-preview/MarkdownDiffPreview";
-import { SvgDiffPreview } from "./file-preview/SvgDiffPreview";
 import { SourceRenderedToggle } from "./file-preview/SourceRenderedToggle";
 import { SourceNodeView } from "./SourceNodeView";
 import { PathDisplay } from "./PathDisplay";
@@ -289,39 +288,39 @@ function EditInput({
   oldString,
   newString,
   filePath,
+  replaceAll,
   result,
 }: {
   oldString: string;
   newString: string;
   filePath?: string;
+  replaceAll: boolean;
   result?: ToolResult;
 }) {
-  const format = detectRenderableFormat(filePath);
-  const patchHunks = (result?.toolResult as Record<string, unknown> | undefined)
-    ?.structuredPatch;
-  const originalFile =
-    typeof (result?.toolResult as Record<string, unknown> | undefined)
-      ?.originalFile === "string"
-      ? ((result!.toolResult as Record<string, unknown>).originalFile as string)
-      : null;
+  const { originalFile, structuredPatch } =
+    (result?.toolResult as Record<string, unknown> | undefined) ?? {};
+  const hunks =
+    Array.isArray(structuredPatch) && structuredPatch.length > 0
+      ? (structuredPatch as PatchHunk[])
+      : undefined;
 
-  return format === "markdown" ? (
-    <MarkdownDiffPreview
-      oldText={oldString}
-      newText={newString}
-      filePath={filePath}
+  const before = typeof originalFile === "string" ? originalFile : null;
+  const after =
+    before === null
+      ? null
+      : applyClaudeEdit(before, oldString, newString, replaceAll);
+
+  return (
+    <FileDiffPreview
+      path={filePath}
+      source={
+        before !== null && after !== null
+          ? { kind: "texts", oldText: before, newText: after, hunks }
+          : hunks
+            ? { kind: "hunks", hunks }
+            : { kind: "fragments", oldText: oldString, newText: newString }
+      }
     />
-  ) : format === "svg" ? (
-    <SvgDiffPreview
-      oldText={oldString}
-      newText={newString}
-      filePath={filePath}
-      originalFile={originalFile}
-    />
-  ) : Array.isArray(patchHunks) && patchHunks.length > 0 ? (
-    <HunkDiffView hunks={patchHunks as PatchHunk[]} filePath={filePath} />
-  ) : (
-    <DiffView oldStr={oldString} newStr={newString} filePath={filePath} />
   );
 }
 
@@ -1354,6 +1353,7 @@ const editView: ToolInputView = (fields, { result }) => {
       <EditInput
         oldString={oldString}
         newString={newString}
+        replaceAll={replaceAll === true}
         filePath={filePath}
         result={result}
       />
