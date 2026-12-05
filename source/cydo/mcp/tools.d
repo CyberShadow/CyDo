@@ -268,13 +268,14 @@ struct LaunchedTask
 	int childTid;
 }
 
+alias TaskLaunch = LaunchedTask delegate();
+
 /// Result of validating a single Task spec.
-/// On validation success, `launch` is non-null and creates the child task when called.
-/// On validation failure, `launch` is null and `error` contains the reason.
+/// On success, prepare returns the synchronous child launch after worktree preparation.
 struct ValidatedTask
 {
 	McpResult error;
-	LaunchedTask delegate() launch;
+	Promise!TaskLaunch delegate() prepare;
 }
 
 /// Backend interface — methods that CydoToolsImpl needs from the application.
@@ -297,7 +298,11 @@ interface ToolsBackend
 	Promise!McpResult handleBash(string callerTid, string command);
 	Promise!McpResult handleUnsandboxedCommand(string callerTid, string command,
 		string description, string cwd, int timeout, ToolCallCancellation cancellation);
-	Promise!McpResult registerBatchAndAwait(string callerTid, LaunchedTask[] launchedTasks);
+	Promise!void acquireTreeTurn(string callerTid);
+	void releaseTreeTurn(string callerTid);
+	string worktreeCallerArchiveError(string callerTid);
+	Promise!McpResult registerBatchAndAwait(string callerTid, LaunchedTask[] launchedTasks,
+		ToolCallCancellation cancellation);
 	Promise!McpResult handleAsk(string callerTid, ToolCallEnricher call, string message, int targetTid);
 	Promise!McpResult handleAnswer(string callerTid, ToolCallEnricher call, int qid, string message);
 	Promise!McpResult handleRequest(string callerTid, ToolCallEnricher call, string target, string message,
@@ -315,8 +320,9 @@ class CydoToolsImpl : CydoTools
 	private ToolCallEnricher call;
 	private ToolCallCancellation cancellation;
 
-	this(ToolsBackend app, string callerTid, ToolCallEnricher call, ToolCallCancellation cancellation = null)
+	this(ToolsBackend app, string callerTid, ToolCallEnricher call, ToolCallCancellation cancellation)
 	{
+		assert(cancellation !is null, "Tool implementation needs its call cancellation token");
 		this.app = app;
 		this.callerTid = callerTid;
 		this.call = call;
@@ -386,7 +392,7 @@ class CydoToolsImpl : CydoTools
 		string[] errors;
 		ValidatedTask firstError;
 		foreach (i, ref vt; validated)
-			if (vt.launch is null)
+			if (vt.prepare is null)
 			{
 				if (errors.length == 0) firstError = vt;
 				errors ~= tasks.length == 1
@@ -407,14 +413,23 @@ class CydoToolsImpl : CydoTools
 			)), true);
 		}
 
-		// Phase 2: all specs valid — launch all tasks.
-		auto launched = new LaunchedTask[tasks.length];
-		foreach (i, ref vt; validated)
-			launched[i] = vt.launch();
+		// Prepare every child before starting any child or registering the batch.
+		Promise!McpResult batch;
+		{
+			app.acquireTreeTurn(callerTid).await();
+			scope (exit) app.releaseTreeTurn(callerTid);
+			if (auto error = app.worktreeCallerArchiveError(callerTid))
+				return McpResult(error, true);
+			auto launches = new TaskLaunch[tasks.length];
+			foreach (i, ref vt; validated)
+				launches[i] = vt.prepare().await();
 
-		// Register batch state and enter the event-driven wait loop.
-		// Returns when all children complete or a child asks a question.
-		return app.registerBatchAndAwait(callerTid, launched).await();
+			auto launched = new LaunchedTask[tasks.length];
+			foreach (i, launch; launches)
+				launched[i] = launch();
+			batch = app.registerBatchAndAwait(callerTid, launched, cancellation);
+		}
+		return batch.await();
 	}
 
 	McpResult createWorktree()
@@ -519,7 +534,12 @@ unittest
 			assert(0, "unexpected call");
 		}
 
-		Promise!McpResult registerBatchAndAwait(string callerTid, LaunchedTask[] launchedTasks)
+		Promise!void acquireTreeTurn(string callerTid) { assert(0, "unexpected call"); }
+		void releaseTreeTurn(string callerTid) { assert(0, "unexpected call"); }
+		string worktreeCallerArchiveError(string callerTid) { assert(0, "unexpected call"); }
+
+		Promise!McpResult registerBatchAndAwait(string callerTid, LaunchedTask[] launchedTasks,
+			ToolCallCancellation cancellation)
 		{
 			assert(0, "unexpected call");
 		}
@@ -547,7 +567,7 @@ unittest
 		}
 	}
 
-	auto impl = new CydoToolsImpl(new FakeToolsBackend, "17", null);
+	auto impl = new CydoToolsImpl(new FakeToolsBackend, "17", null, new ToolCallCancellation);
 	auto result = impl.createTasks([
 		TaskSpec("first", "alpha", "prompt a"),
 		TaskSpec("second", "beta", "prompt b"),

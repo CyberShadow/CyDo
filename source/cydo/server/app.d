@@ -646,6 +646,20 @@ class App
 			createTask: (string workspace, string projectPath, string agentName) {
 				return createTask(workspace, projectPath, agentName);
 			},
+			reserveTask: (string workspace, string projectPath, string agentName) {
+				return reserveTask(workspace, projectPath, agentName);
+			},
+			registerReservedTask: (int tid, string workspace, string projectPath, string agentName) {
+				registerReservedTask(tid, workspace, projectPath, agentName);
+			},
+			prepareWorktreeForEdge: (int childTid, int parentTid, string workspace, string projectPath,
+				WorktreeMode mode, bool captureHead) {
+				return worktreeAllocator.prepare(
+					worktreeAllocator.plan(parentTid, childTid, workspace, projectPath, mode), captureHead);
+			},
+			assignWorktree: &worktreeAllocator.assign,
+			acquireTreeTurn: (int tid) => treeTurns.acquire(findRootTid(tid)),
+			releaseTreeTurn: (int tid) => treeTurns.release(findRootTid(tid)),
 			persistTaskType: &persistence.setAssignmentTaskType,
 			settleFailedOutcome: (int tid, string reason, string fallback) {
 				taskSessionRunner.settleFailedOutcome(tid, reason, fallback);
@@ -707,7 +721,7 @@ class App
 					kind, subject, vars, bodyVar);
 			},
 			systemKeyword: () => config.system_keyword,
-			taskDir: &taskPathResolver.taskDir,
+			taskDir: &taskPathResolver.resolveTaskDirForTask,
 			outputPath: &taskPathResolver.outputPath,
 			worktreePath: &taskPathResolver.worktreePath,
 			taskProducesCommitOutput: (string projectPath, string taskTypeName) {
@@ -4214,7 +4228,19 @@ class App
 	private int createTask(string workspace = "", string projectPath = "", string agentName = "",
 		string entryPoint = "")
 	{
-		auto tid = persistence.createTask(workspace, projectPath, agentName, entryPoint);
+		auto tid = reserveTask(workspace, projectPath, agentName, entryPoint);
+		registerReservedTask(tid, workspace, projectPath, agentName, entryPoint);
+		return tid;
+	}
+
+	private int reserveTask(string workspace, string projectPath, string agentName, string entryPoint = "")
+	{
+		return persistence.createTask(workspace, projectPath, agentName, entryPoint);
+	}
+
+	private void registerReservedTask(int tid, string workspace, string projectPath, string agentName,
+		string entryPoint = "")
+	{
 		auto td = TaskData(tid, workspace, projectPath);
 		td.agentName = agentName;
 		td.entryPoint = entryPoint;
@@ -4228,7 +4254,6 @@ class App
 			makeProcessQueueSF(tid),
 			ProcessState.Dead,
 		);
-		return tid;
 	}
 
 	private TaskHistoryResolution resolveTaskHistory(int tid)
@@ -7450,7 +7475,7 @@ unittest
 		int child;
 		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 			getTask: (int id) => id in app.tasks,
-			createTask: (string workspace, string project, string agent) {
+			reserveTask: (string workspace, string project, string agent) {
 				assert(parent.turns.busy, "The caller must be busy before the handler creates a child");
 				assert(parent.turns.turnOpen == (aside is null));
 				assert(parent.status == (origin == TaskStatus.waiting ? TaskStatus.waiting : TaskStatus.active));
@@ -7460,8 +7485,11 @@ unittest
 					app.tasks[earlierChild].resultText = "Earlier child result";
 					assert(app.workflowTools.recordChildTerminal(earlierChild));
 				}
-				child = app.createTask(workspace, project, agent);
+				child = app.reserveTask(workspace, project, agent);
 				return child;
+			},
+			registerReservedTask: (int id, string workspace, string project, string agent) {
+				app.registerReservedTask(id, workspace, project, agent);
 			},
 			persistTaskType: &app.persistence.setTaskType,
 			persistWorkflowAssignment: &app.persistence.recordFirstSubmission,
@@ -11354,7 +11382,10 @@ unittest
 		auto workflow = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 			getTask: (int tid) => tid in app.tasks,
 			shuttingDown: () => false,
-			createTask: (string workspace, string project, string agent) => app.createTask(workspace, project, agent),
+			reserveTask: (string workspace, string project, string agent) => app.reserveTask(workspace, project, agent),
+			registerReservedTask: (int tid, string workspace, string project, string agent) {
+				app.registerReservedTask(tid, workspace, project, agent);
+			},
 			persistTaskType: &app.persistence.setTaskType,
 			persistWorkflowAssignment: &app.persistence.recordFirstSubmission,
 			persistParentTid: &app.persistence.setParentTid,
@@ -11390,9 +11421,10 @@ unittest
 		};
 		auto validated = workflow.handleCreateTask(parentTid.to!string, enricher, 0,
 			"Child title", "direct_test", assignment);
-		assert(validated.launch !is null && !validated.error.isError);
+		assert(validated.prepare !is null && !validated.error.isError);
 		auto sends = fixture.session.sendCalls;
-		auto childTid = validated.launch().childTid;
+		import cydo.workflow.tools.backend : prepareTestTask;
+		auto childTid = prepareTestTask(validated)().childTid;
 		drainNextTicks();
 		assert(fixture.session.sendCalls == sends + 1);
 		assert(extractContentText(fixture.session.contents[sends]).canFind(assignment));
@@ -15496,7 +15528,7 @@ unittest
 			entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
 			promptSearchPath: &app.taskTypeCatalog.promptSearchPath,
 			taskSystemPromptForMessage: &app.taskSystemPromptForMessage,
-			taskDir: (const TaskData* td) => app.taskPathResolver.taskDir(td),
+			taskDir: &app.taskPathResolver.resolveTaskDirForTask,
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "",
 			emitTaskReload: (int id, TaskReloadReason reason) { assert(false, "Invalid continuation reached submission"); },
 		));
@@ -19830,7 +19862,7 @@ unittest
 			persistTaskType: (int taskId, string type) {},
 			emitTaskReload: (int taskId, TaskReloadReason reason) {},
 			promptSearchPath: (string path) => cast(string[]) null,
-			taskDir: (const TaskData* task) => "",
+			taskDir: (int tid, string workspace, string projectPath) => "",
 			taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* type, Nullable!string source) => "",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
 				string[string] vars, string bodyVar) => "",

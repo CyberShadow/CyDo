@@ -103,12 +103,18 @@ class WorktreeAllocator
 				if (ancestor.worktreeTid > 0)
 					return WorktreePlan(ancestor.worktreeTid, host_.worktreePath(ancestor));
 
-			auto rootTid = host_.findRootTid(parentTid > 0 ? parentTid : childTid);
-			auto root = host_.getTask(rootTid);
-			assert(root !is null, "Required worktree needs an existing root task");
-			auto taskDir = host_.taskDirFor(rootTid, root.workspace, root.projectPath);
+			auto sourceTid = parentTid > 0 ? parentTid : childTid;
+			auto rootTid = host_.findRootTid(sourceTid);
+			if (rootTid != sourceTid)
+			{
+				auto root = host_.getTask(rootTid);
+				assert(root !is null, "Required worktree needs an existing root task");
+				workspace = root.workspace;
+				projectPath = root.projectPath;
+			}
+			auto taskDir = host_.taskDirFor(rootTid, workspace, projectPath);
 			auto path = worktreePathForTaskDir(taskDir);
-			return WorktreePlan(rootTid, path, taskDir, root.projectPath, mode, !exists(path));
+			return WorktreePlan(rootTid, path, taskDir, projectPath, mode, !exists(path));
 		case WorktreeMode.fork:
 			auto taskDir = host_.taskDirFor(childTid, workspace, projectPath);
 			auto repo = parent !is null && parent.worktreeTid > 0
@@ -149,7 +155,10 @@ class WorktreeAllocator
 		WorktreePlan planned;
 		try
 		{
-			planned = plan(parentTid, childTid, child.workspace, child.projectPath, mode);
+			auto source = mode == WorktreeMode.require && parentTid > 0
+				? host_.getTask(parentTid) : child;
+			assert(source !is null, "Required worktree needs an existing parent task");
+			planned = plan(parentTid, childTid, source.workspace, source.projectPath, mode);
 			if (mode == WorktreeMode.require)
 			{
 				auto root = host_.findRootTid(parentTid > 0 ? parentTid : childTid);

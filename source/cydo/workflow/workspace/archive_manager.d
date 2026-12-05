@@ -235,7 +235,7 @@ private:
 		return ArchiveExecutionPlan(tid, rootTid, goal, ops, cleanupTmpPath);
 	}
 
-	Promise!ArchiveState executeTransitionPlan(ArchiveExecutionPlan plan)
+	package(cydo) Promise!ArchiveState executeTransitionPlan(ArchiveExecutionPlan plan)
 	{
 		return threadAsync({
 			import std.file : exists, rmdirRecurse;

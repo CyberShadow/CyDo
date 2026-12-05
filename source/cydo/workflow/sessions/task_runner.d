@@ -6322,7 +6322,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost, StubWebSocketAdapter;
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 	import cydo.mcp.payloads : TaskResult;
-	import cydo.mcp : McpResult;
+	import cydo.mcp : McpResult, ToolCallCancellation;
 	import cydo.mcp.tools : LaunchedTask, ToolCallEnricher;
 	import cydo.protocol : AnswerResult, BatchResultEnvelope, CydoItemEnrichedEvent, TaskReloadMessage, TaskReloadReason;
 	import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
@@ -6406,7 +6406,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				taskTypesForProject: &catalog.getTaskTypesForProject,
 				entryPointsForProject: &catalog.getEntryPointsForProject,
 				promptSearchPath: (string path) => [defs],
-				taskDir: (const TaskData* td) => fixture.root,
+				taskDir: (int tid, string workspace, string projectPath) => fixture.root,
 				taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* def, Nullable!string sourceOverride) {
 					if (probe.blankSwitchFailure)
 						throw new Exception(" \t");
@@ -6481,7 +6481,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			backend.rebuildWaits();
 		}
 		else
-			backend.registerBatchAndAwait("1", [LaunchedTask(2)])
+			backend.registerBatchAndAwait("1", [LaunchedTask(2)], new ToolCallCancellation)
 				.then((McpResult result) { delivered ~= result; }).ignoreResult();
 
 		void queueNestedResult()

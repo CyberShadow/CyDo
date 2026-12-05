@@ -11,7 +11,6 @@ import std.datetime.systime : Clock, SysTime;
 import std.exception : enforce;
 import std.format : format;
 import std.logger : errorf, infof, tracef, warningf;
-import cydo.foundation.process : executeDetached;
 import std.string : strip;
 import std.typecons : Nullable;
 
@@ -27,7 +26,7 @@ import cydo.agent.terminal : TerminalProcess;
 import cydo.domain.policy.permissions : PermissionDecision, PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallDecision, ToolCallRuling, evaluatePermissionPolicy,
 	makePermissionAllowJson, makePermissionDenyJson;
-import cydo.domain.task_types.definition : ContinuationDef, CreatableTaskDef, DjinjaTemplate, TaskTypeDef,
+import cydo.domain.task_types.definition : ContinuationDef, CreatableTaskDef, DjinjaTemplate, OutputType, TaskTypeDef,
 	UserEntryPointDef, SingletonDef, WorktreeMode, byName, creatableEntryPointsOf, isInteractive, singletonsOfferedTo,
 	loadProjectMemory, renderContinuationPrompt, renderPrompt, resolveAgent,
 	substituteVars;
@@ -57,7 +56,8 @@ import cydo.workflow.tasks.subtask_delivery : SubtaskResultDelivery,
 
 import cydo.workflow.workspace.worktree : worktreeBranchName;
 import cydo.workflow.workspace.tree_turns : TreeTurns;
-import cydo.workflow.workspace.worktree_allocator : WorktreePreparationFailure, createWorktreeUnavailableReason;
+import cydo.workflow.workspace.worktree_allocator : PreparedWorktree, WorktreeAllocator, WorktreeAllocatorHost, WorktreePlan,
+	WorktreePreparationFailure, createWorktreeUnavailableReason;
 
 package(cydo):
 
@@ -77,6 +77,13 @@ struct WorkflowToolsHost
 	void delegate(const TaskData* task, const TaskOverrides overrides, bool usesPromptTemplate) validateStoredTemplateOverrides;
 	TaskData* delegate(int tid) getTask;
 	int delegate(string workspace, string projectPath, string agentName) createTask;
+	int delegate(string workspace, string projectPath, string agentName) reserveTask;
+	void delegate(int tid, string workspace, string projectPath, string agentName) registerReservedTask;
+	Promise!PreparedWorktree delegate(int childTid, int parentTid, string workspace, string projectPath,
+		WorktreeMode mode, bool captureHead) prepareWorktreeForEdge;
+	void delegate(int childTid, int ownerTid) assignWorktree;
+	Promise!void delegate(int tid) acquireTreeTurn;
+	void delegate(int tid) releaseTreeTurn;
 	void delegate(int tid, string taskType) persistTaskType;
 	void delegate(int tid, TaskOverrides overrides) persistTaskOverrides;
 	void delegate(int tid, string description) persistWorkflowAssignment;
@@ -110,7 +117,7 @@ struct WorkflowToolsHost
 		string[string] vars, string bodyVar) buildKnownSystemMessageMeta;
 	string delegate() systemKeyword;
 
-	string delegate(const TaskData* td) taskDir;
+	string delegate(int tid, string workspace, string projectPath) taskDir;
 	string delegate(const TaskData* td) outputPath;
 	string delegate(const TaskData* td) worktreePath;
 	bool delegate(string projectPath, string taskTypeName) taskProducesCommitOutput;
@@ -223,6 +230,11 @@ unittest
 			auto tid = nextTid++; tasks[tid] = TaskData(tid, workspace, projectPath);
 			tasks[tid].agentName = agentName; return tid;
 		},
+		reserveTask: (string workspace, string projectPath, string agentName) => nextTid++,
+		registerReservedTask: (int tid, string workspace, string projectPath, string agentName) {
+			tasks[tid] = TaskData(tid, workspace, projectPath);
+			tasks[tid].agentName = agentName;
+		},
 		persistTaskType: (int tid, string taskType) {},
 		persistWorkflowAssignment: (int tid, string description) {},
 		persistParentTid: (int tid, int parentTid) {},
@@ -250,7 +262,7 @@ unittest
 		readPromptFile: (string relativePath, string projectPath, string[string] vars) => "",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "{}",
 		systemKeyword: () => "SYSTEM",
-		taskDir: (const TaskData* td) => buildPath(root, "tasks", td.tid.to!string),
+		taskDir: (int tid, string workspace, string projectPath) => buildPath(root, "tasks", tid.to!string),
 		outputPath: (const TaskData* td) => buildPath(root, "tasks", td.tid.to!string, "output.md"),
 		worktreePath: (const TaskData* td) => buildPath(root, "tasks", td.tid.to!string, "worktree"),
 		taskProducesCommitOutput: (string projectPath, string taskTypeName) => false,
@@ -297,7 +309,7 @@ unittest
 		onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 	));
 
-	auto tools = new CydoToolsImpl(backend, "1", new RecordingEnricher);
+	auto tools = new CydoToolsImpl(backend, "1", new RecordingEnricher, new ToolCallCancellation);
 	bool resolved;
 	McpResult result;
 	async({ return tools.createTasks([TaskSpec("child startup", "child", "trigger child startup failure")]); }).then((McpResult r) { resolved = true; result = r; });
@@ -318,6 +330,7 @@ unittest
 final class WorkflowToolsBackend : ToolsBackend
 {
 private:
+	enum cancelled = "Cancelled by the agent";
 	WorkflowToolsHost host_;
 	struct PendingAskUserQuestion
 	{
@@ -401,13 +414,17 @@ public:
 		if (description.length == 0)
 			return ValidatedTask(structuredTaskError("Task description must not be empty"));
 
-		auto parentTypeDef = host_.taskTypesForProject(parentTd.projectPath)
-			.byName(parentTd.taskType);
+		auto workspace = parentTd.workspace;
+		auto projectPath = parentTd.projectPath;
+		auto parentType = parentTd.taskType;
+		auto taskTypes = host_.taskTypesForProject(projectPath);
+		auto parentTypeDef = taskTypes.byName(parentType);
 		string resolvedTaskType = taskType;
+		CreatableTaskDef* edge;
 		if (parentTypeDef !is null
 			&& parentTypeDef.creatable_tasks.length > 0)
 		{
-			auto edge = parentTypeDef.creatable_tasks.byName(taskType);
+			edge = parentTypeDef.creatable_tasks.byName(taskType);
 			if (edge is null)
 			{
 				return ValidatedTask(structuredTaskError(
@@ -420,14 +437,13 @@ public:
 			resolvedTaskType = edge.resolvedType;
 		}
 
-		auto childTypeDef = host_.taskTypesForProject(parentTd.projectPath)
-			.byName(resolvedTaskType);
+		auto childTypeDef = taskTypes.byName(resolvedTaskType);
 		if (childTypeDef is null)
 			return ValidatedTask(structuredTaskError(
 				"Unknown task type: " ~ resolvedTaskType));
 
 		auto childAgent = host_.resolveTaskAgent(childTypeDef.agent,
-			parentTd.agentName, parentTd.workspace);
+			parentTd.agentName, workspace);
 		if (childAgent.length == 0 || !host_.isConfiguredAgentName(childAgent))
 		{
 			return ValidatedTask(structuredTaskError(format(
@@ -435,123 +451,134 @@ public:
 				resolvedTaskType, childAgent, parentTd.agentName)));
 		}
 
+		bool captureHead = childTypeDef.output_type.canFind(OutputType.commit);
+		auto taskPromptMsgSubject = taskPromptSubject(edge !is null ? parentType : "", taskType);
 		return ValidatedTask(McpResult.init, () {
-			auto pd = requireTask(parentTid,
-				"Parent task must exist before launching sub-task");
-			auto ptd = host_.taskTypesForProject(pd.projectPath)
-				.byName(pd.taskType);
-			auto ctd = host_.taskTypesForProject(pd.projectPath)
-				.byName(resolvedTaskType);
-			assert(ctd !is null,
-				format!"Validated child task type disappeared before launch: %s"
-					(resolvedTaskType));
-
-			auto childTid = host_.createTask(pd.workspace, pd.projectPath,
-				childAgent);
-			auto childTd = requireTask(childTid,
-				"Created child task must exist");
-			childTd.taskType = resolvedTaskType;
-			childTd.description = prompt;
-			childTd.firstSubmissionAccepted = true;
-			childTd.parentTid = parentTid;
-			childTd.relationType = "subtask";
-			childTd.title = description;
-
+			requireTask(parentTid, "Parent task must exist before preparing sub-task");
+			auto childTid = host_.reserveTask(workspace, projectPath, childAgent);
 			host_.persistTaskType(childTid, resolvedTaskType);
 			host_.persistWorkflowAssignment(childTid, prompt);
 			host_.persistParentTid(childTid, parentTid);
 			host_.persistRelationType(childTid, "subtask");
-			host_.persistTitle(childTid, childTd.title);
+			host_.persistTitle(childTid, description);
 
-			host_.broadcastTaskCreated(TaskCreatedMessage("task_created",
-				childTid, pd.workspace, pd.projectPath, parentTid, "subtask"));
-			host_.broadcastTaskUpdate(childTid);
-			host_.broadcastFocusHint(parentTid, childTid);
-			call.enrich(CydoItemEnrichedEvent(spawned_child: ItemEnrichmentSpawnedChild(specIndex, childTid)));
-
+			string resultNote;
 			string edgeTemplate;
-			if (ptd !is null)
+			string preparationError;
+			Promise!PreparedWorktree preparation;
+			try
 			{
-				if (auto edge = ptd.creatable_tasks.byName(taskType))
+				if (edge !is null)
 				{
 					edgeTemplate = edge.prompt_template;
+					resultNote = substituteVars(edge.result_note, ["output_dir": host_.taskDir(parentTid, workspace, projectPath)]);
+					preparation = host_.prepareWorktreeForEdge(childTid, parentTid, workspace,
+						projectPath, edge.worktree, captureHead);
+				}
+			}
+			catch (Exception e)
+				preparationError = e.msg;
+			if (preparation is null)
+				preparation = resolve(PreparedWorktree.init);
+
+			return preparation.then((PreparedWorktree prepared) {
+				LaunchedTask delegate() launch = () {
+					requireTask(parentTid, "Parent task must exist before launching sub-task");
+					host_.registerReservedTask(childTid, workspace, projectPath, childAgent);
+					auto childTd = requireTask(childTid, "Registered child task must exist");
+					childTd.taskType = resolvedTaskType;
+					childTd.description = prompt;
+					childTd.firstSubmissionAccepted = true;
+					childTd.parentTid = parentTid;
+					childTd.relationType = "subtask";
+					childTd.title = description;
+					childTd.resultNote = resultNote;
+
+					host_.broadcastTaskCreated(TaskCreatedMessage("task_created",
+						childTid, workspace, projectPath, parentTid, "subtask"));
+					host_.broadcastTaskUpdate(childTid);
+					host_.broadcastFocusHint(parentTid, childTid);
+					call.enrich(CydoItemEnrichedEvent(spawned_child: ItemEnrichmentSpawnedChild(specIndex, childTid)));
+
+					if (preparationError !is null || prepared.failure !is null)
+					{
+						failLaunch(childTid, childTd, prepared.failure !is null ? prepared.failure.msg : preparationError);
+						return LaunchedTask(childTid);
+					}
+					host_.assignWorktree(childTid, prepared.ownerTid);
+					if (prepared.headFailure !is null)
+					{
+						failLaunch(childTid, childTd, prepared.headFailure.msg);
+						return LaunchedTask(childTid);
+					}
+					if (prepared.head.length > 0)
+					{
+						childTd.taskStartHead = prepared.head;
+						host_.persistTaskStartHead(childTid, prepared.head);
+					}
+
+					string renderedPrompt;
 					try
-						childTd.resultNote = substituteVars(edge.result_note,
-							["output_dir": host_.taskDir(pd)]);
+					{
+						renderedPrompt = frameChildPrompt(childTid, childTd, childTypeDef, prompt, edgeTemplate);
+					}
 					catch (Exception e)
 					{
 						failLaunch(childTid, childTd, e.msg);
 						return LaunchedTask(childTid);
 					}
-					try
-						host_.setupWorktreeForEdge(childTid, parentTid, edge.worktree);
-					catch (WorktreePreparationFailure e)
-					{
-						failLaunch(childTid, childTd, e.msg);
-						return LaunchedTask(childTid);
-					}
-				}
-			}
+					auto subtaskMeta = host_.buildKnownSystemMessageMeta(
+						KnownSystemMessageKind.taskPrompt,
+						taskPromptMsgSubject,
+						["task_description": prompt], "task_description");
+					submitInitialTaskMessage(childTid, KnownSystemMessageKind.taskPrompt,
+						renderedPrompt, taskPromptMsgSubject, subtaskMeta, (Exception e) {
+							auto failed = requireTask(childTid,
+								"Created child task must exist when launch fails");
+							if (failed.status != TaskStatus.failed)
+								failLaunch(childTid, failed, e.msg);
+							recordChildTerminal(childTid);
+						});
 
-			if (host_.taskProducesCommitOutput(childTd.projectPath,
-				childTd.taskType) && childTd.hasWorktree)
-			{
-				string worktreePath;
-				typeof(executeDetached(["git"])) headResult;
-				try
-				{
-					worktreePath = host_.worktreePath(childTd);
-					headResult = executeDetached(["git", "-C", worktreePath, "rev-parse", "HEAD"]);
-				}
-				catch (Exception e)
-				{
-					failLaunch(childTid, childTd, e.msg);
+					infof("Task: tid=%d type=%s parent=%d", childTid,
+						resolvedTaskType, parentTid);
+
 					return LaunchedTask(childTid);
-				}
-				auto taskStartHead = headResult.output.strip;
-				if (headResult.status != 0 || taskStartHead.length == 0)
-				{
-					failLaunch(childTid, childTd, format!"Failed to capture task start HEAD in %s (status %d): %s"(
-						worktreePath, headResult.status, taskStartHead));
-					return LaunchedTask(childTid);
-				}
-				childTd.taskStartHead = taskStartHead;
-				host_.persistTaskStartHead(childTid, childTd.taskStartHead);
-			}
-
-			string renderedPrompt;
-			try
-			{
-				renderedPrompt = frameChildPrompt(childTid, childTd, ctd, prompt, edgeTemplate);
-			}
-			catch (Exception e)
-			{
-				failLaunch(childTid, childTd, e.msg);
-				return LaunchedTask(childTid);
-			}
-			auto parentTypeForSubject =
-				(ptd !is null && ptd.creatable_tasks.length > 0)
-					? pd.taskType : "";
-			auto taskPromptMsgSubject = taskPromptSubject(
-				parentTypeForSubject, taskType);
-			auto subtaskMeta = host_.buildKnownSystemMessageMeta(
-				KnownSystemMessageKind.taskPrompt,
-				taskPromptMsgSubject,
-				["task_description": prompt], "task_description");
-			submitInitialTaskMessage(childTid, KnownSystemMessageKind.taskPrompt,
-				renderedPrompt, taskPromptMsgSubject, subtaskMeta, (Exception e) {
-					auto failed = requireTask(childTid,
-						"Created child task must exist when launch fails");
-					if (failed.status != TaskStatus.failed)
-						failLaunch(childTid, failed, e.msg);
-					recordChildTerminal(childTid);
-				});
-
-			infof("Task: tid=%d type=%s parent=%d", childTid,
-				resolvedTaskType, parentTid);
-
-			return LaunchedTask(childTid);
+				};
+				return launch;
+			});
 		});
+	}
+
+	Promise!void acquireTreeTurn(string callerTid)
+	{
+		import std.conv : to;
+		return host_.acquireTreeTurn(callerTid.to!int);
+	}
+
+	void releaseTreeTurn(string callerTid)
+	{
+		import std.conv : to;
+		host_.releaseTreeTurn(callerTid.to!int);
+	}
+
+	string worktreeCallerArchiveError(string callerTid)
+	{
+		import std.conv : to;
+		return worktreeCallerArchiveError(requireTask(callerTid.to!int,
+			"Calling task must exist after acquiring the tree turn"));
+	}
+
+	private string worktreeCallerArchiveError(const TaskData* caller)
+	{
+		// Archive removes descendant checkouts but only marks the requested task.
+		for (const(TaskData)* task = caller; task !is null;
+			task = task.parentTid > 0 ? host_.getTask(task.parentTid) : null)
+		{
+			if (task.archived)
+				return format!"Task %d was archived while this call was waiting"(caller.tid);
+		}
+		return null;
 	}
 
 	bool wouldBeWriter(string callerTid, string taskType)
@@ -888,7 +915,6 @@ public:
 		import std.path : isAbsolute;
 		import std.process : environment;
 
-		enum cancelled = "Cancelled by the agent";
 		int tid;
 		TaskData* td;
 		string shell;
@@ -1000,9 +1026,11 @@ public:
 	}
 
 	Promise!McpResult registerBatchAndAwait(string callerTidStr,
-		LaunchedTask[] launchedTasks)
+		LaunchedTask[] launchedTasks, ToolCallCancellation cancellation)
 	{
 		import std.conv : to;
+
+		assert(cancellation !is null, "Task batch registration needs its call cancellation token");
 
 		int parentTid;
 		try
@@ -1028,7 +1056,11 @@ public:
 		}
 
 		auto parent = requireTask(parentTid, "Registered parent must exist");
-		if (parent.status != TaskStatus.waiting)
+		// Cancellation identifies an abandoned call even if a replacement turn is active.
+		// The status guard covers a stop that arrives ahead of cancellation. If a
+		// replacement starts before cancellation is processed, it can still look
+		// like the originating turn here.
+		if (!cancellation.cancelled && (parent.status == TaskStatus.active || parent.status == TaskStatus.pending))
 			host_.transitionTaskFrom(parentTid,
 				[TaskStatus.pending, TaskStatus.active], TaskStatus.waiting,
 				TaskNotificationChange.preserve);
@@ -1039,6 +1071,9 @@ public:
 			if (child.status == TaskStatus.completed || child.status == TaskStatus.failed)
 				recordChildTerminal(childTid);
 		}
+
+		if (cancellation.cancelled)
+			return resolve(McpResult(cancelled, true));
 
 		return awaitEvent(parentTid);
 	}
@@ -1183,7 +1218,7 @@ public:
 		return host_.singletonForTask(callerTid, target).then(
 			(int targetTid) {
 				if (cancellation.cancelled)
-					return resolve(McpResult("Cancelled by the agent", true));
+					return resolve(McpResult(cancelled, true));
 				return ask(callerTidStr, call, request, targetTid, true);
 			},
 			(Exception e) => resolve(McpResult(e.msg, true)));
@@ -2592,7 +2627,7 @@ private:
 		auto searchPath = host_.promptSearchPath(td.projectPath);
 		auto prompt = renderContinuationPrompt(contDef,
 			"Continue from where you left off.", searchPath,
-			["result_text": td.resultText, "output_dir": host_.taskDir(td)]);
+			["result_text": td.resultText, "output_dir": host_.taskDir(td.tid, td.workspace, td.projectPath)]);
 		auto message = prependTaskFraming(
 			"`SwitchMode` to `" ~ edgeName ~ "` successful.\n\n" ~ prompt,
 			host_.taskSystemPromptForMessage(td, typeDef, roleOverride),
@@ -2870,6 +2905,7 @@ import std.typecons : Nullable;
 	string persistedTaskStartHead;
 	int launchCalls;
 	bool producesCommitOutput = true;
+	taskTypes[1].output_type = [OutputType.commit];
 	bool assignWorktree = true;
 	string expectedTaskStartHead;
 
@@ -2886,6 +2922,11 @@ import std.typecons : Nullable;
 			tasks[tid] = TaskData(tid, workspace, projectPath);
 			tasks[tid].agentName = agentName;
 			return tid;
+		},
+		reserveTask: (string workspace, string projectPath, string agentName) => nextTid++,
+		registerReservedTask: (int tid, string workspace, string projectPath, string agentName) {
+			tasks[tid] = TaskData(tid, workspace, projectPath);
+			tasks[tid].agentName = agentName;
 		},
 		persistTaskType: (int tid, string taskType) {},
 		persistWorkflowAssignment: (int tid, string description) {},
@@ -2928,19 +2969,22 @@ import std.typecons : Nullable;
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
 			string subject, string[string] vars, string bodyVar) => "{}",
 		systemKeyword: () => "SYSTEM",
-		taskDir: (const TaskData* td) => buildPath(taskRoot,
-			"tasks", td.tid.to!string),
+		taskDir: (int tid, string workspace, string projectPath) => buildPath(taskRoot,
+			"tasks", tid.to!string),
 		outputPath: (const TaskData* td) => buildPath(taskRoot,
 			"tasks", td.tid.to!string, "output.md"),
 		worktreePath: (const TaskData* td) => buildPath(taskRoot,
 			"tasks", td.tid.to!string, "worktree"),
 		taskProducesCommitOutput: (string projectPath, string taskTypeName) => producesCommitOutput,
-		setupWorktreeForEdge: (int childTid, int parentTid, WorktreeMode mode) {
+		prepareWorktreeForEdge: (int childTid, int parentTid, string workspace, string projectPath,
+			WorktreeMode mode, bool captureHead) {
 			auto worktree = buildPath(taskRoot, "tasks", childTid.to!string, "worktree");
 			mkdirRecurse(worktree);
-			if (assignWorktree)
-				tasks[childTid].worktreeTid = childTid;
+			auto allocator = new WorktreeAllocator(WorktreeAllocatorHost.init, new TreeTurns,
+				(PreparedWorktree delegate() job) => resolve(job()));
+			return allocator.prepare(WorktreePlan(assignWorktree ? childTid : 0, worktree), captureHead);
 		},
+		assignWorktree: (int childTid, int ownerTid) { tasks[childTid].worktreeTid = ownerTid; },
 		linkWorktreeFiles: (const TaskData* td) {},
 		shuttingDown: () => false,
 		wakeSession: (int tid, TaskWakeWrite write) {
@@ -3009,7 +3053,7 @@ import std.typecons : Nullable;
 		onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 	));
 
-	auto tools = new CydoToolsImpl(backend, "1", new RecordingEnricher);
+	auto tools = new CydoToolsImpl(backend, "1", new RecordingEnricher, new ToolCallCancellation);
 	bool resolved;
 	McpResult result;
 	async({
@@ -3038,6 +3082,7 @@ import std.typecons : Nullable;
 	assert(persistedTaskStartHead.length == 0);
 
 	producesCommitOutput = false;
+	taskTypes[1].output_type = [];
 	assignWorktree = false;
 	resolved = false;
 	async({
@@ -3055,6 +3100,7 @@ import std.typecons : Nullable;
 	assert(persistedTaskStartHead.length == 0);
 
 	producesCommitOutput = true;
+	taskTypes[1].output_type = [OutputType.commit];
 	assignWorktree = true;
 	auto worktree = buildPath(taskRoot, "tasks", nextTid.to!string, "worktree");
 	mkdirRecurse(worktree);
@@ -3107,7 +3153,7 @@ unittest
 	auto backend = makeTestWorkflowToolsBackend(host);
 	auto validated = backend.handleCreateTask("1", new RecordingEnricher, 0, "Child task", "child",
 		"Implement it");
-	assert(validated.launch !is null);
+	assert(validated.prepare !is null);
 	assert(!validated.error.isError);
 }
 
@@ -3241,6 +3287,11 @@ version (unittest)
 					tasks[tid].agentName = agentName;
 					return tid;
 				},
+				reserveTask: (string workspace, string projectPath, string agentName) => nextTid++,
+				registerReservedTask: (int tid, string workspace, string projectPath, string agentName) {
+					tasks[tid] = TaskData(tid, workspace, projectPath);
+					tasks[tid].agentName = agentName;
+				},
 				persistTaskType: (int tid, string taskType) {},
 				persistWorkflowAssignment: (int tid, string description) {},
 				persistParentTid: (int tid, int parentTid) {},
@@ -3283,7 +3334,7 @@ version (unittest)
 				buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
 					string subject, string[string] vars,
 					string bodyVar) => "{}",
-				taskDir: (const TaskData* task) => "",
+				taskDir: (int tid, string workspace, string projectPath) => "",
 				outputPath: (const TaskData* task) => "",
 				worktreePath: (const TaskData* task) => "",
 				taskProducesCommitOutput: (string projectPath, string taskType) => false,
@@ -3408,6 +3459,16 @@ version (unittest)
 
 version (unittest) WorkflowToolsBackend makeTestWorkflowToolsBackend(WorkflowToolsHost host)
 {
+	if (host.acquireTreeTurn is null)
+	{
+		auto turns = new TreeTurns;
+		host.acquireTreeTurn = &turns.acquire;
+		host.releaseTreeTurn = &turns.release;
+	}
+	if (host.prepareWorktreeForEdge is null)
+		host.prepareWorktreeForEdge = (int childTid, int parentTid, string workspace, string projectPath, WorktreeMode mode, bool captureHead) => resolve(PreparedWorktree.init);
+	if (host.assignWorktree is null)
+		host.assignWorktree = (int, int ownerTid) { assert(ownerTid == 0); };
 	if (host.claimTurn is null)
 		host.claimTurn = (int tid, TurnPurpose purpose) => host.getTask(tid).turns.claim(purpose);
 	auto backend = new WorkflowToolsBackend(host);
@@ -3421,6 +3482,15 @@ version (unittest) WorkflowToolsBackend makeTestWorkflowToolsBackend(WorkflowToo
 				host.broadcastTaskUpdate(tid);
 		};
 	return backend;
+}
+
+version (unittest) LaunchedTask delegate() prepareTestTask(ValidatedTask validated)
+{
+	LaunchedTask delegate() launch;
+	validated.prepare().then((LaunchedTask delegate() ready) { launch = ready; });
+	drainNextTicks();
+	assert(launch !is null);
+	return launch;
 }
 
 version (unittest) Promise!McpResult awaitTestMailboxEvent(WorkflowToolsBackend backend, int tid)
@@ -3688,7 +3758,7 @@ unittest // An exit-driven keep-context refusal settles the child and releases i
 		backend.host_.persistResultText = &f.persistence.setResultText;
 
 		McpResult outcome;
-		backend.registerBatchAndAwait("1", [LaunchedTask(2)])
+		backend.registerBatchAndAwait("1", [LaunchedTask(2)], new ToolCallCancellation)
 			.then((McpResult result) { outcome = result; }).ignoreResult();
 		backend.spawnOnYieldContinuation(2);
 		drainNextTicks();
@@ -3842,8 +3912,8 @@ unittest
 	fixture.sendFailure = "the child prompt was refused";
 
 	auto validation = backend.handleCreateTask("1", new RecordingEnricher, 0, "child", "child", "first prompt");
-	assert(validation.launch !is null, validation.error.text);
-	auto launched = validation.launch();
+	assert(validation.prepare !is null, validation.error.text);
+	auto launched = prepareTestTask(validation)();
 	drainNextTicks();
 
 	auto child = launched.childTid in fixture.tasks;
@@ -3898,15 +3968,15 @@ unittest
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
-		auto first = b.handleCreateTask("1", new RecordingEnricher, 0, "first", "child", "first prompt").launch();
-		auto second = b.handleCreateTask("1", new RecordingEnricher, 1, "second", "child", "second prompt").launch();
+		auto first = prepareTestTask(b.handleCreateTask("1", new RecordingEnricher, 0, "first", "child", "first prompt"))();
+		auto second = prepareTestTask(b.handleCreateTask("1", new RecordingEnricher, 1, "second", "child", "second prompt"))();
 		final switch (wait)
 		{
 		case ParentWait.beforeRegistration:
 			break;
 		case ParentWait.activeBatch:
 		case ParentWait.waitingBatch:
-			b.registerBatchAndAwait("1", [first, second]).ignoreResult();
+			b.registerBatchAndAwait("1", [first, second], new ToolCallCancellation).ignoreResult();
 			if (wait == ParentWait.activeBatch)
 				f.tasks[1].status = TaskStatus.active;
 			break;
@@ -4776,7 +4846,7 @@ unittest
 		f.tasks[1].turns.observeTurn();
 		auto b = f.makeBackend();
 		McpResult outcome, retry;
-		b.registerBatchAndAwait("1", [LaunchedTask(2), LaunchedTask(3)]).then((McpResult r) {
+		b.registerBatchAndAwait("1", [LaunchedTask(2), LaunchedTask(3)], new ToolCallCancellation).then((McpResult r) {
 			outcome = r;
 		}).ignoreResult();
 		assert(b.finalizeCompletedSubTask(2));
@@ -4830,7 +4900,7 @@ unittest
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto b = f.makeBackend();
 		McpResult outcome;
-		b.registerBatchAndAwait("1", [LaunchedTask(2)]).then((McpResult r) {
+		b.registerBatchAndAwait("1", [LaunchedTask(2)], new ToolCallCancellation).then((McpResult r) {
 			outcome = r;
 		}).ignoreResult();
 		if (failed)
@@ -4867,7 +4937,7 @@ unittest
 		auto b = f.makeBackend();
 		McpResult batchResult, askResult, answerResult;
 		int batchOutcomes, askOutcomes, reminders, onYieldCalls;
-		b.registerBatchAndAwait("1", [LaunchedTask(2)]).then((McpResult r) {
+		b.registerBatchAndAwait("1", [LaunchedTask(2)], new ToolCallCancellation).then((McpResult r) {
 			batchResult = r;
 			batchOutcomes++;
 		}).ignoreResult();
@@ -5007,10 +5077,10 @@ unittest
 		auto b = f.makeBackend();
 		bool grandparentDone, parentDone, askDone, answerDone;
 		McpResult grandparentResult, parentResult, askResult, answerResult;
-		b.registerBatchAndAwait("1", [LaunchedTask(2)]).then((McpResult r) {
+		b.registerBatchAndAwait("1", [LaunchedTask(2)], new ToolCallCancellation).then((McpResult r) {
 			grandparentDone = true; grandparentResult = r;
 		}).ignoreResult();
-		b.registerBatchAndAwait("2", [LaunchedTask(3)]).then((McpResult r) {
+		b.registerBatchAndAwait("2", [LaunchedTask(3)], new ToolCallCancellation).then((McpResult r) {
 			parentDone = true; parentResult = r;
 		}).ignoreResult();
 		auto call = new RecordingEnricher;
@@ -6221,8 +6291,11 @@ unittest
 		taskDirFor: (int tid, string workspace, string projectPath) => buildPath(root, tid.to!string),
 		worktreePath: &worktreePath,
 		persistWorktreeTid: (int, int) {},
-	), new TreeTurns);
-	b.host_.setupWorktreeForEdge = &allocator.setupForEdge;
+	), new TreeTurns, (PreparedWorktree delegate() job) => resolve(job()));
+	b.host_.prepareWorktreeForEdge = (int childTid, int parentTid, string workspace, string projectPath,
+		WorktreeMode mode, bool captureHead) => allocator.prepare(
+			allocator.plan(parentTid, childTid, workspace, projectPath, mode), captureHead);
+	b.host_.assignWorktree = &allocator.assign;
 	int[] sent;
 	b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
 		const(ContentBlock)[] broadcastContent, string meta, string nonce, void delegate(TaskData*) commit) {
@@ -6231,7 +6304,7 @@ unittest
 			f.tasks[tid].turns.accept(claim);
 			return resolve(SubmissionOutcome());
 		};
-	auto tools = new CydoToolsImpl(b, "1", new RecordingEnricher);
+	auto tools = new CydoToolsImpl(b, "1", new RecordingEnricher, new ToolCallCancellation);
 	McpResult[] results;
 	async({
 		return tools.createTasks([TaskSpec("one", "child", "first"),
@@ -6262,9 +6335,9 @@ unittest
 		worktreePath: &worktreePath,
 		persistWorktreeTid: (int, int) { throw ownerFailure; },
 	), new TreeTurns);
-	b.host_.setupWorktreeForEdge = &failingAllocator.setupForEdge;
+	b.host_.assignWorktree = &failingAllocator.assign;
 	auto launch = b.handleCreateTask("1", new RecordingEnricher, 0, "write failure", "child", "prompt");
-	assert(collectException(launch.launch()) is ownerFailure);
+	assert(collectException(prepareTestTask(launch)()) is ownerFailure);
 	assert(f.tasks[5].status == TaskStatus.pending && f.tasks[5].worktreeTid == 0);
 }
 
@@ -6336,7 +6409,7 @@ unittest
 					: reject!SubmissionOutcome(commitFailure);
 			};
 
-		auto tools = new CydoToolsImpl(b, "1", new RecordingEnricher);
+		auto tools = new CydoToolsImpl(b, "1", new RecordingEnricher, new ToolCallCancellation);
 		McpResult[] results;
 		async({
 			return tools.createTasks([
@@ -6396,15 +6469,15 @@ unittest
 		auto batchScratch = TestDir("bi");
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto b = f.makeBackend();
-		auto first = b.handleCreateTask("1", new RecordingEnricher, 0, "first", "child", "first prompt").launch();
-		auto second = b.handleCreateTask("1", new RecordingEnricher, 1, "second", "child", "second prompt").launch();
+		auto first = prepareTestTask(b.handleCreateTask("1", new RecordingEnricher, 0, "first", "child", "first prompt"))();
+		auto second = prepareTestTask(b.handleCreateTask("1", new RecordingEnricher, 1, "second", "child", "second prompt"))();
 		assert(f.tasks[first.childTid].status == TaskStatus.active);
 		assert(f.tasks[second.childTid].status == TaskStatus.active);
 		assert(f.tasks[1].status == TaskStatus.active);
 		assert(f.persistence.loadTaskDeps().length == 0);
 
 		McpResult result;
-		b.registerBatchAndAwait("1", [first, first]).then((McpResult r) {
+		b.registerBatchAndAwait("1", [first, first], new ToolCallCancellation).then((McpResult r) {
 			result = r;
 		}).ignoreResult();
 		drainNextTicks();
@@ -6429,9 +6502,9 @@ unittest
 	auto third = b.handleCreateTask("1", firstCall, 1, "third", "child", "third prompt");
 	assert(firstCall.events.length == 0 && secondCall.events.length == 0);
 
-	auto firstChild = first.launch().childTid;
-	auto secondChild = second.launch().childTid;
-	auto thirdChild = third.launch().childTid;
+	auto firstChild = prepareTestTask(first)().childTid;
+	auto secondChild = prepareTestTask(second)().childTid;
+	auto thirdChild = prepareTestTask(third)().childTid;
 	assert(firstCall.events == [
 		CydoItemEnrichedEvent(spawned_child: ItemEnrichmentSpawnedChild(0, firstChild)),
 		CydoItemEnrichedEvent(spawned_child: ItemEnrichmentSpawnedChild(1, thirdChild)),
@@ -8063,7 +8136,7 @@ version (unittest) private Promise!McpResult dispatchBatchFixtureTool(
 	import cydo.mcp.tools : CydoTools, CydoToolsImpl;
 
 	auto dispatched = async({
-		auto dispatcher = mcpToolDispatcher!CydoTools(new CydoToolsImpl(backend, "1", new RecordingEnricher));
+		auto dispatcher = mcpToolDispatcher!CydoTools(new CydoToolsImpl(backend, "1", new RecordingEnricher, new ToolCallCancellation));
 		return dispatcher.dispatch(tool, JSONFragment(args));
 	});
 	// Use the transport's fail-fast rejection behavior when driving the dispatcher.
@@ -8182,7 +8255,7 @@ unittest
 	auto lifecycle = TaskLifecycle(getTask: b.host_.getTask);
 	b.host_.transitionTaskFrom = &lifecycle.transitionTask;
 
-	auto dispatcher = mcpToolDispatcher!CydoTools(new CydoToolsImpl(b, "1", new RecordingEnricher));
+	auto dispatcher = mcpToolDispatcher!CydoTools(new CydoToolsImpl(b, "1", new RecordingEnricher, new ToolCallCancellation));
 	resolve().then(() {
 		return dispatcher.dispatch("Ask", JSONFragment(`{"tid":2,"message":"question"}`));
 	}).ignoreResult();
@@ -8403,7 +8476,7 @@ unittest
 		b.handleAsk("2", new RecordingEnricher, "question for parent", 1).ignoreResult();
 		McpResult carrier;
 		if (taskCarrier)
-			b.registerBatchAndAwait("1", [LaunchedTask(2)])
+			b.registerBatchAndAwait("1", [LaunchedTask(2)], new ToolCallCancellation)
 				.then((McpResult result) { carrier = result; }).ignoreResult();
 		drainNextTicks();
 		assert(b.mailbox(1).empty && !b.hasPendingChildQuestion(1));
@@ -8447,7 +8520,7 @@ unittest
 
 	b.handleAsk("3", new RecordingEnricher, "in-flight question", 1).ignoreResult();
 	McpResult pending;
-	b.registerBatchAndAwait("1", [LaunchedTask(2)])
+	b.registerBatchAndAwait("1", [LaunchedTask(2)], new ToolCallCancellation)
 		.then((McpResult result) { pending = result; }).ignoreResult();
 	drainNextTicks();
 	assert(pending.settleDelivery !is null);
@@ -8827,7 +8900,7 @@ version (unittest) private void assertRecordedFollowUp(RecordedFollowUp followUp
 	b.host_.persistResultText = &f.persistence.setResultText;
 	McpResult[] batches, answers;
 	void collectBatch(McpResult result) { batches ~= result; }
-	b.registerBatchAndAwait("1", [LaunchedTask(2), LaunchedTask(3)])
+	b.registerBatchAndAwait("1", [LaunchedTask(2), LaunchedTask(3)], new ToolCallCancellation)
 		.then(&collectBatch).ignoreResult();
 	assert(b.finalizeCompletedSubTask(2));
 	drainNextTicks();
@@ -9373,7 +9446,7 @@ version (unittest) private void testMailboxInputClosed(bool queued, bool batch, 
 	McpResult[] ownResults, incomingResults;
 
 	if (batch)
-		b.registerBatchAndAwait("2", [LaunchedTask(3)])
+		b.registerBatchAndAwait("2", [LaunchedTask(3)], new ToolCallCancellation)
 			.then((McpResult item) { ownResults ~= item; }).ignoreResult();
 	else if (!queued)
 		b.handleAsk("2", new RecordingEnricher, "outgoing question", 3)
@@ -9508,4 +9581,593 @@ unittest
 	assert(oldResults.length == 0);
 	assert(f.sentTids == [2] && f.sentBodies[0].canFind("question for the replacement"));
 	assert(b.questions_[qid].presented && b.mailbox(2).empty);
+}
+
+version (unittest)
+private final class GatedTaskWorktreeFixture
+{
+	import cydo.mcp.tools : CydoToolsImpl, TaskSpec;
+	import cydo.domain.tasks.model : worktreePathForTaskDir;
+	import std.conv : to;
+	import std.file : mkdirRecurse, write;
+	import std.path : buildPath;
+
+	BatchInvariantFixture batch;
+	WorkflowToolsBackend backend;
+	TreeTurns turns;
+	Promise!void gate;
+	size_t jobs;
+	int[] created;
+	int[] submitted;
+	string[] prompts;
+	McpResult[int] results;
+	string scratch;
+
+	this(scope ref const(ScopedEnv) gitEnv, string scratch, WorktreeMode mode,
+		WorktreeAllocator.HeadReader readHead = null)
+	{
+		this.scratch = scratch;
+		batch = new BatchInvariantFixture(scratch);
+		auto repo = batch.projectPath;
+		mkdirRecurse(repo);
+		initTestRepo(gitEnv, repo);
+		write(buildPath(repo, "tracked"), "committed contents");
+		checkedTestGit(["-C", repo, "add", "tracked"]);
+		checkedTestGit(["-C", repo, "commit", "-m", "init"]);
+		batch.taskTypes[0].creatable_tasks[0].worktree = mode;
+		backend = batch.makeBackend();
+		foreach (tid; 1 .. batch.nextTid)
+		{
+			auto task = &batch.tasks[tid];
+			auto storedTid = batch.persistence.createTask(task.workspace, task.projectPath, task.agentName);
+			assert(storedTid == tid);
+		}
+		backend.host_.reserveTask = (string workspace, string projectPath, string agentName) {
+			auto tid = batch.persistence.createTask(workspace, projectPath, agentName);
+			assert(tid == batch.nextTid);
+			batch.nextTid++;
+			return tid;
+		};
+		turns = new TreeTurns;
+		gate = new Promise!void;
+		auto allocator = new WorktreeAllocator(WorktreeAllocatorHost(
+			getTask: backend.host_.getTask,
+			findRootTid: &rootOf,
+			taskDirFor: (int tid, string workspace, string projectPath) => taskDir(tid),
+			worktreePath: (const TaskData* task) => checkout(task.worktreeTid),
+			persistWorktreeTid: &batch.persistence.setWorktreeTid,
+		), turns, (PreparedWorktree delegate() job) {
+			jobs++;
+			return gate.then(() => job());
+		}, readHead);
+		backend.host_.acquireTreeTurn = (int tid) => turns.acquire(rootOf(tid));
+		backend.host_.releaseTreeTurn = (int tid) { turns.release(rootOf(tid)); };
+		backend.host_.prepareWorktreeForEdge = (int childTid, int parentTid, string workspace,
+			string projectPath, WorktreeMode edgeMode, bool captureHead) =>
+			allocator.prepare(allocator.plan(parentTid, childTid, workspace, projectPath, edgeMode), captureHead);
+		backend.host_.assignWorktree = &allocator.assign;
+		backend.host_.broadcastTaskCreated = (TaskCreatedMessage message) { created ~= message.tid; };
+		backend.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim,
+			const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent,
+			string meta, string nonce, void delegate(TaskData*) commit) {
+			submitted ~= tid;
+			prompts ~= content[0].text;
+			if (commit !is null) commit(&batch.tasks[tid]);
+			batch.tasks[tid].turns.accept(claim);
+			return resolve(SubmissionOutcome());
+		};
+	}
+
+	int rootOf(int tid)
+	{
+		while (batch.tasks[tid].parentTid > 0)
+			tid = batch.tasks[tid].parentTid;
+		return tid;
+	}
+
+	string taskDir(int tid) { return buildPath(scratch, tid.to!string); }
+
+	string checkout(int tid) { return worktreePathForTaskDir(taskDir(tid)); }
+
+	RecordingEnricher start(int parentTid, ToolCallCancellation cancellation = new ToolCallCancellation)
+	{
+		batch.tasks[parentTid].turns.observeTurn();
+		auto call = new RecordingEnricher;
+		auto tools = new CydoToolsImpl(backend, parentTid.to!string, call, cancellation);
+		async(() => tools.createTasks([TaskSpec("child task", "child", "initial prompt")]))
+			.then((McpResult result) { results[parentTid] = result; }).ignoreResult();
+		drainNextTicks();
+		return call;
+	}
+
+	void complete(int childTid)
+	{
+		batch.tasks[childTid].resultText = "child finished";
+		assert(backend.finalizeCompletedSubTask(childTid));
+		drainNextTicks();
+	}
+
+	void assertSuccessfulResult(int parentTid)
+	{
+		assert(parentTid in results);
+		assert(!results[parentTid].isError, results[parentTid].text);
+		backend.onToolCallDelivered(parentTid.to!string, results[parentTid]);
+	}
+}
+
+// Two Task calls in the same tree share one required root checkout.
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("bwt");
+	auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.require);
+	f.batch.tasks[2].taskType = "parent";
+	f.start(1);
+	assert(f.jobs == 1);
+	f.start(2);
+	assert(f.jobs == 1);
+	assert(f.created.length == 0);
+
+	f.gate.fulfill();
+	socketManager.loop();
+	assert(f.jobs == 1);
+	assert(f.created == [3, 4] && f.submitted == [3, 4]);
+	foreach (tid; [3, 4])
+	{
+		assert(f.batch.tasks[tid].worktreeTid == 1);
+		assert(f.batch.tasks[tid].status == TaskStatus.active);
+		f.complete(tid);
+	}
+	f.assertSuccessfulResult(1);
+	f.assertSuccessfulResult(2);
+}
+
+// A require edge waits for archive restoration and reuses the restored checkout.
+unittest
+{
+	import ae.net.http.websocket : WebSocketAdapter;
+	import cydo.workflow.workspace.archive_manager :
+		ArchiveExecutionPlan, ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
+	import cydo.workflow.workspace.worktree : addWorktree, archiveWorktree, hasArchiveRef;
+	import std.file : exists, mkdirRecurse, readText, write;
+	import std.path : buildPath;
+	import std.string : strip;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("bwt");
+	auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.require);
+	auto repo = f.batch.projectPath;
+	auto checkout = f.checkout(1);
+	mkdirRecurse(f.taskDir(1));
+	addWorktree(repo, 1, checkout);
+	write(buildPath(checkout, "tracked"), "worktree edits");
+	archiveWorktree(checkout, repo, 1);
+	assert(!exists(checkout) && hasArchiveRef(repo, 1));
+	f.batch.tasks[1].worktreeTid = 1;
+	f.batch.tasks[1].archived = true;
+
+	ArchiveTaskSnapshot[int] snapshots;
+	snapshots[1] = ArchiveTaskSnapshot(1, 0, true, false, false, "local", repo);
+	ArchiveManager manager;
+	auto restoreGate = new Promise!void;
+	int[] restoredOps;
+	manager = new ArchiveManager(ArchiveManagerHost(
+		sharedTmpBase: scratch.path,
+		tryGetTask: (int tid, out ArchiveTaskSnapshot snapshot) {
+			snapshot = snapshots[tid];
+			return true;
+		},
+		snapshotTasks: () => snapshots.dup,
+		tryTaskDir: (int tid, string workspace, string projectPath) => f.taskDir(tid),
+		updateTaskState: (int tid, bool archived, bool archiving) {
+			snapshots[tid].archived = archived;
+			f.batch.tasks[tid].archived = archived;
+			snapshots[tid].archiving = archiving;
+			return true;
+		},
+		persistArchived: (int tid, bool archived) { assert(tid == 1 && !archived); },
+		broadcastTaskUpdate: (int tid) {},
+		sendError: (WebSocketAdapter ws, int tid, string message) { assert(false, message); },
+		markArchiveQueued: (int tid, bool goal) { snapshots[tid].archiving = true; },
+		pendingBatchParent: (int tid) => 0,
+	), f.turns, (ArchiveExecutionPlan plan) {
+		foreach (op; plan.ops)
+			restoredOps ~= op.tid;
+		return restoreGate.then(() => manager.executeTransitionPlan(plan));
+	});
+	manager.handleSetArchived(null, 1, false);
+	drainNextTicks();
+	assert(restoredOps == [1] && !exists(checkout));
+
+	f.start(1);
+	assert(f.jobs == 0);
+	assert(f.created.length == 0 && f.submitted.length == 0);
+	restoreGate.fulfill();
+	socketManager.loop();
+	assert(!snapshots[1].archived && !snapshots[1].archiving);
+	assert(f.jobs == 0 && f.submitted == [3]);
+	assert(f.batch.tasks[3].status == TaskStatus.active && f.batch.tasks[3].worktreeTid == 1);
+	assert(checkedTestGit(["-C", checkout, "branch", "--show-current"]).strip == "cydo/1");
+	assert(readText(buildPath(checkout, "tracked")) == "worktree edits");
+	f.complete(3);
+	f.assertSuccessfulResult(1);
+}
+
+// A fork child is published and started only after its checkout and HEAD are ready.
+unittest
+{
+	import std.string : strip;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("bwt");
+	auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.fork);
+	f.batch.taskTypes[1].output_type = [OutputType.commit];
+	auto childTid = f.batch.nextTid;
+	auto call = f.start(1);
+	assert(f.jobs == 1 && f.batch.nextTid == childTid + 1);
+	assert(childTid !in f.batch.tasks);
+	assert(f.created.length == 0 && call.events.length == 0);
+	assert(f.batch.persistence.loadTaskDeps().length == 0);
+
+	f.gate.fulfill();
+	socketManager.loop();
+	assert(f.created == [childTid] && f.submitted == [childTid]);
+	assert(f.batch.tasks[1].status == TaskStatus.waiting);
+	assert(call.events == [
+		CydoItemEnrichedEvent(spawned_child: ItemEnrichmentSpawnedChild(0, childTid)),
+	]);
+	auto child = &f.batch.tasks[childTid];
+	assert(child.status == TaskStatus.active && child.worktreeTid == childTid);
+	assert(child.taskStartHead == checkedTestGit(["-C", f.checkout(childTid), "rev-parse", "HEAD"]).strip);
+	auto deps = f.batch.persistence.loadTaskDeps();
+	assert(deps.length == 1 && deps[0].parentTid == 1 && deps[0].childTids == [childTid]);
+	f.complete(childTid);
+	f.assertSuccessfulResult(1);
+}
+
+// A failed HEAD read leaves the new fork assigned to the failed child.
+unittest
+{
+	import std.algorithm.searching : find;
+	import std.string : strip;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("bwt");
+	enum headError = "Injected task start HEAD read failure";
+	auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.fork,
+		delegate string(string path) {
+			throw new Exception(headError);
+		});
+	f.batch.taskTypes[1].output_type = [OutputType.commit];
+	auto childTid = f.batch.nextTid;
+	f.start(1);
+
+	f.gate.fulfill();
+	socketManager.loop();
+
+	auto checkout = f.checkout(childTid);
+	assert(checkedTestGit(["-C", checkout, "symbolic-ref", "--short", "HEAD"]).strip
+		== worktreeBranchName(childTid));
+	auto child = &f.batch.tasks[childTid];
+	assert(child.status == TaskStatus.failed && child.error == headError);
+	assert(f.submitted.length == 0);
+	assert(child.worktreeTid == childTid);
+	auto rows = f.batch.persistence.loadTasks().find!(row => row.tid == childTid);
+	assert(rows.length > 0 && rows[0].worktreeTid == childTid);
+}
+
+// A stopped parent keeps its status and can receive the batch result on a later turn.
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	foreach (stoppedStatus; [TaskStatus.alive, TaskStatus.completed])
+	{
+		auto scratch = TestDir("bwt");
+		auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.fork);
+		f.start(1);
+		assert(f.jobs == 1 && f.batch.tasks[1].status == TaskStatus.active);
+
+		f.batch.tasks[1].status = stoppedStatus;
+		f.batch.tasks[1].turns.closeTurnForTest();
+		f.backend.onTaskTerminal(1);
+		f.gate.fulfill();
+		socketManager.loop();
+		assert(f.submitted == [3] && f.batch.tasks[3].status == TaskStatus.active);
+		assert(f.batch.tasks[1].status == stoppedStatus);
+
+		// Suppress recovery wakes so the undelivered result stays in the mailbox.
+		f.batch.shuttingDown = true;
+		f.complete(3);
+		assert(1 in f.results);
+		if (stoppedStatus == TaskStatus.alive)
+		{
+			assert(!f.results[1].isError);
+			f.backend.onMcpDeliveryFailed("1", f.results[1]);
+			drainNextTicks();
+		}
+		assert(f.batch.tasks[1].status == stoppedStatus);
+		assert(f.backend.mailbox(1).events == [MailboxEvent(MailboxEvent.Kind.batch, 3)]);
+	}
+}
+
+// Cancelling during fork preparation leaves the replacement turn active.
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("bwt");
+	auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.fork);
+	auto cancellation = new ToolCallCancellation;
+	f.start(1, cancellation);
+	assert(f.jobs == 1 && f.created.length == 0);
+
+	cancellation.cancel();
+	f.batch.tasks[1].status = TaskStatus.alive;
+	f.batch.tasks[1].turns.closeTurnForTest();
+	f.batch.tasks[1].turns.observeTurn();
+	f.batch.tasks[1].status = TaskStatus.active;
+	f.gate.fulfill();
+	socketManager.loop();
+
+	assert(f.batch.tasks[1].status == TaskStatus.active, "Registration changed the replacement turn's status");
+	assert(f.created == [3] && f.submitted == [3]);
+	assert(f.batch.tasks[3].status == TaskStatus.active);
+	assert(f.backend.pendingBatchParent(3) == 1);
+	auto deps = f.batch.persistence.loadTaskDeps();
+	assert(deps.length == 1 && deps[0].parentTid == 1 && deps[0].childTids == [3]);
+	assert(1 in f.results);
+	assert(f.results[1].isError && f.results[1].text == "Cancelled by the agent");
+	assert(f.results[1].settleDelivery is null && !f.backend.mailbox(1).hasWaiter);
+
+	f.complete(3);
+	assert(f.backend.mailbox(1).events == [MailboxEvent(MailboxEvent.Kind.batch, deps[0].batchId)]);
+	assert(f.batch.sentTids.length == 0 && f.batch.tasks[1].status == TaskStatus.active);
+
+	f.batch.tasks[1].status = TaskStatus.alive;
+	f.batch.tasks[1].turns.closeTurnForTest();
+	assert(f.backend.pump(1));
+	drainNextTicks();
+	assert(f.batch.sentTids == [1] && f.batch.sentBodies.length == 1);
+	assert(f.batch.sentBodies[0].canFind(systemMessageSubject(KnownSystemMessageKind.subTaskResults))
+		&& f.batch.sentBodies[0].canFind("child finished"));
+	assert(f.backend.mailbox(1).empty && f.backend.pendingBatchParent(3) == 0);
+	assert(f.batch.persistence.loadTaskDeps().length == 0);
+}
+
+// An idle parent receives a cancelled call's batch through its mailbox.
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("bwt");
+	auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.fork);
+	auto cancellation = new ToolCallCancellation;
+	f.start(1, cancellation);
+	assert(f.jobs == 1 && f.created.length == 0);
+
+	cancellation.cancel();
+	f.batch.tasks[1].status = TaskStatus.alive;
+	f.batch.tasks[1].turns.closeTurnForTest();
+	f.gate.fulfill();
+	socketManager.loop();
+
+	assert(f.batch.tasks[1].status == TaskStatus.alive);
+	assert(!f.backend.mailbox(1).hasWaiter);
+	assert(f.submitted == [3]);
+	// Completing the batch pumps the idle parent immediately.
+	f.complete(3);
+	assert(f.batch.sentTids == [1] && f.batch.sentBodies.length == 1);
+	assert(f.batch.sentBodies[0].canFind(systemMessageSubject(KnownSystemMessageKind.subTaskResults))
+		&& f.batch.sentBodies[0].canFind("child finished"));
+	assert(f.backend.mailbox(1).empty && f.backend.pendingBatchParent(3) == 0);
+}
+
+// Task keeps its validated definition, parent coordinates, and prompt subject.
+unittest
+{
+	import std.file : write;
+	import std.path : buildPath;
+	import std.string : strip;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("bwt");
+	auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.fork);
+	f.batch.taskTypes[1].output_type = [OutputType.commit];
+	f.batch.taskTypes[1].prompt_template = "child.md";
+	write(buildPath(scratch.path, "child.md"), "Validated child template\n\n{{ task_description }}");
+	f.backend.host_.promptSearchPath = (string projectPath) => [scratch.path];
+	f.turns.acquire(1);
+	f.start(1);
+	assert(f.jobs == 0 && f.created.length == 0);
+
+	f.batch.tasks[1].workspace = "other-workspace";
+	f.batch.tasks[1].projectPath = buildPath(scratch.path, "other-project");
+	f.turns.release(1);
+	drainNextTicks();
+	assert(f.jobs == 1 && f.created.length == 0);
+
+	f.batch.tasks[1].taskType = "child";
+	f.batch.taskTypes = [f.batch.taskTypes[0]];
+	f.gate.fulfill();
+	socketManager.loop();
+	assert(f.submitted == [3] && f.batch.tasks[3].status == TaskStatus.active);
+	assert(f.batch.tasks[3].workspace == "local");
+	assert(f.batch.tasks[3].projectPath == f.batch.projectPath);
+	assert(f.prompts[0].canFind("[SYSTEM: Task prompt: parent -> child]"), f.prompts[0]);
+	assert(f.prompts[0].canFind("Validated child template") && f.prompts[0].canFind("initial prompt"));
+	assert(f.batch.tasks[3].taskStartHead == checkedTestGit(["-C", f.checkout(3), "rev-parse", "HEAD"]).strip);
+	f.complete(3);
+	f.assertSuccessfulResult(1);
+}
+
+version (unittest)
+private final class ArchiveFirstWorktreeFixture
+{
+	import ae.net.http.websocket : WebSocketAdapter;
+	import cydo.workflow.workspace.archive_manager :
+		ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
+	import cydo.workflow.workspace.worktree : addWorktree, hasArchiveRef;
+	import std.file : exists, mkdirRecurse, readText, write;
+	import std.path : buildPath;
+
+	enum dirtyContents = "worktree edits";
+	GatedTaskWorktreeFixture worktrees;
+	ArchiveManager archive;
+	size_t preparations;
+	size_t assignments;
+	size_t links;
+
+	this(scope ref const(ScopedEnv) gitEnv, string scratch, WorktreeMode mode)
+	{
+		auto f = new GatedTaskWorktreeFixture(gitEnv, scratch, mode);
+		worktrees = f;
+		mkdirRecurse(f.taskDir(1));
+		addWorktree(f.batch.projectPath, 1, f.checkout(1));
+		write(buildPath(f.checkout(1), "tracked"), dirtyContents);
+		// An earlier require child uses the root checkout while the root has owner 0.
+		f.batch.tasks[2].worktreeTid = 1;
+		f.batch.persistence.setWorktreeTid(2, 1);
+		f.batch.tasks[2].taskType = "parent";
+
+		auto prepare = f.backend.host_.prepareWorktreeForEdge;
+		f.backend.host_.prepareWorktreeForEdge = (int childTid, int parentTid, string workspace,
+			string projectPath, WorktreeMode edgeMode, bool captureHead) {
+			preparations++;
+			return prepare(childTid, parentTid, workspace, projectPath, edgeMode, captureHead);
+		};
+		auto assign = f.backend.host_.assignWorktree;
+		f.backend.host_.assignWorktree = (int tid, int ownerTid) {
+			assignments++;
+			assign(tid, ownerTid);
+		};
+		f.backend.host_.linkWorktreeFiles = (const TaskData*) { links++; };
+		f.backend.host_.worktreePath = (const TaskData* task) => f.checkout(task.worktreeTid);
+
+		archive = new ArchiveManager(ArchiveManagerHost(
+			sharedTmpBase: scratch,
+			tryGetTask: (int tid, out ArchiveTaskSnapshot snapshot) {
+				auto task = tid in f.batch.tasks;
+				if (task is null)
+					return false;
+				snapshot = snapshotOf(*task);
+				return true;
+			},
+			snapshotTasks: () {
+				ArchiveTaskSnapshot[int] snapshots;
+				foreach (tid, ref task; f.batch.tasks)
+					snapshots[tid] = snapshotOf(task);
+				return snapshots;
+			},
+			tryTaskDir: (int tid, string workspace, string projectPath) => f.taskDir(tid),
+			updateTaskState: (int tid, bool archived, bool archiving) {
+				f.batch.tasks[tid].archived = archived;
+				f.batch.tasks[tid].archiving = archiving;
+				return true;
+			},
+			persistArchived: &f.batch.persistence.setArchived,
+			broadcastTaskUpdate: (int tid) {},
+			sendError: (WebSocketAdapter ws, int tid, string message) { assert(false, message); },
+			markArchiveQueued: (int tid, bool goal) {
+				f.batch.tasks[tid].archiving = true;
+				f.batch.tasks[tid].archivingTo = goal;
+			},
+			pendingBatchParent: &f.backend.pendingBatchParent,
+		), f.turns);
+	}
+
+	private static ArchiveTaskSnapshot snapshotOf(ref const TaskData task)
+	{
+		return ArchiveTaskSnapshot(task.tid, task.parentTid, task.archived, task.archiving,
+			task.status == TaskStatus.active, task.workspace, task.projectPath);
+	}
+
+	void runArchiveAheadOf(void delegate() queueCall)
+	{
+		auto f = worktrees;
+		f.turns.acquire(1);
+		archive.handleSetArchived(null, 1, true);
+		assert(f.batch.tasks[1].archiving && !f.batch.tasks[1].archived);
+		queueCall();
+		drainNextTicks();
+		assert(preparations == 0 && f.jobs == 0);
+
+		// The calls were admitted while the sessions were still running.
+		foreach (tid; [2, 1])
+		{
+			f.batch.tasks[tid].status = TaskStatus.completed;
+			f.batch.tasks[tid].turns.closeTurnForTest();
+			f.backend.onTaskTerminal(tid);
+		}
+		// Let unexpected Git preparation finish so a missing guard fails the assertions.
+		f.gate.fulfill();
+		f.turns.release(1);
+		socketManager.loop();
+	}
+
+	void assertArchivePreserved()
+	{
+		auto f = worktrees;
+		assert(preparations == 0 && f.jobs == 0,
+			"The queued call started worktree preparation after archive");
+		assert(assignments == 0 && links == 0);
+		assert(f.created.length == 0 && f.submitted.length == 0);
+		assert(f.batch.tasks.length == 2);
+		assert(f.batch.tasks[1].worktreeTid == 0 && f.batch.tasks[2].worktreeTid == 1);
+		assert(f.batch.persistence.loadTaskDeps().length == 0);
+		auto rows = f.batch.persistence.loadTasks();
+		assert(rows.length == 2);
+		foreach (row; rows)
+		{
+			assert(row.worktreeTid == (row.tid == 1 ? 0 : 1));
+			assert(row.archived == (row.tid == 1));
+		}
+		assert(f.batch.tasks[1].archived && !f.batch.tasks[1].archiving);
+		assert(!f.batch.tasks[2].archived);
+		assert(!exists(f.checkout(1)) && hasArchiveRef(f.batch.projectPath, 1));
+	}
+
+	void assertRestoresDirtyCheckout()
+	{
+		auto f = worktrees;
+		archive.handleSetArchived(null, 1, false);
+		socketManager.loop();
+		assert(!f.batch.tasks[1].archived && !f.batch.tasks[1].archiving);
+		assert(!hasArchiveRef(f.batch.projectPath, 1));
+		assert(readText(buildPath(f.checkout(1), "tracked")) == dirtyContents);
+	}
+}
+
+// A queued Task is rejected when archive wins, including for a caller under the archived root.
+unittest
+{
+	struct Scenario
+	{
+		int callerTid;
+		WorktreeMode mode;
+	}
+
+	auto gitEnv = testGitEnvironment();
+	foreach (scenario; [
+		Scenario(1, WorktreeMode.require),
+		Scenario(2, WorktreeMode.require),
+		Scenario(2, WorktreeMode.inherit),
+	])
+	{
+		auto scratch = TestDir("bwt");
+		auto fixture = new ArchiveFirstWorktreeFixture(gitEnv, scratch.path, scenario.mode);
+		auto f = fixture.worktrees;
+		auto callerTid = scenario.callerTid;
+		RecordingEnricher call;
+		fixture.runArchiveAheadOf({
+			call = f.start(callerTid);
+			assert(callerTid !in f.results);
+		});
+
+		fixture.assertArchivePreserved();
+		assert(callerTid in f.results);
+		auto result = f.results[callerTid];
+		assert(result.isError
+			&& result.text == format!"Task %d was archived while this call was waiting"(callerTid),
+			result.text);
+		assert(call.events.length == 0);
+		fixture.assertRestoresDirtyCheckout();
+	}
 }
