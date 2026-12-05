@@ -303,12 +303,13 @@ interface ToolsBackend
 	string worktreeCallerArchiveError(string callerTid);
 	Promise!McpResult registerBatchAndAwait(string callerTid, LaunchedTask[] launchedTasks,
 		ToolCallCancellation cancellation);
-	Promise!McpResult handleAsk(string callerTid, ToolCallEnricher call, string message, int targetTid);
+	Promise!McpResult handleAsk(string callerTid, ToolCallEnricher call, string message, int targetTid,
+		ToolCallCancellation cancellation);
 	Promise!McpResult handleAnswer(string callerTid, ToolCallEnricher call, int qid, string message);
 	Promise!McpResult handleRequest(string callerTid, ToolCallEnricher call, string target, string message,
 		ToolCallCancellation cancellation);
 	Promise!McpResult handleCreateUserTask(string callerTid, string prompt, string title,
-		string entryPoint, string project, bool start);
+		string entryPoint, string project, bool start, ToolCallCancellation cancellation);
 }
 
 /// Tool implementation — constructed per MCP call with the calling App and task ID.
@@ -457,7 +458,7 @@ class CydoToolsImpl : CydoTools
 	McpResult ask(string message, int tid = -1)
 	{
 		import ae.utils.promise.await : await;
-		return app.handleAsk(callerTid, call, message, tid).await();
+		return app.handleAsk(callerTid, call, message, tid, cancellation).await();
 	}
 
 	McpResult answer(int qid, string message)
@@ -476,7 +477,7 @@ class CydoToolsImpl : CydoTools
 		string project, bool start)
 	{
 		import ae.utils.promise.await : await;
-		return app.handleCreateUserTask(callerTid, prompt, title, entry_point, project, start).await();
+		return app.handleCreateUserTask(callerTid, prompt, title, entry_point, project, start, cancellation).await();
 	}
 }
 
@@ -545,7 +546,8 @@ unittest
 			assert(0, "unexpected call");
 		}
 
-		Promise!McpResult handleAsk(string callerTid, ToolCallEnricher call, string message, int targetTid)
+		Promise!McpResult handleAsk(string callerTid, ToolCallEnricher call, string message, int targetTid,
+			ToolCallCancellation cancellation)
 		{
 			assert(0, "unexpected call");
 		}
@@ -562,7 +564,7 @@ unittest
 		}
 
 		Promise!McpResult handleCreateUserTask(string callerTid, string prompt, string title,
-			string entryPoint, string project, bool start)
+			string entryPoint, string project, bool start, ToolCallCancellation cancellation)
 		{
 			assert(0, "unexpected call");
 		}

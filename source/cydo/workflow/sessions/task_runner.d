@@ -5361,7 +5361,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 	import cydo.domain.tasks.yield_gate : YieldGate;
 	import cydo.domain.storage.persistence : Durability, Persistence;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
-	import cydo.mcp : McpResult;
+	import cydo.mcp : McpResult, ToolCallCancellation;
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 	import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost;
 	import cydo.runtime.config : AgentConfig, WorkspaceConfig;
@@ -5628,6 +5628,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 					getTask: (int tid) => withTestProcessQueue(tid in tasks),
 					shuttingDown: () => false,
+					afterWorkspacesSettled: lookup => resolve().then(lookup),
 					tasksShareWorkspace: (int asker, int answerer) => true,
 					persistInsertQuestion: &persistence.insertQuestion,
 					persistRemindQuestion: &persistence.remindQuestion,
@@ -5683,7 +5684,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 
 				backend.rebuildWaits();
 				McpResult askResult;
-				backend.handleAsk("2", null, question, 1)
+				backend.handleAsk("2", null, question, 1, new ToolCallCancellation)
 					.then((McpResult result) { askResult = result; }).ignoreResult();
 				socketManager.loop();
 				assert(presented.length == 1 && presented[0].canFind(question));
@@ -6498,6 +6499,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		{
 			return makeTestWorkflowToolsBackend(WorkflowToolsHost(
 				getTask: (int tid) => withTestProcessQueue(tid in tasks),
+				afterWorkspacesSettled: lookup => resolve().then(lookup),
 				tasksShareWorkspace: (int from, int to) => true,
 				persistInsertQuestion: &persistence.insertQuestion,
 				persistRemindQuestion: &persistence.remindQuestion,
@@ -6798,7 +6800,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		void queueAskDuringTurn()
 		{
 			assert(child.turns.turnOpen);
-			backend.handleAsk("3", new RecordingEnricher, "question for child", 2)
+			backend.handleAsk("3", new RecordingEnricher, "question for child", 2, new ToolCallCancellation)
 				.then((McpResult answer) { probeAnswers ~= answer; }).ignoreResult();
 			drainNextTicks();
 			assert(childSubmissions.length == 0 && !backend.hasPendingChildQuestion(2));
@@ -6856,7 +6858,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		else if (probe.deferredFirstFailure)
 		{
 			McpResult answer;
-			backend.handleAsk("3", null, "question for child", 2)
+			backend.handleAsk("3", null, "question for child", 2, new ToolCallCancellation)
 				.then((McpResult result) { answer = result; }).ignoreResult();
 			drainNextTicks();
 			assert(backend.hasPendingChildQuestion(2));
@@ -7017,7 +7019,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			{
 				if (probe.queuedAsk)
 					child.turns.observeTurn();
-				backend.handleAsk("3", null, "question for child", 2)
+				backend.handleAsk("3", null, "question for child", 2, new ToolCallCancellation)
 					.then((McpResult answer) { answers ~= answer; }).ignoreResult();
 				drainNextTicks();
 				qid = persistence.loadQuestions()[0].qid;
@@ -7032,7 +7034,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			{
 				McpResult question;
 				awaitTestMailboxEvent(backend, 2).then((McpResult result) { question = result; }).ignoreResult();
-				backend.handleAsk("3", new RecordingEnricher, switchQuestion, 2)
+				backend.handleAsk("3", new RecordingEnricher, switchQuestion, 2, new ToolCallCancellation)
 					.then((McpResult answer) { probeAnswers ~= answer; }).ignoreResult();
 				drainNextTicks();
 				assert(!question.isError && question.text.canFind(switchQuestion));
@@ -7233,7 +7235,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 			enum reply = "follow-up answer";
 			auto failedSession = agent.session;
 			McpResult[] answers;
-			backend.handleAsk("3", null, question, 2)
+			backend.handleAsk("3", null, question, 2, new ToolCallCancellation)
 				.then((McpResult answer) { answers ~= answer; }).ignoreResult();
 			drainNextTicks();
 			assert(child.status == TaskStatus.active && agent.session !is failedSession);

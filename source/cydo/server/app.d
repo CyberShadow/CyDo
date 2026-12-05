@@ -758,6 +758,7 @@ class App
 			},
 			taskAlive: &taskAlive,
 			singletonForTask: &singletonForTask,
+			afterWorkspacesSettled: &discoveryService.afterWorkspacesSettled!McpResult,
 			workspacesWithProject: &workspacesWithProject,
 			createUserTask: &createUserTask,
 			startUserTask: &startUserTask,
@@ -8297,6 +8298,7 @@ unittest
 		validateContinuationLaunch: &app.validateContinuationLaunch,
 		validateStoredTemplateOverrides: &app.validateStoredTemplateOverrides,
 		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
+		afterWorkspacesSettled: lookup => resolve().then(lookup),
 		tasksShareWorkspace: (int, int) => true,
 		shuttingDown: () => false,
 		persistInsertQuestion: &app.persistence.insertQuestion,
@@ -8305,7 +8307,7 @@ unittest
 	));
 
 	McpResult[] results;
-	app.workflowTools.handleAsk(asker.to!string, null, "question for pending task", target)
+	app.workflowTools.handleAsk(asker.to!string, null, "question for pending task", target, new ToolCallCancellation)
 		.then((McpResult result) { results ~= result; }).ignoreResult();
 	drainNextTicks();
 	auto questions = app.persistence.loadQuestions();
@@ -11876,6 +11878,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		persistAnswerQuestion: &fixture.app.persistence.answerQuestion,
 		persistRemindQuestion: &fixture.app.persistence.remindQuestion,
 		persistDeleteQuestion: &fixture.app.persistence.deleteQuestion,
+		afterWorkspacesSettled: lookup => resolve().then(lookup),
 		tasksShareWorkspace: (int a, int b) => true,
 		transitionTask: (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange notify) {
 			fixture.app.taskLifecycle.transitionTask(tid, from, to, notify);
@@ -12240,7 +12243,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 						app.workflowTools.onToolCallDelivered(createdTid.to!string, item);
 					}).ignoreResult();
 				}
-				app.workflowTools.handleAsk(asker.to!string, new RecordingEnricher, text, createdTid).ignoreResult();
+				app.workflowTools.handleAsk(asker.to!string, new RecordingEnricher, text, createdTid, new ToolCallCancellation).ignoreResult();
 				drainNextTicks();
 			}
 			void assertClose(EndMode mode = EndMode.finishTurn)
@@ -12661,7 +12664,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 				auto asker = app.persistence.createTask();
 				app.tasks[asker] = TaskData(asker, "test", projectPath);
 				app.tasks[asker].status = TaskStatus.active;
-				auto pending = backend.handleAsk(asker.to!string, new RecordingEnricher, question, createdTid);
+				auto pending = backend.handleAsk(asker.to!string, new RecordingEnricher, question, createdTid, new ToolCallCancellation);
 				if (receive !is null)
 					pending.then(receive).ignoreResult();
 				return asker;
@@ -12697,10 +12700,13 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			if (emptyMailboxAtGrant)
 			{
 				ask("consumed before mailbox grant");
-				assert(task.turns.busy && !task.turns.turnOpen && old.sendCalls == 1);
 				McpResult item;
-				awaitTestMailboxEvent(backend, createdTid)
-					.then((McpResult result) { item = result; }).ignoreResult();
+				onNextTick(socketManager, {
+					assert(task.turns.busy && !task.turns.turnOpen && old.sendCalls == 1);
+					awaitTestMailboxEvent(backend, createdTid)
+						.then((McpResult result) { item = result; }).ignoreResult();
+				});
+				drainNextTicks();
 				turnResult();
 				assert(item.text.canFind("consumed before mailbox grant") && old.sendCalls == 1);
 				assert(task.turns.quiescent && task.turns.yielded && old.inputClosed);
@@ -12988,7 +12994,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			enum batchResult = "batch child failed during consumer exit";
 			int batchChildTid;
 			McpResult answer;
-			backend.handleAsk(asker, new RecordingEnricher, "first question", createdTid).then((McpResult result) {
+			backend.handleAsk(asker, new RecordingEnricher, "first question", createdTid, new ToolCallCancellation).then((McpResult result) {
 				answer = result;
 			}).ignoreResult();
 			drainNextTicks();
@@ -13038,7 +13044,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 
 			bool secondAskSettled;
 			McpResult secondAnswer;
-			backend.handleAsk(asker, new RecordingEnricher, "second question", createdTid).then((McpResult result) {
+			backend.handleAsk(asker, new RecordingEnricher, "second question", createdTid, new ToolCallCancellation).then((McpResult result) {
 				secondAskSettled = true;
 				secondAnswer = result;
 			}).ignoreResult();
