@@ -1334,7 +1334,9 @@ describe("claude/Bash subtitle badges", () => {
     const html = renderClaudeBashEditDiff();
 
     expect(html.match(/class="filechange-change"/g)).toHaveLength(2);
-    expect(html.match(/class="tool-view-file"/g)).toHaveLength(2);
+    expect(html.match(/class="msg-action-btn tool-view-file"/g)).toHaveLength(
+      2,
+    );
     expect(html).toContain("impexp.d");
     expect(html).toContain("paths.d");
     expect(html).toContain("SerializedState");

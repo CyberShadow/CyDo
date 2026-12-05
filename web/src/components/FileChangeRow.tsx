@@ -106,7 +106,7 @@ export function ViewFileButton({
 }) {
   return (
     <button
-      class="tool-view-file"
+      class="msg-action-btn tool-view-file"
       onClick={(e) => {
         e.stopPropagation();
         onViewFile(path);
