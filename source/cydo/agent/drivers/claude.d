@@ -2062,7 +2062,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 	/// capability probe answered.
 	private Nullable!bool rewindSupported_;
 	private Promise!bool rewindProbe_;
-	private void delegate() rewindAvailabilityChangedHandler_;
+	private void delegate() idleOperationsChangedHandler_;
 	private void delegate(const(string)[]) transcriptRowsHandler_;
 	/// Probe outcomes by CLI version, shared by all sessions of this process.
 	private static bool[string] rewindSupportByVersion_;
@@ -2858,11 +2858,10 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 			.then((JSONFragment r) => jsonParse!Response(r.json).backgrounded);
 	}
 
-	/// Callback: `canRewindConversation` changed (the capability probe
-	/// answered, or the CLI started or settled a command).
-	@property void onRewindAvailabilityChanged(void delegate() dg)
+	/// Callback: `idle` or `canRewindConversation` changed.
+	@property void onIdleOperationsChanged(void delegate() dg)
 	{
-		rewindAvailabilityChangedHandler_ = dg;
+		idleOperationsChangedHandler_ = dg;
 	}
 
 	@property void onTranscriptRows(void delegate(const(string)[]) dg)
@@ -2870,12 +2869,22 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 		transcriptRowsHandler_ = dg;
 	}
 
+	@property bool idle()
+	{
+		return !ending_.begun && !inputClosed && betweenTurns;
+	}
+
+	static string compactCommand(string instructions)
+	{
+		return instructions.length == 0 ? "/compact" : "/compact " ~ instructions;
+	}
+
 	/// Whether an in-process `rewind_conversation` can be issued now: the
 	/// CLI supports it and has no turn running or queued. The CLI re-checks
 	/// the latter itself and refuses a rewind racing a submission.
 	@property bool canRewindConversation()
 	{
-		return !ending_.begun && !inputClosed && !rewindSupported_.isNull && rewindSupported_.get && betweenTurns;
+		return idle && !rewindSupported_.isNull && rewindSupported_.get;
 	}
 
 	private bool betweenTurns()
@@ -2886,10 +2895,11 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 
 	private void updateTurnState(scope void delegate() change)
 	{
+		auto wasIdle = idle;
 		auto couldRewind = canRewindConversation;
 		change();
-		if (canRewindConversation != couldRewind && rewindAvailabilityChangedHandler_)
-			rewindAvailabilityChangedHandler_();
+		if (idleOperationsChangedHandler_ && (idle != wasIdle || canRewindConversation != couldRewind))
+			idleOperationsChangedHandler_();
 	}
 
 	/// Restore the files changed since the user message `userMessageId` was
@@ -2989,9 +2999,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 			return;
 		if (auto known = version_ in rewindSupportByVersion_)
 		{
-			rewindSupported_ = *known;
-			if (rewindAvailabilityChangedHandler_)
-				rewindAvailabilityChangedHandler_();
+			updateTurnState(() { rewindSupported_ = *known; });
 			return;
 		}
 		static struct Request { string subtype; string target_message_uuid; }
@@ -3004,9 +3012,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 			});
 		rewindProbe_.then((bool supported) {
 				rewindSupportByVersion_[version_] = supported;
-				rewindSupported_ = supported;
-				if (rewindAvailabilityChangedHandler_)
-					rewindAvailabilityChangedHandler_();
+				updateTurnState(() { rewindSupported_ = supported; });
 			}, (Exception e) {
 				errorf("Claude rewind capability probe failed: %s", e.msg);
 			}).ignoreResult();
@@ -4778,16 +4784,19 @@ unittest
 		return session;
 	}
 
+	enum result = `{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"s"}`;
 	auto supporting = start();
 	scope(exit) killAndAwaitExit(supporting);
 	size_t changes;
-	supporting.onRewindAvailabilityChanged = () { changes++; };
+	supporting.onIdleOperationsChanged = () { changes++; };
 	init(supporting, "probe-supported");
 	init(supporting, "probe-supported");
 	answerProbe(supporting, `"subtype":"success","response":{"rewound":false,`
 		~ `"error":"target not found","reason":"target_not_found"}`);
-	assert(changes == 1);
+	assert(changes == 1 && !supporting.idle && !supporting.canRewindConversation);
 	assert(supporting.rewindSupported_.get);
+	supporting.translateLiveLine(result);
+	assert(changes == 2 && supporting.idle && supporting.canRewindConversation);
 	init(supporting, "probe-supported");
 	assert(supporting.pendingControlRequests_.length == 0);
 
@@ -4804,6 +4813,17 @@ unittest
 		~ `"error":"Unsupported control request subtype: rewind_conversation"`);
 	assert(!older.rewindSupported_.get);
 	assert(!ClaudeCodeSession.rewindSupportByVersion_["probe-unsupported"]);
+	bool[] idleChanges;
+	older.onIdleOperationsChanged = () { idleChanges ~= older.idle; };
+	assert(!older.idle && !older.canRewindConversation);
+	older.translateLiveLine(result);
+	assert(older.idle && !older.canRewindConversation);
+	init(older, "probe-unsupported");
+	assert(!older.idle && !older.canRewindConversation);
+	older.translateLiveLine(result);
+	assert(idleChanges == [true, false, true] && !older.canRewindConversation);
+	assert(ClaudeCodeSession.compactCommand("") == "/compact");
+	assert(ClaudeCodeSession.compactCommand("keep X") == "/compact keep X");
 }
 
 version (unittest)
@@ -12683,7 +12703,7 @@ unittest
 	answerUsageTestRequest(session, "\"subtype\":\"success\",\"response\":{}");
 	session.rewindSupported_ = true;
 	bool[] availability;
-	session.onRewindAvailabilityChanged = () { availability ~= session.canRewindConversation; };
+	session.onIdleOperationsChanged = () { availability ~= session.canRewindConversation; };
 	enum a = "00000000-0000-4000-8000-000000000041";
 	enum b = "00000000-0000-4000-8000-000000000042";
 	enum init = `{"type":"system","subtype":"init","session_id":"s","cwd":"/tmp","model":"initial","claude_code_version":"fixture"}`;

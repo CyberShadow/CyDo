@@ -1889,7 +1889,7 @@ public:
 				host_.decidePreToolUse(tid, req.toolName, req.input);
 			claude.onToolPermissionRequestWithdrawn = (string toolUseId) =>
 				host_.withdrawToolPermissionPrompt(tid, toolUseId);
-			claude.onRewindAvailabilityChanged = &publishSessionHistoryOperations;
+			claude.onIdleOperationsChanged = &publishSessionHistoryOperations;
 			claude.onTranscriptRows = (const(string)[] rows) {
 				auto stored = tid in sessions_;
 				if (stored is null || *stored !is session)
