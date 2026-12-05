@@ -340,14 +340,28 @@ passwordTest(
         .click();
       await expect(page).toHaveURL(baseURL + "/auth/login");
       await expect(
-        otherPage.getByText("Signed out", { exact: true }),
+        otherPage.getByRole("heading", {
+          name: "Your session has ended.",
+          exact: true,
+        }),
       ).toBeVisible();
-      await otherPage
-        .getByRole("link", { name: "Log in", exact: true })
-        .click();
-      await expect(otherPage).toHaveURL(
-        baseURL + "/auth/login?next=" + encodeURIComponent(otherPath),
-      );
+      const login = otherPage.getByRole("link", {
+        name: "Log in",
+        exact: true,
+      });
+      const loginPath = "/auth/login?next=" + encodeURIComponent(otherPath);
+      await expect(login).toHaveAttribute("href", loginPath);
+      const [loginTab] = await Promise.all([
+        otherContext.waitForEvent("page"),
+        login.click({ button: "middle" }),
+      ]);
+      await expect(loginTab).toHaveURL(baseURL + loginPath);
+      await expect(loginTab.getByLabel("Password")).toBeVisible();
+      await expect(otherPage).toHaveURL(baseURL + otherPath);
+      await loginTab.close();
+
+      await login.click();
+      await expect(otherPage).toHaveURL(baseURL + loginPath);
       await submitPassword(otherPage);
       await expect(otherPage).toHaveURL(baseURL + otherPath);
       await expect(newTask(otherPage)).toBeVisible();
@@ -367,8 +381,18 @@ passwordTest(
 
     await expect(page.getByText("Connecting…", { exact: true })).toBeHidden();
     changePassword(backend, newPassword);
-    await expect(page.getByText("Signed out", { exact: true })).toBeVisible();
-    await page.getByRole("link", { name: "Log in", exact: true }).click();
+    await expect(
+      page.getByRole("heading", {
+        name: "Your session has ended.",
+        exact: true,
+      }),
+    ).toBeVisible();
+    const login = page.getByRole("link", { name: "Log in", exact: true });
+    await expect(login).toHaveAttribute(
+      "href",
+      "/auth/login?next=" + encodeURIComponent(projectPath),
+    );
+    await login.click();
     await submitPassword(page);
     await expect(page.getByRole("alert")).toHaveText("Incorrect password.");
     await submitPassword(page, newPassword);
@@ -439,7 +463,10 @@ passwordTest(
       await revoke.click();
       await expect(revoke).toHaveCount(0);
       await expect(
-        otherPage.getByText("Signed out", { exact: true }),
+        otherPage.getByRole("heading", {
+          name: "Your session has ended.",
+          exact: true,
+        }),
       ).toBeVisible();
 
       await sessions

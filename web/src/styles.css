@@ -5456,6 +5456,23 @@ a.task-link:hover,
   opacity: 1;
 }
 
+.signed-out-screen {
+  display: grid;
+  justify-items: center;
+  gap: 16px;
+  padding: 24px;
+  color: var(--text);
+  text-align: center;
+}
+
+.signed-out-screen h1 {
+  font-size: 20px;
+}
+
+.signed-out-screen .btn {
+  text-decoration: none;
+}
+
 /* Toast overlay */
 .toast-container {
   position: fixed;

@@ -29,7 +29,9 @@ import { RefreshWorkspacesButton } from "./components/RefreshWorkspacesButton";
 import { SearchPopup } from "./components/SearchPopup";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Toast } from "./components/Toast";
+import { LogoBanner } from "./components/LogoBanner";
 import { NoticeBar } from "./components/NoticeBar";
+import { isPlainLeftClick } from "./utils";
 import { subtaskResultParent } from "./subtaskResultParent";
 import {
   createControlledImageStore,
@@ -52,6 +54,7 @@ function AppContent() {
     setActiveTaskId,
     connected,
     connectionStatus,
+    signedOut,
     tasksLoaded,
     send,
     interrupt,
@@ -167,20 +170,30 @@ function AppContent() {
       delete window.__cydoE2e?.undo;
     };
   }, [fork, undo]);
-  const signedOut = localNotices.signed_out;
-  const connectionNotice = signedOut ?? localNotices.protocol_mismatch;
-  const mergedNotices = useMemo(() => {
-    const { signed_out: _, ...otherLocalNotices } = localNotices;
-    return { ...notices, ...otherLocalNotices };
-  }, [notices, localNotices]);
+  const connectionNotice = localNotices.protocol_mismatch;
+  const mergedNotices = useMemo(
+    () => ({ ...notices, ...localNotices }),
+    [notices, localNotices],
+  );
   const connectionOverlay = (
     <div class="connection-overlay">
-      {connectionNotice ? (
-        <NoticeBar
-          notices={{
-            [signedOut ? "signed_out" : "protocol_mismatch"]: connectionNotice,
-          }}
-        />
+      {signedOut ? (
+        <main class="signed-out-screen">
+          <LogoBanner />
+          <h1>Your session has ended.</h1>
+          <a
+            class="btn"
+            href={`/auth/login?next=${encodeURIComponent(location.pathname + location.search)}`}
+            onClick={(event) => {
+              // Let the browser reach the server-rendered login page.
+              if (isPlainLeftClick(event)) event.stopPropagation();
+            }}
+          >
+            Log in
+          </a>
+        </main>
+      ) : connectionNotice ? (
+        <NoticeBar notices={{ protocol_mismatch: connectionNotice }} />
       ) : (
         <span>Connecting…</span>
       )}
@@ -552,7 +565,7 @@ function AppContent() {
             {sidebarOpen && (
               <div class="sidebar-backdrop" onClick={handleCloseSidebar} />
             )}
-            {!connected && connectionNotice && connectionOverlay}
+            {!connected && (signedOut || connectionNotice) && connectionOverlay}
             <Sidebar
               tasks={sidebarTasks}
               tasksLoading={tasksLoading}

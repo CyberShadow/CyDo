@@ -230,6 +230,7 @@ export function useExportedTaskManager(): TaskManager {
     setActiveTaskId,
     connected: false,
     connectionStatus: "disconnected",
+    signedOut: false,
     tasksLoaded: true,
     send: noop,
     interrupt: noop,

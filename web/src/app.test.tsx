@@ -47,6 +47,7 @@ const state = vi.hoisted(() => ({
   navigateToProject: vi.fn(),
   localNotices: {} as TaskManager["localNotices"],
   connected: true,
+  signedOut: false,
   connectionStatus: undefined as ConnectionStatus | undefined,
   tasksLoaded: true,
   getByTid: vi.fn(),
@@ -156,6 +157,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
             }
           : state.setActiveTaskId,
         connected: state.connected,
+        signedOut: state.signedOut,
         connectionStatus:
           state.connectionStatus ??
           (state.connected ? "connected" : "disconnected"),
@@ -373,6 +375,7 @@ beforeEach(() => {
   state.agents = [];
   state.localNotices = {};
   state.connected = true;
+  state.signedOut = false;
   state.connectionStatus = undefined;
   state.tasksLoaded = true;
   state.ui = {};
@@ -2066,6 +2069,22 @@ describe("server command errors", () => {
       readAsDataURL.mockRestore();
     }
   });
+});
+
+it("shows the CyDo logo, session-ended heading, and login link when signed out", () => {
+  state.connected = false;
+  state.signedOut = true;
+
+  const root = document.createElement("div");
+  root.innerHTML = renderToString(h(App, {}));
+
+  expect(root.querySelector('img[alt="CyDo"]')).not.toBeNull();
+  expect(root.querySelector("h1")?.textContent).toBe("Your session has ended.");
+  const login = root.querySelector(".signed-out-screen a");
+  expect(login?.textContent).toBe("Log in");
+  expect(login?.getAttribute("href")).toBe(
+    `/auth/login?next=${encodeURIComponent(location.pathname + location.search)}`,
+  );
 });
 
 describe("missing numeric tasks", () => {

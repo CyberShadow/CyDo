@@ -1,5 +1,4 @@
 import type { Notice } from "../protocol";
-import { isPlainLeftClick } from "../utils";
 
 interface Props {
   notices: Record<string, Notice>;
@@ -38,23 +37,6 @@ export function NoticeBar({ notices }: Props) {
                 >
                   {n.action}
                 </button>
-              </>
-            ) : n.action_kind === "login" ? (
-              <>
-                {" "}
-                <a
-                  class="notice-action notice-action-button"
-                  href={`/auth/login?next=${encodeURIComponent(location.pathname + location.search)}`}
-                  onClick={(event) => {
-                    if (!isPlainLeftClick(event)) return;
-                    // The login page is served outside the SPA router.
-                    event.preventDefault();
-                    event.stopPropagation();
-                    location.assign(event.currentTarget.href);
-                  }}
-                >
-                  {n.action}
-                </a>
               </>
             ) : (
               <span class="notice-action"> {n.action}</span>

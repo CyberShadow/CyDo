@@ -277,6 +277,7 @@ export interface TaskManager {
   setActiveTaskId: (id: string) => void;
   connected: boolean;
   connectionStatus: ConnectionStatus;
+  signedOut: boolean;
   tasksLoaded: boolean;
   send: (uuid: string, text: string, images?: ImageAttachment[]) => void;
   interrupt: (uuid: string) => void;
@@ -834,6 +835,7 @@ export function useTaskManager(
   >(new Map());
   const [tasksListEpoch, setTasksListEpoch] = useState<number | null>(null);
   const [notices, setNotices] = useState<Record<string, Notice>>({});
+  const [signedOut, setSignedOut] = useState(false);
   const [localNotices, setLocalNotices] = useState<Record<string, Notice>>({});
   const [agentUsage, setAgentUsage] = useState<
     Record<string, AgentUsageMessage>
@@ -2969,16 +2971,7 @@ export function useTaskManager(
     };
 
     conn.onSessionEnded = () => {
-      setLocalNotices((prev) => ({
-        ...prev,
-        signed_out: {
-          level: "warning",
-          description: "Signed out",
-          impact: "Your session ended.",
-          action: "Log in",
-          action_kind: "login",
-        },
-      }));
+      setSignedOut(true);
     };
 
     conn.onProtocolMismatch = (serverBuildId) => {
@@ -4016,6 +4009,7 @@ export function useTaskManager(
     setActiveTaskId,
     connected,
     connectionStatus,
+    signedOut,
     tasksLoaded,
     send,
     interrupt,
