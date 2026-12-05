@@ -1,6 +1,6 @@
 module cydo.workflow.usage.service;
 
-import core.time : Duration, MonoTime;
+import core.time : Duration, MonoTime, seconds;
 import std.algorithm : startsWith;
 import std.exception : enforce;
 import std.logger : errorf, tracef;
@@ -50,16 +50,20 @@ class ClaudeUsageService
 	private UsagePollingPeriod[string] periods_;
 	private void delegate() delegate(Duration, void delegate()) arm_;
 	private MonoTime delegate() now_;
+	private long delegate() nowUnix_;
+	private void delegate() cancelRollover_;
+	private double rolloverDeadline_;
 	private AgentUsageTracker tracker_;
 	private void delegate(string) broadcast_;
 
 	this(void delegate(string) broadcast, void delegate() delegate(Duration, void delegate()) arm,
-		MonoTime delegate() now)
+		MonoTime delegate() now, long delegate() nowUnix)
 	{
 		tracker_ = new AgentUsageTracker();
 		broadcast_ = broadcast;
 		arm_ = arm;
 		now_ = now;
+		nowUnix_ = nowUnix;
 	}
 
 	void sessionStarted(int tid, UsageSource source, string profile, string agentName)
@@ -114,6 +118,7 @@ class ClaudeUsageService
 		@JSONPartial static struct CredentialProbe { @JSONOptional string credential_expires_at; }
 
 		string payload;
+		auto nowUnix = nowUnix_();
 		auto probe = translatedEventAs!TypeProbe(translated);
 		enforce(probe.type !is null, "Usage event requires a type");
 		switch (probe.type)
@@ -121,15 +126,16 @@ class ClaudeUsageService
 			case "session/rate_limit":
 				enforce(probe.rate_limit_info.json !is null,
 					"Usage event requires rate_limit_info");
-				if (tracker_.applyPush(registration.profile,
+				tracker_.applyPush(registration.profile,
 					translatedEventAs!SessionRateLimitEvent(translated).rate_limit_info,
-					now_(), payload))
-					broadcast_(payload);
+					now_(), nowUnix, payload);
+				publishObservation(payload, nowUnix);
 				break;
 			case "turn/result":
-				if (tracker_.applyCredentialExpiry(registration.profile,
-					translatedEventAs!CredentialProbe(translated).credential_expires_at, payload))
-					broadcast_(payload);
+				tracker_.applyCredentialExpiry(registration.profile,
+					translatedEventAs!CredentialProbe(translated).credential_expires_at,
+					nowUnix, payload);
+				publishObservation(payload, nowUnix);
 				auto schedule = schedules_[registration.profile];
 				auto period = effectivePeriod(registration.profile);
 				if (schedule.shouldRefreshOnTurn(period) && registration.source.alive)
@@ -238,13 +244,16 @@ class ClaudeUsageService
 			cancelTimer(schedule);
 
 		source.requestUsage().then((ClaudeUsageReport report) {
-			if (schedules_.get(profile, null) !is schedule)
-				return;
-			schedule.inFlight = false;
 			string payload;
-			if (tracker_.applyPoll(profile, report, sentAt, payload))
-				broadcast_(payload);
+			auto nowUnix = nowUnix_();
+			if (schedules_.get(profile, null) is schedule)
+			{
+				schedule.inFlight = false;
+				tracker_.applyPoll(profile, report, sentAt, nowUnix, payload);
+			}
+			publishObservation(payload, nowUnix);
 		}).except((Exception e) {
+			reconcileRollover(nowUnix_());
 			if (schedules_.get(profile, null) !is schedule)
 				return;
 			schedule.inFlight = false;
@@ -255,9 +264,46 @@ class ClaudeUsageService
 		}).ignoreResult();
 	}
 
+	private void publishObservation(string payload, long nowUnix)
+	{
+		if (payload !is null)
+			broadcast_(payload);
+		reconcileRollover(nowUnix);
+	}
+
+	private void reconcileRollover(long nowUnix)
+	{
+		import std.math : ceil;
+
+		if (cancelRollover_ !is null)
+		{
+			cancelRollover_();
+			cancelRollover_ = null;
+		}
+
+		if (rolloverDeadline_ <= nowUnix)
+			foreach (payload; tracker_.rolloverMessages(rolloverDeadline_, nowUnix))
+				broadcast_(payload);
+
+		auto next = tracker_.nextRollover(nowUnix);
+		if (next.isNull)
+		{
+			rolloverDeadline_ = double.nan;
+			return;
+		}
+
+		rolloverDeadline_ = next.get;
+		cancelRollover_ = arm_((cast(long) ceil(rolloverDeadline_ - nowUnix)).seconds, {
+			cancelRollover_ = null;
+			reconcileRollover(nowUnix_());
+		});
+	}
+
 	string[] snapshotMessages()
 	{
-		return tracker_.snapshotMessages();
+		auto nowUnix = nowUnix_();
+		reconcileRollover(nowUnix);
+		return tracker_.snapshotMessages(nowUnix);
 	}
 }
 
@@ -296,6 +342,7 @@ version (unittest)
 		ClaudeUsageService service;
 		Duration delay;
 		MonoTime now = MonoTime(1);
+		long nowUnix = 100;
 		void delegate() timer;
 		uint arms;
 		uint cancels;
@@ -305,7 +352,7 @@ version (unittest)
 		{
 			service = new ClaudeUsageService((string payload) {
 				broadcasts ~= payload;
-			}, &arm, () => now);
+			}, &arm, () => now, () => nowUnix);
 		}
 
 		private void delegate() arm(Duration duration, void delegate() callback)
@@ -327,6 +374,7 @@ version (unittest)
 			assert(callback !is null);
 			timer = null;
 			now += delay;
+			nowUnix += delay.total!"seconds";
 			callback();
 		}
 
@@ -547,4 +595,135 @@ unittest
 	assert(fixture.service.schedules_["work"].turnsSinceRefresh == 0);
 	fixture.service.observeEvent(1, `{"type":"turn/result"}`);
 	assert(source.requests == 2);
+}
+
+unittest
+{
+	import std.conv : to;
+	import std.json : parseJSON;
+
+	auto fixture = new UsageTestFixture;
+	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude");
+	fixture.service.observeEvent(1, `{"type":"session/rate_limit",
+		"rate_limit_info":{"rateLimitType":"five_hour","utilization":0.94,"resetsAt":120}}`);
+	assert(fixture.delay == 20.seconds);
+	fixture.service.observeEvent(1, `{"type":"session/rate_limit",
+		"rate_limit_info":{"rateLimitType":"seven_day","utilization":0.40,"resetsAt":110}}`);
+	assert(fixture.delay == 10.seconds);
+	assert(fixture.cancels == 1);
+
+	fixture.fire();
+	assert(fixture.broadcasts.length == 3);
+	auto limits = parseJSON(fixture.broadcasts[$ - 1])["limits"];
+	assert("utilization" !in limits["seven_day"]);
+	assert(to!double(limits["seven_day"]["resetsAt"].toString()) == 110);
+	assert("utilization" in limits["five_hour"]);
+	assert(fixture.delay == 10.seconds);
+
+	fixture.fire();
+	assert(fixture.broadcasts.length == 4);
+	limits = parseJSON(fixture.broadcasts[$ - 1])["limits"];
+	assert("utilization" !in limits["five_hour"]);
+	assert(fixture.timer is null);
+}
+
+unittest
+{
+	import core.time : hours;
+	import std.json : parseJSON;
+
+	auto fixture = new UsageTestFixture;
+	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude");
+	fixture.service.sessionStarted(2, new TestUsageSource, "personal", "claude");
+	fixture.service.observeEvent(1, `{"type":"session/rate_limit",
+		"rate_limit_info":{"rateLimitType":"five_hour","utilization":0.94,"resetsAt":86500}}`);
+	assert(fixture.delay == 24.hours);
+	auto initial = parseJSON(fixture.broadcasts[0]);
+	assert("utilization" in initial["limits"]["five_hour"]);
+
+	fixture.now += 1.seconds;
+	fixture.nowUnix = 86501;
+	fixture.service.observeEvent(2, `{"type":"session/rate_limit",
+		"rate_limit_info":{"rateLimitType":"seven_day","utilization":0.4,"resetsAt":86511}}`);
+	assert(fixture.cancels == 1);
+	assert(fixture.arms == 2);
+	assert(fixture.delay == 10.seconds);
+	assert(fixture.broadcasts.length == 3);
+	auto rollover = parseJSON(fixture.broadcasts[$ - 1]);
+	assert(rollover["profile"].str == "work");
+	assert(rollover["updated_at"] == initial["updated_at"]);
+	assert("utilization" !in rollover["limits"]["five_hour"]);
+
+	fixture.fire();
+	assert(fixture.timer is null);
+	assert(fixture.broadcasts.length == 4);
+	assert(parseJSON(fixture.broadcasts[$ - 1])["profile"].str == "personal");
+}
+
+unittest
+{
+	import std.json : parseJSON;
+
+	foreach (duplicatePoll; [false, true])
+	{
+		auto fixture = new UsageTestFixture;
+		auto personal = new TestUsageSource;
+		fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude");
+		fixture.service.sessionStarted(2, personal, "personal", "personal");
+		enum personalPush = `{"type":"session/rate_limit",
+			"rate_limit_info":{"rateLimitType":"five_hour","utilization":25}}`;
+
+		if (duplicatePoll)
+		{
+			fixture.configure("{personal: {driver: claude, usage_polling_period: {turns: 1}}}");
+			fixture.service.observeEvent(2, `{"type":"turn/result"}`);
+			personal.settle();
+		}
+		else
+			fixture.service.observeEvent(2, personalPush);
+
+		fixture.service.observeEvent(1, `{"type":"session/rate_limit",
+			"rate_limit_info":{"rateLimitType":"five_hour","utilization":0.94,"resetsAt":120}}`);
+		assert(fixture.delay == 20.seconds);
+		assert(fixture.broadcasts.length == 2);
+
+		if (duplicatePoll)
+			fixture.service.observeEvent(2, `{"type":"turn/result"}`);
+		fixture.now += 1.seconds;
+		fixture.nowUnix = 121;
+		if (duplicatePoll)
+			personal.settle();
+		else
+			fixture.service.observeEvent(2, personalPush);
+
+		assert(fixture.timer is null);
+		assert(fixture.broadcasts.length == 3);
+		auto expired = parseJSON(fixture.broadcasts[$ - 1]);
+		assert(expired["profile"].str == "work");
+		assert("utilization" !in expired["limits"]["five_hour"]);
+	}
+}
+
+unittest
+{
+	import std.json : parseJSON;
+
+	auto fixture = new UsageTestFixture;
+	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude");
+	fixture.service.observeEvent(1, `{"type":"session/rate_limit",
+		"rate_limit_info":{"rateLimitType":"five_hour","utilization":0.94,"resetsAt":120}}`);
+	fixture.fire();
+	assert(fixture.nowUnix == 120);
+	assert(fixture.timer is null);
+	assert(fixture.broadcasts.length == 2);
+
+	fixture.nowUnix = 115;
+	auto snapshots = fixture.service.snapshotMessages();
+	assert(snapshots == fixture.broadcasts[0 .. 1]);
+	assert(fixture.delay == 5.seconds);
+	assert(fixture.arms == 2);
+	fixture.fire();
+	assert(fixture.timer is null);
+	assert(fixture.broadcasts.length == 3);
+	assert("utilization" !in parseJSON(fixture.broadcasts[$ - 1])["limits"]["five_hour"]);
 }

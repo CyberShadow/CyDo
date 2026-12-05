@@ -36,16 +36,6 @@ export function usagePercent(utilization?: number): number | null {
   return pct;
 }
 
-function isWindowExpired(
-  window: AgentUsageLimitWindow | undefined,
-  nowSeconds: number,
-): boolean {
-  return (
-    Number.isFinite(window?.resetsAt) &&
-    (window!.resetsAt as number) < nowSeconds
-  );
-}
-
 export function computeUsagePaceRatio(
   utilizationPercent: number,
   resetsAtSeconds: number | undefined,
@@ -113,31 +103,23 @@ export function AccountUsage({
 }) {
   const remaining = ui?.usage?.remaining ?? false;
   const nowSeconds = Date.now() / 1000;
-  const fiveHour = isWindowExpired(claudeUsage?.limits.five_hour, nowSeconds)
-    ? undefined
-    : claudeUsage?.limits.five_hour;
-  const week = isWindowExpired(claudeUsage?.limits.seven_day, nowSeconds)
-    ? undefined
-    : claudeUsage?.limits.seven_day;
+  const fiveHour = claudeUsage?.limits.five_hour;
+  const week = claudeUsage?.limits.seven_day;
   const weekSeconds = 7 * 24 * 60 * 60;
   const usageRows = [
     { label: "5h", window: fiveHour, windowSeconds: 5 * 60 * 60 },
     { label: "Week", window: week, windowSeconds: weekSeconds },
-    ...(claudeUsage?.model_weekly ?? [])
-      .filter((window) => !isWindowExpired(window, nowSeconds))
-      .map((window) => ({
-        label: window.label,
-        window,
-        windowSeconds: weekSeconds,
-      })),
+    ...(claudeUsage?.model_weekly ?? []).map((window) => ({
+      label: window.label,
+      window,
+      windowSeconds: weekSeconds,
+    })),
   ];
   const loginWarning = loginExpiryWarning(
     claudeUsage?.credential_expires_at,
     Date.now(),
   );
-  const showClaudeUsage = usageRows.some((row) =>
-    Number.isFinite(row.window?.utilization),
-  );
+  const showClaudeUsage = usageRows.some((row) => row.window !== undefined);
   if (!showClaudeUsage && !loginWarning) return null;
   return (
     <div class="sidebar-account">

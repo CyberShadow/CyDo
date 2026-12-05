@@ -62,22 +62,10 @@ function usageMessage(limits: AgentUsageMessage["limits"]): AgentUsageMessage {
 }
 
 describe("AccountUsage", () => {
-  it("does not render usage when no Claude window has utilization", () => {
-    const now = 1_700_000_000;
-    const clock = vi.spyOn(Date, "now").mockReturnValue(now * 1000);
-    try {
-      const html = renderUsage({
-        claudeUsage: usageMessage({
-          five_hour: { resetsAt: now + 18_000 },
-          seven_day: { resetsAt: now + 604_800 },
-        }),
-      });
+  it("omits the usage section when no window has been reported", () => {
+    const html = renderUsage({ claudeUsage: usageMessage({}) });
 
-      expect(html).not.toContain("account-usage");
-      expect(html).not.toContain("--");
-    } finally {
-      clock.mockRestore();
-    }
+    expect(html).not.toContain("Claude account usage");
   });
 
   it("renders used share with pace coloring by default", () => {
@@ -103,21 +91,17 @@ describe("AccountUsage", () => {
     expect(html).toContain('class="account-usage-value">1%</span>');
   });
 
-  it("shows current model windows and hides expired model windows", () => {
+  it("keeps a model window visible after its reset", () => {
     const now = Date.now() / 1000;
     const html = renderUsage({
       claudeUsage: {
-        ...usageMessage({}),
-        model_weekly: [
-          { label: "Fable", utilization: 42.5, resetsAt: now + 3600 },
-          { label: "Expired model", utilization: 71, resetsAt: now - 3600 },
-        ],
+        ...usageMessage({ five_hour: { utilization: 42 } }),
+        model_weekly: [{ label: "Fable", resetsAt: now - 3600 }],
       },
     });
 
+    expect(html).toContain('title="Fable: unknown, resets:');
     expect(html).toContain('class="account-usage-label">Fable</span>');
-    expect(html).toContain('class="account-usage-value">43%</span>');
-    expect(html).not.toContain("Expired model");
   });
 
   it.each([[undefined], [[]]])("omits model rows for %j", (model_weekly) => {
@@ -158,31 +142,21 @@ describe("AccountUsage", () => {
     },
   );
 
-  it("hides usage widget when all windows are expired", () => {
-    const pastTime = Math.floor(Date.now() / 1000) - 100;
-    const html = renderUsage({
-      claudeUsage: usageMessage({
-        five_hour: { utilization: 50, resetsAt: pastTime },
-        seven_day: { utilization: 80, resetsAt: pastTime },
-      }),
-    });
+  it("shows unknown usage when the only reported window has reset", () => {
+    const now = 1_700_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now * 1000);
+    try {
+      const html = renderUsage({
+        claudeUsage: usageMessage({ five_hour: { resetsAt: now - 60 } }),
+      });
 
-    expect(html).not.toContain("account-usage");
-  });
-
-  it("shows non-expired window when only one window is expired", () => {
-    const pastTime = Math.floor(Date.now() / 1000) - 100;
-    const futureTime = Math.floor(Date.now() / 1000) + 10000;
-    const html = renderUsage({
-      claudeUsage: usageMessage({
-        five_hour: { utilization: 30, resetsAt: pastTime },
-        seven_day: { utilization: 60, resetsAt: futureTime },
-      }),
-    });
-
-    expect(html).toContain("account-usage");
-    expect(html).toContain("60%");
-    expect(html).not.toContain("30%");
+      expect(html).toContain('title="Claude account usage"');
+      expect(html).toMatch(
+        /title="5h: unknown, resets:[^"]*"[^>]*>.*?class="account-usage-value">--<\/span>/,
+      );
+    } finally {
+      clock.mockRestore();
+    }
   });
 });
 

@@ -276,7 +276,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 30;
+enum protocolRevision = 31;
 
 enum WorkspaceRouteSegment : string
 {

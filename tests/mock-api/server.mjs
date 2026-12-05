@@ -2092,10 +2092,23 @@ function createClaudeUsageTlsServer() {
         return;
       }
       claudeUsageRequests++;
-      const { status, body } = claudeUsageResponse;
+      const { status, body, fiveHourResetAfterSeconds } = claudeUsageResponse;
+      const responseBody =
+        fiveHourResetAfterSeconds === undefined
+          ? body
+          : {
+              ...body,
+              five_hour: {
+                ...body.five_hour,
+                resets_at: new Date(
+                  (Math.floor(Date.now() / 1000) + fiveHourResetAfterSeconds) *
+                    1000,
+                ).toISOString(),
+              },
+            };
       log(`[claude-usage] usage request #${claudeUsageRequests} => ${status}`);
       res.writeHead(status, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(body));
+      res.end(JSON.stringify(responseBody));
     },
   );
 }
@@ -2111,18 +2124,21 @@ async function setClaudeUsageResponse(req, res) {
         return;
       }
     }
-    const { status, body } = JSON.parse(text);
+    const { status, body, fiveHourResetAfterSeconds } = JSON.parse(text);
     if (
       !Number.isInteger(status) ||
       (status !== 200 && (status < 400 || status > 599)) ||
       body === null ||
       typeof body !== "object" ||
-      Array.isArray(body)
+      Array.isArray(body) ||
+      (fiveHourResetAfterSeconds !== undefined &&
+        (!Number.isInteger(fiveHourResetAfterSeconds) ||
+          fiveHourResetAfterSeconds <= 0))
     ) {
       res.writeHead(400).end();
       return;
     }
-    claudeUsageResponse = { status, body };
+    claudeUsageResponse = { status, body, fiveHourResetAfterSeconds };
     res.writeHead(204).end();
   } catch {
     res.writeHead(400).end();

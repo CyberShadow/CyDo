@@ -424,13 +424,15 @@ class App
 			historyGeneration: (int tid) => tasks[tid].history.generation,
 		));
 		import core.time : Duration, MonoTime;
+		import std.datetime : Clock;
 		import ae.sys.timing : setTimeout;
 
 		claudeUsageService = new ClaudeUsageService(&clientHub.broadcast,
 			(Duration delay, void delegate() callback) {
 				auto timer = setTimeout(callback, delay);
+				timer.daemon = true;
 				return &timer.cancel;
-			}, () => MonoTime.currTime);
+			}, () => MonoTime.currTime, () => Clock.currTime.toUnixTime);
 	}
 
 	void start(Durability durability)
@@ -1271,6 +1273,7 @@ class App
 			frontendBuildId.length ? frontendBuildId : "-");
 		draftConnections[ws] = connection;
 		infof("draft-connection event=open conn=%d build=%s", connection.id, connection.buildId);
+		auto usageSnapshots = claudeUsageService.snapshotMessages();
 		clientHub.add(ws);
 		ws.send(Data(buildServerStatus(
 			authEnabled,
@@ -1288,7 +1291,7 @@ class App
 		ws.send(Data(buildNoticesList(activeNotices).representation));
 		if (discoveryService.scanInProgress)
 			ws.send(Data(toJson(ScanStatusMessage("scan_status", true)).representation));
-		foreach (payload; claudeUsageService.snapshotMessages())
+		foreach (payload; usageSnapshots)
 			ws.send(Data(payload.representation));
 	}
 

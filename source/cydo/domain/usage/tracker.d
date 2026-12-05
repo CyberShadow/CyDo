@@ -1,7 +1,7 @@
 module cydo.domain.usage.tracker;
 
 import core.time : MonoTime;
-import std.datetime.systime : Clock, SysTime;
+import std.datetime.systime : SysTime;
 import std.math : fabs, isFinite, isNaN;
 import std.typecons : Nullable;
 
@@ -59,16 +59,37 @@ class AgentUsageTracker
 {
 	private ProfileUsage[string] usageByProfile;
 
-	string[] snapshotMessages()
+	string[] snapshotMessages(long nowUnix)
 	{
 		string[] payloads;
 		foreach (ref usageState; usageByProfile)
 			if (usageState.updatedAt != 0)
-				payloads ~= toJson(buildAgentUsageMessage(usageState));
+				payloads ~= toJson(buildAgentUsageMessage(usageState, nowUnix));
 		return payloads;
 	}
 
-	bool applyPush(string profile, RateLimitInfo info, MonoTime receivedAt, out string payload)
+	Nullable!double nextRollover(long nowUnix)
+	{
+		Nullable!double next;
+		foreach (ref state; usageByProfile)
+			foreach (resetsAt; resetTimes(state))
+				if (resetsAt > nowUnix && (next.isNull || resetsAt < next.get))
+					next = resetsAt;
+		return next;
+	}
+
+	string[] rolloverMessages(double deadline, long nowUnix)
+	{
+		import std.algorithm : any;
+
+		string[] payloads;
+		foreach (ref state; usageByProfile)
+			if (resetTimes(state).any!(t => t >= deadline && rolledOver(t, nowUnix)))
+				payloads ~= toJson(buildAgentUsageMessage(state, nowUnix));
+		return payloads;
+	}
+
+	bool applyPush(string profile, RateLimitInfo info, MonoTime receivedAt, long nowUnix, out string payload)
 	{
 		auto limitType = info.rateLimitType;
 		if (limitType.length == 0)
@@ -86,6 +107,8 @@ class AgentUsageTracker
 		auto window = state.limits.get(limitType, AgentUsageLimitWindowState.init);
 		if (receivedAt < window.observedAt)
 			return false;
+		if (rolledOver(resetTime(window), nowUnix))
+			window = AgentUsageLimitWindowState.init;
 		window.observedAt = receivedAt;
 		bool changed = false;
 
@@ -117,13 +140,13 @@ class AgentUsageTracker
 		if (!changed)
 			return false;
 
-		state.updatedAt = Clock.currTime.toUnixTime;
+		state.updatedAt = nowUnix;
 		usageByProfile[profile] = state;
-		payload = toJson(buildAgentUsageMessage(state));
+		payload = toJson(buildAgentUsageMessage(state, nowUnix));
 		return true;
 	}
 
-	bool applyPoll(string profile, ClaudeUsageReport report, MonoTime sentAt, out string payload)
+	bool applyPoll(string profile, ClaudeUsageReport report, MonoTime sentAt, long nowUnix, out string payload)
 	{
 		if (!report.rate_limits_available || report.rate_limits.isNull)
 			return false;
@@ -146,6 +169,8 @@ class AgentUsageTracker
 			if (!observed.isNull && sentAt >= window.observedAt
 				&& (!observed.get.utilization.isNull || !observed.get.resets_at.isNull))
 			{
+				if (rolledOver(resetTime(window), nowUnix))
+					window = AgentUsageLimitWindowState.init;
 				bool changed = mergePolledWindow(window, observed.get);
 				window.observedAt = sentAt;
 				updates[updateCount++] = WindowUpdate(field, window, changed);
@@ -177,25 +202,49 @@ class AgentUsageTracker
 		}
 		if (changed)
 		{
-			state.updatedAt = Clock.currTime.toUnixTime;
-			payload = toJson(buildAgentUsageMessage(state));
+			state.updatedAt = nowUnix;
+			payload = toJson(buildAgentUsageMessage(state, nowUnix));
 		}
 		if (updateCount != 0 || !limits.model_scoped.isNull)
 			usageByProfile[profile] = state;
 		return changed;
 	}
 
-	bool applyCredentialExpiry(string profile, string expiresAt, out string payload)
+	bool applyCredentialExpiry(string profile, string expiresAt, long nowUnix, out string payload)
 	{
 		auto state = usageByProfile.get(profile, ProfileUsage(profile));
 		if (expiresAt.length == 0 || expiresAt == state.credentialExpiresAt)
 			return false;
 		state.credentialExpiresAt = expiresAt;
-		state.updatedAt = Clock.currTime.toUnixTime;
+		state.updatedAt = nowUnix;
 		usageByProfile[profile] = state;
-		payload = toJson(buildAgentUsageMessage(state));
+		payload = toJson(buildAgentUsageMessage(state, nowUnix));
 		return true;
 	}
+}
+
+private double resetTime(ref AgentUsageLimitWindowState window)
+{
+	return window.hasResetsAt ? window.resetsAt : double.nan;
+}
+
+private double resetTime(ref ModelUsageWindowMessage window)
+{
+	return window.resetsAt.isNull ? double.nan : cast(double) window.resetsAt.get;
+}
+
+private auto resetTimes(ref ProfileUsage state)
+{
+	import std.algorithm : map;
+	import std.range : chain;
+
+	return chain(state.limits.byValue.map!(window => resetTime(window)),
+		state.modelWeekly.map!(window => resetTime(window)));
+}
+
+private bool rolledOver(double resetsAt, long nowUnix)
+{
+	return resetsAt <= nowUnix;
 }
 
 private bool mergePolledWindow(ref AgentUsageLimitWindowState window, ClaudeUsageWindow observed)
@@ -236,23 +285,29 @@ private double clampPercent(double percent)
 	return clamp(percent, 0.0, 100.0);
 }
 
-private AgentUsageMessage buildAgentUsageMessage(ref ProfileUsage state)
+private AgentUsageMessage buildAgentUsageMessage(ref ProfileUsage state, long nowUnix)
 {
 	AgentUsageMessage msg;
 	msg.profile = state.profile;
 	msg.updated_at = state.updatedAt;
 	msg.credential_expires_at = state.credentialExpiresAt;
-	msg.model_weekly = state.modelWeekly;
+	foreach (window; state.modelWeekly)
+	{
+		if (rolledOver(resetTime(window), nowUnix))
+			window.utilization = Nullable!double.init;
+		msg.model_weekly ~= window;
+	}
 	foreach (limitType, ref window; state.limits)
 	{
 		if (!window.hasUtilization && !window.hasResetsAt && !window.hasStatus)
 			continue;
 		AgentUsageLimitWindowMessage outWindow;
-		if (window.hasUtilization)
+		const expired = rolledOver(resetTime(window), nowUnix);
+		if (window.hasUtilization && !expired)
 			outWindow.utilization = window.utilization;
 		if (window.hasResetsAt)
 			outWindow.resetsAt = window.resetsAt;
-		if (window.hasStatus)
+		if (window.hasStatus && !expired)
 			outWindow.status = window.status;
 		msg.limits[limitType] = outWindow;
 	}
@@ -260,43 +315,47 @@ private AgentUsageMessage buildAgentUsageMessage(ref ProfileUsage state)
 }
 
 version (unittest)
+{
 	import ae.utils.json : jsonParse;
+	import std.json : parseJSON;
+}
 
 unittest
 {
+	enum nowUnix = 100;
 	auto tracker = new AgentUsageTracker();
 	const receivedAt = MonoTime.currTime;
 	string payload;
 
 	assert(tracker.applyPush("claude", jsonParse!RateLimitInfo(
 		`{"rateLimitType":"five_hour","utilization":0.42,"resetsAt":1000,"status":"allowed"}`),
-		receivedAt, payload));
+		receivedAt, nowUnix, payload));
 	auto msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.limits["five_hour"].utilization == 42);
 
 	assert(tracker.applyPush("claude", jsonParse!RateLimitInfo(
-		`{"rateLimitType":"seven_day","utilization":71.5}`), receivedAt, payload));
+		`{"rateLimitType":"seven_day","utilization":71.5}`), receivedAt, nowUnix, payload));
 	msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.limits["five_hour"].utilization == 42);
 	assert(msg.limits["seven_day"].utilization == 71.5);
 
 	assert(tracker.applyPush("claude", jsonParse!RateLimitInfo(
 		`{"rateLimitType":"five_hour","resetsAt":2000,"status":"allowed_warning"}`),
-		receivedAt, payload));
+		receivedAt, nowUnix, payload));
 	msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.limits["five_hour"].utilization == 42);
 	assert(msg.limits["five_hour"].resetsAt == 2000);
 	assert(msg.limits["five_hour"].status == "allowed_warning");
 
 	assert(tracker.applyPush("claude", jsonParse!RateLimitInfo(
-		`{"rateLimitType":"seven_day","status":"allowed"}`), receivedAt, payload));
+		`{"rateLimitType":"seven_day","status":"allowed"}`), receivedAt, nowUnix, payload));
 	msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.limits["seven_day"].utilization == 71.5);
 	assert(msg.limits["seven_day"].status == "allowed");
 
 	assert(tracker.applyPush("claude", jsonParse!RateLimitInfo(
 		`{"rateLimitType":"overage","status":"rejected","resetsAt":3000}`),
-		receivedAt, payload));
+		receivedAt, nowUnix, payload));
 	msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.limits["overage"].status == "rejected");
 	assert(msg.limits["overage"].resetsAt == 3000);
@@ -305,26 +364,27 @@ unittest
 
 unittest
 {
+	enum nowUnix = 100;
 	auto tracker = new AgentUsageTracker();
 	const receivedAt = MonoTime.currTime;
 	string payload;
-	assert(tracker.snapshotMessages().length == 0);
+	assert(tracker.snapshotMessages(nowUnix).length == 0);
 
 	assert(tracker.applyPush("personal", jsonParse!RateLimitInfo(
 		`{"rateLimitType":"five_hour","utilization":20,"status":"allowed"}`),
-		receivedAt, payload));
+		receivedAt, nowUnix, payload));
 	auto msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.profile == "personal");
 	assert(msg.limits["five_hour"].utilization == 20);
 
 	assert(tracker.applyPush("work", jsonParse!RateLimitInfo(
-		`{"rateLimitType":"five_hour","utilization":80}`), receivedAt, payload));
+		`{"rateLimitType":"five_hour","utilization":80}`), receivedAt, nowUnix, payload));
 	msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.profile == "work");
 	assert(msg.limits["five_hour"].utilization == 80);
 	assert(msg.limits["five_hour"].status == "");
 
-	auto snapshots = tracker.snapshotMessages();
+	auto snapshots = tracker.snapshotMessages(nowUnix);
 	assert(snapshots.length == 2);
 	AgentUsageMessage[string] byProfile;
 	foreach (snapshot; snapshots)
@@ -341,6 +401,7 @@ unittest
 {
 	import core.time : seconds;
 
+	enum nowUnix = 100;
 	auto tracker = new AgentUsageTracker();
 	const earlier = MonoTime.currTime;
 	const later = earlier + 1.seconds;
@@ -350,44 +411,45 @@ unittest
 	auto stale = jsonParse!RateLimitInfo(
 		`{"rateLimitType":"five_hour","utilization":20}`);
 
-	assert(tracker.applyPush("personal", newest, later, payload));
-	assert(!tracker.applyPush("personal", stale, earlier, payload));
-	assert(tracker.applyPush("work", stale, earlier, payload));
+	assert(tracker.applyPush("personal", newest, later, nowUnix, payload));
+	assert(!tracker.applyPush("personal", stale, earlier, nowUnix, payload));
+	assert(tracker.applyPush("work", stale, earlier, nowUnix, payload));
 
 	stale.rateLimitType = "seven_day";
-	assert(tracker.applyPush("personal", stale, earlier, payload));
+	assert(tracker.applyPush("personal", stale, earlier, nowUnix, payload));
 	auto msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.limits["five_hour"].utilization == 80);
 	assert(msg.limits["seven_day"].utilization == 20);
 
-	assert(!tracker.applyPush("personal", newest, later + 1.seconds, payload));
+	assert(!tracker.applyPush("personal", newest, later + 1.seconds, nowUnix, payload));
 	stale.rateLimitType = "five_hour";
-	assert(!tracker.applyPush("personal", stale, later, payload));
+	assert(!tracker.applyPush("personal", stale, later, nowUnix, payload));
 }
 
 unittest
 {
+	enum nowUnix = 100;
 	auto tracker = new AgentUsageTracker();
 	string payload;
 	enum expiry = "2026-11-12T12:31:33Z";
 	enum updatedExpiry = "2026-11-13T12:31:33Z";
 
-	assert(!tracker.applyCredentialExpiry("work", "", payload));
-	assert(tracker.snapshotMessages().length == 0);
-	assert(tracker.applyCredentialExpiry("personal", expiry, payload));
+	assert(!tracker.applyCredentialExpiry("work", "", nowUnix, payload));
+	assert(tracker.snapshotMessages(nowUnix).length == 0);
+	assert(tracker.applyCredentialExpiry("personal", expiry, nowUnix, payload));
 	auto msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.profile == "personal");
 	assert(msg.credential_expires_at == expiry);
-	assert(!tracker.applyCredentialExpiry("personal", expiry, payload));
+	assert(!tracker.applyCredentialExpiry("personal", expiry, nowUnix, payload));
 
-	assert(tracker.applyCredentialExpiry("work", expiry, payload));
+	assert(tracker.applyCredentialExpiry("work", expiry, nowUnix, payload));
 	msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.profile == "work");
 	assert(msg.credential_expires_at == expiry);
-	assert(tracker.applyCredentialExpiry("personal", updatedExpiry, payload));
-	assert(!tracker.applyCredentialExpiry("personal", "", payload));
+	assert(tracker.applyCredentialExpiry("personal", updatedExpiry, nowUnix, payload));
+	assert(!tracker.applyCredentialExpiry("personal", "", nowUnix, payload));
 
-	auto snapshots = tracker.snapshotMessages();
+	auto snapshots = tracker.snapshotMessages(nowUnix);
 	assert(snapshots.length == 2);
 	string[string] expiryByProfile;
 	foreach (snapshot; snapshots)
@@ -403,13 +465,14 @@ unittest
 {
 	import core.time : seconds;
 
+	enum nowUnix = 100;
 	auto tracker = new AgentUsageTracker;
 	auto t1 = MonoTime.currTime;
 	auto t2 = t1 + 1.seconds;
 	auto t3 = t2 + 1.seconds;
 	string payload;
 	assert(tracker.applyPush("work", jsonParse!RateLimitInfo(
-		`{"rateLimitType":"five_hour","utilization":0.42,"status":"allowed"}`), t2, payload));
+		`{"rateLimitType":"five_hour","utilization":0.42,"status":"allowed"}`), t2, nowUnix, payload));
 	auto report = jsonParse!ClaudeUsageReport(`{
 		"rate_limits_available":true,
 		"rate_limits":{
@@ -417,20 +480,20 @@ unittest
 			"seven_day":{"utilization":150,"resets_at":"2026-11-27T00:00:00.000Z"}
 		}
 	}`);
-	assert(tracker.applyPoll("work", report, t1, payload));
+	assert(tracker.applyPoll("work", report, t1, nowUnix, payload));
 	auto msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.limits["five_hour"].utilization == 42);
 	assert(isNaN(msg.limits["five_hour"].resetsAt));
 	assert(msg.limits["seven_day"].utilization == 100);
 	assert(msg.limits["seven_day"].resetsAt == 1_795_737_600);
 
-	assert(tracker.applyPoll("work", report, t3, payload));
+	assert(tracker.applyPoll("work", report, t3, nowUnix, payload));
 	msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.limits["five_hour"].utilization == 0.5);
 	assert(msg.limits["five_hour"].resetsAt == msg.limits["seven_day"].resetsAt);
 	assert(msg.limits["five_hour"].status == "allowed");
 
-	auto snapshot = tracker.snapshotMessages();
+	auto snapshot = tracker.snapshotMessages(nowUnix);
 	foreach (noInformation; [
 		`{"rate_limits_available":false,"rate_limits":{"five_hour":{"utilization":99,"resets_at":null}}}`,
 		`{"rate_limits_available":true,"rate_limits":null}`,
@@ -439,23 +502,24 @@ unittest
 		`{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":null,"resets_at":null}}}`,
 	])
 	{
-		assert(!tracker.applyPoll("work", jsonParse!ClaudeUsageReport(noInformation), t3, payload));
+		assert(!tracker.applyPoll("work", jsonParse!ClaudeUsageReport(noInformation), t3, nowUnix, payload));
 		assert(payload is null);
-		assert(tracker.snapshotMessages() == snapshot);
+		assert(tracker.snapshotMessages(nowUnix) == snapshot);
 	}
 	assert(tracker.applyPoll("work", jsonParse!ClaudeUsageReport(`{
 		"rate_limits_available":true,
 		"rate_limits":{"five_hour":{"utilization":10,"resets_at":null}}
-	}`), t3, payload));
+	}`), t3, 1_795_737_601, payload));
 	msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.limits["five_hour"].utilization == 10);
-	assert(msg.limits["five_hour"].resetsAt == 1_795_737_600);
+	assert("resetsAt" !in parseJSON(payload)["limits"]["five_hour"]);
 }
 
 unittest
 {
 	import core.time : seconds;
 
+	enum nowUnix = 100;
 	auto tracker = new AgentUsageTracker;
 	auto t1 = MonoTime.currTime;
 	auto t2 = t1 + 1.seconds;
@@ -466,21 +530,79 @@ unittest
 			{"display_name":"Fable","utilization":42.5,"resets_at":"2026-11-27T00:00:00.000Z"}
 		]}
 	}`);
-	assert(tracker.applyPoll("work", fable, t1, payload));
+	assert(tracker.applyPoll("work", fable, t1, nowUnix, payload));
 	auto msg = jsonParse!AgentUsageMessage(payload);
 	assert(msg.model_weekly.length == 1);
 	assert(msg.model_weekly[0].label == "Fable");
 	assert(msg.model_weekly[0].utilization.get == 42.5);
 	assert(msg.model_weekly[0].resetsAt.get == 1_795_737_600);
 
+	assert(tracker.nextRollover(nowUnix).get == 1_795_737_600);
+	auto rolledOver = tracker.rolloverMessages(1_795_737_600, 1_795_737_600);
+	assert(rolledOver == tracker.snapshotMessages(1_795_737_600));
+	auto rolledOverModel = parseJSON(rolledOver[0])["model_weekly"][0];
+	assert(rolledOverModel["resetsAt"].integer == 1_795_737_600);
+	assert("utilization" !in rolledOverModel);
+	assert("status" !in rolledOverModel);
+
 	assert(!tracker.applyPoll("work", jsonParse!ClaudeUsageReport(
-		`{"rate_limits_available":true,"rate_limits":{}}`), t2, payload));
-	assert(jsonParse!AgentUsageMessage(tracker.snapshotMessages()[0]).model_weekly.length == 1);
+		`{"rate_limits_available":true,"rate_limits":{}}`), t2, nowUnix, payload));
+	assert(jsonParse!AgentUsageMessage(tracker.snapshotMessages(nowUnix)[0]).model_weekly.length == 1);
 
 	auto empty = jsonParse!ClaudeUsageReport(
 		`{"rate_limits_available":true,"rate_limits":{"model_scoped":[]}}`);
-	assert(tracker.applyPoll("work", empty, t2, payload));
+	assert(tracker.applyPoll("work", empty, t2, nowUnix, payload));
 	assert(jsonParse!AgentUsageMessage(payload).model_weekly.length == 0);
-	assert(!tracker.applyPoll("work", fable, t1, payload));
-	assert(tracker.applyPoll("work", fable, t2, payload));
+	assert(!tracker.applyPoll("work", fable, t1, nowUnix, payload));
+	assert(tracker.applyPoll("work", fable, t2, nowUnix, payload));
+}
+
+unittest
+{
+	enum nowUnix = 100;
+	auto tracker = new AgentUsageTracker();
+	const receivedAt = MonoTime.currTime;
+	string payload;
+	RateLimitInfo warning;
+	warning.rateLimitType = "five_hour";
+	warning.utilization = 0.94;
+	warning.resetsAt = nowUnix + 3600;
+	warning.status = "allowed_warning";
+	assert(tracker.applyPush("claude", warning, receivedAt, nowUnix, payload));
+
+	const afterReset = nowUnix + 3601;
+	auto expired = parseJSON(tracker.snapshotMessages(afterReset)[0])["limits"]["five_hour"];
+	assert("utilization" !in expired);
+	assert("status" !in expired);
+	assert(expired["resetsAt"] == parseJSON(payload)["limits"]["five_hour"]["resetsAt"]);
+}
+
+unittest
+{
+	import core.time : seconds;
+
+	enum nowUnix = 10_000;
+	auto tracker = new AgentUsageTracker();
+	const receivedAt = MonoTime.currTime;
+	string payload;
+	RateLimitInfo warning;
+	warning.rateLimitType = "five_hour";
+	warning.utilization = 0.94;
+	warning.resetsAt = nowUnix - 3600;
+	warning.status = "allowed_warning";
+	assert(tracker.applyPush("claude", warning, receivedAt, nowUnix, payload));
+
+	RateLimitInfo allowed;
+	allowed.rateLimitType = "five_hour";
+	allowed.resetsAt = nowUnix + 18000;
+	allowed.status = "allowed";
+	assert(tracker.applyPush("claude", allowed, receivedAt + 1.seconds, nowUnix + 1, payload));
+
+	auto snapshots = tracker.snapshotMessages(nowUnix + 1);
+	assert(snapshots == [payload]);
+	auto msg = jsonParse!AgentUsageMessage(snapshots[0]);
+	auto window = msg.limits["five_hour"];
+	assert("utilization" !in parseJSON(snapshots[0])["limits"]["five_hour"]);
+	assert(window.resetsAt == allowed.resetsAt);
+	assert(window.status == "allowed");
 }
