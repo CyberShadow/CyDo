@@ -84,6 +84,8 @@ const commit: GitCommitView = {
   message_references: [{ text: "abc1234", hash: referencedHash }],
   files: [],
   total_files: 0,
+  total_added: 0,
+  total_deleted: 0,
 };
 
 const modified: GitChangedFile = {

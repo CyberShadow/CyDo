@@ -298,6 +298,8 @@ it("batches deduplicated parent and message references separately from the messa
     ],
     files: [],
     total_files: 0,
+  total_added: 0,
+  total_deleted: 0,
   };
   const root = await mount(
     "![change](x-git-object:9c1cb40d) [off screen](x-git-object:1234)",
@@ -363,6 +365,8 @@ it("resolves and expands commit and directory links in a raw HTML paragraph", as
     message_references: [],
     files: [],
     total_files: 0,
+  total_added: 0,
+  total_deleted: 0,
   };
   const root = await mount(
     `<p><a href="x-git-object:${hash}">${hash}</a> <a href="./docs/">docs</a></p>`,

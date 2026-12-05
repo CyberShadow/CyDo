@@ -193,6 +193,8 @@ export interface GitCommitView {
   message_references: GitMessageReference[];
   files: GitChangedFile[];
   total_files: number;
+  total_added: number;
+  total_deleted: number;
 }
 
 export interface GitDiffHunk {
@@ -686,4 +688,4 @@ export interface CydoItemEnrichedEvent {
   spawned_child?: ItemEnrichmentSpawnedChild;
 }
 
-export const PROTOCOL_FINGERPRINT = "a908f686d818f933";
+export const PROTOCOL_FINGERPRINT = "8868c8ecb6917e49";

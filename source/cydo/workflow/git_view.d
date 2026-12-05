@@ -1211,8 +1211,15 @@ private Resolution attemptCard(string gitPath, string repository, string hash, s
 	catch (GitOutputLimit)
 		throw new GitOutputLimit("the commit changes too much to list");
 	objects.finish();
+	ulong added, deleted;
+	foreach (ref const file; files)
+	{
+		added += file.added;
+		deleted += file.deleted;
+	}
 	view = GitCommitView(repository, oid, commit.parents, commit.author, commit.committer,
-		commit.subject, commit.body, references, files[0 .. min(files.length, maxChangedFiles)], files.length);
+		commit.subject, commit.body, references, files[0 .. min(files.length, maxChangedFiles)], files.length,
+		added, deleted);
 	return resolution;
 }
 
@@ -2614,10 +2621,15 @@ unittest // The listing reports the true total when it truncates the file array.
 	import std.format : format;
 
 	auto fixture = GitViewTestRepo("sha1");
-	foreach (i; 0 .. 1001)
+	fixture.put("z-text", "old line\n");
+	fixture.commit("Before");
+	foreach (i; 0 .. 1000)
 		fixture.put(format("file-%04d", i), "content\n");
+	fixture.put("z-binary", "\x00\x01");
+	fixture.put("z-text", "new line\nsecond line\n");
 	auto view = fixture.view(fixture.commit("Many files"));
-	assert(view.total_files == 1001 && view.files.length == 1000);
+	assert(view.total_files == 1002 && view.files.length == 1000);
+	assert(view.total_added == 1002 && view.total_deleted == 1);
 	assert(view.files[0].path == "file-0000" && view.files[$ - 1].path == "file-0999");
 }
 

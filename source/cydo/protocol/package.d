@@ -245,7 +245,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 20;
+enum protocolRevision = 21;
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }
 
@@ -356,6 +356,8 @@ struct GitCommitView
 	GitMessageReference[] message_references;
 	GitChangedFile[] files;
 	size_t total_files;
+	ulong total_added;
+	ulong total_deleted;
 }
 
 enum GitFileDiffKind
