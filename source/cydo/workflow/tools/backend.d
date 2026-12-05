@@ -6629,9 +6629,11 @@ unittest
 				assert(tid == requestedTid);
 				errors ~= message;
 			},
+			markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
 			pendingBatchParent: &b.pendingBatchParent,
 		);
-		auto manager = new ArchiveManager(host, (plan) {
+		import cydo.workflow.workspace.tree_turns : TreeTurns;
+		auto manager = new ArchiveManager(host, new TreeTurns, (plan) {
 			archiveGoals ~= plan.transitionTid;
 			assert(plan.goal == ArchiveState.Archived);
 			return resolve(plan.goal);

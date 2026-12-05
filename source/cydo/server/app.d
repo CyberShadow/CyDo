@@ -39,6 +39,7 @@ import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, checkRenderedCydoToolDescriptionViolations,
 	mcpToolDescriptionMaxChars;
 import cydo.mcp.tools;
+import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
 import cydo.workflow.workspace.task_path_resolver : TaskPathResolver, TaskPathResolverHost;
 import cydo.workflow.sessions.disk_usage : DiskUsageHost, buildDiskScanInput, measureDiskUsageAsync;
@@ -396,6 +397,7 @@ class App
 	private Notice[string] activeNotices;
 	private ClaudeUsageService claudeUsageService;
 	private ArchiveManager archiveManager;
+	private TreeTurns treeTurns;
 	private TaskPathResolver taskPathResolver;
 	private WorktreeAllocator worktreeAllocator;
 	private HistoryEventPipeline historyPipeline;
@@ -564,6 +566,7 @@ class App
 			ContentRoutes(serverEnv.contentHost, &unavailableShownTaskReason, &lookupContentFile),
 			GitRoutes(&lookupGitCommit, &lookupGitCommitFile, &lookupGitCommitSubjects),
 		);
+		treeTurns = new TreeTurns;
 		archiveManager = new ArchiveManager(ArchiveManagerHost(
 			sharedTmpBase: sharedTmpBase,
 			tryGetTask: &tryGetArchiveTask,
@@ -577,7 +580,7 @@ class App
 			sendError: &sendArchiveError,
 			markArchiveQueued: &markArchiveQueued,
 			pendingBatchParent: (int childTid) => workflowTools.pendingBatchParent(childTid),
-		));
+		), treeTurns);
 		worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			persistWorktreeTid: (int tid, int worktreeTid) {
@@ -7243,7 +7246,7 @@ version (unittest) private final class GatedSubmissionFixture
 				snapshot.archiving = task.archiving;
 				return true;
 			},
-		));
+		), new TreeTurns);
 		void captureSubmission(int broadcastTid, Data data)
 		{
 			auto payload = cast(string) data.toGC().as!string;
@@ -9811,7 +9814,7 @@ unittest
 				);
 			return snapshots;
 		},
-	));
+	), new TreeTurns);
 	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks)));
 	auto runner = new GatedSubmissionRunner(fixture.session, fixture.app, true);
 	size_t launchCount;
@@ -15127,7 +15130,7 @@ unittest // A create-first load rejects until the watcher observes a repair.
 	write(fixture.overridePath, fixture.invalidYaml);
 	auto app = fixture.app;
 	app.persistence = Persistence(":memory:", Durability.fast);
-	app.archiveManager = new ArchiveManager(ArchiveManagerHost.init);
+	app.archiveManager = new ArchiveManager(ArchiveManagerHost.init, new TreeTurns);
 
 	app.configWatcher.start();
 	auto message = WsMessage(type: "create_task", workspace: "local",
@@ -15198,7 +15201,7 @@ unittest // Sending the first message to a pending task requires a project snaps
 			snapshot.tid = lookupTid;
 			return lookupTid == tid;
 		},
-	));
+	), new TreeTurns);
 	auto socket = new SubmissionCaptureWebSocket;
 	app.clientHub.add(socket);
 	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
@@ -17558,7 +17561,7 @@ unittest // Live-file lookup reads through the task's existing launch.
 			snapshot.archiving = task.archiving;
 			return true;
 		},
-	));
+	), new TreeTurns);
 	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int id) {
 			assert(id == tid);
@@ -17689,7 +17692,7 @@ unittest // Git lookups run the internal CLI and isolate Git from inherited sett
 			snapshot.tid = id;
 			return true;
 		},
-	));
+	), new TreeTurns);
 	bool allowLaunch = true;
 	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int id) {
@@ -19675,7 +19678,7 @@ unittest // Subject batches cross the real CLI and report sandbox availability f
 			snapshot.tid = id;
 			return true;
 		},
-	));
+	), new TreeTurns);
 	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 		getTask: (int id) {
 			assert(id == tid && !task.archived, "Archived Git reads must be refused before launch");

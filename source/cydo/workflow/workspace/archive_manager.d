@@ -1,6 +1,6 @@
 module cydo.workflow.workspace.archive_manager;
 
-version (unittest) import cydo.foundation.testing : TestDir, initTestRepo, checkedTestGit, testGitEnvironment, ScopedEnv;
+version (unittest) import cydo.foundation.testing : drainNextTicks, TestDir, initTestRepo, checkedTestGit, testGitEnvironment, ScopedEnv;
 
 import std.conv : to;
 import std.file : exists, isDir;
@@ -16,6 +16,7 @@ import ae.utils.promise.concurrency : threadAsync;
 import cydo.runtime.launch.sandbox : sharedTmpBaseDir;
 import cydo.domain.tasks.model : ArchiveState;
 import cydo.domain.tasks.model : worktreePathForTaskDir;
+import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.worktree : archiveWorktree, hasArchiveRef, unarchiveWorktree;
 
 package(cydo):
@@ -72,14 +73,15 @@ class ArchiveManager
 		ArchiveState goal;
 	}
 
-	private ArchiveRequest[][int] rootQueues_;
+	private TreeTurns turns_;
 	private ArchiveManagerHost host_;
 	private Promise!ArchiveState delegate(ArchiveExecutionPlan) runPlan_;
 
-	this(ArchiveManagerHost host,
+	this(ArchiveManagerHost host, TreeTurns turns,
 		Promise!ArchiveState delegate(ArchiveExecutionPlan) runPlan = null)
 	{
 		host_ = host;
+		turns_ = turns;
 		runPlan_ = runPlan !is null ? runPlan : &executeTransitionPlan;
 	}
 
@@ -114,31 +116,17 @@ class ArchiveManager
 
 		auto rootTid = findRootTid(tid);
 		auto request = ArchiveRequest(ws, tid, cast(ArchiveState) archived);
-		if (auto queue = rootTid in rootQueues_)
-		{
-			*queue ~= request;
-			host_.markArchiveQueued(tid, archived);
-			host_.broadcastTaskUpdate(tid);
-			infof("archive request queued: requestedTid=%d rootTid=%d goal=%s position=%d",
-				tid, rootTid, request.goal, queue.length);
-			return;
-		}
-		rootQueues_[rootTid] = [request];
-		runHead(rootTid);
-	}
+		bool queued = turns_.held(rootTid);
+		auto turn = turns_.acquire(rootTid);
+		host_.markArchiveQueued(tid, archived);
+		host_.broadcastTaskUpdate(tid);
+		if (queued)
+			infof("archive request queued: requestedTid=%d rootTid=%d goal=%s",
+				tid, rootTid, request.goal);
 
-	private void runHead(int rootTid)
-	{
-		runRequest(rootQueues_[rootTid][0]).then(() {
-			auto queue = rootQueues_[rootTid][1 .. $];
-			if (queue.length == 0)
-				rootQueues_.remove(rootTid);
-			else
-			{
-				rootQueues_[rootTid] = queue;
-				runHead(rootTid);
-			}
-		}).except(&failFast);
+		turn.then(() => runRequest(request))
+			.then(() => turns_.release(rootTid))
+			.except(&failFast);
 	}
 
 	private void failFast(Exception e)
@@ -472,10 +460,11 @@ unittest
 		persistArchived: (int tid, bool archived) {},
 		broadcastTaskUpdate: (int tid) {},
 		sendError: (WebSocketAdapter ws, int tid, string message) {},
+		markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
 		pendingBatchParent: (int childTid) => 0,
 	);
 
-	auto manager = new ArchiveManager(host, (ArchiveExecutionPlan plan) {
+	auto manager = new ArchiveManager(host, new TreeTurns, (ArchiveExecutionPlan plan) {
 		runnerCalled = true;
 		capturedPlan = plan;
 		tasks = null;
@@ -492,6 +481,7 @@ unittest
 	}
 
 	manager.handleSetArchived(null, 1, true);
+	drainNextTicks();
 
 	assert(runnerCalled);
 	assert(capturedPlan.transitionTid == 1);
@@ -520,7 +510,6 @@ version(unittest)
 		return repoDir;
 	}
 
-	import cydo.foundation.testing : drainNextTicks;
 }
 
 unittest
@@ -563,10 +552,11 @@ unittest
 		sendError: (WebSocketAdapter ws, int tid, string message) {
 			errors ~= message;
 		},
+		markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
 		pendingBatchParent: (int childTid) => 0,
 	);
 
-	auto manager = new ArchiveManager(host, (ArchiveExecutionPlan plan) {
+	auto manager = new ArchiveManager(host, new TreeTurns, (ArchiveExecutionPlan plan) {
 		runnerCalled = true;
 		return reject!ArchiveState(new Exception("boom"));
 	});
@@ -579,7 +569,7 @@ unittest
 	assert(tasks[1].archived == false);
 	assert(tasks[1].archiving == false);
 	assert(persistedStates == [true, false]);
-	assert(broadcasts == [1, 1]);
+	assert(broadcasts == [1, 1, 1]);
 	assert(errors.length == 1);
 	assert(errors[0] == "Archive operation failed: boom");
 }
@@ -621,10 +611,11 @@ unittest
 		sendError: (WebSocketAdapter ws, int tid, string message) {
 			errors ~= message;
 		},
+		markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
 		pendingBatchParent: (int childTid) => 0,
 	);
 
-	auto manager = new ArchiveManager(host, (ArchiveExecutionPlan plan) {
+	auto manager = new ArchiveManager(host, new TreeTurns, (ArchiveExecutionPlan plan) {
 		runnerCalled = true;
 		return resolve(plan.goal);
 	});
@@ -633,12 +624,13 @@ unittest
 	tasks[2] = ArchiveTaskSnapshot(2, 1, false, false, true, "ws", "/repo");
 
 	manager.handleSetArchived(null, 1, true);
+	drainNextTicks();
 
 	assert(!runnerCalled);
 	assert(tasks[1].archived == false);
 	assert(tasks[1].archiving == false);
 	assert(persistCalls == 0);
-	assert(broadcastCalls == 0);
+	assert(broadcastCalls == 2);
 	assert(errors.length == 1);
 	assert(errors[0] == "Cannot archive: task 2 is still running");
 }
@@ -701,10 +693,11 @@ unittest
 		sendError: (WebSocketAdapter ws, int tid, string message) {
 			errors ~= message;
 		},
+		markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
 		pendingBatchParent: (int childTid) => 0,
 	);
 
-	auto manager = new ArchiveManager(host, (ArchiveExecutionPlan plan) {
+	auto manager = new ArchiveManager(host, new TreeTurns, (ArchiveExecutionPlan plan) {
 		try
 		{
 			foreach (op; plan.ops)
@@ -723,7 +716,7 @@ unittest
 	assert(tasks[1].archived == false);
 	assert(tasks[1].archiving == false);
 	assert(persistedStates == [true, false]);
-	assert(broadcasts == [1, 1]);
+	assert(broadcasts == [1, 1, 1]);
 	assert(errors.length == 1);
 	assert(errors[0].canFind("Archive operation failed: archiveWorktree: rev-parse HEAD failed"));
 }
@@ -777,10 +770,11 @@ unittest
 		sendError: (WebSocketAdapter ws, int tid, string message) {
 			assert(false, message);
 		},
+		markArchiveQueued: (int tid, bool goal) { tasks[tid].archiving = true; },
 		pendingBatchParent: (int childTid) => 0,
 	);
 
-	auto manager = new ArchiveManager(host, (ArchiveExecutionPlan plan) {
+	auto manager = new ArchiveManager(host, new TreeTurns, (ArchiveExecutionPlan plan) {
 		tasks = null;
 		taskDirs = null;
 		foreach (op; plan.ops)
@@ -809,6 +803,8 @@ private class ArchiveQueueFixture
 	Tuple!(int, bool)[] writes;
 	Tuple!(int, string)[] errors;
 	bool[int] queuedGoals;
+	TreeTurns turns;
+	WorktreeOp[] latestPlanOps;
 	ArchiveManager manager;
 	PlanCall heldPlan;
 	Promise!void gate;
@@ -849,7 +845,9 @@ private class ArchiveQueueFixture
 				return 0;
 			},
 		);
-		manager = new ArchiveManager(host, (ArchiveExecutionPlan plan) {
+		turns = new TreeTurns;
+		manager = new ArchiveManager(host, turns, (ArchiveExecutionPlan plan) {
+			latestPlanOps = plan.ops;
 			auto call = tuple(plan.transitionTid, plan.goal);
 			plans ~= call;
 			if (call == heldPlan)
@@ -1104,4 +1102,64 @@ unittest // A removed task is skipped and the next request still runs.
 		tuple(root, ArchiveState.Unarchived)]);
 	assert(!fixture.tasks[root].archived && !fixture.tasks[root].archiving);
 	assert(fixture.errors.length == 0);
+}
+
+unittest // An archive waits for a worktree creator holding the root's turn.
+{
+	import std.file : mkdirRecurse;
+	import std.typecons : tuple;
+	import cydo.workflow.workspace.worktree : addWorktree;
+
+	enum root = 1;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-after-worktree-creation");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	auto taskDir = buildPath(scratch.path, "task-1");
+	fixture.tasks[root] = ArchiveTaskSnapshot(root, 0, false, false, false, "ws", fixture.repoDir);
+	fixture.taskDirs[root] = taskDir;
+	mkdirRecurse(taskDir);
+
+	fixture.turns.acquire(root);
+	drainNextTicks();
+	auto checkout = fixture.worktreePath(root);
+	addWorktree(fixture.repoDir, root, checkout);
+	assert(fixture.registeredWorktree(root));
+
+	fixture.request(root, true);
+	drainNextTicks();
+	assert(fixture.errors.length == 0);
+	assert(!fixture.tasks[root].archived && fixture.tasks[root].archiving);
+	assert(fixture.queuedGoals[root]);
+	assert(fixture.plans.length == 0);
+	assert(exists(checkout) && !hasArchiveRef(fixture.repoDir, root));
+
+	fixture.turns.release(root);
+	socketManager.loop();
+	assert(fixture.errors.length == 0);
+	assert(fixture.plans == [tuple(root, ArchiveState.Archived)]);
+	assert(fixture.latestPlanOps == [WorktreeOp(root, checkout, fixture.repoDir, "ws", taskDir)]);
+	assert(fixture.tasks[root].archived && !fixture.tasks[root].archiving);
+	assert(hasArchiveRef(fixture.repoDir, root));
+	assert(!exists(checkout) && !fixture.registeredWorktree(root));
+}
+
+unittest // A second archive request in the same tick is rejected on an initially free root.
+{
+	import std.typecons : tuple;
+
+	enum root = 1;
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("archive-free-root-duplicate");
+	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
+	fixture.addTask(root);
+
+	fixture.request(root, true);
+	fixture.request(root, true);
+	assert(fixture.errors == [tuple(root, "Archive operation already in progress")]);
+
+	socketManager.loop();
+	assert(fixture.errors.length == 1);
+	assert(fixture.plans == [tuple(root, ArchiveState.Archived)]);
+	assert(fixture.writes == [tuple(root, true)]);
+	assert(fixture.tasks[root].archived && !fixture.tasks[root].archiving);
 }
