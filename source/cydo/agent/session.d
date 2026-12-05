@@ -117,6 +117,68 @@ struct SessionEnding
 	}
 }
 
+/// Keep the first generic ending as a fallback until startup protocol data
+/// has been processed. A startup failure or explicit end supersedes it.
+struct StartupEndingHold
+{
+	struct Fallback
+	{
+		EndingCause cause;
+		string reason;
+	}
+
+	private bool settled;
+	private Nullable!Fallback fallback;
+
+	bool hold(EndingCause cause, string reason)
+	{
+		assert(cause == EndingCause.lost || cause == EndingCause.exited);
+		if (settled)
+			return true;
+		if (fallback.isNull)
+			fallback = Fallback(cause, reason);
+		return false;
+	}
+
+	Nullable!Fallback settle()
+	{
+		auto held = fallback;
+		discard();
+		return held;
+	}
+
+	bool discard()
+	{
+		const hadFallback = !fallback.isNull;
+		settled = true;
+		fallback.nullify();
+		return hadFallback;
+	}
+}
+
+@("startup ending publishes the first fallback once")
+unittest
+{
+	StartupEndingHold ending;
+	assert(!ending.hold(EndingCause.lost, "stdin closed"));
+	assert(!ending.hold(EndingCause.exited, "child exited"));
+	auto fallback = ending.settle();
+	assert(fallback.get.cause == EndingCause.lost);
+	assert(fallback.get.reason == "stdin closed");
+	assert(ending.settle().isNull);
+	assert(ending.hold(EndingCause.exited, "child exited"));
+}
+
+@("explicit startup ending discards the fallback")
+unittest
+{
+	StartupEndingHold ending;
+	assert(!ending.hold(EndingCause.exited, "child exited"));
+	ending.discard();
+	assert(ending.settle().isNull);
+	assert(ending.hold(EndingCause.lost, "stdout closed"));
+}
+
 enum string betweenTurnsRejection = "Model can be switched between turns";
 
 struct ModelChange
@@ -180,7 +242,9 @@ interface AgentSession
 	/// Terminate signals once even after ending began.
 	void end(EndMode mode);
 
-	/// Called once before onExit. The first cause wins. After ending begins,
+	/// Called once before onExit. The first published cause wins. During
+	/// startup, a generic process cause waits for startup data and can be
+	/// superseded by startup failure or an explicit end. After ending begins,
 	/// end only closes input, except when cancelling a failed startup or
 	/// delivering the shutdown signal.
 	@property void onEnding(void delegate(EndingCause cause, string reason) callback);

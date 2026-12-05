@@ -30,7 +30,7 @@ import cydo.domain.usage.claude_usage : ClaudeUsageReport, UsageSource, parseCla
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ProcessEnding, SandboxInitLaunch;
-import cydo.agent.session : AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange,
+import cydo.agent.session : AgentSession, EndingCause, SessionEnding, StartupEndingHold, EndMode, AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange,
 	SubmissionHistoryCancelled, betweenTurnsRejection;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -2076,10 +2076,11 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		process.onEnding = (ProcessEnding cause, string reason) {
 			final switch (cause)
 			{
-			case ProcessEnding.transportLost: beginEnding(EndingCause.lost, "lost contact with Claude"); break;
-			case ProcessEnding.reaped: beginEnding(EndingCause.exited, "Claude exited"); break;
+			case ProcessEnding.transportLost: observeProcessEnding(EndingCause.lost, "lost contact with Claude"); break;
+			case ProcessEnding.reaped: observeProcessEnding(EndingCause.exited, "Claude exited"); break;
 			}
 		};
+		process.onStdoutClosed = &settleStartupEnding;
 		process.onStdoutLine = (string line) {
 			translateLiveLine(line);
 		};
@@ -2297,10 +2298,25 @@ class ClaudeCodeSession : AgentSession, UsageSource
 	}
 
 	private SessionEnding ending_;
+	private StartupEndingHold startupEnding_;
 	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
+
+	private void observeProcessEnding(EndingCause cause, string reason)
+	{
+		if (startupEnding_.hold(cause, reason))
+			beginEnding(cause, reason);
+	}
+
+	private void settleStartupEnding()
+	{
+		auto held = startupEnding_.settle();
+		if (!held.isNull)
+			beginEnding(held.get.cause, held.get.reason);
+	}
 
 	void beginEnding(EndingCause cause, string reason)
 	{
+		startupEnding_.discard();
 		if (ending_.begin(cause))
 		{
 			withdrawPendingPermissionRequests();
@@ -3050,6 +3066,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				return;
 			}
 			notifyNativeSessionStarted(init.session_id, init.cwd);
+			settleStartupEnding();
 			resolveRewindSupport(init.claude_code_version);
 			emitEvent(TranslatedEvent(translateSessionInit(rawLine, agentName_), rawLine));
 			emitPluginDiagnostics(init.plugin_errors, lastPluginErrors_, "Plugin errors", rawLine);
@@ -7388,6 +7405,227 @@ unittest
 	assert(report.ts.stdTime > 0);
 }
 
+@("Claude classifies a pre-init refusal delivered after reap")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : HangGuard;
+	import std.file : write;
+	import std.format : format;
+	import std.path : buildPath;
+	import std.algorithm.searching : canFind;
+
+	auto scratch = TestDir("cl");
+	auto release = buildPath(scratch.path, "release");
+	// Hold stdout open and release the refusal only after the direct child reaps.
+	auto script = `(while ! test -f "$2"; do sleep 0.01; done; printf '%s\n' "$1") & exit 1`;
+	auto session = new ClaudeCodeSession("claude", wrapperPrefix:
+		["sh", "-c", script, "startup-refusal", invalidConfigStartupResult, release]);
+	auto guard = HangGuard("Claude startup refusal after reap", { write(release, ""); });
+	session.onReaped = () { write(release, ""); };
+	scope (exit) guard.cancel();
+	int[] exits;
+	EndingCause[] endings;
+	string[] reasons;
+	string failureAtEnding, rawAtEnding;
+	size_t endingsAtExit;
+	string[] nativeSessions;
+	string[] output;
+	session.onEnding = (EndingCause cause, string reason) {
+		endings ~= cause;
+		reasons ~= reason;
+		failureAtEnding = session.startupFailure;
+		rawAtEnding = session.startupFailureReport.raw;
+	};
+	session.onExit = (int status) {
+		guard.cancel();
+		endingsAtExit = endings.length;
+		exits ~= status;
+	};
+	session.onNativeSessionStarted = (string id) { nativeSessions ~= id; };
+	session.onOutput = (TranslatedEvent event) {
+		output ~= translatedEventHead(event.translated).type;
+	};
+	socketManager.loop();
+	guard.assertNotFired();
+
+	assert(exits == [1]);
+	assert(endingsAtExit == 1 && endings == [EndingCause.startupFailed],
+		format("Expected one startupFailed ending by exit, got %s at exit, causes %s, reasons %s",
+			endingsAtExit, endings, reasons));
+	assert(reasons == [failureAtEnding]);
+	assert(rawAtEnding == invalidConfigStartupResult);
+	assert(nativeSessions.length == 0);
+	assert(!output.canFind("turn/result"));
+	assert(session.startupFailure.canFind("config_file_invalid"));
+	assert(session.startupFailure.canFind("JSON Parse error: Expected '}'"));
+	assert(session.startupFailure.canFind("No backup of this file was found."));
+	auto report = session.startupFailureReport;
+	assert(report.translated == normalizeTurnResult(invalidConfigStartupResult));
+	assert(parseJSON(report.translated)["startup_failure_reason"].str == "config_file_invalid");
+	assert(report.ts.stdTime > 0);
+}
+
+@("Claude publishes a refusal before the child exits")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : HangGuard;
+	import std.algorithm.searching : canFind;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("cl");
+	auto release = buildPath(scratch.path, "release");
+	auto session = new ClaudeCodeSession("claude", wrapperPrefix: ["sh", "-c",
+		`printf '%s\n' "$1"; while ! test -f "$2"; do :; done; exit 1`,
+		"refusal-first", invalidConfigStartupResult, release]);
+	auto guard = HangGuard("Claude refusal before reap", { write(release, ""); });
+	scope (exit) guard.cancel();
+	EndingCause[] endings;
+	string[] reasons, nativeSessions, output;
+	int[] exits;
+	bool reaped;
+	session.onReaped = { reaped = true; };
+	session.onEnding = (EndingCause cause, string reason) {
+		assert(!reaped || guard.fired());
+		endings ~= cause;
+		reasons ~= reason;
+		write(release, "");
+	};
+	session.onNativeSessionStarted = (string id) { nativeSessions ~= id; };
+	session.onOutput = (TranslatedEvent event) { output ~= translatedEventHead(event.translated).type; };
+	session.onExit = (int status) { exits ~= status; guard.cancel(); };
+	socketManager.loop();
+
+	guard.assertNotFired();
+	assert(endings == [EndingCause.startupFailed] && reasons == [session.startupFailure]);
+	assert(exits == [1] && nativeSessions.length == 0 && !output.canFind("turn/result"));
+}
+
+@("Claude holds stdin loss until a pending refusal is parsed")
+unittest
+{
+	import core.time : Duration;
+	import ae.sys.timing : setTimeout;
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : HangGuard;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("cl");
+	auto release = buildPath(scratch.path, "release");
+	auto session = new ClaudeCodeSession("claude", wrapperPrefix: ["sh", "-c",
+		`exec 0<&-; echo 'stdin closed' >&2; while ! test -f "$2"; do :; done; printf '%s\n' "$1"; exit 1`,
+		"stdin-loss", invalidConfigStartupResult, release]);
+	auto guard = HangGuard("Claude stdin loss and refusal", { write(release, ""); });
+	scope (exit) guard.cancel();
+	EndingCause[] endings;
+	string[] reasons;
+	int[] exits;
+	bool closedBeforeRefusal, rejected;
+	session.onEnding = (EndingCause cause, string reason) { endings ~= cause; reasons ~= reason; };
+	session.onExit = (int status) { exits ~= status; guard.cancel(); };
+	void releaseAfterInputCloses()
+	{
+		if (guard.fired())
+			return;
+		if (!session.inputClosed)
+		{
+			setTimeout(&releaseAfterInputCloses, Duration.zero);
+			return;
+		}
+		closedBeforeRefusal = endings.length == 0;
+		session.sendMessage([ContentBlock("text", "too late")]).then(
+			(AgentSubmissionReceipt) {}, (Exception) { rejected = true; }).ignoreResult();
+		write(release, "");
+	}
+	session.onStderr = (string line) {
+		assert(line == "stdin closed");
+		session.sendMessage([ContentBlock("text", "trigger writer failure")]).ignoreResult();
+		setTimeout(&releaseAfterInputCloses, Duration.zero);
+	};
+	socketManager.loop();
+
+	guard.assertNotFired();
+	assert(closedBeforeRefusal && rejected);
+	assert(endings == [EndingCause.startupFailed] && reasons == [session.startupFailure]);
+	assert(exits == [1]);
+}
+
+@("Claude publishes reap immediately after successful init")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : FixtureExitHandshake;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("cl");
+	auto release = buildPath(scratch.path, "release");
+	enum id = "e826ed20-9b1e-4b7c-87c9-6931fe24f1eb";
+	enum init = `{"type":"system","subtype":"init","session_id":"` ~ id
+		~ `","model":"fixture","cwd":"/","claude_code_version":"fixture"}`;
+	auto handshake = new FixtureExitHandshake("established Claude reap and stdout drain", { write(release, ""); });
+	scope (exit) handshake.dispose();
+	auto session = new ClaudeCodeSession("claude", wrapperPrefix: ["sh", "-c",
+		`printf '%s\n' "$1"; IFS= read -r init; IFS= read -r user; (while ! test -f "$2"; do :; done; echo drained >&2; printf x > "$3") & exit 23`,
+		"established", init, release, handshake.ackPath]);
+	EndingCause[] endings;
+	int[] exits;
+	session.onNativeSessionStarted = (string nativeId) {
+		assert(nativeId == id);
+		session.sendMessage([ContentBlock("text", "allow fixture to exit")]).ignoreResult();
+	};
+	string[] stderr;
+	session.onStderr = (string line) { stderr ~= line; };
+	session.onEnding = (EndingCause cause, string reason) {
+		assert(stderr.length == 0);
+		endings ~= cause;
+		write(release, "");
+	};
+	session.onExit = (int status) { exits ~= status; handshake.observedExit(); };
+	socketManager.loop();
+
+	handshake.assertComplete();
+	assert(endings == [EndingCause.exited] && exits == [23]);
+	assert(stderr == ["drained"]);
+}
+
+@("Claude explicit end supersedes a pending reap fallback")
+unittest
+{
+	import ae.net.asockets : onNextTick, socketManager;
+	import cydo.foundation.testing : HangGuard;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("cl");
+	auto release = buildPath(scratch.path, "release");
+	auto session = new ClaudeCodeSession("claude", wrapperPrefix: ["sh", "-c",
+		`(while ! test -f "$2"; do :; done; printf '%s\n' "$1") & exit 1`,
+		"explicit-end", invalidConfigStartupResult, release]);
+	auto guard = HangGuard("Claude explicit end and pending refusal", { write(release, ""); });
+	scope (exit) guard.cancel();
+	EndingCause[] endings;
+	int[] exits;
+	bool heldAtEnd;
+	session.onReaped = {
+		onNextTick(socketManager, {
+			heldAtEnd = endings.length == 0;
+			session.end(EndMode.cancelTurn);
+			write(release, "");
+		});
+	};
+	session.onEnding = (EndingCause cause, string reason) { endings ~= cause; };
+	session.onExit = (int status) { exits ~= status; guard.cancel(); };
+	socketManager.loop();
+
+	guard.assertNotFired();
+	assert(heldAtEnd && endings == [EndingCause.requested] && exits == [1]);
+	assert(session.startupFailureReport.raw == invalidConfigStartupResult);
+}
+
 @("Claude keeps the first EOF or reap cause through exit")
 unittest
 {
@@ -7431,6 +7669,13 @@ unittest
 		EndingCause[] endings;
 		int[] exits;
 		size_t endingsAtExit;
+		if (reapFirst)
+			session.onReaped = {
+				if (handshake.fired())
+					return;
+				assert(endings.length == 0);
+				errnoEnforce(posix.write(releaseFd, "x\n".ptr, 2) == 2);
+			};
 		session.onEnding = (EndingCause cause, string reason) {
 			if (handshake.fired())
 				return;
@@ -7445,7 +7690,6 @@ unittest
 				assert(!session.canKill);
 				auto effective = session.kill();
 				assert(!effective);
-				errnoEnforce(posix.write(releaseFd, "x\n".ptr, 2) == 2);
 			}
 			if (!reapFirst)
 			{

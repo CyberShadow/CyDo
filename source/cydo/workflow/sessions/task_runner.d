@@ -3828,6 +3828,7 @@ unittest
 touch "$0.started"
 trap 'touch "$0.term"; exit 42' TERM
 IFS= read -r initialize || exit 1
+printf '{"type":"system","subtype":"init","session_id":"fixture","cwd":"%s","claude_code_version":"0.0.0"}\n' "$PWD"
 exec 0<&-
 echo '{"type":"control_request","request_id":"pending","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"toolu_pending","input":{}}}'
 while ! test -f "$0.release"; do sleep 0.05; done
@@ -3855,6 +3856,7 @@ unittest
 			auto original = cast(ClaudeCodeSession) runner.sessionForTask(1);
 			auto originalEnding = __traits(getMember, original, "ending_").handler;
 			auto originalExit = __traits(getMember, original, "exitHandler");
+			auto originalReaped = __traits(getMember, original, "process").onReaped;
 			auto queue = &__traits(getMember, task.processQueue, "queue_");
 			alias Lock = typeof(*queue).Lock;
 			Lock held;
@@ -3914,6 +3916,13 @@ unittest
 
 			bool observation, pendingAfterRelease;
 			int[] statuses;
+			original.onReaped = {
+				originalReaped();
+				if (handshake.fired())
+					return;
+				assert(callbacks.length == 0);
+				errnoEnforce(posix.write(releaseFd, "x\n".ptr, 2) == 2);
+			};
 			original.onEnding = (EndingCause cause, string reason) {
 				if (handshake.fired())
 				{
@@ -3930,7 +3939,6 @@ unittest
 				queueWake(true);
 				releaseHeldLock();
 				pendingAfterRelease = task.processQueue.deadPending;
-				errnoEnforce(posix.write(releaseFd, "x\n".ptr, 2) == 2);
 			};
 			original.onExit = (int status) {
 				statuses ~= status;

@@ -445,6 +445,8 @@ class AgentProcess
 	}
 
 	void delegate(string line) onStdoutLine;
+	/// Raw stdout closure. Codec owners receive attachJsonRpcCodec's onDisconnect.
+	void delegate() onStdoutClosed;
 	void delegate(string line) onStderrLine;
 	void delegate(int status) onExit;
 	void delegate(ProcessEnding cause, string reason) onEnding;
@@ -945,6 +947,8 @@ class AgentProcess
 	private void onStdoutDisconnect(string reason, DisconnectType)
 	{
 		stdoutEOF = true;
+		if (onStdoutClosed)
+			onStdoutClosed();
 		beginEnding(ProcessEnding.transportLost, reason);
 		tryFireExit();
 	}
@@ -2403,5 +2407,43 @@ void attachMemoryScopeFixture(AgentProcess child, string root, string path,
 	{
 		assert(onAttached !is null && child.onLaunchSettledForTest is null);
 		child.onLaunchSettledForTest = &attach;
+	}
+}
+
+@("AgentProcess reports raw stdout closure once before exit")
+unittest
+{
+	import std.file : write;
+	import std.path : buildPath;
+
+	foreach (mode; ["eof first", "reap first", "drain timer"])
+	{
+		auto scratch = TestDir("ap");
+		auto release = buildPath(scratch.path, "release");
+		auto handshake = new FixtureExitHandshake("raw stdout closure and child exit", { write(release, ""); });
+		scope (exit) handshake.dispose();
+		enum waitForRelease = `while ! test -f "$1"; do :; done; printf x > "$2"`;
+		auto script = mode == "eof first"
+			? "exec 1>&-; " ~ waitForRelease ~ "; exit 23"
+			: "(" ~ waitForRelease ~ ") & exit 23";
+		auto child = new AgentProcess(["sh", "-c", script, mode, release, handshake.ackPath]);
+		string[] order;
+		child.onStdoutClosed = { order ~= "stdout"; };
+		child.onEnding = (ProcessEnding cause, string reason) {
+			order ~= (cause == ProcessEnding.reaped ? "reap ending" : "transport ending");
+			if (mode != "drain timer")
+				write(release, "");
+		};
+		child.onExit = (int status) {
+			assert(status == 23);
+			order ~= "exit";
+			write(release, "");
+			handshake.observedExit();
+		};
+		socketManager.loop();
+		handshake.assertComplete();
+		assert(order == (mode == "eof first"
+			? ["stdout", "transport ending", "exit"]
+			: ["reap ending", "stdout", "exit"]), mode);
 	}
 }
