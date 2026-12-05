@@ -1,21 +1,35 @@
-import { toolOutput, unknownOutput } from "./contentFlow";
+import { captureShellFixtures } from "../test-support/shellPrefixFixtures";
 import { assert, beforeAll, expect, it, vi } from "vitest";
 import { Parser } from "web-tree-sitter";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import {
   toolProgram,
-  analyzeEmbedded,
+  analyzeEmbedded as loadEmbedded,
   getCachedEmbeddedAnalysis,
   pendingProgramSources,
 } from "./embeddedFlow";
-import { buildFlowSourceTree } from "./contentFlow";
+import { buildFlowSourceTree, toolOutput, unknownOutput } from "./contentFlow";
 import * as codeModeFlow from "./codeModeFlow";
 import * as shellParser from "./shellParser";
 import { prepareEmbedProjection } from "./sourceTree";
 import { buildSourceRenderPieces } from "./sourceTreeRenderPlan";
 import { hasProgramStdinBlock } from "./shellSourceTree";
+import * as shellTailRepair from "./shellTailRepair";
 import { configureTreeSitterAssets } from "./treeSitterRuntime";
 import * as treeSitterTree from "./treeSitterTree";
+
+const captureShellFixture = captureShellFixtures("embeddedFlow");
+const analyzeEmbedded: typeof loadEmbedded = (program, text, mode) => {
+  if (program.language === "bash") captureShellFixture(text);
+  return loadEmbedded(program, text, mode);
+};
+
+const loadShellFixture: typeof shellParser.loadParsedShellDocument = (
+  source,
+) => {
+  captureShellFixture(source);
+  return shellParser.loadParsedShellDocument(source);
+};
 
 beforeAll(() => {
   configureTreeSitterAssets(installedTreeSitterBytes);
@@ -264,7 +278,7 @@ it("peeks at the cached Python child without parsing it again", async () => {
   const command = `python3 - <<'PY'\n${script}\nPY`;
   const parse = vi.spyOn(treeSitterTree, "withTreeSitterTree");
   try {
-    await shellParser.loadParsedShellDocument(command);
+    await loadShellFixture(command);
     expect(
       getCachedEmbeddedAnalysis(toolProgram("python"), script),
     ).toBeUndefined();
@@ -415,9 +429,7 @@ it("returns null for a Bash parse failure", async () => {
     analyzeEmbedded(toolProgram("bash"), source),
   ).resolves.toBeNull();
   expect(getCachedEmbeddedAnalysis(toolProgram("bash"), source)).toBeNull();
-  await expect(
-    shellParser.loadParsedShellDocument(source),
-  ).resolves.toMatchObject({
+  await expect(loadShellFixture(source)).resolves.toMatchObject({
     ok: false,
     reason: "unsafe_shell_syntax",
   });
@@ -433,6 +445,43 @@ it("returns null when loading the Bash parse rejects", async () => {
       analyzeEmbedded(toolProgram("bash"), source),
     ).resolves.toBeNull();
     expect(load).toHaveBeenCalledExactlyOnceWith(source);
+  } finally {
+    load.mockRestore();
+  }
+});
+
+it("handles an unexpected real parse rejection once in streaming mode", async () => {
+  const source = "echo unexpected-streaming-parse-error";
+  const load = vi
+    .spyOn(shellParser, "loadParsedShellDocument")
+    .mockRejectedValueOnce(new Error("Unexpected Bash parser fault"));
+  try {
+    await expect(
+      loadEmbedded(toolProgram("bash"), source, "streaming"),
+    ).resolves.toBeNull();
+    expect(load).toHaveBeenCalledExactlyOnceWith(source);
+  } finally {
+    load.mockRestore();
+  }
+});
+
+it("keeps the final prefix when only the repair parse rejects", async () => {
+  const source = "echo good; echo 'review";
+  const candidate = source + "'";
+  const original = shellParser.loadParsedShellDocument;
+  const load = vi
+    .spyOn(shellParser, "loadParsedShellDocument")
+    .mockImplementation((text) =>
+      text === candidate
+        ? Promise.reject(new Error("Candidate parser fault"))
+        : original(text),
+    );
+  try {
+    const program = toolProgram("bash");
+    const streaming = await loadEmbedded(program, source, "streaming");
+    expect(streaming?.sources[0]?.value.text).toBe("good");
+    expect(streaming).toBe(await loadEmbedded(program, source, "final"));
+    expect(load.mock.calls).toEqual([[source], [candidate]]);
   } finally {
     load.mockRestore();
   }
@@ -487,8 +536,8 @@ it("peeks a complete Bash parent after its child's parsed document is evicted", 
   );
 
   for (let index = 0; index < 8; index++) {
-    await shellParser.loadParsedShellDocument(parent);
-    await shellParser.loadParsedShellDocument(`echo ast_cache_probe_${index}`);
+    await loadShellFixture(parent);
+    await loadShellFixture(`echo ast_cache_probe_${index}`);
   }
   expect(shellParser.getCachedParsedShellDocument(parent)?.ok).toBe(true);
   expect(shellParser.getCachedParsedShellDocument(child)).toBeUndefined();
@@ -571,7 +620,7 @@ it.each(["cat -", "cat -n", "sort -u", "mysql -uroot"])(
   async (command) => {
     const source = command + "<<E\nx\nE";
     const start = command.lastIndexOf(" ") + 1;
-    await expect(shellParser.loadParsedShellDocument(source)).resolves.toEqual({
+    await expect(loadShellFixture(source)).resolves.toEqual({
       ok: false,
       reason: "unsafe_shell_syntax",
       issue: "heredoc_operator",
@@ -592,9 +641,7 @@ it.each([
   "preserves the normalization failure %s after a glued operator",
   async (tail, issue, span) => {
     const source = "cat -<<E\nx\nE\n" + tail;
-    await expect(
-      shellParser.loadParsedShellDocument(source),
-    ).resolves.toMatchObject({
+    await expect(loadShellFixture(source)).resolves.toMatchObject({
       ok: false,
       reason: "invalid_heredoc",
       issue,
@@ -615,7 +662,7 @@ it.each([
   ],
 ])("keeps rich siblings of an unpublished heredoc in a %s", async (_, tail) => {
   const source = "cat > a.md <<'A'\n# a\nA\n" + tail;
-  const parsed = await shellParser.loadParsedShellDocument(source);
+  const parsed = await loadShellFixture(source);
   expect(parsed.ok).toBe(true);
   if (!parsed.ok) throw new Error("expected a Bash document");
   expect(parsed.document.redirects.map(({ kind }) => kind)).toEqual([
@@ -651,9 +698,7 @@ it.each([
   ["semicolon", completeHeredoc + "true;", " echo '"],
 ])("renders a lossless Bash prefix before %s", async (_, prefix, suffix) => {
   const source = prefix + suffix;
-  await expect(
-    shellParser.loadParsedShellDocument(source),
-  ).resolves.toMatchObject({
+  await expect(loadShellFixture(source)).resolves.toMatchObject({
     ok: false,
     completePrefix: { source: prefix },
   });
@@ -729,9 +774,7 @@ it("keeps the program stdin block in a recovered Bash prefix", async () => {
 
 it("does not treat a continued child edge as a prefix boundary", async () => {
   const source = "a " + "\\" + "\n'";
-  await expect(
-    shellParser.loadParsedShellDocument(source),
-  ).resolves.toMatchObject({
+  await expect(loadShellFixture(source)).resolves.toMatchObject({
     completePrefix: null,
   });
   await expect(
@@ -741,9 +784,7 @@ it("does not treat a continued child edge as a prefix boundary", async () => {
 
 it("does not recover a heredoc whose pipeline is unfinished", async () => {
   const source = completeHeredoc.trimEnd() + " |";
-  await expect(
-    shellParser.loadParsedShellDocument(source),
-  ).resolves.toMatchObject({
+  await expect(loadShellFixture(source)).resolves.toMatchObject({
     ok: false,
     completePrefix: null,
   });
@@ -759,9 +800,7 @@ it.each([
 ])(
   "does not recover a prefix containing an invalid native heredoc operator: %j",
   async (source) => {
-    await expect(
-      shellParser.loadParsedShellDocument(source),
-    ).resolves.toMatchObject({
+    await expect(loadShellFixture(source)).resolves.toMatchObject({
       ok: false,
       completePrefix: null,
     });
@@ -813,14 +852,12 @@ it.each(["cat >&-", "cat <&foo"])(
     const prefix = "cat > a.md <<E\nx\nE\n";
     const legacyOnly = prefix + redirect;
     const source = legacyOnly + "\necho '";
-    const diagnostic = await shellParser.loadParsedShellDocument(legacyOnly);
+    const diagnostic = await loadShellFixture(legacyOnly);
     expect(diagnostic).toMatchObject({
       issue: "error_node",
       completePrefix: null,
     });
-    await expect(
-      shellParser.loadParsedShellDocument(source),
-    ).resolves.toMatchObject({
+    await expect(loadShellFixture(source)).resolves.toMatchObject({
       ...diagnostic,
       completePrefix: { source: prefix },
     });
@@ -836,17 +873,13 @@ it.each(["cat >&-", "cat <&foo"])(
 
 it("rejects a candidate containing a word-boundary violation masked by redirect validation", async () => {
   const prefix = "cat > a.md <<E\nx\nE\ncat >\nf\n";
-  await expect(
-    shellParser.loadParsedShellDocument(prefix),
-  ).resolves.toMatchObject({
+  await expect(loadShellFixture(prefix)).resolves.toMatchObject({
     issue: "word_boundary",
   });
   const source = prefix + "cat >&-\necho '";
   const parse = vi.spyOn(Parser.prototype, "parse");
   try {
-    await expect(
-      shellParser.loadParsedShellDocument(source),
-    ).resolves.toMatchObject({
+    await expect(loadShellFixture(source)).resolves.toMatchObject({
       issue: "error_node",
       completePrefix: null,
     });
@@ -863,4 +896,162 @@ it("rejects a candidate containing a word-boundary violation masked by redirect 
   } finally {
     parse.mockRestore();
   }
+});
+
+const streamingShellCases = [
+  ["open quote", "echo 'a"],
+  ["trailing pipe", "git log --oneline -n 5 |"],
+  ["open Python argument", "python -c 'print("],
+  ["open TypeScript heredoc", "cat > f.ts <<'EOF'\nconst x = 1;"],
+] as const;
+
+it.each(streamingShellCases)(
+  "builds a streaming Bash tree for an %s and leaves the final input raw",
+  async (_label, command) => {
+    const program = toolProgram("bash");
+    const flow = await analyzeEmbedded(program, command, "streaming");
+    assert(flow);
+    expect(flow.text).toBe(command);
+    await expect(
+      analyzeEmbedded(program, command, "final"),
+    ).resolves.toBeNull();
+  },
+);
+
+it("previews an open Python argument as a leaf", async () => {
+  const flow = await analyzeEmbedded(
+    toolProgram("bash"),
+    streamingShellCases[2][1],
+    "streaming",
+  );
+  assert(flow);
+  expect(flow.sources).toMatchObject([
+    { value: { text: "print(" }, child: null },
+  ]);
+  const embed = buildFlowSourceTree(flow).segments.find(
+    ({ kind }) => kind === "embed",
+  );
+  expect(embed).toMatchObject({
+    content: { language: "python", text: "print(" },
+  });
+});
+
+it("previews an open TypeScript heredoc without a synthetic newline", async () => {
+  const flow = await analyzeEmbedded(
+    toolProgram("bash"),
+    streamingShellCases[3][1],
+    "streaming",
+  );
+  assert(flow);
+  expect(flow.sources).toMatchObject([
+    { layout: "block", value: { text: "const x = 1;" } },
+  ]);
+  const embed = buildFlowSourceTree(flow).segments.find(
+    ({ kind }) => kind === "embed",
+  );
+  expect(embed).toMatchObject({
+    content: { language: "typescript", text: "const x = 1;" },
+  });
+});
+
+it("keeps a streaming Python heredoc a leaf until the real terminator arrives", async () => {
+  const body = "python - <<PY\nopen('x.md','w').write('# x')";
+  const program = toolProgram("bash");
+  for (const suffix of ["", "\n", "\nP"]) {
+    const source = body + suffix;
+    const flow = await analyzeEmbedded(program, source, "streaming");
+    expect(flow?.sources, JSON.stringify(source)).toMatchObject([
+      {
+        origin: { construct: "heredoc-body" },
+        sinks: [{ kind: "program", language: "python" }],
+        child: null,
+      },
+    ]);
+  }
+  for (const suffix of ["\nPY", "\nPY\necho 'tail"]) {
+    const flow = await analyzeEmbedded(program, body + suffix, "streaming");
+    const heredoc = flow?.sources.find(
+      ({ origin }) => origin.construct === "heredoc-body",
+    );
+    expect(heredoc?.child, JSON.stringify(suffix)).toMatchObject({
+      language: "python",
+      sources: [{ value: { text: "# x" } }],
+    });
+  }
+});
+
+it("attaches Python children once their payload closes during streaming", async () => {
+  const payload = 'open("stream.md", "w").write("# Streamed")';
+  const open = `python -c '${payload}`;
+  const program = toolProgram("bash");
+  const pending = await analyzeEmbedded(program, open, "streaming");
+  expect(pending?.sources).toMatchObject([
+    { value: { text: payload }, child: null },
+  ]);
+  for (const suffix of ["'", "'; echo 'tail"]) {
+    const closed = await analyzeEmbedded(program, open + suffix, "streaming");
+    expect(closed?.sources[0]?.child, JSON.stringify(suffix)).toMatchObject({
+      language: "python",
+      sources: [{ value: { text: "# Streamed" } }],
+    });
+  }
+});
+
+it.each([
+  ["echo", `echo "open('x.md','w').write('# x')"`],
+  ["printf format", `printf "open('x.md','w').write('# x')"`],
+  ["printf argument", `printf %s "open('x.md','w').write('# x')"`],
+])(
+  "attaches Python children for a closed %s operand before a streaming tail",
+  async (_label, command) => {
+    const flow = await analyzeEmbedded(
+      toolProgram("bash"),
+      command + " | python; echo 'tail",
+      "streaming",
+    );
+    expect(flow?.sources[0]?.child).toMatchObject({
+      language: "python",
+      sources: [{ value: { text: "# x" } }],
+    });
+  },
+);
+
+it.each([
+  ["cat -n<<E\nx\nE", "heredoc_operator"],
+  ["cat <<A <<B\nfirst\nA\nsecond\nB\n", "same_line"],
+])("uses the final result for %s (%s)", async (command, issue) => {
+  await expect(loadShellFixture(command)).resolves.toMatchObject({
+    ok: false,
+    issue,
+  });
+  const program = toolProgram("bash");
+  const final = await analyzeEmbedded(program, command, "final");
+  const repair = vi.spyOn(shellTailRepair, "shellTailRepair");
+  try {
+    expect(await analyzeEmbedded(program, command, "streaming")).toBe(final);
+    expect(repair).not.toHaveBeenCalled();
+  } finally {
+    repair.mockRestore();
+  }
+});
+
+it.each([
+  ["echo $((1 + 2)) tail", "echo $((1 + 2"],
+  ["echo $((1 + (2))) tail", "echo $((1 + (2"],
+  ["echo $(cat <<EOF\nbody\nEOF\n) tail", "echo $(cat "],
+  ["echo x | \\\ncat", "echo x"],
+  ["echo x 2> \\\nfile", "echo x"],
+])("keeps a tree across adjacent frames of %j", async (command, start) => {
+  const program = toolProgram("bash");
+  for (let end = start.length; end <= command.length; end++) {
+    const prefix = command.slice(0, end);
+    const flow = await analyzeEmbedded(program, prefix, "streaming");
+    expect(flow?.text, JSON.stringify(prefix)).toBe(prefix);
+  }
+});
+
+it("falls back while an arithmetic operator is missing its operand", async () => {
+  await expect(
+    analyzeEmbedded(toolProgram("bash"), "echo $((1 +", "streaming"),
+  ).resolves.toBeNull();
 });

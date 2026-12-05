@@ -2,6 +2,7 @@ import { toolOutput } from "./contentFlow";
 import { describe, expect, it } from "vitest";
 import {
   buildFlowSourceTree,
+  clipFlowSources,
   isFileWriteFlow,
   resolveFlowLanguage,
   type FlowSink,
@@ -150,6 +151,70 @@ function literal(start: number, text: string, language: string): FlowSource {
     child: null,
   };
 }
+
+describe("clipFlowSources", () => {
+  it("keeps a source ending at the cut", () => {
+    const source = literal(0, "abc", "python");
+    const flow = { language: "bash", text: "abc)", sources: [source] };
+    expect(clipFlowSources(flow, 3, "abc")).toEqual({
+      ...flow,
+      text: "abc",
+    });
+  });
+
+  it("drops a source starting at the cut", () => {
+    const flow = {
+      language: "bash",
+      text: "abcd",
+      sources: [literal(3, "d", "python")],
+    };
+    expect(clipFlowSources(flow, 3, "abc").sources).toEqual([]);
+  });
+
+  it("clips an identity-projected value at the cut", () => {
+    const flow = {
+      language: "bash",
+      text: "xabcd",
+      sources: [literal(1, "abcd", "python")],
+    };
+    expect(clipFlowSources(flow, 3, "xab").sources).toEqual([
+      literal(1, "ab", "python"),
+    ]);
+  });
+
+  it("drops a source when the cut splits a decoded escape", () => {
+    const flow = {
+      language: "bash",
+      text: String.raw`a\n`,
+      sources: [
+        {
+          ...literal(0, "a\n", "python"),
+          span: { start: 0, end: 3 },
+          value: {
+            text: "a\n",
+            projection: {
+              points: [
+                { child: 0, parent: 0 },
+                { child: 1, parent: 1 },
+                { child: 2, parent: 3 },
+              ],
+            },
+          },
+        },
+      ],
+    };
+    expect(clipFlowSources(flow, 2, flow.text.slice(0, 2)).sources).toEqual([]);
+  });
+
+  it("throws when keeping a source would exceed the real text", () => {
+    const flow = {
+      language: "bash",
+      text: "abc",
+      sources: [literal(0, "abc", "python")],
+    };
+    expect(() => clipFlowSources(flow, 3, "ab")).toThrow();
+  });
+});
 
 describe("buildFlowSourceTree", () => {
   it.each([

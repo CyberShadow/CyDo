@@ -768,6 +768,7 @@ export type LiteralOutputPart =
   | {
       kind: "authored";
       text: string;
+      rawEnd: number;
       construct: "echo-arguments" | "printf-format" | "printf-argument";
       /** Null when the text cannot be projected onto contiguous raw source for flow. */
       projection: LiteralWord["projection"] | null;
@@ -825,6 +826,7 @@ function printfFormat(word: LiteralWord): LiteralOutputPart | null {
     kind: "authored",
     text: value,
     construct: "printf-format",
+    rawEnd: word.rawSpan.end,
     projection,
   } as const;
   if (!value.includes("\\")) return part;
@@ -889,6 +891,7 @@ export function literalOutput(
         kind: "authored",
         text: operands.map((word) => word.value).join(" "),
         construct: "echo-arguments",
+        rawEnd: operands.at(-1)!.rawSpan.end,
         projection: echoProjection(operands, document.source),
       });
     }
@@ -906,6 +909,7 @@ export function literalOutput(
         kind: "authored",
         text: word.value,
         construct: "printf-argument",
+        rawEnd: word.rawSpan.end,
         projection: word.projection,
       };
       return format.value === "%s" ? [part] : [part, newline];

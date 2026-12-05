@@ -237,3 +237,44 @@ export function sliceFlowValue(
     },
   };
 }
+
+export function clipFlowSources(
+  document: FlowDocument,
+  cut: number,
+  text: string,
+): FlowDocument {
+  if (cut < 0 || cut > text.length)
+    throw new Error("Flow source clipping is out of bounds");
+  const sources: FlowSource[] = [];
+  for (const source of document.sources) {
+    if (source.span.start >= cut) continue;
+    if (source.span.end <= cut) {
+      sources.push(source);
+      continue;
+    }
+
+    if (source.child !== null)
+      throw new Error("Cannot clip a flow source with a child");
+    const parent = cut - source.span.start;
+    const points = source.value.projection.points;
+    const index = points.findIndex((point) => point.parent >= parent);
+    if (index < 1)
+      throw new Error("Flow source clipping is outside its projection");
+    const before = points[index - 1]!;
+    const after = points[index]!;
+    let child = after.child;
+    if (after.parent !== parent) {
+      if (after.parent - before.parent !== after.child - before.child) continue;
+      child = before.child + parent - before.parent;
+    }
+    sources.push({
+      ...source,
+      span: { start: source.span.start, end: cut },
+      value: {
+        text: source.value.text.slice(0, child),
+        projection: { points: [...points.slice(0, index), { parent, child }] },
+      },
+    });
+  }
+  return { ...document, text, sources };
+}

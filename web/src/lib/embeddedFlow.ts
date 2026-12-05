@@ -1,6 +1,7 @@
 import { AsyncLruCache } from "./asyncLruCache";
 import { analyzeCodeModeCell } from "./codeModeFlow";
 import {
+  clipFlowSources,
   resolveFlowLanguage,
   toolOutput,
   unknownOutput,
@@ -13,6 +14,7 @@ import {
 import { analyzePythonScript } from "./pythonFlow";
 import { loadParsedShellDocument, type ParseResult } from "./shellParser";
 import { shellFlowDocument } from "./shellSourceTree";
+import { shellTailRepair } from "./shellTailRepair";
 import { loadTreeSitterLanguage } from "./treeSitterRuntime";
 import { withTreeSitterTree } from "./treeSitterTree";
 
@@ -84,9 +86,15 @@ function bashKey(
   return JSON.stringify([mode, text, bindingKey(stdout), bindingKey(stderr)]);
 }
 
-function* pendingChildren(document: FlowDocument): Generator<PendingChild> {
+function* pendingChildren(
+  document: FlowDocument,
+  closedSources?: ReadonlySet<FlowSource>,
+): Generator<PendingChild> {
   for (const { source, language } of pendingProgramSources(document)) {
-    if (Object.hasOwn(registry, language)) {
+    if (
+      (closedSources === undefined || closedSources.has(source)) &&
+      Object.hasOwn(registry, language)
+    ) {
       const programs = source.sinks.filter((sink) => sink.kind === "program");
       const first = programs[0]!;
       const output = { ...first.output };
@@ -144,14 +152,26 @@ export function isFinalBashFlow(flow: FlowDocument): boolean {
   return finalBashFlows.has(flow);
 }
 
-async function loadBash(
+function loadBashParse(text: string): Promise<ParseResult | null> {
+  return loadParsedShellDocument(text).catch(() => null);
+}
+
+function loadFinalBash(
   text: string,
   output: ProcessOutput,
+  parsed?: ParseResult | null,
 ): Promise<FlowDocument | null> {
-  const flow = await loadParsedShellDocument(text).then(
-    (parsed) => parsedShellFlow(parsed, text, output),
-    () => null,
-  );
+  return bashCache.load(bashKey(text, output, "final"), async () => {
+    const result = parsed === undefined ? await loadBashParse(text) : parsed;
+    return result === null
+      ? null
+      : finishBash(parsedShellFlow(result, text, output));
+  });
+}
+
+async function finishBash(
+  flow: FlowDocument | null,
+): Promise<FlowDocument | null> {
   if (flow === null) return null;
   const document = await attachChildren(flow, pendingChildren(flow));
   const sources = document.sources.map((source) => {
@@ -171,6 +191,35 @@ async function loadBash(
   const finalFlow = { ...document, sources };
   finalBashFlows.add(finalFlow);
   return finalFlow;
+}
+
+async function loadStreamingBash(
+  text: string,
+  output: ProcessOutput,
+): Promise<FlowDocument | null> {
+  const parsed = await loadBashParse(text);
+  if (parsed !== null && "completePrefix" in parsed) {
+    const repair = shellTailRepair(text);
+    if (repair !== null) {
+      const { cut, closer } = repair;
+      const repaired = await loadBashParse(text.slice(0, cut) + closer);
+      if (repaired?.ok) {
+        const closedSources = new Set<FlowSource>();
+        const shell = shellFlowDocument(
+          repaired.document,
+          output,
+          text,
+          (source, syntaxEnd) => {
+            if (syntaxEnd <= cut) closedSources.add(source);
+          },
+        );
+        // Clipping preserves the identity of sources whose syntax ends by cut.
+        const flow = clipFlowSources(shell, cut, text);
+        return attachChildren(flow, pendingChildren(flow, closedSources));
+      }
+    }
+  }
+  return loadFinalBash(text, output, parsed);
 }
 
 const codeModeCache = new AsyncLruCache<FlowDocument>(8);
@@ -198,16 +247,14 @@ async function loadPython(text: string): Promise<FlowDocument | null> {
 const registry: Record<EmbeddedLanguage, EmbeddedAnalyzer> = {
   bash: {
     peek(text, output, mode) {
-      return bashCache.peek(
-        bashKey(text, output, mode === "streaming" ? "final" : mode),
-      );
+      return bashCache.peek(bashKey(text, output, mode));
     },
     load(text, output, mode) {
-      return bashCache.load(bashKey(text, output, mode), () =>
-        mode === "streaming"
-          ? registry.bash.load(text, output, "final")
-          : loadBash(text, output),
-      );
+      return mode === "streaming"
+        ? bashCache.load(bashKey(text, output, mode), () =>
+            loadStreamingBash(text, output),
+          )
+        : loadFinalBash(text, output);
     },
   },
   "codex-code-mode": {

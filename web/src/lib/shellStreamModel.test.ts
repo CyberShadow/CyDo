@@ -63,6 +63,7 @@ it.each([
         kind: "authored",
         text,
         construct: "echo-arguments",
+        rawEnd: source.length,
         projection: {
           span: { start, end: source.length },
           points: [
@@ -92,6 +93,7 @@ it.each([
   const [part] = literalOutput(document, command.id) ?? [];
   assert(part?.kind === "authored" && part.projection);
   expect(part.text).toBe(decoded);
+  expect(part.rawEnd).toBe(source.length);
 
   const words = shellArgumentWords(command.arguments, []);
   expect(words).toHaveLength(2);
@@ -119,6 +121,7 @@ it("leaves echo output unprojected when a redirect separates its words", async (
       kind: "authored",
       text: "a b",
       construct: "echo-arguments",
+      rawEnd: 11,
       projection: null,
     },
     generatedNewline,
@@ -163,6 +166,7 @@ it.each([
         kind: "authored",
         text,
         construct: "printf-format",
+        rawEnd: source.length,
         projection: { span: { start, end: start + raw.length }, points },
       },
     ]);
@@ -175,10 +179,12 @@ it("projects every offset of each quoted and unquoted printf %s argument", async
   assert(first?.kind === "authored" && first.projection);
   assert(second?.kind === "authored" && second.projection);
   expect(first.text).toBe("x y");
+  expect(first.rawEnd).toBe(19);
   expect(projectOffsets(first.text, first.projection)).toEqual([
     15, 16, 17, 18,
   ]);
   expect(second.text).toBe("z");
+  expect(second.rawEnd).toBe(21);
   expect(projectOffsets(second.text, second.projection)).toEqual([20, 21]);
   expect([firstNewline, secondNewline]).toEqual([
     generatedNewline,
@@ -191,6 +197,7 @@ function printfArgument(text: string, start: number) {
     kind: "authored",
     text,
     construct: "printf-argument",
+    rawEnd: start + text.length,
     projection: {
       span: { start, end: start + text.length },
       points: [

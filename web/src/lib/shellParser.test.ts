@@ -1,6 +1,10 @@
+import { captureShellFixtures } from "../test-support/shellPrefixFixtures";
 import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
-import type { TreeSitterAssets } from "./treeSitterRuntime";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  configureTreeSitterAssets,
+  type TreeSitterAssets,
+} from "./treeSitterRuntime";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { waitFor } from "../test-support/waitFor";
 import {
   nestedShellParserDocuments,
@@ -54,7 +58,7 @@ const processLike = (globalThis as typeof globalThis & { process: ProcessLike })
 
 let realLanguage: unknown;
 
-async function freshShellParser(): Promise<{
+async function freshShellParser(capture = true): Promise<{
   service: ShellParserModule;
   treeSitter: TreeSitterModule;
   assetRuntime: typeof import("./treeSitterRuntime");
@@ -66,7 +70,19 @@ async function freshShellParser(): Promise<{
     import("web-tree-sitter"),
     import("./treeSitterRuntime"),
   ]);
-  return { service, treeSitter, assetRuntime };
+  return {
+    service: capture
+      ? {
+          ...service,
+          loadParsedShellDocument(source) {
+            captureShellFixture(source);
+            return service.loadParsedShellDocument(source);
+          },
+        }
+      : service,
+    treeSitter,
+    assetRuntime,
+  };
 }
 
 function deferred<T>(): {
@@ -410,8 +426,15 @@ function configureUrlService({
   return { init, languageLoad };
 }
 
-async function freshRealByteService(): Promise<ShellParserModule> {
-  const { service, assetRuntime } = await freshShellParser();
+beforeAll(() => {
+  configureTreeSitterAssets(installedTreeSitterBytes);
+});
+const captureShellFixture = captureShellFixtures("shellParser");
+
+async function freshRealByteService(
+  capture = true,
+): Promise<ShellParserModule> {
+  const { service, assetRuntime } = await freshShellParser(capture);
   assetRuntime.configureTreeSitterAssets(installedTreeSitterBytes);
   return service;
 }
@@ -486,7 +509,8 @@ it("uses every failure position regardless of traversal order", async () => {
 
 describe.sequential("shell parser service", () => {
   it("normalizes all 4,000 commands in a long && chain", async () => {
-    const service = await freshRealByteService();
+    // A per-character sweep would repeatedly parse this generated 4,000-command chain.
+    const service = await freshRealByteService(false);
     const source = Array(4_000).fill("true").join(" && ");
     const document = await loadRealDocument(service, source);
 
@@ -506,7 +530,8 @@ describe.sequential("shell parser service", () => {
   });
 
   it("keeps each redirect with its command in a long && chain", async () => {
-    const service = await freshRealByteService();
+    // A per-character sweep would repeatedly parse thousands of generated redirects.
+    const service = await freshRealByteService(false);
     const destinations = Array.from(
       { length: 4_000 },
       (_, index) => `out-${index}`,
@@ -2593,7 +2618,8 @@ describe.sequential("shell parser service", () => {
   ])(
     "reports an incomplete heredoc $position of a long list",
     async ({ index, command, separator }) => {
-      const service = await freshRealByteService();
+      // Each position uses a generated 4,000-command list to stress recovery.
+      const service = await freshRealByteService(false);
       const parts = Array.from({ length: 4_000 }, () => "true");
       parts[index] = command;
       const source = parts.join(`${separator} `) + "\nx\nEOF\n";
@@ -3333,17 +3359,20 @@ describe.sequential("shell parser service", () => {
   );
 
   it.each([
-    ["17 pipeline folds", "a|b|c\nd>e\n".repeat(17), 5],
-    ["200 pipeline folds", "a|b|c\nd>e\n".repeat(200), 5],
+    ["17 pipeline folds", "a|b|c\nd>e\n".repeat(17), 5, true],
+    // Sweeping the generated 200-fold pipeline takes about three minutes.
+    ["200 pipeline folds", "a|b|c\nd>e\n".repeat(200), 5, false],
     [
       "stacked assignment folds",
       "A=0 B=0\n" + "A=1 B=2 >f\n".repeat(200) + "z>g",
       7,
+      true,
     ],
   ])(
     "keeps the base rejection beyond the round limit for %s",
-    async (_, source, start) => {
-      const { service, treeSitter, assetRuntime } = await freshShellParser();
+    async (_, source, start, capture) => {
+      const { service, treeSitter, assetRuntime } =
+        await freshShellParser(capture);
       assetRuntime.configureTreeSitterAssets(installedTreeSitterBytes);
       const parse = vi.spyOn(treeSitter.Parser.prototype, "parse");
       try {

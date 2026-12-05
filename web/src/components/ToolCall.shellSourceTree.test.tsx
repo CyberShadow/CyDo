@@ -49,6 +49,7 @@ warmHighlighting(
   "markdown",
   "xml",
   "javascript",
+  "typescript",
   "json",
   "text",
 );
@@ -1629,16 +1630,9 @@ it("keeps a rich heredoc visible across uncached streaming deltas", (context) =>
       },
     );
 
-    const checkFrame = (
-      command: string,
-      renderedHeadings: (string | null)[],
-    ) => {
-      expect(renderedHeadings[0]).toBe("a");
-      expect(renderedHeadings).toEqual(
-        command === complete && renderedHeadings.length > 1
-          ? ["a", "partial"]
-          : ["a"],
-      );
+    const header = "cat > a.md <<'A'\n";
+    const secondHeader = "A\ncat > b.md <<'B'\n";
+    const checkFrame = (command: string, expectedBlocks: string[]) => {
       const blocks = Array.from(
         root.querySelectorAll(`${treeSelector} > .source-tree-block`),
       );
@@ -1648,11 +1642,7 @@ it("keeps a rich heredoc visible across uncached streaming deltas", (context) =>
             ? block.querySelector("h1")?.textContent
             : block.textContent,
         ),
-      ).toEqual(
-        renderedHeadings.length === 2
-          ? ["cat > a.md <<'A'\n", "a", "A\ncat > b.md <<'B'\n", "partial", "B"]
-          : ["cat > a.md <<'A'\n", "a", "A\n" + command.slice(first.length)],
-      );
+      ).toEqual(expectedBlocks);
       writeText.mockClear();
       root
         .querySelector<HTMLButtonElement>(`${treeSelector} > button`)!
@@ -1661,30 +1651,46 @@ it("keeps a rich heredoc visible across uncached streaming deltas", (context) =>
     };
 
     try {
-      for (const command of [partial, complete]) {
-        expect(getCachedEmbeddedAnalysis(program, command)).toBeUndefined();
+      const frames = [
+        {
+          command: partial,
+          pending: [header, "a", "A\n" + partial.slice(first.length)],
+          ready: [header, "a", secondHeader, "par"],
+        },
+        {
+          command: complete,
+          pending: [
+            header,
+            "a",
+            secondHeader,
+            "par",
+            complete.slice(partial.length),
+          ],
+          ready: [header, "a", secondHeader, "partial", "B"],
+        },
+      ];
+      for (const { command, pending, ready } of frames) {
+        expect(
+          getCachedEmbeddedAnalysis(program, command, "streaming"),
+        ).toBeUndefined();
         await actStep(() => {
           show(command);
-          checkFrame(command, headings());
+          checkFrame(command, pending);
         });
-        await actStep(() => {
-          expect(getCachedEmbeddedAnalysis(program, command)).toBeUndefined();
-          checkFrame(command, headings());
+        await act(async () => {
+          checkFrame(command, pending);
           delays.get(command)!.release();
+          await analyzeEmbedded(program, command, "streaming");
         });
         await poll(
           stepAfterReady({
             description: "the analyzed streaming delta",
-            ready: () => {
-              const renderedHeadings = headings();
-              checkFrame(command, renderedHeadings);
-              return (
-                !!getCachedEmbeddedAnalysis(program, command) &&
-                (command === partial || renderedHeadings.length === 2)
-              );
-            },
+            ready: () => headings().at(-1) === ready[3],
           }),
         );
+        await actStep(() => {
+          checkFrame(command, ready);
+        });
       }
     } finally {
       for (const delay of delays.values()) delay.release();
@@ -1821,4 +1827,110 @@ it("reports null while analyzing an uncached non-prefix edit", (context) =>
     } finally {
       release();
     }
+  }));
+
+it.for([
+  ["invalid unchanged input", "cat > hook-invalid.ts <<'EOF'\nx", "", false],
+  ["valid unchanged input", "echo hook-valid", "", true],
+  ["invalid appended input", "cat > hook-append.ts <<'EOF'\nx", "y", false],
+] as const)(
+  "settles the source tree in final mode for %s",
+  ([, command, suffix, valid], context) =>
+    run(context, async ({ root, poll }) => {
+      const observe =
+        vi.fn<(result: ReturnType<typeof useSourceTree>) => void>();
+      function Probe({
+        text,
+        mode,
+      }: {
+        text: string;
+        mode: "streaming" | "final";
+      }) {
+        observe(useSourceTree("bash", text, mode));
+        return null;
+      }
+
+      await actStep(() => {
+        render(<Probe text={command} mode="streaming" />, root);
+      });
+      await poll({
+        description: "the streaming source tree",
+        ready: () => observe.mock.lastCall?.[0]?.flow.text === command,
+      });
+
+      const finalText = command + suffix;
+      const program = toolProgram("bash");
+      if (valid) {
+        for (let index = 0; index < 8; index++)
+          await analyzeEmbedded(program, `echo eviction-${index}`, "final");
+        expect(
+          getCachedEmbeddedAnalysis(program, finalText, "final"),
+        ).toBeUndefined();
+      }
+      observe.mockClear();
+      await actStep(() => {
+        render(<Probe text={finalText} mode="final" />, root);
+        expect(observe.mock.lastCall?.[0]?.flow.text ?? null).toBe(
+          valid ? finalText : null,
+        );
+      });
+      await poll({
+        description: "the settled final analysis",
+        ready: () =>
+          getCachedEmbeddedAnalysis(program, finalText, "final") !== undefined,
+      });
+      expect(
+        observe.mock.calls.map(([value]) => value?.flow.text ?? null),
+      ).toEqual(
+        Array.from(observe.mock.calls, () => (valid ? finalText : null)),
+      );
+      if (!valid)
+        expect(
+          getCachedEmbeddedAnalysis(program, finalText, "final"),
+        ).toBeNull();
+    }),
+);
+
+it("renders and copies an open streaming heredoc and shows raw input on completion", (context) =>
+  run(context, async ({ root, poll }) => {
+    const command = "cat > component-stream.ts <<'EOF'\nconst streamed = 1;";
+    const raw = '[data-testid="shell-command-raw"]';
+    const show = (streaming: boolean) => {
+      render(
+        <ThemeContext.Provider value="dark">
+          <ToolCall
+            name="Bash"
+            driver="claude"
+            toolUseId="tool-stream-open-heredoc"
+            input={{ command }}
+            streaming={streaming}
+          />
+        </ThemeContext.Provider>,
+        root,
+      );
+    };
+
+    await actStep(() => {
+      show(true);
+    });
+    await poll(
+      stepAfterReady({
+        description: "the open heredoc source tree",
+        ready: () => root.querySelector(treeSelector) !== null,
+      }),
+    );
+    expect(root.querySelector(raw)).toBeNull();
+    expect(
+      Array.from(
+        root.querySelectorAll(`${treeSelector} pre`),
+        (block) => block.textContent,
+      ).join(""),
+    ).toBe(command);
+    await expectCopiedCommand(root, command);
+
+    await actStep(() => {
+      show(false);
+    });
+    expect(root.querySelector(treeSelector)).toBeNull();
+    expect(root.querySelector(raw)?.textContent).toBe(command);
   }));

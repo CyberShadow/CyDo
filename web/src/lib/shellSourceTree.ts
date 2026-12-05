@@ -15,6 +15,8 @@ import {
 import { literalOutput } from "./shellStreamModel";
 import type { SourceSegment } from "./sourceTree";
 
+type RecordSourceEnd = (source: FlowSource, syntaxEnd: number) => void;
+
 type SourceEmbedSegment = Extract<SourceSegment, { kind: "embed" }>;
 
 const unknownSink = { kind: "unknown" } as const;
@@ -37,7 +39,7 @@ function invocationSource(
   document: ParsedShellDocument,
   invocation: ShellInvocation,
   output: ProcessOutput,
-  hasSuffix: boolean,
+  isPartial: boolean,
 ): FlowSource {
   const { payload, interpreter } = invocation;
   const attributes: Record<string, string | number | boolean> = {
@@ -45,7 +47,7 @@ function invocationSource(
   };
   if (interpreter.language === "bash")
     attributes.ownsWholeCommand =
-      !hasSuffix && ownsWholeCommand(document, invocation);
+      !isPartial && ownsWholeCommand(document, invocation);
   return {
     span: payload.projection.span,
     layout: "inline",
@@ -75,18 +77,24 @@ export function analyzeShellDocument(
   inherited: ProcessOutput,
   descriptorsFor = shellDescriptors(document, inherited).forCommand,
   text = document.source,
+  recordSourceEnd?: RecordSourceEnd,
 ): FlowDocument {
-  const hasSuffix = text.length > document.source.length;
+  const isPartial = text !== document.source;
   const sources: FlowSource[] = [];
+  function addSource(source: FlowSource, syntaxEnd: number) {
+    sources.push(source);
+    recordSourceEnd?.(source, syntaxEnd);
+  }
   const suppressed = suppressedCommands(document);
   for (const invocation of shellInvocations(document, suppressed))
-    sources.push(
+    addSource(
       invocationSource(
         document,
         invocation,
         descriptorsFor(invocation.commandId).output,
-        hasSuffix,
+        isPartial,
       ),
+      invocation.payload.rawSpan.end,
     );
   for (const command of document.commands) {
     const recipe = literalOutput(document, command.id);
@@ -103,14 +111,17 @@ export function analyzeShellDocument(
         descriptorsFor(command.id),
         suppressed,
       );
-      sources.push({
-        span: projection.span,
-        layout: "inline",
-        origin: { language: "bash", construct: part.construct },
-        value: { text: part.text, projection: { points: projection.points } },
-        sinks,
-        child: null,
-      });
+      addSource(
+        {
+          span: projection.span,
+          layout: "inline",
+          origin: { language: "bash", construct: part.construct },
+          value: { text: part.text, projection: { points: projection.points } },
+          sinks,
+          child: null,
+        },
+        part.rawEnd,
+      );
     }
   }
   for (const redirect of document.redirects) {
@@ -122,23 +133,26 @@ export function analyzeShellDocument(
     const points = [{ child: 0, parent: 0 }];
     if (text.length > 0)
       points.push({ child: text.length, parent: text.length });
-    sources.push({
-      span,
-      layout: "block",
-      origin: heredocOrigin(redirect),
-      value: { text, projection: { points } },
-      sinks:
-        stdin.kind === "source" && stdin.redirectId === redirect.id
-          ? stdinConsumerSinks(
-              document,
-              redirect.ownerId,
-              descriptorsFor,
-              descriptors,
-              suppressed,
-            )
-          : [unknownSink],
-      child: null,
-    });
+    addSource(
+      {
+        span,
+        layout: "block",
+        origin: heredocOrigin(redirect),
+        value: { text, projection: { points } },
+        sinks:
+          stdin.kind === "source" && stdin.redirectId === redirect.id
+            ? stdinConsumerSinks(
+                document,
+                redirect.ownerId,
+                descriptorsFor,
+                descriptors,
+                suppressed,
+              )
+            : [unknownSink],
+        child: null,
+      },
+      redirect.terminatorSpan.end,
+    );
   }
   return { language: "bash", text, sources };
 }
@@ -147,8 +161,15 @@ export function shellFlowDocument(
   document: ParsedShellDocument,
   inherited: ProcessOutput,
   text = document.source,
+  recordSourceEnd?: RecordSourceEnd,
 ): FlowDocument {
-  return analyzeShellDocument(document, inherited, undefined, text);
+  return analyzeShellDocument(
+    document,
+    inherited,
+    undefined,
+    text,
+    recordSourceEnd,
+  );
 }
 
 export function hasProgramStdinBlock(flow: FlowDocument): boolean {
