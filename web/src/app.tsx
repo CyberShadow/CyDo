@@ -109,8 +109,8 @@ function AppContent() {
     workspaces,
     entryPoints,
     typeInfo,
+    taskAllowedAgents,
     agents,
-    defaultAgent,
     activeWorkspace,
     activeProject,
     notices,
@@ -219,10 +219,6 @@ function AppContent() {
   );
   useErrorCapture(addToast);
 
-  const effectiveDefaultAgent = useMemo(() => {
-    const ws = workspaces.find((w) => w.name === activeWorkspace);
-    return ws?.default_agent || defaultAgent;
-  }, [workspaces, activeWorkspace, defaultAgent]);
   const [showSearch, setShowSearch] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
@@ -653,7 +649,6 @@ function AppContent() {
                       tasksLoading={tasksLoading}
                       entryPoints={entryPoints}
                       agents={agents}
-                      defaultAgent={effectiveDefaultAgent}
                       notices={mergedNotices}
                       theme={theme}
                       onToggleTheme={toggleTheme}
@@ -764,6 +759,7 @@ function AppContent() {
                           onExistingAgentChange={onExistingAgentChange}
                           onExistingTaskTypeChange={onExistingTaskTypeChange}
                           settingsAgents={agents}
+                          settingsAllowedAgents={taskAllowedAgents(task)}
                           onSetArchived={setArchived}
                           onAskUserDraftEdit={editAskUserDraft}
                           onAskUserDraftSave={saveAskUserDraft}

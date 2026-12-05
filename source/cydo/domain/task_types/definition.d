@@ -13,7 +13,7 @@ version (unittest) import std.path : buildPath;
 
 version (unittest) import cydo.foundation.testing : TestDir;
 
-import configy.attributes : Key, Name, Optional;
+import configy.attributes : Key, Name, Optional, SetInfo;
 import cydo.domain.policy.unsandboxed_command : defaultUnsandboxedCommandExecutionExpr,
 	evaluateUnsandboxedCommandExecution;
 
@@ -188,6 +188,7 @@ struct TaskTypeDef
 	@Optional bool serial;
 	@Optional uint max_turns;
 	DjinjaTemplate agent = DjinjaTemplate(defaultAgentExpr);
+	@Optional SetInfo!(string[]) allowed_agents;
 
 	// Memory
 	@Optional bool memory;
@@ -1619,6 +1620,18 @@ string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
 	// 1. Literal-agent check: hardcoded values (no '{{') must name a configured agent.
 	foreach (ref def; types)
 	{
+		if (def.allowed_agents.set)
+		{
+			auto allowed = def.allowed_agents.value;
+			if (allowed.length == 0)
+				errors ~= def.name ~ ": allowed_agents must list at least one agent; omit it to allow all";
+			foreach (name; allowed)
+				if (!isConfiguredAgentName(name))
+					errors ~= format("%s.allowed_agents: '%s' is not a configured agent", def.name, name);
+			if (allowed.length && !def.agent.dynamic && !allowed.canFind(def.agent.source))
+				errors ~= format("%s: agent '%s' is not in allowed_agents [%s]", def.name,
+					def.agent.source, allowed.join(", "));
+		}
 		if (!def.agent.dynamic && !isConfiguredAgentName(def.agent.source))
 			errors ~= format("%s: agent '%s' is not a configured agent", def.name,
 				def.agent.source);
@@ -1698,17 +1711,6 @@ string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
 			errors ~= format("keep_context cluster {%s}: hardcoded agent values disagree (%s)",
 				members.join(", "), disagreements.join(", "));
 		}
-	}
-
-	// 3. Root-bypass warning: entry point targets with non-default agent are ignored.
-	foreach (ref ep; entryPoints)
-	{
-		auto targetDef = types.byName(ep.resolvedType);
-		if (targetDef !is null && targetDef.agent.source != defaultAgentExpr)
-			errors ~= format("entry_point '%s': target type '%s' has non-default agent '%s'"
-				~ " which is ignored at root creation — set default_agent in config"
-				~ " or move the override to a sub-task type",
-				ep.name, ep.resolvedType, targetDef.agent.source);
 	}
 
 	return errors;
@@ -2869,25 +2871,6 @@ unittest
 	assert(!warnings.canFind("singleton 'integrate' has no description"));
 }
 
-unittest // 8. Validator warns when entry point target has non-default agent (root creation ignores it)
-{
-	TaskTypeDef triage;
-	triage.name = "triage";
-	triage.model_class = "large";
-	triage.agent = "codex";
-
-	UserEntryPointDef ep;
-	ep.name = "start";
-	ep.task_type = "triage";
-	ep.description = "Start";
-	ep.prompt_template = "start.md";
-
-	auto errors = validateTaskTypes([triage], [ep], [], &isKnownTestAgent);
-	import std.algorithm : any;
-	assert(errors.any!(e => e.canFind("entry_point") && e.canFind("start")
-		&& e.canFind("triage") && e.canFind("ignored at root creation")), errors.to!string);
-}
-
 /// Render a continuation's prompt template. The continuation must have a
 /// prompt_template set (enforced by validation for keep_context continuations).
 string renderContinuationPrompt(ref ContinuationDef contDef, string fallback, string[] typesDirs,
@@ -3619,5 +3602,31 @@ unittest // Djinja's variable, function and macro namespaces resolve each name k
 		assert(validateTemplateOverride(parseTemplateOverride(row[1]), null, vars) == row[3], row[0]);
 		auto error = collectException(validateTemplateOverride(parseTemplateOverride(row[2]), null, vars));
 		assert(error !is null && error.msg.canFind("Unknown template " ~ row[0] ~ ": unknown_name"), error is null ? row[2] : error.msg);
+	}
+}
+
+unittest // A higher-priority list replaces the lower layer and is validated as a whole.
+{
+	enum base = "task_types: {review: {agent: codex, allowed_agents: [claude, codex]}}\n";
+	auto config = composeTaskTypeLayers([
+		TaskTypeLayerSource("base.yaml", base),
+		TaskTypeLayerSource("overlay.yaml", "task_types: {review: {allowed_agents: [codex]}}\n"),
+	]);
+	assert(config.types.byName("review").allowed_agents.value == ["codex"]);
+	assert(validateTaskTypes(config.types, config.entryPoints, config.singletons, &isKnownTestAgent).length == 0);
+
+	foreach (pair; [
+		["[]", "review: allowed_agents must list at least one agent; omit it to allow all"],
+		["[codx]", "review.allowed_agents: 'codx' is not a configured agent"],
+		["[claude]", "review: agent 'codex' is not in allowed_agents [claude]"],
+	])
+	{
+		config = composeTaskTypeLayers([
+			TaskTypeLayerSource("base.yaml", base),
+			TaskTypeLayerSource("overlay.yaml",
+				"task_types: {review: {allowed_agents: " ~ pair[0] ~ "}}\n"),
+		]);
+		auto errors = validateTaskTypes(config.types, config.entryPoints, config.singletons, &isKnownTestAgent);
+		assert(errors.canFind(pair[1]), errors.join("\n"));
 	}
 }

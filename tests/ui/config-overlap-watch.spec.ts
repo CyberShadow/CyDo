@@ -7,6 +7,7 @@ import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import type { AgentType } from "../lib/agent";
 import { writeTestConfig } from "../lib/config";
 import type {
+  NoticesListMessage,
   ProjectTaskTypesListMessage,
   TaskTypesListMessage,
 } from "../../web/src/protocol";
@@ -435,6 +436,29 @@ test("config reload removing overlapping workspace does not crash project watch 
           for (const [index, key] of keys.entries()) {
             await expect.poll(() => readClasses(key).length).toBeGreaterThan(previousCounts[index]!);
             expect(readClasses(key).at(-1)).toBe("medium");
+          }
+
+          const observer = new WebSocket(ws.url);
+          observer.binaryType = "arraybuffer";
+          let notices: NoticesListMessage["notices"] | undefined;
+          observer.addEventListener("message", (event) => {
+            const message = JSON.parse(decodeWebSocketData(event.data)) as NoticesListMessage;
+            if (message.type === "notices_list") notices = message.notices;
+          });
+          const noticeId = "task-types:entry-agents:" +
+            Buffer.from("parent").toString("hex") + ":" + Buffer.from(repoPath).toString("hex");
+          try {
+            await expect.poll(() => notices).toBeDefined();
+            writeFileSync(`${repoPath}/.cydo/task-types.yaml`,
+              `task_types:
+  blank:
+    agent: "{{ 'ghost' }}"
+`);
+            await expect.poll(() => notices?.[noticeId]?.action).toContain("resolved to 'ghost'");
+            ws.close();
+            await expect.poll(() => notices?.[noticeId]).toBeUndefined();
+          } finally {
+            observer.close();
           }
         } finally {
           ws.close();

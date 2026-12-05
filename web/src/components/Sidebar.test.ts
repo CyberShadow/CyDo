@@ -1001,7 +1001,9 @@ describe("Sidebar draft indicators and tooltips", () => {
         readInputDraft: () => "",
         onSelectTask: vi.fn(),
         getTaskHref: (id) => `/task/${id}`,
-        taskTypes: [{ name: "plan", icon: "plan-mode" }],
+        taskTypes: [
+          { name: "plan", icon: "plan-mode", allowed_agents: ["agent"] },
+        ],
       }),
       root,
     );

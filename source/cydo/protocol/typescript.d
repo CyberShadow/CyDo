@@ -297,6 +297,8 @@ string generateAll() pure
 	out_ ~= generateStruct!TaskSettingsDefaults() ~ "\n";
 	out_ ~= generateStruct!TaskTypeChangeChoice() ~ "\n";
 	out_ ~= generateStruct!TaskSettingsMessage() ~ "\n";
+	out_ ~= generateStruct!EntryPointEntry() ~ "\n";
+	out_ ~= generateStruct!TypeInfoEntry() ~ "\n";
 	out_ ~= generateStruct!TaskWriteResultMessage() ~ "\n";
 	static foreach (Variant; TaskPromptPreview.Variants)
 		out_ ~= generateStruct!Variant() ~ "\n";

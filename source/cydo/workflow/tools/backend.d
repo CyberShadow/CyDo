@@ -108,7 +108,7 @@ struct WorkflowToolsHost
 	string[] delegate(string projectPath) promptSearchPath;
 	bool[string] delegate(string projectPath) treeReadOnlyForProject;
 	string delegate(DjinjaTemplate requestedAgent, string parentAgent, string workspace) resolveTaskAgent;
-	bool delegate(string agentName) isConfiguredAgentName;
+	string delegate(const TaskTypeDef* type, string workspace, lazy string agent) resolveTaskAgentChoice;
 	Agent delegate(int tid) agentForTask;
 	string delegate(const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) taskSystemPromptForMessage;
 	string delegate(string relativePath, string projectPath,
@@ -257,7 +257,7 @@ unittest
 		promptSearchPath: (string projectPath) => cast(string[]) null,
 		treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 		resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
-		isConfiguredAgentName: (string agentName) => agentName == "fake",
+		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent) => agent,
 		agentForTask: (int tid) { assert(0); return cast(Agent) null; },
 		taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
 		readPromptFile: (string relativePath, string projectPath, string[string] vars) => "",
@@ -374,6 +374,7 @@ private:
 public:
 	this(WorkflowToolsHost host)
 	{
+		assert(host.resolveTaskAgentChoice !is null);
 		host_ = host;
 		subtaskResultDelivery_ = new SubtaskResultDelivery(
 			SubtaskResultDeliveryHost(
@@ -392,22 +393,28 @@ public:
 
 	}
 
+	private static McpResult structuredTaskError(string message)
+	{
+		auto taskResultJson = toJson(TaskResult(
+			summary: message,
+			error: message,
+			status: "error",
+		));
+		return McpResult.structured(taskResultJson, true);
+	}
+
+	private string resolveAllowedTaskAgent(const TaskTypeDef* type, string parentAgent, string workspace)
+	{
+		return host_.resolveTaskAgentChoice(type, workspace,
+			host_.resolveTaskAgent(type.agent, parentAgent, workspace));
+	}
+
 	ValidatedTask handleCreateTask(string callerTid, ToolCallEnricher call, int specIndex,
 		string description, string taskType, string prompt)
 	{
 		import std.algorithm : canFind, map;
 		import std.array : join;
 		import std.conv : to;
-
-		McpResult structuredTaskError(string message)
-		{
-			auto taskResultJson = toJson(TaskResult(
-				summary: message,
-				error: message,
-				status: "error",
-			));
-			return McpResult.structured(taskResultJson, true);
-		}
 
 		int parentTid;
 		try
@@ -450,14 +457,11 @@ public:
 			return ValidatedTask(structuredTaskError(
 				"Unknown task type: " ~ resolvedTaskType));
 
-		auto childAgent = host_.resolveTaskAgent(childTypeDef.agent,
-			parentTd.agentName, workspace);
-		if (childAgent.length == 0 || !host_.isConfiguredAgentName(childAgent))
-		{
-			return ValidatedTask(structuredTaskError(format(
-				"task type '%s' resolves agent to '%s' (parent='%s') — not a configured agent",
-				resolvedTaskType, childAgent, parentTd.agentName)));
-		}
+		string childAgent;
+		try
+			childAgent = resolveAllowedTaskAgent(childTypeDef, parentTd.agentName, workspace);
+		catch (Exception e)
+			return ValidatedTask(structuredTaskError(e.msg));
 
 		bool captureHead = childTypeDef.output_type.canFind(OutputType.commit);
 		auto taskPromptMsgSubject = taskPromptSubject(edge !is null ? parentType : "", taskType);
@@ -1322,8 +1326,12 @@ public:
 				]);
 			catch (Exception e)
 				return resolve(McpResult(e.msg, true));
-			auto tid = host_.createUserTask(UserTaskSpec(workspace, projectPath, name, title,
-				start ? "" : attributedPrompt, callerTid));
+			int tid;
+			try
+				tid = host_.createUserTask(UserTaskSpec(workspace, projectPath, name, title,
+					start ? "" : attributedPrompt, callerTid));
+			catch (Exception e)
+				return resolve(structuredTaskError(e.msg));
 			if (!start)
 				return resolve(McpResult.structured(toJson(CreatedTaskResult(tid, workspace,
 					projectPath, name, "draft"))));
@@ -2834,6 +2842,7 @@ private:
 			auto sourceTaskType = td.taskType;
 			try
 			{
+				host_.resolveTaskAgentChoice(newTypeDef, td.workspace, td.agentName);
 				auto dirs = host_.promptSearchPath(td.projectPath);
 				auto previous = types.byName(sourceTaskType);
 				change = prepareContinuationChange(td, previous is null ? TaskTypeDef.init : *previous,
@@ -2893,14 +2902,12 @@ private:
 		else
 		{
 			failPresentedChildQuestions(tid, sessionEnded);
-			auto contAgent = host_.resolveTaskAgent(newTypeDef.agent,
-				td.agentName, td.workspace);
-			if (contAgent.length == 0
-				|| !host_.isConfiguredAgentName(contAgent))
+			string contAgent;
+			try
+				contAgent = resolveAllowedTaskAgent(newTypeDef, td.agentName, td.workspace);
+			catch (Exception e)
 			{
-				failContinuation(tid, "Continuation failed", format(
-					"Successor type '%s' resolved agent to '%s' (parent='%s') — not a configured agent",
-					contDef.task_type, contAgent, td.agentName));
+				failContinuation(tid, "Continuation failed", e.msg);
 				return;
 			}
 
@@ -3082,7 +3089,7 @@ import std.typecons : Nullable;
 		promptSearchPath: (string projectPath) => cast(string[]) null,
 		treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 		resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
-		isConfiguredAgentName: (string agentName) => agentName == "fake",
+		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent) => agent,
 		agentForTask: (int tid) {
 			assert(0, "agentForTask should not be needed for this test");
 			return cast(Agent) null;
@@ -3248,6 +3255,12 @@ import std.typecons : Nullable;
 
 unittest
 {
+	import cydo.agent.resolver : resolveTaskAgentPolicy;
+	import cydo.runtime.config : AgentConfig, CydoConfig;
+
+	CydoConfig config;
+	config.agents["work-claude"] = AgentConfig.init;
+	config.agents["excluded"] = AgentConfig.init;
 	TaskData[int] tasks;
 	tasks[1] = TaskData(1, "local", "/tmp/project");
 	tasks[1].taskType = "parent";
@@ -3263,6 +3276,7 @@ unittest
 	child.name = "child";
 	child.model_class = "large";
 	child.agent = "{{ parent_agent_type }}";
+	child.allowed_agents = typeof(child.allowed_agents)(["work-claude"], true);
 
 	WorkflowToolsHost host;
 	host.getTask = (int tid) {
@@ -3273,13 +3287,34 @@ unittest
 	host.resolveTaskAgent = (DjinjaTemplate requestedAgent, string parentAgent, string workspace) {
 		return resolveAgent(requestedAgent, parentAgent, workspace);
 	};
-	host.isConfiguredAgentName = (string agentName) => agentName == "work-claude";
+	host.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent) {
+		return resolveTaskAgentPolicy(config, type, workspace).typeAgent(agent);
+	};
 
 	auto backend = makeTestWorkflowToolsBackend(host);
 	auto validated = backend.handleCreateTask("1", new RecordingEnricher, 0, "Child task", "child",
 		"Implement it");
 	assert(validated.prepare !is null);
 	assert(!validated.error.isError);
+
+	foreach (agent; ["", "unknown", "excluded"])
+	{
+		child.agent = format("{{ '%s' }}", agent);
+		validated = backend.handleCreateTask("1", new RecordingEnricher, 0, "Child task", "child",
+			"Implement it");
+		assert(validated.prepare is null);
+		assert(validated.error.isError && validated.error.structuredContent.json !is null);
+		assert(validated.error.text.canFind(format("cannot use agent '%s'", agent)));
+		assert(validated.error.text.canFind("allowed agents: [work-claude]"));
+	}
+	child.agent = "{{ undefined_agent_variable }}";
+	validated = backend.handleCreateTask("1", new RecordingEnricher, 0, "Child task", "child",
+		"Implement it");
+	assert(validated.prepare is null);
+	assert(validated.error.isError && validated.error.structuredContent.json !is null);
+	assert(validated.error.text.canFind("undefined_agent_variable")
+		&& validated.error.text.canFind("task type 'child' in workspace 'local'")
+		&& validated.error.text.canFind("allowed agents: [work-claude]"));
 }
 
 version (unittest)
@@ -3447,7 +3482,7 @@ version (unittest)
 				promptSearchPath: (string projectPath) => cast(string[]) null,
 				treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 				resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
-				isConfiguredAgentName: (string agentName) => agentName == "fake",
+				resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent) => agent,
 				taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
 				tasksShareWorkspace: (int aTid, int bTid) => true,
 				taskWorkspaceLabel: (int tid) => "local",
@@ -3590,6 +3625,8 @@ version (unittest)
 
 version (unittest) WorkflowToolsBackend makeTestWorkflowToolsBackend(WorkflowToolsHost host)
 {
+	if (host.resolveTaskAgentChoice is null)
+		host.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent) => agent;
 	if (host.acquireTreeTurn is null)
 	{
 		auto turns = new TreeTurns;
@@ -6365,6 +6402,7 @@ unittest
 	int[] prompted;
 	string[string] promptVars;
 	WorkflowToolsHost host;
+	host.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent) => agent;
 	host.getTask = (int tid) => &tasks[tid];
 	host.taskTypesForProject = (string projectPath) => [conversation, worker];
 	host.entryPointsForProject = (string projectPath) => [entryPoint];
@@ -7147,6 +7185,7 @@ private final class AskUserResponseTest
 		task = TaskData(tid, "local", project);
 		task.taskType = "conversation";
 		WorkflowToolsHost host;
+		host.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent) => agent;
 		host.getTask = (int id) {
 			assert(id == tid);
 			return &task;
@@ -7424,6 +7463,7 @@ package(cydo) final class PermissionQueueTest
 		task = TaskData(tid, "local", "/tmp/project");
 		task.agentName = "claude";
 		WorkflowToolsHost host;
+		host.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent) => agent;
 		host.getTask = (int id) {
 			assert(id == tid);
 			return &task;
@@ -9002,8 +9042,8 @@ unittest
 	write(buildPath(root, "prompts", "aborted_tool_call_accepted.md"),
 		`{{ read_file("relative.md") }}`);
 
-	enum Failure { prompt, memory, correction }
-	foreach (failure; [Failure.prompt, Failure.memory, Failure.correction])
+	enum Failure { prompt, memory, correction, agent }
+	foreach (failure; [Failure.prompt, Failure.memory, Failure.correction, Failure.agent])
 	{
 		auto batchScratch = TestDir("bi");
 		auto f = new BatchInvariantFixture(batchScratch.path);
@@ -9020,6 +9060,11 @@ unittest
 				return substituteVars(promptTemplateSource([root], path), vars);
 			return readPrompt(path, project, vars);
 		};
+		if (failure == Failure.agent)
+			b.host_.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent) {
+				assert(type.name == "child" && workspace == "local" && agent == "fake");
+				throw new Exception("successor refused current agent");
+			};
 		int typeWrites;
 		b.host_.persistTaskType = (int tid, string type) { typeWrites++; };
 		b.spawnContinuation(2);
@@ -9031,6 +9076,7 @@ unittest
 		case Failure.prompt: assertContinuationFailureDelivered(f, "prompts/missing.md"); break;
 		case Failure.memory: assertContinuationFailureDelivered(f, ".cydo/memory"); break;
 		case Failure.correction: assertContinuationFailureDelivered(f, "relative.md"); break;
+		case Failure.agent: assertContinuationFailureDelivered(f, "successor refused current agent"); break;
 		}
 		assert(f.sendCalls == 1);
 	}
@@ -9133,24 +9179,45 @@ unittest
 @("Unresolvable continuations settle the source slot with the error")
 unittest
 {
+	import cydo.agent.resolver : resolveTaskAgentPolicy;
+	import cydo.runtime.config : AgentConfig, CydoConfig;
+	import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
+
+	CydoConfig config;
+	config.agents["fake"] = AgentConfig.init;
+	config.agents["excluded"] = AgentConfig.init;
 	auto missing = ["missing-source-type", "missing-continuation",
-		"missing-successor-type", "missing-agent"];
+		"missing-successor-type", "", "unknown", "undefined_agent_variable", "excluded"];
 	foreach (i, error; missing)
 	{
 		auto batchScratch = TestDir("bi");
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		auto b = restoreContinuationBatch(f, PendingContinuation(
 			PendingContinuation.Kind.handoff, "continue", "successor prompt"));
+		b.host_.resolveTaskAgent = (DjinjaTemplate requested, string parent, string workspace) =>
+			resolveAgent(requested, parent, workspace);
+		b.host_.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent) {
+			return resolveTaskAgentPolicy(config, type, workspace).typeAgent(agent);
+		};
+		f.taskTypes[1].allowed_agents = typeof(f.taskTypes[1].allowed_agents)(["fake"], true);
 		switch (i)
 		{
 		case 0: f.tasks[2].taskType = error; break;
 		case 1: f.tasks[2].pendingContinuation.key = error; break;
 		case 2: f.taskTypes[0].continuations["continue"].task_type = error; break;
-		case 3: b.host_.resolveTaskAgent = (DjinjaTemplate requested, string parent, string workspace) => error; break;
-		default: assert(false);
+		case 5:
+			f.taskTypes[1].agent = "{{ undefined_agent_variable }}";
+			error = "task type 'child' in workspace 'local': agent expression '{{ undefined_agent_variable }}' failed:";
+			break;
+		default:
+			f.taskTypes[1].agent = format("{{ '%s' }}", error);
+			error = format("cannot use agent '%s' in workspace 'local'; allowed agents: [fake]", error);
+			break;
 		}
 		b.spawnContinuation(2);
 		assertContinuationFailureDelivered(f, error);
+		if (i == 5)
+			assert(parseRecoveredBatchResults(f.sentBodies[0])[0].error.canFind("allowed agents: [fake]"));
 		assert(f.nextTid == 3 && f.sendCalls == 1);
 	}
 }

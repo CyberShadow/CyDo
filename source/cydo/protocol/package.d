@@ -67,6 +67,28 @@ struct TaskTypeChangeChoice
 	@JSONOptional string refusal;
 }
 
+struct EntryPointEntry
+{
+	string name;         // entry point name (used as display name in UI)
+	string task_type;    // resolved type name
+	string description;  // from entry point
+	string default_agent;
+	string[] allowed_agents;
+	@JSONOptional string agent_error;
+	string model_class;  // rendered for the effective default agent
+	@JSONOptional string[string] model_classes; // rendered per allowed agent
+	bool read_only;      // from task type
+	@JSONOptional string icon;         // from task type
+	@JSONOptional TaskSettingsDefaults[string] settings_defaults;
+}
+
+struct TypeInfoEntry
+{
+	string name;
+	@JSONOptional string icon;
+	string[] allowed_agents;
+}
+
 struct TaskSettingsMessage
 {
 	string type = "task_settings";
@@ -85,6 +107,7 @@ struct TaskWriteResultMessage
 	string correlation_id;
 	@JSONOptional string error;
 	@JSONOptional string error_field;
+	@JSONOptional string notice;
 }
 
 enum TaskPromptOutcome { none, rendered, refused, diagnostic }
@@ -253,7 +276,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 27;
+enum protocolRevision = 28;
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }
 

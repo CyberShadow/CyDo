@@ -164,7 +164,9 @@ describe("WelcomePage", () => {
           onNavigateToProject: navigateToProject,
           getProjectHref: () => "/workspace/project",
           getTaskHref: (id: string) => `/task/${id}`,
-          taskTypes: [{ name: "plan", icon: "plan-mode" }],
+          taskTypes: [
+            { name: "plan", icon: "plan-mode", allowed_agents: ["agent"] },
+          ],
           notices: {},
           onRefreshWorkspaces: () => {},
           scanState: "idle",

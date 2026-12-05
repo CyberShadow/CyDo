@@ -198,18 +198,28 @@ task_types: {}
 #     model_class: "{{ 'small' if agent == 'codex' else 'large' }}"
 
 ## agent
-## Purpose: Selects the configured agent for a child or fresh successor.
+## Purpose: Selects a new task's agent and the default for an entry point.
 ## Type: String or Djinja expression.
-## Default: {{ parent_agent_type }}. Root tasks use their selected agent.
+## Default: {{ parent_agent_type }}.
 ## Accepted values: A configured agent name, including when rendered.
-## Notes: Expressions receive parent_agent_type (a configured agent name)
-##   and workspace and support read_file. New singleton tasks resolve the
-##   expression against the requesting agent. The root-entry validator can
-##   still warn about this override. Keep-context clusters must agree on
-##   literal agents.
+## Notes: Expressions receive parent_agent_type and workspace. For an entry
+##   or singleton, parent_agent_type is the workspace's effective default.
+##   For a child or fresh successor, it is the predecessor's agent.
+##   A user may choose another allowed agent when creating a task.
+##   Keep-context clusters must agree on literal agents.
 # task_types:
 #   worktree_builder:
 #     agent: codex
+
+## allowed_agents
+## Purpose: Restricts agent choices for this task type.
+## Type: Nonempty list of configured agent names.
+## Default: All configured agents.
+## Notes: An agent must also satisfy the workspace's allowed_agents list.
+# task_types:
+#   worktree_builder:
+#     agent: codex
+#     allowed_agents: [codex]
 
 ## read_only
 ## Purpose: Downgrades ordinary rw mounts under filesystem isolation.
@@ -669,6 +679,7 @@ task_types: {}
 #     serial: true
 #     max_turns: 3
 #     agent: "{{ parent_agent_type }}"
+#     allowed_agents: [claude, codex]
 #     memory: false
 #     steward: true
 #     steward_domain: quality

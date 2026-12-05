@@ -27,6 +27,8 @@ interface TaskSettingsFields {
   agentPicker?: {
     agents: readonly AgentInfo[];
     selected: string;
+    disabled?: boolean;
+    unlistedSelection?: string;
     onChange: (name: string) => void;
   };
   title?: string;
@@ -690,7 +692,7 @@ export function TaskSettingsForm({
               className="text-input"
               showConfiguredName
               describedBy={agentReason ? `${id}-agent-reason` : undefined}
-              disabled={Boolean(agentReason)}
+              disabled={Boolean(agentReason) || agentPicker.disabled}
             />
             {agentReason && (
               <p id={`${id}-agent-reason`} class="task-settings-note">

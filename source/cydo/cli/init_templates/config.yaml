@@ -115,6 +115,18 @@ workspaces: {}
 #     root: ~/work/example-project
 #     default_agent: claude
 
+## allowed_agents
+## Purpose: Restricts agent choices in this workspace.
+## Type: Nonempty list of configured agent names.
+## Default: All configured agents.
+## Notes: The list must include the workspace's effective default agent.
+##   An agent must also satisfy the task type's allowed_agents list.
+# workspaces:
+#   example-project:
+#     root: ~/work/example-project
+#     default_agent: claude
+#     allowed_agents: [claude, codex]
+
 ## default_task_type
 ## Purpose: Preselects an entry in the new-task UI for this workspace.
 ## Type: Entry key from user_entry_points, or its target task-type name.
@@ -230,6 +242,7 @@ workspaces: {}
 #     root: ~/work/example-project
 #     exclude: [node_modules, .cache]
 #     default_agent: claude
+#     allowed_agents: [claude, custom-codex]
 #     default_task_type: direct
 #     project_discovery:
 #       is_project: "{{ has_entry('.git') }}"

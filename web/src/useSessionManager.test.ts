@@ -197,6 +197,8 @@ describe("draft projection validation", () => {
         {
           name: form.entryPoint,
           task_type: task.taskType,
+          default_agent: "agent",
+          allowed_agents: ["agent"],
           description: "",
           model_class: "",
           read_only: false,

@@ -54,6 +54,8 @@ const entryPoints = [
   {
     name: "implement",
     task_type: "implement",
+    default_agent: "codex",
+    allowed_agents: ["codex", "claude"],
     description: "Implement a change",
     settings_defaults: { codex: promptDefaults },
     model_class: "general",
@@ -62,6 +64,8 @@ const entryPoints = [
   {
     name: "test",
     task_type: "test",
+    default_agent: "codex",
+    allowed_agents: ["codex", "claude"],
     description: "Test a change",
     model_class: "general",
     read_only: false,
@@ -159,7 +163,6 @@ describe("DraftSessionView draft availability", () => {
             {...connection}
             entryPoints={entryPoints}
             agents={agents}
-            defaultAgent="codex"
             theme="dark"
             onToggleTheme={() => {}}
             onToggleSidebar={() => {}}
@@ -176,7 +179,7 @@ describe("DraftSessionView draft availability", () => {
     taskTypeButtons: Array.from(
       container.querySelectorAll<HTMLButtonElement>(".task-type-row"),
     ),
-    agentPicker: container.querySelector<HTMLSelectElement>(".agent-picker")!,
+    agentPicker: container.querySelector<HTMLSelectElement>(".agent-picker"),
     textarea: container.querySelector<HTMLTextAreaElement>("textarea")!,
     send: container.querySelector<HTMLButtonElement>(".btn-send")!,
   });
@@ -188,7 +191,7 @@ describe("DraftSessionView draft availability", () => {
     expect(taskTypePicker.tabIndex).toBe(-1);
     expect(taskTypeButtons).toHaveLength(2);
     for (const button of taskTypeButtons) expect(button.disabled).toBe(true);
-    expect(agentPicker.disabled).toBe(true);
+    expect(agentPicker).toMatchObject({ disabled: true });
     expect(textarea.disabled).toBe(true);
     expect(send.disabled).toBe(true);
   };
@@ -198,13 +201,13 @@ describe("DraftSessionView draft availability", () => {
   });
 
   it.each([
-    ["connecting", true, "connecting", "Connecting…"],
-    ["disconnected", true, "disconnected", "Disconnected"],
-    ["connected", true, "loading", "Loading…"],
-    ["connected", false, "connected", "codex"],
+    ["connecting", true, "connecting"],
+    ["disconnected", true, "disconnected"],
+    ["connected", true, "loading"],
+    ["connected", false, "connected"],
   ] as const)(
-    "shows the default agent on a %s/%s draft",
-    (connectionStatus, tasksLoading, status, tooltip) => {
+    "waits for the entry point before showing an agent on a %s/%s draft",
+    (connectionStatus, tasksLoading, status) => {
       mount(
         {
           kind: "unresolved",
@@ -227,10 +230,9 @@ describe("DraftSessionView draft availability", () => {
       );
 
       const bar = container.querySelector(".task-bar")!;
-      const agent = bar.querySelector(".task-bar-agent")!;
+      const agent = bar.querySelector(".task-bar-agent");
       expect(bar.getAttribute("data-connection")).toBe(status);
-      expect(agent.textContent).toBe("codex");
-      expect(agent.getAttribute("title")).toBe(tooltip);
+      expect(agent).toBeNull();
       expect(bar.lastElementChild?.matches(".theme-toggle")).toBe(true);
     },
   );
@@ -360,73 +362,75 @@ describe("DraftSessionView draft availability", () => {
     }
   });
 
-  it("keeps the composer enabled while metadata blocks configuration and send", async () => {
-    const onTextChange = vi.fn();
-    const onEntryPointChange = vi.fn();
-    const onAgentChange = vi.fn();
-    const onSubmit = vi.fn();
-    const draftView = {
-      kind: "resolved",
-      editorId: "composition:test" as const,
-      viewKey: "composition:test",
-      workspace: "workspace",
-      projectName: "project",
-      projectPath: "/project",
-      remoteTid: null,
-      text: "typing before metadata",
-      title: "",
-      overrides: {},
-      settingsLocked: false,
-      errors: [],
-      serverSettings: {
+  it.each(["", "agent"])(
+    "keeps the composer enabled and locks the agent %j while metadata loads",
+    async (agent) => {
+      const onTextChange = vi.fn();
+      const onEntryPointChange = vi.fn();
+      const onAgentChange = vi.fn();
+      const onSubmit = vi.fn();
+      const draftView = {
+        kind: "resolved",
+        editorId: "composition:test" as const,
+        viewKey: "composition:test",
+        workspace: "workspace",
+        projectName: "project",
+        projectPath: "/project",
+        remoteTid: null,
+        text: "typing before metadata",
         title: "",
         overrides: {},
-        entryPoint: null,
-        agent: null,
-      },
-      onTitleChange: vi.fn(),
-      onOverridesChange: vi.fn(),
-      requestPrompts: vi.fn(),
-      entryPoint: "",
-      agent: "",
-      lifecycle: "idle",
-      disabled: false,
-      metadataReady: false,
-      submitReady: false,
-      composerResetToken: 0,
-      onTextChange,
-      onRemoveAttachment: vi.fn(),
-      onEntryPointChange,
-      onAgentChange,
-      onSubmit,
-    } satisfies DraftViewSnapshot;
+        settingsLocked: false,
+        errors: [],
+        serverSettings: {
+          title: "",
+          overrides: {},
+          entryPoint: null,
+          agent: null,
+        },
+        onTitleChange: vi.fn(),
+        onOverridesChange: vi.fn(),
+        requestPrompts: vi.fn(),
+        entryPoint: "",
+        agent,
+        lifecycle: "idle",
+        disabled: false,
+        metadataReady: false,
+        submitReady: false,
+        composerResetToken: 0,
+        onTextChange,
+        onRemoveAttachment: vi.fn(),
+        onEntryPointChange,
+        onAgentChange,
+        onSubmit,
+      } satisfies DraftViewSnapshot;
 
-    mount(draftView);
+      mount(draftView);
 
-    const { taskTypePicker, taskTypeButtons, agentPicker, textarea, send } =
-      controls();
-    expect(taskTypePicker.tabIndex).toBe(-1);
-    for (const button of taskTypeButtons) expect(button.disabled).toBe(true);
-    expect(agentPicker.disabled).toBe(true);
-    expect(textarea.disabled).toBe(false);
-    expect(send.disabled).toBe(true);
+      const { taskTypePicker, taskTypeButtons, agentPicker, textarea, send } =
+        controls();
+      expect(taskTypePicker.tabIndex).toBe(-1);
+      for (const button of taskTypeButtons) expect(button.disabled).toBe(true);
+      expect(agentPicker).toMatchObject({ disabled: true, value: agent });
+      expect(agentPicker?.options).toHaveLength(1);
+      expect(textarea.disabled).toBe(false);
+      expect(send.disabled).toBe(true);
 
-    await actStep(() => {
-      textarea.value = "updated before metadata";
-      textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    expect(onTextChange).toHaveBeenCalledWith("updated before metadata");
+      await actStep(() => {
+        textarea.value = "updated before metadata";
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(onTextChange).toHaveBeenCalledWith("updated before metadata");
 
-    await act(() => {
-      taskTypeButtons[1]!.click();
-      agentPicker.value = "claude";
-      agentPicker.dispatchEvent(new Event("change", { bubbles: true }));
-      send.click();
-    });
-    expect(onEntryPointChange).not.toHaveBeenCalled();
-    expect(onAgentChange).not.toHaveBeenCalled();
-    expect(onSubmit).not.toHaveBeenCalled();
-  });
+      await act(() => {
+        taskTypeButtons[1]!.click();
+        send.click();
+      });
+      expect(onEntryPointChange).not.toHaveBeenCalled();
+      expect(onAgentChange).not.toHaveBeenCalled();
+      expect(onSubmit).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps the picker enabled and Submit disabled for an unlisted entry point", async () => {
     const onEntryPointChange = vi.fn();
@@ -470,7 +474,7 @@ describe("DraftSessionView draft availability", () => {
     const { taskTypeButtons, agentPicker, textarea, send } = controls();
     expect(container.querySelector(".task-type-row.selected")).toBeNull();
     expect(taskTypeButtons.every((button) => !button.disabled)).toBe(true);
-    expect(agentPicker.disabled).toBe(false);
+    expect(agentPicker?.disabled).toBe(false);
     expect(textarea.disabled).toBe(false);
     expect(send.disabled).toBe(true);
     await actStep(() => {

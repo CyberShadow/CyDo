@@ -71,7 +71,7 @@ function assertDraftInvariants(state: DraftState) {
     if (desired.kind === "editing") {
       if (projectDraftDefaults(state, owner)) {
         expect(editor.defaults.entryPoint).not.toBeNull();
-        expect(editor.defaults.agent).not.toBeNull();
+        if (remote.kind === "present") expect(editor.defaults.agent).toBeNull();
       }
     }
   }
@@ -89,7 +89,13 @@ type ProjectMetadataFixture = {
   };
 };
 
-function editorTrace(initial = createDraftState()) {
+function editorTrace(
+  initial = reduceDraft(createDraftState(), {
+    type: "agents-list",
+    agents: [],
+    defaultAgent: "",
+  }).state,
+) {
   let state = initial;
   const dispatch = (event: DraftEvent): readonly DraftEffect[] => {
     const before = state;
@@ -143,6 +149,15 @@ function editorTrace(initial = createDraftState()) {
           catalog: catalog.map((name) => ({
             name,
             task_type: name,
+            default_agent: metadata.defaults?.agent ?? "agent",
+            allowed_agents: [
+              "agent",
+              "other",
+              "selected",
+              "alternate",
+              "copilot",
+              "codex",
+            ],
             description: "",
             model_class: "",
             read_only: false,
@@ -203,17 +218,23 @@ describe("identity-keyed draft editors", () => {
         type: "create-task",
         editorId: a,
         correlationId: uuidA,
-        ...defaults,
+        entryPoint: defaults.entryPoint,
         content: null,
       },
     ]);
     expect(trace.dispatch(due)).toEqual([]);
     trace.dispatch({
       type: "task-created",
+      agent: "agent",
       editorId: a,
       correlationId: uuidA,
       tid: 71,
       successor: b,
+    });
+    trace.dispatch({
+      type: "task-observed",
+      editorId: a,
+      observation: { tid: 71, agent: "agent" },
     });
     expect(getEditor(trace.state, a)).toMatchObject({
       remote: { kind: "present", tid: 71, status: "pending" },
@@ -256,6 +277,7 @@ describe("identity-keyed draft editors", () => {
     ]);
     const lateAck = {
       type: "task-created",
+      agent: "agent",
       editorId: a,
       correlationId: uuidA,
       tid: 71,
@@ -267,6 +289,7 @@ describe("identity-keyed draft editors", () => {
     expect(() => trace.dispatch(lateAck)).toThrow();
     trace.dispatch({
       type: "task-created",
+      agent: "agent",
       editorId: b,
       correlationId: uuidB,
       tid: 72,
@@ -353,7 +376,7 @@ describe("identity-keyed draft editors", () => {
   ] as const)(
     "rejects a %s snapshot before opening an editor",
     (_name, overrides) => {
-      const trace = editorTrace();
+      const trace = editorTrace(createDraftState());
       expect(() =>
         trace.dispatch({
           type: "open-persisted",
@@ -477,6 +500,7 @@ describe("identity-keyed draft editors", () => {
     expect(
       trace.dispatch({
         type: "task-created",
+        agent: "agent",
         editorId: a,
         tid: 71,
         correlationId: uuidA,
@@ -693,6 +717,7 @@ describe("identity-keyed draft editors", () => {
     });
     trace.dispatch({
       type: "task-created",
+      agent: "agent",
       editorId: a,
       correlationId: uuidA,
       tid: 71,
@@ -927,6 +952,7 @@ describe("identity-keyed draft editors", () => {
     expect(() =>
       trace.dispatch({
         type: "task-created",
+        agent: "agent",
         editorId: a,
         correlationId: uuidB,
         tid: 71,
@@ -936,6 +962,7 @@ describe("identity-keyed draft editors", () => {
     expect(trace.state).toBe(inFlight);
     trace.dispatch({
       type: "task-created",
+      agent: "agent",
       editorId: a,
       correlationId: uuidA,
       tid: 71,
@@ -981,25 +1008,27 @@ describe("identity-keyed draft editors", () => {
     });
     const effects = trace.dispatch({
       type: "task-created",
+      agent: "agent",
       editorId: a,
       correlationId: uuidA,
       tid: 71,
       successor: b,
     });
-    expect(effects).toEqual([
+    expect(effects).toContainEqual(
       expect.objectContaining({
         type: "write-field",
-        editorId: a,
         field: "text",
         value: "send after create",
       }),
+    );
+    expect(effects).toContainEqual(
       expect.objectContaining({
         type: "send-first-message",
         editorId: a,
         tid: 71,
         content: { text: "send after create", images: [] },
       }),
-    ]);
+    );
     const frozen = getEditor(trace.state, a).desired;
     expect(frozen).toMatchObject({
       kind: "submitting",
@@ -1259,6 +1288,7 @@ describe("draft reducer validation and full observations", () => {
         trace,
         {
           type: "task-created",
+          agent: "agent",
           editorId: a,
           correlationId: uuidA,
           tid: tid as number,
@@ -1674,8 +1704,12 @@ describe("project metadata and ownership handoff", () => {
     }
     expect(getEditor(trace.state, id)).toMatchObject({
       desired: { text: "local edit", ...defaults },
-      observed: { text: "server", ...defaults },
-      defaults,
+      observed: {
+        text: "server",
+        entryPoint: defaults.entryPoint,
+        agent: null,
+      },
+      defaults: { entryPoint: defaults.entryPoint, agent: null },
     });
     expect(editorMetadataReady(trace.state, id)).toBe(true);
     // A pre-catalog projection may carry a null agent, but it must schedule
@@ -1746,6 +1780,14 @@ describe("project metadata and ownership handoff", () => {
           {
             name,
             task_type: name,
+            default_agent: "agent",
+            allowed_agents: [
+              "agent",
+              "other",
+              "selected",
+              "alternate",
+              "copilot",
+            ],
             description: "",
             model_class: "",
             read_only: false,
@@ -1828,7 +1870,10 @@ describe("project metadata and ownership handoff", () => {
       agent: null,
     });
     expect(trace.dispatch(known)).toEqual([]);
-    expect(getEditor(trace.state, b).defaults).toEqual(defaults);
+    expect(getEditor(trace.state, b).defaults).toEqual({
+      entryPoint: defaults.entryPoint,
+      agent: null,
+    });
     trace.dispatch({ type: "change-agent", editorId: b, agent: "selected" });
     trace.dispatch({ ...edit, editorId: b });
     trace.dispatch({ type: "clear", editorId: b, successor: c });
@@ -1918,7 +1963,9 @@ describe("project metadata and ownership handoff", () => {
       defaultAgent: "agent",
     } as const;
     expect(trace.dispatch(first)).toEqual([]);
-    expect(getEditor(trace.state, id).defaults.agent).toBe("agent");
+    expect(getEditor(trace.state, id).desired).toMatchObject({
+      agent: "agent",
+    });
     expect(trace.state.metadata.agents).toEqual(first.agents);
     const before = trace.state;
     expect(
@@ -2202,6 +2249,163 @@ describe("per-task settings", () => {
   const model = { model_class: "custom-model" };
   const template = { prompt_template: "Source-only prompt" };
 
+  it("uses each entry default until the user picks an allowed agent", () => {
+    const draft = settingsTrace(a);
+    const catalog = [
+      {
+        name: "entry",
+        default_agent: "agent",
+        allowed_agents: ["agent", "alternate"],
+      },
+      {
+        name: "other",
+        default_agent: "alternate",
+        allowed_agents: ["agent", "alternate"],
+      },
+      {
+        name: "third",
+        default_agent: "alternate",
+        allowed_agents: ["alternate"],
+      },
+    ].map((entry) => ({
+      ...entry,
+      task_type: entry.name,
+      description: "",
+      model_class: "",
+      read_only: false,
+    }));
+    draft.dispatch({ type: "project-catalog", project, catalog });
+    draft.pick("other");
+    expect(draft.form()).toMatchObject({ agent: "alternate" });
+    draft.dispatch({ type: "change-agent", editorId: a, agent: "agent" });
+    draft.pick("entry");
+    draft.pick("other");
+    expect(draft.form()).toMatchObject({ agent: "agent" });
+    draft.pick("third");
+    expect(draft.form()).toMatchObject({ agent: "alternate" });
+    expect(draft.editor().defaults.agent).toBeNull();
+  });
+
+  it("keeps a saved allowed agent usable when a reloaded default is invalid", () => {
+    const draft = settingsTrace(id, { agent: "codex" });
+    const entry = {
+      name: "entry",
+      task_type: "entry",
+      description: "",
+      read_only: false,
+      model_class: "",
+      default_agent: "",
+      allowed_agents: ["codex"],
+      agent_error:
+        "agent expression resolved to alternate; allowed agents: [codex]",
+    };
+    draft.dispatch({ type: "project-catalog", project, catalog: [entry] });
+    expect(draft.form()).toMatchObject({ agent: "codex" });
+    expect(editorSubmittable(draft.trace.state, id)).toBe(true);
+
+    draft.dispatch({
+      type: "project-catalog",
+      project,
+      catalog: [
+        {
+          ...entry,
+          allowed_agents: ["alternate"],
+          default_agent: "alternate",
+          agent_error: undefined,
+        },
+      ],
+    });
+    expect(draft.form()).toMatchObject({ agent: "codex" });
+    expect(editorSubmittable(draft.trace.state, id)).toBe(true);
+    expect(
+      writes(
+        draft.dispatch({
+          type: "change-agent",
+          editorId: id,
+          agent: "alternate",
+        }),
+      ),
+    ).toContainEqual(
+      expect.objectContaining({ field: "agent", value: "alternate" }),
+    );
+  });
+
+  it.each([{ allowed_agents: [] }, { allowed_agents: ["alternate"] }])(
+    "sends an existing draft after reload with $allowed_agents",
+    ({ allowed_agents }) => {
+      const draft = settingsTrace(id, { agent: "codex" });
+      const [write] = writes(draft.title(preset));
+      expect(draft.submit()).toEqual([]);
+      draft.dispatch({
+        type: "project-catalog",
+        project,
+        catalog: [
+          {
+            name: "entry",
+            task_type: "entry",
+            description: "",
+            read_only: false,
+            model_class: "",
+            allowed_agents,
+            default_agent: "",
+            agent_error: "No usable entry default",
+          },
+        ],
+      });
+      expect(draft.form()).toMatchObject({ agent: "codex" });
+      expect(editorSubmittable(draft.trace.state, id)).toBe(true);
+      draft.observe({ title: preset });
+      expect(draft.result(write!.id)).toContainEqual(
+        expect.objectContaining({ type: "send-first-message", tid }),
+      );
+    },
+  );
+
+  it.each(["timed", "immediate"] as const)(
+    "sends explicit choices on %s creation",
+    (path) => {
+      const draft = settingsTrace(a);
+      draft.dispatch({ type: "change-agent", editorId: a, agent: "codex" });
+      draft.dispatch({ type: "edit-text", editorId: a, text });
+      const effects =
+        path === "immediate"
+          ? draft.submit()
+          : draft.dispatch({
+              type: "create-timer-due",
+              editorId: a,
+              correlationId: uuidA,
+            });
+      expect(effects).toContainEqual(
+        expect.objectContaining({ type: "create-task", agent: "codex" }),
+      );
+    },
+  );
+
+  it("adopts a server re-default without sending an agent write", () => {
+    const draft = settingsTrace();
+    const [write] = writes(draft.pick("other"));
+    expect(write).toMatchObject({ field: "entryPoint", value: "other" });
+    expect(
+      writes(draft.observe({ entryPoint: "other", agent: "alternate" })),
+    ).toEqual([]);
+    const notice = "Agent switched to alternate: other allows [alternate]";
+    expect(
+      writes(
+        draft.dispatch({
+          type: "write-result",
+          editorId: id,
+          id: write!.id,
+          notice,
+        }),
+      ),
+    ).toEqual([]);
+    expect(draft.form()).toMatchObject({ agent: "alternate" });
+    expect(editorSettingsView(draft.editor())).toMatchObject({
+      notice,
+      errors: [],
+    });
+  });
+
   function settingsTrace(
     editorId: EditorId = id,
     persisted: Partial<PersistedSnapshot> = {},
@@ -2260,14 +2464,16 @@ describe("per-task settings", () => {
         images: [],
         messageCorrelationId: "message",
       });
-    const created = () =>
-      dispatch({
+    const created = (agent = editor().observed.agent ?? "agent") => [
+      ...dispatch({
         type: "task-created",
+        agent,
         editorId,
         correlationId: uuidA,
         tid,
         successor: b,
-      });
+      }),
+    ];
     const reject = (tid?: number) =>
       dispatch({
         type: "submission-rejected",
@@ -2444,6 +2650,276 @@ describe("per-task settings", () => {
     ]);
   });
 
+  it("waits for the roster after the scoped catalog resolves", () => {
+    const trace = editorTrace(createDraftState());
+    trace.dispatch(metadata);
+    trace.dispatch({ type: "attach-new-task", editorId: a, project });
+    expect(getEditor(trace.state, a).desired).toMatchObject({ agent: "agent" });
+    expect(editorMetadataReady(trace.state, a)).toBe(false);
+    expect(editorSubmittable(trace.state, a)).toBe(false);
+    expect(trace.dispatch({ type: "edit-text", editorId: a, text })).toEqual(
+      [],
+    );
+    expect(
+      trace.dispatch({
+        type: "agents-list",
+        defaultAgent: "agent",
+        agents: [{ name: "agent", driver: "claude" }],
+      }),
+    ).toContainEqual(
+      expect.objectContaining({ type: "schedule-create", editorId: a }),
+    );
+    expect(editorMetadataReady(trace.state, a)).toBe(true);
+  });
+
+  describe.each(["pre-server", "post-server"] as const)(
+    "agent transitions %s",
+    (phase) => {
+      it.each([
+        "explicit pick",
+        "entry-point change",
+        "catalog reload",
+        "server adoption",
+        "recovery",
+      ] as const)("%s", (transition) => {
+        const post = phase === "post-server";
+        const original = { ...model, effort: "high" };
+        const notice =
+          "Reset overrides: Effort (agent 'copilot' does not support effort)";
+        const draft = settingsTrace(post ? id : a, {
+          agent: "agent",
+          overrides: original,
+        });
+        const draftId = post ? id : a;
+        const roster = [
+          { name: "agent", driver: "claude", supports_effort: true },
+          { name: "copilot", driver: "copilot", supports_effort: false },
+        ];
+        const catalog = (agent: string) =>
+          draft.dispatch({
+            type: "project-catalog",
+            project,
+            catalog: [
+              { name: "entry", default_agent: agent },
+              { name: "other", default_agent: "copilot" },
+            ].map((entry) => ({
+              ...entry,
+              task_type: entry.name,
+              description: "",
+              read_only: false,
+              model_class: "",
+              allowed_agents: ["agent", "copilot"],
+            })),
+          });
+        if (!post || transition !== "server adoption")
+          draft.dispatch({
+            type: "agents-list",
+            agents: roster,
+            defaultAgent: "agent",
+          });
+        catalog("agent");
+        if (!post) {
+          draft.overrides(original);
+          if (transition !== "recovery") draft.reject();
+        }
+
+        let expected = "copilot";
+        let effects: readonly DraftEffect[] = [];
+        switch (transition) {
+          case "explicit pick":
+            effects = draft.dispatch({
+              type: "change-agent",
+              editorId: draftId,
+              agent: "copilot",
+            });
+            if (post) {
+              expect(writes(effects)).toHaveLength(1);
+              expect(writes(effects)[0]).toMatchObject({
+                field: "agent",
+                value: "copilot",
+              });
+              draft.observe({ agent: "copilot", overrides: model });
+              effects = draft.result(writes(effects)[0]!.id);
+            }
+            break;
+          case "entry-point change":
+            effects = draft.pick("other");
+            if (post) {
+              expect(writes(effects)[0]).toMatchObject({
+                field: "entryPoint",
+                value: "other",
+              });
+              draft.observe({
+                entryPoint: "other",
+                agent: "copilot",
+                overrides: model,
+              });
+              effects = draft.result(writes(effects)[0]!.id);
+            }
+            break;
+          case "catalog reload":
+            effects = catalog("copilot");
+            if (post) expected = "agent";
+            break;
+          case "server adoption":
+            if (post)
+              effects = draft.observe({ agent: "copilot", overrides: model });
+            else expected = "agent";
+            break;
+          case "recovery":
+            if (post) {
+              draft.submit();
+              draft.observe({ agent: "copilot", overrides: model });
+              effects = draft.reject(tid);
+            } else {
+              catalog("copilot");
+              effects = draft.reject();
+            }
+            break;
+        }
+        expect(
+          writes(effects).filter(({ field }) => field === "agent"),
+        ).toEqual([]);
+        expect(draft.form()).toMatchObject({ agent: expected });
+        expect(editorOverrides(draft.editor())).toEqual(
+          expected === "copilot" ? model : original,
+        );
+        expect(editorSettingsView(draft.editor()).notice).toBe(
+          expected === "copilot" ? notice : undefined,
+        );
+      });
+    },
+  );
+
+  it.each([
+    { catalogDefault: "copilot", savedAgent: "agent", dropsEffort: false },
+    { catalogDefault: "agent", savedAgent: "copilot", dropsEffort: true },
+  ])(
+    "adopts $savedAgent after creating with a live catalog default of $catalogDefault",
+    ({ catalogDefault, savedAgent, dropsEffort }) => {
+      const draft = settingsTrace(a);
+      draft.dispatch({
+        type: "agents-list",
+        defaultAgent: "agent",
+        agents: [
+          { name: "agent", driver: "claude", supports_effort: true },
+          { name: "copilot", driver: "copilot", supports_effort: false },
+        ],
+      });
+      const original = { ...model, effort: "high" };
+      expect(draft.overrides(original)).toContainEqual(
+        expect.objectContaining({ type: "create-task", agent: undefined }),
+      );
+      draft.dispatch({
+        type: "project-catalog",
+        project,
+        catalog: [
+          {
+            name: "entry",
+            task_type: "entry",
+            default_agent: catalogDefault,
+            allowed_agents: ["agent", "copilot"],
+            description: "",
+            model_class: "",
+            read_only: false,
+          },
+        ],
+      });
+      expect(editorOverrides(draft.editor())).toEqual(original);
+      draft.dispatch({ type: "edit-text", editorId: a, text });
+      expect(draft.submit()).toEqual([]);
+      const expected = dropsEffort ? model : original;
+      const acknowledgement = draft.dispatch({
+        type: "task-created",
+        agent: savedAgent,
+        editorId: a,
+        correlationId: uuidA,
+        tid,
+        successor: b,
+      });
+      const effects = writes(acknowledgement);
+      expect(effects.map(({ field }) => field)).toEqual(["text", "overrides"]);
+      expect(effects.filter(({ field }) => field === "overrides")).toEqual([
+        expect.objectContaining({ value: expected }),
+      ]);
+      expect(draft.form()).toMatchObject({
+        agent: savedAgent,
+        overrides: expected,
+      });
+      expect(editorSettingsView(draft.editor()).notice).toBe(
+        dropsEffort
+          ? "Reset overrides: Effort (agent 'copilot' does not support effort)"
+          : undefined,
+      );
+      draft.result(writes(acknowledgement)[0]!.id);
+      expect(
+        draft.result(effects.find(({ field }) => field === "overrides")!.id),
+      ).toContainEqual(expect.objectContaining({ type: "send-first-message" }));
+    },
+  );
+
+  it("does not restore the implicit agent from a rejected first Send", () => {
+    const draft = settingsTrace(a);
+    draft.dispatch({ type: "edit-text", editorId: a, text });
+    expect(draft.submit()).toContainEqual(
+      expect.objectContaining({ type: "create-task", agent: undefined }),
+    );
+    draft.dispatch({
+      type: "project-catalog",
+      project,
+      catalog: [
+        {
+          name: "entry",
+          task_type: "entry",
+          description: "",
+          read_only: false,
+          model_class: "",
+          default_agent: "alternate",
+          allowed_agents: ["agent", "alternate"],
+        },
+      ],
+    });
+    draft.created("alternate");
+    expect(writes(draft.reject(tid))).toEqual([]);
+    expect(draft.form()).toMatchObject({ kind: "editing", agent: "alternate" });
+  });
+
+  it("reconciles unsaved overrides when a reload changes the implicit agent", () => {
+    const draft = settingsTrace(a);
+    draft.dispatch({
+      type: "agents-list",
+      defaultAgent: "agent",
+      agents: [
+        { name: "agent", driver: "claude", supports_effort: true },
+        { name: "copilot", driver: "copilot", supports_effort: false },
+      ],
+    });
+    draft.overrides({ ...model, effort: "high" });
+    draft.reject();
+    expect(draft.form()).toMatchObject({
+      agent: "agent",
+      overrides: { ...model, effort: "high" },
+    });
+    draft.dispatch({
+      type: "project-catalog",
+      project,
+      catalog: [
+        {
+          name: "entry",
+          task_type: "entry",
+          description: "",
+          read_only: false,
+          model_class: "",
+          default_agent: "copilot",
+          allowed_agents: ["agent", "copilot"],
+        },
+      ],
+    });
+    expect(draft.form()).toMatchObject({ agent: "copilot", overrides: model });
+    expect(draft.editor().defaults.agent).toBeNull();
+    expect(draft.form()).not.toHaveProperty("overrides.effort");
+  });
+
   it("creates without settings, then writes the preset before dispatch", () => {
     const draft = settingsTrace(a);
     expect(draft.title(preset)).toEqual([
@@ -2451,7 +2927,7 @@ describe("per-task settings", () => {
         type: "create-task",
         editorId: a,
         correlationId: uuidA,
-        ...defaults,
+        entryPoint: defaults.entryPoint,
         content: null,
       },
     ]);
@@ -2487,39 +2963,74 @@ describe("per-task settings", () => {
     );
   });
 
-  it("flushes source overrides before type writes queued during create and adopts carry on result", () => {
+  it("writes the destination before a dependent agent choice and its overrides", () => {
     const draft = settingsTrace(a);
-    draft.overrides(template);
-    draft.pick("other");
-    expect(editorSettingsView(draft.editor()).settingsLocked).toBe(true);
-    expect(() => draft.overrides(model)).toThrow("type transition");
-    draft.dispatch({ type: "edit-text", editorId: a, text });
-    const effects = draft.created();
-    expect(effects.some(({ type }) => type === "send-first-message")).toBe(
-      false,
-    );
-    expect(writes(effects).map(({ field, value }) => [field, value])).toEqual([
-      ["text", text],
-      ["overrides", template],
-      ["entryPoint", "other"],
-    ]);
-    const laterPick = writes(draft.pick("third"))[0]!;
-    expect(draft.submit()).toEqual([]);
-    draft.observe({ overrides: template, entryPoint: "entry" });
-    draft.result("draft-write:2");
-    draft.observe({ overrides: {}, entryPoint: "other" });
-    expect(draft.result("draft-write:3")).toEqual([]);
-    draft.observe({ overrides: {}, entryPoint: "third" });
-    const carry = draft.result(laterPick.id);
-    expect(writes(carry)).toEqual([]);
-    expect(carry).toContainEqual(
-      expect.objectContaining({ type: "send-first-message" }),
-    );
-    expect(draft.form()).toMatchObject({
-      entryPoint: "third",
-      overrides: {},
+    const agents = ["x", "y", "z"];
+    draft.dispatch({
+      type: "agents-list",
+      defaultAgent: "x",
+      agents: agents.map((name) => ({ name, driver: "codex" })),
     });
-    expect(draft.form()).not.toHaveProperty("overrides.prompt_template");
+    draft.dispatch({
+      type: "project-catalog",
+      project,
+      catalog: [
+        { name: "entry", default_agent: "x", allowed_agents: ["x"] },
+        { name: "other", default_agent: "y", allowed_agents: ["y", "z"] },
+      ].map((entry) => ({
+        ...entry,
+        task_type: entry.name,
+        description: "",
+        model_class: "",
+        read_only: false,
+      })),
+    });
+    expect(draft.overrides(model)).toContainEqual(
+      expect.objectContaining({ type: "create-task", entryPoint: "entry" }),
+    );
+    expect(writes(draft.pick("other"))).toEqual([]);
+    expect(
+      writes(draft.dispatch({ type: "change-agent", editorId: a, agent: "z" })),
+    ).toEqual([]);
+    const pickerWrites = writes(draft.created("x"));
+    expect(pickerWrites).toEqual([
+      expect.objectContaining({ field: "entryPoint", value: "other" }),
+      expect.objectContaining({ field: "agent", value: "z" }),
+    ]);
+    const [entryPoint, agent] = pickerWrites;
+
+    expect(writes(draft.observe({ entryPoint: "other", agent: "y" }))).toEqual(
+      [],
+    );
+    expect(writes(draft.result(entryPoint!.id))).toEqual([]);
+    expect(writes(draft.observe({ agent: "z" }))).toEqual([]);
+    const [overrides] = writes(draft.result(agent!.id));
+    expect(overrides).toMatchObject({ field: "overrides", value: model });
+    draft.observe({ overrides: model });
+    expect(writes(draft.result(overrides!.id))).toEqual([]);
+    expect(draft.form()).toMatchObject({
+      entryPoint: "other",
+      agent: "z",
+      overrides: model,
+    });
+  });
+
+  it("persists compatible effort at acknowledgement so it survives reopening before the first update", () => {
+    const draft = settingsTrace(a);
+    const effort = { effort: "high" };
+    draft.overrides(effort);
+    const effects = writes(draft.created("agent"));
+    expect(effects).toEqual([
+      expect.objectContaining({ field: "overrides", value: effort }),
+    ]);
+    const reopened = settingsTrace(id, {
+      agent: "agent",
+      overrides: effects[0]!.value as typeof effort,
+    });
+    expect(reopened.form()).toMatchObject({
+      agent: "agent",
+      overrides: effort,
+    });
   });
 
   it("keeps a rejected title across a model edit and never retries either rejected value on Send", () => {
@@ -2681,7 +3192,7 @@ describe("per-task settings", () => {
   });
 
   it.each(["rejected", "switched back"] as const)(
-    "preserves source effort when an unsupported agent pick is %s",
+    "reconciles server overrides when an unsupported agent pick is %s",
     (outcome) => {
       const original = { effort: "high" };
       const draft = settingsTrace(id, { overrides: original });
@@ -2702,19 +3213,19 @@ describe("per-task settings", () => {
       } else {
         const back = pick("agent");
         expect(back).toEqual([expect.objectContaining({ field: "agent" })]);
-        draft.observe({ agent: "copilot", overrides: original });
+        draft.observe({ agent: "copilot", overrides: {} });
         expect(writes(draft.result(first[0]!.id))).toEqual([]);
-        draft.observe({ agent: "agent", overrides: original });
+        draft.observe({ agent: "agent", overrides: {} });
         expect(writes(draft.result(back[0]!.id))).toEqual([]);
       }
       expect(draft.form()).toMatchObject({
         agent: "agent",
-        overrides: original,
+        overrides: outcome === "rejected" ? original : {},
       });
     },
   );
 
-  it("removes effort when a superseded switch lands and the queued return is refused", () => {
+  it("adopts the server effort drop when a superseded switch lands and the queued return is refused", () => {
     const overrides = { effort: "high" };
     const draft = settingsTrace(id, { overrides });
     draft.dispatch({
@@ -2729,16 +3240,15 @@ describe("per-task settings", () => {
       writes(draft.dispatch({ type: "change-agent", editorId: id, agent }))[0]!;
     const first = pick("copilot");
     const back = pick("agent");
-    draft.observe({ agent: "copilot", overrides });
+    draft.observe({ agent: "copilot", overrides: {} });
     expect(writes(draft.result(first.id))).toEqual([]);
     const settled = draft.result(back.id, "Return refused");
     expect(draft.form()).toMatchObject({ agent: "copilot" });
-    expect(writes(settled)).toEqual([
-      expect.objectContaining({ field: "overrides", value: {} }),
-    ]);
+    expect(writes(settled)).toEqual([]);
+    expect(draft.form()).not.toHaveProperty("overrides.effort");
   });
 
-  it("removes effort after an accepted agent and entry point followed by a refused agent", () => {
+  it("keeps the first server effort drop after a later agent change is refused", () => {
     const overrides = { ...model, effort: "high" };
     const draft = settingsTrace(id, { overrides });
     draft.dispatch({
@@ -2754,21 +3264,19 @@ describe("per-task settings", () => {
       writes(draft.dispatch({ type: "change-agent", editorId: id, agent }))[0]!;
     const accepted = pick("copilot");
     const entry = writes(draft.pick("other"))[0]!;
-    draft.observe({ agent: "copilot", overrides });
+    draft.observe({ agent: "copilot", overrides: model });
     expect(writes(draft.result(accepted.id))).toEqual([]);
     const rejected = pick("third-agent");
-    draft.observe({ entryPoint: "other", overrides });
+    draft.observe({ entryPoint: "other", overrides: model });
     expect(writes(draft.result(entry.id))).toEqual([]);
-    expect(writes(draft.result(rejected.id, "Agent refused"))).toEqual([
-      expect.objectContaining({ field: "overrides", value: model }),
-    ]);
+    expect(writes(draft.result(rejected.id, "Agent refused"))).toEqual([]);
     expect(draft.form()).toMatchObject({
       agent: "copilot",
       entryPoint: "other",
     });
   });
 
-  it("preserves stored effort after a round trip back to an unsupported agent", () => {
+  it("adopts the server cleanup on a round trip back to an unsupported agent", () => {
     const overrides = { effort: "high" };
     const draft = settingsTrace(id, { agent: "copilot", overrides });
     draft.dispatch({
@@ -2785,12 +3293,13 @@ describe("per-task settings", () => {
     const back = pick("copilot");
     draft.observe({ agent: "agent", overrides });
     expect(writes(draft.result(first.id))).toEqual([]);
-    draft.observe({ agent: "copilot", overrides });
+    draft.observe({ agent: "copilot", overrides: {} });
     expect(writes(draft.result(back.id))).toEqual([]);
-    expect(draft.form()).toMatchObject({ agent: "copilot", overrides });
+    expect(draft.form()).toMatchObject({ agent: "copilot" });
+    expect(draft.form()).not.toHaveProperty("overrides.effort");
   });
 
-  it("removes carried effort after the last type write settles on Copilot", () => {
+  it("uses the cleared overrides published with an accepted agent change", () => {
     const carried = { ...model, effort: "high" };
     const draft = settingsTrace(id, { overrides: carried });
     draft.dispatch({
@@ -2807,10 +3316,8 @@ describe("per-task settings", () => {
     )[0]!;
     draft.observe({ entryPoint: "other", overrides: carried });
     expect(draft.result(entry.id)).toEqual([]);
-    draft.observe({ agent: "copilot", overrides: carried });
-    expect(writes(draft.result(agent.id))).toContainEqual(
-      expect.objectContaining({ field: "overrides", value: model }),
-    );
+    draft.observe({ agent: "copilot", overrides: model });
+    expect(writes(draft.result(agent.id))).toEqual([]);
     expect(draft.form()).not.toHaveProperty("overrides.effort");
   });
 
@@ -2825,7 +3332,7 @@ describe("per-task settings", () => {
       ],
     });
     expect(draft.overrides({ ...model, effort: "high" })).toContainEqual(
-      expect.objectContaining({ type: "create-task", agent: "agent" }),
+      expect.objectContaining({ type: "create-task", agent: undefined }),
     );
     draft.dispatch({ type: "change-agent", editorId: a, agent: "copilot" });
     draft.reject();
@@ -2861,7 +3368,6 @@ describe("per-task settings", () => {
       type: "create-task",
       editorId: a,
       correlationId: uuidA,
-      ...defaults,
       entryPoint: "other",
       content: null,
     });

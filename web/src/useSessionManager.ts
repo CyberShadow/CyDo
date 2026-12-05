@@ -107,7 +107,7 @@ import {
   submissionIdentities,
 } from "./userText";
 import {
-  assertResolvedDraftForm,
+  agentPickerReady,
   createDraftState,
   createProjectKey,
   editorMetadataReady,
@@ -193,10 +193,7 @@ export type { ProjectInfo, WorkspaceInfo } from "./generated/protocol";
 
 export type { AgentInfo, EntryPointInfo } from "./draftReconciler";
 
-export interface TypeInfo {
-  name: string;
-  icon?: string;
-}
+export type TypeInfo = import("./generated/protocol").TypeInfoEntry;
 
 export type DraftLifecycle =
   | "idle"
@@ -233,6 +230,7 @@ export interface DraftViewSnapshot extends DraftViewBase {
   overrides: TaskOverrides;
   settingsLocked: boolean;
   errors: readonly TaskSettingsError[];
+  notice?: string;
   settingsErrorVersion?: number;
   prompts?: TaskPromptsMessage;
   serverSettings: Pick<
@@ -376,6 +374,7 @@ export interface TaskManager {
   workspaces: WorkspaceInfo[];
   entryPoints: EntryPointInfo[];
   typeInfo: TypeInfo[];
+  taskAllowedAgents: (task: TaskState) => readonly string[] | undefined;
   agents: readonly AgentInfo[];
   defaultAgent: string;
   defaultTaskType: string;
@@ -1838,12 +1837,14 @@ export function useTaskManager(
       projectPath: string,
       parentTid: number | undefined,
       relationType: string | undefined,
+      agentName: string,
       desired: Exclude<
         ReturnType<typeof getEditor>["desired"],
         { kind: "none" }
       >,
     ) => {
-      assertResolvedDraftForm(desired);
+      if (desired.entryPoint === null)
+        throw new Error("Created draft requires an entry point");
       const entryPoint = entryPointFor(
         workspace,
         projectPath,
@@ -1874,11 +1875,12 @@ export function useTaskManager(
         false,
         undefined,
         undefined,
-        desired.agent,
+        undefined,
         desired.entryPoint,
       );
       const task: TaskState = {
         ...base,
+        agentName,
         everLoaded: submitting,
       };
       bindTaskUuid(tid, task.uuid);
@@ -2299,6 +2301,7 @@ export function useTaskManager(
                     id: msg.correlation_id,
                     error: msg.error,
                     errorField: msg.error_field,
+                    notice: msg.notice,
                   }).effects,
                 );
               break;
@@ -2420,6 +2423,10 @@ export function useTaskManager(
                 "Draft creation acknowledgement has wrong project",
               );
             }
+            if (!msg.agent_name)
+              throw new Error(
+                "Draft creation acknowledgement requires a saved agent",
+              );
             const desired = before.desired;
             const attachedProjectName =
               draftStateRef.current.newTaskByProject[
@@ -2432,6 +2439,7 @@ export function useTaskManager(
               editorId,
               correlationId,
               tid,
+              agent: msg.agent_name,
               successor:
                 desired.kind === "none" ? undefined : mintCompositionId(),
             });
@@ -2443,6 +2451,7 @@ export function useTaskManager(
                 projectPath,
                 parentTid,
                 relationType,
+                msg.agent_name,
                 desired,
               );
             }
@@ -3484,6 +3493,9 @@ export function useTaskManager(
     requestTaskHistory,
   ]);
 
+  const selectedTid = activeTaskId === null ? null : parseTaskId(activeTaskId);
+  const selectedTask =
+    selectedTid === null ? undefined : getPublishedTask(selectedTid);
   const routeDraftProject = useMemo(
     () => resolveRouteProject(parsed),
     [parsed, renderedConnectionEpoch, resolveRouteProject, workspaces],
@@ -3493,22 +3505,39 @@ export function useTaskManager(
 
   // Project task types are keyed by the canonical workspace metadata path,
   // which only exists after the workspace bootstrap has arrived.
+  const selectedTaskWorkspace = selectedTask?.workspace ?? "";
+  const selectedTaskProjectPath = selectedTask
+    ? (selectedTask.projectPath ?? "")
+    : undefined;
   useEffect(() => {
-    if (!connected || routeDraftProject?.projectPath === undefined) return;
-    const { workspace, projectPath } = routeDraftProject;
-    const projectKey = createProjectKey(workspace, projectPath);
-    if (projectEntryPoints.has(projectKey)) return;
+    if (!connected) return;
     const epoch = renderedConnectionEpoch;
-    if (!isCurrentOpenEpoch(epoch)) return;
-    if (requestedProjectTypesRef.current.get(projectKey) === epoch) return;
     const connection = connRef.current;
-    if (!connection) return;
-    connection.requestTaskTypes(workspace, projectPath);
-    if (isCurrentOpenEpoch(epoch))
-      requestedProjectTypesRef.current.set(projectKey, epoch);
+    if (!connection || !isCurrentOpenEpoch(epoch)) return;
+    for (const project of [
+      routeDraftProject,
+      {
+        workspace: selectedTaskWorkspace,
+        projectPath: selectedTaskProjectPath,
+      },
+    ]) {
+      if (project?.projectPath === undefined) continue;
+      const { workspace, projectPath } = project;
+      const projectKey = createProjectKey(workspace, projectPath);
+      if (
+        projectEntryPoints.has(projectKey) ||
+        requestedProjectTypesRef.current.get(projectKey) === epoch
+      )
+        continue;
+      connection.requestTaskTypes(workspace, projectPath);
+      if (isCurrentOpenEpoch(epoch))
+        requestedProjectTypesRef.current.set(projectKey, epoch);
+    }
   }, [
     connected,
     routeDraftProject,
+    selectedTaskWorkspace,
+    selectedTaskProjectPath,
     projectEntryPoints,
     renderedConnectionEpoch,
     isCurrentOpenEpoch,
@@ -3552,9 +3581,6 @@ export function useTaskManager(
     [taskAttachmentView],
   );
 
-  const selectedTid = activeTaskId === null ? null : parseTaskId(activeTaskId);
-  const selectedTask =
-    selectedTid === null ? undefined : getPublishedTask(selectedTid);
   const openPersistedEvent = useMemo<Extract<
     DraftEvent,
     { type: "open-persisted" }
@@ -4120,6 +4146,23 @@ export function useTaskManager(
     [globalCatalogKey, projectTypeInfo, routeCatalogKey],
   );
 
+  const taskAllowedAgents = useCallback(
+    (task: TaskState) => {
+      const types = projectTypeInfo.get(
+        createProjectKey(task.workspace ?? "", task.projectPath ?? ""),
+      );
+      if (
+        !agentPickerReady(
+          types !== undefined,
+          draftStateRef.current.metadata.agents,
+        )
+      )
+        return undefined;
+      return types?.find(({ name }) => name === task.taskType)?.allowed_agents;
+    },
+    [projectTypeInfo],
+  );
+
   const draftView = useMemo<DraftView | null>(() => {
     if (!routeDraftProject) return null;
     const projectKey = createProjectKey(
@@ -4393,6 +4436,7 @@ export function useTaskManager(
     workspaces,
     entryPoints: resolvedEntryPoints,
     typeInfo: resolvedTypeInfo,
+    taskAllowedAgents,
     agents: draftStateRef.current.metadata.agents ?? [],
     defaultAgent: draftStateRef.current.metadata.agent ?? "",
     defaultTaskType: draftStateRef.current.metadata.entryPoint ?? "",

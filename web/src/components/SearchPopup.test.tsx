@@ -135,7 +135,9 @@ describe("SearchPopup", () => {
           tasks={tasks}
           tasksLoaded={tasksLoaded}
           scopeContext={scopeContext}
-          taskTypes={[{ name: "plan", icon: "plan-mode" }]}
+          taskTypes={[
+            { name: "plan", icon: "plan-mode", allowed_agents: ["agent"] },
+          ]}
           inputDraftTids={inputDraftTids}
           readInputDraft={() => ""}
           onSelect={onSelect}

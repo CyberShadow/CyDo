@@ -2,6 +2,10 @@ module cydo.agent.resolver;
 
 import std.conv : to;
 import std.array : join;
+import std.algorithm : canFind, sort;
+import std.exception : enforce;
+import std.format : format;
+import cydo.domain.task_types.definition : TaskTypeDef, resolveAgent;
 import configy.attributes : SetInfo;
 
 import cydo.agent.contract : Agent;
@@ -246,6 +250,74 @@ string effectiveDefaultAgentName(ref CydoConfig config, string workspaceName = "
 	throw new Exception("No default agent could be resolved");
 }
 
+struct TaskAgentPolicy
+{
+	string[] allowed;
+	private const(TaskTypeDef)* type;
+	private string workspace;
+	private string[] workspaceAgents;
+
+	void requireAllowed(string agent) const
+	{
+		enforce(allowed.canFind(agent), format(
+			"task type '%s' cannot use agent '%s' in workspace '%s'; allowed agents: [%s]",
+			type.name, agent, workspace, allowed.join(", ")));
+	}
+
+	private string renderChoice(string choice, lazy string agent) const
+	{
+		try
+			return agent;
+		catch (Exception e)
+			throw new Exception(format("%s in workspace '%s': agent expression '%s' failed: %s; allowed agents: [%s]",
+				choice, workspace, type.agent.source, e.msg, allowed.join(", ")), e);
+	}
+
+	string typeAgent(lazy string renderedAgent) const
+	{
+		auto agent = renderChoice("task type '" ~ type.name ~ "'", renderedAgent);
+		requireAllowed(agent);
+		return agent;
+	}
+
+	string entryDefault(ref CydoConfig config, string entryPoint) const
+	{
+		enforce(allowed.length > 0, format(
+			"entry point '%s' cannot run in workspace '%s': task type allows [%s], workspace allows [%s]",
+			entryPoint, workspace, type.allowed_agents.value.join(", "), workspaceAgents.join(", ")));
+		auto agent = renderChoice("entry point '" ~ entryPoint ~ "'",
+			renderEntryDefaultAgent(config, type, workspace));
+		enforce(allowed.canFind(agent), format(
+			"entry point '%s' in workspace '%s': agent expression '%s' resolved to '%s'; allowed agents: [%s]",
+			entryPoint, workspace, type.agent.source, agent, allowed.join(", ")));
+		return agent;
+	}
+}
+
+string renderEntryDefaultAgent(ref CydoConfig config, const TaskTypeDef* type, string workspace)
+{
+	return resolveAgent(type.agent, effectiveDefaultAgentName(config, workspace), workspace);
+}
+
+TaskAgentPolicy resolveTaskAgentPolicy(ref CydoConfig config, const TaskTypeDef* type, string workspace)
+{
+	assert(type !is null);
+	string[] workspaceAgents;
+	foreach (ref ws; config.workspaces)
+		if (ws.name == workspace)
+		{
+			workspaceAgents = ws.allowed_agents.value;
+			break;
+		}
+	string[] allowed;
+	foreach (name; config.agents.byKey)
+		if ((workspaceAgents is null || workspaceAgents.canFind(name))
+			&& (!type.allowed_agents.set || type.allowed_agents.value.canFind(name)))
+			allowed ~= name;
+	allowed.sort();
+	return TaskAgentPolicy(allowed, type, workspace, workspaceAgents);
+}
+
 string displayNameForDriver(AgentDriver driver)
 {
 	auto driverName = to!string(driver);
@@ -475,4 +547,37 @@ unittest
 			`{"item_id":"tool-1","item_type":"tool_use","input":{"type":"turn/result","result":"decoy"},"type":"item/started"}`));
 		assert(agent.isTurnResult(`{"result":"turn summary","type":"turn\/result"}`));
 	}
+}
+
+unittest // Entry point defaults and runtime choices use the same workspace intersection.
+{
+	import cydo.runtime.config : WorkspaceConfig;
+	import std.exception : assertThrown;
+
+	CydoConfig config;
+	config.default_agent = "claude";
+	config.agents = ["claude": AgentConfig.init, "personal": AgentConfig.init, "codex": AgentConfig.init];
+	config.workspaces = [WorkspaceConfig(name: "client", default_agent: "personal",
+		allowed_agents: SetInfo!(string[])(["personal", "codex"], true))];
+	TaskTypeDef type;
+	type.name = "review";
+	auto policy = resolveTaskAgentPolicy(config, &type, "client");
+	assert(policy.allowed == ["codex", "personal"]);
+	assert(policy.entryDefault(config, "review") == "personal");
+
+	type.allowed_agents = SetInfo!(string[])(["codex", "claude"], true);
+	type.agent = "codex";
+	policy = resolveTaskAgentPolicy(config, &type, "client");
+	assert(policy.allowed == ["codex"]);
+	assert(policy.entryDefault(config, "review") == "codex");
+	assertThrown(policy.requireAllowed("personal"));
+
+	type.agent = "{{ 'codex' if parent_agent_type == 'personal' else parent_agent_type }}";
+	assert(policy.entryDefault(config, "review") == "codex");
+	type.agent = "{{ parent_agent_type }}";
+	assertThrown(policy.entryDefault(config, "review"));
+	type.allowed_agents = SetInfo!(string[])(["claude"], true);
+	policy = resolveTaskAgentPolicy(config, &type, "client");
+	assert(policy.allowed.length == 0);
+	assertThrown(policy.entryDefault(config, "review"));
 }

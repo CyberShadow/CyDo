@@ -1082,7 +1082,7 @@ describe("existing task details", () => {
     });
   }
 
-  it("shows only same-driver agent options and keeps the Info row when there is no peer", async () => {
+  it("shows allowed same-driver options and disables the picker with one choice", async () => {
     const root = roots.create();
     const onExistingAgentChange = vi.fn();
     const otherDriver = { name: "codex", driver: "codex" };
@@ -1094,7 +1094,8 @@ describe("existing task details", () => {
     };
     const render = (
       alive: boolean,
-      settingsAgents = [settingsAgent, peer, otherDriver],
+      settingsAllowedAgents?: string[],
+      rosterReady = true,
     ) => {
       roots.render(
         session(
@@ -1104,8 +1105,11 @@ describe("existing task details", () => {
           undefined,
           undefined,
           {
-            settingsAgent,
-            settingsAgents,
+            settingsAgent: rosterReady ? settingsAgent : undefined,
+            settingsAgents: rosterReady
+              ? [settingsAgent, peer, otherDriver]
+              : undefined,
+            settingsAllowedAgents,
             settings,
             requestTaskSettings: vi.fn(),
             onExistingOverridesChange: vi.fn(),
@@ -1125,6 +1129,18 @@ describe("existing task details", () => {
       );
     render(false);
     await clickDetails(root);
+    expect(picker()).toMatchObject({ disabled: true, value: "claude" });
+    expect([...picker()!.options].map(({ value }) => value)).toEqual([
+      "claude",
+    ]);
+
+    render(false, ["claude", "work", "codex"], false);
+    expect(root.querySelector("label .text-input")).toMatchObject({
+      disabled: true,
+      value: "claude",
+    });
+
+    render(false, ["claude", "work", "codex"]);
     expect([...picker()!.options].map(({ value }) => value)).toEqual([
       "claude",
       "work",
@@ -1135,7 +1151,7 @@ describe("existing task details", () => {
     expect(picker()!.disabled).toBe(false);
     expect(infoAgent()).toBeUndefined();
 
-    render(true);
+    render(true, ["claude", "work", "codex"]);
     expect(picker()!.disabled).toBe(true);
     expect(
       document
@@ -1143,9 +1159,12 @@ describe("existing task details", () => {
         ?.textContent.trim(),
     ).toBe("End the task to change");
 
-    render(false, [settingsAgent, otherDriver]);
-    expect(picker()).toBeNull();
-    expect(infoAgent()).toBeDefined();
+    render(false, ["claude", "codex"]);
+    expect([...picker()!.options].map(({ value }) => value)).toEqual([
+      "claude",
+    ]);
+    expect(picker()!.disabled).toBe(true);
+    expect(infoAgent()).toBeUndefined();
   });
 
   it.each(["accepted", "rejected", "switched back"] as const)(
@@ -1176,6 +1195,7 @@ describe("existing task details", () => {
             undefined,
             {
               settingsAgents: [settingsAgent, peer],
+              settingsAllowedAgents: ["claude", "work"],
               requestTaskSettings,
               onExistingAgentChange,
               onExistingOverridesChange: vi.fn(),

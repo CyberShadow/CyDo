@@ -1,5 +1,6 @@
-import { readFileSync, writeFileSync } from "fs";
+import { mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join } from "path";
+import type { AgentType } from "./agent";
 
 const testConfigBasePath = join(
   typeof __dirname === "string" ? __dirname : join(process.cwd(), "lib"),
@@ -21,4 +22,34 @@ export function withTestAgentEnvironment(config: string): string {
 
 export function writeTestConfig(path: string, config: string): void {
   writeFileSync(path, withTestAgentEnvironment(config));
+}
+
+export const entryAgentPolicyAlternate = "review-agent";
+
+export function entryAgentPolicyConfig(agentType: AgentType): string {
+  const workspace = "/tmp/cydo-test-workspace";
+  const projectConfig = join(workspace, ".cydo");
+  mkdirSync(projectConfig, { recursive: true });
+  writeFileSync(
+    join(projectConfig, "task-types.yaml"),
+    `task_types:
+  conversation:
+    agent: ${entryAgentPolicyAlternate}
+    allowed_agents: [${agentType}, ${entryAgentPolicyAlternate}]
+  blank:
+    allowed_agents: [${agentType}]
+`,
+  );
+
+  return `default_agent: ${agentType}
+log_level: trace
+agents:
+  ${agentType}:
+    driver: ${agentType}
+  ${entryAgentPolicyAlternate}:
+    driver: ${agentType}
+workspaces:
+  local:
+    root: ${workspace}
+`;
 }

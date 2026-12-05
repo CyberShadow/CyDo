@@ -1,6 +1,6 @@
 module cydo.cli.tasktype_context;
 
-import std.algorithm : filter, map;
+import std.algorithm : filter, find, map;
 import std.array : join;
 import std.conv : to;
 import std.exception : enforce;
@@ -8,7 +8,8 @@ import std.format : format;
 import std.stdio : stderr, write, writefln, writeln;
 import std.string : lineSplitter, strip;
 
-import cydo.agent.resolver : effectiveDefaultAgentName, isConfiguredAgentName, resolveConfiguredAgent;
+import cydo.agent.resolver : effectiveDefaultAgentName, isConfiguredAgentName, resolveConfiguredAgent,
+	resolveTaskAgentPolicy;
 import cydo.cli.open_matching : pathIsUnderRoot;
 import cydo.domain.task_types.definition : ContinuationDef, CreatableTaskDef, TaskTypeConfig, TaskTypeDef,
 	UserEntryPointDef, SingletonDef, WorktreeMode, byName, computeReachesWorktree,
@@ -51,9 +52,15 @@ private string renderDumpContextToolsSection(
 	enforce(workspaceOverride is null || workspaceName.length > 0,
 		"Unknown workspace: '" ~ workspaceOverride ~ "'");
 
-	auto agentName = agentOverride !is null
-		? agentOverride : effectiveDefaultAgentName(runtimeConfig, workspaceName);
+	auto entries = config.entryPoints.find!(entry => entry.resolvedType == typeName);
+	auto agentName = agentOverride;
+	if (agentName is null)
+		agentName = entries.length == 0
+			? effectiveDefaultAgentName(runtimeConfig, workspaceName)
+			: resolveTaskAgentPolicy(runtimeConfig, def, workspaceName).entryDefault(runtimeConfig, entries[0].name);
 	auto agent = resolveConfiguredAgent(runtimeConfig, agentName);
+	if (agentOverride !is null && entries.length > 0)
+		resolveTaskAgentPolicy(runtimeConfig, def, workspaceName).requireAllowed(agentName);
 	auto policy = resolveTaskSandboxPolicy(runtimeConfig, agentName, workspaceName, *def,
 		TaskOverrides.init, isInteractive(config.types, config.entryPoints, typeName));
 	ResolvedSandbox sandbox;
@@ -305,4 +312,18 @@ unittest
 	auto badAgent = collectException(
 		renderDumpContextToolsSection(config, "worker", runtimeConfig, project, "inner", "missing-agent"));
 	assert(badAgent && badAgent.msg.canFind("Unknown configured agent: missing-agent"));
+
+	config.entryPoints = [UserEntryPointDef("start-worker", "worker", "Start a worker.",
+		"", WorktreeMode.inherit)];
+	config.types[0].agent = "isolated";
+	assert(renderDumpContextToolsSection(config, "worker", runtimeConfig, project).canFind(heading));
+	config.types[0].allowed_agents = SetInfo!(string[])(["claude"], true);
+	auto disallowedDefault = collectException(
+		renderDumpContextToolsSection(config, "worker", runtimeConfig, project));
+	assert(disallowedDefault && disallowedDefault.msg.canFind(
+		"agent expression 'isolated' resolved to 'isolated'; allowed agents: [claude]"));
+	auto disallowedExplicit = collectException(
+		renderDumpContextToolsSection(config, "worker", runtimeConfig, project, null, "isolated"));
+	assert(disallowedExplicit && disallowedExplicit.msg.canFind(
+		"task type 'worker' cannot use agent 'isolated' in workspace 'outer'; allowed agents: [claude]"));
 }

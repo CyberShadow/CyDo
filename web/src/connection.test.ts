@@ -174,6 +174,50 @@ describe("Connection client behavior", () => {
     conn.disconnect();
   });
 
+  it("sends an agent name only for an explicit create choice", () => {
+    const conn = new Connection();
+    conn.connect();
+    const socket = completeHandshake(MockWebSocket.instances[0]!);
+
+    conn.createTask(
+      "workspace",
+      "/project",
+      "entry",
+      undefined,
+      undefined,
+      "default",
+    );
+    conn.createTask(
+      "workspace",
+      "/project",
+      "entry",
+      undefined,
+      "codex",
+      "explicit",
+    );
+
+    const request = {
+      type: "create_task",
+      workspace: "workspace",
+      project_path: "/project",
+      entry_point: "entry",
+      content: [],
+    };
+    expect(socket.send).toHaveBeenNthCalledWith(
+      1,
+      JSON.stringify({ ...request, correlation_id: "default" }),
+    );
+    expect(socket.send).toHaveBeenNthCalledWith(
+      2,
+      JSON.stringify({
+        ...request,
+        agent_name: "codex",
+        correlation_id: "explicit",
+      }),
+    );
+    conn.disconnect();
+  });
+
   it("sends a draft trigger alongside the recovery correlation ID", () => {
     const conn = new Connection();
     conn.connect();

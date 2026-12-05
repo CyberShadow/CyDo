@@ -123,7 +123,6 @@ import type {
   TaskOverrides,
   TaskPromptsMessage,
   TaskSettingsMessage,
-  TaskSettingsDefaults,
 } from "./generated/protocol";
 import type { TaskStatus } from "./types";
 
@@ -275,6 +274,7 @@ export interface TaskCreatedMessage {
   parent_tid?: number;
   relation_type?: string;
   correlation_id?: string;
+  agent_name?: string;
 }
 export interface TaskListEntry {
   tid: number;
@@ -341,16 +341,7 @@ export interface TaskHistoryEndMessage {
   type: "task_history_end";
   tid: number;
 }
-export interface EntryPointInfo {
-  name: string;
-  task_type: string;
-  description: string;
-  model_class: string;
-  model_classes?: Record<string, string>;
-  read_only: boolean;
-  icon?: string;
-  settings_defaults?: Record<string, TaskSettingsDefaults>;
-}
+export type EntryPointInfo = import("./generated/protocol").EntryPointEntry;
 
 export interface ModelChoice {
   name: string;
@@ -373,10 +364,7 @@ export interface TaskTypesListMessage {
   workspace: string;
   project_path: string;
   entry_points: EntryPointInfo[];
-  type_info: {
-    name: string;
-    icon?: string;
-  }[];
+  type_info: import("./generated/protocol").TypeInfoEntry[];
   default_task_type?: string;
 }
 export interface ProjectTaskTypesListMessage {
@@ -384,10 +372,7 @@ export interface ProjectTaskTypesListMessage {
   workspace: string;
   project_path: string;
   entry_points: EntryPointInfo[];
-  type_info: {
-    name: string;
-    icon?: string;
-  }[];
+  type_info: import("./generated/protocol").TypeInfoEntry[];
 }
 export interface AgentsListMessage {
   type: "agents_list";

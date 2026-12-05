@@ -215,6 +215,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         workspaces: state.workspaces,
         entryPoints: state.entryPoints,
         typeInfo: [],
+        taskAllowedAgents: () => undefined,
         agents: state.agents,
         defaultAgent: "",
         defaultTaskType: "",
@@ -998,6 +999,8 @@ describe("server command errors", () => {
       {
         name: "listed",
         task_type: "blank",
+        default_agent: "claude",
+        allowed_agents: ["claude", "codex"],
         description: "",
         model_class: "",
         read_only: false,
@@ -1421,6 +1424,8 @@ describe("server command errors", () => {
         {
           name: "entry",
           task_type: "entry",
+          default_agent: "claude",
+          allowed_agents: ["claude", "codex"],
           description: "Project entry",
           model_class: "general",
           read_only: false,
@@ -1607,6 +1612,8 @@ describe("server command errors", () => {
         {
           name: "entry A",
           task_type: "entry-a",
+          default_agent: "claude",
+          allowed_agents: ["claude", "codex"],
           description: "A entry point",
           model_class: "general",
           read_only: false,
@@ -1800,6 +1807,8 @@ describe("server command errors", () => {
         {
           name: "entry",
           task_type: "entry",
+          default_agent: "claude",
+          allowed_agents: ["claude", "codex"],
           description: "Project entry",
           model_class: "general",
           read_only: false,
@@ -2092,6 +2101,8 @@ describe("server command errors", () => {
         {
           name: "entry A",
           task_type: "entry-a",
+          default_agent: "claude",
+          allowed_agents: ["claude", "codex"],
           description: "A entry point",
           model_class: "general",
           read_only: false,
@@ -2099,6 +2110,8 @@ describe("server command errors", () => {
         {
           name: "entry B",
           task_type: "entry-b",
+          default_agent: "claude",
+          allowed_agents: ["claude", "codex"],
           description: "B entry point",
           model_class: "general",
           read_only: false,
@@ -2534,6 +2547,8 @@ describe("completion-aware task loading", () => {
         {
           name: "implement",
           task_type: "implement",
+          default_agent: "claude",
+          allowed_agents: ["claude", "codex"],
           description: "Implement a change",
           model_class: "general",
           read_only: false,

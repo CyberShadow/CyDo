@@ -9,6 +9,7 @@ interface Props {
   className?: string;
   describedBy?: string;
   showConfiguredName?: boolean;
+  unlistedSelection?: string;
 }
 
 export function AgentPicker({
@@ -20,8 +21,9 @@ export function AgentPicker({
   className = "agent-picker",
   describedBy,
   showConfiguredName = false,
+  unlistedSelection,
 }: Props) {
-  if (agents.length === 0) return null;
+  if (agents.length === 0 && unlistedSelection === undefined) return null;
   return (
     <select
       class={className}
@@ -34,6 +36,11 @@ export function AgentPicker({
         onChange((e.target as HTMLSelectElement).value);
       }}
     >
+      {unlistedSelection !== undefined && (
+        <option value={selected} disabled>
+          {unlistedSelection}
+        </option>
+      )}
       {agents.map((a) => (
         <option key={a.name} value={a.name} disabled={a.is_available === false}>
           {showConfiguredName && a.display_name && a.display_name !== a.name

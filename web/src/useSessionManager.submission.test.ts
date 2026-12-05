@@ -387,7 +387,6 @@ function ManagerProbe() {
       tasksLoading: !manager.tasksLoaded,
       entryPoints: manager.entryPoints,
       agents: manager.agents,
-      defaultAgent: manager.defaultAgent,
       theme: "dark",
       onToggleTheme: () => {},
       onToggleSidebar: () => {},
@@ -501,6 +500,8 @@ async function bootstrapProject(): Promise<void> {
         {
           name: "entry",
           task_type: "blank",
+          default_agent: "agent",
+          allowed_agents: ["agent", "alternate", "replacement-agent"],
           description: "",
           model_class: "",
           read_only: false,
@@ -517,6 +518,8 @@ async function bootstrapProject(): Promise<void> {
         {
           name: "entry",
           task_type: "blank",
+          default_agent: "agent",
+          allowed_agents: ["agent", "alternate", "replacement-agent"],
           description: "",
           model_class: "",
           read_only: false,
@@ -566,6 +569,8 @@ function globalTaskTypes(
       {
         name: `global-${entryPoint}`,
         task_type: taskType,
+        default_agent: "agent",
+        allowed_agents: ["agent", "alternate", "replacement-agent"],
         description: "",
         model_class: "",
         read_only: false,
@@ -579,6 +584,7 @@ function globalTaskTypes(
 function projectTaskTypes(
   entryPoint: string,
   taskType: string,
+  defaultAgent = "agent",
 ): ControlMessage {
   return {
     type: "project_task_types_list",
@@ -588,6 +594,9 @@ function projectTaskTypes(
       {
         name: entryPoint,
         task_type: taskType,
+        default_agent: defaultAgent,
+        allowed_agents: defaultAgent ? [defaultAgent] : [],
+        agent_error: defaultAgent ? undefined : "No allowed default agent",
         description: "",
         model_class: "",
         read_only: false,
@@ -613,7 +622,7 @@ function emitGlobalDefaultProjectBootstrap(
   const connection = testState.connection!;
   connection.onControlMessage?.(workspaceCatalog());
   connection.onControlMessage?.(globalTaskTypes(entryPoint, taskType));
-  connection.onControlMessage?.(projectTaskTypes(entryPoint, taskType));
+  connection.onControlMessage?.(projectTaskTypes(entryPoint, taskType, agent));
   connection.onControlMessage?.(agents(agent));
 }
 
@@ -645,7 +654,7 @@ async function prepareSubmittingDraft() {
     "/source-project",
     "entry",
     [{ type: "text", text: "submit before acknowledgement" }],
-    "agent",
+    undefined,
     "submission-uuid",
   );
 }
@@ -665,18 +674,23 @@ async function prepareEditableDraft(): Promise<DraftViewSnapshot> {
       "/source-project",
       "entry",
       undefined,
-      "agent",
+      undefined,
       "submission-uuid",
     );
   });
   await act(() => {
     testState.connection!.onControlMessage?.({
       type: "task_created",
+      agent_name: "agent",
       tid: 71,
       workspace: "source",
       project_path: "/source-project",
       correlation_id: "submission-uuid",
     } satisfies ControlMessage);
+    testState.connection!.onControlMessage?.({
+      type: "task_updated",
+      task: persistedSnapshot(71, ""),
+    });
   });
   const connection = testState.connection!;
   await act(() => {
@@ -710,7 +724,7 @@ async function prepareCreatingDraft(): Promise<string> {
       "/source-project",
       "entry",
       undefined,
-      "agent",
+      undefined,
       correlationId,
     );
   });
@@ -809,11 +823,16 @@ async function seedPreCatalogPersistedDraft(
 function acknowledgeSubmission(tid: number, correlationId = "submission-uuid") {
   testState.connection!.onControlMessage?.({
     type: "task_created",
+    agent_name: "agent",
     tid,
     workspace: "source",
     project_path: "/source-project",
     correlation_id: correlationId,
   } satisfies ControlMessage);
+  testState.connection!.onControlMessage?.({
+    type: "task_updated",
+    task: persistedSnapshot(tid, ""),
+  });
 }
 
 function acceptSubmission(tid: number, browserNonce: string, text: string) {
@@ -1083,6 +1102,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       testState.connection!.onControlMessage?.({
         type: "task_created",
+        agent_name: "agent",
         tid: 10000,
         workspace: "source",
         project_path: "/source-project",
@@ -1734,6 +1754,7 @@ describe("submission acknowledgement routing", () => {
       // attachment effect for the other project has had a chance to run.
       testState.connection!.onControlMessage?.({
         type: "task_created",
+        agent_name: "agent",
         tid: 64,
         workspace: "source",
         project_path: "/source-project",
@@ -1756,6 +1777,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       testState.connection!.onControlMessage?.({
         type: "task_created",
+        agent_name: "agent",
         tid: 65,
         workspace: "source",
         project_path: "/source-project",
@@ -2001,7 +2023,7 @@ describe("submission acknowledgement routing", () => {
       "/source-project",
       "entry",
       undefined,
-      "agent",
+      undefined,
       "submission-uuid",
     );
 
@@ -2033,6 +2055,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "task_created",
+        agent_name: "agent",
         tid: tidA,
         workspace: "source",
         project_path: "/source-project",
@@ -2634,6 +2657,7 @@ describe("submission acknowledgement routing", () => {
       const connection = testState.connection!;
       connection.onControlMessage?.({
         type: "task_created",
+        agent_name: "agent",
         tid: 95,
         workspace: "source",
         project_path: "/source-project",
@@ -3023,7 +3047,7 @@ describe("submission acknowledgement routing", () => {
       "/source-project",
       "project-entry",
       undefined,
-      "agent",
+      undefined,
       "submission-uuid",
     );
     expect((await renderManager()).draftView).toMatchObject({
@@ -3084,7 +3108,7 @@ describe("submission acknowledgement routing", () => {
       "/source-project",
       "project-entry",
       [{ type: "text", text }],
-      "agent",
+      undefined,
       "submission-uuid",
     );
   });
@@ -3149,6 +3173,8 @@ describe("submission acknowledgement routing", () => {
           {
             name: "catalog-entry",
             task_type: "catalog-type",
+            default_agent: "agent",
+            allowed_agents: ["agent", "alternate", "replacement-agent"],
             description: "",
             model_class: "",
             read_only: false,
@@ -3156,6 +3182,8 @@ describe("submission acknowledgement routing", () => {
           {
             name: "entry",
             task_type: "persisted-catalog-type",
+            default_agent: "agent",
+            allowed_agents: ["agent", "alternate", "replacement-agent"],
             description: "",
             model_class: "",
             read_only: false,
@@ -3163,6 +3191,8 @@ describe("submission acknowledgement routing", () => {
           {
             name: "entry-b",
             task_type: "type-b",
+            default_agent: "agent",
+            allowed_agents: ["agent", "alternate", "replacement-agent"],
             description: "",
             model_class: "",
             read_only: false,
@@ -3586,6 +3616,8 @@ describe("submission acknowledgement routing", () => {
           {
             name: "other-project-entry",
             task_type: "other-project-task",
+            default_agent: "agent",
+            allowed_agents: ["agent", "alternate", "replacement-agent"],
             description: "",
             model_class: "",
             read_only: false,
@@ -3593,6 +3625,8 @@ describe("submission acknowledgement routing", () => {
           {
             name: "project-entry",
             task_type: "project-task",
+            default_agent: "agent",
+            allowed_agents: ["agent", "alternate", "replacement-agent"],
             description: "",
             model_class: "",
             read_only: false,
@@ -3627,6 +3661,8 @@ describe("submission acknowledgement routing", () => {
           {
             name: "global-entry",
             task_type: "project-task",
+            default_agent: "agent",
+            allowed_agents: ["agent", "alternate", "replacement-agent"],
             description: "",
             model_class: "",
             read_only: false,
@@ -3651,7 +3687,7 @@ describe("submission acknowledgement routing", () => {
         "/source-project",
         "project-entry",
         undefined,
-        "agent",
+        undefined,
         "submission-uuid",
       );
     });
@@ -3720,6 +3756,8 @@ describe("submission acknowledgement routing", () => {
           {
             name: "entry",
             task_type: "blank",
+            default_agent: "agent",
+            allowed_agents: ["agent", "alternate", "replacement-agent"],
             description: "",
             model_class: "",
             read_only: false,
@@ -3763,6 +3801,8 @@ describe("submission acknowledgement routing", () => {
           {
             name: "entry",
             task_type: "blank",
+            default_agent: "agent",
+            allowed_agents: ["agent", "alternate", "replacement-agent"],
             description: "",
             model_class: "",
             read_only: false,
@@ -3824,7 +3864,9 @@ describe("submission acknowledgement routing", () => {
 
     await act(() => {
       connection.onControlMessage?.(globalTaskTypes("entry-b", "type-b"));
-      connection.onControlMessage?.(projectTaskTypes("entry-b", "type-b"));
+      connection.onControlMessage?.(
+        projectTaskTypes("entry-b", "type-b", "agent-b"),
+      );
       connection.onControlMessage?.(agents("agent-b"));
     });
 
@@ -3844,7 +3886,7 @@ describe("submission acknowledgement routing", () => {
       "/source-project",
       "entry-b",
       [{ type: "text", text: "create with fresh defaults" }],
-      "agent-b",
+      undefined,
       fresh.editorId.slice("composition:".length),
     );
   });
@@ -3887,7 +3929,9 @@ describe("submission acknowledgement routing", () => {
 
     await act(() => {
       connection.onControlMessage?.(globalTaskTypes("entry-b", "type-b"));
-      connection.onControlMessage?.(projectTaskTypes("entry-b", "type-b"));
+      connection.onControlMessage?.(
+        projectTaskTypes("entry-b", "type-b", "agent-b"),
+      );
       connection.onControlMessage?.(agents("agent-b"));
     });
 
@@ -3907,7 +3951,7 @@ describe("submission acknowledgement routing", () => {
       "/source-project",
       "entry-b",
       [{ type: "text", text: "create with closed-interval defaults" }],
-      "agent-b",
+      undefined,
       fresh.editorId.slice("composition:".length),
     );
   });
@@ -3936,7 +3980,9 @@ describe("submission acknowledgement routing", () => {
 
     await act(() => {
       connection.onControlMessage?.(globalTaskTypes("entry-b", "type-b"));
-      connection.onControlMessage?.(projectTaskTypes("entry-b", "type-b"));
+      connection.onControlMessage?.(
+        projectTaskTypes("entry-b", "type-b", "agent-b"),
+      );
       connection.onControlMessage?.(agents("agent-b"));
     });
 
@@ -3956,12 +4002,12 @@ describe("submission acknowledgement routing", () => {
       "/source-project",
       "entry-b",
       [{ type: "text", text: "create with fresh passive defaults" }],
-      "agent-b",
+      undefined,
       fresh.editorId.slice("composition:".length),
     );
   });
 
-  it("uses an explicit empty server default agent as the current default", async () => {
+  it("blocks submission when the entry point has no valid default agent", async () => {
     await renderManager();
     await act(() => {
       testState.connection!.onControlMessage?.(workspaceCatalog());
@@ -3969,12 +4015,12 @@ describe("submission acknowledgement routing", () => {
         globalTaskTypes("entry", "type"),
       );
       testState.connection!.onControlMessage?.(
-        projectTaskTypes("entry", "type"),
+        projectTaskTypes("entry", "type", ""),
       );
       testState.connection!.onControlMessage?.({
         type: "agents_list",
-        agents: [],
-        default_agent: "",
+        agents: [{ name: "agent", driver: "claude" }],
+        default_agent: "agent",
       } satisfies ControlMessage);
     });
 
@@ -3983,19 +4029,13 @@ describe("submission acknowledgement routing", () => {
       throw new Error("Empty server default did not resolve the route");
     }
     expect(draftView.agent).toBe("");
+    expect(draftView.submitReady).toBe(false);
 
     await act(() => {
       draftView.onTextChange("create without an agent default");
       draftView.onSubmit("create without an agent default", []);
     });
-    expect(testState.connection!.createTask).toHaveBeenCalledWith(
-      "source",
-      "/source-project",
-      "entry",
-      [{ type: "text", text: "create without an agent default" }],
-      "",
-      "submission-uuid",
-    );
+    expect(testState.connection!.createTask).not.toHaveBeenCalled();
   });
 
   it("keeps a present numeric draft submitting until its user event", async () => {
@@ -4199,7 +4239,7 @@ describe("submission acknowledgement routing", () => {
           "/source-project",
           "entry",
           undefined,
-          "agent",
+          undefined,
           "submission-uuid",
         );
       });
@@ -4365,7 +4405,7 @@ describe("submission acknowledgement routing", () => {
             "/source-project",
             "entry",
             undefined,
-            "agent",
+            undefined,
             "submission-uuid",
           );
           await act(() => {
@@ -5092,7 +5132,7 @@ describe("submission acknowledgement routing", () => {
         "/source-project",
         "entry",
         [{ type: "text", text: pending.text }],
-        "agent",
+        undefined,
         "submission-uuid",
       );
     },
@@ -5450,7 +5490,7 @@ describe("submission acknowledgement routing", () => {
         "/source-project",
         "entry",
         undefined,
-        "agent",
+        undefined,
         "submission-uuid",
       );
     });
@@ -8383,6 +8423,8 @@ describe("submission acknowledgement routing", () => {
           {
             name: "entry",
             task_type: "blank",
+            default_agent: "agent",
+            allowed_agents: ["agent", "alternate", "replacement-agent"],
             description: "",
             model_class: "",
             read_only: false,
@@ -8390,6 +8432,8 @@ describe("submission acknowledgement routing", () => {
           {
             name: "latest-entry",
             task_type: "latest-blank",
+            default_agent: "agent",
+            allowed_agents: ["agent", "alternate", "replacement-agent"],
             description: "",
             model_class: "",
             read_only: false,
@@ -8413,7 +8457,7 @@ describe("submission acknowledgement routing", () => {
       "/source-project",
       "entry",
       undefined,
-      "agent",
+      undefined,
       sourceDraft.editorId.slice("composition:".length),
     );
 
@@ -8437,6 +8481,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "task_created",
+        agent_name: "agent",
         tid,
         workspace: "source",
         project_path: "/source-project",
@@ -8468,8 +8513,8 @@ describe("submission acknowledgement routing", () => {
     expect(connection.saveDraft.mock.invocationCallOrder[0]).toBeLessThan(
       connection.setAgentName.mock.invocationCallOrder[0]!,
     );
-    expect(connection.setAgentName.mock.invocationCallOrder[0]).toBeLessThan(
-      connection.setEntryPoint.mock.invocationCallOrder[0]!,
+    expect(connection.setEntryPoint.mock.invocationCallOrder[0]).toBeLessThan(
+      connection.setAgentName.mock.invocationCallOrder[0]!,
     );
 
     const acknowledged = await renderManager();
@@ -8478,7 +8523,7 @@ describe("submission acknowledgement routing", () => {
       status: "pending",
       title: "latest detached text",
       entryPoint: "latest-entry",
-      agentName: "latest-agent",
+      agentName: "agent",
       taskType: "latest-blank",
     });
     expect(acknowledged.getByTid(tid)?.serverDraft).toBeUndefined();
@@ -8526,6 +8571,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "task_created",
+        agent_name: "agent",
         tid,
         workspace: "source",
         project_path: "/source-project",
@@ -8574,6 +8620,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "task_created",
+        agent_name: "agent",
         tid,
         workspace: "source",
         project_path: "/source-project",
@@ -8695,6 +8742,7 @@ describe("submission acknowledgement routing", () => {
       testState.uuid = "replacement-uuid";
       connection.onControlMessage?.({
         type: "task_created",
+        agent_name: "agent",
         tid: 42,
         workspace: "source",
         project_path: "/source-project",
@@ -8914,6 +8962,7 @@ describe("submission acknowledgement routing", () => {
     testState.hidden = false;
     connection.onControlMessage?.({
       type: "task_created",
+      agent_name: "agent",
       tid: 71,
       workspace: "source",
       project_path: "/source-project",
@@ -9698,6 +9747,7 @@ describe("submission acknowledgement routing", () => {
     testState.navigate.mockClear();
     const ack = {
       type: "task_created",
+      agent_name: "agent",
       tid: 71,
       workspace: "source",
       project_path: "/source-project",
@@ -9858,6 +9908,7 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "task_created",
+        agent_name: "agent",
         tid: 93,
         workspace: "source",
         project_path: "/source-project",

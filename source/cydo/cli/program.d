@@ -543,7 +543,7 @@ static:
 		Parameter!(string, "Task type name.") typeName,
 		Option!(string, "Project directory (defaults to the current Git checkout root).") project = null,
 		Option!(string, "Workspace name to preview.") workspace = null,
-		Option!(string, "Agent name to preview (defaults to the workspace or global default).") agent = null,
+		Option!(string, "Agent name to preview. Defaults to the entry task type's agent policy, or the workspace or global default for other task types.") agent = null,
 	)
 	{
 		import cydo.cli.tasktype_context : runDumpContext;

@@ -16,6 +16,9 @@ version (unittest)
 import configy.attributes : SetInfo;
 
 import std.conv : to;
+import std.algorithm : canFind;
+import std.array : join;
+import std.format : format;
 
 import cydo.agent.resolver : effectiveDefaultAgentName, isConfiguredAgentName;
 import cydo.agent.drivers.registry : agentRegistry;
@@ -65,9 +68,22 @@ void resolveConfig(ref CydoConfig config)
 		config.default_agent = effectiveDefaultAgentName(config);
 
 	foreach (ref ws; config.workspaces)
-		if (ws.default_agent.length > 0 && !isConfiguredAgentName(config, ws.default_agent))
+	{
+		if (ws.default_agent.length && !isConfiguredAgentName(config, ws.default_agent))
 			throw new Exception("Workspace '" ~ ws.name
 				~ "' default_agent references unknown configured agent: " ~ ws.default_agent);
+		if (!ws.allowed_agents.set)
+			continue;
+		foreach (name; ws.allowed_agents.value)
+			if (!isConfiguredAgentName(config, name))
+				throw new Exception(format("workspaces['%s'].allowed_agents: '%s' is not a configured agent",
+					ws.name, name));
+		auto defaultAgent = ws.default_agent.length ? ws.default_agent : config.default_agent;
+		if (!ws.allowed_agents.value.canFind(defaultAgent))
+			throw new Exception(format(
+				"workspace '%s' allows [%s] but its default agent is '%s'; set workspaces['%s'].default_agent",
+				ws.name, ws.allowed_agents.value.join(", "), defaultAgent, ws.name));
+	}
 }
 
 CydoConfig loadRuntimeConfig(string configDir, scope void delegate(string) onCustomCssPath = null)
@@ -544,4 +560,32 @@ unittest // Config reloads observe completed saves and settled removals.
 	stopGuard.assertNotFired();
 	assert(watcher.batchObserver_ is null);
 	assert(watcher.flush_ is null);
+}
+
+unittest // Workspace agent restrictions are checked against the resolved configuration.
+{
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+	import cydo.runtime.config.yaml : loadConfigYaml, parseConfigNode;
+
+	enum root = "workspaces: {client: {root: /tmp, ";
+	foreach (pair; [
+		["allowed_agents: []}}\n", "must list at least one agent; omit it to allow all"],
+		["allowed_agents: [codx]}}\n", "workspaces['client'].allowed_agents: 'codx' is not a configured agent"],
+		["allowed_agents: [codex]}}\n", "workspace 'client' allows [codex] but its default agent is 'claude'"],
+		["allowed_agents: [claude], default_agent: codex}}\n",
+			"workspace 'client' allows [claude] but its default agent is 'codex'"],
+	])
+	{
+		auto error = collectException({
+			auto config = parseConfigNode!CydoConfig(loadConfigYaml(root ~ pair[0], "agents.yaml"), "agents.yaml");
+			resolveConfig(config);
+		}());
+		assert(error !is null && error.msg.canFind(pair[1]), error is null ? pair[1] : error.msg);
+	}
+
+	auto config = parseConfigNode!CydoConfig(loadConfigYaml(
+		root ~ "allowed_agents: [codex], default_agent: codex}}\n", "agents.yaml"), "agents.yaml");
+	resolveConfig(config);
+	assert(config.workspaces[0].allowed_agents.value == ["codex"]);
 }

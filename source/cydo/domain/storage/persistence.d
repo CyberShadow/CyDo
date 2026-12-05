@@ -474,6 +474,13 @@ struct Persistence
 		db.stmt!"UPDATE tasks SET entry_point = COALESCE(?, '') WHERE tid = ?".exec(entryPoint, tid);
 	}
 
+	void setTaskSelection(int tid, string taskType, string entryPoint, string agentName, string overrides)
+	{
+		db.stmt!("UPDATE tasks SET task_type = ?, entry_point = COALESCE(?, ''), " ~
+			"agent_type = ?, overrides = ? WHERE tid = ?")
+			.exec(taskType, entryPoint, agentName, overrides, tid);
+	}
+
 	void setAgentName(int tid, string agentName)
 	{
 		db.stmt!"UPDATE tasks SET agent_type = ? WHERE tid = ?".exec(agentName, tid);

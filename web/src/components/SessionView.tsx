@@ -1,4 +1,5 @@
 import type { DraftImageUploads } from "../draftImageUploads";
+import { agentPickerReady } from "../draftReconciler";
 import { useOverlayOpen } from "../overlay";
 import type { GlobalAttention } from "./Sidebar";
 import { hasDraftTitle } from "../draftReconciler";
@@ -134,6 +135,7 @@ interface SessionViewProps {
   settingsAgent?: AgentInfo;
   settingsAgents?: readonly AgentInfo[];
   onExistingTaskTypeChange?: (tid: number, taskType: string) => void;
+  settingsAllowedAgents?: readonly string[];
   onExistingAgentChange?: (tid: number, agentName: string) => void;
   settings?: TaskPanelSettings;
   settingsPrompts?: TaskPromptsMessage;
@@ -231,6 +233,7 @@ function SessionViewInner({
   titleSavePending,
   settingsAgent,
   settingsAgents,
+  settingsAllowedAgents,
   onExistingAgentChange,
   onExistingTaskTypeChange,
   settings,
@@ -589,15 +592,41 @@ function SessionViewInner({
     [tid, baseDir, openLinkedFile],
   );
 
-  const sameDriverAgents = settingsAgents?.filter(
-    (agent) => agent.driver === task.driver,
+  const agentPolicyReady = agentPickerReady(
+    settingsAllowedAgents !== undefined,
+    settingsAgents ?? null,
   );
-  const showAgentPicker =
-    sameDriverAgents !== undefined &&
-    sameDriverAgents.length > 1 &&
-    onExistingAgentChange !== undefined;
+  const sameDriverAgents =
+    settingsAgents?.filter(
+      (agent) =>
+        agent.driver === task.driver &&
+        settingsAllowedAgents?.includes(agent.name),
+    ) ?? [];
+  const showAgentPicker = onExistingAgentChange !== undefined;
   const showSettings =
     canMutateHistory && settingsAgent && settings && onExistingOverridesChange;
+
+  const savedAgent = task.agentName ?? task.sessionInfo?.agent_name;
+  const loadingAgentPicker =
+    canMutateHistory && showAgentPicker && !agentPolicyReady && savedAgent ? (
+      <section
+        class="task-settings-form"
+        role="group"
+        aria-label="Task settings"
+      >
+        <label class="task-panel-row task-settings-field">
+          <span class="task-settings-label">Agent</span>
+          <AgentPicker
+            agents={[]}
+            selected={savedAgent}
+            unlistedSelection={savedAgent}
+            disabled
+            className="text-input"
+            onChange={() => {}}
+          />
+        </label>
+      </section>
+    ) : undefined;
 
   const agentWritePending = (settings?.edit.agent.pending.length ?? 0) > 0;
   const typeWritePending = (settings?.edit.taskType.pending.length ?? 0) > 0;
@@ -659,12 +688,15 @@ function SessionViewInner({
             : {
                 open: settingsOpen,
                 onOpenChange: setSettingsOpen,
-                settingsUnavailable: orphan
-                  ? "Task settings are unavailable because this agent is no longer configured."
-                  : undefined,
-                showAgentPicker: Boolean(showSettings && showAgentPicker),
+                settingsUnavailable:
+                  orphan && !loadingAgentPicker
+                    ? "Task settings are unavailable because this agent is no longer configured."
+                    : undefined,
+                showAgentPicker: Boolean(
+                  (showSettings && showAgentPicker) || loadingAgentPicker,
+                ),
                 showTypePicker: Boolean(showSettings && typePicker),
-                settings: showSettings && (
+                settings: showSettings ? (
                   <TaskSettingsForm
                     mode="existing"
                     alive={task.alive}
@@ -690,6 +722,19 @@ function SessionViewInner({
                         ? {
                             agents: sameDriverAgents,
                             selected: settings.edit.desiredAgent,
+                            disabled:
+                              !agentPolicyReady ||
+                              sameDriverAgents.length === 0 ||
+                              (sameDriverAgents.length === 1 &&
+                                sameDriverAgents[0]?.name ===
+                                  settings.edit.desiredAgent),
+                            unlistedSelection: !agentPolicyReady
+                              ? settings.edit.desiredAgent
+                              : settingsAllowedAgents?.includes(
+                                    settings.edit.desiredAgent,
+                                  )
+                                ? undefined
+                                : `${settings.edit.desiredAgent} (not allowed)`,
                             onChange: (agentName) => {
                               onExistingAgentChange(tid, agentName);
                             },
@@ -709,6 +754,8 @@ function SessionViewInner({
                       onExistingOverridesChange(tid, overrides);
                     }}
                   />
+                ) : (
+                  loadingAgentPicker
                 ),
               }
         }
@@ -1011,7 +1058,6 @@ interface DraftSessionViewProps {
   tasksLoading: boolean;
   entryPoints: EntryPointInfo[];
   agents: readonly AgentInfo[];
-  defaultAgent: string;
   notices?: Record<string, Notice>;
   theme: Theme;
   onToggleTheme: () => void;
@@ -1035,7 +1081,6 @@ export function DraftSessionView({
   tasksLoading,
   entryPoints,
   agents,
-  defaultAgent,
   notices,
   theme,
   onToggleTheme,
@@ -1127,11 +1172,29 @@ export function DraftSessionView({
     };
   }, [disabled, isOverlayOpen]);
 
-  const agentName = draftView.agent || defaultAgent;
+  const agentName = draftView.agent;
   const agent = agents.find((entry) => entry.name === agentName);
-  const settingsDefaults = entryPoints.find(
+  const entryPoint = entryPoints.find(
     ({ name }) => name === draftView.entryPoint,
-  )?.settings_defaults?.[agentName];
+  );
+  const availableAgents = draftView.metadataReady
+    ? agents.filter(({ name }) => entryPoint?.allowed_agents.includes(name))
+    : [];
+  const agentPickerLabel = !draftView.metadataReady
+    ? agent?.display_name || agentName || "Loading agents…"
+    : agentName && !availableAgents.some(({ name }) => name === agentName)
+      ? `${agentName} (not allowed)`
+      : !agentName && entryPoint?.agent_error
+        ? "No default agent"
+        : undefined;
+  const agentError = draftView.metadataReady
+    ? agentName
+      ? entryPoint && !entryPoint.allowed_agents.includes(agentName)
+        ? `Agent '${agentName}' is not allowed for ${entryPoint.name}.`
+        : undefined
+      : entryPoint?.agent_error
+    : undefined;
+  const settingsDefaults = entryPoint?.settings_defaults?.[agentName];
   const settings = draftView.kind === "resolved" ? draftView : undefined;
   const firstError = settings?.errors[0]?.message ?? settingsDefaults?.error;
   const hasSettingsError = firstError !== undefined;
@@ -1248,7 +1311,7 @@ export function DraftSessionView({
           <SessionConfig
             entryPoints={entryPoints}
             selected={draftView.entryPoint}
-            selectedAgent={draftView.agent || defaultAgent}
+            selectedAgent={agentName}
             onEntryPointChange={changeEntryPoint}
             disabled={configurationDisabled}
             pickerRef={entryPointPickerRef}
@@ -1256,11 +1319,26 @@ export function DraftSessionView({
             onType={focusInput}
           />
           <AgentPicker
-            agents={agents}
-            selected={draftView.agent || defaultAgent}
+            agents={availableAgents}
+            selected={agentName}
             onChange={changeAgent}
-            disabled={configurationDisabled}
+            disabled={
+              configurationDisabled ||
+              (availableAgents.length === 1 &&
+                availableAgents[0]?.name === agentName)
+            }
+            unlistedSelection={agentPickerLabel}
           />
+          {agentError && (
+            <p class="task-settings-note" role="alert">
+              {agentError}
+            </p>
+          )}
+          {settings?.notice && (
+            <p class="task-settings-note" role="status">
+              {settings.notice}
+            </p>
+          )}
           <InputBox
             heicConversion={heicConversion}
             getHeicConversion={getHeicConversion}

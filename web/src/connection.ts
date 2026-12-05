@@ -392,7 +392,7 @@ export class Connection {
         project_path: projectPath ?? "",
         entry_point: entryPoint ?? "",
         content: content ?? [],
-        agent_name: agentName ?? "",
+        agent_name: agentName,
         correlation_id: correlationId ?? "",
       }),
     );

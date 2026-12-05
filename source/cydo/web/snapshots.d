@@ -10,14 +10,15 @@ import ae.utils.json : toJson;
 import ae.utils.serialization.json : JsonOptions, encodeJson = toJson;
 import ae.utils.serialization.serialization : SerializerOptions;
 
-import cydo.domain.tasks.model : AgentInfoEntry, AgentsListMessage, EntryPointEntry,
+import cydo.domain.tasks.model : AgentInfoEntry, AgentsListMessage,
 	NoticesListMessage, Notice, ProjectTaskTypesListMessage,
-	TaskListEntry, TaskTypesListMessage, TasksListMessage, TaskData, TypeInfoEntry, stdTimeToUnixMillis;
+	TaskListEntry, TaskTypesListMessage, TasksListMessage, TaskData, stdTimeToUnixMillis;
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byName,
 	resolveModelClass, isInteractive;
 
-import cydo.protocol : DraftImageList, TaskSettingsDefaults, WorkspaceInfo, WorkspacesListMessage;
-import cydo.runtime.config : UiConfig;
+import cydo.protocol : DraftImageList, EntryPointEntry, TaskSettingsDefaults, TypeInfoEntry, WorkspaceInfo, WorkspacesListMessage;
+import cydo.runtime.config : CydoConfig, UiConfig;
+import cydo.agent.resolver : TaskAgentPolicy, resolveTaskAgentPolicy;
 import cydo.protocol.typescript : protocolFingerprint;
 import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, ServerStatusMessage, ServerUi, ServerUsageUi;
 
@@ -175,9 +176,9 @@ string buildTaskTypesList(
 	TaskTypeDef[] types,
 	UserEntryPointDef[] entryPoints,
 	string defaultTaskType,
-	string workspace = "",
-	string defaultAgent = "",
-	string[] agents = null,
+	string workspace,
+	ref CydoConfig config,
+	out string[] agentErrors,
 	TaskSettingsDefaultsScope settingsDefaults = null,
 )
 {
@@ -186,7 +187,7 @@ string buildTaskTypesList(
 		"task_types_list",
 		workspace,
 		"",
-		buildEntryPointEntries(types, entryPoints, workspace, defaultAgent, agents, settingsDefaults, typeInfo),
+		buildEntryPointEntries(types, entryPoints, workspace, config, settingsDefaults, typeInfo, agentErrors),
 		typeInfo,
 		defaultTaskType,
 	));
@@ -196,9 +197,9 @@ string buildTaskTypesListForProject(
 	string projectPath,
 	TaskTypeDef[] types,
 	UserEntryPointDef[] entryPoints,
-	string workspace = "",
-	string defaultAgent = "",
-	string[] agents = null,
+	string workspace,
+	ref CydoConfig config,
+	out string[] agentErrors,
 	TaskSettingsDefaultsScope settingsDefaults = null,
 )
 {
@@ -207,7 +208,7 @@ string buildTaskTypesListForProject(
 		"project_task_types_list",
 		workspace,
 		projectPath,
-		buildEntryPointEntries(types, entryPoints, workspace, defaultAgent, agents, settingsDefaults, typeInfo),
+		buildEntryPointEntries(types, entryPoints, workspace, config, settingsDefaults, typeInfo, agentErrors),
 		typeInfo,
 	));
 }
@@ -314,12 +315,19 @@ private EntryPointEntry[] buildEntryPointEntries(
 	TaskTypeDef[] types,
 	UserEntryPointDef[] entryPoints,
 	string workspace,
-	string defaultAgent,
-	string[] agents,
+	ref CydoConfig config,
 	TaskSettingsDefaultsScope settingsDefaults,
 	out TypeInfoEntry[] typeInfo,
+	out string[] agentErrors,
 )
 {
+	TaskAgentPolicy[string] policies;
+	foreach (ref def; types)
+	{
+		auto policy = resolveTaskAgentPolicy(config, &def, workspace);
+		policies[def.name] = policy;
+		typeInfo ~= TypeInfoEntry(def.name, def.icon, policy.allowed);
+	}
 	EntryPointEntry[] entries;
 	foreach (ref ep; entryPoints)
 	{
@@ -333,7 +341,16 @@ private EntryPointEntry[] buildEntryPointEntries(
 		if (typeDef !is null)
 		{
 			auto interactive = types.isInteractive(entryPoints, typeDef.name);
-			foreach (agent; agents)
+			auto policy = policies[typeDef.name];
+			entry.allowed_agents = policy.allowed;
+			try
+				entry.default_agent = policy.entryDefault(config, ep.name);
+			catch (Exception e)
+			{
+				entry.agent_error = e.msg;
+				agentErrors ~= e.msg;
+			}
+			foreach (agent; config.agents.byKey)
 			{
 				try
 				{
@@ -350,16 +367,12 @@ private EntryPointEntry[] buildEntryPointEntries(
 					entry.settings_defaults[agent] = TaskSettingsDefaults(error: e.msg);
 				}
 			}
-			entry.model_class = settingsDefaults is null
-				? resolveModelClass(typeDef.model_class, workspace, defaultAgent)
-				: entry.model_classes.get(defaultAgent, "");
+			entry.model_class = entry.model_classes.get(entry.default_agent, "");
 			entry.read_only = typeDef.read_only;
 			entry.icon = typeDef.icon;
 		}
 		entries ~= entry;
 	}
-	foreach (ref def; types)
-		typeInfo ~= TypeInfoEntry(def.name, def.icon);
 	return entries;
 }
 
@@ -375,13 +388,19 @@ unittest
 	entryPoint.task_type = type.name;
 	entryPoint.description = "Agentic";
 
-	auto personal = buildTaskTypesList([type], [entryPoint], "agentic", "home",
-		"claude-personal", ["claude-personal", "codex"]);
+	import cydo.runtime.config : AgentConfig;
+	CydoConfig config;
+	config.agents = ["claude-personal": AgentConfig.init, "codex": AgentConfig.init];
+	config.default_agent = "claude-personal";
+	string[] errors;
+	auto personal = buildTaskTypesList([type], [entryPoint], "agentic", "home", config, errors);
+	assert(errors.length == 0);
 	assert(personal.canFind(`"model_class":"best"`), personal);
 	assert(personal.canFind(`"model_classes":{"claude-personal":"best","codex":"large"}`)
 		|| personal.canFind(`"model_classes":{"codex":"large","claude-personal":"best"}`),
 		personal);
-	auto codex = buildTaskTypesList([type], [entryPoint], "agentic", "work", "codex");
+	config.default_agent = "codex";
+	auto codex = buildTaskTypesList([type], [entryPoint], "agentic", "work", config, errors);
 	assert(codex.canFind(`"model_class":"large"`), codex);
 }
 

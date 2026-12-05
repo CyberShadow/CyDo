@@ -171,6 +171,7 @@ struct WorkspaceConfig
 	@Optional string[] exclude;
 	@Optional SandboxConfig sandbox;
 	@Optional string default_agent;
+	@Optional SetInfo!(string[]) allowed_agents;
 	@Optional string default_task_type;
 	@Optional PermissionsConfig permissions;
 	@Optional ProjectDiscoveryConfig project_discovery;
@@ -288,7 +289,11 @@ struct CydoConfig
 			throw new Exception("ui.history.initial_events must be positive");
 		validateSandbox(sandbox, "sandbox");
 		foreach (ref ws; workspaces)
+		{
 			validateSandbox(ws.sandbox, format("workspaces['%s'].sandbox", ws.name));
+			if (ws.allowed_agents.set && ws.allowed_agents.value.length == 0)
+				throw new Exception(format("workspaces['%s'].allowed_agents must list at least one agent; omit it to allow all", ws.name));
+		}
 		foreach (name, ref ac; agents)
 		{
 			validateSandbox(ac.sandbox, format("agents['%s'].sandbox", name));
