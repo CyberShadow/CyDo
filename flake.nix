@@ -21,6 +21,10 @@
         inherit pkgs version dubBuildType;
       };
 
+      lineTablesPostPatch = ''
+        printf '\ndflags "-gline-tables-only" platform="ldc"\n' >> dub.sdl
+      '';
+
       forAllSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ];
       pkgsFor = system: import nixpkgs {
         inherit system;
@@ -434,6 +438,7 @@ EOF
 
           backendDebug = pkgs.buildDubPackage (backendCommon // nativeDubCache pkgs "debug" // {
             dubBuildType = "debug";
+            postPatch = lineTablesPostPatch;
           });
 
           mkCydo = backendPkg: { releaseVersion ? null, defs ? ./defs, extraWrapperArgs ? [] }: pkgs.stdenv.mkDerivation {
@@ -1639,6 +1644,7 @@ EOF
           in pkgs.buildDubPackage (nativeDubCache pkgs "unittest" // {
             pname = "cydo-unittests";
             inherit version;
+            postPatch = lineTablesPostPatch;
             src = lib.fileset.toSource {
               root = ./.;
               fileset = lib.fileset.unions [
