@@ -1,0 +1,47 @@
+# Pi 1.8.0 captures
+
+The image and queue captures contain unmodified lines from both directions
+of Pi 1.8.0 RPC sessions recorded against a gated loopback HTTPS provider.
+The startup capture contains stdout replies from an empty profile.
+For the 62465 runs, the recorder command was
+`node record-pi-captures.mjs <pinned-pi> <output>`. The Pi command in
+each `invocation.json` used `--mode rpc --agent-dir <profile>
+--session-dir <sessions> --no-approve --no-extensions --no-mcp
+--no-skills --no-prompt-templates --tools read,bash`. Each scenario
+directory contains that invocation and the disposable Anthropic fixture
+profile in `settings.json`, `auth.json`, and `models.json`.
+
+| Fixture | Recorder and scenario profile |
+| --- | --- |
+| `rpc-image-converted.ndjson` | 62465 `provenance/rpc-image-converted/`, idle BMP conversion |
+| `rpc-image-converted-queued.ndjson` | 62465 `provenance/rpc-image-converted-queued/`, BMP steer conversion |
+| `rpc-image-omitted.ndjson` | 62465 `provenance/rpc-image-omitted/`, idle 4001×1 PNG |
+| `rpc-image-omitted-queued.ndjson` | 62465 `provenance/rpc-image-omitted-queued/`, 4001×1 PNG steer |
+| `rpc-image-mixed.ndjson` | 62465 `provenance/rpc-image-mixed/`, six mixed outcomes |
+| `rpc-image-jpg-alias.ndjson` | 62465 `provenance/rpc-image-jpg-alias/`, JPEG alias normalization |
+| `rpc-image-autoresize-off.ndjson` | 62465 `provenance/rpc-image-autoresize-off/`, `images.autoResize: false` |
+| `rpc-image-unpadded.ndjson` | 62225 `pi-round6/unpadded/provenance/rpc-image-unpadded/`, recorded with `node record-unpadded.mjs <pinned-pi> <output>`; idle prompt and queued steer use the same unpadded 2×2 PNG, and Pi restores its padding in both echoes |
+| `rpc-image-only.ndjson` | 62225 `pi-round7/recorded/provenance/rpc-image-only/`, uncaptioned small PNG prompt and large PNG steer |
+| `rpc-tool-late-identity.ndjson` | 62225 `pi-round7/recorded/provenance/rpc-tool-late-identity/`, OpenAI-compatible SSE interleaves a late `read` name and a late `bash` ID |
+| `rpc-auto-compaction.ndjson` | 62225 `pi-round10/recorded/provenance/rpc-auto-compaction/`, recorded with `node record-compaction.mjs <pinned-pi> <output>`; fake provider token pressure triggers one automatic compaction followed by a native entries query |
+| `rpc-text-passthrough.ndjson` | 62465 `provenance/rpc-text-passthrough/`, unknown skill and template text |
+| `rpc-queue-duplicate.ndjson` | 62465 `provenance/rpc-queue-duplicate/`, fresh and retained identical text |
+| `rpc-queue-duplicate-hinted.ndjson` | 62465 `provenance/rpc-queue-duplicate-hinted/`, fresh prompt gains a resize hint |
+| `rpc-queue-image-interleaving.ndjson` | 62465 `provenance/rpc-queue-image-interleaving-1/`, push during image normalization |
+| `rpc-image-ambiguous.ndjson` | 62225 `pi-round4/ambiguous/provenance/rpc-image-ambiguous/`, recorded with `node record-ambiguous.mjs <pinned-pi> <output>` using the 62465 recorder and default resize profile |
+| `rpc-queue-duplicate-race.ndjson` | 62225 `pi-round5/duplicate-rpc/provenance/rpc-queue-duplicate-race/`, task 62497 sequence recorded with `node record-duplicate-race.mjs <pinned-pi> <output>`; the new duplicate push arrives while Pi normalizes the retained 6200×6200 PNG |
+| `rpc-startup-placeholder.ndjson` | 62225 `pi-round5/placeholder/invocation.json`, three unmodified stdout replies recorded with `node record-placeholder.mjs <pinned-pi> <output>` and an empty disposable Pi profile |
+
+Both round-seven captures used `node record-round7.mjs <pinned-pi> <output>`.
+
+The following earlier fixtures are byte-for-byte copies of real Pi output from the packaging
+and RPC feasibility spike (CyDo task 62059) and the behavior recheck (CyDo
+task 62064). Both used the pinned Pi 1.8.0 CLI against a local provider fixture.
+
+| Fixture | Capture |
+| --- | --- |
+| `branched.jsonl` | 62059 `pi-verified/history-copy.jsonl` |
+| `retries.jsonl` | 62059 `pi-verified/native/2026-12-05T02-02-20-128Z_01a243f0-2060-75c1-afcd-0be6c4521039.jsonl` |
+| `aborted-tool.jsonl` | 62064 `recheck/abort.exited.jsonl` |
+| `rpc-main.ndjson` | 62059 `pi-verified/main.stdout.ndjson` |
+| `rpc-steering.ndjson` | 62064 `recheck/steering.stdout.ndjson` |

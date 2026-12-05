@@ -175,6 +175,8 @@
       backendFiles = lib.fileset.unions [
         ./source
         ./tests/data/colors.heic
+        ./tests/data/pi
+        ./nix/pi/package.json
         ./dub.sdl
         ./scripts/generate-version.sh
         ./dub.selections.json

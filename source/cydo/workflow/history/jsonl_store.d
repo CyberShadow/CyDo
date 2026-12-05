@@ -178,6 +178,45 @@ unittest
 	}
 }
 
+@("Stored Pi history initializes the session before metadata, the prompt and the interrupted turn")
+unittest
+{
+	import cydo.agent.drivers.pi.translate : createHistoryReplay;
+	import cydo.agent.drivers.pi.tree : inactiveLines;
+	import cydo.protocol : translatedEventHead;
+	import std.algorithm.searching : canFind;
+
+	enum capture = import("pi/aborted-tool.jsonl");
+	auto inactive = inactiveLines(capture);
+	auto replay = createHistoryReplay();
+	auto loaded = loadTaskHistoryContent(1, capture,
+		(string row, int line) => inactive.canFind(line) ? null : replay.translateHistoryLine(row, line),
+		replay.finishHistoryReplay);
+
+	assert(loaded.history.length > 0);
+	string[] lifecycle;
+	foreach (index, ref frame; loaded.history)
+	{
+		auto envelope = jsonParse!TaskEventEnvelope(cast(string) frame.toGC());
+		auto head = translatedEventHead(envelope.event.json);
+		if (index == 0)
+			assert(head.type == "session/init", head.type);
+		switch (head.type)
+		{
+		case "session/init", "session/metadata", "turn/stop", "turn/result":
+			lifecycle ~= head.type;
+			break;
+		case "item/started":
+			if (head.item_type == "user_message")
+				lifecycle ~= head.item_type;
+			break;
+		default:
+			break;
+		}
+	}
+	assert(lifecycle == ["session/init", "session/metadata", "user_message", "turn/stop", "turn/result"]);
+}
+
 version (unittest) package(cydo) enum translateTestHistoryRow = delegate TranslatedEvent[](string line, int)
 {
 	import cydo.protocol : ProcessStderrEvent;
