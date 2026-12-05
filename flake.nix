@@ -333,8 +333,8 @@ EOF
 
             buildPhase = ''
               runHook preBuild
-              npm run build
-              npm run build:export
+              npm run build --ignore-scripts
+              npm run build:export --ignore-scripts
               runHook postBuild
             '';
 

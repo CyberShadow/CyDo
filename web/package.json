@@ -3,12 +3,17 @@
   "private": true,
   "scripts": {
     "generate": "cd .. && dub run cydo:protocol-codegen -- web/src/generated/protocol.ts",
+    "prebuild": "npm run generate",
     "build": "vite build",
+    "prebuild:export": "npm run generate",
     "build:export": "vite build --config vite.export.config.ts",
+    "predev": "npm run generate",
     "dev": "vite",
     "fmt": "prettier --write src/",
     "fmt:check": "prettier --check src/",
+    "pretest": "npm run generate",
     "test": "vitest run",
+    "pretest:watch": "npm run generate",
     "test:watch": "vitest",
     "lint:css": "stylelint 'src/**/*.css'"
   },
