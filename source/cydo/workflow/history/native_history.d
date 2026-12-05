@@ -230,7 +230,7 @@ struct LiveHistoryWatchTarget
 		scope const LiveHistoryWatchTarget other) const
 	{
 		return context.agent is other.context.agent
-			&& context.profile == other.context.profile
+			&& context.profile.sameHistory(other.context.profile)
 			&& context.sessionId == other.context.sessionId
 			&& path == other.path;
 	}
@@ -434,6 +434,7 @@ unittest
 	import cydo.agent.drivers.copilot : CopilotAgent;
 	import cydo.runtime.config : AgentDriver;
 	import cydo.runtime.launch.sandbox_paths : PathAccess;
+	import cydo.runtime.launch.types : NativeProfileSupportScope;
 
 	auto claudeRule = (new ClaudeCodeAgent()).nativeHistoryRule;
 	assert(claudeRule.driver == AgentDriver.claude);
@@ -442,9 +443,13 @@ unittest
 	assert(claudeRule.homeSupportRequirements.length == 2);
 	assert(claudeRule.homeSupportRequirements[0].homeRelativePath == ".claude.json");
 	assert(claudeRule.homeSupportRequirements[0].access == PathAccess.rw);
+	assert(claudeRule.homeSupportRequirements[0].scope_
+		== NativeProfileSupportScope.defaultProfileOnly);
 	assert(claudeRule.homeSupportRequirements[1].homeRelativePath
 		== ".local/share/claude");
 	assert(claudeRule.homeSupportRequirements[1].access == PathAccess.ro);
+	assert(claudeRule.homeSupportRequirements[1].scope_
+		== NativeProfileSupportScope.always);
 
 	auto codexRule = (new CodexAgent()).nativeHistoryRule;
 	assert(codexRule.driver == AgentDriver.codex);

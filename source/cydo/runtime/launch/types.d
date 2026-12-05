@@ -75,11 +75,19 @@ struct ResolvedSandbox
 	@property bool useBwrap() const { return isolate_filesystem || isolate_processes; }
 }
 
+enum NativeProfileSupportScope
+{
+	always,
+	/// Applies only when the rule's profile environment variable is unset in the child's effective environment.
+	defaultProfileOnly,
+}
+
 struct NativeProfileSupportRequirement
 {
 	string homeRelativePath;
 	PathAccess access;
 	string purpose;
+	NativeProfileSupportScope scope_;
 }
 
 struct NativeHistoryRule
@@ -94,6 +102,12 @@ struct NativeHistoryProfile
 {
 	AgentDriver driver;
 	string root;
+	bool rootFromEnv;
+
+	bool sameHistory(const ref NativeHistoryProfile other) const
+	{
+		return driver == other.driver && root == other.root;
+	}
 }
 
 struct ProcessLaunch

@@ -34,7 +34,7 @@ import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
-	NativeProfileSupportRequirement, ProcessLaunch, ResolvedSandbox;
+	NativeProfileSupportRequirement, NativeProfileSupportScope, ProcessLaunch, ResolvedSandbox;
 import cydo.runtime.launch.sandbox : buildCommandPrefix, cleanup, cydoBinaryDir, cydoBinaryPath,
 	effectiveEnvValue, executableMountPaths, resolveExecutablePath;
 import cydo.foundation.text.ecmascript : trimEcmaScript;
@@ -89,7 +89,7 @@ class ClaudeCodeAgent : Agent
 			".claude",
 			[
 				NativeProfileSupportRequirement(".claude.json", PathAccess.rw,
-					"Claude state file"),
+					"Claude state file", NativeProfileSupportScope.defaultProfileOnly),
 				NativeProfileSupportRequirement(".local/share/claude", PathAccess.ro,
 					"Claude data directory"),
 			],
@@ -1786,9 +1786,13 @@ unittest
 	assert(nativeRule.homeSupportRequirements.length == 2);
 	assert(nativeRule.homeSupportRequirements[0].homeRelativePath == ".claude.json");
 	assert(nativeRule.homeSupportRequirements[0].access == PathAccess.rw);
+	assert(nativeRule.homeSupportRequirements[0].scope_
+		== NativeProfileSupportScope.defaultProfileOnly);
 	assert(nativeRule.homeSupportRequirements[1].homeRelativePath
 		== ".local/share/claude");
 	assert(nativeRule.homeSupportRequirements[1].access == PathAccess.ro);
+	assert(nativeRule.homeSupportRequirements[1].scope_
+		== NativeProfileSupportScope.always);
 	assert(resolved.env["PATH"] == executableDir);
 	assert(resolved.env["CLAUDE_CONFIG_DIR"] == profileRoot);
 	assert(resolved.env["CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING"] == "1");

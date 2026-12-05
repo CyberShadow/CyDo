@@ -25,7 +25,7 @@ import cydo.runtime.launch.sandbox_paths : PathAccess, PlannedSandboxMount, Plan
 	SandboxPathOrigin, SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath, planMounts;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule,
-	NativeProfileSupportRequirement, ProcessLaunch, ResolvedSandbox;
+	NativeProfileSupportRequirement, NativeProfileSupportScope, ProcessLaunch, ResolvedSandbox;
 
 /// Look up an env value from the prepared launch environment, falling back to
 /// the backend process environment when the sandbox did not override it.
@@ -336,7 +336,7 @@ ProcessLaunch prepareProcessLaunch(ResolvedSandbox sandbox,
 	auto evaluatedProfile = resolveNativeHistoryProfile(sandbox, rule);
 	enforce(profile.driver == rule.driver,
 		"Native history profile driver does not match its launch rule");
-	enforce(profile.driver == evaluatedProfile.driver && profile.root == evaluatedProfile.root,
+	enforce(profile == evaluatedProfile,
 		"Native history profile does not match the rendered launch sandbox");
 	return materializeProcessLaunch(sandbox, rule, profile, workDir, executable, prefixTempDir);
 }
@@ -356,7 +356,7 @@ ProcessLaunch materializeProcessLaunch(ResolvedSandbox sandbox,
 	launch.sandbox.tempFiles = launch.preProfileSandbox.tempFiles.dup;
 	launch.nativeHistoryRule = NativeHistoryRule(rule.driver, rule.profileEnvName,
 		rule.homeRelativeDefault, rule.homeSupportRequirements.dup);
-	launch.nativeHistoryProfile = NativeHistoryProfile(profile.driver, profile.root);
+	launch.nativeHistoryProfile = profile;
 	launch.workDir = workDir;
 	launch.requestedExecutable = executable;
 	launch.prefixTempDir = prefixTempDir;
@@ -395,10 +395,14 @@ void materializeNativeHistoryProfile(ref ResolvedSandbox sandbox,
 
 	auto home = effectiveChildEnvValue(sandbox, "HOME");
 	foreach (requirement; rule.homeSupportRequirements)
+	{
+		if (profile.rootFromEnv && requirement.scope_ == NativeProfileSupportScope.defaultProfileOnly)
+			continue;
 		sandbox.paths.require(buildPath(home.value, requirement.homeRelativePath),
 			requirement.access,
 			SandboxPathOrigin(SandboxPathOriginKind.launchRequirement,
 				rule.profileEnvName, requirement.purpose));
+	}
 }
 
 bool isExecutableFile(string path)
@@ -557,7 +561,7 @@ unittest
 unittest
 {
 	import std.algorithm : canFind;
-	import std.file : exists, mkdirRecurse, remove, rmdirRecurse, write;
+	import std.file : exists, mkdirRecurse, remove, symlink, write;
 	import std.path : buildPath;
 	import cydo.runtime.config : AgentDriver;
 
@@ -565,13 +569,14 @@ unittest
 	auto root = scratch.path;
 	auto fakeBwrap = buildPath(root, "bwrap");
 	auto home = buildPath(root, "home");
-	auto profileRoot = buildPath(root, "claude-profile");
+	auto defaultRoot = buildPath(home, ".claude");
+	auto relocatedRoot = buildPath(root, "claude-profile");
+	auto symlinkRoot = buildPath(root, "claude-link");
 	auto stateFile = buildPath(home, ".claude.json");
 	auto dataDir = buildPath(home, ".local", "share", "claude");
 	mkdirRecurse(dataDir);
 	write(fakeBwrap, "");
 	write(stateFile, "{}");
-
 
 	auto rule = NativeHistoryRule(
 		AgentDriver.claude,
@@ -579,7 +584,7 @@ unittest
 		".claude",
 		[
 			NativeProfileSupportRequirement(".claude.json", PathAccess.rw,
-				"Claude state file"),
+				"Claude state file", NativeProfileSupportScope.defaultProfileOnly),
 			NativeProfileSupportRequirement(".local/share/claude", PathAccess.ro,
 				"Claude data directory"),
 		],
@@ -590,30 +595,45 @@ unittest
 	sandbox.isolate_filesystem = true;
 	sandbox.runtimeBase = RuntimeDirBase(sandboxRuntime.path, "cydo");
 	sandbox.env["HOME"] = home;
-	sandbox.env["CLAUDE_CONFIG_DIR"] = profileRoot;
-	auto profile = resolveNativeHistoryProfile(sandbox, rule);
-	assert(!exists(profileRoot));
-	assert(sandbox.paths.exact(profileRoot).isNull);
+	auto scopedEnv = ScopedEnv(["CLAUDE_CONFIG_DIR": null]);
+	symlink(defaultRoot, symlinkRoot);
+	foreach (configuredRoot; [null, relocatedRoot, defaultRoot, symlinkRoot])
+	{
+		if (configuredRoot !is null)
+			sandbox.env["CLAUDE_CONFIG_DIR"] = configuredRoot;
+		auto expectedRoot = configuredRoot is null ? defaultRoot : configuredRoot;
+		auto profile = resolveNativeHistoryProfile(sandbox, rule);
+		assert(profile.root == expectedRoot);
+		assert(profile.rootFromEnv == (configuredRoot !is null));
 
-	auto launch = prepareProcessLaunch(sandbox, rule, profile, "");
-	scope (exit)
-		foreach (tempFile; launch.sandbox.tempFiles)
-			if (exists(tempFile))
-				remove(tempFile);
-	assert(exists(profileRoot));
-	assert(launch.preProfileSandbox.paths.exact(profileRoot).isNull);
-	auto rootView = launch.sandbox.paths.exact(profileRoot).get;
-	assert(rootView.requirement.get.access == PathAccess.rw);
-	assert(rootView.effectiveMode == PathMode.rw);
-	auto stateView = launch.sandbox.paths.exact(stateFile).get;
-	assert(stateView.requirement.get.access == PathAccess.rw);
-	assert(stateView.effectiveMode == PathMode.rw);
-	auto dataView = launch.sandbox.paths.exact(dataDir).get;
-	assert(dataView.requirement.get.access == PathAccess.ro);
-	assert(dataView.effectiveMode == PathMode.ro);
-	assert(launch.cmdPrefix.canFind(["--bind", profileRoot, profileRoot]));
-	assert(launch.cmdPrefix.canFind(["--bind", stateFile, stateFile]));
-	assert(launch.cmdPrefix.canFind(["--ro-bind", dataDir, dataDir]));
+		auto launch = prepareProcessLaunch(sandbox, rule, profile, "");
+		scope (exit)
+			foreach (tempFile; launch.sandbox.tempFiles)
+				if (exists(tempFile))
+					remove(tempFile);
+		assert(launch.nativeHistoryProfile == profile);
+		assert(exists(expectedRoot));
+		assert(launch.preProfileSandbox.paths.exact(expectedRoot).isNull);
+		auto rootView = launch.sandbox.paths.exact(expectedRoot).get;
+		assert(rootView.requirement.get.access == PathAccess.rw);
+		assert(rootView.effectiveMode == PathMode.rw);
+		auto dataView = launch.sandbox.paths.exact(dataDir).get;
+		assert(dataView.requirement.get.access == PathAccess.ro);
+		assert(dataView.effectiveMode == PathMode.ro);
+		auto stateView = launch.sandbox.paths.exact(stateFile);
+		if (configuredRoot is null)
+		{
+			assert(stateView.get.requirement.get.access == PathAccess.rw);
+			assert(stateView.get.effectiveMode == PathMode.rw);
+		}
+		else
+			assert(stateView.isNull);
+		auto bindRoot = configuredRoot == symlinkRoot ? defaultRoot : expectedRoot;
+		assert(launch.cmdPrefix.canFind(["--bind", bindRoot, bindRoot]));
+		assert(launch.cmdPrefix.canFind(["--bind", stateFile, stateFile])
+			== (configuredRoot is null));
+		assert(launch.cmdPrefix.canFind(["--ro-bind", dataDir, dataDir]));
+	}
 }
 
 unittest
@@ -769,7 +789,7 @@ unittest
 		".claude",
 		[
 			NativeProfileSupportRequirement(".claude.json", PathAccess.rw,
-				"Claude state file"),
+				"Claude state file", NativeProfileSupportScope.defaultProfileOnly),
 			NativeProfileSupportRequirement(".local/share/claude", PathAccess.ro,
 				"Claude data directory"),
 		],

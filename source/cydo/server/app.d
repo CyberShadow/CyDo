@@ -2266,7 +2266,7 @@ class App
 		auto candidate = tryAgentByName(context.agentName);
 		assert(candidate !is null);
 		auto resolved = resolveNativeHistoryContext(config, candidate, context, agentScopeHost_, runtimeBase);
-		if (resolved.profile != access.profile)
+		if (!resolved.profile.sameHistory(access.profile))
 		{
 			string explanation;
 			if (isolationFields.length)
@@ -4250,7 +4250,7 @@ class App
 		auto context = ConfiguredNativeHistoryContext(task.agentName, workspace, task.repoPath, false,
 			TaskIsolationOverrides(task.overrides));
 		auto resolved = resolveNativeHistoryContext(config, access.agent, context, agentScopeHost_, runtimeBase);
-		enforce(resolved.profile == access.profile && task.agentSessionId == access.sessionId,
+		enforce(resolved.profile.sameHistory(access.profile) && task.agentSessionId == access.sessionId,
 			"Import preview for session " ~ access.sessionId ~ " belongs to " ~ access.profile.root
 				~ " but the selected checkout resolves to " ~ resolved.profile.root);
 		access.previewWorkspace = Nullable!string(workspace);
@@ -20504,7 +20504,8 @@ unittest
 	assertTaskWriteResult(fixture.base.socket.sent[1], request);
 	assert(fixture.app.persistence.loadTasks()[0].agentName == "target");
 	auto access = fixture.app.resolveTaskHistory(fixture.tid).requireAccess();
-	assert(access.agent is fixture.target && access.path == fixture.transcript && access.profile == profile);
+	assert(access.agent is fixture.target && access.path == fixture.transcript
+		&& access.profile.sameHistory(profile));
 	drainNextTicks();
 }
 

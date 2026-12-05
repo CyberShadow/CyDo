@@ -387,7 +387,7 @@ class CodexAgent : DriverServedHistoryAgent
 			else
 			{
 				auto launch = obtainLaunch();
-				enforce(launch.processLaunch.nativeHistoryProfile == profile,
+				enforce(launch.processLaunch.nativeHistoryProfile.sameHistory(profile),
 					"Codex history for session " ~ sessionId ~ " belongs to " ~ profile.root
 					~ " but the launch resolves to " ~ launch.processLaunch.nativeHistoryProfile.root);
 				auto workspace = poolWorkspace(launch.sessionConfig.workspace);

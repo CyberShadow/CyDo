@@ -3211,7 +3211,7 @@ version (unittest) private final class ColdImportPreviewTestAgent : CodexAgent
 	{
 		assert(currentOwner() is null);
 		launch = obtainLaunch();
-		assert(launch.processLaunch.nativeHistoryProfile == profile);
+		assert(launch.processLaunch.nativeHistoryProfile.sameHistory(profile));
 		return resolve(DriverHistory.init);
 	}
 }
@@ -4389,8 +4389,7 @@ unittest
 			assert(writable.processLaunch.nativeHistoryProfile.root == profileRoot);
 			assert(writable.processLaunch.preProfileSandbox.paths.exact(profileRoot).isNull);
 			assert(writablePaths.exact(profileRoot).get.effectiveMode == PathMode.rw);
-			assert(writablePaths.exact(buildPath(configuredHome, ".claude.json"))
-				.get.effectiveMode == PathMode.rw);
+			assert(writablePaths.exact(buildPath(configuredHome, ".claude.json")).isNull);
 			assert(writablePaths.exact(buildPath(configuredHome, ".local", "share", "claude"))
 				.get.effectiveMode == PathMode.ro);
 			assert(writablePaths.exact(fixture.linkedCheckout).get.effectiveMode == PathMode.rw);

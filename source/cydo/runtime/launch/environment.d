@@ -69,7 +69,7 @@ NativeHistoryProfile resolveNativeHistoryProfile(
 		"Native history configuration resolved an empty profile root");
 	enforce(isAbsolute(root),
 		"Native history configuration resolved a non-absolute profile root: " ~ root);
-	return NativeHistoryProfile(rule.driver, root);
+	return NativeHistoryProfile(rule.driver, root, configuredRoot.present);
 }
 
 unittest
