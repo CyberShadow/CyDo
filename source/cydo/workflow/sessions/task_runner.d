@@ -899,9 +899,6 @@ class TaskSessionRunner
 	{
 		auto td = requireTask(tid,
 			"Task history resolution requires an existing task");
-		if (td.agentSessionId.length == 0)
-			return TaskHistoryResolution.noSession();
-
 		if (auto binding = tid in liveHistoryBindings_)
 		{
 			auto owner = tid in sessions_;
@@ -912,6 +909,8 @@ class TaskSessionRunner
 				(*binding).agent.nativeHistoryRule);
 		}
 
+		if (td.agentSessionId.length == 0)
+			return TaskHistoryResolution.noSession();
 		auto agent = host_.tryAgentForTask(tid);
 		if (agent is null)
 			return TaskHistoryResolution.orphanAgent(td.agentName, td.agentSessionId);
@@ -1467,6 +1466,18 @@ public:
 		sharedTmpBaselines_[tid] = started.sharedBaseline;
 		const incarnation = td.sessionIncarnation = ++nextIncarnation_;
 		host_.openToolCalls(tid);
+		void recordConfirmedNativeSession(TaskData* current, string sessionId)
+		{
+			if (current.agentSessionId.length > 0)
+				enforce(current.agentSessionId == sessionId,
+					"Resumed native session ID does not match the persisted task ID");
+			else
+			{
+				current.agentSessionId = sessionId;
+				host_.setAgentSessionId(tid, sessionId);
+			}
+		}
+
 		session.onNativeSessionStarted = (string sessionId) {
 			enforce(sessionId.length > 0,
 				"Native session lifecycle callback returned an empty session ID");
@@ -1476,14 +1487,8 @@ public:
 			auto mapped = tid in sessions_;
 			enforce(mapped !is null && *mapped is session,
 				"Native session lifecycle callback does not own the mapped session");
-			if (current.agentSessionId.length > 0)
-				enforce(current.agentSessionId == sessionId,
-					"Resumed native session ID does not match the persisted task ID");
-			else
-			{
-				current.agentSessionId = sessionId;
-				host_.setAgentSessionId(tid, sessionId);
-			}
+			if (session.nativeSessionResumable || current.agentSessionId.length > 0)
+				recordConfirmedNativeSession(current, sessionId);
 			enforce(launch.processLaunch.nativeHistoryProfile.driver == taskAgent.driver,
 				"Native session launch profile does not match the launch Agent");
 			liveHistoryBindings_[tid] = LiveHistoryBinding(session, taskAgent,
@@ -1510,6 +1515,13 @@ public:
 			auto stored = tid in sessions_;
 			if (stored is null || *stored !is session)
 				return;
+			// Copilot binds live history to its client-generated ID before it
+			// confirms that the native session exists.
+			if (session.nativeSessionResumable)
+				if (auto task = host_.getTask(tid))
+					if (task.agentSessionId.length == 0)
+						if (auto binding = tid in liveHistoryBindings_)
+							recordConfirmedNativeSession(task, binding.sessionId);
 			if (host_.shuttingDown())
 				return;
 			if (host_.observeUsageEvent !is null)
@@ -9298,6 +9310,29 @@ version (unittest) private final class MemoryExitFixture
 		session.exit(-9);
 		drainNextTicks();
 	}
+}
+
+@("An eager native ID binds live history and is persisted only after confirmation")
+unittest
+{
+	auto scratch = TestDir("provisional-native");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "");
+	auto session = fixture.agent.sessions[0];
+	enum nativeId = "provisional-native-id";
+	string[] persisted;
+	fixture.runner.host_.startJsonlWatch = (int tid) {};
+	fixture.runner.host_.setAgentSessionId = (int tid, string id) { persisted ~= id; };
+
+	session.nativeSessionStarted(nativeId);
+	assert(fixture.task.agentSessionId.length == 0 && persisted.length == 0);
+	assert(fixture.runner.historyOwner(1) == HistoryOwner.bound);
+	assert(fixture.runner.resolveTaskHistory(1).requireUnavailable().sessionId == nativeId);
+
+	session.nativeSessionResumableAtExit = true;
+	session.emit(TranslatedEvent(`{"type":"session/init"}`, null));
+	assert(fixture.task.agentSessionId == nativeId && persisted == [nativeId]);
+	session.emit(TranslatedEvent(`{"type":"session/init"}`, null));
+	assert(persisted == [nativeId]);
 }
 
 @("An active task resumes for its first three memory kills and reports failure to its parent on the fourth")
