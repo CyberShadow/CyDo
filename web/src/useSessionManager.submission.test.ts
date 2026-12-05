@@ -388,13 +388,27 @@ async function bootstrapProject(): Promise<void> {
       workspaces: [
         {
           name: "source",
-          projects: [{ name: "project", path: "/source-project" }],
+          projects: [
+            {
+              name: "project",
+              path: "/source-project",
+              virtual: false,
+              exists: true,
+            },
+          ],
           default_agent: "agent",
           default_task_type: "entry",
         },
         {
           name: "other",
-          projects: [{ name: "other-project", path: "/other-project" }],
+          projects: [
+            {
+              name: "other-project",
+              path: "/other-project",
+              virtual: false,
+              exists: true,
+            },
+          ],
           default_agent: "agent",
           default_task_type: "entry",
         },
@@ -442,7 +456,16 @@ function workspaceCatalog(): ControlMessage {
     workspaces: [
       {
         name: "source",
-        projects: [{ name: "project", path: "/source-project" }],
+        projects: [
+          {
+            name: "project",
+            path: "/source-project",
+            virtual: false,
+            exists: true,
+          },
+        ],
+        default_agent: "",
+        default_task_type: "",
       },
     ],
   };
@@ -2011,7 +2034,14 @@ describe("submission acknowledgement routing", () => {
       view.onTextChange("pending local text");
       connection.onControlMessage?.({
         type: "workspaces_list",
-        workspaces: [{ name: "source", projects: [] }],
+        workspaces: [
+          {
+            name: "source",
+            projects: [],
+            default_agent: "",
+            default_task_type: "",
+          },
+        ],
       });
     });
     expect((await renderManager()).draftView).toMatchObject({
@@ -2047,7 +2077,14 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       testState.connection!.onControlMessage?.({
         type: "workspaces_list",
-        workspaces: [{ name: "source", projects: [] }],
+        workspaces: [
+          {
+            name: "source",
+            projects: [],
+            default_agent: "",
+            default_task_type: "",
+          },
+        ],
       });
     });
     return (await renderManager()).draftView;
@@ -3333,8 +3370,16 @@ describe("submission acknowledgement routing", () => {
         workspaces: [
           {
             name: "source",
-            projects: [{ name: "project", path: "/source-project" }],
+            projects: [
+              {
+                name: "project",
+                path: "/source-project",
+                virtual: false,
+                exists: true,
+              },
+            ],
             default_agent: "agent",
+            default_task_type: "",
           },
         ],
       } satisfies ControlMessage);
@@ -8014,7 +8059,14 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onControlMessage?.({
         type: "workspaces_list",
-        workspaces: [{ name: "source", projects: [] }],
+        workspaces: [
+          {
+            name: "source",
+            projects: [],
+            default_agent: "",
+            default_task_type: "",
+          },
+        ],
       });
       connection.onControlMessage?.(catalogWithoutEntry);
       connection.onControlMessage?.(globalTaskTypes("entry", "blank"));

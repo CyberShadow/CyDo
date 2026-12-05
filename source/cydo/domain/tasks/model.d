@@ -2326,28 +2326,6 @@ struct TaskListEntry
 	TaskOverrides overrides;
 }
 
-struct ProjectInfo
-{
-	string name;      // relative path within workspace
-	string path;      // absolute path
-	bool virtual_;    // true = implied by tasks, not discovered
-	bool exists;      // false = directory no longer on disk (only meaningful when virtual_)
-}
-
-struct WorkspaceInfo
-{
-	string name;
-	ProjectInfo[] projects;
-	string default_agent;   // per-workspace override, empty = use global
-	string default_task_type;    // per-workspace override, empty = use global
-}
-
-struct WorkspacesListMessage
-{
-	string type = "workspaces_list";
-	WorkspaceInfo[] workspaces;
-}
-
 struct EntryPointEntry
 {
 	string name;         // entry point name (used as display name in UI)

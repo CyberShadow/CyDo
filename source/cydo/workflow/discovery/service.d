@@ -28,7 +28,7 @@ import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, TaskIsolationOverrides;
 import cydo.runtime.launch.sandbox : buildCommandPrefix, cleanup, cydoBinaryPath,
 	resolveSandboxForDiscovery;
-import cydo.domain.tasks.model : ProjectInfo, WorkspaceInfo;
+import cydo.protocol : ProjectInfo, WorkspaceInfo;
 
 package(cydo):
 

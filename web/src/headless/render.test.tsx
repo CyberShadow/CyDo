@@ -221,7 +221,14 @@ function viewFixture() {
       workspaces: [
         {
           name: workspace,
-          projects: [{ name: "My Project", path: projectPath }],
+          projects: [
+            {
+              name: "My Project",
+              path: projectPath,
+              virtual: false,
+              exists: true,
+            },
+          ],
         },
       ],
     },

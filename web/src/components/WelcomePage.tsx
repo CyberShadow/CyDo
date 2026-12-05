@@ -498,7 +498,7 @@ export function WelcomePage({
                             );
                           })()}
                         </a>
-                        {proj.virtual && proj.exists === false ? (
+                        {proj.virtual && !proj.exists ? (
                           <span
                             class="sidebar-new-btn"
                             aria-disabled="true"

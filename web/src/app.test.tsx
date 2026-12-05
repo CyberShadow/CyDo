@@ -3114,13 +3114,34 @@ describe("completion-aware task loading", () => {
       {
         name: "workspace",
         projects: [
-          { name: "project", path: "/work/project" },
-          { name: "sibling", path: "/work/sibling" },
+          {
+            name: "project",
+            path: "/work/project",
+            virtual: false,
+            exists: true,
+          },
+          {
+            name: "sibling",
+            path: "/work/sibling",
+            virtual: false,
+            exists: true,
+          },
         ],
+        default_agent: "",
+        default_task_type: "",
       },
       {
         name: "other",
-        projects: [{ name: "project", path: "/other/project" }],
+        projects: [
+          {
+            name: "project",
+            path: "/other/project",
+            virtual: false,
+            exists: true,
+          },
+        ],
+        default_agent: "",
+        default_task_type: "",
       },
     ];
     roots.render(h(App, {}), container);

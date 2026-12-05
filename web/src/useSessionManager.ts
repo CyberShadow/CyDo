@@ -1,3 +1,4 @@
+import type { WorkspaceInfo } from "./generated/protocol";
 import { taskInProject } from "./taskScope";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
@@ -184,19 +185,7 @@ function assertNeverDraftEffect(effect: never): never {
   throw new Error(`Unexpected draft effect: ${JSON.stringify(effect)}`);
 }
 
-export interface ProjectInfo {
-  name: string;
-  path: string;
-  virtual?: boolean;
-  exists?: boolean;
-}
-
-export interface WorkspaceInfo {
-  name: string;
-  projects: ProjectInfo[];
-  default_agent?: string;
-  default_task_type?: string;
-}
+export type { ProjectInfo, WorkspaceInfo } from "./generated/protocol";
 
 export type { AgentInfo, EntryPointInfo } from "./draftReconciler";
 

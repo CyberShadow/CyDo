@@ -10,12 +10,11 @@ import ae.utils.json : toJson;
 
 import cydo.domain.tasks.model : AgentInfoEntry, AgentsListMessage, EntryPointEntry,
 	NoticesListMessage, Notice, ProjectTaskTypesListMessage,
-	TaskListEntry, TaskTypesListMessage, TasksListMessage, TaskData, TypeInfoEntry, WorkspaceInfo,
-	WorkspacesListMessage, stdTimeToUnixMillis;
+	TaskListEntry, TaskTypesListMessage, TasksListMessage, TaskData, TypeInfoEntry, stdTimeToUnixMillis;
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byName,
 	resolveModelClass, isInteractive;
 
-import cydo.protocol : TaskSettingsDefaults;
+import cydo.protocol : TaskSettingsDefaults, WorkspaceInfo, WorkspacesListMessage;
 import cydo.runtime.config : UiConfig;
 import cydo.protocol.typescript : protocolFingerprint;
 import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, ServerStatusMessage, ServerUi, ServerUsageUi;
@@ -150,6 +149,17 @@ string[4] buildTasksListPackets(TaskListEntry[] entries)
 string buildWorkspacesList(WorkspaceInfo[] workspacesInfo)
 {
 	return toJson(WorkspacesListMessage("workspaces_list", workspacesInfo));
+}
+
+unittest // Virtual projects use the public key in the workspace list.
+{
+	import std.algorithm : canFind;
+
+	auto workspace = WorkspaceInfo("w");
+	workspace.projects = [typeof(workspace.projects[0])("p", "/p", true, false)];
+	auto json = buildWorkspacesList([workspace]);
+	assert(json.canFind(`"virtual":true`), json);
+	assert(!json.canFind(`"virtual_":`), json);
 }
 
 alias TaskSettingsDefaultsScope = TaskSettingsDefaults delegate(

@@ -171,7 +171,11 @@ describe("WelcomePage", () => {
     container = roots.create();
     workspace = {
       name: "Workspace",
-      projects: [{ name: "Project", path: "/project" }],
+      projects: [
+        { name: "Project", path: "/project", virtual: false, exists: true },
+      ],
+      default_agent: "",
+      default_task_type: "",
     };
   });
 
@@ -347,6 +351,8 @@ describe("WelcomePage", () => {
       projects: [
         { name: "Project", path: "/project", virtual: true, exists: false },
       ],
+      default_agent: "",
+      default_task_type: "",
     };
     mount(new Map(), true);
 

@@ -15,6 +15,7 @@ export type {
   PermissionPromptTimeoutCancelledMessage,
   HeicConversionStatus,
   ServerStatusMessage,
+  WorkspacesListMessage,
   TaskReloadReason,
   TaskReloadMessage,
   BrowserSubmissionRejectionKind,
@@ -72,6 +73,7 @@ export type {
 import type {
   ServerSidebarUi,
   ServerStatusMessage,
+  WorkspacesListMessage,
   ServerUsageUi,
   BrowserSubmissionDuplicateEvent,
   BrowserSubmissionRejectedEvent,
@@ -329,20 +331,6 @@ export interface TaskHistoryStartMessage {
 export interface TaskHistoryEndMessage {
   type: "task_history_end";
   tid: number;
-}
-export interface WorkspacesListMessage {
-  type: "workspaces_list";
-  workspaces: {
-    name: string;
-    projects: {
-      name: string;
-      path: string;
-      virtual?: boolean;
-      exists?: boolean;
-    }[];
-    default_agent?: string;
-    default_task_type?: string;
-  }[];
 }
 export interface EntryPointInfo {
   name: string;

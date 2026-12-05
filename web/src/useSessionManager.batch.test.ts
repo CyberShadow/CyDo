@@ -233,7 +233,14 @@ describe("task event batches", () => {
         connection.onControlMessage({
           type: "workspaces_list",
           workspaces: [
-            { name: "source", projects: [{ name: "project", path }] },
+            {
+              name: "source",
+              projects: [
+                { name: "project", path, virtual: false, exists: true },
+              ],
+              default_agent: "",
+              default_task_type: "",
+            },
           ],
         });
       });

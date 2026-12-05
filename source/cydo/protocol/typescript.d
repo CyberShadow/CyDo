@@ -273,7 +273,8 @@ string generateAll() pure
 		GitChangeStatus, GitFileDiffKind, GitReferenceStatus, TaskReloadReason))
 		out_ ~= generateEnum!E() ~ "\n";
 	static foreach (S; AliasSeq!(ServerUsageUi, ServerSidebarUi, ServerHistoryUi, ServerUi,
-		HeicConversionStatus, ServerStatusMessage, DirectoryEntry, DirectoryListing,
+		HeicConversionStatus, ServerStatusMessage, ProjectInfo, WorkspaceInfo, WorkspacesListMessage,
+		DirectoryEntry, DirectoryListing,
 		GitPerson, GitChangedFile, GitMessageReference, GitCommitView, GitDiffHunk, GitFileTexts, GitFileDiff,
 		GitCommitReference, GitCommitSubjectsRequest, GitCommitSubject, GitCommitSubjects, TaskReloadMessage))
 		out_ ~= generateStruct!S() ~ "\n";
