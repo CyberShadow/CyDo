@@ -60,6 +60,7 @@ import cydo.workflow.sessions.yield_gates : YieldGateFinding, appendYieldNote, a
 	checkDiskCleanupGate, shouldEvaluateDiskCleanup, shouldRetryYieldGate;
 import cydo.runtime.storage.disk_usage : SharedTmpBaseline, snapshotSharedTmp;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation;
+import cydo.workflow.sessions.shared_tmp_runs : SharedTmpRuns;
 import cydo.domain.tasks.yield_gate : YieldGate;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.workflow.workspace.worktree : linkCheckoutFiles;
@@ -524,10 +525,12 @@ class TaskSessionRunner
 		ulong generation;
 		TaskStatus status;
 		int exitCode;
+		SharedTmpRuns.Run sharedTmpRun;
 	}
 
 	private TaskSessionRunnerHost host_;
 	private AgentSession[int] sessions_;
+	private SharedTmpRuns sharedTmpRuns_;
 	private Rebindable!(immutable(SharedTmpBaseline))[int] sharedTmpBaselines_;
 	private string[ConfiguredNativeHistoryContext] usageProfiles_;
 	private ulong nextIncarnation_;
@@ -538,7 +541,11 @@ class TaskSessionRunner
 
 	void discardPendingExit(int tid)
 	{
-		pendingDiskExits_.remove(tid);
+		if (auto pending = tid in pendingDiskExits_)
+		{
+			sharedTmpRuns_.finish(pending.sharedTmpRun);
+			pendingDiskExits_.remove(tid);
+		}
 	}
 
 	void settlePendingExit(int tid)
@@ -546,9 +553,9 @@ class TaskSessionRunner
 		auto pending = tid in pendingDiskExits_;
 		if (pending is null)
 			return;
-		auto exit = *pending;
-		pendingDiskExits_.remove(tid);
-		finishTaskExit(tid, exit.exitCode);
+		auto exitCode = pending.exitCode;
+		discardPendingExit(tid);
+		finishTaskExit(tid, exitCode);
 	}
 
 	this(TaskSessionRunnerHost host)
@@ -1417,6 +1424,7 @@ public:
 		TaskSessionLaunch launch;
 		string resumeSessionId;
 		Rebindable!(immutable(SharedTmpBaseline)) sharedBaseline;
+		SharedTmpRuns.Run sharedTmpRun;
 	}
 
 	package(cydo) void spawnTaskSession(int tid)
@@ -1446,10 +1454,16 @@ public:
 		auto resumeSessionId = td.agentSessionId;
 		// The shared directory and TMPDIR exist, and the agent cannot write yet.
 		auto sharedBaseline = snapshotSharedTmp(launch.processLaunch.sandbox.sharedTmpPath);
+		auto sharedTmpRun = sharedTmpRuns_.start(launch.processLaunch.sandbox.sharedTmpPath, tid,
+			(int taskTid) {
+				auto task = host_.getTask(taskTid);
+				return task is null ? 0 : task.parentTid;
+			});
+		scope (failure) sharedTmpRuns_.finish(sharedTmpRun);
 		auto session = taskAgent.createSession(tid, resumeSessionId,
 			launch.processLaunch, launch.sessionConfig);
 		return StartedTaskSession(session, taskAgent, launch, resumeSessionId,
-			rebindable(sharedBaseline));
+			rebindable(sharedBaseline), sharedTmpRun);
 	}
 
 	private void installTaskSession(int tid, StartedTaskSession started)
@@ -1727,7 +1741,13 @@ public:
 			};
 		}
 
+		auto sharedTmpRun = started.sharedTmpRun;
 		session.onExit = (int exitCode) {
+			sharedTmpRuns_.markExited(sharedTmpRun);
+			bool diskExitPending;
+			scope (exit)
+				if (!diskExitPending)
+					sharedTmpRuns_.finish(sharedTmpRun);
 			auto stored = tid in sessions_;
 			if (stored is null || *stored !is session)
 				return;
@@ -1945,58 +1965,60 @@ public:
 				{
 					auto token = ++nextDiskGateToken_;
 					pendingDiskExits_[tid] = PendingDiskExit(token,
-						current.history.generation, current.status, exitCode);
-					auto threshold = host_.currentConfig().disk_cleanup_threshold_bytes;
-					auto taskDir = host_.taskDir(current);
-					auto sharedTmpPath = host_.resolveSharedTmpPath(tid);
-					auto isolateFilesystem = launch.processLaunch.sandbox.isolate_filesystem;
-					auto temporaryDir = taskTmpAgentPath(sharedTmpPath, tid, isolateFilesystem);
-					auto sharedTmpDir = isolateFilesystem ? "/tmp" : sharedTmpPath;
-					auto hostTemporaryDir = taskTmpHostPath(sharedTmpPath, tid);
-					Promise!DiskEvaluation evaluationPromise;
+						current.history.generation, current.status, exitCode, sharedTmpRun);
+					diskExitPending = true;
 					try
-						evaluationPromise = host_.evaluateDiskUsage(tid);
+					{
+						auto threshold = host_.currentConfig().disk_cleanup_threshold_bytes;
+						auto taskDir = host_.taskDir(current);
+						auto sharedTmpPath = host_.resolveSharedTmpPath(tid);
+						auto isolateFilesystem = launch.processLaunch.sandbox.isolate_filesystem;
+						auto temporaryDir = taskTmpAgentPath(sharedTmpPath, tid, isolateFilesystem);
+						auto sharedTmpDir = isolateFilesystem ? "/tmp" : sharedTmpPath;
+						auto hostTemporaryDir = taskTmpHostPath(sharedTmpPath, tid);
+						auto evaluationPromise = host_.evaluateDiskUsage(tid);
+						evaluationPromise.then((DiskEvaluation evaluation) {
+							auto pending = tid in pendingDiskExits_;
+							if (pending is null || pending.token != token)
+								return;
+							auto exit = *pending;
+							auto sharedTmpExclusivity = sharedTmpRuns_.finish(exit.sharedTmpRun);
+							pendingDiskExits_.remove(tid);
+							if (!exitStillAwaited(tid, exit))
+							{
+								tracef("Discarding stale disk evaluation for tid=%d token=%s", tid, token);
+								return;
+							}
+							auto task = host_.getTask(tid);
+							auto finding = checkDiskCleanupGate(evaluation, threshold,
+								taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir, sharedTmpExclusivity);
+							if (shouldRetryYieldGate(task.naggedYieldGates, finding))
+							{
+								refuseYield(tid, finding);
+							}
+							else
+							{
+								finishTaskExit(tid, exitCode);
+							}
+						}, (Exception e) {
+							auto pending = tid in pendingDiskExits_;
+							if (pending is null || pending.token != token)
+								return;
+							auto exit = *pending;
+							discardPendingExit(tid);
+							if (!exitStillAwaited(tid, exit))
+							{
+								tracef("Discarding stale disk evaluation for tid=%d token=%s", tid, token);
+								return;
+							}
+							failDiskGateEvaluation(tid, e);
+						}).except(&failFast).ignoreResult();
+					}
 					catch (Exception e)
 					{
 						discardPendingExit(tid);
 						failDiskGateEvaluation(tid, e);
-						return;
 					}
-					evaluationPromise.then((DiskEvaluation evaluation) {
-						auto pending = tid in pendingDiskExits_;
-						if (pending is null || pending.token != token)
-							return;
-						auto exit = *pending;
-						pendingDiskExits_.remove(tid);
-						if (!exitStillAwaited(tid, exit))
-						{
-							tracef("Discarding stale disk evaluation for tid=%d token=%s", tid, token);
-							return;
-						}
-						auto task = host_.getTask(tid);
-						auto finding = checkDiskCleanupGate(evaluation, threshold,
-							taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir);
-						if (shouldRetryYieldGate(task.naggedYieldGates, finding))
-						{
-							refuseYield(tid, finding);
-						}
-						else
-						{
-							finishTaskExit(tid, exitCode);
-						}
-					}, (Exception e) {
-						auto pending = tid in pendingDiskExits_;
-						if (pending is null || pending.token != token)
-							return;
-						auto exit = *pending;
-						pendingDiskExits_.remove(tid);
-						if (!exitStillAwaited(tid, exit))
-						{
-							tracef("Discarding stale disk evaluation for tid=%d token=%s", tid, token);
-							return;
-						}
-						failDiskGateEvaluation(tid, e);
-					}).except(&failFast).ignoreResult();
 					return;
 				}
 			}
@@ -5323,7 +5345,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 	bool diskRetryFails = false, bool heldEventAtIdle = false,
 	bool unansweredFollowUp = false, bool branchOff = false,
 	bool isolateFilesystem = false, bool repeatReminderTurn = false, bool userEnd = false,
-	TaskStatus statusAtEnd = TaskStatus.active)
+	TaskStatus statusAtEnd = TaskStatus.active, bool overlappingSubtask = false,
+	bool failDiskSetup = false)
 {
 	import ae.net.asockets : onNextTick, socketManager;
 	import std.algorithm.searching : canFind;
@@ -5331,6 +5354,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 	import std.file : readText, write;
 	import cydo.runtime.storage.disk_usage : DiskScanInput, DiskSymlink, measureDiskUsage;
 	import cydo.runtime.storage.nix_roots : NixClosureEntry;
+	import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity;
 	import std.process : environment;
 	import configy.attributes : SetInfo;
 	import cydo.domain.task_types.definition : substituteVars;
@@ -5401,6 +5425,10 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				onYieldContinuations;
 			auto pendingScan = deferredScan ? new Promise!DiskEvaluation : null;
 			auto diskRetryError = new Exception("simulated disk retry failure");
+			enum diskSetupError = "simulated disk setup failure";
+			bool diskSetupFailureArmed;
+			SharedTmpRuns.Run exitedRun;
+			int diagnostics;
 			DiskEvaluation diskEvaluation;
 			diskEvaluation.usage.totalBytes = highDisk ? 10_485_760 : 0;
 			auto sharedTmp = buildPath(fixture.root, "shared-tmp");
@@ -5416,7 +5444,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				persistStatus: &persistence.setLifecycleStatus,
 				onTaskTerminal: (int tid) => backend.onTaskTerminal(tid),
 			);
-			auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+			TaskSessionRunner runner;
+			runner = new TaskSessionRunner(TaskSessionRunnerHost(
 				runtimeBase: RuntimeDirBase(fixture.root, "cydo"),
 				getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 				taskDir: (const TaskData* td) => buildPath(fixture.root, "tasks", "task"),
@@ -5428,16 +5457,29 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				permissionSettings: (string agentName, string workspaceName) => PermissionSettings.init,
 				reportMcpToolDescriptionLimit: (string path, string type,
 					ToolDescriptionViolation[] violations) {},
-				resolveSharedTmpPath: (int tid) => sharedTmp,
+				resolveSharedTmpPath: (int tid) {
+					if (diskSetupFailureArmed)
+					{
+						assert(tid == 1);
+						auto pending = tid in runner.pendingDiskExits_;
+						assert(pending !is null);
+						exitedRun = pending.sharedTmpRun;
+						diskSetupFailureArmed = false;
+						throw new Exception(diskSetupError);
+					}
+					return sharedTmp;
+				},
 				mcpSocketPath: () => "",
 				agentForTask: (int tid) => agent,
 				tryAgentForTask: (int tid) => agent,
 				broadcastTask: (int tid, TranslatedEvent event) {},
 				appendTaskDiagnostic: (int tid, string subject, string body) {
+					diagnostics++;
 					assert(subject == (diskRetryFails
 						? "Failed to request disk cleanup" : "Disk usage evaluation failed"));
 					assert(body == (diskRetryFails
-						? "simulated disk retry failure" : "simulated disk scan failure"));
+						? "simulated disk retry failure"
+						: failDiskSetup ? diskSetupError : "simulated disk scan failure"));
 				},
 				publishTaskSnapshot: (int tid) {},
 				hasLiveBatchOwner: (int tid) =>
@@ -5528,6 +5570,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					{
 						assert(finding.gate == YieldGate.diskCleanup);
 						assert(finding.vars["total_bytes"] == "10485760");
+						if (overlappingSubtask)
+							assert(finding.vars["shared_tmp_attribution"] == "own_and_subtasks");
 						auto templatePath = buildPath(repositoryTestPath("defs"),
 							"gates", "disk_cleanup.md");
 						auto body = substituteVars(readText(templatePath), finding.vars);
@@ -5815,6 +5859,27 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				assert(deliveries == 0 && failedDeliveries == 0);
 				return;
 			}
+			void startOverlappingSubtask()
+			{
+				assert(persistence.createTask("local", fixture.linkedCheckout) == 2);
+				tasks[2] = TaskData(2, "local", fixture.linkedCheckout);
+				tasks[2].taskType = "runner";
+				tasks[2].agentName = "claude";
+				tasks[2].status = TaskStatus.active;
+				tasks[2].parentTid = 1;
+				tasks[2].relationType = "subtask";
+				auto parentSession = agent.session;
+				runner.spawnTaskSession(2);
+				agent.session = parentSession;
+			}
+			if (overlappingSubtask)
+			{
+				diskEvaluation.usage.sharedTemporaryBytes = 10_485_760;
+				if (!deferredScan)
+					startOverlappingSubtask();
+			}
+			scope (exit) if (overlappingSubtask && 2 in tasks)
+				runner.cleanupTaskLaunch(&tasks[2]);
 			if (continuation)
 				tasks[1].pendingContinuation = new PendingContinuation;
 			if (consumerWaiting)
@@ -5827,6 +5892,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			}
 			else if (!consumerWaiting)
 				runner.requestDead(1).ignoreResult();
+			diskSetupFailureArmed = failDiskSetup;
 			if (retryFails)
 			{
 				bool failureObserved;
@@ -5838,6 +5904,21 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			}
 			else
 				agent.session.exit(exitCode);
+			if (failDiskSetup)
+			{
+				assert(exitedRun !is null);
+				assert(scans == 0 && retries == 0 && diskRetries == 0);
+				assert((1 in runner.pendingDiskExits_) is null && !runner.taskCanKill(1));
+				assert(diagnostics == 1 && tasks[1].error == diskSetupError);
+				assert(tasks[1].status == TaskStatus.failed);
+				assert(failedDeliveries == 1 && deliveries == 0);
+
+				// A later unrelated run would change attribution if the exited run were still tracked.
+				auto unrelatedRun = runner.sharedTmpRuns_.start(sharedTmp, 2, (int tid) => 0);
+				scope (exit) runner.sharedTmpRuns_.finish(unrelatedRun);
+				assert(runner.sharedTmpRuns_.finish(exitedRun) == SharedTmpExclusivity.alone);
+				return;
+			}
 			if (branchOff)
 			{
 				auto expectedRetries = outputsPresent
@@ -5862,6 +5943,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			if (deferredScan && scans > 0)
 			{
 				assert(deliveries == 0 && diskRetries == 0);
+				if (overlappingSubtask)
+					startOverlappingSubtask();
 				assert(diskEvaluation.usage.totalBytes >= 10_485_760
 					|| staleMode.length == 0);
 				if (staleMode == "relaunch")
@@ -6179,6 +6262,22 @@ unittest
 		false, false, false, highDisk: true);
 }
 
+@("disk cleanup receives the session's shared temporary attribution")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "disk-overlapping-subtask", true, true, false, 0,
+		false, false, false, highDisk: true, overlappingSubtask: true);
+}
+
+@("disk cleanup counts a subtask started after session exit during a pending scan")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "disk-deferred-overlapping-subtask", true, true, false, 0,
+		false, false, false, highDisk: true, deferredScan: true, overlappingSubtask: true);
+}
+
 unittest
 {
 	auto gitEnv = testGitEnvironment();
@@ -6227,6 +6326,13 @@ unittest
 	assertYieldGateRunnerCase(gitEnv, "disk-retry-submission-failure", true, true, false, 0,
 		false, false, false, false, true, true, null, false,
 		false, false, false, false, true);
+}
+
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "disk-setup-failure", true, true, false, 0,
+		false, false, false, failDiskSetup: true);
 }
 
 /// Avoid process-launch setup while retaining TaskSessionRunner's production

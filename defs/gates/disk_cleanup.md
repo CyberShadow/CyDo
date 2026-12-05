@@ -24,8 +24,18 @@ For leftover scratch paths you can remove, restore permissions if needed
 {%- if shared_tmp_bytes != "0" or shared_tmp_has_paths %}
 
 The shared temporary total counts entries created since this task started.
+{%- if shared_tmp_attribution == "own" %}
+These entries appeared in the shared temporary directory while this task
+was the only one running in its task tree, so this task created them.
+{%- elif shared_tmp_attribution == "own_and_subtasks" %}
+These entries appeared in the shared temporary directory while only this
+task and its sub-tasks were running. They are leftovers from this task or
+its sub-tasks, including outputs the sub-tasks handed over. This task is
+responsible for removing what is no longer needed.
+{%- else %}
 Other tasks in this tree may have created some of them, so remove only files
 you created in the shared directory.
+{%- endif %}
 {%- endif %}
 {%- if nix_closures %}
 
