@@ -374,6 +374,189 @@ describe("WelcomePage", () => {
     expect(loadingStatus()?.textContent).toBe("Loading tasks…");
   });
 
+  it("collapses a workspace named Ungrouped independently of legacy tasks", async () => {
+    const task = makeTaskState(7, false, false, "Legacy task");
+    mount(new Map([[task.uuid, task]]), true, new Set(), [
+      {
+        ...workspace,
+        name: "Ungrouped",
+        projects: [
+          { name: "Project", path: "/p", virtual: false, exists: true },
+        ],
+      },
+    ]);
+
+    const [workspaceHeading] = container.querySelectorAll<HTMLHeadingElement>(
+      ".workspace-group-title",
+    );
+    if (!workspaceHeading) throw new Error("Missing workspace heading");
+    expect(workspaceHeading.textContent).toBe("Ungrouped");
+    await act(() => {
+      workspaceHeading.click();
+    });
+
+    expect(container.querySelector(".project-card-empty")).toBeNull();
+    expect(container.querySelector(".sidebar-label")?.textContent).toBe(
+      "Legacy task",
+    );
+  });
+
+  it("compares workspace and project path as separate identity fields", () => {
+    const task = makeTaskState(
+      7,
+      false,
+      false,
+      "Pinned task",
+      false,
+      "w",
+      "/a:/b",
+    );
+    mount(new Map([[task.uuid, task]]), true, new Set(), [
+      {
+        ...workspace,
+        name: "w",
+        projects: [
+          { name: "Project", path: "/p", virtual: false, exists: true },
+        ],
+      },
+      {
+        ...workspace,
+        name: "w:/a",
+        projects: [
+          { name: "Other project", path: "/b", virtual: false, exists: true },
+        ],
+      },
+    ]);
+
+    const rows = container.querySelectorAll(".sidebar-label");
+    expect(rows).toHaveLength(1);
+    const [row] = rows;
+    if (!row) throw new Error("Missing task row");
+    expect(
+      row.closest(".workspace-group")?.querySelector(".workspace-group-title")
+        ?.textContent,
+    ).toBe("Ungrouped");
+  });
+
+  it("shows a task pinned to an unlisted pair only under Ungrouped", () => {
+    const task = makeTaskState(
+      7,
+      false,
+      false,
+      "Pinned task",
+      false,
+      "w",
+      "/gone",
+    );
+    mount(new Map([[task.uuid, task]]), true, new Set(), [
+      {
+        ...workspace,
+        name: "w",
+        projects: [
+          { name: "Project", path: "/p", virtual: false, exists: true },
+        ],
+      },
+      {
+        ...workspace,
+        name: "Other",
+        projects: [
+          {
+            name: "Moved project",
+            path: "/gone",
+            virtual: false,
+            exists: true,
+          },
+        ],
+      },
+    ]);
+
+    const rows = container.querySelectorAll(".sidebar-label");
+    expect(rows).toHaveLength(1);
+    const [row] = rows;
+    if (!row) throw new Error("Missing task row");
+    expect(row.textContent).toBe("Pinned task");
+    expect(
+      row.closest(".workspace-group")?.querySelector(".workspace-group-title")
+        ?.textContent,
+    ).toBe("Ungrouped");
+    expect(
+      row.closest(".project-card")?.querySelector(".project-card-title")
+        ?.textContent,
+    ).toBe("Legacy tasks");
+  });
+
+  it("shows a task pinned to a listed pair only in its project card", () => {
+    const task = makeTaskState(
+      7,
+      false,
+      false,
+      "Listed task",
+      false,
+      "Workspace",
+      "/project",
+    );
+    mount(new Map([[task.uuid, task]]), true, new Set(), [
+      workspace,
+      {
+        ...workspace,
+        name: "Other",
+        projects: [
+          {
+            name: "Shared project",
+            path: "/project",
+            virtual: false,
+            exists: true,
+          },
+        ],
+      },
+    ]);
+
+    const rows = container.querySelectorAll(".sidebar-label");
+    expect(rows).toHaveLength(1);
+    const [row] = rows;
+    if (!row) throw new Error("Missing task row");
+    expect(row.textContent).toBe("Listed task");
+    expect(
+      row.closest(".project-card")?.querySelector(".project-card-title")
+        ?.textContent,
+    ).toBe("Project");
+  });
+
+  it("filters a task under Ungrouped by its title", async () => {
+    const previousState: unknown = window.history.state;
+    try {
+      const task = makeTaskState(
+        7,
+        false,
+        false,
+        "Pinned task",
+        false,
+        "Workspace",
+        "/gone",
+      );
+      mount(new Map([[task.uuid, task]]), true);
+
+      const input = container.querySelector<HTMLInputElement>(
+        ".welcome-filter-input",
+      )!;
+      await act(() => {
+        input.value = "PINNED";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(container.querySelector(".sidebar-label")?.textContent).toBe(
+        "Pinned task",
+      );
+
+      await act(() => {
+        input.value = "Legacy";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(container.querySelector(".sidebar-label")).toBeNull();
+    } finally {
+      window.history.replaceState(previousState, "");
+    }
+  });
+
   it("labels an empty project as empty after task discovery is complete", () => {
     mount(new Map(), true);
 

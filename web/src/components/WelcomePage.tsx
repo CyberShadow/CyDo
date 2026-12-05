@@ -34,6 +34,13 @@ interface Props {
   scanState: "idle" | "requested" | "scanning";
 }
 
+const ungroupedKey = Symbol("Ungrouped");
+const activeSessionsKey = Symbol("Active Sessions");
+
+function projectKey(workspace: string, path: string): string {
+  return JSON.stringify([workspace, path]);
+}
+
 type ProjectMatch = {
   project: WorkspaceInfo["projects"][number];
   tasks: TaskState[];
@@ -248,7 +255,7 @@ export function WelcomePage({
       ? ""
       : readWelcomeFilterHistoryValue(window.history.state),
   );
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [collapsed, setCollapsed] = useState<Set<string | symbol>>(new Set());
   const { isOverlayOpen } = useOverlayOpen();
   const filterRef = useRef<HTMLInputElement>(null);
   const filterLower = filter.toLowerCase();
@@ -258,11 +265,11 @@ export function WelcomePage({
     writeWelcomeFilterHistoryValue(nextFilter);
   }
 
-  function toggleCollapsed(name: string) {
+  function toggleCollapsed(key: string | symbol) {
     setCollapsed((prev) => {
       const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
       return next;
     });
   }
@@ -283,41 +290,40 @@ export function WelcomePage({
 
   const { filteredWorkspaces, filteredUngrouped } = useMemo(() => {
     // Build path → workspace+project index from the workspaces list
-    const pathToProjects = new Map<
-      string,
-      { wsName: string; project: (typeof workspaces)[0]["projects"][0] }[]
-    >();
+    const pathToProjectKeys = new Map<string, string[]>();
+    const listedPairs = new Set<string>();
     for (const ws of workspaces) {
       for (const proj of ws.projects) {
-        const list = pathToProjects.get(proj.path);
-        if (list) list.push({ wsName: ws.name, project: proj });
-        else
-          pathToProjects.set(proj.path, [{ wsName: ws.name, project: proj }]);
+        const key = projectKey(ws.name, proj.path);
+        listedPairs.add(key);
+        const list = pathToProjectKeys.get(proj.path);
+        if (list) list.push(key);
+        else pathToProjectKeys.set(proj.path, [key]);
       }
     }
 
-    // Group tasks by wsName:projectPath key.
+    // Group tasks by workspace and project path.
     // Tasks with a stored workspace are pinned to that workspace.
     // Tasks without (importable/legacy) appear in all matching workspaces.
-    const tasksByProject = new Map<string, TaskState[]>();
+    const tasksByProject = new Map<string | symbol, TaskState[]>();
     for (const t of tasks.values()) {
       if (t.parentTid) continue;
 
       let placed = false;
 
       if (t.workspace && t.projectPath) {
-        // Task has a definitive workspace — pin to it
-        const key = `${t.workspace}:${t.projectPath}`;
-        const list = tasksByProject.get(key);
-        if (list) list.push(t);
-        else tasksByProject.set(key, [t]);
-        placed = true;
+        const key = projectKey(t.workspace, t.projectPath);
+        if (listedPairs.has(key)) {
+          const list = tasksByProject.get(key);
+          if (list) list.push(t);
+          else tasksByProject.set(key, [t]);
+          placed = true;
+        }
       } else if (t.projectPath) {
         // No workspace — resolve from project lists (may appear in multiple)
-        const matches = pathToProjects.get(t.projectPath);
+        const matches = pathToProjectKeys.get(t.projectPath);
         if (matches && matches.length > 0) {
-          for (const m of matches) {
-            const key = `${m.wsName}:${m.project.path}`;
+          for (const key of matches) {
             const list = tasksByProject.get(key);
             if (list) list.push(t);
             else tasksByProject.set(key, [t]);
@@ -327,16 +333,14 @@ export function WelcomePage({
       }
 
       if (!placed) {
-        // Ungrouped
-        const key = ":";
-        const list = tasksByProject.get(key);
+        const list = tasksByProject.get(ungroupedKey);
         if (list) list.push(t);
-        else tasksByProject.set(key, [t]);
+        else tasksByProject.set(ungroupedKey, [t]);
       }
     }
 
     const projectStats = new Map<
-      string,
+      string | symbol,
       { tasks: TaskState[]; active: boolean; maxLastActive: number }
     >();
     for (const [key, projectTasks] of tasksByProject) {
@@ -366,7 +370,7 @@ export function WelcomePage({
         )
           .map((project) => ({
             project,
-            ...(projectStats.get(`${ws.name}:${project.path}`) || {
+            ...(projectStats.get(projectKey(ws.name, project.path)) || {
               tasks: [],
               active: false,
               maxLastActive: 0,
@@ -385,7 +389,7 @@ export function WelcomePage({
       filterLower,
     );
 
-    const ungrouped = projectStats.get(":")?.tasks || [];
+    const ungrouped = projectStats.get(ungroupedKey)?.tasks || [];
     const filteredUngrouped = filterLower
       ? ungrouped.filter((t) =>
           (t.title || `Task ${t.tid}`).toLowerCase().includes(filterLower),
@@ -475,9 +479,9 @@ export function WelcomePage({
         taskTypes={taskTypes}
         workspaces={workspaces}
         getTaskHref={getTaskHref}
-        collapsed={collapsed.has("Active Sessions")}
+        collapsed={collapsed.has(activeSessionsKey)}
         onToggleCollapsed={() => {
-          toggleCollapsed("Active Sessions");
+          toggleCollapsed(activeSessionsKey);
         }}
       />
       {filteredWorkspaces.map(({ workspace: ws, projects }) => {
@@ -616,13 +620,13 @@ export function WelcomePage({
           <h2
             class="workspace-group-title"
             onClick={() => {
-              toggleCollapsed("Ungrouped");
+              toggleCollapsed(ungroupedKey);
             }}
           >
-            <Chevron open={!collapsed.has("Ungrouped")} />
+            <Chevron open={!collapsed.has(ungroupedKey)} />
             Ungrouped
           </h2>
-          {!collapsed.has("Ungrouped") && (
+          {!collapsed.has(ungroupedKey) && (
             <div class="project-cards">
               <div class="project-card">
                 <div class="project-card-header">

@@ -79,9 +79,18 @@ harnessTest(
       await expect(ungrouped.locator(".workspace-group-title")).toHaveText(
         "Ungrouped",
       );
-      await expect(ungrouped.locator(".project-card-title")).toHaveText(
+      const legacy = ungrouped.locator(".project-card");
+      await expect(legacy.locator(".project-card-title")).toHaveText(
         "Legacy tasks",
       );
+      for (const title of ["Pathless task", "Pinned project task"]) {
+        await expect(
+          welcome.locator(".sidebar-label", { hasText: title }),
+        ).toHaveCount(1);
+        await expect(
+          legacy.locator(".sidebar-label", { hasText: title }),
+        ).toHaveCount(1);
+      }
     } finally {
       rmdirSync(directory);
     }
