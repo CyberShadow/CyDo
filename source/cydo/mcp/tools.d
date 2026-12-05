@@ -292,7 +292,7 @@ interface ToolsBackend
 		string description, string taskType, string prompt);
 	bool wouldBeWriter(string callerTid, string taskType);
 	McpResult handleSwitchMode(string callerTid, string continuation);
-	McpResult handleCreateWorktree(string callerTid);
+	Promise!McpResult handleCreateWorktree(string callerTid);
 	McpResult handleHandoff(string callerTid, string continuation, string prompt);
 	Promise!McpResult handleAskUserQuestion(string callerTid, AskQuestion[] questions);
 	Promise!McpResult handleBash(string callerTid, string command);
@@ -434,7 +434,8 @@ class CydoToolsImpl : CydoTools
 
 	McpResult createWorktree()
 	{
-		return app.handleCreateWorktree(callerTid);
+		import ae.utils.promise.await : await;
+		return app.handleCreateWorktree(callerTid).await();
 	}
 
 	McpResult switchMode(string continuation)
@@ -503,7 +504,7 @@ unittest
 			return false;
 		}
 
-		McpResult handleCreateWorktree(string callerTid)
+		Promise!McpResult handleCreateWorktree(string callerTid)
 		{
 			assert(0, "unexpected call");
 		}

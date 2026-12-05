@@ -614,7 +614,7 @@ public:
 		return childRO is null || !(*childRO);
 	}
 
-	McpResult handleCreateWorktree(string callerTid)
+	Promise!McpResult handleCreateWorktree(string callerTid)
 	{
 		import std.conv : to;
 
@@ -622,32 +622,58 @@ public:
 		try
 			tid = to!int(callerTid);
 		catch (Exception)
-			return McpResult("Invalid calling task ID", true);
+			return resolve(McpResult("Invalid calling task ID", true));
 
 		auto td = host_.getTask(tid);
 		if (td is null)
-			return McpResult("Calling task not found", true);
+			return resolve(McpResult("Calling task not found", true));
 
-		auto reason = createWorktreeUnavailableReason(td, host_.taskTypesForProject(td.projectPath));
+		auto reason = unavailableWorktreeReason(td);
 		if (reason !is null)
-		{
-			if (td.parentTid <= 0 && td.worktreeTid != 0)
-				reason ~= " at " ~ host_.worktreePath(td)
-					~ " (branch " ~ worktreeBranchName(td.worktreeTid) ~ ")";
-			return McpResult("CreateWorktree: " ~ reason, true);
-		}
+			return resolve(McpResult("CreateWorktree: " ~ reason, true));
 
-		try
-		{
-			host_.setupWorktreeForEdge(tid, 0, WorktreeMode.require);
-			host_.linkWorktreeFiles(td);
-		}
-		catch (Exception e)
-			return McpResult("CreateWorktree: " ~ e.msg, true);
+		auto workspace = td.workspace;
+		auto projectPath = td.projectPath;
+		return async({
+			host_.acquireTreeTurn(tid).await();
+			scope (exit) host_.releaseTreeTurn(tid);
 
-		return McpResult("Worktree ready at " ~ host_.worktreePath(td)
-			~ " on branch " ~ worktreeBranchName(td.worktreeTid)
-			~ ". Your current working directory stays the same. Use `cd` to work in the worktree.");
+			auto task = requireTask(tid, "Calling task must exist before preparing a worktree");
+			if (auto error = worktreeCallerArchiveError(task))
+				return McpResult("CreateWorktree: " ~ error, true);
+			if (task.worktreeTid != 0)
+				return McpResult("CreateWorktree: " ~ assignedWorktreeReason(task), true);
+
+			try
+			{
+				auto prepared = host_.prepareWorktreeForEdge(tid, 0, workspace,
+					projectPath, WorktreeMode.require, false).await();
+				if (prepared.failure !is null)
+					return McpResult("CreateWorktree: " ~ prepared.failure.msg, true);
+				task = requireTask(tid, "Calling task must exist before assigning a worktree");
+				host_.assignWorktree(tid, prepared.ownerTid);
+				host_.linkWorktreeFiles(task);
+			}
+			catch (Exception e)
+				return McpResult("CreateWorktree: " ~ e.msg, true);
+
+			return McpResult("Worktree ready at " ~ host_.worktreePath(task)
+				~ " on branch " ~ worktreeBranchName(task.worktreeTid)
+				~ ". Your current working directory stays the same. Use `cd` to work in the worktree.");
+		});
+	}
+
+	private string unavailableWorktreeReason(const TaskData* task)
+	{
+		if (task.parentTid <= 0 && task.worktreeTid != 0)
+			return assignedWorktreeReason(task);
+		return createWorktreeUnavailableReason(task, host_.taskTypesForProject(task.projectPath));
+	}
+
+	private string assignedWorktreeReason(const TaskData* task)
+	{
+		return "This task already has a worktree at " ~ host_.worktreePath(task)
+			~ " (branch " ~ worktreeBranchName(task.worktreeTid) ~ ")";
 	}
 
 	McpResult handleSwitchMode(string callerTid, string continuation)
@@ -6127,7 +6153,7 @@ version (unittest) private class CreateWorktreeTestFixture
 	int linkCalls;
 	int[int] persisted;
 
-	this(scope ref const(ScopedEnv) gitEnv, string name)
+	this(scope ref const(ScopedEnv) gitEnv, string name, WorktreeAllocator.Runner runner = null)
 	{
 		scratch = TestDir("wt");
 		root = scratch.path;
@@ -6147,24 +6173,29 @@ version (unittest) private class CreateWorktreeTestFixture
 			]),
 			TaskTypeDef(name: "child"),
 		];
+		auto turns = new TreeTurns;
 		auto allocator = new WorktreeAllocator(WorktreeAllocatorHost(
 			getTask: &getTask,
 			persistWorktreeTid: (int tid, int owner) { persisted[tid] = owner; },
 			findRootTid: (int tid) => tid,
 			taskDirFor: (int tid, string workspace, string projectPath) => taskDir,
 			worktreePath: (const TaskData* td) => worktree,
-		), new TreeTurns);
+		), turns, runner);
 		backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 			validateContinuationLaunch: (const TaskData*, const TaskTypeDef, const TaskOverrides) {},
 			validateStoredTemplateOverrides: (const TaskData*, const TaskOverrides, bool) {},
 			getTask: &getTask,
 			taskTypesForProject: (string projectPath) => types,
 			worktreePath: (const TaskData* td) => worktree,
-			setupWorktreeForEdge: (int tid, int parentTid, WorktreeMode mode) {
+			prepareWorktreeForEdge: (int tid, int parentTid, string workspace, string projectPath,
+				WorktreeMode mode, bool captureHead) {
 				++allocationCalls;
 				assert(tid == 1 && parentTid == 0 && mode == WorktreeMode.require);
-				allocator.setupForEdge(tid, parentTid, mode);
+				return allocator.prepare(allocator.plan(parentTid, tid, workspace, projectPath, mode), captureHead);
 			},
+			assignWorktree: &allocator.assign,
+			acquireTreeTurn: &turns.acquire,
+			releaseTreeTurn: &turns.release,
 			linkWorktreeFiles: (const TaskData* td) {
 				import cydo.workflow.workspace.worktree : linkCheckoutFiles;
 
@@ -6187,6 +6218,17 @@ version (unittest) private class CreateWorktreeTestFixture
 	}
 }
 
+version (unittest) private McpResult awaitCreateWorktreeResult(Promise!McpResult pending)
+{
+	import ae.net.asockets : socketManager;
+
+	McpResult[] results;
+	pending.then((McpResult result) { results ~= result; });
+	socketManager.loop();
+	assert(results.length == 1);
+	return results[0];
+}
+
 unittest
 {
 	import std.file : readLink;
@@ -6199,7 +6241,7 @@ import std.typecons : Nullable;
 	auto f = new CreateWorktreeTestFixture(gitEnv, "success");
 	scope (exit) f.cleanup();
 
-	auto result = f.backend.handleCreateWorktree("1");
+	auto result = awaitCreateWorktreeResult(f.backend.handleCreateWorktree("1"));
 	assert(!result.isError, result.text);
 	assert(result.text.canFind(f.worktree));
 	assert(result.text.canFind("cydo/1"));
@@ -6209,7 +6251,7 @@ import std.typecons : Nullable;
 	assert(branch.strip == "cydo/1");
 	assert(readLink(buildPath(f.worktree, "local.md")) == buildPath(f.task.repoPath, "local.md"));
 
-	auto repeated = f.backend.handleCreateWorktree("1");
+	auto repeated = awaitCreateWorktreeResult(f.backend.handleCreateWorktree("1"));
 	assert(repeated.isError);
 	assert(repeated.text.canFind(f.worktree));
 	assert(repeated.text.canFind("cydo/1"));
@@ -6226,13 +6268,13 @@ unittest
 	scope (exit) f.cleanup();
 
 	f.task.parentTid = 5;
-	auto child = f.backend.handleCreateWorktree("1");
+	auto child = awaitCreateWorktreeResult(f.backend.handleCreateWorktree("1"));
 	assert(child.isError && child.text.canFind("top-level tasks"));
 	assert(f.allocationCalls == 0 && f.linkCalls == 0);
 
 	f.task.parentTid = 0;
 	f.types[0].creatable_tasks[0].worktree = WorktreeMode.fork;
-	auto forkOnly = f.backend.handleCreateWorktree("1");
+	auto forkOnly = awaitCreateWorktreeResult(f.backend.handleCreateWorktree("1"));
 	assert(forkOnly.isError && forkOnly.text.canFind("has no workflow that uses a worktree"));
 	assert(f.allocationCalls == 0 && f.linkCalls == 0);
 	assert(!exists(f.worktree));
@@ -6246,11 +6288,12 @@ unittest
 
 	auto f = new CreateWorktreeTestFixture(gitEnv, "allocator-failure");
 	scope (exit) f.cleanup();
-	f.backend.host_.setupWorktreeForEdge = (int tid, int parentTid, WorktreeMode mode) {
-		throw new Exception("worktree allocation failed");
+	f.backend.host_.prepareWorktreeForEdge = (int childTid, int parentTid, string workspace, string projectPath, WorktreeMode mode, bool captureHead) {
+		return resolve(PreparedWorktree(failure: new WorktreePreparationFailure(
+			new Exception("worktree allocation failed"))));
 	};
 
-	auto result = f.backend.handleCreateWorktree("1");
+	auto result = awaitCreateWorktreeResult(f.backend.handleCreateWorktree("1"));
 	assert(result.isError && result.text.canFind("worktree allocation failed"));
 	assert(f.task.worktreeTid == 0 && f.persisted.length == 0);
 	assert(f.linkCalls == 0 && !exists(f.worktree));
@@ -10170,4 +10213,100 @@ unittest
 		assert(call.events.length == 0);
 		fixture.assertRestoresDirtyCheckout();
 	}
+}
+
+unittest // Two CreateWorktree calls serialize and the second sees the assigned checkout.
+{
+	import ae.net.asockets : socketManager;
+
+	auto gitEnv = testGitEnvironment();
+	auto gate = new Promise!void;
+	int jobs;
+	auto fixture = new CreateWorktreeTestFixture(gitEnv, "parallel",
+		(PreparedWorktree delegate() job) {
+			jobs++;
+			return gate.then(() => job());
+		});
+	scope (exit) fixture.cleanup();
+	McpResult[] results;
+	fixture.backend.handleCreateWorktree("1").then((McpResult result) { results ~= result; });
+	fixture.backend.handleCreateWorktree("1").then((McpResult result) { results ~= result; });
+	drainNextTicks();
+	assert(jobs == 1 && results.length == 0);
+
+	gate.fulfill();
+	socketManager.loop();
+	assert(jobs == 1 && fixture.linkCalls == 1);
+	assert(results.length == 2);
+	assert(!results[0].isError && results[0].text.canFind("Worktree ready"));
+	assert(results[1].isError && results[1].text.canFind("already has a worktree")
+		&& results[1].text.canFind("(branch cydo/1)"));
+}
+
+unittest // A queued CreateWorktree uses the eligibility captured before waiting.
+{
+	auto gitEnv = testGitEnvironment();
+	auto fixture = new CreateWorktreeTestFixture(gitEnv, "captured-eligibility");
+	scope (exit) fixture.cleanup();
+
+	fixture.backend.host_.acquireTreeTurn(1);
+	auto pending = fixture.backend.handleCreateWorktree("1");
+	drainNextTicks();
+	assert(fixture.task.worktreeTid == 0);
+
+	fixture.task.taskType = "child";
+	auto rejected = awaitCreateWorktreeResult(fixture.backend.handleCreateWorktree("1"));
+	assert(rejected.isError && rejected.text.canFind("has no workflow that uses a worktree"),
+		rejected.text);
+
+	fixture.backend.host_.releaseTreeTurn(1);
+	auto result = awaitCreateWorktreeResult(pending);
+	assert(!result.isError && result.text.canFind("Worktree ready"), result.text);
+	assert(fixture.task.worktreeTid == 1 && fixture.persisted[1] == 1);
+}
+
+unittest // A require child reuses the checkout from a concurrent CreateWorktree call.
+{
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("bwt");
+	auto f = new GatedTaskWorktreeFixture(gitEnv, scratch.path, WorktreeMode.require);
+	f.batch.tasks[2].taskType = "parent";
+	f.backend.host_.worktreePath = (const TaskData* task) => f.checkout(task.worktreeTid);
+	McpResult[] creationResults;
+	f.backend.handleCreateWorktree("1").then((McpResult result) { creationResults ~= result; });
+	drainNextTicks();
+	assert(f.jobs == 1 && creationResults.length == 0);
+	f.start(2);
+	assert(f.jobs == 1 && f.created.length == 0);
+
+	f.gate.fulfill();
+	socketManager.loop();
+	assert(creationResults.length == 1);
+	assert(!creationResults[0].isError, creationResults[0].text);
+	assert(f.jobs == 1 && f.created == [3] && f.submitted == [3]);
+	assert(f.batch.tasks[1].worktreeTid == 1 && f.batch.tasks[3].worktreeTid == 1);
+	assert(f.batch.tasks[3].status == TaskStatus.active);
+	f.complete(3);
+	f.assertSuccessfulResult(2);
+}
+
+unittest // Queued CreateWorktree cannot recreate the implicit root checkout after archive.
+{
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("bwt");
+	auto fixture = new ArchiveFirstWorktreeFixture(gitEnv, scratch.path, WorktreeMode.require);
+	McpResult[] results;
+	fixture.runArchiveAheadOf({
+		fixture.worktrees.backend.handleCreateWorktree("1")
+			.then((McpResult result) { results ~= result; });
+		drainNextTicks();
+		assert(results.length == 0);
+	});
+
+	fixture.assertArchivePreserved();
+	assert(results.length == 1);
+	assert(results[0].isError
+		&& results[0].text == "CreateWorktree: Task 1 was archived while this call was waiting",
+		results[0].text);
+	fixture.assertRestoresDirtyCheckout();
 }
