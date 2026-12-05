@@ -21,7 +21,7 @@ import ae.utils.statequeue : LockingStateQueue;
 import cydo.agent.contract : FileRevertPreview;
 import cydo.agent.session : BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
-import cydo.protocol : AskUserQuestionDraftAnswer, BrowserSubmissionRejectionKind, ContentBlock, ItemStartedEvent, PermissionPromptDraft, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
+import cydo.protocol : AskUserQuestionDraftAnswer, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.runtime.config : UnsandboxedCommandExecution;
@@ -1587,6 +1587,7 @@ struct TaskData
 	}
 
 	string draft = "";
+	DraftImage[] draftImages;
 
 	// Runtime state (not persisted)
 	/// Nonces of messages accepted or cancelled during the task's lifetime.
@@ -2193,6 +2194,7 @@ struct WsMessage
 	string title;
 	@JSONOptional TaskOverrides overrides;
 	@JSONOptional JSONFragment content;  // string (for legacy fields) or ContentBlock[] (for messages)
+	@JSONOptional string[] ids;
 	@JSONOptional JSONFragment draft;
 	int tid = -1;
 	int seq = -1;
@@ -2275,6 +2277,7 @@ struct TaskListEntry
 	bool archived;
 	bool archiving;  // true while an archive/unarchive transition is in progress
 	string draft;
+	DraftImageList draft_images;
 	string error;
 	long created_at;
 	long last_active;

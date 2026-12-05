@@ -253,7 +253,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 24;
+enum protocolRevision = 25;
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }
 
@@ -1279,6 +1279,18 @@ struct DraftImage
 	string media_type;
 }
 
+struct DraftImageList
+{
+	DraftImage[] images;
+	long seq;
+}
+
+struct DraftImageUploadResponse
+{
+	DraftImage image;
+	long seq;
+}
+
 struct SetDraftRequest
 {
 	string type = "set_draft";
@@ -1286,6 +1298,21 @@ struct SetDraftRequest
 	@JSONOptional string content;
 	@JSONOptional string correlation_id;
 	@JSONOptional string trigger;
+}
+
+struct RemoveDraftImagesRequest
+{
+	string type = "remove_draft_images";
+	int tid = -1;
+	string[] ids;
+	@JSONOptional string correlation_id;
+}
+
+struct DraftImagesUpdatedMessage
+{
+	string type = "draft_images_updated";
+	int tid;
+	DraftImageList draft_images;
 }
 
 /// One question's in-progress answer.

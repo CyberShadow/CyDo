@@ -81,7 +81,7 @@ import cydo.domain.tasks.yield_gate : YieldGate;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evaluateWorktreeBranchGate;
 import cydo.workflow.sessions.task_runner : HistoryOwner, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
-import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes,
+import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
 	SandboxReadResult, SandboxReadStatus, SandboxReadReady, GitRoutes,
 	McpCallbacks, RawSourceLookupResult, RawSourceLookupStatus,
 	RawSourceReady, TransportAdapter, WebSocketCallbacks;
@@ -117,6 +117,7 @@ version (unittest) import cydo.workflow.tools.backend : RecordingEnricher, await
 
 version (unittest) import cydo.runtime.image.converter : UnavailableHeicConverter;
 import cydo.server.attachment_intake : AttachmentRejection, SubmissionIntake, needsNormalization;
+import cydo.server.draft_images : DraftImageService;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
@@ -390,6 +391,7 @@ class App
 	private TaskTypeCatalog taskTypeCatalog;
 	private string webDistDir;
 	private HeicConverter heicConverter;
+	private DraftImageService draftImages;
 	private SubmissionIntake submissionIntake;
 	// JSONL file tracking state
 	private JsonlTracker jsonlTracker;
@@ -545,6 +547,7 @@ class App
 			agentsByName[name] = createConfiguredAppAgent(config, name);
 		auto defaultName = defaultAgentName("");
 		agent = agentsByName[defaultName];
+		initializeDraftImageService();
 		transport = new TransportAdapter(
 			webDistDir,
 			WebSocketCallbacks(
@@ -567,6 +570,7 @@ class App
 			auth,
 			ContentRoutes(serverEnv.contentHost, &unavailableShownTaskReason, &lookupContentFile),
 			GitRoutes(&lookupGitCommit, &lookupGitCommitFile, &lookupGitCommitSubjects),
+			&draftImages.load, &uploadDraftImage,
 		);
 		treeTurns = new TreeTurns;
 		archiveManager = new ArchiveManager(ArchiveManagerHost(
@@ -1302,6 +1306,7 @@ class App
 	private void loadPersistedTasks()
 	{
 		// Load persisted tasks (metadata only — history loaded on demand)
+		auto imageMetadata = persistence.loadDraftImageMetadata();
 		foreach (row; persistence.loadTasks())
 		{
 			auto td = TaskData(row.tid, row.workspace, row.projectPath);
@@ -1321,6 +1326,7 @@ class App
 			td.status = parseTaskStatus(row.status);
 			td.archived = row.archived;
 			td.draft = row.draft;
+			td.draftImages = imageMetadata.get(row.tid, null);
 			td.resultText = row.resultText;
 			td.createdAt = row.createdAt;
 			td.lastActive = row.lastActive;
@@ -1746,7 +1752,7 @@ class App
 		{
 			enum reason = "Import this session before using task commands";
 			if (json.correlation_id.length &&
-				(json.type == "set_draft" || settingWrite))
+				(json.type == "set_draft" || json.type == "remove_draft_images" || settingWrite))
 				return finishTaskWrite(ws, json, reason);
 			if (json.type == "undo_task")
 				TaskMutationService.rejectUndoTask(ws, json, reason);
@@ -1778,6 +1784,7 @@ class App
 			case "request_task_settings": handleRequestTaskSettingsMsg(ws, json); break;
 			case "request_task_prompts": handleRequestTaskPromptsMsg(ws, json); break;
 			case "set_draft":         handleSetDraftMsg(ws, json); break;
+			case "remove_draft_images": handleRemoveDraftImages(ws, json); break;
 			case "delete_task":       handleDeleteTaskMsg(json); break;
 			case "ask_user_response": workflowTools.handleAskUserResponse(json); break;
 			case "set_ask_user_draft": handleSetAskUserDraftMsg(ws, json); break;
@@ -3524,6 +3531,34 @@ class App
 	{
 		if (auto error = derivedTextJobs.recordSuggestionFeedback(json.tid, json.trace_id, json.note))
 			ws.send(Data(toJson(ErrorMessage("error", error, json.tid)).representation));
+	}
+
+	private void initializeDraftImageService()
+	{
+		draftImages = new DraftImageService(&persistence, (int tid) => tid in tasks,
+			&clientHub.broadcast);
+	}
+
+	private long draftImageSequence()
+	{
+		enforce(draftImages !is null, "Draft image service is not initialized");
+		return draftImages.sequence;
+	}
+
+	private void uploadDraftImage(int tid, string id, string name, string mediaType,
+		immutable(ubyte)[] bytes, DraftImageUploadReady ready)
+	{
+		draftImages.upload(tid, id, name, mediaType, bytes, heicConverter, ready);
+	}
+
+	private void handleRemoveDraftImages(WebSocketAdapter ws, WsMessage json)
+	{
+		auto task = json.tid in tasks;
+		if (task is null)
+			return finishTaskWrite(ws, json, "Task does not exist");
+
+		draftImages.remove(*task, json.ids);
+		finishTaskWrite(ws, json);
 	}
 
 	private void handleSetDraftMsg(WebSocketAdapter senderWs, WsMessage json)
@@ -5770,7 +5805,7 @@ class App
 			auto canKill = taskSessionRunner.taskCanKill(taskScope.tid, killScope);
 			auto driver = driverForTask(taskScope.tid);
 			entries ~= buildTaskEntry(*td, childCounts[taskScope.tid], alive, canKill, driver,
-				taskSessionRunner.usageProfileForTask(taskScope.tid), killScope);
+				taskSessionRunner.usageProfileForTask(taskScope.tid), draftImageSequence(), killScope);
 		}
 		return buildTasksListPackets(entries);
 	}
@@ -5785,7 +5820,7 @@ class App
 		auto canKill = taskSessionRunner.taskCanKill(tid, killScope);
 		clientHub.broadcast(toJson(TaskUpdatedMessage("task_updated",
 			buildTaskEntry(*td, countTaskListChildrenOf(tid), taskAlive(tid), canKill,
-				driverForTask(tid), taskSessionRunner.usageProfileForTask(tid), killScope))));
+				driverForTask(tid), taskSessionRunner.usageProfileForTask(tid), draftImageSequence(), killScope))));
 	}
 
 	private void transitionTask(int tid, TaskStatus expectedFrom, TaskStatus to,
@@ -7122,6 +7157,8 @@ unittest
 	write(buildPath(defs, "prompts", "blank.md"), "Blank prompt\n");
 
 	auto app = new App(buildPath(defsScratch.path, "config"));
+	app.persistence = Persistence(":memory:", Durability.fast);
+	app.initializeDraftImageService();
 	AgentConfig agentConfig;
 	agentConfig.driver = typeof(agentConfig.driver)(AgentDriver.claude, true);
 	app.config.agents["claude"] = agentConfig;
@@ -7260,6 +7297,7 @@ version (unittest) private final class GatedSubmissionFixture
 		app.heicConverter = converter;
 		app.submissionIntake = new SubmissionIntake(converter);
 		app.persistence = Persistence(dbPath, Durability.fast);
+		app.initializeDraftImageService();
 		app.taskLifecycle = TaskLifecycle(
 			getTask: (int tid) => tid in app.tasks,
 			persistStatus: &app.persistence.setLifecycleStatus,
@@ -8462,6 +8500,7 @@ unittest
 	auto configScratch = TestDir("a");
 	auto app = new App(configScratch.path);
 	app.persistence = Persistence(":memory:", Durability.fast);
+	app.initializeDraftImageService();
 	auto asker = app.persistence.createTask();
 	auto target = app.persistence.createTask();
 	app.tasks[asker] = TaskData(asker, "local", "/tmp/cydo-app-delete-ask");
@@ -8521,6 +8560,7 @@ version (unittest) private final class PendingBatchDeletionFixture
 		auto configScratch = TestDir("a");
 		app = new App(configScratch.path);
 		app.persistence = Persistence(":memory:", Durability.fast);
+		app.initializeDraftImageService();
 		parent = app.persistence.createTask();
 		deleted = app.persistence.createTask();
 		app.tasks[parent] = TaskData(parent, "local", "/tmp/cydo-app-delete-batch");
@@ -8746,6 +8786,7 @@ unittest
 
 	auto app = new App(buildPath(dbPathScratch.path, "config"));
 	app.persistence = Persistence(dbPath, Durability.fast);
+	app.initializeDraftImageService();
 	auto tid = app.persistence.createTask();
 	app.tasks[tid] = TaskData(tid, "local", buildPath(dbPathScratch.path, "project"));
 	app.tasks[tid].agentName = "test";
@@ -15379,6 +15420,7 @@ unittest // A create-first load rejects until the watcher observes a repair.
 	write(fixture.overridePath, fixture.invalidYaml);
 	auto app = fixture.app;
 	app.persistence = Persistence(":memory:", Durability.fast);
+	app.initializeDraftImageService();
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost.init, new TreeTurns);
 
 	app.configWatcher.start();
@@ -15428,6 +15470,7 @@ unittest // Sending the first message to a pending task requires a project snaps
 	app.configWatcher.start();
 	scope (exit) app.configWatcher.stop();
 	app.persistence = Persistence(":memory:", Durability.fast);
+	app.initializeDraftImageService();
 	auto tid = app.persistence.createTask("local", fixture.project, "claude", "start");
 	app.persistence.setTaskType(tid, "worker");
 	app.persistence.setDraft(tid, "Start work");
@@ -16086,6 +16129,7 @@ unittest
 		auto configScratch = TestDir("a");
 		auto app = new App(configScratch.path);
 		app.persistence = Persistence(dbPath, Durability.fast);
+		app.initializeDraftImageService();
 		tid = app.persistence.createTask();
 		app.tasks[tid] = TaskData(tid, "local", "/tmp/cydo-app-exit-unavailable");
 		app.tasks[tid].taskType = "test";
@@ -16916,6 +16960,7 @@ version (unittest) private final class CodexOfferFixture
 		{
 			app.tasks.remove(base.tid);
 			app.persistence = Persistence(dbPath, Durability.fast);
+			app.initializeDraftImageService();
 			app.loadPersistedTasks();
 			return;
 		}

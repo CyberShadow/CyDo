@@ -459,3 +459,47 @@ it("rejects history bookkeeping for an unknown task without creating it", () => 
   }).toThrow("Cannot request history for unknown task 5");
   expect(model.tasks.has(5)).toBe(false);
 });
+
+it("loads draft image metadata from the headless task list", () => {
+  const model = new TaskModel();
+  const images = [
+    { id: "existing", name: "photo.webp", media_type: "image/webp" },
+  ];
+  model.applyControl({
+    type: "tasks_list",
+    complete: true,
+    tasks: [
+      {
+        tid: 1,
+        alive: false,
+        resumable: false,
+        isProcessing: false,
+        child_count: 0,
+        draft_images: { images, seq: 1 },
+      },
+    ],
+  });
+  expect(model.tasks.get(1)?.serverDraftImages).toEqual({ images, seq: 1 });
+});
+
+it("applies a draft image broadcast to the addressed headless task", () => {
+  const model = new TaskModel();
+  model.applyControl({ type: "task_created", tid: 1 });
+  model.applyControl({ type: "task_created", tid: 2 });
+  const images = [{ id: "added", name: "photo.png", media_type: "image/png" }];
+  model.applyControl({
+    type: "draft_images_updated",
+    tid: 2,
+    draft_images: { images, seq: 1 },
+  });
+
+  expect(model.tasks.get(2)?.serverDraftImages).toEqual({ images, seq: 1 });
+  expect(model.tasks.get(1)?.serverDraftImages).toEqual({ images: [], seq: 0 });
+  expect(() => {
+    model.applyControl({
+      type: "draft_images_updated",
+      tid: 2,
+      draft_images: { images: [], seq: 0 },
+    });
+  }).toThrow("Draft image sequence went backwards");
+});

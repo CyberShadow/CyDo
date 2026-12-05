@@ -5,6 +5,7 @@
 
 import type {
   AssistantContentBlock,
+  DraftImageList,
   AskUserQuestionDraftAnswer,
   PermissionPromptDraft,
   AskUserQuestionItem,
@@ -443,6 +444,7 @@ export interface TaskState {
   /** Server-provided draft for initial hydration on page load. */
   // Last server draft observation. Controlled editor text lives in the reducer.
   serverDraft?: string;
+  serverDraftImages: DraftImageList;
   overrides?: TaskOverrides;
   /** Pending AskUserQuestion from the agent, waiting for user response. */
   pendingAskUser?: {
@@ -494,6 +496,7 @@ export function makeTaskState(
 ): TaskState {
   return {
     uuid: crypto.randomUUID(),
+    serverDraftImages: { images: [], seq: 0 },
     tid,
     status,
     messages: [],

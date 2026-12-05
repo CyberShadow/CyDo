@@ -28,6 +28,8 @@ import cydo.foundation.platform.path : existingPathAttributes;
 import cydo.mcp : McpResult, ToolCallCancellation;
 import cydo.mcp.payloads : McpContentItem, McpContentResult;
 import cydo.protocol : GitCommitSubjectsRequest;
+import cydo.domain.storage.persistence : Persistence;
+import cydo.protocol : DraftImage, DraftImageUploadResponse;
 import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, validateGitReference, validateGitCommitFile,
 	buildSubjectsCommand, maxGitSubjectsBodyBytes;
 import cydo.web.auth_http : AuthGate;
@@ -35,7 +37,7 @@ import cydo.web.content;
 import cydo.web.request_policy : Authority, OriginRule, checkRequestPolicy, parseHostHeader;
 
 version (unittest) import cydo.auth.credential : PasswordCredential;
-version (unittest) import cydo.domain.storage.persistence : Durability, Persistence;
+version (unittest) import cydo.domain.storage.persistence : Durability;
 version (unittest) import core.exception : AssertError;
 version (unittest) import core.time : Duration, msecs;
 version (unittest) import std.file : exists, remove, tempDir;
@@ -57,6 +59,16 @@ private enum webSocketResource = "/ws";
 private enum webSocketPingInterval = 1.minutes;
 // Match the project hang budget so event-loop stalls do not drop live clients.
 private enum webSocketPongTimeout = 540.seconds;
+
+struct DraftImageUploadResult
+{
+	HttpStatusCode status;
+	string reason;
+	DraftImage image;
+	long seq;
+}
+
+alias DraftImageUploadReady = void delegate(DraftImageUploadResult);
 
 enum RawSourceLookupStatus
 {
@@ -174,6 +186,8 @@ class TransportAdapter
 	private McpCallbacks mcpCallbacks_;
 	private ContentRoutes content_;
 	private GitRoutes git_;
+	private Nullable!(Persistence.StoredDraftImage) delegate(int tid, string id) loadDraftImage_;
+	private void delegate(int, string, string, string, immutable(ubyte)[], DraftImageUploadReady) uploadDraftImage_;
 	private ContentGrants grants_;
 
 	this(
@@ -185,6 +199,8 @@ class TransportAdapter
 		AuthGate auth,
 		ContentRoutes content = ContentRoutes.init,
 		GitRoutes git = GitRoutes.init,
+		Nullable!(Persistence.StoredDraftImage) delegate(int tid, string id) loadDraftImage = null,
+		void delegate(int, string, string, string, immutable(ubyte)[], DraftImageUploadReady) uploadDraftImage = null,
 	)
 	{
 		webDistDir_ = webDistDir;
@@ -195,6 +211,8 @@ class TransportAdapter
 		auth_ = auth;
 		content_ = content;
 		git_ = git;
+		loadDraftImage_ = loadDraftImage;
+		uploadDraftImage_ = uploadDraftImage;
 		if (content_.clock is null)
 			content_.clock = () => MonoTime.currTime;
 		auth_.onSessionsEnded = &grants_.revoke;
@@ -352,7 +370,8 @@ class TransportAdapter
 		const gitCommit = request.path == "/api/git-commit";
 		const gitCommitFile = request.path == "/api/git-commit-file";
 		const gitSubjects = request.path == "/api/git-commit-subjects";
-		const staticFile = !webSocket && !rawSource && !liveFile && !gitCommit && !gitCommitFile
+		const draftImage = request.path == "/api/draft-image";
+		const staticFile = !draftImage && !webSocket && !rawSource && !liveFile && !gitCommit && !gitCommitFile
 			&& !gitSubjects && !preview && isStaticFile(resource);
 		auto response = webSocket ? null : new HttpResponseEx();
 		Nullable!string session;
@@ -392,6 +411,12 @@ class TransportAdapter
 		if (gitCommit || gitCommitFile)
 		{
 			handleGitRequest(request, conn, response, gitCommit);
+			return;
+		}
+
+		if (draftImage)
+		{
+			handleDraftImageRequest(request, conn, response);
 			return;
 		}
 
@@ -788,6 +813,58 @@ class TransportAdapter
 		}
 
 		git_.subjects(tid, query, serveSandboxRead(conn, response));
+	}
+
+	private void handleDraftImageRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response)
+	{
+		if (request.method != "GET" && request.method != "POST")
+		{
+			response.headers["Allow"] = "GET, POST";
+			response.setStatus(HttpStatusCode.MethodNotAllowed);
+			conn.sendResponse(response);
+			return;
+		}
+
+		auto params = request.urlParameters;
+		int tid;
+		try
+			tid = params.get("tid", "").to!int;
+		catch (ConvException)
+		{
+			response.setStatus(HttpStatusCode.BadRequest);
+			conn.sendResponse(response.serveText("Expected a task id"));
+			return;
+		}
+
+		auto id = params.get("id", "");
+		if (request.method == "GET")
+		{
+			auto stored = loadDraftImage_(tid, id);
+			if (stored.isNull)
+			{
+				response.setStatus(HttpStatusCode.NotFound);
+				conn.sendResponse(response.serveText("Image not found"));
+				return;
+			}
+			auto image = stored.get;
+			serveSandboxRead(conn, response)(SandboxReadResult(SandboxReadStatus.ok,
+				image.meta.media_type, cast(immutable) image.data));
+			return;
+		}
+
+		conn.conn.handleReadData = null;
+		uploadDraftImage_(tid, id, params.get("name", ""), request.headers.get("Content-Type", ""),
+			cast(immutable) request.data[].joinData().toGC(), (DraftImageUploadResult result) {
+				if (!conn.connected)
+					return;
+				if (result.status == HttpStatusCode.OK)
+					conn.sendResponse(response.serveData(Data(toJson(DraftImageUploadResponse(result.image, result.seq)).representation), "application/json"));
+				else
+				{
+					response.setStatus(result.status);
+					conn.sendResponse(response.serveText(result.reason));
+				}
+			});
 	}
 
 	private SandboxReadReady serveSandboxRead(HttpServerConnection conn, HttpResponseEx response)

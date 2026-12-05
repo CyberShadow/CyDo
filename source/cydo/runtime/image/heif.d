@@ -24,6 +24,22 @@ bool isHeifStill(const(ubyte)[] head)
 	return still;
 }
 
+string sniffImageMediaType(const(ubyte)[] bytes)
+{
+	import std.algorithm : startsWith;
+
+	if (bytes.startsWith(cast(const(ubyte)[]) "\xff\xd8\xff"))
+		return "image/jpeg";
+	if (bytes.startsWith(cast(const(ubyte)[]) "\x89PNG\r\n\x1a\n"))
+		return "image/png";
+	if (bytes.startsWith(cast(const(ubyte)[]) "GIF87a") || bytes.startsWith(cast(const(ubyte)[]) "GIF89a"))
+		return "image/gif";
+	if (bytes.length >= 12 && bytes[0 .. 4] == cast(const(ubyte)[]) "RIFF"
+		&& bytes[8 .. 12] == cast(const(ubyte)[]) "WEBP")
+		return "image/webp";
+	return isHeifStill(bytes) ? "image/heic" : null;
+}
+
 unittest
 {
 	// The ftyp box from tests/data/colors.heic. The backend source omits fixtures.
@@ -61,4 +77,22 @@ unittest
 	ubyte[4100] oversized;
 	oversized[0 .. 16] = cast(const(ubyte)[]) "\x00\x00\x10\x04ftypheic\x00\x00\x00\x00";
 	assert(!isHeifStill(oversized));
+}
+
+@("Sniff supported draft image signatures")
+unittest
+{
+	assert(sniffImageMediaType(cast(const(ubyte)[]) "\xff\xd8\xff\xe0") == "image/jpeg");
+	assert(sniffImageMediaType(cast(const(ubyte)[]) "\x89PNG\r\n\x1a\n") == "image/png");
+	foreach (header; ["GIF87a", "GIF89a"])
+		assert(sniffImageMediaType(cast(const(ubyte)[]) header) == "image/gif", header);
+	assert(sniffImageMediaType(cast(const(ubyte)[]) "RIFF....WEBP") == "image/webp");
+	assert(sniffImageMediaType(cast(const(ubyte)[]) "\x00\x00\x00\x14ftypmif1....heic") == "image/heic");
+}
+
+@("Reject unrecognized image signatures and HEIF sequences")
+unittest
+{
+	foreach (header; ["garbage", "RIFF....WAVE", "\x00\x00\x00\x14ftyphevc....msf1"])
+		assert(sniffImageMediaType(cast(const(ubyte)[]) header) is null, header);
 }

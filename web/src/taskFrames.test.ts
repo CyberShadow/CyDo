@@ -462,3 +462,45 @@ it("ignores live stored rows before the loaded window", () => {
     reduceUnconfirmedUserMessage(task, event, "nonce", undefined, true, 9),
   ).toBe(task);
 });
+
+it("maps ordered draft image metadata from a task snapshot", () => {
+  const images = [
+    { id: "z", name: "photo.png", media_type: "image/png" },
+    { id: "a", name: "scan.heic", media_type: "image/jpeg" },
+  ];
+  const task = taskStateFromEntry(
+    { ...entry, draft_images: { images, seq: 1 } },
+    undefined,
+    undefined,
+  );
+  expect(task.serverDraftImages).toEqual({ images, seq: 1 });
+});
+
+it("replaces the full draft image list when the server broadcasts an update", () => {
+  const oldImage = { id: "old", name: "old.png", media_type: "image/png" };
+  const image = { id: "new", name: "new.gif", media_type: "image/gif" };
+  const task = {
+    ...makeTaskState(tid),
+    serverDraftImages: { images: [oldImage], seq: 1 },
+  };
+  const updated = applyTaskControl(task, {
+    type: "draft_images_updated",
+    tid,
+    draft_images: { images: [image], seq: 2 },
+  });
+  expect(updated.serverDraftImages).toEqual({ images: [image], seq: 2 });
+  expect(
+    applyTaskControl(updated, {
+      type: "draft_images_updated",
+      tid,
+      draft_images: { images: [], seq: 2 },
+    }).serverDraftImages,
+  ).toEqual({ images: [], seq: 2 });
+  expect(() =>
+    applyTaskControl(updated, {
+      type: "draft_images_updated",
+      tid,
+      draft_images: { images: [], seq: 1 },
+    }),
+  ).toThrow("Draft image sequence went backwards");
+});

@@ -281,6 +281,11 @@ string generateAll() pure
 
 	out_ ~= generateStruct!RequestHistory() ~ "\n";
 	out_ ~= generateStruct!SetDraftRequest() ~ "\n";
+	out_ ~= generateStruct!DraftImage() ~ "\n";
+	out_ ~= generateStruct!DraftImageList() ~ "\n";
+	out_ ~= generateStruct!DraftImageUploadResponse() ~ "\n";
+	out_ ~= generateStruct!RemoveDraftImagesRequest() ~ "\n";
+	out_ ~= generateStruct!DraftImagesUpdatedMessage() ~ "\n";
 	out_ ~= generateStruct!AskUserQuestionDraftAnswer() ~ "\n";
 	out_ ~= generateStruct!SetAskUserDraftRequest() ~ "\n";
 	out_ ~= generateStruct!AskUserDraftUpdatedMessage() ~ "\n";

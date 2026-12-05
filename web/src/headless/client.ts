@@ -6,6 +6,8 @@ import type {
   PermissionPromptDraft,
   ControlMessage,
   TaskOverrides,
+  DraftImageUploadResponse,
+  RemoveDraftImagesRequest,
 } from "../protocol";
 import { canonicalUserTextFromDisplayMessage } from "../userText";
 import type { TaskState } from "../types";
@@ -382,6 +384,35 @@ export class HarnessClient {
       tool_use_id: pending.toolUseId,
       draft,
     });
+  }
+
+  async uploadDraftImage(
+    tid: number,
+    id: string,
+    name: string,
+    mediaType: string,
+    bytes: Uint8Array<ArrayBuffer>,
+  ): Promise<DraftImageUploadResponse> {
+    const url = new URL("/api/draft-image", "http://127.0.0.1:3940");
+    url.search = new URLSearchParams({ tid: String(tid), id, name }).toString();
+    const response = await fetch(url, {
+      method: "POST",
+      body: bytes,
+      headers: { "Content-Type": mediaType, Origin: url.origin },
+    });
+    if (!response.ok)
+      throw new Error(
+        `Draft image upload failed (${response.status}): ${await response.text()}`,
+      );
+    return (await response.json()) as DraftImageUploadResponse;
+  }
+
+  removeDraftImages(tid: number, ids: string[]) {
+    this.send({
+      type: "remove_draft_images",
+      tid,
+      ids,
+    } satisfies RemoveDraftImagesRequest);
   }
 
   saveDraft(tid: number, draft: string) {

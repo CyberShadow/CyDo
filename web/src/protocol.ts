@@ -1,3 +1,5 @@
+import type { DraftImageList } from "./generated/protocol";
+
 // Agent-agnostic protocol types.
 //
 // Agnostic event types are generated from D structs in source/cydo/protocol/package.d.
@@ -10,6 +12,11 @@
 export type {
   AskUserQuestionDraftAnswer,
   AskUserDraftUpdatedMessage,
+  DraftImage,
+  DraftImageList,
+  DraftImageUploadResponse,
+  DraftImagesUpdatedMessage,
+  RemoveDraftImagesRequest,
   PermissionDraftUpdatedMessage,
   PermissionPromptDraft,
   PermissionPromptTimeoutCancelledMessage,
@@ -297,6 +304,7 @@ export interface TaskListEntry {
   archived?: boolean;
   archiving?: boolean;
   draft?: string;
+  draft_images?: DraftImageList;
   error?: string;
   created_at?: number;
   last_active?: number;
@@ -561,6 +569,7 @@ export type ControlMessage =
   | import("./generated/protocol").PermissionPromptTimeoutCancelledMessage
   | import("./generated/protocol").PermissionDraftUpdatedMessage
   | DraftUpdatedMessage
+  | import("./generated/protocol").DraftImagesUpdatedMessage
   | import("./generated/protocol").TaskWriteResultMessage
   | ServerStatusMessage
   | TaskDeletedMessage

@@ -40,6 +40,7 @@ export const controlDisposition = {
   task_history_end: "task",
   suggestions_update: "task",
   draft_updated: "task",
+  draft_images_updated: "task",
   history_operations: "task",
   undo_preview: "task",
   undo_result: "task",
@@ -154,6 +155,7 @@ export function taskStateFromEntry(
       overrides: entry.overrides,
       childCount: entry.child_count,
       creatorTid: entry.creator_tid || undefined,
+      serverDraftImages: entry.draft_images ?? base.serverDraftImages,
       serverDraft: hasDraft ? entry.draft || undefined : base.serverDraft,
       error: entry.error || undefined,
     };
@@ -198,6 +200,7 @@ export function taskStateFromEntry(
     error: entry.error || undefined,
     createdAt: entry.created_at || existing.createdAt,
     lastActive: entry.last_active || existing.lastActive,
+    serverDraftImages: entry.draft_images ?? existing.serverDraftImages,
     serverDraft: hasDraft ? entry.draft || undefined : existing.serverDraft,
   };
 }
@@ -270,6 +273,10 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         ...task,
         suggestions: { items: msg.suggestions, traceId: msg.trace_id },
       };
+    case "draft_images_updated":
+      if (msg.draft_images.seq < task.serverDraftImages.seq)
+        throw new Error("Draft image sequence went backwards");
+      return { ...task, serverDraftImages: msg.draft_images };
     case "draft_updated":
       return { ...task, serverDraft: msg.new_draft || undefined };
     case "history_operations":

@@ -127,6 +127,7 @@ export class TaskModel {
       case "history_operations":
       case "undo_preview":
       case "undo_result":
+      case "draft_images_updated":
       case "ask_user_question":
       case "ask_user_draft_updated":
       case "permission_draft_updated":

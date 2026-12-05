@@ -142,6 +142,7 @@ export function dispatchServerFrame(
     raw.type === "permission_draft_updated" ||
     raw.type === "permission_prompt_timeout_cancelled" ||
     raw.type === "draft_updated" ||
+    raw.type === "draft_images_updated" ||
     raw.type === "server_status" ||
     raw.type === "task_deleted" ||
     raw.type === "notices_list" ||
