@@ -7,7 +7,7 @@ import { expect, it } from "vitest";
 import { ownedRoots } from "../../test-support/preactAct";
 import { withTaskLinks } from "../../test-support/taskLinks";
 import { LocalFileContext } from "../LocalFileContext";
-import { MarkdownDiffPreview } from "./MarkdownDiffPreview";
+import { MarkdownRenderedDiff } from "./MarkdownRenderedDiff";
 
 const roots = ownedRoots();
 
@@ -24,13 +24,7 @@ async function renderDiff(oldText: string, newText: string) {
             openInFileViewer() {},
           }}
         >
-          <MarkdownDiffPreview
-            oldText={oldText}
-            newText={newText}
-            filePath="/workspace/docs/example.md"
-            sourceText=""
-            defaultSource={false}
-          />
+          <MarkdownRenderedDiff oldText={oldText} newText={newText} />
         </LocalFileContext.Provider>,
       ),
       root,

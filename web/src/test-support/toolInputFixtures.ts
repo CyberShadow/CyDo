@@ -51,7 +51,6 @@ const range = (offset: number, limit: number): DerivedRendering => ({
 
 const samplePatch =
   "*** Begin Patch\n*** Add File: sample.txt\n+sample patch content\n*** End Patch";
-const samplePatchSection = "*** Add File: sample.txt\n+sample patch content";
 
 export const applyPatchCompetingAliases = {
   input: "--- /first.txt\n+++ /first.txt\n@@ -1,2 +1,2 @@\n-old\n+new",
@@ -130,7 +129,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     derived: {
       input: (value) =>
         typeof value === "string" && value.trim() !== ""
-          ? preview(value === samplePatch ? samplePatchSection : value)
+          ? preview(value === samplePatch ? "sample patch content" : value)
           : undefined,
     },
   },

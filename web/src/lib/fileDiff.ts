@@ -1,0 +1,49 @@
+import { isMarkdownPath, isSvgPath, looksLikeSvg } from "./fileFormats";
+import type { PatchHunk } from "./patches";
+
+export type FileDiffSource =
+  | { kind: "content"; content: string }
+  | { kind: "texts"; oldText: string; newText: string; hunks?: PatchHunk[] }
+  // A pair of edit fragments. Never treated as a whole document.
+  | { kind: "fragments"; oldText: string; newText: string }
+  | { kind: "hunks"; hunks: PatchHunk[] }
+  | { kind: "patch"; patchText: string; hunks: PatchHunk[] | null };
+
+export type RenderedSpec =
+  | { kind: "markdown-hunks"; hunks: PatchHunk[] }
+  | { kind: "markdown-fragments"; oldText: string; newText: string }
+  | {
+      kind: "diff";
+      format: "markdown" | "svg";
+      oldText: string;
+      newText: string;
+    };
+
+export function selectFileDiffViews(
+  path: string | undefined,
+  source: Exclude<FileDiffSource, { kind: "content" }>,
+): RenderedSpec | null {
+  let rendered: RenderedSpec | null = null;
+  if (source.kind === "hunks" || source.kind === "patch") {
+    if (isMarkdownPath(path) && source.hunks?.length) {
+      rendered = { kind: "markdown-hunks", hunks: source.hunks };
+    }
+  } else {
+    const { oldText, newText } = source;
+    if (isMarkdownPath(path)) {
+      rendered =
+        source.kind === "texts"
+          ? { kind: "diff", format: "markdown", oldText, newText }
+          : { kind: "markdown-fragments", oldText, newText };
+    } else if (
+      source.kind === "texts" &&
+      isSvgPath(path) &&
+      (oldText !== "" || newText !== "") &&
+      (oldText === "" || looksLikeSvg(oldText)) &&
+      (newText === "" || looksLikeSvg(newText))
+    ) {
+      rendered = { kind: "diff", format: "svg", oldText, newText };
+    }
+  }
+  return rendered;
+}

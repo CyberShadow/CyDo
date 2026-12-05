@@ -3,7 +3,7 @@ import { act } from "preact/test-utils";
 import { expect, it } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
 import { Markdown } from "./Markdown";
-import { MarkdownDiffPreview } from "./file-preview/MarkdownDiffPreview";
+import { MarkdownRenderedDiff } from "./file-preview/MarkdownRenderedDiff";
 
 const roots = ownedRoots();
 
@@ -54,15 +54,7 @@ it.each([
     const diff = roots.create();
     await act(() => {
       roots.render(<Markdown text={source} />, chat);
-      roots.render(
-        <MarkdownDiffPreview
-          oldText=""
-          newText={source}
-          sourceText=""
-          defaultSource={false}
-        />,
-        diff,
-      );
+      roots.render(<MarkdownRenderedDiff oldText="" newText={source} />, diff);
     });
 
     expect(listShape(chat.querySelector(".markdown")!)).toBe(expected);

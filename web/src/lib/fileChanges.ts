@@ -1,3 +1,4 @@
+import type { FileDiffSource } from "./fileDiff";
 import { InputFields, object, oneOf, string, text } from "./inputFields";
 import type { BashEditDiff, FileChangePayload, FileEditOp } from "../types";
 import {
@@ -24,6 +25,7 @@ export interface NormalizedFileChange {
   newText?: string;
   content?: string;
   patchText?: string;
+  patchHasBody?: boolean;
   patchHunks?: PatchHunk[];
   raw: unknown;
 }
@@ -180,8 +182,9 @@ function normalizeApplyPatchSections(
           ? ""
           : undefined,
     patchText: section.patchText,
+    patchHasBody: section.hasBody,
     patchHunks:
-      section.op === "update"
+      section.op !== "add"
         ? (parsePatchHunksFromText(section.patchText) ?? undefined)
         : undefined,
     raw: section,
@@ -256,5 +259,38 @@ export function toFileEditOperation(
   ) {
     return op;
   }
+  return null;
+}
+
+export function fileDiffSourceFromChange(
+  change: NormalizedFileChange,
+  preservePatchSource: boolean,
+): FileDiffSource | null {
+  const { op, content, oldText, newText, patchText, patchHunks } = change;
+  if (
+    op === "add" &&
+    typeof content === "string" &&
+    (content !== "" || !change.patchHasBody)
+  )
+    return { kind: "content", content };
+  if (op === "delete" && patchText !== undefined) {
+    return change.patchHasBody
+      ? { kind: "patch", patchText, hunks: patchHunks ?? null }
+      : null;
+  }
+  const hasTexts = typeof oldText === "string" && typeof newText === "string";
+  if (
+    !patchHunks?.length &&
+    ((op === "delete" && !hasTexts) || (oldText === "" && newText === ""))
+  )
+    return null;
+  if (hasTexts) return { kind: "texts", oldText, newText };
+  if (
+    typeof patchText === "string" &&
+    (preservePatchSource || !patchHunks?.length)
+  )
+    return { kind: "patch", patchText, hunks: patchHunks ?? null };
+  if (patchHunks?.length) return { kind: "hunks", hunks: patchHunks };
+  if (typeof content === "string") return { kind: "content", content };
   return null;
 }

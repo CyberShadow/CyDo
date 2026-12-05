@@ -668,7 +668,7 @@ describe("tool input views", () => {
       type: "add",
       tag: "Add",
       diff: "added content",
-      selector: ".diff-added",
+      selector: "pre.write-content",
       content: "added content",
     },
     {
@@ -702,7 +702,11 @@ describe("tool input views", () => {
           "old content",
         );
       }
-      expect(root.querySelector("pre.write-content")).toBeNull();
+      if (type === "add") {
+        expect(root.querySelector(".diff-view")).toBeNull();
+      } else {
+        expect(root.querySelector("pre.write-content")).toBeNull();
+      }
       expect(fieldLabels(root)).toEqual([]);
     },
   );
@@ -784,7 +788,6 @@ describe("tool input views", () => {
       svgImage?: boolean;
     };
     const beforeImage = ".svg-diff-side:first-child img";
-    const afterImage = ".svg-diff-side:last-child img";
 
     const fileRows: Array<{
       name: string;
@@ -830,8 +833,18 @@ describe("tool input views", () => {
         name: "incomplete hunk",
         source: implicitDiff.replace("-1 +1", "-1,2 +1,2"),
       },
-      { name: "add with LF", type: "add", source: "a\nb" },
-      { name: "add with CRLF", type: "add", source: "a\r\nb" },
+      {
+        name: "add with LF",
+        type: "add",
+        source: "a\nb",
+        preview: "pre.write-content",
+      },
+      {
+        name: "add with CRLF",
+        type: "add",
+        source: "a\r\nb",
+        preview: "pre.write-content",
+      },
       { name: "delete with CRLF", type: "delete", source: "a\r\nb" },
       {
         name: "delete Markdown",
@@ -879,11 +892,7 @@ describe("tool input views", () => {
         name: "update SVG",
         path: "/x.svg",
         source: svgDiff,
-        preview: ".markdown-diff-wrap",
-        rendered: [
-          { selector: beforeImage, text: "<text>old</text>", svgImage: true },
-          { selector: afterImage, text: "<text>new</text>", svgImage: true },
-        ],
+        preview: ".diff-view",
       },
     ];
     const codexRows = fileRows.map(
@@ -912,6 +921,9 @@ describe("tool input views", () => {
         renderInput(root, toolInputFixtures[key]!, input);
         expect(root.querySelector(preview)).not.toBeNull();
         expect(fieldRows(root, field)).toHaveLength(0);
+        if (key === "codex/fileChange" && preview === ".diff-view") {
+          expect(root.querySelector('[title="Show rendered"]')).toBeNull();
+        }
         if (rendered) {
           const toggle = root.querySelector<HTMLButtonElement>(
             '[title="Show rendered"]',
@@ -1014,11 +1026,19 @@ describe("tool input views", () => {
     renderInput(root, toolInputFixtures["codex/fileChange"]!, {
       changes: [{ path: "/sample/change.md", kind: { type: "update" }, diff }],
     });
-    expect(root.querySelector("pre.write-content")?.textContent).toBe(diff);
+    expect(root.querySelector(".diff-added")?.textContent).toContain(
+      "new paragraph",
+    );
     await act(() => {
       root.querySelector<HTMLButtonElement>('[title="Show rendered"]')!.click();
     });
-    expect(root.textContent).toContain("new paragraph");
+    expect(root.querySelector(".markdown-diff")?.textContent).toContain(
+      "new paragraph",
+    );
+    await act(() => {
+      root.querySelector<HTMLButtonElement>('[title="Show source"]')!.click();
+    });
+    expect(root.querySelector("pre.write-content")?.textContent).toBe(diff);
   });
 
   it("keeps the Write source available when the Markdown preview omits it", async () => {
@@ -1128,6 +1148,35 @@ describe("tool input views", () => {
     expect(root.querySelector("pre.write-content")?.textContent).toBe("");
     expect(fieldLabels(root)).toEqual([]);
   });
+
+  it.each([
+    ["empty.md", ".markdown-diff-wrap .markdown-diff-wrap"],
+    ["empty.svg", 'img[alt="SVG preview"]'],
+    ["empty.txt", "pre.write-content"],
+  ])(
+    "renders a preview body for an empty Codex add of %s",
+    async (path, body) => {
+      const root = roots.create();
+      renderInput(root, toolInputFixtures["codex/fileChange"]!, {
+        changes: [{ path, kind: { type: "add" }, diff: "" }],
+      });
+
+      const preview = root.querySelector(body);
+      expect(preview).not.toBeNull();
+      if (path === "empty.md") {
+        const toggle = preview!.querySelector<HTMLButtonElement>(
+          'button[title="Show source"]',
+        );
+        expect(toggle).not.toBeNull();
+        await act(() => {
+          toggle!.click();
+        });
+        expect(preview!.querySelector("pre.write-content")?.textContent).toBe(
+          "",
+        );
+      }
+    },
+  );
 
   it("shows a Codex rename destination", () => {
     const root = roots.create();
@@ -1475,7 +1524,11 @@ describe("codex/fileChange path copy buttons", () => {
       { path: "src/main.ts", kind: { type: "add" }, diff: "" },
     ]);
 
-    const copyButtonCount = (html.match(/class="btn-copy"/g) ?? []).length;
+    const root = document.createElement("div");
+    root.innerHTML = html;
+    const copyButtonCount = root.querySelectorAll(
+      ".tool-path-wrap .btn-copy",
+    ).length;
     expect(copyButtonCount).toBe(1);
     expect(html).toContain("tool-path-wrap");
   });
@@ -1487,7 +1540,11 @@ describe("codex/fileChange path copy buttons", () => {
       { kind: { type: "delete" }, diff: "unattributed deletion" },
     ]);
 
-    const copyButtonCount = (html.match(/class="btn-copy"/g) ?? []).length;
+    const root = document.createElement("div");
+    root.innerHTML = html;
+    const copyButtonCount = root.querySelectorAll(
+      ".tool-path-wrap .btn-copy",
+    ).length;
     expect(copyButtonCount).toBe(2);
     expect(html).toContain("unattributed deletion");
   });

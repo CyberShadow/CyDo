@@ -6,7 +6,7 @@ import {
 } from "../../highlight";
 import { DiffView } from "../diff/DiffView";
 import { CodePre } from "../CopyButton";
-import { SvgPreview } from "./FileContentPreview";
+import { SvgRenderedDiff } from "./SvgRenderedDiff";
 import { SourceRenderedToggle } from "./SourceRenderedToggle";
 
 export function SvgDiffPreview({
@@ -61,16 +61,7 @@ export function SvgDiffPreview({
         )
       }
       renderedView={
-        <div class="svg-diff-preview">
-          <div class="svg-diff-side">
-            <div class="svg-diff-label">Before</div>
-            <SvgPreview content={fullBefore} />
-          </div>
-          <div class="svg-diff-side">
-            <div class="svg-diff-label">After</div>
-            <SvgPreview content={fullAfter} />
-          </div>
-        </div>
+        <SvgRenderedDiff oldText={fullBefore} newText={fullAfter} />
       }
     />
   );

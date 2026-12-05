@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   decodeApplyPatchInput,
+  fileDiffSourceFromChange,
   fileEditPayloadFromNormalizedChange,
   getApplyPatchFileChanges,
+  getBashEditDiffFileChanges,
   parseCodexFileChanges,
 } from "./fileChanges";
 import { InputFields } from "./inputFields";
+import type { PatchHunk } from "./patches";
 
 describe("fileChanges", () => {
   it("keeps non-protocol codex fileChange rows unparsed", () => {
@@ -128,6 +131,229 @@ describe("fileChanges", () => {
       path: "docs/removed.md",
       op: "delete",
       content: "",
+    });
+  });
+});
+
+describe("fileDiffSourceFromChange", () => {
+  const hunks: PatchHunk[] = [
+    {
+      oldStart: 1,
+      oldLines: 1,
+      newStart: 1,
+      newLines: 1,
+      lines: ["-old", "+new"],
+    },
+  ];
+  const patchText = "@@ -1 +1 @@\n-old\n+new";
+
+  it.each([
+    ["docs/new.md", "# New"],
+    ["src/new.ts", "export const count = 1;"],
+    ["empty.md", ""],
+    ["empty.svg", ""],
+    ["empty.txt", ""],
+  ])("uses content for a Codex add of %s", (path, diff) => {
+    const {
+      changes: [change],
+    } = parseCodexFileChanges({
+      changes: [{ path, kind: { type: "add" }, diff }],
+    });
+
+    expect(fileDiffSourceFromChange(change!, false)).toEqual({
+      kind: "content",
+      content: diff,
+    });
+  });
+
+  it("uses the before and empty after texts for a Codex delete", () => {
+    const {
+      changes: [change],
+    } = parseCodexFileChanges({
+      changes: [
+        { path: "docs/old.md", kind: { type: "delete" }, diff: "# Old" },
+      ],
+    });
+
+    expect(fileDiffSourceFromChange(change!, false)).toEqual({
+      kind: "texts",
+      oldText: "# Old",
+      newText: "",
+    });
+  });
+
+  it.each(["empty.md", "empty.svg", "empty.txt"])(
+    "omits a preview for a Codex delete of %s",
+    (path) => {
+      const {
+        changes: [change],
+      } = parseCodexFileChanges({
+        changes: [{ path, kind: { type: "delete" }, diff: "" }],
+      });
+
+      expect(fileDiffSourceFromChange(change!, false)).toBeNull();
+    },
+  );
+
+  it("uses line-numbered hunks for a Codex patch update", () => {
+    const {
+      changes: [change],
+    } = parseCodexFileChanges({
+      changes: [
+        { path: "docs/guide.md", kind: { type: "update" }, diff: patchText },
+      ],
+    });
+
+    expect(fileDiffSourceFromChange(change!, false)).toEqual({
+      kind: "hunks",
+      hunks,
+    });
+  });
+
+  it("keeps the original apply_patch update text when requested", () => {
+    const [change] = getApplyPatchFileChanges({
+      input: [
+        "*** Begin Patch",
+        "*** Update File: docs/guide.md",
+        patchText,
+        "*** End Patch",
+      ].join("\n"),
+    });
+
+    expect(fileDiffSourceFromChange(change!, true)).toEqual({
+      kind: "patch",
+      patchText: `*** Update File: docs/guide.md
+${patchText}`,
+      hunks,
+    });
+  });
+
+  describe.each([
+    {
+      format: "native",
+      prefix: "*** Begin Patch\n",
+      header: "*** Delete File: docs/old.md",
+      suffix: "\n*** End Patch",
+    },
+    {
+      format: "unified",
+      prefix:
+        "diff --git a/docs/old.md b/docs/old.md\ndeleted file mode 100644\n",
+      header: "--- a/docs/old.md\n+++ /dev/null",
+      suffix: "",
+    },
+  ])("$format apply_patch deletion", ({ prefix, header, suffix }) => {
+    it.each([
+      { scenario: "header only", body: "" },
+      { scenario: "blank LF lines", body: "\n\n" },
+      { scenario: "blank CRLF lines", body: "\n\n", eol: "\r\n" },
+      {
+        scenario: "blank-separated hunks",
+        body: "\n@@ -1 +0,0 @@\n-first\n\n@@ -3 +1,0 @@\n-third",
+        preview: true,
+      },
+      {
+        scenario: "malformed hunk",
+        body: "\n@@ -1 +0,0 @@\n*invalid hunk line",
+        preview: true,
+      },
+      {
+        scenario: "body without a hunk header",
+        body: "\n-removed text",
+        preview: true,
+      },
+    ])("handles $scenario", ({ body, eol = "\n", preview }) => {
+      const patchText = header + body;
+      const [change] = getApplyPatchFileChanges({
+        input: (prefix + patchText + suffix).replaceAll("\n", eol),
+      });
+
+      expect(change).toMatchObject({ op: "delete", path: "docs/old.md" });
+      expect(fileDiffSourceFromChange(change!, true)).toEqual(
+        preview ? { kind: "patch", patchText, hunks: null } : null,
+      );
+    });
+  });
+
+  it("retains the per-file patch for a unified addition with an unextracted body", () => {
+    const patchText =
+      "--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+++ looks like header\n\n";
+    const [change] = getApplyPatchFileChanges({
+      input: "diff --git a/x b/x\nnew file mode 100644\n" + patchText,
+    });
+
+    expect(change).toMatchObject({ op: "add", path: "x" });
+    expect(fileDiffSourceFromChange(change!, true)).toEqual({
+      kind: "patch",
+      patchText,
+      hunks: null,
+    });
+  });
+
+  it("uses empty content for a header-only unified addition", () => {
+    const [change] = getApplyPatchFileChanges({
+      input: "--- /dev/null\n+++ b/x\n",
+    });
+
+    expect(change).toMatchObject({ op: "add", path: "x" });
+    expect(fileDiffSourceFromChange(change!, true)).toEqual({
+      kind: "content",
+      content: "",
+    });
+  });
+
+  it("uses the hunks supplied by a Bash edit-diff", () => {
+    const [change] = getBashEditDiffFileChanges({
+      files: [{ filePath: "docs/guide.md", hunks }],
+      moreFiles: 0,
+    });
+
+    expect(fileDiffSourceFromChange(change!, false)).toEqual({
+      kind: "hunks",
+      hunks,
+    });
+  });
+
+  it("keeps the hunks supplied by a Bash deletion", () => {
+    const deletedHunks = [
+      { oldStart: 1, oldLines: 1, newStart: 0, newLines: 0, lines: ["-# Old"] },
+    ];
+    const [change] = getBashEditDiffFileChanges({
+      files: [{ filePath: "docs/old.md", deleted: true, hunks: deletedHunks }],
+      moreFiles: 0,
+    });
+    expect(fileDiffSourceFromChange(change!, false)).toEqual({
+      kind: "hunks",
+      hunks: deletedHunks,
+    });
+  });
+
+  it("falls back to patch text when there are no parsed hunks", () => {
+    expect(
+      fileDiffSourceFromChange(
+        {
+          path: "docs/guide.md",
+          op: "update",
+          label: "Patch",
+          patchText,
+          raw: {},
+        },
+        false,
+      ),
+    ).toEqual({ kind: "patch", patchText, hunks: null });
+  });
+
+  it("uses full content for a Codex update without a patch", () => {
+    const diff = "# Replacement";
+    const {
+      changes: [change],
+    } = parseCodexFileChanges({
+      changes: [{ path: "docs/guide.md", kind: { type: "update" }, diff }],
+    });
+
+    expect(fileDiffSourceFromChange(change!, false)).toEqual({
+      kind: "content",
+      content: diff,
     });
   });
 });

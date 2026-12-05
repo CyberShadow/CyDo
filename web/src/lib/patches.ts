@@ -12,6 +12,7 @@ export interface ApplyPatchSection {
   path: string;
   op: ApplyPatchOperation;
   patchText: string;
+  hasBody: boolean;
   addedContent?: string;
 }
 
@@ -288,6 +289,9 @@ function parseBeginPatchSections(patchText: string): ApplyPatchSection[] {
       path,
       op,
       patchText: sectionLines.join("\n"),
+      hasBody: sectionLines
+        .slice(1)
+        .some((line) => line !== "" && line !== "\r"),
       addedContent: op === "add" ? addedContentLines.join("\n") : undefined,
     });
   }
@@ -404,6 +408,9 @@ function parseUnifiedDiffSections(patchText: string): ApplyPatchSection[] {
       path,
       op,
       patchText: sectionLines.join("\n"),
+      hasBody: sectionLines
+        .slice(2)
+        .some((line) => line !== "" && line !== "\r"),
       addedContent,
     });
   }

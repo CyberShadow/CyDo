@@ -8,82 +8,13 @@ import {
 } from "../highlight";
 import {
   applyPatchChanges,
+  fileDiffSourceFromChange,
   type NormalizedFileChange,
 } from "../lib/fileChanges";
-import {
-  detectRenderableFormat,
-  isMarkdownPath,
-  isSvgPath,
-  looksLikeSvg,
-} from "../lib/fileFormats";
-import { looksLikePatchText, type PatchHunk } from "../lib/patches";
 import { CodePre } from "./CopyButton";
-import { DiffView, HunkDiffView } from "./diff/DiffView";
-import { FileContentPreview } from "./file-preview/FileContentPreview";
-import { MarkdownDiffPreview } from "./file-preview/MarkdownDiffPreview";
 import { DiffWithToggle } from "./diff/DiffWithToggle";
-import { SvgDiffPreview } from "./file-preview/SvgDiffPreview";
+import { FileDiffPreview } from "./file-preview/FileDiffPreview";
 import { PathDisplay } from "./PathDisplay";
-
-function deriveHunkTextPair(
-  hunks: PatchHunk[] | undefined,
-): { oldText: string; newText: string } | null {
-  if (!hunks || hunks.length === 0) return null;
-  const oldLines: string[] = [];
-  const newLines: string[] = [];
-  for (const hunk of hunks) {
-    for (const line of hunk.lines) {
-      const prefix = line[0];
-      const content = line.slice(1);
-      if (prefix === " " || prefix === "-") oldLines.push(content);
-      if (prefix === " " || prefix === "+") newLines.push(content);
-    }
-  }
-  if (oldLines.length === 0 && newLines.length === 0) return null;
-  return { oldText: oldLines.join("\n"), newText: newLines.join("\n") };
-}
-
-function hasSufficientPatchContextForRenderedPreview(
-  hunks: PatchHunk[] | undefined,
-): boolean {
-  if (!hunks || hunks.length === 0) return false;
-  const first = hunks[0]!;
-  if (first.oldStart !== 1 || first.newStart !== 1) return false;
-
-  let expectedOldStart = 1;
-  let expectedNewStart = 1;
-  let sawContextLine = false;
-  for (const hunk of hunks) {
-    if (
-      hunk.oldStart !== expectedOldStart ||
-      hunk.newStart !== expectedNewStart
-    ) {
-      return false;
-    }
-    for (const line of hunk.lines) {
-      if (line.startsWith(" ")) {
-        sawContextLine = true;
-        break;
-      }
-    }
-    expectedOldStart += Math.max(hunk.oldLines, 1);
-    expectedNewStart += Math.max(hunk.newLines, 1);
-  }
-  return sawContextLine;
-}
-
-function ChangePatchFallback({ change }: { change: NormalizedFileChange }) {
-  const patchText = change.patchText ?? "";
-  const { tokens, pending } = useHighlight(patchText, "diff");
-  return (
-    <CodePre
-      class={highlightClass(pending, "write-content")}
-      copyText={patchText}
-    >
-      {renderHighlightedSource(patchText, tokens)}
-    </CodePre>
-  );
-}
 
 function ApplyPatchFallback({ patchText }: { patchText: string }) {
   const { tokens: patchTokens, pending } = useHighlight(patchText, "diff");
@@ -137,47 +68,7 @@ export function FileChangeRow({
   children?: ComponentChildren;
 }) {
   const path = change.path ?? undefined;
-  const renderableContentFormat = detectRenderableFormat(path, change.content);
-  const canRenderAddedContent =
-    change.op === "add" &&
-    typeof change.content === "string" &&
-    renderableContentFormat != null;
-  const patchTextPair = deriveHunkTextPair(change.patchHunks);
-  const hasRenderablePatchContext = hasSufficientPatchContextForRenderedPreview(
-    change.patchHunks,
-  );
-  const canRenderPatchMarkdown =
-    isMarkdownPath(path) &&
-    patchTextPair != null &&
-    (patchTextPair.oldText.length > 0 || patchTextPair.newText.length > 0) &&
-    hasRenderablePatchContext;
-  const canRenderPatchSvg =
-    isSvgPath(path) &&
-    patchTextPair != null &&
-    looksLikeSvg(patchTextPair.oldText) &&
-    looksLikeSvg(patchTextPair.newText) &&
-    hasRenderablePatchContext;
-  const canRenderDiffMarkdown =
-    typeof change.oldText === "string" &&
-    typeof change.newText === "string" &&
-    isMarkdownPath(path);
-  const canRenderDiffSvg =
-    typeof change.oldText === "string" &&
-    typeof change.newText === "string" &&
-    isSvgPath(path);
-  const contentText = change.content ?? "";
-  const contentLang = looksLikePatchText(contentText)
-    ? "diff"
-    : path
-      ? langFromPath(path)
-      : null;
-  const { tokens: contentTokens, pending: contentPending } = useHighlight(
-    contentText,
-    contentLang,
-  );
-  const shouldSuppressContentFallback =
-    preservePatchSource && typeof change.patchText === "string";
-
+  const diffSource = fileDiffSourceFromChange(change, preservePatchSource);
   return (
     <div class="filechange-change">
       {showMeta && (
@@ -189,125 +80,25 @@ export function FileChangeRow({
           )}
         </div>
       )}
-      {canRenderAddedContent ? (
-        <FileContentPreview
-          filePath={path}
-          content={change.content ?? ""}
-          defaultSource={false}
-        />
-      ) : null}
-      {!canRenderAddedContent && canRenderDiffMarkdown && (
-        <MarkdownDiffPreview
-          oldText={change.oldText ?? ""}
-          newText={change.newText ?? ""}
-          filePath={path}
-          sourceText={source}
-          defaultSource={true}
-        />
-      )}
-      {!canRenderAddedContent && canRenderDiffSvg && (
-        <SvgDiffPreview
-          oldText={change.oldText ?? ""}
-          newText={change.newText ?? ""}
-          filePath={path}
-          sourceText={source}
-          defaultSource={true}
+      {diffSource && (
+        <FileDiffPreview
+          path={path}
+          source={diffSource}
+          raw={
+            source === undefined
+              ? undefined
+              : {
+                  text: source,
+                  language:
+                    diffSource.kind === "hunks" || diffSource.kind === "patch"
+                      ? "diff"
+                      : path
+                        ? langFromPath(path)
+                        : null,
+                }
+          }
         />
       )}
-      {!canRenderAddedContent &&
-        !canRenderDiffMarkdown &&
-        !canRenderDiffSvg &&
-        typeof change.oldText === "string" &&
-        typeof change.newText === "string" &&
-        (source === undefined ? (
-          <DiffView
-            oldStr={change.oldText}
-            newStr={change.newText}
-            filePath={path}
-          />
-        ) : (
-          <DiffWithToggle
-            rawText={source}
-            rawLanguage={path ? langFromPath(path) : null}
-          >
-            <DiffView
-              oldStr={change.oldText}
-              newStr={change.newText}
-              filePath={path}
-            />
-          </DiffWithToggle>
-        ))}
-      {!canRenderAddedContent && canRenderPatchMarkdown && (
-        <MarkdownDiffPreview
-          oldText={patchTextPair.oldText}
-          newText={patchTextPair.newText}
-          filePath={path}
-          sourceText={change.patchText}
-          defaultSource={true}
-        />
-      )}
-      {!canRenderAddedContent && canRenderPatchSvg && (
-        <SvgDiffPreview
-          oldText={patchTextPair.oldText}
-          newText={patchTextPair.newText}
-          filePath={path}
-          sourceText={change.patchText}
-          defaultSource={true}
-        />
-      )}
-      {!canRenderAddedContent &&
-        !canRenderPatchMarkdown &&
-        !canRenderPatchSvg &&
-        !preservePatchSource &&
-        change.patchHunks &&
-        change.patchHunks.length > 0 &&
-        (source === undefined ? (
-          <HunkDiffView hunks={change.patchHunks} filePath={path} />
-        ) : (
-          <DiffWithToggle rawText={source}>
-            <HunkDiffView hunks={change.patchHunks} filePath={path} />
-          </DiffWithToggle>
-        ))}
-      {!canRenderAddedContent &&
-        !canRenderPatchMarkdown &&
-        !canRenderPatchSvg &&
-        typeof change.patchText === "string" &&
-        (preservePatchSource ||
-          !change.patchHunks ||
-          change.patchHunks.length === 0) && (
-          <ChangePatchFallback change={change} />
-        )}
-      {!canRenderAddedContent &&
-        typeof change.content === "string" &&
-        typeof change.oldText !== "string" &&
-        !canRenderDiffMarkdown &&
-        !canRenderDiffSvg &&
-        !canRenderPatchMarkdown &&
-        !canRenderPatchSvg &&
-        !shouldSuppressContentFallback &&
-        renderableContentFormat != null && (
-          <FileContentPreview
-            filePath={path}
-            content={change.content}
-            defaultSource={false}
-          />
-        )}
-      {!canRenderAddedContent &&
-        typeof change.content === "string" &&
-        typeof change.oldText !== "string" &&
-        renderableContentFormat == null &&
-        !canRenderDiffMarkdown &&
-        !canRenderDiffSvg &&
-        !canRenderPatchMarkdown &&
-        !canRenderPatchSvg &&
-        !shouldSuppressContentFallback && (
-          <CodePre
-            class={highlightClass(contentPending, "write-content")}
-            copyText={change.content}
-          >
-            {renderHighlightedSource(change.content, contentTokens)}
-          </CodePre>
-        )}
       {children}
     </div>
   );

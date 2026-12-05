@@ -300,6 +300,14 @@ export function DiffView({
   );
 }
 
+export function HunkDiffHeader({ hunk }: { hunk: PatchHunk }) {
+  return (
+    <div class="diff-header">
+      @@ -{hunk.oldStart},{hunk.oldLines} +{hunk.newStart},{hunk.newLines} @@
+    </div>
+  );
+}
+
 export function HunkDiffView({
   hunks,
   filePath,
@@ -348,9 +356,7 @@ export function HunkDiffView({
     const hunk = hunks[hunkIndex]!;
     const keyPrefix = `h${hunkIndex}`;
     elements.push(
-      <div key={`${keyPrefix}-${rowKey++}`} class="diff-header">
-        @@ -{hunk.oldStart},{hunk.oldLines} +{hunk.newStart},{hunk.newLines} @@
-      </div>,
+      <HunkDiffHeader key={`${keyPrefix}-${rowKey++}`} hunk={hunk} />,
     );
 
     let oldLineNum = hunk.oldStart;
