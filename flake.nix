@@ -885,6 +885,7 @@ EOF
         in
         {
           inherit frontend frontendSrc exportCdnFixtures backend backendDebug protocol-codegen codex-cli copilot-cli copilot-extracted cydo cydoDebug cydoTest service fake-bwrap screenshots;
+          pi-cli = pkgs.callPackage ./nix/pi.nix {};
           default = cydo;
         } // lib.optionalAttrs (system == "x86_64-linux") {
           inherit backendStaticMusl releaseTarball;
