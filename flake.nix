@@ -401,7 +401,16 @@ EOF
           protocol-codegen = pkgs.buildDubPackage (nativeDubCache pkgs "debug" // {
             pname = "cydo-protocol-codegen";
             inherit version;
-            src = backendSrc;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./dub.sdl
+                ./dub.selections.json
+                ./source/cydo/protocol/package.d
+                ./source/cydo/protocol/typescript.d
+                ./source/cydo/agent/protocol_codegen.d
+              ];
+            };
             CYDO_SKIP_VERSION_GENERATION = "1";
             dubLock = ./dub-lock.json;
             dontStrip = true;
