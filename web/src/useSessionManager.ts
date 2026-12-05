@@ -363,6 +363,7 @@ export interface TaskManager {
   sendSuggestionFeedback: (tid: number, traceId: string, note: string) => void;
   editRawEvent: (tid: number, seq: number, content: string) => void;
   draftView: DraftView | null;
+  routeProjectNotFound: { workspace: string; projectName: string } | null;
   sidebarTasks: Array<{
     tid: number;
     alive: boolean;
@@ -4161,8 +4162,19 @@ export function useTaskManager(
     [projectTypeInfo],
   );
 
+  const routeProjectNotFound =
+    connected &&
+    activeTaskId === null &&
+    routeDraftProject?.projectPath === "" &&
+    routeWorkspaceSettled(workspaces, routeDraftProject.workspace)
+      ? {
+          workspace: routeDraftProject.workspace,
+          projectName: routeDraftProject.projectName,
+        }
+      : null;
+
   const draftView = useMemo<DraftView | null>(() => {
-    if (!routeDraftProject) return null;
+    if (!routeDraftProject || routeProjectNotFound) return null;
     const projectKey = createProjectKey(
       routeDraftProject.workspace,
       routeDraftProject.projectPath,
@@ -4244,6 +4256,7 @@ export function useTaskManager(
     removeDraftAttachment,
     openPersistedEvent,
     routeDraftProject,
+    routeProjectNotFound,
     selectedTid,
     submitDraft,
   ]);
@@ -4429,6 +4442,7 @@ export function useTaskManager(
     sendSuggestionFeedback,
     editRawEvent,
     draftView,
+    routeProjectNotFound,
     sidebarTasks,
     inputDraftTids,
     readInputDraft,
@@ -4465,6 +4479,15 @@ export function useTaskManager(
     },
     scanState,
   };
+}
+
+function routeWorkspaceSettled(
+  workspaces: WorkspaceInfo[],
+  workspaceName: string,
+): boolean {
+  return (
+    workspaces.find((ws) => ws.name === workspaceName)?.discovery !== "pending"
+  );
 }
 
 /** Find the relative project name given workspace name and absolute project path. */

@@ -273,6 +273,7 @@ export function useExportedTaskManager(): TaskManager {
     sendSuggestionFeedback: noop,
     editRawEvent: noop,
     draftView: null,
+    routeProjectNotFound: null,
     sidebarTasks,
     workspaces: [],
     entryPoints: [],

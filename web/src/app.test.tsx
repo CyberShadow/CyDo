@@ -211,6 +211,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         editMessage: vi.fn(),
         editRawEvent: vi.fn(),
         draftView: state.draftView,
+        routeProjectNotFound: null,
         sidebarTasks: state.sidebarTasks,
         workspaces: state.workspaces,
         entryPoints: state.entryPoints,
@@ -549,7 +550,7 @@ describe("project route discovery", () => {
     await publishWorkspace("ready");
 
     expect(root.textContent).toContain(
-      "Project not found in workspace workspace",
+      "Project project not found in workspace workspace",
     );
   });
 });
@@ -2192,6 +2193,57 @@ it("shows the CyDo logo, session-ended heading, and login link when signed out",
   expect(login?.getAttribute("href")).toBe(
     `/auth/login?next=${encodeURIComponent(location.pathname + location.search)}`,
   );
+});
+
+describe("missing projects", () => {
+  const roots = ownedRoots();
+
+  it.each([
+    ["source", "missing"],
+    ["nosuchws", "p"],
+  ])("shows a home link on /%s/%s", async (workspace, project) => {
+    liveManager.enabled = true;
+    state.realNavigation = true;
+    const initial = location.pathname;
+    onTestFinished(() => {
+      history.replaceState(null, "", initial);
+    });
+    history.replaceState(null, "", `/${workspace}/${project}`);
+
+    const root = roots.create();
+    roots.render(h(App, {}), root);
+    await actStep(() => {
+      liveManager.receive!({
+        type: "workspaces_list",
+        workspaces: [
+          {
+            name: "source",
+            discovery: "ready",
+            default_agent: "",
+            default_task_type: "",
+            projects: [
+              {
+                name: "project",
+                path: "/source-project",
+                exists: true,
+                virtual: false,
+              },
+            ],
+          },
+        ],
+      });
+    });
+    await actPoll({
+      description: "workspace list received",
+      ready: () => liveManager.manager?.workspaces.length === 1,
+    });
+
+    expect(root.querySelector(".session-empty-inner")?.textContent).toContain(
+      `Project ${project} not found in workspace ${workspace}`,
+    );
+    expect(root.querySelector('a[href="/"]')?.textContent).toBe("Go to home");
+    expect(root.textContent).not.toContain("Loading task…");
+  });
 });
 
 describe("missing numeric tasks", () => {

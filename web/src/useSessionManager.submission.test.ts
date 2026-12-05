@@ -2124,6 +2124,55 @@ describe("submission acknowledgement routing", () => {
     expect(testState.navigate).toHaveBeenCalledWith("/source/project/task/74");
   });
 
+  it("recovers a missing project route when the workspace list adds the project", async () => {
+    testState.route.project = "missing";
+    showDraftComposer = true;
+    expect((await renderManager()).routeProjectNotFound).toBeNull();
+    const connection = testState.connection!;
+
+    await act(() => {
+      connection.onControlMessage?.(workspaceCatalog());
+    });
+    const missing = await renderManager();
+    expect(missing.routeProjectNotFound).toEqual({
+      workspace: "source",
+      projectName: "missing",
+    });
+    expect(missing.draftView).toBeNull();
+
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "workspaces_list",
+        workspaces: [
+          {
+            name: "source",
+            discovery: "ready",
+            default_agent: "",
+            default_task_type: "",
+            projects: [
+              {
+                name: "project",
+                path: "/source-project",
+                exists: true,
+                virtual: false,
+              },
+              {
+                name: "missing",
+                path: "/missing-project",
+                exists: true,
+                virtual: false,
+              },
+            ],
+          },
+        ],
+      } satisfies ControlMessage);
+    });
+    const recovered = await renderManager();
+    expect(recovered.routeProjectNotFound).toBeNull();
+    expect(recovered.draftView).toMatchObject({ kind: "resolved" });
+    expect(root.querySelector("textarea")?.disabled).toBe(false);
+  });
+
   it("keeps an initialized editor editable while workspace metadata is temporarily absent", async () => {
     await bootstrapProject();
     const initial = (await renderManager()).draftView;
@@ -2157,7 +2206,9 @@ describe("submission acknowledgement routing", () => {
       } satisfies ControlMessage);
     });
 
-    const unavailable = (await renderManager()).draftView;
+    const cached = await renderManager();
+    expect(cached.routeProjectNotFound).toBeNull();
+    const unavailable = cached.draftView;
     if (!unavailable || unavailable.kind !== "resolved") {
       throw new Error("Cached project editor did not remain resolved");
     }

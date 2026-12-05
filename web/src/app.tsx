@@ -103,6 +103,7 @@ function AppContent() {
     sendSuggestionFeedback,
     editRawEvent,
     draftView,
+    routeProjectNotFound,
     sidebarTasks,
     inputDraftTids,
     readInputDraft,
@@ -540,6 +541,11 @@ function AppContent() {
     setSidebarOpen(false);
   }, []);
 
+  const routeProjectDiscoveryFailed =
+    routeProjectNotFound &&
+    workspaces.find((ws) => ws.name === routeProjectNotFound.workspace)
+      ?.discovery === "failed";
+
   const placeholderContent = activeTaskId?.startsWith("archive") ? (
     <span class="archive-placeholder">Archived tasks</span>
   ) : activeTaskId === "import" ? (
@@ -556,25 +562,25 @@ function AppContent() {
       <span>Task {activeTaskId} not found</span>
       <a href="/">Go to home</a>
     </>
+  ) : routeProjectNotFound ? (
+    <>
+      <span>
+        {routeProjectDiscoveryFailed
+          ? `Project discovery failed for workspace ${routeProjectNotFound.workspace}`
+          : `Project ${routeProjectNotFound.projectName} not found in workspace ${routeProjectNotFound.workspace}`}
+      </span>
+      <a href="/">Go to home</a>
+    </>
   ) : (
     <span>Loading task…</span>
   );
 
-  let unresolvedProjectMessage: string | undefined;
-  if (draftView?.kind === "unresolved") {
-    const workspace = workspaces.find((ws) => ws.name === activeWorkspace);
-    switch (workspace?.discovery) {
-      case "pending":
-        unresolvedProjectMessage = "Scanning projects…";
-        break;
-      case "failed":
-        unresolvedProjectMessage = `Project discovery failed for workspace ${workspace.name}`;
-        break;
-      case "ready":
-        unresolvedProjectMessage = `Project not found in workspace ${workspace.name}`;
-        break;
-    }
-  }
+  const unresolvedProjectMessage =
+    draftView?.kind === "unresolved" &&
+    workspaces.find((ws) => ws.name === activeWorkspace)?.discovery ===
+      "pending"
+      ? "Scanning projects…"
+      : undefined;
 
   const placeholderBar = (
     <SystemBanner
