@@ -4,6 +4,12 @@ import type { TaskState } from "../types";
 import type { WorkspaceInfo, TypeInfo } from "../useSessionManager";
 import type { Notice } from "../protocol";
 import { TaskIcon, ensureIconStyles } from "./TaskTypeIcon";
+import {
+  compareTasksByAttention,
+  taskAttentionTier,
+  TaskAttentionIcon,
+  type TaskWithTid,
+} from "../taskAttention";
 import { computeStatusClass } from "../taskStatus";
 import { isInteractiveTarget, relativeTime } from "../utils";
 import { NoticeBar } from "./NoticeBar";
@@ -130,7 +136,7 @@ function ActiveSessions({
 }) {
   const filterLower = filter.toLowerCase();
   const activeTasks = useMemo(() => {
-    const result: (TaskState & { tid: number })[] = [];
+    const result: TaskWithTid[] = [];
     for (const t of tasks.values()) {
       const includeInActiveSessions =
         t.alive ||
@@ -154,12 +160,7 @@ function ActiveSessions({
       if (tid === null) throw new Error(`Active task ${t.uuid} has no tid`);
       result.push({ ...t, tid });
     }
-    const priority = (task: TaskState) =>
-      task.hasPendingQuestion ? 2 : task.needsAttention ? 1 : 0;
-    result.sort(
-      (a, b) =>
-        priority(b) - priority(a) || (b.lastActive ?? 0) - (a.lastActive ?? 0),
-    );
+    result.sort(compareTasksByAttention);
     return result;
   }, [tasks, filterLower]);
 
@@ -175,7 +176,7 @@ function ActiveSessions({
         <div class="active-sessions-table">
           {activeTasks.map((t) => {
             const title = t.title || `Task ${t.tid}`;
-            const statusClass = computeStatusClass(t);
+            const tier = taskAttentionTier(t);
             const projName =
               workspaces
                 .find((w) => w.name === t.workspace)
@@ -186,26 +187,10 @@ function ActiveSessions({
               <a
                 key={t.uuid}
                 href={getTaskHref(String(t.tid))}
-                class={`active-sessions-row${
-                  t.hasPendingQuestion
-                    ? " asking"
-                    : t.needsAttention
-                      ? " attention"
-                      : ""
-                }`}
+                class={`active-sessions-row${tier ? ` ${tier}` : ""}`}
               >
                 <span class="active-sessions-icon">
-                  {t.hasPendingQuestion ? (
-                    <span class="task-type-icon task-type-icon-question asking" />
-                  ) : t.needsAttention ? (
-                    <span class="task-type-icon task-type-icon-check alive" />
-                  ) : (
-                    <TaskIcon
-                      taskType={t.taskType}
-                      taskTypes={taskTypes}
-                      class={statusClass || undefined}
-                    />
-                  )}
+                  <TaskAttentionIcon task={t} taskTypes={taskTypes} />
                 </span>
                 <span class="active-sessions-title" title={title}>
                   {title}

@@ -23,6 +23,7 @@
 
 [data-theme="light"] .sidebar-item.asking,
 [data-theme="light"] .active-sessions-row.asking,
+[data-theme="light"] .search-result-item.asking,
 [data-theme="light"] .sidebar-back-btn.has-question,
 [data-theme="light"] .hamburger-btn.has-question {
   background: rgba(180, 120, 0, 0.12);
@@ -391,20 +392,24 @@
   -webkit-mask-position: center;
 }
 
-.sidebar-item:hover {
+.sidebar-item:hover,
+.search-result-item:hover {
   background: var(--overlay-light-less);
 }
 
-.sidebar-item.active {
+.sidebar-item.active,
+.search-result-item.selected {
   background: rgba(152, 152, 152, 0.1);
   border-left-color: var(--accent);
 }
 
-.sidebar-item.attention {
+.sidebar-item.attention,
+.search-result-item.attention {
   background: rgba(76, 175, 80, 0.1);
 }
 
-.sidebar-item.asking {
+.sidebar-item.asking,
+.search-result-item.asking {
   background: rgba(255, 152, 0, 0.12);
 }
 
@@ -3853,7 +3858,8 @@ button.task-bar-title {
   border-color: var(--accent);
 }
 .ask-option-btn.selected,
-.task-settings-actions .btn[aria-pressed="true"] {
+.task-settings-actions .btn[aria-pressed="true"],
+.search-scope .btn[aria-pressed="true"] {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 15%, transparent);
 }
@@ -4932,12 +4938,13 @@ div.task-panel-title .task-panel-title-control {
   color: inherit;
   cursor: pointer;
   font-size: 13px;
+  border-left: 3px solid transparent;
   text-decoration: none;
 }
 
-.search-result-item:hover,
-.search-result-item.selected {
-  background: var(--overlay-light-more);
+.search-result-archived {
+  flex-shrink: 0;
+  background-color: var(--text-dim);
 }
 
 .search-result-title {
@@ -4972,14 +4979,34 @@ div.task-panel-title .task-panel-title-control {
 
 .search-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 8px 12px;
   padding: 6px 16px;
   border-top: 1px solid var(--border);
   background: var(--bg);
   font-size: 12px;
   color: var(--text-dim);
+}
+
+.search-options,
+.search-scope {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.search-options {
+  gap: 8px 12px;
+}
+
+.search-scope {
+  gap: 4px;
+}
+
+.search-scope .btn {
+  padding: 2px 4px;
+  font-size: 11px;
 }
 
 .search-option {
@@ -5004,12 +5031,8 @@ div.task-panel-title .task-panel-title-control {
   cursor: default;
 }
 
-.search-option-key {
-  font-family: var(--font-mono);
-  font-size: 11px;
-  padding: 1px 5px;
-  border: 1px solid var(--border);
-  color: var(--text-dim);
+.search-popup.alt-held .search-mnemonic {
+  text-decoration: underline;
 }
 
 /* CyDo task spec cards */

@@ -234,6 +234,16 @@ function AppContent() {
     return ws?.projects.find((p) => p.name === activeProject)?.path ?? null;
   }, [activeProject, activeWorkspace, workspaces]);
 
+  const searchScopeContext = useMemo(() => {
+    if (activeWorkspace === null) return null;
+    const ws = workspaces.find((w) => w.name === activeWorkspace);
+    return {
+      workspace: activeWorkspace,
+      projectPath: activeProjectPath,
+      workspaceProjectPaths: ws?.projects.map((p) => p.path) ?? [],
+    };
+  }, [activeWorkspace, activeProjectPath, workspaces]);
+
   const globalAttention = useMemo(
     () => computeGlobalAttention(tasks.values()),
     [tasks],
@@ -311,6 +321,7 @@ function AppContent() {
 
   const searchPopup = showSearch && (
     <SearchPopup
+      scopeContext={searchScopeContext}
       tasks={tasks}
       tasksLoaded={tasksLoaded}
       taskTypes={typeInfo}

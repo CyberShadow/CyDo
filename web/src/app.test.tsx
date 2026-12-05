@@ -20,6 +20,8 @@ import type { DraftViewSnapshot, TaskManager } from "./useSessionManager";
 import { makeTaskState, type TaskState, type UndoPending } from "./types";
 import { createOrdinaryDraftStore } from "./ordinaryDraftStore";
 
+import type { ScopeContext } from "./taskScope";
+
 const state = vi.hoisted(() => ({
   realNavigation: false,
   dismissUndo: vi.fn(),
@@ -33,6 +35,7 @@ const state = vi.hoisted(() => ({
   activeTaskId: null as string | null,
   activeWorkspace: null as string | null,
   activeProject: null as string | null,
+  workspaces: [] as TaskManager["workspaces"],
   tasks: new Map<string, TaskState>(),
   entryPoints: [] as TaskManager["entryPoints"],
   agents: [] as TaskManager["agents"],
@@ -60,7 +63,10 @@ const componentProps = vi.hoisted(() => ({
   }>,
   sessionView: [] as Array<{ tasksLoading: boolean; tid: number | null }>,
   draftSessionView: [] as Array<{ tasksLoading: boolean }>,
-  searchPopup: [] as Array<{ tasksLoaded: boolean }>,
+  searchPopup: [] as Array<{
+    tasksLoaded: boolean;
+    scopeContext: ScopeContext | null;
+  }>,
   welcomePage: [] as Array<{ tasksLoaded: boolean }>,
 }));
 
@@ -192,7 +198,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         editRawEvent: vi.fn(),
         draftView: state.draftView,
         sidebarTasks: state.sidebarTasks,
-        workspaces: [],
+        workspaces: state.workspaces,
         entryPoints: state.entryPoints,
         typeInfo: [],
         agents: state.agents,
@@ -303,7 +309,10 @@ vi.mock("./components/SearchPopup", async (importOriginal) => {
   return {
     ...actual,
     SearchPopup: (props: Parameters<typeof actual.SearchPopup>[0]) => {
-      componentProps.searchPopup.push({ tasksLoaded: props.tasksLoaded });
+      componentProps.searchPopup.push({
+        tasksLoaded: props.tasksLoaded,
+        scopeContext: props.scopeContext,
+      });
       return h(actual.SearchPopup, props);
     },
   };
@@ -358,6 +367,7 @@ beforeEach(() => {
   state.activeTaskId = null;
   state.activeWorkspace = null;
   state.activeProject = null;
+  state.workspaces = [];
   state.tasks = new Map();
   state.entryPoints = [];
   state.agents = [];
@@ -3028,7 +3038,10 @@ describe("completion-aware task loading", () => {
         }),
       );
     });
-    expect(latest(componentProps.searchPopup)).toEqual({ tasksLoaded: false });
+    expect(latest(componentProps.searchPopup)).toEqual({
+      tasksLoaded: false,
+      scopeContext: null,
+    });
 
     state.tasksLoaded = true;
     await act(() => {
@@ -3036,7 +3049,46 @@ describe("completion-aware task loading", () => {
     });
 
     expect(latest(componentProps.welcomePage)).toEqual({ tasksLoaded: true });
-    expect(latest(componentProps.searchPopup)).toEqual({ tasksLoaded: true });
+    expect(latest(componentProps.searchPopup)).toEqual({
+      tasksLoaded: true,
+      scopeContext: null,
+    });
+  });
+
+  it("passes the current project's workspace paths to search", async () => {
+    const container = roots.create();
+    state.activeWorkspace = "workspace";
+    state.activeProject = "project";
+    state.workspaces = [
+      {
+        name: "workspace",
+        projects: [
+          { name: "project", path: "/work/project" },
+          { name: "sibling", path: "/work/sibling" },
+        ],
+      },
+      {
+        name: "other",
+        projects: [{ name: "project", path: "/other/project" }],
+      },
+    ];
+    roots.render(h(App, {}), container);
+
+    await act(() => {
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          bubbles: true,
+          ctrlKey: true,
+          key: "k",
+        }),
+      );
+    });
+
+    expect(latest(componentProps.searchPopup).scopeContext).toEqual({
+      workspace: "workspace",
+      projectPath: "/work/project",
+      workspaceProjectPaths: ["/work/project", "/work/sibling"],
+    });
   });
 
   it("keeps a late deep-link loading until it appears or the list completes", () => {

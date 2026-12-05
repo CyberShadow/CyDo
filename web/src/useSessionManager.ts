@@ -1,3 +1,4 @@
+import { taskInProject } from "./taskScope";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
   TaskOverrides,
@@ -3910,16 +3911,12 @@ export function useTaskManager(
         activeWorkspace,
         activeProject,
       );
-      filtered = filtered.filter((t) => {
-        if (!t.projectPath) return false;
-        // Importable tasks have workspace="" — match by projectPath alone
-        if (!t.workspace) {
-          return t.projectPath === activeProjectPath;
-        }
-        return (
-          t.workspace === activeWorkspace && t.projectPath === activeProjectPath
-        );
-      });
+      filtered =
+        activeProjectPath === null
+          ? []
+          : filtered.filter((t) =>
+              taskInProject(t, activeWorkspace, activeProjectPath),
+            );
     }
     const result = filtered
       .sort((a, b) => a.tid - b.tid)

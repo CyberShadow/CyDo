@@ -8,16 +8,35 @@ import {
 } from "preact/hooks";
 import type { TaskState } from "../types";
 import type { TypeInfo } from "../useSessionManager";
-import { TaskIcon } from "./TaskTypeIcon";
+import {
+  compareTasksByAttention,
+  taskAttentionTier,
+  TaskAttentionIcon,
+  type TaskWithTid,
+} from "../taskAttention";
+import {
+  taskInProject,
+  taskInWorkspace,
+  type ScopeContext,
+  type SearchScope,
+} from "../taskScope";
 
 const MAX_RESULTS = 99;
 const INCLUDE_SUBTASKS_KEY = "searchIncludeSubtasks";
 
-type TaskWithTid = TaskState & { tid: number };
+const INCLUDE_ARCHIVED_KEY = "searchIncludeArchived";
+const SCOPE_KEY = "searchScope";
+
+const scopeOptions = [
+  { scope: "project", label: "Project", shortcut: "P" },
+  { scope: "workspace", label: "Workspace", shortcut: "W" },
+  { scope: "global", label: "Global", shortcut: "G" },
+] as const;
 
 interface Props {
   tasks: Map<string, TaskState>;
   tasksLoaded: boolean;
+  scopeContext: ScopeContext | null;
   onSelect: (tid: number) => void;
   onClose: () => void;
   taskTypes: TypeInfo[];
@@ -35,9 +54,69 @@ function isPlainLeftClick(e: MouseEvent): boolean {
   );
 }
 
+export function selectSearchResults(
+  sortedTasks: readonly TaskWithTid[],
+  {
+    query,
+    includeSubtasks,
+    includeArchived,
+    scope,
+    context,
+  }: {
+    query: string;
+    includeSubtasks: boolean;
+    includeArchived: boolean;
+    scope: SearchScope;
+    context: ScopeContext | null;
+  },
+): { shown: TaskWithTid[]; hiddenCount: number } {
+  if (scope !== "global" && context === null)
+    throw new Error("Scoped search requires a workspace");
+  if (scope === "project" && context!.projectPath === null)
+    throw new Error("Project search requires a project path");
+
+  const q = query.toLowerCase();
+  const exactTid = /^\d+$/.test(query) ? Number(query) : null;
+  let exact: TaskWithTid | undefined;
+  const shown: TaskWithTid[] = [];
+  let total = 0;
+  for (const task of sortedTasks) {
+    if (task.tid === exactTid) {
+      exact = task;
+      continue;
+    }
+    if (task.parentTid && !includeSubtasks) continue;
+    if (task.archived && !includeArchived) continue;
+    if (
+      scope === "project" &&
+      !taskInProject(task, context!.workspace, context!.projectPath!)
+    )
+      continue;
+    if (
+      scope === "workspace" &&
+      !taskInWorkspace(task, context!.workspace, context!.workspaceProjectPaths)
+    )
+      continue;
+    if (
+      q &&
+      !(task.title?.toLowerCase().includes(q) || String(task.tid).includes(q))
+    )
+      continue;
+    total++;
+    if (shown.length < MAX_RESULTS) shown.push(task);
+  }
+  if (exact) {
+    shown.unshift(exact);
+    total++;
+    if (shown.length > MAX_RESULTS) shown.pop();
+  }
+  return { shown, hiddenCount: total - shown.length };
+}
+
 export function SearchPopup({
   tasks,
   tasksLoaded,
+  scopeContext,
   onSelect,
   onClose,
   taskTypes,
@@ -48,54 +127,67 @@ export function SearchPopup({
   const [includeSubtasks, setIncludeSubtasks] = useState(
     () => localStorage.getItem(INCLUDE_SUBTASKS_KEY) === "true",
   );
+  const [includeArchived, setIncludeArchived] = useState(
+    () => localStorage.getItem(INCLUDE_ARCHIVED_KEY) === "true",
+  );
+  const [scope, setScope] = useState<SearchScope>(() => {
+    const saved = localStorage.getItem(SCOPE_KEY);
+    return saved === "project" || saved === "workspace" ? saved : "global";
+  });
+  const [altHeld, setAltHeld] = useState(false);
   const overlayRef = useOverlay();
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
-  // All tasks sorted by lastActive descending (most recent first); exclude virtual drafts
+  // Exclude virtual drafts from the searchable tasks.
   const sortedTasks = useMemo(
     () =>
       Array.from(tasks.values())
         .filter((t): t is TaskWithTid => t.tid !== null)
-        .sort(
-          (a, b) => (b.lastActive ?? 0) - (a.lastActive ?? 0) || b.tid - a.tid,
-        ),
+        .sort(compareTasksByAttention),
     [tasks],
   );
 
-  const { shown, hiddenCount } = useMemo(() => {
-    const q = query.toLowerCase();
-    const exactTid = /^\d+$/.test(query) ? Number(query) : null;
-    let exact: TaskWithTid | undefined;
-    const shown: TaskWithTid[] = [];
-    let total = 0;
-    for (const task of sortedTasks) {
-      if (task.tid === exactTid) {
-        exact = task;
-        continue;
-      }
-      if (task.parentTid && !includeSubtasks) continue;
-      if (
-        q &&
-        !(task.title?.toLowerCase().includes(q) || String(task.tid).includes(q))
-      )
-        continue;
-      total++;
-      if (shown.length < MAX_RESULTS) shown.push(task);
-    }
-    if (exact) {
-      shown.unshift(exact);
-      total++;
-      if (shown.length > MAX_RESULTS) shown.pop();
-    }
-    return { shown, hiddenCount: total - shown.length };
-  }, [sortedTasks, query, includeSubtasks]);
+  const effectiveScope = !scopeContext
+    ? "global"
+    : scope === "project" && scopeContext.projectPath === null
+      ? "workspace"
+      : scope;
+  const { shown, hiddenCount } = useMemo(
+    () =>
+      selectSearchResults(sortedTasks, {
+        query,
+        includeSubtasks,
+        includeArchived,
+        scope: effectiveScope,
+        context: scopeContext,
+      }),
+    [
+      sortedTasks,
+      query,
+      includeSubtasks,
+      includeArchived,
+      effectiveScope,
+      scopeContext,
+    ],
+  );
 
   const sel = Math.min(selectedIdx, shown.length - 1);
 
   // Move focus before the browser dispatches any queued key event.
   useLayoutEffect(() => {
     inputRef.current?.focus();
+  }, []);
+
+  // The Alt keyup never arrives if the window loses focus while it is held.
+  useEffect(() => {
+    const releaseAlt = () => {
+      setAltHeld(false);
+    };
+    window.addEventListener("blur", releaseAlt);
+    return () => {
+      window.removeEventListener("blur", releaseAlt);
+    };
   }, []);
 
   useEffect(() => {
@@ -108,23 +200,61 @@ export function SearchPopup({
     localStorage.setItem(INCLUDE_SUBTASKS_KEY, String(next));
     setIncludeSubtasks(next);
     setSelectedIdx(0);
+    inputRef.current?.focus();
   };
 
-  const handleKeyDown = (e: KeyboardEvent) => {
+  const toggleIncludeArchived = () => {
+    const next = !includeArchived;
+    localStorage.setItem(INCLUDE_ARCHIVED_KEY, String(next));
+    setIncludeArchived(next);
+    setSelectedIdx(0);
+    inputRef.current?.focus();
+  };
+
+  const chooseScope = (next: SearchScope) => {
+    if (
+      !scopeContext ||
+      (next === "project" && scopeContext.projectPath === null)
+    )
+      return;
+    localStorage.setItem(SCOPE_KEY, next);
+    setScope(next);
+    setSelectedIdx(0);
+    inputRef.current?.focus();
+  };
+
+  const handlePopupKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "Alt") setAltHeld(true);
+    if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      const option = scopeOptions.find(
+        ({ shortcut }) => e.code === `Key${shortcut}`,
+      );
+      if (e.code === "KeyS") {
+        e.preventDefault();
+        toggleIncludeSubtasks();
+        return;
+      }
+      if (e.code === "KeyA") {
+        e.preventDefault();
+        toggleIncludeArchived();
+        return;
+      }
+      if (option) {
+        e.preventDefault();
+        chooseScope(option.scope);
+        return;
+      }
+    }
+
     if (e.key === "Escape") {
       // Search owns Escape so overlays underneath do not close too.
       e.stopPropagation();
       onClose();
-    } else if (
-      e.altKey &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      !e.shiftKey &&
-      e.code === "KeyS"
-    ) {
-      e.preventDefault();
-      toggleIncludeSubtasks();
-    } else if (e.key === "ArrowDown") {
+    }
+  };
+
+  const handleInputKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "ArrowDown") {
       e.preventDefault();
       setSelectedIdx((i) => Math.min(i + 1, Math.max(0, shown.length - 1)));
     } else if (e.key === "ArrowUp") {
@@ -140,7 +270,11 @@ export function SearchPopup({
   return (
     <div class="search-overlay" onClick={onClose} ref={overlayRef}>
       <div
-        class="search-popup"
+        class={`search-popup${altHeld ? " alt-held" : ""}`}
+        onKeyDown={handlePopupKeyDown}
+        onKeyUp={(e) => {
+          if (e.key === "Alt") setAltHeld(false);
+        }}
         onClick={(e) => {
           e.stopPropagation();
         }}
@@ -155,23 +289,16 @@ export function SearchPopup({
             setQuery(e.currentTarget.value);
             setSelectedIdx(0);
           }}
-          onKeyDown={handleKeyDown}
+          onKeyDown={handleInputKeyDown}
         />
         <div class="search-results" ref={listRef}>
           {shown.map((t, i) => {
-            let statusClass = "";
-            if (t.isProcessing)
-              statusClass = t.status === "waiting" ? "waiting" : "processing";
-            else if (t.alive)
-              statusClass = t.status === "waiting" ? "waiting" : "alive";
-            else if (t.resumable) statusClass = "resumable";
-            else if (t.status === "completed") statusClass = "completed";
-            else if (t.status === "failed") statusClass = "failed";
+            const tier = taskAttentionTier(t);
             return (
               <a
                 key={t.uuid}
                 href={getTaskHref(t.tid)}
-                class={`search-result-item${i === sel ? " selected" : ""}`}
+                class={`search-result-item${i === sel ? " selected" : ""}${tier ? ` ${tier}` : ""}`}
                 onClick={(e: MouseEvent) => {
                   if (!isPlainLeftClick(e)) return;
                   e.preventDefault();
@@ -182,14 +309,16 @@ export function SearchPopup({
                   setSelectedIdx(i);
                 }}
               >
-                <TaskIcon
-                  taskType={t.taskType}
-                  taskTypes={taskTypes}
-                  class={statusClass || undefined}
-                />
+                <TaskAttentionIcon task={t} taskTypes={taskTypes} />
                 <span class="search-result-title">
                   {t.title || `Task ${t.tid}`}
                 </span>
+                {t.archived && (
+                  <span
+                    class="task-type-icon task-type-icon-archive search-result-archived"
+                    title="Archived"
+                  />
+                )}
                 {t.workspace && (
                   <span class="search-result-meta">{t.workspace}</span>
                 )}
@@ -208,19 +337,54 @@ export function SearchPopup({
           )}
         </div>
         <div class="search-footer">
-          <label class="search-option" title="Include sub-tasks (Alt+S)">
-            <input
-              type="checkbox"
-              class="checkbox"
-              checked={includeSubtasks}
-              onChange={() => {
-                toggleIncludeSubtasks();
-                inputRef.current?.focus();
-              }}
-            />
-            Include sub-tasks
-          </label>
-          <kbd class="search-option-key">Alt+S</kbd>
+          <div class="search-options">
+            <label class="search-option" title="Include sub-tasks (Alt+S)">
+              <input
+                type="checkbox"
+                class="checkbox"
+                checked={includeSubtasks}
+                onChange={toggleIncludeSubtasks}
+              />
+              <span>
+                Include <span class="search-mnemonic">s</span>
+                ub-tasks
+              </span>
+            </label>
+            <label class="search-option" title="Include archived (Alt+A)">
+              <input
+                type="checkbox"
+                class="checkbox"
+                checked={includeArchived}
+                onChange={toggleIncludeArchived}
+              />
+              <span>
+                Include <span class="search-mnemonic">a</span>
+                rchived
+              </span>
+            </label>
+          </div>
+          {scopeContext && (
+            <div class="search-scope" role="group" aria-label="Search scope">
+              {scopeOptions.map(({ scope, label, shortcut }) => (
+                <button
+                  key={scope}
+                  type="button"
+                  class="btn"
+                  aria-pressed={effectiveScope === scope}
+                  disabled={
+                    scope === "project" && scopeContext.projectPath === null
+                  }
+                  title={`${label} (Alt+${shortcut})`}
+                  onClick={() => {
+                    chooseScope(scope);
+                  }}
+                >
+                  <span class="search-mnemonic">{label[0]}</span>
+                  {label.slice(1)}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </div>

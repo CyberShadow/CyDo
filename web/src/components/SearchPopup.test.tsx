@@ -6,7 +6,9 @@ import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ownedRoots } from "../test-support/preactAct";
 import { makeTaskState, type TaskState } from "../types";
-import { SearchPopup } from "./SearchPopup";
+import { compareTasksByAttention, type TaskWithTid } from "../taskAttention";
+import type { ScopeContext } from "../taskScope";
+import { SearchPopup, selectSearchResults } from "./SearchPopup";
 
 function makeTasks(
   count: number,
@@ -35,12 +37,87 @@ function makeTasks(
   );
 }
 
+const projectContext: ScopeContext = {
+  workspace: "work",
+  projectPath: "/project",
+  workspaceProjectPaths: ["/project", "/sibling"],
+};
+
+const scopedTask = (
+  tid: number,
+  overrides: Partial<TaskWithTid> = {},
+): TaskWithTid => ({
+  ...makeTaskState(tid),
+  tid,
+  title: "Review 42",
+  workspace: "work",
+  projectPath: "/project",
+  ...overrides,
+});
+
+const scopedTasks = () => [
+  scopedTask(1),
+  scopedTask(2, { projectPath: "/sibling" }),
+  scopedTask(3, { workspace: "", projectPath: "/sibling" }),
+  scopedTask(4, { workspace: "other" }),
+];
+
+const taskMap = (...tasks: TaskWithTid[]) =>
+  new Map(tasks.map((task) => [task.uuid, task]));
+
+describe("selectSearchResults", () => {
+  it("pins an exact ID even when archive, sub-task and project filters all exclude it", () => {
+    const exact = scopedTask(42, {
+      archived: true,
+      parentTid: 1,
+      workspace: "other",
+    });
+    const asking = scopedTask(1, { hasPendingQuestion: true });
+    const attention = scopedTask(2, { needsAttention: true });
+    const tasks = [exact, asking, attention].sort(compareTasksByAttention);
+    const filters = {
+      includeArchived: false,
+      includeSubtasks: false,
+      scope: "project",
+      context: projectContext,
+    } as const;
+
+    expect(selectSearchResults(tasks, { ...filters, query: "42" })).toEqual({
+      shown: [exact, asking, attention],
+      hiddenCount: 0,
+    });
+  });
+
+  it.each([
+    { scope: "project", context: null },
+    { scope: "workspace", context: null },
+    { scope: "project", context: { ...projectContext, projectPath: null } },
+  ] as const)(
+    "rejects an invalid $scope context ($context)",
+    ({ scope, context }) => {
+      expect(() =>
+        selectSearchResults([], {
+          query: "",
+          includeArchived: false,
+          includeSubtasks: false,
+          scope,
+          context,
+        }),
+      ).toThrow();
+    },
+  );
+});
+
 describe("SearchPopup", () => {
   const roots = ownedRoots();
   let container: HTMLDivElement;
   let scrollIntoView: PropertyDescriptor | undefined;
 
-  const mount = (tasks: Map<string, TaskState>, tasksLoaded: boolean) => {
+  const mount = (
+    tasks: Map<string, TaskState>,
+    tasksLoaded: boolean,
+    scopeContext: ScopeContext | null = null,
+  ) => {
     const onSelect = vi.fn();
     const onClose = vi.fn();
     roots.render(
@@ -48,6 +125,7 @@ describe("SearchPopup", () => {
         <SearchPopup
           tasks={tasks}
           tasksLoaded={tasksLoaded}
+          scopeContext={scopeContext}
           taskTypes={[]}
           onSelect={onSelect}
           onClose={onClose}
@@ -61,8 +139,24 @@ describe("SearchPopup", () => {
 
   const searchInput = () =>
     container.querySelector<HTMLInputElement>(".search-input")!;
-  const checkbox = () =>
-    container.querySelector<HTMLInputElement>(".checkbox")!;
+  const option = (label: string) =>
+    Array.from(
+      container.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'),
+    ).find((input) =>
+      Array.from(input.labels!).some((element) =>
+        element.textContent.includes(label),
+      ),
+    )!;
+  const subtasksCheckbox = () => option("Include sub-tasks");
+  const archivedCheckbox = () => option("Include archived");
+  const scopeGroup = () =>
+    container.querySelector('[aria-label="Search scope"]');
+  const scopeButton = (label: string) =>
+    Array.from(
+      scopeGroup()!.querySelectorAll<HTMLButtonElement>("button"),
+    ).find((button) => button.textContent === label)!;
+  const row = (tid: number) =>
+    container.querySelector(`.search-result-item[href="/task/${tid}"]`)!;
   const resultLinks = () =>
     Array.from(container.querySelectorAll(".search-result-item"), (row) =>
       row.getAttribute("href"),
@@ -81,7 +175,11 @@ describe("SearchPopup", () => {
     });
   };
 
-  const keydown = (key: string, modifiers: KeyboardEventInit = {}) => {
+  const keydown = (
+    key: string,
+    modifiers: KeyboardEventInit = {},
+    target: HTMLElement = searchInput(),
+  ) => {
     const event = new KeyboardEvent("keydown", {
       key,
       bubbles: true,
@@ -89,7 +187,7 @@ describe("SearchPopup", () => {
       ...modifiers,
     });
     void act(() => {
-      searchInput().dispatchEvent(event);
+      target.dispatchEvent(event);
     });
     return event;
   };
@@ -140,6 +238,61 @@ describe("SearchPopup", () => {
 
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(onDocumentKeyDown).not.toHaveBeenCalled();
+  });
+
+  it("handles popup shortcuts from focused footer controls", () => {
+    const { onClose, onSelect } = mount(new Map(), true, projectContext);
+    const project = scopeButton("Project");
+    project.focus();
+    expect(document.activeElement).toBe(project);
+    expect(
+      keydown("å", { altKey: true, code: "KeyA" }, project).defaultPrevented,
+    ).toBe(true);
+    expect(archivedCheckbox().checked).toBe(true);
+    expect(document.activeElement).toBe(searchInput());
+
+    const archived = archivedCheckbox();
+    archived.focus();
+    expect(document.activeElement).toBe(archived);
+    expect(keydown("ArrowDown", {}, archived).defaultPrevented).toBe(false);
+    expect(keydown("Enter", {}, archived).defaultPrevented).toBe(false);
+    expect(onSelect).not.toHaveBeenCalled();
+    keydown("Escape", {}, archived);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("underlines mnemonics only while Alt is held", () => {
+    mount(new Map(), true, projectContext);
+    const popup = container.querySelector(".search-popup")!;
+    const altHeld = () => popup.classList.contains("alt-held");
+    const keyup = (key: string) => {
+      void act(() => {
+        searchInput().dispatchEvent(
+          new KeyboardEvent("keyup", { key, bubbles: true }),
+        );
+      });
+    };
+
+    expect(
+      Array.from(
+        popup.querySelectorAll(".search-mnemonic"),
+        (element) => element.textContent,
+      ),
+    ).toEqual(["s", "a", "P", "W", "G"]);
+    expect(altHeld()).toBe(false);
+
+    keydown("Alt", { altKey: true });
+    expect(altHeld()).toBe(true);
+    keyup("s");
+    expect(altHeld()).toBe(true);
+    keyup("Alt");
+    expect(altHeld()).toBe(false);
+
+    keydown("Alt", { altKey: true });
+    void act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(altHeld()).toBe(false);
   });
 
   it("reports that more sessions are loading for an empty partial list", () => {
@@ -252,17 +405,17 @@ describe("SearchPopup", () => {
     mount(parentAndChild(), true);
 
     expect(resultLinks()).toEqual(["/task/1"]);
-    expect(checkbox().checked).toBe(false);
+    expect(subtasksCheckbox().checked).toBe(false);
   });
 
-  it("persists checkbox changes across popup mounts and returns focus to search", () => {
+  it("persists sub-task checkbox changes across popup mounts and returns focus to search", () => {
     const tasks = parentAndChild();
     mount(tasks, true);
 
     void act(() => {
       // jsdom does not move focus when a checkbox or its label is clicked.
-      checkbox().focus();
-      checkbox().click();
+      subtasksCheckbox().focus();
+      subtasksCheckbox().click();
     });
     expect(resultLinks()).toEqual(["/task/2", "/task/1"]);
     expect(localStorage.getItem("searchIncludeSubtasks")).toBe("true");
@@ -270,14 +423,14 @@ describe("SearchPopup", () => {
 
     roots.render(null, container);
     mount(tasks, true);
-    expect(checkbox().checked).toBe(true);
+    expect(subtasksCheckbox().checked).toBe(true);
     expect(resultLinks()).toEqual(["/task/2", "/task/1"]);
 
     void act(() => {
-      checkbox().focus();
-      checkbox().labels![0]!.click();
+      subtasksCheckbox().focus();
+      subtasksCheckbox().labels![0]!.click();
     });
-    expect(checkbox().checked).toBe(false);
+    expect(subtasksCheckbox().checked).toBe(false);
     expect(resultLinks()).toEqual(["/task/1"]);
     expect(localStorage.getItem("searchIncludeSubtasks")).toBe("false");
     expect(document.activeElement).toBe(searchInput());
@@ -295,13 +448,193 @@ describe("SearchPopup", () => {
       expect(keydown("s", { ...shortcut, ...extra }).defaultPrevented).toBe(
         false,
       );
-      expect(checkbox().checked).toBe(false);
+      expect(subtasksCheckbox().checked).toBe(false);
       expect(resultLinks()).toEqual(["/task/1"]);
     }
 
     expect(keydown("ß", shortcut).defaultPrevented).toBe(true);
-    expect(checkbox().checked).toBe(true);
+    expect(subtasksCheckbox().checked).toBe(true);
     expect(resultLinks()).toEqual(["/task/2", "/task/1"]);
+  });
+
+  it("hides archived tasks until enabled and restores the preference on remount", () => {
+    const tasks = taskMap(scopedTask(1), scopedTask(2, { archived: true }));
+    mount(tasks, true);
+
+    expect(resultLinks()).toEqual(["/task/1"]);
+    expect(archivedCheckbox().checked).toBe(false);
+
+    void act(() => {
+      archivedCheckbox().focus();
+      archivedCheckbox().labels![0]!.click();
+    });
+    expect(resultLinks()).toEqual(["/task/2", "/task/1"]);
+    expect(localStorage.getItem("searchIncludeArchived")).toBe("true");
+    expect(document.activeElement).toBe(searchInput());
+
+    roots.render(null, container);
+    mount(tasks, true);
+    expect(archivedCheckbox().checked).toBe(true);
+    expect(resultLinks()).toEqual(["/task/2", "/task/1"]);
+    expect(row(2).querySelector(".task-type-icon-archive")).not.toBeNull();
+    expect(row(1).querySelector(".task-type-icon-archive")).toBeNull();
+  });
+
+  it("toggles archived results with the physical Alt+A key and ignores extra modifiers", () => {
+    mount(taskMap(scopedTask(1, { archived: true })), true);
+
+    const shortcut = { altKey: true, code: "KeyA" };
+    for (const extra of [
+      { shiftKey: true },
+      { ctrlKey: true },
+      { metaKey: true },
+    ]) {
+      expect(keydown("a", { ...shortcut, ...extra }).defaultPrevented).toBe(
+        false,
+      );
+      expect(archivedCheckbox().checked).toBe(false);
+      expect(resultLinks()).toEqual([]);
+    }
+
+    expect(keydown("å", shortcut).defaultPrevented).toBe(true);
+    expect(archivedCheckbox().checked).toBe(true);
+    expect(resultLinks()).toEqual(["/task/1"]);
+    expect(keydown("å", shortcut).defaultPrevented).toBe(true);
+    expect(archivedCheckbox().checked).toBe(false);
+    expect(resultLinks()).toEqual([]);
+  });
+
+  it("searches globally and consumes scope shortcuts without a scope context", () => {
+    localStorage.setItem("searchScope", "project");
+    mount(taskMap(...scopedTasks()), true);
+
+    expect(scopeGroup()).toBeNull();
+    expect(resultLinks()).toEqual(["/task/4", "/task/3", "/task/2", "/task/1"]);
+    expect(keydown("∑", { altKey: true, code: "KeyW" }).defaultPrevented).toBe(
+      true,
+    );
+    expect(localStorage.getItem("searchScope")).toBe("project");
+  });
+
+  it("switches between available scopes and remembers the selection on remount", () => {
+    const tasks = taskMap(...scopedTasks());
+    mount(tasks, true, projectContext);
+
+    expect(scopeGroup()?.getAttribute("role")).toBe("group");
+    expect(scopeButton("Global").getAttribute("aria-pressed")).toBe("true");
+    expect(scopeButton("Project").getAttribute("aria-pressed")).toBe("false");
+    expect(scopeButton("Workspace").getAttribute("aria-pressed")).toBe("false");
+    expect(resultLinks()).toEqual(["/task/4", "/task/3", "/task/2", "/task/1"]);
+
+    void act(() => {
+      scopeButton("Project").focus();
+      scopeButton("Project").click();
+    });
+    expect(resultLinks()).toEqual(["/task/1"]);
+    expect(scopeButton("Project").getAttribute("aria-pressed")).toBe("true");
+    expect(document.activeElement).toBe(searchInput());
+
+    void act(() => {
+      scopeButton("Global").click();
+    });
+    keydown("ArrowDown");
+    expect(selectedLink()).toBe("/task/3");
+    keydown("ArrowDown");
+    expect(selectedLink()).toBe("/task/2");
+
+    void act(() => {
+      scopeButton("Workspace").click();
+    });
+    expect(scopeButton("Workspace").getAttribute("aria-pressed")).toBe("true");
+    expect(resultLinks()).toEqual(["/task/3", "/task/2", "/task/1"]);
+    expect(selectedLink()).toBe("/task/3");
+    expect(localStorage.getItem("searchScope")).toBe("workspace");
+
+    roots.render(null, container);
+    mount(tasks, true, projectContext);
+    expect(scopeButton("Workspace").getAttribute("aria-pressed")).toBe("true");
+    expect(resultLinks()).toEqual(["/task/3", "/task/2", "/task/1"]);
+  });
+
+  it("uses physical Alt+P, Alt+W and Alt+G to select the scope", () => {
+    mount(taskMap(...scopedTasks()), true, projectContext);
+
+    for (const { key, code, label } of [
+      { key: "π", code: "KeyP", label: "Project" },
+      { key: "∑", code: "KeyW", label: "Workspace" },
+      { key: "©", code: "KeyG", label: "Global" },
+    ]) {
+      expect(keydown(key, { altKey: true, code }).defaultPrevented).toBe(true);
+      expect(scopeButton(label).getAttribute("aria-pressed")).toBe("true");
+    }
+  });
+
+  it("temporarily uses Workspace when the saved Project scope cannot resolve", () => {
+    localStorage.setItem("searchScope", "project");
+    mount(taskMap(...scopedTasks()), true, {
+      ...projectContext,
+      projectPath: null,
+    });
+
+    expect(scopeButton("Project").disabled).toBe(true);
+    expect(scopeButton("Workspace").getAttribute("aria-pressed")).toBe("true");
+    expect(resultLinks()).toEqual(["/task/3", "/task/2", "/task/1"]);
+    expect(localStorage.getItem("searchScope")).toBe("project");
+
+    expect(keydown("π", { altKey: true, code: "KeyP" }).defaultPrevented).toBe(
+      true,
+    );
+    expect(scopeButton("Workspace").getAttribute("aria-pressed")).toBe("true");
+    expect(resultLinks()).toEqual(["/task/3", "/task/2", "/task/1"]);
+    expect(localStorage.getItem("searchScope")).toBe("project");
+
+    void act(() => {
+      scopeButton("Global").click();
+    });
+    expect(keydown("π", { altKey: true, code: "KeyP" }).defaultPrevented).toBe(
+      true,
+    );
+    expect(scopeButton("Global").getAttribute("aria-pressed")).toBe("true");
+    expect(localStorage.getItem("searchScope")).toBe("global");
+  });
+
+  it("orders and styles attention rows, with a filtered exact ID still pinned first", () => {
+    localStorage.setItem("searchScope", "project");
+    mount(
+      taskMap(
+        scopedTask(1, { hasPendingQuestion: true, lastActive: 1 }),
+        scopedTask(2, { needsAttention: true, lastActive: 2 }),
+        scopedTask(3, { lastActive: 3 }),
+        scopedTask(42, {
+          archived: true,
+          parentTid: 1,
+          workspace: "other",
+          needsAttention: true,
+          lastActive: 4,
+        }),
+      ),
+      true,
+      projectContext,
+    );
+
+    expect(resultLinks()).toEqual(["/task/1", "/task/2", "/task/3"]);
+    expect(row(1).classList.contains("asking")).toBe(true);
+    expect(row(1).querySelector(".task-type-icon-question")).not.toBeNull();
+    expect(row(2).classList.contains("attention")).toBe(true);
+    expect(row(2).querySelector(".task-type-icon-check")).not.toBeNull();
+    expect(subtasksCheckbox().checked).toBe(false);
+    expect(archivedCheckbox().checked).toBe(false);
+    expect(scopeButton("Project").getAttribute("aria-pressed")).toBe("true");
+
+    search("42");
+    expect(resultLinks()).toEqual([
+      "/task/42",
+      "/task/1",
+      "/task/2",
+      "/task/3",
+    ]);
+    expect(row(42).querySelector(".task-type-icon-archive")).not.toBeNull();
+    expect(row(42).classList.contains("attention")).toBe(true);
   });
 
   it("finds an excluded sub-task only when its full task ID matches", () => {
@@ -344,7 +677,11 @@ describe("SearchPopup", () => {
       change: "toggling sub-tasks with Alt+S",
       update: (input: HTMLInputElement) => {
         input.dispatchEvent(
-          new KeyboardEvent("keydown", { code: "KeyS", altKey: true }),
+          new KeyboardEvent("keydown", {
+            code: "KeyS",
+            altKey: true,
+            bubbles: true,
+          }),
         );
       },
       firstTid: 25,
@@ -397,6 +734,7 @@ describe("SearchPopup", () => {
           <SearchPopup
             tasks={new Map()}
             tasksLoaded
+            scopeContext={null}
             taskTypes={[]}
             onSelect={vi.fn()}
             onClose={vi.fn()}
