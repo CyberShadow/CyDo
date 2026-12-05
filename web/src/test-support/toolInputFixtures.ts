@@ -322,6 +322,7 @@ export const toolInputFixtures: Record<string, ToolInputFixture> = {
     driver: "claude",
     sample: {},
     ctx: {
+      streaming: false,
       result: {
         toolUseId: "sample-list",
         content: "",

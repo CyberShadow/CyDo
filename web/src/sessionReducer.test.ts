@@ -1875,8 +1875,9 @@ describe("tracked file edits", () => {
       }),
     );
     const [viewPath] =
-      toolInputView("apply_patch", undefined, "codex", input, {}).filePaths ??
-      [];
+      toolInputView("apply_patch", undefined, "codex", input, {
+        streaming: false,
+      }).filePaths ?? [];
     expect(viewPath).toBe("/first.txt");
     expect([...next.trackedFiles.keys()]).toEqual([viewPath]);
   });

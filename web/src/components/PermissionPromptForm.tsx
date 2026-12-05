@@ -65,7 +65,9 @@ export function PermissionPromptForm({
   onAllow,
   onDeny,
 }: Props) {
-  const view = toolInputView(toolName, tool_server, driver, input, {});
+  const view = toolInputView(toolName, tool_server, driver, input, {
+    streaming: false,
+  });
   const save = usePromptDraftSave(draft, onDraftSave);
   const focusOnOpen = useRef(false);
 

@@ -399,7 +399,7 @@ describe("tool input views", () => {
       toolServer,
       fixture.driver,
       input,
-      fixture.ctx ?? {},
+      fixture.ctx ?? { streaming: false },
     );
     roots.render(
       withTaskLinks(
@@ -1283,6 +1283,7 @@ describe("tool input views", () => {
       {
         ...fixture,
         ctx: {
+          streaming: false,
           result: {
             toolUseId: "sample-ask",
             content: "",

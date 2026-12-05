@@ -326,7 +326,7 @@ function EditInput({
 }
 
 function ExecInput({ script }: { script: string }) {
-  const tree = useSourceTree("codex-code-mode", script)?.tree ?? null;
+  const tree = useSourceTree("codex-code-mode", script, "final")?.tree ?? null;
   const { tokens, pending } = useHighlight(
     tree === null ? script : null,
     "javascript",
@@ -343,12 +343,18 @@ function ExecInput({ script }: { script: string }) {
 function ShellCommandInput({
   displayCommand,
   semanticCommand,
+  streaming,
 }: {
   displayCommand: string;
   semanticCommand: string | null;
+  streaming: boolean;
 }) {
   const semantic = useShellSemantic(semanticCommand);
-  const parsedSourceTree = useSourceTree("bash", displayCommand);
+  const parsedSourceTree = useSourceTree(
+    "bash",
+    displayCommand,
+    streaming ? "streaming" : "final",
+  );
   const rootHighlight = useHighlight(displayCommand, "bash");
   if (parsedSourceTree) {
     if (parsedSourceTree.tree.text !== displayCommand)
@@ -1204,6 +1210,7 @@ function formatToolUseResult(
 }
 
 type ToolInputContext = {
+  streaming: boolean;
   result?: ToolResult;
   spawnedTids?: ReadonlyMap<number, number>;
 };
@@ -1472,7 +1479,7 @@ function timeoutTag(timeout: number | undefined) {
 
 const shellView =
   (variant?: "bash" | "unsandboxed"): ToolInputView =>
-  (fields, { result }) => {
+  (fields, { result, streaming }) => {
     const action = extractShellActionCommand(result);
     let semanticBase: string | null = null;
     const commandDecoder = (raw: unknown) => {
@@ -1507,6 +1514,7 @@ const shellView =
       body: (
         <ShellCommandInput
           displayCommand={displayCommand}
+          streaming={streaming}
           semanticCommand={extractSemanticShellCommand(semanticBase, action)}
         />
       ),
@@ -2367,6 +2375,7 @@ export const ToolCall = memo(
     const inputView = toolInputView(name, toolServer, driver, input, {
       result,
       spawnedTids: enrichment?.spawnedTids,
+      streaming: streaming ?? false,
     });
     const viewPaths = onViewFile
       ? (inputView.filePaths ??

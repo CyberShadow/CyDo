@@ -18,9 +18,19 @@ import { withTreeSitterTree } from "./treeSitterTree";
 
 export type EmbeddedLanguage = "bash" | "codex-code-mode" | "python";
 
+export type EmbeddedMode = "streaming" | "final";
+
 type EmbeddedAnalyzer = {
-  peek(text: string, output: ProcessOutput): FlowDocument | null | undefined;
-  load(text: string, output: ProcessOutput): Promise<FlowDocument | null>;
+  peek(
+    text: string,
+    output: ProcessOutput,
+    mode: EmbeddedMode,
+  ): FlowDocument | null | undefined;
+  load(
+    text: string,
+    output: ProcessOutput,
+    mode: EmbeddedMode,
+  ): Promise<FlowDocument | null>;
 };
 
 function parsedShellFlow(
@@ -66,8 +76,12 @@ function bindingKey(binding: OutputBinding): string {
     : binding.kind;
 }
 
-function bashKey(text: string, { stdout, stderr }: ProcessOutput): string {
-  return JSON.stringify([text, bindingKey(stdout), bindingKey(stderr)]);
+function bashKey(
+  text: string,
+  { stdout, stderr }: ProcessOutput,
+  mode: EmbeddedMode,
+): string {
+  return JSON.stringify([mode, text, bindingKey(stdout), bindingKey(stderr)]);
 }
 
 function* pendingChildren(document: FlowDocument): Generator<PendingChild> {
@@ -116,7 +130,7 @@ async function attachChildren(
   const children = new Map<FlowSource, FlowDocument>();
   await Promise.all(
     Array.from(sources, async ({ source, program }) => {
-      const child = await analyzeEmbedded(program, source.value.text);
+      const child = await analyzeEmbedded(program, source.value.text, "final");
       if (child !== null) children.set(source, child);
     }),
   );
@@ -124,6 +138,11 @@ async function attachChildren(
 }
 
 const bashCache = new AsyncLruCache<FlowDocument | null>(8);
+const finalBashFlows = new WeakSet<FlowDocument>();
+
+export function isFinalBashFlow(flow: FlowDocument): boolean {
+  return finalBashFlows.has(flow);
+}
 
 async function loadBash(
   text: string,
@@ -149,7 +168,9 @@ async function loadBash(
       },
     };
   });
-  return { ...document, sources };
+  const finalFlow = { ...document, sources };
+  finalBashFlows.add(finalFlow);
+  return finalFlow;
 }
 
 const codeModeCache = new AsyncLruCache<FlowDocument>(8);
@@ -176,12 +197,16 @@ async function loadPython(text: string): Promise<FlowDocument | null> {
 
 const registry: Record<EmbeddedLanguage, EmbeddedAnalyzer> = {
   bash: {
-    peek(text, output) {
-      return bashCache.peek(bashKey(text, output));
+    peek(text, output, mode) {
+      return bashCache.peek(
+        bashKey(text, output, mode === "streaming" ? "final" : mode),
+      );
     },
-    load(text, output) {
-      return bashCache.load(bashKey(text, output), () =>
-        loadBash(text, output),
+    load(text, output, mode) {
+      return bashCache.load(bashKey(text, output, mode), () =>
+        mode === "streaming"
+          ? registry.bash.load(text, output, "final")
+          : loadBash(text, output),
       );
     },
   },
@@ -206,19 +231,27 @@ const registry: Record<EmbeddedLanguage, EmbeddedAnalyzer> = {
 export function analyzeEmbedded(
   program: ProgramSink,
   text: string,
+  mode: EmbeddedMode = "final",
 ): Promise<FlowDocument | null> {
+  if (mode === "streaming" && program.language !== "bash")
+    throw new Error("Streaming embedded analysis requires Bash");
   return registry[program.language as EmbeddedLanguage].load(
     text,
     program.output,
+    mode,
   );
 }
 
 export function getCachedEmbeddedAnalysis(
   program: ProgramSink,
   text: string,
+  mode: EmbeddedMode = "final",
 ): FlowDocument | null | undefined {
+  if (mode === "streaming" && program.language !== "bash")
+    throw new Error("Streaming embedded analysis requires Bash");
   return registry[program.language as EmbeddedLanguage].peek(
     text,
     program.output,
+    mode,
   );
 }

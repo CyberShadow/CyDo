@@ -1778,7 +1778,7 @@ it("reports null while analyzing an uncached non-prefix edit", (context) =>
     const edited = original.replace("Original", "Edited");
     const observe = vi.fn<(result: ReturnType<typeof useSourceTree>) => void>();
     function Probe({ command }: { command: string }) {
-      observe(useSourceTree("bash", command));
+      observe(useSourceTree("bash", command, "final"));
       return null;
     }
 
