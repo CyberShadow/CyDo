@@ -20,7 +20,6 @@ import {
   type ControlledImageStore,
 } from "../controlledImageStore";
 import type { OrdinaryDraftStore } from "../ordinaryDraftStore";
-import { applyRecoveredInputDraft } from "./inputDraft";
 
 const supportsFieldSizing = CSS.supports("field-sizing", "content");
 
@@ -657,12 +656,9 @@ function OrdinaryInputBox({
 
   useEffect(() => {
     if (!inputDraft || !draftActive.current) return;
-    const next = applyRecoveredInputDraft(inputDraft, textRef.current);
-    if (next !== textRef.current) {
-      writeText(next);
-    }
+    ordinaryDraftStore.recover(sessionId, inputDraft);
     onInputDraftConsumed?.();
-  }, [inputDraft, onInputDraftConsumed, sessionId]);
+  }, [inputDraft, onInputDraftConsumed, ordinaryDraftStore, sessionId]);
 
   const sendMessage: OrdinaryProps["onSend"] = (...args) => {
     clearRefusals();

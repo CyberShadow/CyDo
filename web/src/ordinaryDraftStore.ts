@@ -11,6 +11,7 @@ export interface OrdinaryDraftStore {
   ensure(taskUuid: string, initialText: string): string;
   read(taskUuid: string): string | undefined;
   write(taskUuid: string, text: string): void;
+  recover(taskUuid: string, text: string): void;
   applyRemote(taskUuid: string, update: OrdinaryDraftUpdate): boolean;
   register(
     taskUuid: string,
@@ -23,9 +24,20 @@ export interface OrdinaryDraftStore {
 
 type Entry = {
   text: string;
+  recovered: boolean;
   listener: OrdinaryDraftListener | null;
   onRetire?: () => void;
 };
+
+export function applyRecoveredInputDraft(
+  recovered: string,
+  current: string,
+  currentIsRecovery: boolean,
+): string {
+  if (current.length === 0) return recovered;
+  if (!currentIsRecovery || current === recovered) return current;
+  return `${current}\n\n${recovered}`;
+}
 
 export function createOrdinaryDraftStore(): OrdinaryDraftStore {
   const entries = new Map<string, Entry>();
@@ -40,7 +52,11 @@ export function createOrdinaryDraftStore(): OrdinaryDraftStore {
     ensure(taskUuid, initialText) {
       const existing = entries.get(taskUuid);
       if (existing) return existing.text;
-      entries.set(taskUuid, { text: initialText, listener: null });
+      entries.set(taskUuid, {
+        text: initialText,
+        recovered: false,
+        listener: null,
+      });
       return initialText;
     },
 
@@ -51,16 +67,32 @@ export function createOrdinaryDraftStore(): OrdinaryDraftStore {
     write(taskUuid, text) {
       const entry = entryFor(taskUuid);
       entry.text = text;
+      entry.recovered = false;
       entry.listener?.(text);
+    },
+
+    recover(taskUuid, recovered) {
+      const entry = entryFor(taskUuid);
+      const next = applyRecoveredInputDraft(
+        recovered,
+        entry.text,
+        entry.recovered,
+      );
+      if (next === entry.text) return;
+      entry.text = next;
+      entry.recovered = true;
+      entry.listener?.(next);
     },
 
     applyRemote(taskUuid, { old_draft, new_draft }) {
       const entry = entries.get(taskUuid) ?? {
         text: old_draft,
+        recovered: false,
         listener: null,
       };
       entries.set(taskUuid, entry);
       if (entry.text !== "" && entry.text !== old_draft) return false;
+      if (entry.text !== new_draft) entry.recovered = false;
       entry.text = new_draft;
       entry.listener?.(new_draft);
       return true;

@@ -105,6 +105,44 @@ function session(
   );
 }
 
+it("appends a second recovery when AskUser releases the composer", () => {
+  const root = roots.create();
+  const task = { ...makeTaskState(7), alive: true, historyLoaded: true };
+  const ordinaryDraftStore = createOrdinaryDraftStore();
+  const onClearInputDraft = vi.fn();
+  const display = (patch: Partial<TaskState>) => {
+    roots.render(
+      session({ ...task, ...patch }, false, undefined, undefined, undefined, {
+        ordinaryDraftStore,
+        onClearInputDraft,
+      }),
+      root,
+    );
+  };
+  const composer = () =>
+    root.querySelector<HTMLTextAreaElement>(".input-box textarea");
+
+  display({ inputDraft: "First recovery" });
+  expect(composer()?.value).toBe("First recovery");
+  expect(onClearInputDraft).toHaveBeenCalledTimes(1);
+
+  display({
+    pendingAskUser: {
+      toolUseId: "ask",
+      questions: [{ question: "Choose", header: "Choice", options: [] }],
+      draft: [{ selectedOptions: [], other: false, customText: "" }],
+    },
+  });
+  expect(root.querySelector(".ask-question-header")?.textContent).toBe(
+    "Choice",
+  );
+  expect(composer()).toBeNull();
+
+  display({ inputDraft: "Second recovery" });
+  expect(composer()?.value).toBe("First recovery\n\nSecond recovery");
+  expect(onClearInputDraft).toHaveBeenCalledTimes(2);
+});
+
 it.each([
   { alive: true, capability: {}, count: 0 },
   {
