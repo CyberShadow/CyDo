@@ -1,6 +1,3 @@
-test cydo.runtime.config.watcher -> cydo.domain.task_types.catalog
-test cydo.runtime.config.watcher -> cydo.domain.task_types.definition
-test cydo.runtime.config.watcher -> cydo.server.config_resolution
 test cydo.runtime.storage.nix_roots_tests -> cydo.workflow.sessions.disk_usage
 test cydo.workflow.history.pipeline -> cydo.web.client_hub
 test cydo.workflow.history.pipeline -> cydo.workflow.tools.live_calls

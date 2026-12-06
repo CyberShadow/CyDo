@@ -1,6 +1,17 @@
 module cydo.server.config_resolution;
 
-version (unittest) import cydo.foundation.testing : TestDir;
+version (unittest)
+{
+	import core.time : Duration, msecs;
+	import std.file : exists;
+	import std.path : buildPath, dirName;
+
+	import ae.sys.timing : TimerTask, setTimeout;
+
+	import cydo.foundation.testing : ScopedEnv, TestDir;
+	import cydo.runtime.config.paths : userTaskTypesPath;
+	import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost, WatcherTestLifetime;
+}
 
 import configy.attributes : SetInfo;
 
@@ -215,4 +226,322 @@ unittest
 	auto unconfigured = agent.resolveModelSpec("medium");
 	assert(unconfigured.model == "sonnet");
 	assert(unconfigured.effort == "");
+}
+
+unittest // Creating a rejected stylesheet reloads the candidate without another YAML edit.
+{
+	import core.time : seconds;
+	import std.file : mkdirRecurse, rmdirRecurse, tempDir, write;
+	import std.process : environment;
+	import std.uuid : randomUUID;
+
+	import ae.net.asockets : socketManager;
+
+	import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
+
+	auto scratch = TestDir("sw");
+	auto root = scratch.path;
+	auto homeEnv = ScopedEnv(["HOME": root]);
+	auto configDir = scratch.sub("config");
+	auto path = configPath(configDir);
+	auto cssDir = buildPath(root, "styles");
+	mkdirRecurse(dirName(path));
+	mkdirRecurse(cssDir);
+
+	auto initialCssPath = buildPath(root, "original.css");
+	auto cssPath = buildPath(cssDir, "new.css");
+	enum initialCss = "body { color: teal; }";
+	enum css = "body { color: rebeccapurple; }";
+	write(initialCssPath, initialCss);
+	write(path, "workspaces: {}\nui: {custom_css: '~/original.css'}\n");
+	auto active = loadRuntimeConfig(configDir);
+	ConfigWatcher watcher;
+	TimerTask watchdog;
+	bool rejected, applied;
+	watcher = new ConfigWatcher(configDir, ConfigWatcherHost({
+		try
+			active = loadRuntimeConfig(configDir, &watcher.watchCustomCss);
+		catch (ConfigFileException e)
+		{
+			assert(!rejected, e.msg);
+			assert(e.kind == ConfigErrorKind.unreadable && e.path == cssPath, e.msg);
+			assert(active.ui.custom_css.path == initialCssPath);
+			assert(active.ui.custom_css.contents == initialCss);
+			rejected = true;
+			write(cssPath, css);
+			return;
+		}
+		assert(rejected);
+		assert(active.ui.custom_css.path == cssPath);
+		assert(active.ui.custom_css.contents == css);
+		applied = true;
+		watchdog.cancel();
+		watcher.stop();
+	}, null, null));
+	watcher.start(active.ui.custom_css.path);
+	watchdog = setTimeout(&watcher.stop, 5.seconds);
+	write(path, "workspaces: {}\nui: {custom_css: '~/styles/new.css'}\n");
+	socketManager.loop();
+	assert(rejected && applied, "Creating the stylesheet did not repair the rejected config");
+}
+
+unittest // Config reloads observe completed saves and settled removals.
+{
+	import core.sys.posix.fcntl : O_CREAT, O_EXCL, O_WRONLY, open;
+	import core.sys.posix.unistd : writeFd = write;
+	import std.conv : octal;
+	import core.time : MonoTime;
+	import std.file : mkdirRecurse, remove, rename, rmdirRecurse, symlink, tempDir, write;
+	import std.string : toStringz;
+	import std.uuid : randomUUID;
+
+	import ae.net.asockets : socketManager;
+
+	import cydo.foundation.testing : HangGuard, hangTimeout;
+
+	auto scratch = TestDir("cw");
+	auto root = scratch.path;
+	auto configDir = root;
+	auto path = configPath(configDir);
+	mkdirRecurse(dirName(path));
+
+	enum initial = "workspaces: {}\ndefault_agent: codex\n";
+	enum replacement = "workspaces: {}\ndefault_agent: copilot\n";
+	enum grace = 60.msecs;
+	alias Scope = ConfigWatcher.Scope;
+	alias Kind = ConfigWatcher.Kind;
+	auto defaults = loadRuntimeConfig(configDir);
+	auto moved = buildPath(root, "moved.yaml");
+	auto staged = buildPath(dirName(path), "replacement.yaml");
+	auto target = buildPath(root, "target.yaml");
+	ConfigWatcher watcher;
+	void delegate() afterRemoval;
+	WatcherTestLifetime activeCheck;
+
+	void expectDeadline(Kind kind, Duration delay, void delegate(MonoTime) next = null)
+	{
+		assert(watcher.batchObserver_ is null);
+		watcher.batchObserver_ = (_, now) {
+			watcher.batchObserver_ = null;
+			auto deadline = Scope(kind) in watcher.dirty_;
+			assert(deadline !is null && *deadline == now + delay,
+				kind == Kind.config && delay == Duration.zero
+					? "completed config save was deferred"
+					: "incorrect deadline for incomplete save or removal");
+			if (next !is null)
+				next(*deadline);
+		};
+	}
+
+	void beforeGrace(void delegate() next)
+	{
+		expectDeadline(Kind.config, hangTimeout, (_) { next(); });
+	}
+
+	void check(string operation, bool initiallyPresent, bool[] expected,
+		void delegate(void delegate() markComplete) change)
+	{
+		if (initiallyPresent)
+			write(path, initial);
+
+		bool[] present;
+		MonoTime removalDeadline;
+		bool completed;
+		auto fixture = new WatcherTestLifetime;
+		activeCheck = fixture;
+		scope (exit) fixture.dispose();
+		auto guard = HangGuard(operation ~ " callbacks", &fixture.stop);
+		scope (exit) guard.cancel();
+		watcher = new ConfigWatcher(configDir, ConfigWatcherHost({
+			auto notified = MonoTime.currTime();
+			auto found = exists(path);
+			assert(present.length < expected.length, operation ~ ": extra callback");
+			assert(found == expected[present.length], operation ~ ": unexpected file state");
+			present ~= found;
+			auto config = loadRuntimeConfig(configDir);
+			if (found)
+			{
+				assert(completed, operation ~ ": callback before the save completed");
+				assert(config.default_agent == "copilot", operation ~ ": replacement did not load");
+			}
+			else
+			{
+				assert(removalDeadline != MonoTime.init && notified >= removalDeadline,
+					operation ~ ": removal was reported before its grace deadline");
+				assert(config == defaults, operation ~ ": removal did not load startup defaults");
+			}
+			if (present.length == expected.length)
+			{
+				guard.cancel();
+				// Check for duplicates after all expected callbacks have arrived.
+				fixture.defer(&fixture.stop, grace);
+			}
+			else
+				afterRemoval();
+		}, null, null), expected[0] ? hangTimeout : grace);
+		fixture.start(watcher);
+
+		if (!expected[0])
+			expectDeadline(Kind.config, grace, (deadline) { removalDeadline = deadline; });
+		change(() {
+			completed = true;
+			expectDeadline(Kind.config, Duration.zero);
+		});
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(watcher.batchObserver_ is null, operation ~ ": missing save or removal batch");
+		assert(present == expected, operation ~ ": missing callback");
+		if (exists(path))
+			remove(path);
+	}
+
+	check("unlink", true, [false], (_) { remove(path); });
+	check("rename away", true, [false], (_) { rename(path, moved); });
+
+	check("unlink and replace within grace", true, [true], (markComplete) {
+		remove(path);
+		beforeGrace({
+			markComplete();
+			write(path, replacement);
+		});
+	});
+	check("rename away and replace within grace", true, [true], (markComplete) {
+		rename(path, moved);
+		beforeGrace({
+			markComplete();
+			write(path, replacement);
+		});
+	});
+	check("completed write then rename away in the same batch", true, [true], (markComplete) {
+		write(path, initial);
+		rename(path, moved);
+		beforeGrace({
+			markComplete();
+			write(path, replacement);
+		});
+	});
+	check("unlink and replace after grace", true, [false, true], (markComplete) {
+		remove(path);
+		afterRemoval = {
+			markComplete();
+			write(path, replacement);
+		};
+	});
+
+	check("atomic rename over config", true, [true], (markComplete) {
+		write(staged, replacement);
+		markComplete();
+		rename(staged, path);
+	});
+	check("in-place save", true, [true], (markComplete) {
+		markComplete();
+		write(path, replacement);
+	});
+	void finishReplacement(void delegate() markComplete)
+	{
+		beforeGrace({
+			auto written = writeFd(activeCheck.fd, replacement.ptr, replacement.length);
+			assert(written == replacement.length);
+			markComplete();
+			activeCheck.closeFile();
+		});
+	}
+
+	check("create and write before closing", false, [true], (markComplete) {
+		// Keep the descriptor open across event-loop turns.
+		activeCheck.fd = open(path.toStringz(), O_WRONLY | O_CREAT | O_EXCL, octal!600);
+		assert(activeCheck.fd >= 0);
+		finishReplacement(markComplete);
+	});
+	check("create symlink then write its target", false, [true], (markComplete) {
+		write(target, initial);
+		symlink(target, path);
+		beforeGrace({
+			markComplete();
+			write(target, replacement);
+		});
+	});
+
+	symlink(target, path);
+	check("a detached symlink target cannot complete its replacement", false, [true], (markComplete) {
+		remove(path);
+		activeCheck.fd = open(path.toStringz(), O_WRONLY | O_CREAT | O_EXCL, octal!600);
+		assert(activeCheck.fd >= 0);
+		write(target, initial);
+		finishReplacement(markComplete);
+	});
+
+	// The long-grace case reaches the re-arm even if delivery is delayed.
+	foreach (leaveRemovalPending; [false, true])
+	{
+		auto fixture = new WatcherTestLifetime;
+		scope (exit) fixture.dispose();
+		auto userYaml = userTaskTypesPath(configDir);
+		write(userYaml, "old");
+		auto removalGrace = leaveRemovalPending ? hangTimeout : grace;
+		MonoTime userDeadline;
+		bool configNotified, userNotified;
+		auto mixedGuard = HangGuard("config save and user removal callbacks", &fixture.stop);
+		scope (exit) mixedGuard.cancel();
+		void finishMixed()
+		{
+			// If both deadlines have passed, one flush can report either scope first.
+			if (configNotified && userNotified)
+			{
+				mixedGuard.cancel();
+				fixture.defer(&fixture.stop, grace);
+			}
+		}
+		watcher = new ConfigWatcher(configDir, ConfigWatcherHost({
+			assert(!configNotified, "extra config callback");
+			configNotified = true;
+			if (leaveRemovalPending)
+			{
+				assert(!userNotified && watcher.flush_ !is null && watcher.flush_.when == userDeadline,
+					"the user removal must still be armed at its grace deadline");
+				mixedGuard.cancel();
+				fixture.stop();
+			}
+			else
+				finishMixed();
+		}, null, {
+			assert(!userNotified, "extra user callback");
+			assert(!exists(userYaml));
+			assert(MonoTime.currTime() >= userDeadline, "user removal was reported during grace");
+			userNotified = true;
+			finishMixed();
+		}), removalGrace);
+		fixture.start(watcher);
+		expectDeadline(Kind.userTaskTypes, removalGrace, (deadline) {
+			userDeadline = deadline;
+			expectDeadline(Kind.config, Duration.zero);
+			write(path, replacement);
+		});
+		remove(userYaml);
+		socketManager.loop();
+		mixedGuard.assertNotFired();
+		assert(watcher.batchObserver_ is null);
+		assert(configNotified && userNotified == !leaveRemovalPending);
+	}
+
+	auto stopping = new WatcherTestLifetime;
+	scope (exit) stopping.dispose();
+	auto stopGuard = HangGuard("pending removal before stopping the watcher", &stopping.stop);
+	scope (exit) stopGuard.cancel();
+	watcher = new ConfigWatcher(configDir, ConfigWatcherHost({
+		assert(false, "stopped watcher delivered a pending removal");
+	}, null, null), hangTimeout);
+	stopping.start(watcher);
+	beforeGrace({
+		stopping.defer({
+			assert(watcher.flush_ !is null, "removal has no pending flush");
+			stopping.stop();
+			stopGuard.cancel();
+		}, 0.msecs);
+	});
+	remove(path);
+	socketManager.loop();
+	stopGuard.assertNotFired();
+	assert(watcher.batchObserver_ is null);
+	assert(watcher.flush_ is null);
 }
