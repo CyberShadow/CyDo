@@ -41,7 +41,8 @@ import cydo.workflow.history.native_history : HistoryAccess,
 	UnavailableHistoryKind;
 import cydo.foundation.text.jsonl : completeJsonlPrefix;
 import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBoundary, loadTaskHistoryContent;
-import cydo.workflow.history.operations : HistoryBoundaryEvent, HistoryOperations;
+import cydo.domain.tasks.history_operations : HistoryOperations;
+import cydo.workflow.history.operations : HistoryBoundaryEvent;
 import cydo.workflow.history.window : ReplayWindow, selectReplayWindow;
 
 package(cydo):
@@ -1870,8 +1871,8 @@ unittest
 	}
 	assert(sawToolResult, "tool_result event missing from loaded history");
 
-	import cydo.workflow.history.operations : HistoryOperation, HistoryOperationMechanism,
-		NativeSessionState, operationMechanism, selectHistoryOperations;
+	import cydo.domain.tasks.history_operations : HistoryOperation, HistoryOperationMechanism, NativeSessionState;
+	import cydo.workflow.history.operations : operationMechanism, selectHistoryOperations;
 
 	write(jsonlPath,
 		`{"type":"user","isMeta":true,"uuid":"context","message":{"role":"user","content":"context"}}` ~ "\n"

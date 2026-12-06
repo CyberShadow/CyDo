@@ -6,7 +6,6 @@ test cydo.agent.drivers.claude_queue -> cydo.workflow.history.jsonl_edit
 test cydo.agent.drivers.codex -> cydo.domain.tasks.model
 test cydo.agent.drivers.codex.history -> cydo.workflow.system_message_normalizer
 test cydo.agent.drivers.copilot -> cydo.workflow.history.jsonl_store
-prod cydo.domain.tasks.model -> cydo.workflow.history.operations
 test cydo.runtime.config.watcher -> cydo.domain.task_types.catalog
 test cydo.runtime.config.watcher -> cydo.domain.task_types.definition
 test cydo.runtime.config.watcher -> cydo.server.config_resolution

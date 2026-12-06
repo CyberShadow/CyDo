@@ -2402,7 +2402,7 @@ struct HistoryOperationsMessage
 {
 	string type = "history_operations";
 	int tid;
-	import cydo.workflow.history.operations : HistoryOperations;
+	import cydo.domain.tasks.history_operations : HistoryOperations;
 	HistoryOperations history_operations;
 }
 

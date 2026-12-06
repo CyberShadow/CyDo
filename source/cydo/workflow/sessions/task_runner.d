@@ -7734,7 +7734,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	import ae.net.asockets : DisconnectType;
 	import ae.net.http.websocket : WebSocketAdapter;
 	import cydo.web.client_hub : ClientHub;
-	import cydo.workflow.history.operations : HistoryOperations;
+	import cydo.domain.tasks.history_operations : HistoryOperations;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.domain.tasks.model : TaskHistoryEndMessage, TaskHistoryStartMessage, Watermark, parseRawTaskEnvelope;
 	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskReloadMessage, TaskReloadReason, TranslatedEventHead;

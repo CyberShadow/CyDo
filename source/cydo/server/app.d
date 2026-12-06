@@ -66,8 +66,8 @@ import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 	TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory,
 	UnavailableHistoryKind, resolveNativeHistoryContext;
 import cydo.workflow.history.abbrev : MessageTextFields, messageText;
-import cydo.workflow.history.operations : HistoryOperations, NativeSessionState,
-	selectHistoryOperations, supportsMessageEditing, supportsRawEventEditing;
+import cydo.domain.tasks.history_operations : HistoryOperations, NativeSessionState;
+import cydo.workflow.history.operations : selectHistoryOperations, supportsMessageEditing, supportsRawEventEditing;
 import cydo.runtime.logging : installRobustLogger;
 import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
 	SystemMessageNormalizerHost;
@@ -16713,7 +16713,7 @@ unittest
 unittest
 {
 	import cydo.domain.tasks.model : HistoryOperationsMessage;
-	import cydo.workflow.history.operations : HistoryOperationMechanism;
+	import cydo.domain.tasks.history_operations : HistoryOperationMechanism;
 
 	auto configScratch = TestDir("a");
 	auto app = new App(configScratch.path);
@@ -21087,7 +21087,7 @@ unittest
 @("Claude fork consumes only the complete rows it validated")
 unittest
 {
-	import cydo.workflow.history.operations : NativeSessionState;
+	import cydo.domain.tasks.history_operations : NativeSessionState;
 	import std.array : replace;
 	import std.file : exists, mkdir, readText;
 	import std.uuid : randomUUID;

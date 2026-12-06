@@ -3,33 +3,11 @@ module cydo.workflow.history.operations;
 import ae.utils.json : JSONOptional, JSONPartial;
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.codex.history : CodexHistoryMode;
+import cydo.domain.tasks.history_operations : HistoryOperation, HistoryOperationKinds,
+	HistoryOperationMechanism, HistoryOperations, NativeSessionState;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind;
 import cydo.runtime.config : AgentDriver;
 import cydo.workflow.history.native_history : HistoryAccess;
-
-enum HistoryOperation { fork, undo }
-enum HistoryOperationMechanism { none, jsonl, codex_native, claude_native }
-/// Whether the task's agent session is live and, if so, ready for an
-/// in-process history operation (no turn running or queued, and the agent
-/// supports the operation).
-enum NativeSessionState { dead, liveReady, liveBusy }
-
-struct HistoryOperationKinds
-{
-	@JSONOptional HistoryOperationMechanism user;
-	/// A user boundary on the conversation's first user message.
-	@JSONOptional HistoryOperationMechanism first_user;
-	@JSONOptional HistoryOperationMechanism provisional_user;
-	@JSONOptional HistoryOperationMechanism agent_turn;
-}
-
-struct HistoryOperations
-{
-	HistoryOperationKinds fork;
-	HistoryOperationKinds undo;
-	@JSONOptional bool edit_message;
-	@JSONOptional bool edit_raw_event;
-}
 
 bool supportsMessageEditing(Agent agent)
 {

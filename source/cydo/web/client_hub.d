@@ -9,7 +9,7 @@ import ae.sys.data : Data;
 import ae.utils.json : toJson;
 
 import cydo.domain.tasks.model : HistoryOperationsMessage, HistoryReplayDelivery;
-import cydo.workflow.history.operations : HistoryOperations;
+import cydo.domain.tasks.history_operations : HistoryOperations;
 
 class ClientHub
 {
