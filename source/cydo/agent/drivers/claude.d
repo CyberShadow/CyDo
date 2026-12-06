@@ -3228,6 +3228,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		import std.algorithm.searching : startsWith;
 		import std.path : baseName, extension, isAbsolute, stripExtension;
 		import std.uuid : UUID;
+		import ae.utils.serialization.serialization : isProtocolArray;
 
 		@JSONPartial static struct Frame
 		{
@@ -3242,6 +3243,29 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			@JSONOptional string sessionId;
 		}
 
+		static struct Entries
+		{
+			string[] rows;
+
+			static struct RawRow
+			{
+				string[]* rows;
+				void putRawJson(string json) { *rows ~= json; }
+				void handle(V)(V) { assert(false, "Claude mirror entries require raw JSON"); }
+			}
+
+			void handle(V)(V value)
+			{
+				static if (isProtocolArray!V)
+				{
+					auto row = RawRow(&rows);
+					value.reader(&row);
+				}
+				else
+					throw new Exception("Claude transcript mirror entries must be an array");
+			}
+		}
+
 		auto sessionId = nativeSessionId_ !is null ? nativeSessionId_ : resumeSessionId_;
 		const freshBeforeInit = sessionId is null;
 		auto frame = jsonParse!Frame(rawLine);
@@ -3250,10 +3274,15 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		enforce(frame.entries.json.startsWith('['), "Claude transcript mirror entries must be an array");
 		auto filePath = jsonParse!string(frame.filePath.json);
 		enforce(isAbsolute(filePath), "Claude transcript mirror path must be absolute");
-		auto entries = jsonParse!(JSONFragment[])(frame.entries.json);
+		// The CLI mirrors the bytes it appends. Ordinary JSONFragment array
+		// decoding serializes each element again and escapes HTML characters.
+		// Capture raw elements so disk and mirror delivery share an identity.
+		Entries entries;
+		frame.entries.read(&entries);
+		auto rows = entries.rows;
 		// Stdout line framing guarantees single-line entries.
-		foreach (entry; entries)
-			enforce(entry.json.startsWith('{'), "Claude transcript mirror entry must be a JSON object");
+		foreach (row; rows)
+			enforce(row.startsWith('{'), "Claude transcript mirror entry must be a JSON object");
 
 		auto fileName = baseName(filePath);
 		auto parent = dirName(filePath);
@@ -3273,10 +3302,9 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			return;
 		}
 
-		auto rows = new string[entries.length];
-		foreach (i, entry; entries)
+		foreach (entry; rows)
 		{
-			auto row = jsonParse!RowProbe(entry.json);
+			auto row = jsonParse!RowProbe(entry);
 			auto uuid = ClaudeCodeAgent.transcriptUuid(row.uuid);
 			// Claude can mirror bookkeeping before init. A UUID-bearing row
 			// would be silently skipped by the attach baseline.
@@ -3292,7 +3320,6 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				default:
 					break;
 			}
-			rows[i] = entry.json;
 		}
 		if (freshBeforeInit)
 		{
@@ -3953,7 +3980,7 @@ unittest
 	session.onTranscriptRows = (const(string)[] rows) { received ~= rows; };
 	enum first = `{"type":"user","uuid":"user-row"}`;
 	enum second = `{"type":"queue-operation"}`;
-	enum third = `{"type":"assistant","uuid":"assistant-row"}`;
+	enum third = `{"type":"attachment","uuid":"attachment-row","rendered":"<system-reminder>"}`;
 	session.translateLiveLine(
 		`{"type":"transcript_mirror","filePath":"/project/mirror-session.jsonl","entries":[`
 		~ first ~ "," ~ second ~ "," ~ third ~ "]}");
