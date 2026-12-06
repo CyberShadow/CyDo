@@ -200,6 +200,8 @@ mixin template ResourceSessionCallbacks()
 
 	@property NativeRunHost resourceRunHost() { return null; }
 
+	@property void onResourceHistoryStale(void delegate() callback) {}
+
 	AgentSession attachResource(ResourceDiscovery identity)
 	{
 		return null;
@@ -284,9 +286,12 @@ interface AgentSession
 	/// Callback: called for each translated event from the agent.
 	@property void onOutput(void delegate(TranslatedEvent) dg);
 
+	AgentSession attachResource(ResourceDiscovery identity);
+
 	/// Accept a live discovery, completing deferred launch identity before rows are delivered.
 	@property void onResourceDiscovered(bool delegate(ref ResourceDiscovery) callback);
 	@property NativeRunHost resourceRunHost();
+	@property void onResourceHistoryStale(void delegate() callback);
 
 	@property void onResourceRows(void delegate(TaskResource, string[]) callback);
 

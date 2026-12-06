@@ -44,6 +44,8 @@ private final class CodexOneShotOperation
 		route.handleTurnStarted = (TurnRef turn, string raw) {};
 		route.handleTokenUsageUpdated = (TokenUsageUpdatedParams params, string raw) {};
 		route.emitTranslatedEvent = (TranslatedEvent event) {};
+		// One-shots take their result from the completed turn.
+		route.admitsDiagnostic = (string) => false;
 		route.handleItemCompleted = &onItemCompleted;
 		route.handleTurnCompleted = &onTurnCompleted;
 		route.onServerExit = &onServerExit;
@@ -293,6 +295,25 @@ unittest
 		~ "Missing mock ChatGPT bearer token, url: http://127.0.0.1:9000/v1/responses"]);
 	assert(test.replies.length == 0);
 	test.expectRetirement("01a24351-1107-7320-a6ca-16992fe225c9");
+}
+
+@("Codex one-shot returns its reply after a thread diagnostic")
+unittest
+{
+	auto test = new TestOneShot;
+	test.start();
+	auto turn = test.startTurn();
+	test.connection.respond(turn, oneShotResult(`{"turn":{"id":"turn"}}`));
+	test.connection.receiveNotification(`{"method":"error","params":{"threadId":"thread",`
+		~ `"willRetry":false,"error":{"message":"Thread diagnostic"}}}`);
+	drainNextTicks();
+	assert(test.replies.length == 0 && test.errors.length == 0);
+
+	test.connection.receiveNotification(`{"method":"item/completed","params":{"threadId":"thread",`
+		~ `"turnId":"turn","item":{"id":"reply","type":"agentMessage","text":"Final reply"}}}`);
+	test.complete();
+	assert(test.replies == ["Final reply"] && test.errors.length == 0);
+	test.expectRetirement("thread");
 }
 
 @("Codex one-shot reports a rejected ChatGPT token refresh")

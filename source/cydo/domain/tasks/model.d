@@ -385,7 +385,7 @@ unittest
 		foreach (state; [ResourceRunState.running, ResourceRunState.finished, ResourceRunState.failed])
 		{
 			auto same = initial;
-			assert(!same.observe("run", state).invalidate);
+			assert(same.observe("run", state) == ResourceRunTail.Transition.init);
 			auto expected = phase == Phase.open && state != ResourceRunState.running ? Phase.ended : phase;
 			assert(same.phase_ == expected && same.runId_ == "run");
 			assert(same.state == (phase == Phase.open ? state : initial.state));
@@ -2125,6 +2125,12 @@ struct ResourceDiscovery
 	string runId;
 	string discoverySource;
 	Nullable!ulong historyByteLimit;
+}
+
+ResourceDiscovery resourceIdentity(scope const ref TaskData task, int owner, scope TaskData* delegate(int) lookup)
+{
+	return ResourceDiscovery(task.resource, task.parentTid == owner ? null : lookup(task.parentTid).resource.id,
+		task.title, toolUseId: task.resourceToolUseId);
 }
 
 int ownerTid(scope const ref TaskData task, scope TaskData* delegate(int) lookup)

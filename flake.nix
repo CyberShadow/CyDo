@@ -1946,6 +1946,7 @@ EOF
                 ./defs
                 ./tests/data/claude-repeated-user-uuid.ldjson
                 ./tests/data/claude-virtual
+                ./tests/data/codex-child
                 ./web/public/manifest.json
                 ./web/src/components/TaskTypeIcon.tsx
                 ./web/src/testing/user-reference-streams.json

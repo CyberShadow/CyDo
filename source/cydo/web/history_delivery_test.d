@@ -1145,3 +1145,35 @@ unittest
 	drainNextTicks();
 	assert(reloads == 1 && requests == 3 && second.sent.length == 2 * replied);
 }
+
+@("A route attaching during a provisional recheck must clear old subscribers")
+unittest
+{
+	import std.conv : to;
+	enum prefix = `{"type":"turn/stop","uuid":"attached-prefix"}`;
+	auto f = new DriverHistoryPipelineFixture(true);
+	auto tabs = new ResourceHistoryTabs(f.pipeline);
+	scope (exit) tabs.close();
+	openProvisionalResourceTabs(f, tabs);
+	f.pipeline.handleRequestHistory(tabs.requester, f.tid);
+	assert(f.reads.length == 3);
+	auto recheckGeneration = f.task.history.generation;
+
+	f.pipeline.resourceRouteAttached(f.tid);
+	drainNextTicks();
+	assert(f.reads.length == 4 && f.task.history.generation != recheckGeneration);
+	assert(tabs.survivor.sent.length == 0 && tabs.requester.sent.length == 0);
+	f.reads[2].fulfill(DriverHistory(recheckResource: true));
+	drainNextTicks();
+	assert(tabs.survivor.sent.length == 0 && tabs.requester.sent.length == 0);
+
+	f.reads[3].fulfill(DriverHistory([TranslatedEvent(prefix, prefix)]));
+	drainNextTicks();
+	assert(f.task.history.isLoaded && !f.task.history.needsResourceRecheck);
+	auto reload = resourceHistoryReloadFrame(f.tid);
+	assert(tabs.survivor.sent == [reload],
+		"survivor must receive only the lineage reset, got: " ~ to!string(tabs.survivor.sent));
+	assert(!tabs.hub.isSubscribed(tabs.survivor, f.tid));
+	assert(tabs.requester.sent[0] == reload);
+	tabs.assertReply(f.tid, tabs.requester.sent[1 .. $], [prefix]);
+}

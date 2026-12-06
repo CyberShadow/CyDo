@@ -53,7 +53,7 @@ import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
 import cydo.domain.tasks.model : NativeRunHost, NativeRunView, NativeRunWatch, NativeUndoState, PendingContinuation, ProcessState, ResourceDiscovery,
 	TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake,
-	TaskData, TaskResource, TaskStatus, ownerTid;
+	TaskData, TaskResource, TaskStatus, ownerTid, resourceIdentity;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
@@ -519,6 +519,7 @@ struct TaskSessionRunnerHost
 	bool delegate(int owner, ref ResourceDiscovery discovery) discoverResource;
 	int[] delegate(int owner) codexRunResources;
 	void delegate(int tid, NativeRunView view) applyNativeRun;
+	void delegate(int tid) resourceHistoryStale;
 	void delegate(int owner, TaskResource resource, string[] rows) appendResourceRows;
 	void delegate(int owner) deliverResourceRuns;
 	void delegate(int owner) releaseResourceRuns;
@@ -1421,7 +1422,7 @@ class TaskSessionRunner
 		return usageProfiles_[context] = profile;
 	}
 
-	private void removeSession(int tid)
+	private void removeSession(int tid, bool resourcesReleased = false)
 	{
 		scope(exit) completeSessionDrain();
 		auto binding = sessions_[tid];
@@ -1431,6 +1432,8 @@ class TaskSessionRunner
 		removeLiveHistoryBinding(tid);
 		sessions_.remove(tid);
 		liveUsageBindings_.remove(tid);
+		if (!resourcesReleased)
+			releaseSessionResources(tid);
 		host_.closeToolCalls(tid);
 		if (host_.usageSessionEnded !is null)
 			host_.usageSessionEnded(tid);
@@ -1452,11 +1455,7 @@ class TaskSessionRunner
 		withTestProcessQueue(host_.getTask(tid));
 		sessions_[tid] = SessionBinding(session, agent, profile);
 		bindRunHost(tid, session.resourceRunHost);
-		session.onExit = (int) {
-			if (host_.releaseResourceRuns !is null)
-				host_.releaseResourceRuns(tid);
-			removeSession(tid);
-		};
+		session.onExit = (int) { removeSession(tid); };
 	}
 
 	version (unittest)
@@ -1536,6 +1535,45 @@ class TaskSessionRunner
 				}
 	}
 
+	private void releaseSessionResources(int owner)
+	{
+		bool shuttingDown = host_.shuttingDown();
+		if (!shuttingDown && host_.releaseResourceRuns !is null)
+			host_.releaseResourceRuns(owner);
+		if (auto routes = owner in resourceSessions_)
+		{
+			foreach (route; (*routes).values)
+				route.end(EndMode.finishTurn);
+			auto remaining = (*routes).keys;
+			resourceSessions_.remove(owner);
+			if (!shuttingDown)
+				foreach (tid; remaining)
+					host_.publishTaskSnapshot(tid);
+		}
+	}
+
+	AgentSession resourceSessionForTask(ref TaskData task)
+	{
+		auto routes = ownerTid(task, host_.getTask) in resourceSessions_;
+		return routes is null ? null : (*routes).get(task.tid, null);
+	}
+
+	bool attachResourceRoute(int owner, int tid)
+	{
+		auto ownerSession = sessionForTask(owner);
+		if (ownerSession is null || ownerSession.inputClosed)
+			return false;
+		if (auto routes = owner in resourceSessions_)
+			if (tid in *routes)
+				return false;
+		auto task = requireTask(tid, "Resource route requires an existing task");
+		auto route = ownerSession.attachResource(resourceIdentity(*task, owner, host_.getTask));
+		if (route is null)
+			return false;
+		registerResourceSession(owner, tid, route);
+		return true;
+	}
+
 	void registerResourceSession(int owner, int tid, AgentSession route)
 	{
 		auto owningSession = sessionForTask(owner);
@@ -1545,10 +1583,19 @@ class TaskSessionRunner
 		auto routes = &resourceSessions_.require(owner);
 		assert(tid !in *routes);
 		(*routes)[tid] = route;
-		route.onOutput = (TranslatedEvent event) {
+		bool isCurrentRoute()
+		{
 			auto currentRoutes = owner in resourceSessions_;
-			if (sessionForTask(owner) is owningSession && currentRoutes !is null
-				&& (*currentRoutes).get(tid, null) is route && !host_.shuttingDown())
+			return currentRoutes !is null && (*currentRoutes).get(tid, null) is route;
+		}
+
+		bool acceptsEvents()
+		{
+			return sessionForTask(owner) is owningSession && isCurrentRoute() && !host_.shuttingDown();
+		}
+
+		route.onOutput = (TranslatedEvent event) {
+			if (acceptsEvents())
 				host_.appendResourceEvent(tid, event);
 		};
 		// The turns a route starts are live in its own task's history.
@@ -1559,6 +1606,20 @@ class TaskSessionRunner
 					"Live native turn callback does not own the resource route");
 				current.history.noteLiveNativeTurn(id);
 			};
+		route.onResourceHistoryStale = () {
+			if (acceptsEvents())
+				host_.resourceHistoryStale(tid);
+		};
+		route.onResourceDiscovered = (ref ResourceDiscovery discovery) =>
+			acceptsEvents() && host_.discoverResource(owner, discovery);
+		route.onExit = (int) {
+			if (isCurrentRoute())
+			{
+				resourceSessions_[owner].remove(tid);
+				if (!host_.shuttingDown())
+					host_.publishTaskSnapshot(tid);
+			}
+		};
 		host_.publishTaskSnapshot(tid);
 	}
 
@@ -2515,6 +2576,8 @@ public:
 			if (previous is null || (*binding).owner is previous.session)
 				removeLiveHistoryBinding(tid);
 		}
+		if (tid in sessions_)
+			releaseSessionResources(tid);
 		sessions_[tid] = SessionBinding(session, taskAgent, launch.processLaunch.nativeHistoryProfile,
 			launch.sessionConfig);
 		liveUsageBindings_.remove(tid);
@@ -2891,22 +2954,20 @@ public:
 				scope(failure)
 				{
 					host_.stopJsonlWatch(tid);
-					removeSession(tid);
+					removeSession(tid, resourcesReleased: true);
 				}
 				auto historyResolution = host_.ensureHistoryLoadedForExit(tid);
 				host_.finalReconcileJsonlIfPresent(tid, historyResolution);
 			}
 
-			resourceSessions_.remove(tid);
+			releaseSessionResources(tid);
 			bool shuttingDown = host_.shuttingDown();
-			if (!shuttingDown && host_.releaseResourceRuns !is null)
-				host_.releaseResourceRuns(tid);
 			if (shuttingDown || current is null)
 			{
 				if (current !is null)
 					reconcileExitHistory();
 				host_.stopJsonlWatch(tid);
-				removeSession(tid);
+				removeSession(tid, resourcesReleased: true);
 				if (current !is null)
 				{
 					releaseTaskLaunch(current);
@@ -2946,7 +3007,7 @@ public:
 			if (current is null)
 			{
 				host_.stopJsonlWatch(tid);
-				removeSession(tid);
+				removeSession(tid, resourcesReleased: true);
 				return;
 			}
 
@@ -2956,7 +3017,7 @@ public:
 			reconcileExitHistory();
 			host_.stopJsonlWatch(tid);
 			repairInterruptedContinuationOnExit(tid, current, cleanExit);
-			removeSession(tid);
+			removeSession(tid, resourcesReleased: true);
 			current = host_.getTask(tid);
 			if (current is null)
 				return;

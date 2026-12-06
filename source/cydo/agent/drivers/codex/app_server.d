@@ -36,6 +36,7 @@ package struct CodexSessionRouteTarget
 	void delegate() onReaped;
 	void delegate(PlanUsageReport) planUsage;
 	void delegate(string) planUsageRejected;
+	bool delegate(string) admitsDiagnostic;
 
 	@property bool valid() const
 	{
@@ -284,6 +285,7 @@ unittest
 	TranslatedEvent[] threadEvents;
 	TranslatedEvent[] allEvents;
 	CodexSessionRouteTarget threadTarget;
+	threadTarget.admitsDiagnostic = (string) => true;
 	threadTarget.emitTranslatedEvent = (TranslatedEvent event) {
 		threadEvents ~= event;
 	};
@@ -330,10 +332,13 @@ package class CodexServerRouter : ICodexServer
 			handler(session);
 	}
 
-	private void emitToThreadOrAll(string threadId, TranslatedEvent tev)
+	private void emitToThreadOrAll(string threadId, TranslatedEvent tev, string turnId = null)
 	{
 		if (threadId.length > 0)
-			routeToSession(threadId, (session) => session.emitTranslatedEvent(tev));
+			routeToSession(threadId, (session) {
+				if (session.admitsDiagnostic(turnId))
+					session.emitTranslatedEvent(tev);
+			});
 		else
 			foreach (session; owner.allSessions())
 				session.emitTranslatedEvent(tev);
@@ -482,13 +487,13 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void error(ErrorParams params)
 	{
-		emitToThreadOrAll(params.threadId, makeAgentErrorTranslatedEvent(params));
+		emitToThreadOrAll(params.threadId, makeAgentErrorTranslatedEvent(params), params.turnId);
 		return resolve();
 	}
 
 	Promise!void warning(WarningParams params)
 	{
-		emitToThreadOrAll(params.threadId, makeAgentWarningTranslatedEvent(params));
+		emitToThreadOrAll(params.threadId, makeAgentWarningTranslatedEvent(params), params.turnId);
 		return resolve();
 	}
 

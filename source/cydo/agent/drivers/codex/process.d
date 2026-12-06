@@ -400,6 +400,7 @@ class AppServerProcess : NativeRunHost
 	{
 		enforce(state_ != State.dead, "Cannot register a route on an exited Codex app-server");
 		enforce(threadId.length > 0, "Codex thread route requires a thread ID");
+		enforce(session.onServerExit !is null, "Codex thread route requires an exit identity");
 		enforce(threadId !in sessions,
 			"Codex thread route is already registered");
 		sessions[threadId] = session;
@@ -743,21 +744,28 @@ class AppServerProcess : NativeRunHost
 		}
 		if (!killed)
 			closeReadiness();
-		auto routes = sessionsByTid;
+		import std.algorithm : canFind;
+
+		auto taskRoutes = sessionsByTid;
+		auto threadRoutes = sessions;
 		sessionsByTid = null;
 		sessions = null;
-		foreach (tid; routes.keys)
+		foreach (tid; taskRoutes.keys)
 			if (tid < firstNonOperationRouteTid)
 				enforce(operationRouteReservations_.remove(tid),
 					"Exiting Codex operation route lost its reservation");
-		foreach (session; routes)
+		auto targets = taskRoutes.values;
+		foreach (route; threadRoutes)
+			if (!targets.canFind!(target => target.onServerExit == route.onServerExit))
+				targets ~= route;
+		foreach (session; targets)
 			if (session.onServerExit !is null)
 				session.onServerExit(status);
 		if (killed)
 			closeReadiness();
 	}
 
-	private CodexSessionRouteTarget sessionForThread(string threadId)
+	package CodexSessionRouteTarget sessionForThread(string threadId)
 	{
 		if (auto session = threadId in sessions)
 			return *session;
@@ -989,6 +997,8 @@ unittest
 	CodexSessionRouteTarget other;
 	mine.emitTranslatedEvent = (TranslatedEvent event) { mineEvents ~= event; };
 	other.emitTranslatedEvent = (TranslatedEvent event) { otherEvents ~= event; };
+	mine.onServerExit = (int) {};
+	other.onServerExit = (int) {};
 	server.registerSession("mine", mine);
 	server.registerSession("other", other);
 	server.registerSessionByTid(1, mine);
@@ -1051,6 +1061,10 @@ unittest
 	};
 	CodexSessionRouteTarget other;
 	other.emitTranslatedEvent = (TranslatedEvent event) { otherEvents ~= event; };
+	mine.onServerExit = (int) {};
+	mine.admitsDiagnostic = (string) => true;
+	other.onServerExit = (int) {};
+	other.admitsDiagnostic = (string) => true;
 	server.registerSession("mine", mine);
 	server.registerSession("other", other);
 	server.registerSessionByTid(1, mine);
@@ -1183,8 +1197,28 @@ unittest
 	assert(statuses == [137, 137] && observations == [expected, expected]);
 }
 
+@("Server exit notifies task and thread-only routes once")
+unittest
+{
+	auto server = new AppServerProcess(SandboxInitLaunch.init);
+	int[] taskExits;
+	int[] childExits;
+	CodexSessionRouteTarget task;
+	task.onServerExit = (int status) { taskExits ~= status; };
+	server.registerSessionByTid(1, task);
+	server.registerSession("owner", task);
+	CodexSessionRouteTarget child;
+	child.onServerExit = (int status) { childExits ~= status; };
+	server.registerSession("child", child);
+
+	server.confirmedExit(1);
+	socketManager.loop();
+
+	assert(taskExits == [1] && childExits == [1]);
+	assert(server.sessionsByTid.length == 0 && server.sessions.length == 0);
+}
+
 @("R8-2b and R8-3: Codex status and outcome agree for every short notification ordering")
-@("Codex thread run holds use native status ordering and confirmed process exit")
 unittest
 {
 	import cydo.agent.drivers.codex : TestCodexConnection;

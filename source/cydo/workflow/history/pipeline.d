@@ -1738,6 +1738,14 @@ class HistoryEventPipeline
 			resolveResource(tid, invalidate: true);
 	}
 
+	void resourceRouteAttached(int tid)
+	{
+		auto task = host_.getTask(tid);
+		assert(task.resource.isVirtual);
+		if (task.history.needsResourceRecheck || tid in resourceLoads_)
+			resolveResource(tid, invalidate: true);
+	}
+
 	void resourceHistoryStale(int tid)
 	{
 		auto task = host_.getTask(tid);
@@ -6431,4 +6439,103 @@ unittest
 		assert(prompt.native_uuid_ambiguous == (seq != 4));
 		assert(prompt.history_boundary.anchor == (seq == 4 ? "unique-second" : ""));
 	}
+}
+
+@("A loaded Codex prefix survives attachment and the next observed live turn")
+unittest
+{
+	auto f = new DriverHistoryPipelineFixture(true);
+	auto pipeline = f.pipeline;
+	pipeline.host_.resourceFeedActivity = (int) {};
+	pipeline.host_.resourceHistoryInvalidated = (int) {
+		assert(0, "A loaded prefix must survive attachment and an observed run");
+	};
+	pipeline.whenHistoryLoaded(f.tid, () {});
+	f.reads[0].fulfill(DriverHistory([TranslatedEvent(
+		`{"type":"turn/stop","uuid":"earlier"}`, "durable prefix")]));
+	drainNextTicks();
+
+	pipeline.resourceRouteAttached(f.tid);
+	pipeline.appendLive(f.tid, TranslatedEvent(`{"type":"turn/stop","uuid":"next"}`, "live turn"));
+	bool reopened;
+	pipeline.whenHistoryLoaded(f.tid, () {
+		reopened = true;
+		assert(f.task.history.length == 2);
+		assert(f.task.history.rawAt(0) == "durable prefix");
+		assert(f.task.history.rawAt(1) == "live turn");
+	});
+	assert(reopened && f.reads.length == 1 && f.task.history.isLoaded && f.task.history.length == 2);
+}
+
+@("The first terminal report for an unseen Codex turn reloads history once")
+unittest
+{
+	auto f = new DriverHistoryPipelineFixture(true);
+	auto pipeline = f.pipeline;
+	int reloads;
+	pipeline.host_.resourceHistoryInvalidated = (int tid) {
+		assert(tid == f.tid);
+		reloads++;
+		pipeline.whenHistoryLoaded(tid, () {});
+	};
+	pipeline.whenHistoryLoaded(f.tid, () {});
+	f.reads[0].fulfill(DriverHistory.init);
+	drainNextTicks();
+
+	pipeline.resourceHistoryStale(f.tid);
+	assert(reloads == 1 && f.reads.length == 2);
+	f.reads[1].fulfill(DriverHistory([TranslatedEvent(
+		`{"type":"turn/stop","uuid":"missed"}`, "replayed turn")]));
+	drainNextTicks();
+	assert(reloads == 1 && f.reads.length == 2 && f.task.history.length == 1);
+	assert(f.task.history.rawAt(0) == "replayed turn");
+}
+
+@("Attaching a Codex route invalidates a loaded provisional prefix")
+unittest
+{
+	auto f = new DriverHistoryPipelineFixture(true);
+	auto pipeline = f.pipeline;
+	int resets;
+	pipeline.host_.resourceHistoryInvalidated = (int tid) {
+		assert(tid == f.tid);
+		resets++;
+		pipeline.whenHistoryLoaded(tid, () {});
+	};
+	pipeline.whenHistoryLoaded(f.tid, () {});
+	f.reads[0].fulfill(DriverHistory(recheckResource: true));
+	drainNextTicks();
+	assert(f.task.history.needsResourceRecheck);
+
+	pipeline.resourceRouteAttached(f.tid);
+	assert(resets == 1 && f.reads.length == 2);
+	f.reads[1].fulfill(DriverHistory.init);
+	drainNextTicks();
+	assert(f.task.history.isLoaded && !f.task.history.needsResourceRecheck);
+}
+
+@("Attaching during a route-less Codex read preserves buffered live turns")
+unittest
+{
+	auto f = new DriverHistoryPipelineFixture(true);
+	auto pipeline = f.pipeline;
+	pipeline.host_.resourceFeedActivity = (int) {};
+	int replies;
+	pipeline.whenHistoryLoaded(f.tid, () {
+		replies++;
+		assert(f.task.history.length == 2);
+		assert(f.task.history.rawAt(0) == "fresh prefix");
+		assert(f.task.history.rawAt(1) == "live turn");
+	});
+	assert(f.reads.length == 1);
+
+	pipeline.resourceRouteAttached(f.tid);
+	pipeline.appendLive(f.tid, TranslatedEvent(`{"type":"turn/stop","uuid":"next"}`, "live turn"));
+	f.reads[0].fulfill(DriverHistory(recheckResource: true));
+	drainNextTicks();
+	assert(replies == 0 && f.reads.length == 2);
+	f.reads[1].fulfill(DriverHistory([TranslatedEvent(
+		`{"type":"turn/stop","uuid":"earlier"}`, "fresh prefix")]));
+	drainNextTicks();
+	assert(replies == 1 && f.task.history.isLoaded && !f.task.history.needsResourceRecheck);
 }

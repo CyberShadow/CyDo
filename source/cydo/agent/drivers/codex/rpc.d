@@ -494,6 +494,7 @@ struct ItemCompletedParams
 {
 	string threadId;
 	ThreadItem item;
+	@JSONOptional string turnId;
 }
 
 // ---- Response result types ----
