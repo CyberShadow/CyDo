@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 
+import { createRef } from "preact";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { act } from "preact/test-utils";
 import type { AgentContextEvent } from "../protocol";
@@ -42,6 +43,7 @@ function renderTimeline(
   roots.render(
     withTaskLinks(
       <MessageList
+        containerRef={createRef()}
         taskTid={1}
         messages={messages}
         blocks={blocks}

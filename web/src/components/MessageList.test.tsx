@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 
+import { createRef } from "preact";
 import { OverlayProvider } from "../overlay";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { heldResponse } from "../test-support/heldResponse";
@@ -85,6 +86,7 @@ it("opens undo beside the matching message and closes it on a second click", asy
     roots.render(
       <OverlayProvider>
         <MessageList
+          containerRef={createRef()}
           taskTid={7}
           messages={messages}
           replacementEvents={replacementEvents}
@@ -143,8 +145,10 @@ it("opens undo beside the matching message and closes it on a second click", asy
   expect(selectedButton.getAttribute("aria-expanded")).toBe("false");
 });
 
-function MessageListWithTaskLinks(props: ComponentProps<typeof MessageList>) {
-  return withTaskLinks(<MessageList {...props} />);
+function MessageListWithTaskLinks(
+  props: Omit<ComponentProps<typeof MessageList>, "containerRef">,
+) {
+  return withTaskLinks(<MessageList containerRef={createRef()} {...props} />);
 }
 
 describe("MessageList top-edge badges", () => {
@@ -152,7 +156,7 @@ describe("MessageList top-edge badges", () => {
 
   function renderMessages(
     messages: DisplayMessage[],
-    props: Partial<ComponentProps<typeof MessageList>> = {},
+    props: Partial<ComponentProps<typeof MessageListWithTaskLinks>> = {},
   ) {
     const root = roots.create();
     roots.render(
@@ -469,6 +473,7 @@ describe("MessageList sub-task end footer", () => {
     root.innerHTML = renderToString(
       withTaskLinks(
         <MessageList
+          containerRef={createRef()}
           taskTid={43}
           messages={[]}
           replacementEvents={new Map()}
@@ -1782,6 +1787,7 @@ describe("native task status in tool headers", () => {
       act(() => {
         render(
           <MessageList
+            containerRef={createRef()}
             taskTid={1}
             messages={s.messages}
             replacementEvents={new Map()}
@@ -1907,6 +1913,7 @@ describe("MessageList history window", () => {
       act(() => {
         render(
           <MessageList
+            containerRef={createRef()}
             taskTid={1}
             messages={[]}
             replacementEvents={new Map()}

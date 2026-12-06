@@ -16,6 +16,7 @@ import { parseTaskId, useTaskManager } from "./useSessionManager";
 import { useNotifications } from "./useNotifications";
 import { useToast } from "./useToast";
 import { useErrorCapture } from "./useErrorOverlay";
+import { useOutlinePane } from "./useOutlinePane";
 import { useTheme, ThemeContext } from "./useTheme";
 import { DevModeContext } from "./devMode";
 import {
@@ -232,6 +233,10 @@ function AppContent() {
       !active.isProcessing
     ) &&
     !(draftView?.kind === "resolved" && draftView.remoteTid === active.tid);
+
+  const { outlineOpen, closeOutline, toggleOutline } = useOutlinePane(
+    activeTaskPaneRenderable && active.tid !== null,
+  );
 
   const draftTid = draftView?.kind === "resolved" ? draftView.remoteTid : null;
   const draftTask = draftTid !== null ? getByTid(draftTid) : undefined;
@@ -714,6 +719,9 @@ function AppContent() {
                           onUndo={undoPreview}
                           onLoadMoreHistory={loadMoreHistory}
                           onLoadAllHistory={loadAllHistory}
+                          outlineOpen={outlineOpen}
+                          onToggleOutline={toggleOutline}
+                          onCloseOutline={closeOutline}
                           onUnsend={unsendMessage}
                           onBackgroundToolCall={backgroundToolCall}
                           onApproveRetry={approveRetry}

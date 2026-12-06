@@ -61,7 +61,7 @@
   grid-row: 3;
 }
 
-.app.has-sidebar .message-list,
+.app.has-sidebar .session-body,
 .app.has-sidebar .welcome-prompt {
   grid-column: 2;
   grid-row: 4;
@@ -691,6 +691,7 @@ button.task-bar-title {
 }
 
 .task-bar-files,
+.task-bar-outline,
 .task-bar-id,
 .task-bar-panel-toggle,
 .btn-banner-end,
@@ -706,6 +707,7 @@ button.task-bar-title {
 }
 
 .task-bar-files,
+.task-bar-outline,
 .task-bar-id,
 .btn-banner-end,
 .btn-banner-stop,
@@ -716,6 +718,8 @@ button.task-bar-title {
 
 .task-bar-files:hover,
 .task-bar-files[aria-pressed="true"],
+.task-bar-outline:hover,
+.task-bar-outline[aria-pressed="true"],
 .task-bar-id:hover,
 .task-bar-panel-toggle:hover,
 .task-bar-panel-toggle[aria-expanded="true"],
@@ -736,11 +740,13 @@ button.task-bar-title {
 }
 
 .task-bar-files,
+.task-bar-outline,
 .task-bar-id {
   padding: 0 6px;
 }
 
-.task-bar-files {
+.task-bar-files,
+.task-bar-outline {
   display: flex;
   align-items: center;
   gap: 4px;
@@ -893,6 +899,133 @@ button.task-bar-title {
   height: 100%;
 }
 
+.session-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.session-body > .message-list {
+  min-width: 0;
+}
+
+.conversation-overview {
+  flex: 0 0 300px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-secondary);
+  border-left: 1px solid var(--border);
+}
+.conversation-overview header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: none;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.conversation-overview h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+.conversation-overview .file-viewer-close {
+  display: none;
+  border-radius: 0;
+}
+.overview-loading {
+  margin: 0;
+  padding: 10px 12px;
+  color: var(--text-dim);
+}
+.conversation-overview .history-window-row {
+  flex: none;
+  justify-content: flex-start;
+  border-bottom: 1px solid var(--border);
+}
+.conversation-overview .history-window-row > span {
+  flex-basis: 100%;
+}
+.conversation-overview ol {
+  margin: 0;
+  padding: 6px;
+  overflow-y: auto;
+  list-style: none;
+  scrollbar-width: thin;
+}
+.conversation-overview li {
+  margin-block-end: 2px;
+}
+.conversation-overview .overview-user:not(:first-child) {
+  margin-block-start: 5px;
+}
+.conversation-overview li button {
+  display: block;
+  text-align: left;
+  width: 100%;
+  border-block: 0;
+  border-right: 0;
+  border-radius: 0;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  line-height: 19px;
+  padding: 3px 6px;
+  cursor: pointer;
+}
+.conversation-overview li button:hover,
+.conversation-overview button:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.overview-text {
+  display: block;
+  overflow: hidden;
+  white-space: pre;
+  text-overflow: ellipsis;
+}
+.overview-empty-preview {
+  color: var(--text-dim);
+}
+.overview-text .meta-badge {
+  margin-inline-end: 4px;
+}
+.conversation-overview .overview-final button,
+.conversation-overview .overview-intermediate button {
+  color: var(--text-dim);
+}
+.conversation-overview .overview-intermediate button {
+  border-left: 0;
+  padding-left: 9px;
+}
+@media (width <= 768px) {
+  dialog.modal:has(> .conversation-overview) {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+  }
+  dialog.modal:has(> .conversation-overview)::backdrop {
+    background: transparent;
+  }
+  .modal-panel.conversation-overview {
+    height: 100%;
+    border: 0;
+    box-shadow: none;
+  }
+  .conversation-overview header {
+    padding: 6px 8px;
+  }
+  .conversation-overview .file-viewer-close {
+    display: block;
+  }
+  .conversation-overview ol {
+    padding: 4px;
+  }
+}
+
 /* Message list */
 .message-list {
   flex: 1;
@@ -967,7 +1100,8 @@ button.task-bar-title {
 }
 
 /* Keep the edge badges and the message in the same tone. */
-.message-wrapper:has(> .user-message) {
+.message-wrapper:has(> .user-message),
+.conversation-overview .user-message {
   --badge-base: var(--user-bg);
 }
 
@@ -2502,11 +2636,6 @@ button.task-bar-title {
   flex: 1;
 }
 
-.app.has-sidebar .session-loading {
-  grid-column: 2;
-  grid-row: 1 / -1;
-}
-
 .session-loading span {
   color: var(--text-dim);
 }
@@ -2539,6 +2668,11 @@ button.task-bar-title {
 .history-window-row .btn {
   padding: 4px 8px;
   font-size: 0.8rem;
+}
+
+.conversation-overview .history-window-row .btn {
+  padding: 2px 6px;
+  font-size: inherit;
 }
 
 .history-window-row .session-loading-progress {
@@ -4833,13 +4967,12 @@ div.task-panel-title .task-panel-title-control {
   .app.has-sidebar .notice-bar,
   .app.has-sidebar .task-bar,
   .app.has-sidebar .file-viewer,
-  .app.has-sidebar .message-list,
+  .app.has-sidebar .session-body,
   .app.has-sidebar .welcome-prompt,
   .app.has-sidebar .input-box,
   .app.has-sidebar .resume-bar,
   .app.has-sidebar .ask-user-form,
   .app.has-sidebar .permission-prompt-form,
-  .app.has-sidebar .session-loading,
   .app.has-sidebar .session-empty {
     grid-column: 1;
   }

@@ -31,6 +31,7 @@ import {
   settleTaskType,
 } from "../existingTaskSettings";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
+import { replayInitialState, replayStream } from "../testing/replayStreams";
 
 vi.hoisted(() => {
   vi.stubGlobal(
@@ -107,6 +108,69 @@ function session(
     </OverlayProvider>,
   );
 }
+
+it("hides stale overview entries during replacement replay", ({
+  onTestFinished,
+}) => {
+  const matchMedia = window.matchMedia;
+  const desktopOverview = vi
+    .spyOn(window, "matchMedia")
+    .mockImplementation((query) =>
+      Object.assign(matchMedia(query), {
+        matches: query !== "(max-width: 768px)",
+      }),
+    );
+  onTestFinished(() => {
+    desktopOverview.mockRestore();
+  });
+
+  function transcript(seed: number) {
+    let task = replayInitialState("claude");
+    for (const op of replayStream("claude", seed)) {
+      if (op.kind !== "event") continue;
+      task = reduceMessage(task, op.event, op.seq, op.ts);
+      if (op.event.type === "turn/stop") return task;
+    }
+    return expect.unreachable("The replay stream must complete its first turn");
+  }
+
+  const root = roots.create();
+  const display = (task: Partial<TaskState>) => {
+    roots.render(
+      session(task, false, undefined, undefined, undefined, {
+        outlineOpen: true,
+        onCloseOutline: vi.fn(),
+      }),
+      root,
+    );
+    return root.querySelector('[aria-label="Conversation overview"]')!;
+  };
+  const entries = (overview: Element) =>
+    Array.from(
+      overview.querySelectorAll<HTMLButtonElement>("ol button"),
+      (button) => button.title,
+    );
+
+  const previous = transcript(1);
+  expect(entries(display({ ...previous, historyLoaded: true }))).toContain(
+    "Generated text 1015568748 delta",
+  );
+
+  const loading = display({ ...previous, historyLoaded: false });
+  expect(entries(loading)).toEqual([]);
+  expect(loading.querySelector('[role="status"]')?.textContent.trim()).toBe(
+    "Loading conversation…",
+  );
+
+  const published = display({ ...transcript(2), historyLoaded: true });
+  expect(published.querySelector('[role="status"]')).toBeNull();
+  expect(entries(published)).toEqual([
+    "replay",
+    "queued",
+    "Generated text 1017233273",
+    "Generated text 1017233273 delta",
+  ]);
+});
 
 it("appends a second recovery when AskUser releases the composer", () => {
   const root = roots.create();

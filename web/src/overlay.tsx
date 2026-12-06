@@ -3,6 +3,7 @@ import {
   type ComponentChildren,
   type FocusEventHandler,
   type JSX,
+  type KeyboardEventHandler,
 } from "preact";
 import {
   useCallback,
@@ -132,7 +133,7 @@ export function Modal({
 }: ModalLabel & {
   class: string;
   onClose: () => void;
-  onKeyDown?: (event: KeyboardEvent) => void;
+  onKeyDown?: KeyboardEventHandler<HTMLDialogElement>;
   onKeyUp?: (event: KeyboardEvent) => void;
   onFocusOut?: FocusEventHandler<HTMLDialogElement>;
   children: ComponentChildren;

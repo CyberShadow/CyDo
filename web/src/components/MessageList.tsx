@@ -1,5 +1,5 @@
 import { historyBoundaryOf } from "../historyBoundary";
-import { Fragment } from "preact";
+import { Fragment, type RefObject } from "preact";
 import { TaskLink } from "./TaskLink";
 import { partitionTimeline } from "../lib/timeline";
 import { ExtraFields } from "./ExtraFields";
@@ -51,6 +51,7 @@ import closeIcon from "../icons/close.svg?raw";
 import { HistoryWindowRow } from "./HistoryWindowRow";
 
 interface Props {
+  containerRef: RefObject<HTMLDivElement>;
   historyWindow?: Parameters<typeof HistoryWindowRow>[0] & { start: number };
   userBeforeWindow?: boolean;
   taskTid: number;
@@ -849,6 +850,7 @@ const MessageView = memo(
     return (
       <div
         id={`msg-${msg.id}`}
+        data-outline-key={msg.id}
         data-native-id={msg.nativeId}
         class={`message-wrapper${showSource ? " show-source" : ""}${undoMenu ? " undo-menu-open" : ""}`}
       >
@@ -1045,6 +1047,7 @@ function makeOutboxPlaceholder(entry: OutboxEntry): DisplayMessage {
 }
 
 export function MessageList({
+  containerRef,
   taskTid,
   messages,
   replacementEvents,
@@ -1068,8 +1071,6 @@ export function MessageList({
   itemEnrichments,
   subtaskEnd,
 }: Props) {
-  const containerRef = useRef<HTMLDivElement>(null);
-
   // Subscribe to outbox so the component re-renders when entries are added/removed.
   const [outboxTick, setOutboxTick] = useState(0);
   useEffect(() => {

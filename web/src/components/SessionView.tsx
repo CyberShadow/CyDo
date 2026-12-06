@@ -41,6 +41,11 @@ import { NoticeBar } from "./NoticeBar";
 import type { ConnectionStatus, DraftSaveTrigger } from "../connection";
 import { SystemBanner, normalizeSessionStatus } from "./SystemBanner";
 import { deriveBandStatus } from "./StatusBand";
+import {
+  conversationOutline,
+  type ConversationOutlineEntry,
+} from "../conversationOutline";
+import { ConversationOutline } from "./ConversationOutline";
 import { MessageList } from "./MessageList";
 import { InputBox } from "./InputBox";
 import type { ControlledImageStore } from "../controlledImageStore";
@@ -72,6 +77,9 @@ interface Props {
   onUndo: (tid: number, anchor: string) => void;
   onLoadMoreHistory?: (tid: number) => void;
   onLoadAllHistory?: (tid: number) => void;
+  outlineOpen?: boolean;
+  onToggleOutline?: () => void;
+  onCloseOutline?: () => void;
   onUnsend?: (tid: number, nonce: string) => void;
   onBackgroundToolCall?: (tid: number, toolUseId: string) => void;
   onApproveRetry?: (tid: number, toolName: string, input: unknown) => void;
@@ -189,6 +197,9 @@ function SessionViewInner({
   onUndo,
   onLoadMoreHistory,
   onLoadAllHistory,
+  outlineOpen = false,
+  onToggleOutline,
+  onCloseOutline,
   onUnsend,
   onBackgroundToolCall,
   onApproveRetry,
@@ -236,6 +247,44 @@ function SessionViewInner({
   const resumeRef = useRef<HTMLButtonElement>(null);
 
   const tid = task.tid as number;
+  const containerRef = useRef<HTMLDivElement>(null);
+  const showOutline = isActive && outlineOpen;
+  const publishedOutline = showOutline && task.historyLoaded;
+  const { messages, blocks } = task;
+  const outline = useMemo(
+    () => (publishedOutline ? conversationOutline({ messages, blocks }) : []),
+    [publishedOutline, messages, blocks],
+  );
+  const historyWindow =
+    !exportMode && onLoadMoreHistory && onLoadAllHistory
+      ? {
+          start: task.historyWindowStart,
+          expanding: historyBusy(task),
+          received: task.historyReceived,
+          total: task.historyTotal,
+          loadMore: () => {
+            onLoadMoreHistory(tid);
+          },
+          loadAll: () => {
+            onLoadAllHistory(tid);
+          },
+        }
+      : undefined;
+
+  const selectOutlineEntry = (entry: ConversationOutlineEntry) => {
+    const row = containerRef.current?.querySelector(
+      `[data-outline-key="${CSS.escape(entry.messageKey)}"]`,
+    );
+    const target =
+      entry.kind === "user" || row?.classList.contains("show-source")
+        ? row
+        : row?.querySelector(`[data-outline-key="${CSS.escape(entry.key)}"]`);
+    if (!target)
+      throw new Error(`Missing conversation overview target: ${entry.key}`);
+    target.scrollIntoView({ block: "start" });
+    if (matchMedia("(max-width: 768px)").matches) onCloseOutline!();
+  };
+
   const canMutateHistory = task.status !== "importable";
   const [settingsOpen, setSettingsOpen] = useState(false);
   const orphan =
@@ -669,6 +718,8 @@ function SessionViewInner({
         trackedFileCount={task.trackedFiles.size}
         filesOpen={fileViewerState !== null}
         onToggleFiles={toggleTaskChanges}
+        outlineOpen={outlineOpen}
+        onToggleOutline={onToggleOutline}
         connectionStatus={connectionStatus}
         tasksLoading={tasksLoading}
         cost={task.totalCost}
@@ -730,91 +781,88 @@ function SessionViewInner({
           onScrollToToolCall={scrollToToolCall}
         />
       )}
-      {!task.historyLoaded ? (
-        <div class="session-loading">
-          <span>Loading session…</span>
-          {task.historyTotal != null && task.historyTotal > 0 && (
-            <div class="session-loading-progress">
-              <div
-                class="session-loading-bar"
-                style={{
-                  width: `${Math.min(
-                    100,
-                    ((task.historyReceived ?? 0) / task.historyTotal) * 100,
-                  )}%`,
-                }}
-              />
-            </div>
-          )}
-        </div>
-      ) : task.messages.length === 0 &&
-        !task.isProcessing &&
-        subtaskEnd === undefined ? (
-        <div class="welcome-prompt">
-          <div class="welcome-box">
-            <LogoBanner />
-            <p class="welcome-subtitle">Multi-agent orchestration system</p>
+      <div class="session-body">
+        {!task.historyLoaded ? (
+          <div class="session-loading">
+            <span>Loading session…</span>
+            {task.historyTotal != null && task.historyTotal > 0 && (
+              <div class="session-loading-progress">
+                <div
+                  class="session-loading-bar"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      ((task.historyReceived ?? 0) / task.historyTotal) * 100,
+                    )}%`,
+                  }}
+                />
+              </div>
+            )}
           </div>
-        </div>
-      ) : (
-        <MessageList
-          taskTid={tid}
-          messages={task.messages}
-          replacementEvents={task.replacementEvents}
-          userBeforeWindow={task.historyUserBeforeWindow}
-          historyWindow={
-            !exportMode && onLoadMoreHistory && onLoadAllHistory
-              ? {
-                  start: task.historyWindowStart,
-                  expanding: historyBusy(task),
-                  received: task.historyReceived,
-                  total: task.historyTotal,
-                  loadMore: () => {
-                    onLoadMoreHistory(tid);
-                  },
-                  loadAll: () => {
-                    onLoadAllHistory(tid);
-                  },
-                }
-              : undefined
-          }
-          historyOperations={task.historyOperations}
-          blocks={task.blocks}
-          isProcessing={task.isProcessing}
-          compactOutputChars={task.compactOutputChars}
-          bandStatus={deriveBandStatus(
-            normalizeSessionStatus(task.sessionStatus),
-            task.isProcessing,
-            task.turnWorking,
-            task.ending,
-            task.alive,
-          )}
-          onFork={canMutateHistory ? onFork : undefined}
-          onUndo={canMutateHistory ? onUndo : undefined}
-          // Hide the preview in the switch commit, before dismissal clears it.
-          undoPending={isActive && canMutateHistory ? task.undoPending : null}
-          onUndoConfirm={onUndoConfirm}
-          onUndoDismiss={onUndoDismiss}
-          onUnsend={
-            task.alive && task.driver === "claude" ? onUnsend : undefined
-          }
-          onBackgroundToolCall={
-            task.alive && task.sessionInfo?.supports_tool_call_backgrounding
-              ? onBackgroundToolCall
-              : undefined
-          }
-          onApproveRetry={task.alive ? onApproveRetry : undefined}
-          onEditMessage={
-            canMutateHistory && !task.alive ? onEditMessage : undefined
-          }
-          onEditRawEvent={
-            canMutateHistory && !task.alive ? onEditRawEvent : undefined
-          }
-          onViewFile={openFileViewer}
-          itemEnrichments={task.itemEnrichments}
-          subtaskEnd={subtaskEnd}
-        />
-      )}
+        ) : task.messages.length === 0 &&
+          !task.isProcessing &&
+          subtaskEnd === undefined ? (
+          <div class="welcome-prompt">
+            <div class="welcome-box">
+              <LogoBanner />
+              <p class="welcome-subtitle">Multi-agent orchestration system</p>
+            </div>
+          </div>
+        ) : (
+          <MessageList
+            containerRef={containerRef}
+            taskTid={tid}
+            messages={task.messages}
+            replacementEvents={task.replacementEvents}
+            userBeforeWindow={task.historyUserBeforeWindow}
+            historyWindow={historyWindow}
+            historyOperations={task.historyOperations}
+            blocks={task.blocks}
+            isProcessing={task.isProcessing}
+            compactOutputChars={task.compactOutputChars}
+            bandStatus={deriveBandStatus(
+              normalizeSessionStatus(task.sessionStatus),
+              task.isProcessing,
+              task.turnWorking,
+              task.ending,
+              task.alive,
+            )}
+            onFork={canMutateHistory ? onFork : undefined}
+            onUndo={canMutateHistory ? onUndo : undefined}
+            // Hide the preview in the switch commit, before dismissal clears it.
+            undoPending={isActive && canMutateHistory ? task.undoPending : null}
+            onUndoConfirm={onUndoConfirm}
+            onUndoDismiss={onUndoDismiss}
+            onUnsend={
+              task.alive && task.driver === "claude" ? onUnsend : undefined
+            }
+            onBackgroundToolCall={
+              task.alive && task.sessionInfo?.supports_tool_call_backgrounding
+                ? onBackgroundToolCall
+                : undefined
+            }
+            onApproveRetry={task.alive ? onApproveRetry : undefined}
+            onEditMessage={
+              canMutateHistory && !task.alive ? onEditMessage : undefined
+            }
+            onEditRawEvent={
+              canMutateHistory && !task.alive ? onEditRawEvent : undefined
+            }
+            onViewFile={openFileViewer}
+            itemEnrichments={task.itemEnrichments}
+            subtaskEnd={subtaskEnd}
+          />
+        )}
+        {showOutline && (
+          <ConversationOutline
+            entries={outline}
+            loading={!task.historyLoaded}
+            historyWindow={historyWindow}
+            onSelect={selectOutlineEntry}
+            onClose={onCloseOutline!}
+          />
+        )}
+      </div>
       {task.undoResult && (
         <div class="undo-result-banner">{task.undoResult}</div>
       )}

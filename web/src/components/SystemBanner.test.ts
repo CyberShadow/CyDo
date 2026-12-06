@@ -301,6 +301,23 @@ describe("task bar", () => {
     expect(onToggleFiles).toHaveBeenCalledOnce();
   });
 
+  it("exposes the conversation overview toggle and its supplied pressed state", async () => {
+    const root = roots.create();
+    const onToggleOutline = vi.fn();
+    const render = (outlineOpen: boolean) => {
+      roots.render(bar({ tid: 42, outlineOpen, onToggleOutline }), root);
+    };
+    const toggle = () => root.querySelector(".task-bar-outline")!;
+
+    render(false);
+    expect(toggle().getAttribute("aria-label")).toBe("Conversation overview");
+    expect(toggle().getAttribute("aria-pressed")).toBe("false");
+    await click(toggle());
+    expect(onToggleOutline).toHaveBeenCalledOnce();
+    render(true);
+    expect(toggle().getAttribute("aria-pressed")).toBe("true");
+  });
+
   it("uses an SVG icon in the Files button", () => {
     const root = roots.create();
     roots.render(bar({ trackedFileCount: 2 }), root);

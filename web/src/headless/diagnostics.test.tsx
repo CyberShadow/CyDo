@@ -1,3 +1,4 @@
+import { createRef } from "preact";
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import renderToString from "preact-render-to-string";
@@ -50,6 +51,7 @@ function renderMessages(task: TaskState, devMode: boolean): HTMLElement {
     withTaskLinks(
       <DevModeContext.Provider value={devMode}>
         <MessageList
+          containerRef={createRef()}
           taskTid={2}
           messages={task.messages}
           replacementEvents={task.replacementEvents}

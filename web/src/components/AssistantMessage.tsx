@@ -289,7 +289,10 @@ export const AssistantMessage = memo(
             // Keep Markdown mounted through completion to preserve source view,
             // link expansion, selection, and focus.
             return (
-              <Fragment key={itemId}>
+              <div
+                key={itemId}
+                data-outline-key={itemBlockKey(message.id, itemId)}
+              >
                 {block.text ? (
                   <Markdown
                     text={block.text}
@@ -305,7 +308,7 @@ export const AssistantMessage = memo(
                   </div>
                 ) : null}
                 {blockExtraEl}
-              </Fragment>
+              </div>
             );
           }
 

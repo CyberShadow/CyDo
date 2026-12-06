@@ -7,6 +7,7 @@ import type { ConnectionStatus } from "../connection";
 import type { SessionInfo } from "../types";
 import type { Theme } from "../useTheme";
 import fileViewerIcon from "../icons/file-viewer.svg?raw";
+import outlineIcon from "../icons/outline.svg?raw";
 import hamburgerIcon from "../icons/hamburger.svg?raw";
 import { TaskId, TaskPanel } from "./TaskPanel";
 import { ThemeToggle } from "./ThemeToggle";
@@ -36,6 +37,8 @@ interface Props {
   trackedFileCount?: number;
   onToggleFiles?: () => void;
   filesOpen?: boolean;
+  outlineOpen?: boolean;
+  onToggleOutline?: () => void;
   cost?: number;
   entryPoint?: string;
   createdAt?: number;
@@ -89,6 +92,8 @@ export function SystemBanner({
   trackedFileCount = 0,
   onToggleFiles,
   filesOpen,
+  outlineOpen,
+  onToggleOutline,
   cost,
   entryPoint,
   createdAt,
@@ -306,6 +311,22 @@ export function SystemBanner({
             dangerouslySetInnerHTML={{ __html: fileViewerIcon }}
           />
           <span class="task-bar-desktop">Files {trackedFileCount}</span>
+        </button>
+      )}
+      {tid !== undefined && onToggleOutline && (
+        <button
+          type="button"
+          class="task-bar-outline"
+          onClick={onToggleOutline}
+          aria-label="Conversation overview"
+          aria-pressed={outlineOpen}
+          title="Conversation overview (Ctrl+Shift+L)"
+        >
+          <span
+            class="action-icon"
+            aria-hidden="true"
+            dangerouslySetInnerHTML={{ __html: outlineIcon }}
+          />
         </button>
       )}
       {exportMode ? (

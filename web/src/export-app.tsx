@@ -2,6 +2,7 @@ import { OverlayProvider } from "./overlay";
 import { TaskLinkContext } from "./components/TaskLink";
 import { useCallback, useMemo, useState } from "preact/hooks";
 import { useExportedTaskManager } from "./useExportedTaskManager";
+import { useOutlinePane } from "./useOutlinePane";
 import { useTheme, ThemeContext } from "./useTheme";
 import { Sidebar } from "./components/Sidebar";
 import { SessionView } from "./components/SessionView";
@@ -34,6 +35,10 @@ export function ExportApp() {
 
   const activeTid = activeTaskId !== null ? parseInt(activeTaskId, 10) : NaN;
   const active = !isNaN(activeTid) ? (getByTid(activeTid) ?? null) : null;
+
+  const { outlineOpen, closeOutline, toggleOutline } = useOutlinePane(
+    active !== null && active.tid !== null,
+  );
 
   const handleSidebarSelect = useCallback(
     (id: string) => {
@@ -83,6 +88,9 @@ export function ExportApp() {
                 onKill={noop}
                 onCloseStdin={noop}
                 onResume={noop}
+                outlineOpen={outlineOpen}
+                onToggleOutline={toggleOutline}
+                onCloseOutline={closeOutline}
                 onFork={noop}
                 onUndo={noop}
                 onUndoConfirm={noop}
