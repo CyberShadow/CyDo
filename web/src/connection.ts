@@ -309,6 +309,27 @@ export class Connection {
     );
   }
 
+  setDraftSelection(
+    tid: number,
+    {
+      entryPoint,
+      agent,
+      overrides,
+    }: { entryPoint?: string; agent?: string; overrides?: TaskOverrides },
+    correlation_id: string,
+  ) {
+    this.send(
+      JSON.stringify({
+        type: "set_draft_selection",
+        tid,
+        entry_point: entryPoint,
+        agent_name: agent,
+        selection_overrides: overrides,
+        correlation_id,
+      }),
+    );
+  }
+
   setEntryPoint(tid: number, entryPoint: string, correlation_id: string) {
     this.send(
       JSON.stringify({

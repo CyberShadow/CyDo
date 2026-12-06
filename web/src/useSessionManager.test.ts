@@ -1,5 +1,3 @@
-import { createProjectKey } from "./draftReconciler";
-
 import { taskStateFromEntry } from "./taskFrames";
 import { describe, expect, it, vi } from "vitest";
 import { makeTaskState } from "./types";
@@ -190,32 +188,15 @@ describe("draft projection validation", () => {
   };
 
   const projected = { ...task, title: form.text, agentName: form.agent };
-  const catalog = new Map([
-    [
-      createProjectKey(task.workspace ?? "", task.projectPath),
-      [
-        {
-          name: form.entryPoint,
-          task_type: task.taskType,
-          default_agent: "agent",
-          allowed_agents: ["agent"],
-          description: "",
-          model_class: "",
-          read_only: false,
-        },
-      ],
-    ],
-  ]);
-
   it("reuses the task when the draft projection is already applied", () => {
-    expect(projectDraftTask(projected, 71, form, catalog)).toBe(projected);
+    expect(projectDraftTask(projected, 71, form)).toBe(projected);
   });
 
-  it.each(["title", "entryPoint", "agentName", "taskType"] as const)(
+  it.each(["title", "entryPoint", "agentName"] as const)(
     "replaces the task when the projected %s changes",
     (field) => {
       const previous = Object.freeze({ ...projected, [field]: "old value" });
-      const next = projectDraftTask(previous, 71, form, catalog);
+      const next = projectDraftTask(previous, 71, form);
       expect(next).not.toBe(previous);
       expect(next).toEqual(projected);
     },
@@ -231,7 +212,6 @@ describe("draft projection validation", () => {
         },
         71,
         { ...form, agent: null },
-        new Map(),
       ),
     ).toMatchObject({
       agentName: "snapshot-agent",
@@ -240,39 +220,19 @@ describe("draft projection validation", () => {
     });
   });
 
-  it("requires the underlying task and its canonical project", () => {
-    expect(() => projectDraftTask(undefined, 71, form, new Map())).toThrow(
+  it("requires the underlying task", () => {
+    expect(() => projectDraftTask(undefined, 71, form)).toThrow(
       "Draft projection requires task 71",
     );
-    expect(() =>
-      projectDraftTask({ ...task, projectPath: "" }, 71, form, new Map()),
-    ).toThrow("Draft projection requires project 71");
   });
 
-  it.each([
-    new Map(),
-    new Map([[createProjectKey(task.workspace ?? "", task.projectPath), []]]),
-  ])(
-    "keeps the task type when its unlisted entry point matches the task",
-    (catalog) => {
-      expect(projectDraftTask(task, 71, form, catalog)).toMatchObject({
-        taskType: "snapshot-type",
-        entryPoint: "entry",
-      });
-    },
-  );
-
-  it("rejects an unlisted projected name that differs from the task's entry point", () => {
-    expect(() =>
-      projectDraftTask(
-        task,
-        71,
-        { ...form, entryPoint: "different" },
-        new Map([
-          [createProjectKey(task.workspace ?? "", task.projectPath), []],
-        ]),
-      ),
-    ).toThrow("Draft projection entry point does not match task 71");
+  it("keeps the saved task type while projecting a different entry", () => {
+    expect(
+      projectDraftTask(task, 71, { ...form, entryPoint: "other" }),
+    ).toMatchObject({
+      taskType: "snapshot-type",
+      entryPoint: "other",
+    });
   });
 });
 

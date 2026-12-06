@@ -132,13 +132,13 @@ async function waitForPersistedDraft(
         metadata.entryPoint === undefined ||
         creates.some((frame) => frame.entry_point === metadata.entryPoint) ||
         recorder
-          .controls("set_entry_point", { tid, since })
+          .controls("set_draft_selection", { tid, since })
           .some((frame) => frame.entry_point === metadata.entryPoint);
       const agentPersisted =
         metadata.agentName === undefined ||
         creates.some((frame) => frame.agent_name === metadata.agentName) ||
         recorder
-          .controls("set_agent_name", { tid, since })
+          .controls("set_draft_selection", { tid, since })
           .some((frame) => frame.agent_name === metadata.agentName);
       return (
         latestDraft?.content === text && entryPointPersisted && agentPersisted
@@ -335,23 +335,25 @@ test("New Task defaults stay independent of promoted draft selectors", async ({
   await expect(page).toHaveURL(new RegExp(`/task/${tidA}(?:/|$)`));
   const changedA = recorder.mark();
   await page.locator(".task-type-row", { hasText: "isolated" }).click();
+  await expect(agentPicker).toBeEnabled();
   await agentPicker.selectOption(agentType);
   await expect
     .poll(
       () =>
         recorder
-          .controls("set_entry_point", { tid: tidA, since: changedA })
-          .at(-1)?.entry_point,
+          .controls("set_draft_selection", { tid: tidA, since: changedA })
+          .some((frame) => frame.entry_point === "isolated"),
     )
-    .toBe("isolated");
+    .toBe(true);
   await expect
     .poll(
       () =>
         recorder
-          .controls("set_agent_name", { tid: tidA, since: changedA })
-          .at(-1)?.agent_name,
+          .controls("set_draft_selection", { tid: tidA, since: changedA })
+          .map(({ entry_point, agent_name }) => [entry_point, agent_name]),
     )
-    .toBe(agentType);
+    .toEqual([["isolated", undefined], [undefined, agentType]]);
+  await expect(agentPicker).toBeEnabled();
   await page.locator(".sidebar-new-task").click();
   await expect(input).toBeEnabled();
   await expect(input).toHaveValue("");

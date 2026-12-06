@@ -39,7 +39,9 @@ function mount(props: Partial<ComponentProps<typeof TaskSettingsForm>> = {}) {
         errors={[]}
         alive={false}
         onTitleChange={vi.fn()}
-        onOverridesChange={onOverridesChange}
+        onOverridesChange={(overrides) => {
+          onOverridesChange(overrides);
+        }}
         {...current}
       />,
       root,
@@ -88,8 +90,10 @@ it("shows an inherited effort without a reset action", () => {
 });
 
 it("marks an explicit effort as modified and resets only that key", async () => {
-  const { input, button, onOverridesChange } = mount({
+  const onOverridesChange = vi.fn();
+  const { input, button } = mount({
     overrides: { effort: "medium", model_class: "custom-model" },
+    onOverridesChange,
   });
   expect(input("Effort").value).toBe("medium");
   expect(button("Reset Effort")!.parentElement!.textContent).toContain(
@@ -98,21 +102,27 @@ it("marks an explicit effort as modified and resets only that key", async () => 
   await act(() => {
     button("Reset Effort")!.click();
   });
-  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({
-    model_class: "custom-model",
-  });
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith(
+    { model_class: "custom-model" },
+    "effort",
+  );
 });
 
 it("stores an effort edited to the default value", async () => {
-  const { input, onOverridesChange } = mount({ overrides: { effort: "high" } });
+  const onOverridesChange = vi.fn();
+  const { input } = mount({
+    overrides: { effort: "high", model_class: "custom-model" },
+    onOverridesChange,
+  });
   const effort = input("Effort");
   await act(() => {
     effort.value = defaults.effort;
     effort.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith({
-    effort: defaults.effort,
-  });
+  expect(onOverridesChange).toHaveBeenCalledExactlyOnceWith(
+    { effort: defaults.effort, model_class: "custom-model" },
+    "effort",
+  );
 });
 
 it("resets the custom model selector to its inherited choice", async () => {

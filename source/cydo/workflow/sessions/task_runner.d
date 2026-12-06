@@ -162,16 +162,23 @@ TaskSandboxPolicy resolveTaskSandboxPolicy(ref CydoConfig config, string agentNa
 
 TaskSandboxPolicy resolveCheckedTaskSandboxPolicy(ref CydoConfig config, const TaskData* task,
 	const TaskTypeDef inherited, const TaskOverrides overrides, bool interactive,
-	bool rendersDeveloperPrompt)
+	bool rendersDeveloperPrompt, string* errorField = null)
 {
-	validateTaskReadOnly(inherited.read_only, overrides.read_only, task.hasWorktree, task.ownsWorktree);
+	try
+		validateTaskReadOnly(inherited.read_only, overrides.read_only, task.hasWorktree, task.ownsWorktree);
+	catch (Exception e)
+	{
+		if (errorField !is null)
+			*errorField = "read_only";
+		throw e;
+	}
 	auto policy = resolveTaskSandboxPolicy(config, task.agentName, task.workspace,
-		inherited, overrides, interactive);
+		inherited, overrides, interactive, errorField);
 	TaskOverrides renderedOverrides;
 	if (rendersDeveloperPrompt)
 		renderedOverrides.system_prompt_template = overrides.system_prompt_template;
 	auto error = privilegedTaskOverrideError(renderedOverrides, task.agentName, task.workspace,
-		resolveAllowPrivilegedTaskOverrides(config, task.agentName, task.workspace), policy.loosenedFields);
+		resolveAllowPrivilegedTaskOverrides(config, task.agentName, task.workspace), policy.loosenedFields, errorField: errorField);
 	if (error !is null)
 		throw new PrivilegedTaskOverrideRefusal(error);
 	return policy;

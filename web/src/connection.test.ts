@@ -554,6 +554,48 @@ describe("Connection client behavior", () => {
     },
   );
 
+  it("sends a draft selection with only explicitly provided fields", () => {
+    const conn = new Connection();
+    conn.connect();
+    const ws = completeHandshake(MockWebSocket.instances[0]!);
+    ws.send.mockClear();
+    conn.setDraftSelection(71, { entryPoint: "other" }, "selection-1");
+    conn.setDraftSelection(
+      71,
+      { entryPoint: "other", agent: "chosen", overrides: {} },
+      "selection-2",
+    );
+    conn.setDraftSelection(
+      71,
+      { overrides: { effort: "high" } },
+      "selection-3",
+    );
+    expect(
+      ws.send.mock.calls.map(([frame]) => JSON.parse(String(frame)) as unknown),
+    ).toEqual([
+      {
+        type: "set_draft_selection",
+        tid: 71,
+        entry_point: "other",
+        correlation_id: "selection-1",
+      },
+      {
+        type: "set_draft_selection",
+        tid: 71,
+        entry_point: "other",
+        agent_name: "chosen",
+        selection_overrides: {},
+        correlation_id: "selection-2",
+      },
+      {
+        type: "set_draft_selection",
+        tid: 71,
+        selection_overrides: { effort: "high" },
+        correlation_id: "selection-3",
+      },
+    ]);
+  });
+
   it("reports unknown top-level websocket messages", () => {
     const conn = new Connection();
     const errors: string[] = [];

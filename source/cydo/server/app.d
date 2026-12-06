@@ -1741,7 +1741,8 @@ class App
 		}
 
 		const settingWrite = json.type == "set_entry_point" || json.type == "set_agent_name"
-			|| json.type == "set_task_title" || json.type == "set_task_overrides" || json.type == "set_task_type";
+			|| json.type == "set_task_title" || json.type == "set_task_overrides"
+			|| json.type == "set_task_type" || json.type == "set_draft_selection";
 		if (settingWrite && json.correlation_id.length == 0)
 		{
 			ws.send(Data(toJson(ErrorMessage("error", json.type ~ " requires correlation_id", json.tid)).representation));
@@ -1799,6 +1800,7 @@ class App
 			case "set_task_type":    handleSetTaskTypeMsg(ws, json); break;
 			case "set_entry_point":  handleSetEntryPointMsg(ws, json); break;
 			case "set_agent_name":   handleSetAgentNameMsg(ws, json); break;
+			case "set_draft_selection": handleSetDraftSelectionMsg(ws, json); break;
 			case "request_task_types": handleRequestTaskTypesMsg(ws, json); break;
 			default: break;
 		}
@@ -1974,33 +1976,66 @@ class App
 		broadcastTaskUpdate(task.tid);
 	}
 
-	private string setTaskTypeFromBrowser(TaskData* td,
-		TaskTypeDef* type, string entryPoint, string entryTemplate, string* agentNotice = null, string* errorField = null)
+	private bool isUnstartedDraft(TaskData* task)
 	{
-		TaskTypeChange change;
-		auto nextAgent = td.agentName;
-		string switchNotice;
+		return task !is null && !task.firstSubmissionAccepted && task.status == TaskStatus.pending
+			&& task.agentSessionId.length == 0 && !taskAlive(task.tid);
+	}
+
+	private struct DraftSelectionResult
+	{
+		string error;
+		string errorField;
+		string notice;
+	}
+
+	private DraftSelectionResult applyDraftSelection(TaskData* task, Nullable!string requestedEntry,
+		string explicitAgent, Nullable!TaskOverrides overrides)
+	{
+		import std.algorithm : canFind;
+
+		if (!isUnstartedDraft(task))
+			return DraftSelectionResult("set_draft_selection requires an unstarted draft");
+
+		string errorField;
 		try
 		{
-			auto usesPromptTemplate = !td.firstSubmissionAccepted;
-			validateStoredTemplateOverrides(td, td.overrides, usesPromptTemplate);
-			auto types = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
-			auto entries = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
-			auto previous = types.byName(td.taskType);
-			auto previousEntry = entries.byName(td.entryPoint);
-			auto policy = resolveTaskAgentPolicy(config, type, td.workspace);
-			if (entryPoint.length && td.status == TaskStatus.pending && td.agentSessionId.length == 0)
+			auto types = taskTypeCatalog.getTaskTypesForProject(task.projectPath);
+			auto entries = taskTypeCatalog.getEntryPointsForProject(task.projectPath);
+			auto entryPoint = requestedEntry.isNull ? task.entryPoint : requestedEntry.get;
+			auto entry = requestedEntry.isNull ? null : entries.byName(entryPoint);
+			if (!requestedEntry.isNull && entry is null)
+				return DraftSelectionResult("Unknown entry point: " ~ entryPoint, "entry_point");
+
+			auto typeName = entry is null ? task.taskType : entry.resolvedType;
+			auto changesEntryOrType = entryPoint != task.entryPoint || typeName != task.taskType;
+			auto type = types.byName(typeName);
+			if (type is null)
+				return DraftSelectionResult("Unknown task type: " ~ typeName, "entry_point");
+
+			auto policy = resolveTaskAgentPolicy(config, type, task.workspace);
+			auto nextAgent = task.agentName;
+			string switchNotice;
+			errorField = "agent";
+			if (explicitAgent.length)
 			{
-				import std.algorithm : canFind;
-				auto disallowed = !policy.allowed.canFind(td.agentName);
+				policy.requireAllowed(explicitAgent);
+				nextAgent = explicitAgent;
+			}
+			else if (changesEntryOrType)
+			{
+				auto disallowed = !policy.allowed.canFind(task.agentName);
 				bool usedPreviousDefault;
-				if (!disallowed && previous !is null)
+				if (!disallowed)
 				{
-					try
-						usedPreviousDefault = renderEntryDefaultAgent(config, previous, td.workspace) == td.agentName;
-					catch (Exception)
+					if (auto previous = types.byName(task.taskType))
 					{
-						// A broken source default does not establish that the saved agent was defaulted.
+						try
+							usedPreviousDefault = renderEntryDefaultAgent(config, previous, task.workspace) == task.agentName;
+						catch (Exception)
+						{
+							// A broken source default does not establish that the saved agent was defaulted.
+						}
 					}
 				}
 				if (disallowed || usedPreviousDefault)
@@ -2011,39 +2046,64 @@ class App
 						: format("Agent switched to %s: %s is the default for %s", nextAgent, nextAgent, entryPoint);
 				}
 			}
-			if (nextAgent == td.agentName)
+
+			if (!changesEntryOrType
+				&& nextAgent == task.agentName && overrides.isNull)
+				return DraftSelectionResult.init;
+
+			auto base = overrides.isNull ? task.overrides : overrides.get;
+			auto usesPromptTemplate = !task.firstSubmissionAccepted;
+			errorField = null;
+			auto proposed = TaskData(task.tid, task.workspace, task.projectPath);
+			proposed.worktreeTid = task.worktreeTid;
+			proposed.overrides = task.overrides;
+			proposed.firstSubmissionAccepted = task.firstSubmissionAccepted;
+			proposed.taskType = typeName;
+			proposed.entryPoint = entryPoint;
+			proposed.agentName = nextAgent;
+			auto carry = TaskOverrideCarry(base);
+			if (changesEntryOrType)
 			{
-				try
-					policy.requireAllowed(td.agentName);
-				catch (Exception e)
-				{
-					if (errorField !is null)
-						*errorField = "agent";
-					return e.msg;
-				}
+				auto previous = types.byName(task.taskType);
+				auto previousEntry = entries.byName(task.entryPoint);
+				carry = TaskTypeChange(base, previous is null ? TaskTypeDef.init : *previous,
+					*type, taskTypeCatalog.promptSearchPath(task.projectPath),
+					previousEntry is null ? null : previousEntry.prompt_template,
+					entry is null ? null : entry.prompt_template, usesPromptTemplate).carry;
 			}
-			change = TaskTypeChange(td.overrides, previous is null ? TaskTypeDef.init : *previous,
-				*type, taskTypeCatalog.promptSearchPath(td.projectPath),
-				previousEntry is null ? null : previousEntry.prompt_template, entryTemplate, usesPromptTemplate);
-			if (td.agentName != nextAgent)
+			reconcileDraftAgentOverrides(nextAgent, carry);
+
+			validateStoredTemplateOverrides(task, carry.kept, usesPromptTemplate, nextAgent, &errorField);
+			resolveCheckedTaskSandboxPolicy(config, &proposed, *type, carry.kept,
+				types.isInteractive(entries, typeName), false, &errorField);
+			if (!overrides.isNull)
 			{
-				auto proposed = TaskData(td.tid, td.workspace, td.projectPath);
-				proposed.agentName = nextAgent;
-				proposed.worktreeTid = td.worktreeTid;
-				validateStoredTemplateOverrides(&proposed, change.carry.kept, usesPromptTemplate);
-				resolveCheckedTaskSandboxPolicy(config, &proposed, *type, change.carry.kept,
-					types.isInteractive(entries, type.name), false);
-				reconcileDraftAgentOverrides(nextAgent, change.carry);
+				auto error = validateOverridesForTask(&proposed, carry.kept, task.draft, &errorField);
+				if (error.length)
+					return DraftSelectionResult(error, errorField);
 			}
+
+			auto notice = taskSelectionNotice(task.agentName != nextAgent ? switchNotice : null, carry.dropped);
+			if (task.taskType != typeName || task.entryPoint != entryPoint
+				|| task.agentName != nextAgent || task.overrides != carry.kept)
+				commitTaskSelection(task, typeName, entryPoint, nextAgent, carry.kept);
+			return DraftSelectionResult(null, null, notice);
 		}
 		catch (Exception e)
-		{
-			return e.msg;
-		}
-		if (agentNotice !is null)
-			*agentNotice = taskSelectionNotice(td.agentName != nextAgent ? switchNotice : null, change.carry.dropped);
-		commitTaskSelection(td, type.name, entryPoint, nextAgent, change.carry.kept);
-		return null;
+			return DraftSelectionResult(e.msg, errorField);
+	}
+
+	private void handleSetDraftSelectionMsg(WebSocketAdapter ws, WsMessage json)
+	{
+		if (json.agent_name !is null && !json.agent_name.length)
+			return finishTaskWrite(ws, json, "Unknown agent: ", "agent");
+		if (json.entry_point !is null && !json.entry_point.length)
+			return finishTaskWrite(ws, json, "Unknown entry point: ", "entry_point");
+		if (json.entry_point is null && !json.agent_name.length && json.selection_overrides.isNull)
+			return finishTaskWrite(ws, json, "set_draft_selection requires a selection change");
+		auto entry = json.entry_point is null ? Nullable!string.init : Nullable!string(json.entry_point);
+		auto result = applyDraftSelection(json.tid in tasks, entry, json.agent_name, json.selection_overrides);
+		finishTaskWrite(ws, json, result.error, result.errorField, result.notice);
 	}
 
 	private void handleSetTaskOverridesMsg(WebSocketAdapter ws, WsMessage json)
@@ -2358,23 +2418,19 @@ class App
 		auto td = tid in tasks;
 		if (tid < 0 || td is null)
 			return finishTaskWrite(ws, json, "Task does not exist");
-		if (json.entry_point.length == 0)
-			return finishTaskWrite(ws, json, "Unknown entry point: ");
-		if (td.entryPoint == json.entry_point)
-			return finishTaskWrite(ws, json);
-		if (td.firstSubmissionAccepted)
-			return finishTaskWrite(ws, json, "The entry point is fixed once the task has started; change its type instead");
-		if (taskAlive(tid))
-			return finishTaskWrite(ws, json, "End the task to change entry point");
-		auto ep = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(json.entry_point);
-		if (ep is null)
-			return finishTaskWrite(ws, json, "Unknown entry point: " ~ json.entry_point);
-		auto type = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(ep.resolvedType);
-		if (type is null)
-			return finishTaskWrite(ws, json, "Unknown task type: " ~ ep.resolvedType);
-		string notice, errorField;
-		auto error = setTaskTypeFromBrowser(td, type, json.entry_point, ep.prompt_template, &notice, &errorField);
-		finishTaskWrite(ws, json, error, errorField, notice);
+		if (!isUnstartedDraft(td))
+		{
+			if (json.entry_point.length == 0)
+				return finishTaskWrite(ws, json, "Unknown entry point: ");
+			if (td.entryPoint == json.entry_point)
+				return finishTaskWrite(ws, json);
+			if (td.firstSubmissionAccepted)
+				return finishTaskWrite(ws, json, "The entry point is fixed once the task has started; change its type instead");
+			if (taskAlive(tid))
+				return finishTaskWrite(ws, json, "End the task to change entry point");
+		}
+		auto result = applyDraftSelection(td, Nullable!string(json.entry_point), null, Nullable!TaskOverrides.init);
+		finishTaskWrite(ws, json, result.error, result.errorField, result.notice);
 	}
 
 	private void handleSetAgentNameMsg(WebSocketAdapter ws, WsMessage json)
@@ -2389,7 +2445,11 @@ class App
 			return finishTaskWrite(ws, json, "End the task to change agent");
 		if (!isConfiguredAgentName(config, json.agent_name))
 			return finishTaskWrite(ws, json, "Unknown agent: " ~ json.agent_name, "agent");
-		auto carry = TaskOverrideCarry(td.overrides);
+		if (isUnstartedDraft(td))
+		{
+			auto result = applyDraftSelection(td, Nullable!string.init, json.agent_name, Nullable!TaskOverrides.init);
+			return finishTaskWrite(ws, json, result.error, result.errorField, result.notice);
+		}
 		try
 		{
 			auto type = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
@@ -2400,13 +2460,12 @@ class App
 			auto error = validateAgentChange(td, json.agent_name);
 			if (error.length)
 				return finishTaskWrite(ws, json, error, "agent");
-			if (td.status == TaskStatus.pending && td.agentSessionId.length == 0)
-				reconcileDraftAgentOverrides(json.agent_name, carry);
+			validateStoredTemplateOverrides(td, td.overrides, !td.firstSubmissionAccepted, json.agent_name);
 		}
 		catch (Exception e)
 			return finishTaskWrite(ws, json, e.msg, "agent");
-		commitTaskSelection(td, td.taskType, td.entryPoint, json.agent_name, carry.kept);
-		finishTaskWrite(ws, json, null, null, taskSelectionNotice(null, carry.dropped));
+		commitTaskSelection(td, td.taskType, td.entryPoint, json.agent_name, td.overrides);
+		finishTaskWrite(ws, json);
 	}
 
 	private string validateAgentChange(const TaskData* td, string newName)
@@ -2558,7 +2617,7 @@ class App
 				auto type = taskTypeCatalog.getTaskTypesForProject(projectPath).byName(ep.resolvedType);
 				assert(type !is null);
 				auto policy = resolveTaskAgentPolicy(config, type, json.workspace);
-				if (json.agent_name.length)
+				if (json.agent_name !is null)
 				{
 					agentName = json.agent_name;
 					resolveConfiguredAgent(config, agentName);
@@ -2760,8 +2819,15 @@ class App
 
 	private void validateStoredTemplateOverrides(const TaskData* td, const TaskOverrides overrides, bool usesPromptTemplate)
 	{
-		auto error = privilegedTaskOverrideError(overrides, td.agentName, td.workspace,
-			resolveAllowPrivilegedTaskOverrides(config, td.agentName, td.workspace), usesPromptTemplate: usesPromptTemplate);
+		validateStoredTemplateOverrides(td, overrides, usesPromptTemplate, td.agentName);
+	}
+
+	private void validateStoredTemplateOverrides(const TaskData* td, const TaskOverrides overrides,
+		bool usesPromptTemplate, string candidate, string* errorField = null)
+	{
+		auto error = privilegedTaskOverrideError(overrides, candidate, td.workspace,
+			resolveAllowPrivilegedTaskOverrides(config, candidate, td.workspace),
+			usesPromptTemplate: usesPromptTemplate, errorField: errorField);
 		if (error !is null)
 			throw new PrivilegedTaskOverrideRefusal(error);
 	}
@@ -10205,7 +10271,7 @@ unittest
 		return message;
 	}
 
-	void assertCreateValidationRejected(WsMessage message, string reason)
+	void assertCreateValidationRejected(WsMessage message, string reason, string field = null)
 	{
 		auto previousTid = latestTid();
 		fixture.socket.sent = null;
@@ -10223,6 +10289,8 @@ unittest
 				&& rejection["correlation_id"].str == message.correlation_id
 				&& rejection["kind"].str == "validation"
 				&& rejection["reason"].str == reason && "tid" !in rejection);
+			if (field.length)
+				assert(rejection["error_field"].str == field);
 		}
 		assert(latestTid() == previousTid);
 	}
@@ -10255,6 +10323,10 @@ unittest
 	invalid = createMessage("invalid submission", "10000000-0000-4000-8000-000000000201");
 	invalid.agent_name = "deleted-agent";
 	assertCreateValidationRejected(invalid, "Unknown configured agent: deleted-agent");
+
+	invalid = createMessage("invalid submission", "10000000-0000-4000-8000-000000000209");
+	invalid.agent_name = "";
+	assertCreateValidationRejected(invalid, "Unknown configured agent: ", "agent");
 
 	invalid = createMessage("invalid submission", "10000000-0000-4000-8000-000000000202");
 	invalid.workspace = "deleted-workspace";
@@ -21993,6 +22065,7 @@ unittest
 unittest
 {
 	import std.algorithm : canFind;
+	import std.exception : assertThrown;
 	import std.json : JSONType, parseJSON;
 
 	auto scratch = TestDir("entry-agent-errors");
@@ -22017,6 +22090,7 @@ user_entry_points:
   disallowed_default: {task_type: disallowed_default, description: Disallowed default, prompt_template: prompts/blank.md}
   render_failure: {task_type: render_failure, description: Render failure, prompt_template: prompts/blank.md}
   no_effort: {task_type: no_effort, description: No effort, prompt_template: prompts/blank.md}
+  different_prompt: {task_type: no_effort, description: Different prompt, prompt_template: prompts/isolated.md}
 YAML");
 	app.config.default_agent = "claude";
 	app.config.agents["copilot"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.copilot, true));
@@ -22091,7 +22165,7 @@ YAML");
 	auto rejected = jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]);
 	assert(rejected.error_field == "agent" && rejected.error.canFind("cannot use agent 'test'"));
 	fixture.socket.sent = null;
-	request = WsMessage(type: "set_entry_point", tid: task.tid, entry_point: "disallowed_default",
+	request = WsMessage(type: "set_draft_selection", tid: task.tid, entry_point: "disallowed_default",
 		correlation_id: "reject-disallowed-draft-selection");
 	app.handleWsMessage(fixture.socket, toJson(request));
 	rejected = jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]);
@@ -22130,7 +22204,10 @@ YAML");
 	auto destination = app.taskTypeCatalog.getTaskTypesForProject(project).byName("no_effort");
 	assert(TaskSessionRunner.resolveTaskModel(task, app.agentsByName["copilot"], *destination, task.overrides).effort.length == 0);
 	fixture.socket.sent = null;
-	app.taskTypeCatalog.getTaskTypesForProject(project).byName("empty_default").agent = "copilot";
+	auto draftDestination = app.taskTypeCatalog.getTaskTypesForProject(project).byName("empty_default");
+	auto previousDefault = draftDestination.agent;
+	draftDestination.agent = "copilot";
+	request.type = "set_draft_selection";
 	request.entry_point = "empty_default";
 	request.correlation_id = "change-draft-type";
 	app.handleWsMessage(fixture.socket, toJson(request));
@@ -22140,5 +22217,152 @@ YAML");
 	assert(pendingUpdate.task.task_type == "empty_default" && pendingUpdate.task.agent_name == "copilot");
 	stored = app.persistence.loadTasks()[0];
 	assert(stored.taskType == "empty_default" && stored.entryPoint == "empty_default" && stored.agentName == "copilot");
+	draftDestination.agent = previousDefault;
+	auto omitted = jsonParse!WsMessage(`{"type":"set_draft_selection"}`);
+	auto reset = jsonParse!WsMessage(`{"type":"set_draft_selection","selection_overrides":{}}`);
+	auto effort = jsonParse!WsMessage(`{"type":"set_draft_selection","selection_overrides":{"effort":"high"}}`);
+	assert(omitted.selection_overrides.isNull && !reset.selection_overrides.isNull
+		&& reset.selection_overrides.get == TaskOverrides.init
+		&& effort.selection_overrides.get.effort.get == "high");
+	app.config.workspaces[0].allowed_agents = SetInfo!(string[])(["test", "copilot"], true);
+
+	WsMessage select(string entry, string agent = null,
+		Nullable!TaskOverrides overrides = Nullable!TaskOverrides.init)
+	{
+		return WsMessage(type: "set_draft_selection", tid: task.tid,
+			entry_point: entry, agent_name: agent, correlation_id: "atomic-selection",
+			selection_overrides: overrides);
+	}
+
+	void checkSelection(WsMessage msg, string expectedAgent, string expectedEffort,
+		string errorPart = null, string errorField = null, string noticePart = null,
+		bool publishes = true)
+	{
+		auto before = app.persistence.loadTasks()[0];
+		fixture.socket.sent = null;
+		app.handleWsMessage(fixture.socket, toJson(msg));
+		assert(fixture.socket.sent.length == (errorPart.length || !publishes ? 1 : 2),
+			format("%s", fixture.socket.sent));
+		auto receipt = jsonParse!TaskWriteResultMessage(fixture.socket.sent[$ - 1]);
+		assert(receipt.correlation_id == msg.correlation_id);
+		auto after = app.persistence.loadTasks()[0];
+		if (errorPart.length)
+		{
+			assert(receipt.error.canFind(errorPart), receipt.error);
+			assert(receipt.error_field == errorField, receipt.error_field);
+			assert(after.taskType == before.taskType && after.entryPoint == before.entryPoint
+				&& after.agentName == before.agentName && after.overrides == before.overrides);
+			return;
+		}
+		assert(!receipt.error.length, receipt.error);
+		assert(noticePart.length ? receipt.notice.canFind(noticePart) : !receipt.notice.length, receipt.notice);
+		assert(after.entryPoint == (msg.entry_point is null ? before.entryPoint : msg.entry_point)
+			&& after.agentName == expectedAgent);
+		auto savedEffort = jsonParse!TaskOverrides(after.overrides).effort;
+		assert(expectedEffort.length ? savedEffort.get == expectedEffort : savedEffort.isNull);
+		if (publishes)
+		{
+			auto update = jsonParse!TaskUpdatedMessage(fixture.socket.sent[0]);
+			assert(update.type == "task_updated" && update.task.entry_point == after.entryPoint
+				&& update.task.agent_name == expectedAgent);
+		}
+	}
+
+	checkSelection(select("empty_intersection", "test", effort.selection_overrides), "test", "high");
+	checkSelection(select("no_effort", "", reset.selection_overrides), null, null, "Unknown agent:", "agent");
+
+	checkSelection(select("empty_intersection", "copilot"), null, null, "cannot use agent", "agent");
+	checkSelection(select("empty_default"), null, null, "resolved to ''", "agent");
+	checkSelection(select(""), null, null, "Unknown entry point", "entry_point");
+
+	task.overrides.isolate_environment = false;
+	app.persistence.setOverrides(task.tid, toJson(task.overrides));
+	checkSelection(select("empty_intersection", "test"), "test", "high", publishes: false);
+	app.config.workspaces[0].allowed_agents = SetInfo!(string[])(["copilot"], true);
+	checkSelection(select("empty_intersection", "test"), null, null, "cannot use agent", "agent");
+
+	checkSelection(select("no_effort"), null, null, "sandbox.allow_privileged_task_overrides", "isolate_environment");
+	task.overrides.isolate_environment.nullify();
+	app.persistence.setOverrides(task.tid, toJson(task.overrides));
+	checkSelection(select("empty_intersection", null, reset.selection_overrides), "test", null);
+	checkSelection(select("no_effort"), "copilot", null, noticePart: "Agent switched to copilot");
+	foreach (field; ["prompt_template", "system_prompt_template", "isolate_environment", "unsandboxed_command_execution"])
+	{
+		auto payload = format(`{"%s":%s}`, field,
+			field == "isolate_environment" ? "false" : `"invalid"`);
+		checkSelection(select(null, null, Nullable!TaskOverrides(jsonParse!TaskOverrides(payload))),
+			null, null, field == "unsandboxed_command_execution" ? "Task override" : "sandbox.allow_privileged_task_overrides",
+			field);
+	}
+	checkSelection(select("no_effort", null, effort.selection_overrides), "copilot", null,
+		noticePart: "Reset overrides: Effort", publishes: false);
+	task.status = TaskStatus.completed;
+	checkSelection(select("no_effort"), null, null, "requires an unstarted draft");
+
+	auto missingId = select("no_effort");
+	missingId.correlation_id = null;
+	fixture.socket.sent = null;
+	app.handleWsMessage(fixture.socket, toJson(missingId));
+	assert(jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]).message.canFind("requires correlation_id"));
+
+	task.status = TaskStatus.pending;
+	app.commitTaskSelection(task, "no_effort", "no_effort", "", TaskOverrides.init);
+	assertThrown!Exception(app.agentForTask(task.tid));
+	checkSelection(select("no_effort", null, effort.selection_overrides), null, null, "Unknown configured agent");
+	checkSelection(select("no_effort", "copilot"), "copilot", null);
+
+	// The catalog can retarget the saved entry without changing its name.
+	app.taskTypeCatalog.getEntryPointsForProject(project).byName("no_effort").task_type = "empty_intersection";
+	app.config.workspaces[0].allowed_agents = SetInfo!(string[])(["test", "copilot"], true);
+	checkSelection(select(null, null, effort.selection_overrides), "copilot", null,
+		noticePart: "Reset overrides: Effort", publishes: false);
+	checkSelection(select(null, "copilot"), "copilot", null, publishes: false);
+	assert(task.taskType == "no_effort" && task.entryPoint == "no_effort");
+	assert(app.persistence.loadTasks()[0].taskType == "no_effort");
+	checkSelection(select("no_effort"), "test", null, noticePart: "Agent switched to test");
+	assert(task.taskType == "empty_intersection" && task.entryPoint == "no_effort");
+	checkSelection(select(null, "copilot"), null, null, "cannot use agent", "agent");
+	checkSelection(select(null), null, null, "requires a selection change");
+
+	// Carry removes a full replacement for the source before validating the final agent.
+	TaskOverrides replacement;
+	replacement.prompt_template = "Replacement for the source prompt";
+	checkSelection(select("different_prompt", "copilot", Nullable!TaskOverrides(replacement)),
+		"copilot", null, noticePart: "Reset overrides: First message template");
+	assert(task.overrides.prompt_template.isNull);
+	assert(jsonParse!TaskOverrides(app.persistence.loadTasks()[0].overrides).prompt_template.isNull);
+
+	app.commitTaskSelection(task, "empty_intersection", "empty_intersection", "unknown", replacement);
+	checkSelection(select("different_prompt"), "copilot", null, noticePart: "Reset overrides: First message template");
+	assert(task.overrides.prompt_template.isNull);
+	assert(jsonParse!TaskOverrides(app.persistence.loadTasks()[0].overrides).prompt_template.isNull);
+	checkSelection(select("empty_intersection", "test"), "test", null);
+
+	// Distinct entry templates need carry even when the saved and destination types match.
+	app.taskTypeCatalog.getEntryPointsForProject(project).byName("no_effort").task_type = "no_effort";
+	app.commitTaskSelection(task, "no_effort", "no_effort", "copilot", replacement);
+	checkSelection(select("different_prompt"), "copilot", null, noticePart: "Reset overrides: First message template");
+	assert(task.taskType == "no_effort" && task.overrides.prompt_template.isNull);
+	assert(jsonParse!TaskOverrides(app.persistence.loadTasks()[0].overrides).prompt_template.isNull);
+	checkSelection(select("empty_intersection", "test"), "test", null);
+
+	// Same-driver stopped switches validate the candidate against the saved prompt.
+	app.config.agents["limited"] = app.config.agents["test"];
+	app.config.agents["limited"].sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
+	app.config.workspaces[0].allowed_agents = SetInfo!(string[])(["test", "limited"], true);
+	app.taskTypeCatalog.getTaskTypesForProject(project).byName("empty_intersection").allowed_agents = SetInfo!(string[])(["test", "limited"], true);
+	task.overrides.system_prompt_template = "Stored system prompt";
+	app.persistence.setOverrides(task.tid, toJson(task.overrides));
+	checkSelection(select(null, "limited"), null, null, "sandbox.allow_privileged_task_overrides", "system_prompt_template");
+	task.status = TaskStatus.completed;
+	auto stoppedAgentChange = WsMessage(type: "set_agent_name", tid: task.tid,
+		agent_name: "limited", correlation_id: "stopped-restricted-agent");
+	fixture.socket.sent = null;
+	app.handleWsMessage(fixture.socket, toJson(stoppedAgentChange));
+	assert(fixture.socket.sent.length == 1);
+	auto stoppedError = jsonParse!TaskWriteResultMessage(fixture.socket.sent[0]);
+	assert(stoppedError.error_field == "agent" && stoppedError.error.canFind("sandbox.allow_privileged_task_overrides")
+		&& stoppedError.error.canFind("limited"), stoppedError.error);
+	assert(task.agentName == "test" && app.persistence.loadTasks()[0].agentName == "test");
 	drainNextTicks();
 }

@@ -1054,6 +1054,8 @@ interface DraftSessionViewProps {
   getHeicConversion: () => HeicConversionStatus;
   draftView: DraftView;
   unresolvedProjectMessage?: string;
+  taskDriver?: TaskState["driver"];
+  savedTypeAllowedAgents?: readonly string[];
   connectionStatus: ConnectionStatus;
   tasksLoading: boolean;
   entryPoints: EntryPointInfo[];
@@ -1077,6 +1079,8 @@ export function DraftSessionView({
   getHeicConversion,
   draftView,
   unresolvedProjectMessage,
+  taskDriver,
+  savedTypeAllowedAgents,
   connectionStatus,
   tasksLoading,
   entryPoints,
@@ -1102,7 +1106,13 @@ export function DraftSessionView({
   const entryPointPickerRef = useRef<HTMLDivElement>(null);
   const { focus, overlayOpen, isOverlayOpen } = useSessionAutofocus();
   const disabled = draftView.textLocked ?? draftView.disabled;
-  const configurationDisabled = disabled || !draftView.metadataReady;
+  const policyReady =
+    draftView.metadataReady &&
+    (draftView.remoteTid === null || savedTypeAllowedAgents !== undefined);
+  const configurationDisabled =
+    disabled ||
+    !draftView.metadataReady ||
+    (draftView.kind === "resolved" && draftView.selectionLocked);
 
   const focusInput = useCallback(() => {
     inputRef.current?.focus();
@@ -1177,25 +1187,59 @@ export function DraftSessionView({
   const entryPoint = entryPoints.find(
     ({ name }) => name === draftView.entryPoint,
   );
-  const availableAgents = draftView.metadataReady
-    ? agents.filter(({ name }) => entryPoint?.allowed_agents.includes(name))
+  const allowedAgents =
+    draftView.remoteTid !== null
+      ? savedTypeAllowedAgents
+      : entryPoint?.allowed_agents;
+  const availableAgents = policyReady
+    ? agents.filter(
+        ({ name, driver }) =>
+          (!draftView.usesStoppedSelection || driver === taskDriver) &&
+          allowedAgents?.includes(name),
+      )
     : [];
-  const agentPickerLabel = !draftView.metadataReady
+  const needsSavedAgent =
+    draftView.remoteTid !== null && !agentName && !draftView.agentResolving;
+  const agentPickerLabel = !policyReady
     ? agent?.display_name || agentName || "Loading agents…"
-    : agentName && !availableAgents.some(({ name }) => name === agentName)
-      ? `${agentName} (not allowed)`
-      : !agentName && entryPoint?.agent_error
-        ? "No default agent"
-        : undefined;
-  const agentError = draftView.metadataReady
-    ? agentName
-      ? entryPoint && !entryPoint.allowed_agents.includes(agentName)
-        ? `Agent '${agentName}' is not allowed for ${entryPoint.name}.`
-        : undefined
-      : entryPoint?.agent_error
-    : undefined;
-  const settingsDefaults = entryPoint?.settings_defaults?.[agentName];
+    : draftView.agentResolving
+      ? `Default for ${draftView.entryPoint}`
+      : needsSavedAgent
+        ? "Choose an agent"
+        : agentName && !availableAgents.some(({ name }) => name === agentName)
+          ? `${agentName} (not allowed)`
+          : !agentName && entryPoint?.agent_error
+            ? "No default agent"
+            : undefined;
+  const agentError =
+    policyReady && !draftView.agentResolving
+      ? agentName
+        ? allowedAgents && !allowedAgents.includes(agentName)
+          ? `Agent '${agentName}' is not allowed for ${
+              draftView.remoteTid !== null ? "this task" : entryPoint?.name
+            }.`
+          : undefined
+        : needsSavedAgent
+          ? "Choose an agent before sending this draft."
+          : entryPoint?.agent_error
+      : undefined;
   const settings = draftView.kind === "resolved" ? draftView : undefined;
+  const settingsSelection =
+    settings?.selectionLocked && draftView.remoteTid !== null
+      ? settings.serverSettings
+      : draftView;
+  const settingsAgent = agents.find(
+    ({ name }) => name === settingsSelection.agent,
+  );
+  const settingsDefaults = entryPoints.find(
+    ({ name }) => name === settingsSelection.entryPoint,
+  )?.settings_defaults?.[settingsSelection.agent ?? ""];
+  const entryWriteError = settings?.errors.find(
+    ({ field }) => field === "entry_point",
+  );
+  const agentWriteError = settings?.errors.find(
+    ({ field }) => field === "agent",
+  );
   const firstError = settings?.errors[0]?.message ?? settingsDefaults?.error;
   const hasSettingsError = firstError !== undefined;
   const settingsErrorVersion = settings?.settingsErrorVersion;
@@ -1246,7 +1290,9 @@ export function DraftSessionView({
           (hasDraftTitle(title) ? title : "New task")
         }
         createdByTid={
-          settings && settingsDefaults && agent ? undefined : createdByTid
+          settings && settingsDefaults && settingsAgent
+            ? undefined
+            : createdByTid
         }
         modified={
           hasDraftTitle(title) ||
@@ -1256,38 +1302,35 @@ export function DraftSessionView({
           draft: true,
           open: settingsOpen,
           onOpenChange: setSettingsOpen,
-          settings:
-            settings && settingsDefaults && agent ? (
-              <TaskSettingsForm
-                mode="draft"
-                alive={false}
-                defaults={settingsDefaults}
-                agent={agent}
-                title={settings.title}
-                createdByTid={createdByTid}
-                overrides={settings.overrides}
-                awaitingDraft={settings.remoteTid === null}
-                prompts={settings.prompts}
-                errors={settings.errors}
-                blockedSendAttempt={blockedSendAttempt}
-                disabledReason={
-                  disabled
-                    ? "Task settings are unavailable while the draft is locked"
-                    : !draftView.metadataReady
-                      ? "Waiting for task settings to load"
-                      : undefined
-                }
-                overridesLocked={settings.settingsLocked}
-                onTitleChange={settings.onTitleChange}
-                onOverridesChange={settings.onOverridesChange}
-              />
-            ) : (
-              settings?.errors.map(({ message }) => (
-                <p key={message} role="alert">
-                  {message}
-                </p>
-              ))
-            ),
+          settings: settings ? (
+            <TaskSettingsForm
+              mode="draft"
+              alive={false}
+              defaults={settingsDefaults}
+              agent={settingsAgent}
+              title={settings.title}
+              createdByTid={createdByTid}
+              overrides={settings.overrides}
+              awaitingDraft={settings.remoteTid === null}
+              prompts={settings.prompts}
+              errors={settings.errors.filter(
+                (error) =>
+                  error !== entryWriteError && error !== agentWriteError,
+              )}
+              blockedSendAttempt={blockedSendAttempt}
+              disabledReason={
+                draftView.disabled
+                  ? "Task settings are unavailable while the draft is locked"
+                  : !draftView.metadataReady
+                    ? "Waiting for task settings to load"
+                    : undefined
+              }
+              overridesLocked={settings.settingsLocked}
+              titleLocked={draftView.waiting}
+              onTitleChange={settings.onTitleChange}
+              onOverridesChange={settings.onOverridesChange}
+            />
+          ) : undefined,
         }}
         agentName={agentName}
         agentDisplayName={agent?.display_name ?? agent?.driver}
@@ -1313,22 +1356,33 @@ export function DraftSessionView({
             selected={draftView.entryPoint}
             selectedAgent={agentName}
             onEntryPointChange={changeEntryPoint}
-            disabled={configurationDisabled}
+            disabled={configurationDisabled || draftView.usesStoppedSelection}
             pickerRef={entryPointPickerRef}
             onConfirm={focusInput}
             onType={focusInput}
           />
+          {entryWriteError && (
+            <p class="task-settings-error" role="alert">
+              {entryWriteError.message}
+            </p>
+          )}
           <AgentPicker
             agents={availableAgents}
             selected={agentName}
             onChange={changeAgent}
             disabled={
               configurationDisabled ||
+              !policyReady ||
               (availableAgents.length === 1 &&
                 availableAgents[0]?.name === agentName)
             }
             unlistedSelection={agentPickerLabel}
           />
+          {agentWriteError && (
+            <p class="task-settings-error" role="alert">
+              {agentWriteError.message}
+            </p>
+          )}
           {agentError && (
             <p class="task-settings-note" role="alert">
               {agentError}

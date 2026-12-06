@@ -5,6 +5,7 @@ import {
   enterSession,
   responseTimeout,
   assistantText,
+  taskDetailsToggle,
 } from "./fixtures";
 import type { Page } from "./fixtures";
 
@@ -23,6 +24,8 @@ type ControlFrame = {
   new_draft?: string;
   entry_point?: string;
   agent_name?: string;
+  selection_overrides?: { effort?: string };
+  title?: string;
   entry_points?: unknown;
   task?: {
     tid?: number;
@@ -1299,7 +1302,13 @@ test("submitting during a held empty create delivers one raw message after ackno
   await expect.poll(() => proxy.bootstrapComplete()).toBe(true);
 
   const input = page.locator(".input-textarea:visible");
-  await input.fill("held empty create A");
+  const agentPicker = page.locator(".agent-picker:visible");
+  const blank = page.locator(".task-type-row", { hasText: "blank" });
+  await blank.click();
+  await taskDetailsToggle(page).click();
+  const effort = page.getByLabel("Effort", { exact: true });
+  await effort.fill("low");
+  await effort.press("Enter");
 
   await expect.poll(() => proxy.createRequests.length).toBe(1);
   const createA = proxy.createRequests[0]!;
@@ -1308,14 +1317,27 @@ test("submitting during a held empty create delivers one raw message after ackno
   const tidA = await waitForCreatedTid(proxy, correlationA);
   expect(proxy.isCreateAckHeld(correlationA)).toBe(true);
 
-  await page.locator(".task-type-row", { hasText: "blank" }).click();
+  expect(
+    proxy.controls("create_task", { direction: "browser-to-server" })[0]!.frame,
+  ).toMatchObject({ entry_point: "blank" });
+  await expect(blank).toBeDisabled();
+  await expect(agentPicker).toBeDisabled();
+  await expect(effort).toBeEnabled();
+  await expect(effort).toHaveValue("low");
+  const title = page.getByRole("textbox", { name: "Title", exact: true });
+  await title.fill("Title edited during create");
+  await taskDetailsToggle(page).click();
   await expect(
     page.locator(".task-type-row.selected .task-type-name"),
   ).toHaveText("blank");
   const prompt = 'Please reply with "held-create-submit-once"';
   await input.fill(prompt);
   await expectControlledTextarea(page, prompt);
-  await page.locator(".btn-send:visible").click();
+  const submit = page.locator(".btn-send:visible");
+  await expect(input).toBeEnabled();
+  await expect(submit).toBeEnabled();
+  expect(proxy.isCreateAckHeld(correlationA)).toBe(true);
+  await submit.click();
 
   expect(proxy.createRequests).toHaveLength(1);
   expect(proxy.createRequests[0]!.content).toEqual([]);
@@ -1336,14 +1358,20 @@ test("submitting during a held empty create delivers one raw message after ackno
   const rawMessages = messagesForTid();
   const outbound = { tid: tidA, direction: "browser-to-server" } as const;
   const historyRequests = proxy.controls("request_history", outbound);
-  const entryPointUpdates = proxy.controls("set_entry_point", outbound);
+  const selectionWrites = proxy.controls("set_draft_selection", outbound);
   const draftWrites = proxy.controls("set_draft", outbound);
   expect(historyRequests).toHaveLength(1);
-  expect(entryPointUpdates).toHaveLength(1);
-  expect(entryPointUpdates[0]!.frame.entry_point).toBe("blank");
+  expect(selectionWrites.map(({ frame }) => frame)).toEqual([
+    expect.objectContaining({ selection_overrides: { effort: "low" } }),
+  ]);
+  const [overrideWrite] = selectionWrites;
+  expect(overrideWrite!.frame.entry_point).toBeUndefined();
+  expect(overrideWrite!.frame.agent_name).toBeUndefined();
+  expect(overrideWrite!.order).toBeLessThan(rawMessages[0]!.order);
+  expect(proxy.controls("set_task_title", outbound)[0]?.frame).toMatchObject({
+    title: "Title edited during create",
+  });
   expect(historyRequests[0]!.order).toBeLessThan(rawMessages[0]!.order);
-  expect(entryPointUpdates[0]!.order).toBeLessThan(rawMessages[0]!.order);
-  expect(proxy.controls("set_agent_name", outbound)).toHaveLength(0);
   expect(draftWrites).toHaveLength(1);
   expect(draftWrites[0]!.frame.content).toBe(prompt);
   expect(draftWrites[0]!.order).toBeLessThan(rawMessages[0]!.order);
@@ -1448,12 +1476,14 @@ test("submitted present draft never overlaps its user message in the ordinary co
 
 test("detached acknowledgement persists the latest controlled form without routing", async ({
   page,
+  agentType,
 }) => {
   const proxy = await installDraftRaceProxy(page);
   await enterSession(page);
   await expect.poll(() => proxy.bootstrapComplete()).toBe(true);
 
   const input = page.locator(".input-textarea:visible");
+  await page.locator(".task-type-row", { hasText: "blank" }).click();
   await input.fill("initial detached acknowledgement text");
 
   await expect.poll(() => proxy.createRequests.length).toBe(1);
@@ -1463,11 +1493,9 @@ test("detached acknowledgement persists the latest controlled form without routi
   const tidA = await waitForCreatedTid(proxy, correlationA);
   expect(proxy.isCreateAckHeld(correlationA)).toBe(true);
 
-  await page.locator(".task-type-row", { hasText: "blank" }).click();
   await expect(
     page.locator(".task-type-row.selected .task-type-name"),
   ).toHaveText("blank");
-  const selectedAgent = await page.locator(".agent-picker:visible").inputValue();
   const latestText = "latest detached acknowledgement text\nsecond line";
   await input.fill(latestText);
   await expectControlledTextarea(page, latestText);
@@ -1485,15 +1513,6 @@ test("detached acknowledgement persists the latest controlled form without routi
   await expect
     .poll(
       () =>
-        proxy.controls("set_entry_point", {
-          tid: tidA,
-          direction: "browser-to-server",
-        }).length,
-    )
-    .toBe(1);
-  await expect
-    .poll(
-      () =>
         proxy.controls("set_draft", {
           tid: tidA,
           direction: "browser-to-server",
@@ -1501,15 +1520,11 @@ test("detached acknowledgement persists the latest controlled form without routi
     )
     .toBe(1);
   expect(
-    proxy.controls("set_entry_point", {
+    proxy.controls("set_draft_selection", {
       tid: tidA,
       direction: "browser-to-server",
-    })[0]!.frame.entry_point,
-  ).toBe("blank");
-  expect(proxy.controls("set_agent_name", {
-    tid: tidA,
-    direction: "browser-to-server",
-  })).toHaveLength(0);
+    }),
+  ).toHaveLength(0);
   expect(
     proxy.controls("set_draft", {
       tid: tidA,
@@ -1543,9 +1558,7 @@ test("detached acknowledgement persists the latest controlled form without routi
   await expect(
     page.locator(".task-type-row.selected .task-type-name"),
   ).toHaveText("blank");
-  await expect(page.locator(".agent-picker:visible")).toHaveValue(
-    selectedAgent,
-  );
+  await expect(page.locator(".agent-picker:visible")).toHaveValue(agentType);
   await expect(page.locator(`.sidebar-item[data-tid="${tidA}"]`)).toHaveCount(
     1,
   );
@@ -1564,8 +1577,8 @@ test("returning before acknowledgement promotes the same attached composition", 
 
   const input = page.locator(".input-textarea:visible");
   const text = "return before acknowledgement text";
-  await input.fill(text);
   await page.locator(".task-type-row", { hasText: "blank" }).click();
+  await input.fill(text);
   await expect(
     page.locator(".task-type-row.selected .task-type-name"),
   ).toHaveText("blank");

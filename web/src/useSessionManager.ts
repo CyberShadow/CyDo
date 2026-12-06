@@ -113,7 +113,8 @@ import {
   editorMetadataReady,
   editorSubmittable,
   editorSettingsView,
-  editorOverrides,
+  selectionView,
+  usesDraftSelection,
   hasDraftTitle,
   type AgentInfo,
   getEditor,
@@ -211,6 +212,8 @@ interface DraftViewBase {
   text: string;
   entryPoint: string;
   agent: string;
+  agentResolving?: boolean;
+  usesStoppedSelection?: boolean;
   lifecycle: DraftLifecycle;
   disabled: boolean;
   metadataReady: boolean;
@@ -229,6 +232,7 @@ export interface DraftViewSnapshot extends DraftViewBase {
   title: string;
   overrides: TaskOverrides;
   settingsLocked: boolean;
+  selectionLocked?: boolean;
   errors: readonly TaskSettingsError[];
   notice?: string;
   settingsErrorVersion?: number;
@@ -238,7 +242,10 @@ export interface DraftViewSnapshot extends DraftViewBase {
     "title" | "overrides" | "agent" | "entryPoint"
   >;
   onTitleChange: (title: string) => void;
-  onOverridesChange: (overrides: TaskOverrides) => void;
+  onOverridesChange: (
+    overrides: TaskOverrides,
+    field: keyof TaskOverrides,
+  ) => void;
   requestPrompts: () => void;
   editorId: EditorId;
   onTextChange: (text: string) => void;
@@ -376,7 +383,6 @@ export interface TaskManager {
   typeInfo: TypeInfo[];
   taskAllowedAgents: (task: TaskState) => readonly string[] | undefined;
   agents: readonly AgentInfo[];
-  defaultAgent: string;
   defaultTaskType: string;
   activeWorkspace: string | null;
   activeProject: string | null;
@@ -422,6 +428,7 @@ function mintCompositionId(): CompositionId {
 }
 
 function makeDraftViewSnapshot(
+  state: DraftState,
   editor: EditorState,
   editorId: EditorId,
   projectName: string,
@@ -450,7 +457,10 @@ function makeDraftViewSnapshot(
             ? "deleting"
             : "idle";
   const disabled = composerDisabled || editor.desired.kind !== "editing";
-  const overrides = editorOverrides(editor);
+  const { entryPoint, agent, agentResolving, overrides } = selectionView(
+    state,
+    editor,
+  );
   return {
     ...preview,
     ...editorSettingsView(editor),
@@ -465,11 +475,11 @@ function makeDraftViewSnapshot(
         title,
       });
     },
-    onOverridesChange: (overrides) => {
+    onOverridesChange: (overrides, field) => {
       dispatch({
         type: "change-overrides",
         editorId,
-        overrides,
+        changes: { [field]: overrides[field] },
       });
     },
     editorId,
@@ -485,8 +495,10 @@ function makeDraftViewSnapshot(
       editor.desired.kind === "editing"
         ? (editor.desired.send?.text ?? form.text)
         : form.text,
-    entryPoint: form.entryPoint ?? "",
-    agent: form.agent ?? "",
+    entryPoint: entryPoint ?? "",
+    agent: agent ?? "",
+    agentResolving,
+    usesStoppedSelection: !usesDraftSelection(editor.remote),
     lifecycle,
     disabled,
     waiting:
@@ -563,28 +575,8 @@ export function projectDraftTask(
   task: TaskState | undefined,
   tid: number,
   form: ProjectedDraftForm,
-  catalogs: ReadonlyMap<string, readonly EntryPointInfo[]>,
 ): TaskState {
   if (!task) throw new Error(`Draft projection requires task ${tid}`);
-  const projectPath = task.projectPath;
-  if (!projectPath) throw new Error(`Draft projection requires project ${tid}`);
-  const entryPoint = catalogs
-    .get(createProjectKey(task.workspace ?? "", projectPath))
-    ?.find((candidate) => candidate.name === form.entryPoint);
-  let taskType: string;
-  if (entryPoint) {
-    taskType = entryPoint.task_type;
-  } else {
-    if (task.entryPoint !== form.entryPoint) {
-      throw new Error(
-        `Draft projection entry point does not match task ${tid}`,
-      );
-    }
-    if (!task.taskType) {
-      throw new Error(`Draft projection requires task type ${tid}`);
-    }
-    taskType = task.taskType;
-  }
   const title = hasDraftTitle(form.title)
     ? form.title
     : projectedTitle(form.text);
@@ -592,11 +584,10 @@ export function projectDraftTask(
   if (
     title === task.title &&
     form.entryPoint === task.entryPoint &&
-    agentName === task.agentName &&
-    taskType === task.taskType
+    agentName === task.agentName
   )
     return task;
-  return { ...task, title, entryPoint: form.entryPoint, agentName, taskType };
+  return { ...task, title, entryPoint: form.entryPoint, agentName };
 }
 
 function projectedTitle(text: string): string | undefined {
@@ -1318,34 +1309,10 @@ export function useTaskManager(
     };
   }, [controlledImageStore, drainControlledEntry]);
 
-  const entryPointFor = useCallback(
-    (workspace: string, projectPath: string, entryPointName: string) => {
-      const candidates = draftStateRef.current.metadata.catalogs.get(
-        createProjectKey(workspace, projectPath),
-      );
-      if (!candidates) {
-        throw new Error(`Project entry points unavailable for ${projectPath}`);
-      }
-      const entryPoint = candidates.find(
-        (candidate) => candidate.name === entryPointName,
-      );
-      if (!entryPoint) {
-        throw new Error(`Unknown entry point: ${entryPointName}`);
-      }
-      return entryPoint;
-    },
-    [],
-  );
-
   const projectDraft = useCallback(
     (tid: number, form: ProjectedDraftForm) => {
       const task = findByTid(tid);
-      const updated = projectDraftTask(
-        task,
-        tid,
-        form,
-        draftStateRef.current.metadata.catalogs,
-      );
+      const updated = projectDraftTask(task, tid, form);
       if (updated !== task) commitTask(updated.uuid, updated);
     },
     [commitTask],
@@ -1731,20 +1698,40 @@ export function useTaskManager(
             });
             const conn = connRef.current;
             switch (field) {
-              case "entryPoint":
-                conn?.setEntryPoint(tid, value, id);
-                break;
-              case "agent":
-                conn?.setAgentName(tid, value, id);
-                break;
               case "text":
                 conn?.saveDraft(tid, value, effect.trigger, id);
                 break;
               case "title":
                 conn?.setTaskTitle(tid, value, id);
                 break;
+            }
+            break;
+          }
+          case "write-selection": {
+            const {
+              id,
+              editorId,
+              tid,
+              entryPoint,
+              agent,
+              overrides,
+              stoppedField,
+            } = effect;
+            writeOwnersRef.current.set(id, { kind: "draft", editorId, tid });
+            const conn = connRef.current;
+            switch (stoppedField) {
+              case "agent":
+                conn?.setAgentName(tid, agent!, id);
+                break;
               case "overrides":
-                conn?.setTaskOverrides(tid, value, id);
+                conn?.setTaskOverrides(tid, overrides!, id);
+                break;
+              case undefined:
+                conn?.setDraftSelection(
+                  tid,
+                  { entryPoint, agent, overrides },
+                  id,
+                );
                 break;
             }
             break;
@@ -1845,11 +1832,6 @@ export function useTaskManager(
     ) => {
       if (desired.entryPoint === null)
         throw new Error("Created draft requires an entry point");
-      const entryPoint = entryPointFor(
-        workspace,
-        projectPath,
-        desired.entryPoint,
-      );
       const submitting = desired.kind === "submitting";
       const title = submitting
         ? undefined
@@ -1871,7 +1853,7 @@ export function useTaskManager(
         false,
         false,
         false,
-        entryPoint.task_type,
+        undefined,
         false,
         undefined,
         undefined,
@@ -1886,7 +1868,7 @@ export function useTaskManager(
       bindTaskUuid(tid, task.uuid);
       commitTask(task.uuid, task);
     },
-    [bindTaskUuid, entryPointFor, commitTask],
+    [bindTaskUuid, commitTask],
   );
 
   const releaseTombstonedActivity = useCallback(
@@ -2352,7 +2334,6 @@ export function useTaskManager(
                 workspace.projects.map(({ path }) => ({
                   project: { workspace: workspace.name, projectPath: path },
                   entryPoint: workspace.default_task_type || null,
-                  agent: workspace.default_agent || null,
                 })),
               ),
             }).effects,
@@ -2395,7 +2376,6 @@ export function useTaskManager(
             applyDraftEvent({
               type: "agents-list",
               agents: msg.agents,
-              defaultAgent: msg.default_agent ?? "",
             }).effects,
           );
           break;
@@ -4207,6 +4187,7 @@ export function useTaskManager(
     )
       return null;
     return makeDraftViewSnapshot(
+      state,
       editor,
       editorId,
       routeDraftProject.projectName,
@@ -4438,7 +4419,6 @@ export function useTaskManager(
     typeInfo: resolvedTypeInfo,
     taskAllowedAgents,
     agents: draftStateRef.current.metadata.agents ?? [],
-    defaultAgent: draftStateRef.current.metadata.agent ?? "",
     defaultTaskType: draftStateRef.current.metadata.entryPoint ?? "",
     activeWorkspace,
     activeProject,

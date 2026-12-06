@@ -76,17 +76,17 @@ workspaces:
       const taskUpdatedEvents: Array<{ tid: number; agent_name: string }> = [];
       const initEvents: Array<{ tid: number; agent_name?: string; agent?: string }> =
         [];
-      const setAgentNameFrames: Array<{ tid: number; agent_name: string }> = [];
+      const selectionFrames: Array<{ tid: number; agent_name: string }> = [];
       page.on("websocket", (ws) => {
         ws.on("framesent", (event) => {
           try {
             const data = JSON.parse(event.payload.toString());
             if (
-              data.type === "set_agent_name" &&
+              data.type === "set_draft_selection" &&
               typeof data.tid === "number" &&
               typeof data.agent_name === "string"
             ) {
-              setAgentNameFrames.push({
+              selectionFrames.push({
                 tid: data.tid,
                 agent_name: data.agent_name,
               });
@@ -133,7 +133,7 @@ workspaces:
       await expect(page.locator(".agent-picker")).toHaveValue("work-claude");
       const tid = parseInt(draftTid, 10);
       await expect
-        .poll(() => setAgentNameFrames.filter((e) => e.tid === tid).at(-1))
+        .poll(() => selectionFrames.filter((e) => e.tid === tid).at(-1))
         .toMatchObject({
           tid,
           agent_name: "work-claude",

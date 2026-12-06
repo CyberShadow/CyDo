@@ -279,7 +279,6 @@ export function useExportedTaskManager(): TaskManager {
     typeInfo,
     taskAllowedAgents: () => undefined,
     agents: [],
-    defaultAgent: "claude",
     defaultTaskType: "",
     activeWorkspace: null,
     activeProject: null,

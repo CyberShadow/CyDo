@@ -641,6 +641,10 @@ function AppContent() {
                       getHeicConversion={getHeicConversion}
                       draftView={draftView}
                       unresolvedProjectMessage={unresolvedProjectMessage}
+                      taskDriver={draftTask?.driver}
+                      savedTypeAllowedAgents={
+                        draftTask && taskAllowedAgents(draftTask)
+                      }
                       createdByTid={draftTask?.creatorTid}
                       archived={draftTask?.archived}
                       archiving={draftTask?.archiving}

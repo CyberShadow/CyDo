@@ -217,7 +217,6 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         typeInfo: [],
         taskAllowedAgents: () => undefined,
         agents: state.agents,
-        defaultAgent: "",
         defaultTaskType: "",
         activeWorkspace: state.activeWorkspace,
         activeProject: state.activeProject,

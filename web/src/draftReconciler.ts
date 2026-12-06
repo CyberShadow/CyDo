@@ -5,7 +5,6 @@ import {
   fieldSync,
   sendField,
   settleField,
-  rebaseField,
   type FieldSync,
 } from "./fieldSync";
 import type {
@@ -46,16 +45,16 @@ export interface ProjectIdentity {
 
 export interface FormDefaults {
   entryPoint: string | null;
-  agent: string | null;
 }
 
 export interface DraftForm extends FormDefaults {
+  agent: string | null;
   text: string;
   title: string;
   overrides: TaskOverrides;
 }
 
-export interface ResolvedDraftForm extends DraftForm {
+interface ResolvedDraftForm extends DraftForm {
   entryPoint: string;
   agent: string;
 }
@@ -65,7 +64,7 @@ export interface DraftContent {
   images: readonly DraftImage[];
 }
 
-type EditableForm = Omit<DraftForm, "overrides">;
+type EditableForm = Omit<DraftForm, "agent" | "overrides">;
 
 type SubmissionAttempt =
   | { delivery: "atomic-create"; correlationId: DraftId }
@@ -95,14 +94,14 @@ export interface SaveSchedule {
   formVersion: number;
 }
 
-type DraftSync = { [K in keyof EditableForm]: FieldSync<EditableForm[K]> };
+type DraftSync = { text: FieldSync<string>; title: FieldSync<string> };
 
 export interface TaskSettingsError {
   message: string;
   field?: string;
 }
 
-type OverrideEdit = { value: TaskOverrides } & (
+type OverrideEdit = { changes: TaskOverrides } & (
   | { kind: "unsent" | "pending" }
   | { kind: "rejected"; error: TaskSettingsError }
 );
@@ -111,9 +110,19 @@ function syncForm(form: EditableForm): DraftSync {
   return {
     text: fieldSync(form.text),
     title: fieldSync(form.title),
-    entryPoint: fieldSync(form.entryPoint),
-    agent: fieldSync(form.agent),
   };
+}
+
+type SelectionChange =
+  | { field: "entryPoint"; entryPoint: string }
+  | { field: "agent"; agent: string }
+  | { field: "overrides"; changes: TaskOverrides };
+
+interface SelectionWrite {
+  id: string;
+  entryPoint: string;
+  change: SelectionChange;
+  confirmed?: true;
 }
 
 export interface EditorState {
@@ -121,9 +130,8 @@ export interface EditorState {
   settingsErrorVersion: number;
   sync: DraftSync;
   overrideEdit?: OverrideEdit;
-  overrideWrites: readonly string[];
-  queuedAgent?: string;
-  overrideDropNotice?: string;
+  choice: string | null;
+  selectionWrite: SelectionWrite | null;
   project: ProjectIdentity;
   defaults: FormDefaults;
   observed: DraftForm;
@@ -139,7 +147,6 @@ export interface EditorState {
 export interface ProjectDraftDefaults {
   project: ProjectIdentity;
   entryPoint: string | null;
-  agent: string | null;
 }
 
 interface DraftMetadata {
@@ -147,7 +154,6 @@ interface DraftMetadata {
   catalogs: ReadonlyMap<string, readonly EntryPointInfo[]>;
   projects: ReadonlyMap<ProjectKey, ProjectDraftDefaults>;
   entryPoint: string | null;
-  agent: string | null;
 }
 
 export interface DraftState {
@@ -222,10 +228,19 @@ export type DraftEffect =
       tid: number;
       id: string;
     } & (
-      | { field: Exclude<keyof DraftForm, "text" | "overrides">; value: string }
+      | { field: "title"; value: string }
       | { field: "text"; value: string; trigger: DraftSaveTrigger }
-      | { field: "overrides"; value: TaskOverrides }
     ))
+  | {
+      type: "write-selection";
+      editorId: EditorId;
+      tid: number;
+      id: string;
+      entryPoint?: string;
+      agent?: string;
+      overrides?: TaskOverrides;
+      stoppedField?: "agent" | "overrides";
+    }
   | {
       type: "project-draft";
       editorId: EditorId;
@@ -266,7 +281,7 @@ export type DraftEvent =
       projects: readonly ProjectDraftDefaults[];
     }
   | { type: "global-draft-defaults"; entryPoint?: string }
-  | { type: "agents-list"; agents: readonly AgentInfo[]; defaultAgent: string }
+  | { type: "agents-list"; agents: readonly AgentInfo[] }
   | {
       type: "edit-text";
       editorId: EditorId;
@@ -298,7 +313,7 @@ export type DraftEvent =
   | {
       type: "change-overrides";
       editorId: EditorId;
-      overrides: TaskOverrides;
+      changes: TaskOverrides;
     }
   | { type: "change-agent"; editorId: EditorId; agent: string }
   | {
@@ -382,7 +397,6 @@ export function createDraftState(): DraftState {
       catalogs: new Map(),
       projects: new Map(),
       entryPoint: null,
-      agent: null,
     },
   };
 }
@@ -391,7 +405,7 @@ function createEditor(
   project: ProjectIdentity,
   defaults: FormDefaults,
 ): EditorState {
-  const form = { text: "", title: "", overrides: {}, ...defaults };
+  const form = { text: "", title: "", overrides: {}, agent: null, ...defaults };
   return {
     notice: null,
     settingsErrorVersion: 0,
@@ -399,7 +413,8 @@ function createEditor(
     defaults: { ...defaults },
     observed: form,
     sync: syncForm(form),
-    overrideWrites: [],
+    choice: null,
+    selectionWrite: null,
     desired: { kind: "editing", ...formOf(form) },
     remote: { kind: "absent" },
     attachmentCount: 0,
@@ -460,13 +475,10 @@ export function reduceDraft(state: DraftState, event: DraftEvent): DraftResult {
       return updateDraftMetadata(state, { ...state.metadata, entryPoint });
     }
     case "agents-list": {
-      const { agents, defaultAgent: agent } = event;
-      if (
-        agent === state.metadata.agent &&
-        JSON.stringify(agents) === JSON.stringify(state.metadata.agents)
-      )
+      const { agents } = event;
+      if (JSON.stringify(agents) === JSON.stringify(state.metadata.agents))
         return { state, effects: [] };
-      return updateDraftMetadata(state, { ...state.metadata, agents, agent });
+      return updateDraftMetadata(state, { ...state.metadata, agents });
     }
     case "set-attachment-count":
       return setAttachmentCount(state, event);
@@ -527,15 +539,10 @@ export function assertNever(value: never): never {
   throw new Error("Unexpected value: " + JSON.stringify(value));
 }
 
-export function assertResolvedDraftForm<T extends EditableForm>(
-  form: T,
-): asserts form is T & Pick<ResolvedDraftForm, "entryPoint" | "agent"> {
-  if (form.entryPoint === null) {
+function resolvedEntryPoint(entryPoint: string | null): string {
+  if (entryPoint === null)
     throw new Error("Draft create/sync requires a resolved entry point");
-  }
-  if (form.agent === null) {
-    throw new Error("Draft create/sync requires a resolved agent");
-  }
+  return entryPoint;
 }
 
 function projectKeyOf(project: ProjectIdentity): ProjectKey {
@@ -556,9 +563,7 @@ export function projectDraftDefaults(
       (candidate) =>
         candidate.name === preference || candidate.task_type === preference,
     ) ?? catalog[0];
-  return entryPoint
-    ? { entryPoint: entryPoint.name, agent: entryPoint.default_agent || null }
-    : null;
+  return entryPoint ? { entryPoint: entryPoint.name } : null;
 }
 
 function catalogEntry(
@@ -578,71 +583,48 @@ export function agentPickerReady(
   return catalogReady && agents !== null;
 }
 
-function legacySavedAgent(
-  state: DraftState,
-  editor: EditorState,
-): string | null {
-  // Legacy snapshots can omit the saved name. Retain the workspace/global
-  // default as a read-only projection of that snapshot.
-  const workspace = state.metadata.projects.get(projectKeyOf(editor.project));
-  return workspace?.agent || state.metadata.agent || null;
+export function usesDraftSelection(remote: Remote): boolean {
+  return remote.kind !== "present" || remote.status === "pending";
 }
 
-function effectiveAgent(state: DraftState, editor: EditorState): string | null {
-  if (editor.remote.kind === "creating") return null;
-  if (editor.remote.kind === "present" || editor.remote.kind === "deleting")
-    return editor.observed.agent ?? legacySavedAgent(state, editor);
-  return (
-    editor.defaults.agent ??
-    (catalogEntry(state, editor.project, editor.defaults.entryPoint)
-      ?.default_agent ||
-      null)
-  );
-}
-
-function reconcileEffectiveAgent(
-  state: DraftState,
-  editor: EditorState,
-  previous?: EditorState,
-): EditorState {
-  if (editor.remote.kind === "creating") return editor;
-  const agent = effectiveAgent(state, editor);
-  const local = editor.remote.kind === "absent";
-  const unsupported =
-    state.metadata.agents?.find(({ name }) => name === agent)
-      ?.supports_effort === false;
-  const edit = editor.overrideEdit;
-  const localDrop =
-    unsupported && edit?.kind === "unsent" && edit.value.effort != null;
-  const serverDrop =
-    !local &&
-    editor.observed.agent !== null &&
-    editor.observed.agent === agent &&
-    previous?.observed.agent !== agent &&
-    previous?.observed.overrides.effort != null &&
-    editor.observed.overrides.effort == null;
-  if (localDrop) {
-    const value = { ...edit.value };
-    delete value.effort;
-    editor = {
-      ...editor,
-      overrideEdit: equalOverrides(value, editor.observed.overrides)
-        ? undefined
-        : { kind: "unsent", value },
-    };
+export function selectionView(state: DraftState, editor: EditorState) {
+  const { desired, remote, observed, choice, selectionWrite } = editor;
+  const entryPoint =
+    desired.kind === "none" ? editor.defaults.entryPoint : desired.entryPoint;
+  const pending = selectionWrite?.confirmed ? null : selectionWrite;
+  let agent =
+    choice ??
+    (pending?.change.field === "agent" && pending.entryPoint === entryPoint
+      ? pending.change.agent
+      : null);
+  let agentResolving = false;
+  if (agent === null) {
+    if (remote.kind === "absent") {
+      agent =
+        catalogEntry(state, editor.project, entryPoint)?.default_agent || null;
+    } else if (remote.kind === "creating") {
+      if (entryPoint === observed.entryPoint)
+        agent =
+          observed.agent ??
+          (catalogEntry(state, editor.project, entryPoint)?.default_agent ||
+            null);
+      agentResolving = agent === null;
+    } else if (
+      entryPoint !== observed.entryPoint ||
+      pending?.change.field === "entryPoint" ||
+      pending?.change.field === "agent"
+    ) {
+      agentResolving = true;
+    } else {
+      agent = observed.agent;
+    }
   }
-  if (localDrop || serverDrop)
-    editor = {
-      ...editor,
-      overrideDropNotice: `Reset overrides: Effort (agent '${agent}' does not support effort)`,
-    };
-  // Only an explicit write can supply a provisional display value.
-  const projected = editor.sync.agent.pending.length
-    ? editor.sync.agent.base
-    : agent;
-  return editor.desired.kind === "none" || editor.desired.agent === projected
-    ? editor
-    : { ...editor, desired: { ...editor.desired, agent: projected } };
+  return {
+    entryPoint,
+    agent,
+    agentResolving,
+    overrides: editorOverrides(editor),
+  };
 }
 
 export function editorMetadataReady(
@@ -667,15 +649,16 @@ export function editorSubmittable(
   const editor = getEditor(state, editorId);
   if (editor.desired.kind === "none" || !editorMetadataReady(state, editorId))
     return false;
-  const entry = catalogEntry(state, editor.project, editor.desired.entryPoint);
-  if (editor.remote.kind === "creating") return entry !== undefined;
-  const agent = effectiveAgent(state, editor);
+  const { entryPoint, agent, agentResolving } = selectionView(state, editor);
+  const entry = catalogEntry(state, editor.project, entryPoint);
+  if (!entry || agentResolving) return false;
+  if (editor.remote.kind === "creating") return true;
+  if (editor.remote.kind === "present")
+    return Boolean(editor.observed.agent) || editor.selectionWrite !== null;
   return (
     agent !== null &&
-    entry !== undefined &&
-    (editor.remote.kind === "present" ||
-      (entry.allowed_agents.includes(agent) &&
-        (editor.defaults.agent !== null || Boolean(entry.default_agent))))
+    entry.allowed_agents.includes(agent) &&
+    (editor.choice !== null || Boolean(entry.default_agent))
   );
 }
 
@@ -709,17 +692,10 @@ function attachNewTask(
   compositionCorrelation(editorId);
   const defaults = projectDraftDefaults(state, project) ?? {
     entryPoint: null,
-    agent: null,
   };
   return {
     state: {
-      ...insertEditor(
-        state,
-        editorId,
-        reconcileEffectiveAgent(state, {
-          ...createEditor(project, { ...defaults, agent: null }),
-        }),
-      ),
+      ...insertEditor(state, editorId, createEditor(project, defaults)),
       newTaskByProject: { ...state.newTaskByProject, [projectKey]: editorId },
     },
     effects: [],
@@ -745,12 +721,20 @@ function replaceNewTask(
     );
   }
   compositionCorrelation(successor);
+  const explicit =
+    editor.choice ??
+    (editor.remote.kind === "creating" ? editor.observed.agent : null);
+  const allowed = catalogEntry(
+    state,
+    editor.project,
+    editor.defaults.entryPoint,
+  )?.allowed_agents;
   const next = {
-    ...insertEditor(
-      state,
-      successor,
-      createEditor(editor.project, editor.defaults),
-    ),
+    ...insertEditor(state, successor, {
+      ...createEditor(editor.project, editor.defaults),
+      choice:
+        explicit !== null && allowed?.includes(explicit) ? explicit : null,
+    }),
     newTaskByProject: { ...state.newTaskByProject, [projectKey]: successor },
   };
   return resolveEditorDefaults(
@@ -766,40 +750,48 @@ function resolveEditorDefaults(
   fallback: FormDefaults | null,
 ): DraftResult {
   const current = getEditor(state, editorId);
-  if (current.remote.kind !== "absent") {
-    const next = reconcileEffectiveAgent(state, current);
-    return {
-      state: next === current ? state : replaceEditor(state, editorId, next),
-      effects: [],
-    };
-  }
-  if (!fallback) return { state, effects: [] };
+  if (current.remote.kind !== "absent" || !fallback)
+    return { state, effects: [] };
   const entryPoint = current.defaults.entryPoint ?? fallback.entryPoint;
-  const next = reconcileEffectiveAgent(state, {
+  const next = {
     ...current,
-    defaults: { ...current.defaults, entryPoint },
-    observed: { ...current.observed, entryPoint },
-    sync: { ...current.sync, entryPoint: fieldSync(entryPoint) },
+    defaults: { entryPoint },
     desired:
       current.desired.kind === "none"
         ? current.desired
         : { ...current.desired, entryPoint },
-  });
+  };
   return reconcileCore(replaceEditor(state, editorId, next), editorId);
 }
 
-function hasTypeWrites(sync: DraftSync): boolean {
-  return sync.entryPoint.pending.length > 0 || sync.agent.pending.length > 0;
+function overrideKeys(overrides: TaskOverrides): (keyof TaskOverrides)[] {
+  return Object.keys(overrides) as (keyof TaskOverrides)[];
 }
 
-function transitioning(sync: DraftSync, form: EditableForm): boolean {
-  return hasTypeWrites(sync) || dirty(sync.entryPoint, form.entryPoint);
+function applyOverrideChanges(
+  observed: TaskOverrides,
+  changes: TaskOverrides,
+): TaskOverrides {
+  const result = { ...observed, ...changes };
+  return Object.fromEntries(
+    overrideKeys(result).flatMap((key) => {
+      const value = result[key];
+      return value === undefined ? [] : [[key, value]];
+    }),
+  );
 }
 
 export function editorOverrides(
-  editor: Pick<EditorState, "overrideEdit" | "observed">,
+  editor: Pick<EditorState, "overrideEdit" | "observed" | "selectionWrite">,
 ): TaskOverrides {
-  return editor.overrideEdit?.value ?? editor.observed.overrides;
+  const { overrideEdit, observed, selectionWrite } = editor;
+  if (!overrideEdit) return observed.overrides;
+  const pending = selectionWrite?.change;
+  const changes =
+    pending?.field === "overrides" && overrideEdit.kind === "unsent"
+      ? { ...pending.changes, ...overrideEdit.changes }
+      : overrideEdit.changes;
+  return applyOverrideChanges(observed.overrides, changes);
 }
 
 function overrideError(editor: EditorState): TaskSettingsError | null {
@@ -808,39 +800,28 @@ function overrideError(editor: EditorState): TaskSettingsError | null {
     : null;
 }
 
+function selectionLocked(editor: EditorState): boolean {
+  return editor.remote.kind === "creating" || editor.selectionWrite !== null;
+}
+
 export function editorSettingsView(editor: EditorState) {
   const { desired, sync, notice } = editor;
   const editing = desired.kind === "editing";
-  const errors =
-    editing && !desired.recovered
-      ? [
-          sync.title.rejected === null
-            ? null
-            : { field: "title", message: sync.title.rejected },
-          overrideError(editor),
-          notice?.informational ? null : notice,
-        ].filter((error): error is TaskSettingsError => error !== null)
-      : [];
+  const errors = editing
+    ? [
+        desired.recovered || sync.title.rejected === null
+          ? null
+          : { field: "title", message: sync.title.rejected },
+        desired.recovered ? null : overrideError(editor),
+        notice?.informational ? null : notice,
+      ].filter((error): error is TaskSettingsError => error !== null)
+    : [];
   return {
-    settingsLocked:
-      !editing ||
-      desired.send !== undefined ||
-      (editor.remote.kind !== "absent" && transitioning(sync, desired)),
+    selectionLocked: selectionLocked(editor),
+    settingsLocked: !editing,
     errors,
-    notice: notice?.informational ? notice.message : editor.overrideDropNotice,
+    notice: notice?.informational ? notice.message : undefined,
     settingsErrorVersion: editor.settingsErrorVersion,
-  };
-}
-
-function syncAbsentPickers(
-  editor: EditorState,
-  desired: EditableForm,
-): DraftSync {
-  const { sync } = editor;
-  if (editor.remote.kind !== "absent") return sync;
-  return {
-    ...sync,
-    entryPoint: fieldSync(desired.entryPoint),
   };
 }
 
@@ -850,34 +831,49 @@ function changeSettings(
 ): DraftResult {
   const { editorId } = event;
   const current = getEditor(state, editorId);
-  if (current.desired.kind !== "editing" || current.desired.send)
-    throw new Error("Only an editing draft can change settings");
   if (
-    event.type === "change-overrides" &&
-    editorSettingsView(current).settingsLocked
+    current.desired.kind !== "editing" ||
+    (event.type === "change-title" && current.desired.send)
   )
-    throw new Error("Overrides cannot change during a type transition");
+    throw new Error("Only an editing draft can change settings");
   const desired =
     event.type === "change-title"
       ? { ...current.desired, title: event.title }
       : current.desired;
   let overrideEdit = current.overrideEdit;
   if (event.type === "change-overrides") {
-    if (equalOverrides(editorOverrides(current), event.overrides))
-      return { state, effects: [] };
-    overrideEdit =
-      current.overrideWrites.length === 0 &&
-      equalOverrides(current.observed.overrides, event.overrides)
-        ? undefined
-        : { kind: "unsent", value: event.overrides };
+    const visible = editorOverrides(current);
+    const changedKeys = overrideKeys(event.changes).filter(
+      (key) => visible[key] !== event.changes[key],
+    );
+    if (changedKeys.length === 0) return { state, effects: [] };
+    const pending = current.selectionWrite?.change;
+    const pendingChanges =
+      pending?.field === "overrides" ? pending.changes : undefined;
+    const intended: TaskOverrides =
+      overrideEdit?.kind === "pending" ? {} : { ...overrideEdit?.changes };
+    for (const key of changedKeys)
+      Object.assign(intended, { [key]: event.changes[key] });
+    const changes: TaskOverrides = Object.fromEntries(
+      overrideKeys(intended).flatMap((key) => {
+        const value = intended[key];
+        const matchesPending =
+          pendingChanges &&
+          key in pendingChanges &&
+          pendingChanges[key] === value;
+        const matchesUnsaved =
+          current.remote.kind === "absent" &&
+          current.observed.overrides[key] === value;
+        return matchesPending || matchesUnsaved ? [] : [[key, value]];
+      }),
+    );
+    overrideEdit = overrideKeys(changes).length
+      ? { kind: "unsent", changes }
+      : pendingChanges
+        ? { kind: "pending", changes: pendingChanges }
+        : undefined;
   }
-  const updated = reconcileEffectiveAgent(state, {
-    ...current,
-    desired,
-    overrideEdit,
-    notice: null,
-    overrideDropNotice: undefined,
-  });
+  const updated = { ...current, desired, overrideEdit, notice: null };
   const next = replaceEditor(state, editorId, updated);
   if (current.remote.kind !== "absent")
     return afterLocalFormChange(next, editorId);
@@ -1013,6 +1009,7 @@ function changeEntryPoint(
   entryPoint: string,
 ): DraftResult {
   const current = getEditor(state, editorId);
+  if (!usesDraftSelection(current.remote)) return { state, effects: [] };
 
   const entry = catalogEntry(state, current.project, entryPoint);
   if (!entry) {
@@ -1035,32 +1032,30 @@ function changeEntryPoint(
     case "editing": {
       if (current.desired.send)
         throw new Error("A submitting draft cannot change entry point");
-      if (current.desired.entryPoint === entryPoint) {
+      if (
+        selectionLocked(current) ||
+        current.desired.entryPoint === entryPoint
+      ) {
         return { state, effects: [] };
       }
-      const explicit = current.defaults.agent;
-      const desired = { ...current.desired, entryPoint };
-      const next = replaceEditor(
-        state,
-        editorId,
-        reconcileEffectiveAgent(state, {
-          ...current,
-          defaults: {
-            entryPoint,
-            agent:
-              current.remote.kind === "absent" &&
-              explicit !== null &&
-              !entry.allowed_agents.includes(explicit)
-                ? null
-                : explicit,
-          },
-          notice: null,
-          overrideDropNotice: undefined,
-          desired,
-          sync: syncAbsentPickers(current, desired),
-          formVersion: current.formVersion + 1,
-        }),
-      );
+      const next = replaceEditor(state, editorId, {
+        ...current,
+        defaults: { entryPoint },
+        choice:
+          current.remote.kind === "absent" &&
+          current.choice !== null &&
+          entry.allowed_agents.includes(current.choice)
+            ? current.choice
+            : null,
+        notice: null,
+        desired: { ...current.desired, entryPoint },
+        formVersion: current.formVersion + 1,
+      });
+      if (current.remote.kind === "present")
+        return commitSelectionChange(next, editorId, {
+          field: "entryPoint",
+          entryPoint,
+        });
       return afterLocalFormChange(next, editorId);
     }
 
@@ -1084,27 +1079,17 @@ function changeAgent(
     (current.desired.kind === "editing" && current.desired.send)
   )
     throw new Error("A submitting draft cannot change agent");
-  const present = current.remote.kind === "present";
-  const selected =
-    current.queuedAgent ??
-    (current.sync.agent.pending.length
-      ? current.sync.agent.base
-      : effectiveAgent(state, current));
-  if (selected === agent) return { state, effects: [] };
-  const next = replaceEditor(
-    state,
-    editorId,
-    reconcileEffectiveAgent(state, {
-      ...current,
-      defaults: present ? current.defaults : { ...current.defaults, agent },
-      queuedAgent:
-        current.remote.kind === "creating" || present ? agent : undefined,
-      notice: null,
-      overrideDropNotice: undefined,
-      formVersion: current.formVersion + 1,
-    }),
-  );
-  return afterLocalFormChange(next, editorId);
+  if (selectionLocked(current) || selectionView(state, current).agent === agent)
+    return { state, effects: [] };
+  const next = replaceEditor(state, editorId, {
+    ...current,
+    choice: current.remote.kind === "absent" ? agent : current.choice,
+    notice: null,
+    formVersion: current.formVersion + 1,
+  });
+  return current.remote.kind === "present"
+    ? commitSelectionChange(next, editorId, { field: "agent", agent })
+    : afterLocalFormChange(next, editorId);
 }
 
 function submit(
@@ -1155,12 +1140,13 @@ function submit(
   if (
     remote.kind === "absent" &&
     !dirty(current.sync.title, form.title) &&
-    current.overrideEdit === undefined &&
-    !transitioning(current.sync, form)
+    current.overrideEdit === undefined
   ) {
     if (images.length !== 0)
       throw new Error("Cannot atomically create a task with draft images");
-    assertResolvedDraftForm(form);
+    const entryPoint = resolvedEntryPoint(
+      selectionView(state, current).entryPoint,
+    );
     const correlationId = compositionCorrelation(editorId);
     const desired = {
       ...form,
@@ -1169,19 +1155,21 @@ function submit(
       attempt: { delivery: "atomic-create" as const, correlationId },
     };
     nextEditor.observed = {
-      ...defaultsOf(form),
+      entryPoint,
+      agent: current.choice,
       text: "",
       title: "",
       overrides: {},
     };
     nextEditor.remote = { kind: "creating", correlationId };
+    nextEditor.choice = null;
     nextEditor.desired = desired;
     effects.push({
       type: "create-task",
       editorId,
       correlationId,
-      entryPoint: form.entryPoint,
-      agent: current.defaults.agent ?? undefined,
+      entryPoint,
+      agent: current.choice ?? undefined,
       content: contentOf(desired),
     });
   } else {
@@ -1225,38 +1213,38 @@ function rejectSubmission(
     if (desired.kind === "none")
       return { state: removeEditor(state, editorId), effects: [] };
     const form = formOf(desired);
-    const absent = {
-      ...current,
-      remote: { kind: "absent" as const },
-      queuedAgent: undefined,
-    };
+    const entry = catalogEntry(state, current.project, form.entryPoint);
+    const explicit = current.choice ?? current.observed.agent;
     return {
-      state: replaceEditor(
-        state,
-        editorId,
-        reconcileEffectiveAgent(state, {
-          ...absent,
-          sync: syncAbsentPickers(absent, form),
-          notice:
-            reason === undefined
-              ? null
-              : { message: reason, field: errorField },
-          settingsErrorVersion: current.settingsErrorVersion + 1,
-          desired: { kind: "editing", ...form },
-        }),
-      ),
+      state: replaceEditor(state, editorId, {
+        ...current,
+        remote: { kind: "absent" },
+        choice:
+          explicit !== null && entry?.allowed_agents.includes(explicit)
+            ? explicit
+            : null,
+        notice:
+          reason === undefined ? null : { message: reason, field: errorField },
+        settingsErrorVersion: current.settingsErrorVersion + 1,
+        desired: { kind: "editing", ...form },
+      }),
       effects: [],
     };
   }
   if (desired.kind !== "submitting")
     throw new Error("Rejection requires a submitting editor");
-  const editing = { kind: "editing" as const, ...formOf(desired) };
+  const editing = {
+    kind: "editing" as const,
+    ...formOf(desired),
+    entryPoint: current.observed.entryPoint,
+  };
   if (remote.kind !== "present" || remote.tid !== tid)
     throw new Error("Rejection does not match a bound submission");
-  const editable = reconcileEffectiveAgent(state, {
+  const editable: EditorState = {
     ...current,
+    defaults: { entryPoint: editing.entryPoint },
     desired: { ...editing, recovered: true },
-  });
+  };
   const next = replaceEditor(state, editorId, editable);
   const recovered = afterLocalFormChange(next, editorId);
   return reason === undefined
@@ -1313,10 +1301,9 @@ function createTimerDue(
       }),
       effects: [],
     };
-  const entryPoint = current.sync.entryPoint.base;
-  const agent = effectiveAgent(state, current);
-  if (entryPoint === null || agent === null)
-    throw new Error("Draft create requires a resolved entry point and agent");
+  const entryPoint = resolvedEntryPoint(
+    selectionView(state, current).entryPoint,
+  );
 
   const next = replaceEditor(state, event.editorId, {
     ...current,
@@ -1325,8 +1312,9 @@ function createTimerDue(
       title: "",
       overrides: {},
       entryPoint,
-      agent,
+      agent: current.choice,
     },
+    choice: null,
     remote: { kind: "creating", correlationId: event.correlationId },
     createSchedule: null,
   });
@@ -1338,7 +1326,7 @@ function createTimerDue(
         editorId: event.editorId,
         correlationId: event.correlationId,
         entryPoint,
-        agent: current.defaults.agent ?? undefined,
+        agent: current.choice ?? undefined,
         content: null,
       },
     ],
@@ -1384,18 +1372,18 @@ function taskCreated(
     current.desired.kind === "none"
       ? state
       : replaceNewTask(state, editorId, event.successor);
+  if (
+    !event.agent ||
+    (current.observed.agent !== null && current.observed.agent !== event.agent)
+  )
+    throw new Error("Create acknowledgement does not match the saved agent");
   const observed = { ...current.observed, agent: event.agent };
-  const next = replaceEditor(
-    promoted,
-    editorId,
-    reconcileEffectiveAgent(promoted, {
-      ...current,
-      defaults: { ...current.defaults, agent: null },
-      remote: { kind: "present", tid, status: "pending" },
-      observed,
-      sync: syncForm(observed),
-    }),
-  );
+  const next = replaceEditor(promoted, editorId, {
+    ...current,
+    remote: { kind: "present", tid, status: "pending" },
+    observed,
+    sync: syncForm(observed),
+  });
   if (current.desired.kind === "none") return reconcileCore(next, editorId);
   if (
     current.desired.kind === "submitting" &&
@@ -1469,21 +1457,13 @@ function taskObserved(
     return {
       state:
         remote !== current.remote || hasObservedFormFields(observation)
-          ? replaceEditor(
-              state,
-              editorId,
-              reconcileEffectiveAgent(
-                state,
-                {
-                  ...current,
-                  remote,
-                  observed,
-                  overrideEdit,
-                  sync,
-                },
-                current,
-              ),
-            )
+          ? replaceEditor(state, editorId, {
+              ...current,
+              remote,
+              observed,
+              overrideEdit,
+              sync,
+            })
           : state,
       effects: [],
     };
@@ -1542,6 +1522,22 @@ function taskObserved(
     current.observed,
     observation,
   );
+  let selectionWrite = current.selectionWrite;
+  if (
+    selectionWrite &&
+    !selectionWrite.confirmed &&
+    selectionWrite.change.field !== "overrides" &&
+    selectionMatchesObservation(selectionWrite.change, observed)
+  )
+    selectionWrite = { ...selectionWrite, confirmed: true };
+  if (
+    (selectionWrite?.change.field !== "entryPoint" ||
+      selectionWrite.confirmed) &&
+    (form.entryPoint === current.observed.entryPoint ||
+      selectionWrite?.change.field === "entryPoint")
+  ) {
+    form.entryPoint = observed.entryPoint;
+  }
   const changed =
     form.text !== current.desired.text ||
     form.entryPoint !== current.desired.entryPoint ||
@@ -1551,21 +1547,18 @@ function taskObserved(
     changed && current.saveSchedule !== null
       ? { tid: observation.tid, formVersion }
       : current.saveSchedule;
-  const nextEditor = reconcileEffectiveAgent(
-    state,
-    {
-      ...current,
-      remote,
-      sync,
-      defaults: { entryPoint: form.entryPoint, agent: null },
-      observed,
-      overrideEdit,
-      desired: changed ? { ...current.desired, ...form } : current.desired,
-      formVersion,
-      saveSchedule,
-    },
-    current,
-  );
+  const nextEditor: EditorState = {
+    ...current,
+    remote,
+    selectionWrite,
+    sync,
+    defaults: { entryPoint: form.entryPoint },
+    observed,
+    overrideEdit,
+    desired: changed ? { ...current.desired, ...form } : current.desired,
+    formVersion,
+    saveSchedule,
+  };
   if (!isPresentEditing(nextEditor))
     throw new Error("Observation must retain the bound editing draft");
   const next = replaceEditor(state, editorId, nextEditor);
@@ -1600,9 +1593,9 @@ function openPersisted(
   assertTidUnowned(state, snapshot.tid);
   const form = formOf(snapshot);
   const next = insertEditor(state, editorId, {
-    ...createEditor(project, { entryPoint: form.entryPoint, agent: null }),
+    ...createEditor(project, { entryPoint: form.entryPoint }),
     attachmentCount: snapshot.attachmentCount,
-    observed: { ...form, overrides: snapshot.overrides },
+    observed: { ...form, agent: snapshot.agent, overrides: snapshot.overrides },
     sync: syncForm(form),
     desired: { kind: "editing", ...form },
     remote: { kind: "present", tid: snapshot.tid, status: "pending" },
@@ -1614,14 +1607,13 @@ function openPersisted(
   );
 }
 
-// The server commits each picker write synchronously in socket order.
-const fields = ["text", "title", "entryPoint", "agent"] as const;
+const fields = ["text", "title"] as const;
 
 export function equalOverrides(
   left: TaskOverrides,
   right: TaskOverrides,
 ): boolean {
-  const keys = Object.keys(left) as (keyof TaskOverrides)[];
+  const keys = overrideKeys(left);
   return (
     keys.length === Object.keys(right).length &&
     keys.every((key) => left[key] === right[key])
@@ -1640,18 +1632,15 @@ function flushFields(
   let writeSeq = state.writeSeq;
   const sync = { ...current.sync };
   const effects: DraftEffect[] = [];
-  let { overrideEdit, overrideWrites, queuedAgent } = current;
   for (const field of fields) {
-    const value = field === "agent" ? (queuedAgent ?? null) : desired[field];
-    if (field === "agent") queuedAgent = undefined;
+    const value = desired[field];
     if (
-      value === null ||
       (field === "text" && textTrigger === undefined) ||
-      (field !== "agent" && !dirty(sync[field], value))
+      !dirty(sync[field], value)
     )
       continue;
     const id = `draft-write:${++writeSeq}`;
-    Object.assign(sync, { [field]: sendField(sync[field], id, value) });
+    sync[field] = sendField(sync[field], id, value);
     effects.push({
       type: "write-field",
       editorId,
@@ -1661,37 +1650,86 @@ function flushFields(
       value,
     });
   }
-  if (!hasTypeWrites(sync) && overrideEdit?.kind === "unsent") {
-    const id = `draft-write:${++writeSeq}`;
-    const { value } = overrideEdit;
-    overrideWrites = [...overrideWrites, id];
-    overrideEdit = { kind: "pending", value };
-    effects.push({
-      type: "write-field",
-      editorId,
-      tid: remote.tid,
-      id,
+
+  let next = replaceEditor({ ...state, writeSeq }, editorId, {
+    ...current,
+    sync,
+  });
+  if (
+    current.selectionWrite === null &&
+    current.overrideEdit?.kind === "unsent"
+  ) {
+    const write = startSelectionWrite(next, editorId, {
       field: "overrides",
-      value,
+      changes: current.overrideEdit.changes,
     });
+    next = write.state;
+    effects.push(...write.effects);
   }
-  return maybeSendFirstMessage(
-    {
-      state: replaceEditor(
-        { ...state, writeSeq },
+  return maybeSendFirstMessage({ state: next, effects }, editorId);
+}
+
+function startSelectionWrite(
+  state: DraftState,
+  editorId: EditorId,
+  change: SelectionChange,
+): DraftResult {
+  const current = getEditor(state, editorId);
+  if (!isPresentEditing(current) || current.selectionWrite !== null)
+    throw new Error("Selection writes require an idle persisted editor");
+  const writeSeq = state.writeSeq + 1;
+  const id = `draft-write:${writeSeq}`;
+  const { field } = change;
+  const values =
+    change.field === "overrides"
+      ? {
+          overrides: applyOverrideChanges(
+            current.observed.overrides,
+            change.changes,
+          ),
+        }
+      : change.field === "entryPoint"
+        ? { entryPoint: change.entryPoint }
+        : { agent: change.agent };
+  return {
+    state: replaceEditor({ ...state, writeSeq }, editorId, {
+      ...current,
+      selectionWrite: {
+        id,
+        entryPoint: resolvedEntryPoint(current.desired.entryPoint),
+        change,
+      },
+      overrideEdit:
+        field === "overrides"
+          ? { kind: "pending", changes: change.changes }
+          : current.overrideEdit,
+    }),
+    effects: [
+      {
+        type: "write-selection",
         editorId,
-        reconcileEffectiveAgent(state, {
-          ...current,
-          sync,
-          overrideEdit,
-          overrideWrites,
-          queuedAgent,
-        }),
-      ),
-      effects,
-    },
-    editorId,
-  );
+        tid: current.remote.tid,
+        id,
+        ...values,
+        ...(field === "entryPoint" || usesDraftSelection(current.remote)
+          ? {}
+          : { stoppedField: field }),
+      },
+    ],
+  };
+}
+
+function commitSelectionChange(
+  state: DraftState,
+  editorId: EditorId,
+  change: SelectionChange,
+): DraftResult {
+  const started = startSelectionWrite(state, editorId, change);
+  const updated = afterLocalFormChange(started.state, editorId);
+  return {
+    state: updated.state,
+    effects: [...started.effects, ...updated.effects],
+  };
 }
 
 function maybeSendFirstMessage(
@@ -1705,15 +1743,10 @@ function maybeSendFirstMessage(
     desired.kind !== "editing" ||
     !desired.send ||
     current.overrideEdit !== undefined ||
-    current.overrideWrites.length > 0 ||
-    effectiveAgent(result.state, current) === null ||
-    fields.some(
-      (field) =>
-        field !== "text" &&
-        (sync[field].pending.length > 0 ||
-          sync[field].rejected !== null ||
-          (field !== "agent" && dirty(sync[field], desired[field]))),
-    )
+    current.selectionWrite !== null ||
+    sync.title.pending.length > 0 ||
+    sync.title.rejected !== null ||
+    dirty(sync.title, desired.title)
   )
     return result;
   if (!editorSubmittable(result.state, editorId))
@@ -1752,138 +1785,181 @@ function maybeSendFirstMessage(
 
 function writeResult(
   state: DraftState,
+  event: Extract<DraftEvent, { type: "write-result" }>,
+): DraftResult {
+  const current = state.editors[event.editorId];
+  if (!current) return { state, effects: [] };
+  if (current.selectionWrite?.id === event.id)
+    return selectionResult(state, current, current.selectionWrite, event);
+  return fieldResult(state, current, event);
+}
+
+function selectionMatchesObservation(
+  change: SelectionChange,
+  observed: DraftForm,
+): boolean {
+  switch (change.field) {
+    case "entryPoint":
+      return observed.entryPoint === change.entryPoint;
+    case "agent":
+      return observed.agent === change.agent;
+    case "overrides":
+      return true;
+  }
+}
+
+function selectionResult(
+  state: DraftState,
+  current: EditorState,
+  write: SelectionWrite,
   {
     editorId,
-    id,
     error,
     errorField,
     notice,
   }: Extract<DraftEvent, { type: "write-result" }>,
 ): DraftResult {
-  const current = state.editors[editorId];
-  if (!current) return { state, effects: [] };
-  const override = current.overrideWrites.includes(id);
-  const field = override
-    ? "overrides"
-    : fields.find((key) => current.sync[key].pending.includes(id));
-  if (!field) throw new Error("Unknown field result: " + id);
-  const sync = { ...current.sync };
-  let next: EditorState = { ...current, sync };
-  if (notice !== undefined)
-    next.notice = { message: notice, informational: true };
-  let superseded: boolean;
-  if (field === "overrides") {
-    const [first, ...pending] = current.overrideWrites;
-    if (first !== id) throw new Error("Out-of-order override result: " + id);
-    next.overrideWrites = pending;
-    const edit = current.overrideEdit;
-    superseded = pending.length > 0 || edit?.kind !== "pending";
-    if (pending.length === 0 && edit?.kind === "pending") {
-      next.overrideEdit =
-        error === undefined
-          ? undefined
-          : {
-              kind: "rejected",
-              value: edit.value,
-              error: { message: error, field: errorField },
-            };
-    }
-  } else {
-    const settled = settleField(sync[field], id, error);
-    Object.assign(sync, { [field]: settled.sync });
-    superseded = settled.superseded;
-    if (field === "agent" && !superseded)
-      sync.agent = fieldSync(current.observed.agent);
-    if ((field === "agent" || field === "entryPoint") && error === undefined) {
-      if (next.overrideEdit?.kind === "rejected") next.overrideEdit = undefined;
-    }
-  }
-  const effects: DraftEffect[] = [];
-  const { remote } = current;
-  if (remote.kind !== "present")
-    return { state: replaceEditor(state, editorId, next), effects };
-  if (superseded) {
+  const next = { ...current, selectionWrite: null };
+  if (!isPresentEditing(current))
+    return { state: replaceEditor(state, editorId, next), effects: [] };
+
+  if (error === undefined) {
     if (
-      current.desired.kind === "editing" &&
-      current.overrideEdit !== next.overrideEdit
+      !write.confirmed &&
+      !selectionMatchesObservation(write.change, current.observed)
     )
-      effects.push(
-        projectEffect(editorId, remote.tid, {
+      throw new Error(
+        "Draft selection result arrived without its committed snapshot",
+      );
+    if (
+      write.change.field === "overrides" &&
+      next.overrideEdit?.kind === "pending"
+    )
+      next.overrideEdit = undefined;
+    if (notice !== undefined)
+      next.notice = { message: notice, informational: true };
+    const flushed = flushFields(replaceEditor(state, editorId, next), editorId);
+    return {
+      state: flushed.state,
+      effects: [
+        projectEffect(editorId, current.remote.tid, {
           ...next,
           desired: current.desired,
         }),
-      );
-    return { state: replaceEditor(state, editorId, next), effects };
+        ...flushed.effects,
+      ],
+    };
   }
 
-  if (field === "text" && error === undefined)
-    next = { ...next, observed: { ...current.observed, text: sync.text.base } };
-
-  let desired = current.desired;
-  const typeField = field === "entryPoint" || field === "agent";
-  if (error !== undefined) {
-    if (field === "text")
-      throw new Error("A controlled draft write failed: " + error);
-    if (desired.kind !== "editing")
-      throw new Error("Settings rejection requires an editing draft");
-    desired = { ...desired, send: undefined };
-    next.settingsErrorVersion++;
-    if (typeField) {
-      const value = current.observed[field];
-      if (field === "agent" || !dirty(sync[field], desired[field])) {
-        sync[field] = rebaseField(sync[field], value);
-        desired = { ...desired, [field]: value };
-        next = {
-          ...next,
-          defaults:
-            field === "entryPoint"
-              ? { ...next.defaults, entryPoint: value }
-              : next.defaults,
-          notice: desired.recovered
-            ? null
-            : { message: error, field: errorField },
-        };
-      }
-    }
-    if (desired.recovered)
-      effects.push({
-        type: "show-error",
-        editorId,
-        tid: remote.tid,
-        message: error,
-      });
+  const failure = { message: error, field: errorField };
+  const desired = { ...current.desired, send: undefined };
+  if (write.change.field !== "overrides") {
+    desired.entryPoint = current.observed.entryPoint;
+    next.defaults = { entryPoint: desired.entryPoint };
+    if (next.overrideEdit?.kind === "unsent") next.overrideEdit = undefined;
+    next.notice = {
+      message: error,
+      field: write.change.field === "entryPoint" ? "entry_point" : "agent",
+    };
+  } else if (next.overrideEdit?.kind === "pending") {
+    next.overrideEdit = {
+      ...next.overrideEdit,
+      kind: "rejected",
+      error: failure,
+    };
+  } else if (next.overrideEdit?.kind === "unsent") {
+    next.overrideEdit = {
+      kind: "unsent",
+      changes: { ...write.change.changes, ...next.overrideEdit.changes },
+    };
   }
-
-  if (desired.kind === "editing") {
-    if (desired !== current.desired) {
-      const formVersion = current.formVersion + 1;
-      next = { ...next, desired, formVersion };
-      if (
-        current.saveSchedule !== null ||
-        (current.desired.kind === "editing" &&
-          current.desired.send !== undefined &&
-          dirty(sync.text, desired.text))
-      ) {
-        next.saveSchedule = { tid: remote.tid, formVersion };
-        effects.push({
-          type: "ensure-draft-save",
-          editorId,
-          ...next.saveSchedule,
-          delayMs: DRAFT_SAVE_DELAY_MS,
-        });
-      }
-    }
-    if (
-      desired !== current.desired ||
-      !equalOverrides(editorOverrides(current), editorOverrides(next))
-    )
-      effects.push(projectEffect(editorId, remote.tid, { ...next, desired }));
-  }
-  const flushed = flushFields(
-    replaceEditor(state, editorId, reconcileEffectiveAgent(state, next)),
+  const rejected = rejectedWrite(
+    state,
     editorId,
+    current,
+    next,
+    desired,
+    write.change.field === "overrides" ? error : undefined,
   );
-  return { state: flushed.state, effects: [...effects, ...flushed.effects] };
+  const flushed = flushFields(rejected.state, editorId);
+  return {
+    state: flushed.state,
+    effects: [...rejected.effects, ...flushed.effects],
+  };
+}
+
+function fieldResult(
+  state: DraftState,
+  current: EditorState,
+  { editorId, id, error }: Extract<DraftEvent, { type: "write-result" }>,
+): DraftResult {
+  const field = fields.find((key) => current.sync[key].pending.includes(id));
+  if (!field) throw new Error("Unknown field result: " + id);
+  const { sync, superseded } = settleField(current.sync[field], id, error);
+  const next = { ...current, sync: { ...current.sync, [field]: sync } };
+  if (current.remote.kind !== "present" || superseded)
+    return { state: replaceEditor(state, editorId, next), effects: [] };
+  if (error === undefined) {
+    if (field === "text")
+      next.observed = { ...current.observed, text: sync.base };
+    return flushFields(replaceEditor(state, editorId, next), editorId);
+  }
+  if (field === "text")
+    throw new Error("A controlled draft write failed: " + error);
+  if (!isPresentEditing(current))
+    throw new Error("Settings rejection requires an editing draft");
+  return rejectedWrite(
+    state,
+    editorId,
+    current,
+    next,
+    { ...current.desired, send: undefined },
+    error,
+  );
+}
+
+function rejectedWrite(
+  state: DraftState,
+  editorId: EditorId,
+  current: EditorState & {
+    remote: Extract<Remote, { kind: "present" }>;
+    desired: Extract<Desired, { kind: "editing" }>;
+  },
+  next: EditorState,
+  desired: typeof current.desired,
+  globalError: string | undefined,
+): DraftResult {
+  const effects: DraftEffect[] = [];
+  if (desired.recovered && globalError !== undefined)
+    effects.push({
+      type: "show-error",
+      editorId,
+      tid: current.remote.tid,
+      message: globalError,
+    });
+  const formVersion = current.formVersion + 1;
+  next = {
+    ...next,
+    desired,
+    formVersion,
+    settingsErrorVersion: current.settingsErrorVersion + 1,
+  };
+  if (
+    current.saveSchedule !== null ||
+    (current.desired.send !== undefined && dirty(next.sync.text, desired.text))
+  ) {
+    next.saveSchedule = { tid: current.remote.tid, formVersion };
+    effects.push({
+      type: "ensure-draft-save",
+      editorId,
+      ...next.saveSchedule,
+      delayMs: DRAFT_SAVE_DELAY_MS,
+    });
+  }
+  effects.push(
+    projectEffect(editorId, current.remote.tid, { ...next, desired }),
+  );
+  return { state: replaceEditor(state, editorId, next), effects };
 }
 
 function afterLocalFormChange(
@@ -2082,7 +2158,10 @@ function cancelSaveEffect(
 function projectEffect(
   editorId: EditorId,
   tid: number,
-  current: Pick<EditorState, "observed" | "overrideEdit" | "formVersion"> & {
+  current: Pick<
+    EditorState,
+    "observed" | "overrideEdit" | "selectionWrite" | "formVersion"
+  > & {
     desired: EditableForm;
   },
 ): DraftEffect {
@@ -2121,10 +2200,6 @@ function mergeObservedForm(
   for (const field of fields) {
     const incoming = observation[field];
     if (!hasOwnProperty(observation, field) || incoming === undefined) continue;
-    if (field === "agent") {
-      if (!sync.agent.pending.length) next.agent = fieldSync(incoming);
-      continue;
-    }
     if (
       field === "title" &&
       sync.title.rejected !== null &&
@@ -2362,16 +2437,11 @@ function removeEditor(state: DraftState, editorId: EditorId): DraftState {
   return { ...state, editors };
 }
 
-function defaultsOf(form: FormDefaults): FormDefaults {
-  return { entryPoint: form.entryPoint, agent: form.agent };
-}
-
 function formOf(form: EditableForm): EditableForm {
   return {
     text: form.text,
     title: form.title,
     entryPoint: form.entryPoint,
-    agent: form.agent,
   };
 }
 

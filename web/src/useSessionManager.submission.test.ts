@@ -1,4 +1,3 @@
-import { taskStateFromEntry } from "./taskFrames";
 /** @vitest-environment jsdom */
 
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
@@ -114,6 +113,7 @@ const testState = vi.hoisted(() => {
       requestHistory: ReturnType<typeof vi.fn>;
       setTaskTitle: ReturnType<typeof vi.fn>;
       setTaskOverrides: ReturnType<typeof vi.fn>;
+      setDraftSelection: ReturnType<typeof vi.fn>;
       requestTaskPrompts: ReturnType<typeof vi.fn>;
       requestTaskSettings: ReturnType<typeof vi.fn>;
       setEntryPoint: ReturnType<typeof vi.fn>;
@@ -276,6 +276,7 @@ vi.mock("./connection", () => {
     readonly deleteTask = vi.fn();
     readonly setTaskTitle = vi.fn();
     readonly setTaskOverrides = vi.fn();
+    readonly setDraftSelection = vi.fn();
     readonly requestTaskPrompts = vi.fn();
     readonly requestTaskSettings = vi.fn();
     readonly setEntryPoint = vi.fn();
@@ -310,11 +311,7 @@ vi.mock("./outbox", async (importOriginal) => {
   };
 });
 
-import {
-  getLiveTaskForTest,
-  projectDraftTask,
-  useTaskManager,
-} from "./useSessionManager";
+import { getLiveTaskForTest, useTaskManager } from "./useSessionManager";
 
 let manager: TaskManager | null = null;
 let root: HTMLDivElement;
@@ -371,10 +368,16 @@ function ManagerProbe() {
   if (renderOrdinaryComposer) return renderOrdinaryComposer(manager);
   const { draftView } = manager;
   if (!showDraftComposer || !draftView) return null;
+  const task =
+    draftView.remoteTid === null
+      ? undefined
+      : manager.getByTid(draftView.remoteTid);
   return h(OverlayProvider, {
     children: h(DraftSessionView, {
       key: draftView.viewKey,
       draftView,
+      taskDriver: task?.driver,
+      savedTypeAllowedAgents: task && manager.taskAllowedAgents(task),
       imageStore,
       draftImageUploads,
       serverDraftImages:
@@ -3219,7 +3222,7 @@ describe("submission acknowledgement routing", () => {
     });
     expect(manager!.getByTid(94)).toMatchObject({
       entryPoint: "entry",
-      taskType: "persisted-catalog-type",
+      taskType: "snapshot-type",
     });
 
     await act(() => {
@@ -3533,39 +3536,6 @@ describe("submission acknowledgement routing", () => {
       vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
     });
     expect(connection.saveDraft).not.toHaveBeenCalled();
-  });
-
-  it("fails fast when a pre-catalog persisted task lacks its snapshot task type", async () => {
-    const view = await seedPreCatalogPersistedDraft({
-      ...persistedSnapshot(92),
-      task_type: undefined,
-    });
-    expect(() => {
-      view.onTextChange("pending edit");
-    }).toThrow("Draft projection requires task type 92");
-    expect(testState.connection!.saveDraft).not.toHaveBeenCalled();
-  });
-
-  it("fails fast when a pre-catalog persisted task entry point diverges from its form", () => {
-    const task = taskStateFromEntry(
-      { ...persistedSnapshot(93), entry_point: "different-entry" },
-      undefined,
-      undefined,
-    );
-    expect(() =>
-      projectDraftTask(
-        task,
-        93,
-        {
-          entryPoint: "entry",
-          text: "pending edit",
-          agent: "agent",
-          title: "",
-          overrides: {},
-        },
-        new Map(),
-      ),
-    ).toThrow("Draft projection entry point does not match task 93");
   });
 
   it("waits for project types and the global default on a direct route", async () => {
@@ -4126,86 +4096,63 @@ describe("submission acknowledgement routing", () => {
     expect(testState.navigate).not.toHaveBeenCalled();
   });
 
-  it.each(["creating", "present"] as const)(
-    "writes only the changed picker before sending a %s draft",
-    async (state) => {
-      const correlationId =
-        state === "creating" ? await prepareCreatingDraft() : undefined;
-      const view =
-        state === "present"
-          ? await prepareEditableDraft()
-          : ((await renderManager()).draftView as DraftViewSnapshot);
-      const connection = testState.connection!;
-      connection.setEntryPoint.mockClear();
-      connection.setAgentName.mockClear();
-      await act(() => {
-        connection.onControlMessage?.({
-          type: "agents_list",
-          agents: [
-            { name: "agent", driver: "claude" },
-            { name: "alternate", driver: "claude" },
-          ],
-          default_agent: "agent",
-        });
-        view.onAgentChange("alternate");
+  it("writes only the changed picker before sending a persisted draft", async () => {
+    const view = await prepareEditableDraft();
+    const connection = testState.connection!;
+    connection.setEntryPoint.mockClear();
+    connection.setAgentName.mockClear();
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "agents_list",
+        agents: [
+          { name: "agent", driver: "claude" },
+          { name: "alternate", driver: "claude" },
+        ],
+        default_agent: "agent",
       });
-      if (state === "present") {
-        expect(connection.setAgentName).toHaveBeenCalledExactlyOnceWith(
-          71,
-          "alternate",
-          fieldWriteId(),
-        );
-      } else {
-        expect(connection.setAgentName).not.toHaveBeenCalled();
-      }
-      const selected = (await renderManager()).draftView as DraftViewSnapshot;
-      await act(() => {
-        selected.onSubmit(selected.text, []);
+      view.onAgentChange("alternate");
+    });
+    const selected = (await renderManager()).draftView as DraftViewSnapshot;
+    await act(() => {
+      selected.onSubmit(selected.text, []);
+    });
+    expect(connection.setDraftSelection).toHaveBeenCalledExactlyOnceWith(
+      71,
+      expect.objectContaining({ agent: "alternate" }),
+      fieldWriteId(),
+    );
+    expect(connection.setEntryPoint).not.toHaveBeenCalled();
+    expect(connection.sendMessage).not.toHaveBeenCalled();
+    const correlation_id = requireWriteId(
+      connection.setDraftSelection.mock.lastCall![2],
+    );
+    testState.hidden = false;
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_updated",
+        task: {
+          ...persistedSnapshot(71, selected.text),
+          agent_name: "alternate",
+        },
       });
-      if (state === "creating") {
-        expect(connection.sendMessage).not.toHaveBeenCalled();
-        await act(() => {
-          acknowledgeSubmission(71, correlationId);
-        });
-      }
-      expect(connection.setAgentName).toHaveBeenCalledExactlyOnceWith(
-        71,
-        "alternate",
-        fieldWriteId(),
-      );
-      expect(connection.setEntryPoint).not.toHaveBeenCalled();
-      expect(connection.sendMessage).not.toHaveBeenCalled();
-      const correlation_id = requireWriteId(
-        connection.setAgentName.mock.lastCall![2],
-      );
-      testState.hidden = false;
-      await act(() => {
-        connection.onControlMessage?.({
-          type: "task_updated",
-          task: {
-            ...persistedSnapshot(71, selected.text),
-            agent_name: "alternate",
-          },
-        });
-        connection.onControlMessage?.({
-          type: "task_write_result",
-          tid: 71,
-          correlation_id,
-        });
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid: 71,
+        correlation_id,
       });
-      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
-        71,
-        [{ type: "text", text: selected.text }],
-        expect.any(String),
-      );
-      expect(connection.setAgentName.mock.invocationCallOrder[0]).toBeLessThan(
-        connection.sendMessage.mock.invocationCallOrder[0]!,
-      );
-      expect(
-        connection.saveDraft.mock.calls.filter(([, text]) => text === ""),
-      ).toEqual([]);
-    },
-  );
+    });
+    expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
+      71,
+      [{ type: "text", text: selected.text }],
+      expect.any(String),
+    );
+    expect(
+      connection.setDraftSelection.mock.invocationCallOrder[0],
+    ).toBeLessThan(connection.sendMessage.mock.invocationCallOrder[0]!);
+    expect(
+      connection.saveDraft.mock.calls.filter(([, text]) => text === ""),
+    ).toEqual([]);
+  });
 
   it("schedules creation after a detached composer finishes reading and uploads on the detached acknowledgement", async () => {
     await bootstrapProject();
@@ -7701,6 +7648,151 @@ describe("submission acknowledgement routing", () => {
     expect(connection.sendMessage).not.toHaveBeenCalled();
   });
 
+  it.each([
+    {
+      scenario: "rolls back a draft entry re-default refusal beside the picker",
+      picker: "entry",
+      stopped: false,
+      error: "No allowed default agent",
+      wire: { error_field: "agent" },
+    },
+    {
+      scenario: "rolls back a draft agent refusal beside the picker",
+      picker: "agent",
+      stopped: false,
+      error: "This task cannot use agent 'alternate'",
+      wire: {},
+    },
+    {
+      scenario: "keeps the entry point fixed in a recovered started editor",
+      picker: "entry",
+      stopped: true,
+      error: "This task cannot change entry point",
+      wire: { error_field: "agent" },
+    },
+  ] as const)("$scenario", async ({ picker, stopped, error, wire }) => {
+    const draft = await prepareEditableDraft();
+    const connection = testState.connection!;
+    if (stopped) {
+      const nonce = "failed-start";
+      testState.uuid = nonce;
+      await act(() => {
+        draft.onSubmit(draft.text, []);
+      });
+      expect(connection.sendMessage).toHaveBeenCalledWith(
+        71,
+        [{ type: "text", text: draft.text }],
+        nonce,
+      );
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_updated",
+          task: { ...persistedSnapshot(71, draft.text), status: "failed" },
+        });
+        rejectSubmission(nonce, 71);
+      });
+      expect(manager!.draftView).toMatchObject({
+        editorId: draft.editorId,
+        text: draft.text,
+        usesStoppedSelection: true,
+      });
+      await act(() => {
+        manager!.dismissServerError();
+      });
+    }
+
+    const entry = {
+      name: "entry",
+      task_type: "blank",
+      default_agent: "agent",
+      allowed_agents: ["agent", "alternate"],
+      description: "",
+      model_class: "",
+      read_only: false,
+    };
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "project_task_types_list",
+        workspace: "source",
+        project_path: "/source-project",
+        entry_points: [
+          entry,
+          { ...entry, name: "other", default_agent: "alternate" },
+        ],
+        type_info: [{ name: "blank", allowed_agents: entry.allowed_agents }],
+      });
+      connection.onControlMessage?.({
+        type: "agents_list",
+        agents: [
+          { name: "agent", driver: "claude" },
+          { name: "alternate", driver: "claude" },
+        ],
+        default_agent: "agent",
+      });
+    });
+    showDraftComposer = true;
+    await renderManager();
+
+    const selectedEntry = () =>
+      root.querySelector(".task-type-picker .selected .task-type-name")
+        ?.textContent;
+    const agentPicker = () =>
+      root.querySelector<HTMLSelectElement>("select.agent-picker")!;
+    const pickerSelector =
+      picker === "entry" ? ".task-type-picker" : "select.agent-picker";
+    const selection =
+      picker === "entry" ? selectedEntry : () => agentPicker().value;
+    expect(selection()).toBe(picker === "entry" ? "entry" : "agent");
+    await act(() => {
+      if (picker === "entry") {
+        const other = [
+          ...root.querySelectorAll<HTMLButtonElement>(".task-type-row"),
+        ].find(
+          (button) =>
+            button.querySelector(".task-type-name")?.textContent === "other",
+        )!;
+        expect(other.disabled).toBe(stopped);
+        other.click();
+      } else {
+        const select = agentPicker();
+        expect(select.disabled).toBe(false);
+        select.value = "alternate";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    });
+    if (stopped) {
+      expect(selectedEntry()).toBe("entry");
+      expect(connection.setEntryPoint).not.toHaveBeenCalled();
+      expect(connection.setDraftSelection).not.toHaveBeenCalled();
+      return;
+    }
+    expect(selection()).toBe(picker === "entry" ? "other" : "alternate");
+    const write = connection.setDraftSelection;
+    expect(write).toHaveBeenCalledExactlyOnceWith(
+      71,
+      picker === "entry"
+        ? expect.objectContaining({ entryPoint: "other" })
+        : expect.objectContaining({ agent: "alternate" }),
+      fieldWriteId(),
+    );
+    const correlation_id = requireWriteId(write.mock.lastCall![2]);
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "task_write_result",
+        tid: 71,
+        correlation_id,
+        error,
+        ...wire,
+      });
+    });
+
+    expect(selection()).toBe(picker === "entry" ? "entry" : "agent");
+    expect.soft(manager!.serverError).toBeNull();
+    expect(
+      root.querySelector(`${pickerSelector} + [role="alert"]`)?.textContent,
+    ).toBe(error);
+  });
+
   it("settles settings refusals inline independent of global keyed errors", async () => {
     const draft = await prepareEditableDraft();
     const connection = testState.connection!;
@@ -8491,18 +8583,7 @@ describe("submission acknowledgement routing", () => {
 
     expect(testState.navigate).not.toHaveBeenCalled();
     expect(connection.requestHistory).not.toHaveBeenCalled();
-    expect(connection.setEntryPoint).toHaveBeenCalledTimes(1);
-    expect(connection.setEntryPoint).toHaveBeenCalledWith(
-      tid,
-      "latest-entry",
-      fieldWriteId(),
-    );
-    expect(connection.setAgentName).toHaveBeenCalledTimes(1);
-    expect(connection.setAgentName).toHaveBeenCalledWith(
-      tid,
-      "latest-agent",
-      fieldWriteId(),
-    );
+    expect(connection.setDraftSelection).not.toHaveBeenCalled();
     expect(connection.saveDraft).toHaveBeenCalledTimes(1);
     expect(connection.saveDraft).toHaveBeenCalledWith(
       tid,
@@ -8510,21 +8591,14 @@ describe("submission acknowledgement routing", () => {
       "controlled-task-created",
       fieldWriteId(),
     );
-    expect(connection.saveDraft.mock.invocationCallOrder[0]).toBeLessThan(
-      connection.setAgentName.mock.invocationCallOrder[0]!,
-    );
-    expect(connection.setEntryPoint.mock.invocationCallOrder[0]).toBeLessThan(
-      connection.setAgentName.mock.invocationCallOrder[0]!,
-    );
-
     const acknowledged = await renderManager();
     expect(acknowledged.getByTid(tid)).toMatchObject({
       tid,
       status: "pending",
       title: "latest detached text",
-      entryPoint: "latest-entry",
+      entryPoint: "entry",
       agentName: "agent",
-      taskType: "latest-blank",
+      taskType: undefined,
     });
     expect(acknowledged.getByTid(tid)?.serverDraft).toBeUndefined();
     expect(
@@ -9144,7 +9218,7 @@ describe("submission acknowledgement routing", () => {
   });
 
   it.each(["snapshot-first", "catalog-first"] as const)(
-    "%s legacy snapshots inherit the same agent default",
+    "%s keeps an empty saved agent unresolved",
     async (order) => {
       testState.route.tid = "95";
       await renderManager();
@@ -9171,7 +9245,11 @@ describe("submission acknowledgement routing", () => {
         if (order === "catalog-first") connection.onControlMessage?.(snapshot);
       });
       const view = (await renderManager()).draftView as DraftViewSnapshot;
-      expect(view).toMatchObject({ agent: "agent", metadataReady: true });
+      expect(view).toMatchObject({
+        agent: "",
+        metadataReady: true,
+        submitReady: false,
+      });
     },
   );
 
@@ -9554,10 +9632,7 @@ describe("submission acknowledgement routing", () => {
   it.each(orderingCases)(
     "verification ordering $order detached=$detached batched=$batched rejecting=$rejecting",
     async ({ order, detached, batched, rejecting }) => {
-      const snapshot = {
-        ...persistedSnapshot(95, "old server text"),
-        agent_name: undefined,
-      };
+      const snapshot = persistedSnapshot(95, "old server text");
       testState.route.tid = "95";
       await renderManager();
       const connection = testState.connection!;

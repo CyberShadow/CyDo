@@ -115,3 +115,52 @@ harnessTest(
     assert.equal(updated.agentName, entryAgentPolicyAlternate);
   },
 );
+
+harnessTest(
+  "draft selection publishes the final entry point, agent and effort in one update before the receipt",
+  options,
+  async ({ client }) => {
+    const draft = await createDraft(client, "blank");
+    const tid = draft.tid;
+    assert.ok(tid !== null);
+    const correlation_id = crypto.randomUUID();
+    const start = client.frames.length;
+    client["send"]({
+      type: "set_draft_selection",
+      tid,
+      correlation_id,
+      entry_point: "agentic",
+      agent_name: entryAgentPolicyAlternate,
+      selection_overrides: { effort: "high" },
+    });
+
+    const receipt = await client.waitForOne("draft selection receipt", () =>
+      client.frames
+        .slice(start)
+        .filter((frame) => "type" in frame && frame.type === "task_write_result")
+        .filter((frame) => frame.correlation_id === correlation_id),
+    );
+    assert.equal(receipt.tid, tid);
+    assert.equal(receipt.error, undefined);
+    assert.equal(receipt.notice, undefined);
+    const end = client.frames.indexOf(receipt, start);
+    const updates = client.frames
+      .slice(start, end)
+      .filter((frame) => "type" in frame && frame.type === "task_updated")
+      .filter((frame) => frame.task.tid === tid);
+    assert.equal(updates.length, 1);
+    const snapshot = updates[0]!.task;
+    assert.equal(snapshot.entry_point, "agentic");
+    assert.equal(snapshot.agent_name, entryAgentPolicyAlternate);
+    assert.deepEqual(snapshot.overrides, { effort: "high" });
+
+    await client.waitFor("final draft selection", () => {
+      const task = client.tasks.get(tid);
+      return (
+        task?.entryPoint === "agentic" &&
+        task.agentName === entryAgentPolicyAlternate &&
+        task.overrides?.effort === "high"
+      );
+    });
+  },
+);

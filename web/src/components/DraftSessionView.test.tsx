@@ -74,6 +74,7 @@ const entryPoints = [
 
 const agents = [
   { name: "codex", driver: "codex" },
+  { name: "codex-alternate", driver: "codex" },
   { name: "claude", driver: "claude" },
 ];
 
@@ -148,6 +149,8 @@ describe("DraftSessionView draft availability", () => {
     },
     createdByTid?: number,
     onSetArchived?: () => void,
+    taskDriver?: "codex",
+    savedTypeAllowedAgents?: readonly string[],
   ) => {
     roots.render(
       withTaskLinks(
@@ -157,6 +160,8 @@ describe("DraftSessionView draft availability", () => {
             getHeicConversion={() => ({ available: false })}
             key={draftView.viewKey}
             draftView={draftView}
+            taskDriver={taskDriver}
+            savedTypeAllowedAgents={savedTypeAllowedAgents}
             imageStore={imageStore}
             createdByTid={createdByTid}
             onSetArchived={onSetArchived}
@@ -436,41 +441,49 @@ describe("DraftSessionView draft availability", () => {
     const onEntryPointChange = vi.fn();
     const onTextChange = vi.fn();
     const onSubmit = vi.fn();
-    mount({
-      kind: "resolved",
-      editorId: "task:95",
-      viewKey: "task:95",
-      workspace: "workspace",
-      projectName: "project",
-      projectPath: "/project",
-      remoteTid: 95,
-      text: "still editable",
-      title: "",
-      overrides: {},
-      settingsLocked: false,
-      errors: [],
-      serverSettings: {
+    mount(
+      {
+        kind: "resolved",
+        editorId: "task:95",
+        viewKey: "task:95",
+        workspace: "workspace",
+        projectName: "project",
+        projectPath: "/project",
+        remoteTid: 95,
+        text: "still editable",
         title: "",
         overrides: {},
-        entryPoint: null,
-        agent: null,
+        settingsLocked: false,
+        errors: [],
+        serverSettings: {
+          title: "",
+          overrides: {},
+          entryPoint: null,
+          agent: null,
+        },
+        onTitleChange: vi.fn(),
+        onOverridesChange: vi.fn(),
+        requestPrompts: vi.fn(),
+        entryPoint: "unlisted",
+        agent: "codex",
+        lifecycle: "present",
+        disabled: false,
+        metadataReady: true,
+        submitReady: false,
+        composerResetToken: 0,
+        onTextChange,
+        onRemoveAttachment: vi.fn(),
+        onEntryPointChange,
+        onAgentChange: vi.fn(),
+        onSubmit,
       },
-      onTitleChange: vi.fn(),
-      onOverridesChange: vi.fn(),
-      requestPrompts: vi.fn(),
-      entryPoint: "unlisted",
-      agent: "codex",
-      lifecycle: "present",
-      disabled: false,
-      metadataReady: true,
-      submitReady: false,
-      composerResetToken: 0,
-      onTextChange,
-      onRemoveAttachment: vi.fn(),
-      onEntryPointChange,
-      onAgentChange: vi.fn(),
-      onSubmit,
-    });
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      ["codex", "claude"],
+    );
     const { taskTypeButtons, agentPicker, textarea, send } = controls();
     expect(container.querySelector(".task-type-row.selected")).toBeNull();
     expect(taskTypeButtons.every((button) => !button.disabled)).toBe(true);
@@ -620,6 +633,77 @@ describe("DraftSessionView draft availability", () => {
     mount(view);
     expect(detailsToggle().hasAttribute("data-modified")).toBe(false);
   });
+
+  it.each(["codex-alternate", ""])(
+    "uses the saved type's agent choices when its entry point name is reused (saved agent %j)",
+    async (agent) => {
+      // The current "implement" entry excludes codex-alternate.
+      const draft = { ...settingsDraft(), agent, submitReady: Boolean(agent) };
+      mount(draft, undefined, undefined, undefined, undefined, undefined, [
+        "codex",
+        "codex-alternate",
+      ]);
+
+      const { agentPicker, send } = controls();
+      const options = Array.from(agentPicker!.options);
+      expect(
+        options.filter(({ value }) => value).map(({ value }) => value),
+      ).toEqual(["codex", "codex-alternate"]);
+      expect(agentPicker).toMatchObject({ disabled: false, value: agent });
+      if (agent === "") {
+        expect(options[0]?.textContent).toBe("Choose an agent");
+        expect(send.disabled).toBe(true);
+      }
+      await actStep(() => {
+        agentPicker!.value = "codex";
+        agentPicker!.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(draft.onAgentChange).toHaveBeenCalledExactlyOnceWith("codex");
+    },
+  );
+
+  it("uses the saved task type policy after a recovered stopped draft is retargeted", () => {
+    const draft: DraftViewSnapshot = {
+      ...settingsDraft(),
+      entryPoint: "test",
+      usesStoppedSelection: true,
+    };
+    mount(draft, undefined, undefined, undefined, undefined, "codex", [
+      "codex",
+      "codex-alternate",
+      "claude",
+    ]);
+
+    const { taskTypePicker, agentPicker } = controls();
+    expect(
+      taskTypePicker.querySelector(".selected .task-type-name")?.textContent,
+    ).toBe("test");
+    expect(Array.from(agentPicker!.options, ({ value }) => value)).toEqual([
+      "codex",
+      "codex-alternate",
+    ]);
+    expect(agentPicker).toMatchObject({ disabled: false, value: "codex" });
+  });
+
+  it.each([
+    { field: "agent", message: "The agent change was refused" },
+    { field: "entry_point", message: "The entry point change was refused" },
+  ] as const)(
+    "shows a refused $field change at the rolled-back composer",
+    (error) => {
+      const draft = settingsDraft();
+      mount({ ...draft, errors: [error], settingsErrorVersion: 1 });
+
+      expect(form()).not.toBeNull();
+      const composer = controls().textarea.closest(".welcome-prompt")!;
+      expect(
+        Array.from(
+          composer.querySelectorAll('[role="alert"]'),
+          (alert) => alert.textContent,
+        ),
+      ).toContain(error.message);
+    },
+  );
 
   it("opens task details and shows the title error when Send is blocked", async () => {
     const view = settingsDraft();

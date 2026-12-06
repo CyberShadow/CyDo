@@ -9,6 +9,7 @@ import {
   currentTaskTid,
   defaultBackendDbPath,
   queryLiveBackendDb,
+  taskDetailsToggle,
 } from "./fixtures";
 import type { Page } from "./fixtures";
 
@@ -19,14 +20,17 @@ type TaskFrame = {
   draft?: string;
   entry_point?: string;
   agent_name?: string;
+  overrides?: { effort?: string; prompt_template?: string };
 };
 
 type ControlFrame = {
   type?: string;
   tid?: number;
+  correlation_id?: string;
   content?: unknown;
   entry_point?: string;
   agent_name?: string;
+  selection_overrides?: { effort?: string; prompt_template?: string };
   old_draft?: string;
   new_draft?: string;
   task?: TaskFrame;
@@ -111,11 +115,7 @@ function installPassiveObserver(page: Page): PageObserver {
 }
 
 function isDraftMutation(frame: ControlFrame | null): boolean {
-  return (
-    frame?.type === "set_entry_point" ||
-    frame?.type === "set_agent_name" ||
-    frame?.type === "set_draft"
-  );
+  return frame?.type === "set_draft_selection" || frame?.type === "set_draft";
 }
 
 async function installOutboundHoldingObserver(
@@ -493,6 +493,7 @@ test("a pristine persisted editor accepts peer text and configuration", async ({
 
   const peerText = "pristine peer first line\nsecond peer line";
   await page.locator(".task-type-row", { hasText: "blank" }).click();
+  await expect(page.locator(".agent-picker:visible")).toBeEnabled();
   await page.locator(".agent-picker:visible").selectOption(peerAgent);
   await page.locator(".input-textarea:visible").fill(peerText);
 
@@ -545,12 +546,7 @@ test("a diverged persisted editor retains local fields until its held write wins
   const baselineAgent = await page
     .locator(".agent-picker:visible")
     .inputValue();
-  const receiverAgent = (await selectableAgentValues(page)).find((value) => value !== baselineAgent)!;
   expect(baselineAgent).toBe(agentType);
-  expect(await selectableAgentValues(page)).toEqual(
-    expect.arrayContaining([baselineAgent, receiverAgent]),
-  );
-  expect(receiverAgent).not.toBe(baselineAgent);
   expect(new Set([baselineEntryPoint, "isolated", "blank"]).size).toBe(3);
   await expect(
     page.locator(".task-type-row", { hasText: "isolated" }),
@@ -573,7 +569,7 @@ test("a diverged persisted editor retains local fields until its held write wins
   const receiverText = "receiver keeps this first line\nreceiver second line";
   const holdStart = observer2.armOutgoingMutationHold();
   await page2.locator(".task-type-row", { hasText: "isolated" }).click();
-  await page2.locator(".agent-picker:visible").selectOption(receiverAgent);
+  await expect(page2.locator(".agent-picker:visible")).toBeDisabled();
   await page2.locator(".input-textarea:visible").fill(receiverText);
   await expect
     .poll(() =>
@@ -581,10 +577,7 @@ test("a diverged persisted editor retains local fields until its held write wins
         .heldOutgoing()
         .filter(
           (control) =>
-            control.frame.tid === tid &&
-            (control.frame.type === "set_entry_point" ||
-              control.frame.type === "set_agent_name" ||
-              control.frame.type === "set_draft"),
+            control.frame.tid === tid && isDraftMutation(control.frame),
         )
         .map((control) => ({
           type: control.frame.type,
@@ -595,15 +588,9 @@ test("a diverged persisted editor retains local fields until its held write wins
     )
     .toEqual([
       {
-        type: "set_entry_point",
+        type: "set_draft_selection",
         entryPoint: "isolated",
         agent: undefined,
-        content: undefined,
-      },
-      {
-        type: "set_agent_name",
-        entryPoint: undefined,
-        agent: receiverAgent,
         content: undefined,
       },
       {
@@ -614,10 +601,7 @@ test("a diverged persisted editor retains local fields until its held write wins
       },
     ]);
   expect(
-    observer2.forwarded("set_entry_point", { tid, since: holdStart }),
-  ).toHaveLength(0);
-  expect(
-    observer2.forwarded("set_agent_name", { tid, since: holdStart }),
+    observer2.forwarded("set_draft_selection", { tid, since: holdStart }),
   ).toHaveLength(0);
   expect(
     observer2.forwarded("set_draft", { tid, since: holdStart }),
@@ -646,7 +630,7 @@ test("a diverged persisted editor retains local fields until its held write wins
   await expect
     .poll(() => {
       const senderEntryPointSent = observer1
-        .outbound("set_entry_point", { tid, since: senderStart })
+        .outbound("set_draft_selection", { tid, since: senderStart })
         .some((control) => control.frame.entry_point === "blank");
       const peerFullSnapshotArrived = observer2
         .inbound("task_updated", { tid, since: peerStart })
@@ -661,7 +645,8 @@ test("a diverged persisted editor retains local fields until its held write wins
       return senderEntryPointSent && peerFullSnapshotArrived;
     })
     .toBe(true);
-  await expectControlledForm(page2, receiverText, "isolated", receiverAgent);
+  await expect(page2.locator(".input-textarea:visible")).toHaveValue(receiverText);
+  await expect(page2.locator(".task-type-row.selected .task-type-name")).toHaveText("isolated");
   await expect(
     page2.locator(`.sidebar-item[data-tid="${tid}"] .sidebar-label`),
   ).toHaveText("receiver keeps this first line");
@@ -675,10 +660,7 @@ test("a diverged persisted editor retains local fields until its held write wins
         .forwarded(undefined, { since: holdStart })
         .filter(
           (control) =>
-            control.frame.tid === tid &&
-            (control.frame.type === "set_entry_point" ||
-              control.frame.type === "set_agent_name" ||
-              control.frame.type === "set_draft"),
+            control.frame.tid === tid && isDraftMutation(control.frame),
         )
         .map((control) => ({
           type: control.frame.type,
@@ -689,15 +671,9 @@ test("a diverged persisted editor retains local fields until its held write wins
     )
     .toEqual([
       {
-        type: "set_entry_point",
+        type: "set_draft_selection",
         entryPoint: "isolated",
         agent: undefined,
-        content: undefined,
-      },
-      {
-        type: "set_agent_name",
-        entryPoint: undefined,
-        agent: receiverAgent,
         content: undefined,
       },
       {
@@ -720,7 +696,7 @@ test("a diverged persisted editor retains local fields until its held write wins
         .some(
           (control) =>
             control.frame.task?.entry_point === "isolated" &&
-            control.frame.task.agent_name === receiverAgent,
+            control.frame.task.agent_name === baselineAgent,
         );
       const receiverDraftArrived = observer1
         .inbound("draft_updated", { tid, since: releaseStart })
@@ -737,13 +713,256 @@ test("a diverged persisted editor retains local fields until its held write wins
   const context3 = await browser.newContext({ baseURL });
   const page3 = await context3.newPage();
   await page3.goto(new URL(targetHref, page.url()).toString());
-  await expectControlledForm(page3, receiverText, "isolated", receiverAgent);
+  await expectControlledForm(page3, receiverText, "isolated", baselineAgent);
 
   await context3.close();
   await context2.close();
   await page.locator(".input-textarea:visible").fill("");
   await expect(page.locator(`.sidebar-item[data-tid="${tid}"]`)).toHaveCount(0);
 });
+
+test("an agent change after a held entry receipt preserves a peer entry", async ({
+  page,
+  context,
+}) => {
+  let entryCorrelation: string | undefined;
+  let releaseReceipt: (() => void) | undefined;
+  const writes: ControlFrame[] = [];
+  await page.routeWebSocket((url) => url.pathname === "/ws", (browserSocket) => {
+    const serverSocket = browserSocket.connectToServer();
+    browserSocket.onMessage((message) => {
+      const frame = parseControlFrame(message);
+      if (frame?.type === "set_draft_selection") {
+        writes.push(frame);
+        if (frame.entry_point === "isolated")
+          entryCorrelation = frame.correlation_id;
+      }
+      serverSocket.send(message);
+    });
+    serverSocket.onMessage((message) => {
+      const frame = parseControlFrame(message);
+      if (
+        frame?.type === "task_write_result" &&
+        entryCorrelation !== undefined &&
+        frame.correlation_id === entryCorrelation
+      ) {
+        releaseReceipt = () => browserSocket.send(message);
+        return;
+      }
+      browserSocket.send(message);
+    });
+  });
+  const sender = installPassiveObserver(page);
+  await enterSession(page);
+  const baseline = await selectedEntryPoint(page);
+  const picker = page.locator(".agent-picker:visible");
+  const baselineAgent = await picker.inputValue();
+  const alternate = (await selectableAgentValues(page)).find(
+    (agent) => agent !== baselineAgent,
+  )!;
+  expect(alternate).toBeDefined();
+  const text = "draft with a held entry receipt";
+  const tid = await createPersistedDraft(page, sender, text);
+
+  const peer = await context.newPage();
+  const witness = await context.newPage();
+  await Promise.all([peer.goto(page.url()), witness.goto(page.url())]);
+  await expectControlledForm(peer, text, baseline, baselineAgent);
+  await expectControlledForm(witness, text, baseline, baselineAgent);
+
+  const since = sender.mark();
+  await page.locator(".task-type-row", { hasText: "isolated" }).click();
+  await expect.poll(() => releaseReceipt !== undefined).toBe(true);
+  await expectControlledForm(witness, text, "isolated", baselineAgent);
+  await peer.locator(".task-type-row", { hasText: "blank" }).click();
+  await expectControlledForm(witness, text, "blank", baselineAgent);
+  await expect
+    .poll(() =>
+      sender
+        .inbound("task_updated", { tid, since })
+        .some(({ frame }) => frame.task?.entry_point === "blank"),
+    )
+    .toBe(true);
+
+  await expect(picker).toBeDisabled();
+  await expect(page.locator(".task-type-row", { hasText: "blank" })).toBeDisabled();
+  releaseReceipt!();
+  await expectControlledForm(page, text, "blank", baselineAgent);
+  await expect(picker).toBeEnabled();
+  const fields = () =>
+    writes.map(({ entry_point, agent_name, selection_overrides }) => [
+      entry_point,
+      agent_name,
+      selection_overrides,
+    ]);
+  expect(fields()).toEqual([["isolated", undefined, undefined]]);
+
+  await picker.selectOption(alternate);
+  await expectControlledForm(witness, text, "blank", alternate);
+  expect(fields()).toEqual([
+    ["isolated", undefined, undefined],
+    [undefined, alternate, undefined],
+  ]);
+  await witness.reload();
+  await expectControlledForm(witness, text, "blank", alternate);
+});
+
+test("a delayed effort edit preserves a peer's saved entry point", async ({
+  page,
+  browser,
+  baseURL,
+  agentType,
+}) => {
+  const sender = await installOutboundHoldingObserver(page);
+  const context = await browser.newContext({ baseURL });
+  try {
+    const peer = await context.newPage();
+    const receiver = installPassiveObserver(peer);
+    await enterSession(page);
+    const baselineEntry = await selectedEntryPoint(page);
+    expect(baselineEntry).not.toBe("blank");
+    const draft = "draft with a delayed effort edit";
+    const tid = await createPersistedDraft(page, sender, draft);
+    await enterSession(peer);
+    await selectPersistedDraft(peer, tid);
+    await expectControlledForm(peer, draft, baselineEntry, agentType);
+
+    await taskDetailsToggle(page).click();
+    const effort = page.getByLabel("Effort", { exact: true });
+    const holdStart = sender.armOutgoingMutationHold();
+    await effort.fill("low");
+    await effort.press("Enter");
+    await expect
+      .poll(() => sender.heldOutgoing().map(({ frame }) => frame))
+      .toEqual([
+        expect.objectContaining({
+          type: "set_draft_selection",
+          tid,
+          selection_overrides: { effort: "low" },
+        }),
+      ]);
+    await expect(effort).toBeEnabled();
+    await expect(page.locator(".task-type-row:visible").first()).toBeDisabled();
+    await expect(page.locator(".agent-picker:visible")).toBeDisabled();
+
+    const peerStart = receiver.mark();
+    await peer.locator(".task-type-row", { hasText: "blank" }).click();
+    await expect
+      .poll(() =>
+        receiver
+          .inbound("task_updated", { tid, since: peerStart })
+          .some(({ frame }) => frame.task?.entry_point === "blank"),
+      )
+      .toBe(true);
+    await expectControlledForm(peer, draft, "blank", agentType);
+
+    const releaseStart = receiver.mark();
+    sender.releaseOutgoingHold();
+    const savedEffort = () =>
+      receiver
+        .inbound("task_updated", { tid, since: releaseStart })
+        .find(({ frame }) => frame.task?.overrides?.effort === "low")?.frame.task;
+    await expect.poll(savedEffort).toBeDefined();
+    expect(savedEffort()?.entry_point).toBe("blank");
+    const [write] = sender.forwarded("set_draft_selection", {
+      tid,
+      since: holdStart,
+    });
+    expect(write!.frame.entry_point).toBeUndefined();
+    expect(write!.frame.agent_name).toBeUndefined();
+
+    await peer.reload();
+    await expectControlledForm(peer, draft, "blank", agentType);
+    await taskDetailsToggle(peer).click();
+    await expect(peer.getByLabel("Effort", { exact: true })).toHaveValue("low");
+  } finally {
+    await context.close();
+  }
+});
+
+const templateTest = test.extend({
+  cydoConfig: `default_agent: codex
+agents:
+  codex:
+    driver: codex
+    sandbox:
+      allow_privileged_task_overrides: true
+workspaces:
+  local:
+    root: /tmp/cydo-test-workspace
+`,
+});
+
+templateTest(
+  "typing a saved draft template queues the latest value without losing focus",
+  async ({ page }) => {
+    const sender = await installOutboundHoldingObserver(page);
+    await enterSession(page);
+    const tid = await createPersistedDraft(
+      page,
+      sender,
+      "Draft with a custom template",
+    );
+    const openTemplate = async () => {
+      await taskDetailsToggle(page).click();
+      await page
+        .getByRole("button", { name: "First message", exact: true })
+        .click();
+      await page
+        .getByRole("button", { name: "Edit template", exact: true })
+        .click();
+    };
+    await openTemplate();
+    const template = page.getByRole("textbox", { name: "Prompt template" });
+    await expect(template).toBeEnabled();
+
+    const since = sender.armOutgoingMutationHold();
+    const writes = () =>
+      sender
+        .outbound("set_draft_selection", { tid, since })
+        .map(({ frame }) => frame.selection_overrides);
+    const first = "Custom prompt";
+    await template.fill(first);
+    await expect.poll(writes).toEqual([{ prompt_template: first }]);
+    expect(
+      await page.evaluate(() =>
+        document.activeElement?.getAttribute("aria-label"),
+      ),
+    ).toBe("Prompt template");
+    let latest = first;
+    for (const character of " now") {
+      await page.keyboard.type(character);
+      latest += character;
+      await expect(template).toHaveValue(latest);
+      await expect(template).toBeFocused();
+    }
+    expect(writes()).toEqual([{ prompt_template: first }]);
+    expect(
+      sender.forwarded("set_draft_selection", { tid, since }),
+    ).toHaveLength(0);
+
+    sender.releaseOutgoingHold();
+    await expect
+      .poll(() =>
+        sender
+          .inbound("task_updated", { tid, since })
+          .some(
+            ({ frame }) => frame.task?.overrides?.prompt_template === latest,
+          ),
+      )
+      .toBe(true);
+    expect(writes()).toEqual([
+      { prompt_template: first },
+      { prompt_template: latest },
+    ]);
+    await expect(template).toHaveValue(latest);
+    await expect(template).toBeFocused();
+
+    await page.reload();
+    await openTemplate();
+    await expect(template).toHaveValue(latest);
+  },
+);
 
 test("persisted editors keep delayed writes scoped to their tids across A/B/A routing", async ({
   page,
@@ -864,12 +1083,7 @@ test("persisted editors keep delayed writes scoped to their tids across A/B/A ro
     [tidA, latestA],
     [tidB, latestB],
   ]);
-  for (const type of [
-    "create_task",
-    "delete_task",
-    "set_entry_point",
-    "set_agent_name",
-  ]) {
+  for (const type of ["create_task", "delete_task", "set_draft_selection"]) {
     expect(observer1.outbound(type, { since })).toEqual([]);
   }
 

@@ -16,7 +16,6 @@ import type {
 
 interface TaskSettingsFields {
   overrides: TaskOverrides;
-  agent: AgentInfo;
   typePicker?: {
     options: readonly string[];
     selected: string;
@@ -44,14 +43,26 @@ interface TaskSettingsFields {
   errors: readonly TaskSettingsError[];
   blockedSendAttempt?: number;
   overridesLocked?: boolean;
+  titleLocked?: boolean;
   onTitleChange?: (title: string) => void;
-  onOverridesChange: (overrides: TaskOverrides) => void;
+  onOverridesChange: (
+    overrides: TaskOverrides,
+    field: keyof TaskOverrides,
+  ) => void;
 }
 
 type TaskSettingsFormProps = TaskSettingsFields &
   (
-    | { mode: "draft"; defaults: TaskSettingsDefaults }
-    | { mode: "existing"; defaults: TaskSettingsDefaults | undefined }
+    | {
+        mode: "draft";
+        defaults: TaskSettingsDefaults | undefined;
+        agent: AgentInfo | undefined;
+      }
+    | {
+        mode: "existing";
+        defaults: TaskSettingsDefaults | undefined;
+        agent: AgentInfo;
+      }
   );
 
 const efforts = ["low", "medium", "high", "xhigh", "max"];
@@ -226,6 +237,7 @@ export function TaskSettingsForm({
   errors,
   blockedSendAttempt,
   overridesLocked = false,
+  titleLocked = false,
   onTitleChange,
   onOverridesChange,
 }: TaskSettingsFormProps) {
@@ -289,9 +301,9 @@ export function TaskSettingsForm({
     const status = existingFieldStatus(field, {
       alive: mode === "existing" && alive,
       processing,
-      supportsLive: agent.supports_live_model_change === true,
+      supportsLive: agent?.supports_live_model_change === true,
       switchPending,
-      driverDisplayName: agent.display_name ?? agent.driver,
+      driverDisplayName: agent?.display_name ?? agent?.driver ?? "",
     });
     return status === "enabled" ? undefined : status.disabled;
   };
@@ -382,14 +394,14 @@ export function TaskSettingsForm({
     blockedSystemTemplate
       ? `${id}-privileged-refusals`
       : undefined;
-  const models = agent.models ?? [];
+  const models = agent?.models ?? [];
   const modelClass = overrides.model_class;
   const selectedModel = models.find(({ name }) => name === modelClass);
   const isCustom = modelClass != null && selectedModel === undefined;
   const inheritedEffort =
     modelClass == null ? defaults?.effort : selectedModel?.effort;
   const displayedEffort =
-    mode === "existing" ? inheritedEffort : defaults.effort;
+    mode === "existing" ? inheritedEffort : defaults?.effort;
   const effortPlaceholder = defaultsLoading
     ? "Default"
     : displayedEffort
@@ -401,8 +413,8 @@ export function TaskSettingsForm({
     mode === "existing"
       ? defaults?.system_prompt_template
       : prompt === "first"
-        ? (prompts?.first_message_template ?? defaults.prompt_template)
-        : (prompts?.system_prompt_template ?? defaults.system_prompt_template);
+        ? (prompts?.first_message_template ?? defaults?.prompt_template)
+        : (prompts?.system_prompt_template ?? defaults?.system_prompt_template);
   const effectiveTemplate = overrides[template] ?? templateSource;
   const preview =
     prompt === "first" ? prompts?.first_message : prompts?.system_prompt;
@@ -470,13 +482,14 @@ export function TaskSettingsForm({
       Object.fromEntries(
         Object.entries(overrides).filter(([name]) => name !== key),
       ),
+      key,
     );
   };
   const change = <K extends keyof TaskOverrides>(
     key: K,
     value: TaskOverrides[K],
   ) => {
-    onOverridesChange({ ...overrides, [key]: value });
+    onOverridesChange({ ...overrides, [key]: value }, key);
   };
   const customModel = choosingCustomModel || isCustom;
   const marker = (
@@ -609,37 +622,41 @@ export function TaskSettingsForm({
       {defaultsLoadingReason}
     </p>
   );
+  const general = mode === "draft" && (
+    <section class="task-panel-section">
+      <h3>General</h3>
+      <div class="task-panel-row task-settings-field">
+        <div class="task-settings-label">
+          <label for={`${id}-title`}>Title</label>
+          {hasDraftTitle(title) &&
+            marker(
+              "Title",
+              () => {
+                onTitleChange!("");
+              },
+              titleLocked ? "Title is locked while Send is waiting" : undefined,
+            )}
+        </div>
+        <input
+          id={`${id}-title`}
+          aria-describedby={fieldsetReasonId}
+          class="text-input"
+          value={title}
+          disabled={titleLocked}
+          placeholder={titlePlaceholder}
+          title={title || titlePlaceholder}
+          onInput={(event) => {
+            onTitleChange!(event.currentTarget.value);
+          }}
+        />
+        {renderInlineErrors("title")}
+      </div>
+      {createdByTid !== undefined && <TaskOrigin creatorTid={createdByTid} />}
+    </section>
+  );
+  const showSelections = mode === "existing" || Boolean(agent && defaults);
   const sections = (
     <>
-      {mode === "draft" && (
-        <section class="task-panel-section">
-          <h3>General</h3>
-          <div class="task-panel-row task-settings-field">
-            <div class="task-settings-label">
-              <label for={`${id}-title`}>Title</label>
-              {hasDraftTitle(title) &&
-                marker("Title", () => {
-                  onTitleChange!("");
-                })}
-            </div>
-            <input
-              id={`${id}-title`}
-              aria-describedby={fieldsetReasonId}
-              class="text-input"
-              value={title}
-              placeholder={titlePlaceholder}
-              title={title || titlePlaceholder}
-              onInput={(event) => {
-                onTitleChange!(event.currentTarget.value);
-              }}
-            />
-            {renderInlineErrors("title")}
-          </div>
-          {createdByTid !== undefined && (
-            <TaskOrigin creatorTid={createdByTid} />
-          )}
-        </section>
-      )}
       {mode === "existing" && typePicker && (
         <section class="task-panel-section">
           <h3>Task type</h3>
@@ -770,7 +787,7 @@ export function TaskSettingsForm({
           )}
           {renderInlineErrors("model_class")}
         </div>
-        {(agent.supports_effort || overrides.effort !== undefined) && (
+        {(agent?.supports_effort || overrides.effort !== undefined) && (
           <div class="task-panel-row task-settings-field">
             {fieldLabel("effort")}
             <SettingsText
@@ -778,7 +795,7 @@ export function TaskSettingsForm({
               id={`${id}-effort`}
               title={fieldTitle(
                 overrides.effort || effortPlaceholder,
-                agent.supports_effort
+                agent?.supports_effort
                   ? effortLock
                   : "This agent does not support effort",
               )}
@@ -786,14 +803,14 @@ export function TaskSettingsForm({
               class="text-input"
               list={effortList}
               aria-describedby={
-                agent.supports_effort
+                agent?.supports_effort
                   ? describedBy(effortReasonId)
                   : effortReasonId
               }
               disabled={
                 existingTextDisabled ||
                 effortLock !== undefined ||
-                !agent.supports_effort
+                !agent?.supports_effort
               }
               value={overrides.effort ?? ""}
               onCommit={(value) => {
@@ -1109,10 +1126,12 @@ export function TaskSettingsForm({
         errors.filter(
           ({ field }) =>
             field === undefined ||
-            (mode === "existing" && !inlineErrorFields.has(field)),
+            (mode === "existing" && !inlineErrorFields.has(field)) ||
+            (!showSelections && field !== "title"),
         ),
       )}
-      {sections}
+      {general}
+      {showSelections && sections}
     </fieldset>
   );
 }

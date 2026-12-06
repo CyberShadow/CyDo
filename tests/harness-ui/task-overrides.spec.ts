@@ -286,14 +286,15 @@ restrictedTest(
 
 // The fixture configures both Claude agents and their privileged override policies.
 restrictedTest(
-  "previews an open template when the entry-point keyboard picker locks overrides",
+  "keeps an open template editable while a keyboard entry change is pending",
   { tag: "@claude-only" },
   async ({ page }) => {
     let release: (() => void) | undefined;
     await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
       const server = socket.connectToServer();
       socket.onMessage((frame) => {
-        if (JSON.parse(frame.toString()).type === "set_entry_point") {
+        const message = JSON.parse(frame.toString());
+        if (message.type === "set_draft_selection" && message.selection_overrides === undefined) {
           release = () => server.send(frame);
           return;
         }
@@ -333,23 +334,16 @@ restrictedTest(
     await page.keyboard.press("ArrowDown");
     await expect.poll(() => release !== undefined).toBe(true);
     try {
-      await expect(
-        form.getByText(
-          "Overrides are locked while the draft change is pending",
-          { exact: true },
-        ),
-      ).toBeVisible();
-      await expect(
-        form.getByRole("group", { name: "Prompt view" }),
-      ).toHaveCount(0);
-      await expect(editor).toHaveCount(0);
-      await expect(preview).toContainText("Custom template");
+      await expect(page.locator(".agent-picker option:checked")).toHaveText(/^Default for /);
+      await expect(editor).toBeEnabled();
+      await expect(editor).toHaveValue("Custom template");
     } finally {
       release!();
     }
-    await expect(
-      form.getByRole("button", { name: "Edit template", exact: true }),
-    ).toBeEnabled();
+    await expect(form.getByRole("button", { name: "Edit template", exact: true })).toBeEnabled();
+    await form.getByRole("button", { name: "Preview", exact: true }).click();
+    await expect(preview).toBeVisible();
+
   },
 );
 
@@ -365,12 +359,18 @@ restrictedTest(
       const serverSocket = browserSocket.connectToServer();
       browserSocket.onMessage((frame) => {
         const message = JSON.parse(frame.toString());
-        if (message.type === "set_entry_point") {
+        if (
+          message.type === "set_draft_selection" &&
+          message.agent_name === "restricted"
+        ) {
           releasePicker = () => serverSocket.send(frame);
           return;
         }
-        if (message.type === "set_task_overrides")
-          replacements.push(message.overrides);
+        if (
+          message.type === "set_draft_selection" &&
+          message.selection_overrides !== undefined
+        )
+          replacements.push(message.selection_overrides);
         serverSocket.send(frame);
       });
       serverSocket.onMessage((frame) => {
@@ -395,15 +395,7 @@ restrictedTest(
       page.getByRole("button", { name: "Reset template" }),
     ).toBeVisible();
     await expect(page).toHaveURL(/\/task\/\d+/);
-    await taskDetailsToggle(page).click();
-    await page.locator(".agent-picker").selectOption("restricted");
-    await taskDetailsToggle(page).click();
-    await expect(
-      page.getByRole("button", { name: "Edit template" }),
-    ).toHaveCount(0);
-    await expect(
-      page.getByRole("button", { name: "Reset template" }),
-    ).toBeEnabled();
+    await expect(page.getByRole("button", { name: "Reset template" })).toBeEnabled();
 
     const peer = await context.newPage();
     await peer.goto(page.url());
@@ -411,12 +403,9 @@ restrictedTest(
     await expect(
       peer.getByRole("button", { name: "Reset template" }),
     ).toBeVisible();
-    await taskDetailsToggle(page).click();
-    await page.locator(".task-type-row", { hasText: "blank" }).click();
-    await taskDetailsToggle(page).click();
+    await page.locator(".agent-picker").selectOption("restricted");
     await expect.poll(() => releasePicker !== undefined).toBe(true);
     const model = page.getByRole("combobox", { name: "Model", exact: true });
-    await expect(model).toBeDisabled();
     await peer
       .getByRole("combobox", { name: "Model", exact: true })
       .selectOption("custom");
@@ -431,6 +420,7 @@ restrictedTest(
         .filter({ hasText: "sandbox.allow_privileged_task_overrides" }),
     ).toBeVisible();
     await expect(model).toBeEnabled();
+    await expect(page.getByRole("textbox", { name: "Custom model" })).toHaveValue("peer-model");
     await page.getByRole("button", { name: "Reset template" }).click();
     await expect.poll(() => replacements.length).toBe(2);
     expect(replacements.at(-1)).toEqual({ model_class: "peer-model" });
