@@ -587,6 +587,24 @@ export class HarnessClient {
     this.send({ type: "close_stdin", tid });
   }
 
+  async archiveTask(tid: number, expectedError?: string) {
+    const refusal =
+      expectedError === undefined
+        ? undefined
+        : this.expectServerError(tid, expectedError);
+    this.send({ type: "set_archived", tid, content: "true" });
+    if (refusal) {
+      await refusal;
+      if (this.tasks.get(tid)?.archived)
+        throw new Error(`Archive unexpectedly succeeded for task ${tid}`);
+      return;
+    }
+    await this.waitFor(`task ${tid} is archived`, () => {
+      const task = this.tasks.get(tid);
+      return task?.archived === true && !task.archiving;
+    });
+  }
+
   resumeTask(tid: number) {
     this.send({ type: "resume", tid });
   }
