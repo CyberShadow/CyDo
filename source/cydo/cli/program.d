@@ -56,7 +56,7 @@ import cydo.web.transport : McpCallbacks, RawSourceLookupResult, RawSourceLookup
 import cydo.domain.usage.tracker : AgentUsageTracker;
 import cydo.mcp.tool_descriptions : checkConfiguredToolDescriptions, mcpToolDescriptionMaxChars;
 
-import cydo.agent.resolver : createConfiguredAgent, isConfiguredAgentName;
+import cydo.agent.resolver : createConfiguredAgent, agentMembers, viewAgentName;
 import cydo.agent.contract : Agent;
 import cydo.protocol : BatchResultEnvelope, ContentBlock,
 	ItemStartedEvent, SessionRateLimitEvent, TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
@@ -138,7 +138,7 @@ private string replayConfiguredAgentName(ReplayMeta meta, ref CydoConfig config)
 		return meta.agentName;
 	if (meta.agentType.length > 0)
 		return meta.agentType;
-	return config.default_agent;
+	return viewAgentName(config, config.default_agent);
 }
 
 unittest
@@ -147,6 +147,9 @@ unittest
 
 	CydoConfig config;
 	config.default_agent = "codex";
+	AgentConfig codex;
+	codex.driver = SetInfo!AgentDriver(AgentDriver.codex, true);
+	config.agents["codex"] = codex;
 	AgentConfig workClaude;
 	workClaude.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
 	config.agents["work-claude"] = workClaude;
@@ -189,6 +192,28 @@ unittest
 	assert(openRoutePath("w", "plain/child") == "/w/plain:child");
 	assert(openRoutePath("w:/#", "a?/100% ") == "/w%3A%2F%23/a%3F:100%25%20");
 	assert(openRoutePath(null, "/tmp/hash #") == "/-/:tmp:hash%20%23");
+}
+
+@("Suggestion replay uses the first pool member only for the default fallback")
+unittest
+{
+	import configy.attributes : SetInfo;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+
+	CydoConfig config;
+	AgentConfig claude;
+	claude.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
+	config.agents["first"] = claude;
+	config.agents["second"] = claude;
+	config.agents.pools["shared"] = AgentPoolConfig(null,
+		PoolSpec(["first", "second"], PoolStrategy.round_robin));
+	config.default_agent = "shared";
+
+	auto fallback = replayConfiguredAgentName(ReplayMeta.init, config);
+	assert(fallback == "first");
+	assert(createConfiguredAgent(config, fallback).driver == AgentDriver.claude);
+	assert(replayConfiguredAgentName(ReplayMeta(agentName: "second"), config) == "second");
+	assert(replayConfiguredAgentName(ReplayMeta(agentType: "second"), config) == "second");
 }
 
 private import core.sys.posix.termios : ECHO, TCSANOW, termios;
@@ -550,7 +575,7 @@ static:
 		auto taskTypes = loadCliTaskTypes(configDir, resolveTaskTypesPath(), project, promptDirs);
 		auto config = loadRuntimeConfig(configDir);
 		runSimulator(taskTypes, promptDirs,
-			(string name) => isConfiguredAgentName(config, name));
+			(string name) => agentMembers(config, name));
 	}
 
 	@(`Generate Graphviz dot output for task types.`)
@@ -564,7 +589,7 @@ static:
 		auto taskTypes = loadCliTaskTypes(configDir, resolveTaskTypesPath(), project, promptDirs);
 		auto config = loadRuntimeConfig(configDir);
 		runDot(taskTypes, promptDirs,
-			(string name) => isConfiguredAgentName(config, name));
+			(string name) => agentMembers(config, name));
 	}
 
 	@(`Dump agent context for a task type. Without --workspace, workspace selection is approximated by the first containing root. The backend uses discovery, which honors exclusions and workspace order. Pass --workspace for an exact workspace preview.`)

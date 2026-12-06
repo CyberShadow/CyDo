@@ -150,7 +150,9 @@ string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
 	TaskExport[] taskExports;
 	foreach (ref t; taskRows)
 	{
-		auto selected = resolveTaskAgentName(config, t.tid, t.agentName, t.agentSessionId.length > 0);
+		auto task = allTasks is null ? null : t.tid in *allTasks;
+		auto selected = resolveTaskAgentName(config, t.tid, t.agentName,
+			task is null ? t.agentSessionId.length > 0 : task.agentBound);
 		auto agent = selected.configured is null ? null : getAgent(selected.configured);
 		taskExports ~= TaskExport(t.tid, t.title, t.status, t.parentTid,
 			t.relationType, t.workspace, t.projectPath, t.taskType,

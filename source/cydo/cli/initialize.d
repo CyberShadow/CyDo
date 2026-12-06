@@ -646,7 +646,7 @@ version (unittest)
 unittest // The complete examples and documented edits load through the runtime.
 {
 	import cydo.agent.resolver : createConfiguredAgent, effectiveDefaultAgentName,
-		isConfiguredAgentName, resolvePermissionSettings;
+		agentMembers, resolvePermissionSettings;
 	import cydo.domain.policy.permissions : evaluatePermissionPolicy;
 	import cydo.domain.task_types.definition : validateTaskTypes;
 	import cydo.domain.tasks.model : resolveTaskDir;
@@ -743,7 +743,7 @@ unittest // The complete examples and documented edits load through the runtime.
 	write(buildPath(root, "system_prompts", "sample_steward.md"),
 		"Review the request for quality and report your findings.");
 	auto promptDirs = [root, dirName(packaged)];
-	auto configured = (string name) => isConfiguredAgentName(config, name);
+	auto configured = (string name) => agentMembers(config, name);
 	auto catalog = loadTaskTypes(packaged, overlay);
 	auto errors = validateTaskTypes(catalog.types, catalog.entryPoints, catalog.singletons,
 		configured, promptDirs);

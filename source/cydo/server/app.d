@@ -74,6 +74,7 @@ import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
 import cydo.workflow.tasks.derived_text : DerivedTextJobs, DerivedTextJobsHost;
 import cydo.workflow.tasks.mutations : TaskMutationService, TaskMutationServiceHost;
 import cydo.workflow.tools.backend : taskTypeChangeResetReasons, UserTaskSpec, WorkflowToolsBackend, WorkflowToolsHost;
+import cydo.domain.agents.pool_selection : MemberFacts, PoolAllocator;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
@@ -91,7 +92,7 @@ import cydo.workflow.usage.service : PlanUsageService;
 
 version (unittest) import cydo.agent.resolver : testTaskAgent;
 import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
-	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, effectiveDefaultAgentName, isConfiguredAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
+	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : Agent;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage;
@@ -387,7 +388,6 @@ class App
 	private TaskLaunchAvailability[int] publishedImportAvailability_;
 	private ulong importableScanGeneration_;
 	private ConfigWatcher configWatcher;
-	private Agent agent; // default agent
 	private Agent[string] agentsByName;
 	private TaskTypeCatalog taskTypeCatalog;
 	private string webDistDir;
@@ -400,6 +400,7 @@ class App
 	// Active notices keyed by notice ID
 	private Notice[string] activeNotices;
 	private PlanUsageService planUsageService;
+	private PoolAllocator poolAllocator;
 	private ArchiveManager archiveManager;
 	private TreeTurns treeTurns;
 	private TaskPathResolver taskPathResolver;
@@ -494,6 +495,8 @@ class App
 				])));
 
 		config = loadRuntimeConfig(configDir);
+		auto pools = preparePools(config);
+		poolAllocator.commit(pools);
 		runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
 		sharedTmpBase = tempDir();
 		configureHeicConverter();
@@ -517,7 +520,7 @@ class App
 			auto taskTypesPath = buildPath(baseDir, "defs/task-types.yaml");
 			webDistDir = buildPath(baseDir, "web/dist/");
 			taskTypeCatalog = new TaskTypeCatalog(configDir, taskTypesDir, taskTypesPath,
-				(string name) => isConfiguredAgentName(config, name), &reportProjectTaskTypeLoad,
+				(string name) => agentMembers(config, name), &reportProjectTaskTypeLoad,
 				projectPath => configWatcher.ensureProjectWatch(projectPath));
 		}
 		taskTypeCatalog.reloadGlobal();
@@ -548,8 +551,6 @@ class App
 		));
 		foreach (name, ref ac; config.agents)
 			agentsByName[name] = createConfiguredAppAgent(config, name);
-		auto defaultName = defaultAgentName("");
-		agent = agentsByName[defaultName];
 		initializeDraftImageService();
 		transport = new TransportAdapter(
 			webDistDir,
@@ -651,6 +652,7 @@ class App
 			));
 		workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
 			validateContinuationLaunch: &validateContinuationLaunch,
+			validateNewTaskPoolModel: &validateNewTaskPoolModel,
 			validateStoredTemplateOverrides: &validateStoredTemplateOverrides,
 			getTask: (int tid) => (tid in tasks) ? &tasks[tid] : null,
 			taskCreationRefusal: &taskCreationRefusal,
@@ -721,8 +723,8 @@ class App
 			resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) {
 				return resolveAgent(requestedAgent, parentAgent, workspace);
 			},
-			resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent) {
-				return resolveTaskAgentPolicy(config, type, workspace).typeAgent(agent);
+			resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) {
+				return resolveTaskAgentPolicy(config, type, workspace).typeAgent(agent, check);
 			},
 			taskSystemPromptForMessage: &taskSystemPromptForMessage,
 			readPromptFile: &readPromptFile,
@@ -937,6 +939,7 @@ class App
 			mcpSocketPath: () => transport.mcpSocketPath,
 			agentForTask: &agentForTask,
 			taskAgent: &taskAgent,
+			allocatePoolMember: &allocatePoolMember,
 			setAgentSessionId: (int tid, string agentSessionId) {
 				persistence.setAgentSessionId(tid, agentSessionId);
 			},
@@ -1901,12 +1904,17 @@ class App
 
 	private string taskTypeChangeAgentRefusal(const TaskData* td)
 	{
-		if (!isConfiguredAgentName(config, td.agentName))
+		auto members = agentMembers(config, td.agentName);
+		if (members is null)
 			return "Agent '" ~ td.agentName
 				~ "' is no longer configured; CyDo can't tell whether it can take a new system prompt";
-		if (!agentForTask(td.tid).supportsDeveloperPrompt)
-			return "Agent '" ~ td.agentName
-				~ "' can't receive a new system prompt when its session resumes, so this task's type can't change.";
+		auto selected = taskAgent(td);
+		if (selected.name.state == TaskAgentState.boundPool)
+			return selected.name.unavailable;
+		foreach (member; members)
+			if (!tryAgentByName(member).supportsDeveloperPrompt)
+				return "Agent '" ~ member
+					~ "' can't receive a new system prompt when its session resumes, so this task's type can't change.";
 		return null;
 	}
 
@@ -1949,7 +1957,7 @@ class App
 		try
 		{
 			auto nextType = types.byName(destination);
-			resolveTaskAgentPolicy(config, nextType, td.workspace).requireAllowed(td.agentName);
+			resolveTaskAgentPolicy(config, nextType, td.workspace).requireAllowed(td.agentName, TaskAgentCheck.keep);
 			change = workflowTools.prepareContinuationChange(td, *previous,
 				*nextType, taskTypeCatalog.promptSearchPath(td.projectPath));
 		}
@@ -1968,7 +1976,7 @@ class App
 	private void reconcileDraftAgentOverrides(string agentName, ref TaskOverrideCarry carry)
 	{
 		if (!carry.kept.effort.isNull
-			&& !driverSupportsEffort(resolveConfiguredAgent(config, agentName).driver))
+			&& !driverSupportsEffort(resolveConfiguredAgent(config, viewAgentName(config, agentName)).driver))
 		{
 			carry.kept.effort.nullify();
 			carry.dropped ~= TaskOverrideDrop("effort", "agent '" ~ agentName ~ "' does not support effort");
@@ -2047,7 +2055,7 @@ class App
 			}
 			else if (changesEntryOrType)
 			{
-				auto disallowed = !policy.allowed.canFind(task.agentName);
+				auto disallowed = !policy.allows(task.agentName);
 				bool usedPreviousDefault;
 				if (!disallowed)
 				{
@@ -2099,6 +2107,12 @@ class App
 			validateStoredTemplateOverrides(task, carry.kept, usesPromptTemplate, nextAgent, &errorField);
 			resolveCheckedTaskSandboxPolicy(config, &proposed, taskAgent(&proposed).name, *type, carry.kept,
 				types.isInteractive(entries, typeName), false, &errorField);
+			if (overrides.isNull && isPoolName(config, nextAgent))
+			{
+				auto error = validateModelOverrides(proposed.workspace, nextAgent, *type, carry.kept, false, &errorField);
+				if (error.length)
+					return DraftSelectionResult(error, errorField);
+			}
 			if (!overrides.isNull)
 			{
 				auto error = validateOverridesForTask(&proposed, carry.kept, task.draft, &errorField);
@@ -2233,8 +2247,6 @@ class App
 	private string validateOverridesForTask(const TaskData* td, TaskOverrides replacement,
 		string description, string* errorField, ModelSpec* resolvedModel = null)
 	{
-		import std.algorithm : canFind;
-
 		validateSettingsWorkspace(td.workspace);
 		auto entryPoints = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
 		auto types = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
@@ -2265,21 +2277,55 @@ class App
 			return error;
 		auto effortChanged = td.overrides.effort != replacement.effort;
 		auto modelChanged = td.overrides.model_class != replacement.model_class;
-		if (!effortChanged && !modelChanged)
+		if (!effortChanged && !modelChanged && selected.name.state != TaskAgentState.unallocatedPool)
 			return null;
 
-		auto agent = tryAgentByName(td.agentName);
-		assert(agent !is null);
-		auto spec = TaskSessionRunner.resolveTaskModel(td, agent, def, replacement);
-		auto levels = agent.effortLevels;
-		auto validationEffort = driver == AgentDriver.claude ? normalizeClaudeEffort(spec.effort) : spec.effort;
-		if (spec.effort.length && levels.length && !levels.canFind(validationEffort))
+		return validateModelOverrides(td.workspace, selected.name.stored, def, replacement,
+			effortChanged, errorField, resolvedModel);
+	}
+
+	private string validateModelOverrides(string workspace, string agentName, const TaskTypeDef def,
+		const TaskOverrides overrides, bool effortChanged,
+		string* errorField, ModelSpec* resolvedModel = null)
+	{
+		import std.algorithm : canFind;
+
+		const pool = isPoolName(config, agentName);
+		ModelSpec agreed;
+		foreach (index, member; agentMembers(config, agentName))
 		{
-			*errorField = effortChanged ? "effort" : "model_class";
-			return "Invalid effort '" ~ spec.effort ~ "'. Choose " ~ levels.join(", ") ~ ".";
+			auto agent = tryAgentByName(member);
+			assert(agent !is null);
+			ModelSpec spec;
+			try
+				spec = TaskSessionRunner.resolveTaskModel(workspace, member, agent, def, overrides);
+			catch (Exception e)
+			{
+				if (!pool)
+					throw e;
+				*errorField = "model_class";
+				return "Pool member '" ~ member ~ "': " ~ e.msg;
+			}
+			auto levels = agent.effortLevels;
+			auto validationEffort = agent.driver == AgentDriver.claude ? normalizeClaudeEffort(spec.effort) : spec.effort;
+			if (spec.effort.length && levels.length && !levels.canFind(validationEffort))
+			{
+				auto invalidEffort = "Invalid effort '" ~ spec.effort ~ "'. Choose " ~ levels.join(", ") ~ ".";
+				if (pool)
+				{
+					*errorField = "model_class";
+					return "Pool member '" ~ member ~ "': " ~ invalidEffort;
+				}
+				*errorField = effortChanged ? "effort" : "model_class";
+				return invalidEffort;
+			}
+			if (index == 0)
+				agreed = spec;
+			else if (agreed != spec)
+				agreed = ModelSpec.init;
 		}
 		if (resolvedModel !is null)
-			*resolvedModel = spec;
+			*resolvedModel = agreed;
 		return null;
 	}
 
@@ -2287,12 +2333,8 @@ class App
 	{
 		return (TaskTypeDef def, string edgeTemplate, bool interactive, string workspace,
 			string agentName, string modelClass) {
-			auto agent = agentsByName.get(agentName, null);
-			if (agent is null)
-				agent = tryCreateConfiguredAppAgent(agentName);
-			enforce(agent !is null, "Unknown configured agent: " ~ agentName);
 			return resolveTaskSettingsDefaults(def, edgeTemplate, interactive, workspace,
-				agentName, agent, modelClass, dirs);
+				agentName, tryAgentByName(viewAgentName(config, agentName)), modelClass, dirs);
 		};
 	}
 
@@ -2302,7 +2344,30 @@ class App
 		auto prompt = resolvePromptSource(def, dirs, edgeTemplate).text;
 		auto role = resolveSystemPromptSource(def, dirs).text;
 		return taskSettingsDefaults(config, workspace, agentName, def, interactive, modelClass,
-			agent.resolveModelSpec(modelClass), prompt, role);
+			describeModelClass(agentName, agent, modelClass), prompt, role);
+	}
+
+	private ModelSpec describeModelClass(string agentName, Agent view, string modelClass)
+	{
+		enforce(view !is null, "Unknown configured agent: " ~ agentName);
+		if (!isPoolName(config, agentName))
+			return view.resolveModelSpec(modelClass);
+
+		ModelSpec agreed;
+		try
+		{
+			foreach (index, member; agentMembers(config, agentName))
+			{
+				auto spec = tryAgentByName(member).resolveModelSpec(modelClass);
+				if (index == 0)
+					agreed = spec;
+				else if (agreed != spec)
+					return ModelSpec.init;
+			}
+		}
+		catch (Exception)
+			return ModelSpec.init;
+		return agreed;
 	}
 
 	private static TaskSettingsDefaults taskSettingsDefaults(ref CydoConfig config, string workspace,
@@ -2312,6 +2377,7 @@ class App
 		import std.conv : to;
 
 		TaskSettingsDefaults result;
+		agentName = viewAgentName(config, agentName);
 		auto configured = resolveConfiguredAgent(config, agentName);
 		result.model_class = modelClass is null ? "" : modelClass;
 		result.model = spec.model is null ? "" : spec.model;
@@ -2465,9 +2531,13 @@ class App
 			return finishTaskWrite(ws, json, "Task does not exist");
 		if (json.agent_name.length == 0)
 			return finishTaskWrite(ws, json, "Unknown agent: ");
+		const pool = isPoolName(config, json.agent_name);
+		if (pool && td.agentBound)
+			return finishTaskWrite(ws, json,
+				"Pick a concrete agent; this task's history lives in one profile.", "agent");
 		if (td.agentName != json.agent_name && taskAlive(tid))
 			return finishTaskWrite(ws, json, "End the task to change agent");
-		if (!isConfiguredAgentName(config, json.agent_name))
+		if (!isSelectableAgentName(config, json.agent_name))
 			return finishTaskWrite(ws, json, "Unknown agent: " ~ json.agent_name, "agent");
 		if (isUnstartedDraft(td))
 		{
@@ -2485,6 +2555,13 @@ class App
 			if (error.length)
 				return finishTaskWrite(ws, json, error, "agent");
 			validateStoredTemplateOverrides(td, td.overrides, !td.firstSubmissionAccepted, json.agent_name);
+			if (pool)
+			{
+				string errorField;
+				error = validateModelOverrides(td.workspace, json.agent_name, *type, td.overrides, false, &errorField);
+				if (error.length)
+					return finishTaskWrite(ws, json, error, errorField);
+			}
 		}
 		catch (Exception e)
 			return finishTaskWrite(ws, json, e.msg, "agent");
@@ -2502,7 +2579,7 @@ class App
 			return "Agent '" ~ td.agentName
 				~ "' is no longer configured; CyDo can't tell which driver this task's history needs";
 		auto current = selected.require().driver;
-		auto candidate = resolveConfiguredAgent(config, newName).driver;
+		auto candidate = resolveConfiguredAgent(config, viewAgentName(config, newName)).driver;
 		if (current != candidate)
 			return format!"This task uses the %s driver; agent '%s' uses %s. A started task can only move to an agent with the same driver."(
 				current, newName, candidate);
@@ -2716,13 +2793,13 @@ class App
 				if (json.agent_name !is null)
 				{
 					agentName = json.agent_name;
-					resolveConfiguredAgent(config, agentName);
+					enforce(isSelectableAgentName(config, agentName), "Unknown configured agent: " ~ agentName);
 					policy.requireAllowed(agentName);
 				}
 				else
 					agentName = policy.entryDefault(config, ep.name);
 				errorField = null;
-				if (json.overrides != TaskOverrides.init)
+				if (json.overrides != TaskOverrides.init || isPoolName(config, agentName))
 				{
 					enum validationOnlyTid = 1;
 					auto proposed = TaskData(validationOnlyTid, json.workspace, projectPath);
@@ -2787,6 +2864,7 @@ class App
 		auto type = taskTypeCatalog.getTaskTypesForProject(spec.projectPath).byName(ep.resolvedType);
 		assert(type !is null);
 		auto agent = resolveTaskAgentPolicy(config, type, spec.workspace).entryDefault(config, ep.name);
+		validateNewTaskPoolModel(spec.workspace, agent, *type);
 		auto tid = createEntryPointTask(spec.workspace, spec.projectPath, agent, ep);
 		auto task = &tasks[tid];
 		task.title = spec.title;
@@ -2845,6 +2923,7 @@ class App
 		try
 		{
 			agentName = resolveTaskAgentPolicy(config, typeDef, workspace).entryDefault(config, ep.name);
+			validateNewTaskPoolModel(workspace, agentName, *typeDef);
 			prompt = readPromptFile("prompts/singleton_started_by_request.md", projectPath, null);
 		}
 		catch (Exception e)
@@ -2966,14 +3045,33 @@ class App
 		});
 	}
 
+	private void validateNewTaskPoolModel(string workspace, string agentName, const TaskTypeDef destination)
+	{
+		if (isPoolName(config, agentName))
+		{
+			string errorField;
+			auto error = validateModelOverrides(workspace, agentName, destination, TaskOverrides.init, false, &errorField);
+			enforce(!error.length, error);
+		}
+	}
+
 	private void validateContinuationLaunch(const TaskData* task, const TaskTypeDef destination,
 		const TaskOverrides overrides)
 	{
-		auto types = taskTypeCatalog.getTaskTypesForProject(task.projectPath);
-		auto entries = taskTypeCatalog.getEntryPointsForProject(task.projectPath);
-		// Carry has already checked the stored template before parsing it.
-		resolveCheckedTaskSandboxPolicy(config, task, taskAgent(task).name, destination, overrides,
-			types.isInteractive(entries, destination.name), false);
+		if (overrides != TaskOverrides.init)
+		{
+			auto types = taskTypeCatalog.getTaskTypesForProject(task.projectPath);
+			auto entries = taskTypeCatalog.getEntryPointsForProject(task.projectPath);
+			// Carry has already checked the stored template before parsing it.
+			resolveCheckedTaskSandboxPolicy(config, task, taskAgent(task).name, destination, overrides,
+				types.isInteractive(entries, destination.name), false);
+		}
+		if (isPoolName(config, task.agentName))
+		{
+			string errorField;
+			auto error = validateModelOverrides(task.workspace, task.agentName, destination, overrides, false, &errorField);
+			enforce(!error.length, error);
+		}
 	}
 
 	private void validateStoredTemplateOverrides(const TaskData* td, const TaskOverrides overrides, bool usesPromptTemplate)
@@ -2985,7 +3083,7 @@ class App
 		bool usesPromptTemplate, string candidate, string* errorField = null)
 	{
 		auto error = privilegedTaskOverrideError(overrides, candidate, td.workspace,
-			resolveAllowPrivilegedTaskOverrides(config, candidate, td.workspace),
+			resolveAllowPrivilegedTaskOverrides(config, viewAgentName(config, candidate), td.workspace),
 			usesPromptTemplate: usesPromptTemplate, errorField: errorField);
 		if (error !is null)
 			throw new PrivilegedTaskOverrideRefusal(error);
@@ -4945,6 +5043,57 @@ class App
 		return taskAgent(&tasks[tid]);
 	}
 
+	private void allocatePoolMember(int tid)
+	{
+		import std.algorithm : canFind;
+		import std.conv : to;
+		import std.datetime : Clock;
+		import cydo.domain.usage.plan_usage : PlanUsageWindow, PlanWindowScope, planAccountWindows;
+		import cydo.runtime.config : PoolStrategy;
+
+		auto td = &tasks[tid];
+		const nowUnix = Clock.currTime.toUnixTime;
+		assert(taskAgent(td).name.state == TaskAgentState.unallocatedPool);
+		auto pool = config.agents.pools[td.agentName].pool;
+		Nullable!long[string] lastUsedStdTime;
+		if (pool.strategy != PoolStrategy.round_robin)
+			foreach (ref task; tasks)
+			{
+				auto previous = &lastUsedStdTime.require(task.agentName);
+				if (previous.isNull || previous.get < task.lastActive)
+					*previous = task.lastActive;
+			}
+		auto member = poolAllocator.allocate(td.agentName, (string name) {
+			MemberFacts facts;
+			facts.member = name;
+			facts.lastUsedStdTime = lastUsedStdTime.get(name, Nullable!long.init);
+			if (pool.strategy == PoolStrategy.score)
+			{
+				auto agent = tryAgentByName(name);
+				facts.driver = agent.driver.to!string;
+				auto def = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
+				auto definition = def is null ? TaskTypeDef.init : *def;
+				facts.modelClass = td.overrides.model_class.isNull
+					? resolveModelClass(definition.model_class, td.workspace, name)
+					: td.overrides.model_class.get;
+				facts.model = TaskSessionRunner.resolveTaskModel(td.workspace, name, agent, definition, td.overrides).model;
+				auto context = ConfiguredNativeHistoryContext(name, td.workspace, td.repoPath,
+					taskSessionRunner.taskReadOnly(td), TaskIsolationOverrides(td.overrides));
+				auto usage = planUsageService.windowsFor(taskSessionRunner.usageProfileFor(context, agent), nowUnix);
+				facts.observedAt = usage.observedAt;
+				facts.windows = usage.windows;
+				foreach (spec; planAccountWindows(agent.driver))
+					if (!facts.windows.canFind!(window => window.id == spec.id))
+						facts.windows ~= PlanUsageWindow(spec.id, spec.label, PlanWindowScope.account, spec.length);
+			}
+			return facts;
+		}, nowUnix);
+		persistence.setAgentName(tid, member);
+		td.agentName = member;
+		touchAndPersistLastActive(tid);
+		broadcastTaskUpdate(tid);
+	}
+
 	private Agent tryAgentByName(string name)
 	{
 		if (auto p = name in agentsByName)
@@ -4959,6 +5108,7 @@ class App
 	private Agent agentForTask(int tid)
 	{
 		auto selected = taskAgent(tid);
+		assert(selected.name.state != TaskAgentState.unallocatedPool);
 		return selected.require();
 	}
 
@@ -5918,17 +6068,32 @@ class App
 			previous.retire();
 	}
 
+	private PoolAllocator.PreparedConfig preparePools(ref CydoConfig candidate)
+	{
+		import std.datetime : Clock;
+
+		if (poolAllocator is null)
+			poolAllocator = new PoolAllocator;
+		try
+			return poolAllocator.prepare(candidate.agents, Clock.currTime.toUnixTime);
+		catch (Exception e)
+			throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), e.msg);
+	}
+
 	private bool tryApplyRuntimeConfig()
 	{
 		CydoConfig candidate;
 		Nullable!AgentScopeHost candidateHost;
 		Agent[string] planned;
 		string[] reused;
-		string newDefault;
+		PoolAllocator.PreparedConfig pools;
 		try
 		{
 			candidate = loadRuntimeConfig(configDir, &configWatcher.watchCustomCss);
-			taskTypeCatalog.checkAgents(name => isConfiguredAgentName(candidate, name));
+			taskTypeCatalog.checkAgents(name => agentMembers(candidate, name),
+				name => isConfiguredAgentName(config, name) == isConfiguredAgentName(candidate, name)
+					&& isPoolName(config, name) == isPoolName(candidate, name));
+			pools = preparePools(candidate);
 			foreach (name, ref ac; candidate.agents)
 			{
 				auto existing = name in agentsByName;
@@ -5942,7 +6107,6 @@ class App
 				else
 					planned[name] = createConfiguredAppAgent(candidate, name);
 			}
-			newDefault = effectiveDefaultAgentName(candidate);
 			version (linux)
 			{
 				import cydo.runtime.launch.memory_scope : establishAgentScopeHost, resetAgentSlice;
@@ -5967,6 +6131,7 @@ class App
 		auto jailChanged = globalUsesBwrap(config.sandbox) != globalUsesBwrap(candidate.sandbox);
 		const authLifetimeChanged = candidate.auth.lifetimeSeconds() != config.auth.lifetimeSeconds();
 		config = candidate;
+		poolAllocator.commit(pools);
 		if (jailChanged)
 			configureHeicConverter();
 		agentScopeHost_ = candidateHost;
@@ -5985,7 +6150,6 @@ class App
 			planned[name].setSystemKeyword(config.system_keyword);
 		}
 		agentsByName = planned;
-		agent = planned[newDefault];
 		setNotice("config", Nullable!Notice.init);
 		return true;
 	}
@@ -6391,6 +6555,36 @@ class App
 				models,
 			);
 		}
+		bool[string] availability;
+		foreach (ref entry; entries)
+			availability[entry.name] = entry.is_available;
+		foreach (name, ref pool; config.agents.pools)
+		{
+			import std.algorithm : all;
+
+			auto members = pool.pool.members;
+			auto agent = tryAgentByName(members[0]);
+			string[] classes = ["small", "medium", "large"];
+			foreach (member; members)
+				classes ~= config.agents[member].model_aliases.keys;
+			ModelChoice[] models;
+			foreach (modelClass; classes.sort.uniq)
+			{
+				auto spec = describeModelClass(name, agent, modelClass);
+				models ~= ModelChoice(modelClass, spec.model is null ? "" : spec.model,
+					spec.effort is null ? "" : spec.effort);
+			}
+			entries ~= AgentInfoEntry(
+				name,
+				agent.driver.to!string,
+				pool.display_name.length ? pool.display_name : name,
+				members.all!(member => availability[member]),
+				driverSupportsEffort(agent.driver),
+				agent.supportsLiveModelChange,
+				models,
+			);
+		}
+
 		return entries;
 	}
 
@@ -7646,7 +7840,7 @@ unittest
 	app.config.agents["claude"] = agentConfig;
 	app.config.default_agent = "claude";
 	app.agentsByName["claude"] = new TestClaudePromptAgent;
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
 	app.heicConverter = new UnavailableHeicConverter("not configured");
 	auto runner = new GatedSubmissionRunner(new GatedSubmissionSession, app);
@@ -7824,7 +8018,7 @@ version (unittest) private final class GatedSubmissionFixture
 		auto definitions = buildPath(defs, "task-types.yaml");
 		write(definitions, "task_types: {}\n");
 		auto bundled = repositoryTestPath("defs");
-		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, bundled, definitions, (string name) => true);
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, bundled, definitions, (string name) => [name]);
 		app.taskTypeCatalog.reloadGlobal();
 		socket = new SubmissionCaptureWebSocket((string payload) {
 			auto publication = jsonParse!TestPublicationProbe(payload);
@@ -8104,7 +8298,7 @@ unittest
 			taskTypesForProject: (string) => [TaskTypeDef(name: "worker")],
 			promptSearchPath: (string) => [scratch.path],
 			resolveTaskAgent: (DjinjaTemplate, string agent, string) => agent,
-			resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent) => agent,
+			resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
 			taskProducesCommitOutput: (string project, string taskType) => false,
 			outputPath: (const TaskData*) => "",
 			taskSystemPromptForMessage: (const TaskData*, TaskTypeDef*, Nullable!string) => "",
@@ -9157,7 +9351,7 @@ unittest // A privileged refusal during restart settles the restored batch.
 		app.config.workspaces = [WorkspaceConfig(name: "local")];
 		auto defs = repositoryTestPath("defs");
 		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
-			(string name) => true);
+			(string name) => [name]);
 		app.taskTypeCatalog.reloadGlobal();
 
 		auto agent = new TestClaudePromptAgent;
@@ -9793,7 +9987,7 @@ unittest // Reject malformed answer drafts before passing them to the workflow.
 
 	auto configScratch = TestDir("a");
 	auto app = new App(configScratch.path);
-	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent) => agent));
+	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent));
 	foreach (draft; [
 		`null`,
 		`[{"selectedOptions":null,"other":false,"customText":""}]`,
@@ -9830,7 +10024,7 @@ unittest // Reject malformed permission drafts before passing them to the workfl
 
 	auto configScratch = TestDir("a");
 	auto app = new App(configScratch.path);
-	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent) => agent));
+	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent));
 	foreach (draft; [
 		`null`,
 		`{"reasonOpen":true,"reason":null}`,
@@ -10423,7 +10617,7 @@ unittest
 	fixture.app.config.workspaces = [WorkspaceConfig(name: "create", root: root)];
 	fixture.app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
 	fixture.app.taskTypeCatalog = new TaskTypeCatalog(fixture.app.configDir, defs,
-		buildPath(defs, "task-types.yaml"), (string name) => name == "claude");
+		buildPath(defs, "task-types.yaml"), (string name) => (name == "claude") ? [name] : null);
 	fixture.app.agentsByName["claude"] = new TestClaudePromptAgent;
 	size_t taskDirReads;
 	fixture.app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
@@ -10921,6 +11115,7 @@ unittest
 	}
 
 	auto failingRunner = new FailingLaunchRunner(TaskSessionRunnerHost(
+		currentConfig: () => &fixture.app.config,
 		getTask: (int tid) => tid in fixture.app.tasks,
 		taskAgent: &fixture.app.taskAgent,
 		shuttingDown: () => false,
@@ -12034,8 +12229,8 @@ unittest
 			taskTypesForProject: &app.taskTypeCatalog.getTaskTypesForProject,
 			promptSearchPath: &app.taskTypeCatalog.promptSearchPath,
 			resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => parentAgent,
-			resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent) {
-				return resolveTaskAgentPolicy(app.config, type, workspace).typeAgent(agent);
+			resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) {
+				return resolveTaskAgentPolicy(app.config, type, workspace).typeAgent(agent, check);
 			},
 			taskProducesCommitOutput: (string project, string taskType) => false,
 			outputPath: (const TaskData* task) => app.taskPathResolver.outputPath(task),
@@ -12503,7 +12698,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	fixture.app.config.workspaces = [WorkspaceConfig(name: "test", root: root)];
 	fixture.app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
 	fixture.app.taskTypeCatalog = new TaskTypeCatalog(fixture.app.configDir, defs,
-		buildPath(defs, "task-types.yaml"), (string name) => name == "codex" || name == "copilot");
+		buildPath(defs, "task-types.yaml"), (string name) => (name == "codex" || name == "copilot") ? [name] : null);
 	fixture.app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 		getTask: (int tid) {
 			auto task = tid in fixture.app.tasks;
@@ -12629,6 +12824,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	string[] launchDiagnostics;
 	string launchDiagnosticBody;
 	auto runner = new PreparedSubmissionExitRunner(root, TaskSessionRunnerHost(
+		currentConfig: () => &fixture.app.config,
 		getTask: (int tid) {
 			auto task = tid in fixture.app.tasks;
 			return task is null ? null : task;
@@ -12651,7 +12847,6 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			|| emptyMailboxAtGrant || awaitedDeliveryRefusal,
 		checkOutputGate: (int tid) =>
 			YieldGateFinding(YieldGate.outputs, missingOutputs ? "missing output" : null),
-		currentConfig: () => &fixture.app.config,
 		taskDir: (const TaskData* task) => fixture.app.taskPathResolver.taskDir(task),
 		resolveSharedTmpPath: (int tid) => buildPath(root, "shared-tmp"),
 		evaluateDiskUsage: (int tid) {
@@ -15833,9 +16028,9 @@ unittest
 	assert(td.history.length == 0 && fixture.socket.sent.length == frames);
 }
 
-version (unittest) private bool isKnownPromptParityAgent(string name)
+version (unittest) private const(string)[] isKnownPromptParityAgent(string name)
 {
-	return ["claude", "codex", "copilot", "pi"].canFind(name);
+	return ["claude", "codex", "copilot", "pi"].canFind(name) ? [name] : null;
 }
 
 version (unittest) private void writePromptParityFixture(string root)
@@ -16268,15 +16463,14 @@ unittest // Config reload publishes agent changes only after validation.
 	app.configWatcher.start(app.config.ui.custom_css.path);
 	scope (exit) app.configWatcher.stop();
 	app.taskTypeCatalog = new TaskTypeCatalog(configDir, root, definitions,
-		name => isConfiguredAgentName(app.config, name));
+		name => agentMembers(app.config, name));
 	app.taskTypeCatalog.reloadGlobal();
 	foreach (agentName; app.config.agents.keys)
 		app.agentsByName[agentName] = app.createConfiguredAppAgent(app.config, agentName);
-	app.agent = app.agentsByName[app.config.default_agent];
 
 	auto acceptedConfig = app.config;
 	auto acceptedAgents = app.agentsByName.dup;
-	auto acceptedDefault = app.agent;
+	auto acceptedDefault = app.agentsByName[app.defaultAgentName("")];
 
 	auto nullRoot = original.replace("workspaces: {}", "workspaces: {home: {root: ~}}");
 	foreach (candidate; [
@@ -16291,7 +16485,7 @@ unittest // Config reload publishes agent changes only after validation.
 		assert(app.agentsByName.length == acceptedAgents.length, candidate);
 		foreach (name, originalAgent; acceptedAgents)
 			assert(app.agentsByName.get(name, null) is originalAgent, name);
-		assert(app.agent is acceptedDefault, candidate);
+		assert(app.agentsByName[app.defaultAgentName("")] is acceptedDefault, candidate);
 		auto notice = "config" in app.activeNotices;
 		assert(notice !is null, "A rejected config reload should raise a notice");
 		assert(notice.level == NoticeLevel.alert);
@@ -16344,7 +16538,7 @@ unittest // Config reload publishes agent changes only after validation.
 	assert(acceptedDefault.resolveModelSpec("large").model == "after-reload");
 	assert(app.agentsByName["other"] !is acceptedAgents["other"]);
 	assert(app.agentsByName["other"].driver == AgentDriver.codex);
-	assert(app.agent is app.agentsByName["other"]);
+	assert(app.defaultAgentName("") == "other");
 
 	// Register a live socket before aging its session past the new lifetime.
 	auto persistence = Persistence(":memory:", Durability.fast);
@@ -16366,6 +16560,286 @@ unittest // Config reload publishes agent changes only after validation.
 		assert(false, "Reload should delete the expired session: " ~ hash);
 	assert(socket.state == ConnectionState.disconnected,
 		"Reload should disconnect the expired session's WebSocket");
+}
+
+version (unittest) private App setupProjectConfigReloadTest(string configDir, string root, string definitions)
+{
+	import cydo.runtime.image.converter : UnavailableHeicConverter;
+
+	auto app = new App(configDir);
+	app.config = loadRuntimeConfig(configDir);
+	app.configWatcher = new ConfigWatcher(configDir, ConfigWatcherHost.init);
+	app.configWatcher.start(app.config.ui.custom_css.path);
+	app.taskTypeCatalog = new TaskTypeCatalog(configDir, root, definitions,
+		name => agentMembers(app.config, name), &app.reportProjectTaskTypeLoad,
+		&app.configWatcher.ensureProjectWatch);
+	foreach (name; app.config.agents.keys)
+		app.agentsByName[name] = app.createConfiguredAppAgent(app.config, name);
+	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
+	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
+		snapshotTasks: &app.snapshotDiscoveryTasks,
+		broadcastWorkspaces: &app.broadcastDiscoveryWorkspaces,
+		broadcastScanStatus: &app.broadcastDiscoveryScanStatus,
+		workspacesDiscovered: &app.broadcastTaskTypeLists,
+		reportDiscoveryFailures: &app.reportDiscoveryFailures,
+	));
+	app.heicConverter = new UnavailableHeicConverter("not configured");
+	return app;
+}
+
+@("Removing a runnable agent without pools keeps the previous project task types")
+unittest
+{
+	import cydo.runtime.config : configPath;
+
+	enum remaining = "workspaces: {}\ndefault_agent: claude\nagents:\n  claude: {driver: claude}\n";
+	auto scratch = TestDir("agent-removal-reload");
+	auto configDir = buildPath(scratch.path, "config");
+	mkdirRecurse(configDir);
+	auto configFile = configPath(configDir);
+	write(configFile, remaining ~ "  retired: {driver: claude}\n");
+
+	mkdirRecurse(buildPath(scratch.path, "prompts"));
+	write(buildPath(scratch.path, "prompts", "blank.md"), "Blank prompt\n");
+	auto definitions = buildPath(scratch.path, "task-types.yaml");
+	write(definitions, "task_types: {worker: {agent: claude}}\n");
+	auto project = buildPath(scratch.path, "project");
+	mkdirRecurse(buildPath(project, ".cydo"));
+	project = canonicalProjectPath(project);
+	auto overridePath = buildPath(project, ".cydo", "task-types.yaml");
+	write(overridePath, "task_types: {worker: {allowed_agents: [claude, retired]}}\n");
+
+	auto app = setupProjectConfigReloadTest(configDir, scratch.path, definitions);
+	scope (exit) app.configWatcher.stop();
+
+	auto catalog = app.taskTypeCatalog;
+	enum allowed = ["claude", "retired"];
+	assert(catalog.loadError(project) is null);
+	assert(catalog.getTaskTypesForProject(project).byName("worker").allowed_agents.value == allowed);
+
+	write(configFile, remaining);
+	app.onConfigChanged();
+	drainNextTicks();
+	assert("retired" !in app.config.agents && "retired" !in app.agentsByName,
+		"The global config reload should remove retired");
+	assert("config" !in app.activeNotices);
+	auto error = catalog.loadError(project);
+	assert(error.canFind(overridePath) && error.canFind("worker.allowed_agents: 'retired'"), error);
+	auto notice = ("task-types:" ~ encodeNoticeProjectPath(project)) in app.activeNotices;
+	assert(notice !is null && notice.impact == "Keeping the previously loaded version.");
+	assert(catalog.getTaskTypesForProject(project).byName("worker").allowed_agents.value == allowed);
+}
+
+version (unittest) private struct KeepContextConfigReloadFixture
+{
+	enum matchingPools = q"YAML
+workspaces: {}
+default_agent: p
+agents:
+  p: {pool: {members: [b, c], strategy: least_recently_used}}
+  a: {pool: {members: [b, c], strategy: least_recently_used}}
+  b: {driver: claude}
+  c: {driver: claude}
+YAML";
+	enum cluster = q"YAML
+task_types:
+  worker:
+    agent: p
+    continuations:
+      continue: {task_type: successor, keep_context: true, prompt_template: prompts/blank.md}
+  successor:
+    agent: a
+YAML";
+
+	App app;
+	string configFile, project, overridePath;
+
+	this(string root, string config, string projectTypes)
+	{
+		import cydo.runtime.config : configPath;
+
+		auto configDir = buildPath(root, "config");
+		mkdirRecurse(configDir);
+		configFile = configPath(configDir);
+		write(configFile, config);
+
+		mkdirRecurse(buildPath(root, "prompts"));
+		write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
+		auto definitions = buildPath(root, "task-types.yaml");
+		write(definitions, "task_types: {worker: {}}\n");
+		project = buildPath(root, "project");
+		mkdirRecurse(buildPath(project, ".cydo"));
+		project = canonicalProjectPath(project);
+		overridePath = buildPath(project, ".cydo", "task-types.yaml");
+		write(overridePath, projectTypes);
+
+		app = setupProjectConfigReloadTest(configDir, root, definitions);
+	}
+
+	void reload(string config)
+	{
+		write(configFile, config);
+		app.onConfigChanged();
+		drainNextTicks();
+	}
+}
+
+@("Config reload rejects shrinking a pool in a project keep-context cluster")
+unittest
+{
+	import std.array : replace;
+
+	alias Fixture = KeepContextConfigReloadFixture;
+	auto scratch = TestDir("shrink-pool-reload");
+	auto fixture = Fixture(scratch.path, Fixture.matchingPools, Fixture.cluster);
+	auto app = fixture.app;
+	scope (exit) app.configWatcher.stop();
+
+	auto catalog = app.taskTypeCatalog;
+	auto originalTypes = catalog.getTaskTypesForProject(fixture.project);
+	assert(catalog.loadError(fixture.project) is null);
+	assert(originalTypes.byName("successor") !is null);
+	auto originalConfig = app.config;
+
+	fixture.reload(Fixture.matchingPools.replace("p: {pool: {members: [b, c]",
+		"p: {pool: {members: [b]"));
+
+	auto notice = "config" in app.activeNotices;
+	assert(notice !is null && notice.level == NoticeLevel.alert);
+	assert(notice.description == "config.yaml was not reloaded");
+	assert(notice.action.canFind(fixture.project) && notice.action.canFind("keep_context cluster"), notice.action);
+	assert(app.config == originalConfig);
+	assert(catalog.loadError(fixture.project) is null);
+	assert(catalog.getTaskTypesForProject(fixture.project) is originalTypes);
+}
+
+@("Config reload accepts coordinated pool changes in a project keep-context cluster")
+unittest
+{
+	import std.array : replace;
+
+	alias Fixture = KeepContextConfigReloadFixture;
+	enum poolAndAgent = q"YAML
+workspaces: {}
+default_agent: p
+agents:
+  p: {pool: {members: [a], strategy: least_recently_used}}
+  a: {driver: claude}
+YAML";
+	auto candidate = Fixture.matchingPools.replace("members: [b, c]", "members: [b]");
+	foreach (original; [poolAndAgent, Fixture.matchingPools])
+	{
+		auto scratch = TestDir("coordinated-pool-reload");
+		auto fixture = Fixture(scratch.path, original, Fixture.cluster);
+		auto app = fixture.app;
+		scope (exit) app.configWatcher.stop();
+
+		auto catalog = app.taskTypeCatalog;
+		auto originalTypes = catalog.getTaskTypesForProject(fixture.project);
+		assert(catalog.loadError(fixture.project) is null);
+		assert(originalTypes.byName("successor") !is null);
+
+		fixture.reload(candidate);
+		assert(agentMembers(app.config, "p") == ["b"] && agentMembers(app.config, "a") == ["b"],
+			"The global config reload should apply both pool definitions");
+		assert("config" !in app.activeNotices);
+		auto error = catalog.loadError(fixture.project);
+		assert(error is null, error);
+		auto reloadedTypes = catalog.getTaskTypesForProject(fixture.project);
+		assert(reloadedTypes.byName("successor") !is null);
+	}
+}
+
+@("Config reload accepts removing one pool while shrinking another in a project keep-context cluster")
+unittest
+{
+	import std.array : replace;
+
+	alias Fixture = KeepContextConfigReloadFixture;
+	enum removedPool = "  retired: {pool: {members: [b, c], strategy: least_recently_used}}\n";
+	enum thirdType = q"YAML
+  retiring:
+    agent: retired
+    continuations:
+      continue: {task_type: worker, keep_context: true, prompt_template: prompts/blank.md}
+YAML";
+	auto scratch = TestDir("remove-and-shrink-pool-reload");
+	auto fixture = Fixture(scratch.path, Fixture.matchingPools ~ removedPool, Fixture.cluster ~ thirdType);
+	auto app = fixture.app;
+	scope (exit) app.configWatcher.stop();
+
+	auto catalog = app.taskTypeCatalog;
+	auto originalTypes = catalog.getTaskTypesForProject(fixture.project);
+	assert(catalog.loadError(fixture.project) is null);
+	assert(originalTypes.byName("retiring") !is null);
+
+	fixture.reload(Fixture.matchingPools.replace("p: {pool: {members: [b, c]",
+		"p: {pool: {members: [b]"));
+
+	assert("config" !in app.activeNotices);
+	assert(agentMembers(app.config, "retired") is null);
+	assert(agentMembers(app.config, "p") == ["b"] && agentMembers(app.config, "a") == ["b", "c"]);
+	auto error = catalog.loadError(fixture.project);
+	assert(error.canFind(fixture.overridePath) && error.canFind("retiring: agent 'retired' is not a configured agent"), error);
+	assert(catalog.getTaskTypesForProject(fixture.project) is originalTypes);
+}
+
+@("Config reload keeps the previous project task types when a pool becomes runnable")
+unittest
+{
+	import std.array : replace;
+
+	enum original = q"YAML
+workspaces: {}
+default_agent: review-p
+agents:
+  review-p: {pool: {members: [review-member], strategy: least_recently_used}}
+  review-q: {pool: {members: [review-member], strategy: least_recently_used}}
+  review-member: {driver: claude}
+YAML";
+	enum candidate = q"YAML
+workspaces: {}
+default_agent: review-p
+agents:
+  review-p: {pool: {members: [review-member], strategy: least_recently_used}}
+  review-q: {driver: claude}
+  review-member: {driver: claude}
+YAML";
+	auto scratch = TestDir("pool-to-runnable-reload");
+	auto fixture = KeepContextConfigReloadFixture(scratch.path, original,
+		KeepContextConfigReloadFixture.cluster.replace("agent: p", "agent: review-p")
+			.replace("agent: a", "agent: review-q"));
+	auto app = fixture.app;
+	scope (exit) app.configWatcher.stop();
+
+	auto catalog = app.taskTypeCatalog;
+	auto originalTypes = catalog.getTaskTypesForProject(fixture.project);
+	auto error = catalog.loadError(fixture.project);
+	assert(error is null, error);
+	assert(originalTypes.byName("successor") !is null);
+	assert(isPoolName(app.config, "review-q"));
+
+	fixture.reload(candidate);
+	assert("config" !in app.activeNotices, "The global config reload should accept review-q as a runnable agent");
+	assert(app.config.agents["review-q"].driver.value == AgentDriver.claude);
+	assert(!isPoolName(app.config, "review-q"));
+	assert("review-q" in app.agentsByName);
+	assert(agentMembers(app.config, "review-p") == ["review-member"]);
+
+	error = catalog.loadError(fixture.project);
+	assert(error.canFind(fixture.overridePath) && error.canFind("keep_context cluster")
+		&& error.canFind("review-p") && error.canFind("review-q"), error);
+	auto notice = ("task-types:" ~ encodeNoticeProjectPath(fixture.project)) in app.activeNotices;
+	assert(notice !is null && notice.level == NoticeLevel.alert);
+	assert(notice.action == error);
+	assert(notice.impact == "Keeping the previously loaded version.");
+	assert(catalog.getTaskTypesForProject(fixture.project) is originalTypes);
+
+	fixture.reload(candidate.replace("default_agent: review-p", "default_agent: review-q"));
+	assert("config" !in app.activeNotices, "An existing project conflict should allow another global reload");
+	assert(app.config.default_agent == "review-q");
+	assert(catalog.loadError(fixture.project) == error);
+	assert(catalog.getTaskTypesForProject(fixture.project) is originalTypes);
 }
 
 version (unittest) private struct TaskTypeLoadNoticeFixture
@@ -16412,7 +16886,7 @@ version (unittest) private struct TaskTypeLoadNoticeFixture
 					fixture.onNoticeCleared();
 			},
 		));
-		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => name == "claude",
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => (name == "claude") ? [name] : null,
 			&app.reportProjectTaskTypeLoad, &app.configWatcher.ensureProjectWatch);
 		app.taskTypeCatalog.reloadGlobal();
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
@@ -17691,7 +18165,7 @@ unittest
 	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	app.config.workspaces = [WorkspaceConfig(name: "local", root: root)];
 	app.config.system_keyword = "SYSTEM";
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => [name]);
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 		workspaces: () => [WorkspaceConfig(name: "local", root: root)],
 		taskDirTemplate: () => "{{ workspace_root }}/tasks/{{ tid }}",
@@ -17838,7 +18312,7 @@ unittest
 	auto fixture = new DriverHistoryTurnFixture(projectScratch.path);
 	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.base.app;
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => [name]);
 	auto td = fixture.td;
 	td.projectPath = root;
 	td.entryPoint = "turn_test_singleton";
@@ -20131,7 +20605,7 @@ unittest
 			fixture.configureInitialSubmission(root);
 			auto app = fixture.app;
 			auto td = &app.tasks[fixture.tid];
-			app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => true);
+			app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => [name]);
 			td.entryPoint = "direct";
 			td.projectPath = root;
 			SubmissionOutcome[] outcomes;
@@ -20251,7 +20725,7 @@ unittest
 			scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 			fixture.configureInitialSubmission(root);
 			auto app = fixture.app;
-			app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => true);
+			app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => [name]);
 			auto td = &app.tasks[fixture.tid];
 			td.projectPath = root;
 			td.agentName = "test";
@@ -20346,7 +20820,7 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => [name]);
 	auto child = fixture.tid;
 	auto parent = app.persistence.createTask();
 	app.tasks[parent] = TaskData(parent, "local", root);
@@ -20400,6 +20874,7 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 	auto launchReason = retry == RejectedYieldRetry.blankLaunchFailure ? "" : launchError;
 	auto host = TaskSessionRunnerHost(
 		getTask: (int tid) => tid in app.tasks,
+		currentConfig: () => &app.config,
 		taskTypeCatalog: app.taskTypeCatalog,
 		shuttingDown: () => false,
 		pump: &app.workflowTools.pump,
@@ -20833,7 +21308,7 @@ unittest
 		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		fixture.configureInitialSubmission(root);
 		auto app = fixture.app;
-		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => true);
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => [name]);
 		write(roleFile, "Valid role");
 		assert(app.taskTypeCatalog.getTaskTypesForProject(project).byName("test") !is null);
 		write(roleFile, role);
@@ -20976,7 +21451,7 @@ version (unittest) private void testUnexpectedFirstPromptFailure(bool savedDraft
 	mkdirRecurse(buildPath(scratch.path, "prompts"));
 	write(buildPath(scratch.path, "prompts", "start.md"), "{{ task_description }}");
 	write(buildPath(scratch.path, "prompts", "blank.md"), "Blank prompt\n");
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, scratch.path, definitions, (string name) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, scratch.path, definitions, (string name) => [name]);
 	bool failPreparation = true;
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 		getTask: (int tid) => tid in app.tasks,
@@ -21063,7 +21538,7 @@ unittest
 	app.config.workspaces = [WorkspaceConfig(name: "local", root: tempDir())];
 	auto defs = repositoryTestPath("defs");
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
-		(string name) => true);
+		(string name) => [name]);
 	app.taskTypeCatalog.reloadGlobal();
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 		getTask: (int id) => id in app.tasks,
@@ -21185,7 +21660,7 @@ unittest
 		write(config,
 			"user_entry_points:\n  blank:\n    description: Blank\n    worktree: require\n    prompt_template: prompts/blank.md\n"
 			~ "task_types:\n  blank:\n    model_class: large\n");
-		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, config, (string name) => true);
+		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, config, (string name) => [name]);
 		app.taskTypeCatalog.reloadGlobal();
 		assert(settings().task_types.options == ["blank"]);
 		auto sameType = request;
@@ -21254,7 +21729,7 @@ unittest
 	auto defs = repositoryTestPath("defs");
 	app.config.workspaces = [WorkspaceConfig(name: "local", root: scratch.path)];
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
-		(string name) => true);
+		(string name) => [name]);
 	app.taskTypeCatalog.reloadGlobal();
 
 	auto parent = &app.tasks[tid];
@@ -21395,7 +21870,7 @@ unittest // A read-only task can yield after its workspace is removed.
 
 	auto configScratch = TestDir("a");
 	auto app = new App(configScratch.path);
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => name == "claude");
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => (name == "claude") ? [name] : null);
 	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 		taskTypeCatalog: app.taskTypeCatalog,
 		currentConfig: () => &app.config,
@@ -22270,7 +22745,7 @@ unittest
 	auto definitions = buildPath(root, "task-types.yaml");
 	write(definitions, "task_types:\n  source-mode:\n    model_class: model-a\n"
 		~ "  destination-mode:\n    model_class: model-b\n");
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
 	app.taskTypeCatalog.reloadGlobal();
 	auto session = new GatedModelChangeSession;
 	auto runner = new GatedSubmissionRunner(session, app, false,
@@ -22313,7 +22788,7 @@ unittest
 	auto definitions = buildPath(root, "task-types.yaml");
 	enum prefix = "task_types:\n  current-mode:\n    model_class: ";
 	write(definitions, prefix ~ "model-a\n");
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
 	app.taskTypeCatalog.reloadGlobal();
 	auto session = new GatedModelChangeSession;
 	auto runner = new GatedSubmissionRunner(session, app, false,
@@ -22371,7 +22846,7 @@ unittest
 	auto definitions = buildPath(root, "task-types.yaml");
 	write(definitions, "task_types:\n  source-mode:\n    model_class: model-a\n"
 		~ "  destination-mode:\n    model_class: alias-high\n");
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
 	app.taskTypeCatalog.reloadGlobal();
 	app.agentsByName["claude"].setModelAliases(["alias-high": ModelSpec(ModelSpecFields("model-a", "high"))]);
 	auto session = new GatedModelChangeSession;
@@ -22426,7 +22901,7 @@ unittest
 	auto defs = repositoryTestPath("defs");
 	auto definitions = buildPath(root, "task-types.yaml");
 	write(definitions, "task_types:\n  fallback-mode:\n    model_class: \"\"\n");
-	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string) => true);
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
 	app.taskTypeCatalog.reloadGlobal();
 	auto task = &app.tasks[tid];
 	auto session = new GatedModelChangeSession;
@@ -23084,7 +23559,7 @@ unittest
 		shuttingDown: () => true,
 	));
 	app.workflowTools = new WorkflowToolsBackend(WorkflowToolsHost(
-		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent) => agent,
+		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
 		getTask: (int id) => id == tid ? task : null,
 		transitionTask: (int id, TaskStatus from, TaskStatus to, TaskNotificationChange change) {
 			assert(id == tid && task.status == from && to == TaskStatus.waiting);
@@ -23312,7 +23787,7 @@ YAML");
 	app.config.workspaces = [WorkspaceConfig(name: "local", root: scratch.path,
 		allowed_agents: SetInfo!(string[])(["claude"], true))];
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"),
-		definitions, name => isConfiguredAgentName(app.config, name));
+		definitions, name => agentMembers(app.config, name));
 
 	auto snapshot = parseJSON(app.taskTypesSnapshot("local", project));
 	auto noticeId = "task-types:entry-agents:" ~ encodeNoticeProjectPath("local")
@@ -23416,7 +23891,7 @@ YAML");
 	assert(stored.agentName == "copilot" && stored.entryPoint == "no_effort" && stored.taskType == "no_effort");
 	assert(jsonParse!TaskOverrides(stored.overrides).effort.isNull && task.overrides.effort.isNull);
 	auto destination = app.taskTypeCatalog.getTaskTypesForProject(project).byName("no_effort");
-	assert(TaskSessionRunner.resolveTaskModel(task, app.agentsByName["copilot"], *destination, task.overrides).effort.length == 0);
+	assert(TaskSessionRunner.resolveTaskModel(task.workspace, task.agentName, app.agentsByName["copilot"], *destination, task.overrides).effort.length == 0);
 	fixture.socket.sent = null;
 	auto draftDestination = app.taskTypeCatalog.getTaskTypesForProject(project).byName("empty_default");
 	auto previousDefault = draftDestination.agent;
@@ -23609,13 +24084,512 @@ unittest
 	assert(error.tid == tid && error.message == "This importable session offer is no longer current");
 }
 
+
+version (unittest) import cydo.runtime.config : PoolStrategy;
+version (unittest) private void configureTestPool(AgentChangeFixture fixture,
+	PoolStrategy strategy)
+{
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec;
+
+	auto app = fixture.app;
+	app.config.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["claude", "target"], strategy));
+	auto prepared = app.preparePools(app.config);
+	app.poolAllocator.commit(prepared);
+}
+
+unittest // A native session cannot switch to a pool. A draft can, without selecting a member.
+{
+	import cydo.runtime.config : PoolStrategy;
+	import std.exception : assertThrown;
+
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	configureTestPool(fixture, PoolStrategy.round_robin);
+	auto request = fixture.changeAgent("pool");
+	fixture.send(request);
+	fixture.assertRejected(request, ["Pick a concrete agent", "history"], "agent");
+
+	// A reload can reinterpret the stored name of a task with native history.
+	fixture.task.agentName = "pool";
+	fixture.app.persistence.setAgentName(fixture.tid, "pool");
+	fixture.base.socket.sent = null;
+	fixture.send(request);
+	assert(fixture.base.socket.sent.length == 1);
+	auto rejection = jsonParse!TaskWriteResultMessage(fixture.base.socket.sent[0]);
+	assertTaskWriteResult(fixture.base.socket.sent[0], request,
+		"Pick a concrete agent; this task's history lives in one profile.");
+	assert(rejection.error_field == "agent");
+	fixture.task.agentName = "claude";
+	fixture.app.persistence.setAgentName(fixture.tid, "claude");
+
+	fixture.base.socket.sent = null;
+	fixture.task.agentSessionId = null;
+	fixture.task.status = TaskStatus.pending;
+	fixture.task.firstSubmissionAccepted = false;
+	fixture.send(request);
+	assert(fixture.base.socket.sent.length == 2);
+	assertTaskWriteResult(fixture.base.socket.sent[1], request);
+	auto snapshot = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[0]).task;
+	assert(snapshot.agent_name == "pool" && snapshot.driver == "claude" && snapshot.usage_profile is null);
+	assert(fixture.app.driverForTask(fixture.tid) == "claude");
+	assert(fixture.app.persistence.loadTasks()[0].agentName == "pool");
+	import core.exception : AssertError;
+	assertThrown!AssertError(fixture.app.agentForTask(fixture.tid));
+	drainNextTicks();
+}
+
+@("Pool draft writes validate the effective model on every member")
+unittest
+{
+	import std.algorithm : find;
+
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	configureTestPool(fixture, PoolStrategy.round_robin);
+	auto defs = buildPath(scratch.path, "task-types.yaml");
+	write(defs, q"EOS
+task_types:
+  worker: {}
+  pool_only: {agent: pool, allowed_agents: [pool]}
+  destination:
+    model_class: "{{ 'large' if agent == 'claude' else missing_model() }}"
+user_entry_points:
+  start:
+    task_type: worker
+    description: Start a worker
+    prompt_template: prompts/blank.md
+  pool_only:
+    task_type: pool_only
+    description: Start with a pool
+    prompt_template: prompts/blank.md
+  other:
+    task_type: destination
+    description: Start another worker
+    prompt_template: prompts/blank.md
+EOS");
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), defs,
+		name => agentMembers(app.config, name));
+	app.taskTypeCatalog.reloadGlobal();
+	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		validateContinuationLaunch: &app.validateContinuationLaunch,
+		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
+	));
+
+	auto task = fixture.task;
+	task.firstSubmissionAccepted = false;
+	task.agentSessionId = null;
+	task.status = TaskStatus.pending;
+	task.agentName = "pool";
+	task.workspace = "local";
+	task.taskType = "worker";
+	task.entryPoint = "start";
+	task.overrides.effort = "high";
+	app.persistence.setAgentName(fixture.tid, task.agentName);
+	app.persistence.setTaskType(fixture.tid, task.taskType);
+	app.persistence.setEntryPoint(fixture.tid, task.entryPoint);
+	app.persistence.setOverrides(fixture.tid, toJson(task.overrides));
+
+	void expectRejection(WsMessage request, string field, string[] errors)
+	{
+		request.tid = fixture.tid;
+		request.correlation_id = request.type;
+		fixture.base.socket.sent = null;
+		const before = app.persistence.loadTasks().find!(row => row.tid == fixture.tid)[0];
+		fixture.send(request);
+		assert(fixture.base.socket.sent.length == 1);
+		auto reply = jsonParse!TaskWriteResultMessage(fixture.base.socket.sent[0]);
+		assertTaskWriteResult(fixture.base.socket.sent[0], request, reply.error);
+		assert(reply.error_field == field, reply.error);
+		foreach (error; errors)
+			assert(reply.error.canFind(error), reply.error);
+		auto rows = app.persistence.loadTasks().find!(row => row.tid == fixture.tid);
+		assert(rows.length && rows[0] == before);
+		assert(task.taskType == before.taskType && task.entryPoint == before.entryPoint);
+		assert(task.agentName == before.agentName);
+		assert(task.overrides == jsonParse!TaskOverrides(before.overrides));
+	}
+	void expectModelRejection(WsMessage request)
+	{
+		expectRejection(request, "model_class", ["Pool member 'target':", "missing_model"]);
+	}
+	expectRejection(WsMessage(type: "set_task_type", task_type: "destination"), "task_type",
+		["Choose an entry point to change a draft's type"]);
+	expectModelRejection(WsMessage(type: "set_entry_point", entry_point: "other"));
+	assert(task.taskType == "worker" && task.entryPoint == "start");
+
+	// An existing draft can carry settings that a newer task type no longer accepts.
+	task.taskType = "destination";
+	task.entryPoint = "other";
+	app.persistence.setTaskType(fixture.tid, task.taskType);
+	app.persistence.setEntryPoint(fixture.tid, task.entryPoint);
+	auto replacement = task.overrides;
+	replacement.read_only = true;
+	expectModelRejection(WsMessage(type: "set_task_overrides", overrides: replacement));
+	assert(task.overrides.read_only.isNull);
+
+	app.commitTaskSelection(task, "worker", "start", "target", TaskOverrides.init);
+	fixture.base.socket.sent = null;
+	auto choosePool = WsMessage(type: "set_draft_selection", tid: fixture.tid,
+		correlation_id: "pool-only-entry", entry_point: "pool_only");
+	fixture.send(choosePool);
+	assertTaskWriteResult(fixture.base.socket.sent[$ - 1], choosePool);
+	assert(task.agentName == "pool" && task.taskType == "pool_only" && !task.agentBound);
+	assert(app.persistence.loadTasks()[0].agentName == "pool");
+
+	app.commitTaskSelection(task, "worker", "start", "pool", TaskOverrides(effort: Nullable!string("high")));
+	task.firstSubmissionAccepted = true;
+	task.status = TaskStatus.completed;
+	expectRejection(WsMessage(type: "set_task_type", task_type: "destination"), "task_type",
+		["Pool member 'target':", "missing_model"]);
+}
+
+@("Browser draft creation rejects a pool with an invalid member model default")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	configureTestPool(fixture, PoolStrategy.round_robin);
+	auto defs = buildPath(scratch.path, "task-types.yaml");
+	write(defs, q"EOS
+task_types:
+  worker:
+    agent: claude
+    model_class: "{{ missing_model() if agent == 'target' else 'large' }}"
+user_entry_points:
+  start:
+    task_type: worker
+    description: Start a worker
+    prompt_template: prompts/blank.md
+EOS");
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), defs,
+		name => agentMembers(app.config, name));
+	app.taskTypeCatalog.reloadGlobal();
+
+	auto before = app.persistence.loadTasks();
+	auto request = WsMessage(type: "create_task", workspace: "local", project_path: scratch.path,
+		entry_point: "start", agent_name: "pool", correlation_id: "pool-default");
+	fixture.base.socket.sent = null;
+	fixture.send(request);
+
+	assert(fixture.base.socket.sent.length == 1, toJson(fixture.base.socket.sent));
+	auto rejection = jsonParse!BrowserSubmissionRejectedEvent(fixture.base.socket.sent[0]);
+	assert(rejection.type == "cydo/submission_rejected", fixture.base.socket.sent[0]);
+	assert(rejection.correlation_id == request.correlation_id);
+	assert(rejection.kind == BrowserSubmissionRejectionKind.validation);
+	assert(rejection.error_field == "model_class");
+	assert(rejection.reason.canFind("Pool member 'target':") && rejection.reason.canFind("missing_model"),
+		rejection.reason);
+	assert(app.persistence.loadTasks() == before);
+}
+
+@("Entry and saved pool settings resolve one pool-name model class through every member")
+unittest
+{
+	import cydo.runtime.config : ModelSpecFields;
+	import std.algorithm : find;
+
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	configureTestPool(fixture, PoolStrategy.round_robin);
+	app.agentsByName["claude"].setModelAliases([
+		"small": ModelSpec(ModelSpecFields("haiku", "low")),
+		"pool-preview": ModelSpec(ModelSpecFields("opus", "high")),
+	]);
+	auto defs = buildPath(scratch.path, "task-types.yaml");
+	write(defs, q"EOS
+task_types:
+  worker:
+    agent: pool
+    model_class: "{{ 'pool-preview' if agent == 'pool' else 'small' }}"
+user_entry_points:
+  start:
+    task_type: worker
+    description: Start a worker
+    prompt_template: prompts/blank.md
+EOS");
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), defs,
+		name => agentMembers(app.config, name));
+	app.taskTypeCatalog.reloadGlobal();
+
+	auto task = fixture.task;
+	task.agentSessionId = null;
+	task.status = TaskStatus.pending;
+	task.agentName = "pool";
+	task.taskType = "worker";
+	task.entryPoint = "start";
+
+	foreach (agree; [false, true])
+	{
+		// Both members agree on small, independently of their pool-preview mappings.
+		fixture.target.setModelAliases([
+			"small": ModelSpec(ModelSpecFields("haiku", "low")),
+			"pool-preview": ModelSpec(agree ? ModelSpecFields("opus", "high") : ModelSpecFields("haiku", "low")),
+		]);
+		auto snapshot = jsonParse!TaskTypesListMessage(app.taskTypesSnapshot("local", null));
+		auto entry = snapshot.entry_points.find!(ep => ep.name == "start");
+		assert(entry.length > 0);
+		auto preview = entry[0].settings_defaults["pool"];
+
+		fixture.base.socket.sent = null;
+		fixture.send(WsMessage(type: "request_task_settings", tid: fixture.tid));
+		assert(fixture.base.socket.sent.length == 1);
+		auto settings = jsonParse!TaskSettingsMessage(fixture.base.socket.sent[0]);
+		assert(settings.agent_name == "pool");
+		foreach (defaults; [preview, settings.defaults])
+		{
+			assert(defaults.model_class == "pool-preview", toJson(defaults));
+			assert(defaults.model == (agree ? "opus" : ""), toJson(defaults));
+			assert(defaults.effort == (agree ? "high" : ""), toJson(defaults));
+		}
+	}
+}
+
+unittest // Pool model defaults and browser creation validate every member without advancing rotation.
+{
+	import cydo.runtime.config : ModelSpecFields, PoolStrategy;
+
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	configureTestPool(fixture, PoolStrategy.round_robin);
+	app.agentsByName["claude"].setModelAliases([
+		"large": ModelSpec(ModelSpecFields("opus")),
+		"invalid-for-target": ModelSpec(ModelSpecFields("sonnet", "high")),
+	]);
+	fixture.target.setModelAliases([
+		"large": ModelSpec(ModelSpecFields("sonnet")),
+		"invalid-for-target": ModelSpec(ModelSpecFields("sonnet", "invalid-effort")),
+	]);
+	auto defs = buildPath(scratch.path, "task-types.yaml");
+	write(defs, q"EOS
+task_types:
+  worker: {}
+  pooled-child:
+    agent: pool
+user_entry_points:
+  start:
+    task_type: worker
+    description: Start a worker
+    prompt_template: prompts/blank.md
+EOS");
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, repositoryTestPath("defs"), defs,
+		name => agentMembers(app.config, name));
+	app.taskTypeCatalog.reloadGlobal();
+	auto snapshot = jsonParse!TaskTypesListMessage(app.taskTypesSnapshot("local", null));
+	import std.algorithm : find;
+	auto entry = snapshot.entry_points.find!(ep => ep.name == "start");
+	assert(entry.length > 0);
+	assert(entry[0].settings_defaults["pool"].model_class == "large");
+	assert(entry[0].settings_defaults["pool"].model.length == 0);
+
+	auto request = WsMessage(type: "create_task", workspace: "local", project_path: scratch.path,
+		entry_point: "start", agent_name: "pool", correlation_id: "pool-draft");
+	request.overrides.model_class = "invalid-for-target";
+	fixture.base.socket.sent = null;
+	fixture.send(request);
+	assert(app.persistence.loadTasks().length == 1);
+	assert(fixture.base.socket.sent.length == 1);
+	auto rejection = jsonParse!BrowserSubmissionRejectedEvent(fixture.base.socket.sent[0]);
+	assert(rejection.correlation_id == request.correlation_id);
+	assert(rejection.kind == BrowserSubmissionRejectionKind.validation);
+	assert(rejection.error_field == "model_class");
+	assert(rejection.reason.canFind("Pool member 'target': Invalid effort 'invalid-effort'"), rejection.reason);
+
+	fixture.task.agentSessionId = null;
+	fixture.task.status = TaskStatus.pending;
+	fixture.task.overrides.model_class = "invalid-for-target";
+	app.persistence.setOverrides(fixture.tid, toJson(fixture.task.overrides));
+	fixture.base.socket.sent = null;
+	auto agentChange = fixture.changeAgent("pool");
+	fixture.send(agentChange);
+	fixture.assertRejected(agentChange, ["Pool member 'target'", "Invalid effort 'invalid-effort'"], "model_class");
+
+	// Validate the real workflow request against this App's config before launch.
+	import std.conv : to;
+	auto workflow = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		validateNewTaskPoolModel: &app.validateNewTaskPoolModel,
+		getTask: (int tid) => tid in app.tasks,
+		taskTypesForProject: &app.taskTypeCatalog.getTaskTypesForProject,
+		resolveTaskAgent: (DjinjaTemplate template_, string parent, string workspace) =>
+			resolveAgent(template_, parent, workspace),
+		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) =>
+			resolveTaskAgentPolicy(app.config, type, workspace).typeAgent(agent, check),
+	));
+	auto child = workflow.handleCreateTask(fixture.tid.to!string, null, 0,
+		"Pooled child", "pooled-child", "Run the child");
+	assert(child.prepare !is null && !child.error.isError);
+
+	request.overrides.model_class = "large";
+	fixture.send(request);
+	auto rows = app.persistence.loadTasks();
+	assert(rows.length == 2 && rows[1].agentName == "pool");
+	auto tid = rows[1].tid;
+	assert(app.driverForTask(tid) == "claude");
+	auto poolCatalog = app.snapshotAgentEntries().find!(agent => agent.name == "pool");
+	assert(poolCatalog.length && poolCatalog[0].driver == "claude");
+	fixture.base.socket.sent = null;
+	fixture.send(WsMessage(type: "request_task_settings", tid: tid));
+	assert(fixture.base.socket.sent.length == 1);
+	auto settings = jsonParse!TaskSettingsMessage(fixture.base.socket.sent[0]);
+	assert(settings.agent_name == "pool" && settings.defaults.model.length == 0);
+	app.allocatePoolMember(tid);
+	assert(app.persistence.loadTasks()[1].agentName == "claude");
+	assert(fixture.base.socket.sent.length == 2);
+	auto allocated = jsonParse!TaskUpdatedMessage(fixture.base.socket.sent[1]).task;
+	assert(allocated.tid == tid && allocated.agent_name == "claude");
+	drainNextTicks();
+}
+
+unittest // Pool LRU uses the newest task touch per member, including directly selected agents.
+{
+	import std.datetime : SysTime;
+
+	foreach (hasPriorUse; [false, true])
+	{
+		auto scratch = TestDir("a");
+		auto fixture = new AgentChangeFixture(scratch.path);
+		scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		configureTestPool(fixture, PoolStrategy.least_recently_used);
+		if (hasPriorUse)
+		{
+			const second = SysTime.fromUnixTime(10).stdTime;
+			fixture.task.lastActive = second;
+			auto newest = app.createTask("local", scratch.path, "claude");
+			app.tasks[newest].lastActive = second + 2;
+			auto older = app.createTask("local", scratch.path, "target");
+			app.tasks[older].lastActive = second + 1;
+			app.persistence.setLastActive(older, second + 1);
+			assert(app.persistence.loadTasks()[$ - 1].lastActive == second + 1);
+		}
+		else
+		{
+			fixture.task.agentName = "test";
+			app.persistence.setAgentName(fixture.tid, "test");
+		}
+		auto first = app.createTask("local", scratch.path, "pool");
+		auto second = app.createTask("local", scratch.path, "pool");
+		app.tasks[first].lastActive = 0;
+		app.allocatePoolMember(first);
+		app.allocatePoolMember(second);
+		auto rows = app.persistence.loadTasks();
+		auto expected = hasPriorUse ? ["target", "claude"] : ["claude", "target"];
+		assert(rows[$ - 2].tid == first && rows[$ - 2].agentName == expected[0]);
+		assert(rows[$ - 2].lastActive == app.tasks[first].lastActive && rows[$ - 2].lastActive > 0);
+		assert(rows[$ - 1].tid == second && rows[$ - 1].agentName == expected[1]);
+	}
+}
+
 version (unittest) private enum removedTestAgentReason = "Unknown configured agent: removed";
+version (unittest) private enum boundTestPoolReason = "Restore the original agent under this name";
+
+version (unittest) private void assertUnavailableTaskAgent(AgentChangeFixture fixture,
+	TaskAgentState state, string reason)
+{
+	auto selected = fixture.app.taskAgent(fixture.task);
+	assert(selected.name.state == state && selected.name.configured is null && selected.agent is null);
+	foreach (failure; [
+		collectException!TaskAgentUnavailable(fixture.app.permissionSettings(fixture.task)),
+		collectException!TaskAgentUnavailable(fixture.app.agentForTask(fixture.tid)),
+	])
+		assert(failure !is null && failure.state == state && failure.msg.canFind(reason));
+}
+
+@("A pool draft uses the first member for settings and description, and requires allocation to run")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	configureTestPool(fixture, PoolStrategy.round_robin);
+	fixture.task.agentName = "pool";
+	fixture.task.agentSessionId = null;
+	fixture.app.config.agents["claude"].permissions.policy = SetInfo!string("deny");
+	fixture.app.config.agents["target"].permissions.policy = SetInfo!string("allow");
+
+	auto selected = fixture.app.taskAgent(fixture.task);
+	assert(selected.name.state == TaskAgentState.unallocatedPool && selected.name.configured == "claude");
+	assert(fixture.app.permissionSettings(fixture.task).policy == "deny");
+	assert(fixture.app.driverForTask(fixture.tid) == "claude");
+	auto app = fixture.app;
+	auto usageRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+		taskTypeCatalog: app.taskTypeCatalog,
+		getTask: (int tid) => tid in app.tasks,
+		taskAgent: &app.taskAgent,
+		currentConfig: () => &app.config,
+		currentAgentScopeHost: () => app.agentScopeHost_,
+		usageProfileForSession: (int tid) => string.init,
+	));
+	assert(usageRunner.usageProfileForTask(fixture.tid) is null);
+	fixture.task.agentName = "claude";
+	assert(usageRunner.usageProfileForTask(fixture.tid) == fixture.profileRoot);
+	fixture.task.agentName = "pool";
+	assertThrown!AssertError(fixture.app.agentForTask(fixture.tid));
+}
+
+@("A task with native history or a running launch cannot use a pool under its stored name")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	configureTestPool(fixture, PoolStrategy.round_robin);
+	fixture.task.agentName = "pool";
+	assertUnavailableTaskAgent(fixture, TaskAgentState.boundPool, boundTestPoolReason);
+	fixture.task.agentSessionId = null;
+	fixture.task.launch.nativeHistoryProfile.root = fixture.profileRoot;
+	assertUnavailableTaskAgent(fixture, TaskAgentState.boundPool, boundTestPoolReason);
+}
+
+@("A failed workflow child can replace a removed pool before binding")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	configureTestPool(fixture, PoolStrategy.round_robin);
+	fixture.task.agentName = "pool";
+	fixture.app.persistence.setAgentName(fixture.tid, "pool");
+	fixture.task.agentSessionId = null;
+	fixture.task.firstSubmissionAccepted = true;
+	fixture.task.status = TaskStatus.failed;
+	fixture.app.config.agents.pools.remove("pool");
+
+	auto request = fixture.changeAgent("target");
+	fixture.base.socket.sent = null;
+	fixture.send(request);
+	assertTaskWriteResult(fixture.base.socket.sent[$ - 1], request);
+	assert(fixture.task.agentName == "target" && !fixture.task.agentBound);
+	assert(fixture.app.persistence.loadTasks()[0].agentName == "target");
+}
+
+@("A removed concrete agent is unavailable to both settings and execution")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.task.agentName = "removed";
+	assertUnavailableTaskAgent(fixture, TaskAgentState.unconfigured, removedTestAgentReason);
+}
+
 version (unittest) private void configureUnavailableAgentTaskType(GatedSubmissionFixture fixture, string root)
 {
 	auto definitions = buildPath(root, "task-types.yaml");
 	write(definitions, "task_types:\n  test:\n    model_class: large\n");
 	fixture.app.taskTypeCatalog = new TaskTypeCatalog(fixture.app.configDir,
-		repositoryTestPath("defs"), definitions, (string name) => true);
+		repositoryTestPath("defs"), definitions, (string name) => [name]);
 	fixture.app.tasks[fixture.tid].projectPath = root;
 	assert(fixture.app.taskTypeCatalog.getTaskTypesForProject(root).byName("test") !is null);
 	fixture.configureInitialSubmission(root);
@@ -23681,6 +24655,134 @@ unittest { testRemovedAgentFirstMessage(false); }
 @("A first browser message records a failed launch and rejects the submission when the agent was removed")
 unittest { testRemovedAgentFirstMessage(true); }
 
+version (unittest) private void assertUnavailableAgentReminder(GatedSubmissionFixture fixture, string reason)
+{
+	import cydo.protocol : SessionCompactedEvent;
+
+	auto task = fixture.tid in fixture.app.tasks;
+	task.status = TaskStatus.active;
+	auto compacted = TranslatedEvent(toJson(SessionCompactedEvent.init), null);
+	fixture.app.planHistoryBroadcast(fixture.tid, compacted);
+	drainNextTicks();
+	assert(task.status == TaskStatus.active && !task.compactionReminderInFlight);
+	assert(fixture.session.sendCalls == 0);
+	auto diagnostic = task.history.lastEventContents();
+	assert(diagnostic.canFind("Failed to deliver post-compaction reminder") && diagnostic.canFind(reason));
+}
+
+@("Compaction reports a skipped reminder when native history names a pool")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	configureUnavailableAgentTaskType(fixture.base, scratch.path);
+	fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.base.session, fixture.app);
+	configureTestPool(fixture, PoolStrategy.round_robin);
+	fixture.task.agentName = "pool";
+	assertUnavailableAgentReminder(fixture.base, boundTestPoolReason);
+}
+
+@("Compaction reports a skipped reminder when the live concrete agent was removed")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	configureUnavailableAgentTaskType(fixture, scratch.path);
+	fixture.app.tasks[fixture.tid].agentName = "removed";
+	fixture.app.tasks[fixture.tid].agentSessionId = "native-session";
+	assertUnavailableAgentReminder(fixture, removedTestAgentReason);
+}
+
+version (unittest) private void assertUnavailableLiveBrowserSend(GatedSubmissionFixture fixture, string reason)
+{
+	import std.algorithm : find, map;
+
+	auto app = fixture.app;
+	auto task = fixture.tid in app.tasks;
+	task.status = TaskStatus.active;
+	assert(task.agentSessionId.length == 0);
+	task.launch.nativeHistoryProfile.root = task.projectPath;
+	enum nonce = "00000000-0000-4000-8000-000000000077";
+	app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid, "blocked", nonce));
+	drainNextTicks();
+	assert(submissionRejectionCount(fixture.socket.sent) == 1);
+	auto receipt = fixture.socket.sent.map!(jsonParse!SubmissionRejectionProbe)
+		.find!(frame => frame.type == "cydo/submission_rejected").front;
+	assert(receipt.tid == fixture.tid && receipt.correlation_id == nonce && receipt.reason.canFind(reason));
+	assert(task.status == TaskStatus.active && app.taskAlive(fixture.tid) && task.turns.quiescent);
+	assert(fixture.session.sendCalls == 0);
+
+	auto nextTid = app.persistence.createTask();
+	app.tasks[nextTid] = TaskData(nextTid, task.workspace, task.projectPath);
+	auto next = nextTid in app.tasks;
+	next.agentName = "test";
+	next.status = TaskStatus.active;
+	next.firstSubmissionAccepted = true;
+	next.history.reset(Watermark.none());
+	next.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
+	auto message = testBrowserSubmission(nextTid, "follow-up", "00000000-0000-4000-8000-000000000078");
+	app.handleUserMessage(fixture.socket, message);
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 1);
+	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(message.correlation_id in next.recentNonces);
+}
+
+@("A live browser send rejects a name reconfigured as a pool before a native session ID arrives")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.base.session, fixture.app);
+	configureTestPool(fixture, PoolStrategy.round_robin);
+	fixture.task.agentName = "pool";
+	fixture.task.agentSessionId = null;
+	assertUnavailableLiveBrowserSend(fixture.base, boundTestPoolReason);
+}
+
+@("A live browser send rejects a removed concrete agent and subsequent submissions still work")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	fixture.app.tasks[fixture.tid].agentName = "removed";
+	assertUnavailableLiveBrowserSend(fixture, removedTestAgentReason);
+}
+
+@("Notification text skips existing history when the concrete agent was removed")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto task = fixture.tid in fixture.app.tasks;
+	task.agentName = "removed";
+	enum assistant = `{"type":"item/started","item_id":"a","item_type":"text","text":"last words"}`;
+	task.history.appendLive(Data(toJson(TaskEventEnvelope(fixture.tid, 0,
+		JSONFragment(assistant))).representation), null);
+	assert(fixture.app.extractLastAssistantText(fixture.tid) is null);
+	assert(task.history.lastEventContents().canFind(removedTestAgentReason));
+}
+
+@("Notification text can read a pool draft with only a launch failure in history")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new AgentChangeFixture(scratch.path);
+	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	configureTestPool(fixture, PoolStrategy.round_robin);
+	fixture.task.agentName = "pool";
+	fixture.task.agentSessionId = null;
+	fixture.app.historyPipeline.appendTaskDiagnostic(fixture.tid, "Failed to resume session", "Launch failed");
+	assert(fixture.app.extractLastAssistantText(fixture.tid).length == 0);
+}
+
+
 @("A live task with an unaccepted first submission rejects a removed agent without failing the task")
 unittest
 {
@@ -23721,4 +24823,68 @@ unittest
 	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
 	drainNextTicks();
 	assert(task.firstSubmissionAccepted && first.correlation_id in task.recentNonces);
+}
+
+@("A stopped task keeps its allocated pool member when changing type")
+unittest { testPoolTypeChange(true); }
+
+@("A stopped task keeps its unallocated pool when changing type")
+unittest { testPoolTypeChange(false); }
+
+version (unittest) private void testPoolTypeChange(bool allocated)
+{
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	app.config.workspaces = [WorkspaceConfig(name: "local", root: scratch.path)];
+	app.config.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
+	auto prepared = app.preparePools(app.config);
+	app.poolAllocator.commit(prepared);
+	auto defs = repositoryTestPath("defs");
+	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, buildPath(defs, "task-types.yaml"),
+		(string name) => agentMembers(app.config, name));
+	app.taskTypeCatalog.reloadGlobal();
+	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: (int id) => id in app.tasks,
+		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
+	));
+	app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, app, true);
+
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.taskType = "blank";
+	task.entryPoint = "blank";
+	task.agentName = "pool";
+	app.persistence.setTaskType(tid, task.taskType);
+	app.persistence.setEntryPoint(tid, task.entryPoint);
+	app.persistence.setAgentName(tid, task.agentName);
+	auto types = app.taskTypeCatalog.getTaskTypesForProject(task.projectPath);
+	types.byName("blank").allowed_agents = SetInfo!(string[])(["pool"], true);
+	types.byName("conversation").allowed_agents = SetInfo!(string[])(["pool"], true);
+
+	if (allocated)
+	{
+		app.allocatePoolMember(tid);
+		task.agentSessionId = "allocated-session";
+		app.persistence.setAgentSessionId(tid, task.agentSessionId);
+	}
+	auto expectedAgent = allocated ? "claude" : "pool";
+	assert(task.agentName == expectedAgent);
+	task.status = TaskStatus.completed;
+	task.firstSubmissionAccepted = true;
+	app.persistence.setStatus(tid, cast(string) task.status);
+
+	auto request = WsMessage(type: "set_task_type", tid: tid,
+		correlation_id: "pool-type-change", task_type: "conversation");
+	fixture.socket.sent = null;
+	app.handleWsMessage(fixture.socket, toJson(request));
+	drainNextTicks();
+	assert(fixture.socket.sent.length > 0);
+	assertTaskWriteResult(fixture.socket.sent[$ - 1], request);
+	assert(task.taskType == "conversation" && task.agentName == expectedAgent);
+	auto row = app.persistence.loadTasks()[0];
+	assert(row.taskType == "conversation" && row.agentName == expectedAgent);
 }

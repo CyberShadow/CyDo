@@ -1,6 +1,6 @@
 module cydo.workflow.tools.backend;
 
-import cydo.agent.resolver : TaskAgentUnavailable, resolveTaskAgentName;
+import cydo.agent.resolver : TaskAgentCheck, TaskAgentUnavailable, resolveTaskAgentName;
 version (unittest) import cydo.domain.tasks.model : withTestProcessQueue;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir, initTestRepo, testGitEnvironment, checkedTestGit;
@@ -20,7 +20,6 @@ import ae.utils.json : JSONFragment, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.promise.await : async, await;
 
-import cydo.agent.contract : Agent;
 import cydo.agent.session : SubmissionOutcome;
 import cydo.domain.tasks.model : submitThroughWake;
 import cydo.agent.terminal : TerminalProcess;
@@ -77,6 +76,7 @@ struct WorkflowToolsHost
 	string delegate(string workspace, string projectPath) taskCreationRefusal;
 	string delegate(string projectPath) unresolvedProjectRefusal;
 	void delegate(const TaskData* task, const TaskTypeDef destination, const TaskOverrides overrides) validateContinuationLaunch;
+	void delegate(string workspace, string agentName, const TaskTypeDef destination) validateNewTaskPoolModel;
 	void delegate(const TaskData* task, const TaskOverrides overrides, bool usesPromptTemplate) validateStoredTemplateOverrides;
 	TaskData* delegate(int tid) getTask;
 	int delegate(string workspace, string projectPath, string agentName) createTask;
@@ -111,7 +111,7 @@ struct WorkflowToolsHost
 	string[] delegate(string projectPath) promptSearchPath;
 	bool[string] delegate(string projectPath) treeReadOnlyForProject;
 	string delegate(DjinjaTemplate requestedAgent, string parentAgent, string workspace) resolveTaskAgent;
-	string delegate(const TaskTypeDef* type, string workspace, lazy string agent) resolveTaskAgentChoice;
+	string delegate(const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) resolveTaskAgentChoice;
 	string delegate(const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) taskSystemPromptForMessage;
 	string delegate(string relativePath, string projectPath,
 		string[string] vars) readPromptFile;
@@ -260,7 +260,7 @@ unittest
 		promptSearchPath: (string projectPath) => cast(string[]) null,
 		treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 		resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
-		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent) => agent,
+		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
 		taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
 		readPromptFile: (string relativePath, string projectPath, string[string] vars) => "",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "{}",
@@ -407,8 +407,10 @@ public:
 
 	private string resolveAllowedTaskAgent(const TaskTypeDef* type, string parentAgent, string workspace)
 	{
-		return host_.resolveTaskAgentChoice(type, workspace,
-			host_.resolveTaskAgent(type.agent, parentAgent, workspace));
+		auto agent = host_.resolveTaskAgentChoice(type, workspace,
+			host_.resolveTaskAgent(type.agent, parentAgent, workspace), TaskAgentCheck.choice);
+		host_.validateNewTaskPoolModel(workspace, agent, *type);
+		return agent;
 	}
 
 	ValidatedTask handleCreateTask(string callerTid, ToolCallEnricher call, int specIndex,
@@ -2553,8 +2555,7 @@ public:
 			host_.validateStoredTemplateOverrides(task, task.overrides, usesPromptTemplate);
 		auto change = TaskTypeChange(task.overrides, previous, destination, dirs,
 			entryTemplate, entryTemplate, usesPromptTemplate);
-		if (change.carry.kept != TaskOverrides.init)
-			host_.validateContinuationLaunch(task, destination, change.carry.kept);
+		host_.validateContinuationLaunch(task, destination, change.carry.kept);
 		return change;
 	}
 
@@ -2940,7 +2941,8 @@ private:
 			auto sourceTaskType = td.taskType;
 			try
 			{
-				host_.resolveTaskAgentChoice(newTypeDef, td.workspace, td.agentName);
+				host_.resolveTaskAgentChoice(newTypeDef, td.workspace, td.agentName,
+					td.firstSubmissionAccepted ? TaskAgentCheck.keep : TaskAgentCheck.choice);
 				auto dirs = host_.promptSearchPath(td.projectPath);
 				auto previous = types.byName(sourceTaskType);
 				change = prepareContinuationChange(td, previous is null ? TaskTypeDef.init : *previous,
@@ -3187,7 +3189,7 @@ import std.typecons : Nullable;
 		promptSearchPath: (string projectPath) => cast(string[]) null,
 		treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 		resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
-		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent) => agent,
+		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
 		taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
 		readPromptFile: (string relativePath, string projectPath,
 			string[string] vars) => "",
@@ -3381,8 +3383,8 @@ unittest
 	host.resolveTaskAgent = (DjinjaTemplate requestedAgent, string parentAgent, string workspace) {
 		return resolveAgent(requestedAgent, parentAgent, workspace);
 	};
-	host.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent) {
-		return resolveTaskAgentPolicy(config, type, workspace).typeAgent(agent);
+	host.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) {
+		return resolveTaskAgentPolicy(config, type, workspace).typeAgent(agent, check);
 	};
 
 	auto backend = makeTestWorkflowToolsBackend(host);
@@ -3576,7 +3578,7 @@ version (unittest)
 				promptSearchPath: (string projectPath) => cast(string[]) null,
 				treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 				resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
-				resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent) => agent,
+				resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent,
 				taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
 				tasksShareWorkspace: (int aTid, int bTid) => true,
 				taskWorkspaceLabel: (int tid) => "local",
@@ -3719,8 +3721,12 @@ version (unittest)
 
 version (unittest) WorkflowToolsBackend makeTestWorkflowToolsBackend(WorkflowToolsHost host)
 {
+	if (host.validateNewTaskPoolModel is null)
+		host.validateNewTaskPoolModel = (string workspace, string agentName, const TaskTypeDef destination) {};
+	if (host.validateContinuationLaunch is null)
+		host.validateContinuationLaunch = (const TaskData*, const TaskTypeDef, const TaskOverrides) {};
 	if (host.resolveTaskAgentChoice is null)
-		host.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent) => agent;
+		host.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent;
 	if (host.acquireTreeTurn is null)
 	{
 		auto turns = new TreeTurns;
@@ -6555,7 +6561,7 @@ unittest
 	int[] prompted;
 	string[string] promptVars;
 	WorkflowToolsHost host;
-	host.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent) => agent;
+	host.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent;
 	host.getTask = (int tid) => &tasks[tid];
 	host.taskTypesForProject = (string projectPath) => [conversation, worker];
 	host.entryPointsForProject = (string projectPath) => [entryPoint];
@@ -7338,7 +7344,7 @@ private final class AskUserResponseTest
 		task = TaskData(tid, "local", project);
 		task.taskType = "conversation";
 		WorkflowToolsHost host;
-		host.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent) => agent;
+		host.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent;
 		host.getTask = (int id) {
 			assert(id == tid);
 			return &task;
@@ -7616,7 +7622,7 @@ package(cydo) final class PermissionQueueTest
 		task = TaskData(tid, "local", "/tmp/project");
 		task.agentName = "claude";
 		WorkflowToolsHost host;
-		host.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent) => agent;
+		host.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) => agent;
 		host.getTask = (int id) {
 			assert(id == tid);
 			return &task;
@@ -9214,7 +9220,7 @@ unittest
 			return readPrompt(path, project, vars);
 		};
 		if (failure == Failure.agent)
-			b.host_.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent) {
+			b.host_.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) {
 				assert(type.name == "child" && workspace == "local" && agent == "fake");
 				throw new Exception("successor refused current agent");
 			};
@@ -9349,8 +9355,8 @@ unittest
 			PendingContinuation.Kind.handoff, "continue", "successor prompt"));
 		b.host_.resolveTaskAgent = (DjinjaTemplate requested, string parent, string workspace) =>
 			resolveAgent(requested, parent, workspace);
-		b.host_.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent) {
-			return resolveTaskAgentPolicy(config, type, workspace).typeAgent(agent);
+		b.host_.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) {
+			return resolveTaskAgentPolicy(config, type, workspace).typeAgent(agent, check);
 		};
 		f.taskTypes[1].allowed_agents = typeof(f.taskTypes[1].allowed_agents)(["fake"], true);
 		switch (i)
@@ -9517,6 +9523,7 @@ unittest { assertRecordedFollowUp(RecordedFollowUp.failure, true, true); }
 
 unittest // A keep-context switch persists carried overrides and explains any resets.
 {
+	import cydo.agent.resolver : resolveTaskAgentPolicy;
 	import cydo.foundation.system.known_messages : KnownSystemMessageMatch, tryKnownSystemMessageMatch;
 	import cydo.protocol : ItemStartedEvent;
 	import cydo.workflow.system_message_normalizer : SystemMessageNormalizer, SystemMessageNormalizerHost;
@@ -9532,14 +9539,14 @@ unittest // A keep-context switch persists carried overrides and explains any re
 	import cydo.workflow.sessions.task_runner : GitMetadataLaunchFixture, withGitMetadataLaunchFixture,
 		gitMetadataTaskCatalog, gitMetadataTestRunner, LinkedWorktreeSandboxTestAgent;
 	import configy.attributes : SetInfo;
-	import cydo.runtime.config : SandboxConfig;
+	import cydo.runtime.config : AgentConfig, AgentPoolConfig, CydoConfig, PoolSpec, SandboxConfig;
 
 	enum tid = 1;
 	enum mode = "keep";
 	enum nativeReset = "allow_native_subagents (the new type has creatable tasks)";
 	enum promptReset = "system_prompt_template (no default system_prompt_template in child to extend)";
 
-	foreach (scenario; ["drops", "no drops", "self edge", "started with gate off"])
+	foreach (scenario; ["drops", "no drops", "self edge", "started with gate off", "pool member"])
 	{
 		auto batchScratch = TestDir("bi");
 		auto f = new BatchInvariantFixture(batchScratch.path);
@@ -9551,6 +9558,17 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		f.taskTypes[1].creatable_tasks = f.taskTypes[0].creatable_tasks;
 		assert(f.persistence.createTask() == tid);
 		f.persistence.setTaskType(tid, f.tasks[tid].taskType);
+		CydoConfig poolConfig;
+		if (scenario == "pool member")
+		{
+			f.taskTypes[1].agent = "pool";
+			f.taskTypes[1].allowed_agents = typeof(f.taskTypes[1].allowed_agents)(["pool"], true);
+			poolConfig.agents["member"] = AgentConfig.init;
+			poolConfig.agents.pools["pool"] = AgentPoolConfig(pool: PoolSpec(members: ["member"]));
+			f.tasks[tid].firstSubmissionAccepted = true;
+			f.tasks[tid].agentName = "member";
+			f.persistence.setAgentName(tid, "member");
+		}
 		if (selfEdge)
 		{
 			f.tasks[tid].turns.yield();
@@ -9576,6 +9594,10 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		f.persistence.setOverrides(tid, toJson(original));
 
 		auto b = f.makeBackend();
+		if (scenario == "pool member")
+			b.host_.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) {
+				return resolveTaskAgentPolicy(poolConfig, type, workspace).typeAgent(agent, check);
+			};
 		b.host_.persistTaskType = &f.persistence.setAssignmentTaskType;
 		if (started)
 		{
@@ -9630,6 +9652,8 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		assert(f.tasks[tid].overrides == kept);
 		auto row = f.persistence.loadTasks()[0];
 		assert(row.overrides.jsonParse!TaskOverrides == kept);
+		if (scenario == "pool member")
+			assert(f.tasks[tid].agentName == "member" && row.agentName == "member");
 		if (selfEdge)
 		{
 			assert(!f.tasks[tid].turns.yielded && f.tasks[tid].resultText.length == 0);
@@ -11249,4 +11273,106 @@ unittest
 	backend.spawnOnYieldContinuation(2);
 	assert(f.diagnosticBodies == [refusal], toJson(f.diagnosticBodies));
 	assert(f.tasks.length == 2 && f.wakeCalls == 0);
+}
+
+unittest // Batch preflight and child creation preserve a pool name until the runner wakes the child.
+{
+	import cydo.mcp.tools : CydoToolsImpl, TaskSpec;
+	import std.algorithm : find;
+
+	auto scratch = TestDir("bi");
+	auto fixture = new BatchInvariantFixture(scratch.path);
+	fixture.taskTypes[1].agent = "pool";
+	fixture.taskTypes[1].read_only = true;
+	assert(fixture.persistence.createTask() == 1);
+	assert(fixture.persistence.createTask() == 2);
+	auto backend = fixture.makeBackend();
+	backend.host_.resolveTaskAgent = (DjinjaTemplate requested, string parent, string workspace) =>
+		resolveAgent(requested, parent, workspace);
+	backend.host_.resolveTaskAgentChoice = (const TaskTypeDef* type, string workspace, lazy string agent, TaskAgentCheck check) {
+		auto choice = agent;
+		assert(choice == "pool");
+		return choice;
+	};
+	backend.host_.reserveTask = (string workspace, string project, string agentName) =>
+		fixture.persistence.createTask(workspace, project, agentName);
+	auto caller = new RecordingEnricher;
+	auto tools = new CydoToolsImpl(backend, "1", caller, new ToolCallCancellation);
+	auto child = TaskSpec("pooled child", "child", "hello");
+	auto rejected = tools.createTasks([child, TaskSpec("bad child", "missing", "hello")]);
+	assert(rejected.isError && rejected.text.canFind("missing"), rejected.text);
+	assert(fixture.persistence.loadTasks().length == 2 && fixture.wakeCalls == 0);
+
+	auto validated = backend.handleCreateTask("1", caller, 0, child.description, child.task_type, child.prompt);
+	assert(validated.prepare !is null && fixture.wakeCalls == 0);
+	auto launch = prepareTestTask(validated);
+	assert(fixture.wakeCalls == 0);
+	auto launched = launch();
+	assert(fixture.tasks[launched.childTid].agentName == "pool");
+	auto rows = fixture.persistence.loadTasks().find!(row => row.tid == launched.childTid);
+	assert(rows.length && rows[0].agentName == "pool");
+	drainNextTicks();
+	assert(fixture.tasks[launched.childTid].agentName == "pool");
+}
+
+version (unittest) private enum unavailablePermissionReason = "Unknown configured agent: removed";
+
+version (unittest) private WorkflowToolsBackend unavailablePermissionBackend(
+	TaskData* task, ref string[] diagnostics)
+{
+	import cydo.agent.resolver : TaskAgentState;
+
+	auto recorded = &diagnostics;
+	return makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: (int tid) => task,
+		permissionSettings: delegate PermissionSettings(const TaskData* td) {
+			throw new TaskAgentUnavailable(TaskAgentState.unconfigured, unavailablePermissionReason);
+		},
+		appendTaskDiagnostic: (int tid, string subject, string reason) {
+			assert(tid == task.tid && subject == "Permission denied");
+			*recorded ~= reason;
+		},
+	));
+}
+
+@("Pre-tool-use denies and reports an unavailable agent")
+unittest
+{
+	auto task = TaskData(1, "local", "/tmp");
+	string[] diagnostics;
+	auto backend = unavailablePermissionBackend(&task, diagnostics);
+	auto ruling = backend.decidePreToolUse(task.tid, "Bash", JSONFragment(`{"command":"pwd"}`));
+	assert(ruling.decision == ToolCallDecision.deny && ruling.denyReason == unavailablePermissionReason);
+	assert(diagnostics == [unavailablePermissionReason]);
+}
+
+@("Permission escalation denies and reports an unavailable agent")
+unittest
+{
+	auto task = TaskData(1, "local", "/tmp");
+	string[] diagnostics;
+	auto backend = unavailablePermissionBackend(&task, diagnostics);
+	string decision;
+	backend.decideToolPermission(task.tid, PermissionPrompt("call", "Bash",
+		JSONFragment(`{"command":"pwd"}`), ""), PermissionEscalation.policyAsk)
+		.then((string answer) { decision = answer; }).ignoreResult();
+	drainNextTicks();
+	assert(decision == makePermissionDenyJson(unavailablePermissionReason));
+	assert(diagnostics == [unavailablePermissionReason]);
+}
+
+@("UnsandboxedCommand denies and reports an unavailable agent")
+unittest
+{
+	import std.file : tempDir;
+
+	auto shellEnv = ScopedEnv(["SHELL": "/bin/sh"]);
+	auto task = TaskData(1, "local", tempDir());
+	task.unsandboxedCommandExecution = UnsandboxedCommandExecution.yes;
+	string[] diagnostics;
+	auto backend = unavailablePermissionBackend(&task, diagnostics);
+	auto result = awaitCreateTaskResult(backend.handleUnsandboxedCommand("1", "pwd",
+		"Print working directory", task.projectPath, 1, new ToolCallCancellation));
+	assert(result.isError && result.text == unavailablePermissionReason);
+	assert(diagnostics == [unavailablePermissionReason]);
 }

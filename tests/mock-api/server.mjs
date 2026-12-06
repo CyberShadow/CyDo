@@ -2068,7 +2068,7 @@ function handleMessages(req, res) {
 }
 
 const claudeUsageAuthority = "api.anthropic.com:443";
-let claudeUsageResponse = { status: 404, body: {} };
+const claudeUsageResponses = new Map();
 let claudeUsageRequests = 0;
 let previewReceiverHits = 0;
 
@@ -2092,7 +2092,11 @@ function createClaudeUsageTlsServer() {
         return;
       }
       claudeUsageRequests++;
-      const { status, body, fiveHourResetAfterSeconds } = claudeUsageResponse;
+      const token = req.headers.authorization?.replace(/^Bearer /, "");
+      const { status, body, fiveHourResetAfterSeconds } =
+        claudeUsageResponses.get(token) ??
+        claudeUsageResponses.get(undefined) ??
+        { status: 404, body: {} };
       const responseBody =
         fiveHourResetAfterSeconds === undefined
           ? body
@@ -2124,8 +2128,9 @@ async function setClaudeUsageResponse(req, res) {
         return;
       }
     }
-    const { status, body, fiveHourResetAfterSeconds } = JSON.parse(text);
+    const { token, status, body, fiveHourResetAfterSeconds } = JSON.parse(text);
     if (
+      (token !== undefined && typeof token !== "string") ||
       !Number.isInteger(status) ||
       (status !== 200 && (status < 400 || status > 599)) ||
       body === null ||
@@ -2138,7 +2143,7 @@ async function setClaudeUsageResponse(req, res) {
       res.writeHead(400).end();
       return;
     }
-    claudeUsageResponse = { status, body, fiveHourResetAfterSeconds };
+    claudeUsageResponses.set(token, { status, body, fiveHourResetAfterSeconds });
     res.writeHead(204).end();
   } catch {
     res.writeHead(400).end();

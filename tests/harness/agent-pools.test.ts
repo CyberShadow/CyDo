@@ -1,0 +1,610 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { HarnessClient } from "../../web/src/headless/client";
+import { extractResultText } from "../../web/src/toolResultFields";
+import { parseTestAgent, type AgentType } from "../lib/agent";
+import type { TestBackend } from "../lib/backend";
+import { writeTestConfig } from "../lib/config";
+import { harnessTest } from "../lib/harness";
+import { endTask } from "../lib/session-lifecycle";
+
+const workspace = "/tmp/cydo-test-workspace";
+const configPath = "/tmp/playwright-home/.config/cydo/config.yaml";
+const profileVars = {
+  claude: "CLAUDE_CONFIG_DIR",
+  codex: "CODEX_HOME",
+  copilot: "COPILOT_HOME",
+  pi: "PI_CODING_AGENT_DIR",
+};
+const scoreFormula = `
+        {%- set w5 = windows.five_hour -%}
+        {%- set w7 = windows.seven_day -%}
+        {%- set h5 = 0 if w5.status == 'rejected' else 100 - (w5.utilization | default(0)) -%}
+        {%- set h7 = 0 if w7.status == 'rejected' else 100 - (w7.utilization | default(0)) -%}
+        {%- set h = min(h5, h7) -%}
+        {%- set r5 = (w5.resets_at | default(now + 604800)) if h5 <= 0 else now -%}
+        {%- set r7 = (w7.resets_at | default(now + 604800)) if h7 <= 0 else now -%}
+        {{ h if h > 0 else now - max(r5, r7) }}`;
+
+// Manifest discovery has no selected agent. Each actual cell configures its own driver.
+const driver = parseTestAgent(process.env.CYDO_TEST_AGENT ?? "claude");
+const profile = (member: string) => `/tmp/pool-profile-${member}`;
+function poolConfig(reloaded = false, score = false) {
+  return `default_agent: ${driver}
+workspaces:
+  local: {root: ${workspace}}
+agents:
+  ${driver}: {driver: ${driver}}
+  a:
+    driver: ${driver}
+    sandbox:
+      env: {${profileVars[driver]}: ${profile("a")}, POOL_TEST_MEMBER: pool-profile-a}
+  b:
+    driver: ${driver}
+    sandbox:
+      env: {${profileVars[driver]}: ${profile("b")}, POOL_TEST_MEMBER: pool-profile-b}
+  rr:
+    display_name: ${reloaded ? "Reloaded rotation" : "Rotation"}
+    pool:
+      strategy: round_robin
+      members: ${reloaded ? "[a]" : "[a, b]"}
+  lru:
+    pool: {strategy: least_recently_used, members: [a, b]}
+${
+  score
+    ? `  scored:
+    pool:
+      strategy: score
+      members: [a, b]
+      score_formula: |-${scoreFormula}
+`
+    : ""
+}`;
+}
+
+function setupProfiles(agentType: AgentType, backend: TestBackend) {
+  for (const member of ["a", "b"]) {
+    const target = profile(member);
+    mkdirSync(target, { recursive: true });
+    const source = backend.env[profileVars[agentType]]!;
+    if (agentType === "claude")
+      copyFileSync(
+        join(source, "settings.json"),
+        join(target, "settings.json"),
+      );
+    if (agentType === "codex")
+      copyFileSync(join(source, "config.toml"), join(target, "config.toml"));
+    if (agentType === "pi")
+      for (const file of ["models.json", "auth.json", "settings.json"])
+        copyFileSync(join(source, file), join(target, file));
+  }
+}
+
+function setupTypes() {
+  const dir = join(workspace, ".cydo");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "task-types.yaml"),
+    `task_types:
+  conversation:
+    creatable_tasks:
+      pooled-rr: {prompt_template: prompts/blank.md}
+      pooled-lru: {prompt_template: prompts/blank.md}
+  pooled-rr:
+    read_only: true
+    agent: rr
+    output_type: []
+    continuations:
+      next:
+        task_type: pooled-next
+        keep_context: true
+        prompt_template: prompts/enter_plan_mode.md
+  pooled-next:
+    read_only: true
+    agent: rr
+    allowed_agents: [rr]
+    output_type: []
+  pooled-lru:
+    read_only: true
+    agent: lru
+    output_type: []
+`,
+  );
+}
+
+async function draft(client: HarnessClient, agentName?: string) {
+  const correlation_id = crypto.randomUUID();
+  client["send"]({
+    type: "create_task",
+    workspace: "local",
+    project_path: workspace,
+    entry_point: "agentic",
+    agent_name: agentName,
+    correlation_id,
+  });
+  const created = await client.waitFor("draft created", () =>
+    client.frames.find(
+      (frame) =>
+        "type" in frame &&
+        frame.type === "task_created" &&
+        frame.correlation_id === correlation_id,
+    ),
+  );
+  assert.ok("type" in created && created.type === "task_created");
+  return created.tid;
+}
+
+async function successfulTurn(
+  client: HarnessClient,
+  tid: number,
+  since: number,
+) {
+  const result = await client.waitFor(`task ${tid} turn result`, () =>
+    client.frames
+      .slice(since)
+      .find(
+        (frame) =>
+          "event" in frame &&
+          frame.tid === tid &&
+          frame.event.type === "turn/result",
+      ),
+  );
+  assert.ok("event" in result && result.event.type === "turn/result");
+  assert.equal(result.event.is_error, false, JSON.stringify(result.event));
+  await client.waitForTurnIdle(tid);
+}
+
+async function sendTurn(client: HarnessClient, tid: number, prompt = "hello") {
+  const since = client.frames.length;
+  client.sendMessage(tid, prompt);
+  await successfulTurn(client, tid, since);
+}
+
+async function runPooled(
+  client: HarnessClient,
+  pool: string,
+  member: string,
+  prompt = "hello",
+) {
+  const since = client.frames.length;
+  const tid = await client.createTask(pool, prompt);
+  await successfulTurn(client, tid, since);
+  assert.equal(client.tasks.get(tid)?.agentName, member);
+  return tid;
+}
+
+async function restart(client: HarnessClient, backend: TestBackend) {
+  client.disconnect();
+  await backend.restart();
+  await client.reconnect();
+}
+
+harnessTest(
+  "a pool draft allocates at its first session start after restart",
+  { cydoConfig: poolConfig() },
+  async ({ client, agentType, backend }) => {
+    setupProfiles(agentType, backend);
+    const tid = await draft(client, "rr");
+    const snapshot = await client.waitFor("unallocated pool snapshot", () =>
+      client.frames.find(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "task_updated" &&
+          frame.task.tid === tid,
+      ),
+    );
+    assert.ok("type" in snapshot && snapshot.type === "task_updated");
+    assert.equal(snapshot.task.agent_name, "rr");
+    assert.equal(snapshot.task.driver, agentType);
+    assert.equal(snapshot.task.usage_profile, null);
+    await restart(client, backend);
+    assert.equal(client.tasks.get(tid)?.agentName, "rr");
+    await client.reloadHistory(tid);
+    await sendTurn(client, tid);
+    assert.equal(client.tasks.get(tid)?.agentName, "a");
+  },
+);
+
+for (const strategy of ["rr", "lru"] as const) {
+  harnessTest(
+    `a ${strategy} pool spreads a child batch across member profiles`,
+    { cydoConfig: poolConfig() },
+    async ({ client, agentType, backend }) => {
+      setupProfiles(agentType, backend);
+      setupTypes();
+      const since = client.frames.length;
+      const prompt =
+        agentType === "claude"
+          ? "hello"
+          : "run command printenv POOL_TEST_MEMBER";
+      const parent = await client.createTask(
+        agentType,
+        `call 2 tasks pooled-${strategy} ${prompt}`,
+      );
+      const children = await client.waitFor("both children", () => {
+        const tids = client.childTids(parent, "subtask");
+        return tids.length === 2 ? tids.sort((a, b) => a - b) : undefined;
+      });
+      await Promise.all(
+        children.map((tid) => successfulTurn(client, tid, since)),
+      );
+      const names = children.map((tid) => client.tasks.get(tid)?.agentName);
+      assert.deepEqual(strategy === "rr" ? names : [...names].sort(), [
+        "a",
+        "b",
+      ]);
+      for (const [index, tid] of children.entries()) {
+        const name = names[index]!;
+        if (agentType === "claude") {
+          assert.equal(client.tasks.get(tid)?.usageProfile, profile(name));
+        } else {
+          await client.waitFor(
+            `child ${tid} command sees ${name}'s environment`,
+            () =>
+              [...client.tasks.get(tid)!.blocks.values()].some(
+                (block) =>
+                  block.type === "tool_use" &&
+                  block.result &&
+                  extractResultText(block.result.content)?.includes(
+                    `pool-profile-${name}`,
+                  ),
+              ),
+          );
+        }
+      }
+    },
+  );
+}
+
+harnessTest(
+  "keep-context mode switches preserve the pooled member and rotation",
+  { cydoConfig: poolConfig() },
+  async ({ client, agentType, backend }) => {
+    setupProfiles(agentType, backend);
+    setupTypes();
+    const parent = await client.createTask(
+      agentType,
+      "call task pooled-rr call switchmode next",
+    );
+    const child = await client.waitFor(
+      "pooled child",
+      () => client.childTids(parent, "subtask")[0],
+    );
+    await client.waitFor(
+      "child switches modes",
+      () => client.tasks.get(child)?.taskType === "pooled-next",
+    );
+    assert.equal(client.tasks.get(child)?.agentName, "a");
+    await runPooled(client, "rr", "b");
+  },
+);
+
+harnessTest(
+  "allocated tasks resume on their original members while rotation restarts",
+  { cydoConfig: poolConfig() },
+  async ({ client, agentType, backend }) => {
+    setupProfiles(agentType, backend);
+    const a = await runPooled(client, "rr", "a");
+    const b = await runPooled(client, "rr", "b");
+    // Leave the live cursor on B so the next selection distinguishes a restart.
+    await runPooled(client, "rr", "a");
+    await restart(client, backend);
+    for (const [tid, name] of [
+      [a, "a"],
+      [b, "b"],
+    ] as const) {
+      await client.reloadHistory(tid);
+      await sendTurn(client, tid);
+      assert.equal(client.tasks.get(tid)?.agentName, name);
+    }
+    await runPooled(client, "rr", "a");
+  },
+);
+
+harnessTest(
+  "membership reload affects drafts and new tasks while pinned tasks retain their member",
+  { cydoConfig: poolConfig() },
+  async ({ client, agentType, backend }) => {
+    setupProfiles(agentType, backend);
+    await runPooled(client, "rr", "a");
+    const b = await runPooled(client, "rr", "b");
+    const pending = await draft(client, "rr");
+    writeTestConfig(configPath, poolConfig(true));
+    await client.waitFor("reloaded pool catalog", () =>
+      client.frames.some(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "agents_list" &&
+          frame.agents.some(
+            (agent) =>
+              agent.name === "rr" && agent.display_name === "Reloaded rotation",
+          ),
+      ),
+    );
+    await endTask(client, b);
+    assert.equal(client.tasks.get(b)?.alive, false);
+    await sendTurn(client, b);
+    assert.equal(client.tasks.get(b)?.agentName, "b");
+    await runPooled(client, "rr", "a");
+    await sendTurn(client, pending);
+    assert.equal(client.tasks.get(pending)?.agentName, "a");
+  },
+);
+
+harnessTest(
+  "a pool draft serves pre-session file and Git reads through its first member",
+  { cydoConfig: poolConfig() },
+  async ({ client, agentType, backend }) => {
+    setupProfiles(agentType, backend);
+    const path = join(workspace, "pool-read.md");
+    const text = "pre-session read marker";
+    writeFileSync(path, text);
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", workspace, ...args], {
+        encoding: "utf8",
+      }).trim();
+    git("init", "-q");
+    git("add", "pool-read.md");
+    git(
+      "-c",
+      "user.name=Pool test",
+      "-c",
+      "user.email=pool@example.invalid",
+      "commit",
+      "-qm",
+      "Pool draft commit",
+    );
+    const hash = git("rev-parse", "HEAD");
+    const tid = await draft(client, "rr");
+    const file = await fetch(
+      `${backend.baseURL}/api/live-file?` +
+        new URLSearchParams({ tid: String(tid), path }),
+    );
+    assert.equal(file.status, 200);
+    assert.equal(await file.text(), text);
+    const commit = await fetch(
+      `${backend.baseURL}/api/git-commit?` +
+        new URLSearchParams({
+          tid: String(tid),
+          hash,
+          repository: workspace,
+        }),
+    );
+    assert.equal(commit.status, 200);
+    assert.match(JSON.stringify(await commit.json()), /Pool draft commit/);
+    assert.equal(client.tasks.get(tid)?.agentName, "rr");
+    await runPooled(client, "rr", "a");
+  },
+);
+
+harnessTest(
+  "a draft can recover after its configured pool or agent is removed",
+  {
+    cydoConfig:
+      poolConfig().replace(`default_agent: ${driver}`, "default_agent: rr") +
+      `  removable: {driver: ${driver}}\n`,
+  },
+  async ({ client }) => {
+    const poolDraft = await draft(client);
+    const agentDraft = await draft(client, "removable");
+    writeTestConfig(
+      configPath,
+      poolConfig().replace(/  rr:\n[\s\S]*?(?=  lru:\n)/, ""),
+    );
+    await client.waitFor("reloaded config without the draft agents", () =>
+      client.frames.some(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "agents_list" &&
+          !frame.agents.some(
+            ({ name }) => name === "rr" || name === "removable",
+          ),
+      ),
+    );
+    for (const [tid, name] of [
+      [poolDraft, "rr"],
+      [agentDraft, "removable"],
+    ] as const) {
+      client.sendMessage(tid, "This draft needs a configured agent");
+      await client.waitFor("draft launch failure", () => {
+        const task = client.tasks.get(tid);
+        return (
+          task?.status === "failed" &&
+          task.error?.includes(`Unknown configured agent: ${name}`)
+        );
+      });
+      const correlation_id = crypto.randomUUID();
+      client["send"]({
+        type: "set_agent_name",
+        tid,
+        agent_name: driver,
+        correlation_id,
+      });
+      await client.waitFor(
+        "the failed draft changes agent",
+        () => client.tasks.get(tid)?.agentName === driver,
+      );
+      await sendTurn(client, tid, "The draft still works");
+    }
+  },
+);
+
+// Codex supplies the driver-served history watermark that must survive a cross-driver reload.
+harnessTest(
+  "a stopped Codex task with history refuses a Claude pool using its former agent name",
+  {
+    only: ["codex"],
+    because: "Codex uses driver-served native history",
+    cydoConfig: poolConfig() + "  replaced: {driver: codex}\n",
+  },
+  async ({ client }) => {
+    const tid = await draft(client, "replaced");
+    await sendTurn(client, tid, "Remember the original task");
+    await endTask(client, tid);
+    const history = await client.reloadHistory(tid);
+    assert.ok(
+      [...history.blocks.values()].some((block) =>
+        block.text?.includes("Remember the original task"),
+      ),
+    );
+
+    const liveTid = await draft(client, "replaced");
+    await sendTurn(client, liveTid, "Leave this process running");
+
+    writeTestConfig(
+      configPath,
+      poolConfig() +
+        `  replacement-member: {driver: claude}
+  replaced:
+    display_name: Replacement pool
+    pool: {strategy: round_robin, members: [replacement-member]}
+`,
+    );
+    await client.waitFor("reload replaces the agent with the pool", () =>
+      client.frames.some(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "agents_list" &&
+          frame.agents.some(
+            ({ name, display_name }) =>
+              name === "replaced" && display_name === "Replacement pool",
+          ),
+      ),
+    );
+    client.sendMessage(tid, "Resume this Codex task");
+    await client.waitFor("task refuses the replacement pool", () => {
+      const task = client.tasks.get(tid);
+      return (
+        task?.status === "failed" &&
+        task.error?.includes(
+          "Restore the original agent under this name in the config to resume its history.",
+        )
+      );
+    });
+    const liveStatus = client.tasks.get(liveTid)?.status;
+    const since = client.rawFrames.length;
+    client.sendMessage(liveTid, "Try to use the old agent while it is live");
+    await client.waitFor("live task refuses the replacement pool", () =>
+      client.rawFrames.slice(since).some((raw) => {
+        const frame = raw as { type?: string; tid?: number; reason?: string };
+        return (
+          frame.type === "cydo/submission_rejected" &&
+          frame.tid === liveTid &&
+          frame.reason?.includes("Restore the original agent")
+        );
+      }),
+    );
+    assert.equal(client.tasks.get(liveTid)?.alive, true);
+    assert.equal(client.tasks.get(liveTid)?.status, liveStatus);
+
+    const another = await draft(client, driver);
+    await sendTurn(client, another, "The backend still serves new tasks");
+  },
+);
+
+async function setUsage(
+  member: string,
+  fiveHour: number,
+  sevenDay?: number,
+  resetSeconds = 18_000,
+) {
+  const response = await fetch("http://127.0.0.1:9000/api/claude-usage", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      token: `pool-token-${member}`,
+      status: 200,
+      body: {
+        five_hour: { utilization: fiveHour },
+        seven_day:
+          sevenDay === undefined
+            ? null
+            : {
+                utilization: sevenDay,
+                resets_at: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+              },
+      },
+      fiveHourResetAfterSeconds: resetSeconds,
+    }),
+  });
+  assert.equal(response.status, 204);
+}
+
+function waitForUsage(
+  client: HarnessClient,
+  member: string,
+  window: string,
+  utilization: number,
+) {
+  return client.waitFor(
+    `${member}'s ${window} usage reaches ${utilization}%`,
+    () =>
+      client.frames.some(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "agent_usage" &&
+          frame.profile === profile(member) &&
+          frame.windows.some(
+            (entry) => entry.id === window && entry.utilization === utilization,
+          ),
+      ),
+  );
+}
+
+// Only Claude exposes the plan-usage capability.
+harnessTest(
+  "score uses each member's polled usage and picks the earliest exhausted reset",
+  {
+    only: ["claude"],
+    because: "Only Claude exposes the plan-usage capability",
+    cydoConfig: poolConfig(false, true),
+    backendEnv: {
+      ANTHROPIC_API_KEY: "",
+      CLAUDE_CODE_OAUTH_TOKEN: "",
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "",
+      HTTPS_PROXY: "http://127.0.0.1:9000",
+      NODE_TLS_REJECT_UNAUTHORIZED: "0",
+    },
+  },
+  async ({ client, agentType, backend }) => {
+    setupProfiles(agentType, backend);
+    for (const member of ["a", "b"]) {
+      writeFileSync(
+        join(profile(member), ".credentials.json"),
+        JSON.stringify({
+          claudeAiOauth: {
+            accessToken: `pool-token-${member}`,
+            refreshToken: "fake",
+            expiresAt: Date.now() + 86_400_000,
+            scopes: ["user:profile", "user:inference"],
+            subscriptionType: "max",
+            rateLimitTier: "default_claude_max_20x",
+          },
+        }),
+      );
+    }
+    await setUsage("a", 80);
+    await setUsage("b", 10);
+    const a = await runPooled(client, "scored", "a");
+    await waitForUsage(client, "a", "five_hour", 80);
+    const b = await runPooled(client, "scored", "b");
+    await waitForUsage(client, "b", "five_hour", 10);
+    await runPooled(client, "scored", "b");
+
+    await setUsage("b", 10, 95);
+    await sendTurn(client, b);
+    await waitForUsage(client, "b", "seven_day", 95);
+    await runPooled(client, "scored", "a");
+
+    // OAuth polls carry utilization and reset times, so 100% models exhaustion here.
+    await setUsage("a", 100, undefined, 7200);
+    await setUsage("b", 100, 95, 3600);
+    await sendTurn(client, a);
+    await sendTurn(client, b);
+    await waitForUsage(client, "a", "five_hour", 100);
+    await waitForUsage(client, "b", "five_hour", 100);
+    await runPooled(client, "scored", "b");
+  },
+);

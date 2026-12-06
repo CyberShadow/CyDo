@@ -1082,7 +1082,7 @@ singletons:
 YAML");
 	scope(exit) remove(path);
 	auto config = loadTaskTypes(path);
-	auto errors = validateTaskTypes(config.types, config.entryPoints, config.singletons, _ => true);
+	auto errors = validateTaskTypes(config.types, config.entryPoints, config.singletons, name => [name]);
 	assert(errors == [
 		"caller: creatable_entry_points 'missing' references unknown entry point",
 		"caller: creatable_entry_points 'background' targets system entry point",
@@ -1346,7 +1346,7 @@ string resolveModelClass(DjinjaTemplate expr, string workspace, string agent)
 // ---------------------------------------------------------------------------
 
 string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
-	SingletonDef[] singletons, bool delegate(string) isConfiguredAgentName,
+	SingletonDef[] singletons, const(string)[] delegate(string) agentMembers,
 	string[] typesDirs = null)
 {
 	import cydo.foundation.system.framing : validateTemplateSource;
@@ -1682,102 +1682,125 @@ string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
 			if (allowed.length == 0)
 				errors ~= def.name ~ ": allowed_agents must list at least one agent; omit it to allow all";
 			foreach (name; allowed)
-				if (!isConfiguredAgentName(name))
+				if (agentMembers(name) is null)
 					errors ~= format("%s.allowed_agents: '%s' is not a configured agent", def.name, name);
 			if (allowed.length && !def.agent.dynamic && !allowed.canFind(def.agent.source))
 				errors ~= format("%s: agent '%s' is not in allowed_agents [%s]", def.name,
 					def.agent.source, allowed.join(", "));
 		}
-		if (!def.agent.dynamic && !isConfiguredAgentName(def.agent.source))
+		if (!def.agent.dynamic && agentMembers(def.agent.source) is null)
 			errors ~= format("%s: agent '%s' is not a configured agent", def.name,
 				def.agent.source);
 	}
 
-	// 2. keep_context cluster-agreement check (union-find on undirected edges).
-	//    Hardcoded agent literals within the same cluster must agree.
+	return errors ~ validateKeepContextAgentClusters(types, agentMembers).values
+		.map!(conflict => conflict.message).array;
+}
+
+package(cydo) struct KeepContextAgentConflict
+{
+	string message;
+	string[] literals;
+}
+
+package(cydo) KeepContextAgentConflict[string] validateKeepContextAgentClusters(TaskTypeDef[] types,
+	const(string)[] delegate(string) agentMembers)
+{
+	KeepContextAgentConflict[string] errors;
+	// Hardcoded agents within a keep_context cluster must have the same members.
+	string[string] ufParent;
+	foreach (ref t; types)
+		ufParent[t.name] = t.name;
+
+	string ufFind(string x)
 	{
-		string[string] ufParent;
-		foreach (ref t; types)
-			ufParent[t.name] = t.name;
-
-		string ufFind(string x)
+		string root = x;
+		while (ufParent[root] != root)
+			root = ufParent[root];
+		// path compression
+		string cur = x;
+		while (cur != root)
 		{
-			string root = x;
-			while (ufParent[root] != root)
-				root = ufParent[root];
-			// path compression
-			string cur = x;
-			while (cur != root)
-			{
-				auto next = ufParent[cur];
-				ufParent[cur] = root;
-				cur = next;
-			}
-			return root;
+			auto next = ufParent[cur];
+			ufParent[cur] = root;
+			cur = next;
 		}
+		return root;
+	}
 
-		void ufUnite(string a, string b)
+	void ufUnite(string a, string b)
+	{
+		auto ra = ufFind(a), rb = ufFind(b);
+		if (ra != rb)
+			ufParent[ra] = rb;
+	}
+
+	foreach (ref t; types)
+	{
+		foreach (_, ref cont; t.continuations)
+			if (cont.keep_context && types.byName(cont.task_type) !is null)
+				ufUnite(t.name, cont.task_type);
+		if (t.on_yield.task_type.length > 0 && t.on_yield.keep_context
+			&& types.byName(t.on_yield.task_type) !is null)
+			ufUnite(t.name, t.on_yield.task_type);
+	}
+
+	// Group types by cluster root
+	string[][string] clusterMembers;
+	foreach (ref t; types)
+		clusterMembers[ufFind(t.name)] ~= t.name;
+
+	foreach (root, ref members; clusterMembers)
+	{
+		if (members.length < 2)
+			continue;
+
+		string[] literals;
+		string[string] hardcodedAgents;
+		foreach (m; members)
 		{
-			auto ra = ufFind(a), rb = ufFind(b);
-			if (ra != rb)
-				ufParent[ra] = rb;
-		}
-
-		foreach (ref t; types)
-		{
-			foreach (_, ref cont; t.continuations)
-				if (cont.keep_context && types.byName(cont.task_type) !is null)
-					ufUnite(t.name, cont.task_type);
-			if (t.on_yield.task_type.length > 0 && t.on_yield.keep_context
-				&& types.byName(t.on_yield.task_type) !is null)
-				ufUnite(t.name, t.on_yield.task_type);
-		}
-
-		// Group types by cluster root
-		string[][string] clusterMembers;
-		foreach (ref t; types)
-			clusterMembers[ufFind(t.name)] ~= t.name;
-
-		foreach (root, ref members; clusterMembers)
-		{
-			if (members.length < 2)
+			auto dp = types.byName(m);
+			if (dp.agent.dynamic)
 				continue;
-
-			// Collect hardcoded agent values per member
-			string[string] hardcodedAgents;
-			foreach (m; members)
-			{
-				auto dp = types.byName(m);
-				if (dp !is null && !dp.agent.dynamic)
-					hardcodedAgents[m] = dp.agent.source;
-			}
-
-			// Check for disagreement
-			bool[string] distinctVals;
-			foreach (v; hardcodedAgents.values)
-				distinctVals[v] = true;
-			if (distinctVals.length <= 1)
-				continue;
-
-			sort(members);
-			string[] disagreements;
-			foreach (m; members)
-				if (auto p = m in hardcodedAgents)
-					disagreements ~= m ~ "='" ~ *p ~ "'";
-			errors ~= format("keep_context cluster {%s}: hardcoded agent values disagree (%s)",
-				members.join(", "), disagreements.join(", "));
+			auto literal = dp.agent.source;
+			literals ~= literal;
+			if (agentMembers(literal) !is null)
+				hardcodedAgents[m] = literal;
 		}
+
+		// Check for disagreement
+		import std.algorithm : any, canFind;
+		auto configuredLiterals = hardcodedAgents.values;
+		if (configuredLiterals.length < 2)
+			continue;
+		auto referenceMembers = agentMembers(configuredLiterals[0]);
+		if (!configuredLiterals[1 .. $].any!((literal) {
+			auto candidate = agentMembers(literal);
+			return candidate.length != referenceMembers.length
+				|| candidate.any!(name => !referenceMembers.canFind(name));
+		}))
+			continue;
+
+		sort(members);
+		string[] disagreements;
+		foreach (m; members)
+			if (auto p = m in hardcodedAgents)
+				disagreements ~= m ~ "='" ~ *p ~ "'";
+		errors[root] = KeepContextAgentConflict(
+			format("keep_context cluster {%s}: hardcoded agent values disagree (%s)",
+				members.join(", "), disagreements.join(", ")),
+			literals);
 	}
 
 	return errors;
 }
 
 string[] validateTaskTypes(TaskTypeDef[] types, UserEntryPointDef[] entryPoints,
-	SingletonDef[] singletons, bool function(string) isConfiguredAgentName,
+	SingletonDef[] singletons, const(string)[] function(string) agentMembers,
 	string[] typesDirs = null)
 {
 	return validateTaskTypes(types, entryPoints, singletons,
-		(string name) => isConfiguredAgentName(name), typesDirs);
+		(string name) => agentMembers(name), typesDirs);
 }
 
 /// Compute which types are "tree-read-only": the type itself is read_only,
@@ -2520,19 +2543,19 @@ unittest
 // Agent field unit tests
 // ---------------------------------------------------------------------------
 
-version (unittest) private bool isKnownTestAgent(string name)
+version (unittest) private const(string)[] isKnownTestAgent(string name)
 {
-	return ["claude", "codex", "copilot", "pi"].canFind(name);
+	return ["claude", "codex", "copilot", "pi"].canFind(name) ? [name] : null;
 }
 
-version (unittest) private bool isConfiguredCustomTestAgent(string name)
+version (unittest) private const(string)[] isConfiguredCustomTestAgent(string name)
 {
-	return name == "work-claude";
+	return name == "work-claude" ? [name] : null;
 }
 
-version (unittest) private bool rejectAllTestAgents(string name)
+version (unittest) private const(string)[] rejectAllTestAgents(string name)
 {
-	return false;
+	return null;
 }
 
 unittest // 1. loadTaskTypes injects defaultAgentExpr when no agent: field is present
@@ -3504,4 +3527,41 @@ unittest // A higher-priority list replaces the lower layer and is validated as 
 		auto errors = validateTaskTypes(config.types, config.entryPoints, config.singletons, &isKnownTestAgent);
 		assert(errors.canFind(pair[1]), errors.join("\n"));
 	}
+}
+
+unittest // Keep-context literals must resolve to the same set of concrete agents.
+{
+	TaskTypeDef a;
+	a.name = "source";
+	a.agent = "first-pool";
+	ContinuationDef edge;
+	edge.task_type = "destination";
+	edge.prompt_template = "switch.md";
+	edge.keep_context = true;
+	a.on_yield = edge;
+
+	TaskTypeDef b;
+	b.name = "destination";
+	const(string)[] members(string name)
+	{
+		switch (name)
+		{
+			case "first-pool": return ["a", "b"];
+			case "second-pool": return ["b", "a"];
+			case "a": return ["a"];
+			default: return null;
+		}
+	}
+
+	a.on_yield = typeof(a.on_yield).init;
+	assert(validateTaskTypes([a], [], [], &members).length == 0);
+	a.on_yield = edge;
+	b.agent = "first-pool";
+	assert(validateTaskTypes([a, b], [], [], &members).length == 0);
+	b.agent = "second-pool";
+	assert(validateTaskTypes([a, b], [], [], &members).length == 0);
+	b.agent = "a";
+	assert(validateTaskTypes([a, b], [], [], &members).canFind!q{a.canFind("keep_context cluster")});
+	b.agent = "missing";
+	assert(validateTaskTypes([a, b], [], [], &members).canFind!q{a.canFind("agent 'missing' is not a configured agent")});
 }

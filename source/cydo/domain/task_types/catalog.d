@@ -3,7 +3,7 @@ module cydo.domain.task_types.catalog;
 version (unittest) import cydo.foundation.testing : requireUnprivilegedTestRunner, TestDir;
 
 import core.sys.posix.sys.stat : S_ISDIR;
-import std.algorithm : map, reverse, sort;
+import std.algorithm : all, map, reverse, sort;
 import std.array : array, join;
 import dyaml.node : Node;
 import std.logger : warningf;
@@ -14,7 +14,7 @@ import cydo.foundation.platform.path : directoryEntryPaths, existingPathAttribut
 import cydo.runtime.config.paths : configPath, userDefsDir, userTaskTypesPath;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, SingletonDef, byName, computeReachesWorktree,
-	computeTreeReadOnly, mergeTaskTypeLayers, parseTaskTypeRoot, readTaskTypeLayers, validateTaskTypes;
+	computeTreeReadOnly, mergeTaskTypeLayers, parseTaskTypeRoot, readTaskTypeLayers, validateKeepContextAgentClusters, validateTaskTypes;
 
 private string[] orderedPackDirectories(string[] paths)
 {
@@ -105,18 +105,18 @@ class TaskTypeCatalog
 	private string configDir;
 	private string taskTypesDir;
 	private string taskTypesPath;
-	private bool delegate(string) isConfiguredAgentName;
+	private const(string)[] delegate(string) agentMembers;
 	private void delegate(string, string, bool) onProjectLoad;
 	private void delegate(string) beforeProjectLoad;
 
-	this(string configDir, string taskTypesDir, string taskTypesPath, bool delegate(string) isConfiguredAgentName,
+	this(string configDir, string taskTypesDir, string taskTypesPath, const(string)[] delegate(string) agentMembers,
 		void delegate(string projectPath, string error, bool keptPrevious) onProjectLoad = null,
 		void delegate(string projectPath) beforeProjectLoad = null)
 	{
 		this.configDir = configDir;
 		this.taskTypesDir = taskTypesDir;
 		this.taskTypesPath = taskTypesPath;
-		this.isConfiguredAgentName = isConfiguredAgentName;
+		this.agentMembers = agentMembers;
 		this.onProjectLoad = onProjectLoad is null
 			? delegate void(string projectPath, string error, bool keptPrevious) {}
 			: onProjectLoad;
@@ -125,18 +125,18 @@ class TaskTypeCatalog
 			: beforeProjectLoad;
 	}
 
-	this(string configDir, string taskTypesDir, string taskTypesPath, bool function(string) isConfiguredAgentName,
+	this(string configDir, string taskTypesDir, string taskTypesPath, const(string)[] function(string) agentMembers,
 		void delegate(string projectPath, string error, bool keptPrevious) onProjectLoad = null,
 		void delegate(string projectPath) beforeProjectLoad = null)
 	{
-		this(configDir, taskTypesDir, taskTypesPath, (string name) => isConfiguredAgentName(name),
+		this(configDir, taskTypesDir, taskTypesPath, (string name) => agentMembers(name),
 			onProjectLoad, beforeProjectLoad);
 	}
 
 	private void validateSnapshot(TaskTypeSnapshot snapshot, string paths)
 	{
 		auto errors = validateTaskTypes(snapshot.types, snapshot.entryPoints, snapshot.singletons,
-			isConfiguredAgentName, snapshot.promptDirs);
+			agentMembers, snapshot.promptDirs);
 		if (errors.length > 0)
 			throw new ConfigFileException(ConfigErrorKind.invalid, paths, errors.join("; "));
 	}
@@ -218,7 +218,7 @@ class TaskTypeCatalog
 			reloadProject(projectPath);
 	}
 
-	void checkAgents(bool delegate(string) candidate)
+	void checkAgents(const(string)[] delegate(string) candidate, bool delegate(string) keepsAgentKind)
 	{
 		ensureGlobal();
 		auto snapshot = &global.snapshot;
@@ -226,6 +226,23 @@ class TaskTypeCatalog
 			candidate, snapshot.promptDirs);
 		if (errors.length > 0)
 			throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), errors.join("; "));
+
+		// Projects can veto the global reload for pool membership changes.
+		// Added, removed, and redefined names are handled by reloadProject.
+		foreach (path, ref project; projects)
+		{
+			if (project.snapshot is null)
+				continue;
+			auto types = project.snapshot.types;
+			auto conflicts = validateKeepContextAgentClusters(types, candidate);
+			if (conflicts.length == 0)
+				continue;
+			auto existing = validateKeepContextAgentClusters(types, agentMembers);
+			foreach (cluster, conflict; conflicts)
+				if (cluster !in existing && conflict.literals.all!(name => keepsAgentKind(name)))
+					throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir),
+						path ~ ": " ~ conflict.message);
+		}
 	}
 
 	private TaskTypeSnapshot* ensureProject(string projectPath)
@@ -328,9 +345,9 @@ version (unittest) private void writeProjectTaskTypes(string projectPath, string
 	write(buildPath(projectPath, ".cydo", "task-types.yaml"), yaml);
 }
 
-version (unittest) private bool isKnownTestAgent(string name)
+version (unittest) private const(string)[] isKnownTestAgent(string name)
 {
-	return ["claude", "codex", "copilot", "pi"].canFind(name);
+	return ["claude", "codex", "copilot", "pi"].canFind(name) ? [name] : null;
 }
 
 unittest
@@ -993,18 +1010,18 @@ unittest // A candidate agent set must satisfy pins in the accepted global catal
 	PackCatalogFixture fixture;
 	fixture.setup(root);
 	write(userTaskTypesPath(fixture.userConfig), PackCatalogFixture.yaml("pinned") ~ "    agent: work-claude\n");
-	bool acceptsPinnedAgent(string name)
+	const(string)[] acceptsPinnedAgent(string name)
 	{
-		return name == "work-claude" || isKnownTestAgent(name);
+		return name == "work-claude" ? [name] : isKnownTestAgent(name);
 	}
 	auto catalog = new TaskTypeCatalog(fixture.userConfig, fixture.shipped, buildPath(fixture.shipped, "task-types.yaml"),
 		&acceptsPinnedAgent);
 	catalog.reloadGlobal();
 
-	auto error = collectException!ConfigFileException(catalog.checkAgents(name => isKnownTestAgent(name)));
+	auto error = collectException!ConfigFileException(catalog.checkAgents(name => isKnownTestAgent(name), (string name) => true));
 	assert(error !is null && error.kind == ConfigErrorKind.invalid && error.path == configPath(fixture.userConfig));
 	assert(error.msg.canFind("agent 'work-claude' is not a configured agent"), error.msg);
-	catalog.checkAgents(&acceptsPinnedAgent);
+	catalog.checkAgents(&acceptsPinnedAgent, (string name) => true);
 }
 
 unittest // Invalid prompt sources reject catalog reloads through the typed boundary.
@@ -1041,7 +1058,7 @@ unittest // Invalid prompt sources reject catalog reloads through the typed boun
 	assert(loads == [tuple(fixture.project, cast(string) null, false)]);
 
 	write(prompt, "{{ default }}\n");
-	auto agentCheck = collectException!ConfigFileException(catalog.checkAgents(_ => true));
+	auto agentCheck = collectException!ConfigFileException(catalog.checkAgents(name => [name], (string name) => true));
 	assert(agentCheck !is null && agentCheck.kind == ConfigErrorKind.invalid && agentCheck.path == configPath(fixture.userConfig));
 	assert(agentCheck.msg.canFind(prompt) && agentCheck.msg.canFind("extends {{ default }}"));
 
@@ -1240,4 +1257,45 @@ unittest // A project prompt without YAML takes precedence and is validated on r
 	catalog.reloadProject(fixture.project);
 	assert(catalog.loadError(fixture.project) is null);
 	assert(promptTemplateSource(catalog.promptSearchPath(fixture.project), promptName) == "Repaired project start\n");
+}
+
+unittest // Config reload rejects membership that breaks an accepted keep-context cluster.
+{
+	import std.exception : collectException;
+
+	foreach (projectLocal; [false, true])
+	{
+		auto scratch = TestDir("tc");
+		PackCatalogFixture fixture;
+		fixture.setup(scratch.path);
+		auto config = projectLocal ? fixture.projectConfig : fixture.userConfig;
+		mkdirRecurse(config);
+		write(userTaskTypesPath(config), q"EOS
+task_types:
+  pool-source:
+    agent: first-pool
+    continuations:
+      continue: {task_type: pool-target, keep_context: true, prompt_template: prompts/start.md}
+  pool-target:
+    agent: second-pool
+EOS");
+		const(string)[] original(string name)
+		{
+			return ["first-pool", "second-pool"].canFind(name) ? ["a", "b"] : isKnownTestAgent(name);
+		}
+		auto catalog = new TaskTypeCatalog(fixture.userConfig, fixture.shipped,
+			buildPath(fixture.shipped, "task-types.yaml"), &original);
+		catalog.reloadGlobal();
+		if (projectLocal)
+			assert(catalog.hasTaskTypes(fixture.project));
+		const(string)[] changed(string name)
+		{
+			return name == "second-pool" ? ["a"] : original(name);
+		}
+		auto error = collectException!ConfigFileException(catalog.checkAgents(&changed, (string name) => true));
+		assert(error !is null && error.msg.canFind("keep_context cluster"));
+		catalog.checkAgents(name => original(name), (string name) => true);
+		if (projectLocal)
+			assert(error.msg.canFind(fixture.project));
+	}
 }

@@ -61,7 +61,7 @@ string viewAgentName(ref CydoConfig config, string name)
 	return name;
 }
 
-enum TaskAgentState { configured, unconfigured }
+enum TaskAgentState { configured, unallocatedPool, boundPool, unconfigured }
 
 final class TaskAgentUnavailable : Exception
 {
@@ -91,8 +91,18 @@ struct TaskAgentName
 
 TaskAgentName resolveTaskAgentName(ref CydoConfig config, int tid, string stored, bool bound)
 {
+	import std.format : format;
+
 	if (isConfiguredAgentName(config, stored))
 		return TaskAgentName(TaskAgentState.configured, stored, stored);
+	if (isPoolName(config, stored))
+	{
+		if (!bound)
+			return TaskAgentName(TaskAgentState.unallocatedPool, stored, viewAgentName(config, stored));
+		return TaskAgentName(TaskAgentState.boundPool, stored, null, format!(
+			"Task %s has native history but names pool %s. Restore the original agent under this name in the config to resume its history.")
+			(tid, stored));
+	}
 	return TaskAgentName(TaskAgentState.unconfigured, stored, null, "Unknown configured agent: " ~ stored);
 }
 
@@ -295,7 +305,7 @@ string effectiveDefaultAgentName(ref CydoConfig config, string workspaceName = "
 		foreach (ref ws; config.workspaces)
 			if (ws.name == workspaceName && ws.default_agent.length > 0)
 			{
-				if (!isConfiguredAgentName(config, ws.default_agent))
+				if (!isSelectableAgentName(config, ws.default_agent))
 					throw new Exception("Workspace '" ~ workspaceName
 						~ "' default_agent references unknown configured agent: "
 						~ ws.default_agent);
@@ -305,7 +315,7 @@ string effectiveDefaultAgentName(ref CydoConfig config, string workspaceName = "
 
 	if (config.default_agent.length > 0)
 	{
-		if (!isConfiguredAgentName(config, config.default_agent))
+		if (!isSelectableAgentName(config, config.default_agent))
 			throw new Exception("default_agent references unknown configured agent: "
 				~ config.default_agent);
 		return config.default_agent;
@@ -331,16 +341,30 @@ string effectiveDefaultAgentName(ref CydoConfig config, string workspaceName = "
 	throw new Exception("No default agent could be resolved");
 }
 
+enum TaskAgentCheck { choice, keep }
+
 struct TaskAgentPolicy
 {
 	string[] allowed;
 	private const(TaskTypeDef)* type;
 	private string workspace;
 	private string[] workspaceAgents;
+	private CydoConfig* config;
 
-	void requireAllowed(string agent) const
+	bool allows(string agent, TaskAgentCheck check = TaskAgentCheck.choice)
 	{
-		enforce(allowed.canFind(agent), format(
+		if (allowed.canFind(agent))
+			return true;
+		if (check == TaskAgentCheck.keep && isConfiguredAgentName(*config, agent))
+			foreach (name; allowed)
+				if (agentMembers(*config, name).canFind(agent))
+					return true;
+		return false;
+	}
+
+	void requireAllowed(string agent, TaskAgentCheck check = TaskAgentCheck.choice)
+	{
+		enforce(allows(agent, check), format(
 			"task type '%s' cannot use agent '%s' in workspace '%s'; allowed agents: [%s]",
 			type.name, agent, workspace, allowed.join(", ")));
 	}
@@ -354,21 +378,21 @@ struct TaskAgentPolicy
 				choice, workspace, type.agent.source, e.msg, allowed.join(", ")), e);
 	}
 
-	string typeAgent(lazy string renderedAgent) const
+	string typeAgent(lazy string renderedAgent, TaskAgentCheck check = TaskAgentCheck.choice)
 	{
 		auto agent = renderChoice("task type '" ~ type.name ~ "'", renderedAgent);
-		requireAllowed(agent);
+		requireAllowed(agent, check);
 		return agent;
 	}
 
-	string entryDefault(ref CydoConfig config, string entryPoint) const
+	string entryDefault(ref CydoConfig config, string entryPoint)
 	{
 		enforce(allowed.length > 0, format(
 			"entry point '%s' cannot run in workspace '%s': task type allows [%s], workspace allows [%s]",
 			entryPoint, workspace, type.allowed_agents.value.join(", "), workspaceAgents.join(", ")));
 		auto agent = renderChoice("entry point '" ~ entryPoint ~ "'",
 			renderEntryDefaultAgent(config, type, workspace));
-		enforce(allowed.canFind(agent), format(
+		enforce(allows(agent), format(
 			"entry point '%s' in workspace '%s': agent expression '%s' resolved to '%s'; allowed agents: [%s]",
 			entryPoint, workspace, type.agent.source, agent, allowed.join(", ")));
 		return agent;
@@ -391,12 +415,12 @@ TaskAgentPolicy resolveTaskAgentPolicy(ref CydoConfig config, const TaskTypeDef*
 			break;
 		}
 	string[] allowed;
-	foreach (name; config.agents.byKey)
+	foreach (name; config.agents.keys ~ config.agents.pools.keys)
 		if ((workspaceAgents is null || workspaceAgents.canFind(name))
 			&& (!type.allowed_agents.set || type.allowed_agents.value.canFind(name)))
 			allowed ~= name;
 	allowed.sort();
-	return TaskAgentPolicy(allowed, type, workspace, workspaceAgents);
+	return TaskAgentPolicy(allowed, type, workspace, workspaceAgents, &config);
 }
 
 string displayNameForDriver(AgentDriver driver)
@@ -665,10 +689,13 @@ unittest // Entry point defaults and runtime choices use the same workspace inte
 
 unittest
 {
-	import std.exception : collectException;
+	import std.algorithm : canFind;
+	import std.exception : assertThrown, collectException;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
 
 	CydoConfig config;
 	config.agents["member"] = AgentConfig.init;
+	config.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["member"], PoolStrategy.round_robin));
 	foreach (bound; [false, true])
 	{
 		auto member = resolveTaskAgentName(config, 7, "member", bound);
@@ -679,4 +706,33 @@ unittest
 		assert(missingError.state == TaskAgentState.unconfigured);
 		assert(missingError.msg == "Unknown configured agent: missing");
 	}
+	auto draft = resolveTaskAgentName(config, 7, "pool", false);
+	assert(draft.state == TaskAgentState.unallocatedPool && draft.require() == "member");
+	auto bound = resolveTaskAgentName(config, 7, "pool", true);
+	assert(bound.state == TaskAgentState.boundPool && bound.configured is null);
+	auto conflict = collectException!TaskAgentUnavailable(bound.require());
+	assert(conflict.state == TaskAgentState.boundPool);
+	assert(conflict.msg.canFind("Restore the original agent under this name in the config"));
+	assertThrown(viewAgentName(config, "missing"));
+}
+
+unittest // A pool and its members are distinct choices in a task type's allowlist.
+{
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import std.exception : assertThrown;
+
+	CydoConfig config;
+	config.agents["member"] = AgentConfig.init;
+	config.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["member"], PoolStrategy.round_robin));
+	TaskTypeDef type;
+	type.name = "review";
+	type.allowed_agents = SetInfo!(string[])(["pool"], true);
+	auto policy = resolveTaskAgentPolicy(config, &type, "local");
+	assert(policy.typeAgent("pool") == "pool");
+	assertThrown(policy.typeAgent("member"));
+
+	type.allowed_agents = SetInfo!(string[])(["member"], true);
+	policy = resolveTaskAgentPolicy(config, &type, "local");
+	assert(policy.typeAgent("member") == "member");
+	assertThrown(policy.typeAgent("pool"));
 }

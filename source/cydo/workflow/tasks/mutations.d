@@ -2800,7 +2800,7 @@ unittest
 		getTask: host.getTask,
 		agentForTask: (int) => revertAgent,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, revertAgent),
-		taskTypeCatalog: new TaskTypeCatalog(buildPath(root, "config"), root, yaml, (string name) => name == "codex"),
+		taskTypeCatalog: new TaskTypeCatalog(buildPath(root, "config"), root, yaml, (string name) => (name == "codex") ? [name] : null),
 		shuttingDown: () => shuttingDown,
 		publishTaskSnapshot: (int) {},
 		touchAndPersistLastActive: (int) {},
@@ -2898,7 +2898,7 @@ unittest
 	host.taskCreationRefusal = (const TaskData*) => null;
 	host.validateForkDestination = (const TaskData* source) {};
 	import cydo.agent.resolver : resolveTaskAgentName;
-	import cydo.runtime.config : AgentConfig, CydoConfig;
+	import cydo.runtime.config : AgentConfig, AgentPoolConfig, CydoConfig, PoolSpec, PoolStrategy;
 	CydoConfig forkConfig;
 	forkConfig.agents[task.agentName] = AgentConfig.init;
 	host.historySourceAgent = (const TaskData* source) {
@@ -3054,15 +3054,21 @@ unittest
 	const childrenBeforeReload = forkDatabase.loadTasks().length;
 	const forksBeforeReload = revertAgent.forkCalls;
 	forkConfig.agents.remove(customAgentName);
-	replies = null;
-	forkDiagnostics = null;
-	service.forkCodexTask(MutationReplySocket(reply), tid, "before:t2", access);
-	drainNextTicks();
-	const expected = "Unknown configured agent: " ~ customAgentName;
-	assert(replies.length == 1 && jsonParse!ErrorMessage(replies[0]).message.canFind(expected));
-	assert(forkDiagnostics.length == 1 && forkDiagnostics[0].canFind(expected));
-	assert(forkDatabase.loadTasks().length == childrenBeforeReload && revertAgent.forkCalls == forksBeforeReload);
-	assert(task.status == TaskStatus.active && runner.writableSession(tid) is liveForkSource);
+	foreach (replaceWithPool; [false, true])
+	{
+		if (replaceWithPool)
+			forkConfig.agents.pools[customAgentName] = AgentPoolConfig(null,
+				PoolSpec([originalAgentName], PoolStrategy.round_robin));
+		replies = null;
+		forkDiagnostics = null;
+		service.forkCodexTask(MutationReplySocket(reply), tid, "before:t2", access);
+		drainNextTicks();
+		const expected = replaceWithPool ? "Restore the original agent" : "Unknown configured agent: " ~ customAgentName;
+		assert(replies.length == 1 && jsonParse!ErrorMessage(replies[0]).message.canFind(expected));
+		assert(forkDiagnostics.length == 1 && forkDiagnostics[0].canFind(expected));
+		assert(forkDatabase.loadTasks().length == childrenBeforeReload && revertAgent.forkCalls == forksBeforeReload);
+		assert(task.status == TaskStatus.active && runner.writableSession(tid) is liveForkSource);
+	}
 	task.agentName = originalAgentName;
 
 	// End owns this idle route before its state transition starts.
@@ -3134,7 +3140,10 @@ version (unittest) package(cydo) final class MutationTestRunner : TaskSessionRun
 	{
 		import std.file : mkdir;
 		import std.path : buildPath;
+		import cydo.runtime.config : CydoConfig;
 
+		auto config = new CydoConfig;
+		host.currentConfig = () => config;
 		super(host);
 		sharedTmpPath_ = buildPath(fixtureRoot, "shared-tmp");
 		mkdir(sharedTmpPath_);

@@ -21,7 +21,7 @@ import std.array : join;
 import std.format : format;
 import std.exception : enforce;
 
-import cydo.agent.resolver : effectiveDefaultAgentName, isConfiguredAgentName;
+import cydo.agent.resolver : effectiveDefaultAgentName, isSelectableAgentName;
 import cydo.agent.drivers.registry : agentRegistry;
 import cydo.domain.usage.plan_usage : driverSupportsPlanUsage;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, PoolStrategy, configPath, effectiveDriver, loadConfig;
@@ -64,7 +64,7 @@ void resolveConfig(ref CydoConfig config)
 
 	if (config.default_agent.length > 0)
 	{
-		if (!isConfiguredAgentName(config, config.default_agent))
+		if (!isSelectableAgentName(config, config.default_agent))
 			throw new Exception("default_agent references unknown configured agent: "
 				~ config.default_agent);
 	}
@@ -73,13 +73,13 @@ void resolveConfig(ref CydoConfig config)
 
 	foreach (ref ws; config.workspaces)
 	{
-		if (ws.default_agent.length && !isConfiguredAgentName(config, ws.default_agent))
+		if (ws.default_agent.length && !isSelectableAgentName(config, ws.default_agent))
 			throw new Exception("Workspace '" ~ ws.name
 				~ "' default_agent references unknown configured agent: " ~ ws.default_agent);
 		if (!ws.allowed_agents.set)
 			continue;
 		foreach (name; ws.allowed_agents.value)
-			if (!isConfiguredAgentName(config, name))
+			if (!isSelectableAgentName(config, name))
 				throw new Exception(format("workspaces['%s'].allowed_agents: '%s' is not a configured agent",
 					ws.name, name));
 		auto defaultAgent = ws.default_agent.length ? ws.default_agent : config.default_agent;
@@ -648,6 +648,26 @@ unittest // Workspace agent restrictions are checked against the resolved config
 		root ~ "allowed_agents: [codex], default_agent: codex}}\n", "agents.yaml"), "agents.yaml");
 	resolveConfig(config);
 	assert(config.workspaces[0].allowed_agents.value == ["codex"]);
+}
+
+
+unittest // Explicit global and workspace defaults can name a pool.
+{
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	auto config = parseYamlConfigString!CydoConfig(q"YAML
+default_agent: shared
+workspaces:
+  local: {root: /tmp, default_agent: local-pool}
+agents:
+  work: {driver: claude}
+  shared: {pool: {members: [work], strategy: round_robin}}
+  local-pool: {pool: {members: [work], strategy: least_recently_used}}
+YAML", "config.yaml");
+	resolveConfig(config);
+
+	assert(config.default_agent == "shared");
+	assert(config.workspaces[0].default_agent == "local-pool");
 }
 
 unittest // Driver synthesis and the implicit default consider runnable agents only.

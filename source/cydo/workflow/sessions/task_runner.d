@@ -378,6 +378,7 @@ struct TaskSessionRunnerHost
 	string delegate() mcpSocketPath;
 	Agent delegate(int tid) agentForTask;
 	TaskAgent delegate(const TaskData*) taskAgent;
+	void delegate(int tid) allocatePoolMember;
 	void delegate(int tid, string agentSessionId) setAgentSessionId;
 	void delegate(int tid, TranslatedEvent ev) broadcastTask;
 	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
@@ -897,9 +898,12 @@ class TaskSessionRunner
 		auto agent = selected.agent;
 		if (selected.name.state != TaskAgentState.configured || !driverSupportsPlanUsage(agent.driver))
 			return null;
+		return usageProfileFor(ConfiguredNativeHistoryContext(selected.name.configured, td.workspace,
+			td.repoPath, taskReadOnly(td), TaskIsolationOverrides(td.overrides)), agent);
+	}
 
-		auto context = ConfiguredNativeHistoryContext(selected.name.configured, td.workspace,
-			td.repoPath, taskReadOnly(td), TaskIsolationOverrides(td.overrides));
+	string usageProfileFor(ConfiguredNativeHistoryContext context, Agent agent)
+	{
 		if (auto cached = context in usageProfiles_)
 			return *cached;
 
@@ -1354,7 +1358,7 @@ public:
 		auto singletonsSummary = formatCompactSingletonToolSummary(singletons);
 		if (typeDef !is null || !td.overrides.model_class.isNull || !td.overrides.effort.isNull)
 		{
-			auto spec = resolveTaskModel(td, taskAgent, patched, td.overrides);
+			auto spec = resolveTaskModel(td.workspace, selected.name.configured, taskAgent, patched, td.overrides);
 			sessionConfig.model = spec.model;
 			sessionConfig.effort = spec.effort;
 		}
@@ -1546,6 +1550,13 @@ public:
 		assert(td.taskType.length > 0,
 			"Task must have a task_type before spawning session");
 		auto selected = host_.taskAgent(td);
+		if (selected.name.state == TaskAgentState.unallocatedPool)
+		{
+			host_.allocatePoolMember(tid);
+			td = requireTask(tid, "Task disappeared during pool allocation");
+			selected = host_.taskAgent(td);
+			assert(selected.name.state == TaskAgentState.configured);
+		}
 		auto taskAgent = selected.require();
 		auto typeDef = inheritedTaskTypeDef(td);
 		scope (failure) releaseTaskLaunch(td);
@@ -2543,6 +2554,7 @@ public:
 		return applyTaskOverrides(inherited is null ? TaskTypeDef.init : *inherited, td.overrides);
 	}
 
+
 	ModelSpec resolveTaskModel(const TaskData* td)
 	{
 		return resolveTaskModel(td, td.overrides);
@@ -2551,20 +2563,20 @@ public:
 	ModelSpec resolveTaskModel(const TaskData* td, const TaskOverrides overrides)
 	{
 		auto inherited = inheritedTaskTypeDef(td);
-		return resolveTaskModel(td, host_.agentForTask(td.tid),
+		return resolveTaskModel(td.workspace, td.agentName, host_.agentForTask(td.tid),
 			inherited is null ? TaskTypeDef.init : *inherited, overrides);
 	}
 
-	package(cydo) static ModelSpec resolveTaskModel(const TaskData* td, Agent agent, TaskTypeDef def, const TaskOverrides overrides)
+	package(cydo) static ModelSpec resolveTaskModel(string workspace, string agentName, Agent agent, const TaskTypeDef def, const TaskOverrides overrides)
 	{
 		auto modelClass = overrides.model_class.isNull
-			? resolveModelClass(def.model_class, td.workspace, td.agentName)
+			? resolveModelClass(def.model_class, workspace, agentName)
 			: overrides.model_class.get;
 		auto spec = agent.resolveModelSpec(modelClass);
 		if (!overrides.effort.isNull)
 			spec.effort = overrides.effort.get;
 		enforce(spec.effort.length == 0 || driverSupportsEffort(agent.driver),
-			"Agent '" ~ td.agentName ~ "' does not support model effort. Clear the effort setting.");
+			"Agent '" ~ agentName ~ "' does not support model effort. Clear the effort setting.");
 		return spec;
 	}
 
@@ -3102,7 +3114,7 @@ version (unittest) package(cydo) TaskTypeCatalog gitMetadataTaskCatalog(
 	write(buildPath(defsDir, "prompts", "blank.md"), "Blank prompt\n");
 	write(buildPath(defsDir, "task-types.yaml"), yaml);
 	return new TaskTypeCatalog(buildPath(fixture.root, "config"), defsDir, buildPath(defsDir, "task-types.yaml"),
-		(string name) => name == "claude");
+		(string name) => (name == "claude") ? [name] : null);
 }
 
 version (unittest) package(cydo) SandboxConfig unrestrictedLaunchTestSandbox()
@@ -3298,6 +3310,44 @@ unittest
 			assert(tasks[1].launch.nativeHistoryProfile.root.length == 0);
 			assert(launch.processLaunch.nativeHistoryProfile.root.length > 0);
 			launchSandbox.cleanup(launch.processLaunch.sandbox);
+		});
+}
+
+@("A pre-session operation resolves its model with the first pool member")
+unittest
+{
+	import cydo.runtime.config : AgentPoolConfig, ModelSpecFields, PoolSpec, PoolStrategy;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-pool-operation",
+		(GitMetadataLaunchFixture fixture) {
+			auto catalog = gitMetadataTaskCatalog(fixture, q"EOS
+task_types:
+  operation:
+    model_class: "{{ missing_model() if agent == 'pool' else ('small' if agent == 'claude' else 'large') }}"
+EOS");
+			TaskData[int] tasks;
+			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
+			auto task = &tasks[1];
+			task.taskType = "operation";
+			task.agentName = "pool";
+
+			auto agent = new LinkedWorktreeSandboxTestAgent;
+			agent.setModelAliases(["small": ModelSpec(ModelSpecFields("haiku"))]);
+			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+				unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout,
+				agentForTask: (int) => agent);
+			auto config = runner.host_.currentConfig();
+			config.agents["target"] = config.agents["claude"];
+			config.agents.pools["pool"] = AgentPoolConfig(null,
+				PoolSpec(["claude", "target"], PoolStrategy.round_robin));
+			runner.host_.allocatePoolMember = (int) { assert(false, "Operation allocated a pool member"); };
+
+			auto typeDef = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("operation");
+			auto launch = runner.prepareOperationSessionLaunch(1, runner.host_.taskAgent(task), typeDef);
+			scope(exit) launchSandbox.cleanup(launch.processLaunch.sandbox);
+			assert(launch.sessionConfig.model == "haiku");
+			assert(task.agentName == "pool" && task.launch.nativeHistoryProfile.root.length == 0);
 		});
 }
 
@@ -3520,7 +3570,7 @@ unittest
 	write(buildPath(defsDir, "task-types.yaml"),
 		"task_types:\n  conversation:\n    model_class: large\n");
 	auto catalog = new TaskTypeCatalog(buildPath(root, "config"), defsDir, buildPath(defsDir, "task-types.yaml"),
-		(string name) => name == "claude");
+		(string name) => (name == "claude") ? [name] : null);
 
 	auto config = new CydoConfig;
 	config.sandbox = unrestrictedLaunchTestSandbox();
@@ -5357,6 +5407,8 @@ version (unittest) void finishFollowUpSession(scope ref const(ScopedEnv) gitEnv,
 			host.taskTypeCatalog = gitMetadataTaskCatalog(fixture, yaml);
 			auto agent = new YieldGateTestAgent;
 			configureControllableSessionHost(host, agent);
+			auto config = new CydoConfig;
+			host.currentConfig = () => config;
 			if (host.persistResultText is null)
 				host.persistResultText = (int tid, string resultText) {};
 			host.pump = (int tid) => false;
@@ -6826,4 +6878,209 @@ unittest
 		&& fixture.nudges[2].attempt == 1);
 	assert(fixture.tasks[1].status == TaskStatus.active && fixture.tasks[2].status == TaskStatus.active);
 	assert(fixture.terminalResults.length == 0);
+}
+
+unittest // Pool allocation occurs at the launch boundary and is sticky on failure.
+{
+	import cydo.domain.agents.pool_selection : PoolScoreError;
+	import cydo.domain.storage.persistence : Durability, Persistence;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import std.algorithm : canFind;
+
+	foreach (scenario; ["first launch", "already allocated", "startup recovery", "score failure", "native history"])
+	{
+		auto persistence = Persistence(":memory:", Durability.fast);
+		auto name = scenario == "already allocated" ? "claude" : "rotation";
+		auto tid = persistence.createTask("local", "", name);
+		auto task = TaskData(tid, "local", "");
+		task.taskType = "worker";
+		task.agentName = name;
+		task.status = scenario == "startup recovery" ? TaskStatus.active : TaskStatus.pending;
+		if (scenario == "native history")
+		{
+			task.agentSessionId = "existing-history";
+			persistence.setAgentSessionId(tid, task.agentSessionId);
+		}
+
+		CydoConfig config;
+		config.agents.pools["rotation"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
+		string[] observations;
+		string subject, body;
+		size_t allocations, lookups;
+		auto runner = new TaskSessionRunner(TaskSessionRunnerHost(
+			getTask: id => id == tid ? &task : null,
+			currentConfig: () => &config,
+			snapshotTaskIds: () => [tid],
+			shuttingDown: () => false,
+			hasRestoredWork: id => false,
+			hasLiveBatchOwner: id => false,
+			pump: id => false,
+			publishTaskSnapshot: (int id) {},
+			allocatePoolMember: (int id) {
+				allocations++;
+				if (scenario == "score failure")
+					throw new PoolScoreError("Pool rotation: score failed for member claude");
+				persistence.setAgentName(id, "claude");
+				task.agentName = "claude";
+				task.lastActive = 123456;
+				persistence.setLastActive(id, task.lastActive);
+				observations ~= "allocation published";
+			},
+			taskAgent: delegate TaskAgent(const TaskData* current) {
+				if (current.agentName == "rotation")
+					return TaskAgent(resolveTaskAgentName(config, current.tid, current.agentName, current.agentBound),
+						current.agentBound ? null : new ClaudeCodeAgent);
+				lookups++;
+				assert(task.agentName == "claude");
+				if (scenario != "already allocated")
+				{
+					auto row = persistence.loadTasks()[0];
+					assert(row.agentName == "claude" && row.lastActive == task.lastActive);
+					assert(observations == ["allocation published"]);
+				}
+				throw new Exception("Controlled launch failure");
+			},
+			resetHistoryWatermarkOnly: id => true,
+			unsubscribeTaskHistorySubscribers: (int id) {},
+			transitionTaskFrom: (int id, TaskStatus[] from, TaskStatus to, TaskNotificationChange notification) {
+				assert(from.canFind(task.status));
+				task.status = to;
+			},
+			appendTaskDiagnostic: (int id, string title, string detail) {
+				subject = title;
+				body = detail;
+			},
+			recordChildTerminal: id => true,
+		));
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead);
+		if (scenario == "startup recovery")
+			runner.resumeInFlightTasks();
+		else
+			runner.resumeTask(tid).except((Exception e) {
+				assert(cast(TaskWakeFailed) e !is null);
+			}).ignoreResult();
+		drainNextTicks();
+
+		assert(task.status == TaskStatus.failed && subject == "Failed to resume session", scenario);
+		final switch (scenario)
+		{
+			case "first launch":
+			case "startup recovery":
+				assert(allocations == 1 && lookups == 1);
+				assert(task.agentName == "claude" && persistence.loadTasks()[0].agentName == "claude");
+				assert(body.canFind("Controlled launch failure"));
+				break;
+			case "already allocated":
+				assert(allocations == 0 && lookups == 1);
+				break;
+			case "score failure":
+				assert(allocations == 1 && lookups == 0);
+				assert(task.agentName == "rotation" && persistence.loadTasks()[0].agentName == "rotation");
+				assert(body.canFind("Pool rotation"));
+				break;
+			case "native history":
+				assert(allocations == 0 && lookups == 0);
+				auto row = persistence.loadTasks()[0];
+				assert(row.agentName == "rotation" && row.agentSessionId == "existing-history");
+				assert(body.canFind("Restore the original agent under this name in the config"));
+				break;
+		}
+	}
+}
+
+@("A pre-session sandbox read uses the pool view without allocating a member")
+unittest
+{
+	import cydo.agent.resolver : resolvePermissionSettings;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+
+	auto gitEnv = testGitEnvironment();
+	withSandboxedCommandTestRunner(gitEnv, "pool-draft",
+		(TaskSessionRunner runner, TaskData* task, GitMetadataLaunchFixture fixture) {
+			auto config = runner.host_.currentConfig();
+			config.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
+			runner.host_.permissionSettings = (const TaskData* td) =>
+				resolvePermissionSettings(*config, runner.host_.taskAgent(td).name.require(), td.workspace);
+			runner.host_.allocatePoolMember = (int tid) { assert(false, "Sandbox read allocated a pool member"); };
+			task.agentName = "pool";
+			auto result = waitForSandboxedCommand(runner.runInTaskSandbox(task.tid,
+				["/bin/sh", "-c", "printf ok"]));
+			assert(result.status == 0 && cast(string) result.stdout == "ok", result.stderr);
+			assert(task.agentName == "pool" && task.launch.nativeHistoryProfile.root.length == 0);
+		},
+		(int) => new SandboxedCommandTestAgent());
+}
+
+@("A pre-session sandbox read rejects a bound pool with the native-history diagnostic")
+unittest
+{
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+
+	auto gitEnv = testGitEnvironment();
+	withSandboxedCommandTestRunner(gitEnv, "bound-pool",
+		(TaskSessionRunner runner, TaskData* task, GitMetadataLaunchFixture fixture) {
+			auto config = runner.host_.currentConfig();
+			config.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));
+			task.agentName = "pool";
+			task.agentSessionId = "native-session";
+			auto rejection = collectException!TaskAgentUnavailable(runner.runInTaskSandbox(task.tid,
+				["/bin/sh", "-c", "printf ok"]));
+			assert(rejection !is null && rejection.state == TaskAgentState.boundPool
+				&& rejection.msg.canFind("Restore the original agent"));
+		},
+		(int) => null);
+}
+
+@("A pre-session sandbox read rejects a removed concrete agent with its diagnostic")
+unittest
+{
+	import std.exception : collectException;
+
+	auto gitEnv = testGitEnvironment();
+	withSandboxedCommandTestRunner(gitEnv, "removed-agent",
+		(TaskSessionRunner runner, TaskData* task, GitMetadataLaunchFixture fixture) {
+			task.agentName = "removed";
+			auto rejection = collectException!TaskAgentUnavailable(runner.runInTaskSandbox(task.tid,
+				["/bin/sh", "-c", "printf ok"]));
+			assert(rejection !is null && rejection.state == TaskAgentState.unconfigured
+				&& rejection.msg == "Unknown configured agent: removed");
+		},
+		(int) => null);
+}
+
+@("A draft whose session constructor failed can resolve a pool after reload")
+unittest
+{
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import std.exception : assertThrown;
+
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-failed-construction-pool-reload",
+		(GitMetadataLaunchFixture fixture) {
+			auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {worker: {}}\n");
+			TaskData[int] tasks;
+			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
+			auto task = &tasks[1];
+			task.taskType = "worker";
+			task.agentName = "reloadable";
+			auto agent = new DeferredExitTestAgent;
+			agent.createFailure = "MCP config write failed";
+			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+				unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout,
+				agentForTask: (int) => agent);
+			auto config = runner.host_.currentConfig();
+			config.agents[task.agentName] = config.agents["claude"];
+
+			assertThrown(runner.spawnTaskSession(task.tid));
+			assert(runner.sessionForTask(task.tid) is null && !task.agentBound);
+
+			config.agents.remove(task.agentName);
+			config.agents.pools[task.agentName] = AgentPoolConfig(null,
+				PoolSpec(["claude"], PoolStrategy.round_robin));
+			auto selected = runner.host_.taskAgent(task);
+			assert(selected.name.state == TaskAgentState.unallocatedPool);
+			assert(selected.name.require() == "claude");
+		});
 }

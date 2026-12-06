@@ -8,8 +8,7 @@ import std.format : format;
 import std.stdio : stderr, write, writefln, writeln;
 import std.string : lineSplitter, strip;
 
-import cydo.agent.resolver : effectiveDefaultAgentName, isConfiguredAgentName, resolveConfiguredAgent,
-	resolveTaskAgentPolicy;
+import cydo.agent.resolver : agentMembers, effectiveDefaultAgentName, resolveConfiguredAgent, resolveTaskAgentPolicy, viewAgentName;
 import cydo.cli.open_matching : pathIsUnderRoot;
 import cydo.domain.task_types.definition : ContinuationDef, CreatableTaskDef, TaskTypeConfig, TaskTypeDef,
 	UserEntryPointDef, SingletonDef, WorktreeMode, byName, computeReachesWorktree,
@@ -53,15 +52,21 @@ private string renderDumpContextToolsSection(
 		"Unknown workspace: '" ~ workspaceOverride ~ "'");
 
 	auto entries = config.entryPoints.find!(entry => entry.resolvedType == typeName);
+	auto policyAgent = resolveTaskAgentPolicy(runtimeConfig, def, workspaceName);
 	auto agentName = agentOverride;
-	if (agentName is null)
-		agentName = entries.length == 0
-			? effectiveDefaultAgentName(runtimeConfig, workspaceName)
-			: resolveTaskAgentPolicy(runtimeConfig, def, workspaceName).entryDefault(runtimeConfig, entries[0].name);
-	auto agent = resolveConfiguredAgent(runtimeConfig, agentName);
-	if (agentOverride !is null && entries.length > 0)
-		resolveTaskAgentPolicy(runtimeConfig, def, workspaceName).requireAllowed(agentName);
-	auto policy = resolveTaskSandboxPolicy(runtimeConfig, agentName, workspaceName, *def,
+	if (agentName is null && entries.length)
+		agentName = policyAgent.entryDefault(runtimeConfig, entries[0].name);
+	else
+	{
+		if (agentName is null)
+			agentName = effectiveDefaultAgentName(runtimeConfig, workspaceName);
+		policyAgent.requireAllowed(agentName);
+	}
+	auto member = viewAgentName(runtimeConfig, agentName);
+	if (member != agentName)
+		rendered ~= format("Pool '%s' rendered using member '%s'.\n\n", agentName, member);
+	auto agent = resolveConfiguredAgent(runtimeConfig, member);
+	auto policy = resolveTaskSandboxPolicy(runtimeConfig, member, workspaceName, *def,
 		TaskOverrides.init, isInteractive(config.types, config.entryPoints, typeName));
 	ResolvedSandbox sandbox;
 	resolveIsolationFlags(sandbox, runtimeConfig.sandbox, agent.config.sandbox,
@@ -86,7 +91,7 @@ void runDumpContext(TaskTypeConfig config, string[] promptDirs, string typeName,
 	ref CydoConfig runtimeConfig, string project, string workspace, string agent)
 {
 	auto errors = validateTaskTypes(config.types, config.entryPoints, config.singletons,
-		(string name) => isConfiguredAgentName(runtimeConfig, name), promptDirs);
+		(string name) => agentMembers(runtimeConfig, name), promptDirs);
 	if (errors.length > 0)
 	{
 		foreach (e; errors)
@@ -311,7 +316,7 @@ unittest
 	assert(badWorkspace && badWorkspace.msg.canFind("Unknown workspace: 'missing-workspace'"));
 	auto badAgent = collectException(
 		renderDumpContextToolsSection(config, "worker", runtimeConfig, project, "inner", "missing-agent"));
-	assert(badAgent && badAgent.msg.canFind("Unknown configured agent: missing-agent"));
+	assert(badAgent && badAgent.msg.canFind("cannot use agent 'missing-agent'"));
 
 	config.entryPoints = [UserEntryPointDef("start-worker", "worker", "Start a worker.",
 		"", WorktreeMode.inherit)];
@@ -326,4 +331,49 @@ unittest
 		renderDumpContextToolsSection(config, "worker", runtimeConfig, project, null, "isolated"));
 	assert(disallowedExplicit && disallowedExplicit.msg.canFind(
 		"task type 'worker' cannot use agent 'isolated' in workspace 'outer'; allowed agents: [claude]"));
+}
+
+@("Dump-context renders a pool-only entry using its first member")
+unittest
+{
+	import configy.attributes : SetInfo;
+	import cydo.runtime.config : AgentConfig, AgentDriver, AgentPoolConfig, PoolSpec;
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+
+	auto config = TaskTypeConfig([TaskTypeDef(name: "worker", unsandboxed_command_execution: "ask")]);
+	CydoConfig runtimeConfig;
+	runtimeConfig.default_agent = "claude-any";
+	runtimeConfig.sandbox.isolate_filesystem = SetInfo!bool(false);
+	runtimeConfig.sandbox.isolate_processes = SetInfo!bool(false);
+	AgentConfig claude;
+	claude.driver = SetInfo!AgentDriver(AgentDriver.claude);
+	runtimeConfig.agents["claude-work"] = claude;
+	claude.sandbox.isolate_processes = SetInfo!bool(true);
+	runtimeConfig.agents["claude-home"] = claude;
+	runtimeConfig.agents.pools["claude-any"] =
+		AgentPoolConfig(pool: PoolSpec(members: ["claude-work", "claude-home"]));
+
+	config.entryPoints = [UserEntryPointDef("start-worker", "worker", "Start a worker.",
+		"", WorktreeMode.inherit)];
+	config.types[0].agent = "claude-any";
+	config.types[0].allowed_agents = SetInfo!(string[])(["claude-any"], true);
+	auto rendered = renderDumpContextToolsSection(config, "worker", runtimeConfig, null);
+	assert(rendered.canFind("Pool 'claude-any' rendered using member 'claude-work'."));
+	assert(!rendered.canFind("### UnsandboxedCommand\n"));
+	assert(renderDumpContextToolsSection(config, "worker", runtimeConfig, null, null, "claude-any") == rendered);
+	auto error = collectException(
+		renderDumpContextToolsSection(config, "worker", runtimeConfig, null, null, "claude-home"));
+	assert(error && error.msg.canFind("cannot use agent 'claude-home'"));
+
+	config.entryPoints = null;
+	assert(renderDumpContextToolsSection(config, "worker", runtimeConfig, null)
+		.canFind("Pool 'claude-any' rendered using member 'claude-work'."));
+	error = collectException(renderDumpContextToolsSection(config, "worker", runtimeConfig, null, null, "claude-home"));
+	assert(error && error.msg.canFind("cannot use agent 'claude-home'"));
+	config.types[0].allowed_agents = SetInfo!(string[])(["claude-home"], true);
+	error = collectException(renderDumpContextToolsSection(config, "worker", runtimeConfig, null));
+	assert(error && error.msg.canFind("cannot use agent 'claude-any'"));
+	assert(renderDumpContextToolsSection(config, "worker", runtimeConfig, null, null, "claude-home")
+		.canFind("### UnsandboxedCommand\n"));
 }

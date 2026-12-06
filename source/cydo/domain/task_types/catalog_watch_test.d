@@ -64,7 +64,7 @@ unittest
 	write(buildPath(replacementPack, yamlName), base ~ "replacement\n");
 	write(replacement, base ~ "user pack\n");
 	auto catalog = new TaskTypeCatalog(userConfig, shipped, buildPath(shipped, yamlName),
-		(string name) => true);
+		(string name) => [name]);
 	assert(catalog.getTaskTypesForProject(project).byName("sample").agent_description == "shipped");
 	auto otherSnapshot = catalog.getTaskTypesForProject(otherProject);
 	assert(otherSnapshot.byName("sample").agent_description == "shipped");
@@ -451,7 +451,7 @@ version (unittest) private void testWatchAttribution(bool structural)
 			write(buildPath(defs, "prompts", "blank.md"), "Blank prompt\n");
 			auto yaml = buildPath(defs, "task-types.yaml");
 			write(yaml, "task_types:\n  sample:\n    model_class: large\n");
-			catalog = new TaskTypeCatalog(dir, defs, yaml, (string) => true);
+			catalog = new TaskTypeCatalog(dir, defs, yaml, (string name) => [name]);
 		}
 		auto snapshot = catalog is null ? null : catalog.getTaskTypesForProject(other);
 
