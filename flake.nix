@@ -1169,6 +1169,36 @@ EOF
               echo "test" > README.md
               ${pkgs.git}/bin/git add . && ${pkgs.git}/bin/git commit -qm "init"
 
+              ${lib.optionalString (agentType == "pi") ''
+              mkdir -p /tmp/pi-tls /tmp/pi-test-home
+              export MOCK_PI_TLS_CERT=/tmp/pi-tls/leaf.pem
+              export MOCK_PI_TLS_KEY=/tmp/pi-tls/leaf.key
+              export NODE_EXTRA_CA_CERTS=/tmp/pi-tls/ca.pem
+              export PI_CODING_AGENT_DIR=/tmp/pi-test-home
+              export PI_OFFLINE=1
+
+              openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=CyDo Pi test CA' \
+                -keyout /tmp/pi-tls/ca.key -out "$NODE_EXTRA_CA_CERTS"
+              openssl req -new -newkey rsa:2048 -nodes -subj '/CN=localhost' \
+                -keyout "$MOCK_PI_TLS_KEY" -out /tmp/pi-tls/leaf.csr
+              echo 'subjectAltName=IP:127.0.0.1' > /tmp/pi-tls/leaf.ext
+              openssl x509 -req -days 1 -in /tmp/pi-tls/leaf.csr -extfile /tmp/pi-tls/leaf.ext \
+                -CA "$NODE_EXTRA_CA_CERTS" -CAkey /tmp/pi-tls/ca.key -out "$MOCK_PI_TLS_CERT"
+
+              cat > "$PI_CODING_AGENT_DIR/models.json" <<'PI_MODELS'
+              {"providers":{"anthropic":{"baseUrl":"https://127.0.0.1:9002"}}}
+              PI_MODELS
+              cat > "$PI_CODING_AGENT_DIR/auth.json" <<'PI_AUTH'
+              {"anthropic":{"type":"api_key","key":"test-key-mock"}}
+              PI_AUTH
+              cat > "$PI_CODING_AGENT_DIR/settings.json" <<'PI_SETTINGS'
+              {"defaultProvider":"anthropic","defaultModel":"claude-sonnet-4-6","retry":{"maxRetries":1,"baseDelayMs":200,"provider":{"maxRetries":0}}}
+              PI_SETTINGS
+              ${lib.optionalString (stem == "pi-driver") ''
+              cp -r "$PI_CODING_AGENT_DIR" /tmp/pi-alt-home
+              ''}
+              ''}
+
               export MOCK_ANTHROPIC_CAPTURE=/tmp/mock-anthropic-requests.ndjson
               rm -f "$MOCK_ANTHROPIC_CAPTURE"
               export MOCK_OPENAI_CAPTURE=/tmp/mock-openai-requests.ndjson
@@ -1178,6 +1208,7 @@ EOF
               waitForHttpFixture() {
                 local name="$1" pid="$2" log="$3" url="$4" expected="$5" interval="$6"
                 local deadline="$7" remaining response
+                shift 7
                 while true; do
                   if ! kill -0 "$pid" 2>/dev/null; then
                     echo "$name died before becoming ready"
@@ -1191,7 +1222,7 @@ EOF
                     exit 1
                   fi
                   if response=$(curl -s --max-time "$remaining" \
-                    --write-out ' %{http_code}' "$url") &&
+                    --write-out ' %{http_code}' "$@" "$url") &&
                     [[ "$response" == "$expected" ]] &&
                     (( SECONDS < deadline )) &&
                     kill -0 "$pid" 2>/dev/null; then
@@ -1205,6 +1236,12 @@ EOF
               waitForHttpFixture "Mock API server" "$MOCK_PID" /tmp/mock-api.log \
                 http://127.0.0.1:9000/api/hello 'ok 200' 1 "$readinessDeadline"
               echo "Mock API server ready on port 9000"
+
+              ${lib.optionalString (agentType == "pi") ''
+              waitForHttpFixture "Mock Pi API server" "$MOCK_PID" /tmp/mock-api.log \
+                https://127.0.0.1:9002/api/hello 'ok 200' 1 "$readinessDeadline" \
+                --cacert "$NODE_EXTRA_CA_CERTS"
+              ''}
 
               ${lib.optionalString (agentType == "copilot") ''
               mkdir -p /tmp/copilot-test-home
@@ -1240,6 +1277,10 @@ EOF
               ${if claudeBin != null then "export CYDO_CLAUDE_BIN=\"${claudeBin}\"" else ""}
               export CYDO_CAPTURE_DIR=""
 
+              ${lib.optionalString (agentType == "pi") ''
+              ln -sf ${piForTests}/bin/pi /tmp/fake-bin/pi
+              ''}
+
               ${lib.optionalString (agentType == "copilot") ''
               ln -sf ${copilotForTests}/bin/copilot /tmp/fake-bin/copilot
               ${lib.optionalString (stem == "ask-answer"
@@ -1272,6 +1313,19 @@ EOF
                     large:
                       effort: low
               ''}
+              ${lib.optionalString (agentType == "pi" && stem == "pi-driver") ''
+              agents:
+                pi:
+                  model_aliases:
+                    large:
+                      model: anthropic/claude-opus-4-6
+                      effort: xhigh
+                pi-alt:
+                  driver: pi
+                  sandbox:
+                    env:
+                      PI_CODING_AGENT_DIR: /tmp/pi-alt-home
+              ''}
               CYDO_CFG
 
               export CYDO_BIN="${cydoTest}/bin/cydo"
@@ -1291,7 +1345,7 @@ EOF
               chmod +x /tmp/tests/title-one-shot-env-wrapper.sh
               cd /tmp/tests
               ${pkgs.time}/bin/time -o /tmp/cell-time.txt -f '%M' \
-                ${testRunner.command} || TEST_RESULT=$?
+                ${testRunner.command}${lib.optionalString (agentType == "pi") " 2>/tmp/pi-process.log"} || TEST_RESULT=$?
 
               kill $MOCK_PID 2>/dev/null || true
               wait $MOCK_PID 2>/dev/null || true
@@ -1334,6 +1388,12 @@ EOF
                 echo "Tests failed with exit code ''${TEST_RESULT}"
                 echo "=== Mock API server log ==="
                 cat /tmp/mock-api.log
+                ${lib.optionalString (agentType == "pi") ''
+                echo "=== Pi stderr ==="
+                if [ -f /tmp/pi-stderr.log ]; then cat /tmp/pi-stderr.log; fi
+                echo "=== Backend process log ==="
+                cat /tmp/pi-process.log
+                ''}
                 ${lib.optionalString (agentType == "copilot") ''
                 echo "=== Copilot proxy log ==="
                 cat /tmp/copilot-proxy.log
@@ -1420,7 +1480,7 @@ EOF
           allAgents = [ "claude" "codex" "copilot" ];
           defaultTestAgent = builtins.fromJSON (builtins.readFile ./tests/default-agent.json);
           kinds = {
-            harness    = { runner = "node";       agents = allAgents; };
+            harness    = { runner = "node";       agents = allAgents ++ [ "pi" ]; };
             backend    = { runner = "node";       agents = [ defaultTestAgent ]; };
             harness-ui = { runner = "playwright"; agents = allAgents; };
             ui         = { runner = "playwright"; agents = [ defaultTestAgent ]; };
@@ -1589,10 +1649,85 @@ EOF
               "Test file tests/${file} has no entries in the test manifest for kind ${kind}")
               inventory;
 
+          piForTests = pkgs.writeShellScriptBin "pi" ''
+            # A subtask starts automatically. Wait until the test subscribes
+            # before starting its real Pi subprocess.
+            gate=/tmp/cydo-test-workspace/pi-child-subscription
+            if [[ "$1" == --mode && "$2" == rpc ]] && { IFS= read -r parent < "$gate"; } 2>/dev/null; then
+              for arg in "$@"; do
+                if [[ "$arg" =~ /pi-([0-9]+)-[^/]+\.mjs$ ]]; then
+                  if [[ "''${BASH_REMATCH[1]}" != "$parent" ]]; then
+                    ${pkgs.nodejs_22}/bin/node -e '
+                      const { existsSync, watch } = require("node:fs");
+                      const { dirname } = require("node:path");
+                      const gate = process.argv[1];
+                      const release = () => { if (!existsSync(gate)) watcher.close(); };
+                      const watcher = watch(dirname(gate), release);
+                      release();
+                    ' "$gate"
+                  fi
+                  break
+                fi
+              done
+            fi
+            # This cell snapshots the real Pi journal before CyDo handles the exit.
+            gate=/tmp/cydo-test-workspace/pi-switchmode-exit
+            if [[ "$1" == --mode && "$2" == rpc && -f "$gate" ]]; then
+              status=0
+              ${self.packages.${system}.pi-cli}/bin/pi "$@" \
+                2> >(${pkgs.coreutils}/bin/tee -a /tmp/pi-stderr.log >&2) || status=$?
+              ${pkgs.nodejs_22}/bin/node -e '
+                const { existsSync, watch, writeFileSync } = require("node:fs");
+                const { dirname } = require("node:path");
+                const gate = process.argv[1];
+                const release = () => { if (!existsSync(gate)) watcher.close(); };
+                const watcher = watch(dirname(gate), release);
+                writeFileSync(gate + ".ready", "");
+                release();
+              ' "$gate"
+              exit "$status"
+            fi
+            # Hold the real clear_queue reply until the test observes End.
+            gate=/tmp/cydo-test-workspace/pi-clear-queue
+            if [[ "$1" == --mode && "$2" == rpc && -f "$gate" ]]; then
+              set -o pipefail
+              ${self.packages.${system}.pi-cli}/bin/pi "$@" \
+                2> >(${pkgs.coreutils}/bin/tee -a /tmp/pi-stderr.log >&2) |
+                ${pkgs.nodejs_22}/bin/node --input-type=module -e '
+                  import { once } from "node:events";
+                  import { existsSync, watch, writeFileSync } from "node:fs";
+                  import { dirname } from "node:path";
+                  import { createInterface } from "node:readline";
+                  const gate = process.argv[1];
+                  for await (const line of createInterface({ input: process.stdin })) {
+                    const record = JSON.parse(line);
+                    if (record.type === "response" && record.command === "clear_queue") {
+                      await new Promise((resolve) => {
+                        const release = () => {
+                          if (existsSync(gate)) return;
+                          watcher.close();
+                          resolve();
+                        };
+                        const watcher = watch(dirname(gate), release);
+                        writeFileSync(gate + ".ready", "");
+                        release();
+                      });
+                    }
+                    if (!process.stdout.write(line + "\n"))
+                      await once(process.stdout, "drain");
+                  }
+                ' "$gate"
+              exit $?
+            fi
+            exec ${self.packages.${system}.pi-cli}/bin/pi "$@" \
+              2> >(${pkgs.coreutils}/bin/tee -a /tmp/pi-stderr.log >&2)
+          '';
+
           agentConfig = {
             claude  = { agentType = "claude"; claudeBin = null; extraNativeBuildInputs = []; };
             codex   = { agentType = "codex";  claudeBin = null; extraNativeBuildInputs = []; };
             copilot = { agentType = "copilot"; claudeBin = null; extraNativeBuildInputs = [ copilotForTests ]; };
+            pi      = { agentType = "pi"; claudeBin = null; extraNativeBuildInputs = [ piForTests pkgs.openssl ]; };
             failure = { agentType = "claude"; claudeBin = "fail-claude"; extraNativeBuildInputs = []; };
           };
 
@@ -1606,7 +1741,7 @@ EOF
                   excludedAgents = if runner == "node" then test.except or [] else map (lib.removePrefix "no-")
                     (builtins.filter (lib.hasPrefix "no-") test.tags);
                   tagAgents = onlyAgents ++ excludedAgents;
-                  unknownAgents = lib.subtractLists allAgents tagAgents;
+                  unknownAgents = lib.subtractLists (allAgents ++ lib.optional (kind == "harness") "pi") tagAgents;
                   label = "tests/${test.file}${lib.optionalString (test ? line) ":${toString test.line}"} (${test.title})";
                   matchingAgents = builtins.filter (agent:
                     let actualAgent = agentConfig.${agent}.agentType;

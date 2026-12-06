@@ -10,9 +10,13 @@ import {
 
 // Codex excluded: the assertion targets queue-operation history, while
 // Codex uses a different steering protocol (1e61bd05).
+// This test requires undo to remove queued steering history.
 harnessTest(
   "undo removes preceding queue-operation lines from steering message",
-  { except: ["codex"], because: "Exercises the non-Codex steering protocol." },
+  {
+    except: ["codex", "pi"],
+    because: "Requires steering history undo, which Codex and Pi lack.",
+  },
   async ({ client, agentType }) => {
     // master undo-steering.spec.ts:15
     // master undo-steering.spec.ts:19

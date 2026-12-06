@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { canKillTask, computeStatusClass } from "../../web/src/taskStatus";
 import type { AgentType } from "../lib/agent";
 import { assistantText } from "../lib/rendered-fixtures";
 import { harnessTest } from "../lib/harness";
-import { historyPathForTask, readHistoryFile } from "../lib/history";
+import {
+  historyPathForTask,
+  piHistoryEntries,
+  readHistoryFile,
+} from "../lib/history";
 
 type JsonRecord = Record<string, unknown>;
 type ResponsesItem = {
@@ -37,6 +41,28 @@ function responsesCapture() {
       : [];
   const start = read().length;
   return () => read().slice(start);
+}
+
+type AnthropicBlock = {
+  type: string;
+  text?: string;
+  name?: string;
+  id?: string;
+  tool_use_id?: string;
+  is_error?: boolean;
+};
+type AnthropicRequest = {
+  messages: { role: string; content: AnthropicBlock[] }[];
+};
+
+function anthropicCapture() {
+  const path = process.env.MOCK_ANTHROPIC_CAPTURE;
+  if (!path) throw new Error("MOCK_ANTHROPIC_CAPTURE is unset");
+  return (): AnthropicRequest[] =>
+    readFileSync(path, "utf8")
+      .split("\n")
+      .slice(0, -1)
+      .map((line) => JSON.parse(line));
 }
 
 type ContinuationTool = "SwitchMode" | "Handoff";
@@ -207,7 +233,7 @@ function assertCopilotContinuationResult(
 /// The agents whose history is a file CyDo corrects. Codex keeps its own
 /// history: it is told of the accepted call in its conversation instead.
 function assertRepairedContinuationHistory(
-  agentType: Exclude<AgentType, "codex">,
+  agentType: Exclude<AgentType, "codex" | "pi">,
   rawHistory: string,
   tool: ContinuationTool,
 ) {
@@ -304,9 +330,52 @@ async function assertRepairReload(
 harnessTest(
   "keep_context continuation injects prompt template",
   {},
-  async ({ client, agentType }) => {
+  async ({ client, agentType, backend }) => {
+    const wrapper = "[SYSTEM: Mode switch:";
+    const preface = "`SwitchMode` to `plan` successful.";
+    const promptTemplate = "Get the initial draft";
+    const piCapture = agentType === "pi" ? anthropicCapture() : undefined;
     const captured = agentType === "codex" ? responsesCapture() : null;
+    const gate = `${backend.wsDir}/pi-switchmode-exit`;
+    if (agentType === "pi") writeFileSync(gate, "");
     const tid = await client.createTask(agentType, "call switchmode plan");
+    let piBefore: { path: string; bytes: Buffer } | undefined;
+    if (agentType === "pi") {
+      // The test wrapper keeps CyDo from seeing process exit until the snapshot.
+      try {
+        await client.waitFor(
+          "Pi exited after persisting the interruption",
+          () => existsSync(`${gate}.ready`),
+        );
+        const path = historyPathForTask(tid);
+        const entries = piHistoryEntries(path);
+        const call = entries
+          .filter(
+            (entry) =>
+              entry.type === "message" && entry.message.role === "assistant",
+          )
+          .flatMap((entry) => entry.message.content)
+          .find(
+            (block) =>
+              block.type === "toolCall" &&
+              block.name === "mcp__cydo__SwitchMode",
+          );
+        assert.ok(call?.id, "Pi persists the original SwitchMode tool call");
+        assert.ok(
+          entries.some(
+            (entry) =>
+              entry.type === "message" &&
+              entry.message.role === "toolResult" &&
+              entry.message.toolCallId === call.id &&
+              entry.message.isError,
+          ),
+          "Pi persists the interrupted SwitchMode result before continuation",
+        );
+        piBefore = { path, bytes: readFileSync(path) };
+      } finally {
+        unlinkSync(gate);
+      }
+    }
     const view = taskView(client, tid);
     // Codex discards the tool block when the interrupted turn is reloaded.
     if (agentType !== "codex") {
@@ -328,9 +397,6 @@ harnessTest(
     await client.waitForTurnIdle(tid, 540_000);
 
     if (agentType === "codex") {
-      const wrapper = "[SYSTEM: Mode switch:";
-      const preface = "`SwitchMode` to `plan` successful.";
-      const promptTemplate = "Get the initial draft";
       const first = captured!().find((request) =>
         request.userText?.startsWith(wrapper),
       );
@@ -392,6 +458,103 @@ harnessTest(
       assert.ok(
         prompt > correction,
         "Expected the wrapped continuation prompt after the correction",
+      );
+      return;
+    }
+
+    if (agentType === "pi") {
+      const request = piCapture!().find(({ messages }) =>
+        messages
+          .filter(({ role }) => role === "user")
+          .at(-1)
+          ?.content.some(
+            (block) => block.type === "text" && block.text?.startsWith(wrapper),
+          ),
+      );
+      assert.ok(
+        request,
+        "Expected the first Pi SwitchMode continuation request",
+      );
+      const blocks = request.messages.flatMap(({ role, content }) =>
+        content.map((block) => ({ role, block })),
+      );
+      const call = exactlyOne(
+        blocks.filter(
+          ({ block }) =>
+            block.type === "tool_use" && block.name === "mcp__cydo__SwitchMode",
+        ),
+        "Expected one SwitchMode tool call",
+      );
+      assert.ok(call.block.id);
+      const abort = blocks.findIndex(
+        ({ block }) =>
+          block.type === "tool_result" &&
+          block.tool_use_id === call.block.id &&
+          block.is_error === true,
+      );
+      assert.ok(
+        abort > blocks.indexOf(call),
+        "Pi sends the interrupted result after SwitchMode",
+      );
+      const correction = blocks.findIndex(
+        ({ role, block }) =>
+          role === "user" &&
+          block.type === "text" &&
+          block.text?.includes("Your `SwitchMode` call") &&
+          block.text.includes("was accepted and took effect"),
+      );
+      assert.ok(
+        correction > abort,
+        "Pi sends the correction after the interrupted result",
+      );
+      const lastUser = request.messages
+        .filter(({ role }) => role === "user")
+        .at(-1);
+      const wrapped = lastUser?.content.find(
+        (block) => block.type === "text" && block.text?.startsWith(wrapper),
+      );
+      assert.ok(wrapped, "Pi wraps the last user message");
+      const prompt = blocks.findIndex(({ block }) => block === wrapped);
+      assert.ok(
+        prompt > correction,
+        "Pi sends the continuation prompt after the correction",
+      );
+      assert.ok(
+        wrapped.text?.includes(preface),
+        "Pi sends the success preface",
+      );
+      assert.ok(
+        wrapped.text?.includes(promptTemplate),
+        "Pi sends Get the initial draft",
+      );
+      const path = historyPathForTask(tid);
+      const after = readFileSync(path);
+      assert.ok(piBefore);
+      assert.equal(path, piBefore.path);
+      assert.ok(after.length > piBefore.bytes.length);
+      assert.deepEqual(
+        after.subarray(0, piBefore.bytes.length),
+        piBefore.bytes,
+      );
+      const entries = piHistoryEntries(path);
+      const result = entries.findIndex(
+        (entry) =>
+          entry.type === "message" &&
+          entry.message.role === "toolResult" &&
+          entry.message.toolName === "mcp__cydo__SwitchMode" &&
+          entry.message.isError,
+      );
+      assert.ok(result >= 0, "Pi keeps the interrupted SwitchMode result");
+      assert.ok(
+        entries
+          .slice(result + 1)
+          .some(
+            (entry) =>
+              entry.type === "custom_message" &&
+              entry.customType === "cydo" &&
+              JSON.stringify(entry.content).includes("SwitchMode"),
+          ),
+        "Pi persists the in-conversation SwitchMode correction",
       );
       return;
     }
@@ -458,9 +621,15 @@ harnessTest(
 );
 
 harnessTest(
+  // Pi corrects interrupted calls in conversation without rewriting source history.
   "handoff repairs source history and starts a separate continuation",
-  {},
+  {
+    except: ["pi"],
+    because:
+      "Requires in-place interrupted-call history repair, which Pi lacks.",
+  },
   async ({ client, agentType }) => {
+    assert.ok(agentType !== "pi");
     const captured = agentType === "codex" ? responsesCapture() : null;
     const tid = await client.createTask(
       agentType,
@@ -608,8 +777,13 @@ harnessTest(
 );
 
 harnessTest(
+  // Pi corrects interrupted calls in conversation without rewriting source history.
   "mode switch reload identifies the repaired interruption",
-  {},
+  {
+    except: ["pi"],
+    because:
+      "Requires in-place interrupted-call history repair, which Pi lacks.",
+  },
   async ({ client, agentType }) => {
     const tid = await client.createTask(agentType, "call switchmode plan");
     await client.waitForOne("Mode switch: plan", () =>

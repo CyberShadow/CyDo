@@ -5,7 +5,7 @@
 
 import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, watch } from "node:fs";
 import {
   matchPattern,
   stallOnFollowupMarker,
@@ -309,6 +309,31 @@ function streamRefusalResponse(res, text, model) {
   res.end();
 }
 
+function anthropicTool(res, name, input) {
+  if (!piServer || res.socket?.server !== piServer) return { name, input };
+  if (typeof name !== "string" || name.length === 0)
+    throw new Error("Missing tool name in Pi fixture response");
+  switch (name) {
+    case "Bash":
+      return { name: "bash", input: { command: input.command } };
+    case "Read":
+      return { name: "read", input: { path: input.file_path } };
+    case "Write":
+      return { name: "write", input: { path: input.file_path, content: input.content } };
+    case "Edit":
+      return {
+        name: "edit",
+        input: {
+          path: input.file_path,
+          edits: [{ oldText: input.old_string, newText: input.new_string }],
+        },
+      };
+    default:
+      if (name.startsWith("mcp__cydo__")) return { name, input };
+      throw new Error(`Unsupported Pi fixture tool: ${name}`);
+  }
+}
+
 function streamToolUseResponse(
   res,
   toolName,
@@ -316,6 +341,7 @@ function streamToolUseResponse(
   model = "claude-sonnet-4-20250514",
   text,
 ) {
+  ({ name: toolName, input } = anthropicTool(res, toolName, input));
   const msgId = nextMsgId();
   const toolId = nextToolId();
   sseEvent(res, "message_start", {
@@ -445,6 +471,7 @@ function streamEagerAskThenSlowToolResponse(res, askInput, model) {
   });
   sseEvent(res, "content_block_stop", { type: "content_block_stop", index: 0 });
 
+  const bash = anthropicTool(res, "Bash", { command: "echo post-ask-work" });
   const bashToolId = nextToolId();
   sseEvent(res, "content_block_start", {
     type: "content_block_start",
@@ -452,13 +479,13 @@ function streamEagerAskThenSlowToolResponse(res, askInput, model) {
     content_block: {
       type: "tool_use",
       id: bashToolId,
-      name: "Bash",
+      name: bash.name,
       input: {},
       caller: { type: "direct" },
     },
   });
-  const bashInput = JSON.stringify({
-    command: "echo post-ask-work",
+  const bashInput = JSON.stringify(piServer && res.socket?.server === piServer ? bash.input : {
+    ...bash.input,
     // Long description → many small input_json_delta chunks. The asker must
     // demonstrably keep streaming turn work between the Ask dispatch and the
     // answer delivery, so the deltas have to tick faster than the answerer's
@@ -519,13 +546,14 @@ function streamMultiToolUseResponse(
   });
   for (let i = 0; i < toolNames.length; i++) {
     const toolId = nextToolId();
+    const { name, input } = anthropicTool(res, toolNames[i], inputs[i]);
     sseEvent(res, "content_block_start", {
       type: "content_block_start",
       index: i,
       content_block: {
         type: "tool_use",
         id: toolId,
-        name: toolNames[i],
+        name,
         input: {},
         caller: { type: "direct" },
       },
@@ -535,7 +563,7 @@ function streamMultiToolUseResponse(
       index: i,
       delta: {
         type: "input_json_delta",
-        partial_json: JSON.stringify(inputs[i]),
+        partial_json: JSON.stringify(input),
       },
     });
     sseEvent(res, "content_block_stop", {
@@ -1505,6 +1533,53 @@ function attachDangerousToolUseVerdicts(res) {
   };
 }
 
+const piRetriedPrompts = new Set();
+
+function holdPiResponse(res, label, respond) {
+  const workspace = "/tmp/cydo-test-workspace";
+  const marker = `${workspace}/pi-${label}.release`;
+  const release = () => {
+    if (!existsSync(marker) || res.writableEnded || res.destroyed) return;
+    watcher.close();
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    respond();
+  };
+  const watcher = watch(workspace, release);
+  res.once("close", () => watcher.close());
+  release();
+}
+
+function handlePiFixture(res, prompt, model) {
+  const text = prompt?.replace(/\n+\[\/SYSTEM\]\s*$/, "").trimEnd();
+  const hold = /\bpi hold ([a-z0-9-]+)$/.exec(text ?? "");
+  if (hold) {
+    holdPiResponse(res, hold[1], () =>
+      streamTextResponse(res, `Released ${hold[1]}`, model),
+    );
+    return true;
+  }
+  if (text?.endsWith("pi retry once")) {
+    if (piRetriedPrompts.has(text)) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      streamTextResponse(res, "Pi retry succeeded", model);
+    } else {
+      piRetriedPrompts.add(text);
+      piProviderError(res, 500, "api_error", "Pi fixture HTTP 500");
+    }
+    return true;
+  }
+  if (text?.endsWith("pi rate limit")) {
+    piProviderError(res, 429, "rate_limit_error", "Pi fixture HTTP 429");
+    return true;
+  }
+  return false;
+}
+
+function piProviderError(res, status, type, message) {
+  res.writeHead(status, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ type: "error", error: { type, message } }));
+}
+
 function handleMessages(req, res) {
   let body = "";
   req.on("data", (chunk) => (body += chunk));
@@ -1531,6 +1606,7 @@ function handleMessages(req, res) {
           path: req.url || "/v1/messages",
           model: parsed.model || "unknown",
           messageCount: messages.length,
+          messages,
           stream: parsed.stream ?? null,
           userText: extractLastUserText(messages),
           systemText: textBlocks(parsed.system),
@@ -1565,6 +1641,10 @@ function handleMessages(req, res) {
     );
     const model = requestedModel;
     const fixturePrompt = interruptedReplyPrompt(userText);
+    if (
+      piServer && res.socket?.server === piServer && parsed.tools?.length &&
+      handlePiFixture(res, fixturePrompt, model)
+    ) return;
     const interruptedReply =
       /^interrupted Claude reply (text|thinking|tool)(\n)?$/.exec(fixturePrompt);
     if (interruptedReply) {
@@ -2048,7 +2128,7 @@ async function setClaudeUsageResponse(req, res) {
   }
 }
 
-const server = createServer((req, res) => {
+function handleRequest(req, res) {
   const url = new URL(req.url, `http://${req.headers.host}`);
   log(`${req.method} ${url.pathname}`);
 
@@ -2163,6 +2243,18 @@ const server = createServer((req, res) => {
   // Catch-all: return 404
   res.writeHead(404, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ error: "Not found" }));
+}
+
+const server = createServer(handleRequest);
+const { MOCK_PI_TLS_CERT, MOCK_PI_TLS_KEY } = process.env;
+const piServer = MOCK_PI_TLS_CERT && MOCK_PI_TLS_KEY
+  ? createHttpsServer({
+      cert: readFileSync(MOCK_PI_TLS_CERT),
+      key: readFileSync(MOCK_PI_TLS_KEY),
+    }, handleRequest)
+  : undefined;
+piServer?.listen(9002, "127.0.0.1", () => {
+  log("Mock Pi API listening on https://127.0.0.1:9002");
 });
 
 monitorEventLoop(log);

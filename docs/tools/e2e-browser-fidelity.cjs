@@ -55,7 +55,7 @@ const inventory = JSON.parse(
 );
 // Fixture renames introduced by the restructuring (master name -> branch name).
 const RENAMES = { restartableBackend: "backend" };
-const AGENTS = ["claude", "codex", "copilot"];
+const AGENTS = ["claude", "codex", "copilot", "pi"];
 const LOCATORS = new Set([
   "locator",
   "filter",

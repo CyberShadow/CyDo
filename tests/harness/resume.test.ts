@@ -335,17 +335,33 @@ harnessTest(
     await expect(view.locator(".message.assistant-message")).toHaveCount(1);
 
     await client.waitFor("native restart-alive turn end", () =>
-      historyRecordsIfPresent(tid)?.some((row) =>
-        agentType === "claude"
-          ? row.type === "assistant" &&
+      historyRecordsIfPresent(tid)?.some((row) => {
+        switch (agentType) {
+          case "pi":
+            return (
+              row.type === "message" &&
+              row.message.role === "assistant" &&
+              row.message.stopReason === "stop" &&
+              row.message.content.some((block: NativeText) =>
+                block.text?.includes("restart-alive"),
+              )
+            );
+          case "claude":
+            return (
+              row.type === "assistant" &&
               !row.isSidechain &&
               row.message.stop_reason === "end_turn" &&
-              row.message.content.some(
-                (block: NativeText) => block.text?.includes("restart-alive"),
+              row.message.content.some((block: NativeText) =>
+                block.text?.includes("restart-alive"),
               )
-          : row.type === "assistant.turn_end",
-      ),
+            );
+          case "copilot":
+          case "codex":
+            return row.type === "assistant.turn_end";
+        }
+      }),
     );
+    if (agentType === "pi") await client.waitForTurnIdle(tid);
     const beforeRestart = backend.pid;
     await restart(client, backend, tid);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");

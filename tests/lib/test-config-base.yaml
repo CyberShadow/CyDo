@@ -28,3 +28,6 @@ sandbox:
     COPILOT_MODEL: "{{ env.COPILOT_MODEL }}"
     HTTPS_PROXY: "{{ env.HTTPS_PROXY }}"
     NODE_TLS_REJECT_UNAUTHORIZED: "{{ env.NODE_TLS_REJECT_UNAUTHORIZED }}"
+    PI_CODING_AGENT_DIR: '{{ env.PI_CODING_AGENT_DIR if "PI_CODING_AGENT_DIR" in env else "" }}'
+    NODE_EXTRA_CA_CERTS: '{{ env.NODE_EXTRA_CA_CERTS if "NODE_EXTRA_CA_CERTS" in env else "" }}'
+    PI_OFFLINE: '{{ env.PI_OFFLINE if "PI_OFFLINE" in env else "" }}'

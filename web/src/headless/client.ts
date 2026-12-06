@@ -8,6 +8,7 @@ import type {
   TaskOverrides,
   DraftImageUploadResponse,
   RemoveDraftImagesRequest,
+  UserContentBlock,
 } from "../protocol";
 import { canonicalUserTextFromDisplayMessage } from "../userText";
 import type { TaskState } from "../types";
@@ -279,7 +280,7 @@ export class HarnessClient {
 
   createTask(
     agentName: string,
-    text: string,
+    text?: string,
     timeoutMs?: number,
     entryPoint = "agentic",
   ) {
@@ -289,7 +290,7 @@ export class HarnessClient {
         project_path: "/tmp/cydo-test-workspace",
         agent_name: agentName,
         entry_point: entryPoint,
-        content: [{ type: "text", text }],
+        ...(text === undefined ? {} : { content: [{ type: "text", text }] }),
       },
       timeoutMs,
     );
@@ -372,13 +373,26 @@ export class HarnessClient {
     return { error: result.error };
   }
 
-  sendMessage(tid: number, text: string) {
+  sendMessage(tid: number, text: string, attachments: UserContentBlock[] = []) {
+    const correlation_id = crypto.randomUUID();
     this.send({
       type: "message",
       tid,
-      content: [{ type: "text", text }],
-      correlation_id: crypto.randomUUID(),
+      content: [{ type: "text", text }, ...attachments],
+      correlation_id,
     });
+    return correlation_id;
+  }
+
+  setAgentName(tid: number, agentName: string) {
+    const correlation_id = crypto.randomUUID();
+    this.send({
+      type: "set_agent_name",
+      tid,
+      agent_name: agentName,
+      correlation_id,
+    });
+    return correlation_id;
   }
 
   setAskUserDraft(tid: number, draft: AskUserQuestionDraftAnswer[]) {

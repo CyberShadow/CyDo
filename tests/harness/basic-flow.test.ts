@@ -51,7 +51,12 @@ harnessTest("tool call flow", {}, async ({ client, agentType }) => {
     assistantSaid(client, tid, "Done."),
   );
   await finishTurn(client, tid);
-  const name = agentType === "codex" ? "commandExecution" : "Bash";
+  const name = {
+    claude: "Bash",
+    codex: "commandExecution",
+    copilot: "Bash",
+    pi: "bash",
+  }[agentType];
   const tool = [...client.tasks.get(tid)!.blocks.values()].find(
     (block) => block.type === "tool_use" && block.name === name,
   );

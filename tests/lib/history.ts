@@ -1,8 +1,9 @@
+import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { hangTimeout } from "../../web/src/test-support/hangTimeout";
-import { type AgentType } from "./agent";
+import { parseTestAgent, type AgentType } from "./agent";
 
 export const defaultBackendDbPath = "/tmp/cydo-backend/data/cydo/cydo.db";
 
@@ -46,16 +47,12 @@ function findTaskSession(tid: number, dbPath: string): {
     project_path: projectPath,
     agent_type: agentType,
   } = row;
-  if (
-    agentType !== "claude" &&
-    agentType !== "codex" &&
-    agentType !== "copilot"
-  )
-    throw new Error(`Unexpected agent type ${agentType} for tid ${tid}`);
   if (!projectPath || sessionId === "")
-    throw new Error(`Incomplete task row for tid ${tid}: ${JSON.stringify(row)}`);
+    throw new Error(
+      `Incomplete task row for tid ${tid}: ${JSON.stringify(row)}`,
+    );
   if (sessionId === null) return undefined;
-  return { sessionId, projectPath, agentType };
+  return { sessionId, projectPath, agentType: parseTestAgent(agentType) };
 }
 
 export function lookupTaskSession(tid: number, dbPath = defaultBackendDbPath) {
@@ -93,6 +90,14 @@ function historyPathForSession({
       return codexRolloutPath(sessionId, "/tmp/codex-test-home");
     case "copilot":
       return `/tmp/copilot-test-home/session-state/${sessionId}/events.jsonl`;
+    case "pi": {
+      const root = "/tmp/pi-test-home/sessions";
+      return existsSync(root)
+        ? (findFileRecursive(root, (candidate) =>
+            candidate.endsWith(`_${sessionId}.jsonl`),
+          ) ?? undefined)
+        : undefined;
+    }
   }
 }
 
@@ -157,4 +162,35 @@ export function codexRolloutRecords(
   const records = codexRolloutRecordsIfPresent(tid, dbPath, codexHome);
   if (!records) throw new Error(`No Codex rollout found for task ${tid}`);
   return records;
+}
+
+export function piHistoryEntries(path: string): any[] {
+  const records = readHistoryRecordsIfPresent(path);
+  assert.ok(records, `Missing Pi history at ${path}`);
+  const [header, ...entries] = records;
+  assert.equal(header.type, "session");
+  assert.equal(header.version, 3);
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  assert.equal(byId.size, entries.length);
+  const ancestry = [];
+  for (let id = entries.at(-1)?.id; id != null; ) {
+    const entry = byId.get(id);
+    assert.ok(entry, `Invalid Pi ancestry at ${id} in ${path}`);
+    byId.delete(id);
+    ancestry.push(entry);
+    id = entry.parentId;
+  }
+  return ancestry.reverse();
+}
+
+export function expectPiProviderTools(
+  request: { tools: { name: string }[] },
+  expectedNames: string[],
+): void {
+  const names = request.tools.map(({ name }) => name);
+  for (const name of expectedNames)
+    assert.ok(
+      names.includes(name),
+      `Expected Pi tool ${name} in ${names.join(", ")}`,
+    );
 }

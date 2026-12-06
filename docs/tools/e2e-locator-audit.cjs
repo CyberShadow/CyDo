@@ -27,7 +27,7 @@ const waiverReferences = new Map(
   Object.keys(runtimeWaivers).map((id) => [id, []]),
 );
 const errors = [];
-const agents = ["claude", "codex", "copilot"];
+const agents = ["claude", "codex", "copilot", "pi"];
 const reads = new Set(["count", "isVisible", "textContent", "getAttribute"]);
 const interactions = new Set(["click", "fill", "press", "pressSequentially"]);
 const visibility = /:visible\b/;

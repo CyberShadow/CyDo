@@ -26,9 +26,10 @@ function userPrompt(turn: string) {
   return `Please reply with "${turn}"`;
 }
 
+// These tests require conversation undo and canonical undo boundaries.
 harnessTest(
   "all agents publish canonical boundary replacements without duplicate transcript messages",
-  {},
+  { except: ["pi"], because: "Pi lacks conversation undo." },
   async ({ client, agentType }) => {
     const bootstrap = "boundary-bootstrap";
     // master undo-claude-live-middle.spec.ts:197
@@ -220,9 +221,14 @@ async function assertTurnPresence(
 
 // Codex excluded: the generic JSONL undo coverage excludes native Codex
 // rollback, tested separately (40647c8e).
+// These tests require conversation undo and canonical undo boundaries.
 harnessTest(
   "non-Codex live idle undo removes selected user or assistant history",
-  { except: ["codex"], because: "Exercises live non-Codex undo." },
+  {
+    except: ["codex", "pi"],
+    because:
+      "Requires live conversation undo through the file-backed path, which Codex and Pi lack.",
+  },
   async ({ client, agentType }) => {
     const turns = [
       "live-one",

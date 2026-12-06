@@ -12,9 +12,14 @@ import {
 
 // Codex excluded: checks the non-Codex JSONL undo path rather than Codex
 // native rollback (15d7792c).
+// Offline assistant undo uses file-backed conversation history edits.
 harnessTest(
   "offline assistant undo retains its prompt",
-  { except: ["codex"], because: "Exercises non-Codex JSONL undo." },
+  {
+    except: ["codex", "pi"],
+    because:
+      "Requires offline JSONL conversation undo, which Codex and Pi lack.",
+  },
   async ({ client, agentType }) => {
     const prompt = "ASSISTANT_UNDO_PROMPT";
     const selected = "ASSISTANT_UNDO_SELECTED";

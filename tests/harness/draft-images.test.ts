@@ -11,10 +11,13 @@ const png = Uint8Array.from(
   ),
 );
 
-// only Claude delivers image blocks
+// The mock emits this image acknowledgment for Claude and Pi.
 harnessTest(
   "delivers a referenced draft image and consumes it on acceptance",
-  { only: ["claude"], because: "only Claude delivers image blocks" },
+  {
+    only: ["claude", "pi"],
+    because: "Uses the Anthropic mock’s image acknowledgment",
+  },
   async ({ client, agentType }) => {
     const tid = await client.createTask(agentType, "Reply exactly with Ready");
     const view = messageListView(client, tid);

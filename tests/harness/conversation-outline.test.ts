@@ -67,9 +67,10 @@ harnessTest(
   },
 );
 
+// Pi does not support conversation undo.
 harnessTest(
   "overview drops the undone turn after replay",
-  {},
+  { except: ["pi"], because: "Pi does not support conversation undo" },
   async ({ client, agentType }) => {
     const tid = await client.createTask(agentType, prompt("outline-kept"));
     await waitForReply(client, tid, "outline-kept");

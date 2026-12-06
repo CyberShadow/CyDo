@@ -46,13 +46,13 @@ function capturedRequest(
   return request;
 }
 
-// Codex is refused by design and Copilot registers CyDo SDK tools for every type.
+// Claude and Pi can change their advertised tool set when resuming a session.
 harnessTest(
   "resumes a stopped task with the new type and its existing conversation",
   {
-    only: ["claude"],
+    only: ["claude", "pi"],
     because:
-      "Codex is refused by design and Copilot registers CyDo SDK tools whatever the type, so only Claude capture shows the tool-set change",
+      "Uses the Anthropic capture to verify the changed tool set on resume",
   },
   async ({ client, agentType }) => {
     const tid = await stoppedBlank(client, agentType);

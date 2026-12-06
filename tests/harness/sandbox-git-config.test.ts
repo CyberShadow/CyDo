@@ -16,9 +16,12 @@ harnessTest(
         ?.messages.some((message) => message.type === "result"),
     );
     const name = agentType === "codex" ? "commandExecution" : "Bash";
-    const tool = [...client.tasks.get(tid)!.blocks.values()].find(
-      (block) => block.type === "tool_use" && block.name === name,
-    );
+    const tool =
+      agentType === "pi"
+        ? client.toolBlocks(tid, "pi/bash")[0]
+        : [...client.tasks.get(tid)!.blocks.values()].find(
+            (block) => block.type === "tool_use" && block.name === name,
+          );
     assert.ok(tool, `Missing ${name} tool use`);
     assert.ok(JSON.stringify(tool.input).includes(command));
 
