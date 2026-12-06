@@ -671,6 +671,93 @@ workspaces: {}
 #   claude:
 #     display_name: Claude Code
 
+## Agent pools
+##
+## An `agents:` entry can name a pool of configured agents. Use the pool name
+## in `default_agent`, in a task type's `agent:`, or when selecting an agent
+## for a new task. CyDo chooses a member at the task's first session start.
+## The task keeps that member for subsequent sessions.
+##
+## ```yaml
+## agents:
+##   claude-work:
+##     driver: claude
+##     sandbox: {env: {CLAUDE_CONFIG_DIR: ~/.claude-work}}
+##   claude-home:
+##     driver: claude
+##     sandbox: {env: {CLAUDE_CONFIG_DIR: ~/.claude-home}}
+##   claude-rotate:
+##     pool:
+##       members: [claude-work, claude-home]
+##       strategy: round_robin
+## default_agent: claude-rotate
+## ```
+##
+## Members need the same driver, permissions, and sandbox settings apart from
+## `env`. A pool can have its own `display_name`. A pool name must differ from
+## every built-in driver name, and its members must be runnable agent names.
+##
+## - `round_robin` cycles through members in order. A restart resets the cycle.
+##   Reload keeps the cursor when the strategy and ordered member list stay the same.
+## - `least_recently_used` chooses an unused member first, then the member whose
+##   most recent task activity is oldest. Activity within the same second is
+##   compared at full precision. Member order breaks ties.
+## - `score` renders a required `score_formula` template for each member and
+##   chooses the highest finite number. Member order breaks ties. Every member
+##   must support plan usage and have polling enabled.
+##
+## For example, choose the most headroom across the five-hour and weekly windows.
+## When exhausted, prefer the member whose blocking windows reset soonest.
+##
+## ```yaml
+## strategy: score
+## score_formula: |-
+##   {%- set w5 = windows.five_hour -%}
+##   {%- set w7 = windows.seven_day -%}
+##   {%- set h5 = 0 if w5.status == 'rejected' else 100 - (w5.utilization | default(0)) -%}
+##   {%- set h7 = 0 if w7.status == 'rejected' else 100 - (w7.utilization | default(0)) -%}
+##   {%- set h = min(h5, h7) -%}
+##   {%- set r5 = (w5.resets_at | default(now + 604800)) if h5 <= 0 else now -%}
+##   {%- set r7 = (w7.resets_at | default(now + 604800)) if h7 <= 0 else now -%}
+##   {{ h if h > 0 else now - max(r5, r7) }}
+## ```
+##
+## This example also considers the tracked Opus weekly window when the task
+## would run an Opus model.
+##
+## ```yaml
+## strategy: score
+## score_formula: |-
+##   {%- set w5 = windows.five_hour -%}
+##   {%- set w7 = windows.seven_day -%}
+##   {%- set h5 = 0 if w5.status == 'rejected' else 100 - (w5.utilization | default(0)) -%}
+##   {%- set h7 = 0 if w7.status == 'rejected' else 100 - (w7.utilization | default(0)) -%}
+##   {%- set ho = 100 - (windows['model:Opus'].utilization | default(0)) if ('opus' in model) and ('model:Opus' in windows) else 100 -%}
+##   {{ min(h5, h7, ho) }}
+## ```
+##
+## | Variable | Value |
+## | --- | --- |
+## | `member`, `driver` | Member agent name and driver name |
+## | `model_class`, `model` | The class and resolved model for this member |
+## | `now`, `last_used` | Unix seconds. `last_used` is none for an unused member |
+## | `windows` | Mapping of window IDs. Account windows are always present. Model windows appear while tracked |
+## | `windows[id].label`, `windows[id].scope` | Display label and scope (`account` or `model`) |
+## | `windows[id].length` | Window duration in seconds |
+## | `windows[id].utilization` | Percentage from 0 to 100, or none |
+## | `windows[id].resets_at`, `windows[id].observed_at` | Unix seconds, or none |
+## | `windows[id].status` | `allowed`, `warning`, `rejected`, or `unknown` |
+##
+## Use `default` for arithmetic involving unknown utilization and check that a
+## model window exists before reading it. Parenthesize membership tests when
+## combining them. Division between integers truncates, and rendered floats
+## keep six significant digits, so keep timestamps in integer arithmetic.
+## See docs/task-types.md for the template helper reference.
+##
+## To retire a member, first remove it from `members`. Keep its `agents:`
+## entry until the tasks assigned to it finish.
+##
+
 ## ---------------------------------------------------------------------------
 ## Agent fields
 ## ---------------------------------------------------------------------------

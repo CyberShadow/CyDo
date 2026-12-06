@@ -227,8 +227,9 @@ class TaskTypeCatalog
 		if (errors.length > 0)
 			throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), errors.join("; "));
 
-		// Projects can veto the global reload for pool membership changes.
-		// Added, removed, and redefined names are handled by reloadProject.
+		// A new cluster conflict vetoes the whole candidate only if every
+		// literal keeps its kind. If the candidate passes, reloadProject
+		// handles project errors normally.
 		foreach (path, ref project; projects)
 		{
 			if (project.snapshot is null)

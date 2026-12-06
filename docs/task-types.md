@@ -122,6 +122,29 @@ choice of prompt file, `enabled`, and the workflow edges are fixed for
 the merged configuration. Use separate packs for setups that need
 different wording for different model families.
 
+`agent:` can name a configured agent or pool. A task that requests a pool
+gets a concrete member at its first session start. When a running parent
+creates a child, `parent_agent_type` is the parent's concrete agent name.
+Before allocation, settings evaluate `model_class` with the pool name as
+`agent`. CyDo maps that class through each member's model aliases and displays
+the resolved model and effort when all members agree. Write validation evaluates
+the expression for each member. At launch, `agent` is the allocated member.
+
+List a pool by name in `allowed_agents` to allow selecting it. Direct member
+choices require their own entries. A stopped type change or keep-context
+continuation can retain an allocated member when the destination allows the
+member or a pool containing it.
+
+A loaded project can veto a global reload if a keep-context cluster has a
+conflict under the candidate configuration, has no conflict under the current
+configuration, and every literal agent name in that cluster keeps its
+kind. Adding or removing a name, or switching it between an agent and a pool,
+changes its kind. A single vetoing conflict rejects the whole candidate, even
+if other changes would only cause ordinary project catalog errors.
+
+If the global candidate passes, CyDo applies it and handles project catalog
+errors as usual. It logs the project error and keeps the previous project catalog.
+
 ## Prompt Templates
 
 Configured prompts use [Jinja](https://jinja.palletsprojects.com/) templates
