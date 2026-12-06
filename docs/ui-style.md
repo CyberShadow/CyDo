@@ -1,0 +1,35 @@
+# UI Style Guide
+
+Read this before changing anything visible in the web UI.
+
+## Reuse, don't invent
+
+- Build new UI from the existing controls and patterns: `.btn` and
+  `.text-input` (`web/src/controls.css`), `.checkbox`, the existing menus,
+  banners, badges and close buttons. Find the closest existing element and
+  copy its classes.
+- Do not add a new visual style or UX pattern. If nothing existing fits,
+  change the existing pattern for every place that uses it, so the app
+  stays consistent, and ask the owner before doing so.
+- Follow existing UX patterns: confirmations, inline actions, menus and
+  keyboard handling should behave like their counterparts elsewhere.
+- Modifiers on a shared class may adjust size and placement only (padding,
+  font size, margins, alignment). For example, `.btn.btn-background` makes a
+  compact `.btn` without changing its colors, border or hover.
+
+## Overall look
+
+- No rounded corners. Do not set `border-radius`, except `50%` on elements
+  that are genuinely circles, such as spinners.
+- Take colors from the theme variables in `web/src/theme.css` and
+  `web/src/theme-light.css`. Do not hard-code colors.
+- Interactive elements show an accent border on hover and are dimmed when
+  disabled, as `.btn` does.
+- Every change must look right in both the dark and the light theme.
+
+## Checking visual changes
+
+Take screenshots of the real app in both themes, as described in
+`AGENTS.md`. Have the reviewer compare the change with the surrounding UI
+and with similar elements elsewhere, and look for any inconsistency, not
+only the property that was asked about.
