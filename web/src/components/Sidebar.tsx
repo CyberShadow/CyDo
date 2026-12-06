@@ -1,3 +1,4 @@
+import { DraftIndicator } from "./TaskTypeIcon";
 import type { TaskState } from "../types";
 import type { AgentUsageMessage, UiConfig } from "../protocol";
 import { AccountUsage } from "./AccountUsage";
@@ -202,6 +203,9 @@ const SidebarItem = memo(function SidebarItem({
   statusClass,
   title,
   iconName,
+  taskType,
+  draftTid,
+  readInputDraft,
   isArchive,
   isActive,
   hasAttention,
@@ -219,6 +223,9 @@ const SidebarItem = memo(function SidebarItem({
   statusClass: string;
   title: string;
   iconName?: string;
+  taskType?: string;
+  draftTid?: number;
+  readInputDraft: (tid: number) => string;
   isArchive: boolean;
   isActive: boolean;
   hasAttention: boolean;
@@ -287,19 +294,30 @@ const SidebarItem = memo(function SidebarItem({
     >
       {treeConnectors}
       {archiving ? (
-        <span class="task-type-icon spinner" />
+        <span
+          class="task-type-icon spinner"
+          title={taskType && `${taskType} — archiving`}
+        />
       ) : hasPendingQuestion ? (
-        <span class="task-type-icon task-type-icon-question asking" />
+        <span
+          class="task-type-icon task-type-icon-question asking"
+          title={taskType && `${taskType} — asking a question`}
+        />
       ) : hasAttention ? (
-        <span class="task-type-icon task-type-icon-check alive" />
+        <span
+          class="task-type-icon task-type-icon-check alive"
+          title={taskType && `${taskType} — needs attention`}
+        />
       ) : iconName ? (
         <span
+          title={taskType}
           class={`task-type-icon task-type-icon-${iconName}${
             statusClass ? ` ${statusClass}` : ""
           }`}
         />
       ) : (
         <span
+          title={taskType}
           class={`task-type-icon task-type-icon-dot${
             statusClass ? ` ${statusClass}` : ""
           }`}
@@ -311,6 +329,9 @@ const SidebarItem = memo(function SidebarItem({
       >
         {title}
       </span>
+      {draftTid !== undefined && (
+        <DraftIndicator tid={draftTid} readInputDraft={readInputDraft} />
+      )}
     </a>
   );
 });
@@ -322,6 +343,9 @@ interface Props {
   tasksLoading: boolean;
   activeTaskId: string | null;
   attention: Set<number>;
+  inputDraftTids: ReadonlySet<number>;
+  readInputDraft: (tid: number) => string;
+
   onSelectTask: (id: string) => void;
   onNewTask?: () => void;
   newTaskHref?: string;
@@ -345,6 +369,8 @@ export const Sidebar = memo(function Sidebar({
   tasksLoading,
   activeTaskId,
   attention,
+  inputDraftTids,
+  readInputDraft,
   onSelectTask,
   onNewTask,
   newTaskHref,
@@ -638,6 +664,11 @@ export const Sidebar = memo(function Sidebar({
                 statusClass={item.statusClass}
                 title={item.title}
                 iconName={item.iconName}
+                taskType={item.taskType}
+                draftTid={(item.attentionTids ?? [item.tid]).find((tid) =>
+                  inputDraftTids.has(tid),
+                )}
+                readInputDraft={readInputDraft}
                 isArchive={item.isArchive}
                 isActive={item.id === activeTaskId}
                 hasAttention={

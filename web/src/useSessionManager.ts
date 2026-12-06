@@ -28,6 +28,7 @@ if (import.meta.hot) import.meta.hot.invalidate();
 
 import {
   useState,
+  useReducer,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -67,6 +68,7 @@ import {
 } from "./controlledImageStore";
 import {
   createOrdinaryDraftStore,
+  collectInputDraftTids,
   type OrdinaryDraftStore,
 } from "./ordinaryDraftStore";
 import type { HistoryRequestKind, TaskState, UndoPending } from "./types";
@@ -272,6 +274,8 @@ export interface TaskManager {
   onExistingOverridesChange: (tid: number, overrides: TaskOverrides) => void;
   tasks: Map<string, TaskState>;
   ordinaryDraftStore: OrdinaryDraftStore;
+  inputDraftTids: ReadonlySet<number>;
+  readInputDraft: (tid: number) => string;
   activeTaskId: string | null;
   getActiveTaskId: () => string | null;
   setActiveTaskId: (id: string) => void;
@@ -823,7 +827,26 @@ export function useTaskManager(
     publishDirtyTasks,
     getPublishedTask,
   } = useTaskPublication();
-  const [ordinaryDraftStore] = useState(createOrdinaryDraftStore);
+  const [inputDraftPresence, bumpInputDraftPresence] = useReducer(
+    (n: number) => n + 1,
+    0,
+  );
+  const [ordinaryDraftStore] = useState(() => {
+    const store = createOrdinaryDraftStore();
+    store.observePresence(() => {
+      bumpInputDraftPresence(undefined);
+    });
+    return store;
+  });
+  const readInputDraft = useCallback(
+    (tid: number) => {
+      const task = getPublishedTask(tid);
+      return task
+        ? (ordinaryDraftStore.read(task.uuid) ?? task.serverDraft ?? "")
+        : "";
+    },
+    [getPublishedTask, ordinaryDraftStore],
+  );
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
   const [scanState, setScanState] = useState<"idle" | "requested" | "scanning">(
     "idle",
@@ -3946,6 +3969,19 @@ export function useTaskManager(
     activitySort: boolean;
     tasks: import("./components/Sidebar").SidebarTask[];
   }>({ activitySort: false, tasks: [] });
+  const prevInputDraftTidsRef = useRef<ReadonlySet<number>>(new Set());
+  const inputDraftTids = useMemo(() => {
+    const next = collectInputDraftTids(tasks.values(), ordinaryDraftStore);
+    const previous = prevInputDraftTidsRef.current;
+    if (
+      next.size === previous.size &&
+      [...next].every((tid) => previous.has(tid))
+    )
+      return previous;
+    prevInputDraftTidsRef.current = next;
+    return next;
+  }, [tasks, inputDraftPresence, ordinaryDraftStore]);
+
   const sidebarTasks = useMemo(() => {
     let filtered: Array<TaskState & { tid: number }> = [];
     for (const task of tasks.values()) {
@@ -4107,6 +4143,8 @@ export function useTaskManager(
     editRawEvent,
     draftView,
     sidebarTasks,
+    inputDraftTids,
+    readInputDraft,
     workspaces,
     entryPoints: resolvedEntryPoints,
     typeInfo: resolvedTypeInfo,

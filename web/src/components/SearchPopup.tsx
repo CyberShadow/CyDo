@@ -1,3 +1,4 @@
+import { DraftIndicator } from "./TaskTypeIcon";
 import { Modal } from "../overlay";
 import { useState, useRef, useEffect, useMemo } from "preact/hooks";
 import type { TaskState } from "../types";
@@ -28,6 +29,9 @@ const scopeOptions = [
 ] as const;
 
 interface Props {
+  inputDraftTids: ReadonlySet<number>;
+  readInputDraft: (tid: number) => string;
+
   tasks: Map<string, TaskState>;
   tasksLoaded: boolean;
   scopeContext: ScopeContext | null;
@@ -114,6 +118,8 @@ export function SearchPopup({
   onSelect,
   onClose,
   taskTypes,
+  inputDraftTids,
+  readInputDraft,
   getTaskHref,
 }: Props) {
   const [query, setQuery] = useState("");
@@ -299,6 +305,9 @@ export function SearchPopup({
               <span class="search-result-title">
                 {t.title || `Task ${t.tid}`}
               </span>
+              {inputDraftTids.has(t.tid) && (
+                <DraftIndicator tid={t.tid} readInputDraft={readInputDraft} />
+              )}
               {t.archived && (
                 <span
                   class="task-type-icon task-type-icon-archive search-result-archived"

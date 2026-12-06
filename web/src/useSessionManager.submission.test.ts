@@ -1818,6 +1818,63 @@ describe("submission acknowledgement routing", () => {
     expect(testState.navigate).not.toHaveBeenCalled();
   });
 
+  it("updates draft indicators from the initial snapshot and remote saves", async () => {
+    const { connection } = await seedOrdinaryTask(42, "x");
+    expect(manager!.inputDraftTids).toEqual(new Set([42]));
+    const readInputDraft = manager!.readInputDraft;
+    expect(readInputDraft(42)).toBe("x");
+
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "draft_updated",
+        tid: 42,
+        old_draft: "x",
+        new_draft: "",
+      } satisfies ControlMessage);
+    });
+    expect(manager!.inputDraftTids).toEqual(new Set());
+    expect(readInputDraft(42)).toBe("");
+
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "draft_updated",
+        tid: 42,
+        old_draft: "",
+        new_draft: "y",
+      } satisfies ControlMessage);
+    });
+    expect(manager!.inputDraftTids).toEqual(new Set([42]));
+    expect(manager!.readInputDraft).toBe(readInputDraft);
+    expect(readInputDraft(42)).toBe("y");
+  });
+
+  it("updates draft indicators on local blankness changes before saving", async () => {
+    const { task } = await seedOrdinaryTask(42, "");
+    const { ordinaryDraftStore, readInputDraft } = manager!;
+    ordinaryDraftStore.ensure(task.uuid, "");
+
+    await act(() => {
+      ordinaryDraftStore.write(task.uuid, "a");
+    });
+    const { inputDraftTids } = manager!;
+    expect(inputDraftTids).toEqual(new Set([42]));
+    expect(readInputDraft(42)).toBe("a");
+
+    const afterFirstWrite = manager;
+    await act(() => {
+      ordinaryDraftStore.write(task.uuid, "ab");
+    });
+    expect(manager).toBe(afterFirstWrite);
+    expect(manager!.inputDraftTids).toBe(inputDraftTids);
+    expect(readInputDraft(42)).toBe("ab");
+
+    await act(() => {
+      ordinaryDraftStore.write(task.uuid, "");
+    });
+    expect(manager!.inputDraftTids).toEqual(new Set());
+    expect(testState.connection!.saveDraft).not.toHaveBeenCalled();
+  });
+
   it("does not project a nonempty ordinary save as a server draft", async () => {
     await renderManager();
     await act(() => {

@@ -1,3 +1,4 @@
+import { collectInputDraftTids } from "../ordinaryDraftStore";
 import renderToString from "preact-render-to-string";
 import { OverlayProvider } from "../overlay";
 import { DevModeContext } from "../devMode";
@@ -222,6 +223,14 @@ function sidebarMarkup(client: RenderClient, activeTaskId: string | null) {
       tasksLoading={false}
       activeTaskId={activeTaskId}
       attention={new Set()}
+      inputDraftTids={collectInputDraftTids(
+        client.tasks.values(),
+        client.draftStore,
+      )}
+      readInputDraft={(tid) => {
+        const task = client.tasks.get(tid)!;
+        return client.draftStore.read(task.uuid) ?? task.serverDraft ?? "";
+      }}
       onSelectTask={unexpectedInteraction}
       onNewTask={unexpectedInteraction}
       newTaskHref="/"
@@ -260,7 +269,9 @@ function projectTaskHref(
     : undefined;
 }
 
-function welcomeMarkup(client: Pick<HarnessClient, "frames" | "tasks">) {
+function welcomeMarkup(
+  client: Pick<HarnessClient, "frames" | "tasks" | "draftStore">,
+) {
   const workspaces = latestWorkspaces(client);
   return renderToString(
     <OverlayProvider>
@@ -272,6 +283,14 @@ function welcomeMarkup(client: Pick<HarnessClient, "frames" | "tasks">) {
           }
           tasksLoaded
           attention={new Set()}
+          inputDraftTids={collectInputDraftTids(
+            client.tasks.values(),
+            client.draftStore,
+          )}
+          readInputDraft={(tid) => {
+            const task = client.tasks.get(tid)!;
+            return client.draftStore.read(task.uuid) ?? task.serverDraft ?? "";
+          }}
           onNavigateToProject={unexpectedInteraction}
           getProjectHref={buildProjectHref}
           getTaskHref={(id) =>

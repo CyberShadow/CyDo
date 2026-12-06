@@ -10,6 +10,13 @@ import sidebarStyles from "../styles.css?inline";
 
 vi.hoisted(() => {
   vi.stubGlobal("CSS", { escape: (value: string) => value });
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
 });
 
 import {
@@ -66,6 +73,8 @@ describe("Sidebar Home button", () => {
         tasksLoading: false,
         activeTaskId: null,
         attention: new Set<number>(),
+        inputDraftTids: new Set<number>(),
+        readInputDraft: () => "",
         onSelectTask: vi.fn(),
         getTaskHref: (id) => `/task/${id}`,
         taskTypes: [],
@@ -230,6 +239,8 @@ describe("Sidebar selected row scrolling", () => {
       tasksLoading: false,
       activeTaskId: null,
       attention: new Set<number>(),
+      inputDraftTids: new Set<number>(),
+      readInputDraft: () => "",
       onSelectTask: vi.fn(),
       getTaskHref: (id: string) => `/task/${id}`,
       taskTypes: [],
@@ -270,6 +281,8 @@ describe("Sidebar newest-first rendering", () => {
         tasksLoading: false,
         activeTaskId: null,
         attention: new Set<number>(),
+        inputDraftTids: new Set<number>(),
+        readInputDraft: () => "",
         onSelectTask: vi.fn(),
         onNewTask: vi.fn(),
         getTaskHref: (id) => `/task/${id}`,
@@ -843,6 +856,8 @@ describe("Sidebar loading marker markup", () => {
         tasksLoading,
         activeTaskId: null,
         attention: new Set<number>(),
+        inputDraftTids: new Set<number>(),
+        readInputDraft: () => "",
         onSelectTask: onSelect,
         getTaskHref: (id: string) => `/task/${id}`,
         taskTypes: [],
@@ -931,6 +946,8 @@ describe("Sidebar account strip", () => {
     tasksLoading: false,
     activeTaskId: null,
     attention: new Set<number>(),
+    inputDraftTids: new Set<number>(),
+    readInputDraft: () => "",
     onSelectTask: vi.fn(),
     getTaskHref: (id: string) => `/task/${id}`,
     taskTypes: [],
@@ -966,5 +983,91 @@ describe("Sidebar account strip", () => {
     expect(account.querySelector(".account-login-expiry")?.textContent).toBe(
       "Login expired",
     );
+  });
+});
+
+describe("Sidebar draft indicators and tooltips", () => {
+  const roots = ownedRoots();
+
+  function mount(tasks: SidebarTask[], inputDraftTids: ReadonlySet<number>) {
+    const root = roots.create();
+    roots.render(
+      h(Sidebar, {
+        tasks,
+        tasksLoading: false,
+        activeTaskId: null,
+        attention: new Set([3]),
+        inputDraftTids,
+        readInputDraft: () => "",
+        onSelectTask: vi.fn(),
+        getTaskHref: (id) => `/task/${id}`,
+        taskTypes: [{ name: "plan", icon: "plan-mode" }],
+      }),
+      root,
+    );
+    return root;
+  }
+
+  it("marks the drafted row after its label", () => {
+    const root = mount([task(1), task(2)], new Set([2]));
+    const row = root.querySelector('.sidebar-item[data-tid="2"]')!;
+
+    expect(
+      row.querySelector(".sidebar-label + .task-type-icon-draft-pencil"),
+    ).not.toBeNull();
+    expect(root.querySelectorAll(".task-type-icon-draft-pencil")).toHaveLength(
+      1,
+    );
+    // The pencil is not a task-type icon: row selectors for the status icon
+    // must keep matching exactly one element.
+    expect(row.querySelectorAll(".task-type-icon")).toHaveLength(1);
+  });
+
+  it("marks only the collapsed group with a drafted child", () => {
+    const root = mount(
+      [
+        task(1),
+        task(2, { parentTid: 1, status: "completed" }),
+        task(3),
+        task(4, { parentTid: 3, status: "completed" }),
+        task(5, { parentTid: 1, status: "completed" }),
+        task(6, { parentTid: 3, status: "completed" }),
+      ],
+      new Set([2]),
+    );
+
+    const drafted = root.querySelector('[data-tid="subtasks:1"]')!;
+    const plain = root.querySelector('[data-tid="subtasks:3"]')!;
+    expect(
+      drafted.querySelector(".task-type-icon-draft-pencil"),
+    ).not.toBeNull();
+    expect(plain.querySelector(".task-type-icon-draft-pencil")).toBeNull();
+  });
+
+  it("names the task type on ordinary and status icons", () => {
+    const root = mount(
+      [
+        task(1, { taskType: "plan" }),
+        task(2, { taskType: "plan", hasPendingQuestion: true }),
+        task(3, { taskType: "plan" }),
+      ],
+      new Set(),
+    );
+
+    expect(
+      root
+        .querySelector('[data-tid="1"] .task-type-icon-plan-mode')
+        ?.getAttribute("title"),
+    ).toBe("plan");
+    expect(
+      root
+        .querySelector('[data-tid="2"] .task-type-icon-question')
+        ?.getAttribute("title"),
+    ).toBe("plan — asking a question");
+    expect(
+      root
+        .querySelector('[data-tid="3"] .task-type-icon-check')
+        ?.getAttribute("title"),
+    ).toBe("plan — needs attention");
   });
 });

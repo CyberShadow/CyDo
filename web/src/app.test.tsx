@@ -43,6 +43,8 @@ const state = vi.hoisted(() => ({
   customCss: undefined as string | undefined,
   sidebarTasks: [] as TaskManager["sidebarTasks"],
   attention: new Set<number>(),
+  inputDraftTids: new Set<number>(),
+  readInputDraft: () => "",
   setActiveTaskId: vi.fn(),
   navigateToProject: vi.fn(),
   localNotices: {} as TaskManager["localNotices"],
@@ -143,6 +145,8 @@ vi.mock("./useSessionManager", async (importOriginal) => {
       return {
         tasks: state.tasks,
         agentUsage: state.agentUsage,
+        inputDraftTids: state.inputDraftTids,
+        readInputDraft: state.readInputDraft,
         ordinaryDraftStore: (state.ordinaryDraftStore ??=
           createOrdinaryDraftStore()),
         activeTaskId: state.realNavigation

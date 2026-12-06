@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { TaskState } from "../types";
 import type { WorkspaceInfo, TypeInfo } from "../useSessionManager";
 import type { Notice } from "../protocol";
-import { TaskIcon, ensureIconStyles } from "./TaskTypeIcon";
+import { DraftIndicator, TaskIcon, ensureIconStyles } from "./TaskTypeIcon";
 import {
   compareTasksByAttention,
   taskAttentionTier,
@@ -21,6 +21,9 @@ interface Props {
   tasks: Map<string, TaskState>;
   tasksLoaded: boolean;
   attention: Set<number>;
+  inputDraftTids: ReadonlySet<number>;
+  readInputDraft: (tid: number) => string;
+
   onNavigateToProject: (workspace: string, projectName: string) => void;
   getProjectHref: (workspace: string, projectName: string) => string;
   getTaskHref: (id: string) => string;
@@ -118,6 +121,8 @@ function writeWelcomeFilterHistoryValue(filter: string): void {
 }
 
 function ActiveSessions({
+  inputDraftTids,
+  readInputDraft,
   tasks,
   filter,
   taskTypes,
@@ -128,6 +133,9 @@ function ActiveSessions({
 }: {
   tasks: Map<string, TaskState>;
   filter: string;
+  inputDraftTids: ReadonlySet<number>;
+  readInputDraft: (tid: number) => string;
+
   taskTypes: TypeInfo[];
   workspaces: WorkspaceInfo[];
   getTaskHref: (id: string) => string;
@@ -195,6 +203,9 @@ function ActiveSessions({
                 <span class="active-sessions-title" title={title}>
                   {title}
                 </span>
+                {inputDraftTids.has(t.tid) && (
+                  <DraftIndicator tid={t.tid} readInputDraft={readInputDraft} />
+                )}
                 <span class="active-sessions-meta">
                   {t.workspace && (
                     <span class="active-sessions-workspace">{t.workspace}</span>
@@ -220,6 +231,8 @@ export function WelcomePage({
   tasks,
   tasksLoaded,
   attention,
+  inputDraftTids,
+  readInputDraft,
   onNavigateToProject,
   getProjectHref,
   getTaskHref,
@@ -451,6 +464,8 @@ export function WelcomePage({
       <ActiveSessions
         tasks={tasks}
         filter={filter}
+        inputDraftTids={inputDraftTids}
+        readInputDraft={readInputDraft}
         taskTypes={taskTypes}
         workspaces={workspaces}
         getTaskHref={getTaskHref}
@@ -546,7 +561,13 @@ export function WelcomePage({
                             }`}
                           >
                             {t.tid !== null && attention.has(t.tid) ? (
-                              <span class="task-type-icon task-type-icon-check alive" />
+                              <span
+                                class="task-type-icon task-type-icon-check alive"
+                                title={
+                                  t.taskType &&
+                                  `${t.taskType} — needs attention`
+                                }
+                              />
                             ) : (
                               renderTaskDot(t)
                             )}
@@ -556,6 +577,12 @@ export function WelcomePage({
                             >
                               {t.title || `Task ${t.tid}`}
                             </span>
+                            {t.tid !== null && inputDraftTids.has(t.tid) && (
+                              <DraftIndicator
+                                tid={t.tid}
+                                readInputDraft={readInputDraft}
+                              />
+                            )}
                           </a>
                         ))}
                         {tasksLoaded && projTasks.length === 0 && (
@@ -607,7 +634,12 @@ export function WelcomePage({
                       }`}
                     >
                       {t.tid !== null && attention.has(t.tid) ? (
-                        <span class="task-type-icon task-type-icon-check alive" />
+                        <span
+                          class="task-type-icon task-type-icon-check alive"
+                          title={
+                            t.taskType && `${t.taskType} — needs attention`
+                          }
+                        />
                       ) : (
                         renderTaskDot(t)
                       )}
@@ -617,6 +649,12 @@ export function WelcomePage({
                       >
                         {t.title || `Task ${t.tid}`}
                       </span>
+                      {t.tid !== null && inputDraftTids.has(t.tid) && (
+                        <DraftIndicator
+                          tid={t.tid}
+                          readInputDraft={readInputDraft}
+                        />
+                      )}
                     </a>
                   ))}
                 </div>

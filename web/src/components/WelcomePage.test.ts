@@ -150,6 +150,7 @@ describe("WelcomePage", () => {
     tasksLoaded: boolean,
     attention = new Set<number>(),
     workspaces = [workspace],
+    inputDraftTids = new Set<number>(),
   ) => {
     roots.render(
       h(OverlayProvider, {
@@ -158,10 +159,12 @@ describe("WelcomePage", () => {
           tasks,
           tasksLoaded,
           attention,
+          inputDraftTids,
+          readInputDraft: () => "",
           onNavigateToProject: navigateToProject,
           getProjectHref: () => "/workspace/project",
           getTaskHref: (id: string) => `/task/${id}`,
-          taskTypes: [],
+          taskTypes: [{ name: "plan", icon: "plan-mode" }],
           notices: {},
           onRefreshWorkspaces: () => {},
           scanState: "idle",
@@ -417,6 +420,59 @@ describe("WelcomePage", () => {
       getComputedStyle(row.querySelector(".task-type-icon-question.asking")!)
         .maskImage,
     ).toContain("data:image/svg+xml");
+  });
+
+  it("marks drafted rows in active sessions, project cards and Legacy tasks", () => {
+    const tasks = [
+      {
+        ...makeTaskState(1, true),
+        taskType: "plan",
+        workspace: "Workspace",
+        projectPath: "/project",
+      },
+      {
+        ...makeTaskState(2, true),
+        workspace: "Workspace",
+        projectPath: "/project",
+      },
+      makeTaskState(3),
+      makeTaskState(4),
+    ];
+    mount(
+      new Map(tasks.map((task) => [task.uuid, task])),
+      true,
+      new Set(),
+      undefined,
+      new Set([1, 3]),
+    );
+
+    const pencil = ".task-type-icon-draft-pencil";
+    for (const [prefix, draftedTid, plainTid] of [
+      ['.active-sessions-row[href="/task/', 1, 2],
+      ['.project-card-sessions a[href="/workspace/project/task/', 1, 2],
+      ['.project-card-sessions a[href="/task/', 3, 4],
+    ] as const) {
+      const row = (tid: number) =>
+        container.querySelector(`${prefix}${tid}"]`)!;
+      expect(row(draftedTid).querySelector(pencil)).not.toBeNull();
+      expect(row(plainTid).querySelector(pencil)).toBeNull();
+    }
+  });
+
+  it("names the task type on a project card row", () => {
+    const task = {
+      ...makeTaskState(1),
+      taskType: "plan",
+      workspace: "Workspace",
+      projectPath: "/project",
+    };
+    mount(new Map([[task.uuid, task]]), true);
+
+    expect(
+      container
+        .querySelector(".project-card-sessions .task-type-icon-plan-mode")
+        ?.getAttribute("title"),
+    ).toBe("plan");
   });
 
   it("links active session rows to their tasks", () => {

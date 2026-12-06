@@ -38,10 +38,21 @@ export function TaskAttentionIcon({
 }) {
   ensureIconStyles();
   const tier = taskAttentionTier(task);
+  const taskType = task.taskType;
   if (tier === "asking")
-    return <span class="task-type-icon task-type-icon-question asking" />;
+    return (
+      <span
+        class="task-type-icon task-type-icon-question asking"
+        title={taskType && `${taskType} — asking a question`}
+      />
+    );
   if (tier === "attention")
-    return <span class="task-type-icon task-type-icon-check alive" />;
+    return (
+      <span
+        class="task-type-icon task-type-icon-check alive"
+        title={taskType && `${taskType} — needs attention`}
+      />
+    );
   return (
     <TaskIcon
       taskType={task.taskType}

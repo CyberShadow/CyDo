@@ -225,6 +225,8 @@ export function useExportedTaskManager(): TaskManager {
   return {
     tasks,
     ordinaryDraftStore,
+    inputDraftTids: new Set(),
+    readInputDraft: () => "",
     activeTaskId,
     getActiveTaskId: () => activeTaskIdRef.current,
     setActiveTaskId,

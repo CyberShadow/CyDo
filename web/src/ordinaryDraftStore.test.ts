@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { createOrdinaryDraftStore } from "./ordinaryDraftStore";
+import {
+  abbreviateDraft,
+  collectInputDraftTids,
+  createOrdinaryDraftStore,
+} from "./ordinaryDraftStore";
+import { makeTaskState } from "./types";
 
 describe("OrdinaryDraftStore", () => {
   it("initializes missing entries from their first hydration value", () => {
@@ -120,5 +125,147 @@ describe("OrdinaryDraftStore", () => {
 
     expect(store.read("first")).toBeUndefined();
     expect(store.read("second")).toBeUndefined();
+  });
+});
+
+describe("ordinary draft presence", () => {
+  function observe() {
+    const store = createOrdinaryDraftStore();
+    const notify = vi.fn();
+    store.observePresence(notify);
+    return { store, notify };
+  }
+
+  it("notifies only when a local write changes blankness", () => {
+    const { store, notify } = observe();
+    store.ensure("task", "");
+    store.write("task", "a");
+    expect(notify).toHaveBeenCalledTimes(1);
+
+    store.write("task", "ab");
+    expect(notify).toHaveBeenCalledTimes(1);
+
+    store.write("task", "  \n");
+    expect(notify).toHaveBeenCalledTimes(2);
+
+    store.write("task", "");
+    expect(notify).toHaveBeenCalledTimes(2);
+  });
+
+  it("notifies when the first recovery fills a blank entry", () => {
+    const { store, notify } = observe();
+    store.ensure("task", "");
+
+    store.recover("task", "first");
+    expect(notify).toHaveBeenCalledTimes(1);
+    store.recover("task", "second");
+    expect(store.read("task")).toBe("first\n\nsecond");
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+
+  it("notifies for accepted remote updates that change blankness", () => {
+    const { store, notify } = observe();
+
+    store.applyRemote("task", { old_draft: "", new_draft: "x" });
+    expect(notify).toHaveBeenCalledTimes(1);
+    store.applyRemote("task", { old_draft: "x", new_draft: "y" });
+    expect(notify).toHaveBeenCalledTimes(1);
+    store.applyRemote("task", { old_draft: "x", new_draft: "" });
+    expect(notify).toHaveBeenCalledTimes(1);
+    store.applyRemote("task", { old_draft: "y", new_draft: "" });
+    expect(notify).toHaveBeenCalledTimes(2);
+  });
+
+  it("notifies when entries are removed", () => {
+    const { store, notify } = observe();
+    store.ensure("first", "draft");
+    store.ensure("second", "");
+    store.ensure("third", "another draft");
+    store.retire("missing");
+    expect(notify).not.toHaveBeenCalled();
+
+    store.retire("first");
+    expect(notify).toHaveBeenCalledTimes(1);
+    store.clear();
+    expect(notify).toHaveBeenCalledTimes(2);
+    store.clear();
+    expect(notify).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects a second observer", () => {
+    const { store } = observe();
+    expect(() => {
+      store.observePresence(vi.fn());
+    }).toThrow();
+  });
+});
+
+describe("collectInputDraftTids", () => {
+  it("uses the local text when present and falls back to the server draft", () => {
+    const tasks = [
+      { ...makeTaskState(1), status: "completed", serverDraft: "stale" },
+      { ...makeTaskState(2), status: "completed" },
+      { ...makeTaskState(3), status: "completed", serverDraft: "saved" },
+      { ...makeTaskState(4), status: "completed", serverDraft: " \t\n" },
+    ] as const;
+    const store = createOrdinaryDraftStore();
+    store.ensure(tasks[0].uuid, "");
+    store.ensure(tasks[1].uuid, "local");
+
+    expect(collectInputDraftTids(tasks, store)).toEqual(new Set([2, 3]));
+  });
+
+  it("excludes unstarted pending tasks and tasks without a tid", () => {
+    const pending = { ...makeTaskState(1), serverDraft: "draft" };
+    const started = {
+      ...makeTaskState(2),
+      serverDraft: "follow-up",
+      messages: [
+        {
+          id: "initial",
+          type: "user" as const,
+          content: [{ type: "text" as const, text: "initial prompt" }],
+        },
+      ],
+    };
+    const unidentified = {
+      ...makeTaskState(null),
+      status: "completed" as const,
+      serverDraft: "draft",
+    };
+
+    expect(
+      collectInputDraftTids(
+        [pending, started, unidentified],
+        createOrdinaryDraftStore(),
+      ),
+    ).toEqual(new Set([2]));
+  });
+});
+
+describe("abbreviateDraft", () => {
+  it("trims a short draft and preserves its line breaks", () => {
+    expect(abbreviateDraft("  first\nsecond  ")).toBe("first\nsecond");
+  });
+
+  it("keeps a whole emoji at the 300-character boundary", () => {
+    const limit = "x".repeat(299) + "😀";
+    expect(abbreviateDraft(limit)).toBe(limit);
+    expect(abbreviateDraft(limit + "y")).toBe(limit + "…");
+  });
+
+  it("cuts text after 300 characters", () => {
+    const limit = "x".repeat(300);
+    expect(abbreviateDraft(limit)).toBe(limit);
+    expect(abbreviateDraft(limit + "y")).toBe(limit + "…");
+  });
+
+  it("cuts text after eight lines", () => {
+    const limit = Array.from({ length: 8 }, (_, i) => `line ${i + 1}`).join(
+      "\n",
+    );
+    expect(abbreviateDraft(limit)).toBe(limit);
+    expect(abbreviateDraft(limit + "\nline 9")).toBe(limit + "…");
+    expect(abbreviateDraft(limit + "😀\nline 9")).toBe(limit + "😀…");
   });
 });

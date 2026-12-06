@@ -209,11 +209,12 @@ interface OrdinaryFlatItem {
   statusClass: string;
   title: string;
   iconName?: string;
+  taskType?: string;
   isArchive: boolean;
   hasPendingQuestion: boolean;
   archiving: boolean;
   // Collapsed "(X subtasks)" summary row: selecting it navigates to this
-  // task id (the parent), and attention aggregates over these hidden tids.
+  // task id (the parent), and attention and draft markers aggregate over these hidden tids.
   selectId?: string;
   attentionTids?: number[];
 }
@@ -318,6 +319,7 @@ export function flattenTree(
       statusClass: computeStatusClass(t),
       title: t.title || `Task ${t.tid}`,
       iconName: typeInfo?.icon ?? t.taskType,
+      taskType: typeInfo?.name ?? t.taskType,
       isArchive: false,
       hasPendingQuestion: !!t.hasPendingQuestion,
       archiving: !!t.archiving,

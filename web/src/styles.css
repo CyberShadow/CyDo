@@ -417,7 +417,9 @@
   border-top: 1px solid var(--border);
 }
 
-.task-type-icon {
+/* The draft pencil shares the icon box but is not a task-type icon. */
+.task-type-icon,
+.draft-indicator {
   display: inline-block;
   flex-shrink: 0;
   width: 16px;

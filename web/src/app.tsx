@@ -99,6 +99,8 @@ function AppContent() {
     editRawEvent,
     draftView,
     sidebarTasks,
+    inputDraftTids,
+    readInputDraft,
     workspaces,
     entryPoints,
     typeInfo,
@@ -341,6 +343,8 @@ function AppContent() {
 
   const searchPopup = showSearch && (
     <SearchPopup
+      inputDraftTids={inputDraftTids}
+      readInputDraft={readInputDraft}
       scopeContext={searchScopeContext}
       tasks={tasks}
       tasksLoaded={tasksLoaded}
@@ -368,6 +372,8 @@ function AppContent() {
                   tasks={tasks}
                   tasksLoaded={tasksLoaded}
                   attention={attention}
+                  inputDraftTids={inputDraftTids}
+                  readInputDraft={readInputDraft}
                   taskTypes={typeInfo}
                   notices={mergedNotices}
                   onNavigateToProject={navigateToProject}
@@ -594,6 +600,8 @@ function AppContent() {
               tasksLoading={tasksLoading}
               activeTaskId={activeTaskId}
               attention={attention}
+              inputDraftTids={inputDraftTids}
+              readInputDraft={readInputDraft}
               onSelectTask={handleSidebarSelect}
               onNewTask={handleSidebarNewTask}
               newTaskHref={

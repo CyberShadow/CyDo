@@ -1,3 +1,4 @@
+import { abbreviateDraft } from "../ordinaryDraftStore";
 import type { TypeInfo } from "../useSessionManager";
 
 import blankIcon from "../icons/blank.svg?raw";
@@ -31,7 +32,10 @@ import archiveIcon from "../icons/archive.svg?raw";
 import importIcon from "../icons/import.svg?raw";
 import subtasksIcon from "../icons/subtasks.svg?raw";
 
+import editIcon from "../icons/edit.svg?raw";
+
 const rawIcons: Record<string, string> = {
+  "draft-pencil": editIcon,
   check: checkIcon,
   dot: dotIcon,
   plus: plusIcon,
@@ -104,12 +108,14 @@ interface TaskTypeIconProps {
   taskType?: string;
   taskTypes: TypeInfo[];
   class?: string;
+  title?: string;
 }
 
 export function TaskTypeIcon({
   taskType,
   taskTypes,
   class: className,
+  title = taskType,
 }: TaskTypeIconProps) {
   const typeInfo = taskTypes.find((tt) => tt.name === taskType);
   const iconName = typeInfo?.icon ?? taskType;
@@ -120,6 +126,7 @@ export function TaskTypeIcon({
 
   return (
     <span
+      title={title}
       class={`task-type-icon task-type-icon-${iconName}${
         className ? ` ${className}` : ""
       }`}
@@ -131,12 +138,37 @@ export function TaskIcon({
   taskType,
   taskTypes,
   class: className,
+  title = taskType,
 }: TaskTypeIconProps) {
   return hasTaskTypeIcon(taskType, taskTypes) ? (
-    <TaskTypeIcon taskType={taskType} taskTypes={taskTypes} class={className} />
+    <TaskTypeIcon
+      taskType={taskType}
+      taskTypes={taskTypes}
+      class={className}
+      title={title}
+    />
   ) : (
     <span
+      title={title}
       class={`task-type-icon task-type-icon-dot${className ? ` ${className}` : ""}`}
+    />
+  );
+}
+
+export function DraftIndicator({
+  tid,
+  readInputDraft,
+}: {
+  tid: number;
+  readInputDraft: (tid: number) => string;
+}) {
+  return (
+    <span
+      class="draft-indicator task-type-icon-draft-pencil"
+      title="Unsent draft"
+      onPointerEnter={(event) => {
+        event.currentTarget.title = abbreviateDraft(readInputDraft(tid));
+      }}
     />
   );
 }

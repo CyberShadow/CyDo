@@ -24,6 +24,8 @@ export function ExportApp() {
     ordinaryDraftStore,
     heicConversion,
     getHeicConversion,
+    inputDraftTids,
+    readInputDraft,
   } = useExportedTaskManager();
 
   const taskLinks = useMemo(
@@ -68,6 +70,8 @@ export function ExportApp() {
             tasksLoading={false}
             activeTaskId={activeTaskId}
             attention={new Set()}
+            inputDraftTids={inputDraftTids}
+            readInputDraft={readInputDraft}
             onSelectTask={handleSidebarSelect}
             showBackButton={false}
             getTaskHref={getTaskHref}

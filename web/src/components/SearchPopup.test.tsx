@@ -125,6 +125,7 @@ describe("SearchPopup", () => {
     tasks: Map<string, TaskState>,
     tasksLoaded: boolean,
     scopeContext: ScopeContext | null = null,
+    inputDraftTids = new Set<number>(),
   ) => {
     const onSelect = vi.fn();
     const onClose = vi.fn();
@@ -134,7 +135,9 @@ describe("SearchPopup", () => {
           tasks={tasks}
           tasksLoaded={tasksLoaded}
           scopeContext={scopeContext}
-          taskTypes={[]}
+          taskTypes={[{ name: "plan", icon: "plan-mode" }]}
+          inputDraftTids={inputDraftTids}
+          readInputDraft={() => ""}
           onSelect={onSelect}
           onClose={onClose}
           getTaskHref={(tid) => `/task/${tid}`}
@@ -792,6 +795,21 @@ describe("SearchPopup", () => {
     },
   );
 
+  it("marks only the drafted search result", () => {
+    mount(makeTasks(2), true, null, new Set([2]));
+
+    expect(row(2).querySelector(".task-type-icon-draft-pencil")).not.toBeNull();
+    expect(row(1).querySelector(".task-type-icon-draft-pencil")).toBeNull();
+  });
+
+  it("names the task type on a search result", () => {
+    mount(taskMap(scopedTask(1, { taskType: "plan" })), true);
+
+    expect(
+      row(1).querySelector(".task-type-icon-plan-mode")?.getAttribute("title"),
+    ).toBe("plan");
+  });
+
   it("focuses the input during the render commit", () => {
     const previous = container.appendChild(document.createElement("textarea"));
     previous.focus();
@@ -806,6 +824,8 @@ describe("SearchPopup", () => {
             tasksLoaded
             scopeContext={null}
             taskTypes={[]}
+            inputDraftTids={new Set()}
+            readInputDraft={() => ""}
             onSelect={vi.fn()}
             onClose={vi.fn()}
             getTaskHref={(tid) => `/task/${tid}`}
