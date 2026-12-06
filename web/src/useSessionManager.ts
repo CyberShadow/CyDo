@@ -4589,9 +4589,10 @@ export function useTaskManager(
       },
       getSnapshot: () => {
         let state = draftStore.state;
-        const caps = draftRoute.remoteTid === null
-          ? undefined
-          : store.getByTid(draftRoute.remoteTid)?.capabilities;
+        const caps =
+          draftRoute.remoteTid === null
+            ? undefined
+            : store.getByTid(draftRoute.remoteTid)?.capabilities;
         const local = draftRoute.remoteTid === null;
         const textAllowed = local || !!caps?.draft;
         const manageAllowed = local || !!caps?.manage;
@@ -4603,7 +4604,8 @@ export function useTaskManager(
           manageAllowed === previousManageAllowed &&
           configureAllowed === previousConfigureAllowed &&
           sendAllowed === previousSendAllowed
-        ) return view;
+        )
+          return view;
         previousState = state;
         previousTextAllowed = textAllowed;
         previousManageAllowed = manageAllowed;

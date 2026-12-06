@@ -1064,6 +1064,7 @@ class App
 			sessionForTask: &sessionForTask,
 			writableSession: &taskSessionRunner.writableSession,
 			historyOwner: &taskSessionRunner.historyOwner,
+			resourceSessionForTask: &taskSessionRunner.resourceSessionForTask,
 			taskTypeForProject: (string projectPath, string taskTypeName) {
 				return taskTypeCatalog.getTaskTypesForProject(projectPath).byName(taskTypeName);
 			},
@@ -7127,7 +7128,7 @@ class App
 				auto capabilities = currentTaskCapabilities(task, &displayAgent);
 				snapshot[tid] = PublishedTaskConfig(taskLaunchAvailability(task, false, &owners),
 					taskSessionRunner.usageModelForTask(tid),
-					task.hasWorktree ? taskPathResolver.tryEffectiveCwd(&task) : null,
+					task.hasWorktree || task.resource.isVirtual ? taskPathResolver.tryEffectiveCwd(&task) : null,
 					capabilities, displayAgent);
 			}
 		return snapshot;
@@ -7320,6 +7321,11 @@ class App
 
 	private NativeSessionState nativeSessionState(int tid)
 	{
+		auto task = &tasks[tid];
+		if (task.resource.kind == TaskResourceKind.codex_thread)
+			return taskSessionRunner.taskAlive(ownerTid(*task, &lookupTask))
+				&& !task.isRunning(false) && taskSessionRunner.resourceSessionForTask(*task) !is null
+				? NativeSessionState.liveReady : NativeSessionState.liveBusy;
 		auto session = taskSessionRunner.writableSession(tid);
 		auto claude = cast(ClaudeCodeSession) session;
 		if (claude !is null)
@@ -7591,6 +7597,8 @@ class App
 			auto task = tid in tasks;
 			assert(task !is null, "Task update requested for missing task");
 			sendTaskUpdate(*task, taskLaunchAvailability(*task), null, childCounts);
+			if (task.resource.kind == TaskResourceKind.codex_thread)
+				scheduleHistoryOperations(tid);
 		}
 	}
 
@@ -26948,6 +26956,7 @@ unittest
 		~ "BEGIN SELECT RAISE(ABORT, 'pre-undo fork inserted without owner overrides'); END;");
 
 	int child;
+	bool rejectDestination = true;
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 		taskCreationRefusal: (const TaskData*) => cast(string) null,
 		getTask: &app.lookupTask,
@@ -26962,15 +26971,24 @@ unittest
 		readHistorySnapshot: &app.historyPipeline.readHistorySnapshot,
 		historySourceAgent: (const TaskData* task) => app.taskAgent(task, true),
 
-		admitTaskAction: &app.admitTaskAction,
-		prepareHistoryForkDestination: (int tid, const ref HistoryAccess access, const ref HistoryOperationLaunchContext captured) {
-			assert(tid == owner.tid);
-			return app.prepareHistoryForkDestination(tid, access, captured);
+		admitTaskAction: (int tid, TaskAction action) {
+			auto decision = app.admitTaskAction(tid, action);
+			assert(decision.admitted && decision.launchTid == owner.tid);
+			if (rejectDestination)
+				decision.refusal = TaskRefusal(TaskRefusal.Kind.destination, "Fork failed: Test destination rejection");
+			return decision;
 		},
+		prepareHistoryForkDestination: &app.prepareHistoryForkDestination,
 		broadcastTaskCreated: (TaskCreatedMessage) {},
 		broadcastTaskUpdate: (int) {},
 		broadcastFocusHint: (int, int) {},
 	));
+	auto before = fixture.socket.sent.length;
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(tid: view, anchor: cut));
+	assert(child == 0 && fixture.socket.sent.length == before + 1);
+	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
+	assert(error.tid == view && error.message == "Fork failed: Test destination rejection");
+	rejectDestination = false;
 	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(tid: view, anchor: cut));
 
 	assert(child != 0, toJson(fixture.socket.sent));
@@ -31188,7 +31206,157 @@ unittest
 	assert(f.connection.sentMessages.length == 0);
 }
 
-@("An attached Codex child settles its cold activity on native status")
+@("Codex child forks validate the bound owner profile and inherit owner overrides")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcResponse;
+	import ae.utils.serialization.store : SerializedObject;
+	import cydo.agent.drivers.codex : CodexChildRouteFixture;
+	import cydo.agent.drivers.codex.rpc : ThreadStartResult;
+	import std.conv : to;
+	import std.json : parseJSON;
+
+	alias SO = SerializedObject!(immutable char);
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	auto f = new CodexChildRouteFixture("owner");
+	auto ownerTask = &app.tasks[owner];
+	ownerTask.agentName = "test";
+	ownerTask.workspace = "";
+	ownerTask.agentSessionId = "owner";
+	ownerTask.overrides.model_class = "large";
+	ownerTask.overrides.effort = "high";
+	const ownerOverrides = toJson(ownerTask.overrides);
+	app.persistence.setOverrides(owner, ownerOverrides);
+	app.agentsByName["test"] = f.agent;
+	auto root = buildPath(scratch.path, "codex-profile");
+	app.config.agents["test"].sandbox.env["CODEX_HOME"] = root;
+	auto profile = NativeHistoryProfile(AgentDriver.codex, root);
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		codexRunResources: &app.codexRunResources,
+		applyNativeRun: &app.applyNativeRun,
+		taskAgent: &app.taskAgent,
+		currentConfig: () => &app.config,
+		currentAgentScopeHost: () => app.agentScopeHost_,
+		taskTypeCatalog: app.taskTypeCatalog,
+		publishTaskSnapshot: (int) {},
+	));
+	app.taskSessionRunner.bindResourceTestOwner(owner, f.owner, f.agent, profile);
+
+	auto resource = TaskResource(TaskResourceKind.codex_thread, "child");
+	auto tid = app.persistence.allocateResourceTask(owner, owner, resource.kind, resource.id,
+		"native-subagent", "Child", "completed");
+	auto child = TaskData(tid, "", ownerTask.projectPath);
+	child.parentTid = owner;
+	child.resource = resource;
+	child.title = "Child";
+	app.tasks[tid] = move(child);
+	auto task = &app.tasks[tid];
+	assert(app.taskSessionRunner.attachResourceRoute(owner, tid));
+	assert(app.currentTaskCapabilities(*task).fork);
+	assert(app.nativeSessionState(tid) == NativeSessionState.liveReady);
+
+	auto source = HistoryAccess.driverServed(f.agent, profile, "owner",
+		HistoryTarget(task.resource.kind, task.resource.id));
+	task.history.reset(Watermark.driverServed());
+	auto generation = task.history.beginDriverLoad();
+	task.history.completeDriverLoad(generation, LoadedHistory.init, 0);
+	enum stop = `{"type":"turn/stop","history_boundary":{"anchor":"through:first","kind":"agent_turn"}}`;
+	auto envelope = toJson(TaskEventEnvelope(tid, 1, JSONFragment(stop)));
+	task.history.appendLive(Data(envelope.representation), null);
+	app.persistence.db.db.exec("CREATE TEMP TRIGGER require_codex_child_fork_overrides BEFORE INSERT ON tasks "
+		~ "WHEN NEW.parent_tid = " ~ to!string(tid) ~ " AND NEW.relation_type = 'fork' "
+		~ "AND NEW.overrides IS NOT (SELECT overrides FROM tasks WHERE tid = " ~ to!string(owner) ~ ") "
+		~ "BEGIN SELECT RAISE(ABORT, 'Codex child fork inserted without owner overrides'); END;");
+	int forkTid;
+	void delegate() historyReady;
+	Nullable!(TaskRefusal.Kind) refusal;
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+		taskCreationRefusal: (const TaskData*) => cast(string) null,
+		getTask: &app.lookupTask,
+		putTask: (int id, TaskData data) { app.tasks[id] = move(data); },
+		deleteTask: &app.deleteWorkflowTask,
+		persistence: () => &app.persistence,
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(source),
+		whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) { historyReady = ready; },
+		nativeSessionState: &app.nativeSessionState,
+		servedHistoryMode: &app.servedHistoryMode,
+		admitTaskAction: &app.admitTaskAction,
+		reportTaskRefusal: (MutationReplySocket reply, int id, const ref TaskActionDecision decision) {
+			refusal = decision.refusal.get.kind;
+			app.reportTaskRefusal(reply, id, decision, "fork_task");
+		},
+		resourceSessionForTask: &app.taskSessionRunner.resourceSessionForTask,
+		historySourceAgent: (const TaskData* task) => app.taskAgent(task, true),
+
+		setRelationType: (int id, string relation) { app.persistence.setRelationType(id, relation); },
+		setTitle: (int id, string title) { app.persistence.setTitle(id, title); },
+		taskTypeForProject: (string projectPath, string name) =>
+			app.taskTypeCatalog.getTaskTypesForProject(projectPath).byName(name),
+		captureHistoryOperationLaunch: (int, const ref HistoryAccess, ref HistoryOperationLaunchContext, bool) {},
+		prepareHistoryOperationLaunch: (int id, HistoryOperationLaunchContext destination) {
+			auto fork = app.lookupTask(id);
+			assert(fork.parentTid == tid && fork.relationType == "fork");
+			assert(toJson(fork.overrides) == ownerOverrides, "Fork launch must receive the owner overrides");
+			forkTid = id;
+			TaskSessionLaunch launch;
+			launch.processLaunch.nativeHistoryProfile = destination.history.profile;
+			return launch;
+		},
+		setAgentSessionId: (int id, string sessionId) { app.persistence.setAgentSessionId(id, sessionId); },
+		makeProcessQueueSF: &app.makeProcessQueueSF,
+		broadcastTaskCreated: (TaskCreatedMessage) {},
+		broadcastTaskUpdate: (int) {},
+		broadcastFocusHint: (int, int) {},
+	));
+	auto before = fixture.socket.sent.length;
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(tid: tid, anchor: "through:first"));
+	assert(historyReady !is null && fixture.socket.sent.length == before);
+	app.config.agents["test"].sandbox.env["CODEX_HOME"] = root ~ "-reconfigured";
+	assert(!app.currentTaskCapabilities(*task).fork);
+	historyReady();
+	assert(fixture.socket.sent.length == before + 1);
+	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
+	assert(error.tid == tid && error.message == "Fork failed: History children cannot move between native history profiles",
+		error.message);
+	assert(!refusal.isNull && refusal.get == TaskRefusal.Kind.destination);
+	assert(forkTid == 0 && f.connection.sentMessages.length == 0);
+
+	app.config.agents["test"].sandbox.env["CODEX_HOME"] = root;
+	historyReady = null;
+	before = fixture.socket.sent.length;
+	service.handleForkTaskMsg((Data data) => app.clientHub.sendTo(fixture.socket, data), WsMessage(tid: tid, anchor: "through:first"));
+	assert(historyReady !is null);
+	historyReady();
+	assert(forkTid != 0 && fixture.socket.sent.length == before, toJson(fixture.socket.sent));
+	auto request = f.connection.takeRequest("thread/fork");
+	assert(parseJSON(toJson(request.params))["threadId"].str == resource.id);
+	ThreadStartResult result;
+	result.thread.id = "forked-child";
+	JsonRpcResponse forked;
+	forked.result = SO.from(result);
+	f.connection.respond(request, forked);
+	drainNextTicks();
+	JsonRpcResponse unsubscribed;
+	unsubscribed.result = SO.from(["status": "unsubscribed"]);
+	f.connection.respond(f.connection.takeRequest("thread/unsubscribe"), unsubscribed);
+	drainNextTicks();
+	assert(app.tasks[forkTid].agentSessionId == "forked-child", toJson(fixture.socket.sent));
+	foreach (row; app.persistence.loadTasks())
+		if (row.tid == forkTid)
+		{
+			assert(row.parentTid == tid && row.relationType == "fork");
+			assert(row.overrides == ownerOverrides);
+			return;
+		}
+	assert(false, "Expected a persisted Codex child fork");
+}
+
+@("An attached cold-running Codex child blocks fork and archive until its turn completes")
 unittest
 {
 	import cydo.agent.drivers.codex : CodexChildRouteFixture;
@@ -31232,11 +31400,26 @@ unittest
 	auto task = &app.tasks[tid];
 	assert(task.isRunning(false) && !task.history.resourceTail.holds);
 
+	auto caps = app.currentTaskCapabilities(*task);
+	assert(!caps.fork && caps.interrupt);
+	auto socket = new SubmissionCaptureWebSocket;
+	app.clientHub.add(socket);
+	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
+	app.handleWsMessage(socket, toJson(WsMessage(type: "fork_task", tid: tid)));
+	auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
+	assert(error.tid == tid && error.message == "This task does not support fork_task");
+	app.archiveManager.handleSetArchived(socket, tid, true);
+	drainNextTicks();
+	error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
+	assert(error.tid == tid && error.message == format!"Cannot archive: task %d is still running"(tid));
+	assert(!task.archived && !task.archiving);
+
 	f.status(child.id, "idle");
 	f.connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"child",`
 		~ `"turn":{"id":"unseen","status":"completed"}}}`);
 	drainNextTicks();
 	assert(!task.isRunning(false));
+	assert(app.currentTaskCapabilities(*task).fork);
 
 	app.archiveManager.handleSetArchived(null, tid, true);
 	drainNextTicks();
@@ -31259,7 +31442,7 @@ unittest
 		getTask: &app.lookupTask,
 		codexRunResources: &app.codexRunResources,
 		applyNativeRun: &app.applyNativeRun,
-		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
 		discoverResource: &app.discoverLiveResourceTask,
 		publishTaskSnapshot: &app.broadcastTaskUpdate,
 		shuttingDown: () => false,
@@ -31328,7 +31511,7 @@ unittest
 		getTask: &app.lookupTask,
 		codexRunResources: &app.codexRunResources,
 		applyNativeRun: &app.applyNativeRun,
-		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
 		discoverResource: &app.discoverLiveResourceTask,
 		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
 		appendResourceEvent: &app.historyPipeline.appendLive,

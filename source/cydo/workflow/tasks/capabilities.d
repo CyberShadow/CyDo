@@ -68,6 +68,7 @@ unittest
 				foreach (routeAttached; [false, true])
 				{
 					const expected = TaskCapabilities(manage: true,
+						fork: ownerAlive && routeAttached && !running,
 						interrupt: running);
 					assert(taskCapabilities(task, codex, ownerAlive, routeAttached) == expected,
 						text("Codex child capabilities: ownerAlive=", ownerAlive,

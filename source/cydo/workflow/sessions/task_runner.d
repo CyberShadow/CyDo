@@ -1227,11 +1227,10 @@ class TaskSessionRunner
 		auto agent = binding is null ? selected.agent : cast(Agent) binding.agent;
 		if (task.resource.isVirtual && agent !is null && agent.driver != resourceDriver(task.resource.kind))
 			agent = null;
-		auto routes = launchTask.tid in resourceSessions_;
 		auto mappedSession = binding is null ? null : cast(AgentSession) binding.session;
 		const alive = mappedSession !is null && mappedSession.alive;
 		auto base = taskCapabilities(task, agent, alive,
-			task.resource.isVirtual && routes !is null && task.tid in *routes);
+			task.resource.isVirtual && resourceSessionForTask(task) !is null);
 		if (selected.name.state == TaskAgentState.unallocatedPool && task.status != TaskStatus.importable)
 			base = TaskCapabilities(send: true, draft: true, configure: true, manage: true,
 				ask_target: base.ask_target);

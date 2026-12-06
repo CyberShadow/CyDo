@@ -5,7 +5,7 @@ import std.exception : enforce;
 import std.format : format;
 
 import cydo.domain.task_types.definition : UserEntryPointDef, WorktreeMode, byName;
-import cydo.domain.tasks.model : TaskData, checkoutCwdForProject, isHistoryCopyRelation, outputPathForTaskDir,
+import cydo.domain.tasks.model : TaskData, checkoutCwdForProject, isHistoryCopyRelation, outputPathForTaskDir, ownerTid,
 	resolveProjectRepoPath, resolveTaskDir, worktreePathForTaskDir;
 import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.runtime.config : WorkspaceConfig;
@@ -135,7 +135,8 @@ class TaskPathResolver
 	string effectiveCwd(const TaskData* td)
 	{
 		enforce(td !is null, "TaskData pointer must not be null");
-		return launchesInCheckout(td) ? workDirectory(td) : td.projectPath;
+		auto placement = td.resource.isVirtual ? host_.getTask(ownerTid(*td, host_.getTask)) : td;
+		return launchesInCheckout(placement) ? workDirectory(placement) : placement.projectPath;
 	}
 
 	string workDirectory(const TaskData* td)
@@ -152,7 +153,7 @@ class TaskPathResolver
 			return false;
 
 		const(TaskData)* origin = td;
-		while (isHistoryCopyRelation(origin.relationType))
+		while (origin.resource.isVirtual || isHistoryCopyRelation(origin.relationType))
 		{
 			auto parent = host_.getTask(origin.parentTid);
 			enforce(parent !is null, format!"Task %d references missing history origin task %d"(
@@ -268,6 +269,7 @@ unittest
 	import cydo.domain.task_types.definition : UserEntryPointDef, WorktreeMode;
 	import cydo.domain.tasks.model : defaultTaskDirTemplate;
 	import cydo.foundation.testing : TestDir, initTestRepo, testGitEnvironment;
+	import cydo.protocol : TaskResourceKind;
 
 	auto gitEnv = testGitEnvironment();
 	auto scratch = TestDir("cwd");
@@ -304,6 +306,7 @@ unittest
 		string entryPoint;
 		bool checkout;
 		int lookups;
+		TaskResourceKind kind;
 	}
 	foreach (row; [
 		Placement("project only", 1, 0, 0, "", "isolated", false, 0),
@@ -318,6 +321,12 @@ unittest
 		Placement("fork of a child", 10, 3, 2, "fork", "", true, 0),
 		Placement("undo backup of a fork of a child", 11, 3, 10, "undo-backup", "", true, 0),
 		Placement("undo backup of a fork of a project root", 13, 3, 8, "undo-backup", "", false, 1),
+		Placement("native child of a project root", 15, 0, 3, "native-subagent", "", false, 1, TaskResourceKind.codex_thread),
+		Placement("fork of a native child", 16, 3, 15, "fork", "", false, 1),
+		Placement("fork of a native child's fork", 17, 3, 16, "fork", "", false, 1),
+		Placement("native child of an isolated root", 18, 0, 4, "native-subagent", "", true, 1, TaskResourceKind.codex_thread),
+		Placement("fork of a native child of an isolated root", 19, 4, 18, "fork", "", true, 1),
+		Placement("native child of a fork of a native child", 20, 0, 16, "native-subagent", "", false, 1, TaskResourceKind.codex_thread),
 	])
 	{
 		tasks[row.tid] = TaskData(row.tid, "local", project);
@@ -326,9 +335,12 @@ unittest
 		task.parentTid = row.parentTid;
 		task.relationType = row.relation;
 		task.entryPoint = row.entryPoint;
+		task.resource.kind = row.kind;
 
+		const placementWorktreeTid = row.kind == TaskResourceKind.whole_session
+			? row.worktreeTid : tasks[row.parentTid].worktreeTid;
 		auto expected = row.checkout
-			? buildPath(scratch.path, ".cydo", "tasks", row.worktreeTid.to!string, "worktree",
+			? buildPath(scratch.path, ".cydo", "tasks", placementWorktreeTid.to!string, "worktree",
 				"nested", "project")
 			: project;
 		entryPointLookups = 0;

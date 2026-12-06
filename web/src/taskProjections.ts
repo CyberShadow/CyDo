@@ -280,8 +280,12 @@ export function lineageLookup(snapshot: LineageSnapshot) {
   const claudeSubagents = new Map<number, Map<string, number>>();
   for (const entry of snapshot.values()) {
     if (entry.tid !== null) byTid.set(entry.tid, entry);
-    if (entry.tid !== null && entry.parentTid &&
-        entry.resourceKind === "claude_subagent" && entry.resourceToolUseId) {
+    if (
+      entry.tid !== null &&
+      entry.parentTid &&
+      entry.resourceKind === "claude_subagent" &&
+      entry.resourceToolUseId
+    ) {
       let children = claudeSubagents.get(entry.parentTid);
       if (!children) {
         children = new Map();
@@ -345,7 +349,8 @@ export function sessionChrome(task: TaskState) {
     totalCost: task.totalCost,
     trackedFiles: task.trackedFiles,
     undoResult: task.undoResult,
-    undoApplying: !!task.capabilities?.undo && task.undoPending?.kind === "applying",
+    undoApplying:
+      !!task.capabilities?.undo && task.undoPending?.kind === "applying",
     workspace: task.workspace,
     hasMessages: task.messages.length > 0,
   };

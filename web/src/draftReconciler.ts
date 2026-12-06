@@ -1932,9 +1932,17 @@ function fieldResult(
     next.sync.text = rebaseField(sync, current.observed.text);
     return {
       state: replaceEditor(state, editorId, next),
-      effects: current.desired.kind === "editing"
-        ? [{ type: "show-error", editorId, tid: current.remote.tid, message: error }]
-        : [],
+      effects:
+        current.desired.kind === "editing"
+          ? [
+              {
+                type: "show-error",
+                editorId,
+                tid: current.remote.tid,
+                message: error,
+              },
+            ]
+          : [],
     };
   }
   if (!isPresentEditing(current))

@@ -1237,9 +1237,11 @@ export function MessageList({
         isUndoable:
           !!operationKind &&
           !!historyOperations?.undo[operationKind] &&
-          !(operationKind === "first_user" &&
+          !(
+            operationKind === "first_user" &&
             historyOperations.undo.first_user === "jsonl" &&
-            boundary?.anchor.startsWith("line:")),
+            boundary?.anchor.startsWith("line:")
+          ),
         isUnsendable: isUnsendable(msg),
       };
     });

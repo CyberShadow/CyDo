@@ -77,7 +77,11 @@ function session(
   > = {},
   tasks?: Map<string, TaskState>,
 ) {
-  const task = { ...makeTaskState(7), capabilities: testTaskCapabilities, ...state };
+  const task = {
+    ...makeTaskState(7),
+    capabilities: testTaskCapabilities,
+    ...state,
+  };
   return withTaskLinks(
     <OverlayProvider>
       <SessionView
@@ -2623,7 +2627,6 @@ it("explains browse-only access on failed, non-resumable tasks", () => {
   expect(root.textContent).toContain(priorError);
   expect(root.textContent).toContain(BROWSE_ONLY_REASON);
 });
-
 
 it("shows the read-only resource notice and links to the whole-session owner", () => {
   const owner = makeTaskState(1, false, false, "Original session");

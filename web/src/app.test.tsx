@@ -30,7 +30,11 @@ import type {
   DraftViewSnapshot,
   TaskManager,
 } from "./useSessionManager";
-import { makeTaskState as makeBaseTaskState, type TaskState, type UndoPending } from "./types";
+import {
+  makeTaskState as makeBaseTaskState,
+  type TaskState,
+  type UndoPending,
+} from "./types";
 import { createOrdinaryDraftStore } from "./ordinaryDraftStore";
 
 import type { ScopeContext } from "./taskScope";

@@ -268,9 +268,9 @@ const SidebarItem = memo(function SidebarItem({
   const iconName = row?.resourceKind
     ? resourceIcons[row.resourceKind]
     : row
-    ? (taskTypes.find((type) => type.name === row.taskType)?.icon ??
-      row.taskType)
-    : summaryIconName;
+      ? (taskTypes.find((type) => type.name === row.taskType)?.icon ??
+        row.taskType)
+      : summaryIconName;
   const treeConnectors = (
     <TreeConnectors
       depth={depth}
@@ -317,7 +317,11 @@ const SidebarItem = memo(function SidebarItem({
       onClick={(e: MouseEvent) => {
         if (
           selectId === undefined &&
-          shouldHandleSidebarAltArchive(e.altKey, !!onArchive && !!row?.canManage, archiving)
+          shouldHandleSidebarAltArchive(
+            e.altKey,
+            !!onArchive && !!row?.canManage,
+            archiving,
+          )
         ) {
           e.preventDefault();
           onArchive?.(parseInt(id, 10));

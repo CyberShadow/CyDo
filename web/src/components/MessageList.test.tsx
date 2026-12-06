@@ -2348,7 +2348,6 @@ it("shows a text delta published before its newly mounted row runs passive effec
   });
 });
 
-
 it("keeps standalone lifecycle display fields after appending an update to source", () => {
   const started = {
     type: "task/started",

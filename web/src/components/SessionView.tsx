@@ -1140,12 +1140,8 @@ const TranscriptHost = memo(function TranscriptHost({
       onApproveRetry={
         task.alive && task.canApproveRetry ? onApproveRetry : undefined
       }
-      onEditMessage={
-        task.canEditMessage && !task.alive ? onEditMessage : undefined
-      }
-      onEditRawEvent={
-        task.canEditRawEvent && !task.alive ? onEditRawEvent : undefined
-      }
+      onEditMessage={task.canEditMessage && !task.alive ? onEditMessage : undefined}
+      onEditRawEvent={task.canEditRawEvent && !task.alive ? onEditRawEvent : undefined}
       onViewFile={openFileViewer}
       itemEnrichments={task.itemEnrichments}
       subtaskEnd={subtaskEnd}
@@ -1452,10 +1448,16 @@ const ComposerArea = memo(function ComposerArea({
       )}
       {!exportMode && !task.canCompose && task.resourceKind && (
         <ResourceTaskNotice
-          task={{ tid, resourceKind: task.resourceKind, parentTid: task.parentTid }}
+          task={{
+            tid,
+            resourceKind: task.resourceKind,
+            parentTid: task.parentTid,
+          }}
           onInterrupt={
             task.canInterrupt && connectionStatus === "connected"
-              ? () => { onInterrupt(task.uuid); }
+              ? () => {
+                  onInterrupt(task.uuid);
+                }
               : undefined
           }
         />

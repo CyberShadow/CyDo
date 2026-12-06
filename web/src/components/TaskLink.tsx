@@ -21,7 +21,10 @@ export function useTaskRoutes(): TaskRoutes {
   return routes;
 }
 
-type ResourceLinkEntry = Pick<TaskState, "tid" | "parentTid" | "resourceKind" | "resourceId">;
+type ResourceLinkEntry = Pick<
+  TaskState,
+  "tid" | "parentTid" | "resourceKind" | "resourceId"
+>;
 
 export function resourceOwnerTid(
   task: ResourceLinkEntry,

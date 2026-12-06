@@ -9253,7 +9253,9 @@ describe("submission acknowledgement routing", () => {
       draft.onAgentChange("other");
     });
     expect((await renderManager()).draftView).toMatchObject({ errors: [] });
-    const writeId = requireWriteId(connection.setDraftSelection.mock.lastCall![2]);
+    const writeId = requireWriteId(
+      connection.setDraftSelection.mock.lastCall![2],
+    );
     await act(() => {
       connection.onControlMessage?.({
         type: "task_write_result",

@@ -152,16 +152,16 @@ describe("Sidebar archive click guard", () => {
       };
       roots.render(
         withTaskLinks(
-        h(Sidebar, {
-
-
-          readInputDraft: () => "",
-          tasksLoading: false,
-          activeTaskId: null,
-          onSelectTask: vi.fn(),
-          getTaskHref: () => "#task-7",
-          onArchive,
-        }), { tasks: new Map([[state.uuid, state]]) }),
+          h(Sidebar, {
+            readInputDraft: () => "",
+            tasksLoading: false,
+            activeTaskId: null,
+            onSelectTask: vi.fn(),
+            getTaskHref: () => "#task-7",
+            onArchive,
+          }),
+          { tasks: new Map([[state.uuid, state]]) },
+        ),
         root,
       );
     };

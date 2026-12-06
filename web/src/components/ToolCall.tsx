@@ -2603,7 +2603,9 @@ function ClaudeSubagentLink({
 }) {
   const store = useTaskStore();
   const tid = useLayoutExternalStore(store.subscribeIndex("lineage"), () =>
-    lineageLookup(store.index("lineage")).claudeSubagents.get(taskTid)?.get(toolUseId),
+    lineageLookup(store.index("lineage"))
+      .claudeSubagents.get(taskTid)
+      ?.get(toolUseId),
   );
   return tid === undefined ? null : (
     <TaskLink layout="chip" tid={tid} testId="claude-subagent-open" />
@@ -2618,17 +2620,25 @@ function CodexChildLink({
   threadId: string;
 }) {
   const store = useTaskStore();
-  const childTid = useLayoutExternalStore(store.subscribeIndex("lineage"), () => {
-    const tasks = store.index("lineage");
-    const { byTid } = lineageLookup(tasks);
-    const viewedTask = byTid.get(taskTid);
-    if (!viewedTask) return undefined;
-    const getTask = (tid: number) => byTid.get(tid);
-    const ownerTid = resourceOwnerTid(viewedTask, getTask);
-    return ownerTid === undefined
-      ? undefined
-      : findResourceTask({ tasks, getTask }, ownerTid, "codex_thread", threadId)?.tid;
-  });
+  const childTid = useLayoutExternalStore(
+    store.subscribeIndex("lineage"),
+    () => {
+      const tasks = store.index("lineage");
+      const { byTid } = lineageLookup(tasks);
+      const viewedTask = byTid.get(taskTid);
+      if (!viewedTask) return undefined;
+      const getTask = (tid: number) => byTid.get(tid);
+      const ownerTid = resourceOwnerTid(viewedTask, getTask);
+      return ownerTid === undefined
+        ? undefined
+        : findResourceTask(
+            { tasks, getTask },
+            ownerTid,
+            "codex_thread",
+            threadId,
+          )?.tid;
+    },
+  );
   return childTid == null ? null : (
     <TaskLink layout="chip" tid={childTid} testId="codex-child-open" />
   );

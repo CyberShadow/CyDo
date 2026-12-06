@@ -229,7 +229,9 @@ class CodexAgent : DriverServedHistoryAgent
 	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.codex_thread)
-			return TaskCapabilities(manage: true, interrupt: state.resourceRunning);
+			return TaskCapabilities(manage: true,
+				fork: state.ownerAlive && state.routeAttached && !state.resourceRunning,
+				interrupt: state.resourceRunning);
 		assert(kind == TaskResourceKind.whole_session);
 		return wholeSessionCapabilities;
 	}
@@ -2991,14 +2993,18 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 	{
 		if (inputClosed || threadId.length == 0 || !turnInProgress || observedTurn_.id.length == 0)
 			return;
-		server.sendRequest("turn/interrupt",
-			toJson(TurnInterruptParams(threadId, observedTurn_.id)))
+		interruptTurn(observedTurn_.id).then(() {}, (Exception e) {
+			warningf("turn/interrupt failed: %s", e.msg);
+		}).ignoreResult();
+	}
+
+	private Promise!void interruptTurn(string turnId)
+	{
+		return sendCodexRequest("turn/interrupt", toJson(TurnInterruptParams(threadId, turnId)))
 			.then((JsonRpcResponse response) {
 				if (response.isError)
-					warningf("turn/interrupt failed: %s", response.error.get.message);
-			}, (Exception e) {
-				warningf("turn/interrupt failed: %s", e.msg);
-			}).ignoreResult();
+					throw new Exception(response.error.get.message);
+			});
 	}
 
 	bool kill()

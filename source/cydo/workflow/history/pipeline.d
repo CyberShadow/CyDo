@@ -1804,6 +1804,8 @@ class HistoryEventPipeline
 		auto envelope = Data(toJson(TaskEventEnvelope(tid, ts, payload)).representation);
 		auto seq = task.history.appendLive(envelope, event.raw);
 		publishResourceEvent(task, seq, event);
+		if (event.turnBoundary.anchor.length > 0)
+			attachTurnBoundary(tid, task, event.turnBoundary);
 	}
 
 	void retainResourceDiagnostic(int tid, Object scopeToken, TranslatedEvent event)
@@ -6457,14 +6459,20 @@ unittest
 
 	pipeline.resourceRouteAttached(f.tid);
 	pipeline.appendLive(f.tid, TranslatedEvent(`{"type":"turn/stop","uuid":"next"}`, "live turn"));
+	pipeline.host_.broadcastHistoryOperations = (int) {};
+	auto result = TranslatedEvent(`{"type":"turn/result","subtype":"success"}`, "live completion");
+	result.turnBoundary = HistoryBoundary("through:next", HistoryBoundaryKind.agent_turn);
+	pipeline.appendLive(f.tid, result);
 	bool reopened;
 	pipeline.whenHistoryLoaded(f.tid, () {
 		reopened = true;
-		assert(f.task.history.length == 2);
+		assert(f.task.history.length == 3);
 		assert(f.task.history.rawAt(0) == "durable prefix");
 		assert(f.task.history.rawAt(1) == "live turn");
+		auto stop = jsonParse!HistoryBoundaryEvent(historyEvent(f.task.history[1]));
+		assert(stop.history_boundary == result.turnBoundary);
 	});
-	assert(reopened && f.reads.length == 1 && f.task.history.isLoaded && f.task.history.length == 2);
+	assert(reopened && f.reads.length == 1 && f.task.history.isLoaded && f.task.history.length == 3);
 }
 
 @("The first terminal report for an unseen Codex turn reloads history once")

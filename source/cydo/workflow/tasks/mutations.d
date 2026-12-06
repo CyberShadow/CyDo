@@ -100,6 +100,7 @@ struct TaskMutationServiceHost
 	AgentSession delegate(int tid) sessionForTask;
 	AgentSession delegate(int tid) writableSession;
 	HistoryOwner delegate(int tid) historyOwner;
+	AgentSession delegate(ref TaskData task) resourceSessionForTask;
 
 	TaskTypeDef* delegate(string projectPath, string taskTypeName) taskTypeForProject;
 	Promise!ProcessState delegate(ProcessState) delegate(int tid) makeProcessQueueSF;
@@ -915,28 +916,30 @@ private:
 		enforce(onMaterialized !is null,
 			"Codex-native child requires a completion continuation");
 
-		auto sourceWorkspace = td.workspace.idup;
-		auto sourceProjectPath = td.projectPath.idup;
+		auto launchTid = td.resource.isVirtual ? ownerTid(*td, host_.getTask) : tid;
+		auto launchTask = host_.getTask(launchTid);
+		auto sourceWorkspace = launchTask.workspace.idup;
+		auto sourceProjectPath = launchTask.projectPath.idup;
 		auto sourceTitle = td.title.idup;
-		auto sourceDescription = td.description.idup;
-		auto sourceTaskType = td.taskType.idup;
-		auto sourceWorktreeTid = td.worktreeTid;
+		auto sourceDescription = launchTask.description.idup;
+		auto sourceTaskType = launchTask.taskType.idup;
+		auto sourceWorktreeTid = launchTask.worktreeTid;
 
 		try
 		{
 			if (childSpec.relationType == "fork")
 			{
-				if (auto refusal = host_.taskCreationRefusal(td))
+				if (auto refusal = host_.taskCreationRefusal(launchTask))
 				{
 					fail(refusal);
 					return;
 				}
 			}
-			auto selected = requireSourceAgent(td, childSpec.failurePrefix);
+			auto selected = requireSourceAgent(launchTask, childSpec.failurePrefix);
 			auto sourceAgentName = selected.name.configured;
 			childTid = createForkTask(*host_.persistence(), tid, "", sourceProjectPath,
 				sourceWorkspace, sourceTitle, sourceDescription, sourceTaskType,
-				sourceAgentName);
+				sourceAgentName, launchTid);
 			if (sourceWorktreeTid > 0)
 				host_.persistence().setWorktreeTid(childTid, sourceWorktreeTid);
 			auto newTd = TaskData(childTid, sourceWorkspace, sourceProjectPath);
@@ -949,7 +952,7 @@ private:
 			newTd.description = sourceDescription;
 			newTd.firstSubmissionAccepted = true;
 			newTd.taskType = sourceTaskType;
-			newTd.overrides = td.overrides;
+			newTd.overrides = launchTask.overrides;
 			newTd.worktreeTid = sourceWorktreeTid;
 			newTd.createdAt = Clock.currStdTime;
 			newTd.lastActive = newTd.createdAt;
@@ -972,7 +975,8 @@ private:
 			enforce(childLaunch.nativeHistoryProfile == destination.history.profile,
 				"Codex native fork child launch must use the captured destination profile");
 
-			auto fork = ca.forkSession(forkOwner, childTid, source.sessionId,
+			auto sourceThreadId = source.target.isSession ? source.sessionId : source.target.id;
+			auto fork = ca.forkSession(forkOwner, childTid, sourceThreadId,
 				turnId, boundaryKind, childLaunch, launch.sessionConfig);
 			fork.then((ThreadForkOutcome outcome) {
 				if (settled)
@@ -1224,7 +1228,7 @@ private:
 			auto launchTid = decision.launchTid;
 			auto destination = decision.destination;
 			try
-				host_.captureHistoryOperationLaunch(tid, source, destination, true);
+				host_.captureHistoryOperationLaunch(launchTid, source, destination, true);
 			catch (Exception e)
 			{
 				ws.sendError(tid, "Fork failed: " ~ e.msg);
@@ -1244,11 +1248,14 @@ private:
 					prompt = item.content.length > 0 ? extractContentText(item.content) : item.text;
 				});
 			}
-			if (auto owner = cast(CodexSession) host_.writableSession(tid))
+			auto owner = cast(CodexSession) (td.resource.isVirtual
+				? host_.resourceSessionForTask(*td) : host_.writableSession(tid));
+			if (owner !is null)
 			{
 				beginCodexNativeFork(ws, tid, source, boundary, prompt, ca, owner, null, destination);
 				return;
 			}
+			assert(!td.resource.isVirtual, "Codex child fork requires the attached source route");
 			CodexHistorySource sourceLaunch;
 			try
 				sourceLaunch = host_.captureCodexHistorySource(tid, source, destination);

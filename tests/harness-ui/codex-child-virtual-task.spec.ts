@@ -77,12 +77,11 @@ v2(
       const readOnly = child.locator(".resume-bar", { hasText: "read-only" });
       const ownerLink = readOnly.getByTestId("resource-owner-link");
 
-      const editControls = child.locator(
-        ".input-textarea, .undo-btn, .fork-btn",
-      );
+      const editControls = child.locator(".input-textarea, .undo-btn");
 
       await expect(command).toBeVisible({ timeout });
       await expect(editControls).toHaveCount(0);
+      await expect(child.locator(".fork-btn")).toHaveCount(0);
       await expect(async () => {
         const [noticeTitle, sidebarTitle] = await Promise.all([
           ownerLink.locator(".task-link-title").innerText(),
@@ -120,6 +119,7 @@ v2(
       await expect(command).toBeVisible({ timeout });
       await expect(reply).toBeVisible({ timeout });
       await expect(editControls).toHaveCount(0);
+      await expect(child.locator(".fork-btn")).toHaveCount(0);
       await ownerLink.click();
       expect(currentTaskTid(page)).toBe(ownerTid);
       await spawnChip.click();
@@ -155,9 +155,7 @@ v1(
       .locator(".assistant-message")
       .getByText("SPIKE_CHILD reply", { exact: true });
 
-    const editControls = child.locator(
-      ".input-textarea, .undo-btn, .fork-btn",
-    );
+    const editControls = child.locator(".input-textarea, .undo-btn");
 
     await expect(prompt).toBeVisible({ timeout });
     await expect(reply).toBeVisible({ timeout });
