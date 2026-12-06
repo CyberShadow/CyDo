@@ -3,6 +3,10 @@ module cydo.foundation.process;
 import std.process : Config, Pid, ProcessPipes, Redirect, execute, pipeProcess, spawnProcess;
 import std.stdio : File, stderr, stdin, stdout;
 
+version (linux)
+	// Linux uapi/linux/fcntl.h defines this as F_LINUX_SPECIFIC_BASE + 6.
+	enum F_DUPFD_CLOEXEC = 1030;
+
 private Config detachedConfig(Config config) @safe
 {
 	version (Posix)

@@ -17,10 +17,10 @@ buildType "release-checked" {
 	buildOptions "optimize" "inline" "debugInfo"
 }
 
-dependency "ae" version="~>0.0.3817"
-dependency "ae:sqlite" version="~>0.0.3817"
-dependency "ae:openssl" version="~>0.0.3817"
-dependency "ae:zlib" version="~>0.0.3817"
+dependency "ae" version="~>0.0.4046"
+dependency "ae:sqlite" version="~>0.0.4046"
+dependency "ae:openssl" version="~>0.0.4046"
+dependency "ae:zlib" version="~>0.0.4046"
 dependency "configy" version="~>2.2.0"
 dependency "djinja" repository="git+https://github.com/CyberShadow/djinja.git" version="~master"
 
@@ -33,5 +33,5 @@ subPackage {
 	importPaths "source"
 	sourceFiles "source/cydo/protocol/package.d" "source/cydo/protocol/typescript.d" "source/cydo/agent/protocol_codegen.d"
 	dflags "-lowmem" platform="ldc"
-	dependency "ae" version="~>0.0.3817"
+	dependency "ae" version="~>0.0.4046"
 }

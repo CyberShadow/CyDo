@@ -198,18 +198,13 @@ private bool checkTestBaseline(string moduleName, const string[string] baseline,
 
 private bool checkNoLeakedLoopWork(string where)
 {
-	import core.sys.posix.signal : SIGCHLD, SIG_DFL, sigaction, sigaction_t;
-	import std.exception : errnoEnforce;
+	import ae.sys.process : pendingAsyncWaits;
 
-	// ae installs the SIGCHLD handler exactly while asyncWait registrations exist.
-	// CyDo installs no SIGCHLD handler in this process.
-	sigaction_t action;
-	errnoEnforce(sigaction(SIGCHLD, null, &action) == 0, "query SIGCHLD");
-	if (action.sa_handler != SIG_DFL)
+	if (pendingAsyncWaits() != 0)
 	{
-		fprintf(stderr, "%.*s: [unittest] a test left a child process unawaited (ae asyncWait "
-			~ "outstanding), which would stall the next socketManager.loop() and can crash "
-			~ "runtime shutdown\n", cast(int) where.length, where.ptr);
+		fprintf(stderr, "%.*s: [unittest] a test left an ae async wait reservation or child "
+			~ "outstanding, which would stall the next socketManager.loop()\n",
+			cast(int) where.length, where.ptr);
 		return false;
 	}
 	if (mainTimer.hasNonDaemonTasks())

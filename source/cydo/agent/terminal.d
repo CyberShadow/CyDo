@@ -3,18 +3,19 @@ module cydo.agent.terminal;
 import core.stdc.config : c_long;
 import core.stdc.errno : EINVAL, errno, ESRCH;
 import core.sys.posix.signal : SIGKILL, SIGTERM, siginfo_t, signalProcess = kill;
-import core.sys.posix.unistd : close, dup;
+import core.sys.posix.fcntl : fcntl;
+import core.sys.posix.unistd : close;
 import core.sys.posix.sys.types : pid_t;
 
 import std.exception : errnoEnforce;
 import std.process : Pid, Config, pipe, wait, killProcess = kill;
 version (unittest) import std.process : spawnProcess;
-import cydo.foundation.process : spawnDetached;
+import cydo.foundation.process : F_DUPFD_CLOEXEC, spawnDetached;
 import std.stdio : File;
 
 import ae.net.asockets : DisconnectType, FileConnection;
 import ae.sys.data : Data;
-import ae.sys.process : asyncWait;
+import ae.sys.process : asyncWaitPrepared, prepareAsyncWait;
 
 private extern(C) c_long syscall(c_long number, ...) nothrow @nogc;
 
@@ -67,6 +68,8 @@ class TerminalProcess
 	private ubyte[] outputBuf;
 	private size_t outputByteLimit_;
 
+	version (unittest) private static void delegate() launchFaultForTest;
+
 	/// Called after the leader is reaped, output is drained, and group supervision ends.
 	void delegate() onExit;
 
@@ -74,31 +77,11 @@ class TerminalProcess
 	{
 		this.ownProcessGroup = ownProcessGroup;
 		outputByteLimit_ = outputByteLimit;
+		auto reservation = prepareAsyncWait();
 		auto outPipe = pipe();
+		auto devNull = File("/dev/null");
 
-		pid = spawnDetached(
-			args,
-			File("/dev/null"),
-			outPipe.writeEnd,
-			outPipe.writeEnd,
-			env,
-			Config.none,
-			workDir.length > 0 ? workDir : null,
-		);
-		scope (failure) abortLaunch(pid, ownProcessGroup);
-
-		if (ownProcessGroup)
-		{
-			processGroup = pid.processID;
-			// Keep a reference to the original group before asyncWait can reap its leader.
-			groupFd = pidfd_open(pid.processID, 0);
-			errnoEnforce(groupFd >= 0, "Cannot open terminal process group pidfd");
-		}
-		scope (failure) closeGroupFd();
-
-		outPipe.writeEnd.close();
-
-		auto outFd = dup(outPipe.readEnd.fileno);
+		auto outFd = fcntl(outPipe.readEnd.fileno, F_DUPFD_CLOEXEC, 0);
 		errnoEnforce(outFd >= 0, "Cannot duplicate terminal output descriptor");
 		// FileConnection adopts the descriptor even if its constructor throws.
 		outConn = new FileConnection(outFd);
@@ -124,11 +107,38 @@ class TerminalProcess
 			tryFireExit();
 		};
 
-		asyncWait(pid, (int status) {
-			exited = true;
-			exitStatus_ = status;
-			tryFireExit();
-		});
+		version (unittest)
+			if (launchFaultForTest !is null)
+				launchFaultForTest();
+
+		pid = spawnDetached(
+			args,
+			devNull,
+			outPipe.writeEnd,
+			outPipe.writeEnd,
+			env,
+			Config.none,
+			workDir.length > 0 ? workDir : null,
+		);
+		scope (failure) abortLaunch(pid, ownProcessGroup);
+
+		if (ownProcessGroup)
+		{
+			processGroup = pid.processID;
+			// Keep a reference to the original group before the reaper can reap its leader.
+			groupFd = pidfd_open(pid.processID, 0);
+			errnoEnforce(groupFd >= 0, "Cannot open terminal process group pidfd");
+		}
+		scope (failure) closeGroupFd();
+
+		asyncWaitPrepared(reservation, pid, &onLeaderReaped);
+	}
+
+	private void onLeaderReaped(int status)
+	{
+		exited = true;
+		exitStatus_ = status;
+		tryFireExit();
 	}
 
 	private void closeGroupFd() nothrow @nogc
@@ -169,7 +179,7 @@ class TerminalProcess
 			terminationRequested = true;
 			signalGroup(SIGTERM);
 		}
-		else if (!exited)
+		else if (pid.processID >= 0)
 			killProcess(pid, SIGTERM);
 	}
 
@@ -179,7 +189,7 @@ class TerminalProcess
 	{
 		if (ownProcessGroup)
 			signalGroup(SIGKILL);
-		else if (!exited)
+		else if (pid.processID >= 0)
 			killProcess(pid, SIGKILL);
 	}
 
@@ -628,4 +638,69 @@ unittest
 	assert(pid.processID < 0, "rollback returned before reaping the child");
 	auto result = tryWait(pid);
 	assert(result.terminated && result.status == -SIGKILL);
+}
+
+version (linux)
+@("Terminal setup failure before spawn leaves no child, wait or fd")
+unittest
+{
+	import std.exception : collectException;
+	import ae.sys.process : pendingAsyncWaits, prepareAsyncWait;
+	import std.algorithm : map, sort;
+	import std.array : array;
+	import std.file : SpanMode, dirEntries, readText;
+
+	auto openFds()
+	{
+		return dirEntries("/proc/self/fd", SpanMode.shallow)
+			.map!(entry => entry.name).array.sort.release;
+	}
+
+	{ auto reservation = prepareAsyncWait(); }
+	enum childrenPath = "/proc/thread-self/children";
+	const children = readText(childrenPath);
+	const fds = openFds();
+	auto fault = new Exception("injected terminal launch failure");
+	TerminalProcess.launchFaultForTest = { throw fault; };
+	scope (exit) TerminalProcess.launchFaultForTest = null;
+
+	foreach (ownProcessGroup; [false, true])
+	{
+		auto failure = collectException(new TerminalProcess(
+			["/bin/sh", "-c", "exit 0"], null, "", 1024, ownProcessGroup));
+		assert(failure is fault);
+		assert(readText(childrenPath) == children);
+		assert(openFds() == fds);
+		assert(pendingAsyncWaits() == 0);
+	}
+}
+
+version (linux)
+@("Terminal signals skip children waited on before their exit callback")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import core.sys.posix.sys.wait : waitid, idtype_t, WEXITED, WNOWAIT;
+
+	union WaitInfo
+	{
+		siginfo_t info;
+		ubyte[128] storage;
+	}
+
+	auto a = new TerminalProcess(["/bin/sh", "-c", "exit 0"], null, "", 1024);
+	auto b = new TerminalProcess(["/bin/sh", "-c", "exit 0"], null, "", 1024);
+	// Both children must be waitable when the next reaper scan runs.
+	foreach (child; [a, b])
+	{
+		WaitInfo result;
+		errnoEnforce(waitid(idtype_t.P_PID, child.pid.processID,
+			&result.info, WEXITED | WNOWAIT) == 0, "waitid without collecting terminal");
+	}
+
+	int callbacks;
+	a.onExit = { b.forceKill(); b.kill(); ++callbacks; };
+	b.onExit = { a.forceKill(); a.kill(); ++callbacks; };
+	socketManager.loop();
+	assert(callbacks == 2);
 }

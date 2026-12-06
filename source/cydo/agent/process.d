@@ -3,16 +3,17 @@ module cydo.agent.process;
 version (unittest) import cydo.foundation.testing : FixtureExitHandshake, HangGuard, TestDir;
 
 import core.sys.posix.signal : SIGKILL, SIGTERM;
-import core.sys.posix.unistd : close, dup;
+import core.sys.posix.fcntl : fcntl;
+import core.sys.posix.unistd : close;
 import core.time : Duration, MonoTime, seconds;
 
-import std.exception : enforce, errnoEnforce;
+import std.exception : assumeWontThrow, enforce, errnoEnforce;
 import std.logger : infof, tracef, warningf;
 version (unittest) import std.logger.core : Logger;
 import std.path : baseName;
 import std.process : Pid, Pipe, Redirect, Config, pipe, killProcess = kill;
 version (unittest) import std.process : spawnProcess;
-import cydo.foundation.process : spawnDetached;
+import cydo.foundation.process : F_DUPFD_CLOEXEC, spawnDetached;
 import std.stdio : File;
 import std.typecons : Nullable;
 
@@ -23,7 +24,8 @@ import ae.net.asockets : ConnectionAdapter, ConnectionState, DisconnectType,
     disconnectable, FileConnection, IConnection, LineBufferedAdapter,
 	onNextTick, socketManager;
 import ae.sys.data : Data;
-import ae.sys.process : asyncWait;
+import ae.sys.process : AsyncWaitReservation, asyncWaitPrepared, prepareAsyncWait;
+version (unittest) import ae.sys.process : pendingAsyncWaits;
 import ae.sys.timing : setTimeout, TimerTask;
 import ae.utils.array : asBytes;
 import ae.utils.jsonrpc : JsonRpcRequest, JsonRpcResponse;
@@ -105,14 +107,14 @@ private string describeOsProcess(int pid)
 
 private enum SetupPhase
 {
-	preparing, execStatusPipe, bwrapInfoPipe, spawned, registered, childEndsClosed,
-	pipesDuplicated, parentEndsClosed, transportBuilt, execStatusReader, waitInstalled, bwrapReportReader,
+	preparing, execStatusPipe, bwrapInfoPipe, waitPrepared, pipesDuplicated,
+	parentEndsClosed, transportBuilt, execStatusReader, bwrapReportReader, spawning,
 }
 
 private int dupPipe(int fd, string which)
 {
-	auto copy = dup(fd);
-	errnoEnforce(copy >= 0, "dup " ~ which ~ " pipe");
+	auto copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+	errnoEnforce(copy >= 0, "duplicate " ~ which ~ " pipe");
 	return copy;
 }
 
@@ -424,7 +426,8 @@ class AgentProcess
 		private BwrapReportState bwrapReportState;
 		private int bwrapChild;
 	}
-	@property bool canKill() const { return !reaped; }
+	// ae can wait on the Pid before dispatching onChildReaped.
+	@property bool canKill() const { return pid.processID >= 0; }
 	private int exitStatus;
 	private bool stdoutEOF;
 	private bool stderrEOF;
@@ -471,13 +474,14 @@ class AgentProcess
 		ProcessPurpose purpose = ProcessPurpose.agent)
 	{
 		SetupPhase phase;
-		int execStatusFd = -1;
+		int execStatusFd = -1, bwrapInfoFd = -1;
 		auto label = logName;
 		try
 		{
 			label = setupLabel(args, logName);
+			advanceSetupPhase(phase, SetupPhase.preparing);
 			initialize(args, Config.none, env, workDir, noStdin, mode, logName, resourceLimits,
-				rawStderr, purpose, label, phase, execStatusFd);
+				rawStderr, purpose, label, phase, execStatusFd, bwrapInfoFd);
 		}
 		catch (Exception e)
 		{
@@ -496,6 +500,7 @@ class AgentProcess
 		try
 		{
 			label = setupLabel(launch.command, logName);
+			advanceSetupPhase(phase, SetupPhase.preparing);
 			version (linux)
 			{
 				import core.sys.linux.fcntl : O_CLOEXEC;
@@ -522,7 +527,6 @@ class AgentProcess
 					auto index = launch.bwrapIndex.get + 1;
 					errnoEnforce(pipe2(infoFds, O_CLOEXEC) == 0, "Create bwrap info pipe");
 					wrapper = wrapper[0 .. index] ~ ["--info-fd", infoFds[1].to!string] ~ wrapper[index .. $];
-					bwrapReportState = BwrapReportState.pending;
 				}
 				auto infoWriter = infoFds[1];
 
@@ -536,23 +540,17 @@ class AgentProcess
 				};
 				auto args = wrapper ~ sandboxInitArgs(Nullable!int(writer)) ~ launch.command;
 				label = setupLabel(args, logName);
-				advanceSetupPhase(phase, SetupPhase.preparing);
 				initialize(args, config, env, workDir, noStdin, mode, logName, resourceLimits,
-					rawStderr, purpose, label, phase, fds[0], launch.command[0]);
-				if (bwrapReportState == BwrapReportState.pending)
-				{
-					advanceSetupPhase(phase, SetupPhase.bwrapReportReader);
-					readBwrapReport(takeFd(infoFds[0]));
-				}
+					rawStderr, purpose, label, phase, fds[0], infoFds[0], launch.command[0]);
 			}
 			else
 			{
 				// A native Windows port could report CreateProcess's ERROR_FILE_NOT_FOUND.
 				auto args = launch.wrapper ~ launch.command;
-				int execStatusFd = -1;
+				int execStatusFd = -1, bwrapInfoFd = -1;
 				label = setupLabel(args, logName);
 				initialize(args, Config.none, env, workDir, noStdin, mode, logName, resourceLimits,
-					rawStderr, purpose, label, phase, execStatusFd);
+					rawStderr, purpose, label, phase, execStatusFd, bwrapInfoFd);
 			}
 		}
 		catch (Exception e)
@@ -577,145 +575,76 @@ class AgentProcess
 
 	private void logSetupFailure(string label, ProcessPurpose purpose, SetupPhase phase, Exception error)
 	{
-		import std.conv : to;
-
-		warningf("agent process setup failed: %s pid %s purpose %s phase %s registered %s: %s: %s",
-			label, pid is null ? "none" : pid.processID.to!string, purpose, phase,
-			registration.id ? "yes" : "no", typeid(error).name, error.msg);
+		warningf("agent process setup failed before spawn: %s purpose %s phase %s: %s: %s",
+			label, purpose, phase, typeid(error).name, error.msg);
 		tracef("agent process setup failed detail: %s", error.toString());
 	}
 
 	private void initialize(string[] args, Config config, string[string] env, string workDir,
 		bool noStdin, FramingMode mode, string logName, ProcessResourceLimits resourceLimits, bool rawStderr,
-		ProcessPurpose purpose, string label, ref SetupPhase phase, ref int execStatusFd, string executable = null)
+		ProcessPurpose purpose, string label, ref SetupPhase phase, ref int execStatusFd, ref int bwrapInfoFd,
+		string executable = null)
 	{
 		if (purpose == ProcessPurpose.agent)
 		{
 			registry = agentProcesses;
 			enforce(registry.drained is null, "agent spawn during shutdown");
 		}
+		auto reservation = prepareAsyncWait();
+		advanceSetupPhase(phase, SetupPhase.waitPrepared);
 		Pipe stdinPipe;
-		if (!noStdin)
+		File devNull;
+		if (noStdin)
+			devNull = File("/dev/null");
+		else
 			stdinPipe = pipe();
 		auto stdoutPipe = pipe();
 		auto stderrPipe = pipe();
 
-		tracef("Spawning agent process: %s", args);
-		tracef("Environment: %s", env);
-		version (Posix)
-		{
-			auto preExec = config.preExecDelegate;
-			config.preExecDelegate = delegate() nothrow @nogc @trusted {
-				import core.sys.posix.sys.resource : RLIMIT_AS, RLIMIT_CPU, RLIMIT_FSIZE,
-					rlimit, setrlimit;
-
-				bool apply(int resource, ulong value) nothrow @nogc
-				{
-					if (!value)
-						return true;
-					auto limit = rlimit(value, value);
-					return setrlimit(resource, &limit) == 0;
-				}
-
-				return (preExec is null || preExec())
-					&& apply(RLIMIT_AS, resourceLimits.addressSpace)
-					&& apply(RLIMIT_CPU, resourceLimits.cpuSeconds)
-					&& apply(RLIMIT_FSIZE, resourceLimits.fileSize);
-			};
-		}
-		pid = spawnDetached(
-			args,
-			noStdin ? File("/dev/null") : stdinPipe.readEnd,
-			stdoutPipe.writeEnd,
-			stderrPipe.writeEnd,
-			env,
-			config,
-			workDir,
-		);
-		advanceSetupPhase(phase, SetupPhase.spawned);
-
-		if (registry !is null)
-		{
-			registration = AgentRegistration(++registry.nextId, label, pid.processID, MonoTime.currTime);
-			if (noStdin)
-				registration.inputClosedAt = registration.spawnedAt;
-			registry.processes[registration.id] = this;
-			advanceSetupPhase(phase, SetupPhase.registered);
-		}
-
-		// Close the child-side ends in the parent
-		if (!noStdin)
-			stdinPipe.readEnd.close();
-		stdoutPipe.writeEnd.close();
-		stderrPipe.writeEnd.close();
-		advanceSetupPhase(phase, SetupPhase.childEndsClosed);
-
-		int stdoutFd = -1, stderrFd = -1;
+		int stdinFd = -1, stdoutFd = -1, stderrFd = -1;
 		scope (exit)
 		{
+			if (stdinFd >= 0) close(stdinFd);
 			if (stdoutFd >= 0) close(stdoutFd);
 			if (stderrFd >= 0) close(stderrFd);
 		}
+		if (!noStdin)
+			stdinFd = dupPipe(stdinPipe.writeEnd.fileno, "stdin");
+		stdoutFd = dupPipe(stdoutPipe.readEnd.fileno, "stdout");
+		stderrFd = dupPipe(stderrPipe.readEnd.fileno, "stderr");
+		advanceSetupPhase(phase, SetupPhase.pipesDuplicated);
 
 		if (!noStdin)
-		{
-			// Dup the fds so FileConnection can own them independently
-			auto stdinFd = dupPipe(stdinPipe.writeEnd.fileno, "stdin");
-			scope (exit) if (stdinFd >= 0) close(stdinFd);
-			stdoutFd = dupPipe(stdoutPipe.readEnd.fileno, "stdout");
-			stderrFd = dupPipe(stderrPipe.readEnd.fileno, "stderr");
-			advanceSetupPhase(phase, SetupPhase.pipesDuplicated);
-
-			// Close the originals now that we have dups
 			stdinPipe.writeEnd.close();
-			stdoutPipe.readEnd.close();
-			stderrPipe.readEnd.close();
-			advanceSetupPhase(phase, SetupPhase.parentEndsClosed);
+		stdoutPipe.readEnd.close();
+		stderrPipe.readEnd.close();
+		advanceSetupPhase(phase, SetupPhase.parentEndsClosed);
 
-			// Wrap fds into event loop
-			auto stdinConn = new AgentInputPipe(takeFd(stdinFd));
-			auto stdoutConn = new FileConnection(takeFd(stdoutFd));
+		AgentInputPipe stdinConn;
+		scope (failure) if (stdinConn !is null) stdinConn.forceClose("agent setup failed");
+		if (!noStdin)
+			stdinConn = new AgentInputPipe(takeFd(stdinFd));
+		auto stdoutConn = new FileConnection(takeFd(stdoutFd));
+		scope (failure) stdoutConn.disconnect("agent setup failed", DisconnectType.requested);
 
-			// Duplex for stdin (write) / stdout (read)
+		IConnection output = stdoutConn;
+		if (!noStdin)
+		{
 			duplex = new AgentDuplex(stdoutConn, stdinConn);
 			stdinConn.handleDisconnect = &onStdinDisconnect;
-
-			ConnectionAdapter framedConn;
-			if (mode == FramingMode.contentLength)
-				framedConn = new ContentLengthAdapter(duplex);
-			else if (mode == FramingMode.raw)
-				framedConn = new ConnectionAdapter(duplex);
-			else
-				framedConn = new LineBufferedAdapter(duplex, "\n");
-
-			// Optionally log logical messages above the framing adapter.
-			stdoutLines = logName.length ? new LoggingAdapter(framedConn, logName) : framedConn;
+			output = duplex;
 		}
+		ConnectionAdapter framedConn;
+		if (mode == FramingMode.contentLength)
+			framedConn = new ContentLengthAdapter(output);
+		else if (mode == FramingMode.raw)
+			framedConn = new ConnectionAdapter(output);
 		else
-		{
-			stdoutFd = dupPipe(stdoutPipe.readEnd.fileno, "stdout");
-			stderrFd = dupPipe(stderrPipe.readEnd.fileno, "stderr");
-			advanceSetupPhase(phase, SetupPhase.pipesDuplicated);
-
-			stdoutPipe.readEnd.close();
-			stderrPipe.readEnd.close();
-			advanceSetupPhase(phase, SetupPhase.parentEndsClosed);
-
-			auto stdoutConn = new FileConnection(takeFd(stdoutFd));
-
-			ConnectionAdapter framedConn;
-			if (mode == FramingMode.contentLength)
-				framedConn = new ContentLengthAdapter(stdoutConn);
-			else if (mode == FramingMode.raw)
-				framedConn = new ConnectionAdapter(stdoutConn);
-			else
-				framedConn = new LineBufferedAdapter(stdoutConn, "\n");
-
-			// Optionally log logical messages above the framing adapter.
-			stdoutLines = logName.length ? new LoggingAdapter(framedConn, logName) : framedConn;
-		}
+			framedConn = new LineBufferedAdapter(output, "\n");
+		stdoutLines = logName.length ? new LoggingAdapter(framedConn, logName) : framedConn;
 
 		auto stderrConn = new FileConnection(takeFd(stderrFd));
+		scope (failure) stderrConn.disconnect("agent setup failed", DisconnectType.requested);
 
 		stdoutLines.handleReadData = (Data data) {
 			if (onStdoutLine)
@@ -744,39 +673,105 @@ class AgentProcess
 		};
 
 		advanceSetupPhase(phase, SetupPhase.transportBuilt);
+		FileConnection execStatusConn, bwrapReportConn;
+		scope (failure)
+		{
+			if (bwrapReportConn !is null)
+			{
+				bwrapReportConn.handleDisconnect = null;
+				bwrapReportConn.disconnect("agent setup failed", DisconnectType.requested);
+			}
+			if (execStatusConn !is null)
+			{
+				execStatusConn.handleDisconnect = null;
+				execStatusConn.disconnect("agent setup failed", DisconnectType.requested);
+			}
+		}
 		if (execStatusFd >= 0)
 		{
-			readExecStatus(takeFd(execStatusFd), executable);
+			execStatusConn = readExecStatus(takeFd(execStatusFd), executable);
 			advanceSetupPhase(phase, SetupPhase.execStatusReader);
 		}
+		version (linux)
+		if (bwrapInfoFd >= 0)
+		{
+			bwrapReportState = BwrapReportState.pending;
+			bwrapReportConn = readBwrapReport(takeFd(bwrapInfoFd));
+			advanceSetupPhase(phase, SetupPhase.bwrapReportReader);
+		}
 
-		// Async process exit notification via SIGCHLD.
-		// The process may have exited but stdout pipe data can still be
-		// buffered in the kernel.  Defer onExit until both the process
-		// has exited AND stdout has reached EOF so all output is drained.
-		asyncWait(pid, (int status) {
-			reaped = true;
-			exitStatus = status;
-			version (linux)
-			if (scopeHolder !is null)
-			{
-				memoryKill_ = scopeHolder.classifyAndRelease(status);
-				scopeHolder = null;
-				if (!memoryKill_.isNull)
-					infof("memory kill of %s pid %d: %s", label, registration.pid, memoryKill_.get);
-			}
-			if (onReaped)
-				onReaped();
-			beginEnding(ProcessEnding.reaped, "agent process exited");
-			if (duplex !is null)
-				duplex.writer.forceClose("child exited");
-			tryFireExit();
-		});
-		advanceSetupPhase(phase, SetupPhase.waitInstalled);
-		tracef("agent process spawned: %s pid %s", label, pid.processID);
+		tracef("Spawning agent process: %s", args);
+		tracef("Environment: %s", env);
+		version (Posix)
+		{
+			auto preExec = config.preExecDelegate;
+			config.preExecDelegate = delegate() nothrow @nogc @trusted {
+				import core.sys.posix.sys.resource : RLIMIT_AS, RLIMIT_CPU, RLIMIT_FSIZE,
+					rlimit, setrlimit;
+
+				bool apply(int resource, ulong value) nothrow @nogc
+				{
+					if (!value)
+						return true;
+					auto limit = rlimit(value, value);
+					return setrlimit(resource, &limit) == 0;
+				}
+
+				return (preExec is null || preExec())
+					&& apply(RLIMIT_AS, resourceLimits.addressSpace)
+					&& apply(RLIMIT_CPU, resourceLimits.cpuSeconds)
+					&& apply(RLIMIT_FSIZE, resourceLimits.fileSize);
+			};
+		}
+		advanceSetupPhase(phase, SetupPhase.spawning);
+		auto spawned = spawnDetached(
+			args,
+			noStdin ? devNull : stdinPipe.readEnd,
+			stdoutPipe.writeEnd,
+			stderrPipe.writeEnd,
+			env,
+			config,
+			workDir,
+		);
+		publish(reservation, spawned, label, noStdin);
 	}
 
-	private void readExecStatus(int fd, string executable)
+	/// Everything after a successful spawn: a throw here would orphan the child.
+	private void publish(ref AsyncWaitReservation reservation, Pid spawned, string label, bool noStdin) nothrow
+	{
+		pid = spawned;
+		asyncWaitPrepared(reservation, spawned, &onChildReaped);
+		if (registry !is null)
+		{
+			registration = AgentRegistration(++registry.nextId, label, pid.processID, MonoTime.currTime);
+			if (noStdin)
+				registration.inputClosedAt = registration.spawnedAt;
+			registry.processes[registration.id] = this;
+		}
+		assumeWontThrow(tracef("agent process spawned: %s pid %s", label, spawned.processID));
+	}
+
+	private void onChildReaped(int status)
+	{
+		reaped = true;
+		exitStatus = status;
+		version (linux)
+		if (scopeHolder !is null)
+		{
+			memoryKill_ = scopeHolder.classifyAndRelease(status);
+			scopeHolder = null;
+			if (!memoryKill_.isNull)
+				infof("memory kill of %s pid %d: %s", registration.label, registration.pid, memoryKill_.get);
+		}
+		if (onReaped)
+			onReaped();
+		beginEnding(ProcessEnding.reaped, "agent process exited");
+		if (duplex !is null)
+			duplex.writer.forceClose("child exited");
+		tryFireExit();
+	}
+
+	private FileConnection readExecStatus(int fd, string executable)
 	{
 		execStatusSettled = false;
 		int errorNumber;
@@ -796,6 +791,7 @@ class AgentProcess
 			settleLaunch();
 			tryFireExit();
 		};
+		return connection;
 	}
 
 	version (linux)
@@ -814,7 +810,7 @@ class AgentProcess
 	}
 
 	version (linux)
-	private void readBwrapReport(int fd)
+	private FileConnection readBwrapReport(int fd)
 	{
 		string report;
 		auto connection = new FileConnection(fd);
@@ -825,6 +821,7 @@ class AgentProcess
 				bwrapChild = parseBwrapChildPid(report);
 			settleLaunch();
 		};
+		return connection;
 	}
 
 	version (linux)
@@ -982,7 +979,7 @@ class AgentProcess
 		}, () => inputClosed);
 	}
 
-	/// The underlying process PID, for use with asyncWait.
+	/// The child's Phobos Pid; negative `processID` once waited on.
 	@property Pid processId() { return pid; }
 
 	package(cydo.agent) @property int registeredPid() const { return registration.pid; }
@@ -1026,7 +1023,7 @@ class AgentProcess
 	/// has settled. A pending request also defers closeInput.
 	package(cydo.agent) void terminate()
 	{
-		if (reaped || terminateRequested)
+		if (!canKill || terminateRequested)
 			return;
 		terminateRequested = true;
 		if (launchSettled)
@@ -1068,7 +1065,7 @@ class AgentProcess
 		import std.exception : ErrnoException;
 
 		assert(scopeHolder is null);
-		if (memoryScopeSlice.length == 0 || reaped || !execFailure_.isNull)
+		if (memoryScopeSlice.length == 0 || !canKill || !execFailure_.isNull)
 			return;
 		try
 			scopeHolder = ScopeHolder.attach(pid.processID, memoryScopeSlice, registration.label);
@@ -1087,7 +1084,7 @@ class AgentProcess
 	/// Called exactly once per requested terminate, when launchSettled first holds.
 	private void deliverTerminate()
 	{
-		if (reaped)
+		if (!canKill)
 			return;
 		if (execFailure_.isNull)
 			signalTerminateTarget();
@@ -1344,56 +1341,96 @@ version (unittest) package(cydo) final class DiagnosticTestLogger : Logger
 	}
 }
 
-@("AgentProcess reports a registered child when setup fails")
+version (linux)
+@("Agent setup failure at any phase leaves no child, entry, wait or fd")
 unittest
 {
 	import core.stdc.errno : EMFILE;
-	import std.algorithm : filter, startsWith;
-	import std.array : array;
 	import std.exception : collectException, ErrnoException;
-	import std.file : SpanMode, dirEntries;
 	import std.format : format;
-	import std.range : walkLength;
 	import std.logger.core : LogLevel, stdThreadLocalLog;
-	import std.process : wait;
+	import std.process : ProcessException;
+	import std.traits : EnumMembers;
+	import ae.sys.process : pendingAsyncWaits, prepareAsyncWait;
+	import std.algorithm : map, sort;
+	import std.array : array;
+	import std.file : SpanMode, dirEntries, readText;
+
+	auto openFds()
+	{
+		return dirEntries("/proc/self/fd", SpanMode.shallow)
+			.map!(entry => entry.name).array.sort.release;
+	}
+
+	{ auto reservation = prepareAsyncWait(); }
+	enum childrenPath = "/proc/thread-self/children";
+	const children = readText(childrenPath);
+	const fds = openFds();
 
 	auto previousLog = stdThreadLocalLog;
 	scope (exit) stdThreadLocalLog = previousLog;
 	auto log = new DiagnosticTestLogger(LogLevel.warning);
 	stdThreadLocalLog = log;
 
-	auto fdCount = dirEntries("/proc/self/fd", SpanMode.shallow).walkLength;
 	withAgentProcessRegistryForTest({
-		auto fault = new ErrnoException("setup probe", EMFILE);
-		AgentProcess child;
-		scope (exit)
+		void assertClean()
 		{
-			if (child !is null)
-			{
-				killProcess(child.pid, SIGKILL);
-				wait(child.pid);
-				agentProcesses.processes.remove(child.registration.id);
-			}
+			assert(liveAgentProcesses().length == 0);
+			assert(pendingAsyncWaits() == 0);
+			assert(openFds() == fds);
+			socketManager.loop();
 		}
 
-		AgentProcess.setupFaultForTest = (SetupPhase phase) {
-			if (phase != SetupPhase.parentEndsClosed)
-				return;
-			auto registered = agentProcesses.processes.values;
-			assert(registered.length == 1);
-			child = registered[0];
-			throw fault;
-		};
-		scope (exit) AgentProcess.setupFaultForTest = null;
+		bool[SetupPhase] reached;
+		foreach (sandboxed; [false, true])
+		{
+			foreach (target; [EnumMembers!SetupPhase])
+			{
+				auto fault = new ErrnoException("injected", EMFILE);
+				AgentProcess.setupFaultForTest = (SetupPhase phase) {
+					if (phase == target)
+					{
+						reached[phase] = true;
+						throw fault;
+					}
+				};
+				scope (exit) AgentProcess.setupFaultForTest = null;
+				log.messages = null;
 
-		auto failure = collectException!ErrnoException(
-			new AgentProcess(["sh", "-c", "exec sleep 600"], logName: "fault probe"));
-		assert(failure is fault);
-		auto warnings = log.messages.filter!(msg => msg.startsWith("agent process setup failed:")).array;
-		assert(warnings == [format("agent process setup failed: fault probe pid %s purpose agent phase parentEndsClosed registered yes: std.exception.ErrnoException: setup probe (Too many open files)",
-			child.processId.processID)], format("%s", log.messages));
+				auto failure = sandboxed
+					? collectException(new AgentProcess(SandboxInitLaunch(
+						["sh", "-c", "exit 0", "wrapper"], ["true"], Nullable!size_t(3)), logName: "sandbox probe"))
+					: collectException(new AgentProcess(["sh", "-c", "exit 0"], logName: "plain probe"));
+				const reportPhase = target == SetupPhase.execStatusPipe || target == SetupPhase.bwrapInfoPipe
+					|| target == SetupPhase.execStatusReader || target == SetupPhase.bwrapReportReader;
+				if (!sandboxed && reportPhase)
+				{
+					assert(failure is null);
+					socketManager.loop();
+					assert(log.messages.length == 0);
+				}
+				else
+				{
+					assert(failure is fault, format("sandboxed=%s phase=%s: %s", sandboxed, target, failure));
+					assert(log.messages == [format("agent process setup failed before spawn: %s purpose agent phase %s: std.exception.ErrnoException: injected (Too many open files)",
+						sandboxed ? "sandbox probe" : "plain probe", target)], format("%s", log.messages));
+				}
+				assert(readText(childrenPath) == children);
+				assertClean();
+			}
+		}
+		foreach (phase; [EnumMembers!SetupPhase])
+			assert(phase in reached, format("Setup phase %s was never reached", phase));
+
+		log.messages = null;
+		auto failure = collectException!ProcessException(
+			new AgentProcess(["/nonexistent/cydo-spawn-probe"], logName: "spawn probe"));
+		assert(failure !is null);
+		assert(log.messages == [format("agent process setup failed before spawn: spawn probe purpose agent phase spawning: %s: %s",
+			typeid(failure), failure.msg)], format("%s", log.messages));
+		// Phobos can leave a zombie behind when exec fails.
+		assertClean();
 	});
-	assert(dirEntries("/proc/self/fd", SpanMode.shallow).walkLength == fdCount);
 }
 
 version (linux)
@@ -1419,68 +1456,27 @@ unittest
 	auto failure = collectException!ErrnoException(
 		new AgentProcess(SandboxInitLaunch([], ["true"]), logName: "fd-limit probe"));
 	assert(failure is fault && failure.errno == EMFILE);
-	assert(log.messages == ["agent process setup failed: fd-limit probe pid none purpose agent phase execStatusPipe registered no: std.exception.ErrnoException: Create exec status pipe (Too many open files)"]);
-}
-
-version (linux)
-@("Sandbox report setup failures are logged after the child has an exit wait")
-unittest
-{
-	import std.exception : collectException;
-	import std.format : format;
-	import std.logger.core : LogLevel, stdThreadLocalLog;
-
-	auto previousLog = stdThreadLocalLog;
-	scope (exit) stdThreadLocalLog = previousLog;
-	auto log = new DiagnosticTestLogger(LogLevel.warning);
-	stdThreadLocalLog = log;
-
-	withAgentProcessRegistryForTest({
-		auto fault = new Exception("bwrap report probe");
-		AgentProcess child;
-		scope (exit)
-		{
-			if (child !is null)
-			{
-				child.kill();
-				socketManager.loop();
-			}
-		}
-
-		AgentProcess.setupFaultForTest = (SetupPhase phase) {
-			if (phase != SetupPhase.bwrapReportReader)
-				return;
-			auto registered = agentProcesses.processes.values;
-			assert(registered.length == 1);
-			child = registered[0];
-			throw fault;
-		};
-		scope (exit) AgentProcess.setupFaultForTest = null;
-
-		auto failure = collectException(new AgentProcess(SandboxInitLaunch(
-			["sh", "-c", "exec sleep 600", "wrapper"], ["true"], Nullable!size_t(3)),
-			logName: "bwrap probe"));
-		assert(failure is fault);
-		assert(log.messages == [format("agent process setup failed: bwrap probe pid %s purpose agent phase bwrapReportReader registered yes: object.Exception: bwrap report probe",
-			child.registeredPid)], format("%s", log.messages));
-	});
+	assert(log.messages == ["agent process setup failed before spawn: fd-limit probe purpose agent phase execStatusPipe: std.exception.ErrnoException: Create exec status pipe (Too many open files)"]);
 }
 
 @("dupPipe reports EBADF and duplicates a valid pipe descriptor")
 unittest
 {
 	import core.stdc.errno : EBADF;
+	import core.sys.posix.fcntl : fcntl, FD_CLOEXEC, F_GETFD;
 	import core.sys.posix.unistd : read, write;
 	import std.algorithm : canFind;
 	import std.exception : collectException, ErrnoException;
 
 	auto failure = collectException!ErrnoException(dupPipe(-1, "stdout"));
-	assert(failure !is null && failure.errno == EBADF && failure.msg.canFind("dup stdout pipe"));
+	assert(failure !is null && failure.errno == EBADF && failure.msg.canFind("duplicate stdout pipe"));
 
 	auto ends = pipe();
 	auto copy = dupPipe(ends.readEnd.fileno, "stdout");
 	scope (exit) assert(close(copy) == 0);
 	assert(copy != ends.readEnd.fileno);
+	const flags = fcntl(copy, F_GETFD);
+	assert(flags >= 0 && (flags & FD_CLOEXEC) != 0);
 	ends.readEnd.close();
 	char sent = 'x';
 	assert(write(ends.writeEnd.fileno, &sent, 1) == 1);
@@ -2445,5 +2441,66 @@ unittest
 		assert(order == (mode == "eof first"
 			? ["stdout", "transport ending", "exit"]
 			: ["reap ending", "stdout", "exit"]), mode);
+	}
+}
+
+version (linux)
+@("Agent signals skip children waited on before their exit callback")
+unittest
+{
+	import core.sys.posix.signal : siginfo_t;
+	import core.sys.posix.sys.wait : waitid, idtype_t, WEXITED, WNOWAIT;
+	import std.exception : collectException;
+
+	union WaitInfo
+	{
+		siginfo_t info;
+		ubyte[128] storage;
+	}
+
+	foreach (terminate; [false, true])
+	{
+		withAgentProcessRegistryForTest({
+			auto a = new AgentProcess(["sh", "-c", "exit 0"], noStdin: true);
+			auto b = new AgentProcess(["sh", "-c", "exit 0"], noStdin: true);
+			// Both children must be waitable when the next reaper scan runs.
+			foreach (child; [a, b])
+			{
+				WaitInfo result;
+				errnoEnforce(waitid(idtype_t.P_PID, child.processId.processID,
+					&result.info, WEXITED | WNOWAIT) == 0, "waitid without collecting agent");
+			}
+
+			int[] statuses;
+			bool[] skipped;
+			Exception signalFailure;
+			void signalPeer(AgentProcess peer)
+			{
+				// Drain both children even when signaling fails, so the registry
+				// check cannot mask the signal exception.
+				auto failure = collectException({
+					if (terminate)
+					{
+						peer.terminate();
+						skipped ~= !peer.terminateRequested;
+					}
+					else
+						skipped ~= !peer.kill();
+				}());
+				if (failure !is null)
+					signalFailure = failure;
+			}
+
+			a.onReaped = { signalPeer(b); };
+			b.onReaped = { signalPeer(a); };
+			a.onExit = (int status) { statuses ~= status; };
+			b.onExit = (int status) { statuses ~= status; };
+			socketManager.loop();
+			assert(statuses == [0, 0]);
+			assert(liveAgentProcesses().length == 0);
+			if (signalFailure !is null)
+				throw signalFailure;
+			assert(skipped == [true, true]);
+		});
 	}
 }
