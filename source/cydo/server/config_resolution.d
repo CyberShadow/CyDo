@@ -19,10 +19,12 @@ import std.conv : to;
 import std.algorithm : canFind;
 import std.array : join;
 import std.format : format;
+import std.exception : enforce;
 
 import cydo.agent.resolver : effectiveDefaultAgentName, isConfiguredAgentName;
 import cydo.agent.drivers.registry : agentRegistry;
-import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, configPath, effectiveDriver, loadConfig;
+import cydo.domain.usage.plan_usage : driverSupportsPlanUsage;
+import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, PoolStrategy, configPath, effectiveDriver, loadConfig;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 
 void resolveConfig(ref CydoConfig config)
@@ -39,6 +41,8 @@ void resolveConfig(ref CydoConfig config)
 			ac.driver = SetInfo!AgentDriver(driver.get, true);
 		}
 	}
+
+	validatePools(config);
 
 	// Pass 2: synthesize default entries for any driver not yet covered
 	foreach (reg; agentRegistry)
@@ -83,6 +87,44 @@ void resolveConfig(ref CydoConfig config)
 			throw new Exception(format(
 				"workspace '%s' allows [%s] but its default agent is '%s'; set workspaces['%s'].default_agent",
 				ws.name, ws.allowed_agents.value.join(", "), defaultAgent, ws.name));
+	}
+}
+
+private void validatePools(ref CydoConfig config)
+{
+	foreach (name, ref pool; config.agents.pools)
+	{
+		auto path = format!"agents[%s].pool"(name);
+		auto spec = pool.pool;
+		foreach (ref driver; agentRegistry)
+			enforce(driver.name != name, path ~ ": pool name is reserved for a driver");
+		enforce(spec.members.length > 0, path ~ ".members: must not be empty");
+		enforce(spec.score_formula.set == (spec.strategy == PoolStrategy.score),
+			path ~ ".score_formula: required with score and forbidden with other strategies");
+
+		bool[string] seen;
+		foreach (member; spec.members)
+		{
+			auto memberPath = format!"%s.members: member '%s'"(path, member);
+			enforce(member !in seen, memberPath ~ " is duplicated");
+			seen[member] = true;
+			enforce(member !in config.agents.pools, memberPath ~ " is a nested pool");
+			auto agent = member in config.agents;
+			enforce(agent !is null, memberPath ~ " is an unknown agent");
+			auto first = config.agents[spec.members[0]];
+			enforce(agent.driver.value == first.driver.value, memberPath ~ " uses a different driver");
+			enforce(agent.permissions == first.permissions, memberPath ~ " has different permissions");
+			auto sandbox = agent.sandbox;
+			auto firstSandbox = first.sandbox;
+			sandbox.env = null;
+			firstSandbox.env = null;
+			enforce(sandbox == firstSandbox, memberPath ~ " has a different sandbox outside env");
+			if (spec.strategy == PoolStrategy.score)
+			{
+				enforce(driverSupportsPlanUsage(agent.driver.value), memberPath ~ " does not support plan usage");
+				enforce(!agent.effectiveUsagePollingPeriod.disabled, memberPath ~ " sets usage_polling_period to never");
+			}
+		}
 	}
 }
 
@@ -606,4 +648,95 @@ unittest // Workspace agent restrictions are checked against the resolved config
 		root ~ "allowed_agents: [codex], default_agent: codex}}\n", "agents.yaml"), "agents.yaml");
 	resolveConfig(config);
 	assert(config.workspaces[0].allowed_agents.value == ["codex"]);
+}
+
+unittest // Driver synthesis and the implicit default consider runnable agents only.
+{
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	auto config = parseYamlConfigString!CydoConfig(q"YAML
+workspaces: {}
+agents:
+  work: {driver: claude}
+  shared: {pool: {members: [work], strategy: round_robin}}
+YAML", "config.yaml");
+	resolveConfig(config);
+
+	assert(config.default_agent == "work");
+	assert(config.agents.length == agentRegistry.length);
+	assert("shared" !in config.agents);
+	assert("claude" !in config.agents);
+	assert(config.agents["codex"].driver.value == AgentDriver.codex);
+	assert(config.agents["copilot"].driver.value == AgentDriver.copilot);
+}
+
+unittest // Score pools can combine Claude profiles with different environment and polling settings.
+{
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	auto config = parseYamlConfigString!CydoConfig(q"YAML
+workspaces: {}
+agents:
+  claude:
+    display_name: Work
+    sandbox: {env: {CLAUDE_CONFIG_DIR: /work-profile}}
+  home:
+    driver: claude
+    display_name: Home
+    sandbox: {env: {CLAUDE_CONFIG_DIR: /home-profile}}
+    usage_polling_period: {turns: 3}
+    model_aliases: {large: custom-model}
+  shared:
+    pool: {members: [claude, home], strategy: score, score_formula: "{{ 1 }}"}
+YAML", "config.yaml");
+	resolveConfig(config);
+
+	auto pool = config.agents.pools["shared"].pool;
+	assert(pool.members == ["claude", "home"]);
+	assert(pool.strategy == PoolStrategy.score);
+	assert(pool.score_formula.value == "{{ 1 }}");
+}
+
+unittest // Invalid pool definitions identify the offending pool field or member.
+{
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+	import std.exception : collectException;
+	import std.typecons : tuple;
+
+	enum base = "workspaces: {}\nagents:\n  claude: {}\n";
+	enum roundRobin = ", strategy: round_robin";
+	enum score = `, strategy: score, score_formula: "{{ 1 }}"`;
+	enum poolPath = "agents[shared].pool";
+	enum formulaError = ".score_formula: required with score and forbidden with other strategies";
+
+	foreach (testCase; [
+		tuple("shared", "[]", roundRobin, "", poolPath ~ ".members: must not be empty"),
+		tuple("shared", "[claude, claude]", roundRobin, "", poolPath ~ ".members: member 'claude' is duplicated"),
+		tuple("shared", "[codex]", roundRobin, "", poolPath ~ ".members: member 'codex' is an unknown agent"),
+		tuple("shared", "[other]", roundRobin,
+			"  other: {pool: {members: [claude], strategy: round_robin}}\n",
+			poolPath ~ ".members: member 'other' is a nested pool"),
+		tuple("shared", "[claude, codex]", roundRobin, "  codex: {}\n",
+			poolPath ~ ".members: member 'codex' uses a different driver"),
+		tuple("shared", "[claude, other]", roundRobin,
+			"  other: {driver: claude, permissions: {prompt_timeout: 30}}\n",
+			poolPath ~ ".members: member 'other' has different permissions"),
+		tuple("shared", "[claude, other]", roundRobin, "  other: {driver: claude, sandbox: {isolate_filesystem: true}}\n",
+			poolPath ~ ".members: member 'other' has a different sandbox outside env"),
+		tuple("codex", "[claude]", roundRobin, "", "agents[codex].pool: pool name is reserved for a driver"),
+		tuple("shared", "[claude]", ", strategy: score", "", poolPath ~ formulaError),
+		tuple("shared", "[claude]", roundRobin ~ `, score_formula: "{{ 1 }}"`, "", poolPath ~ formulaError),
+		tuple("shared", "[codex]", score, "  codex: {}\n",
+			poolPath ~ ".members: member 'codex' does not support plan usage"),
+		tuple("shared", "[claude, other]", score, "  other: {driver: claude, usage_polling_period: never}\n",
+			poolPath ~ ".members: member 'other' sets usage_polling_period to never"),
+	])
+	{
+		auto yaml = base ~ testCase[3] ~ "  " ~ testCase[0] ~ ": {pool: {members: "
+			~ testCase[1] ~ testCase[2] ~ "}}\n";
+		auto config = parseYamlConfigString!CydoConfig(yaml, "config.yaml");
+		auto error = collectException(resolveConfig(config));
+		assert(error !is null, yaml);
+		assert(error.msg == testCase[4], error.msg);
+	}
 }

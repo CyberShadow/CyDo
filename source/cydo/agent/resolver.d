@@ -36,6 +36,31 @@ bool isConfiguredAgentName(ref CydoConfig config, string agentName)
 	return (agentName in config.agents) !is null;
 }
 
+const(string)[] agentMembers(ref CydoConfig config, string name)
+{
+	if (auto pool = name in config.agents.pools)
+		return pool.pool.members;
+	return isConfiguredAgentName(config, name) ? [name] : null;
+}
+
+bool isSelectableAgentName(ref CydoConfig config, string name)
+{
+	return agentMembers(config, name) !is null;
+}
+
+bool isPoolName(ref CydoConfig config, string name)
+{
+	return (name in config.agents.pools) !is null;
+}
+
+string viewAgentName(ref CydoConfig config, string name)
+{
+	if (auto pool = name in config.agents.pools)
+		return pool.pool.members[0];
+	enforce(isConfiguredAgentName(config, name), "Unknown configured agent: " ~ name);
+	return name;
+}
+
 enum TaskAgentState { configured, unconfigured }
 
 final class TaskAgentUnavailable : Exception

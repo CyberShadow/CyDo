@@ -212,6 +212,64 @@ struct AgentConfig
 	}
 }
 
+enum PoolStrategy { round_robin, least_recently_used, score }
+
+struct PoolSpec
+{
+	string[] members;
+	PoolStrategy strategy;
+	@Optional SetInfo!string score_formula;
+}
+
+struct AgentPoolConfig
+{
+	@Optional string display_name;
+	PoolSpec pool;
+}
+
+private struct AgentEntry
+{
+	import std.sumtype : SumType;
+
+	SumType!(AgentConfig, AgentPoolConfig) value;
+
+	static AgentEntry fromYAML(scope ConfigParser!AgentEntry parser)
+	{
+		if (parser.node.nodeID == NodeID.mapping && "pool" in parser.node)
+			return AgentEntry(typeof(value)(parser.parseAs!AgentPoolConfig));
+		return AgentEntry(typeof(value)(parser.parseAs!AgentConfig));
+	}
+}
+
+struct AgentsConfig
+{
+	AgentConfig[string] runnable;
+	AgentPoolConfig[string] pools;
+	alias runnable this;
+
+	void opAssign(AgentConfig[string] agents)
+	{
+		runnable = agents;
+	}
+
+	bool remove(string name)
+	{
+		return runnable.remove(name);
+	}
+
+	static AgentsConfig fromYAML(scope ConfigParser!AgentsConfig parser)
+	{
+		import std.sumtype : match;
+
+		AgentsConfig result;
+		foreach (name, entry; parser.parseAs!(AgentEntry[string]))
+			entry.value.match!(
+				(AgentConfig agent) { result.runnable[name] = agent; },
+				(AgentPoolConfig pool) { result.pools[name] = pool; });
+		return result;
+	}
+}
+
 struct ProjectDiscoveryConfig
 {
 	@Optional string is_project;
@@ -296,7 +354,7 @@ struct CydoConfig
 	@Optional string task_dir; /// Global per-task directory template (Djinja)
 	@Optional string default_agent;
 	@Optional string default_task_type;
-	@Optional AgentConfig[string] agents;
+	@Optional AgentsConfig agents;
 	/// Generate next-message suggestions (a small-model one-shot at each turn
 	/// end and on opening a live task). Set false to stop the backend from
 	/// creating them at all; title generation is separate and unaffected.
@@ -1484,4 +1542,54 @@ unittest
 
 	assertThrown!Exception(parseYamlConfigString!CydoConfig(
 		"workspaces: {}\nui: { history: { initial_events: 0 } }\n", "config.yaml"));
+}
+
+unittest // A pool preserves member order and stays out of runnable iteration.
+{
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	auto config = parseYamlConfigString!CydoConfig(q"YAML
+workspaces: {}
+agents:
+  work: {driver: claude}
+  home: {driver: claude}
+  shared:
+    display_name: Shared Claude
+    pool: {members: [home, work], strategy: least_recently_used}
+YAML", "config.yaml");
+
+	auto pool = config.agents.pools["shared"];
+	assert(pool.display_name == "Shared Claude");
+	assert(pool.pool.members == ["home", "work"]);
+	assert(pool.pool.strategy == PoolStrategy.least_recently_used);
+	size_t runnableCount;
+	foreach (name, ref agent; config.agents)
+	{
+		assert(name == "work" || name == "home", name);
+		++runnableCount;
+	}
+	assert(runnableCount == 2);
+}
+
+unittest // Pool schema errors identify the offending field.
+{
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+	import std.format : format;
+	import std.typecons : tuple;
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	foreach (testCase; [
+		tuple("driver: claude, pool: {members: [work], strategy: round_robin}", "driver", "Key is not a valid member"),
+		tuple("sandbox: {}, pool: {members: [work], strategy: round_robin}", "sandbox", "Key is not a valid member"),
+		tuple("pool: {members: [work]}", "pool.strategy", "Required"),
+	])
+	{
+		auto yaml = format!"workspaces: {}\nagents: {work: {driver: claude}, shared: {%s}}\n"(testCase[0]);
+		auto error = collectException(parseYamlConfigString!CydoConfig(yaml, "config.yaml"));
+		assert(error !is null, yaml);
+		auto diagnostic = error.toString();
+		assert(diagnostic.canFind("agents[shared]." ~ testCase[1]), diagnostic);
+		assert(diagnostic.canFind(testCase[2]), diagnostic);
+	}
 }
