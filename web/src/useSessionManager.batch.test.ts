@@ -151,7 +151,7 @@ async function flush(deliverMessages: () => void) {
     frames.delete(id);
     callback(0);
   });
-  deepFreeze(manager.tasks);
+  manager.store.forEachTask((task) => deepFreeze(task));
 }
 
 function publishTaskList() {
@@ -506,7 +506,7 @@ describe("task event batches", () => {
     });
 
     expect(manager.getByTid(tid)).toBeUndefined();
-    expect(manager.tasks.has(uuid)).toBe(false);
+    expect(manager.store.getTask(uuid)).toBeUndefined();
   });
 
   it("keeps events on both sides of a title update in the same flush", async () => {
@@ -1664,7 +1664,7 @@ describe("task event batches", () => {
     async function flushHidden(deliverMessage: () => void) {
       await act(deliverMessage);
       expect(frames.size).toBe(0);
-      deepFreeze(manager.tasks);
+      manager.store.forEachTask((task) => deepFreeze(task));
     }
 
     browserDocument.hidden = true;

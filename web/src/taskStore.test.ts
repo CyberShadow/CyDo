@@ -41,7 +41,6 @@ it("ignores an if-present publication for an absent uuid", () => {
   store.subscribeTask(task.uuid)(listener);
   store.subscribeTid(1)(listener);
   store.subscribeIndex("panes")(listener);
-  store.subscribeAll(listener);
   const version = store.version;
 
   store.publish([entry(task)], "if-present");
@@ -250,9 +249,9 @@ it("publishes a mixed batch without adding unbound tasks to Sidebar", () => {
     expect(store.version).toBe(1);
     expect(store.getByTid(1)).toBe(bound);
     expect(store.getTask(unbound.uuid)).toBe(unbound);
-    expect(store.allTasksSnapshot()).toEqual(
-      new Map([entry(bound), entry(unbound)]),
-    );
+    const published = new Map<string, TaskState>();
+    store.forEachTask((task, uuid) => published.set(uuid, task));
+    expect(published).toEqual(new Map([entry(bound), entry(unbound)]));
     expect([...store.index("sidebar").keys()]).toEqual([bound.uuid]);
     expect(store.index("attention").get(unbound.uuid)).toMatchObject({
       tid: null,

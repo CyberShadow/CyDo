@@ -1,7 +1,8 @@
 /** @vitest-environment jsdom */
 
+import { options, type VNode } from "preact";
 import { act } from "preact/test-utils";
-import { expect, it, vi } from "vitest";
+import { assert, expect, it, vi } from "vitest";
 import { App } from "./app";
 import { Markdown } from "./components/Markdown";
 import { TaskRoutesContext } from "./components/TaskLink";
@@ -53,35 +54,16 @@ vi.mock("./useSessionManager", async (importOriginal) => {
   };
 });
 
-let pauseBulkNotifications = false;
-
-vi.mock("./taskStore", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./taskStore")>();
-  return {
-    ...actual,
-    TaskStore: class extends actual.TaskStore {
-      constructor() {
-        super();
-        const subscribeAll = this.subscribeAll;
-        vi.spyOn<TaskStore, "subscribeAll">(
-          this,
-          "subscribeAll",
-        ).mockImplementation((notify: () => void) =>
-          subscribeAll(() => {
-            if (!pauseBulkNotifications) notify();
-          }),
-        );
-      }
-    },
-  };
-});
-
 vi.mock("./sidebarLayout", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./sidebarLayout")>();
   return { ...actual, buildTree: vi.fn(actual.buildTree) };
 });
 
 const idlePaneCounts = {
+  App: 0,
+  AppContent: 0,
+  WelcomePage: 0,
+  SearchPopup: 0,
   Sidebar: 0,
   SidebarItem: 0,
   TaskLink: 0,
@@ -97,6 +79,25 @@ const idlePaneCounts = {
   rowBuilds: 0,
   AskUserForm: 0,
 };
+
+const indexNames = [
+  "sidebar",
+  "attention",
+  "catalog",
+  "panes",
+  "lineage",
+] as const;
+
+function expectSingleDraftPublication() {
+  const version = store.version;
+  const snapshots = indexNames.map((name) => store.index(name));
+  return () => {
+    expect(store.version - version).toBe(1);
+    indexNames.forEach((name, i) => {
+      expect(store.index(name), name).toBe(snapshots[i]);
+    });
+  };
+}
 
 const tid = 42;
 const backgroundTid = 43;
@@ -300,9 +301,9 @@ async function mountTranscript(
 }
 
 it.each([1, 2])(
-  "isolates AskUser draft edits and an unopened task delta in the real App (mount %i)",
+  "isolates AskUser draft keystrokes in the real App (mount %i)",
   async () => {
-    const { root, flushPublication, takeCounts } = await mountTranscript(
+    const { root, takeCounts } = await mountTranscript(
       "See [follow-up](/task/43).",
     );
 
@@ -317,6 +318,20 @@ it.each([1, 2])(
     ).not.toBeNull();
     const setup = takeCounts();
     expect(setup).toMatchObject({ MessageView: 20, rowBuilds: 20 });
+
+    for (const component of [
+      "AppContent",
+      "Sidebar",
+      "SidebarItem",
+      "TaskLink",
+      "SessionViewInner",
+      "TranscriptHost",
+      "ComposerArea",
+      "AskUserFormHost",
+      "AskUserForm",
+    ] as const) {
+      expect(setup[component], component).toBeGreaterThan(0);
+    }
 
     const other = root.querySelector<HTMLButtonElement>(
       ".ask-user-form button.other",
@@ -333,6 +348,7 @@ it.each([1, 2])(
     for (const value of ["a", "ab", "abc"]) {
       const textarea =
         root.querySelector<HTMLTextAreaElement>(".ask-custom-input")!;
+      const checkPublication = expectSingleDraftPublication();
       await act(() => {
         textarea.value = value;
         textarea.dispatchEvent(new Event("input", { bubbles: true }));
@@ -341,33 +357,212 @@ it.each([1, 2])(
       expect(store.getByTid(tid)?.pendingAskUser?.draft[0]?.customText).toBe(
         value,
       );
-      expect(takeCounts(), `typing "${value}"`).toMatchObject({
+      checkPublication();
+      expect(takeCounts(), `typing "${value}"`).toEqual({
         ...idlePaneCounts,
         AskUserFormHost: 1,
         AskUserForm: 1,
       });
     }
-
-    for (const component of [
-      "Sidebar",
-      "SidebarItem",
-      "TaskLink",
-      "SessionViewInner",
-      "TranscriptHost",
-      "ComposerArea",
-      "AskUserFormHost",
-      "AskUserForm",
-    ] as const) {
-      expect(setup[component], component).toBeGreaterThan(0);
-    }
-
-    await flushPublication(streamBackgroundDelta);
-    expect(takeCounts(), "unopened task delta").toMatchObject(idlePaneCounts);
-    expect(connection.requestHistory.mock.calls.map(([id]) => id)).toEqual([
-      tid,
-    ]);
   },
 );
+
+it("requests initial history when the task on the current URL first arrives", async () => {
+  const { flushPublication } = await mountProjectTask(tid, []);
+  expect(location.pathname).toBe(`/source/project/task/${tid}`);
+  expect(store.getByTid(tid)).toBeUndefined();
+  expect(connection.requestHistory).not.toHaveBeenCalled();
+
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "task_updated",
+      task: taskEntry(tid),
+    });
+  });
+
+  expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
+    tid,
+    "",
+    100,
+    0,
+  );
+});
+
+it("canonicalizes the active task URL when its published project changes", async () => {
+  const { flushPublication, takeCounts } = await mountProjectTask(
+    tid,
+    [taskEntry(tid)],
+    "background",
+  );
+  expect(location.pathname).toBe(`/source/project/task/${tid}`);
+  expect(connection.requestHistory.mock.calls.map(([id]) => id)).toEqual([tid]);
+  const panes = store.index("panes");
+  expect(takeCounts().AppContent).toBeGreaterThan(0);
+
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "task_updated",
+      task: taskEntry(tid, { project_path: backgroundProjectPath }),
+    });
+  });
+
+  expect(store.index("panes")).toBe(panes);
+  expect(location.pathname).toBe(`/source/background/task/${tid}`);
+  expect(connection.requestHistory).toHaveBeenCalledTimes(1);
+});
+
+it("ignores adoption snapshot changes after the active persisted draft is owned", async () => {
+  const draft = taskEntry(tid, {
+    status: "pending",
+    alive: false,
+    draft: "Draft text",
+    task_type: "blank",
+    entry_point: "entry",
+    agent_name: "agent",
+  });
+  const { root, takeCounts } = await mountProjectTask(tid, [draft]);
+  const textarea = root.querySelector<HTMLTextAreaElement>(".input-textarea");
+  expect(textarea?.value).toBe("Draft text");
+  expect(takeCounts().AppContent).toBeGreaterThan(0);
+
+  const taskStore = store as TaskStore;
+  const task = taskStore.getByTid(tid)!;
+  // Publish snapshots directly to isolate the adoption subscription from
+  // the controlled editor's own handling of server draft observations.
+  const renamed = { ...task, title: "Renamed draft" };
+  await act(() => {
+    taskStore.publish([[task.uuid, renamed]], "always");
+  });
+  expect(document.title).toBe("Renamed draft — CyDo");
+  expect(takeCounts().AppContent).toBe(0);
+
+  await act(() => {
+    taskStore.publish(
+      [[task.uuid, { ...renamed, serverDraft: "Updated server draft" }]],
+      "always",
+    );
+  });
+  expect(store.getByTid(tid)?.serverDraft).toBe("Updated server draft");
+  expect(takeCounts().AppContent).toBe(0);
+  expect(textarea?.value).toBe("Draft text");
+  expect(connection.requestHistory).not.toHaveBeenCalled();
+});
+
+it("requests initial history when a peer starts the active adopted draft", async () => {
+  const draft = taskEntry(tid, {
+    status: "pending",
+    alive: false,
+    draft: "Draft text",
+    task_type: "blank",
+    entry_point: "entry",
+    agent_name: "agent",
+  });
+  const { root, flushPublication } = await mountProjectTask(tid, [draft]);
+  const editor = root.querySelector<HTMLTextAreaElement>(".input-textarea");
+  expect(editor?.value).toBe("Draft text");
+  expect(connection.requestHistory).not.toHaveBeenCalled();
+
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "task_updated",
+      task: { ...draft, status: "active", alive: true, draft: "" },
+    });
+  });
+  expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
+    tid,
+    "",
+    100,
+    0,
+  );
+  expect(editor?.isConnected).toBe(false);
+});
+
+it("opens the active persisted draft when it becomes eligible", async () => {
+  const draft = taskEntry(tid, {
+    status: "pending",
+    alive: false,
+    draft: "Draft text",
+    task_type: "blank",
+    agent_name: "agent",
+  });
+  const { root, flushPublication, takeCounts } = await mountProjectTask(tid, [
+    draft,
+  ]);
+  const textarea = () =>
+    root.querySelector<HTMLTextAreaElement>(".input-textarea");
+  expect(textarea()).toBeNull();
+  const panes = store.index("panes");
+  expect(takeCounts().AppContent).toBeGreaterThan(0);
+
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "task_updated",
+      task: { ...draft, entry_point: "entry" },
+    });
+  });
+
+  expect(location.pathname).toBe(`/source/project/task/${tid}`);
+  expect(store.index("panes")).toBe(panes);
+  expect(textarea()?.value).toBe("Draft text");
+  expect(takeCounts().AppContent).toBeGreaterThan(0);
+});
+
+it("updates active transcript text without rendering AppContent", async () => {
+  const { root, flushPublication, takeCounts } = await mountTranscript(
+    "Answer",
+    undefined,
+    false,
+    { ask: false },
+  );
+  const transcript = root.querySelector(".message-list")!;
+  expect(takeCounts().AppContent).toBeGreaterThan(0);
+  await flushPublication(() => {
+    connection.onTaskMessage(
+      tid,
+      {
+        type: "item/started",
+        item_type: "text",
+        item_id: "active-answer",
+        text: "Streaming",
+      },
+      40,
+    );
+  });
+  expect(transcript.textContent).toContain("Streaming");
+  takeCounts();
+
+  await flushPublication(() => {
+    connection.onTaskMessage(
+      tid,
+      {
+        type: "item/delta",
+        delta_type: "text_delta",
+        item_id: "active-answer",
+        content: " visibly",
+      },
+      41,
+    );
+  });
+
+  expect(transcript.textContent).toContain("Streaming visibly");
+  expect(takeCounts().AppContent).toBe(0);
+});
+
+it("updates the active task title without rendering AppContent", async () => {
+  const { flushPublication, takeCounts } = await mountTranscript("Answer");
+  expect(document.title).toBe("Task 42 — CyDo");
+  expect(takeCounts().AppContent).toBeGreaterThan(0);
+
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "task_updated",
+      task: taskEntry(tid, { title: "Renamed active task" }),
+    });
+  });
+
+  expect(document.title).toBe("Renamed active task — CyDo");
+  expect(takeCounts().AppContent).toBe(0);
+});
 
 it("updates both transcript links when the target's project is renamed", async () => {
   const { root, flushPublication, takeCounts } = await mountTranscript(
@@ -670,14 +865,23 @@ it("renders no SidebarItem rows when typing in an already nonempty ordinary draf
   expect(indicator.title).toBe("ab");
 });
 
-it("renders only the renamed sidebar row among sidebar and catalog consumers", async () => {
+it("renders only the renamed sidebar row and its two transcript links", async () => {
   const tree = vi.mocked(buildTree);
   tree.mockClear();
-  const { root, flushPublication, takeCounts } =
-    await mountTranscript("Answer");
+  const { root, flushPublication, takeCounts } = await mountTranscript(
+    "See [first](/task/43), [second](/task/43), and [unrelated](/task/44).",
+  );
   const row = root.querySelector(`.sidebar-item[data-tid="${backgroundTid}"]`)!;
   expect(row.textContent).toContain(`Task ${backgroundTid}`);
+  const linkTitles = () =>
+    Array.from(root.querySelectorAll(".message-list .task-link"), (link) =>
+      link.getAttribute("title"),
+    );
+  expect(linkTitles()).toEqual(["Task 43", "Task 43", "Task 44"]);
+  const attention = store.index("attention");
   const setup = takeCounts();
+  expect(setup.AppContent).toBeGreaterThan(0);
+  expect(setup.TaskLink).toBe(3);
   expect(setup.Sidebar).toBeGreaterThan(0);
   expect(setup.SidebarItem).toBeGreaterThan(0);
   expect(tree.mock.calls.length).toBeGreaterThan(0);
@@ -691,11 +895,12 @@ it("renders only the renamed sidebar row among sidebar and catalog consumers", a
   });
 
   expect(row.textContent).toContain("Renamed");
-  expect(takeCounts()).toMatchObject({
-    Sidebar: 0,
+  expect(linkTitles()).toEqual(["Renamed", "Renamed", "Task 44"]);
+  expect(store.index("attention")).toBe(attention);
+  expect(takeCounts()).toEqual({
+    ...idlePaneCounts,
     SidebarItem: 1,
-    WelcomePage: 0,
-    SearchPopup: 0,
+    TaskLink: 2,
   });
   expect(tree).toHaveBeenCalledTimes(0);
 });
@@ -829,7 +1034,11 @@ it("updates sidebar glow, banner and title for background attention without rend
     "Toggle sidebar — sessions need attention",
   );
   expect(document.title).toBe("(1) Task 42 — CyDo");
-  expect(takeCounts()).toMatchObject({ Sidebar: 1, MessageView: 0 });
+  expect(takeCounts()).toMatchObject({
+    AppContent: 0,
+    Sidebar: 1,
+    MessageView: 0,
+  });
 
   const reportIntersection = observed.get(row);
   expect(reportIntersection).toBeDefined();
@@ -917,35 +1126,92 @@ it("updates asking rows and summaries without rebuilding Sidebar for live questi
   }
 });
 
-it("keeps sidebar, attention and catalog snapshots stable for an unopened task delta", async () => {
-  const { root, flushPublication, takeCounts } =
-    await mountTranscript("Answer");
-  const indexes = ["sidebar", "attention", "catalog"] as const;
-  const snapshots = indexes.map((name) => store.index(name));
-  const setup = takeCounts();
-  expect(setup.Sidebar).toBeGreaterThan(0);
-  expect(setup.SidebarItem).toBeGreaterThan(0);
-  expect(setup.SystemBanner).toBeGreaterThan(0);
-  expect(connection.requestHistory.mock.calls.map(([id]) => id)).toEqual([tid]);
+it("skips all renders and row projections for a body delta to an unsubscribed task", async () => {
+  const { root, flushPublication, takeCounts } = await mountTranscript(
+    "See [another task](/task/44).",
+    "background",
+  );
   expect(
-    root.querySelector(`div[data-tid="${backgroundTid}"] .message-list`),
+    root.querySelector(`.sidebar-item[data-tid="${backgroundTid}"]`),
   ).toBeNull();
+  expect(root.querySelector(`div[data-tid="${backgroundTid}"]`)).toBeNull();
+  expect(
+    root.querySelector('.task-link[data-markdown-destination="/task/43"]'),
+  ).toBeNull();
+  expect(connection.requestHistory.mock.calls.map(([id]) => id)).toEqual([tid]);
+  const setup = takeCounts();
+  expect(setup.AppContent).toBeGreaterThan(0);
+  expect(setup.SidebarItem).toBeGreaterThan(0);
+  expect(setup.TaskLink).toBeGreaterThan(0);
+  expect(setup.rowBuilds).toBe(20);
+
+  assert(store instanceof TaskStore);
+  const evaluations = store.projectionEvaluations!;
+  const linkEvaluations = evaluations.get(linkView.name)!;
+  const rowEvaluations = evaluations.get(sidebarRow.name)!;
+  expect(linkEvaluations).toBeGreaterThan(0);
+  expect(rowEvaluations).toBeGreaterThan(0);
   const backgroundText = () =>
     Array.from(store.getByTid(backgroundTid)!.blocks.values()).find(
       (block) => block.itemId === "background-answer",
     )?.text;
   expect(backgroundText()).toBe("Streaming");
+  const snapshots = indexNames.map((name) => store.index(name));
 
-  await flushPublication(streamBackgroundDelta);
+  const renderHook = vi.spyOn(
+    options as { __r: (vnode: VNode) => void },
+    "__r",
+  );
+  try {
+    await flushPublication(streamBackgroundDelta);
+    expect(backgroundText()).toBe("Streaming quietly");
+    expect(renderHook.mock.calls).toHaveLength(0);
+  } finally {
+    renderHook.mockRestore();
+  }
 
-  expect(backgroundText()).toBe("Streaming quietly");
-  indexes.forEach((name, i) => {
+  indexNames.forEach((name, i) => {
     expect(store.index(name), name).toBe(snapshots[i]);
   });
+  expect(evaluations.get(linkView.name)).toBe(linkEvaluations);
+  expect(evaluations.get(sidebarRow.name)).toBe(rowEvaluations);
+  expect(takeCounts()).toEqual(idlePaneCounts);
+});
+
+it("isolates transcript rows when opening the conversation overview and streaming into another task", async () => {
+  const { root, flushPublication, takeCounts } =
+    await mountTranscript("Final answer");
+  const toggle = root.querySelector<HTMLButtonElement>(
+    'button[aria-label="Conversation overview"]',
+  )!;
+  const outline = () => root.querySelector(".conversation-overview");
+
+  expect(outline()).toBeNull();
+  expect(takeCounts()).toMatchObject({ MessageView: 20, rowBuilds: 20 });
+
+  await act(() => {
+    toggle.click();
+  });
+  expect(toggle.getAttribute("aria-pressed")).toBe("true");
+  expect(outline()?.textContent).toContain("Question 9");
   expect(takeCounts()).toMatchObject({
-    Sidebar: 0,
-    SidebarItem: 0,
-    SystemBanner: 0,
+    TranscriptHost: 0,
+    MessageView: 0,
+    rowBuilds: 0,
+  });
+
+  await flushPublication(streamBackgroundDelta);
+  expect(
+    [...store.getByTid(backgroundTid)!.blocks.values()].find(
+      (block) => block.itemId === "background-answer",
+    )?.text,
+  ).toBe("Streaming quietly");
+  expect(outline()?.textContent).toContain("Question 9");
+  expect(takeCounts()).toMatchObject({
+    AppContent: 0,
+    TranscriptHost: 0,
+    MessageView: 0,
+    rowBuilds: 0,
   });
 });
 
@@ -991,7 +1257,7 @@ it("skips Sidebar renders for usage updates to an unselected profile", async () 
 
 it("renders only the permission form and its host on a deny-reason keystroke", async () => {
   const { root, flushPublication, takeCounts } = await mountTranscript(
-    "Answer",
+    "See [follow-up](/task/43).",
     undefined,
     false,
     { ask: false },
@@ -1013,22 +1279,11 @@ it("renders only the permission form and its host on a deny-reason keystroke", a
   expect(textarea.value).toBe("");
   const setup = takeCounts();
 
-  await act(() => {
-    textarea.value = "n";
-    textarea.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-
-  expect(textarea.value).toBe("n");
-  expect(store.getByTid(tid)?.pendingPermission?.draft).toEqual({
-    reasonOpen: true,
-    reason: "n",
-  });
-  expect(takeCounts()).toMatchObject({
-    ...idlePaneCounts,
-    PermissionPromptFormHost: 1,
-    PermissionPromptForm: 1,
-  });
   for (const component of [
+    "AppContent",
+    "Sidebar",
+    "SidebarItem",
+    "TaskLink",
     "SessionViewInner",
     "TranscriptHost",
     "ComposerArea",
@@ -1037,6 +1292,26 @@ it("renders only the permission form and its host on a deny-reason keystroke", a
     "rowBuilds",
   ] as const) {
     expect(setup[component], component).toBeGreaterThan(0);
+  }
+
+  for (const value of ["n", "no", "no!"]) {
+    const checkPublication = expectSingleDraftPublication();
+    await act(() => {
+      textarea.value = value;
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    expect(textarea.value).toBe(value);
+    expect(store.getByTid(tid)?.pendingPermission?.draft).toEqual({
+      reasonOpen: true,
+      reason: value,
+    });
+    checkPublication();
+    expect(takeCounts(), `typing "${value}"`).toEqual({
+      ...idlePaneCounts,
+      PermissionPromptFormHost: 1,
+      PermissionPromptForm: 1,
+    });
   }
 });
 
@@ -1199,18 +1474,12 @@ it("updates the draft creator when the draft's keyed snapshot changes", async ()
   expect(creatorLink()?.textContent).toContain(`Task ${backgroundTid}`);
   expect(takeCounts().DraftSessionView).toBeGreaterThan(0);
 
-  // The migration-only bulk subscription would mask a missing draft subscription.
-  pauseBulkNotifications = true;
-  try {
-    await flushPublication(() => {
-      connection.onControlMessage({
-        type: "task_updated",
-        task: { ...draft, creator_tid: 44 },
-      });
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "task_updated",
+      task: { ...draft, creator_tid: 44 },
     });
-  } finally {
-    pauseBulkNotifications = false;
-  }
+  });
 
   expect(
     root.querySelectorAll('[data-testid="banner-created-by"]'),
@@ -1223,4 +1492,62 @@ it("updates the draft creator when the draft's keyed snapshot changes", async ()
     SystemBanner: 1,
     TaskLink: 1,
   });
+});
+
+it("canonicalizes an ownership change even when route fields contain delimiters", async () => {
+  const alternateWorkspace = "source|/source";
+  const oldPath = "/other";
+  const newPath = "/source|/other";
+  const { flushPublication } = await mountProjectTask(tid, []);
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "workspaces_list",
+      workspaces: [
+        {
+          name: "source",
+          default_agent: "",
+          default_task_type: "",
+          discovery: "ready",
+          projects: [
+            {
+              name: "project",
+              path: projectPath,
+              virtual: false,
+              exists: true,
+            },
+            { name: "other", path: newPath, virtual: false, exists: true },
+          ],
+        },
+        {
+          name: alternateWorkspace,
+          projects: [],
+          default_agent: "",
+          default_task_type: "",
+          discovery: "ready",
+        },
+      ],
+    });
+    connection.onControlMessage({
+      type: "task_updated",
+      task: taskEntry(tid, {
+        workspace: alternateWorkspace,
+        project_path: oldPath,
+      }),
+    });
+  });
+  expect(location.pathname).toBe(`/source/project/task/${tid}`);
+  const previous = store.getByTid(tid)!;
+  expect(previous.workspace).toBe(alternateWorkspace);
+  expect(previous.projectPath).toBe(oldPath);
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "task_updated",
+      task: taskEntry(tid, { project_path: newPath }),
+    });
+  });
+  const updated = store.getByTid(tid)!;
+  expect(updated.uuid).toBe(previous.uuid);
+  expect(updated.workspace).toBe("source");
+  expect(updated.projectPath).toBe(newPath);
+  expect(location.pathname).toBe(`/source/other/task/${tid}`);
 });

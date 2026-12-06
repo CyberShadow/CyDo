@@ -18,7 +18,6 @@ export function ExportApp() {
     store,
     activeTaskId,
     setActiveTaskId,
-
     typeInfo,
     getTaskHref,
     exportLoadError,

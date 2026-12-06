@@ -282,7 +282,6 @@ export interface TaskManager {
   onExistingTaskTypeChange: (tid: number, taskType: string) => void;
   onExistingAgentChange: (tid: number, agentName: string) => void;
   onExistingOverridesChange: (tid: number, overrides: TaskOverrides) => void;
-  tasks: Map<string, TaskState>;
   store: TaskReader;
   ordinaryDraftStore: OrdinaryDraftStore;
   readInputDraft: (tid: number) => string;
@@ -642,12 +641,46 @@ function replayDraftFields(live: TaskState) {
   };
 }
 
+const emptyDraftOverrides: PersistedSnapshot["overrides"] = {};
+
+function persistedDraft(task: TaskState):
+  | (Omit<PersistedSnapshot, "attachmentCount"> & {
+      workspace: string;
+      projectPath: string;
+      serverDraftImages: TaskState["serverDraftImages"];
+    })
+  | null {
+  if (
+    task.tid === null ||
+    task.workspace === undefined ||
+    !task.projectPath ||
+    task.status !== "pending" ||
+    task.messages.length !== 0 ||
+    task.isProcessing ||
+    task.alive ||
+    !task.entryPoint
+  )
+    return null;
+  return {
+    workspace: task.workspace,
+    projectPath: task.projectPath,
+    tid: task.tid,
+    text: task.serverDraft ?? "",
+    serverDraftImages: task.serverDraftImages,
+    title: task.title ?? "",
+    overrides: task.overrides ?? emptyDraftOverrides,
+    entryPoint: task.entryPoint,
+    agent: task.agentName ?? null,
+    active: task.alive,
+    processing: task.isProcessing,
+    hasMessages: false,
+  };
+}
+
+const subscribeNothing = () => () => {};
+
 function useTaskPublication() {
   const [store] = useState(() => new TaskStore());
-  const tasks = useLayoutExternalStore(
-    store.subscribeAll,
-    store.allTasksSnapshot,
-  );
   const operations = useMemo(() => {
     const publishState = (state: TaskState) =>
       import.meta.env.DEV || import.meta.env.MODE === "test"
@@ -771,7 +804,7 @@ function useTaskPublication() {
       getPublishedTask,
     };
   }, [store]);
-  return { tasks, store, ...operations };
+  return { store, ...operations };
 }
 
 function readBrowserRoute(): ReturnType<typeof parseRoute> {
@@ -803,7 +836,6 @@ export function useTaskManager(
     useState<ConnectionStatus>("connecting");
   const connected = connectionStatus === "connected" && workspacesReceived;
   const {
-    tasks,
     store,
     commitTask,
     commitTasks,
@@ -3373,12 +3405,34 @@ export function useTaskManager(
     ordinaryDraftStore,
   ]);
 
+  const activeTid = parseTaskId(activeTaskId);
+  // Track the task and ownership inputs to the redirect and history guards.
+  // Draft index changes bump draftRevision, so ownership is rechecked on render.
+  const activeRouteKey = useLayoutExternalStore(
+    activeTid === null ? subscribeNothing : store.subscribeTid(activeTid),
+    () => {
+      if (activeTid === null) return "null";
+      const held =
+        controlledOwnerByTidRef.current.has(activeTid) ||
+        tombstoneTidToEditorRef.current.has(activeTid);
+      const task = store.getByTid(activeTid);
+      return JSON.stringify(
+        task
+          ? [
+              held,
+              task.uuid,
+              task.workspace,
+              task.projectPath,
+              task.status === "importable",
+              task.historyLoaded,
+            ]
+          : [held],
+      );
+    },
+  );
+
   // Task URLs use persisted ownership after promotion. An importable preview
   // can carry its destination in the URL until the offer is promoted.
-  //
-  // `tasks` and `workspaces` are load-bearing dependencies and must not be removed
-  // by a later cleanup. The task and workspace lookups read refs, so
-  // `tasks` and `workspaces` trigger this effect when either list changes.
   useEffect(() => {
     const current = readBrowserRoute();
     const tid = parseTaskId(current.tid);
@@ -3397,7 +3451,7 @@ export function useTaskManager(
     activeTaskId,
     activeWorkspace,
     activeProject,
-    tasks,
+    activeRouteKey,
     workspaces,
     taskContext,
     getPublishedTask,
@@ -3423,7 +3477,7 @@ export function useTaskManager(
     connected,
     activeTaskId,
     activeWorkspace,
-    tasks,
+    activeRouteKey,
     ui.history,
     commitTask,
     requestHistory,
@@ -3483,7 +3537,6 @@ export function useTaskManager(
     }
   }, [
     connected,
-    tasks,
     tasksListEpoch,
     renderedConnectionEpoch,
     isCurrentOpenEpoch,
@@ -3493,9 +3546,6 @@ export function useTaskManager(
     requestTaskHistory,
   ]);
 
-  const selectedTid = activeTaskId === null ? null : parseTaskId(activeTaskId);
-  const selectedTask =
-    selectedTid === null ? undefined : getPublishedTask(selectedTid);
   const routeDraftProject = useMemo(
     () => resolveRouteProject(parsed),
     [parsed, renderedConnectionEpoch, resolveRouteProject, workspaces],
@@ -3505,20 +3555,20 @@ export function useTaskManager(
 
   // Project task types are keyed by the canonical workspace metadata path,
   // which only exists after the workspace bootstrap has arrived.
-  const selectedTaskWorkspace = selectedTask?.workspace ?? "";
-  const selectedTaskProjectPath = selectedTask
-    ? (selectedTask.projectPath ?? "")
-    : undefined;
   useEffect(() => {
     if (!connected) return;
     const epoch = renderedConnectionEpoch;
     const connection = connRef.current;
     if (!connection || !isCurrentOpenEpoch(epoch)) return;
+    const selectedTask =
+      activeTid === null ? undefined : getPublishedTask(activeTid);
     for (const project of [
       routeDraftProject,
       {
-        workspace: selectedTaskWorkspace,
-        projectPath: selectedTaskProjectPath,
+        workspace: selectedTask?.workspace ?? "",
+        projectPath: selectedTask
+          ? (selectedTask.projectPath ?? "")
+          : undefined,
       },
     ]) {
       if (project?.projectPath === undefined) continue;
@@ -3536,8 +3586,9 @@ export function useTaskManager(
   }, [
     connected,
     routeDraftProject,
-    selectedTaskWorkspace,
-    selectedTaskProjectPath,
+    activeTid,
+    activeRouteKey,
+    getPublishedTask,
     projectEntryPoints,
     renderedConnectionEpoch,
     isCurrentOpenEpoch,
@@ -3551,74 +3602,45 @@ export function useTaskManager(
     [applyDraftEvent, executeDraftEffects],
   );
 
-  const persistedSnapshot = useCallback(
-    (task: TaskState, tid: number): PersistedSnapshot | null => {
+  const selectedDraft = useLayoutExternalStore(
+    activeTid === null ? subscribeNothing : store.subscribeTid(activeTid),
+    () => {
       if (
-        task.status !== "pending" ||
-        task.messages.length !== 0 ||
-        task.isProcessing ||
-        task.alive ||
-        !task.entryPoint
+        activeTid === null ||
+        !connected ||
+        !routeDraftProject?.projectPath ||
+        controlledOwnerByTidRef.current.has(activeTid) ||
+        tombstoneTidToEditorRef.current.has(activeTid)
       )
         return null;
-      const { persisted, pending } = taskAttachmentView(
-        tid,
-        task.serverDraftImages,
-      );
-      return {
-        tid,
-        text: task.serverDraft ?? "",
-        attachmentCount: persisted.length + pending.length,
-        title: task.title ?? "",
-        overrides: task.overrides ?? {},
-        entryPoint: task.entryPoint,
-        agent: task.agentName ?? null,
-        active: task.alive,
-        processing: task.isProcessing,
-        hasMessages: false,
-      };
+      const draft = store.projectTid(activeTid, persistedDraft);
+      return draft?.workspace === routeDraftProject.workspace &&
+        draft.projectPath === routeDraftProject.projectPath
+        ? draft
+        : null;
     },
-    [taskAttachmentView],
   );
-
   const openPersistedEvent = useMemo<Extract<
     DraftEvent,
     { type: "open-persisted" }
   > | null>(() => {
-    if (
-      !connected ||
-      !routeDraftProject?.projectPath ||
-      selectedTid === null ||
-      !selectedTask ||
-      selectedTask.workspace !== routeDraftProject.workspace ||
-      selectedTask.projectPath !== routeDraftProject.projectPath
-    )
-      return null;
-    const snapshot = persistedSnapshot(selectedTask, selectedTid);
-    if (
-      !snapshot ||
-      controlledOwnerByTidRef.current.has(snapshot.tid) ||
-      tombstoneTidToEditorRef.current.has(snapshot.tid)
-    )
-      return null;
-    const project = {
-      workspace: selectedTask.workspace,
-      projectPath: selectedTask.projectPath,
-    };
+    if (!selectedDraft) return null;
+    const { workspace, projectPath, serverDraftImages, ...snapshot } =
+      selectedDraft;
+    const { persisted, pending } = taskAttachmentView(
+      snapshot.tid,
+      serverDraftImages,
+    );
     return {
       type: "open-persisted",
       editorId: `task:${snapshot.tid}`,
-      project,
-      snapshot,
+      project: { workspace, projectPath },
+      snapshot: {
+        ...snapshot,
+        attachmentCount: persisted.length + pending.length,
+      },
     };
-  }, [
-    connected,
-    draftRevision,
-    persistedSnapshot,
-    routeDraftProject,
-    selectedTask,
-    selectedTid,
-  ]);
+  }, [selectedDraft, taskAttachmentView]);
 
   useLayoutEffect(() => {
     if (!isCurrentOpenEpoch(renderedConnectionEpoch)) return;
@@ -3753,9 +3775,14 @@ export function useTaskManager(
       );
     };
     reconcile();
-    return draftImageUploads.subscribe(reconcile);
+    const unsubscribeUploads = draftImageUploads.subscribe(reconcile);
+    const unsubscribeImages = store.subscribeIndex("draftImages")(reconcile);
+    return () => {
+      unsubscribeImages();
+      unsubscribeUploads();
+    };
   }, [
-    tasks,
+    store,
     tasksListEpoch,
     getPublishedTask,
     isCurrentOpenEpoch,
@@ -4182,9 +4209,9 @@ export function useTaskManager(
     const editorId =
       activeTaskId === null
         ? draftStateRef.current.newTaskByProject[projectKey]
-        : selectedTid === null
+        : activeTid === null
           ? undefined
-          : (controlledOwnerByTidRef.current.get(selectedTid)?.editorId ??
+          : (controlledOwnerByTidRef.current.get(activeTid)?.editorId ??
             openPersistedEvent?.editorId);
     if (!editorId) {
       if (activeTaskId !== null) return null;
@@ -4257,7 +4284,7 @@ export function useTaskManager(
     openPersistedEvent,
     routeDraftProject,
     routeProjectNotFound,
-    selectedTid,
+    activeTid,
     submitDraft,
   ]);
 
@@ -4270,7 +4297,6 @@ export function useTaskManager(
   return {
     dispatchDraftIntentForTest:
       import.meta.env.MODE === "test" ? dispatchDraftIntent : undefined,
-    tasks,
     store,
     ordinaryDraftStore,
     activeTaskId,

@@ -360,7 +360,14 @@ function seedEditorImage(editorId: string) {
   return entry;
 }
 
-let observedTasks: Set<TaskManager["tasks"]> | undefined;
+function publishedTasks(store: TaskManager["store"]) {
+  const tasks = new Map<
+    string,
+    NonNullable<ReturnType<typeof store.getTask>>
+  >();
+  store.forEachTask((task, uuid) => tasks.set(uuid, task));
+  return tasks;
+}
 
 let renderOrdinaryComposer:
   | ((manager: TaskManager) => ComponentChildren)
@@ -368,8 +375,7 @@ let renderOrdinaryComposer:
 
 function ManagerProbe() {
   manager = useTaskManager(testState.addToast, imageStore, draftImageUploads);
-  observedTasks?.add(manager.tasks);
-  const { draftView } = manager;
+  const { draftView, tasksLoaded } = manager;
   const draftTask = useTidProjection(
     draftView?.remoteTid ?? null,
     draftBannerMetadata,
@@ -393,7 +399,7 @@ function ManagerProbe() {
         heicConversion: manager.heicConversion,
         getHeicConversion: manager.getHeicConversion,
         connectionStatus: manager.connectionStatus,
-        tasksLoading: !manager.tasksLoaded,
+        tasksLoading: !tasksLoaded,
         entryPoints: manager.entryPoints,
         agents: manager.agents,
         theme: "dark",
@@ -1104,7 +1110,9 @@ describe("submission acknowledgement routing", () => {
     });
     taskUuid.mockRestore();
 
-    expect((await renderManager()).tasks.size).toBeGreaterThanOrEqual(160);
+    expect(
+      publishedTasks((await renderManager()).store).size,
+    ).toBeGreaterThanOrEqual(160);
     const initial = (await renderManager()).draftView;
     if (!initial || initial.kind !== "resolved") {
       throw new Error("Project draft did not resolve");
@@ -1248,7 +1256,7 @@ describe("submission acknowledgement routing", () => {
       connection.onStatusChange?.("disconnected");
     });
     let fresh = await renderManager();
-    expect(fresh.tasks).toEqual(new Map());
+    expect(publishedTasks(fresh.store)).toEqual(new Map());
     expect(fresh.tasksLoaded).toBe(false);
 
     await act(() => {
@@ -1257,7 +1265,7 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.(tasksList([], true));
     });
     fresh = await renderManager();
-    expect(fresh.tasks).toEqual(new Map());
+    expect(publishedTasks(fresh.store)).toEqual(new Map());
     expect(fresh.tasksLoaded).toBe(true);
   });
 
@@ -1385,7 +1393,7 @@ describe("submission acknowledgement routing", () => {
     expect(() => connection.onControlMessage?.(invalid)).toThrow(
       "Invalid tasks list entry",
     );
-    expect((await renderManager()).tasks).toEqual(new Map());
+    expect(publishedTasks((await renderManager()).store)).toEqual(new Map());
   });
 
   it("drops a task-list packet after its open epoch closes", async () => {
@@ -1552,7 +1560,7 @@ describe("submission acknowledgement routing", () => {
   it("publishes optimistic sends and new backend placeholders without mutating returned tasks", async () => {
     const tid = 42;
     const { connection, task } = await seedOrdinaryTask(tid);
-    deepFreeze(manager!.tasks);
+    manager!.store.forEachTask((task) => deepFreeze(task));
 
     const sentContent = [{ type: "text", text: "optimistic send" }];
     await act(() => {
@@ -1567,7 +1575,7 @@ describe("submission acknowledgement routing", () => {
     expect(sent.messages).toMatchObject([
       { type: "user", content: sentContent, pending: true },
     ]);
-    deepFreeze(manager!.tasks);
+    manager!.store.forEachTask((task) => deepFreeze(task));
 
     const peerContent = [{ type: "text" as const, text: "sent by a peer" }];
     await act(() => {
@@ -1588,7 +1596,7 @@ describe("submission acknowledgement routing", () => {
       { type: "user", content: peerContent, pending: true },
     ]);
     expect(updated.messages[1]!.id).not.toBe(updated.messages[0]!.id);
-    deepFreeze(manager!.tasks);
+    manager!.store.forEachTask((task) => deepFreeze(task));
   });
 
   it.each(["receipt first", "echo first", "assistant before receipt"] as const)(
@@ -1853,7 +1861,9 @@ describe("submission acknowledgement routing", () => {
     expect(testState.navigate).toHaveBeenCalledWith("/source/project", true);
     const afterLocalClear = await renderManager();
     expect(
-      [...afterLocalClear.tasks.values()].filter((task) => task.tid === 71),
+      [...publishedTasks(afterLocalClear.store).values()].filter(
+        (task) => task.tid === 71,
+      ),
     ).toHaveLength(0);
     expect(afterLocalClear.getByTid(71)).toBeUndefined();
     await act(() => {
@@ -2111,7 +2121,9 @@ describe("submission acknowledgement routing", () => {
     expect(connection.deleteTask).toHaveBeenCalledTimes(1);
     expect(manager!.getByTid(tidA)).toBeUndefined();
     expect(
-      [...manager!.tasks.values()].filter((task) => task.tid === tidA),
+      [...publishedTasks(manager!.store).values()].filter(
+        (task) => task.tid === tidA,
+      ),
     ).toHaveLength(0);
     expect((await renderManager()).draftView).toMatchObject({
       lifecycle: "creating",
@@ -4827,6 +4839,53 @@ describe("submission acknowledgement routing", () => {
     });
   });
 
+  it.each([true, false])(
+    "adopts the latest published attachment count (image present: %s)",
+    async (hasImage) => {
+      await bootstrapProject();
+      const tid = 71;
+      const connection = testState.connection!;
+      await act(() => {
+        connection.onControlMessage?.(
+          tasksList([
+            {
+              ...persistedSnapshot(tid, "erase this"),
+              draft_images: {
+                images: hasImage ? [] : [storedDraftImage],
+                seq: 1,
+              },
+            },
+          ]),
+        );
+      });
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "draft_images_updated",
+          tid,
+          draft_images: {
+            images: hasImage ? [storedDraftImage] : [],
+            seq: 2,
+          },
+        });
+      });
+      testState.route.tid = String(tid);
+      expect((await renderManager()).draftView).toMatchObject({
+        editorId: `task:${tid}`,
+        remoteTid: tid,
+      });
+
+      // Exercise the adopted count without the text callback refreshing it.
+      await act(() => {
+        manager!.dispatchDraftIntentForTest!({
+          type: "edit-text",
+          editorId: `task:${tid}`,
+          text: "",
+        });
+      });
+      expect(connection.deleteTask.mock.calls).toEqual(hasImage ? [] : [[tid]]);
+    },
+  );
+
   it("opens a snapshot containing only a persisted draft image", async () => {
     await bootstrapProject();
     testState.route.tid = "71";
@@ -5735,6 +5794,49 @@ describe("submission acknowledgement routing", () => {
       expect(publishedView().pending).toEqual([pending]);
       return { connection, finishUpload, signal };
     }
+
+    it("reconciles published draft image changes without reconciling unrelated task publications", async () => {
+      const { connection } = await startUpload();
+      const store = manager!.store;
+      const unrelatedTid = tid + 1;
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_updated",
+          task: activeSnapshot(unrelatedTid),
+        });
+      });
+      expect(store.getByTid(unrelatedTid)).toBeDefined();
+      await act(() => {
+        draftImageUploads.remove(tid, image.id, empty);
+      });
+      expect(connection.removeDraftImages).not.toHaveBeenCalled();
+      const reconcile = vi.spyOn(draftImageUploads, "reconcile");
+
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_updated",
+          task: { ...activeSnapshot(unrelatedTid), title: "Renamed task" },
+        });
+      });
+      expect(store.getByTid(unrelatedTid)?.title).toBe("Renamed task");
+      expect(reconcile).not.toHaveBeenCalled();
+
+      const previousImages = store.getByTid(tid)!.serverDraftImages;
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "draft_images_updated",
+          tid,
+          draft_images: stored,
+        });
+      });
+      const publishedImages = store.getByTid(tid)!.serverDraftImages;
+      expect(publishedImages).not.toBe(previousImages);
+      expect(publishedImages).toEqual(stored);
+      expect(connection.removeDraftImages).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        [image.id],
+      );
+    });
 
     it("keeps an in-flight upload pending through reconnect", async () => {
       const { connection, signal } = await startUpload();
@@ -7762,6 +7864,7 @@ describe("submission acknowledgement routing", () => {
   it("restores a queued Send to the ordinary composer when a peer starts the draft", async () => {
     const view = await prepareEditableDraft();
     const connection = testState.connection!;
+    expect(connection.requestHistory).not.toHaveBeenCalled();
     await act(() => {
       view.onTitleChange("Waiting title");
       view.onSubmit(view.text, []);
@@ -7782,6 +7885,12 @@ describe("submission acknowledgement routing", () => {
         "The task was started from another tab. This message was not sent.",
     });
     expect(connection.sendMessage).not.toHaveBeenCalled();
+    expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
+      71,
+      "",
+      500,
+      0,
+    );
   });
 
   it.each([
@@ -7928,6 +8037,52 @@ describe("submission acknowledgement routing", () => {
       root.querySelector(`${pickerSelector} + [role="alert"]`)?.textContent,
     ).toBe(error);
   });
+
+  it.each([
+    { scenario: "while it is adopted", reconnect: false },
+    { scenario: "after it is re-adopted on reconnect", reconnect: true },
+  ])(
+    "requests history when a peer starts a pristine draft $scenario",
+    async ({ reconnect }) => {
+      const draft = persistedSnapshot(71);
+      testState.route.tid = "71";
+      await bootstrapProject();
+      const connection = testState.connection!;
+      await act(() => {
+        connection.onControlMessage?.(tasksList([draft]));
+      });
+      expect((await renderManager()).draftView?.text).toBe(draft.draft);
+      expect(connection.requestHistory).not.toHaveBeenCalled();
+
+      if (reconnect) {
+        await act(() => connection.onStatusChange?.("disconnected"));
+        await act(() => {
+          connection.onStatusChange?.("connected");
+          connection.onControlMessage?.(serverStatus());
+        });
+        await bootstrapProject();
+        await act(() => {
+          connection.onControlMessage?.(tasksList([draft]));
+        });
+        expect((await renderManager()).draftView?.text).toBe(draft.draft);
+        expect(connection.requestHistory).not.toHaveBeenCalled();
+      }
+
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "task_updated",
+          task: { ...activeSnapshot(71), draft: "" },
+        });
+      });
+      expect((await renderManager()).draftView).toBeNull();
+      expect(connection.requestHistory).toHaveBeenCalledExactlyOnceWith(
+        71,
+        "",
+        500,
+        0,
+      );
+    },
+  );
 
   it("settles settings refusals inline independent of global keyed errors", async () => {
     const draft = await prepareEditableDraft();
@@ -8224,18 +8379,18 @@ describe("submission acknowledgement routing", () => {
         historyReceived: 0,
         ...projection,
       });
-      deepFreeze(manager!.tasks);
+      manager!.store.forEachTask((task) => deepFreeze(task));
 
       const object = vi.spyOn(WriteBatch.prototype, "object");
       const close = vi.spyOn(WriteBatch.prototype, "close");
       try {
         for (let offset = 0; offset < count; offset += 20) {
-          const before = manager!.tasks;
+          const before = manager!.store.version;
           const chunk = events.slice(offset, offset + 20);
           for (const { event, seq, ts } of chunk) {
             connection.onTaskMessage?.(71, event, seq, ts);
           }
-          expect(manager!.tasks).toBe(before);
+          expect(manager!.store.version).toBe(before);
           await flushAnimationFrames();
 
           const progress = manager!.getByTid(71)!;
@@ -8248,7 +8403,7 @@ describe("submission acknowledgement routing", () => {
           expect(progress.blocks).toBe(start.blocks);
           expect(progress.itemIdMap).toBe(start.itemIdMap);
           expect(close).not.toHaveBeenCalled();
-          deepFreeze(manager!.tasks);
+          manager!.store.forEachTask((task) => deepFreeze(task));
         }
 
         const batches = new Set(object.mock.contexts as WriteBatch[]);
@@ -8617,14 +8772,16 @@ describe("submission acknowledgement routing", () => {
     await act(() => {
       connection.onStatusChange?.("connected");
       connection.onControlMessage?.(workspaceCatalog());
+    });
+    expect(testState.outbox.all).not.toHaveBeenCalled();
+
+    await act(() => {
       connection.onControlMessage?.({
         type: "tasks_list",
         complete: true,
         tasks: [],
       } satisfies ControlMessage);
     });
-    await renderManager();
-
     expect(testState.outbox.remove).toHaveBeenCalledTimes(1);
     expect(testState.outbox.remove).toHaveBeenCalledWith(
       "empty-snapshot-orphan",
@@ -8638,8 +8795,6 @@ describe("submission acknowledgement routing", () => {
         task: activeSnapshot(905),
       } satisfies ControlMessage);
     });
-    await renderManager();
-
     expect(testState.outbox.remove).toHaveBeenCalledTimes(1);
     expect(testState.outbox.all).toHaveBeenCalledTimes(1);
   });
@@ -8744,7 +8899,9 @@ describe("submission acknowledgement routing", () => {
     });
     expect(acknowledged.getByTid(tid)?.serverDraft).toBeUndefined();
     expect(
-      [...acknowledged.tasks.values()].filter((task) => task.tid === tid),
+      [...publishedTasks(acknowledged.store).values()].filter(
+        (task) => task.tid === tid,
+      ),
     ).toHaveLength(1);
 
     await act(() => {
@@ -8852,7 +9009,9 @@ describe("submission acknowledgement routing", () => {
       projectPath: "/source-project",
     });
     expect(
-      [...snapshot.tasks.values()].filter((task) => task.tid === tid),
+      [...publishedTasks(snapshot.store).values()].filter(
+        (task) => task.tid === tid,
+      ),
     ).toHaveLength(1);
     expect(connection.deleteTask).not.toHaveBeenCalled();
   });
@@ -8954,7 +9113,7 @@ describe("submission acknowledgement routing", () => {
     const { connection, task } = await seedOrdinaryTask();
     manager!.ordinaryDraftStore.ensure(task.uuid, "local A");
 
-    expect(manager!.tasks.has(task.uuid)).toBe(true);
+    expect(manager!.store.getTask(task.uuid)).toBeDefined();
     await act(() => {
       testState.uuid = "replacement-uuid";
       connection.onControlMessage?.({
@@ -8971,8 +9130,8 @@ describe("submission acknowledgement routing", () => {
     });
     const replaced = manager!.getByTid(42)!;
     expect(replaced.uuid).toBe("replacement-uuid");
-    expect(manager!.tasks.has(replaced.uuid)).toBe(true);
-    expect(manager!.tasks.has(task.uuid)).toBe(false);
+    expect(manager!.store.getTask(replaced.uuid)).toBeDefined();
+    expect(manager!.store.getTask(task.uuid)).toBeUndefined();
 
     await act(() => {
       manager!.ordinaryDraftStore.ensure(replaced.uuid, "local B");
@@ -8998,16 +9157,18 @@ describe("submission acknowledgement routing", () => {
     const { task } = await seedOrdinaryTask(71, "ordinary A");
     manager!.ordinaryDraftStore.ensure(task.uuid, "ordinary local");
 
-    expect(manager!.tasks.has(task.uuid)).toBe(true);
+    expect(manager!.store.getTask(task.uuid)).toBeDefined();
     const correlationId = await prepareCreatingDraft();
     await act(() => {
       acknowledgeSubmission(71, correlationId);
     });
 
     expect(manager!.getByTid(71)?.uuid).not.toBe(task.uuid);
-    expect(manager!.tasks.has(task.uuid)).toBe(false);
+    expect(manager!.store.getTask(task.uuid)).toBeUndefined();
     expect(
-      [...manager!.tasks.values()].filter((published) => published.tid === 71),
+      [...publishedTasks(manager!.store).values()].filter(
+        (published) => published.tid === 71,
+      ),
     ).toHaveLength(1);
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
   });
@@ -9914,7 +10075,9 @@ describe("submission acknowledgement routing", () => {
     const settled = await renderManager();
     expect(settled.getByTid(71)).toBeUndefined();
     expect(
-      Array.from(settled.tasks.values()).some((task) => task.tid === 71),
+      Array.from(publishedTasks(settled.store).values()).some(
+        (task) => task.tid === 71,
+      ),
     ).toBe(false);
   });
 
@@ -10318,32 +10481,29 @@ describe("submission acknowledgement routing", () => {
       });
       const start = manager!.getByTid(71)!;
       expect(start.historyLoaded).toBe(true);
-      deepFreeze(manager!.tasks);
+      manager!.store.forEachTask((task) => deepFreeze(task));
       const events = generatedEvents(90, projection.agentName);
       testState.hidden = false;
 
       const close = vi.spyOn(WriteBatch.prototype, "close");
       try {
         for (let offset = 0; offset < events.length; offset += 30) {
-          const before = manager!.tasks;
+          const before = manager!.store.version;
           close.mockClear();
-          observedTasks = new Set();
           for (const { event, seq, ts } of events.slice(offset, offset + 30)) {
             connection.onTaskMessage?.(71, event, seq, ts);
           }
-          expect(manager!.tasks).toBe(before);
+          expect(manager!.store.version).toBe(before);
           await flushAnimationFrames();
           expect(close).toHaveBeenCalledOnce();
-          expect(manager!.tasks).not.toBe(before);
-          expect(observedTasks).toEqual(new Set([manager!.tasks]));
-          deepFreeze(manager!.tasks);
+          expect(manager!.store.version).toBe(before + 1);
+          manager!.store.forEachTask((task) => deepFreeze(task));
         }
         expect(manager!.getByTid(71)).toEqual(
           events.reduce(reduceEvent, start),
         );
         expect(manager!.getByTid(71)).toMatchObject(projection);
       } finally {
-        observedTasks = undefined;
         close.mockRestore();
       }
     });

@@ -193,6 +193,9 @@ export const taskNeedsAttention = (task: TaskState) => task.needsAttention;
 export const taskTitle = (task: TaskState) => task.title;
 
 export const taskIndexKeys = {
+  draftImages: (task: TaskState) => ({
+    serverDraftImages: task.serverDraftImages,
+  }),
   sidebar: sidebarKey,
   catalog: taskSummary,
   panes: (task: TaskState) => ({

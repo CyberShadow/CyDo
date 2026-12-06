@@ -160,7 +160,6 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         "always",
       );
       return {
-        tasks: state.tasks,
         store,
         agentUsage: state.agentUsage,
         readInputDraft: state.readInputDraft,

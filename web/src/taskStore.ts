@@ -145,6 +145,7 @@ export class TaskStore implements TaskReader {
     panes: new TaskIndex(taskIndexKeys.panes),
     lineage: new TaskIndex(taskIndexKeys.lineage),
     attention: new TaskIndex(taskIndexKeys.attention),
+    draftImages: new TaskIndex(taskIndexKeys.draftImages),
   };
   private readonly projections = new Map<
     string,
@@ -157,25 +158,12 @@ export class TaskStore implements TaskReader {
       : undefined;
 
   private revision = 0;
-  private bulkVersion = -1;
-  private bulkSnapshot = new Map<string, TaskState>();
-  private readonly all = new Channel();
   private readonly pending = new Set<Channel>();
   private notifying = false;
 
   get version(): number {
     return this.revision;
   }
-
-  // Migration-only bulk subscription.
-  readonly subscribeAll = this.all.subscribe;
-  readonly allTasksSnapshot = (): Map<string, TaskState> => {
-    if (this.bulkVersion !== this.version) {
-      this.bulkSnapshot = new Map(this.table);
-      this.bulkVersion = this.version;
-    }
-    return this.bulkSnapshot;
-  };
 
   getTask(uuid: string): TaskState | undefined {
     return this.table.get(uuid);
@@ -332,7 +320,6 @@ export class TaskStore implements TaskReader {
 
   private notify(): void {
     this.revision++;
-    this.pending.add(this.all);
     if (this.notifying) return;
     this.notifying = true;
     try {

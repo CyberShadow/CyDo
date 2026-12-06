@@ -1,6 +1,5 @@
 // Static task manager for exported HTML files — no WebSocket, no live updates.
 
-import { useLayoutExternalStore } from "./useLayoutExternalStore";
 import { TaskStore } from "./taskStore";
 import { useState, useEffect, useRef, useCallback } from "preact/hooks";
 import type { TaskManager, TypeInfo } from "./useSessionManager";
@@ -118,10 +117,6 @@ const noop = () => {
 
 export function useExportedTaskManager(): TaskManager {
   const [store] = useState(() => new TaskStore());
-  const tasks = useLayoutExternalStore(
-    store.subscribeAll,
-    store.allTasksSnapshot,
-  );
   const [ordinaryDraftStore] = useState(createOrdinaryDraftStore);
   const [activeTaskId, setActiveTaskIdState] = useState<string | null>(null);
   const activeTaskIdRef = useRef<string | null>(null);
@@ -186,18 +181,9 @@ export function useExportedTaskManager(): TaskManager {
 
   const getTaskHref = useCallback((id: string) => `#task/${id}`, []);
 
-  const getByTid = useCallback(
-    (tid: number) => {
-      for (const t of tasks.values()) {
-        if (t.tid === tid) return t;
-      }
-      return undefined;
-    },
-    [tasks],
-  );
+  const getByTid = useCallback((tid: number) => store.getByTid(tid), [store]);
 
   return {
-    tasks,
     store,
     ordinaryDraftStore,
     readInputDraft: () => "",
