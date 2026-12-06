@@ -255,6 +255,8 @@ struct Persistence
 			"CREATE UNIQUE INDEX tasks_importable_session ON tasks(native_driver, native_profile_root, agent_session_id) WHERE status = 'importable';",
 			// Migration 37: Claude rows cached first-message titles before native titles.
 			"DELETE FROM session_meta_cache WHERE driver = 'claude';",
+			// Migration 38: Copilot metadata now uses workspace titles and modification times.
+			"DELETE FROM session_meta_cache WHERE driver = 'copilot';",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -872,7 +874,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 38);
+	assert(userVersion == 39);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -984,7 +986,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 38);
+	assert(userVersion == 39);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -1024,15 +1026,14 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 38);
+	assert(userVersion == 39);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 3, "/workspace", "Other session", true)]);
 }
 
-@("Migration 37 invalidates only Claude metadata")
+@("Upgrading from schema 37 invalidates Claude and Copilot metadata")
 unittest
 {
-	import std.algorithm : sort;
 	import std.path : buildPath;
 
 	auto scratch = TestDir("db");
@@ -1052,12 +1053,40 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 38);
+	assert(userVersion == 39);
+	assert(persistence.loadSessionMetaCache() ==
+		[Persistence.CacheRow("codex", "/profiles/one", "same-id", 3, "/workspace", "Codex title", true)]);
+}
+
+@("Migration 38 invalidates only Copilot metadata")
+unittest
+{
+	import std.algorithm : sort;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("db");
+	auto dbPath = buildPath(scratch.path, "cydo-copilot-title-migration.sqlite");
+	{
+		auto legacy = Persistence(dbPath, Durability.fast);
+		legacy.upsertSessionMetaCache("claude", "/profiles/one", "same-id", 1,
+			"/workspace", "Claude title", true);
+		legacy.upsertSessionMetaCache("copilot", "/profiles/one", "same-id", 2,
+			"/workspace", "Stale Copilot title", true);
+		legacy.upsertSessionMetaCache("codex", "/profiles/one", "same-id", 3,
+			"/workspace", "Codex title", true);
+		legacy.db.db.exec("PRAGMA user_version = 38;");
+	}
+
+	auto persistence = Persistence(dbPath, Durability.fast);
+	int userVersion;
+	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
+		userVersion = value;
+	assert(userVersion == 39);
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
 	assert(rows == [
+		Persistence.CacheRow("claude", "/profiles/one", "same-id", 1, "/workspace", "Claude title", true),
 		Persistence.CacheRow("codex", "/profiles/one", "same-id", 3, "/workspace", "Codex title", true),
-		Persistence.CacheRow("copilot", "/profiles/one", "same-id", 2, "/workspace", "Copilot title", true),
 	]);
 }
 
@@ -1163,7 +1192,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 38);
+	assert(userVersion == 39);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1574,7 +1603,7 @@ unittest
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
-		assert(userVersion == 38);
+		assert(userVersion == 39);
 
 		auto rows = upgraded.loadTasks();
 		assert(rows.length == 1);
@@ -1678,7 +1707,7 @@ unittest
 	int[] versions;
 	foreach (int value; migrated.db.stmt!"PRAGMA user_version".iterate())
 		versions ~= value;
-	assert(versions == [38]);
+	assert(versions == [39]);
 }
 
 @("Importable tasks round-trip their identity and metadata")

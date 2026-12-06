@@ -242,7 +242,8 @@ class CopilotAgent : Agent
 
 	DiscoveredSession[] enumerateAllSessions(const ref NativeHistoryProfile profile)
 	{
-		import std.file : DirEntry, dirEntries, exists, SpanMode;
+		import std.algorithm : max;
+		import std.file : DirEntry, dirEntries, exists, SpanMode, timeLastModified;
 		import std.path : baseName, buildPath;
 
 		enforce(profile.driver == driver,
@@ -264,8 +265,10 @@ class CopilotAgent : Agent
 				auto sessionId = baseName(dirEntry.name);
 				DiscoveredSession ds;
 				ds.sessionId = sessionId;
-				import std.file : timeLastModified;
 				ds.mtime = timeLastModified(eventsFile).stdTime;
+				auto workspaceFile = buildPath(dirEntry.name, "workspace.yaml");
+				if (exists(workspaceFile))
+					ds.mtime = max(ds.mtime, timeLastModified(workspaceFile).stdTime);
 				ds.exactHistoryPath = eventsFile;
 				result ~= ds;
 			}
@@ -286,7 +289,11 @@ class CopilotAgent : Agent
 
 	SessionMeta readSessionMeta(const ref DiscoveredSession session)
 	{
+		import dyaml.node : NodeID;
+		import std.file : exists, readText;
+		import std.path : buildPath, dirName;
 		import std.stdio : File;
+		import cydo.runtime.config.yaml : loadYamlString;
 		if (session.exactHistoryPath.length == 0)
 			return SessionMeta.init;
 
@@ -338,6 +345,26 @@ class CopilotAgent : Agent
 		{
 			import std.logger : tracef;
 			tracef("readSessionMeta(copilot, %s): error: %s", session.sessionId, e.msg);
+		}
+
+		auto workspaceFile = buildPath(dirName(session.exactHistoryPath), "workspace.yaml");
+		if (meta.hasMessages && exists(workspaceFile))
+		{
+			auto workspace = loadYamlString(readText(workspaceFile), workspaceFile);
+			if (workspace.nodeID == NodeID.mapping)
+			{
+				foreach (key; ["name", "summary"])
+				{
+					auto value = key in workspace;
+					if (value is null || value.tag != "tag:yaml.org,2002:str")
+						continue;
+					auto title = value.get!string;
+					if (!title.length)
+						continue;
+					meta.title = truncateTitle(title, 80);
+					break;
+				}
+			}
 		}
 		return meta;
 	}
@@ -409,7 +436,8 @@ class CopilotAgent : Agent
 
 	unittest
 	{
-		import std.file : exists, mkdirRecurse, rmdirRecurse, tempDir, write;
+		import std.exception : assertThrown;
+		import std.file : remove, write;
 
 		auto scratch = TestDir("cp");
 		auto root = scratch.path;
@@ -428,12 +456,35 @@ class CopilotAgent : Agent
 		assert(meta.title == truncateTitle(content, 80));
 		assert(meta.hasMessages);
 
+		auto workspacePath = buildPath(root, "workspace.yaml");
+		foreach (yaml, expected; [
+			"summary: Auto title\n": "Auto title",
+			"name: Renamed\nsummary: Renamed\n": "Renamed",
+			"name: Custom title\nsummary: Auto title\n": "Custom title",
+			"name: ''\nsummary: Auto title\n": "Auto title",
+			"name: 42\nsummary: Auto title\n": "Auto title",
+		])
+		{
+			write(workspacePath, yaml);
+			meta = agent.readSessionMeta(session);
+			assert(meta.title == expected, yaml);
+			assert(meta.hasMessages);
+		}
+
+		write(workspacePath, "summary: [unterminated\n");
+		assertThrown(agent.readSessionMeta(session));
+		remove(workspacePath);
+
 		write(eventsPath,
 			`{"type":"session.start","id":"start-id","data":{"sessionId":"persisted-session","selectedModel":"claude-opus-4.6","context":{}}}` ~ "\n");
 		meta = agent.readSessionMeta(session);
 		assert(meta.projectPath == "");
 		assert(meta.title == "");
 		assert(!meta.hasMessages);
+
+		write(workspacePath, "summary: Ghost title\n");
+		assert(!agent.readSessionMeta(session).hasMessages);
+		remove(workspacePath);
 
 		write(eventsPath,
 			`{"type":"session.start","id":"start-id","cwd":"/flat-cwd","data":{"sessionId":"persisted-session","selectedModel":"claude-opus-4.6"}}` ~ "\n");
@@ -456,6 +507,42 @@ class CopilotAgent : Agent
 		auto user = jsonParse!ItemStartedEvent(userEvents[0].translated);
 		assert(user.content.length == 1);
 		assert(user.content[0].text == "real user content");
+	}
+
+	@("Copilot discovery includes workspace.yaml in the session mtime")
+	unittest
+	{
+		import std.datetime.systime : SysTime;
+		import std.file : mkdirRecurse, setTimes, write;
+
+		auto scratch = TestDir("cp");
+		enum sessionId = "persisted-session";
+		auto sessionDir = buildPath(scratch.path, "session-state", sessionId);
+		mkdirRecurse(sessionDir);
+		auto eventsPath = buildPath(sessionDir, "events.jsonl");
+		auto workspacePath = buildPath(sessionDir, "workspace.yaml");
+		auto older = SysTime.fromUnixTime(1_000_000);
+		auto newer = SysTime.fromUnixTime(2_000_000);
+		write(eventsPath, "");
+		setTimes(eventsPath, older, older);
+
+		auto agent = new CopilotAgent;
+		auto profile = NativeHistoryProfile(AgentDriver.copilot, scratch.path);
+		auto sessions = agent.enumerateAllSessions(profile);
+		assert(sessions.length == 1 && sessions[0].sessionId == sessionId);
+		assert(sessions[0].mtime == older.stdTime);
+
+		write(workspacePath, "name: Renamed\n");
+		setTimes(workspacePath, newer, newer);
+		sessions = agent.enumerateAllSessions(profile);
+		assert(sessions.length == 1 && sessions[0].sessionId == sessionId);
+		assert(sessions[0].mtime == newer.stdTime);
+
+		setTimes(workspacePath, older, older);
+		setTimes(eventsPath, newer, newer);
+		sessions = agent.enumerateAllSessions(profile);
+		assert(sessions.length == 1 && sessions[0].sessionId == sessionId);
+		assert(sessions[0].mtime == newer.stdTime);
 	}
 
 	unittest
