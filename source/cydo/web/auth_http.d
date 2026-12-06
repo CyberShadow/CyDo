@@ -12,10 +12,10 @@ import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.timing : TimerTask, setInterval;
 import ae.utils.promise.concurrency : threadAsync;
 
-import cydo.auth : randomToken, tokenHash;
+import cydo.auth : defaultLifetimeSeconds, randomToken, tokenHash;
 import cydo.auth.credential : PasswordCredential, verifyPassword;
 import cydo.auth.rate_limit : LoginRateLimiter;
-import cydo.auth.sessions : AuthMethod, SessionStore, defaultLifetimeSeconds;
+import cydo.auth.sessions : AuthMethod, SessionStore;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.web.request_policy : parseOrigin;
 

@@ -227,7 +227,7 @@ struct AuthConfig
 
 	long lifetimeSeconds() const
 	{
-		import cydo.auth.sessions : defaultLifetimeSeconds;
+		import cydo.auth : defaultLifetimeSeconds;
 		return session_lifetime.set ? session_lifetime.value.total!"seconds" : defaultLifetimeSeconds;
 	}
 }
@@ -273,7 +273,7 @@ struct CydoConfig
 		if (auth.session_lifetime.set)
 		{
 			import core.time : days, seconds;
-			import cydo.auth.sessions : maxLifetimeDays, touchIntervalSeconds;
+			import cydo.auth : maxLifetimeDays, touchIntervalSeconds;
 
 			const lifetime = auth.session_lifetime.value;
 			if (lifetime > maxLifetimeDays.days)

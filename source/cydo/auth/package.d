@@ -1,5 +1,9 @@
 module cydo.auth;
 
+enum defaultLifetimeSeconds = 7 * 24 * 60 * 60;
+enum touchIntervalSeconds = 60 * 60;
+enum maxLifetimeDays = 400;
+
 bool constantTimeEquals(const(ubyte)[] a, const(ubyte)[] b)
 {
 	if (a.length != b.length)

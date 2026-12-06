@@ -2,16 +2,12 @@ module cydo.auth.sessions;
 
 version (unittest) import cydo.foundation.testing : TestDir;
 
-import cydo.auth : randomToken, tokenHash;
+import cydo.auth : defaultLifetimeSeconds, randomToken, tokenHash, touchIntervalSeconds;
 import cydo.domain.storage.persistence : Durability, Persistence;
 import std.datetime : SysTime;
 import std.typecons : Nullable;
 
 enum AuthMethod { password, login_link }
-
-enum defaultLifetimeSeconds = 7 * 24 * 60 * 60;
-enum touchIntervalSeconds = 60 * 60;
-enum maxLifetimeDays = 400;
 
 struct ValidatedSession
 {
