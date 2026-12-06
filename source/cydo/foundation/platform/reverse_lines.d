@@ -7,8 +7,10 @@ version (unittest) import cydo.foundation.testing : TestDir;
 /// record still being written, or cut off by a crash) is not a line and is
 /// skipped; empty lines are skipped. `visit` returns false to stop. Slices are
 /// GC-owned and never overwritten, so they remain valid after the callback.
+/// Read at most the last `maxBytes` bytes. In a partial window, visit only lines
+/// whose preceding newline falls inside the window.
 void foreachLineReverse(string path, scope bool delegate(string line) visit,
-	size_t chunkSize = 64 << 10)
+	size_t chunkSize = 64 << 10, ulong maxBytes = ulong.max)
 {
 	import std.algorithm : min;
 	import std.exception : enforce;
@@ -17,6 +19,7 @@ void foreachLineReverse(string path, scope bool delegate(string line) visit,
 	assert(chunkSize > 0);
 	auto file = File(path, "rb");
 	auto dataStart = file.size();
+	auto windowStart = dataStart > maxBytes ? dataStart - maxBytes : 0;
 	bool foundNewline;
 	string[] pieces;
 	size_t pendingLength;
@@ -39,9 +42,9 @@ void foreachLineReverse(string path, scope bool delegate(string line) visit,
 		return visit(cast(string) line);
 	}
 
-	while (dataStart > 0)
+	while (dataStart > windowStart)
 	{
-		auto size = cast(size_t) min(dataStart, chunkSize);
+		auto size = cast(size_t) min(dataStart - windowStart, chunkSize);
 		dataStart -= size;
 		auto bytes = new char[size];
 		file.seek(dataStart);
@@ -65,7 +68,7 @@ void foreachLineReverse(string path, scope bool delegate(string line) visit,
 			pendingLength += end;
 		}
 	}
-	if (foundNewline)
+	if (foundNewline && windowStart == 0)
 		visitLine(null);
 }
 
@@ -98,10 +101,30 @@ unittest
 		enum longLine = "0123456789abcdefghijklmnopqrstuvwxyz"
 			~ "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz"
 			~ "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz";
-		write(path, longLine ~ "\nshort\n" ~ longLine ~ "\nunfinished");
+		enum contentsWithPartialTail = longLine ~ "\nshort\n" ~ longLine ~ "\nunfinished";
+		write(path, contentsWithPartialTail);
 		string[] lines;
 		foreachLineReverse(path, line => (lines ~= line).length > 0, chunkSize);
 		assert(lines == [longLine, "short", longLine]);
+
+		string[] readWindow(ulong maxBytes)
+		{
+			string[] result;
+			foreachLineReverse(path, line => (result ~= line).length > 0,
+				chunkSize, maxBytes);
+			return result;
+		}
+
+		assert(readWindow(contentsWithPartialTail.length) == lines);
+		assert(readWindow(contentsWithPartialTail.length + 1) == lines);
+
+		write(path, "oldest\nolder\nnew\nlast\n");
+		assert(readWindow("\nnew\nlast\n".length) == ["last", "new"]);
+		assert(readWindow("er\nnew\nlast\n".length) == ["last", "new"]);
+		assert(readWindow("new\nlast\n".length) == ["last"]);
+
+		write(path, longLine ~ "\n");
+		assert(readWindow(16).length == 0);
 
 		foreach (contents; ["", "unfinished"])
 		{

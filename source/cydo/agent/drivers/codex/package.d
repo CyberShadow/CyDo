@@ -934,7 +934,14 @@ class CodexAgent : DriverServedHistoryAgent
 					catch (Exception) {}
 				}
 				if (!meta.hasMessages && evidence.user.isTurnBoundary)
-					meta.title = truncateTitle(evidence.user.preview(), 80);
+				{
+					auto preview = evidence.user.preview();
+					if (preview.length > 0)
+					{
+						meta.title = truncateTitle(preview, 80);
+						meta.hasMessages = true;
+					}
+				}
 				if (meta.hasMessages && meta.projectPath.length > 0)
 					break;
 			}

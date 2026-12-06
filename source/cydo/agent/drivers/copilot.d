@@ -315,7 +315,10 @@ class CopilotAgent : Agent
 						try event = jsonParse!CpUserMsgEvent(lineStr);
 						catch (Exception) {}
 						if (meta.title.length == 0 && event.data.content.length > 0)
+						{
 							meta.title = truncateTitle(event.data.content, 80);
+							meta.hasMessages = true;
+						}
 						break;
 					}
 					default:

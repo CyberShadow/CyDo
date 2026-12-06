@@ -72,11 +72,9 @@ struct DiscoveredSession
 /// Metadata extracted by reading session content.
 struct SessionMeta
 {
-	string title;       /// First user message title. Every user message needs a non-empty
-	                    /// title, such as "[Image]" for an image-only prompt.
+	string title;       /// Driver-resolved display title: native rename, auto title, or first user message.
 	string projectPath; /// Starting working directory as recorded in the session content
-	/// Whether a user message was found during metadata extraction.
-	bool hasMessages() const { return title.length > 0; }
+	bool hasMessages;   /// A user message was found. Implies a non-empty title.
 }
 
 enum PersistedHistoryBoundaryKind
@@ -287,8 +285,8 @@ interface Agent
 	/// Must be safe to call from a background thread (no shared mutable state).
 	DiscoveredSession[] enumerateAllSessions(const ref NativeHistoryProfile profile);
 
-	/// Extract metadata (title, project path) from a session's persisted content.
-	/// The agent reads only as much as needed (e.g., first few lines via byLine).
+	/// Extract metadata (driver-resolved title, project path) from persisted session content.
+	/// Bound reads where possible, for example to a head window and a tail window.
 	/// Must be safe to call from a background thread (pure I/O, no shared mutable state).
 	SessionMeta readSessionMeta(const ref DiscoveredSession session);
 

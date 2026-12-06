@@ -204,6 +204,7 @@ class ClaudeCodeAgent : Agent
 	SessionMeta readSessionMeta(const ref DiscoveredSession session)
 	{
 		import std.stdio : File, KeepTerminator;
+		import cydo.foundation.platform.reverse_lines : foreachLineReverse;
 		import cydo.foundation.text.jsonl : completeJsonlPrefix;
 		if (session.exactHistoryPath.length == 0)
 			return SessionMeta.init;
@@ -212,12 +213,15 @@ class ClaudeCodeAgent : Agent
 		{
 			string type;
 			@JSONOptional JSONFragment cwd;
+			@JSONOptional string customTitle;
+			@JSONOptional string aiTitle;
 			@JSONPartial static struct Message { @JSONOptional JSONFragment content; }
 			@JSONOptional Message message;
 		}
 		@JSONPartial static struct Block { string type, text; }
 
 		SessionMeta meta;
+		string headCustomTitle, headAiTitle;
 		try
 		{
 			int lineCount = 0;
@@ -234,7 +238,11 @@ class ClaudeCodeAgent : Agent
 				try
 				{
 					probe = jsonParse!UserRow(line);
-					if (probe.type != "user" && probe.type != "message/user")
+					if (probe.type == "custom-title")
+						headCustomTitle = probe.customTitle;
+					else if (probe.type == "ai-title")
+						headAiTitle = probe.aiTitle;
+					if (meta.hasMessages || (probe.type != "user" && probe.type != "message/user"))
 						continue;
 					auto content = probe.message.content.json;
 					if (content is null)
@@ -260,6 +268,38 @@ class ClaudeCodeAgent : Agent
 				enforce(cwd.length > 0, "Missing cwd in Claude session " ~ session.sessionId);
 				meta.title = truncateTitle(text, 80);
 				meta.projectPath = cwd;
+				meta.hasMessages = true;
+			}
+			if (!meta.hasMessages)
+				return meta;
+
+			// Match Claude's LITE_READ_BUF_SIZE for the tail window.
+			enum ClaudeTitleTailBytes = 64 << 10;
+			string tailCustomTitle, tailAiTitle;
+			foreachLineReverse(session.exactHistoryPath, delegate bool(string line) {
+				UserRow probe;
+				try
+					probe = jsonParse!UserRow(line);
+				catch (Exception e)
+				{
+					tracef("readSessionMeta: row parse error: %s", e.msg);
+					return true;
+				}
+				if (probe.type == "custom-title" && probe.customTitle.length)
+				{
+					tailCustomTitle = probe.customTitle;
+					return false;
+				}
+				if (probe.type == "ai-title" && !tailAiTitle.length)
+					tailAiTitle = probe.aiTitle;
+				return true;
+			}, maxBytes: ClaudeTitleTailBytes);
+
+			foreach (title; [tailCustomTitle, headCustomTitle, tailAiTitle, headAiTitle])
+			{
+				if (!title.length)
+					continue;
+				meta.title = truncateTitle(title, 80);
 				break;
 			}
 		}
@@ -10215,6 +10255,20 @@ version (unittest)
 		~ `"sessionId":"` ~ metaTestSessionId ~ `","version":"2.1.292",`;
 	private enum metaTestHello = metaTestUser
 		~ `"cwd":"/some/project","message":{"role":"user","content":"hello"}}`;
+	private enum metaTestAutoTitle = `{"type":"ai-title","aiTitle":"generated title","sessionId":"`
+		~ metaTestSessionId ~ `"}`;
+	private enum metaTestRename = `{"type":"custom-title","customTitle":"renamed","sessionId":"`
+		~ metaTestSessionId ~ `"}`;
+
+	private string[] metaTestPadding()
+	{
+		import std.array : array, replicate;
+		import std.range : repeat;
+
+		auto row = `{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"`
+			~ "x".replicate(2048) ~ `"}]}}`;
+		return row.repeat(60).array;
+	}
 
 	private SessionMeta readTestSessionMeta(string[] lines...)
 	{
@@ -10298,13 +10352,84 @@ unittest
 	assert(meta.hasMessages);
 }
 
+@("Claude auto title replaces the first message")
 unittest
 {
-	auto meta = readTestSessionMeta(
-		`{"type":"ai-title","aiTitle":"generated title"}`,
+	auto meta = readTestSessionMeta(metaTestHello, metaTestAutoTitle);
+	assert(meta.title == "generated title");
+	assert(meta.hasMessages);
+	assert(meta.projectPath == "/some/project");
+}
+
+@("Claude rename takes precedence over a later auto title")
+unittest
+{
+	auto meta = readTestSessionMeta(metaTestHello, metaTestRename, metaTestAutoTitle);
+	assert(meta.title == "renamed");
+}
+
+@("Latest Claude rename wins in short files and in either read window")
+unittest
+{
+	enum previousRename = `{"type":"custom-title","customTitle":"previous","sessionId":"`
+		~ metaTestSessionId ~ `"}`;
+	auto padding = metaTestPadding();
+	assert(readTestSessionMeta(metaTestHello, previousRename, metaTestRename).title == "renamed");
+	assert(readTestSessionMeta([metaTestHello, previousRename, metaTestRename] ~ padding).title
+		== "renamed");
+	assert(readTestSessionMeta([metaTestHello] ~ padding ~ [previousRename, metaTestRename]).title
+		== "renamed");
+}
+
+@("Empty Claude rename falls back to the auto title")
+unittest
+{
+	auto meta = readTestSessionMeta(metaTestHello, metaTestAutoTitle,
+		`{"type":"custom-title","customTitle":"","sessionId":"` ~ metaTestSessionId ~ `"}`);
+	assert(meta.title == "generated title");
+}
+
+@("Claude reads titles within either metadata window")
+unittest
+{
+	auto padding = metaTestPadding();
+	assert(readTestSessionMeta([metaTestHello, metaTestAutoTitle] ~ padding).title
+		== "generated title");
+	assert(readTestSessionMeta([metaTestHello] ~ padding ~ metaTestAutoTitle).title
+		== "generated title");
+}
+
+@("Claude ignores titles between the metadata windows")
+unittest
+{
+	auto padding = metaTestPadding();
+	assert(readTestSessionMeta([metaTestHello] ~ padding ~ metaTestAutoTitle ~ padding).title
+		== "hello");
+}
+
+@("Claude head rename takes precedence over a tail auto title")
+unittest
+{
+	auto meta = readTestSessionMeta([metaTestHello, metaTestRename] ~ metaTestPadding()
+		~ metaTestAutoTitle);
+	assert(meta.title == "renamed");
+}
+
+@("Claude tail lookup skips malformed rows")
+unittest
+{
+	auto meta = readTestSessionMeta([metaTestHello] ~ metaTestPadding()
+		~ [metaTestRename, `{"type":`]);
+	assert(meta.title == "renamed");
+}
+
+@("A Claude title alone does not make a session importable")
+unittest
+{
+	auto meta = readTestSessionMeta(metaTestAutoTitle,
 		`{"type":"file-history-snapshot","snapshot":{}}`);
+	// Discovery filters ghosts using the explicit message flag.
 	assert(!meta.hasMessages);
-	assert(meta.title == "");
 	assert(meta.projectPath == "");
 }
 

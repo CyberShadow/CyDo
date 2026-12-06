@@ -5,6 +5,7 @@ version (unittest) import cydo.foundation.testing : TestDir;
 import std.algorithm : filter, startsWith;
 import std.array : array;
 import std.conv : to;
+import std.exception : enforce;
 import std.file : exists, isFile;
 import std.format : format;
 import std.json : parseJSON;
@@ -126,6 +127,7 @@ struct ScannedSessionRecord
 	string projectPath;
 	bool fromCache;
 	bool hasMessages = true;
+	bool metaReadFailed;
 }
 
 struct DiscoveryScanOutput
@@ -306,17 +308,17 @@ class DiscoveryService
 						continue;
 					}
 
-					string finalTitle = r.title.length > 0 ? r.title : "(untitled)";
+					enforce(r.title.length > 0, "Session with messages has no title: " ~ r.scanRecord.key.sessionId);
 
-					if (!r.fromCache)
+					if (!r.fromCache && !r.metaReadFailed)
 						host_.upsertSessionMetaCache(to!string(r.scanRecord.key.driver),
 							r.scanRecord.key.profileRoot, r.scanRecord.key.sessionId,
-							r.mtime, finalProjectPath, finalTitle, true);
+							r.mtime, finalProjectPath, r.title, true);
 
 					desired ~= ImportableTaskSpec(
 						finalProjectPath,
 						r.scanRecord.agentName,
-						finalTitle,
+						r.title,
 						r.mtime,
 						r.scanRecord,
 					);
@@ -593,8 +595,12 @@ private:
 								record.hasMessages = meta.hasMessages;
 							}
 							catch (Exception e)
+							{
 								warningf("enumerateSessions: error reading meta for %s/%s: %s",
 									to!string(group.agent.driver), discoveredSession.sessionId, e.msg);
+								record.title = "(preview failed)";
+								record.metaReadFailed = true;
+							}
 						}
 						record.projectPath = bestEffortProjectPathIdentity(record.projectPath);
 						groupResults ~= record;
@@ -1076,6 +1082,96 @@ unittest
 	assert(output.records[0].scanRecord.key.sessionId == sessionId);
 	assert(output.records[0].scanRecord.discovered.exactHistoryPath == newPath);
 	assert(DiscoveryService.groupKey(agent.driver, root) !in output.failedGroupKeys);
+}
+
+@("Discovery scans the native title of a Claude session")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.file : write;
+	import std.path : buildPath;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+
+	auto scratch = TestDir("ds");
+	auto project = scratch.sub(buildPath("projects", "-some-project"));
+	enum sessionId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+	write(buildPath(project, sessionId ~ ".jsonl"),
+		`{"type":"user","sessionId":"` ~ sessionId
+		~ `","cwd":"/some/project","message":{"role":"user","content":"First message"}}` ~ "\n"
+		~ `{"type":"custom-title","sessionId":"` ~ sessionId ~ `","customTitle":"Renamed session"}` ~ "\n");
+
+	Agent agent = new ClaudeCodeAgent();
+	auto profile = NativeHistoryProfile(agent.driver, scratch.path);
+	auto context = ConfiguredNativeHistoryContext("claude", "", "", false);
+	DiscoveryScanInput input;
+	input.groups = [DiscoveryGroup(agent, profile, "claude", [context])];
+
+	DiscoveryScanOutput output;
+	DiscoveryService.runScanAsync(input).then((DiscoveryScanOutput result) {
+		output = result;
+	}).ignoreResult();
+	socketManager.loop();
+
+	assert(output.records.length == 1);
+	assert(output.records[0].scanRecord.key.sessionId == sessionId);
+	assert(output.records[0].title == "Renamed session");
+	assert(output.records[0].hasMessages);
+}
+
+@("Discovery offers sessions whose preview failed without caching the failure")
+unittest
+{
+	import std.file : write;
+	import cydo.agent.contract : SessionMeta;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : ResolvedSandbox;
+
+	static class FailingPreviewAgent : ClaudeCodeAgent
+	{
+		override SessionMeta readSessionMeta(const ref DiscoveredSession session)
+		{
+			throw new Exception("preview read failed");
+		}
+	}
+
+	auto scratch = TestDir("ds");
+	auto project = scratch.sub(buildPath("projects", "-some-project"));
+	enum sessionId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+	write(buildPath(project, sessionId ~ ".jsonl"), "{}\n");
+
+	Agent agent = new FailingPreviewAgent();
+	auto profile = NativeHistoryProfile(agent.driver, scratch.path);
+	auto context = ConfiguredNativeHistoryContext("claude", "", "", false);
+	ImportableTaskSpec[] imported;
+	DiscoveryTaskSnapshot[int] tasks;
+	int upsertCount;
+	auto service = new DiscoveryService(DiscoveryServiceHost(
+		snapshotTasks: () => tasks,
+		snapshotNativeHistoryContexts: () => [context],
+		tryConfiguredAgent: (string name) => name == "claude" ? agent : null,
+		resolveCurrentNativeHistoryContext: (Agent actual,
+			const ref ConfiguredNativeHistoryContext current) =>
+			ResolvedNativeHistoryContext(actual, ResolvedSandbox.init,
+				actual.nativeHistoryRule, profile),
+		loadSessionMetaCache: () => Persistence.CacheRow[].init,
+		withMutationTransaction: (scope void delegate() work) => work(),
+		reconcileImportableTasks: (ulong generation, ImportableTaskSpec[] desired) {
+			imported = desired;
+			return ImportableReconciliationCommit.init;
+		},
+		broadcastWorkspaces: (WorkspaceInfo[] workspaces) {},
+		broadcastScanStatus: (bool active) {},
+		upsertSessionMetaCache: (string driverName, string profileRoot, string id,
+			long mtime, string projectPath, string title, bool hasMessages) { upsertCount++; },
+	));
+
+	service.enumerateSessions();
+	socketManager.loop();
+
+	assert(imported.length == 1);
+	assert(imported[0].scanRecord.key.sessionId == sessionId);
+	assert(imported[0].title == "(preview failed)");
+	assert(upsertCount == 0);
 }
 
 unittest

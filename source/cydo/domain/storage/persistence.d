@@ -253,6 +253,8 @@ struct Persistence
 			"ALTER TABLE tasks ADD COLUMN native_profile_root TEXT NOT NULL DEFAULT '';" ~
 			"DELETE FROM tasks WHERE status = 'importable';" ~
 			"CREATE UNIQUE INDEX tasks_importable_session ON tasks(native_driver, native_profile_root, agent_session_id) WHERE status = 'importable';",
+			// Migration 37: Claude rows cached first-message titles before native titles.
+			"DELETE FROM session_meta_cache WHERE driver = 'claude';",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -870,7 +872,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 37);
+	assert(userVersion == 38);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -982,7 +984,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 37);
+	assert(userVersion == 38);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -1005,7 +1007,7 @@ unittest
 		legacy.db.db.exec("INSERT INTO session_meta_cache VALUES " ~
 			"('codex', '/profiles/one', 'same-id', 1, '/workspace', 'Stale Codex title', 0), " ~
 			"('copilot', '/profiles/one', 'same-id', 2, '/workspace', 'Stale Copilot title', 0), " ~
-			"('claude', '/profiles/one', 'same-id', 3, '/workspace', 'Claude session', 1);"
+			"('other', '/profiles/one', 'same-id', 3, '/workspace', 'Other session', 1);"
 		);
 		legacy.db.db.exec("ALTER TABLE tasks DROP COLUMN creator_tid;");
 		legacy.db.db.exec("DROP TABLE auth_sessions;");
@@ -1022,9 +1024,41 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 37);
+	assert(userVersion == 38);
 	assert(persistence.loadSessionMetaCache() ==
-		[Persistence.CacheRow("claude", "/profiles/one", "same-id", 3, "/workspace", "Claude session", true)]);
+		[Persistence.CacheRow("other", "/profiles/one", "same-id", 3, "/workspace", "Other session", true)]);
+}
+
+@("Migration 37 invalidates only Claude metadata")
+unittest
+{
+	import std.algorithm : sort;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("db");
+	auto dbPath = buildPath(scratch.path, "cydo-native-title-migration.sqlite");
+	{
+		auto legacy = Persistence(dbPath, Durability.fast);
+		legacy.upsertSessionMetaCache("claude", "/profiles/one", "same-id", 1,
+			"/workspace", "Stale Claude title", true);
+		legacy.upsertSessionMetaCache("copilot", "/profiles/one", "same-id", 2,
+			"/workspace", "Copilot title", true);
+		legacy.upsertSessionMetaCache("codex", "/profiles/one", "same-id", 3,
+			"/workspace", "Codex title", true);
+		legacy.db.db.exec("PRAGMA user_version = 37;");
+	}
+
+	auto persistence = Persistence(dbPath, Durability.fast);
+	int userVersion;
+	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
+		userVersion = value;
+	assert(userVersion == 38);
+	auto rows = persistence.loadSessionMetaCache();
+	rows.sort!((a, b) => a.driverName < b.driverName);
+	assert(rows == [
+		Persistence.CacheRow("codex", "/profiles/one", "same-id", 3, "/workspace", "Codex title", true),
+		Persistence.CacheRow("copilot", "/profiles/one", "same-id", 2, "/workspace", "Copilot title", true),
+	]);
 }
 
 
@@ -1129,7 +1163,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 37);
+	assert(userVersion == 38);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1267,6 +1301,7 @@ unittest
 		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL, " ~
 			"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '');");
 		legacy.db.exec(questionsSchema);
+		legacy.db.exec(sessionMetaCacheSchema);
 		legacy.db.exec("PRAGMA user_version = 30;");
 	}
 	auto persistence = Persistence(path, Durability.fast);
@@ -1439,6 +1474,7 @@ unittest // Legacy auth sessions keep their cookies and receive distinct public 
 				legacy.db.exec("UPDATE auth_sessions SET persistent = 0 WHERE token_hash = 'legacy-a';");
 			}
 			legacy.db.exec(questionsSchema);
+			legacy.db.exec(sessionMetaCacheSchema);
 			legacy.db.exec(versionNumber == 28 ? "PRAGMA user_version = 28;" : "PRAGMA user_version = 29;");
 		}
 
@@ -1538,7 +1574,7 @@ unittest
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
-		assert(userVersion == 37);
+		assert(userVersion == 38);
 
 		auto rows = upgraded.loadTasks();
 		assert(rows.length == 1);
@@ -1642,7 +1678,7 @@ unittest
 	int[] versions;
 	foreach (int value; migrated.db.stmt!"PRAGMA user_version".iterate())
 		versions ~= value;
-	assert(versions == [37]);
+	assert(versions == [38]);
 }
 
 @("Importable tasks round-trip their identity and metadata")
