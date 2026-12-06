@@ -229,7 +229,7 @@ class CodexAgent : DriverServedHistoryAgent
 	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.codex_thread)
-			return TaskCapabilities(manage: true);
+			return TaskCapabilities(manage: true, interrupt: state.resourceRunning);
 		assert(kind == TaskResourceKind.whole_session);
 		return wholeSessionCapabilities;
 	}

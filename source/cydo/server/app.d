@@ -4035,15 +4035,22 @@ class App
 		auto task = tid in tasks;
 		if (tid < 0 || task is null)
 			return;
-		if (task.resource.isVirtual)
+		void reportError(Exception e)
+		{
+			ws.send(Data(toJson(ErrorMessage("error", e.msg, tid)).representation));
+		}
+
+		if (task.resource.kind == TaskResourceKind.codex_thread)
+		{
+			taskSessionRunner.interruptResource(tid).then(() {}, &reportError).ignoreResult();
+		}
+		else if (task.resource.isVirtual)
 		{
 			assert(task.resource.kind == TaskResourceKind.claude_subagent);
 			auto owner = ownerTid(*task, &lookupTask);
 			auto claude = cast(ClaudeCodeSession) sessionForTask(owner);
 			assert(claude !is null, "Subagent interrupt requires the live Claude owner");
-			claude.stopSubagent(task.resource.id).then(() {}, (Exception e) {
-				ws.send(Data(toJson(ErrorMessage("error", e.msg, tid)).representation));
-			}).ignoreResult();
+			claude.stopSubagent(task.resource.id).then(() {}, &reportError).ignoreResult();
 		}
 		else
 			taskSessionRunner.interruptTask(tid);
@@ -31080,6 +31087,105 @@ version (unittest) private final class CodexResourceOwnerForTest : CodexSession
 		children[identity.resource.id] = cast(CodexSession) route;
 		return route;
 	}
+}
+
+@("The server rejects unsupported message, undo, and resume commands for Codex children")
+unittest
+{
+	import cydo.agent.drivers.codex : CodexChildRouteFixture;
+
+	auto scratch = TestDir("a");
+	auto app = makeResourceTestApp(scratch.path);
+	auto owner = createResourceTestOwner(app);
+	auto f = new CodexChildRouteFixture(app.tasks[owner].agentSessionId);
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		codexRunResources: &app.codexRunResources,
+		applyNativeRun: &app.applyNativeRun,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
+		publishTaskSnapshot: &app.broadcastTaskUpdate,
+		shuttingDown: () => false,
+	));
+	app.taskSessionRunner.bindResourceTestOwner(owner, f.owner, f.agent,
+		NativeHistoryProfile(AgentDriver.codex, "/profile"));
+	auto child = TaskResource(TaskResourceKind.codex_thread, "child");
+	auto tid = app.allocateResourceTasks(owner, [ResourceDiscovery(child, null, "Child")])[0];
+	auto socket = new SubmissionCaptureWebSocket;
+	app.clientHub.add(socket);
+	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
+
+	enum nonce = "00000000-0000-4000-8000-000000000093";
+	app.handleWsMessage(socket, toJson(testBrowserSubmission(tid, "hello", nonce)));
+	assert(socket.sent.length == 1);
+	auto denied = jsonParse!SubmissionRejectionProbe(socket.sent[0]);
+	assert(denied.type == "cydo/submission_rejected" && denied.tid == tid);
+	assert(denied.correlation_id == nonce && denied.kind == "delivery_failed");
+	assert(denied.reason == "This task does not support message");
+
+	foreach (command; ["undo_task", "resume"])
+	{
+		auto before = socket.sent.length;
+		app.handleWsMessage(socket, toJson(WsMessage(type: command, tid: tid)));
+		assert(socket.sent.length == before + 1, command);
+		auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
+		assert(error.type == "error" && error.tid == tid);
+		assert(error.message == "This task does not support " ~ command, command);
+	}
+}
+
+@("The server interrupts unobserved Codex child turns and returns plain RPC errors")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcResponse;
+	import cydo.agent.drivers.codex : CodexChildRouteFixture;
+
+	auto scratch = TestDir("a");
+	auto app = makeResourceTestApp(scratch.path);
+	auto owner = createResourceTestOwner(app);
+	auto f = new CodexChildRouteFixture(app.tasks[owner].agentSessionId);
+	assert(owner == f.ownerTid);
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		codexRunResources: &app.codexRunResources,
+		applyNativeRun: &app.applyNativeRun,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
+		discoverResource: &app.discoverLiveResourceTask,
+		resourceHistoryStale: &app.historyPipeline.resourceHistoryStale,
+		appendResourceEvent: &app.historyPipeline.appendLive,
+		publishTaskSnapshot: &app.broadcastTaskUpdate,
+		shuttingDown: () => false,
+	));
+	app.taskSessionRunner.bindResourceTestOwner(owner, f.owner, f.agent,
+		NativeHistoryProfile(AgentDriver.codex, "/profile"));
+
+	auto child = TaskResource(TaskResourceKind.codex_thread, "child");
+	f.status(child.id, "active");
+	auto tid = app.allocateResourceTasks(owner, [ResourceDiscovery(child, null, "Child")])[0];
+	auto route = cast(CodexSession) app.taskSessionRunner.resourceSessionForTask(app.tasks[tid]);
+	assert(route !is null && app.tasks[tid].isRunning(false));
+
+	auto socket = new SubmissionCaptureWebSocket;
+	app.clientHub.add(socket);
+	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
+	auto interrupt = toJson(WsMessage(type: "interrupt", tid: tid));
+
+	auto before = socket.sent.length;
+	app.handleWsMessage(socket, interrupt);
+	auto request = f.connection.takeRequest("turn/interrupt");
+	assert(toJson(request.params) == `{"threadId":"child","turnId":""}`);
+	drainNextTicks();
+	assert(socket.sent.length == before, "The server must wait for the app-server response");
+
+	enum reason = "The child turn cannot be interrupted";
+	JsonRpcResponse response;
+	response.error = JsonRpcError.fromCode(JsonRpcErrorCode.internalError, reason);
+	f.connection.respond(request, response);
+	drainNextTicks();
+	assert(socket.sent.length == before + 1);
+	auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
+	assert(error.type == "error" && error.tid == tid && error.message == reason);
+	assert(error.operation.length == 0 && error.correlation_id.length == 0);
+	assert(f.connection.sentMessages.length == 0);
 }
 
 @("An attached Codex child settles its cold activity on native status")

@@ -21,7 +21,6 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.agent.drivers.codex : CodexAgent;
 	import cydo.agent.drivers.copilot : CopilotAgent;
-	import cydo.protocol : TaskResourceKind;
 
 	TaskData task;
 	task.status = TaskStatus.completed;
@@ -45,20 +44,38 @@ unittest
 	TaskCapabilities copilot = common;
 	copilot.edit_raw_event = true;
 	assert(taskCapabilities(task, new CopilotAgent()) == copilot, "Copilot whole session");
+}
+
+@("Codex child capabilities use the native running projection")
+unittest
+{
+	import std.conv : text;
+	import cydo.agent.drivers.codex : CodexAgent;
+	import cydo.protocol : TaskResourceKind;
 
 	auto codex = new CodexAgent;
+	TaskData task;
+	task.status = TaskStatus.completed;
 	task.resource.kind = TaskResourceKind.codex_thread;
-	foreach (ownerAlive; [false, true])
-		foreach (routeAttached; [false, true])
-			foreach (running; [false, true])
-				foreach (directInput; [typeof(task.resourceDirectInput).init,
-					typeof(task.resourceDirectInput)(false), typeof(task.resourceDirectInput)(true)])
+	foreach (running; [false, true])
+	{
+		task.resourceNativeRun.running = running;
+		foreach (directInput; [typeof(task.resourceDirectInput).init,
+			typeof(task.resourceDirectInput)(false), typeof(task.resourceDirectInput)(true)])
+		{
+			task.resourceDirectInput = directInput;
+			foreach (ownerAlive; [false, true])
+				foreach (routeAttached; [false, true])
 				{
-					task.resourceNativeRun.running = running;
-					task.resourceDirectInput = directInput;
-					assert(taskCapabilities(task, codex, ownerAlive, routeAttached)
-						== TaskCapabilities(manage: true), "Codex child thread");
+					const expected = TaskCapabilities(manage: true,
+						interrupt: running);
+					assert(taskCapabilities(task, codex, ownerAlive, routeAttached) == expected,
+						text("Codex child capabilities: ownerAlive=", ownerAlive,
+							", routeAttached=", routeAttached, ", running=", running,
+							", directInput=", directInput));
 				}
+		}
+	}
 }
 
 unittest

@@ -1535,6 +1535,13 @@ class TaskSessionRunner
 				}
 	}
 
+	Promise!void interruptResource(int tid)
+	{
+		auto task = requireTask(tid, "Codex interrupt requires a child task");
+		assert(task.resource.kind == TaskResourceKind.codex_thread && task.isRunning(false));
+		return runHosts_[ownerTid(*task, host_.getTask)].host.interruptThread(task.resource.id);
+	}
+
 	private void releaseSessionResources(int owner)
 	{
 		bool shuttingDown = host_.shuttingDown();
