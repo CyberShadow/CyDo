@@ -48,9 +48,10 @@ struct HistorySnapshot
 		return found;
 	}
 
-	int lastBoundaryLine() const
+	int completeRowCount() const
 	{
-		return boundaries.length ? boundaries[$ - 1].lastLine : 0;
+		import std.algorithm : count;
+		return cast(int) content.count('\n');
 	}
 
 	string lastUserAnchor() const
