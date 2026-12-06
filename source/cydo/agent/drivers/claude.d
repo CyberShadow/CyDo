@@ -201,6 +201,12 @@ class ClaudeCodeAgent : Agent
 		return result;
 	}
 
+	string[string] readSessionNames(const ref NativeHistoryProfile profile)
+	{
+		// readSessionMeta resolves native titles.
+		return null;
+	}
+
 	SessionMeta readSessionMeta(const ref DiscoveredSession session)
 	{
 		import std.stdio : File, KeepTerminator;

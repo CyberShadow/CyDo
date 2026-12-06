@@ -768,6 +768,129 @@ class CodexAgent : DriverServedHistoryAgent
 			"Codex history profile requires an absolute root");
 	}
 
+	@("Codex reads no session names when the index is missing")
+	unittest
+	{
+		auto scratch = TestDir("cx");
+		auto profile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
+		auto agent = new CodexAgent();
+		assert(agent.readSessionNames(profile).length == 0);
+	}
+
+	@("Codex reads the latest non-empty name for each indexed session")
+	unittest
+	{
+		import std.array : join;
+		import std.file : write;
+		import std.path : buildPath;
+		import std.range : repeat;
+
+		auto scratch = TestDir("cx");
+		auto profile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
+		enum renamed = "019fd6d2-f60f-7850-8924-e3566e56f9e6";
+		enum other = "019fd6d2-f60f-7850-8924-e3566e56f9e7";
+		auto prefix = "x".repeat(80).join;
+		write(buildPath(scratch.path, "session_index.jsonl"),
+			`{"id":"` ~ renamed ~ `","thread_name":"Original","updated_at":"2026-08-06T11:26:17Z"}` ~ "\n"
+			~ "{malformed\n"
+			~ `{"id":"` ~ renamed ~ `","thread_name":"  Renamed thread  ","updated_at":"2026-08-06T11:26:18Z"}` ~ "\n"
+			~ `{"id":"` ~ renamed ~ `","thread_name":"","updated_at":"2026-08-06T11:26:19Z"}` ~ "\n"
+			~ `{"id":"` ~ renamed ~ `","thread_name":"   ","updated_at":"2026-08-06T11:26:20Z"}` ~ "\n"
+			~ `{"id":"` ~ other ~ `","thread_name":"` ~ prefix ~ ` more","updated_at":"2026-08-06T11:26:21Z"}` ~ "\n");
+
+		auto agent = new CodexAgent();
+		assert(agent.readSessionNames(profile) == [renamed: "Renamed thread", other: prefix ~ "…"]);
+	}
+
+	@("Codex ignores session-index rows without a string updated_at")
+	unittest
+	{
+		import std.file : write;
+		import std.path : buildPath;
+
+		auto scratch = TestDir("cx");
+		auto profile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
+		auto agent = new CodexAgent();
+		enum id = "019fd6d2-f60f-7850-8924-e3566e56f9e6";
+		enum original = `{"id":"` ~ id ~ `","thread_name":"Original","updated_at":"2026-08-06T11:26:17Z"}` ~ "\n";
+		foreach (row; [
+			`{"id":"` ~ id ~ `","thread_name":"Replacement","updated_at":true}`,
+			`{"id":"` ~ id ~ `","thread_name":"Replacement","updated_at":null}`,
+			`{"id":"` ~ id ~ `","thread_name":"Replacement"}`,
+		])
+		{
+			write(buildPath(scratch.path, "session_index.jsonl"), original ~ row ~ "\n");
+			assert(agent.readSessionNames(profile) == [id: "Original"], row);
+		}
+
+		write(buildPath(scratch.path, "session_index.jsonl"), original
+			~ `{"id":"` ~ id ~ `","thread_name":"Replacement","updated_at":""}` ~ "\n");
+		assert(agent.readSessionNames(profile) == [id: "Replacement"]);
+	}
+
+	@("Codex skips invalid UTF-8 session-index rows and continues reading")
+	unittest
+	{
+		import std.file : write;
+		import std.path : buildPath;
+
+		auto scratch = TestDir("cx");
+		auto profile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
+		auto agent = new CodexAgent();
+		enum id = "019fd6d2-f60f-7850-8924-e3566e56f9e6";
+		enum other = "019fd6d2-f60f-7850-8924-e3566e56f9e7";
+		enum original = `{"id":"` ~ id ~ `","thread_name":"Original","updated_at":"2026-08-06T11:26:17Z"}` ~ "\n";
+		enum following = `{"id":"` ~ other ~ `","thread_name":"Following","updated_at":"2026-08-06T11:26:19Z"}` ~ "\n";
+		foreach (field, row; [
+			"thread_name": `{"id":"` ~ id ~ `","thread_name":"Replace` ~ "\x80" ~ `ment","updated_at":"2026-08-06T11:26:18Z"}`,
+			"updated_at": `{"id":"` ~ id ~ `","thread_name":"Replacement","updated_at":"2026-08-06T11:26:18` ~ "\x80" ~ `Z"}`,
+		])
+		{
+			write(buildPath(scratch.path, "session_index.jsonl"), original ~ row ~ "\n" ~ following);
+			assert(agent.readSessionNames(profile) == [id: "Original", other: "Following"], field);
+		}
+	}
+
+	@("Codex ignores session-index rows with invalid or non-string IDs")
+	unittest
+	{
+		import std.file : write;
+		import std.path : buildPath;
+
+		auto scratch = TestDir("cx");
+		auto profile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
+		auto agent = new CodexAgent();
+		foreach (id; [`"not-a-uuid"`, `123`])
+		{
+			write(buildPath(scratch.path, "session_index.jsonl"),
+				`{"id":` ~ id ~ `,"thread_name":"Ignored","updated_at":"2026-08-06T11:26:17Z"}` ~ "\n");
+			assert(agent.readSessionNames(profile).length == 0, id);
+		}
+	}
+
+	@("Codex reads alternate UUID forms under the canonical session ID")
+	unittest
+	{
+		import std.file : write;
+		import std.path : buildPath;
+
+		auto scratch = TestDir("cx");
+		auto profile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
+		auto agent = new CodexAgent();
+		enum canonical = "019fd6d2-f60f-7850-8924-e3566e56f9e6";
+		foreach (id; [
+			"019fd6d2f60f78508924e3566e56f9e6",
+			"019FD6D2-F60F-7850-8924-E3566E56F9E6",
+			"{" ~ canonical ~ "}",
+			"urn:uuid:" ~ canonical,
+		])
+		{
+			write(buildPath(scratch.path, "session_index.jsonl"),
+				`{"id":"` ~ id ~ `","thread_name":"Indexed","updated_at":"2026-08-06T11:26:17Z"}` ~ "\n");
+			assert(agent.readSessionNames(profile) == [canonical: "Indexed"], id);
+		}
+	}
+
 	private DiscoveredSession[] scanSessions(const ref NativeHistoryProfile profile)
 	{
 		import std.file : DirEntry, dirEntries, exists, SpanMode;
@@ -899,6 +1022,59 @@ class CodexAgent : DriverServedHistoryAgent
 	DiscoveredSession[] enumerateAllSessions(const ref NativeHistoryProfile profile)
 	{
 		return scanSessions(profile);
+	}
+
+	string[string] readSessionNames(const ref NativeHistoryProfile profile)
+	{
+		import std.file : exists;
+		import std.path : buildPath;
+		import std.regex : ctRegex, matchFirst;
+		import std.stdio : File;
+		import std.string : strip;
+		import std.utf : validate;
+		import std.uuid : parseUUID;
+
+		validateProfile(profile);
+		auto path = buildPath(profile.root, "session_index.jsonl");
+		if (!exists(path))
+			return null;
+
+		@JSONPartial static struct SessionNameRow
+		{
+			string id;
+			Nullable!string thread_name;
+			Nullable!string updated_at;
+		}
+
+		// Codex ThreadId parses a UUID, then displays its canonical form.
+		enum hyphenatedUUID = `[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}`;
+		enum indexIdPattern = ctRegex!(`^(?:[0-9A-Fa-f]{32}|` ~ hyphenatedUUID
+			~ `|\{` ~ hyphenatedUUID ~ `\}|urn:uuid:` ~ hyphenatedUUID ~ `)$`);
+
+		string[string] names;
+		auto file = File(path, "r");
+		foreach (line; file.byLine)
+		{
+			try
+			{
+				validate(line);
+				auto row = jsonParse!SessionNameRow(line);
+				enforce(!row.thread_name.isNull && !row.updated_at.isNull,
+					"Missing string thread_name or updated_at");
+				auto match = row.id.matchFirst(indexIdPattern);
+				enforce(!match.empty && match.hit == row.id, "Invalid thread ID");
+				auto uuid = row.id.length == 45 ? row.id[9 .. $] : row.id;
+				auto id = parseUUID(uuid).toString();
+				auto name = row.thread_name.get.strip;
+				if (name.length)
+					names[id] = truncateTitle(name, 80);
+			}
+			catch (Exception e)
+			{
+				tracef("readSessionNames: row parse error: %s", e.msg);
+			}
+		}
+		return names;
 	}
 
 	SessionMeta readSessionMeta(const ref DiscoveredSession session)

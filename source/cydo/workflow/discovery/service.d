@@ -128,6 +128,7 @@ struct ScannedSessionRecord
 	bool fromCache;
 	bool hasMessages = true;
 	bool metaReadFailed;
+	string nativeTitle;
 }
 
 struct DiscoveryScanOutput
@@ -318,7 +319,7 @@ class DiscoveryService
 					desired ~= ImportableTaskSpec(
 						finalProjectPath,
 						r.scanRecord.agentName,
-						r.title,
+						r.nativeTitle.length ? r.nativeTitle : r.title,
 						r.mtime,
 						r.scanRecord,
 					);
@@ -552,8 +553,12 @@ private:
 			foreach (ref group; input.groups)
 			{
 				DiscoveredSession[] discovered;
+				string[string] names;
 				try
+				{
 					discovered = group.agent.enumerateAllSessions(group.profile);
+					names = group.agent.readSessionNames(group.profile);
+				}
 				catch (Exception e)
 				{
 					warningf("enumerateSessions: error enumerating %s/%s: %s",
@@ -602,6 +607,8 @@ private:
 								record.metaReadFailed = true;
 							}
 						}
+						if (!record.metaReadFailed)
+							record.nativeTitle = names.get(discoveredSession.sessionId, null);
 						record.projectPath = bestEffortProjectPathIdentity(record.projectPath);
 						groupResults ~= record;
 					}
@@ -659,7 +666,7 @@ private ResolvedNativeHistoryContext testResolvedNativeHistoryContext(
 version (unittest)
 private ScannedSessionRecord testScannedSession(string root, Agent agent, string agentName,
 	string sessionId, long mtime, string title,
-	string projectPath, bool hasMessages = true)
+	string projectPath, bool hasMessages = true, string nativeTitle = null)
 {
 	import std.file : write;
 
@@ -671,7 +678,7 @@ private ScannedSessionRecord testScannedSession(string root, Agent agent, string
 	auto record = ImportableScanRecord(NativeSessionKey(agent.driver,
 		resolved.profile.root, sessionId), discovered, agentName, [context], 1);
 	return ScannedSessionRecord(record, mtime, title, projectPath,
-		false, hasMessages);
+		false, hasMessages, false, nativeTitle);
 }
 
 version (unittest)
@@ -1116,6 +1123,85 @@ unittest
 	assert(output.records[0].scanRecord.key.sessionId == sessionId);
 	assert(output.records[0].title == "Renamed session");
 	assert(output.records[0].hasMessages);
+}
+
+@("Discovery refreshes Codex session names on cache hits")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.file : append, write;
+	import cydo.agent.drivers.codex : CodexAgent;
+	import cydo.runtime.launch.types : ResolvedSandbox;
+
+	auto scratch = TestDir("ds");
+	auto sessions = scratch.sub(buildPath("sessions", "2026", "08", "06"));
+	enum sessionId = "019fd6d2-f60f-7850-8924-e3566e56f9e6";
+	auto rollout = buildPath(sessions, "rollout-2026-08-06T11-26-17-" ~ sessionId ~ ".jsonl");
+	write(rollout,
+		`{"timestamp":"2026-08-06T11:26:17Z","type":"session_meta","payload":{"id":"` ~ sessionId
+		~ `","cwd":"/workspace"}}` ~ "\n"
+		~ `{"timestamp":"2026-08-06T11:26:18Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"First message"}]}}` ~ "\n");
+	auto index = buildPath(scratch.path, "session_index.jsonl");
+	write(index, `{"id":"` ~ sessionId ~ `","thread_name":"Original name","updated_at":"2026-08-06T11:26:19Z"}` ~ "\n");
+
+	Agent agent = new CodexAgent();
+	auto profile = NativeHistoryProfile(agent.driver, scratch.path);
+	auto context = ConfiguredNativeHistoryContext("codex", "", "", false);
+	DiscoveryScanOutput scanned;
+	ImportableTaskSpec[] imported;
+	DiscoveryTaskSnapshot[int] tasks;
+	Persistence.CacheRow[] cache;
+	auto service = new DiscoveryService(DiscoveryServiceHost(
+		snapshotTasks: () => tasks,
+		snapshotNativeHistoryContexts: () => [context],
+		tryConfiguredAgent: (string name) => name == "codex" ? agent : null,
+		resolveCurrentNativeHistoryContext: (Agent actual,
+			const ref ConfiguredNativeHistoryContext current) =>
+			ResolvedNativeHistoryContext(actual, ResolvedSandbox.init,
+				actual.nativeHistoryRule, profile),
+		loadSessionMetaCache: () => cache,
+		withMutationTransaction: (scope void delegate() work) => work(),
+		reconcileImportableTasks: (ulong generation, ImportableTaskSpec[] desired) {
+			imported = desired;
+			return ImportableReconciliationCommit.init;
+		},
+		broadcastWorkspaces: (WorkspaceInfo[] workspaces) {},
+		broadcastScanStatus: (bool active) {},
+		upsertSessionMetaCache: (string driverName, string profileRoot, string id,
+			long mtime, string projectPath, string title, bool hasMessages) {
+			cache ~= Persistence.CacheRow(driverName, profileRoot, id, mtime,
+				projectPath, title, hasMessages);
+		},
+	), (DiscoveryScanInput input) {
+		return DiscoveryService.runScanAsync(input).then((DiscoveryScanOutput result) {
+			scanned = result;
+			return result;
+		});
+	});
+
+	service.enumerateSessions();
+	socketManager.loop();
+
+	assert(scanned.records.length == 1);
+	assert(scanned.records[0].scanRecord.key.sessionId == sessionId);
+	assert(scanned.records[0].nativeTitle == "Original name");
+	assert(scanned.records[0].title == "First message");
+	assert(!scanned.records[0].fromCache && scanned.records[0].hasMessages);
+	assert(imported.length == 1 && imported[0].title == "Original name");
+	assert(cache.length == 1 && cache[0].title == "First message");
+	auto original = imported[0];
+
+	append(index, `{"id":"` ~ sessionId ~ `","thread_name":"Renamed thread","updated_at":"2026-08-06T11:26:20Z"}` ~ "\n");
+	service.enumerateSessions();
+	socketManager.loop();
+
+	assert(scanned.records.length == 1 && scanned.records[0].fromCache);
+	assert(scanned.records[0].nativeTitle == "Renamed thread");
+	assert(scanned.records[0].title == "First message");
+	assert(imported.length == 1 && imported[0].title == "Renamed thread");
+	assert(imported[0].scanRecord.key == original.scanRecord.key);
+	assert(imported[0].scanRecord.discovered == original.scanRecord.discovered);
+	assert(cache.length == 1 && cache[0].title == "First message");
 }
 
 @("Discovery offers sessions whose preview failed without caching the failure")

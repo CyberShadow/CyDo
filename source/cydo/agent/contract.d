@@ -285,6 +285,11 @@ interface Agent
 	/// Must be safe to call from a background thread (no shared mutable state).
 	DiscoveredSession[] enumerateAllSessions(const ref NativeHistoryProfile profile);
 
+	/// Return display-truncated names stored outside session content, keyed by session ID.
+	/// A missing entry means the harness has no external name for that session.
+	/// Must be safe to call from a background thread (no shared mutable state).
+	string[string] readSessionNames(const ref NativeHistoryProfile profile);
+
 	/// Extract metadata (driver-resolved title, project path) from persisted session content.
 	/// Bound reads where possible, for example to a head window and a tail window.
 	/// Must be safe to call from a background thread (pure I/O, no shared mutable state).
