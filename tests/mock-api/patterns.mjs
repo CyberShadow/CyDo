@@ -248,7 +248,8 @@ export function matchPattern(userText, usageFixture = matchUsageHeadersFixture(u
 
   let match;
 
-  if (userText.trim() === "spawn child") return { type: "spawn_child" };
+  match = userText.trim().match(/^spawn child(?:\s+([\s\S]+))?$/);
+  if (match) return { type: "spawn_child", message: match[1] ?? "SPIKE_CHILD" };
 
   if (userText.trim() === "SPIKE_APPROVE") return { type: "child_approval" };
 

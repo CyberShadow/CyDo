@@ -434,6 +434,7 @@ function createTitleSwitchOverlapFixture() {
 const titleSwitchOverlapFixture = createTitleSwitchOverlapFixture();
 let rejectedSteerCarrier;
 let undoSuggestionResponse;
+let codexChildTitleResponse;
 
 // Stream a message whose first block is a complete Ask tool_use while a
 // second Bash tool_use block keeps trickling input_json_delta for several
@@ -1056,7 +1057,13 @@ function isModeBReminderText(text) {
   );
 }
 
-function extractUserTextSpan(item) {
+function extractPromptTextSpan(item) {
+  if (item?.type === "agent_message") {
+    return (
+      item.content.find((span) => span.type === "encrypted_content")
+        ?.encrypted_content ?? null
+    );
+  }
   if (!item || item.type !== "message" || item.role !== "user") return null;
   if (Array.isArray(item.content)) {
     for (const span of item.content) {
@@ -1069,7 +1076,7 @@ function extractUserTextSpan(item) {
 
 function extractLastUserTextFromInput(input) {
   for (let i = input.length - 1; i >= 0; i--) {
-    const text = extractUserTextSpan(input[i]);
+    const text = extractPromptTextSpan(input[i]);
     if (text !== null) return text;
   }
   return null;
@@ -1077,7 +1084,7 @@ function extractLastUserTextFromInput(input) {
 
 function extractLastIntentUserTextFromInput(input) {
   for (let i = input.length - 1; i >= 0; i--) {
-    const text = extractUserTextSpan(input[i]);
+    const text = extractPromptTextSpan(input[i]);
     if (text === null) continue;
     if (!isResponsesContextOnlyText(text)) return text;
   }
@@ -1090,7 +1097,7 @@ function extractLastIntentUserTextFromInput(input) {
 function hasToolOutput(input) {
   let lastUserIdx = -1;
   for (let i = input.length - 1; i >= 0; i--) {
-    const text = extractUserTextSpan(input[i]);
+    const text = extractPromptTextSpan(input[i]);
     if (text === null) continue;
     if (isResponsesContextOnlyText(text)) continue;
     lastUserIdx = i;
@@ -1098,7 +1105,7 @@ function hasToolOutput(input) {
   }
   if (lastUserIdx === -1) {
     for (let i = input.length - 1; i >= 0; i--) {
-      const text = extractUserTextSpan(input[i]);
+      const text = extractPromptTextSpan(input[i]);
       if (text === null) continue;
       lastUserIdx = i;
       break;
@@ -1201,7 +1208,7 @@ function handleResponses(req, res) {
 
     if (
       userText?.includes("CONTEXT CHECKPOINT COMPACTION") &&
-      input.some((item) => extractUserTextSpan(item)?.includes("COMPACT_FAILURE_FIXTURE"))
+      input.some((item) => extractPromptTextSpan(item)?.includes("COMPACT_FAILURE_FIXTURE"))
     ) {
       res.writeHead(400, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: { message: "COMPACT_PROBE_REFUSED", type: "invalid_request_error" } }));
@@ -1235,24 +1242,50 @@ function handleResponses(req, res) {
       Connection: "keep-alive",
     });
 
-    // A delegated message starts a turn just like a user message.
+    if (
+      intentText?.includes("Generate a concise title") &&
+      intentText.includes("codex-child-end-title-fixture")
+    ) {
+      if (codexChildTitleResponse)
+        throw new Error("The mock already holds a Codex child End title response");
+      codexChildTitleResponse = res;
+      res.once("close", () => {
+        if (codexChildTitleResponse === res) codexChildTitleResponse = undefined;
+      });
+      return;
+    }
+
     const fixtureInputIndex = input.findLastIndex((item) => {
-      if (item.type === "agent_message") return true;
-      const text = extractUserTextSpan(item);
+      const text = extractPromptTextSpan(item);
       return text !== null && !isResponsesContextOnlyText(text);
     });
     const fixtureInput = input[fixtureInputIndex];
-    const fixtureText = extractUserTextSpan(fixtureInput);
+    const fixtureText = extractPromptTextSpan(fixtureInput);
     const fixtureIntent = fixtureText === intentText ? intent : null;
 
     if (fixtureIntent?.type === "spawn_child") {
       if (hasToolOutput(input.slice(fixtureInputIndex))) {
         oaiStreamTextResponse(res, "spawn child done");
-      } else if (parsed.tools?.some((tool) => tool.name === "collaboration")) {
+      } else if (
+        parsed.tools?.some((tool) => tool.name === "collaboration") ||
+        input.some(
+          (item) =>
+            item.type === "additional_tools" &&
+            item.role === "developer" &&
+            item.tools.some(
+              (tool) =>
+                tool.type === "namespace" && tool.name === "collaboration",
+            ),
+        )
+      ) {
         oaiStreamFunctionCallResponse(
           res,
           "spawn_agent",
-          { message: "SPIKE_CHILD", task_name: "spike_child", fork_turns: "none" },
+          {
+            message: fixtureIntent.message,
+            task_name: "spike_child",
+            fork_turns: "none",
+          },
           undefined,
           undefined,
           "collaboration",
@@ -1261,7 +1294,7 @@ function handleResponses(req, res) {
         oaiStreamFunctionCallResponse(
           res,
           "spawn_agent",
-          { message: "SPIKE_CHILD" },
+          { message: fixtureIntent.message },
           undefined,
           undefined,
           "multi_agent_v1",
@@ -1270,15 +1303,7 @@ function handleResponses(req, res) {
       return;
     }
 
-    if (
-      fixtureText === "SPIKE_CHILD" ||
-      (fixtureInput?.type === "agent_message" &&
-        fixtureInput.content.some(
-          (span) =>
-            span.type === "encrypted_content" &&
-            span.encrypted_content === "SPIKE_CHILD",
-        ))
-    ) {
+    if (fixtureText === "SPIKE_CHILD") {
       oaiStreamTextResponse(res, "SPIKE_CHILD reply");
       return;
     }
@@ -2863,6 +2888,20 @@ function handleRequest(req, res) {
     res.writeHead(carrier ? 204 : 409).end();
     if (carrier) oaiStreamTextResponse(carrier, "original steer turn completed");
     return;
+  }
+
+  if (url.pathname === "/api/codex-child-end-title") {
+    if (req.method === "GET") {
+      res.writeHead(codexChildTitleResponse ? 204 : 409).end();
+      return;
+    }
+    if (req.method === "POST") {
+      const pending = codexChildTitleResponse;
+      codexChildTitleResponse = undefined;
+      res.writeHead(pending ? 204 : 409).end();
+      if (pending) oaiStreamTextResponse(pending, "Child End Title");
+      return;
+    }
   }
 
   // Messages API (handles /v1/messages and /v1/messages?beta=true)
