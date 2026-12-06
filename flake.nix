@@ -1642,6 +1642,22 @@ EOF
             touch "$out"
           '';
 
+          layering = pkgs.runCommand "cydo-layering" {
+            nativeBuildInputs = [ pkgs.nodejs_22 ];
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                (lib.fileset.fileFilter (f: f.hasExt "d") ./source)
+                ./scripts/layering
+              ];
+            };
+          } ''
+            cd "$src"
+            node --test scripts/layering/*.test.mjs
+            node scripts/layering/check.mjs
+            touch "$out"
+          '';
+
           release-notes = pkgs.runCommand "cydo-release-notes" {
             nativeBuildInputs = [ pkgs.nodejs_22 pkgs.git ];
             src = lib.fileset.toSource {

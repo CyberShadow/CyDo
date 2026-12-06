@@ -46,7 +46,7 @@ environment inputs set them through `ScopedEnv` or `sandbox.env`.
 
 Besides the e2e tests, the checks are `unittests`, `frontend-unit-tests`,
 `locator-parity`,
-`typecheck`, `lint`, `lint-css`, `format`,
+`typecheck`, `layering`, `lint`, `lint-css`, `format`,
 `tool-descriptions`, `sandbox-init`, `assistant-selector-guard`, `image-jail`,
 `release-notes`, `release-smoke`, `release-build`, `gai-recorder` and `vm-memory-limits`. Run the VM check with
 `nix build -L .#checks.x86_64-linux.vm-memory-limits`.
@@ -170,6 +170,15 @@ Single-threaded async event loop (`ae.net.asockets.socketManager`). Serves HTTP 
 - `source/cydo/storage/persistence.d` — SQLite persistence (sessions table, session history loading from Claude's JSONL files)
 
 Key ae modules used: `ae.net.http.*`, `ae.net.asockets`, `ae.sys.process`, `ae.sys.database`, `ae.utils.json`.
+
+**Backend layering.** The rules live in `scripts/layering/layers.txt`.
+Never add allowlist entries. Delete resolved entries and downgrade `prod`
+to `test` when only unittest imports remain. Move a needed declaration down,
+or move a test up to the lowest component that can import all its dependencies.
+Use a `<topic>_test.d` module with `version (unittest):` for new test modules and
+widen only the private symbols the moved test uses to `package(cydo)`. Fix the
+placement rule when only the module's classification was wrong. Run
+`node scripts/layering/check.mjs` locally.
 
 ### Frontend (TypeScript + Preact + Vite)
 

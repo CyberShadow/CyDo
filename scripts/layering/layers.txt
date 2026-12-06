@@ -1,0 +1,93 @@
+# Backend import layers, highest first. A module may import its own
+# component and any lower layer. Unittest imports follow the same rules.
+# The longest matching pattern places each module. A trailing * matches
+# any suffix, including dots.
+#
+# Move a needed declaration down when it belongs in a lower layer.
+# Move a test up to the lowest component that can import its dependencies.
+# Fix the placement rule when only the module's classification is wrong.
+# To keep a service in its layer, pass dependencies via delegates or a host struct.
+# Allowlist entries may only be removed or downgraded from prod to test.
+
+layer entry
+  entry: cydo.main cydo.main_test cydo.foundation.testing.unittest_runner
+
+layer cli
+  cli: cydo.cli*
+
+layer server
+  server: cydo.server*
+
+layer web
+  web: cydo.web*
+
+layer workflow-services
+  tools: cydo.workflow.tools*
+  discovery: cydo.workflow.discovery*
+  exporter: cydo.workflow.exporter*
+
+layer workflow-tasks
+  tasks: cydo.workflow.tasks*
+
+layer workflow-views
+  git_view: cydo.workflow.git_view cydo.workflow.show
+
+layer workflow-sessions
+  sessions: cydo.workflow.sessions*
+
+layer workflow-support
+  workspace: cydo.workflow.workspace*
+  usage: cydo.workflow.usage*
+  batch: cydo.workflow.batch*
+  mailbox: cydo.workflow.mailbox
+  questions: cydo.workflow.questions*
+
+layer history
+  history: cydo.workflow.history* cydo.workflow.system_message_normalizer
+
+layer agent-resolution
+  resolver: cydo.agent.resolver cydo.agent.drivers.registry
+
+layer core
+  tasks: cydo.domain.tasks*
+  claude: cydo.agent.drivers.claude*
+  codex: cydo.agent.drivers.codex*
+  copilot: cydo.agent.drivers.copilot
+
+layer agent-api
+  agent: cydo.agent.contract cydo.agent.session cydo.agent.session_output cydo.agent.sdk
+
+layer domain-services
+  auth_sessions: cydo.auth.sessions
+  tool_descriptions: cydo.mcp.tool_descriptions
+  usage: cydo.domain.usage*
+
+layer domain-model
+  storage: cydo.domain.storage* cydo.domain.tasks.yield_gate
+  task_types: cydo.domain.task_types*
+
+layer domain-policy
+  policy: cydo.domain.policy*
+
+layer runtime-services
+  image: cydo.runtime.image*
+  storage: cydo.runtime.storage*
+
+layer process
+  process: cydo.agent.process cydo.agent.terminal
+
+layer launch
+  launch: cydo.runtime.launch*
+
+layer config
+  config: cydo.runtime.config*
+  logging: cydo.runtime.logging
+  shutdown: cydo.runtime.shutdown
+  mcp: cydo.mcp*
+
+layer auth
+  auth: cydo.auth*
+
+layer base
+  foundation: cydo.foundation*
+  protocol: cydo.protocol* cydo.agent.protocol_codegen
