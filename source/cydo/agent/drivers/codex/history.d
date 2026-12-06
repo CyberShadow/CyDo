@@ -254,7 +254,7 @@ version (unittest)
 		@JSONOptional HistoryBoundary history_boundary;
 	}
 
-	private TranslatedEvent[] decodeLegacy(string content, const bool[string] liveTurnIds = null,
+	package(cydo) TranslatedEvent[] decodeLegacy(string content, const bool[string] liveTurnIds = null,
 		string systemKeyword = "SYSTEM")
 	{
 		return decodeLegacyRollout(content, systemKeyword, liveTurnIds);
@@ -703,7 +703,7 @@ unittest
 
 version (unittest)
 {
-	private string taggedLegacyUser(string content, string kinds)
+	package(cydo) string taggedLegacyUser(string content, string kinds)
 	{
 		return legacyRollout ~ "\n"
 			~ "{\"timestamp\":\"2026-03-27T07:32:23.000Z\",\"type\":\"response_item\","
@@ -755,38 +755,4 @@ unittest
 	assertReadFailure(twoItems, `["user.text","environments.environment_context"]`,
 		"mixes user.text with other content kinds");
 	assertReadFailure(twoItems, `["user.text"]`, "1 content kinds for 2 content items");
-}
-
-// A replayed mode-switch prompt still gets CyDo's own display metadata.
-unittest
-{
-	import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
-		SystemMessageNormalizerHost;
-
-	@JSONPartial static struct Normalized
-	{
-		static struct Meta { string label; }
-		Meta meta;
-		@JSONOptional string[] meta_kinds;
-	}
-
-	enum prompt = "[SYSTEM: Mode switch: plan_mode -> execute]\n\nContinue the task.\n\n[/SYSTEM]";
-	auto content = "[{\"type\":\"input_text\",\"text\":" ~ toJson(prompt) ~ "}]";
-	auto normalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
-		systemKeyword: () => "SYSTEM"));
-	foreach (kinds, expected; [
-		"[\"user.text\"]": cast(string[]) null,
-		"[\"agents_md.instructions\"]": ["agents_md.instructions"],
-	])
-	{
-		auto events = decodeLegacy(taggedLegacyUser(content, kinds));
-		auto translated = events[$ - 1].translated;
-		auto user = jsonParse!ItemStartedEvent(translated);
-		assert(user.is_meta == (expected.length > 0) && user.meta_kinds == expected);
-		assert(user.content.length == 1 && user.content[0].text == prompt);
-
-		auto normalized = jsonParse!Normalized(normalizer.normalizeKnownSystemMessageMeta(translated));
-		assert(normalized.meta.label == "Mode switch: execute");
-		assert(normalized.meta_kinds == expected);
-	}
 }

@@ -616,7 +616,7 @@ private InitializeParams makeInitializeParams()
 	);
 }
 
-version (unittest) package AppServerProcess makeTestAppServerProcess(
+version (unittest) package(cydo) AppServerProcess makeTestAppServerProcess(
 	IConnection connection, bool startHandshake = false, AppServerProcess server = null)
 {
 	if (server is null)
