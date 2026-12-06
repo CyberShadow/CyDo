@@ -1015,9 +1015,10 @@ export function replaceHistoryBoundaryIn(
   seq: number,
 ): SessionState {
   const boundary = event.history_boundary;
-  if (!boundary) throw new Error("Replacement event has no history boundary");
   const isUserBoundary =
-    boundary.kind === "user" || boundary.kind === "provisional_user";
+    !boundary ||
+    boundary.kind === "user" ||
+    boundary.kind === "provisional_user";
   const expectedType = isUserBoundary ? "user" : "assistant";
   const eventMatchesBoundary = isUserBoundary
     ? event.type === "item/started" && event.item_type === "user_message"
@@ -1074,10 +1075,7 @@ export function replaceHistoryBoundaryIn(
     existing.item_id !== (event as { item_id?: string }).item_id
   )
     throw new Error("Replacement target item identity does not match");
-  if (
-    boundary.kind === "agent_turn" &&
-    existing.uuid !== (event as { uuid?: string }).uuid
-  )
+  if (!isUserBoundary && existing.uuid !== (event as { uuid?: string }).uuid)
     throw new Error("Replacement target turn identity does not match");
   const t = b.object(s);
   t.replacementEvents = b.map(t.replacementEvents);
@@ -1123,7 +1121,7 @@ function reduceItemStartedUserMessage(
     (echoUuid !== undefined &&
       (message.expectedNativeUuid === echoUuid ||
         message.nativeSubmissionUuid === echoUuid ||
-        (claude && message.nonce === echoUuid)));
+        (claude && !event.native_uuid_ambiguous && message.nonce === echoUuid)));
   let exactIdx = -1;
   for (let i = 0; i < s.messages.length; i++) {
     const message = s.messages[i]!;

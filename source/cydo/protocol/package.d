@@ -253,7 +253,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 23;
+enum protocolRevision = 24;
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }
 
@@ -976,6 +976,7 @@ struct ItemStartedEvent
 	/// Replay identity for legacy Claude prompts without an editable row UUID.
 	@JSONOptional string native_submission_uuid;
 	@JSONOptional HistoryBoundary history_boundary;
+	@JSONOptional bool native_uuid_ambiguous;
 	@JSONOptional bool isCompactSummary;
 	@JSONOptional string parent_tool_use_id;
 	@JSONOptional bool is_sidechain;

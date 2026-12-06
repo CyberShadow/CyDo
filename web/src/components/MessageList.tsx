@@ -1,4 +1,4 @@
-import { historyBoundaryOf } from "../historyBoundary";
+import { historyBoundaryOf, nativeUuidAmbiguousOf } from "../historyBoundary";
 import { Fragment, type RefObject } from "preact";
 import { TaskLink } from "./TaskLink";
 import { partitionTimeline } from "../lib/timeline";
@@ -645,6 +645,7 @@ const MessageView = memo(
     onEdit,
     onEditRaw,
     actionUuid,
+    nativeUuidAmbiguous,
     actionBoundary,
     itemEnrichments,
   }: {
@@ -665,6 +666,7 @@ const MessageView = memo(
     onEdit?: (uuid: string, content: string) => void;
     onEditRaw?: (seq: number, content: string) => void;
     actionUuid?: string;
+    nativeUuidAmbiguous: boolean;
     actionBoundary?: {
       kind: "user" | "provisional_user" | "agent_turn";
       checkpointUuid?: string;
@@ -675,7 +677,7 @@ const MessageView = memo(
     const [showSource, setShowSource] = useState(false);
     const [editing, setEditing] = useState(false);
     const [editText, setEditText] = useState("");
-    const uuid = actionUuid ?? msg.uuid;
+    const uuid = actionUuid ?? (nativeUuidAmbiguous ? undefined : msg.uuid);
 
     const startEdit = useCallback(() => {
       let text: string;
@@ -1019,6 +1021,7 @@ const MessageView = memo(
     prev.actionBoundary?.checkpointUuid ===
       next.actionBoundary?.checkpointUuid &&
     prev.actionUuid === next.actionUuid &&
+    prev.nativeUuidAmbiguous === next.nativeUuidAmbiguous &&
     prev.itemEnrichments === next.itemEnrichments,
 );
 
@@ -1357,6 +1360,10 @@ export function MessageList({
                   onEdit={msg.type === "user" ? handleEditMessage : undefined}
                   onEditRaw={handleEditRawEvent}
                   actionUuid={actionUuid}
+                  nativeUuidAmbiguous={nativeUuidAmbiguousOf(
+                    msg,
+                    replacementEvents,
+                  )}
                   actionBoundary={
                     boundary
                       ? {

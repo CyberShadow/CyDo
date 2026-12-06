@@ -27,3 +27,19 @@ export function historyBoundaryOf(
         .history_boundary
     : undefined;
 }
+
+export function nativeUuidAmbiguousOf(
+  msg: DisplayMessage,
+  replacementEvents: Map<number, AgnosticEvent>,
+): boolean {
+  const seqs =
+    msg.seq == null ? [] : Array.isArray(msg.seq) ? msg.seq : [msg.seq];
+  return seqs.some((seq) => {
+    const event = replacementEvents.get(seq);
+    return (
+      event?.type === "item/started" &&
+      event.item_type === "user_message" &&
+      event.native_uuid_ambiguous === true
+    );
+  });
+}

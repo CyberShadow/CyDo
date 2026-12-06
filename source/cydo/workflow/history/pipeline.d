@@ -760,7 +760,12 @@ class HistoryEventPipeline
 						if (scratch !is null)
 							scratch.lastUserAnchorAmbiguous = ambiguous;
 						if (ambiguous)
+						{
+							auto rawView = readHistoryEnvelope(loaded.history[i]);
+							auto event = markAmbiguousClaudePrompt(rawView.event, probe);
+							loaded.history[i] = Data(toJson(TaskEventEnvelope(tid, rawView.ts, event)).representation);
 							continue;
+						}
 					}
 					if (boundary.anchor in claudeAnchors)
 						throw new ClaudeHistoryError("Claude persisted history boundary anchor must be unique",
@@ -1378,6 +1383,47 @@ class HistoryEventPipeline
 			replaceHistoryBoundary(td, seq, view.ts, event, publish);
 	}
 
+	void withholdClaudePromptBoundary(int tid, size_t seq)
+	{
+		auto td = host_.getTask(tid);
+		auto view = readHistoryEnvelope(td.history[seq]);
+		auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
+		auto event = markAmbiguousClaudePrompt(view.event, probe);
+		if (event.json !is null)
+			replaceHistoryBoundary(td, seq, view.ts, event, true);
+	}
+
+	void withholdAmbiguousClaudePrompts(int tid, const(string)[] newlyAmbiguous)
+	{
+		auto td = host_.getTask(tid);
+		if (!td.history.isLoaded)
+			return;
+		foreach (seq; 0 .. td.history.length)
+		{
+			auto view = readHistoryEnvelope(td.history[seq]);
+			if (view.isUnconfirmed)
+				continue;
+			auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
+			if (!probe.isConversationUser
+				|| !newlyAmbiguous.canFind(probe.history_boundary.anchor))
+				continue;
+			auto event = markAmbiguousClaudePrompt(view.event, probe);
+			if (event.json !is null)
+				replaceHistoryBoundary(td, seq, view.ts, event, true);
+		}
+	}
+
+	private static JSONFragment markAmbiguousClaudePrompt(string event, const ref HistoryBoundaryEvent probe)
+	{
+		assert(probe.isConversationUser, "An ambiguous Claude prompt must be a conversation user event");
+		if (probe.native_uuid_ambiguous && probe.history_boundary.anchor.length == 0)
+			return JSONFragment.init;
+		auto fields = jsonParse!(JSONFragment[string])(event);
+		fields.remove("history_boundary");
+		fields["native_uuid_ambiguous"] = JSONFragment("true");
+		return JSONFragment(toJson(fields));
+	}
+
 	private static JSONFragment validatedHistoryBoundary(scope const(char)[] event,
 		const ref HistoryBoundaryEvent probe, HistoryBoundary boundary)
 	{
@@ -1396,7 +1442,15 @@ class HistoryEventPipeline
 		{
 			assert(toJson(probe.history_boundary) == toJson(boundary),
 				"history boundary resolution conflicts with canonical event");
-			return JSONFragment.init;
+			if (!probe.native_uuid_ambiguous)
+				return JSONFragment.init;
+		}
+		if (probe.native_uuid_ambiguous)
+		{
+			auto fields = jsonParse!(JSONFragment[string])(event);
+			fields.remove("native_uuid_ambiguous");
+			fields["history_boundary"] = JSONFragment(toJson(boundary));
+			return JSONFragment(toJson(fields));
 		}
 		return withHistoryBoundary(event, boundary);
 	}
@@ -5549,4 +5603,49 @@ unittest
 	assert(events.length == 0);
 	auto snapshot = pipeline.validateHistorySnapshot(tid, access, content);
 	assert(snapshot.content == content && snapshot.boundaries.length == 0);
+}
+
+@("Claude ambiguity marks live prompts with and without a published boundary")
+unittest
+{
+	import cydo.domain.tasks.model : Watermark;
+	import cydo.protocol : ItemStartedEvent, TaskHistoryBoundaryReplacedEnvelope;
+
+	TaskData task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	enum publishedEvent = `{"type":"item/started","item_type":"user_message","item_id":"first","uuid":"live-id","history_boundary":{"anchor":"shared","kind":"user"}}`;
+	enum matchedEvent = `{"type":"item/started","item_type":"user_message","item_id":"second"}`;
+	enum unmatchedEvent = `{"type":"item/started","item_type":"user_message","item_id":"third","uuid":"shared"}`;
+	enum uniqueEvent = `{"type":"item/started","item_type":"user_message","item_id":"fourth","uuid":"shared","history_boundary":{"anchor":"unique","kind":"user"}}`;
+	enum staleEvent = `{"type":"item/started","item_type":"user_message","item_id":"fifth","uuid":"shared","native_uuid_ambiguous":true}`;
+	foreach (event; [publishedEvent, matchedEvent, unmatchedEvent, uniqueEvent, staleEvent])
+		task.history.appendLive(Data(toJson(TaskEventEnvelope(1, 123, JSONFragment(event))).representation), null);
+	string[] replacements;
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task,
+		sendToSubscribed: (int, Data message) { replacements ~= cast(string) message.toGC(); },
+		broadcastHistoryOperations: (int) {},
+	));
+	pipeline.withholdAmbiguousClaudePrompts(1, ["shared"]);
+	pipeline.withholdClaudePromptBoundary(1, 1);
+	pipeline.withholdAmbiguousClaudePrompts(1, ["shared"]);
+	pipeline.withholdClaudePromptBoundary(1, 1);
+	assert(replacements.length == 2);
+	foreach (seq; [2, 3])
+	{
+		auto view = jsonParse!TaskEventEnvelope(cast(string) task.history[seq].toGC());
+		auto prompt = jsonParse!ItemStartedEvent(view.event.json);
+		assert(!prompt.native_uuid_ambiguous);
+		assert(prompt.history_boundary.anchor == (seq == 3 ? "unique" : ""));
+	}
+	pipeline.backfillHistoryBoundary(1, 4, HistoryBoundary("unique-second", HistoryBoundaryKind.user));
+	assert(replacements.length == 3);
+	foreach (i, seq; [0, 1, 4])
+	{
+		auto frame = jsonParse!TaskHistoryBoundaryReplacedEnvelope(replacements[i]);
+		assert(frame.type == "task_history_boundary_replaced" && frame.seq == seq);
+		auto prompt = jsonParse!ItemStartedEvent(frame.event.json);
+		assert(prompt.native_uuid_ambiguous == (seq != 4));
+		assert(prompt.history_boundary.anchor == (seq == 4 ? "unique-second" : ""));
+	}
 }

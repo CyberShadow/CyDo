@@ -1100,6 +1100,8 @@ class App
 				return;
 			historyPipeline.backfillHistoryBoundary(tid, seq, boundary, publish);
 		};
+		jsonlTracker.onClaudePromptUuidsBecameAmbiguous = &historyPipeline.withholdAmbiguousClaudePrompts;
+		jsonlTracker.onClaudePromptBoundaryWithheld = &historyPipeline.withholdClaudePromptBoundary;
 		// Only Copilot's file shrink detection fires this hook.
 		jsonlTracker.onLineageInvalidated = &handleHistoryLineageInvalidated;
 		jsonlTracker.admitClaudeQueueRow = &admitClaudeQueueRow;
@@ -4727,7 +4729,7 @@ class App
 			jsonlTracker.noteNonCanonicalLocalUser(tid, member, generation, merged.found);
 		}
 		td.observeNativeTail(canonical, SubmissionTailState.canonical, generation);
-		jsonlTracker.noteQueueCanonicalIdentity(tid, canonical, generation);
+		jsonlTracker.noteQueueCanonicalIdentity(tid, canonical, row, generation);
 
 		if (members.length > 0)
 		{
@@ -14407,7 +14409,7 @@ unittest
 	assert(td.history.length == 0);
 	// The tracker rejects a canonical identity it has already recorded as absorbed.
 	assertThrown!AssertError(fixture.app.jsonlTracker.noteQueueCanonicalIdentity(
-		tid, nativeUuid, generation));
+		tid, nativeUuid, row, generation));
 }
 
 @("Claude submission reconciliation is independent of mirror frame batching")
@@ -21240,7 +21242,7 @@ unittest
 			if (!event.isConversationUser)
 				continue;
 			assert(extractContentText(item.content) == "same prompt", raw);
-			assert(item.history_boundary.anchor.length == 0, raw);
+			assert(item.history_boundary.anchor.length == 0 && item.native_uuid_ambiguous, raw);
 			++prompts;
 		}
 		assert(prompts == 2, format("Expected two canonical Claude prompts, got %s", prompts));
@@ -21279,6 +21281,10 @@ unittest
 			assert(td.history.length == 1);
 			auto event = parseTaskEnvelope!ItemStartedEvent(cast(string) td.history[0].toGC()).event;
 			assert(event.history_boundary.anchor == (transcript == first ? "shared" : null));
+			assert(event.native_uuid_ambiguous == (transcript != first));
+			fixture.app.historyPipeline.withholdAmbiguousClaudePrompts(fixture.tid, ["shared"]);
+			event = parseTaskEnvelope!ItemStartedEvent(cast(string) td.history[0].toGC()).event;
+			assert(event.history_boundary.anchor.length == 0 && event.native_uuid_ambiguous);
 			assert(extractContentText(event.content) == "first");
 		});
 }

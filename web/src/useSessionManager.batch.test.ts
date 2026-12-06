@@ -462,6 +462,53 @@ describe("task event batches", () => {
     );
   });
 
+  it.each([false, true])(
+    "withdraws a published prompt boundary through the connection (before replay: %s)",
+    async (beforeReplay) => {
+      const user = {
+        kind: "event",
+        event: {
+          type: "item/started",
+          item_type: "user_message",
+          item_id: "legacy-prompt",
+          content: [{ type: "text", text: "Legacy prompt" }],
+        },
+        seq: 1,
+        ts: 1_700_000_000_001,
+      } satisfies ReplayEvent;
+      const publication = {
+        ...user.event,
+        history_boundary: { kind: "user", anchor: "shared" },
+      } as const;
+
+      if (beforeReplay) {
+        await flush(() => {
+          connection.onHistoryBoundaryReplaced(tid, publication, user.seq);
+          connection.onHistoryBoundaryReplaced(tid, user.event, user.seq);
+        });
+        await flush(() => {
+          deliver(user);
+        });
+      } else {
+        await flush(() => {
+          deliver(user);
+        });
+        await flush(() => {
+          connection.onHistoryBoundaryReplaced(tid, publication, user.seq);
+        });
+        expect(currentTask().replacementEvents.get(user.seq)).toEqual(
+          publication,
+        );
+        await flush(() => {
+          connection.onHistoryBoundaryReplaced(tid, user.event, user.seq);
+        });
+      }
+
+      expect(currentTask().replacementEvents.get(user.seq)).toEqual(user.event);
+      expect(currentTask().messages).toHaveLength(1);
+    },
+  );
+
   it("keeps a task deleted after an event in the same flush", async () => {
     const { uuid } = currentTask();
     await flush(() => {

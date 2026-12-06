@@ -366,7 +366,13 @@ export function reduceTaskEventIn(
 ): TaskState {
   if (isLiveBeforeHistoryWindow(task, seq)) return task;
   let updated = reduceMessageIn(batch, task, msg, seq, ts);
-  if (hasHistoryBoundary(msg) && seq !== undefined)
+  if (
+    seq !== undefined &&
+    (hasHistoryBoundary(msg) ||
+      (msg.type === "item/started" &&
+        msg.item_type === "user_message" &&
+        msg.native_uuid_ambiguous))
+  )
     updated = replaceHistoryBoundaryIn(batch, updated, msg, seq);
   if (msg.type === "user_message/consumed" && msg.consumed_as === "cancelled") {
     const drafts = excludeReloadDraft(

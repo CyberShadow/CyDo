@@ -56,12 +56,15 @@ struct JsonlTracker
 	private struct ClaudeBoundaryRow
 	{
 		string uuid;
+		string promptRow;
 		int line;
 
 		this(const ref ClaudeCodeAgent.ClassifiedRow input)
 		{
 			uuid = input.probe.uuid;
 			line = uuid.length ? 0 : input.line;
+			if (uuid.length && input.probe.kind == ClaudeCodeAgent.HistoryRowKind.prompt)
+				promptRow = input.row;
 		}
 	}
 	struct PersistedBoundaryCandidate {
@@ -80,6 +83,7 @@ struct JsonlTracker
 		LiveBoundaryCandidate[][PersistedHistoryBoundaryKind] liveByKind;
 		PersistedBoundaryCandidate[][PersistedHistoryBoundaryKind] persistedByKind;
 		bool[string] queueCanonicalIdentities;
+		bool[string] queueCanonicalRows;
 		bool[string] nonCanonicalLocalIdentities;
 		string liveMessageAnchor;
 		ubyte[] partialLine;
@@ -90,6 +94,8 @@ struct JsonlTracker
 	LiveHistoryWatchResolution delegate(int tid) resolveLiveHistoryWatch;
 	void delegate(int tid, string msg) sendToSubscribed;
 	void delegate(int tid, size_t seq, HistoryBoundary boundary, bool publish, ulong generation) onBoundaryResolved;
+	void delegate(int tid, const(string)[] newlyAmbiguous) onClaudePromptUuidsBecameAmbiguous;
+	void delegate(int tid, size_t seq) onClaudePromptBoundaryWithheld;
 	void delegate(int tid) onLineageInvalidated;
 	void delegate(int tid, string body) onHistoryError;
 	/// Consume rows already translated by the Claude feed's context chain.
@@ -103,57 +109,59 @@ struct JsonlTracker
 		private bool attached;
 		private string path;
 		private ulong historyGeneration;
-		private bool[string] fedUuids;
+		private bool[string] fedRows;
 		private bool[string] seenUuidRows;
 		ClaudeIdentityReservations identities;
 		private ClaudeCodeAgent.HistoryMessageSequence messages;
 		private ClaudeContextChains chains;
 		private ClaudeContextDiagnosticLedger contextDiagnostics;
 		private ClaudeHistoryRowEligibility mirrorContextEligibility;
-		private bool[string] inactiveContextUuids;
+		private bool[string] inactiveContextRows;
+		private ClaudeCodeAgent.HistoryPromptUuids promptUuids;
+		private size_t promptVerdictBytes;
 		// From here, mirror rows were appended after the attach read.
 		private bool pastAttachRead;
 
 		void rememberContextVerdict(const(ClassifiedRow)[] rows, const bool[int] inactive)
 		{
-			inactiveContextUuids = null;
-			// The mirror requires UUIDs for conversation rows that can affect
-			// the context fold. The disk fold still uses physical line numbers.
+			inactiveContextRows = null;
+			// The disk verdict is physical. A distinct mirror row can reuse
+			// an inactive record's UUID without belonging to its branch.
 			foreach (line, _; inactive)
 			{
-				auto uuid = rows[line - 1].probe.uuid;
-				if (uuid.length)
-					inactiveContextUuids[uuid] = true;
+				auto input = &rows[line - 1];
+				if (input.probe.uuid.length)
+					inactiveContextRows[input.row] = true;
 			}
 		}
 
-		private bool recordNew(string uuid)
+		private bool recordNew(string row)
 		{
-			if (uuid in fedUuids)
+			if (row in fedRows)
 				return false;
-			fedUuids[uuid] = true;
+			fedRows[row] = true;
 			return true;
 		}
 
-		void noteBaseline(string uuid)
+		void noteBaseline(const ref ClassifiedRow input)
 		{
-			if (uuid.length > 0)
-				recordNew(uuid);
+			if (input.probe.uuid.length > 0)
+				recordNew(input.row);
 		}
 
 		size_t deliveredPrefixLength(const(ClassifiedRow)[] rows)
 		{
 			foreach (i, ref input; rows)
-				if (input.probe.uuid.length && input.probe.uuid !in fedUuids)
+				if (input.probe.uuid.length && input.row !in fedRows)
 					return i;
 			return rows.length;
 		}
 
-		bool admitMirror(string uuid)
+		bool admitMirror(const ref ClassifiedRow input)
 		{
-			if (uuid.length == 0)
+			if (input.probe.uuid.length == 0)
 				return pastAttachRead;
-			if (!recordNew(uuid))
+			if (!recordNew(input.row))
 				return false;
 			pastAttachRead = true;
 			return true;
@@ -285,7 +293,7 @@ struct JsonlTracker
 	}
 
 	void noteQueueCanonicalIdentity(int tid, string canonicalIdentity,
-		ulong generation)
+		string row, ulong generation)
 	{
 		assert(canonicalIdentity.length > 0,
 			"canonical Claude queue echo requires a native identity");
@@ -296,12 +304,12 @@ struct JsonlTracker
 		auto state = &boundaryState[tid];
 		assert(canonicalIdentity !in state.nonCanonicalLocalIdentities,
 			"Claude user cannot be both canonical and non-canonical");
-		state.queueCanonicalIdentities[canonicalIdentity] = true;
-		if (auto persisted = PersistedHistoryBoundaryKind.user in state.persistedByKind)
-			foreach (ref candidate; *persisted)
-				if (candidate.boundary.anchor == canonicalIdentity)
-					candidate.requiresExactIdentity = true;
-		drainLiveBoundaries(tid, PersistedHistoryBoundaryKind.user);
+		// Only the first canonical row claims the registered send's echo.
+		if (canonicalIdentity !in state.queueCanonicalIdentities)
+		{
+			state.queueCanonicalIdentities[canonicalIdentity] = true;
+			state.queueCanonicalRows[row] = true;
+		}
 	}
 
 	/// Rule C (task 42281): only the final indexed member can publish a live
@@ -589,6 +597,7 @@ struct JsonlTracker
 			return;
 		}
 
+		resetClaudePromptUuidVerdict(tid, *feed, rows, content.length);
 		feed.rememberContextVerdict(rows, inactive);
 		auto prefix = rows[0 .. feed.deliveredPrefixLength(rows)];
 		if (!rebuildClaudeBoundaries(tid, *feed, prefix, inactive))
@@ -607,7 +616,6 @@ struct JsonlTracker
 		bool admitUuidless, const bool[int] inactive, ref ClaudeHistoryRowEligibility eligibility,
 		const(ClassifiedRow)[] deliveredPrefix)
 	{
-		import std.exception : enforce;
 		import std.format : format;
 
 		auto feed = &claudeFeeds[tid];
@@ -625,16 +633,19 @@ struct JsonlTracker
 				delivery.rememberUuid(input.row, uuid);
 				if (uuid.length == 0)
 					admit = admitUuidless;
-				else if (feed.recordNew(uuid))
+				else if (feed.recordNew(input.row))
 				{
 					if (firstUndelivered.length == 0)
 						firstUndelivered = uuid;
-					readDelivered[uuid] = true;
+					readDelivered[input.row] = true;
 					admit = true;
 				}
-				else
-					enforce(firstUndelivered.length == 0 || uuid in readDelivered,
-						format("Claude transcript row %s was delivered before earlier row %s", uuid, firstUndelivered));
+				else if (firstUndelivered.length && input.row !in readDelivered)
+				{
+					rejectClaudeHistory(tid, format("Claude transcript row %s was delivered before earlier row %s",
+						uuid, firstUndelivered));
+					return;
+				}
 			}
 			if (includeClaudeContextRow(eligibility, input, (input.line in inactive) !is null)
 				&& !ingestClaudeRow(tid, *feed, input, admit))
@@ -746,6 +757,7 @@ struct JsonlTracker
 		feed.attached = true;
 		feed.path = target.path;
 		feed.pastAttachRead = content.length == 0;
+		resetClaudePromptUuidVerdict(tid, *feed, rows, content.length);
 		feed.rememberContextVerdict(rows, inactive);
 		if (!rebuildClaudeBoundaries(tid, *feed, rows[0 .. prefixLength], inactive))
 			return;
@@ -764,7 +776,7 @@ struct JsonlTracker
 		foreach (ref input; prefix)
 		{
 			if (reserveIdentities)
-				feed.noteBaseline(input.probe.uuid);
+				feed.noteBaseline(input);
 			auto isInactive = (input.line in inactive) !is null;
 			if (includeClaudeContextRow(eligibility, input, isInactive))
 			{
@@ -782,6 +794,7 @@ struct JsonlTracker
 		struct PendingRebuild
 		{
 			bool[ClaudeBoundaryRow] previousRows;
+			bool requiresExactIdentity;
 			PersistedBoundaryCandidate candidate;
 			bool retained;
 		}
@@ -790,13 +803,24 @@ struct JsonlTracker
 		auto state = tid in boundaryState;
 		// A replayed span is still pending only if it retains at least one
 		// member of the candidate that was waiting for a live boundary.
-		PendingRebuild[string][PersistedHistoryBoundaryKind] pending;
+		ClaudeBoundaryRow rebuildKey(PersistedHistoryBoundary boundary, ClaudeBoundaryRow row)
+		{
+			if (boundary.kind == PersistedHistoryBoundaryKind.agent_turn)
+			{
+				row = ClaudeBoundaryRow.init;
+				row.uuid = boundary.anchor;
+			}
+			return row;
+		}
+
+		PendingRebuild[ClaudeBoundaryRow][PersistedHistoryBoundaryKind] pending;
 		if (state !is null)
 			foreach (kind, candidates; state.persistedByKind)
 				foreach (ref candidate; candidates)
 					if (candidate.generation == generation && candidate.claudeRows.length)
 					{
-						auto rebuild = &pending.require(kind).require(candidate.boundary.anchor);
+						auto rebuild = &pending.require(kind).require(rebuildKey(candidate.boundary, candidate.claudeRows[0]));
+						rebuild.requiresExactIdentity = candidate.requiresExactIdentity;
 						foreach (row; candidate.claudeRows)
 							rebuild.previousRows[row] = true;
 					}
@@ -817,14 +841,14 @@ struct JsonlTracker
 						auto byAnchor = boundary.kind in pending;
 						if (byAnchor is null)
 							return;
-						auto rebuild = boundary.anchor in *byAnchor;
+						auto row = ClaudeBoundaryRow(input);
+						auto rebuild = rebuildKey(boundary, row) in *byAnchor;
 						if (rebuild is null)
 							return;
-						auto row = ClaudeBoundaryRow(input);
 						auto candidate = &rebuild.candidate;
 						if (!candidate.claudeRows.length)
 							*candidate = PersistedBoundaryCandidate(boundary,
-								(boundary.anchor in state.queueCanonicalIdentities) !is null, generation);
+								rebuild.requiresExactIdentity, generation);
 						candidate.claudeRows ~= row;
 						rebuild.retained |= (row in rebuild.previousRows) !is null;
 						if (boundary.kind == PersistedHistoryBoundaryKind.agent_turn)
@@ -847,14 +871,71 @@ struct JsonlTracker
 				PersistedBoundaryCandidate[] retained;
 				if (auto byAnchor = kind in pending)
 					foreach (ref previous; candidates)
-						if (previous.generation == generation)
-							if (auto rebuild = previous.boundary.anchor in *byAnchor)
+						if (previous.generation == generation && previous.claudeRows.length)
+							if (auto rebuild = rebuildKey(previous.boundary, previous.claudeRows[0]) in *byAnchor)
 								if (rebuild.retained)
 									retained ~= rebuild.candidate;
 				candidates = retained;
 			}
 		}
 		return true;
+	}
+
+	private void resetClaudePromptUuidVerdict(int tid, ref ClaudeTranscriptFeed feed,
+		const(ClassifiedRow)[] rows, size_t byteLength)
+	{
+		ClaudeCodeAgent.HistoryPromptUuids verdict;
+		string[] newlyAmbiguous;
+		foreach (ref input; rows)
+			if (verdict.observe(input) && !feed.promptUuids.ambiguous(input.probe.uuid))
+				newlyAmbiguous ~= input.probe.uuid;
+		feed.promptUuids = verdict;
+		feed.promptVerdictBytes = byteLength;
+		reportNewAmbiguousClaudePrompts(tid, newlyAmbiguous);
+	}
+
+	private void refreshClaudePromptUuidVerdict(int tid, ref ClaudeTranscriptFeed feed,
+		const(ClassifiedRow)[] inputs = null)
+	{
+		import std.algorithm : find;
+		import std.file : exists, getSize;
+		import std.stdio : File;
+
+		string[] newlyAmbiguous;
+		// A frame can lag the file. Check its unread suffix before
+		// reconciling pending user boundaries from this frame.
+		if (exists(feed.path))
+		{
+			auto size = getSize(feed.path);
+			assert(size >= feed.promptVerdictBytes, "Claude transcript shrank during mirror delivery");
+			if (size > feed.promptVerdictBytes)
+			{
+				auto file = File(feed.path, "rb");
+				file.seek(feed.promptVerdictBytes);
+				auto suffix = completeJsonlPrefix(cast(string) file.rawRead(
+					new ubyte[cast(size_t) (size - feed.promptVerdictBytes)]));
+				foreach (row; suffix.jsonlRows)
+				{
+					if (!row.length)
+						continue;
+					auto parsed = inputs.find!(input => input.row == row);
+					auto input = parsed.length ? parsed[0] : ClassifiedRow(row, ClaudeCodeAgent.parseHistoryRow(row));
+					if (feed.promptUuids.observe(input))
+						newlyAmbiguous ~= input.probe.uuid;
+				}
+				feed.promptVerdictBytes += suffix.length;
+			}
+		}
+		foreach (ref input; inputs)
+			if (feed.promptUuids.observe(input))
+				newlyAmbiguous ~= input.probe.uuid;
+		reportNewAmbiguousClaudePrompts(tid, newlyAmbiguous);
+	}
+
+	private void reportNewAmbiguousClaudePrompts(int tid, const(string)[] newlyAmbiguous)
+	{
+		if (newlyAmbiguous.length && onClaudePromptUuidsBecameAmbiguous !is null)
+			onClaudePromptUuidsBecameAmbiguous(tid, newlyAmbiguous);
 	}
 
 	void ingestMirrorRows(int tid, const(string)[] rows)
@@ -892,6 +973,7 @@ struct JsonlTracker
 				rejectClaudeHistory(tid, error.msg);
 				return;
 			}
+			resetClaudePromptUuidVerdict(tid, *feed, fileRows, content.length);
 			feed.rememberContextVerdict(fileRows, inactive);
 			auto prefix = fileRows[0 .. feed.deliveredPrefixLength(fileRows)];
 			if (!rebuildClaudeBoundaries(tid, *feed, prefix, inactive))
@@ -900,14 +982,17 @@ struct JsonlTracker
 			if (!rebuildClaudeContextPrefix(tid, *feed, prefix, inactive, false, feed.mirrorContextEligibility))
 				return;
 		}
+		else if (attached && inputs.canFind!(input => input.probe.kind == ClaudeCodeAgent.HistoryRowKind.prompt))
+			refreshClaudePromptUuidVerdict(tid, *feed, inputs);
+
 		foreach (ref input; inputs)
 		{
 			enforce(!input.probe.invalidJson, input.probe.structuralError);
 			if (!attached)
 				continue;
-			bool deliver = feed.admitMirror(input.probe.uuid);
+			bool deliver = feed.admitMirror(input);
 			auto isInactive = input.line > 0 ? (input.line in inactive) !is null
-				: (input.probe.uuid in feed.inactiveContextUuids) !is null;
+				: (input.row in feed.inactiveContextRows) !is null;
 			if (deliver)
 			{
 				if (includeClaudeContextRow(feed.mirrorContextEligibility, input, isInactive)
@@ -1186,7 +1271,7 @@ struct JsonlTracker
 				auto boundary = candidate.boundary;
 				if (!continuation)
 				{
-					candidate.requiresExactIdentity = (boundary.anchor in state.queueCanonicalIdentities) !is null;
+					candidate.requiresExactIdentity = (input.row in state.queueCanonicalRows) !is null;
 					state.persistedByKind[boundary.kind] ~= candidate;
 				}
 				drainLiveBoundaries(tid, boundary.kind);
@@ -1208,7 +1293,7 @@ struct JsonlTracker
 		foreach (boundary; requireLiveContext(tid).agent.extractPersistedHistoryBoundaries(rows.join("\n") ~ "\n", firstLine - 1))
 		{
 			state.persistedByKind[boundary.kind] ~= PersistedBoundaryCandidate(
-				boundary, (boundary.anchor in state.queueCanonicalIdentities) !is null, historyGeneration(tid));
+				boundary, false, historyGeneration(tid));
 			drainLiveBoundaries(tid, boundary.kind);
 		}
 	}
@@ -1250,6 +1335,20 @@ struct JsonlTracker
 	{
 		if (onBoundaryResolved is null)
 			return;
+		if (boundary.kind == PersistedHistoryBoundaryKind.user)
+			if (auto feed = tid in claudeFeeds)
+				if (feed.attached)
+				{
+					refreshClaudePromptUuidVerdict(tid, *feed);
+					// Matching has already consumed both candidates. Ambiguous
+					// prompts can match but must never publish a boundary.
+					if (feed.promptUuids.ambiguous(boundary.anchor))
+					{
+						if (onClaudePromptBoundaryWithheld !is null)
+							onClaudePromptBoundaryWithheld(tid, seq);
+						return;
+					}
+				}
 		if (boundaryHasCheckpoint(requireLiveContext(tid).agent.driver, boundary.kind))
 			boundary.checkpointUuid = getTask(tid).checkpointUuidForAnchor(boundary.anchor);
 		onBoundaryResolved(tid, seq, HistoryBoundary(boundary.anchor,
@@ -2132,7 +2231,7 @@ unittest
 
 	// Live-first and tail-first association require the canonical UUID and
 	// each candidate resolves exactly once.
-	tracker.noteQueueCanonicalIdentity(1, "echo-native", 0);
+	tracker.noteQueueCanonicalIdentity(1, "echo-native", "row-echo-native", 0);
 	tracker.boundaryState[1].persistedByKind[PersistedHistoryBoundaryKind.user] ~=
 		JsonlTracker.PersistedBoundaryCandidate(PersistedHistoryBoundary("echo-native",
 			PersistedHistoryBoundaryKind.user, null), true, 0);
@@ -2142,7 +2241,7 @@ unittest
 	assert(resolved == ["ordinary:8", "echo-native:7"]);
 
 	setTestLiveContext(tracker, 2, new ClaudeCodeAgent());
-	tracker.noteQueueCanonicalIdentity(2, "echo-native-2", 0);
+	tracker.noteQueueCanonicalIdentity(2, "echo-native-2", "row-echo-native-2", 0);
 	tracker.boundaryState[2].persistedByKind[PersistedHistoryBoundaryKind.user] ~=
 		JsonlTracker.PersistedBoundaryCandidate(PersistedHistoryBoundary("echo-native-2",
 			PersistedHistoryBoundaryKind.user, null), true, 0);
@@ -2153,7 +2252,7 @@ unittest
 
 	// A protected queue-derived persisted identity cannot fall back to FIFO.
 	setTestLiveContext(tracker, 3, new ClaudeCodeAgent());
-	tracker.noteQueueCanonicalIdentity(3, "echo-empty", 0);
+	tracker.noteQueueCanonicalIdentity(3, "echo-empty", "row-echo-empty", 0);
 	tracker.boundaryState[3].persistedByKind[PersistedHistoryBoundaryKind.user] ~=
 		JsonlTracker.PersistedBoundaryCandidate(PersistedHistoryBoundary("echo-empty",
 			PersistedHistoryBoundaryKind.user, null), true, 0);
@@ -2174,7 +2273,7 @@ unittest
 
 	tracker.noteNonCanonicalLocalUser(1, "different-native", 0);
 	assertThrown!AssertError(tracker.noteQueueCanonicalIdentity(1,
-		"different-native", 0));
+		"different-native", "row-different-native", 0));
 
 	// Absorption is exact: it removes an already-live local candidate and its
 	// tombstone suppresses a late echo without disturbing ordinary FIFO users.
@@ -3602,7 +3701,6 @@ unittest
 @("Claude whole-file reads reject a delivered row after an undelivered one")
 unittest
 {
-	import std.exception : collectException;
 	import std.file : remove, write;
 
 	auto scratch = TestDir("jt");
@@ -3632,16 +3730,16 @@ unittest
 			write(path, prompt ~ "\n" ~ first ~ "\n" ~ second ~ "\n");
 			tracker.ingestMirrorRows(1, [prompt, second]);
 
-			auto error = collectException({
-				if (reattach)
-				{
-					tracker.invalidateLineage(1);
-					tracker.startJsonlWatch(1);
-				}
-				else
-					tracker.finalReconcileJsonlIfPresent(1);
-			}());
-			assert(error !is null && error.msg == message);
+			string[] diagnostics;
+			tracker.onHistoryError = (int, string body) { diagnostics ~= body; };
+			if (reattach)
+			{
+				tracker.invalidateLineage(1);
+				tracker.startJsonlWatch(1);
+			}
+			else
+				tracker.finalReconcileJsonlIfPresent(1);
+			assert(diagnostics == [message]);
 		}
 
 		write(path, "");
@@ -3925,6 +4023,7 @@ version (unittest)
 		bool diskAhead = false, bool splitMarkers = true, bool everyPrefix = false,
 		bool freshAttach = false, size_t initialDiskEnd = 0, string missingOwner = null)
 	{
+		import std.algorithm : canFind, count;
 		import std.array : join;
 		import std.file : remove, tempDir, write;
 		import std.json : parseJSON;
@@ -4050,6 +4149,7 @@ version (unittest)
 					"stored and broadcast events differ in content or order");
 		}
 
+		size_t inspectedThrough = freshAttach ? (initialDiskEnd ? initialDiskEnd : split) : 0;
 		void mirrorBatch(size_t begin, size_t end)
 		{
 			if (begin == end)
@@ -4063,11 +4163,26 @@ version (unittest)
 				if (begin == through)
 					return;
 				auto published = run.published.length;
+				auto frame = rows[begin .. through];
+				size_t extra;
+				if (markers)
+				{
+					extra = diskEnd;
+					inspectedThrough = diskEnd;
+				}
+				else if (frame.canFind!(row =>
+					ClaudeCodeAgent.parseHistoryRow(row).kind == ClaudeCodeAgent.HistoryRowKind.prompt))
+				{
+					// Before publishing a prompt, classify each unread disk
+					// row absent from the frame exactly once.
+					extra = rows[inspectedThrough .. diskEnd]
+						.count!(row => row.length && !frame.canFind(row));
+					inspectedThrough = diskEnd;
+				}
 				auto before = ClaudeCodeAgent.historyRowClassifications;
-				tracker.ingestMirrorRows(1, rows[begin .. through]);
-				assert(ClaudeCodeAgent.historyRowClassifications - before ==
-					through - begin + (markers ? diskEnd : 0),
-					"mirror classifies each received row and each row read for rewind once");
+				tracker.ingestMirrorRows(1, frame);
+				assert(ClaudeCodeAgent.historyRowClassifications - before == frame.length + extra,
+					"mirror classifies the frame and only the rows required by rewind or the unread suffix");
 				checkPublications(published, through);
 				checkHistory();
 				begin = through;
@@ -4105,6 +4220,7 @@ version (unittest)
 					auto prefix = rows[0 .. i + 1].join("\n") ~ "\n";
 					knownInactive = agent.inactiveHistoryLines(prefix);
 					tracker.finalReconcileJsonlIfPresent(1);
+					inspectedThrough = i + 1;
 					checkPublications(published, i + 1);
 					checkHistory();
 				}
@@ -4522,5 +4638,228 @@ unittest
 		assert(tracker.claudeHistoryRejected(1) && diagnostics.length == 1
 			&& diagnostics[0].canFind("message.content") && boundaries.length == 0,
 			content ~ " diagnostics=" ~ toJson(diagnostics) ~ " boundaries=" ~ toJson(boundaries));
+	}
+}
+
+@("Claude mirror delivers distinct rows sharing a prompt UUID without publishing a boundary")
+unittest
+{
+	import std.file : write;
+
+	enum uuid = "2f9b69a2-fb3d-4d54-b5ce-169ea80ebfd9";
+	enum first = `{"type":"user","uuid":"` ~ uuid ~ `","message":{"role":"user","content":"first"}}`;
+	enum second = `{"type":"user","uuid":"` ~ uuid ~ `","message":{"role":"user","content":"second"}}`;
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
+
+	foreach (split; [false, true])
+	foreach (other; [first, second])
+	{
+		write(path, "");
+		TaskData task = TaskData(1, "", "");
+		task.history.reset(Watermark.none());
+		JsonlTracker tracker;
+		tracker.getTask = (int) => &task;
+		tracker.historyGeneration = (int) => task.history.generation;
+		setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
+		startTestClaudeFeed(tracker, 1, path);
+		string[] published, delivered;
+		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool publish, ulong) {
+			if (publish) published ~= boundary.anchor;
+		};
+		tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) {
+			delivered ~= row;
+		};
+		task.registerVisibleTurnAnchor(4, true, false, uuid, uuid, false);
+		tracker.noteLiveBoundaryCandidate(1, 4,
+			`{"type":"item/started","item_type":"user_message","item_id":"cc-user-msg"}`);
+		bool withdrawn;
+		tracker.onClaudePromptUuidsBecameAmbiguous = (int, const(string)[] newlyAmbiguous) {
+			withdrawn = newlyAmbiguous == [uuid] && published.length > 0;
+		};
+		if (split)
+		{
+			write(path, first ~ "\n");
+			tracker.ingestMirrorRows(1, [first]);
+		}
+		write(path, first ~ "\n" ~ other ~ "\n");
+		tracker.ingestMirrorRows(1, split ? [other] : [first, other]);
+		assert(published == (other == first || split ? [uuid] : []));
+		assert(withdrawn == (split && other != first));
+		assert(delivered == (other == first ? [first] : [first, other]));
+	}
+}
+
+@("An ambiguous Claude prompt without a stdout UUID must not inherit the next unique prompt boundary")
+unittest
+{
+	import std.file : write;
+	import std.format : format;
+
+	enum first = `{"type":"user","uuid":"shared","message":{"role":"user","content":"first"}}`;
+	enum second = `{"type":"user","uuid":"shared","message":{"role":"user","content":"second"}}`;
+	enum third = `{"type":"user","uuid":"unique","message":{"role":"user","content":"third"}}`;
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	enum Timing { sameBatch, lateCollision, diskFirst, diskFirstSplit, rebuild }
+	foreach (timing; [Timing.sameBatch, Timing.lateCollision, Timing.diskFirst, Timing.diskFirstSplit, Timing.rebuild])
+	foreach (secondIdentity; ["", `,"uuid":"other-id"`])
+	{
+		auto lateCollision = timing == Timing.lateCollision;
+		auto split = lateCollision || timing == Timing.diskFirstSplit;
+		auto diskFirst = timing == Timing.diskFirst || timing == Timing.diskFirstSplit
+			|| timing == Timing.rebuild;
+		write(path, "");
+		TaskData task = TaskData(1, "", "");
+		task.history.reset(Watermark.none());
+		JsonlTracker tracker;
+		tracker.getTask = (int) => &task;
+		tracker.historyGeneration = (int) => task.history.generation;
+		setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
+		startTestClaudeFeed(tracker, 1, path);
+		string[] published;
+		tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool publish, ulong) {
+			if (publish) published ~= format!"%s:%s"(seq, boundary.anchor);
+		};
+
+		// Older stdout echoes may have no native ID. The persisted rows do.
+		enum noUuid = `{"type":"item/started","item_type":"user_message","item_id":"cc-user-msg"}`;
+		void firstEcho() { tracker.noteLiveBoundaryCandidate(1, 4, noUuid); }
+		void secondEcho()
+		{
+			tracker.noteLiveBoundaryCandidate(1, 8, noUuid[0 .. $ - 1] ~ secondIdentity ~ "}");
+		}
+		size_t withdrawals, notifications;
+		size_t[] withheld;
+		tracker.onClaudePromptBoundaryWithheld = (int, size_t seq) { withheld ~= seq; };
+		tracker.onClaudePromptUuidsBecameAmbiguous = (int, const(string)[] newlyAmbiguous) {
+			assert(newlyAmbiguous == ["shared"]);
+			notifications++;
+			if (published.length)
+				withdrawals++;
+		};
+		if (!diskFirst)
+			firstEcho();
+		if (split)
+		{
+			write(path, first ~ "\n");
+			tracker.ingestMirrorRows(1, [first]);
+			assert(published == (lateCollision ? ["4:shared"] : []));
+		}
+		if (!diskFirst)
+			secondEcho();
+		auto content = first ~ "\n" ~ second ~ "\n" ~ third ~ "\n";
+		write(path, content);
+		tracker.ingestMirrorRows(1, split ? [second, third] : [first, second, third]);
+		if (timing == Timing.rebuild)
+		{
+			auto rows = tracker.classifyClaudeFileRows(content, path);
+			assert(tracker.rebuildClaudeBoundaries(1, tracker.claudeFeeds[1], rows, null));
+			auto candidates = tracker.boundaryState[1].persistedByKind[PersistedHistoryBoundaryKind.user];
+			assert(candidates.length == 3);
+			assert(!candidates[0].requiresExactIdentity);
+			assert(!candidates[1].requiresExactIdentity && !candidates[2].requiresExactIdentity);
+		}
+		if (diskFirst)
+		{
+			firstEcho();
+			secondEcho();
+		}
+		auto expected = lateCollision ? ["4:shared"] : [];
+		assert(published == expected, format!"Timing %s, second identity %s: unexpected boundaries %s"(timing, secondIdentity, published));
+		assert(notifications == 1 && withdrawals == (lateCollision ? 1 : 0));
+		assert(withheld == (lateCollision ? [8] : [4, 8]));
+		tracker.noteLiveBoundaryCandidate(1, 12,
+			`{"type":"item/started","item_type":"user_message","item_id":"cc-user-msg","uuid":"unique"}`);
+		assert(published == expected ~ ["12:unique"],
+			format!"Expected the unique prompt's boundary on its own row: %s"(published));
+	}
+}
+
+@("Claude boundary rebuild retains the first canonical row's exact reservation")
+unittest
+{
+	import std.file : write;
+	import std.format : format;
+
+	enum first = `{"type":"user","uuid":"canonical","message":{"content":"first"}}`;
+	enum second = `{"type":"user","uuid":"ordinary","message":{"content":"second"}}`;
+	enum content = first ~ "\n" ~ second ~ "\n";
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	write(path, "");
+	TaskData task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
+	startTestClaudeFeed(tracker, 1, path);
+	tracker.admitClaudeQueueRow = (int tid, string row, int, bool, string uuid) {
+		if (row == first)
+			tracker.noteQueueCanonicalIdentity(tid, uuid, row, task.history.generation);
+		return true;
+	};
+	string[] published;
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool publish, ulong) {
+		if (publish) published ~= format!"%s:%s"(seq, boundary.anchor);
+	};
+
+	write(path, content);
+	tracker.ingestMirrorRows(1, [first, second]);
+	auto rows = tracker.classifyClaudeFileRows(content, path);
+	assert(tracker.rebuildClaudeBoundaries(1, tracker.claudeFeeds[1], rows, null));
+
+	tracker.noteLiveBoundaryCandidate(1, 4,
+		`{"type":"item/started","item_type":"user_message","item_id":"cc-user-msg"}`);
+	assert(published == ["4:ordinary"]);
+	tracker.noteLiveBoundaryCandidate(1, 8,
+		`{"type":"item/started","item_type":"user_message","uuid":"canonical"}`);
+	assert(published == ["4:ordinary", "8:canonical"]);
+}
+
+@("Claude prompt ambiguity notifies once across mirror batches and verdict rebuilds")
+unittest
+{
+	import std.file : write;
+
+	enum first = `{"type":"user","uuid":"shared","message":{"role":"user","content":"first"}}`;
+	enum second = `{"type":"user","uuid":"shared","message":{"role":"user","content":"second"}}`;
+	enum third = `{"type":"user","uuid":"shared","message":{"role":"user","content":"third"}}`;
+	enum unrelated = `{"type":"user","uuid":"unique","message":{"role":"user","content":"unrelated"}}`;
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	foreach (resetOnCollision; [false, true])
+	{
+		write(path, "");
+		TaskData task = TaskData(1, "", "");
+		task.history.reset(Watermark.none());
+		JsonlTracker tracker;
+		tracker.getTask = (int) => &task;
+		tracker.historyGeneration = (int) => task.history.generation;
+		setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
+		startTestClaudeFeed(tracker, 1, path);
+		string[] notifications;
+		tracker.onClaudePromptUuidsBecameAmbiguous = (int, const(string)[] newlyAmbiguous) {
+			notifications ~= newlyAmbiguous;
+		};
+
+		string content;
+		foreach (i, row; [first, second, third, unrelated])
+		{
+			content ~= row ~ "\n";
+			write(path, content);
+			if (i == 1 && resetOnCollision)
+			{
+				auto rows = tracker.classifyClaudeFileRows(content, path);
+				tracker.resetClaudePromptUuidVerdict(1, tracker.claudeFeeds[1], rows, content.length);
+				assert(notifications == ["shared"]);
+			}
+			tracker.ingestMirrorRows(1, [row]);
+			assert(notifications == (i == 0 ? [] : ["shared"]));
+			auto rows = tracker.classifyClaudeFileRows(content, path);
+			tracker.resetClaudePromptUuidVerdict(1, tracker.claudeFeeds[1], rows, content.length);
+			assert(notifications == (i == 0 ? [] : ["shared"]));
+		}
 	}
 }

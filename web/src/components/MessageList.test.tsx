@@ -1370,6 +1370,45 @@ describe("MessageList task diagnostics", () => {
     );
   });
 
+  it("hides message editing when the prompt UUID is ambiguous", () => {
+    const prompt: DisplayMessage = {
+      id: "prompt",
+      uuid: "shared",
+      seq: 4,
+      type: "user",
+      content: [{ type: "text", text: "Legacy prompt" }],
+    };
+
+    const html = renderToString(
+      <MessageListWithTaskLinks
+        taskTid={1}
+        messages={[prompt]}
+        blocks={new Map()}
+        replacementEvents={
+          new Map([
+            [
+              4,
+              {
+                type: "item/started",
+                item_type: "user_message",
+                item_id: "prompt",
+                uuid: "shared",
+                native_uuid_ambiguous: true,
+              },
+            ],
+          ])
+        }
+        historyOperations={{ fork: {}, undo: {}, edit_message: true }}
+        isProcessing={false}
+        bandStatus=""
+        onEditMessage={() => {}}
+      />,
+    );
+
+    expect(html).toContain("Legacy prompt");
+    expect(html).not.toContain('title="Edit message"');
+  });
+
   it("keeps a metadata-bearing CyDo nudge editable", () => {
     const nudge: DisplayMessage = {
       id: "cydo-nudge-1",

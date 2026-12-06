@@ -2813,7 +2813,7 @@ export function useTaskManager(
       | {
           kind: "historyBoundary";
           tid: number;
-          msg: HistoryBoundaryEvent;
+          msg: AgnosticEvent;
           seq: number;
         }
       | {
@@ -2839,7 +2839,7 @@ export function useTaskManager(
     let buffer: BufferedMsg[] = [];
     const pendingHistoryBoundaries = new Map<
       number,
-      { msg: HistoryBoundaryEvent; seq: number }[]
+      { msg: AgnosticEvent; seq: number }[]
     >();
     let flushId: number | null = null;
     let flushTimerId: ReturnType<typeof setTimeout> | null = null;
@@ -3118,8 +3118,6 @@ export function useTaskManager(
       enqueue({ kind: "task", tid, msg, seq, ts });
     };
     conn.onHistoryBoundaryReplaced = (tid, msg, seq) => {
-      if (!hasHistoryBoundary(msg))
-        throw new Error("Replacement event has no history boundary");
       enqueue({ kind: "historyBoundary", tid, msg, seq });
     };
     conn.onUnconfirmedUserMessage = (

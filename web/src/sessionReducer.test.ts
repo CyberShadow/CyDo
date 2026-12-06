@@ -697,6 +697,34 @@ describe("history boundary replacement", () => {
     expect(next.replacementEvents.get(4)).toEqual(replacement);
   });
 
+  it("withdraws a prompt boundary without changing the displayed message", () => {
+    const event = {
+      type: "item/started" as const,
+      item_type: "user_message",
+      item_id: "prompt",
+    };
+    const state = {
+      ...makeState(),
+      messages: [
+        {
+          id: "prompt",
+          type: "user" as const,
+          content: [],
+          seq: 4,
+          rawSource: event,
+        },
+      ],
+    };
+    const published = replaceHistoryBoundary(
+      state,
+      { ...event, history_boundary: { anchor: "prompt", kind: "user" } },
+      4,
+    );
+    const withdrawn = replaceHistoryBoundary(published, event, 4);
+    expect(withdrawn.messages).toBe(state.messages);
+    expect(withdrawn.replacementEvents.get(4)).toEqual(event);
+  });
+
   it("rejects invalid replacement targets", () => {
     const state = makeState();
     expect(() =>
@@ -881,6 +909,21 @@ describe("live user echo reconciliation", () => {
       }),
     ]);
   }
+
+  it("keeps an ambiguous replay prompt separate from a pending Claude send", () => {
+    const state: TaskState = { ...makeUnconfirmedState(), driver: "claude" };
+    const legacy = reduceMessage(
+      state,
+      {
+        ...replayUserEvent,
+        uuid: correlationId,
+        native_uuid_ambiguous: true,
+      },
+      replaySeq,
+    );
+    expect(userMessages(legacy)).toHaveLength(2);
+    expect(legacy.messages).toContain(state.messages[0]);
+  });
 
   it("keeps the replay-backed user message pending until a later confirmation", () => {
     let state: TaskState = makeUnconfirmedState();
