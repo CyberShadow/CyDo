@@ -131,10 +131,40 @@ final class DraftImageService
 	}
 }
 
+version (unittest)
+{
+	import ae.utils.promise : Promise;
+	import cydo.runtime.image.converter : HeicConversionStatus;
+
+	private final class GatedFakeConverter : HeicConverter
+	{
+		immutable(ubyte)[][] inputs;
+		Promise!(immutable(ubyte)[])[] gates;
+
+		override @property HeicConversionStatus status()
+		{
+			return HeicConversionStatus(true);
+		}
+
+		override void retire() {}
+
+		override Promise!(immutable(ubyte)[]) toJpeg(immutable(ubyte)[] input)
+		{
+			inputs ~= input;
+			auto gate = new Promise!(immutable(ubyte)[]);
+			gates ~= gate;
+			return gate;
+		}
+	}
+
+	// The brand box is sufficient for upload validation. The fake supplies the JPEG.
+	enum testHeicBytes = "\x00\x00\x00\x10ftypheic\x00\x00\x00\x00";
+	enum testJpegBytes = cast(immutable(ubyte)[]) "\xff\xd8\xff\xd9";
+}
+
 version (unittest) private final class DraftImageTestFixture
 {
 	import cydo.domain.storage.persistence : Durability;
-	import cydo.server.attachment_intake : GatedFakeConverter, testHeicBytes;
 
 	enum id = "46bb1404-49e1-4d81-9830-d43879aa48cc";
 	enum png = cast(immutable(ubyte)[]) "\x89PNG\r\n\x1a\n";
@@ -194,7 +224,6 @@ unittest
 unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
-	import cydo.server.attachment_intake : testJpegBytes;
 
 	auto fixture = new DraftImageTestFixture;
 	fixture.upload("Original photo.heic", "image/heic", fixture.heic);
@@ -215,7 +244,6 @@ unittest
 unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
-	import cydo.server.attachment_intake : testJpegBytes;
 
 	auto fixture = new DraftImageTestFixture;
 	const tid = fixture.task.tid;

@@ -115,8 +115,6 @@ import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
 import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, resolveIsolationFlags;
 version (unittest) import cydo.workflow.tools.backend : RecordingEnricher, awaitTestMailboxEvent, makeTestWorkflowToolsBackend;
 
-version (unittest) import cydo.runtime.image.converter : UnavailableHeicConverter;
-import cydo.server.attachment_intake : AttachmentRejection, SubmissionIntake, needsNormalization;
 import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
@@ -392,7 +390,6 @@ class App
 	private string webDistDir;
 	private HeicConverter heicConverter;
 	private DraftImageService draftImages;
-	private SubmissionIntake submissionIntake;
 	// JSONL file tracking state
 	private JsonlTracker jsonlTracker;
 	// HTTP authentication mode
@@ -2425,35 +2422,18 @@ class App
 			blocks = jsonParse!(ContentBlock[])(json.content.json);
 		if (blocks.length > 0 && !validateBrowserMessageNonce(ws, json.correlation_id, -1))
 			return;
-		int attachment = 0;
 		foreach (ref block; blocks)
 		{
-			if (block.type == "draft_image")
-			{
-				sendBrowserSubmissionRejected(ws, json.correlation_id, -1,
-					BrowserSubmissionRejectionKind.attachment_rejected,
-					"draft images can only be sent in a message", attachment);
-				return;
-			}
-			if (block.type == "image")
-				attachment++;
-		}
-		if (!needsNormalization(blocks))
-			return createBrowserTask(ws, json, projectPath, ep, blocks);
-
-		submissionIntake.normalize(blocks).then((ContentBlock[] normalized) {
-			// Run creation in the event loop so exceptions follow the synchronous create path.
-			onNextTick(socketManager, {
-				auto current = validateBrowserEntryPoint(ws, projectPath, json.entry_point, json.correlation_id);
-				if (current !is null)
-					createBrowserTask(ws, json, projectPath, current, normalized);
-			});
-		}, (Exception e) {
-			auto rejection = cast(AttachmentRejection) e;
-			assert(rejection !is null);
+			if (block.type != "image" && block.type != "draft_image")
+				continue;
+			auto reason = block.type == "image"
+				? "inline images are not supported"
+				: "draft images can only be sent in a message";
 			sendBrowserSubmissionRejected(ws, json.correlation_id, -1,
-				BrowserSubmissionRejectionKind.attachment_rejected, rejection.msg, rejection.attachment);
-		}).ignoreResult();
+				BrowserSubmissionRejectionKind.attachment_rejected, reason, 0);
+			return;
+		}
+		createBrowserTask(ws, json, projectPath, ep, blocks);
 	}
 
 	private const(UserEntryPointDef)* validateBrowserEntryPoint(WebSocketAdapter ws,
@@ -3111,8 +3091,13 @@ class App
 			if (block.type != "image" && block.type != "draft_image")
 				continue;
 			attachment++;
-			if (block.type != "draft_image")
-				continue;
+			if (block.type == "image")
+			{
+				sendBrowserSubmissionRejected(ws, msgNonce, tid,
+					BrowserSubmissionRejectionKind.attachment_rejected,
+					"inline images are not supported", attachment);
+				return;
+			}
 
 			auto stored = draftImages.load(tid, block.id);
 			if (stored.isNull)
@@ -3128,23 +3113,8 @@ class App
 		if (msgNonce.length > 0)
 			td.inFlightUiNonceLineage[msgNonce] = submissionLineage;
 
-		submissionIntake.submit(tid, blocks, (ContentBlock[] normalized) {
-			dispatchBrowserSubmission(ws, tid, msgNonce, submissionLineage, normalized,
-				draftAtSubmission, draftImagesAtSubmission);
-		}, (AttachmentRejection rejection) {
-			auto current = tid in tasks;
-			auto refusal = browserSubmissionRefusal(tid, submissionLineage);
-			if (refusal.kind == BrowserSubmissionRejectionKind.history_cancelled)
-			{
-				releaseUiNonceLease(current, msgNonce, submissionLineage, refusal.kind, refusal.reason);
-				sendBrowserSubmissionRejected(ws, msgNonce, tid, refusal.kind, refusal.reason);
-				return;
-			}
-			if (current !is null)
-				releaseUiNonceLease(current, msgNonce, submissionLineage);
-			sendBrowserSubmissionRejected(ws, msgNonce, tid,
-				BrowserSubmissionRejectionKind.attachment_rejected, rejection.msg, rejection.attachment);
-		});
+		dispatchBrowserSubmission(ws, tid, msgNonce, submissionLineage, blocks,
+			draftAtSubmission, draftImagesAtSubmission);
 	}
 
 	private void dispatchBrowserSubmission(WebSocketAdapter ws, int tid, string msgNonce,
@@ -5529,11 +5499,10 @@ class App
 			if (heicConverter is converter)
 				broadcastServerStatus();
 		});
+		auto previous = heicConverter;
 		heicConverter = converter;
-		if (submissionIntake is null)
-			submissionIntake = new SubmissionIntake(converter);
-		else
-			submissionIntake.setConverter(converter);
+		if (previous !is null)
+			previous.retire();
 	}
 
 	private bool tryApplyRuntimeConfig()
@@ -7182,6 +7151,8 @@ unittest
 
 unittest
 {
+	import cydo.runtime.image.converter : UnavailableHeicConverter;
+
 	@JSONPartial static struct FrameHeader { string type; }
 
 	auto defsScratch = TestDir("a");
@@ -7277,14 +7248,13 @@ unittest
 }
 
 version (unittest)
-	import cydo.server.attachment_intake : GatedFakeConverter, testHeicBlock, testJpegBytes;
+	import cydo.server.draft_images : testHeicBytes, testJpegBytes;
 
 version (unittest) private final class GatedSubmissionFixture
 {
 	import cydo.protocol : DraftImage;
 
 	App app;
-	GatedFakeConverter converter;
 	GatedSubmissionSession session;
 	SubmissionCaptureWebSocket socket;
 	string[] submissionMessages;
@@ -7327,7 +7297,7 @@ version (unittest) private final class GatedSubmissionFixture
 		runner.resolveTaskHistoryOverride = resolve;
 	}
 
-	DraftImage uploadTestDraftPng(string id)
+	DraftImage uploadTestDraftPng(int tid, string id)
 	{
 		import ae.net.http.common : HttpStatusCode;
 		import cydo.web.transport : DraftImageUploadResult;
@@ -7346,9 +7316,6 @@ version (unittest) private final class GatedSubmissionFixture
 	{
 		app = new App(buildPath(root, "config"));
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
-		converter = new GatedFakeConverter;
-		app.heicConverter = converter;
-		app.submissionIntake = new SubmissionIntake(converter);
 		app.persistence = Persistence(dbPath, Durability.fast);
 		app.initializeDraftImageService();
 		app.taskLifecycle = TaskLifecycle(
@@ -8217,39 +8184,6 @@ version (unittest) private string testUserCorrelation(TranslatedEvent event)
 
 version (unittest) private import cydo.foundation.testing : drainNextTicks;
 
-version (unittest) private WsMessage testBrowserHeicSubmission(int tid, string text, string nonce)
-{
-	auto message = testBrowserSubmission(tid, text, nonce);
-	message.content = JSONFragment(toJson([ContentBlock("text", text), testHeicBlock()]));
-	return message;
-}
-
-@("History reset cancels a browser UUID even if pending HEIC normalization fails")
-unittest
-{
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	fixture.app.tasks[fixture.tid].agentName = "test";
-	enum nonce = "00000000-0000-4000-8000-000000000098";
-	auto message = testBrowserHeicSubmission(fixture.tid, "photo in old history", nonce);
-	fixture.app.handleUserMessage(fixture.socket, message);
-	drainNextTicks();
-	assert(fixture.converter.gates.length == 1);
-	fixture.app.resetHistoryWatermarkOnly(fixture.tid);
-	fixture.app.handleUserMessage(fixture.socket, message);
-	drainNextTicks();
-	assert(fixture.converter.gates.length == 1, "Unresolved UUID started twice");
-	fixture.converter.gates[0].reject(new Exception("converter failed after reset"));
-	drainNextTicks();
-	auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
-	fixture.app.handleUserMessage(fixture.socket, message);
-	drainNextTicks();
-	auto replay = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
-	assert(receipt.kind == "history_cancelled" && receipt == replay);
-	assert(fixture.converter.gates.length == 1 && fixture.session.sendCalls == 0);
-}
-
 version (unittest) private auto assertBrowserRejection(
 	SubmissionCaptureWebSocket socket, string nonce, int tid, BrowserSubmissionRejectionKind kind)
 {
@@ -8269,59 +8203,27 @@ version (unittest) private auto assertBrowserRejection(
 	return rejection;
 }
 
-version (unittest) private ContentBlock testNormalizedJpeg()
-{
-	import std.base64 : Base64;
-	return ContentBlock(type: "image", data: Base64.encode(testJpegBytes), media_type: "image/jpeg");
-}
-
+@("A message rejects an inline image after a draft image reference")
 unittest
 {
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	auto task = &fixture.app.tasks[fixture.tid];
-	task.agentName = "test";
-	auto message = testBrowserHeicSubmission(fixture.tid, "photo", "00000000-0000-4000-8000-000000000050");
-	fixture.app.handleUserMessage(fixture.socket, message);
-	drainNextTicks();
-	assert(message.correlation_id in task.inFlightUiNonceLineage);
-	fixture.app.handleUserMessage(fixture.socket, message);
-	drainNextTicks();
-	assert(fixture.converter.gates.length == 1 && fixture.session.sendCalls == 0
-		&& fixture.socket.sent.length == 0);
-
-	fixture.converter.gates[0].fulfill(testJpegBytes);
-	drainNextTicks();
-	assert(fixture.session.sendCalls == 1);
-	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
-	drainNextTicks();
-	assert(fixture.session.sendCalls == 1 && message.correlation_id in task.recentNonces);
-}
-
-unittest
-{
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
 	fixture.session.acceptsImages = true;
-	auto message = testBrowserHeicSubmission(fixture.tid, "photo", "00000000-0000-4000-8000-000000000051");
+	auto stored = fixture.uploadTestDraftPng(fixture.tid, "00000000-0000-4000-8000-000000000201");
+	auto message = testBrowserSubmission(fixture.tid, "photo", "00000000-0000-4000-8000-000000000050");
+	message.content = JSONFragment(toJson([ContentBlock(type: "draft_image", id: stored.id),
+		ContentBlock("text", "photo"), ContentBlock(type: "image", data: "iVBORw0KGgo=", media_type: "image/png")]));
+
 	fixture.app.handleUserMessage(fixture.socket, message);
 	drainNextTicks();
-	fixture.converter.gates[0].fulfill(testJpegBytes);
-	drainNextTicks();
-
-	auto expected = [ContentBlock("text", "photo"), testNormalizedJpeg()];
-	assert(fixture.session.sendCalls == 1 && fixture.session.contents[0] == expected);
-	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
-	drainNextTicks();
-	assert(fixture.submissionMessages.length == 1);
-	auto envelope = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[0]);
-	auto event = jsonParse!ItemStartedEvent(envelope.unconfirmedUserEvent.json);
-	assert(envelope.tid == fixture.tid && event.content == expected);
-	assert(envelope.agent_acked);
-	assert(parseJSON(fixture.submissionMessages[0])["seq"].integer == 0);
+	auto rejection = assertBrowserRejection(fixture.socket, message.correlation_id, fixture.tid,
+		BrowserSubmissionRejectionKind.attachment_rejected);
+	assert(rejection["attachment"].integer == 1);
+	assert(rejection["reason"].str == "inline images are not supported");
+	assert(fixture.session.sendCalls == 0);
+	assert(!fixture.app.persistence.loadDraftImage(fixture.tid, stored.id).isNull);
 }
 
 @("A Claude local enqueue reaches its origin once regardless of subscription")
@@ -8392,27 +8294,6 @@ unittest
 	assert(receipt.tid == tid && receipt.correlation_id == nonce && receipt.agent_acked);
 	assert(task.history.length == 1 && parseJSON(receipts[0])["seq"].integer == 0);
 }
-
-unittest
-{
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	fixture.app.tasks[fixture.tid].agentName = "test";
-	fixture.app.handleUserMessage(fixture.socket,
-		testBrowserHeicSubmission(fixture.tid, "first", "00000000-0000-4000-8000-000000000052"));
-	fixture.app.handleUserMessage(fixture.socket,
-		testBrowserSubmission(fixture.tid, "second", "00000000-0000-4000-8000-000000000053"));
-	drainNextTicks();
-	assert(fixture.converter.gates.length == 1 && fixture.session.sendCalls == 0);
-	fixture.converter.gates[0].fulfill(testJpegBytes);
-	drainNextTicks();
-	assert(fixture.session.correlations == ["00000000-0000-4000-8000-000000000052", "00000000-0000-4000-8000-000000000053"]);
-	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
-	fixture.session.accept(1, AgentSubmissionReceipt.appServerAccepted);
-	drainNextTicks();
-}
-
 @("Delayed acceptance preserves draft edits saved after submission")
 unittest
 {
@@ -8423,7 +8304,7 @@ unittest
 	task.agentName = "test";
 	fixture.session.acceptsImages = true;
 	enum submittedDraft = "draft being submitted";
-	enum newerDraft = "new draft saved during conversion";
+	enum newerDraft = "new draft saved before acceptance";
 
 	void saveDraft(string draft)
 	{
@@ -8435,28 +8316,25 @@ unittest
 	enum submittedId = "00000000-0000-4000-8000-000000000201";
 	enum newerId = "00000000-0000-4000-8000-000000000202";
 	enum unreferencedId = "00000000-0000-4000-8000-000000000203";
-	auto submittedImage = fixture.uploadTestDraftPng(submittedId);
-	auto unreferencedImage = fixture.uploadTestDraftPng(unreferencedId);
+	auto submittedImage = fixture.uploadTestDraftPng(fixture.tid, submittedId);
+	auto unreferencedImage = fixture.uploadTestDraftPng(fixture.tid, unreferencedId);
 	saveDraft(submittedDraft);
 	auto message = testBrowserSubmission(fixture.tid, submittedDraft, "00000000-0000-4000-8000-000000000054");
-	message.content = JSONFragment(toJson([ContentBlock("text", submittedDraft), testHeicBlock(),
+	message.content = JSONFragment(toJson([ContentBlock("text", submittedDraft),
 		ContentBlock(type: "draft_image", id: submittedId)]));
 	fixture.app.handleUserMessage(fixture.socket, message);
 	fixture.app.handleUserMessage(fixture.socket,
 		testBrowserSubmission(fixture.tid, submittedDraft, "00000000-0000-4000-8000-000000000055"));
 	drainNextTicks();
-	assert(fixture.converter.gates.length == 1 && fixture.session.sendCalls == 0);
-
 	assert(task.draftImages == [submittedImage, unreferencedImage]);
+	assert(fixture.session.sendCalls == 2);
 	saveDraft(newerDraft);
-	fixture.converter.gates[0].fulfill(testJpegBytes);
-	drainNextTicks();
 	assert(fixture.session.correlations == ["00000000-0000-4000-8000-000000000054", "00000000-0000-4000-8000-000000000055"]);
 	auto delivered = fixture.session.contents[0];
-	assert(delivered == [ContentBlock("text", submittedDraft), testNormalizedJpeg(),
+	assert(delivered == [ContentBlock("text", submittedDraft),
 		ContentBlock(type: "image", data: "iVBORw0KGgo=", media_type: "image/png")]);
 
-	auto newerImage = fixture.uploadTestDraftPng(newerId);
+	auto newerImage = fixture.uploadTestDraftPng(fixture.tid, newerId);
 	assert(task.draftImages == [submittedImage, unreferencedImage, newerImage]);
 	foreach (i, nonce; fixture.session.correlations)
 	{
@@ -8480,7 +8358,7 @@ unittest
 	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
-	auto stored = fixture.uploadTestDraftPng("00000000-0000-4000-8000-000000000201");
+	auto stored = fixture.uploadTestDraftPng(fixture.tid, "00000000-0000-4000-8000-000000000201");
 	auto message = testBrowserSubmission(fixture.tid, "photo", "00000000-0000-4000-8000-000000000054");
 	message.content = JSONFragment(toJson([ContentBlock(type: "draft_image", id: stored.id),
 		ContentBlock("text", "photo"), ContentBlock(type: "draft_image",
@@ -8504,7 +8382,7 @@ unittest
 	auto task = &fixture.app.tasks[fixture.tid];
 	task.agentName = "test";
 	fixture.session.acceptsImages = true;
-	auto stored = fixture.uploadTestDraftPng("00000000-0000-4000-8000-000000000201");
+	auto stored = fixture.uploadTestDraftPng(fixture.tid, "00000000-0000-4000-8000-000000000201");
 	auto message = testBrowserSubmission(fixture.tid, "photo", "00000000-0000-4000-8000-000000000054");
 	message.content = JSONFragment(toJson([ContentBlock("text", "photo"),
 		ContentBlock(type: "draft_image", id: stored.id)]));
@@ -8533,54 +8411,39 @@ unittest
 			task.beginConfirmedNativeUndo();
 		else
 			task.archiving = true;
-		auto message = testBrowserHeicSubmission(fixture.tid, "blocked photo", "00000000-0000-4000-8000-000000000056");
+		auto message = testBrowserSubmission(fixture.tid, "blocked message", "00000000-0000-4000-8000-000000000056");
 		fixture.app.handleUserMessage(fixture.socket, message);
 		assertBrowserRejection(fixture.socket, message.correlation_id, fixture.tid, undo
 			? BrowserSubmissionRejectionKind.native_undo_refused
 			: BrowserSubmissionRejectionKind.task_archiving);
 		drainNextTicks();
-		assert(fixture.converter.inputs.length == 0 && fixture.session.sendCalls == 0);
+		assert(fixture.session.sendCalls == 0);
 	}
 }
 
-unittest
+version (linux) @("Draft image upload refuses HEIC while the converter is starting") unittest
 {
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	fixture.app.tasks[fixture.tid].agentName = "test";
-	fixture.app.heicConverter = new UnavailableHeicConverter("no bwrap");
-	fixture.app.submissionIntake = new SubmissionIntake(fixture.app.heicConverter);
-	auto message = testBrowserHeicSubmission(fixture.tid, "photo", "00000000-0000-4000-8000-000000000057");
-	fixture.app.handleUserMessage(fixture.socket, message);
-	drainNextTicks();
-	auto rejection = assertBrowserRejection(fixture.socket, message.correlation_id, fixture.tid,
-		BrowserSubmissionRejectionKind.attachment_rejected);
-	assert(rejection["attachment"].integer == 0 && rejection["reason"].str.canFind("no bwrap"));
-	assert(fixture.session.sendCalls == 0);
-}
-
-version (linux) unittest
-{
+	import ae.net.http.common : HttpStatusCode;
 	import cydo.runtime.image.converter : makeGatedStartupConverter;
+	import cydo.web.transport : DraftImageUploadResult;
 
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
 	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-	fixture.app.tasks[fixture.tid].agentName = "test";
 	auto gate = new Promise!(immutable(ubyte)[]);
 	fixture.app.heicConverter = makeGatedStartupConverter(gate, &fixture.app.broadcastServerStatus);
-	fixture.app.submissionIntake = new SubmissionIntake(fixture.app.heicConverter);
+	enum id = "00000000-0000-4000-8000-000000000058";
 
-	auto message = testBrowserHeicSubmission(fixture.tid, "photo", "00000000-0000-4000-8000-000000000058");
-	fixture.app.handleUserMessage(fixture.socket, message);
+	size_t responses;
+	fixture.app.uploadDraftImage(fixture.tid, id, "photo.heic", "image/heic",
+		cast(immutable(ubyte)[]) testHeicBytes, (DraftImageUploadResult result) {
+			responses++;
+			assert(result.status == HttpStatusCode.UnprocessableContent);
+			assert(result.reason ==
+				"HEIC conversion is unavailable on this server: checking the HEIC converter");
+		});
 	drainNextTicks();
-	auto rejection = assertBrowserRejection(fixture.socket, message.correlation_id, fixture.tid,
-		BrowserSubmissionRejectionKind.attachment_rejected);
-	assert(rejection["attachment"].integer == 0);
-	assert(rejection["reason"].str ==
-		"HEIC conversion is unavailable on this server: checking the HEIC converter");
-	assert(fixture.session.sendCalls == 0);
+	assert(responses == 1 && fixture.app.persistence.loadDraftImage(fixture.tid, id).isNull);
 	gate.fulfill(testJpegBytes);
 	drainNextTicks();
 }
@@ -9379,6 +9242,7 @@ unittest
 unittest
 {
 	import std.conv : to;
+	import cydo.runtime.image.converter : UnavailableHeicConverter;
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
@@ -9387,6 +9251,7 @@ unittest
 	auto tid = fixture.tid;
 	app.tasks[tid].agentName = "test";
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
+	app.heicConverter = new UnavailableHeicConverter("not configured");
 
 	auto previousLogger = stdThreadLocalLog;
 	scope (exit) stdThreadLocalLog = previousLogger;
@@ -10279,8 +10144,7 @@ unittest
 	fixture.app.handleCreateTaskMsg(fixture.socket,
 		createMessage("cancelled direct first message", "00000000-0000-4000-8000-000000000030"));
 	assert(fixture.socket.sent.length > 0
-		&& fixture.socket.sent[0].canFind(`"type":"task_created"`)
-		&& fixture.converter.inputs.length == 0, "Text-only creation is synchronous");
+		&& fixture.socket.sent[0].canFind(`"type":"task_created"`), "Text-only creation is synchronous");
 	auto cancelledTid = latestTid();
 	auto cancelled = &fixture.app.tasks[cancelledTid];
 	drainNextTicks();
@@ -10611,22 +10475,8 @@ unittest
 	enum normalLaunchNonce = "00000000-0000-4000-8000-000000000010";
 	fixture.app.handleUserMessage(fixture.socket,
 		testBrowserSubmission(normalTid, "normal launch failure", normalLaunchNonce));
-	{
-		enum photoNonce = "00000000-0000-4000-8000-000000000099";
-		auto photo = testBrowserHeicSubmission(normalTid, "photo during launch", photoNonce);
-		auto gateIndex = fixture.converter.gates.length;
-		auto lineage = fixture.app.tasks[normalTid].history.lineage;
-		fixture.app.handleUserMessage(fixture.socket, photo);
-		assertLaunchRejected(normalTid, normalLaunchNonce, true);
-		assert(fixture.app.tasks[normalTid].history.lineage == lineage + 1);
-		assert(fixture.converter.gates.length == gateIndex + 1);
-		fixture.socket.sent = null;
-		fixture.converter.gates[gateIndex].fulfill(testJpegBytes);
-		drainNextTicks();
-		assertBrowserRejection(fixture.socket, photoNonce, normalTid,
-			BrowserSubmissionRejectionKind.history_cancelled);
-		assert(failingRunner.launchAttempts == 2 && fixture.session.sendCalls == sendsBeforeLaunchFailures);
-	}
+	assertLaunchRejected(normalTid, normalLaunchNonce, true);
+	assert(failingRunner.launchAttempts == 2 && fixture.session.sendCalls == sendsBeforeLaunchFailures);
 
 	assert(normalLaunchNonce !in fixture.app.tasks[normalTid].inFlightUiNonceLineage);
 
@@ -11352,138 +11202,36 @@ unittest
 		drainNextTicks();
 	}
 
-	// Reuse the real entry point and worktree fixture for the attachment cases.
-	fixture.session.acceptsImages = true;
-	auto photoCreate = createMessage("first photo", "00000000-0000-4000-8000-000000000059");
-	photoCreate.content = JSONFragment(toJson([ContentBlock("text", "first photo"), testHeicBlock()]));
-	auto beforePhotoTid = latestTid();
-	auto beforePhotoTaskCount = fixture.app.tasks.length;
-	auto photoSendIndex = fixture.session.sendCalls;
-	auto photoGateIndex = fixture.converter.gates.length;
-	fixture.socket.sent = null;
-	fixture.app.handleCreateTaskMsg(fixture.socket, photoCreate);
-	drainNextTicks();
-	assert(fixture.converter.gates.length == photoGateIndex + 1 && fixture.socket.sent.length == 0
-		&& latestTid() == beforePhotoTid && fixture.app.tasks.length == beforePhotoTaskCount
-		&& fixture.session.sendCalls == photoSendIndex);
+	// Reuse the valid entry point to exercise submission validation before creation.
+	auto beforeAttachmentTid = latestTid();
+	auto beforeAttachmentTaskCount = fixture.app.tasks.length;
+	auto beforeAttachmentSends = fixture.session.sendCalls;
 
-	fixture.converter.gates[photoGateIndex].fulfill(testJpegBytes);
-	drainNextTicks();
-	auto photoTid = latestTid();
-	assert(photoTid > beforePhotoTid && fixture.app.tasks.length == beforePhotoTaskCount + 1);
-	auto createdPhotoTask = parseJSON(fixture.socket.sent[0]);
-	assert(createdPhotoTask["type"].str == "task_created"
-		&& createdPhotoTask["tid"].integer == photoTid
-		&& createdPhotoTask["correlation_id"].str == photoCreate.correlation_id);
-	assert(fixture.session.sendCalls == photoSendIndex + 1);
-	auto photoContent = fixture.session.contents[photoSendIndex];
-	assert(photoContent.length == 2 && photoContent[1] == testNormalizedJpeg());
-	fixture.session.accept(photoSendIndex, AgentSubmissionReceipt.appServerAccepted);
-	drainNextTicks();
-
-	import cydo.runtime.image.bounded_filter : FilterFailure, FilterFailureKind;
-	photoCreate.correlation_id = "00000000-0000-4000-8000-00000000005a";
+	auto inlineImageCreate = createMessage("first photo", "00000000-0000-4000-8000-000000000059");
+	inlineImageCreate.content = JSONFragment(toJson([ContentBlock("text", "first photo"),
+		ContentBlock(type: "image", data: "iVBORw0KGgo=", media_type: "image/png")]));
 	fixture.socket.sent = null;
-	fixture.app.handleCreateTaskMsg(fixture.socket, photoCreate);
+	fixture.app.handleCreateTaskMsg(fixture.socket, inlineImageCreate);
 	drainNextTicks();
-	assert(fixture.converter.gates.length == photoGateIndex + 2 && fixture.socket.sent.length == 0);
-	fixture.converter.gates[photoGateIndex + 1].reject(new FilterFailure(FilterFailureKind.failed));
-	drainNextTicks();
-	auto photoRejection = assertBrowserRejection(fixture.socket, photoCreate.correlation_id, -1,
+	auto inlineImageRejection = assertBrowserRejection(fixture.socket, inlineImageCreate.correlation_id, -1,
 		BrowserSubmissionRejectionKind.attachment_rejected);
-	assert(photoRejection["attachment"].integer == 0 && photoRejection["reason"].str == "conversion failed");
-	assert(fixture.socket.sent.length == 1);
-	assert(latestTid() == photoTid && fixture.app.tasks.length == beforePhotoTaskCount + 1
-		&& fixture.session.sendCalls == photoSendIndex + 1);
+	assert(inlineImageRejection["attachment"].integer == 0);
+	assert(inlineImageRejection["reason"].str == "inline images are not supported");
+	assert(latestTid() == beforeAttachmentTid && fixture.app.tasks.length == beforeAttachmentTaskCount
+		&& fixture.session.sendCalls == beforeAttachmentSends);
 
 	auto draftImageCreate = createMessage("draft photo", "00000000-0000-4000-8000-00000000005b");
-	draftImageCreate.content = JSONFragment(toJson([testNormalizedJpeg(), ContentBlock("text", "draft photo"),
+	draftImageCreate.content = JSONFragment(toJson([ContentBlock("text", "draft photo"),
 		ContentBlock(type: "draft_image", id: "00000000-0000-4000-8000-000000000201")]));
 	fixture.socket.sent = null;
 	fixture.app.handleCreateTaskMsg(fixture.socket, draftImageCreate);
 	drainNextTicks();
 	auto draftImageRejection = assertBrowserRejection(fixture.socket, draftImageCreate.correlation_id, -1,
 		BrowserSubmissionRejectionKind.attachment_rejected);
-	assert(draftImageRejection["attachment"].integer == 1);
+	assert(draftImageRejection["attachment"].integer == 0);
 	assert(draftImageRejection["reason"].str == "draft images can only be sent in a message");
-	assert(latestTid() == photoTid && fixture.app.tasks.length == beforePhotoTaskCount + 1
-		&& fixture.session.sendCalls == photoSendIndex + 1);
-
-	void assertPendingPhoto(bool cancelHistory)
-	{
-		auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
-		auto tid = fixture.app.createEntryPointTask("create", projectPath, "claude", ep);
-		auto task = &fixture.app.tasks[tid];
-		fixture.app.clientHub.subscribe(fixture.socket, tid);
-		fixture.socket.sent = null;
-		auto message = testBrowserHeicSubmission(tid, "pending photo", "00000000-0000-4000-8000-00000000005b");
-		auto sends = fixture.session.sendCalls;
-		auto launches = launchCount;
-		auto gateIndex = fixture.converter.gates.length;
-		auto path = worktreePathForTaskDir(fixture.app.taskPathResolver.taskDir(task));
-		auto reads = taskDirReads;
-		assert(task.status == TaskStatus.pending && task.worktreeTid == 0 && !exists(path));
-		assert(!task.processQueue.alivePending && !fixture.app.taskAlive(tid));
-
-		fixture.app.handleUserMessage(fixture.socket, message);
-		drainNextTicks();
-		assert(fixture.converter.gates.length == gateIndex + 1);
-		assert(message.correlation_id in task.inFlightUiNonceLineage);
-		assert(taskDirReads == reads && launchCount == launches);
-		if (cancelHistory)
-		{
-			task.history.reset(Watermark.none());
-			fixture.converter.gates[gateIndex].fulfill(testJpegBytes);
-			drainNextTicks();
-			assertBrowserRejection(fixture.socket, message.correlation_id, tid,
-				BrowserSubmissionRejectionKind.history_cancelled);
-		}
-		else
-		{
-			fixture.converter.gates[gateIndex].reject(new FilterFailure(FilterFailureKind.failed));
-			drainNextTicks();
-			auto refusal = assertBrowserRejection(fixture.socket, message.correlation_id, tid,
-				BrowserSubmissionRejectionKind.attachment_rejected);
-			assert(refusal["attachment"].integer == 0 && refusal["reason"].str == "conversion failed");
-		}
-
-		assert(taskDirReads == reads, "A refused submission must stop before prompt framing");
-		assert(!task.processQueue.alivePending && launchCount == launches);
-		assert(task.status == TaskStatus.pending && task.description.length == 0
-			&& task.worktreeTid == 0 && !exists(path) && task.history.length == 0);
-		auto row = rowFor(tid);
-		assert(row.status == TaskStatus.pending && row.description.length == 0 && row.worktreeTid == 0);
-		assert(message.correlation_id !in task.inFlightUiNonceLineage);
-		assert(fixture.session.sendCalls == sends && fixture.socket.sent.length == 1);
-
-		if (cancelHistory)
-		{
-			fixture.socket.sent = null;
-			fixture.app.handleUserMessage(fixture.socket, message);
-			drainNextTicks();
-			assertBrowserRejection(fixture.socket, message.correlation_id, tid,
-				BrowserSubmissionRejectionKind.history_cancelled);
-			assert(fixture.converter.gates.length == gateIndex + 1);
-			assert(fixture.session.sendCalls == sends);
-			message.correlation_id = "00000000-0000-4000-8000-000000000107";
-		}
-		fixture.app.handleUserMessage(fixture.socket, message);
-		drainNextTicks();
-		assert(fixture.converter.gates.length == gateIndex + 2);
-		fixture.converter.gates[gateIndex + 1].fulfill(testJpegBytes);
-		drainNextTicks();
-		assert(taskDirReads > reads && launchCount == launches + 1);
-		assert(task.worktreeTid == tid && rowFor(tid).worktreeTid == tid && exists(path));
-		assert(fixture.session.sendCalls == sends + 1);
-		fixture.session.accept(sends, AgentSubmissionReceipt.appServerAccepted);
-		drainNextTicks();
-		assert(message.correlation_id in task.recentNonces && task.description == "pending photo");
-		assert(message.correlation_id !in task.inFlightUiNonceLineage);
-		assert(submissionRejectionCount(fixture.socket.sent) == 1);
-	}
-
-	assertPendingPhoto(false);
-	assertPendingPhoto(true);
+	assert(latestTid() == beforeAttachmentTid && fixture.app.tasks.length == beforeAttachmentTaskCount
+		&& fixture.session.sendCalls == beforeAttachmentSends);
 
 	{
 		auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
@@ -11530,8 +11278,10 @@ unittest
 		assert(task.overrides == overrideRequest.overrides);
 
 		auto sends = fixture.session.sendCalls;
+		fixture.session.acceptsImages = true;
 		auto imageOnly = testBrowserSubmission(tid, "", "10000000-0000-4000-8000-00000000020c");
-		imageOnly.content = JSONFragment(toJson([testNormalizedJpeg()]));
+		auto image = fixture.uploadTestDraftPng(tid, imageOnly.correlation_id);
+		imageOnly.content = JSONFragment(toJson([ContentBlock(type: "draft_image", id: image.id)]));
 		fixture.app.handleUserMessage(fixture.socket, imageOnly);
 		drainNextTicks();
 		assert(fixture.session.sendCalls == sends + 1);
@@ -11554,31 +11304,20 @@ unittest
 		*gate = SetInfo!bool(true);
 	}
 
-	foreach (createWithContent; [false, true])
 	{
-		auto imageContent = JSONFragment(toJson([testNormalizedJpeg()]));
 		auto sends = fixture.session.sendCalls;
-		int tid;
-		if (createWithContent)
-		{
-			auto imageCreate = createMessage("", "10000000-0000-4000-8000-000000000205");
-			imageCreate.content = imageContent;
-			fixture.app.handleWsMessage(fixture.socket, toJson(imageCreate));
-			tid = latestTid();
-		}
-		else
-		{
-			auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
-			tid = fixture.app.createEntryPointTask("create", projectPath, "claude", ep);
-			auto imageSend = testBrowserSubmission(tid, "", "10000000-0000-4000-8000-00000000020e");
-			imageSend.content = imageContent;
-			fixture.app.handleWsMessage(fixture.socket, toJson(imageSend));
-		}
+		auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
+		auto tid = fixture.app.createEntryPointTask("create", projectPath, "claude", ep);
+		auto imageSend = testBrowserSubmission(tid, "", "10000000-0000-4000-8000-00000000020e");
+		auto image = fixture.uploadTestDraftPng(tid, imageSend.correlation_id);
+		imageSend.content = JSONFragment(toJson([ContentBlock(type: "draft_image", id: image.id)]));
+		fixture.app.handleWsMessage(fixture.socket, toJson(imageSend));
 
 		drainNextTicks();
 		assert(fixture.session.sendCalls == sends + 1);
 		assert(extractContentText(fixture.session.contents[sends]).canFind("Review request:"));
-		assert(fixture.session.contents[sends][$ - 1] == testNormalizedJpeg());
+		assert(fixture.session.contents[sends][$ - 1] ==
+			ContentBlock(type: "image", data: "iVBORw0KGgo=", media_type: "image/png"));
 		fixture.session.accept(sends, AgentSubmissionReceipt.appServerAccepted);
 		drainNextTicks();
 		auto task = &fixture.app.tasks[tid];
@@ -11817,18 +11556,6 @@ unittest
 		assert(synchronous !is null && synchronous.msg.canFind(insertFailure));
 		assert(fixture.socket.sent.length == 0 && latestTid() == previousTid
 			&& fixture.app.tasks.length == taskCount && fixture.session.sendCalls == sends);
-
-		auto gateIndex = fixture.converter.gates.length;
-		photoCreate.correlation_id = "00000000-0000-4000-8000-00000000005d";
-		fixture.app.handleCreateTaskMsg(fixture.socket, photoCreate);
-		drainNextTicks();
-		assert(fixture.converter.gates.length == gateIndex + 1 && fixture.socket.sent.length == 0);
-		fixture.converter.gates[gateIndex].fulfill(testJpegBytes);
-		auto deferred = collectException(drainNextTicks());
-		assert(deferred !is null && deferred.msg == synchronous.msg);
-		drainNextTicks();
-		assert(fixture.socket.sent.length == 0 && latestTid() == previousTid
-			&& fixture.app.tasks.length == taskCount && fixture.session.sendCalls == sends);
 	}
 
 	// An unborn repository cannot supply the HEAD required by git worktree add.
@@ -11846,34 +11573,11 @@ unittest
 		fixture.socket.sent = null;
 		auto sends = fixture.session.sendCalls;
 		auto launches = launchCount;
-		auto gateIndex = fixture.converter.gates.length;
 		auto text = testBrowserSubmission(tid, "text to unborn repo", "00000000-0000-4000-8000-00000000005e");
 		auto synchronous = collectException(fixture.app.handleUserMessage(fixture.socket, text));
 		assert(synchronous !is null && synchronous.msg.canFind("Failed to create required worktree"));
 		assert(text.correlation_id !in task.inFlightUiNonceLineage);
-		assert(fixture.socket.sent.length == 0 && task.history.length == 0
-			&& fixture.converter.gates.length == gateIndex);
-
-		auto photo = testBrowserHeicSubmission(tid, "photo to unborn repo", "00000000-0000-4000-8000-00000000005f");
-		auto queued = testBrowserSubmission(tid, "text to unborn repo", "00000000-0000-4000-8000-000000000060");
-		fixture.app.handleUserMessage(fixture.socket, photo);
-		fixture.app.handleUserMessage(fixture.socket, queued);
-		drainNextTicks();
-		assert(fixture.converter.gates.length == gateIndex + 1 && fixture.socket.sent.length == 0);
-		assert(photo.correlation_id in task.inFlightUiNonceLineage
-			&& queued.correlation_id in task.inFlightUiNonceLineage);
-
-		fixture.converter.gates[gateIndex].fulfill(testJpegBytes);
-		auto deferred = collectException(drainNextTicks());
-		assert(deferred !is null && deferred.msg == synchronous.msg);
-		assert(photo.correlation_id !in task.inFlightUiNonceLineage
-			&& queued.correlation_id in task.inFlightUiNonceLineage);
-		auto afterPhoto = collectException(drainNextTicks());
-		assert(afterPhoto !is null && afterPhoto.msg == synchronous.msg);
-		drainNextTicks();
 		assert(fixture.socket.sent.length == 0 && task.history.length == 0);
-		assert(photo.correlation_id !in task.inFlightUiNonceLineage
-			&& queued.correlation_id !in task.inFlightUiNonceLineage);
 		assert(task.worktreeTid == 0 && task.status == TaskStatus.pending
 			&& launchCount == launches && fixture.session.sendCalls == sends);
 	}
@@ -11924,13 +11628,6 @@ unittest
 {
 	testSubmissionThroughExit("kill during reap drain");
 	testSubmissionThroughExit("kill during failed startup drain");
-}
-
-@("HEIC normalization survives an exit on the same history lineage")
-unittest
-{
-	foreach (scenario; ["photo during end", "photo during kill", "photo wakes while ending"])
-		testSubmissionThroughExit(scenario);
 }
 
 unittest
@@ -13540,43 +13237,6 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			assert(submissionRejectionCount(tab.sent) == 2 && latestSession is old && old.sendCalls == 1);
 			foreach (receipt; tab.sent)
 				assert(jsonParse!RejectionReceipt(receipt).kind == "history_cancelled");
-			return;
-		}
-
-		if (scenario.startsWith("photo "))
-		{
-			enum nonce = "00000000-0000-4000-8000-000000000106";
-			if (scenario == "photo during kill")
-				fixture.app.handleKillMsg(request);
-			else
-				fixture.app.taskSessionRunner.endTask(createdTid);
-			drainNextTicks();
-			auto gateIndex = fixture.converter.gates.length;
-			fixture.app.handleUserMessage(tab, testBrowserHeicSubmission(createdTid, "photo", nonce));
-			drainNextTicks();
-			assert(fixture.converter.gates.length == gateIndex + 1 && old.sendCalls == 1);
-			assert(!task.processQueue.alivePending);
-			auto gate = fixture.converter.gates[gateIndex];
-			if (scenario == "photo wakes while ending")
-			{
-				gate.fulfill(testJpegBytes);
-				drainNextTicks();
-				assert(task.processQueue.alivePending && old.sendCalls == 1);
-				old.deliverServerExit(0);
-			}
-			else
-			{
-				old.deliverServerExit(scenario == "photo during kill" ? 143 : 0);
-				drainNextTicks();
-				assert(latestSession is old && !task.processQueue.alivePending);
-				gate.fulfill(testJpegBytes);
-			}
-			drainNextTicks();
-			assert(latestSession !is old && latestSession.correlations == [nonce]);
-			latestSession.accept(0, AgentSubmissionReceipt.appServerAccepted);
-			drainNextTicks();
-			assert(nonce in task.recentNonces && nonce !in task.inFlightUiNonceLineage);
-			assert(submissionRejectionCount(tab.sent) == 0);
 			return;
 		}
 
