@@ -333,7 +333,7 @@ final class WorkflowToolsBackend : ToolsBackend
 {
 private:
 	enum cancelled = "Cancelled by the agent";
-	WorkflowToolsHost host_;
+	package(cydo) WorkflowToolsHost host_;
 	struct PendingAskUserQuestion
 	{
 		Promise!McpResult promise;
@@ -353,14 +353,14 @@ private:
 	QueuedPermissionPrompt[][int] permissionPromptQueues_;
 	/// Only the visible prompt of each task can have a timer.
 	TimerTask[int] permissionPromptTimeouts_;
-	BatchRegistry batchRegistry_;
+	package(cydo) BatchRegistry batchRegistry_;
 	Mailbox[int] mailboxes_;
-	ref Mailbox mailbox(int tid)
+	package(cydo) ref Mailbox mailbox(int tid)
 	{
 		if ((tid in mailboxes_) is null) mailboxes_[tid] = Mailbox.init;
 		return mailboxes_[tid];
 	}
-	QuestionRecord[int] questions_;
+	package(cydo) QuestionRecord[int] questions_;
 	SubtaskResultDelivery subtaskResultDelivery_;
 	TerminalProcess[] activeTerminals_;
 	private ulong nextUnsandboxedCommandPromptId_;
@@ -2116,7 +2116,7 @@ private:
 		}).except(&failFast).ignoreResult();
 	}
 
-	void submitInitialTaskMessage(int tid, KnownSystemMessageKind kind, string prompt,
+	package(cydo) void submitInitialTaskMessage(int tid, KnownSystemMessageKind kind, string prompt,
 		string subject, string meta, void delegate(Exception) failed,
 		void delegate(AgentSession) accepted = null,
 		Promise!void delegate(AgentSession) beforeSubmit = null,
@@ -4039,7 +4039,7 @@ unittest
 
 version (unittest) import cydo.workflow.sessions.task_runner : TaskSessionRunner, TaskSessionRunnerHost;
 
-version (unittest) private final class RestartRoutingTestRunner : TaskSessionRunner
+version (unittest) package(cydo) final class RestartRoutingTestRunner : TaskSessionRunner
 {
 	private AgentSession route;
 
@@ -7300,7 +7300,7 @@ unittest // A follow-up prompt starts with an empty draft after an answer or exi
 }
 
 version (unittest)
-private final class PermissionQueueTest
+package(cydo) final class PermissionQueueTest
 {
 	enum tid = 1;
 
@@ -7354,7 +7354,7 @@ private final class PermissionQueueTest
 				request(id);
 	}
 
-	private void request(string id)
+	package(cydo) void request(string id)
 	{
 		auto prompt = PermissionPrompt(id, "Bash", JSONFragment(toJson([
 			"command": "echo " ~ id,
@@ -7390,29 +7390,6 @@ private final class PermissionQueueTest
 		});
 		return ids;
 	}
-}
-
-@("the processing dot follows pending and accepted work through a permission prompt")
-unittest
-{
-	import cydo.web.snapshots : buildTaskEntry;
-
-	auto test = new PermissionQueueTest(Duration.zero, false);
-	bool processing() { return buildTaskEntry(test.task, 0, true, false, "claude", null).isProcessing; }
-
-	assert(!processing());
-	auto claim = test.task.turns.claim(TurnPurpose.mainWork);
-	assert(processing());
-	test.task.turns.accept(claim);
-	test.request("first");
-	drainNextTicks();
-	assert(test.shown == ["first"] && !processing());
-
-	test.respond("first");
-	drainNextTicks();
-	assert("first" in test.decisions && processing());
-	test.task.turns.closeTurnForTest();
-	assert(!processing());
 }
 
 unittest // Answering permission prompts advances the queue in FIFO order.
@@ -9373,111 +9350,6 @@ unittest // A keep-context switch persists carried overrides and explains any re
 			assert(persisted.length == 0);
 			assert(match.label == "Mode switch: " ~ mode);
 		}
-	}
-}
-
-unittest
-{
-		import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
-	import cydo.web.snapshots : buildTaskEntry;
-
-	foreach (kind; ["wake", "same session", "replacement", "failure"])
-	{
-		auto batchScratch = TestDir("bi");
-		auto f = new BatchInvariantFixture(batchScratch.path);
-		auto task = &f.tasks[1];
-		task.status = TaskStatus.active;
-		auto backend = f.makeBackend();
-		MailboxEvent event;
-		BatchHandle batch;
-		if (kind == "replacement")
-		{
-			string error;
-			assert(backend.batchRegistry_.create(1, [2], batch, error), error);
-			assert(backend.batchRegistry_.recordChildDone(batch, 0, 2, McpResult("child result")));
-			event = MailboxEvent(MailboxEvent.Kind.batch, batch.batchId);
-		}
-		else
-		{
-			backend.questions_[1] = QuestionRecord(1, 1, 2, "asked", "answered", QuestionState.answered);
-			event = MailboxEvent(MailboxEvent.Kind.answer, 0, 1);
-		}
-		backend.mailbox(1).push(event);
-		void delegate(int) replyThenExit;
-		auto original = makeCodexSubmissionSessionForTest(1, replyThenExit);
-		auto replacement = makeCodexSubmissionSessionForTest(1, replyThenExit);
-		auto bound = cast(AgentSession) original;
-		auto sendGate = new Promise!SubmissionOutcome;
-		AgentSession[] sends;
-		backend.host_.wakeSession = (int tid, TaskWakeWrite write) => resolve().then(() => write(bound));
-		backend.host_.sendPreparedKnownSystemMessage =
-			(int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks, string meta, string nonce, void delegate(TaskData*) commit) {
-				sends ~= target;
-				if (kind != "wake" && target is original)
-					return sendGate;
-				if (commit !is null) commit(task);
-				task.turns.accept(claim);
-				return resolve(SubmissionOutcome());
-			};
-		auto launch = new Promise!ProcessState;
-		if (kind == "wake")
-		{
-			auto runner = new RestartRoutingTestRunner(TaskSessionRunnerHost(getTask: (int tid) => task));
-			task.processQueue = new TaskProcessQueue(
-				(ProcessState goal) => goal == ProcessState.Alive ? launch : resolve(goal),
-				ProcessState.Dead);
-			backend.host_.wakeSession = (int tid, TaskWakeWrite write) => runner.wakeSession(tid, write);
-		}
-
-		assert(backend.pump(1) && task.turns.busy && !task.turns.turnOpen);
-		assert(buildTaskEntry(*task, 0, true, false, "copilot", null).isProcessing);
-		drainNextTicks();
-		if (kind == "wake")
-		{
-			int initialFailures;
-			backend.submitInitialTaskMessage(1, KnownSystemMessageKind.taskPrompt, "prompt", null,
-				null, (Exception) { ++initialFailures; });
-			task.processQueue.requestDead().ignoreResult();
-			launch.fulfill(ProcessState.Alive);
-			drainNextTicks();
-			assert(initialFailures == 0 && f.sendCalls == 0);
-		}
-		else
-		{
-			assert(sends == [original] && backend.mailbox(1).empty);
-			if (kind == "replacement")
-			{
-				bound = replacement;
-				backend.onTaskTerminal(1);
-				assert(task.turns.busy && !task.turns.turnOpen && sends == [original]);
-			}
-			else if (kind == "same session")
-			{
-				task.turns.observeTurn();
-			}
-			if (kind == "failure")
-				sendGate.fulfill(SubmissionOutcome(new Exception("send failed")));
-			else
-			{
-				auto queue = new TaskProcessQueue((ProcessState state) => resolve(state));
-				queue.requestAlive(() => resolve()).then(
-					() { assert(false, "superseded wake should reject"); },
-					(Exception e) { sendGate.fulfill(SubmissionOutcome(e)); }).ignoreResult();
-				queue.requestDead().ignoreResult();
-			}
-		}
-		drainNextTicks();
-
-		assert(task.turns.turnOpen == (kind != "failure"));
-		assert(buildTaskEntry(*task, 0, true, false, "copilot", null).isProcessing == task.processing);
-		assert(f.recoveryDiagnosticTids.length == (kind == "failure" ? 1 : 0));
-		if (kind == "replacement")
-			assert(sends == [original, replacement] && backend.mailbox(1).empty
-				&& !backend.batchRegistry_.exists(batch));
-		else if (kind == "wake")
-			assert(sends.length == 1 && backend.mailbox(1).empty);
-		else
-			assert(backend.mailbox(1).events == [event]);
 	}
 }
 
