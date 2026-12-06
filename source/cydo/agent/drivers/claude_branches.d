@@ -74,7 +74,7 @@ package struct ClaudeRewindFailure
 /// branches, i.e. are not part of the conversation the CLI continues.
 ///
 /// Only rows the file itself proves abandoned are reported. Each rewind
-/// marker spans the rows after its leaf up to the marker. It retains UUIDs
+/// marker spans the rows after its leaf up to the marker. It retains rows
 /// on the final leaf's chain and, when available, ancestors of its cut UUID.
 /// Rows without a UUID follow the next UUID-bearing row's verdict. The
 /// marker itself is rewound. Rows outside these spans are never reported.
@@ -85,16 +85,15 @@ bool[int] claudeRewoundLines(string content, string path = null)
 
 	static struct Row
 	{
-		string uuid;
-		string parent;
-		string leaf;
-		bool hasCut;
-		string cut;
+		bool hasUuid;
+		size_t parentLine, leafLine, cutLine;
+		string leaf, cut;
 	}
 
 	Row[] rows;
 	size_t[] markers;
-	string finalLeaf;
+	size_t finalLeaf;
+	size_t[string] previous;
 	foreach (line; content.jsonlRows)
 	{
 		Row row;
@@ -108,43 +107,35 @@ bool[int] claudeRewoundLines(string content, string path = null)
 
 		if (probe.type == "last-prompt")
 		{
-			row.leaf = probe.leafUuid;
+			row.leafLine = previous.get(probe.leafUuid, 0);
+			row.cutLine = previous.get(probe.cutUuid, 0);
 			if (probe.rewound)
+			{
+				row.cut = probe.cutUuid;
+				row.leaf = probe.leafUuid;
 				markers ~= rows.length;
-			row.hasCut = probe.cutUuid !is ClaudeRewindRow.absent;
-			row.cut = probe.cutUuid;
+			}
 			if (probe.leafUuid !is ClaudeRewindRow.absent)
-				finalLeaf = row.leaf;
+				finalLeaf = row.leafLine;
 			continue;
 		}
-		row.uuid = ClaudeCodeAgent.transcriptUuid(probe.uuid);
-		if (row.uuid.length == 0)
+		auto uuid = ClaudeCodeAgent.transcriptUuid(probe.uuid);
+		if (uuid.length == 0)
 			continue;
-		row.parent = probe.parentUuid;
-		if (row.parent.length == 0)
-			row.parent = probe.logicalParentUuid;
+		row.hasUuid = true;
+		row.parentLine = previous.get(probe.parentUuid.length ? probe.parentUuid : probe.logicalParentUuid, 0);
+		previous[uuid] = rows.length + 1;
 		if (!probe.isSidechain)
-			finalLeaf = row.uuid;
+			finalLeaf = rows.length + 1;
 	}
 	if (markers.length == 0)
 		return null;
 
-	size_t[string] lineOfUuid; // 0-based row index
-	foreach (index, ref row; rows)
-		if (row.uuid.length)
-			lineOfUuid[row.uuid] = index;
-
-	bool[string] ancestorChain(string uuid)
+	bool[size_t] ancestorChain(size_t line)
 	{
-		bool[string] chain;
-		for (; uuid.length > 0 && uuid !in chain; )
-		{
-			chain[uuid] = true;
-			auto index = uuid in lineOfUuid;
-			if (index is null)
-				break;
-			uuid = rows[*index].parent;
-		}
+		bool[size_t] chain;
+		for (; line > 0; line = rows[line - 1].parentLine)
+			chain[line] = true;
 		return chain;
 	}
 	auto active = ancestorChain(finalLeaf);
@@ -153,31 +144,22 @@ bool[int] claudeRewoundLines(string content, string path = null)
 	foreach (markerIndex; markers)
 	{
 		auto marker = rows[markerIndex];
-		bool[string] cutAncestors;
-		if (marker.hasCut)
-		{
-			auto cutIndex = marker.cut in lineOfUuid;
-			if (cutIndex is null || *cutIndex >= markerIndex)
-				throw new ClaudeHistoryError("Claude rewind marker names a cut not recorded before it: " ~ marker.cut,
-					cast(int) markerIndex + 1, "cutUuid");
-			cutAncestors = ancestorChain(rows[*cutIndex].parent);
-		}
-		size_t start = 0;
-		if (marker.leaf.length > 0)
-		{
-			auto leafIndex = marker.leaf in lineOfUuid;
-			if (leafIndex is null || *leafIndex >= markerIndex)
-				throw new ClaudeHistoryError("Claude rewind marker names a leaf not recorded before it: " ~ marker.leaf,
-					cast(int) markerIndex + 1, "leafUuid");
-			start = *leafIndex + 1;
-		}
+		auto lineNum = cast(int) markerIndex + 1;
+		if (marker.cut !is ClaudeRewindRow.absent && marker.cutLine == 0)
+			throw new ClaudeHistoryError("Claude rewind marker names a cut not recorded before it: " ~ marker.cut,
+				lineNum, "cutUuid");
+		if (marker.leaf.length > 0 && marker.leafLine == 0)
+			throw new ClaudeHistoryError("Claude rewind marker names a leaf not recorded before it: " ~ marker.leaf,
+				lineNum, "leafUuid");
+		auto cutAncestors = marker.cutLine ? ancestorChain(rows[marker.cutLine - 1].parentLine) : null;
+		auto start = marker.leafLine;
 		// Walk backwards so each row without a UUID can follow the next
 		// message row's verdict.
 		bool nextRewound = true;
 		foreach_reverse (i; start .. markerIndex)
 		{
-			if (rows[i].uuid.length > 0)
-				nextRewound = rows[i].uuid !in active && rows[i].uuid !in cutAncestors;
+			if (rows[i].hasUuid)
+				nextRewound = (i + 1) !in active && (i + 1) !in cutAncestors;
 			if (nextRewound)
 				rewound[cast(int) i + 1] = true;
 		}
@@ -428,4 +410,22 @@ unittest
 				fixture + 1, length, actual, expected));
 		}
 	}
+}
+
+@("Claude rewind resolves repeated UUIDs relative to each reference")
+unittest
+{
+	import std.algorithm : sort;
+	import std.array : array;
+
+	enum content = q"JSONL
+{"type":"user","uuid":"u","parentUuid":null}
+{"type":"assistant","uuid":"a1","parentUuid":"u"}
+{"type":"user","uuid":"u","parentUuid":"a1"}
+{"type":"assistant","uuid":"a2","parentUuid":"u"}
+{"type":"last-prompt","rewound":true,"leafUuid":"u","cutUuid":"a2"}
+{"type":"user","uuid":"u","parentUuid":"a1"}
+{"type":"assistant","uuid":"a3","parentUuid":"u"}
+JSONL";
+	assert(claudeRewoundLines(content).keys.sort.array == [4, 5]);
 }
