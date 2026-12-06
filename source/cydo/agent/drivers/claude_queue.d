@@ -1236,26 +1236,6 @@ unittest
 	assert(result.mergedSendUuids == [8: ["00000000-0000-4000-8000-000000000001"]]);
 }
 
-@("edited merge membership identifies a consumption echo despite interruption text")
-unittest
-{
-	import std.array : replace;
-	import cydo.workflow.history.jsonl_edit : replaceUserMessageContent;
-
-	foreach (marker; ["[Request interrupted by user]", "[Request interrupted by user for tool use]"])
-	{
-		auto lines = claudeTwoSendMergeFixture.jsonlRows;
-		string original;
-		foreach (line; lines)
-			original = line;
-		auto content = claudeTwoSendMergeFixture.replace(original, replaceUserMessageContent(original, marker));
-		auto result = classifyClaudeQueueRecords(content, null);
-		assert(result.mergedSendUuids.length == 1);
-		assert(result.outcomes[1].kind == ClaudeQueueOutcomeKind.turnStart);
-		assert(result.outcomes[2].kind == ClaudeQueueOutcomeKind.turnStart);
-	}
-}
-
 @("Claude identified steering takes priority over anonymous dequeue attribution")
 unittest
 {

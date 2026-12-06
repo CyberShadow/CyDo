@@ -1,7 +1,3 @@
-test cydo.agent.drivers.claude -> cydo.domain.tasks.model
-test cydo.agent.drivers.claude -> cydo.workflow.history.jsonl_tracker
-test cydo.agent.drivers.claude -> cydo.workflow.history.native_history
-test cydo.agent.drivers.claude_queue -> cydo.workflow.history.jsonl_edit
 test cydo.agent.drivers.codex -> cydo.domain.tasks.model
 test cydo.agent.drivers.codex.history -> cydo.workflow.system_message_normalizer
 test cydo.agent.drivers.copilot -> cydo.workflow.history.jsonl_store
