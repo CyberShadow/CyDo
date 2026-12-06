@@ -2,7 +2,12 @@ import { hasDraftText } from "./ordinaryDraftStore";
 import { historyBusy } from "./taskFrames";
 import { permissionAwaitingAgent } from "./permissionHandoff";
 import { computeStatusClass } from "./taskStatus";
-import type { TaskState } from "./types";
+import {
+  groupNestedChildren,
+  noChildren,
+  type TimelineChildren,
+} from "./lib/timeline";
+import type { DisplayMessage, TaskState } from "./types";
 
 export type TaskProjector<Value> = (task: TaskState, previous?: Value) => Value;
 
@@ -306,7 +311,6 @@ export function outlineFrame(task: TaskState) {
 export function transcriptFrame(task: TaskState) {
   return {
     alive: task.alive,
-    blocks: task.blocks,
     compactOutputChars: task.compactOutputChars,
     driver: task.driver,
     ending: task.ending,
@@ -369,5 +373,24 @@ export function fileViewerData(task: TaskState) {
     trackedFiles: task.trackedFiles,
     blocks: task.blocks,
     itemIdMap: task.itemIdMap,
+  };
+}
+
+export interface TimelineNesting {
+  messages: readonly DisplayMessage[];
+  childrenByParent: TimelineChildren;
+}
+
+export function timelineNesting(
+  task: TaskState,
+  previous?: TimelineNesting,
+): TimelineNesting {
+  if (previous?.messages === task.messages) return previous;
+  return {
+    messages: task.messages,
+    childrenByParent: groupNestedChildren(
+      task.messages,
+      previous?.childrenByParent ?? noChildren,
+    ),
   };
 }

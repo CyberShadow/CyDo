@@ -40,17 +40,19 @@ function renderTimeline(
   blocks = new Map<string, Block>(),
 ) {
   const root = roots.create();
+  const task = { ...makeTaskState(1), messages, blocks };
   roots.render(
     withTaskLinks(
       <MessageList
         containerRef={createRef()}
         taskTid={1}
         messages={messages}
-        blocks={blocks}
+        taskUuid={task.uuid}
         replacementEvents={new Map()}
         isProcessing={false}
         bandStatus=""
       />,
+      { tasks: new Map([[task.uuid, task]]) },
     ),
     root,
   );

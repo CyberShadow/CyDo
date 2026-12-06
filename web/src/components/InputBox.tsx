@@ -15,6 +15,7 @@ import { useDevMode } from "../devMode";
 import { draftImageUrl, type PendingImage } from "../draftImages";
 import type { DraftImageUploads } from "../draftImageUploads";
 import { outbox } from "../outbox";
+import { useLayoutExternalStore } from "../useLayoutExternalStore";
 import { isHeicType, sniffImageType } from "../imageSniff";
 import type {
   DraftImage,
@@ -490,6 +491,69 @@ export function InputBox(props: InputBoxProps) {
 }
 
 const emptyDraftImageList: DraftImageList = { images: [], seq: 0 };
+function sameItems<T>(left: readonly T[], right: readonly T[]) {
+  return (
+    left.length === right.length &&
+    left.every((item, index) => item === right[index])
+  );
+}
+
+function useComposerImages(
+  tid: number | undefined,
+  list: DraftImageList,
+  uploads: DraftImageUploads | undefined,
+) {
+  function readImages(hidden: ReadonlySet<string>) {
+    if (tid === undefined) return { persisted: [], pending: [] };
+    return (
+      uploads?.view(tid, list, hidden) ?? {
+        persisted: list.images.filter(({ id }) => !hidden.has(id)),
+        pending: [],
+      }
+    );
+  }
+  const imageView = () =>
+    readImages(tid === undefined ? new Set() : outbox.hiddenDraftImageIds(tid));
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      if (tid === undefined) return () => {};
+      const unsubscribeUploads = uploads?.subscribe(listener);
+      const unsubscribeOutbox = outbox.subscribe(listener);
+      return () => {
+        unsubscribeUploads?.();
+        unsubscribeOutbox();
+      };
+    },
+    [tid, uploads],
+  );
+  const cache = useRef<{
+    view: ReturnType<typeof readImages>;
+    refusals: readonly string[];
+    entries: ReturnType<typeof outbox.byTidSnapshot> | undefined;
+    hidden: ReadonlySet<string>;
+  }>();
+  const { view, refusals } = useLayoutExternalStore(subscribe, () => {
+    const hidden =
+      tid === undefined ? new Set<string>() : outbox.hiddenDraftImageIds(tid);
+    const entries = tid === undefined ? undefined : outbox.byTidSnapshot(tid);
+    const view = readImages(hidden);
+    const refusals = tid === undefined ? [] : (uploads?.refusals(tid) ?? []);
+    const previous = cache.current;
+    if (
+      previous &&
+      previous.entries === entries &&
+      previous.hidden.size === hidden.size &&
+      [...hidden].every((id) => previous.hidden.has(id)) &&
+      sameItems(previous.view.persisted, view.persisted) &&
+      sameItems(previous.view.pending, view.pending) &&
+      sameItems(previous.refusals, refusals)
+    )
+      return previous;
+    return (cache.current = { view, refusals, entries, hidden });
+  });
+  return { ...view, refusals, imageView };
+}
+
 function OrdinaryInputBox({
   onSend,
   onInterrupt,
@@ -555,28 +619,12 @@ function OrdinaryInputBox({
     [saveDraftDebounced],
   );
 
-  const [, setImageVersion] = useState(0);
-  useLayoutEffect(() => {
-    const refresh = () => {
-      setImageVersion((version) => version + 1);
-    };
-    const unsubscribeUploads = draftImageUploads.subscribe(refresh);
-    const unsubscribeOutbox = outbox.subscribe(refresh);
-    return () => {
-      unsubscribeUploads();
-      unsubscribeOutbox();
-    };
-  }, [draftImageUploads]);
-
-  const imageView = () =>
-    tid === undefined
-      ? { persisted: [], pending: [] }
-      : draftImageUploads.view(
-          tid,
-          serverDraftImages,
-          outbox.hiddenDraftImageIds(tid),
-        );
-  const { persisted: images, pending } = imageView();
+  const {
+    persisted: images,
+    pending,
+    imageView,
+    refusals: uploadRefusals,
+  } = useComposerImages(tid, serverDraftImages, draftImageUploads);
   const {
     attachmentsBusy,
     isDragging,
@@ -601,10 +649,7 @@ function OrdinaryInputBox({
       if (tid !== undefined) draftImageUploads.clearRefusals(tid);
     },
   );
-  const refusals =
-    tid === undefined
-      ? intakeRefusals
-      : [...intakeRefusals, ...draftImageUploads.refusals(tid)];
+  const refusals = [...intakeRefusals, ...uploadRefusals];
   const clearRefusals = () => {
     clearIntakeRefusals();
     if (tid !== undefined) draftImageUploads.clearRefusals(tid);
@@ -943,35 +988,18 @@ function ControlledInputBox({
     imageKey,
   );
 
-  const [, setImageVersion] = useState(0);
-  useLayoutEffect(() => {
-    const refresh = () => {
-      setImageVersion((version) => version + 1);
-    };
-    const unsubscribe = draftImageUploads?.subscribe(refresh);
-    const unsubscribeOutbox = outbox.subscribe(refresh);
-    return () => {
-      unsubscribe?.();
-      unsubscribeOutbox();
-    };
-  }, [draftImageUploads]);
-
-  const imageView = () => {
-    if (tid === undefined) return { persisted: [], pending: [] };
-    const list = serverDraftImages ?? { images: [], seq: 0 };
-    const hidden = outbox.hiddenDraftImageIds(tid);
-    return (
-      draftImageUploads?.view(tid, list, hidden) ?? {
-        persisted: list.images.filter(({ id }) => !hidden.has(id)),
-        pending: [],
-      }
-    );
-  };
-  const { persisted: images, pending } = imageView();
+  const {
+    persisted: images,
+    pending,
+    imageView,
+    refusals: uploadRefusals,
+  } = useComposerImages(
+    tid,
+    serverDraftImages ?? emptyDraftImageList,
+    draftImageUploads,
+  );
   const sendBlocked = (pending: readonly PendingImage[]) =>
     disabled || submitDisabled || !!ending || attachmentsBusy(pending);
-  const uploadRefusals =
-    tid === undefined ? [] : (draftImageUploads?.refusals(tid) ?? []);
   const allRefusals = [...refusals, ...uploadRefusals];
   const clearRefusals = () => {
     clearIntakeRefusals();

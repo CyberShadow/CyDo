@@ -1,8 +1,8 @@
 /** @vitest-environment jsdom */
-import { render } from "preact";
+import { options, render, type VNode } from "preact";
 import { act } from "preact/test-utils";
 import { actStep, actWaitFor } from "../test-support/preactAct";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import {
   createControlledImageStore,
   resetControlledImageStore,
@@ -186,6 +186,89 @@ function holdFullReads() {
 }
 
 const modes = ["ordinary", "controlled"] as const;
+
+function countComposerRenders() {
+  const hooks = options as { __r?: (vnode: VNode) => void };
+  const previousRender = hooks.__r;
+  let count = 0;
+  hooks.__r = (vnode) => {
+    if (
+      typeof vnode.type === "function" &&
+      /^(Ordinary|Controlled)InputBox2?$/.test(vnode.type.name)
+    ) {
+      count++;
+    }
+    previousRender?.(vnode);
+  };
+  onTestFinished(() => {
+    hooks.__r = previousRender;
+  });
+  return () => count;
+}
+
+it.each(modes)(
+  "isolates draft image upload renders to the owning task in the %s composer",
+  async (mode) => {
+    const renders = countComposerRenders();
+    mount(mode, { controlledTid: tid });
+    const initial = renders();
+    const image = {
+      id: draftImage.id,
+      name: draftImage.name,
+      mediaType: draftImage.media_type,
+      dataURL: "data:image/png;base64,aW1hZ2U=",
+      file: png(),
+    };
+
+    await act(() => {
+      draftImageUploads.start(tid + 1, [image]);
+    });
+    expect(renders()).toBe(initial);
+    expect(previews()).toHaveLength(0);
+
+    await act(() => {
+      draftImageUploads.start(tid, [image]);
+    });
+    expect(renders()).toBeGreaterThan(initial);
+    expectPendingUpload();
+  },
+);
+
+it.each(modes)(
+  "isolates accepted outbox image ledger renders to the owning task in the %s composer",
+  async (mode) => {
+    const backgroundTid = tid + 1;
+    for (const owner of [tid, backgroundTid]) {
+      const nonce = `accepted-image-${owner}`;
+      outbox.add({
+        tid: owner,
+        nonce,
+        content: [{ type: "draft_image", id: draftImage.id }],
+        createdAt: 0,
+      });
+      outbox.acceptSend(owner, nonce);
+    }
+    const renders = countComposerRenders();
+    mount(mode, {
+      controlledTid: tid,
+      serverDraftImages: { images: [draftImage], seq: 1 },
+    });
+    expect(previews()).toHaveLength(0);
+    const initial = renders();
+
+    await act(() => {
+      outbox.forgetAcceptedDraftImages((owner) => owner === backgroundTid);
+    });
+    expect(outbox.hiddenDraftImageIds(backgroundTid).size).toBe(0);
+    expect(renders()).toBe(initial);
+
+    await act(() => {
+      outbox.forgetAcceptedDraftImages((owner) => owner === tid);
+    });
+    expect(renders()).toBeGreaterThan(initial);
+    expect(previews()).toHaveLength(1);
+  },
+);
 
 it.each(modes)("opens the multiple-image picker in the %s composer", (mode) => {
   mount(mode);

@@ -660,16 +660,25 @@ describe("backgrounding a foreground tool call", () => {
       input: { description: "Run a command" },
       nativeTask: undefined,
     };
+    const task = makeTaskState(1);
+    task.blocks.set(bash.itemId, bash);
     const root = document.createElement("div");
     root.innerHTML = renderToString(
-      <AssistantMessageWithTaskLinks
-        {...props}
-        message={{ ...message, id: "agent-message", blockIds: [agent.itemId] }}
-        resolvedBlocks={[agent]}
-        childrenByParent={new Map([[agent.itemId, [message]]])}
-        resolvedBlocksByMsg={new Map([[message.id, [bash]]])}
-        onBackgroundToolCall={vi.fn()}
-      />,
+      withTaskLinks(
+        <AssistantMessage
+          {...props}
+          message={{
+            ...message,
+            id: "agent-message",
+            blockIds: [agent.itemId],
+          }}
+          resolvedBlocks={[agent]}
+          childrenByTool={new Map([[agent.itemId, [message]]])}
+          taskUuid={task.uuid}
+          onBackgroundToolCall={vi.fn()}
+        />,
+        { tasks: new Map([[task.uuid, task]]) },
+      ),
     );
 
     expect(

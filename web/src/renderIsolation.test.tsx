@@ -2,13 +2,14 @@
 
 import { options, type VNode } from "preact";
 import { act } from "preact/test-utils";
-import { assert, expect, it, vi } from "vitest";
+import { assert, expect, it, onTestFinished, vi } from "vitest";
 import { App } from "./app";
 import { Markdown } from "./components/Markdown";
 import { TaskRoutesContext } from "./components/TaskLink";
 import { TaskOrigin } from "./components/TaskOrigin";
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
-import type { TaskListEntry } from "./protocol";
+import { outbox } from "./outbox";
+import type { AgnosticEvent, TaskListEntry } from "./protocol";
 import { buildTree } from "./sidebarLayout";
 import { linkView, sidebarRow } from "./taskProjections";
 import { TaskStore, type TaskReader } from "./taskStore";
@@ -58,6 +59,63 @@ vi.mock("./sidebarLayout", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./sidebarLayout")>();
   return { ...actual, buildTree: vi.fn(actual.buildTree) };
 });
+
+function observeTranscriptRenders() {
+  const hooks = options as {
+    __r: (vnode: VNode) => void;
+    vnode: (vnode: VNode) => void;
+  };
+  const render = hooks.__r;
+  const build = hooks.vnode;
+  let counts = { listTids: [] as number[], rowBuilds: 0, nested: 0 };
+  let rowRenders = new Map<string, number>();
+  hooks.__r = (vnode) => {
+    if (typeof vnode.type === "function") {
+      if (
+        /^MessageList2?$/.test(vnode.type.name) &&
+        "taskTid" in vnode.props &&
+        typeof vnode.props.taskTid === "number"
+      ) {
+        counts.listTids.push(vnode.props.taskTid);
+      }
+      if (/^MessageView2?$/.test(vnode.type.name) && "msg" in vnode.props) {
+        const { id } = vnode.props.msg as DisplayMessage;
+        rowRenders.set(id, (rowRenders.get(id) ?? 0) + 1);
+      }
+      if (/^NestedAssistantMessage2?$/.test(vnode.type.name)) counts.nested++;
+    }
+    render(vnode);
+  };
+  hooks.vnode = (vnode) => {
+    if (
+      typeof vnode.type === "function" &&
+      /^Memo\(MessageView2?\)$/.test(
+        (vnode.type as { displayName?: string }).displayName ?? "",
+      ) &&
+      "msg" in vnode.props &&
+      "taskUuid" in vnode.props
+    ) {
+      counts.rowBuilds++;
+    }
+    build(vnode);
+  };
+  onTestFinished(() => {
+    hooks.vnode = build;
+    hooks.__r = render;
+  });
+  return {
+    takeTranscriptRenders: () => {
+      const result = counts;
+      counts = { listTids: [], rowBuilds: 0, nested: 0 };
+      return result;
+    },
+    takeRowRenders: () => {
+      const result = rowRenders;
+      rowRenders = new Map();
+      return result;
+    },
+  };
+}
 
 const idlePaneCounts = {
   App: 0,
@@ -173,6 +231,7 @@ async function mountProjectTask(
     `/source/project/task/${activeTid}`,
     <App />,
   );
+  const transcriptRenders = observeTranscriptRenders();
   const { root, flushPublication } = app;
   expect(root.querySelector(".error-boundary")?.textContent).toBeUndefined();
   await flushPublication(() => {
@@ -196,14 +255,22 @@ async function mountProjectTask(
       tasks,
     });
   });
-  return app;
+  return { ...app, ...transcriptRenders };
 }
 
 async function mountTranscript(
   lastAnswer: string,
   backgroundProjectName?: string,
   importableTarget = false,
-  { tasks, ask = true }: { tasks?: TaskListEntry[]; ask?: boolean } = {},
+  {
+    tasks,
+    ask = true,
+    streamLastAnswer = false,
+  }: {
+    tasks?: TaskListEntry[];
+    ask?: boolean;
+    streamLastAnswer?: boolean;
+  } = {},
 ) {
   const app = await mountProjectTask(
     tid,
@@ -224,7 +291,7 @@ async function mountTranscript(
     backgroundProjectName,
   );
   const { flushPublication } = app;
-  const historyLength = 40;
+  const historyLength = streamLastAnswer ? 38 : 40;
   expect(connection.requestHistory.mock.calls.map(([id]) => id)).toEqual([tid]);
   await flushPublication(() => {
     connection.onControlMessage({
@@ -259,6 +326,7 @@ async function mountTranscript(
         },
         4 * i + 1,
       );
+      if (streamLastAnswer && i === 9) break;
       connection.onTaskMessage(
         tid,
         {
@@ -507,28 +575,127 @@ it("opens the active persisted draft when it becomes eligible", async () => {
   expect(takeCounts().AppContent).toBeGreaterThan(0);
 });
 
-it("updates active transcript text without rendering AppContent", async () => {
-  const { root, flushPublication, takeCounts } = await mountTranscript(
-    "Answer",
-    undefined,
-    false,
-    { ask: false },
-  );
+it("updates only the last assistant row on a text delta in a ten-turn transcript", async () => {
+  const { root, flushPublication, takeCounts, takeTranscriptRenders } =
+    await mountTranscript("Streaming", undefined, false, {
+      ask: false,
+      streamLastAnswer: true,
+    });
   const transcript = root.querySelector(".message-list")!;
-  expect(takeCounts().AppContent).toBeGreaterThan(0);
+  expect(transcript.querySelectorAll(".user-message")).toHaveLength(10);
+  expect(transcript.textContent).toContain("Streaming");
+  expect(takeCounts().MessageView).toBe(20);
+  const setup = takeTranscriptRenders();
+  expect(setup.listTids).toContain(tid);
+
+  await flushPublication(() => {
+    connection.onTaskMessage(
+      tid,
+      {
+        type: "item/delta",
+        delta_type: "text_delta",
+        item_id: "assistant-9",
+        content: " visibly",
+      },
+      38,
+    );
+  });
+
+  expect(transcript.textContent).toContain("Streaming visibly");
+  expect(takeCounts()).toEqual({ ...idlePaneCounts, MessageView: 1 });
+  expect(takeTranscriptRenders()).toEqual({
+    listTids: [],
+    nested: 0,
+    rowBuilds: 0,
+  });
+  expect(setup.rowBuilds).toBe(20);
+});
+
+async function queueCompletionPlaceholder(transcript: Element) {
+  const nonce = "render-isolation-completion-outbox";
+  const content = "Queued during completion";
+  onTestFinished(() =>
+    act(() => {
+      outbox.remove(nonce);
+    }),
+  );
+  await act(() => {
+    outbox.add({ tid, nonce, content, createdAt: 1 });
+  });
+  expect(transcript.textContent).toContain(content);
+}
+
+it("renders the list and only the completed row on item completion", async () => {
+  const { root, flushPublication, takeCounts, takeTranscriptRenders } =
+    await mountTranscript("Streaming", undefined, false, {
+      ask: false,
+      streamLastAnswer: true,
+    });
+  const transcript = root.querySelector(".message-list")!;
+  expect(transcript.textContent).toContain("Streaming");
+  expect(takeCounts().MessageView).toBe(20);
+  expect(takeTranscriptRenders().listTids).toContain(tid);
+
+  await queueCompletionPlaceholder(transcript);
+  takeCounts();
+  takeTranscriptRenders();
+
+  await flushPublication(() => {
+    connection.onTaskMessage(
+      tid,
+      {
+        type: "item/completed",
+        item_id: "assistant-9",
+        text: "Final answer",
+      },
+      38,
+    );
+  });
+
+  expect(transcript.textContent).toContain("Final answer");
+  expect(takeTranscriptRenders().listTids).toEqual([tid]);
+  expect(takeCounts().MessageView).toBe(1);
+});
+
+it("isolates sub-agent text renders on delta and completion", async () => {
+  const { root, flushPublication, takeCounts, takeTranscriptRenders } =
+    await mountTranscript("Answer", undefined, false, { ask: false });
   await flushPublication(() => {
     connection.onTaskMessage(
       tid,
       {
         type: "item/started",
-        item_type: "text",
-        item_id: "active-answer",
-        text: "Streaming",
+        item_type: "tool_use",
+        item_id: "agent-call",
+        name: "Agent",
       },
       40,
     );
+    connection.onTaskMessage(
+      tid,
+      {
+        type: "item/completed",
+        item_id: "agent-call",
+        input: { description: "Review files", prompt: "Review files" },
+      },
+      41,
+    );
+    connection.onTaskMessage(
+      tid,
+      {
+        type: "item/started",
+        item_type: "text",
+        item_id: "child-text",
+        parent_tool_use_id: "agent-call",
+        text: "Child output",
+      },
+      42,
+    );
   });
-  expect(transcript.textContent).toContain("Streaming");
+  const nested = root.querySelector(".sub-agent-messages")!;
+  expect(nested.textContent).toContain("Child output");
+  const setup = takeTranscriptRenders();
+  expect(setup.listTids).toContain(tid);
   takeCounts();
 
   await flushPublication(() => {
@@ -537,15 +704,129 @@ it("updates active transcript text without rendering AppContent", async () => {
       {
         type: "item/delta",
         delta_type: "text_delta",
-        item_id: "active-answer",
-        content: " visibly",
+        item_id: "child-text",
+        content: " updated",
       },
-      41,
+      43,
     );
   });
 
-  expect(transcript.textContent).toContain("Streaming visibly");
-  expect(takeCounts().AppContent).toBe(0);
+  expect(nested.textContent).toContain("Child output updated");
+  expect(takeCounts()).toEqual(idlePaneCounts);
+  expect(takeTranscriptRenders()).toEqual({
+    listTids: [],
+    nested: 1,
+    rowBuilds: 0,
+  });
+  expect(setup.nested).toBeGreaterThan(0);
+
+  await queueCompletionPlaceholder(root.querySelector(".message-list")!);
+  takeCounts();
+  takeTranscriptRenders();
+
+  await flushPublication(() => {
+    connection.onTaskMessage(
+      tid,
+      {
+        type: "item/completed",
+        item_id: "child-text",
+        text: "Final child output",
+      },
+      44,
+    );
+  });
+
+  expect(nested.textContent).toContain("Final child output");
+  expect(takeCounts().MessageView).toBe(1);
+  const completion = takeTranscriptRenders();
+  expect(completion.listTids).toEqual([tid]);
+  expect(completion.nested).toBe(1);
+});
+
+it("updates only the owning row when nested completion shares its tool ID with earlier text", async () => {
+  const { root, flushPublication, takeTranscriptRenders, takeRowRenders } =
+    await mountProjectTask(tid, [taskEntry(tid)]);
+  const sharedId = "cc-block-0";
+  const childId = "child-text";
+  const events: AgnosticEvent[] = [
+    {
+      type: "item/started",
+      item_type: "text",
+      item_id: sharedId,
+      text: "Earlier answer",
+    },
+    { type: "item/completed", item_id: sharedId },
+    { type: "turn/stop" },
+    {
+      type: "item/started",
+      item_type: "tool_use",
+      item_id: sharedId,
+      name: "Agent",
+    },
+    { type: "item/completed", item_id: sharedId },
+    {
+      type: "item/started",
+      item_type: "text",
+      item_id: childId,
+      parent_tool_use_id: sharedId,
+      text: "Child in progress",
+    },
+  ];
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "task_history_start",
+      tid,
+      total: events.length,
+      window_start: 0,
+      history_length: events.length,
+      user_before_window: false,
+    });
+    for (const [seq, event] of events.entries()) {
+      connection.onTaskMessage(tid, event, seq);
+    }
+    connection.onControlMessage({ type: "task_history_end", tid });
+  });
+
+  const transcript = root.querySelector(".message-list")!;
+  expect(transcript.textContent).toContain("Earlier answer");
+  expect(
+    transcript.querySelector(".sub-agent-messages")?.textContent,
+  ).toContain("Child in progress");
+  const [earlier, owner] = store
+    .getByTid(tid)!
+    .messages.filter(
+      (message) => message.type === "assistant" && !message.parentToolUseId,
+    );
+  expect(earlier?.id).not.toBe(owner?.id);
+  const setup = takeRowRenders();
+  expect(setup.get(earlier!.id)).toBeGreaterThan(0);
+  expect(setup.get(owner!.id)).toBeGreaterThan(0);
+
+  await queueCompletionPlaceholder(transcript);
+  takeTranscriptRenders();
+  takeRowRenders();
+
+  await flushPublication(() => {
+    connection.onTaskMessage(
+      tid,
+      {
+        type: "item/completed",
+        item_id: childId,
+        text: "Completed child output",
+      },
+      events.length,
+    );
+  });
+
+  expect(
+    transcript.querySelector(".sub-agent-messages")?.textContent,
+  ).toContain("Completed child output");
+  const completion = takeTranscriptRenders();
+  expect(completion.listTids).toEqual([tid]);
+  expect(completion.nested).toBe(1);
+  const rows = takeRowRenders();
+  expect(rows.get(earlier!.id) ?? 0).toBe(0);
+  expect(rows.get(owner!.id)).toBe(1);
 });
 
 it("updates the active task title without rendering AppContent", async () => {
@@ -1363,13 +1644,11 @@ it("focuses the composer textarea after submitting an AskUserQuestion answer", a
   expect(setup.AskUserFormHost).toBeGreaterThan(0);
 });
 
-it("renders only the hidden mounted transcript when its streamed text changes", async () => {
-  const { root, flushPublication, takeCounts } = await mountTranscript(
-    "Active answer",
-    undefined,
-    false,
-    { ask: false },
-  );
+async function mountTwoTranscripts() {
+  const app = await mountTranscript("Active answer", undefined, false, {
+    ask: false,
+  });
+  const { root, flushPublication } = app;
   const openTask = (id: number) =>
     act(() => {
       root
@@ -1419,6 +1698,21 @@ it("renders only the hidden mounted transcript when its streamed text changes", 
   expect(active.style.display).toBe("contents");
   const activeList = active.querySelector(".message-list")!;
   expect(activeList.textContent).toContain("Active answer");
+  return { ...app, active, activeList, hidden };
+}
+
+it("renders only the changed row in a hidden mounted transcript", async () => {
+  const {
+    active,
+    activeList,
+    hidden,
+    flushPublication,
+    takeCounts,
+    takeTranscriptRenders,
+  } = await mountTwoTranscripts();
+  expect(takeTranscriptRenders().listTids).toEqual(
+    expect.arrayContaining([tid, backgroundTid]),
+  );
   const setup = takeCounts();
 
   await flushPublication(streamBackgroundDelta);
@@ -1428,11 +1722,11 @@ it("renders only the hidden mounted transcript when its streamed text changes", 
   );
   expect(active.querySelector(".message-list")).toBe(activeList);
   expect(activeList.textContent).toContain("Active answer");
-  expect(takeCounts()).toMatchObject({
-    ...idlePaneCounts,
-    TranscriptHost: 1,
-    MessageView: 1,
-    rowBuilds: 1,
+  expect(takeCounts()).toEqual({ ...idlePaneCounts, MessageView: 1 });
+  expect(takeTranscriptRenders()).toEqual({
+    listTids: [],
+    nested: 0,
+    rowBuilds: 0,
   });
   for (const component of [
     "SessionViewInner",
@@ -1442,6 +1736,48 @@ it("renders only the hidden mounted transcript when its streamed text changes", 
     "rowBuilds",
   ] as const) {
     expect(setup[component], component).toBeGreaterThan(0);
+  }
+});
+
+it("renders only the affected task's list for an outbox-only change", async () => {
+  const { activeList, hidden, takeCounts, takeTranscriptRenders } =
+    await mountTwoTranscripts();
+  const backgroundList = hidden.querySelector(".message-list")!;
+  expect(takeTranscriptRenders().listTids).toEqual(
+    expect.arrayContaining([tid, backgroundTid]),
+  );
+  const nonce = "render-isolation-outbox";
+  const content = "Queued transcript message";
+  const backgroundNonce = "render-isolation-background-outbox";
+  const backgroundContent = "Queued background message";
+  expect(activeList.textContent).not.toContain(content);
+
+  try {
+    await act(() => {
+      outbox.add({
+        tid: backgroundTid,
+        nonce: backgroundNonce,
+        content: backgroundContent,
+        createdAt: 1,
+      });
+    });
+    expect(backgroundList.textContent).toContain(backgroundContent);
+    takeCounts();
+    takeTranscriptRenders();
+
+    await act(() => {
+      outbox.add({ tid, nonce, content, createdAt: 1 });
+    });
+
+    expect(activeList.textContent).toContain(content);
+    expect(backgroundList.textContent).toContain(backgroundContent);
+    expect(backgroundList.textContent).not.toContain(content);
+    expect(takeTranscriptRenders().listTids).toEqual([tid]);
+  } finally {
+    await act(() => {
+      outbox.remove(nonce);
+      outbox.remove(backgroundNonce);
+    });
   }
 });
 
@@ -1550,4 +1886,78 @@ it("canonicalizes an ownership change even when route fields contain delimiters"
   expect(updated.workspace).toBe("source");
   expect(updated.projectPath).toBe(newPath);
   expect(location.pathname).toBe(`/source/other/task/${tid}`);
+});
+
+it("leaves an owner row idle when a later top-level row completes", async () => {
+  const { root, flushPublication, takeTranscriptRenders, takeRowRenders } =
+    await mountProjectTask(tid, [taskEntry(tid)]);
+  const events: AgnosticEvent[] = [
+    {
+      type: "item/started",
+      item_type: "tool_use",
+      item_id: "agent",
+      name: "Agent",
+    },
+    { type: "item/completed", item_id: "agent" },
+    {
+      type: "item/started",
+      item_type: "text",
+      item_id: "child",
+      parent_tool_use_id: "agent",
+      text: "Completed child output",
+    },
+    { type: "item/completed", item_id: "child" },
+    { type: "turn/stop" },
+    {
+      type: "item/started",
+      item_type: "text",
+      item_id: "later",
+      text: "Later answer",
+    },
+  ];
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "task_history_start",
+      tid,
+      total: events.length,
+      window_start: 0,
+      history_length: events.length,
+      user_before_window: false,
+    });
+    for (const [seq, event] of events.entries()) {
+      connection.onTaskMessage(tid, event, seq);
+    }
+    connection.onControlMessage({ type: "task_history_end", tid });
+  });
+
+  const transcript = root.querySelector(".message-list")!;
+  expect(
+    transcript.querySelector(".sub-agent-messages")?.textContent,
+  ).toContain("Completed child output");
+  expect(transcript.textContent).toContain("Later answer");
+  const [owner, later] = store
+    .getByTid(tid)!
+    .messages.filter(
+      (message) => message.type === "assistant" && !message.parentToolUseId,
+    );
+  const setup = takeRowRenders();
+  expect(setup.get(owner!.id)).toBeGreaterThan(0);
+  expect(setup.get(later!.id)).toBeGreaterThan(0);
+  takeTranscriptRenders();
+
+  await flushPublication(() => {
+    connection.onTaskMessage(
+      tid,
+      { type: "item/completed", item_id: "later", text: "Final answer" },
+      events.length,
+    );
+  });
+
+  expect(transcript.textContent).toContain("Final answer");
+  const completion = takeTranscriptRenders();
+  expect(completion.listTids).toEqual([tid]);
+  expect(completion.nested).toBe(0);
+  const rows = takeRowRenders();
+  expect(rows.get(owner!.id) ?? 0).toBe(0);
+  expect(rows.get(later!.id)).toBe(1);
 });

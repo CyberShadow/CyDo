@@ -14,6 +14,8 @@ import { UserMessage } from "./UserMessage";
 import { hasAnsi, renderAnsi } from "../ansi";
 import { StickyScroll } from "./StickyScroll";
 import { SourceView } from "./SourceView";
+import type { TimelineChildren } from "../lib/timeline";
+import { useTaskBlocks, useToolChildren } from "../useTaskStore";
 import { useDevMode } from "../devMode";
 import { MessageBox } from "./MessageBox";
 import viewSourceIcon from "../icons/view-source.svg?raw";
@@ -144,11 +146,9 @@ function NestedMessageWrapper({
   );
 }
 
-interface Props {
+type Props = {
   message: DisplayMessage;
   resolvedBlocks: Block[];
-  resolvedBlocksByMsg?: Map<string, Block[]>;
-  childrenByParent?: Map<string, DisplayMessage[]>;
   onViewFile?: (filePath: string) => void;
   onBackgroundToolCall?: (toolUseId: string) => void;
   /** Overrule an auto mode classifier denial; absent when not possible. */
@@ -156,7 +156,10 @@ interface Props {
   sessionId?: number | null;
   semanticSelectors?: boolean;
   itemEnrichments?: Map<string, ItemEnrichment>;
-}
+} & (
+  | { taskUuid: string; childrenByTool?: TimelineChildren }
+  | { taskUuid?: undefined; childrenByTool?: undefined }
+);
 
 const denierHeadlines: Record<ItemDenier, string> = {
   classifier: "Blocked by the auto mode classifier",
@@ -203,8 +206,8 @@ export const AssistantMessage = memo(
   function AssistantMessage({
     message,
     resolvedBlocks,
-    resolvedBlocksByMsg,
-    childrenByParent,
+    taskUuid,
+    childrenByTool,
     onViewFile,
     onBackgroundToolCall,
     onApproveRetry,
@@ -324,7 +327,7 @@ export const AssistantMessage = memo(
               );
             }
             if (block.name) {
-              const nested = childrenByParent?.get(block.itemId);
+              const nested = childrenByTool?.get(block.itemId);
               return (
                 <Fragment key={itemId}>
                   <ToolCall
@@ -398,20 +401,19 @@ export const AssistantMessage = memo(
                     {nested && nested.length > 0 && block.completed && (
                       <StickyScroll as="div" class="sub-agent-messages">
                         {nested.map((child) => {
-                          if (child.type === "assistant") {
+                          if (
+                            child.type === "assistant" &&
+                            taskUuid !== undefined
+                          ) {
                             return (
                               <NestedMessageWrapper
                                 key={child.id}
                                 msg={child}
                                 tid={sessionId ?? 0}
                               >
-                                <AssistantMessage
+                                <NestedAssistantMessage
                                   message={child}
-                                  resolvedBlocks={
-                                    resolvedBlocksByMsg?.get(child.id) ?? []
-                                  }
-                                  resolvedBlocksByMsg={resolvedBlocksByMsg}
-                                  childrenByParent={childrenByParent}
+                                  taskUuid={taskUuid}
                                   onViewFile={onViewFile}
                                   onBackgroundToolCall={onBackgroundToolCall}
                                   onApproveRetry={onApproveRetry}
@@ -491,12 +493,28 @@ export const AssistantMessage = memo(
   (prev, next) =>
     prev.message === next.message &&
     shallowArrayEqual(prev.resolvedBlocks, next.resolvedBlocks) &&
-    prev.childrenByParent === next.childrenByParent &&
+    prev.childrenByTool === next.childrenByTool &&
     prev.itemEnrichments === next.itemEnrichments &&
-    prev.resolvedBlocksByMsg === next.resolvedBlocksByMsg &&
+    prev.taskUuid === next.taskUuid &&
     prev.onViewFile === next.onViewFile &&
     prev.onBackgroundToolCall === next.onBackgroundToolCall &&
     prev.onApproveRetry === next.onApproveRetry &&
     prev.sessionId === next.sessionId &&
     prev.semanticSelectors === next.semanticSelectors,
 );
+
+const NestedAssistantMessage = memo(function NestedAssistantMessage(
+  props: Omit<Props, "resolvedBlocks" | "childrenByTool"> & {
+    taskUuid: string;
+  },
+) {
+  const resolvedBlocks = useTaskBlocks(props.taskUuid, props.message.blockIds);
+  const childrenByTool = useToolChildren(props.taskUuid, resolvedBlocks);
+  return (
+    <AssistantMessage
+      {...props}
+      resolvedBlocks={resolvedBlocks}
+      childrenByTool={childrenByTool}
+    />
+  );
+});

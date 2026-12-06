@@ -1,4 +1,3 @@
-import { partitionTimeline } from "./lib/timeline";
 import type { Block, TaskState } from "./types";
 import {
   canonicalUserTextFromContentAndMeta,
@@ -41,11 +40,10 @@ export function conversationOutline({
   messages,
   blocks,
 }: Pick<TaskState, "messages" | "blocks">): ConversationOutlineEntry[] {
-  const { topLevelMessages } = partitionTimeline(messages);
   const entries: ConversationOutlineEntry[] = [];
-  for (const msg of topLevelMessages) {
+  for (const msg of messages) {
     // Turn metadata can mark the entire assistant row after its blocks start.
-    if (msg.isSidechain) continue;
+    if (msg.parentToolUseId || msg.isSidechain) continue;
     if (msg.type === "user") {
       const seq = Array.isArray(msg.seq) ? msg.seq[0] : msg.seq;
       if (

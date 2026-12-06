@@ -948,6 +948,7 @@ const TranscriptHost = memo(function TranscriptHost({
   return (
     <MessageList
       containerRef={containerRef}
+      taskUuid={uuid}
       taskTid={tid}
       messages={task.messages}
       replacementEvents={task.replacementEvents}
@@ -969,7 +970,6 @@ const TranscriptHost = memo(function TranscriptHost({
           : undefined
       }
       historyOperations={task.historyOperations}
-      blocks={task.blocks}
       isProcessing={task.isProcessing}
       compactOutputChars={task.compactOutputChars}
       bandStatus={deriveBandStatus(

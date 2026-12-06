@@ -55,11 +55,12 @@ function renderMessages(task: TaskState, devMode: boolean): HTMLElement {
           taskTid={2}
           messages={task.messages}
           replacementEvents={task.replacementEvents}
-          blocks={task.blocks}
+          taskUuid={task.uuid}
           isProcessing={false}
           bandStatus=""
         />
       </DevModeContext.Provider>,
+      { tasks: new Map([[task.uuid, task]]) },
     ),
   );
   return container;

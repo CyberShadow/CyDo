@@ -59,7 +59,7 @@ test("completed messages are not recreated when new messages arrive", { tag: "@c
             props &&
             "msg" in props &&
             "tid" in props &&
-            "resolvedBlocks" in props &&
+            "taskUuid" in props &&
             !type?._forwarded
           ) {
             tracker.messageViewRenders++;
@@ -187,7 +187,7 @@ test("completed messages are not recreated when new messages arrive", { tag: "@c
 
   // Positive control: the second message must have triggered at least one
   // MessageView render that the filter recognised. If this is 0, the
-  // prop-signature filter (msg/tid/resolvedBlocks) or the memo-wrapper
+  // prop-signature filter (msg/tid/taskUuid) or the memo-wrapper
   // sentinel (type._forwarded) has drifted from the real component, and
   // the preExistingRenders === 0 assertion below is meaningless.
   expect(

@@ -2,9 +2,10 @@
 
 import { createRef } from "preact";
 import { OverlayProvider } from "../overlay";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { heldResponse } from "../test-support/heldResponse";
-import { render, type ComponentProps } from "preact";
+import { options, render, type ComponentProps, type VNode } from "preact";
+import { useLayoutEffect } from "preact/hooks";
 import { actPoll, ownedRoots } from "../test-support/preactAct";
 import { act } from "preact/test-utils";
 import renderToString from "preact-render-to-string";
@@ -14,6 +15,7 @@ import { withTaskLinks } from "../test-support/taskLinks";
 import { DevModeContext } from "../devMode";
 import {
   makeTaskState,
+  type Block,
   type DisplayMessage,
   type TaskState,
   type UndoPending,
@@ -21,6 +23,10 @@ import {
 import { reduceMessage } from "../sessionReducer";
 import { outbox } from "../outbox";
 import type { AgnosticEvent } from "../protocol";
+import { TaskStore } from "../taskStore";
+import { TaskStoreContext, useTaskProjection } from "../useTaskStore";
+import { transcriptFrame } from "../taskProjections";
+import { timelineGroupingCalls } from "../lib/timeline";
 
 afterEach(() => {
   Reflect.deleteProperty(Element.prototype, "scrollIntoView");
@@ -85,8 +91,7 @@ it("opens undo beside the matching message and closes it on a second click", asy
   function renderHistory(undoPending: UndoPending | null) {
     roots.render(
       <OverlayProvider>
-        <MessageList
-          containerRef={createRef()}
+        <MessageListWithTaskLinks
           taskTid={7}
           messages={messages}
           replacementEvents={replacementEvents}
@@ -145,10 +150,25 @@ it("opens undo beside the matching message and closes it on a second click", asy
   expect(selectedButton.getAttribute("aria-expanded")).toBe("false");
 });
 
-function MessageListWithTaskLinks(
-  props: Omit<ComponentProps<typeof MessageList>, "containerRef">,
-) {
-  return withTaskLinks(<MessageList containerRef={createRef()} {...props} />);
+type TestMessageListProps = Omit<
+  ComponentProps<typeof MessageList>,
+  "taskUuid" | "containerRef"
+> & {
+  blocks: Map<string, Block>;
+};
+
+function MessageListWithTaskLinks({ blocks, ...props }: TestMessageListProps) {
+  const task = {
+    ...makeTaskState(props.taskTid),
+    messages: props.messages,
+    blocks,
+  };
+  return withTaskLinks(
+    <MessageList {...props} taskUuid={task.uuid} containerRef={createRef()} />,
+    {
+      tasks: new Map([[task.uuid, task]]),
+    },
+  );
 }
 
 describe("MessageList top-edge badges", () => {
@@ -156,7 +176,7 @@ describe("MessageList top-edge badges", () => {
 
   function renderMessages(
     messages: DisplayMessage[],
-    props: Partial<ComponentProps<typeof MessageListWithTaskLinks>> = {},
+    props: Partial<TestMessageListProps> = {},
   ) {
     const root = roots.create();
     roots.render(
@@ -510,6 +530,7 @@ describe("MessageList sub-task end footer", () => {
     },
   ])("links back to $title", ({ tasks, title, status }) => {
     const root = document.createElement("div");
+    const task = makeTaskState(43);
     root.innerHTML = renderToString(
       withTaskLinks(
         <MessageList
@@ -517,12 +538,15 @@ describe("MessageList sub-task end footer", () => {
           taskTid={43}
           messages={[]}
           replacementEvents={new Map()}
-          blocks={new Map()}
+          taskUuid={task.uuid}
           isProcessing={false}
           bandStatus=""
           subtaskEnd={{ parentTid: 42, failed: false }}
         />,
-        { tasks, getTaskHref: (id) => `/workspace/tasks/${id}` },
+        {
+          tasks: new Map([...tasks, [task.uuid, task]]),
+          getTaskHref: (id) => `/workspace/tasks/${id}`,
+        },
       ),
     );
 
@@ -1855,6 +1879,440 @@ it("renders lifecycle notification extras once", () => {
   expect(extras[0]?.textContent).toContain("diagnostic marker");
 });
 
+it("renders a nested text item whose ID was used in its parent turn", () => {
+  const events: AgnosticEvent[] = [
+    {
+      type: "item/started",
+      item_type: "tool_use",
+      item_id: "cc-block-0",
+      name: "Agent",
+    },
+    {
+      type: "item/completed",
+      item_id: "cc-block-0",
+      input: { description: "Review files", prompt: "Review files" },
+    },
+    {
+      type: "item/started",
+      item_type: "text",
+      item_id: "cc-block-0",
+      parent_tool_use_id: "cc-block-0",
+      text: "separately scoped child",
+    },
+  ];
+  let task = makeTaskState(7);
+  for (const event of events) task = reduceMessage(task, event);
+  expect(
+    [...task.blocks.values()].filter((block) => block.itemId === "cc-block-0"),
+  ).toHaveLength(2);
+  const html = renderToString(
+    <MessageListWithTaskLinks
+      taskTid={7}
+      messages={task.messages}
+      blocks={task.blocks}
+      replacementEvents={task.replacementEvents}
+      isProcessing={false}
+      bandStatus=""
+    />,
+  );
+  expect(html).toContain("separately scoped child");
+});
+
+function nestedTranscript(task: TaskState) {
+  return (
+    <MessageListWithTaskLinks
+      taskTid={7}
+      messages={task.messages}
+      blocks={task.blocks}
+      replacementEvents={task.replacementEvents}
+      isProcessing={false}
+      bandStatus=""
+    />
+  );
+}
+
+function nestedTexts(container: Element) {
+  return Array.from(
+    container.querySelectorAll(".text-content"),
+    (text) => text.textContent,
+  );
+}
+
+it("renders both child turns once when their text IDs collide with their Agent tool", () => {
+  const events: AgnosticEvent[] = [
+    {
+      type: "item/started",
+      item_type: "tool_use",
+      item_id: "cc-block-0",
+      name: "Agent",
+    },
+    { type: "item/completed", item_id: "cc-block-0" },
+    {
+      type: "item/started",
+      item_type: "text",
+      item_id: "cc-block-0",
+      parent_tool_use_id: "cc-block-0",
+      text: "First child opening",
+    },
+    {
+      type: "item/started",
+      item_type: "text",
+      item_id: "cc-block-1",
+      parent_tool_use_id: "cc-block-0",
+      text: "First child continuation",
+    },
+    { type: "turn/stop", parent_tool_use_id: "cc-block-0" },
+    {
+      type: "item/started",
+      item_type: "text",
+      item_id: "cc-block-0",
+      parent_tool_use_id: "cc-block-0",
+      text: "Second child turn",
+    },
+    { type: "turn/stop", parent_tool_use_id: "cc-block-0" },
+  ];
+  const task = events.reduce(
+    (task, event) => reduceMessage(task, event),
+    makeTaskState(7),
+  );
+  const root = document.createElement("div");
+  root.innerHTML = renderToString(nestedTranscript(task));
+
+  const containers = root.querySelectorAll(".sub-agent-messages");
+  expect(containers).toHaveLength(1);
+  expect(
+    Array.from(
+      containers[0]!.querySelectorAll(".message-wrapper"),
+      nestedTexts,
+    ),
+  ).toEqual([
+    ["First child opening", "First child continuation"],
+    ["Second child turn"],
+  ]);
+});
+
+it("bounds nesting work for sibling text rows with reused item IDs", () => {
+  const ids = Array.from({ length: 8 }, (_, i) => `cc-block-${i}`);
+  const childTexts = ids.map((parent) =>
+    ids.map((id) => `Output for ${parent} item ${id}`),
+  );
+  let task = makeTaskState(7);
+  const apply = (event: AgnosticEvent) => {
+    task = reduceMessage(task, event);
+  };
+  for (const id of ids) {
+    apply({
+      type: "item/started",
+      item_type: "tool_use",
+      item_id: id,
+      name: "Agent",
+    });
+    apply({ type: "item/completed", item_id: id });
+  }
+  for (const [parentIndex, parent] of ids.entries()) {
+    for (const [itemIndex, id] of ids.entries()) {
+      apply({
+        type: "item/started",
+        item_type: "text",
+        item_id: id,
+        parent_tool_use_id: parent,
+        text: childTexts[parentIndex]![itemIndex]!,
+      });
+      apply({ type: "item/completed", item_id: id });
+    }
+  }
+  expect(task.messages).toHaveLength(9);
+  expect(task.blocks.size).toBe(72);
+
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- Forward with the original receiver and restore the original method.
+  const get = Map.prototype.get;
+  const hooks = options as { __r?: (vnode: VNode) => void };
+  const beforeRender = hooks.__r;
+  let lookups = 0;
+  let nestedRenders = 0;
+  const transcript = nestedTranscript(task);
+  let html: string;
+  Map.prototype.get = function <K, V>(this: Map<K, V>, key: K): V | undefined {
+    if (typeof key === "string" && /^cc-block-\d+$/.test(key)) lookups++;
+    return get.call(this, key);
+  };
+  hooks.__r = (vnode) => {
+    if (
+      typeof vnode.type === "function" &&
+      /^NestedAssistantMessage2?$/.test(vnode.type.name)
+    ) {
+      nestedRenders++;
+    }
+    beforeRender?.(vnode);
+  };
+  try {
+    html = renderToString(transcript);
+  } finally {
+    Map.prototype.get = get;
+    hooks.__r = beforeRender;
+  }
+
+  const root = document.createElement("div");
+  root.innerHTML = html;
+  const containers = root.querySelectorAll(".sub-agent-messages");
+  expect(containers).toHaveLength(8);
+  expect(
+    root.querySelector(".sub-agent-messages .sub-agent-messages"),
+  ).toBeNull();
+  expect(Array.from(containers, nestedTexts)).toEqual(childTexts);
+  expect(nestedRenders).toBe(8);
+  expect(lookups).toBeLessThanOrEqual(task.blocks.size + task.messages.length);
+});
+
+function stubResizeObserver() {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+}
+
+it("bounds child comparisons when an outbox row is added beside owners sharing a tool ID", () => {
+  stubResizeObserver();
+  const toolId = "shared-agent";
+  const owners = 8;
+  const children = 16;
+  const events: AgnosticEvent[] = [];
+  for (let i = 0; i < owners; i++) {
+    events.push(
+      {
+        type: "item/started",
+        item_type: "tool_use",
+        item_id: toolId,
+        name: "Agent",
+      },
+      { type: "item/completed", item_id: toolId },
+      { type: "turn/stop" },
+    );
+  }
+  for (let i = 0; i < children; i++) {
+    events.push(
+      {
+        type: "item/started",
+        item_type: "text",
+        item_id: `child-${i}`,
+        parent_tool_use_id: toolId,
+        text: `Child ${i}`,
+      },
+      { type: "turn/stop", parent_tool_use_id: toolId },
+    );
+  }
+  const task = events.reduce(
+    (task, event) => reduceMessage(task, event),
+    makeTaskState(7),
+  );
+  const root = roots.create();
+  roots.render(nestedTranscript(task), root);
+  const nested = () =>
+    Array.from(root.querySelectorAll(".sub-agent-messages"), nestedTexts);
+  const expected = Array.from({ length: owners }, () =>
+    Array.from({ length: children }, (_, i) => `Child ${i}`),
+  );
+  expect(nested()).toEqual(expected);
+
+  const firstChild = task.messages.find(
+    (message) => message.parentToolUseId === toolId,
+  );
+  // Count visits in child-bucket scans even when they cause no row render.
+  const some = Array.prototype.some;
+  let visits = 0;
+  const scan = vi.spyOn(Array.prototype, "some").mockImplementation(function (
+    this: unknown[],
+    predicate,
+    thisArg,
+  ) {
+    if (this[0] !== firstChild) return some.call(this, predicate, thisArg);
+    return some.call(this, (child, index, array) => {
+      visits++;
+      return predicate.call(thisArg, child, index, array);
+    });
+  });
+  const nonce = "shared-agent-outbox";
+  try {
+    void act(() => {
+      outbox.add({
+        tid: 7,
+        nonce,
+        content: "Queued alongside agents",
+        createdAt: 1,
+      });
+    });
+    expect(root.querySelector(`#msg-outbox-${nonce}`)).not.toBeNull();
+    expect(nested()).toEqual(expected);
+  } finally {
+    scan.mockRestore();
+    void act(() => {
+      outbox.remove(nonce);
+    });
+  }
+  expect(visits).toBeLessThanOrEqual(children);
+});
+
+function withHeldPassiveEffects(
+  run: (
+    flushRenders: () => void,
+    passiveEffects: readonly (() => void)[],
+  ) => void,
+) {
+  void act(() => {
+    // Preact invokes both schedulers as standalone callbacks.
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const { debounceRendering, requestAnimationFrame } = options;
+    const renders: Array<() => void> = [];
+    const passiveEffects: Array<() => void> = [];
+    options.debounceRendering = (flush) => renders.push(flush);
+    options.requestAnimationFrame = (flush) => passiveEffects.push(flush);
+    const flushRenders = () => {
+      while (renders.length) renders.shift()!();
+    };
+    try {
+      run(flushRenders, passiveEffects);
+    } finally {
+      options.debounceRendering = debounceRendering;
+      options.requestAnimationFrame = requestAnimationFrame;
+      for (const flush of passiveEffects) requestAnimationFrame!(flush);
+    }
+  });
+}
+
+it("shows a child published before its newly mounted owner runs passive effects", () => {
+  stubResizeObserver();
+  const store = new TaskStore();
+  let task = makeTaskState(7);
+  const uuid = task.uuid;
+  let committedMessages = 0;
+  function publish(...events: AgnosticEvent[]) {
+    for (const event of events) task = reduceMessage(task, event);
+    store.publish([[uuid, task]], "always");
+  }
+  function Transcript() {
+    const frame = useTaskProjection(uuid, transcriptFrame)!;
+    useLayoutEffect(() => {
+      committedMessages = frame.messages.length;
+    }, [frame.messages]);
+    return (
+      <MessageList
+        containerRef={createRef()}
+        taskTid={7}
+        taskUuid={uuid}
+        messages={frame.messages}
+        replacementEvents={frame.replacementEvents}
+        isProcessing={false}
+        bandStatus=""
+      />
+    );
+  }
+  publish();
+  const root = roots.create();
+  roots.render(
+    <TaskStoreContext.Provider value={store}>
+      <Transcript />
+    </TaskStoreContext.Provider>,
+    root,
+  );
+
+  const childText = () =>
+    root.querySelector(".sub-agent-messages")?.textContent ?? "";
+  let beforePassiveEffects = "";
+  withHeldPassiveEffects((flushRenders, passiveEffects) => {
+    publish(
+      {
+        type: "item/started",
+        item_type: "tool_use",
+        item_id: "new-agent",
+        name: "Agent",
+      },
+      { type: "item/completed", item_id: "new-agent" },
+    );
+    flushRenders();
+    expect(root.querySelector("#tool-new-agent")).not.toBeNull();
+    expect(passiveEffects.length).toBeGreaterThan(0);
+
+    const ownerMessageCount = committedMessages;
+    publish({
+      type: "item/started",
+      item_type: "text",
+      item_id: "late-child",
+      parent_tool_use_id: "new-agent",
+      text: "Child before passive effects",
+    });
+    flushRenders();
+    expect(committedMessages).toBe(ownerMessageCount + 1);
+    beforePassiveEffects = childText();
+  });
+  expect(childText()).toContain("Child before passive effects");
+  expect(beforePassiveEffects).toContain("Child before passive effects");
+});
+
+it("shows a text delta published before its newly mounted row runs passive effects", () => {
+  stubResizeObserver();
+  const store = new TaskStore();
+  let task = makeTaskState(7);
+  const uuid = task.uuid;
+  function publish(event: AgnosticEvent) {
+    task = reduceMessage(task, event);
+    store.publish([[uuid, task]], "always");
+  }
+  function Transcript() {
+    const frame = useTaskProjection(uuid, transcriptFrame)!;
+    return (
+      <MessageList
+        containerRef={createRef()}
+        taskTid={7}
+        taskUuid={uuid}
+        messages={frame.messages}
+        replacementEvents={frame.replacementEvents}
+        isProcessing={false}
+        bandStatus=""
+      />
+    );
+  }
+  store.publish([[uuid, task]], "always");
+  const root = roots.create();
+  roots.render(
+    <TaskStoreContext.Provider value={store}>
+      <Transcript />
+    </TaskStoreContext.Provider>,
+    root,
+  );
+
+  const rowText = () => root.querySelector(".assistant-message")?.textContent;
+  withHeldPassiveEffects((flushRenders, passiveEffects) => {
+    publish({
+      type: "item/started",
+      item_type: "text",
+      item_id: "streamed-text",
+      text: "Initial text",
+    });
+    flushRenders();
+    expect(rowText()).toContain("Initial text");
+    expect(passiveEffects.length).toBeGreaterThan(0);
+
+    const messages = task.messages;
+    const blocks = task.blocks;
+    publish({
+      type: "item/delta",
+      item_id: "streamed-text",
+      delta_type: "text_delta",
+      content: " with a delta",
+    });
+    expect(task.messages).toBe(messages);
+    expect(task.blocks).not.toBe(blocks);
+    flushRenders();
+    expect(rowText()).toContain("Initial text with a delta");
+  });
+});
+
 describe("native task status in tool headers", () => {
   it("shows the background state and completion on the nested launching call", async () => {
     const root = document.createElement("div");
@@ -1865,8 +2323,7 @@ describe("native task status in tool headers", () => {
     const draw = () =>
       act(() => {
         render(
-          <MessageList
-            containerRef={createRef()}
+          <MessageListWithTaskLinks
             taskTid={1}
             messages={s.messages}
             replacementEvents={new Map()}
@@ -1991,8 +2448,7 @@ describe("MessageList history window", () => {
     const show = (start: number, expanding = false) =>
       act(() => {
         render(
-          <MessageList
-            containerRef={createRef()}
+          <MessageListWithTaskLinks
             taskTid={1}
             messages={[]}
             replacementEvents={new Map()}
@@ -2036,4 +2492,102 @@ describe("MessageList history window", () => {
       });
     }
   });
+});
+
+it("shares one nesting evaluation across two mounted lists", async () => {
+  stubResizeObserver();
+  const store = new TaskStore();
+  const tid = 7;
+  let task = makeTaskState(tid);
+  const { uuid } = task;
+  function publish(...events: AgnosticEvent[]) {
+    for (const event of events) task = reduceMessage(task, event);
+    store.publish([[uuid, task]], "always");
+  }
+  function Transcript() {
+    const frame = useTaskProjection(uuid, transcriptFrame)!;
+    return (
+      <MessageList
+        containerRef={createRef()}
+        taskTid={tid}
+        taskUuid={uuid}
+        messages={frame.messages}
+        replacementEvents={frame.replacementEvents}
+        isProcessing={false}
+        bandStatus=""
+      />
+    );
+  }
+  const evaluations = () =>
+    store.projectionEvaluations!.get("timelineNesting") ?? 0;
+  publish(
+    {
+      type: "item/started",
+      item_type: "tool_use",
+      item_id: "agent",
+      name: "Agent",
+    },
+    { type: "item/completed", item_id: "agent" },
+    {
+      type: "item/started",
+      item_type: "text",
+      item_id: "child",
+      parent_tool_use_id: "agent",
+      text: "Initial child output",
+    },
+  );
+
+  const root = roots.create();
+  roots.render(
+    <TaskStoreContext.Provider value={store}>
+      <Transcript />
+      <Transcript />
+    </TaskStoreContext.Provider>,
+    root,
+  );
+  const childTexts = () =>
+    Array.from(
+      root.querySelectorAll(".sub-agent-messages"),
+      (node) => node.textContent,
+    );
+  expect(childTexts()).toEqual([
+    expect.stringContaining("Initial child output"),
+    expect.stringContaining("Initial child output"),
+  ]);
+  const beforeDelta = evaluations();
+  const groupsBeforeDelta = timelineGroupingCalls.count;
+
+  await act(() => {
+    publish({
+      type: "item/delta",
+      item_id: "child",
+      delta_type: "text_delta",
+      content: " with a delta",
+    });
+  });
+
+  expect(childTexts()).toEqual([
+    expect.stringContaining("Initial child output with a delta"),
+    expect.stringContaining("Initial child output with a delta"),
+  ]);
+  expect(evaluations() - beforeDelta).toBe(1);
+  expect(timelineGroupingCalls.count - groupsBeforeDelta).toBe(0);
+
+  const beforeCompletion = evaluations();
+  const groupsBeforeCompletion = timelineGroupingCalls.count;
+
+  await act(() => {
+    publish({
+      type: "item/completed",
+      item_id: "child",
+      text: "Final child output",
+    });
+  });
+
+  expect(childTexts()).toEqual([
+    expect.stringContaining("Final child output"),
+    expect.stringContaining("Final child output"),
+  ]);
+  expect(evaluations() - beforeCompletion).toBe(1);
+  expect(timelineGroupingCalls.count - groupsBeforeCompletion).toBe(1);
 });

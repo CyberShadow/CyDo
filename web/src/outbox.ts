@@ -26,9 +26,16 @@ type Listener = () => void;
 const listeners = new Set<Listener>();
 type AcceptedImages = Record<number, string[]>;
 
-function readStorage<T>(key: string, empty: T): T {
+function readStorageValue(key: string): string | null {
   try {
-    const raw = localStorage.getItem(key);
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function readStorage<T>(key: string, empty: T, raw = readStorageValue(key)): T {
+  try {
     if (raw) return JSON.parse(raw) as T;
   } catch {
     // Storage can be unavailable.
@@ -46,8 +53,8 @@ function writeStorage(key: string, record: unknown): boolean {
   }
 }
 
-function storedEntries() {
-  const entries = readStorage<OutboxEntry[]>(STORAGE_KEY, []);
+function storedEntries(raw?: string | null) {
+  const entries = readStorage<OutboxEntry[]>(STORAGE_KEY, [], raw);
   return Array.isArray(entries) ? entries : [];
 }
 
@@ -62,6 +69,49 @@ function draftImageIds(entry: OutboxEntry): string[] {
   return (entry.content as ContentBlock[]).flatMap((block) =>
     block.type === "draft_image" ? [block.id!] : [],
   );
+}
+
+const emptyEntries: readonly OutboxEntry[] = [];
+let snapshotSource: string | null = null;
+interface OutboxSnapshot {
+  entries: readonly OutboxEntry[];
+  byNonce: ReadonlyMap<string, { entry: OutboxEntry; json: string }>;
+}
+
+let snapshots = new Map<number, OutboxSnapshot>();
+
+function byTidSnapshot(tid: number): readonly OutboxEntry[] {
+  const raw = readStorageValue(STORAGE_KEY);
+  if (raw !== snapshotSource) {
+    const groups = new Map<number, OutboxEntry[]>();
+    for (const entry of storedEntries(raw)) {
+      const group = groups.get(entry.tid);
+      if (group) group.push(entry);
+      else groups.set(entry.tid, [entry]);
+    }
+    const next = new Map<number, OutboxSnapshot>();
+    for (const [tid, group] of groups) {
+      const previous = snapshots.get(tid);
+      const byNonce = new Map<string, { entry: OutboxEntry; json: string }>();
+      const entries = group.map((entry) => {
+        const json = JSON.stringify(entry);
+        const old = previous?.byNonce.get(entry.nonce);
+        const snapshot = old?.json === json ? old : { entry, json };
+        byNonce.set(entry.nonce, snapshot);
+        return snapshot.entry;
+      });
+      next.set(
+        tid,
+        previous?.entries.length === entries.length &&
+          entries.every((entry, index) => entry === previous.entries[index])
+          ? previous
+          : { entries, byNonce },
+      );
+    }
+    snapshots = next;
+    snapshotSource = raw;
+  }
+  return snapshots.get(tid)?.entries ?? emptyEntries;
 }
 
 function notify(): void {
@@ -170,7 +220,9 @@ export const outbox = {
     return hidden;
   },
 
-  subscribe(fn: Listener): () => void {
+  byTidSnapshot,
+
+  subscribe: (fn: Listener): (() => void) => {
     listeners.add(fn);
     const onStorage = (event: StorageEvent) => {
       if (event.key === STORAGE_KEY || event.key === ACCEPTED_IMAGES_KEY) fn();

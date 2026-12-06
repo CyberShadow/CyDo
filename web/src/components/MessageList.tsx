@@ -1,7 +1,6 @@
 import { historyBoundaryOf, nativeUuidAmbiguousOf } from "../historyBoundary";
 import { Fragment, type RefObject } from "preact";
 import { TaskLink } from "./TaskLink";
-import { partitionTimeline } from "../lib/timeline";
 import { ExtraFields } from "./ExtraFields";
 import { memo } from "preact/compat";
 import {
@@ -12,12 +11,7 @@ import {
   useMemo,
   useCallback,
 } from "preact/hooks";
-import type {
-  DisplayMessage,
-  Block,
-  ItemEnrichment,
-  UndoPending,
-} from "../types";
+import type { DisplayMessage, ItemEnrichment, UndoPending } from "../types";
 import type { SubtaskEnd } from "../subtaskResultParent";
 import type { AgnosticEvent, TurnEndReason } from "../protocol";
 import {
@@ -26,6 +20,8 @@ import {
   outbox,
   type OutboxEntry,
 } from "../outbox";
+import { useTaskBlocks, useToolChildren } from "../useTaskStore";
+import { useLayoutExternalStore } from "../useLayoutExternalStore";
 import { submissionIdentities } from "../userText";
 import { hasAnsi, renderAnsi } from "../ansi";
 import { ContextDisclosure } from "./ContextDisclosure";
@@ -63,7 +59,7 @@ interface Props {
   messages: DisplayMessage[];
   replacementEvents: Map<number, AgnosticEvent>;
   historyOperations?: import("../protocol").HistoryOperations | null;
-  blocks: Map<string, Block>;
+  taskUuid: string;
   isProcessing: boolean;
   bandStatus: string;
   compactOutputChars?: number | null;
@@ -623,21 +619,11 @@ function ControlResponseView({ message }: { message: DisplayMessage }) {
   );
 }
 
-function shallowArrayEqual<T>(a: T[], b: T[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
 const MessageView = memo(
   function MessageView({
     msg,
     tid,
-    resolvedBlocks,
-    childrenByParent,
-    resolvedBlocksByMsg,
+    taskUuid,
     onViewFile,
     onFork,
     onUndo,
@@ -656,9 +642,7 @@ const MessageView = memo(
   }: {
     msg: DisplayMessage;
     tid: number;
-    resolvedBlocks: Block[];
-    childrenByParent: Map<string, DisplayMessage[]>;
-    resolvedBlocksByMsg: Map<string, Block[]>;
+    taskUuid: string;
     onViewFile?: (filePath: string) => void;
     onFork?: (anchor: string) => void;
     onUndo?: (anchor: string) => void;
@@ -672,12 +656,14 @@ const MessageView = memo(
     onEditRaw?: (seq: number, content: string) => void;
     actionUuid?: string;
     nativeUuidAmbiguous: boolean;
-    actionBoundary?: {
-      kind: "user" | "provisional_user" | "agent_turn";
-      checkpointUuid?: string;
-    };
+    actionBoundary?: ReturnType<typeof historyBoundaryOf>;
     itemEnrichments?: Map<string, ItemEnrichment>;
   }) {
+    const resolvedBlocks = useTaskBlocks(
+      taskUuid,
+      msg.type === "assistant" ? msg.blockIds : undefined,
+    );
+    const childrenByTool = useToolChildren(taskUuid, resolvedBlocks);
     const devMode = useDevMode();
     const [showSource, setShowSource] = useState(false);
     const [editing, setEditing] = useState(false);
@@ -720,7 +706,7 @@ const MessageView = memo(
       actionBoundary?.kind === "agent_turn"
         ? "Undo this response and later history, retaining its prompt"
         : "Undo this message and later history, restoring its prompt to the composer"
-    }${actionBoundary?.checkpointUuid ? " (file checkpoint available)" : ""}`;
+    }${actionBoundary?.checkpoint_uuid ? " (file checkpoint available)" : ""}`;
 
     const unsendLabel =
       "Un-send this queued message, restoring it to the composer";
@@ -752,8 +738,8 @@ const MessageView = memo(
           <AssistantMessage
             message={msg}
             resolvedBlocks={resolvedBlocks}
-            resolvedBlocksByMsg={resolvedBlocksByMsg}
-            childrenByParent={childrenByParent}
+            taskUuid={taskUuid}
+            childrenByTool={childrenByTool}
             onViewFile={onViewFile}
             onBackgroundToolCall={onBackgroundToolCall}
             onApproveRetry={onApproveRetry}
@@ -921,7 +907,7 @@ const MessageView = memo(
               <span
                 class="action-icon"
                 dangerouslySetInnerHTML={{
-                  __html: actionBoundary?.checkpointUuid
+                  __html: actionBoundary?.checkpoint_uuid
                     ? undoFileRevertIcon
                     : undoIcon,
                 }}
@@ -1013,10 +999,8 @@ const MessageView = memo(
   },
   (prev, next) =>
     prev.msg === next.msg &&
-    shallowArrayEqual(prev.resolvedBlocks, next.resolvedBlocks) &&
+    prev.taskUuid === next.taskUuid &&
     prev.tid === next.tid &&
-    prev.childrenByParent === next.childrenByParent &&
-    prev.resolvedBlocksByMsg === next.resolvedBlocksByMsg &&
     prev.onViewFile === next.onViewFile &&
     prev.onFork === next.onFork &&
     prev.onUndo === next.onUndo &&
@@ -1028,8 +1012,8 @@ const MessageView = memo(
     prev.onApproveRetry === next.onApproveRetry &&
     prev.onEdit === next.onEdit &&
     prev.actionBoundary?.kind === next.actionBoundary?.kind &&
-    prev.actionBoundary?.checkpointUuid ===
-      next.actionBoundary?.checkpointUuid &&
+    prev.actionBoundary?.checkpoint_uuid ===
+      next.actionBoundary?.checkpoint_uuid &&
     prev.actionUuid === next.actionUuid &&
     prev.nativeUuidAmbiguous === next.nativeUuidAmbiguous &&
     prev.itemEnrichments === next.itemEnrichments,
@@ -1046,17 +1030,23 @@ function isUnsendable(msg: DisplayMessage): boolean {
   );
 }
 
-function makeOutboxPlaceholder(entry: OutboxEntry): DisplayMessage {
+const outboxPlaceholders = new WeakMap<OutboxEntry, DisplayMessage>();
+
+function outboxPlaceholder(entry: OutboxEntry): DisplayMessage {
+  const cached = outboxPlaceholders.get(entry);
+  if (cached) return cached;
   const content = Array.isArray(entry.content)
     ? displayedSendContent(entry.content as DisplayMessage["content"])
     : [{ type: "text" as const, text: String(entry.content) }];
-  return {
+  const placeholder: DisplayMessage = {
     id: `outbox-${entry.nonce}`,
-    type: "user" as const,
+    type: "user",
     content,
-    ackState: 4 as const,
+    ackState: 4,
     nonce: entry.nonce,
   };
+  outboxPlaceholders.set(entry, placeholder);
+  return placeholder;
 }
 
 export function MessageList({
@@ -1067,7 +1057,7 @@ export function MessageList({
   userBeforeWindow,
   historyWindow,
   historyOperations,
-  blocks,
+  taskUuid,
   bandStatus,
   compactOutputChars,
   onFork,
@@ -1084,18 +1074,13 @@ export function MessageList({
   itemEnrichments,
   subtaskEnd,
 }: Props) {
-  // Subscribe to outbox so the component re-renders when entries are added/removed.
-  const [outboxTick, setOutboxTick] = useState(0);
-  useEffect(() => {
-    return outbox.subscribe(() => {
-      setOutboxTick((n) => n + 1);
-    });
-  }, []);
+  const pending = useLayoutExternalStore(outbox.subscribe, () =>
+    outbox.byTidSnapshot(taskTid),
+  );
 
   // Compose outbox entries at render time: show synthetic ack-4 placeholders
   // for sends whose identity is absent from the timeline.
   const composedMessages = useMemo(() => {
-    const pending = outbox.byTid(taskTid);
     if (pending.length === 0) return messages;
     const existingIdentities = new Set(
       messages.flatMap((message) =>
@@ -1104,9 +1089,9 @@ export function MessageList({
     );
     const extras = pending
       .filter((e) => isPendingSend(e) && !existingIdentities.has(e.nonce))
-      .map(makeOutboxPlaceholder);
+      .map(outboxPlaceholder);
     return extras.length === 0 ? messages : [...messages, ...extras];
-  }, [messages, taskTid, outboxTick]);
+  }, [messages, pending]);
   const handleFork = useMemo(
     () =>
       onFork
@@ -1220,92 +1205,40 @@ export function MessageList({
     };
   }, []);
 
-  // Partition messages: top-level vs nested under a parent tool_use_id
-  const prevChildrenRef = useRef(new Map<string, DisplayMessage[]>());
-  const prevResolvedBlocksRef = useRef(new Map<string, Block[]>());
-  const { childrenByParent, topLevelMessages, resolvedBlocksByMsg } =
-    useMemo(() => {
-      const { childrenByParent: newMap, topLevelMessages } =
-        partitionTimeline(composedMessages);
+  const rows = useMemo(() => {
+    const topLevelMessages = composedMessages.filter((m) => !m.parentToolUseId);
+    const firstUserMessage = userBeforeWindow
+      ? undefined
+      : topLevelMessages.find(
+          (msg) =>
+            msg.type === "user" &&
+            !msg.isMeta &&
+            !msg.isSynthetic &&
+            !msg.isSidechain &&
+            !msg.pending &&
+            !msg.parentToolUseId,
+        );
 
-      // Stabilize arrays: reuse previous entry arrays when content hasn't changed
-      // (same length and same item references). This prevents AssistantMessage
-      // from doing unnecessary VDOM work when its parent re-renders.
-      const prev = prevChildrenRef.current;
-      for (const [key, arr] of newMap) {
-        const prevArr = prev.get(key);
-        if (
-          prevArr &&
-          prevArr.length === arr.length &&
-          prevArr.every((m, i) => m === arr[i])
-        ) {
-          newMap.set(key, prevArr);
-        }
-      }
-      // Stabilize the Map itself: if keys and values are unchanged, reuse the
-      // previous Map object so MessageView's `===` comparator can skip re-renders.
-      let stableChildrenMap: Map<string, DisplayMessage[]>;
-      if (
-        newMap.size === prev.size &&
-        [...newMap].every(([k, v]) => prev.get(k) === v)
-      ) {
-        stableChildrenMap = prev;
-      } else {
-        stableChildrenMap = newMap;
-      }
-      prevChildrenRef.current = stableChildrenMap;
-
-      // Pre-resolve blocks for nested assistant messages so AssistantMessage
-      // doesn't need the full blocks Map (which changes on every streaming delta).
-      const newResolvedMap = new Map<string, Block[]>();
-      for (const [, children] of stableChildrenMap) {
-        for (const child of children) {
-          if (child.type === "assistant" && child.blockIds) {
-            const resolved = child.blockIds
-              .map((id) => blocks.get(id))
-              .filter(Boolean) as Block[];
-            newResolvedMap.set(child.id, resolved);
-          }
-        }
-      }
-      // Stabilize arrays
-      const prevResolved = prevResolvedBlocksRef.current;
-      for (const [key, arr] of newResolvedMap) {
-        const prevArr = prevResolved.get(key);
-        if (prevArr && shallowArrayEqual(prevArr, arr)) {
-          newResolvedMap.set(key, prevArr);
-        }
-      }
-      // Stabilize the Map itself
-      let stableResolvedMap: Map<string, Block[]>;
-      if (
-        newResolvedMap.size === prevResolved.size &&
-        [...newResolvedMap].every(([k, v]) => prevResolved.get(k) === v)
-      ) {
-        stableResolvedMap = prevResolved;
-      } else {
-        stableResolvedMap = newResolvedMap;
-      }
-      prevResolvedBlocksRef.current = stableResolvedMap;
-
+    return topLevelMessages.map((msg) => {
+      const boundary = historyBoundaryOf(msg, replacementEvents);
+      const operationKind =
+        boundary?.kind === "user" && msg === firstUserMessage
+          ? "first_user"
+          : boundary?.kind;
       return {
-        childrenByParent: stableChildrenMap,
-        topLevelMessages,
-        resolvedBlocksByMsg: stableResolvedMap,
+        msg,
+        boundary,
+        isForkable: !!operationKind && !!historyOperations?.fork[operationKind],
+        isUndoable: !!operationKind && !!historyOperations?.undo[operationKind],
+        isUnsendable: isUnsendable(msg),
       };
-    }, [composedMessages, blocks]);
-
-  const firstUserMessage = userBeforeWindow
-    ? undefined
-    : topLevelMessages.find(
-        (msg) =>
-          msg.type === "user" &&
-          !msg.isMeta &&
-          !msg.isSynthetic &&
-          !msg.isSidechain &&
-          !msg.pending &&
-          !msg.parentToolUseId,
-      );
+    });
+  }, [
+    composedMessages,
+    userBeforeWindow,
+    replacementEvents,
+    historyOperations,
+  ]);
 
   return (
     <ReplacementEventsContext.Provider value={replacementEvents}>
@@ -1322,72 +1255,50 @@ export function MessageList({
           {historyWindow && historyWindow.start > 0 && (
             <HistoryWindowRow {...historyWindow} />
           )}
-          {topLevelMessages.map((msg) => {
-            const resolvedBlocks =
-              msg.type === "assistant"
-                ? ((msg.blockIds ?? [])
-                    .map((id) => blocks.get(id))
-                    .filter(Boolean) as Block[])
-                : [];
-            const boundary = historyBoundaryOf(msg, replacementEvents);
-            const actionUuid = boundary?.anchor;
-            const operationKind =
-              boundary?.kind === "user" && msg === firstUserMessage
-                ? "first_user"
-                : boundary?.kind;
-            const isForkable =
-              !!operationKind && !!historyOperations?.fork[operationKind];
-            const isUndoable =
-              !!operationKind && !!historyOperations?.undo[operationKind];
-            const setup = msg.setupContext?.length ? (
-              <ContextDisclosure records={msg.setupContext} variant="setup" />
-            ) : null;
-            const isCompaction = msg.type === "compact_boundary";
-            return (
-              <Fragment key={msg.id}>
-                {!isCompaction && setup}
-                <MessageView
-                  msg={msg}
-                  tid={taskTid}
-                  resolvedBlocks={resolvedBlocks}
-                  childrenByParent={childrenByParent}
-                  resolvedBlocksByMsg={resolvedBlocksByMsg}
-                  onViewFile={onViewFile}
-                  onFork={isForkable ? handleFork : undefined}
-                  onUndo={isUndoable ? handleUndo : undefined}
-                  undoMenu={
-                    isUndoable &&
-                    undoPending &&
-                    undoPending.anchor === actionUuid
-                      ? undoPending
-                      : undefined
-                  }
-                  onUndoSelect={handleUndoSelect}
-                  onUndoDismiss={handleUndoDismiss}
-                  onUnsend={isUnsendable(msg) ? handleUnsend : undefined}
-                  onBackgroundToolCall={handleBackgroundToolCall}
-                  onApproveRetry={handleApproveRetry}
-                  onEdit={msg.type === "user" ? handleEditMessage : undefined}
-                  onEditRaw={handleEditRawEvent}
-                  actionUuid={actionUuid}
-                  nativeUuidAmbiguous={nativeUuidAmbiguousOf(
-                    msg,
-                    replacementEvents,
-                  )}
-                  actionBoundary={
-                    boundary
-                      ? {
-                          kind: boundary.kind,
-                          checkpointUuid: boundary.checkpoint_uuid,
-                        }
-                      : undefined
-                  }
-                  itemEnrichments={itemEnrichments}
-                />
-                {isCompaction && setup}
-              </Fragment>
-            );
-          })}
+          {rows.map(
+            ({ msg, boundary, isForkable, isUndoable, isUnsendable }) => {
+              const actionUuid = boundary?.anchor;
+              const setup = msg.setupContext?.length ? (
+                <ContextDisclosure records={msg.setupContext} variant="setup" />
+              ) : null;
+              const isCompaction = msg.type === "compact_boundary";
+              return (
+                <Fragment key={msg.id}>
+                  {!isCompaction && setup}
+                  <MessageView
+                    msg={msg}
+                    tid={taskTid}
+                    taskUuid={taskUuid}
+                    onViewFile={onViewFile}
+                    onFork={isForkable ? handleFork : undefined}
+                    onUndo={isUndoable ? handleUndo : undefined}
+                    undoMenu={
+                      isUndoable &&
+                      undoPending &&
+                      undoPending.anchor === actionUuid
+                        ? undoPending
+                        : undefined
+                    }
+                    onUndoSelect={handleUndoSelect}
+                    onUndoDismiss={handleUndoDismiss}
+                    onUnsend={isUnsendable ? handleUnsend : undefined}
+                    onBackgroundToolCall={handleBackgroundToolCall}
+                    onApproveRetry={handleApproveRetry}
+                    onEdit={msg.type === "user" ? handleEditMessage : undefined}
+                    onEditRaw={handleEditRawEvent}
+                    actionUuid={actionUuid}
+                    nativeUuidAmbiguous={nativeUuidAmbiguousOf(
+                      msg,
+                      replacementEvents,
+                    )}
+                    actionBoundary={boundary}
+                    itemEnrichments={itemEnrichments}
+                  />
+                  {isCompaction && setup}
+                </Fragment>
+              );
+            },
+          )}
           {subtaskEnd && <SubtaskEndFooter end={subtaskEnd} />}
         </div>
       </div>

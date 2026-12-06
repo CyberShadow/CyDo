@@ -65,19 +65,23 @@ vi.mock("./connection", () => ({
   },
 }));
 
-vi.mock("./outbox", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./outbox")>()),
-  outbox: {
-    all: () => [],
-    subscribe: () => () => {},
-    byTid: () => [],
-    acceptSend: vi.fn(),
-    add: vi.fn(),
-    removeForTask: vi.fn(),
-    forgetAcceptedDraftImages: vi.fn(),
-    hiddenDraftImageIds: () => new Set<string>(),
-  },
-}));
+vi.mock("./outbox", async (importOriginal) => {
+  const emptySnapshot = [] as const;
+  return {
+    ...(await importOriginal<typeof import("./outbox")>()),
+    outbox: {
+      all: () => [],
+      byTid: () => [],
+      byTidSnapshot: () => emptySnapshot,
+      subscribe: () => () => {},
+      acceptSend: vi.fn(),
+      add: vi.fn(),
+      removeForTask: vi.fn(),
+      forgetAcceptedDraftImages: vi.fn(),
+      hiddenDraftImageIds: () => new Set<string>(),
+    },
+  };
+});
 
 // The hook assigns the callbacks when it connects.
 const MockConnection = vi.hoisted(

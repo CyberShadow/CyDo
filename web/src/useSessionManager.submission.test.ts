@@ -52,6 +52,7 @@ function requireWriteId(value: unknown): string {
 }
 
 const testState = vi.hoisted(() => {
+  const emptySnapshot = [] as const;
   const state = {
     uuid: "submission-uuid",
     issuedUuids: new Set<string>(),
@@ -71,6 +72,7 @@ const testState = vi.hoisted(() => {
       removeForTask: vi.fn(),
       forgetAcceptedDraftImages: vi.fn(),
       byTid: vi.fn(),
+      byTidSnapshot: vi.fn(() => emptySnapshot),
       hiddenDraftImageIds: vi.fn(),
       subscribe: vi.fn((listener: () => void) => {
         state.outboxListeners.add(listener);
