@@ -12,7 +12,11 @@ export class MockConnection {
 
   requestHistory = vi.fn<Connection["requestHistory"]>(() => true);
   setAskUserDraft = vi.fn<Connection["setAskUserDraft"]>();
+  setPermissionDraft = vi.fn<Connection["setPermissionDraft"]>();
+  sendAskUserResponse = vi.fn<Connection["sendAskUserResponse"]>();
+  saveDraft = vi.fn<Connection["saveDraft"]>();
   requestTaskTypes = vi.fn<Connection["requestTaskTypes"]>();
+  requestTaskPrompts = vi.fn<Connection["requestTaskPrompts"]>();
 
   connect() {
     this.onStatusChange("connected");
@@ -48,7 +52,7 @@ function countRenders() {
   const restoreRender = replaceProperty(hooks, "__r", (vnode: VNode) => {
     if (typeof vnode.type === "function") {
       const name = vnode.type.name.replace(
-        /^(Sidebar|SidebarItem|MessageView|SystemBanner|WelcomePage|SearchPopup)2$/,
+        /^(Sidebar|SidebarItem|MessageView|SystemBanner|WelcomePage|SearchPopup|SessionViewInner|TranscriptHost|ComposerArea|AskUserFormHost|PermissionPromptFormHost|DraftSessionView)2$/,
         "$1",
       );
       renders.set(name, (renders.get(name) ?? 0) + 1);
@@ -87,6 +91,12 @@ function countRenders() {
       SessionViewInner: renders.get("SessionViewInner") ?? 0,
       MessageView: renders.get("MessageView") ?? 0,
       rowBuilds,
+      TranscriptHost: renders.get("TranscriptHost") ?? 0,
+      ComposerArea: renders.get("ComposerArea") ?? 0,
+      AskUserFormHost: renders.get("AskUserFormHost") ?? 0,
+      PermissionPromptFormHost: renders.get("PermissionPromptFormHost") ?? 0,
+      PermissionPromptForm: renders.get("PermissionPromptForm") ?? 0,
+      DraftSessionView: renders.get("DraftSessionView") ?? 0,
       AskUserForm: renders.get("AskUserForm") ?? 0,
     };
     renders = new Map();
@@ -106,6 +116,7 @@ export async function mountAppForRenderCounts(path: string, app: VNode) {
   const stubGlobal = (key: string | symbol, value: unknown) => {
     restoreStubs.push(replaceProperty(globalThis, key, value));
   };
+  stubGlobal("scrollTo", () => {});
   stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
     frames.set(++frameId, callback);
     return frameId;
@@ -169,14 +180,5 @@ export async function mountAppForRenderCounts(path: string, app: VNode) {
     render(h(LocationProvider, null, app), root);
   });
 
-  function assertSetupCounts() {
-    const counts = takeCounts();
-    for (const [name, count] of Object.entries(counts))
-      if (name !== "WelcomePage" && name !== "SearchPopup") {
-        expect(count, name).toBeGreaterThan(0);
-      }
-    return counts;
-  }
-
-  return { root, flushPublication, takeCounts, assertSetupCounts, observed };
+  return { root, flushPublication, takeCounts, observed };
 }

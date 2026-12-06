@@ -1,5 +1,7 @@
+import type { TaskState } from "../types";
 import type { DraftImageUploads } from "../draftImageUploads";
 import { agentPickerReady } from "../draftReconciler";
+import type { ComponentProps, RefObject } from "preact";
 import { useOverlayOpen } from "../overlay";
 import { hasDraftTitle } from "../draftReconciler";
 import { TaskSettingsForm } from "./TaskSettingsForm";
@@ -16,8 +18,16 @@ import {
   useCallback,
 } from "preact/hooks";
 import { MarkdownQuote, selectionToMarkdown } from "../vendor/quote-selection";
-import { historyBusy } from "../taskFrames";
-import type { TaskState } from "../types";
+import { useTaskProjection, useTaskStore } from "../useTaskStore";
+import {
+  askDraft,
+  composer,
+  fileViewerData,
+  permissionDraft,
+  sessionChrome,
+  transcriptFrame,
+  outlineFrame,
+} from "../taskProjections";
 import { permissionAwaitingAgent } from "../permissionHandoff";
 import type { SubtaskEnd } from "../subtaskResultParent";
 import type { ToastEntry } from "../useToast";
@@ -65,7 +75,7 @@ import { requestNotificationPermissionFromGesture } from "../useNotifications";
 import { LogoBanner } from "./LogoBanner";
 
 interface SessionViewProps {
-  task: TaskState;
+  uuid: string;
   connectionStatus: ConnectionStatus;
   tasksLoading: boolean;
   isActive: boolean;
@@ -191,7 +201,7 @@ type Props = SessionViewProps &
   );
 
 function SessionViewInner({
-  task,
+  uuid,
   connectionStatus,
   tasksLoading,
   isActive,
@@ -251,49 +261,29 @@ function SessionViewInner({
   heicConversion,
   getHeicConversion,
 }: Props) {
-  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const task = useTaskProjection(uuid, sessionChrome)!;
+  const store = useTaskStore();
   const insertTextRef = useRef<((text: string) => void) | null>(null);
-  const pasteTextRef = useRef<((text: string) => void) | null>(null);
-  const resumeRef = useRef<HTMLButtonElement>(null);
 
   const tid = task.tid as number;
   const containerRef = useRef<HTMLDivElement>(null);
   const showOutline = isActive && outlineOpen;
-  const publishedOutline = showOutline && task.historyLoaded;
-  const { messages, blocks } = task;
-  const outline = useMemo(
-    () => (publishedOutline ? conversationOutline({ messages, blocks }) : []),
-    [publishedOutline, messages, blocks],
+  const selectOutlineEntry = useCallback(
+    (entry: ConversationOutlineEntry) => {
+      const row = containerRef.current?.querySelector(
+        `[data-outline-key="${CSS.escape(entry.messageKey)}"]`,
+      );
+      const target =
+        entry.kind === "user" || row?.classList.contains("show-source")
+          ? row
+          : row?.querySelector(`[data-outline-key="${CSS.escape(entry.key)}"]`);
+      if (!target)
+        throw new Error(`Missing conversation overview target: ${entry.key}`);
+      target.scrollIntoView({ block: "start" });
+      if (matchMedia("(max-width: 768px)").matches) onCloseOutline!();
+    },
+    [onCloseOutline],
   );
-  const historyWindow =
-    !exportMode && onLoadMoreHistory && onLoadAllHistory
-      ? {
-          start: task.historyWindowStart,
-          expanding: historyBusy(task),
-          received: task.historyReceived,
-          total: task.historyTotal,
-          loadMore: () => {
-            onLoadMoreHistory(tid);
-          },
-          loadAll: () => {
-            onLoadAllHistory(tid);
-          },
-        }
-      : undefined;
-
-  const selectOutlineEntry = (entry: ConversationOutlineEntry) => {
-    const row = containerRef.current?.querySelector(
-      `[data-outline-key="${CSS.escape(entry.messageKey)}"]`,
-    );
-    const target =
-      entry.kind === "user" || row?.classList.contains("show-source")
-        ? row
-        : row?.querySelector(`[data-outline-key="${CSS.escape(entry.key)}"]`);
-    if (!target)
-      throw new Error(`Missing conversation overview target: ${entry.key}`);
-    target.scrollIntoView({ block: "start" });
-    if (matchMedia("(max-width: 768px)").matches) onCloseOutline!();
-  };
 
   const canMutateHistory = task.status !== "importable";
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -331,18 +321,6 @@ function SessionViewInner({
       onUndoDismiss(tid);
     };
   }, [isActive, onUndoDismiss, tid]);
-  const handleSend = useCallback(
-    (text: string, images?: readonly DraftImage[]) => {
-      requestNotificationPermissionFromGesture();
-      onSend(task.uuid, text, images);
-    },
-    [onSend, task.uuid],
-  );
-
-  const handlePromote = useCallback(() => {
-    onPromote?.(tid);
-  }, [onPromote, tid]);
-
   const [fileViewerState, setFileViewerState] = useState<{
     open: boolean;
     selectedFile: string | null;
@@ -413,26 +391,6 @@ function SessionViewInner({
     el?.scrollIntoView({ behavior: "smooth", block: "center" });
   }, []);
 
-  // Auto-focus input box, resume button, or entry-point picker when session
-  // becomes active. Skip on touch devices to avoid opening the virtual keyboard.
-  // Runs after every render while active so we can re-focus when the target
-  // element first mounts (loading screen → ready) or when it gets swapped to a
-  // different DOM node (e.g. default InputBox → welcome InputBox once
-  // entryPoints arrives via the draft re-adoption effect). Also restore focus
-  // when the last overlay closes and leaves focus on the document body.
-  const { focus, isOverlayOpen } = useSessionAutofocus();
-  useLayoutEffect(() => {
-    const target =
-      task.status === "importable" ? resumeRef.current : inputRef.current;
-    focus(target, isActive);
-  });
-
-  const handleSaveDraft = useCallback(
-    (draft: string, trigger: DraftSaveTrigger) =>
-      onSaveDraft?.(tid, draft, trigger) ?? false,
-    [onSaveDraft, tid],
-  );
-
   const handleSetArchived = useCallback(() => {
     onSetArchived?.(tid, !task.archived);
   }, [onSetArchived, tid, task.archived]);
@@ -455,44 +413,19 @@ function SessionViewInner({
     setFileViewerState((s) => (s ? { ...s, height: h } : s));
   }, []);
 
-  const handleRecoveredDraftsConsumed = useCallback(
-    (throughSeq: number) => {
-      onAcknowledgeRecoveredDrafts(tid, throughSeq);
-    },
-    [onAcknowledgeRecoveredDrafts, tid],
-  );
-
-  const ask = task.pendingAskUser;
-  const permission = task.pendingPermission ?? permissionAwaitingAgent(task);
-
-  const handlePermissionAllow = (toolUseId: string) => {
-    onPermissionPromptResponse(
-      tid,
-      toolUseId,
-      JSON.stringify({ behavior: "allow" }),
-    );
-  };
-
-  const handlePermissionDeny = (toolUseId: string, message?: string) => {
-    onPermissionPromptResponse(
-      tid,
-      toolUseId,
-      JSON.stringify({
-        behavior: "deny",
-        ...(message ? { message } : {}),
-      }),
-    );
-  };
-
   const quoteSelection = useCallback(
     (event?: KeyboardEvent) => {
       const sel = getMessageSelection();
       if (!sel) return false;
       const insertText = insertTextRef.current;
       if (!insertText) {
-        if (permission) {
+        const current = store.getTask(uuid);
+        if (
+          current &&
+          (current.pendingPermission || permissionAwaitingAgent(current))
+        ) {
           addToast?.("info", "Click Deny to add a reason, then quote into it");
-        } else if (task.pendingAskUser) {
+        } else if (current?.pendingAskUser) {
           addToast?.("info", 'Open an "Other" answer to quote into it');
         } else {
           return false;
@@ -505,74 +438,8 @@ function SessionViewInner({
       event?.preventDefault();
       return true;
     },
-    [addToast, permission, task.pendingAskUser],
+    [addToast, store, uuid],
   );
-
-  useLayoutEffect(() => {
-    if (!isActive) return;
-    const handler = (e: KeyboardEvent) => {
-      if (isOverlayOpen() || isInteractiveTarget(e.target)) return;
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-
-      // Quote-reply: press r with text selected inside the message list
-      if (e.key === "r") {
-        quoteSelection(e);
-        if (e.defaultPrevented) return;
-      }
-
-      if (e.key === "c" && !e.shiftKey) {
-        const selection = getMessageSelection();
-        if (selection) {
-          const markdown = selectionToMarkdown(selection);
-          const copy = { written: false };
-          const onCopy = (event: ClipboardEvent) => {
-            event.clipboardData!.setData("text/plain", markdown);
-            copy.written = true;
-            event.preventDefault();
-          };
-          document.addEventListener("copy", onCopy, { once: true });
-          try {
-            // eslint-disable-next-line @typescript-eslint/no-deprecated -- navigator.clipboard is unavailable on plain HTTP.
-            if (document.execCommand("copy") && copy.written) {
-              e.preventDefault();
-              addToast?.("info", "Copied as Markdown");
-              return;
-            }
-          } finally {
-            document.removeEventListener("copy", onCopy);
-          }
-        }
-      }
-
-      if (e.key.length !== 1) return;
-      inputRef.current?.focus();
-    };
-    document.addEventListener("keydown", handler);
-    return () => {
-      document.removeEventListener("keydown", handler);
-    };
-  }, [addToast, isActive, isOverlayOpen, quoteSelection]);
-
-  useLayoutEffect(() => {
-    if (!isActive) return;
-    const handler = (e: ClipboardEvent) => {
-      if (isOverlayOpen()) return;
-      const target = e.target;
-      if (
-        target instanceof HTMLTextAreaElement ||
-        target instanceof HTMLInputElement
-      )
-        return;
-      const text = e.clipboardData?.getData("text");
-      if (!text) return;
-      e.preventDefault();
-      pasteTextRef.current?.(text);
-    };
-    document.addEventListener("paste", handler);
-    return () => {
-      document.removeEventListener("paste", handler);
-    };
-  }, [isActive, isOverlayOpen]);
 
   const filesOpen = fileViewerState !== null;
   const toggleTaskChanges = useCallback(() => {
@@ -681,14 +548,14 @@ function SessionViewInner({
       : undefined;
 
   const handleKill = useCallback(() => {
-    onKill(task.uuid);
-  }, [onKill, task.uuid]);
+    onKill(uuid);
+  }, [onKill, uuid]);
   const handleCloseStdin = useCallback(() => {
-    onCloseStdin(task.uuid);
-  }, [onCloseStdin, task.uuid]);
+    onCloseStdin(uuid);
+  }, [onCloseStdin, uuid]);
   const handleResume = useCallback(() => {
-    onResume(task.uuid);
-  }, [onResume, task.uuid]);
+    onResume(uuid);
+  }, [onResume, uuid]);
   const handleSetTitle = useCallback(
     (
       title: string,
@@ -859,11 +726,9 @@ function SessionViewInner({
         exportMode={exportMode}
       />
       {fileViewerState && (
-        <FileViewer
+        <FileViewerHost
+          uuid={uuid}
           linkedFiles={linkedFiles}
-          trackedFiles={task.trackedFiles}
-          blocks={task.blocks}
-          itemIdMap={task.itemIdMap}
           selectedFile={fileViewerState.selectedFile}
           selectedEditIndex={fileViewerState.selectedEditIndex}
           viewMode={fileViewerState.viewMode}
@@ -894,7 +759,7 @@ function SessionViewInner({
               </div>
             )}
           </div>
-        ) : task.messages.length === 0 &&
+        ) : !task.hasMessages &&
           !task.isProcessing &&
           subtaskEnd === undefined ? (
           <div class="welcome-prompt">
@@ -904,61 +769,40 @@ function SessionViewInner({
             </div>
           </div>
         ) : (
-          <MessageList
+          <TranscriptHost
             containerRef={containerRef}
-            taskTid={tid}
-            messages={task.messages}
-            replacementEvents={task.replacementEvents}
-            userBeforeWindow={task.historyUserBeforeWindow}
-            historyWindow={historyWindow}
-            historyOperations={task.historyOperations}
-            blocks={task.blocks}
-            isProcessing={task.isProcessing}
-            compactOutputChars={task.compactOutputChars}
-            bandStatus={deriveBandStatus(
-              normalizeSessionStatus(task.sessionStatus),
-              task.isProcessing,
-              task.turnWorking,
-              task.ending,
-              task.alive,
-            )}
-            onFork={canMutateHistory ? onFork : undefined}
-            onUndo={canMutateHistory ? onUndo : undefined}
-            // Hide the preview in the switch commit, before dismissal clears it.
-            undoPending={isActive && canMutateHistory ? task.undoPending : null}
+            uuid={uuid}
+            isActive={isActive}
+            exportMode={exportMode}
+            subtaskEnd={subtaskEnd}
+            onLoadMoreHistory={onLoadMoreHistory}
+            onLoadAllHistory={onLoadAllHistory}
+            onFork={onFork}
+            onUndo={onUndo}
             onUndoConfirm={onUndoConfirm}
             onUndoDismiss={onUndoDismiss}
-            onUnsend={
-              task.alive && task.driver === "claude" ? onUnsend : undefined
-            }
-            onBackgroundToolCall={
-              task.alive && task.sessionInfo?.supports_tool_call_backgrounding
-                ? onBackgroundToolCall
-                : undefined
-            }
-            onApproveRetry={task.alive ? onApproveRetry : undefined}
-            onEditMessage={
-              canMutateHistory && !task.alive ? onEditMessage : undefined
-            }
-            onEditRawEvent={
-              canMutateHistory && !task.alive ? onEditRawEvent : undefined
-            }
-            onViewFile={openFileViewer}
-            itemEnrichments={task.itemEnrichments}
-            subtaskEnd={subtaskEnd}
+            onUnsend={onUnsend}
+            onBackgroundToolCall={onBackgroundToolCall}
+            onApproveRetry={onApproveRetry}
+            onEditMessage={onEditMessage}
+            onEditRawEvent={onEditRawEvent}
+            tid={tid}
+            openFileViewer={openFileViewer}
           />
         )}
         {showOutline && (
-          <ConversationOutline
-            entries={outline}
-            loading={!task.historyLoaded}
-            historyWindow={historyWindow}
+          <OutlineHost
+            uuid={uuid}
+            exportMode={exportMode}
+            tid={tid}
+            onLoadMoreHistory={onLoadMoreHistory}
+            onLoadAllHistory={onLoadAllHistory}
             onSelect={selectOutlineEntry}
             onClose={onCloseOutline!}
           />
         )}
       </div>
-      {task.undoPending?.kind === "applying" ? (
+      {task.undoApplying ? (
         <div class="undo-progress-banner" role="status">
           Undoing…
         </div>
@@ -968,114 +812,33 @@ function SessionViewInner({
         )
       )}
       <QuoteSelectionButton isActive={isActive} onQuote={quoteSelection} />
-      {task.status === "importable" ? (
-        <div class="resume-bar">
-          <button
-            ref={resumeRef}
-            class="btn btn-resume"
-            onClick={handlePromote}
-          >
-            Import Session
-          </button>
-        </div>
-      ) : task.error && !task.alive && !task.resumable ? (
-        <div class="resume-bar">
-          <span class="session-failed-label">Session failed: {task.error}</span>
-        </div>
-      ) : permission ? (
-        <PermissionPromptForm
-          key={permission.toolUseId}
-          draft={permission.draft}
-          onDraftEdit={(draft) => {
-            onPermissionDraftEdit(tid, permission.toolUseId, draft);
-          }}
-          onDraftSave={(draft) => {
-            onPermissionDraftSave(tid, permission.toolUseId, draft);
-          }}
-          insertTextRef={insertTextRef}
-          toolName={permission.toolName}
-          tool_server={permission.tool_server}
-          driver={task.driver}
-          input={permission.input}
-          reason={permission.reason}
-          expiresAt={permission.expiresAt}
-          sending={!task.pendingPermission}
-          onCancelTimeout={() => {
-            onPermissionPromptCancelTimeout(tid, permission.toolUseId);
-          }}
-          onAllow={() => {
-            handlePermissionAllow(permission.toolUseId);
-          }}
-          onDeny={(message) => {
-            handlePermissionDeny(permission.toolUseId, message);
-          }}
-        />
-      ) : ask ? (
-        <AskUserForm
-          key={ask.toolUseId}
-          questions={ask.questions}
-          draft={ask.draft}
-          onDraftEdit={(draft) => {
-            onAskUserDraftEdit(tid, ask.toolUseId, draft);
-          }}
-          onDraftSave={(draft) => {
-            onAskUserDraftSave(tid, ask.toolUseId, draft);
-          }}
-          insertTextRef={insertTextRef}
-          onSubmit={(answers) => {
-            onAskUserResponse(tid, ask.toolUseId, JSON.stringify({ answers }));
-          }}
-          onAbort={() => {
-            onAskUserResponse(
-              tid,
-              ask.toolUseId,
-              JSON.stringify({ error: "User refused to answer questions" }),
-            );
-          }}
-        />
-      ) : exportMode ? null : (
-        <>
-          {task.resumable && task.error && (
-            <div key="resumable-error" class="resume-bar">
-              <span class="session-failed-label">
-                Session failed: {task.error}
-              </span>
-            </div>
-          )}
-          <InputBox
-            heicConversion={heicConversion}
-            getHeicConversion={getHeicConversion}
-            key="input-box"
-            onSend={handleSend}
-            onInterrupt={() => {
-              onInterrupt(task.uuid);
-            }}
-            isProcessing={task.isProcessing}
-            ending={task.ending}
-            disabled={connectionStatus !== "connected"}
-            sessionId={task.uuid}
-            tid={tid}
-            recoveredDrafts={task.recoveredDrafts}
-            onRecoveredDraftsConsumed={handleRecoveredDraftsConsumed}
-            serverDraft={task.serverDraft}
-            serverDraftImages={task.serverDraftImages}
-            draftImageUploads={draftImageUploads}
-            ordinaryDraftStore={ordinaryDraftStore}
-            onSaveDraft={onSaveDraft ? handleSaveDraft : undefined}
-            inputRef={inputRef}
-            insertTextRef={insertTextRef}
-            pasteTextRef={pasteTextRef}
-            suggestions={task.suggestions?.items}
-            suggestionsTraceId={task.suggestions?.traceId}
-            onSuggestionFeedback={
-              onSuggestionFeedback &&
-              ((traceId, note) => {
-                onSuggestionFeedback(tid, traceId, note);
-              })
-            }
-          />
-        </>
-      )}
+      <ComposerArea
+        draftImageUploads={draftImageUploads}
+        uuid={uuid}
+        isActive={isActive}
+        exportMode={exportMode}
+        connectionStatus={connectionStatus}
+        heicConversion={heicConversion}
+        getHeicConversion={getHeicConversion}
+        ordinaryDraftStore={ordinaryDraftStore}
+        addToast={addToast}
+        onSend={onSend}
+        onPromote={onPromote}
+        onInterrupt={onInterrupt}
+        onSaveDraft={onSaveDraft}
+        onAcknowledgeRecoveredDrafts={onAcknowledgeRecoveredDrafts}
+        onSuggestionFeedback={onSuggestionFeedback}
+        onAskUserDraftEdit={onAskUserDraftEdit}
+        onAskUserDraftSave={onAskUserDraftSave}
+        onAskUserResponse={onAskUserResponse}
+        onPermissionDraftEdit={onPermissionDraftEdit}
+        onPermissionDraftSave={onPermissionDraftSave}
+        onPermissionPromptCancelTimeout={onPermissionPromptCancelTimeout}
+        onPermissionPromptResponse={onPermissionPromptResponse}
+        tid={tid}
+        insertTextRef={insertTextRef}
+        quoteSelection={quoteSelection}
+      />
     </>
   );
   return exportMode ? (
@@ -1088,6 +851,548 @@ function SessionViewInner({
 }
 
 export const SessionView = memo(SessionViewInner);
+
+const OutlineHost = memo(function OutlineHost({
+  uuid,
+  exportMode,
+  tid,
+  onLoadMoreHistory,
+  onLoadAllHistory,
+  onSelect,
+  onClose,
+}: Pick<
+  Props,
+  "uuid" | "exportMode" | "onLoadMoreHistory" | "onLoadAllHistory"
+> & {
+  tid: number;
+  onSelect: (entry: ConversationOutlineEntry) => void;
+  onClose: () => void;
+}) {
+  const task = useTaskProjection(uuid, outlineFrame)!;
+  const { historyLoaded, messages, blocks } = task;
+  const entries = useMemo(
+    () => (historyLoaded ? conversationOutline({ messages, blocks }) : []),
+    [historyLoaded, messages, blocks],
+  );
+  return (
+    <ConversationOutline
+      entries={entries}
+      loading={!historyLoaded}
+      historyWindow={
+        !exportMode && onLoadMoreHistory && onLoadAllHistory
+          ? {
+              start: task.historyWindowStart,
+              expanding: task.historyBusy,
+              received: task.historyReceived,
+              total: task.historyTotal,
+              loadMore: () => {
+                onLoadMoreHistory(tid);
+              },
+              loadAll: () => {
+                onLoadAllHistory(tid);
+              },
+            }
+          : undefined
+      }
+      onSelect={onSelect}
+      onClose={onClose}
+    />
+  );
+});
+
+type TranscriptHostProps = Pick<
+  Props,
+  | "uuid"
+  | "isActive"
+  | "exportMode"
+  | "subtaskEnd"
+  | "onLoadMoreHistory"
+  | "onLoadAllHistory"
+  | "onFork"
+  | "onUndo"
+  | "onUndoConfirm"
+  | "onUndoDismiss"
+  | "onUnsend"
+  | "onBackgroundToolCall"
+  | "onApproveRetry"
+  | "onEditMessage"
+  | "onEditRawEvent"
+> & {
+  tid: number;
+  containerRef: RefObject<HTMLDivElement>;
+  openFileViewer: (filePath: string, mode?: ViewMode) => void;
+};
+
+const TranscriptHost = memo(function TranscriptHost({
+  uuid,
+  isActive,
+  exportMode,
+  subtaskEnd,
+  onLoadMoreHistory,
+  onLoadAllHistory,
+  onFork,
+  onUndo,
+  onUndoConfirm,
+  onUndoDismiss,
+  onUnsend,
+  onBackgroundToolCall,
+  onApproveRetry,
+  onEditMessage,
+  onEditRawEvent,
+  tid,
+  openFileViewer,
+  containerRef,
+}: TranscriptHostProps) {
+  const task = useTaskProjection(uuid, transcriptFrame)!;
+  const canMutateHistory = task.status !== "importable";
+  return (
+    <MessageList
+      containerRef={containerRef}
+      taskTid={tid}
+      messages={task.messages}
+      replacementEvents={task.replacementEvents}
+      userBeforeWindow={task.historyUserBeforeWindow}
+      historyWindow={
+        !exportMode && onLoadMoreHistory && onLoadAllHistory
+          ? {
+              start: task.historyWindowStart,
+              expanding: task.historyBusy,
+              received: task.historyReceived,
+              total: task.historyTotal,
+              loadMore: () => {
+                onLoadMoreHistory(tid);
+              },
+              loadAll: () => {
+                onLoadAllHistory(tid);
+              },
+            }
+          : undefined
+      }
+      historyOperations={task.historyOperations}
+      blocks={task.blocks}
+      isProcessing={task.isProcessing}
+      compactOutputChars={task.compactOutputChars}
+      bandStatus={deriveBandStatus(
+        normalizeSessionStatus(task.sessionStatus),
+        task.isProcessing,
+        task.turnWorking,
+        task.ending,
+        task.alive,
+      )}
+      onFork={canMutateHistory ? onFork : undefined}
+      onUndo={canMutateHistory ? onUndo : undefined}
+      // Hide the preview in the switch commit, before dismissal clears it.
+      undoPending={isActive && canMutateHistory ? task.undoPending : null}
+      onUndoConfirm={onUndoConfirm}
+      onUndoDismiss={onUndoDismiss}
+      onUnsend={task.alive && task.driver === "claude" ? onUnsend : undefined}
+      onBackgroundToolCall={
+        task.alive && task.supportsToolCallBackgrounding
+          ? onBackgroundToolCall
+          : undefined
+      }
+      onApproveRetry={task.alive ? onApproveRetry : undefined}
+      onEditMessage={
+        canMutateHistory && !task.alive ? onEditMessage : undefined
+      }
+      onEditRawEvent={
+        canMutateHistory && !task.alive ? onEditRawEvent : undefined
+      }
+      onViewFile={openFileViewer}
+      itemEnrichments={task.itemEnrichments}
+      subtaskEnd={subtaskEnd}
+    />
+  );
+});
+type ComposerAreaProps = Pick<
+  Props,
+  | "uuid"
+  | "isActive"
+  | "exportMode"
+  | "connectionStatus"
+  | "heicConversion"
+  | "getHeicConversion"
+  | "ordinaryDraftStore"
+  | "draftImageUploads"
+  | "addToast"
+  | "onSend"
+  | "onPromote"
+  | "onInterrupt"
+  | "onSaveDraft"
+  | "onAcknowledgeRecoveredDrafts"
+  | "onSuggestionFeedback"
+  | "onAskUserDraftEdit"
+  | "onAskUserDraftSave"
+  | "onAskUserResponse"
+  | "onPermissionDraftEdit"
+  | "onPermissionDraftSave"
+  | "onPermissionPromptCancelTimeout"
+  | "onPermissionPromptResponse"
+> & {
+  tid: number;
+  insertTextRef: RefObject<((text: string) => void) | null>;
+  quoteSelection: (event?: KeyboardEvent) => boolean;
+};
+
+const ComposerArea = memo(function ComposerArea({
+  uuid,
+  isActive,
+  exportMode,
+  connectionStatus,
+  heicConversion,
+  getHeicConversion,
+  ordinaryDraftStore,
+  draftImageUploads,
+  addToast,
+  onSend,
+  onPromote,
+  onInterrupt,
+  onSaveDraft,
+  onAcknowledgeRecoveredDrafts,
+  onSuggestionFeedback,
+  onAskUserDraftEdit,
+  onAskUserDraftSave,
+  onAskUserResponse,
+  onPermissionDraftEdit,
+  onPermissionDraftSave,
+  onPermissionPromptCancelTimeout,
+  onPermissionPromptResponse,
+  tid,
+  insertTextRef,
+  quoteSelection,
+}: ComposerAreaProps) {
+  const task = useTaskProjection(uuid, composer)!;
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const resumeRef = useRef<HTMLButtonElement>(null);
+  const pasteTextRef = useRef<((text: string) => void) | null>(null);
+  const handleSend = useCallback(
+    (text: string, images?: readonly DraftImage[]) => {
+      requestNotificationPermissionFromGesture();
+      onSend(task.uuid, text, images);
+    },
+    [onSend, task.uuid],
+  );
+
+  const handlePromote = useCallback(() => {
+    onPromote?.(tid);
+  }, [onPromote, tid]);
+
+  const handleSaveDraft = useCallback(
+    (draft: string, trigger: DraftSaveTrigger) =>
+      onSaveDraft?.(tid, draft, trigger) ?? false,
+    [onSaveDraft, tid],
+  );
+
+  const handleRecoveredDraftsConsumed = useCallback(
+    (throughSeq: number) => {
+      onAcknowledgeRecoveredDrafts(tid, throughSeq);
+    },
+    [onAcknowledgeRecoveredDrafts, tid],
+  );
+
+  // Recheck after each composer render so a newly mounted input or import
+  // button can take focus, including when a prompt releases the composer.
+  const { focus, isOverlayOpen } = useSessionAutofocus();
+  useLayoutEffect(() => {
+    const target =
+      task.status === "importable" ? resumeRef.current : inputRef.current;
+    focus(target, isActive);
+  });
+
+  useLayoutEffect(() => {
+    if (!isActive) return;
+    const handler = (e: KeyboardEvent) => {
+      if (isOverlayOpen() || isInteractiveTarget(e.target)) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      // Quote-reply: press r with text selected inside the message list
+      if (e.key === "r") {
+        quoteSelection(e);
+        if (e.defaultPrevented) return;
+      }
+
+      if (e.key === "c" && !e.shiftKey) {
+        const selection = getMessageSelection();
+        if (selection) {
+          const markdown = selectionToMarkdown(selection);
+          const copy = { written: false };
+          const onCopy = (event: ClipboardEvent) => {
+            event.clipboardData!.setData("text/plain", markdown);
+            copy.written = true;
+            event.preventDefault();
+          };
+          document.addEventListener("copy", onCopy, { once: true });
+          try {
+            // eslint-disable-next-line @typescript-eslint/no-deprecated -- navigator.clipboard is unavailable on plain HTTP.
+            if (document.execCommand("copy") && copy.written) {
+              e.preventDefault();
+              addToast?.("info", "Copied as Markdown");
+              return;
+            }
+          } finally {
+            document.removeEventListener("copy", onCopy);
+          }
+        }
+      }
+
+      if (e.key.length !== 1) return;
+      inputRef.current?.focus();
+    };
+    document.addEventListener("keydown", handler);
+    return () => {
+      document.removeEventListener("keydown", handler);
+    };
+  }, [addToast, isActive, isOverlayOpen, quoteSelection]);
+
+  useLayoutEffect(() => {
+    if (!isActive) return;
+    const handler = (e: ClipboardEvent) => {
+      if (isOverlayOpen()) return;
+      const target = e.target;
+      if (
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLInputElement
+      )
+        return;
+      const text = e.clipboardData?.getData("text");
+      if (!text) return;
+      e.preventDefault();
+      pasteTextRef.current?.(text);
+    };
+    document.addEventListener("paste", handler);
+    return () => {
+      document.removeEventListener("paste", handler);
+    };
+  }, [isActive, isOverlayOpen]);
+
+  return task.status === "importable" ? (
+    <div class="resume-bar">
+      <button ref={resumeRef} class="btn btn-resume" onClick={handlePromote}>
+        Import Session
+      </button>
+    </div>
+  ) : task.error && !task.alive && !task.resumable ? (
+    <div class="resume-bar">
+      <span class="session-failed-label">Session failed: {task.error}</span>
+    </div>
+  ) : task.permissionToolUseId !== undefined ? (
+    <PermissionPromptFormHost
+      onPermissionDraftEdit={onPermissionDraftEdit}
+      onPermissionDraftSave={onPermissionDraftSave}
+      onPermissionPromptCancelTimeout={onPermissionPromptCancelTimeout}
+      onPermissionPromptResponse={onPermissionPromptResponse}
+      uuid={uuid}
+      tid={tid}
+      key={task.permissionToolUseId}
+      toolUseId={task.permissionToolUseId}
+      toolName={task.permissionToolName!}
+      tool_server={task.permissionToolServer}
+      input={task.permissionInput!}
+      reason={task.permissionReason}
+      expiresAt={task.permissionExpiresAt}
+      sending={task.permissionSending}
+      driver={task.driver}
+      insertTextRef={insertTextRef}
+    />
+  ) : task.askToolUseId !== undefined ? (
+    <AskUserFormHost
+      onAskUserDraftEdit={onAskUserDraftEdit}
+      onAskUserDraftSave={onAskUserDraftSave}
+      onAskUserResponse={onAskUserResponse}
+      uuid={uuid}
+      tid={tid}
+      key={task.askToolUseId}
+      toolUseId={task.askToolUseId}
+      questions={task.askQuestions!}
+      insertTextRef={insertTextRef}
+    />
+  ) : exportMode ? null : (
+    <>
+      {task.resumable && task.error && (
+        <div key="resumable-error" class="resume-bar">
+          <span class="session-failed-label">Session failed: {task.error}</span>
+        </div>
+      )}
+      <InputBox
+        heicConversion={heicConversion}
+        getHeicConversion={getHeicConversion}
+        key="input-box"
+        onSend={handleSend}
+        onInterrupt={() => {
+          onInterrupt(task.uuid);
+        }}
+        isProcessing={task.isProcessing}
+        ending={task.ending}
+        disabled={connectionStatus !== "connected"}
+        sessionId={task.uuid}
+        tid={tid}
+        recoveredDrafts={task.recoveredDrafts}
+        onRecoveredDraftsConsumed={handleRecoveredDraftsConsumed}
+        serverDraft={task.serverDraft}
+        serverDraftImages={task.serverDraftImages}
+        draftImageUploads={draftImageUploads!}
+        ordinaryDraftStore={ordinaryDraftStore}
+        onSaveDraft={onSaveDraft ? handleSaveDraft : undefined}
+        inputRef={inputRef}
+        insertTextRef={insertTextRef}
+        pasteTextRef={pasteTextRef}
+        suggestions={task.suggestions?.items}
+        suggestionsTraceId={task.suggestions?.traceId}
+        onSuggestionFeedback={
+          onSuggestionFeedback &&
+          ((traceId, note) => {
+            onSuggestionFeedback(tid, traceId, note);
+          })
+        }
+      />
+    </>
+  );
+});
+type AskUserFormHostProps = Pick<
+  Props,
+  "uuid" | "onAskUserDraftEdit" | "onAskUserDraftSave" | "onAskUserResponse"
+> & {
+  tid: number;
+  toolUseId: string;
+  questions: NonNullable<ReturnType<typeof composer>["askQuestions"]>;
+  insertTextRef: RefObject<((text: string) => void) | null>;
+};
+
+const AskUserFormHost = memo(function AskUserFormHost({
+  uuid,
+  onAskUserDraftEdit,
+  onAskUserDraftSave,
+  onAskUserResponse,
+  tid,
+  toolUseId,
+  questions,
+  insertTextRef,
+}: AskUserFormHostProps) {
+  const { draft } = useTaskProjection(uuid, askDraft)!;
+  return (
+    <AskUserForm
+      questions={questions}
+      draft={draft!}
+      onDraftEdit={(draft) => {
+        onAskUserDraftEdit(tid, toolUseId, draft);
+      }}
+      onDraftSave={(draft) => {
+        onAskUserDraftSave(tid, toolUseId, draft);
+      }}
+      insertTextRef={insertTextRef}
+      onSubmit={(answers) => {
+        onAskUserResponse(tid, toolUseId, JSON.stringify({ answers }));
+      }}
+      onAbort={() => {
+        onAskUserResponse(
+          tid,
+          toolUseId,
+          JSON.stringify({ error: "User refused to answer questions" }),
+        );
+      }}
+    />
+  );
+});
+type PermissionPromptFormHostProps = Pick<
+  Props,
+  | "uuid"
+  | "onPermissionDraftEdit"
+  | "onPermissionDraftSave"
+  | "onPermissionPromptCancelTimeout"
+  | "onPermissionPromptResponse"
+> & {
+  tid: number;
+  toolUseId: string;
+  toolName: string;
+  tool_server?: string;
+  input: Record<string, unknown>;
+  reason?: string;
+  expiresAt?: number;
+  sending: boolean;
+  driver?: string;
+  insertTextRef: RefObject<((text: string) => void) | null>;
+};
+
+const PermissionPromptFormHost = memo(function PermissionPromptFormHost({
+  uuid,
+  onPermissionDraftEdit,
+  onPermissionDraftSave,
+  onPermissionPromptCancelTimeout,
+  onPermissionPromptResponse,
+  tid,
+  toolUseId,
+  toolName,
+  tool_server,
+  input,
+  reason,
+  expiresAt,
+  sending,
+  driver,
+  insertTextRef,
+}: PermissionPromptFormHostProps) {
+  const { draft } = useTaskProjection(uuid, permissionDraft)!;
+  const handlePermissionAllow = (toolUseId: string) => {
+    onPermissionPromptResponse(
+      tid,
+      toolUseId,
+      JSON.stringify({ behavior: "allow" }),
+    );
+  };
+
+  const handlePermissionDeny = (toolUseId: string, message?: string) => {
+    onPermissionPromptResponse(
+      tid,
+      toolUseId,
+      JSON.stringify({
+        behavior: "deny",
+        ...(message ? { message } : {}),
+      }),
+    );
+  };
+
+  return (
+    <PermissionPromptForm
+      draft={draft!}
+      onDraftEdit={(draft) => {
+        onPermissionDraftEdit(tid, toolUseId, draft);
+      }}
+      onDraftSave={(draft) => {
+        onPermissionDraftSave(tid, toolUseId, draft);
+      }}
+      insertTextRef={insertTextRef}
+      toolName={toolName}
+      tool_server={tool_server}
+      driver={driver}
+      input={input}
+      reason={reason}
+      expiresAt={expiresAt}
+      sending={sending}
+      onCancelTimeout={() => {
+        onPermissionPromptCancelTimeout(tid, toolUseId);
+      }}
+      onAllow={() => {
+        handlePermissionAllow(toolUseId);
+      }}
+      onDeny={(message) => {
+        handlePermissionDeny(toolUseId, message);
+      }}
+    />
+  );
+});
+
+type FileViewerHostProps = Omit<
+  ComponentProps<typeof FileViewer>,
+  "trackedFiles" | "blocks" | "itemIdMap"
+> &
+  Pick<Props, "uuid">;
+
+const FileViewerHost = memo(function FileViewerHost({
+  uuid,
+  ...props
+}: FileViewerHostProps) {
+  const data = useTaskProjection(uuid, fileViewerData)!;
+  return <FileViewer {...props} {...data} />;
+});
 
 interface DraftSessionViewProps {
   heicConversion: HeicConversionStatus;
@@ -1378,11 +1683,7 @@ export function DraftSessionView({
           unresolvedProjectMessage ??
           (hasDraftTitle(title) ? title : "New task")
         }
-        createdByTid={
-          settings && settingsDefaults && settingsAgent
-            ? undefined
-            : createdByTid
-        }
+        createdByTid={settings ? undefined : createdByTid}
         modified={
           hasDraftTitle(title) ||
           Object.keys(settings?.serverSettings.overrides ?? {}).length > 0

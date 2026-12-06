@@ -7,7 +7,6 @@ import {
   draftBannerMetadata,
   lineageLookup,
   paneIdentity,
-  taskSnapshot,
   taskTitle,
 } from "./taskProjections";
 import { projectSidebarTasks } from "./sidebarLayout";
@@ -111,22 +110,21 @@ const DocumentTitleSync = memo(function DocumentTitleSync({
 
 type TaskPaneProps = Omit<
   Extract<ComponentProps<typeof SessionView>, { exportMode?: false }>,
-  "task" | "createdByTid" | "settingsAgent" | "agentDisplayName" | "subtaskEnd"
+  "createdByTid" | "settingsAgent" | "agentDisplayName" | "subtaskEnd"
 > & {
-  uuid: string;
   tasksLoaded: boolean;
   taskAllowedAgents: TaskManager["taskAllowedAgents"];
-  agents: NonNullable<ComponentProps<typeof SessionView>["settingsAgents"]>;
+  settingsAgents: NonNullable<
+    ComponentProps<typeof SessionView>["settingsAgents"]
+  >;
 };
 
 const TaskPane = memo(function TaskPane({
-  uuid,
   tasksLoaded,
-  agents,
   taskAllowedAgents,
   ...props
 }: TaskPaneProps) {
-  const task = useTaskProjection(uuid, taskSnapshot);
+  const { uuid, settingsAgents } = props;
   const identity = useTaskProjection(uuid, paneIdentity);
   const lineage = useTaskIndex("lineage");
   const result = lineage.get(uuid);
@@ -151,8 +149,8 @@ const TaskPane = memo(function TaskPane({
     () => (parentTid === undefined ? undefined : { parentTid, failed }),
     [parentTid, failed],
   );
-  if (!task || !identity) return null;
-  const agent = agents.find(({ name }) => name === identity.agentName);
+  if (!identity) return null;
+  const agent = settingsAgents.find(({ name }) => name === identity.agentName);
   return (
     <div
       data-tid={identity.tid}
@@ -160,7 +158,6 @@ const TaskPane = memo(function TaskPane({
     >
       <SessionView
         {...props}
-        task={task}
         createdByTid={identity.creatorTid}
         settingsAgent={agent}
         settingsAllowedAgents={taskAllowedAgents(identity)}
@@ -782,7 +779,6 @@ function AppContent() {
                           key={pane.uuid}
                           uuid={pane.uuid}
                           tasksLoaded={tasksLoaded}
-                          agents={agents}
                           isActive={
                             String(pane.tid) === activeTaskId ||
                             String(pane.tid) === browserTaskId

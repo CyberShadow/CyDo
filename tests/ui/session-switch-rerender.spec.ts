@@ -35,7 +35,7 @@ test("switching sessions does not re-render every mounted SessionView", async ({
           const props = vnode?.props;
           const type = vnode?.type;
           if (type?.name === "SessionViewInner") {
-            const uuid = props?.task?.uuid ?? "unknown";
+            const uuid = props?.uuid ?? "unknown";
             tracker.sessionViewRenders++;
             const last = tracker.lastProps.get(uuid);
             const changedProps: string[] = [];

@@ -72,12 +72,13 @@ function session(
     Omit<ComponentProps<typeof SessionView>, "exportMode" | "draftImageUploads">
   > = {},
 ) {
+  const task = { ...makeTaskState(7), ...state };
   return withTaskLinks(
     <OverlayProvider>
       <SessionView
         heicConversion={{ available: false }}
         getHeicConversion={() => ({ available: false })}
-        task={{ ...makeTaskState(7), ...state }}
+        uuid={task.uuid}
         createdByTid={createdByTid}
         connectionStatus="connected"
         tasksLoading={false}
@@ -113,6 +114,7 @@ function session(
         {...props}
       />
     </OverlayProvider>,
+    { tasks: new Map([[task.uuid, task]]) },
   );
 }
 

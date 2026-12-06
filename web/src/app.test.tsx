@@ -1,8 +1,8 @@
 /** @vitest-environment jsdom */
 
 import { useContext } from "preact/hooks";
-import { useTidProjection } from "./useTaskStore";
-import { taskUsageProfile } from "./taskProjections";
+import { useTaskProjection, useTidProjection } from "./useTaskStore";
+import { paneIdentity, taskUsageProfile } from "./taskProjections";
 
 import { TaskStore } from "./taskStore";
 import type { Connection, ConnectionStatus } from "./connection";
@@ -319,9 +319,10 @@ vi.mock("./components/SessionView", async (importOriginal) => {
   return {
     ...actual,
     SessionView: (props: Parameters<typeof actual.SessionView>[0]) => {
+      const task = useTaskProjection(props.uuid, paneIdentity)!;
       componentProps.sessionView.push({
         tasksLoading: props.tasksLoading,
-        tid: props.task.tid,
+        tid: task.tid,
       });
       return h(actual.SessionView, props);
     },

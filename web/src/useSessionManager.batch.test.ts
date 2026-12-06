@@ -1829,7 +1829,7 @@ describe("task event batches", () => {
         children: h(SessionView, {
           heicConversion: { available: false },
           getHeicConversion: () => ({ available: false }),
-          task: currentTask(),
+          uuid: currentTask().uuid,
           connectionStatus: "connected",
           tasksLoading: false,
           isActive: true,

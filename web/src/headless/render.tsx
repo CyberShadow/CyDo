@@ -1,7 +1,8 @@
 import { hasDraftText } from "../ordinaryDraftStore";
 import { createDraftImageUploads } from "../draftImageUploads";
 import { TaskStore } from "../taskStore";
-import { TaskStoreContext } from "../useTaskStore";
+import { taskUuid } from "../taskProjections";
+import { TaskStoreContext, useTidProjection } from "../useTaskStore";
 import renderToString from "preact-render-to-string";
 import { OverlayProvider } from "../overlay";
 import { DevModeContext } from "../devMode";
@@ -139,15 +140,69 @@ function taskMarkup(client: RenderClient, tid: number) {
   const { connected, devMode, draftStore, tasks } = client;
   if (devMode === undefined)
     throw new Error("Cannot render before server_status sets devMode");
-  const task = tasks.get(tid);
-  if (!task) throw new Error(`Cannot render missing task ${tid}`);
+  const tasksByUuid = new Map(
+    Array.from(tasks.values(), (task) => [task.uuid, task]),
+  );
+  const store = new TaskStore();
+  store.publish(
+    Array.from(tasksByUuid, ([uuid, task]) => {
+      const draft = draftStore.read(uuid);
+      return [
+        uuid,
+        {
+          ...task,
+          ordinaryDraftPresent:
+            draft === undefined ? undefined : hasDraftText(draft),
+        },
+      ];
+    }),
+    "always",
+  );
+  return renderToString(
+    <OverlayProvider>
+      <DevModeContext.Provider value={devMode}>
+        <TaskStoreContext.Provider value={store}>
+          <TaskRoutesContext.Provider
+            value={{
+              getTaskHref,
+              taskTypes: [],
+            }}
+          >
+            <div class="app has-sidebar">
+              {sidebarMarkup(String(tid), client)}
+              <div data-tid={tid} style={{ display: "contents" }}>
+                <HeadlessSession
+                  tid={tid}
+                  connected={connected}
+                  draftStore={draftStore}
+                />
+              </div>
+            </div>
+          </TaskRoutesContext.Provider>
+        </TaskStoreContext.Provider>
+      </DevModeContext.Provider>
+    </OverlayProvider>,
+  );
+}
+
+function HeadlessSession({
+  tid,
+  connected,
+  draftStore,
+}: {
+  tid: number;
+  connected: RenderClient["connected"];
+  draftStore: RenderClient["draftStore"];
+}) {
+  const uuid = useTidProjection(tid, taskUuid);
+  if (!uuid) throw new Error(`Cannot render missing task ${tid}`);
   // app.tsx:547–585 mounts the selected ordinary task pane. Only event
   // handlers are stubbed, including Archive, whose presence is meaningful.
   // The task list is loaded and dark theme is fixed for this probe.
   const heicConversion = { available: false };
-  const sessionMarkup = (
+  return (
     <SessionView
-      task={task}
+      uuid={uuid}
       connectionStatus={connected ? "connected" : "disconnected"}
       tasksLoading={false}
       isActive
@@ -184,45 +239,6 @@ function taskMarkup(client: RenderClient, tid: number) {
       heicConversion={heicConversion}
       getHeicConversion={() => heicConversion}
     />
-  );
-  const tasksByUuid = new Map(
-    Array.from(tasks.values(), (task) => [task.uuid, task]),
-  );
-  const store = new TaskStore();
-  store.publish(
-    Array.from(tasksByUuid, ([uuid, task]) => {
-      const draft = draftStore.read(uuid);
-      return [
-        uuid,
-        {
-          ...task,
-          ordinaryDraftPresent:
-            draft === undefined ? undefined : hasDraftText(draft),
-        },
-      ];
-    }),
-    "always",
-  );
-  return renderToString(
-    <OverlayProvider>
-      <DevModeContext.Provider value={devMode}>
-        <TaskStoreContext.Provider value={store}>
-          <TaskRoutesContext.Provider
-            value={{
-              getTaskHref,
-              taskTypes: [],
-            }}
-          >
-            <div class="app has-sidebar">
-              {sidebarMarkup(String(tid), client)}
-              <div data-tid={tid} style={{ display: "contents" }}>
-                {sessionMarkup}
-              </div>
-            </div>
-          </TaskRoutesContext.Provider>
-        </TaskStoreContext.Provider>
-      </DevModeContext.Provider>
-    </OverlayProvider>,
   );
 }
 

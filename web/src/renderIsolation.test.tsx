@@ -53,21 +53,49 @@ vi.mock("./useSessionManager", async (importOriginal) => {
   };
 });
 
+let pauseBulkNotifications = false;
+
+vi.mock("./taskStore", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./taskStore")>();
+  return {
+    ...actual,
+    TaskStore: class extends actual.TaskStore {
+      constructor() {
+        super();
+        const subscribeAll = this.subscribeAll;
+        vi.spyOn<TaskStore, "subscribeAll">(
+          this,
+          "subscribeAll",
+        ).mockImplementation((notify: () => void) =>
+          subscribeAll(() => {
+            if (!pauseBulkNotifications) notify();
+          }),
+        );
+      }
+    },
+  };
+});
+
 vi.mock("./sidebarLayout", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./sidebarLayout")>();
   return { ...actual, buildTree: vi.fn(actual.buildTree) };
 });
 
-const publicationBaseline = {
-  App: 0,
-  AppContent: 1,
+const idlePaneCounts = {
   Sidebar: 0,
   SidebarItem: 0,
   TaskLink: 0,
-  SessionViewInner: 1,
+  SystemBanner: 0,
+  SessionViewInner: 0,
+  TranscriptHost: 0,
+  ComposerArea: 0,
+  AskUserFormHost: 0,
+  PermissionPromptFormHost: 0,
+  PermissionPromptForm: 0,
+  DraftSessionView: 0,
   MessageView: 0,
-  rowBuilds: 20,
-  AskUserForm: 1,
+  rowBuilds: 0,
+  AskUserForm: 0,
 };
 
 const tid = 42;
@@ -135,14 +163,13 @@ function streamBackgroundDelta() {
   );
 }
 
-async function mountTranscript(
-  lastAnswer: string,
+async function mountProjectTask(
+  activeTid: number,
+  tasks: TaskListEntry[],
   backgroundProjectName?: string,
-  importableTarget = false,
-  { tasks, ask = true }: { tasks?: TaskListEntry[]; ask?: boolean } = {},
 ) {
   const app = await mountAppForRenderCounts(
-    `/source/project/task/${tid}`,
+    `/source/project/task/${activeTid}`,
     <App />,
   );
   const { root, flushPublication } = app;
@@ -165,26 +192,37 @@ async function mountTranscript(
     connection.onControlMessage({
       type: "tasks_list",
       complete: true,
-      tasks:
-        tasks ??
-        [tid, backgroundTid, 44].map((id) =>
-          taskEntry(id, {
-            workspace: importableTarget && id === backgroundTid ? "" : "source",
-            project_path:
-              backgroundProjectName && id === backgroundTid && !importableTarget
-                ? backgroundProjectPath
-                : projectPath,
-            alive: !importableTarget || id !== backgroundTid,
-            isProcessing: id === backgroundTid && !importableTarget,
-            status:
-              importableTarget && id === backgroundTid
-                ? "importable"
-                : "active",
-          }),
-        ),
+      tasks,
     });
   });
+  return app;
+}
 
+async function mountTranscript(
+  lastAnswer: string,
+  backgroundProjectName?: string,
+  importableTarget = false,
+  { tasks, ask = true }: { tasks?: TaskListEntry[]; ask?: boolean } = {},
+) {
+  const app = await mountProjectTask(
+    tid,
+    tasks ??
+      [tid, backgroundTid, 44].map((id) =>
+        taskEntry(id, {
+          workspace: importableTarget && id === backgroundTid ? "" : "source",
+          project_path:
+            backgroundProjectName && id === backgroundTid && !importableTarget
+              ? backgroundProjectPath
+              : projectPath,
+          alive: !importableTarget || id !== backgroundTid,
+          isProcessing: id === backgroundTid && !importableTarget,
+          status:
+            importableTarget && id === backgroundTid ? "importable" : "active",
+        }),
+      ),
+    backgroundProjectName,
+  );
+  const { flushPublication } = app;
   const historyLength = 40;
   expect(connection.requestHistory.mock.calls.map(([id]) => id)).toEqual([tid]);
   await flushPublication(() => {
@@ -262,10 +300,11 @@ async function mountTranscript(
 }
 
 it.each([1, 2])(
-  "matches the real App render baseline for AskUser draft edits and an unopened task delta (mount %i)",
+  "isolates AskUser draft edits and an unopened task delta in the real App (mount %i)",
   async () => {
-    const { root, flushPublication, takeCounts, assertSetupCounts } =
-      await mountTranscript("See [follow-up](/task/43).");
+    const { root, flushPublication, takeCounts } = await mountTranscript(
+      "See [follow-up](/task/43).",
+    );
 
     expect(root.querySelectorAll(".sidebar-item[data-tid]")).toHaveLength(3);
     expect(root.querySelectorAll(".message-list .user-message")).toHaveLength(
@@ -276,7 +315,8 @@ it.each([1, 2])(
         '.message-list a.task-link[data-markdown-destination="/task/43"]',
       ),
     ).not.toBeNull();
-    expect(assertSetupCounts().MessageView).toBe(20);
+    const setup = takeCounts();
+    expect(setup).toMatchObject({ MessageView: 20, rowBuilds: 20 });
 
     const other = root.querySelector<HTMLButtonElement>(
       ".ask-user-form button.other",
@@ -298,18 +338,31 @@ it.each([1, 2])(
         textarea.dispatchEvent(new Event("input", { bubbles: true }));
       });
       expect(textarea.value).toBe(value);
-      expect(takeCounts(), `typing "${value}"`).toMatchObject(
-        publicationBaseline,
+      expect(store.getByTid(tid)?.pendingAskUser?.draft[0]?.customText).toBe(
+        value,
       );
+      expect(takeCounts(), `typing "${value}"`).toMatchObject({
+        ...idlePaneCounts,
+        AskUserFormHost: 1,
+        AskUserForm: 1,
+      });
+    }
+
+    for (const component of [
+      "Sidebar",
+      "SidebarItem",
+      "TaskLink",
+      "SessionViewInner",
+      "TranscriptHost",
+      "ComposerArea",
+      "AskUserFormHost",
+      "AskUserForm",
+    ] as const) {
+      expect(setup[component], component).toBeGreaterThan(0);
     }
 
     await flushPublication(streamBackgroundDelta);
-    expect(takeCounts(), "unopened task delta").toMatchObject({
-      ...publicationBaseline,
-      SessionViewInner: 0,
-      rowBuilds: 0,
-      AskUserForm: 0,
-    });
+    expect(takeCounts(), "unopened task delta").toMatchObject(idlePaneCounts);
     expect(connection.requestHistory.mock.calls.map(([id]) => id)).toEqual([
       tid,
     ]);
@@ -934,4 +987,240 @@ it("skips Sidebar renders for usage updates to an unselected profile", async () 
   });
   expect(usage()).toBe("42%");
   expect(takeCounts().Sidebar).toBe(0);
+});
+
+it("renders only the permission form and its host on a deny-reason keystroke", async () => {
+  const { root, flushPublication, takeCounts } = await mountTranscript(
+    "Answer",
+    undefined,
+    false,
+    { ask: false },
+  );
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "permission_prompt",
+      tid,
+      tool_use_id: "permission",
+      tool_name: "Bash",
+      name: "Bash",
+      input: { command: "pwd" },
+      draft: { reasonOpen: true, reason: "" },
+    });
+  });
+  const textarea = root.querySelector<HTMLTextAreaElement>(
+    ".permission-deny-reason",
+  )!;
+  expect(textarea.value).toBe("");
+  const setup = takeCounts();
+
+  await act(() => {
+    textarea.value = "n";
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+
+  expect(textarea.value).toBe("n");
+  expect(store.getByTid(tid)?.pendingPermission?.draft).toEqual({
+    reasonOpen: true,
+    reason: "n",
+  });
+  expect(takeCounts()).toMatchObject({
+    ...idlePaneCounts,
+    PermissionPromptFormHost: 1,
+    PermissionPromptForm: 1,
+  });
+  for (const component of [
+    "SessionViewInner",
+    "TranscriptHost",
+    "ComposerArea",
+    "PermissionPromptFormHost",
+    "PermissionPromptForm",
+    "rowBuilds",
+  ] as const) {
+    expect(setup[component], component).toBeGreaterThan(0);
+  }
+});
+
+it("focuses the composer textarea after submitting an AskUserQuestion answer", async () => {
+  const { root, flushPublication, takeCounts } =
+    await mountTranscript("Answer");
+  // Keep the processing state stable so the answer only swaps the composer.
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "task_updated",
+      task: taskEntry(tid, { isProcessing: true }),
+    });
+  });
+  expect(root.querySelector(".input-textarea")).toBeNull();
+  const setup = takeCounts();
+  await act(() => {
+    root
+      .querySelector<HTMLButtonElement>(".ask-user-form button.other")!
+      .click();
+  });
+  const custom = root.querySelector<HTMLTextAreaElement>(".ask-custom-input")!;
+  expect(document.activeElement).toBe(custom);
+  await act(() => {
+    custom.value = "Only changed files";
+    custom.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  takeCounts();
+
+  const submit = root.querySelector<HTMLButtonElement>(".ask-submit-btn")!;
+  expect(submit.disabled).toBe(false);
+  await act(() => {
+    submit.click();
+  });
+
+  expect(connection.sendAskUserResponse).toHaveBeenCalledExactlyOnceWith(
+    tid,
+    "ask",
+    JSON.stringify({
+      answers: [{ selectedOptions: [], customText: "Only changed files" }],
+    }),
+  );
+  expect(root.querySelector(".ask-user-form")).toBeNull();
+  const textarea = root.querySelector<HTMLTextAreaElement>(".input-textarea");
+  expect(textarea).not.toBeNull();
+  expect(document.activeElement).toBe(textarea);
+  expect(takeCounts()).toMatchObject({ SessionViewInner: 0, ComposerArea: 1 });
+  expect(setup.SessionViewInner).toBeGreaterThan(0);
+  expect(setup.ComposerArea).toBeGreaterThan(0);
+  expect(setup.AskUserFormHost).toBeGreaterThan(0);
+});
+
+it("renders only the hidden mounted transcript when its streamed text changes", async () => {
+  const { root, flushPublication, takeCounts } = await mountTranscript(
+    "Active answer",
+    undefined,
+    false,
+    { ask: false },
+  );
+  const openTask = (id: number) =>
+    act(() => {
+      root
+        .querySelector<HTMLElement>(`.sidebar-item[data-tid="${id}"]`)!
+        .click();
+    });
+  const pane = (id: number) =>
+    root.querySelector<HTMLDivElement>(`div[data-tid="${id}"]`)!;
+  await openTask(backgroundTid);
+  expect(connection.requestHistory.mock.calls.map(([id]) => id)).toEqual([
+    tid,
+    backgroundTid,
+  ]);
+  await flushPublication(() => {
+    connection.onControlMessage({
+      type: "task_history_start",
+      tid: backgroundTid,
+      total: 1,
+      window_start: 0,
+      history_length: 1,
+      user_before_window: false,
+    });
+    connection.onTaskMessage(
+      backgroundTid,
+      {
+        type: "item/started",
+        item_type: "text",
+        item_id: "background-answer",
+        text: "Streaming",
+      },
+      0,
+    );
+    connection.onControlMessage({
+      type: "task_history_end",
+      tid: backgroundTid,
+    });
+  });
+  const hidden = pane(backgroundTid);
+  expect(hidden.style.display).toBe("contents");
+  expect(hidden.querySelector(".message-list")?.textContent).toContain(
+    "Streaming",
+  );
+  await openTask(tid);
+  expect(pane(backgroundTid)).toBe(hidden);
+  expect(hidden.style.display).toBe("none");
+  const active = pane(tid);
+  expect(active.style.display).toBe("contents");
+  const activeList = active.querySelector(".message-list")!;
+  expect(activeList.textContent).toContain("Active answer");
+  const setup = takeCounts();
+
+  await flushPublication(streamBackgroundDelta);
+
+  expect(hidden.querySelector(".message-list")?.textContent).toContain(
+    "Streaming quietly",
+  );
+  expect(active.querySelector(".message-list")).toBe(activeList);
+  expect(activeList.textContent).toContain("Active answer");
+  expect(takeCounts()).toMatchObject({
+    ...idlePaneCounts,
+    TranscriptHost: 1,
+    MessageView: 1,
+    rowBuilds: 1,
+  });
+  for (const component of [
+    "SessionViewInner",
+    "TranscriptHost",
+    "ComposerArea",
+    "MessageView",
+    "rowBuilds",
+  ] as const) {
+    expect(setup[component], component).toBeGreaterThan(0);
+  }
+});
+
+it("updates the draft creator when the draft's keyed snapshot changes", async () => {
+  const draft = taskEntry(tid, {
+    status: "pending",
+    alive: false,
+    draft: "Draft text",
+    task_type: "blank",
+    entry_point: "entry",
+    agent_name: "agent",
+    creator_tid: backgroundTid,
+  });
+  const { root, flushPublication, takeCounts } = await mountProjectTask(tid, [
+    draft,
+    taskEntry(backgroundTid),
+    taskEntry(44),
+  ]);
+  const creatorLink = () =>
+    root.querySelector('[data-testid="banner-created-by"]');
+  expect(
+    root.querySelector<HTMLTextAreaElement>(".input-textarea")?.value,
+  ).toBe("Draft text");
+  await act(() => {
+    root.querySelector<HTMLButtonElement>(".task-bar-panel-toggle")!.click();
+  });
+  expect(
+    root.querySelectorAll('[data-testid="banner-created-by"]'),
+  ).toHaveLength(1);
+  expect(creatorLink()?.textContent).toContain(`Task ${backgroundTid}`);
+  expect(takeCounts().DraftSessionView).toBeGreaterThan(0);
+
+  // The migration-only bulk subscription would mask a missing draft subscription.
+  pauseBulkNotifications = true;
+  try {
+    await flushPublication(() => {
+      connection.onControlMessage({
+        type: "task_updated",
+        task: { ...draft, creator_tid: 44 },
+      });
+    });
+  } finally {
+    pauseBulkNotifications = false;
+  }
+
+  expect(
+    root.querySelectorAll('[data-testid="banner-created-by"]'),
+  ).toHaveLength(1);
+  expect(creatorLink()?.textContent).toContain("Task 44");
+  expect(takeCounts()).toMatchObject({
+    ...idlePaneCounts,
+    AppContent: 1,
+    DraftSessionView: 1,
+    SystemBanner: 1,
+    TaskLink: 1,
+  });
 });

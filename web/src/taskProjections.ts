@@ -1,4 +1,6 @@
 import { hasDraftText } from "./ordinaryDraftStore";
+import { historyBusy } from "./taskFrames";
+import { permissionAwaitingAgent } from "./permissionHandoff";
 import { computeStatusClass } from "./taskStatus";
 import type { TaskState } from "./types";
 
@@ -160,7 +162,7 @@ function sidebarKey(task: TaskState) {
   };
 }
 
-export const taskSnapshot = (task: TaskState) => task;
+export const taskUuid = (task: TaskState) => task.uuid;
 
 export function paneIdentity(task: TaskState) {
   return {
@@ -249,4 +251,120 @@ export function attentionTids(tasks: Iterable<AttentionKey>): Set<number> {
     if (task.needsAttention && task.tid !== null) tids.add(task.tid);
   }
   return tids;
+}
+
+export function sessionChrome(task: TaskState) {
+  return {
+    agentName: task.agentName,
+    alive: task.alive,
+    archived: task.archived,
+    archiving: task.archiving,
+    canKill: task.canKill,
+    createdAt: task.createdAt,
+    driver: task.driver,
+    endRequested: task.endRequested,
+    ending: task.ending,
+    entryPoint: task.entryPoint,
+    historyLoaded: task.historyLoaded,
+    historyReceived: task.historyReceived,
+    historyTotal: task.historyTotal,
+    isProcessing: task.isProcessing,
+    killScope: task.killScope,
+    lastActive: task.lastActive,
+    overrides: task.overrides,
+    projectPath: task.projectPath,
+    resumable: task.resumable,
+    sessionInfo: task.sessionInfo,
+    status: task.status,
+    taskType: task.taskType,
+    tid: task.tid,
+    title: task.title,
+    totalCost: task.totalCost,
+    trackedFiles: task.trackedFiles,
+    undoResult: task.undoResult,
+    undoApplying: task.undoPending?.kind === "applying",
+    workspace: task.workspace,
+    hasMessages: task.messages.length > 0,
+  };
+}
+
+export function outlineFrame(task: TaskState) {
+  return {
+    historyLoaded: task.historyLoaded,
+    historyWindowStart: task.historyWindowStart,
+    historyBusy: historyBusy(task),
+    historyReceived: task.historyReceived,
+    historyTotal: task.historyTotal,
+    messages: task.messages,
+    blocks: task.blocks,
+  };
+}
+
+export function transcriptFrame(task: TaskState) {
+  return {
+    alive: task.alive,
+    blocks: task.blocks,
+    compactOutputChars: task.compactOutputChars,
+    driver: task.driver,
+    ending: task.ending,
+    historyOperations: task.historyOperations,
+    historyReceived: task.historyReceived,
+    historyTotal: task.historyTotal,
+    historyUserBeforeWindow: task.historyUserBeforeWindow,
+    historyWindowStart: task.historyWindowStart,
+    isProcessing: task.isProcessing,
+    itemEnrichments: task.itemEnrichments,
+    messages: task.messages,
+    replacementEvents: task.replacementEvents,
+    sessionStatus: task.sessionStatus,
+    turnWorking: task.turnWorking,
+    undoPending: task.undoPending,
+    status: task.status,
+    historyBusy: historyBusy(task),
+    supportsToolCallBackgrounding:
+      task.sessionInfo?.supports_tool_call_backgrounding,
+  };
+}
+
+export function composer(task: TaskState) {
+  const ask = task.pendingAskUser;
+  const permission = task.pendingPermission ?? permissionAwaitingAgent(task);
+  return {
+    alive: task.alive,
+    driver: task.driver,
+    ending: task.ending,
+    error: task.error,
+    recoveredDrafts: task.recoveredDrafts,
+    isProcessing: task.isProcessing,
+    resumable: task.resumable,
+    serverDraft: task.serverDraft,
+    serverDraftImages: task.serverDraftImages,
+    status: task.status,
+    suggestions: task.suggestions,
+    uuid: task.uuid,
+    askToolUseId: ask?.toolUseId,
+    askQuestions: ask?.questions,
+    permissionToolUseId: permission?.toolUseId,
+    permissionToolName: permission?.toolName,
+    permissionToolServer: permission?.tool_server,
+    permissionInput: permission?.input,
+    permissionReason: permission?.reason,
+    permissionExpiresAt: permission?.expiresAt,
+    permissionSending: permission !== undefined && !task.pendingPermission,
+  };
+}
+
+export const askDraft = (task: TaskState) => ({
+  draft: task.pendingAskUser?.draft,
+});
+export const permissionDraft = (task: TaskState) => ({
+  draft: (task.pendingPermission ?? task.submittedPermission)?.draft,
+});
+
+export function fileViewerData(task: TaskState) {
+  return {
+    trackedFiles: task.trackedFiles,
+    blocks: task.blocks,
+    itemIdMap: task.itemIdMap,
+  };
 }

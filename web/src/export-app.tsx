@@ -1,4 +1,4 @@
-import { taskSnapshot } from "./taskProjections";
+import { taskUuid } from "./taskProjections";
 import { TaskStoreContext, useTidProjection } from "./useTaskStore";
 import { OverlayProvider } from "./overlay";
 import { TaskRoutesContext } from "./components/TaskLink";
@@ -36,14 +36,14 @@ export function ExportApp() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   const activeTid = activeTaskId !== null ? parseInt(activeTaskId, 10) : NaN;
-  const active = useTidProjection(
+  const uuid = useTidProjection(
     Number.isNaN(activeTid) ? null : activeTid,
-    taskSnapshot,
+    taskUuid,
     store,
   );
 
   const { outlineOpen, closeOutline, toggleOutline } = useOutlinePane(
-    active !== undefined && active.tid !== null,
+    uuid !== undefined,
   );
 
   const handleSidebarSelect = useCallback(
@@ -79,12 +79,12 @@ export function ExportApp() {
               getTaskHref={getTaskHref}
               visible={sidebarOpen}
             />
-            {active ? (
+            {uuid !== undefined ? (
               <OverlayProvider>
                 <SessionView
                   heicConversion={heicConversion}
                   getHeicConversion={getHeicConversion}
-                  task={active}
+                  uuid={uuid}
                   connectionStatus="disconnected"
                   tasksLoading={false}
                   isActive={true}
