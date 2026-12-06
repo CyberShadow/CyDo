@@ -1735,6 +1735,15 @@ struct TaskData
 			&& submission.tailState == SubmissionTailState.pending;
 	}
 
+	/// Resolve the browser's correlation ID to a withdrawable native command.
+	string unconsumedBrowserNativeSubmission(string nonce) const
+	{
+		foreach (uuid, ref submission; nativeSubmissions)
+			if (submission.correlationId == nonce && unconsumedNativeSubmission(uuid))
+				return uuid;
+		return null;
+	}
+
 	/// Forget the withdrawn submission and its pending history entry.
 	void withdrawNativeSubmission(string uuid, ulong generation)
 	{

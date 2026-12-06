@@ -910,20 +910,40 @@ describe("live user echo reconciliation", () => {
     ]);
   }
 
-  it("keeps an ambiguous replay prompt separate from a pending Claude send", () => {
-    const state: TaskState = { ...makeUnconfirmedState(), driver: "claude" };
-    const legacy = reduceMessage(
-      state,
-      {
-        ...replayUserEvent,
-        uuid: correlationId,
-        native_uuid_ambiguous: true,
-      },
-      replaySeq,
-    );
-    expect(userMessages(legacy)).toHaveLength(2);
-    expect(legacy.messages).toContain(state.messages[0]);
-  });
+  it.each([false, true])(
+    "leaves legacy replay separate from a remapped prompt (receipt: %s)",
+    (hasReceipt) => {
+      const initial = makeUnconfirmedState();
+      const placeholder = {
+        ...initial.messages[0]!,
+        nativeSubmissionUuid: hasReceipt ? nativeUuid : undefined,
+      };
+      const state: TaskState = {
+        ...initial,
+        driver: "claude",
+        messages: [placeholder],
+      };
+      const legacy = reduceMessage(
+        state,
+        {
+          ...replayUserEvent,
+          uuid: correlationId,
+          native_uuid_ambiguous: !hasReceipt,
+        },
+        replaySeq,
+      );
+      expect(legacy.messages).toContain(placeholder);
+      const echoed = reduceMessage(
+        legacy,
+        { ...replayUserEvent, browser_nonce: correlationId },
+        replaySeq + 1,
+      );
+      expect(echoed.messages).toHaveLength(2);
+      expect(echoed.messages).toContainEqual(
+        expect.objectContaining({ id: placeholder.id, uuid: nativeUuid }),
+      );
+    },
+  );
 
   it("keeps the replay-backed user message pending until a later confirmation", () => {
     let state: TaskState = makeUnconfirmedState();

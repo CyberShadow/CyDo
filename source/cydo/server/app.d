@@ -103,7 +103,7 @@ import cydo.protocol : BatchResultEnvelope,
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionHistoryCancelled, SubmissionOutcome, TaskWakeFailed, betweenTurnsRejection;
-import cydo.agent.drivers.claude : ClaudeCodeSession, normalizeClaudeEffort;
+import cydo.agent.drivers.claude : ClaudeCodeAgent, ClaudeCodeSession, normalizeClaudeEffort;
 import cydo.agent.drivers.codex : CodexSession;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, WorkspaceConfig, driverSupportsEffort, memoryLimitingInUse;
 import cydo.runtime.config.paths : configPath;
@@ -3049,14 +3049,18 @@ class App
 		auto agent = tryAgentForTask(tid);
 		if (agent !is null && agent.driver == AgentDriver.claude)
 		{
-			auto failure = collectException!FileException(historyPipeline.ensureHistoryLoaded(tid));
+			bool delivered;
+			auto failure = collectException!FileException({
+				historyPipeline.ensureHistoryLoaded(tid);
+				delivered = historyPipeline.hasPersistedUserIdentity(tid, msgNonce)
+					&& !jsonlTracker.persistedClaudeUserUuids(tid).ambiguous(msgNonce);
+			}());
 			if (failure !is null && td.history.lineage == submissionLineage)
 			{
 				rejectBrowserSubmission(ws, tid, msgNonce, failure);
 				return;
 			}
-			if (td.history.lineage == submissionLineage
-				&& historyPipeline.hasPersistedUserIdentity(tid, msgNonce))
+			if (td.history.lineage == submissionLineage && delivered)
 			{
 				sendBrowserSubmissionDuplicate(ws, tid, msgNonce);
 				return;
@@ -3336,8 +3340,9 @@ class App
 		auto claude = cast(ClaudeCodeSession) taskSessionRunner.writableSession(tid);
 		if (claude is null)
 			return refuse("Only messages queued in a running Claude session can be un-sent");
-		auto uuid = json.correlation_id;
-		if (!td.unconsumedNativeSubmission(uuid))
+		auto nonce = json.correlation_id;
+		auto uuid = td.unconsumedBrowserNativeSubmission(nonce);
+		if (uuid.length == 0)
 			return refuse("The message was already delivered");
 		auto generation = td.history.generation;
 		claude.withdrawQueuedMessage(uuid).then((bool withdrawn) {
@@ -3353,7 +3358,7 @@ class App
 			if (current.nativeSubmission(uuid).found)
 				current.withdrawNativeSubmission(uuid, generation);
 			auto translated = toJson(UserMessageConsumedEvent(uuid: uuid,
-				consumed_as: "cancelled", correlation_id: uuid));
+				consumed_as: "cancelled", correlation_id: nonce));
 			historyPipeline.appendAndBroadcastTaskEvent(tid,
 				TranslatedEvent(translated, null, AbsTime(Clock.currStdTime)));
 		}, (Exception e) {
@@ -3764,7 +3769,16 @@ class App
 		string nativeSubmissionUuid;
 		// Only browser correlation IDs are native Claude send identities.
 		if (claude)
+		{
 			nativeSubmissionUuid = browserOriginated ? nonce : randomUUID().toString();
+			ClaudeCodeAgent.HistoryPromptUuids uuids;
+			if (td.agentSessionId.length)
+				uuids = jsonlTracker.persistedClaudeUserUuids(tid);
+			// A remapped send's correlation is scoped to this process. Claude
+			// persists the native UUID alone, so a restart before ack loses it.
+			while (uuids.containsUser(nativeSubmissionUuid) || td.nativeSubmission(nativeSubmissionUuid).found)
+				nativeSubmissionUuid = randomUUID().toString();
+		}
 		if (nativeSubmissionUuid.length > 0)
 			td.reserveNativeSubmission(nativeSubmissionUuid, browserOriginated, submissionGeneration, nonce);
 		void releaseReservation()
@@ -7786,15 +7800,16 @@ JSONL";
 		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 		auto td = &fixture.app.tasks[fixture.tid];
 		td.agentName = agentName;
+		td.agentSessionId = "browser-session";
 		auto agent = fixture.app.agentsByName[agentName];
 		fixture.resolveHistoryWith((int tid) {
 			assert(tid == fixture.tid);
 			auto profile = NativeHistoryProfile(agent.driver, tempDir());
 			if (auto driver = HistoryAccess.driverServingHistory(agent))
 				return TaskHistoryResolution.access(
-					HistoryAccess.driverServed(driver, profile, "browser-session"));
+					HistoryAccess.driverServed(driver, profile, td.agentSessionId));
 			return TaskHistoryResolution.access(
-				HistoryAccess(agent, profile, "browser-session", path));
+				HistoryAccess(agent, profile, td.agentSessionId, path));
 		});
 		td.history.reset(watermarkFromPath(path));
 		assert(!td.history.isLoaded);
@@ -7892,15 +7907,106 @@ unittest
 	});
 }
 
-@("Claude sends a browser nonce whose persisted user row was rewound")
+@("Claude remaps a browser nonce whose persisted user row was rewound")
 unittest
 {
 	import cydo.agent.drivers.claude_transcript_fixtures : nativeRewind;
 
 	withDeferredBrowserTranscript(nativeRewind, "claude", (fixture) {
 		// The rewind marker cuts the user row for "alert-two".
-		submitBrowserTestMessage(fixture, "86312dc4-ea4d-4950-97bd-a0bd1defba3d");
+		enum nonce = "86312dc4-ea4d-4950-97bd-a0bd1defba3d";
+		submitBrowserTestMessage(fixture, nonce);
 		assert(fixture.session.sendCalls == 1);
+		auto nativeUuid = fixture.session.nativeSubmissionUuids[0];
+		assert(nativeUuid.length && nativeUuid != nonce);
+		acceptClaudeBrowserTestMessage(fixture, nonce);
+		auto receipt = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[0]);
+		assert(receipt.native_uuid == nativeUuid && receipt.browser_nonce == nonce);
+	});
+}
+
+@("Claude remaps a legacy shared browser nonce and pairs its new native echo")
+unittest
+{
+	import std.file : append;
+
+	enum nonce = "01d1f1a2-9785-409e-b4fb-32bf13cf435e";
+	foreach (attached; [false, true])
+		withDeferredBrowserTranscript(import("claude-repeated-user-uuid.ldjson"), "claude", (fixture) {
+			auto access = fixture.app.resolveTaskHistory(fixture.tid).requireAccess();
+			auto tracker = &fixture.app.jsonlTracker;
+			TestDir mirrorScratch;
+			scope(exit) tracker.stopJsonlWatch(fixture.tid);
+			if (attached)
+			{
+				fixture.app.historyPipeline.ensureHistoryLoaded(fixture.tid);
+				mirrorScratch = fixture.attachClaudeMirror(fixture.tid, access.path, true);
+			}
+			submitBrowserTestMessage(fixture, nonce);
+			assert(fixture.session.sendCalls == 1);
+			auto uuid = fixture.session.nativeSubmissionUuids[0];
+			assert(uuid.length && uuid != nonce);
+			acceptClaudeBrowserTestMessage(fixture, nonce);
+			auto receipt = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[0]);
+			assert(receipt.native_uuid == uuid && receipt.browser_nonce == nonce);
+
+			if (!attached)
+				mirrorScratch = fixture.attachClaudeMirror(fixture.tid, access.path, true);
+			fixture.app.historyPipeline.broadcastTask(fixture.tid,
+				fixture.session.nativeUserEcho("browser submission", null, uuid));
+			auto row = format!`{"type":"user","uuid":"%s","message":{"role":"user","content":"browser submission"}}`(uuid);
+			append(access.path, row ~ "\n");
+			tracker.ingestMirrorRows(fixture.tid, [row]);
+			auto task = &fixture.app.tasks[fixture.tid];
+			auto envelope = jsonParse!TaskEventEnvelope(task.history.lastEventContents());
+			auto echo = jsonParse!ItemStartedEvent(envelope.event.json);
+			assert(echo.uuid == uuid && echo.browser_nonce == nonce && echo.correlation_id == nonce);
+			assert(echo.history_boundary.anchor == uuid && !echo.native_uuid_ambiguous);
+			fixture.socket.sent = null;
+			submitBrowserTestMessage(fixture, nonce);
+			assertBrowserDuplicate(fixture, nonce);
+			assert(fixture.session.sendCalls == 1);
+		});
+}
+
+@("Claude remaps a browser nonce that matches a queued native submission")
+unittest
+{
+	enum nonce = "01d1f1a2-9785-409e-b4fb-32bf13cf435e";
+	withDeferredBrowserTranscript(import("claude-repeated-user-uuid.ldjson"), "claude", (fixture) {
+		submitBrowserTestMessage(fixture, nonce);
+		acceptClaudeBrowserTestMessage(fixture, nonce);
+		auto first = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[0]);
+		assert(first.native_uuid.length && first.native_uuid != nonce);
+
+		auto task = &fixture.app.tasks[fixture.tid];
+		auto queued = task.nativeSubmission(first.native_uuid);
+		assert(queued.found && !queued.stdoutSeen && queued.tailState == SubmissionTailState.pending);
+
+		submitBrowserTestMessage(fixture, first.native_uuid);
+		assert(fixture.session.sendCalls == 2);
+		auto secondUuid = fixture.session.nativeSubmissionUuids[1];
+		assert(secondUuid.length && secondUuid != first.native_uuid && secondUuid != nonce);
+		fixture.session.accept(1, AgentSubmissionReceipt.localEnqueued);
+		drainNextTicks();
+
+		assert(submissionRejectionCount(fixture.socket.sent) == 0);
+		assert(fixture.submissionMessages.length == 2);
+		auto second = jsonParse!UnconfirmedUserEventEnvelope(fixture.submissionMessages[1]);
+		assert(second.native_uuid == secondUuid && second.browser_nonce == first.native_uuid);
+		assert(task.nativeSubmissionCount == 2 && task.nativeSubmission(first.native_uuid) == queued);
+	});
+}
+
+@("Claude remaps a browser nonce that is present beyond the replay watermark")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		fixture.app.tasks[fixture.tid].history.reset(Watermark.atBytes(1));
+		submitBrowserTestMessage(fixture, persistedBrowserNonce);
+		assert(fixture.session.sendCalls == 1);
+		auto nativeUuid = fixture.session.nativeSubmissionUuids[0];
+		assert(nativeUuid.length && nativeUuid != persistedBrowserNonce);
 	});
 }
 
@@ -14638,9 +14744,11 @@ unittest
 	static class WithdrawalSession : ClaudeCodeSession
 	{
 		Promise!bool withdrawal;
+		string withdrawnUuid;
 		this() { super("true"); }
 		override Promise!bool withdrawQueuedMessage(string uuid)
 		{
+			withdrawnUuid = uuid;
 			withdrawal = new Promise!bool;
 			return withdrawal;
 		}
@@ -14655,11 +14763,13 @@ unittest
 	app.taskSessionRunner = new GatedSubmissionRunner(session, app);
 	auto td = &app.tasks[fixture.tid];
 	enum uuid = "00000000-0000-4000-8000-000000000099";
-	td.reserveNativeSubmission(uuid, true, td.history.generation);
+	enum nonce = "00000000-0000-4000-8000-000000000098";
+	td.reserveNativeSubmission(uuid, true, td.history.generation, nonce);
 	app.handleUnsendMessage(fixture.socket,
-		WsMessage(type: "unsend_message", tid: fixture.tid, correlation_id: uuid));
+		WsMessage(type: "unsend_message", tid: fixture.tid, correlation_id: nonce));
+	assert(session.withdrawnUuid == uuid);
 	app.resetHistoryWatermarkOnly(fixture.tid);
-	td.reserveNativeSubmission(uuid, true, td.history.generation);
+	td.reserveNativeSubmission(uuid, true, td.history.generation, nonce);
 	auto frames = fixture.socket.sent.length;
 	session.withdrawal.fulfill(true);
 	drainNextTicks();

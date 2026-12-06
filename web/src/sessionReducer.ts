@@ -1121,7 +1121,11 @@ function reduceItemStartedUserMessage(
     (echoUuid !== undefined &&
       (message.expectedNativeUuid === echoUuid ||
         message.nativeSubmissionUuid === echoUuid ||
-        (claude && !event.native_uuid_ambiguous && message.nonce === echoUuid)));
+        (claude &&
+          !event.native_uuid_ambiguous &&
+          message.nativeSubmissionUuid === undefined &&
+          message.expectedNativeUuid === undefined &&
+          message.nonce === echoUuid)));
   let exactIdx = -1;
   for (let i = 0; i < s.messages.length; i++) {
     const message = s.messages[i]!;

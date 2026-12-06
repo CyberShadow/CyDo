@@ -729,10 +729,10 @@ class ClaudeCodeAgent : Agent
 		bool observe(const ref ClassifiedRow input)
 		{
 			auto uuid = input.probe.uuid;
-			if (input.probe.kind != HistoryRowKind.prompt || uuid.length == 0)
+			if (input.probe.type != "user" || uuid.length == 0)
 				return false;
 			auto row = &users.require(uuid);
-			if (row.ambiguous)
+			if (input.probe.kind != HistoryRowKind.prompt || row.ambiguous)
 				return false;
 			if (row.firstPrompt.length == 0)
 				row.firstPrompt = input.row;
@@ -745,9 +745,12 @@ class ClaudeCodeAgent : Agent
 			return false;
 		}
 
+		bool containsUser(string uuid) const { return (uuid in users) !is null; }
+
 		bool contains(string uuid) const
 		{
-			return (uuid in users) !is null;
+			auto row = uuid in users;
+			return row !is null && (row.firstPrompt.length || row.ambiguous);
 		}
 
 		bool ambiguous(string uuid) const

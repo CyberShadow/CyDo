@@ -82,6 +82,7 @@ struct JsonlTracker
 		size_t lineCount;
 		LiveBoundaryCandidate[][PersistedHistoryBoundaryKind] liveByKind;
 		PersistedBoundaryCandidate[][PersistedHistoryBoundaryKind] persistedByKind;
+		bool[string] liveClaudeUserUuids;
 		bool[string] queueCanonicalIdentities;
 		bool[string] queueCanonicalRows;
 		bool[string] nonCanonicalLocalIdentities;
@@ -239,6 +240,19 @@ struct JsonlTracker
 				return;
 			auto uuid = ClaudeCodeAgent.transcriptUuid(p.uuid);
 			auto identity = uuid.length > 0 ? uuid : p.item_id;
+			auto context = tid in liveContexts;
+			if (kind == PersistedHistoryBoundaryKind.user && uuid.length
+				&& context !is null && context.agent.driver == AgentDriver.claude)
+			{
+				if (auto feed = tid in claudeFeeds)
+					if (feed.promptUuids.ambiguous(uuid))
+					{
+						rejectAmbiguousClaudeEcho(tid, uuid);
+						return;
+					}
+				boundaryState[tid].liveClaudeUserUuids[uuid] = true;
+			}
+
 			if (kind == PersistedHistoryBoundaryKind.agent_turn
 				&& requireLiveContext(tid).agent.driver == AgentDriver.claude)
 			{
@@ -598,6 +612,8 @@ struct JsonlTracker
 		}
 
 		resetClaudePromptUuidVerdict(tid, *feed, rows, content.length);
+		if (claudeHistoryRejected(tid))
+			return;
 		feed.rememberContextVerdict(rows, inactive);
 		auto prefix = rows[0 .. feed.deliveredPrefixLength(rows)];
 		if (!rebuildClaudeBoundaries(tid, *feed, prefix, inactive))
@@ -758,6 +774,8 @@ struct JsonlTracker
 		feed.path = target.path;
 		feed.pastAttachRead = content.length == 0;
 		resetClaudePromptUuidVerdict(tid, *feed, rows, content.length);
+		if (claudeHistoryRejected(tid))
+			return;
 		feed.rememberContextVerdict(rows, inactive);
 		if (!rebuildClaudeBoundaries(tid, *feed, rows[0 .. prefixLength], inactive))
 			return;
@@ -891,7 +909,7 @@ struct JsonlTracker
 				newlyAmbiguous ~= input.probe.uuid;
 		feed.promptUuids = verdict;
 		feed.promptVerdictBytes = byteLength;
-		reportNewAmbiguousClaudePrompts(tid, newlyAmbiguous);
+		reportNewAmbiguousClaudePrompts(tid, feed, newlyAmbiguous, rows);
 	}
 
 	private void refreshClaudePromptUuidVerdict(int tid, ref ClaudeTranscriptFeed feed,
@@ -929,13 +947,64 @@ struct JsonlTracker
 		foreach (ref input; inputs)
 			if (feed.promptUuids.observe(input))
 				newlyAmbiguous ~= input.probe.uuid;
-		reportNewAmbiguousClaudePrompts(tid, newlyAmbiguous);
+		reportNewAmbiguousClaudePrompts(tid, feed, newlyAmbiguous, inputs);
 	}
 
-	private void reportNewAmbiguousClaudePrompts(int tid, const(string)[] newlyAmbiguous)
+	private void reportNewAmbiguousClaudePrompts(int tid, ref ClaudeTranscriptFeed feed,
+		const(string)[] newlyAmbiguous, const(ClassifiedRow)[] inputs)
 	{
-		if (newlyAmbiguous.length && onClaudePromptUuidsBecameAmbiguous !is null)
+		import cydo.agent.drivers.claude_history_user : claudeMergeMembers;
+
+		if (!newlyAmbiguous.length)
+			return;
+		if (auto state = tid in boundaryState)
+			foreach (uuid; newlyAmbiguous)
+			{
+				if (uuid !in state.liveClaudeUserUuids)
+					continue;
+				// Check current structural ownership before the more general echo
+				// invariant. This is read-only and cannot accept a submission.
+				foreach (ref input; inputs)
+				{
+					if (input.probe.uuid != uuid || input.probe.kind != ClaudeCodeAgent.HistoryRowKind.prompt
+						|| input.row in feed.seenUuidRows)
+						continue;
+					try feed.identities.check(uuid,
+						claudeMergeMembers(input.probe.wire.mergedSendUuids, input.line, uuid), input.line);
+					catch (ClaudeHistoryError error)
+					{
+						rejectClaudeHistory(tid, "Live mirror row " ~ uuid ~ ": " ~ error.msg);
+						return;
+					}
+				}
+				rejectAmbiguousClaudeEcho(tid, uuid);
+				return;
+			}
+		if (onClaudePromptUuidsBecameAmbiguous !is null)
 			onClaudePromptUuidsBecameAmbiguous(tid, newlyAmbiguous);
+	}
+
+	private void rejectAmbiguousClaudeEcho(int tid, string uuid)
+	{
+		rejectClaudeHistory(tid, "Claude live prompt echoed an ambiguous transcript UUID: " ~ uuid);
+	}
+
+	ClaudeCodeAgent.HistoryPromptUuids persistedClaudeUserUuids(int tid)
+	{
+		import std.file : exists;
+
+		auto resolution = resolveTaskHistory(tid);
+		if (resolution.kind != TaskHistoryResolutionKind.access)
+			return ClaudeCodeAgent.HistoryPromptUuids.init;
+		auto access = resolution.requireAccess();
+		if (auto feed = tid in claudeFeeds)
+			if (feed.attached && feed.historyGeneration == historyGeneration(tid)
+				&& feed.path == access.path)
+			{
+				refreshClaudePromptUuidVerdict(tid, *feed);
+				return feed.promptUuids;
+			}
+		return ClaudeCodeAgent.historyPromptUuids(exists(access.path) ? readCompleteJsonl(access.path) : null);
 	}
 
 	void ingestMirrorRows(int tid, const(string)[] rows)
@@ -974,6 +1043,8 @@ struct JsonlTracker
 				return;
 			}
 			resetClaudePromptUuidVerdict(tid, *feed, fileRows, content.length);
+			if (claudeHistoryRejected(tid))
+				return;
 			feed.rememberContextVerdict(fileRows, inactive);
 			auto prefix = fileRows[0 .. feed.deliveredPrefixLength(fileRows)];
 			if (!rebuildClaudeBoundaries(tid, *feed, prefix, inactive))
@@ -985,6 +1056,8 @@ struct JsonlTracker
 		else if (attached && inputs.canFind!(input => input.probe.kind == ClaudeCodeAgent.HistoryRowKind.prompt))
 			refreshClaudePromptUuidVerdict(tid, *feed, inputs);
 
+		if (claudeHistoryRejected(tid))
+			return;
 		foreach (ref input; inputs)
 		{
 			enforce(!input.probe.invalidJson, input.probe.structuralError);
@@ -1340,6 +1413,8 @@ struct JsonlTracker
 				if (feed.attached)
 				{
 					refreshClaudePromptUuidVerdict(tid, *feed);
+					if (claudeHistoryRejected(tid))
+						return;
 					// Matching has already consumed both candidates. Ambiguous
 					// prompts can match but must never publish a boundary.
 					if (feed.promptUuids.ambiguous(boundary.anchor))
@@ -4861,5 +4936,69 @@ unittest
 			tracker.resetClaudePromptUuidVerdict(1, tracker.claudeFeeds[1], rows, content.length);
 			assert(notifications == (i == 0 ? [] : ["shared"]));
 		}
+	}
+}
+
+@("Claude rejects an ambiguous native UUID in pending, paired, and new stdout echoes")
+unittest
+{
+	import std.file : write;
+	import std.path : buildPath;
+
+	enum first = `{"type":"user","uuid":"shared","message":{"content":"first"}}`;
+	enum unique = `{"type":"user","uuid":"unique","message":{"content":"unique"}}`;
+	enum second = `{"type":"user","uuid":"shared","message":{"content":"second"}}`;
+	enum noUuid = `{"type":"item/started","item_type":"user_message","item_id":"cc-user-msg"}`;
+	enum sharedEcho = `{"type":"item/started","item_type":"user_message","uuid":"shared"}`;
+	enum diagnostic = "Claude live prompt echoed an ambiguous transcript UUID: shared";
+
+	enum Timing { pending, paired, nextEcho }
+	foreach (timing; [Timing.pending, Timing.paired, Timing.nextEcho])
+	{
+		auto scratch = TestDir("jt");
+		auto path = buildPath(scratch.path, "history.jsonl");
+		write(path, "");
+		TaskData task = TaskData(1, "", "");
+		task.history.reset(Watermark.none());
+		JsonlTracker tracker;
+		tracker.getTask = (int) => &task;
+		tracker.historyGeneration = (int) => task.history.generation;
+		setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
+		startTestClaudeFeed(tracker, 1, path);
+		string[] diagnostics;
+		tracker.onHistoryError = (int, string body) { diagnostics ~= body; };
+		size_t[] published;
+		tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary, bool, ulong) {
+			published ~= seq;
+		};
+
+		if (timing == Timing.pending)
+		{
+			tracker.noteLiveBoundaryCandidate(1, 4, noUuid);
+			tracker.noteLiveBoundaryCandidate(1, 8, noUuid);
+			tracker.noteLiveBoundaryCandidate(1, 12, sharedEcho);
+		}
+		else if (timing == Timing.paired)
+		{
+			write(path, first ~ "\n" ~ unique ~ "\n");
+			tracker.ingestMirrorRows(1, [first]);
+			tracker.noteLiveBoundaryCandidate(1, 4, noUuid);
+			tracker.ingestMirrorRows(1, [unique]);
+			tracker.noteLiveBoundaryCandidate(1, 8, sharedEcho);
+			assert(published == [4, 8]);
+		}
+
+		write(path, first ~ "\n" ~ unique ~ "\n" ~ second ~ "\n");
+		if (timing == Timing.paired)
+			tracker.ingestMirrorRows(1, [second]);
+		else
+		{
+			tracker.ingestMirrorRows(1, [first, unique, second]);
+			if (timing == Timing.nextEcho)
+				tracker.noteLiveBoundaryCandidate(1, 4, sharedEcho);
+		}
+		tracker.noteLiveBoundaryCandidate(1, 12, sharedEcho);
+		assert(diagnostics == [diagnostic]);
+		assert(published == (timing == Timing.paired ? [4, 8] : []));
 	}
 }
