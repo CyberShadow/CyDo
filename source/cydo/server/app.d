@@ -87,7 +87,7 @@ import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, 
 	RawSourceReady, TransportAdapter, WebSocketCallbacks;
 import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommit, readGitCommitFile,
 	readGitCommitSubjects;
-import cydo.workflow.usage.service : ClaudeUsageService;
+import cydo.workflow.usage.service : PlanUsageService;
 
 import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	effectiveDefaultAgentName, isConfiguredAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
@@ -398,7 +398,7 @@ class App
 	private bool authEnabled;
 	// Active notices keyed by notice ID
 	private Notice[string] activeNotices;
-	private ClaudeUsageService claudeUsageService;
+	private PlanUsageService planUsageService;
 	private ArchiveManager archiveManager;
 	private TreeTurns treeTurns;
 	private TaskPathResolver taskPathResolver;
@@ -423,14 +423,15 @@ class App
 			},
 			historyGeneration: (int tid) => tasks[tid].history.generation,
 		));
-		import core.time : Duration, MonoTime;
+		import core.time : MonoTime;
 		import std.datetime : Clock;
-		import ae.sys.timing : setTimeout;
+		import ae.sys.timing : Timer, TimerTask, mainTimer;
 
-		claudeUsageService = new ClaudeUsageService(&clientHub.broadcast,
-			(Duration delay, void delegate() callback) {
-				auto timer = setTimeout(callback, delay);
+		planUsageService = new PlanUsageService(&clientHub.broadcast,
+			(MonoTime when, void delegate() callback) {
+				auto timer = new TimerTask((Timer, TimerTask) { callback(); });
 				timer.daemon = true;
+				mainTimer.add(timer, when);
 				return &timer.cancel;
 			}, () => MonoTime.currTime, () => Clock.currTime.toUnixTime);
 	}
@@ -501,7 +502,7 @@ class App
 				import cydo.runtime.launch.memory_scope : establishAgentScopeHost;
 				agentScopeHost_ = establishAgentScopeHost(configDir, config);
 			}
-		claudeUsageService.configChanged(config);
+		planUsageService.configChanged(config);
 		{
 			import ae.utils.path : findProgramDirectory;
 			import std.path : buildPath;
@@ -916,10 +917,11 @@ class App
 		));
 		taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
 			runtimeBase: runtimeBase,
-			usageSessionStarted: &claudeUsageService.sessionStarted,
-			usageSessionEnded: &claudeUsageService.sessionEnded,
-			usageProfileForSession: &claudeUsageService.profileForSession,
-			observeUsageEvent: &claudeUsageService.observeEvent,
+			usageSessionStarted: &planUsageService.sessionStarted,
+			usageSessionEnded: &planUsageService.sessionEnded,
+			usageProfileForSession: &planUsageService.profileForSession,
+			observeUsageEvent: &planUsageService.observeEvent,
+			observeUsageReport: &planUsageService.observeReport,
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			taskDir: &taskPathResolver.taskDir,
 			outputPath: &taskPathResolver.outputPath,
@@ -1273,7 +1275,7 @@ class App
 			frontendBuildId.length ? frontendBuildId : "-");
 		draftConnections[ws] = connection;
 		infof("draft-connection event=open conn=%d build=%s", connection.id, connection.buildId);
-		auto usageSnapshots = claudeUsageService.snapshotMessages();
+		auto usageSnapshots = planUsageService.snapshotMessages();
 		clientHub.add(ws);
 		ws.send(Data(buildServerStatus(
 			authEnabled,
@@ -5915,7 +5917,7 @@ class App
 		agentScopeHost_ = candidateHost;
 		if (authLifetimeChanged)
 			transport.sweepAuthSessions();
-		claudeUsageService.configChanged(config);
+		planUsageService.configChanged(config);
 		applyConfiguredLogLevel(config.log_level);
 		auto reloadedTaskDirTemplate = config.task_dir.length > 0
 			? config.task_dir : defaultTaskDirTemplate;

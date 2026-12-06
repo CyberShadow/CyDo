@@ -1,5 +1,5 @@
 import type {
-  AgentUsageLimitWindow,
+  AgentUsageWindowMessage,
   AgentUsageMessage,
   UiConfig,
 } from "../protocol";
@@ -78,63 +78,57 @@ export function percentUsageFillColor(utilizationPercent: number): string {
 }
 
 function usageTitle(
-  label: string,
-  window: AgentUsageLimitWindow | undefined,
+  window: AgentUsageWindowMessage,
   pct: number | null,
   remaining: boolean,
 ): string {
-  const status = window?.status ? `, status: ${window.status}` : "";
-  const resetTs = window?.resetsAt;
+  const status = window.status ? `, status: ${window.status}` : "";
+  const resetTs = window.resets_at;
   const reset =
     Number.isFinite(resetTs) && resetTs
       ? `, resets: ${new Date(resetTs * 1000).toLocaleString()}`
       : "";
-  if (pct === null) return `${label}: unknown${status}${reset}`;
+  if (pct === null) return `${window.label}: unknown${status}${reset}`;
   const suffix = remaining ? " remaining" : "";
-  return `${label}: ${pct.toFixed(1)}%${suffix}${status}${reset}`;
+  return `${window.label}: ${pct.toFixed(1)}%${suffix}${status}${reset}`;
 }
 
 export function AccountUsage({
-  claudeUsage,
+  accountUsage,
   ui,
 }: {
-  claudeUsage?: AgentUsageMessage;
+  accountUsage?: AgentUsageMessage;
   ui?: UiConfig;
 }) {
   const remaining = ui?.usage?.remaining ?? false;
   const nowSeconds = Date.now() / 1000;
-  const fiveHour = claudeUsage?.limits.five_hour;
-  const week = claudeUsage?.limits.seven_day;
-  const weekSeconds = 7 * 24 * 60 * 60;
+  const windows = accountUsage?.windows ?? [];
   const usageRows = [
-    { label: "5h", window: fiveHour, windowSeconds: 5 * 60 * 60 },
-    { label: "Week", window: week, windowSeconds: weekSeconds },
-    ...(claudeUsage?.model_weekly ?? []).map((window) => ({
-      label: window.label,
-      window,
-      windowSeconds: weekSeconds,
-    })),
+    ...windows
+      .filter((window) => window.scope === "account")
+      .sort((a, b) => a.length_seconds - b.length_seconds),
+    ...windows.filter((window) => window.scope === "model"),
   ];
   const loginWarning = loginExpiryWarning(
-    claudeUsage?.credential_expires_at,
+    accountUsage?.credential_expires_at,
     Date.now(),
   );
-  const showClaudeUsage = usageRows.some((row) => row.window !== undefined);
-  if (!showClaudeUsage && !loginWarning) return null;
+  const showAccountUsage = usageRows.length > 0;
+  if (!showAccountUsage && !loginWarning) return null;
   return (
     <div class="sidebar-account">
       {loginWarning && (
         <span
           class="account-login-expiry"
-          title={`The Claude login expires ${claudeUsage!.credential_expires_at!}. Run /login in Claude Code to renew it.`}
+          title={`The Claude login expires ${accountUsage!.credential_expires_at!}. Run /login in Claude Code to renew it.`}
         >
           {loginWarning}
         </span>
       )}
-      {showClaudeUsage && (
-        <div class="account-usage" title="Claude account usage">
+      {showAccountUsage && (
+        <div class="account-usage" title="Account usage">
           {usageRows.map((row) => {
-            const pct = usagePercent(row.window?.utilization);
+            const pct = usagePercent(row.utilization ?? undefined);
             const color =
               pct === null
                 ? "var(--border)"
@@ -142,8 +136,8 @@ export function AccountUsage({
                   ? percentUsageFillColor(pct)
                   : usageFillColor(
                       pct,
-                      row.window?.resetsAt,
-                      row.windowSeconds,
+                      row.resets_at ?? undefined,
+                      row.length_seconds,
                       nowSeconds,
                     );
             const shownPct = pct !== null && remaining ? 100 - pct : pct;
@@ -151,9 +145,9 @@ export function AccountUsage({
               shownPct === null ? "--" : `${shownPct.toFixed(0)}%`;
             return (
               <div
-                key={row.label}
+                key={row.id}
                 class="account-usage-row"
-                title={usageTitle(row.label, row.window, shownPct, remaining)}
+                title={usageTitle(row, shownPct, remaining)}
               >
                 <span class="account-usage-label">{row.label}</span>
                 <span class="account-usage-bar">

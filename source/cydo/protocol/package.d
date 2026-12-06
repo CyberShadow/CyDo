@@ -276,7 +276,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 31;
+enum protocolRevision = 32;
 
 enum WorkspaceRouteSegment : string
 {
@@ -287,6 +287,29 @@ enum WorkspaceRouteSegment : string
 	importSessions = "import",
 	currentDirectory = ".",
 	parentDirectory = "..",
+}
+
+enum PlanUsageStatus : string { allowed = "allowed", warning = "warning", rejected = "rejected" }
+enum PlanWindowScope : string { account = "account", model = "model" }
+
+struct AgentUsageWindowMessage
+{
+	string id;
+	string label;
+	@JSONName("scope") PlanWindowScope scope_;
+	long length_seconds;
+	@JSONOptional Nullable!double utilization;
+	@JSONOptional Nullable!long resets_at;
+	@JSONOptional Nullable!PlanUsageStatus status;
+}
+
+struct AgentUsageMessage
+{
+	string type = "agent_usage";
+	string profile;
+	long updated_at;
+	AgentUsageWindowMessage[] windows;
+	@JSONOptional string credential_expires_at;
 }
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }

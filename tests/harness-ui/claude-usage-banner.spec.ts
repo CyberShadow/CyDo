@@ -39,14 +39,12 @@ test("sidebar account usage reflects pushed rate_limit_event headers", { tag: "@
 
   const fiveHourRow = account
     .locator(".account-usage-row")
-    .filter({ hasText: "5h" })
-    .first();
+    .filter({ has: page.getByText("5h", { exact: true }) });
   await expect(fiveHourRow.locator(".account-usage-value")).toHaveText("42%");
 
   const weekRow = account
     .locator(".account-usage-row")
-    .filter({ hasText: "Week" })
-    .first();
+    .filter({ has: page.getByText("Week", { exact: true }) });
   await expect(weekRow.locator(".account-usage-value")).toHaveText("71%");
 });
 
@@ -141,14 +139,12 @@ workspaces:
 
     const fiveHourRow = account
       .locator(".account-usage-row")
-      .filter({ hasText: "5h" })
-      .first();
+      .filter({ has: page.getByText("5h", { exact: true }) });
     await expect(fiveHourRow.locator(".account-usage-value")).toHaveText("42%");
 
     const weekRow = account
       .locator(".account-usage-row")
-      .filter({ hasText: "Week" })
-      .first();
+      .filter({ has: page.getByText("Week", { exact: true }) });
     await expect(weekRow.locator(".account-usage-value")).toHaveText("71%");
   });
 });

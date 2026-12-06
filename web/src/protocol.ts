@@ -10,6 +10,8 @@ import type { DraftImageList } from "./generated/protocol";
 // ---------------------------------------------------------------------------
 
 export type {
+  AgentUsageMessage,
+  AgentUsageWindowMessage,
   AskUserQuestionDraftAnswer,
   AskUserDraftUpdatedMessage,
   DraftImage,
@@ -79,6 +81,7 @@ export type {
 } from "./generated/protocol";
 
 import type {
+  AgentUsageMessage,
   ServerSidebarUi,
   ServerStatusMessage,
   WorkspacesListMessage,
@@ -519,20 +522,6 @@ export interface Notice {
 export interface NoticesListMessage {
   type: "notices_list";
   notices: Record<string, Notice>;
-}
-export interface AgentUsageLimitWindow {
-  utilization?: number;
-  resetsAt?: number;
-  status?: string;
-}
-export interface AgentUsageMessage {
-  type: "agent_usage";
-  profile: string;
-  updated_at: number;
-  limits: Record<string, AgentUsageLimitWindow>;
-  model_weekly?: { label: string; utilization?: number; resetsAt?: number }[];
-  /** When the account login ends for good (ISO 8601). */
-  credential_expires_at?: string;
 }
 export interface ScanStatusMessage {
   type: "scan_status";

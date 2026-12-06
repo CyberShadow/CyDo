@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Connection } from "./connection";
 import {
   PROTOCOL_FINGERPRINT,
+  type AgentUsageMessage,
   type ServerStatusMessage,
 } from "./generated/protocol";
 
@@ -612,25 +613,33 @@ describe("Connection client behavior", () => {
 
   it("routes agent_usage as a control message", () => {
     const conn = new Connection();
-    const controls: string[] = [];
-    conn.onControlMessage = (msg) => {
-      controls.push(msg.type);
+    const controls = vi.fn<NonNullable<Connection["onControlMessage"]>>();
+    conn.onControlMessage = controls;
+    const usage: AgentUsageMessage = {
+      type: "agent_usage",
+      profile: "/tmp/claude",
+      updated_at: 1715702400,
+      windows: [
+        {
+          id: "five_hour",
+          label: "5h",
+          scope: "account",
+          length_seconds: 18_000,
+          utilization: 42.5,
+          resets_at: 1715703000,
+        },
+      ],
     };
 
     conn.connect();
     const ws = completeHandshake(MockWebSocket.instances[0]!);
-    ws.emitMessage(
-      JSON.stringify({
-        type: "agent_usage",
-        profile: "/tmp/claude",
-        updated_at: 1715702400,
-        limits: {
-          five_hour: { utilization: 42.5, resetsAt: 1715703000 },
-        },
-      }),
-    );
+    ws.emitMessage(JSON.stringify(usage));
 
-    expect(controls).toEqual(["server_status", "agent_usage"]);
+    expect(controls.mock.calls.map(([message]) => message.type)).toEqual([
+      "server_status",
+      "agent_usage",
+    ]);
+    expect(controls.mock.calls[1]).toStrictEqual([usage]);
   });
 
   describe("incremental task-list gate", () => {

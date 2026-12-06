@@ -695,10 +695,11 @@ workspaces: {}
 #     display_name: Claude with auto mode
 
 ## usage_polling_period
-## Purpose: Refresh account usage through running Claude sessions.
+## Purpose: Refresh account usage through running sessions with plan usage
+##   support (currently Claude). The first poll runs at session start.
 ## Type: Mapping with turns (positive completed-turn count) and/or timespan
-##   (positive duration mapping). Available for Claude agents.
-## Default: Unset. Usage refresh is opt-in.
+##   (positive duration mapping), or never to disable polling.
+## Default: {turns: 1, timespan: {minutes: 20}}
 # agents:
 #   claude:
 #     usage_polling_period:

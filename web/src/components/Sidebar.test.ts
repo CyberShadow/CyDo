@@ -1036,7 +1036,7 @@ describe("Sidebar account strip", () => {
     expect(root.querySelector(".sidebar .theme-toggle")).toBeNull();
   });
 
-  it("places Claude usage and the login warning in the sidebar account strip", () => {
+  it("places account usage and the login warning in the sidebar account strip", () => {
     const root = roots.create();
     const scrollIntoView = Object.getOwnPropertyDescriptor(
       Element.prototype,
@@ -1066,7 +1066,15 @@ describe("Sidebar account strip", () => {
             profile: "claude",
             updated_at: 1_700_000_000,
             credential_expires_at: "2020-01-01T00:00:00Z",
-            limits: { five_hour: { utilization: 42 } },
+            windows: [
+              {
+                id: "five_hour",
+                label: "5h",
+                scope: "account",
+                length_seconds: 18_000,
+                utilization: 42,
+              },
+            ],
           },
         },
       }),

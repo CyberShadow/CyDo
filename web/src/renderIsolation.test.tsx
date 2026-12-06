@@ -1637,7 +1637,15 @@ it("skips Sidebar renders for usage updates to an unselected profile", async () 
       type: "agent_usage",
       profile,
       updated_at: 1,
-      limits: { five_hour: { utilization } },
+      windows: [
+        {
+          id: "five_hour",
+          label: "5h",
+          scope: "account",
+          length_seconds: 18_000,
+          utilization,
+        },
+      ],
     });
   };
   const usage = () =>

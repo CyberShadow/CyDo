@@ -52,7 +52,7 @@ async function usageRequests(): Promise<number> {
 
 function usageValue(page: Page, label: string) {
   return page
-    .locator(".sidebar-account .account-usage-row")
+    .locator('.sidebar-account [title="Account usage"] .account-usage-row')
     .filter({ has: page.getByText(label, { exact: true }) })
     .locator(".account-usage-value");
 }

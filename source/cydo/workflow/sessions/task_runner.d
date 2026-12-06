@@ -30,7 +30,7 @@ import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 import cydo.protocol : TaskReloadReason;
 import cydo.protocol : ContentBlock, ItemDeltaEvent, ItemStartedEvent, ProcessExitEvent,
 	ProcessStderrEvent, TaskOverrides, TranslatedEvent, markdownLiteral, translatedEventAs;
-import cydo.domain.usage.claude_usage : UsageSource;
+import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, driverSupportsPlanUsage;
 import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, UnsandboxedCommandExecution,
 	driverSupportsEffort, parseUnsandboxedCommandExecution;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
@@ -356,10 +356,11 @@ struct TaskSessionRunnerHost
 {
 	RuntimeDirBase runtimeBase;
 	Nullable!(string[]) bwrapCandidates;
-	void delegate(int, UsageSource, string, string) usageSessionStarted;
+	void delegate(int, PlanUsageSource, string, string) usageSessionStarted;
 	void delegate(int) usageSessionEnded;
 	string delegate(int) usageProfileForSession;
 	void delegate(int, string) observeUsageEvent;
+	void delegate(int, PlanUsageReport) observeUsageReport;
 	TaskData* delegate(int tid) getTask;
 	string delegate(const TaskData* td) taskDir;
 	string delegate(const TaskData* td) outputPath;
@@ -889,7 +890,7 @@ class TaskSessionRunner
 			return liveProfile;
 
 		auto agent = host_.tryAgentForTask(tid);
-		if (agent is null || agent.driver != AgentDriver.claude)
+		if (agent is null || !driverSupportsPlanUsage(agent.driver))
 			return null;
 
 		auto td = host_.getTask(tid);
@@ -1827,11 +1828,20 @@ public:
 			if (resumeSessionId.length > 0)
 				publishSessionHistoryOperations();
 		}
+		if (auto source = cast(PlanUsageSource) session)
+		{
+			if (host_.observeUsageReport !is null)
+				source.onPlanUsage = (PlanUsageReport report) {
+					auto stored = tid in sessions_;
+					if (stored !is null && *stored is session && !host_.shuttingDown())
+						host_.observeUsageReport(tid, report);
+				};
+			if (host_.usageSessionStarted !is null)
+				host_.usageSessionStarted(tid, source, launch.processLaunch.nativeHistoryProfile.root,
+					td.agentName);
+		}
 		if (auto claude = cast(ClaudeCodeSession) session)
 		{
-			if (host_.usageSessionStarted !is null)
-				host_.usageSessionStarted(tid, claude, launch.processLaunch.nativeHistoryProfile.root,
-					td.agentName);
 			claude.onToolPermissionRequest = (PermissionPrompt prompt,
 				PermissionEscalation escalation) =>
 				host_.decideToolPermission(tid, prompt, escalation);

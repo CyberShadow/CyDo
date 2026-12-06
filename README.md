@@ -327,6 +327,11 @@ and the [task-types.yaml template](source/cydo/cli/init_templates/task-types.yam
 For Pi setup and agent configuration, see the [Pi guide](docs/PI.md).
 Run `cydo --help` for commands and see [docs/](docs/) for further documentation.
 
+Under `agents:`, Claude refreshes account usage at session start and defaults
+to `{turns: 1, timespan: {minutes: 20}}` while the session is live. Set
+`usage_polling_period` to a different turn count, duration, or both, or set
+`usage_polling_period: never` to disable polling.
+
 ## Project Status
 
 CyDo is under active development. The current implementation covers phases 1-9 of the [roadmap](docs/VISION.md):

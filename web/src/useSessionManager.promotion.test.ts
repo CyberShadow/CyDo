@@ -131,18 +131,23 @@ describe("agent usage", () => {
   it("retains independent usage messages for two profiles", async () => {
     await renderManager();
     const connection = testState.connection!;
-    const work = {
-      type: "agent_usage",
-      profile: "/profiles/work",
-      updated_at: 1,
-      limits: { five_hour: { utilization: 42 } },
-    } satisfies ControlMessage;
-    const personal = {
-      type: "agent_usage",
-      profile: "/profiles/personal",
-      updated_at: 2,
-      limits: { five_hour: { utilization: 71 } },
-    } satisfies ControlMessage;
+    const usage = (profile: string, updatedAt: number, utilization: number) =>
+      ({
+        type: "agent_usage",
+        profile,
+        updated_at: updatedAt,
+        windows: [
+          {
+            id: "five_hour",
+            label: "5h",
+            scope: "account",
+            length_seconds: 18_000,
+            utilization,
+          },
+        ],
+      }) satisfies ControlMessage;
+    const work = usage("/profiles/work", 1, 42);
+    const personal = usage("/profiles/personal", 2, 71);
 
     await act(() => {
       connection.onControlMessage?.(work);

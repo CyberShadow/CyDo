@@ -52,28 +52,53 @@ describe("usage pace", () => {
   });
 });
 
-function usageMessage(limits: AgentUsageMessage["limits"]): AgentUsageMessage {
+type UsageWindow = AgentUsageMessage["windows"][number];
+
+const fiveHour: UsageWindow = {
+  id: "five_hour",
+  label: "5h",
+  scope: "account",
+  length_seconds: 18_000,
+};
+const week: UsageWindow = {
+  id: "seven_day",
+  label: "Week",
+  scope: "account",
+  length_seconds: 604_800,
+};
+const fable: UsageWindow = {
+  id: "model:Fable",
+  label: "Fable",
+  scope: "model",
+  length_seconds: 604_800,
+};
+
+function usageMessage(...windows: UsageWindow[]): AgentUsageMessage {
   return {
     type: "agent_usage",
     profile: "/tmp/claude",
     updated_at: 1_700_000_000,
-    limits,
+    windows,
   };
+}
+
+function usageLabels(html: string): string[] {
+  return Array.from(
+    html.matchAll(/class="account-usage-label">([^<]+)<\/span>/g),
+    (match) => match[1]!,
+  );
 }
 
 describe("AccountUsage", () => {
   it("omits the usage section when no window has been reported", () => {
-    const html = renderUsage({ claudeUsage: usageMessage({}) });
+    const html = renderUsage({ accountUsage: usageMessage() });
 
-    expect(html).not.toContain("Claude account usage");
+    expect(html).not.toContain("Account usage");
   });
 
   it("renders used share with pace coloring by default", () => {
     const html = renderUsage({
-      claudeUsage: usageMessage({
-        five_hour: { utilization: 42 },
-        seven_day: {},
-      }),
+      accountUsage: usageMessage({ ...fiveHour, utilization: 42 }, week),
     });
 
     expect(html).toContain('title="5h: 42.0%"');
@@ -85,7 +110,7 @@ describe("AccountUsage", () => {
 
   it("renders sub-one-percent utilization as a percentage", () => {
     const html = renderUsage({
-      claudeUsage: usageMessage({ five_hour: { utilization: 0.5 } }),
+      accountUsage: usageMessage({ ...fiveHour, utilization: 0.5 }),
     });
 
     expect(html).toContain('class="account-usage-value">1%</span>');
@@ -94,25 +119,55 @@ describe("AccountUsage", () => {
   it("keeps a model window visible after its reset", () => {
     const now = Date.now() / 1000;
     const html = renderUsage({
-      claudeUsage: {
-        ...usageMessage({ five_hour: { utilization: 42 } }),
-        model_weekly: [{ label: "Fable", resetsAt: now - 3600 }],
-      },
+      accountUsage: usageMessage(
+        { ...fiveHour, utilization: 42 },
+        { ...fable, resets_at: now - 3600 },
+      ),
     });
 
     expect(html).toContain('title="Fable: unknown, resets:');
     expect(html).toContain('class="account-usage-label">Fable</span>');
   });
 
-  it.each([[undefined], [[]]])("omits model rows for %j", (model_weekly) => {
+  it("renders the reported account windows when there are no model windows", () => {
     const html = renderUsage({
-      claudeUsage: {
-        ...usageMessage({ five_hour: { utilization: 42 } }),
-        model_weekly,
-      },
+      accountUsage: usageMessage({ ...fiveHour, utilization: 42 }, week),
     });
 
-    expect(html.match(/class="account-usage-row"/g)).toHaveLength(2);
+    expect(usageLabels(html)).toEqual(["5h", "Week"]);
+  });
+
+  it("orders account windows by length before model windows", () => {
+    const html = renderUsage({
+      accountUsage: usageMessage(
+        { ...fable, utilization: 20, length_seconds: 3600 },
+        { ...week, utilization: 30 },
+        { ...fiveHour, utilization: 42 },
+      ),
+    });
+
+    expect(usageLabels(html)).toEqual(["5h", "Week", "Fable"]);
+  });
+
+  it("uses the reported window length to color a model's usage", () => {
+    const now = 1_700_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now * 1000);
+    try {
+      const html = renderUsage({
+        accountUsage: usageMessage({
+          ...fable,
+          length_seconds: 3600,
+          resets_at: now + 1800,
+          utilization: 60,
+        }),
+      });
+
+      expect(html).toContain(
+        'style="width:60%;background-color:rgb(242, 153, 74);"',
+      );
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it.each([
@@ -132,7 +187,7 @@ describe("AccountUsage", () => {
     "renders remaining share with %s coloring based on used share",
     (coloring, color) => {
       const html = renderUsage({
-        claudeUsage: usageMessage({ five_hour: { utilization: 42 } }),
+        accountUsage: usageMessage({ ...fiveHour, utilization: 42 }),
         ui: { usage: { coloring, remaining: true } },
       });
 
@@ -147,10 +202,10 @@ describe("AccountUsage", () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(now * 1000);
     try {
       const html = renderUsage({
-        claudeUsage: usageMessage({ five_hour: { resetsAt: now - 60 } }),
+        accountUsage: usageMessage({ ...fiveHour, resets_at: now - 60 }),
       });
 
-      expect(html).toContain('title="Claude account usage"');
+      expect(html).toContain('title="Account usage"');
       expect(html).toMatch(
         /title="5h: unknown, resets:[^"]*"[^>]*>.*?class="account-usage-value">--<\/span>/,
       );

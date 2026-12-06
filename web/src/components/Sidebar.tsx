@@ -397,7 +397,7 @@ function SidebarAccountUsage({
   );
   return (
     <AccountUsage
-      claudeUsage={usageProfile ? agentUsage[usageProfile] : undefined}
+      accountUsage={usageProfile ? agentUsage[usageProfile] : undefined}
       ui={ui}
     />
   );

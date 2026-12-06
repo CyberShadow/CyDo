@@ -9,7 +9,7 @@ import cydo.protocol : SidebarOrder, SidebarSort, UsageColoring, WorkspaceRouteS
 
 import dyaml.node : NodeID;
 
-import core.time : Duration;
+import core.time : Duration, days, hours, minutes;
 import std.typecons : Nullable;
 
 public import cydo.runtime.config.memory : MemoryLimitsConfig, MemorySize, memoryLimitingInUse;
@@ -71,6 +71,35 @@ struct SandboxConfig
 }
 
 enum AgentDriver { claude, codex, copilot, pi }
+
+struct PlanWindowSpec
+{
+	string id;
+	string label;
+	Duration length;
+}
+
+bool driverSupportsPlanUsage(AgentDriver driver)
+{
+	return planAccountWindows(driver).length != 0;
+}
+
+immutable(PlanWindowSpec)[] planAccountWindows(AgentDriver driver)
+{
+	final switch (driver)
+	{
+		case AgentDriver.claude:
+			static immutable windows = [
+				PlanWindowSpec("five_hour", "5h", 5.hours),
+				PlanWindowSpec("seven_day", "Week", 7.days),
+			];
+			return windows;
+		case AgentDriver.codex:
+		case AgentDriver.copilot:
+		case AgentDriver.pi:
+			return null;
+	}
+}
 
 /// Whether a driver has any mechanism for the `effort` launch parameter.
 /// The *values* are not validated — they pass through to the CLI, which owns
@@ -143,10 +172,29 @@ struct PermissionsConfig
 	@Optional SetInfo!uint prompt_timeout;
 }
 
-struct UsagePollingPeriod
+struct UsagePollingPeriodFields
 {
 	@Optional SetInfo!uint turns;
 	@Optional SetInfo!Duration timespan;
+}
+
+struct UsagePollingPeriod
+{
+	UsagePollingPeriodFields fields;
+	alias fields this;
+	bool disabled;
+
+	enum defaultPeriod = UsagePollingPeriod(
+		UsagePollingPeriodFields(SetInfo!uint(1), SetInfo!Duration(20.minutes)));
+
+	static UsagePollingPeriod fromYAML(scope ConfigParser!UsagePollingPeriod parser)
+	{
+		if (parser.node.nodeID == NodeID.mapping)
+			return UsagePollingPeriod(parser.parseAs!UsagePollingPeriodFields);
+		if (parser.node.nodeID == NodeID.scalar && parser.node.as!string == "never")
+			return UsagePollingPeriod(UsagePollingPeriodFields.init, true);
+		throw new Exception("expected never or a mapping with turns and/or timespan");
+	}
 }
 
 struct AgentConfig
@@ -157,6 +205,11 @@ struct AgentConfig
 	@Optional ModelSpec[string] model_aliases;
 	@Optional string display_name;
 	@Optional SetInfo!UsagePollingPeriod usage_polling_period;
+
+	@property UsagePollingPeriod effectiveUsagePollingPeriod() const
+	{
+		return usage_polling_period.set ? usage_polling_period.value : UsagePollingPeriod.defaultPeriod;
+	}
 }
 
 struct ProjectDiscoveryConfig
@@ -307,9 +360,9 @@ struct CydoConfig
 			{
 				auto period = ac.usage_polling_period.value;
 				auto source = format("agents['%s'].usage_polling_period", name);
-				if (driver.get != AgentDriver.claude)
-					throw new Exception(source ~ ": only the claude driver reports usage");
-				if (!period.turns.set && !period.timespan.set)
+				if (!driverSupportsPlanUsage(driver.get))
+					throw new Exception(format("%s: the %s driver does not support plan usage", source, driver.get));
+				if (!period.disabled && !period.turns.set && !period.timespan.set)
 					throw new Exception(source ~ ": set turns or timespan");
 				if (period.turns.set && period.turns.value == 0)
 					throw new Exception(source ~ ": turns must be positive");
@@ -1245,16 +1298,23 @@ unittest // A custom agent can opt in through its explicit Claude driver.
 	assert(!period.value.timespan.set);
 }
 
-unittest // Usage polling is opt-in.
+unittest // Usage polling uses the default when no period is configured.
 {
 	import cydo.runtime.config.yaml : parseYamlConfigString;
 
 	auto config = parseYamlConfigString!CydoConfig(
 		"workspaces: {}\nagents: {claude: {}}\n", "config.yaml");
-	assert(!config.agents["claude"].usage_polling_period.set);
+	auto period = config.agents["claude"].effectiveUsagePollingPeriod;
+	assert(period.turns.set && period.turns.value == 1);
+	assert(period.timespan.set && period.timespan.value == 20.minutes);
+	assert(!period.disabled);
+
+	config = parseYamlConfigString!CydoConfig(
+		"workspaces: {}\nagents: {claude: {usage_polling_period: never}}\n", "config.yaml");
+	assert(config.agents["claude"].effectiveUsagePollingPeriod.disabled);
 }
 
-unittest // Only Claude agents can enable usage polling.
+unittest // Usage polling requires a driver with plan usage.
 {
 	import std.algorithm : canFind;
 	import std.exception : collectException;
@@ -1269,7 +1329,7 @@ unittest // Only Claude agents can enable usage polling.
 		assert(error, agent);
 		assert(error.toString().canFind(format("agents['%s'].usage_polling_period", agent)),
 			error.toString());
-		assert(error.toString().canFind("only the claude driver"), error.toString());
+		assert(error.toString().canFind("does not support plan usage"), error.toString());
 	}
 }
 

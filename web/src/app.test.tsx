@@ -75,7 +75,7 @@ const componentProps = vi.hoisted(() => ({
   sidebar: [] as Array<{
     tasksLoading: boolean;
     propNames: string[];
-    claudeUsage?: TaskManager["agentUsage"][string];
+    accountUsage?: TaskManager["agentUsage"][string];
   }>,
   sessionView: [] as Array<{ tasksLoading: boolean; tid: number | null }>,
   draftSessionView: [] as Array<{ tasksLoading: boolean }>,
@@ -345,7 +345,7 @@ vi.mock("./components/Sidebar", async (importOriginal) => {
       componentProps.sidebar.push({
         tasksLoading: props.tasksLoading,
         propNames: Object.keys(props),
-        claudeUsage: profile ? agentUsage[profile] : undefined,
+        accountUsage: profile ? agentUsage[profile] : undefined,
       });
       return state.realSidebar ? h(actual.Sidebar, props) : null;
     },
@@ -478,6 +478,23 @@ function latest<T>(calls: T[]): T {
   const call = calls.at(-1);
   if (call === undefined) throw new Error("Expected the component to render");
   return call;
+}
+
+function makeAgentUsage(profile: string, utilization: number, updatedAt = 1) {
+  return {
+    type: "agent_usage" as const,
+    profile,
+    updated_at: updatedAt,
+    windows: [
+      {
+        id: "five_hour",
+        label: "5h",
+        scope: "account" as const,
+        length_seconds: 18_000,
+        utilization,
+      },
+    ],
+  };
 }
 
 function makeDraftView(): DraftViewSnapshot {
@@ -949,12 +966,7 @@ describe("server command errors", () => {
           correlation_id: firstId,
         });
         // Wait for a message behind the error in the same connection queue.
-        receive({
-          type: "agent_usage",
-          profile: "/profiles/undo-test",
-          updated_at: 1,
-          limits: { five_hour: { utilization: 42 } },
-        });
+        receive(makeAgentUsage("/profiles/undo-test", 42));
       });
 
       await actPoll({
@@ -3345,15 +3357,9 @@ describe("missing numeric tasks", () => {
 it.each(["/profiles/work", undefined])(
   "passes only the selected task's profile usage to the sidebar (%s)",
   (usageProfile) => {
-    const usage = (profile: string, utilization: number) => ({
-      type: "agent_usage" as const,
-      profile,
-      updated_at: 1,
-      limits: { five_hour: { utilization } },
-    });
-    const workUsage = usage("/profiles/work", 42);
+    const workUsage = makeAgentUsage("/profiles/work", 42);
     state.agentUsage = {
-      claude: usage("claude", 71),
+      claude: makeAgentUsage("claude", 71),
       "/profiles/work": workUsage,
     };
     const active = { ...makeTaskState(41), usageProfile };
@@ -3362,7 +3368,7 @@ it.each(["/profiles/work", undefined])(
 
     renderToString(h(App, {}));
 
-    expect(latest(componentProps.sidebar).claudeUsage).toEqual(
+    expect(latest(componentProps.sidebar).accountUsage).toEqual(
       usageProfile ? workUsage : undefined,
     );
   },
@@ -4562,12 +4568,7 @@ describe("welcome theme toggle", () => {
     async (connected) => {
       state.connected = connected;
       state.agentUsage = {
-        claude: {
-          type: "agent_usage",
-          profile: "claude",
-          updated_at: 1_700_000_000,
-          limits: { five_hour: { utilization: 42 } },
-        },
+        claude: makeAgentUsage("claude", 42, 1_700_000_000),
       };
       const root = roots.create();
       roots.render(h(App, {}), root);

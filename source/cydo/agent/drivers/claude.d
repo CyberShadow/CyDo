@@ -26,7 +26,8 @@ import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, FileRevert
 	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
 	RewindResult, SessionConfig, SessionMeta;
 import cydo.protocol;
-import cydo.domain.usage.claude_usage : ClaudeUsageReport, UsageSource, parseClaudeUsageReport;
+import cydo.domain.usage.claude_usage : parseClaudeUsageReport, toPlanUsageReport;
+import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsageSourceClosed;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	ToolCallDecision, ToolCallRuling;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ProcessEnding, SandboxInitLaunch;
@@ -1950,7 +1951,7 @@ class ClaudeRewindUnconfirmed : Exception
 }
 
 /// Claude Code session using stream-json protocol.
-class ClaudeCodeSession : AgentSession, UsageSource
+class ClaudeCodeSession : AgentSession, PlanUsageSource
 {
 	private string lastRequestedEffort_;
 	private AgentProcess process;
@@ -1995,6 +1996,14 @@ class ClaudeCodeSession : AgentSession, UsageSource
 
 	private HeldMessage[] heldMessages_;
 	/// Control requests we sent and await the CLI's answer to, by request_id.
+	private static class ClaudeControlClosed : Exception
+	{
+		this()
+		{
+			super("Claude exited before answering");
+		}
+	}
+
 	private struct PendingControlRequest
 	{
 		Promise!JSONFragment promise;
@@ -2232,7 +2241,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			auto unanswered = pendingControlRequests_;
 			pendingControlRequests_ = null;
 			foreach (_, request; unanswered)
-				request.promise.reject(new Exception("Claude exited before answering"));
+				request.promise.reject(new ClaudeControlClosed);
 			if (exitHandler)
 				exitHandler(status);
 		};
@@ -2266,7 +2275,19 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		}).ignoreResult();
 	}
 
-	Promise!ClaudeUsageReport requestUsage()
+	private void delegate(PlanUsageReport) planUsageHandler_;
+
+	@property void onPlanUsage(void delegate(PlanUsageReport) callback)
+	{
+		planUsageHandler_ = callback;
+	}
+
+	@property bool planUsageAvailable()
+	{
+		return alive && !inputClosed;
+	}
+
+	Promise!PlanUsageReport requestPlanUsage()
 	{
 		static struct Request
 		{
@@ -2274,8 +2295,17 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			bool skip_behaviors;
 			bool detached;
 		}
-		return initialized_.then(() => sendControlRequest(Request("get_usage", true, true)))
-			.then((JSONFragment fragment) => parseClaudeUsageReport(fragment.json));
+		return initialized_.then(() {
+			if (!planUsageAvailable)
+				return reject!(JSONFragment, Exception)(new PlanUsageSourceClosed("Claude session closed before requesting plan usage"));
+			return sendControlRequest(Request("get_usage", true, true));
+		})
+			.then((JSONFragment fragment) => toPlanUsageReport(parseClaudeUsageReport(fragment.json)),
+				delegate PlanUsageReport(Exception error) {
+					if (cast(ClaudeControlClosed) error !is null)
+						throw new PlanUsageSourceClosed(error.msg);
+					throw error;
+				});
 	}
 
 	private enum preToolUseCallbackId = "cydo-permission-policy";
@@ -3299,7 +3329,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 			}
 
 			turnProcessing_ = false;
-			auto translated = normalizeTurnResult(rawLine);
+			string credentialExpiry;
+			auto translated = normalizeTurnResult(rawLine, credentialExpiry);
 			StartupResultProbe result;
 			try
 				result = jsonParse!StartupResultProbe(rawLine);
@@ -3319,6 +3350,8 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				beginEnding(EndingCause.startupFailed, startupFailure_);
 				return;
 			}
+			if (planUsageHandler_ !is null && credentialExpiry.length != 0)
+				planUsageHandler_(PlanUsageReport(null, false, credentialExpiry));
 			emitEvent(TranslatedEvent(translated, rawLine));
 			return;
 		}
@@ -3344,6 +3377,9 @@ class ClaudeCodeSession : AgentSession, UsageSource
 				return;
 			case "transcript_mirror":
 				handleTranscriptMirror(rawLine);
+				return;
+			case "rate_limit_event":
+				emitEvent(TranslatedEvent(translateRateLimitEvent(rawLine, planUsageHandler_), rawLine));
 				return;
 			case "control_response":
 				if (settleControlResponse(rawLine))
@@ -5368,13 +5404,14 @@ version (unittest)
 		drainNextTicks();
 	}
 
-	private void assertUsageTestRejection(Promise!ClaudeUsageReport usage, string expected)
+	private void assertUsageTestRejection(Promise!PlanUsageReport usage, string expected, bool closed = false)
 	{
 		string message;
-		usage.then((ClaudeUsageReport) {
+		usage.then((PlanUsageReport) {
 			assert(false, "Usage request should have rejected");
 		}, (Exception error) {
 			message = error.msg;
+			assert((cast(PlanUsageSourceClosed) error !is null) == closed);
 		}).ignoreResult();
 		drainNextTicks();
 		assert(message == expected, message);
@@ -5389,6 +5426,9 @@ unittest
 	import std.string : splitLines;
 	import std.uuid : randomUUID;
 
+	import cydo.domain.usage.plan_usage : PlanWindowScope, planAccountWindows;
+	import cydo.runtime.config : AgentDriver;
+
 	// Record stdin so the assertions can inspect the actual framed request.
 	auto scratch = TestDir("cl");
 	auto root = scratch.path;
@@ -5397,7 +5437,7 @@ unittest
 		wrapperPrefix: ["sh", "-c", `exec cat > "$1"`, "record-stdin", transcript]);
 	scope(exit) killAndAwaitExit(session);
 	auto initializeId = pendingUsageTestRequestId(session);
-	auto usage = session.requestUsage();
+	auto usage = session.requestPlanUsage();
 	drainNextTicks();
 	assert(pendingUsageTestRequestId(session) == initializeId);
 
@@ -5416,18 +5456,28 @@ unittest
 		`"limits":[{"kind":"weekly_scoped","group":"weekly","percent":42.5,"resets_at":1795737600,` ~
 		`"scope":{"model":{"display_name":"Fable"}}}],"model_scoped":[{"display_name":"Fable",` ~
 		`"utilization":42.5,"resets_at":"2026-11-27T00:00:00.000Z"}]},"behaviors":null}}}`);
-	Nullable!ClaudeUsageReport report;
-	usage.then((ClaudeUsageReport value) { report = value; }).ignoreResult();
+	Nullable!PlanUsageReport report;
+	usage.then((PlanUsageReport value) { report = value; }).ignoreResult();
 	drainNextTicks();
 	assert(!report.isNull);
-	assert(report.get.rate_limits_available);
-	auto limits = report.get.rate_limits.get;
-	assert(limits.five_hour.get.utilization.get == 12.5);
-	assert(limits.seven_day.get.utilization.get == 34.5);
-	auto models = limits.model_scoped.get;
-	assert(models.length == 1);
-	assert(models[0].display_name == "Fable");
-	assert(models[0].utilization.get == 42.5);
+	auto windows = report.get.windows;
+	assert(windows.length == 3);
+	auto specs = planAccountWindows(AgentDriver.claude);
+	foreach (i, spec; specs)
+	{
+		assert(windows[i].id == spec.id);
+		assert(windows[i].label == spec.label);
+		assert(windows[i].length == spec.length);
+		assert(windows[i].scope_ == PlanWindowScope.account);
+		assert(windows[i].resetsAt.get == 1_795_737_600);
+	}
+	assert(windows[0].utilization.get == 12.5);
+	assert(windows[1].utilization.get == 34.5);
+	assert(windows[2].id == "model:Fable");
+	assert(windows[2].label == "Fable");
+	assert(windows[2].scope_ == PlanWindowScope.model);
+	assert(windows[2].utilization.get == 42.5);
+	assert(report.get.modelScopedComplete);
 
 	session.end(EndMode.finishTurn);
 	socketManager.loop();
@@ -5444,10 +5494,10 @@ unittest
 	scope(exit) killAndAwaitExit(session);
 	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
 
-	ClaudeUsageReport readReport(string body)
+	PlanUsageReport readReport(string body)
 	{
-		Nullable!ClaudeUsageReport report;
-		session.requestUsage().then((ClaudeUsageReport value) {
+		Nullable!PlanUsageReport report;
+		session.requestPlanUsage().then((PlanUsageReport value) {
 			report = value;
 		}).ignoreResult();
 		drainNextTicks();
@@ -5455,17 +5505,14 @@ unittest
 		return report.get;
 	}
 
-	assert(readReport(`{"rate_limits_available":true,"rate_limits":{}}`)
-		.rate_limits.get.model_scoped.isNull);
+	auto absent = readReport(`{"rate_limits_available":true,"rate_limits":{}}`);
+	assert(!absent.modelScopedComplete && absent.windows.length == 0);
 
-	auto empty = readReport(`{"rate_limits_available":true,"rate_limits":{"model_scoped":[]}}`)
-		.rate_limits.get.model_scoped;
-	assert(!empty.isNull);
-	assert(empty.get.length == 0);
+	auto empty = readReport(`{"rate_limits_available":true,"rate_limits":{"model_scoped":[]}}`);
+	assert(empty.modelScopedComplete && empty.windows.length == 0);
 
 	auto unavailable = readReport(`{"rate_limits_available":false,"rate_limits":null}`);
-	assert(!unavailable.rate_limits_available);
-	assert(unavailable.rate_limits.isNull);
+	assert(unavailable == PlanUsageReport.init);
 }
 
 unittest
@@ -5474,7 +5521,7 @@ unittest
 	scope(exit) killAndAwaitExit(session);
 	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
 
-	auto usage = session.requestUsage();
+	auto usage = session.requestPlanUsage();
 	drainNextTicks();
 	answerUsageTestRequest(session, `"subtype":"error","error":"usage unavailable"`);
 	assertUsageTestRejection(usage, "Claude refused the control request: usage unavailable");
@@ -5488,12 +5535,53 @@ unittest
 	scope(exit) killAndAwaitExit(session);
 	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
 
-	auto usage = session.requestUsage();
+	auto usage = session.requestPlanUsage();
 	drainNextTicks();
 	assert(session.pendingControlRequests_.length == 1);
 	session.end(EndMode.finishTurn);
 	socketManager.loop();
-	assertUsageTestRejection(usage, "Claude exited before answering");
+	assertUsageTestRejection(usage, "Claude exited before answering", true);
+}
+
+unittest
+{
+	auto session = new ClaudeCodeSession("cat", wrapperPrefix: ["sh", "-c", "exec cat >/dev/null"]);
+	scope (exit) killAndAwaitExit(session);
+
+	assert(session.planUsageAvailable);
+	auto usage = session.requestPlanUsage();
+	session.end(EndMode.finishTurn);
+	assert(session.alive && !session.planUsageAvailable);
+
+	answerUsageTestRequest(session, `"subtype":"success","response":{}`);
+	assert(session.pendingControlRequests_.length == 0);
+	assertUsageTestRejection(usage, "Claude session closed before requesting plan usage", true);
+}
+
+unittest
+{
+	auto session = new ClaudeCodeSession("true");
+	scope (exit) killAndAwaitExit(session);
+
+	PlanUsageReport[] reports;
+	TranslatedEvent[] events;
+	session.onPlanUsage = (PlanUsageReport report) { reports ~= report; };
+	session.onOutput = (TranslatedEvent event) { events ~= event; };
+
+	session.translateLiveLine(`{"type":"result","subtype":"success","is_error":"malformed",
+		"credential_expires_at":"2099-01-01T00:00:00Z"}`);
+	assert(reports.length == 0);
+	assert(events.length == 1);
+	assert(translatedEventHead(events[0].translated).type != "turn/result");
+
+	session.translateLiveLine(`{"type":"result","subtype":"success","is_error":false,
+		"credential_expires_at":"2099-02-01T00:00:00Z"}`);
+	assert(reports.length == 1);
+	assert(events.length == 2);
+	auto result = translatedEventAs!TurnResultEvent(events[1].translated);
+	assert(result.type == "turn/result");
+	assert(reports[0].credentialExpiresAt == "2099-02-01T00:00:00Z");
+	assert(reports[0].credentialExpiresAt == result.credential_expires_at);
 }
 
 @("Claude backgrounds a foreground tool call by tool use ID")
@@ -8832,6 +8920,12 @@ private struct ClaudeResult
 /// drops uuid and session_id.
 private string normalizeTurnResult(string rawLine)
 {
+	string credentialExpiry;
+	return normalizeTurnResult(rawLine, credentialExpiry);
+}
+
+private string normalizeTurnResult(string rawLine, out string credentialExpiry)
+{
 	import std.math.traits : isFinite;
 
 	ClaudeResult raw;
@@ -8878,7 +8972,9 @@ private string normalizeTurnResult(string rawLine)
 		: claudeTurnEndReason(raw.terminal_reason);
 	ev.credential_expires_at = raw.credential_expires_at;
 	ev.extras = extrasToFragment(collectAllExtras(raw));
-	return toJson(ev);
+	auto translated = toJson(ev);
+	credentialExpiry = ev.credential_expires_at;
+	return translated;
 }
 
 unittest
@@ -9158,13 +9254,13 @@ unittest
 }
 
 /// Translate "rate_limit_event" event to session/rate_limit.
-private string translateRateLimitEvent(string rawLine)
+private string translateRateLimitEvent(string rawLine, void delegate(PlanUsageReport) onUsage = null)
 {
 	static struct ClaudeRawRateLimitInfo
 	{
 		@JSONOptional string status;
 		@JSONOptional string rateLimitType;
-		@JSONOptional double resetsAt;
+		@JSONOptional JSONFragment resetsAt;
 		@JSONOptional double utilization;
 		@JSONOptional string overageStatus;
 		@JSONOptional double overageResetsAt;
@@ -9174,13 +9270,18 @@ private string translateRateLimitEvent(string rawLine)
 		JSONExtras _extras;
 	}
 	@JSONPartial static struct RawRateLimit { ClaudeRawRateLimitInfo rate_limit_info; }
+	SessionRateLimitEvent ev;
+	bool resetPresent;
+	string translated;
 	try
 	{
 		auto raw = jsonParse!RawRateLimit(rawLine);
 		RateLimitInfo info;
 		info.status = raw.rate_limit_info.status;
 		info.rateLimitType = raw.rate_limit_info.rateLimitType;
-		info.resetsAt = raw.rate_limit_info.resetsAt;
+		resetPresent = raw.rate_limit_info.resetsAt.json !is null;
+		if (resetPresent)
+			info.resetsAt = jsonParse!double(raw.rate_limit_info.resetsAt.json);
 		info.utilization = raw.rate_limit_info.utilization;
 		info.overageStatus = raw.rate_limit_info.overageStatus;
 		info.overageResetsAt = raw.rate_limit_info.overageResetsAt;
@@ -9188,12 +9289,25 @@ private string translateRateLimitEvent(string rawLine)
 		info.isUsingOverage = raw.rate_limit_info.isUsingOverage;
 		info.surpassedThreshold = raw.rate_limit_info.surpassedThreshold;
 		info.extras = raw.rate_limit_info._extras;
-		SessionRateLimitEvent ev;
 		ev.rate_limit_info = info;
-		return toJson(ev);
+		translated = toJson(ev);
 	}
 	catch (Exception e)
 	{ tracef("translateRateLimitEvent: parse error: %s", e.msg); return makeUnrecognizedEvent("rate_limit_event parse error: " ~ e.msg); }
+
+	if (onUsage !is null)
+	{
+		PlanUsageReport report;
+		try
+			report = toPlanUsageReport(ev.rate_limit_info, resetPresent);
+		catch (Exception e)
+		{
+			errorf("Claude usage push rejected: %s", e.msg);
+			return translated;
+		}
+		onUsage(report);
+	}
+	return translated;
 }
 
 unittest
@@ -9217,6 +9331,68 @@ unittest
 	assert(ev.rate_limit_info.overageDisabledReason == "unknown");
 	assert(ev.rate_limit_info.isUsingOverage == false);
 	assert(ev.rate_limit_info.surpassedThreshold == 0.25);
+	import cydo.domain.usage.plan_usage : PlanUsageStatus, PlanWindowScope, planAccountWindows;
+	import cydo.runtime.config : AgentDriver;
+
+	auto report = toPlanUsageReport(ev.rate_limit_info);
+	auto specs = planAccountWindows(AgentDriver.claude);
+	assert(report.windows.length == specs.length);
+	foreach (i, spec; specs)
+	{
+		assert(report.windows[i].id == spec.id);
+		assert(report.windows[i].label == spec.label);
+		assert(report.windows[i].length == spec.length);
+		assert(report.windows[i].scope_ == PlanWindowScope.account);
+	}
+	assert(report.windows[0].utilization.get == 42);
+	assert(report.windows[0].status.get == PlanUsageStatus.warning);
+	assert(report.windows[0].resetsAt.get == 1715702400);
+	assert(report.windows[1].utilization.isNull);
+
+	Nullable!PlanUsageReport overageReport;
+	auto overage = translateRateLimitEvent(`{"type":"rate_limit_event","rate_limit_info":{
+		"rateLimitType":"overage","status":"rejected","resetsAt":1715702400}}`,
+		(PlanUsageReport push) { overageReport = push; });
+	assert(!overageReport.isNull);
+	assert(overageReport.get == PlanUsageReport.init);
+	assert(translatedEventAs!SessionRateLimitEvent(overage).rate_limit_info.rateLimitType == "overage");
+}
+
+unittest
+{
+	import cydo.agent.process : DiagnosticTestLogger;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
+
+	auto previousLog = stdThreadLocalLog;
+	scope (exit) stdThreadLocalLog = previousLog;
+	auto log = new DiagnosticTestLogger(LogLevel.error);
+	stdThreadLocalLog = log;
+	PlanUsageReport[] reports;
+	auto event = translateRateLimitEvent(`{"type":"rate_limit_event","rate_limit_info":{
+		"rateLimitType":"five_hour","status":"unexpected","utilization":0.42}}`,
+		(PlanUsageReport report) { reports ~= report; });
+	auto info = translatedEventAs!SessionRateLimitEvent(event).rate_limit_info;
+	assert(info.status == "unexpected" && info.utilization == 0.42);
+	foreach (reset; [`"inf"`, `"-inf"`, `"nan"`, "1e100", "-1e100"])
+	{
+		auto raw = `{"type":"rate_limit_event","rate_limit_info":{
+			"rateLimitType":"five_hour","utilization":0.42,"resetsAt":` ~ reset ~ `}}`;
+		auto translated = translateRateLimitEvent(raw, (PlanUsageReport report) { reports ~= report; });
+		assert(translated == translateRateLimitEvent(raw));
+		auto translatedInfo = translatedEventAs!SessionRateLimitEvent(translated).rate_limit_info;
+		auto expectedReset = jsonParse!double(reset);
+		assert(isNaN(expectedReset) ? isNaN(translatedInfo.resetsAt) : translatedInfo.resetsAt == expectedReset);
+		assert(translatedInfo.utilization == 0.42);
+	}
+	assert(reports.length == 0);
+	assert(log.messages == [
+		"Claude usage push rejected: Unknown Claude usage status unexpected",
+		"Claude usage push rejected: Unrepresentable Claude usage reset",
+		"Claude usage push rejected: Unrepresentable Claude usage reset",
+		"Claude usage push rejected: Unrepresentable Claude usage reset",
+		"Claude usage push rejected: Unrepresentable Claude usage reset",
+		"Claude usage push rejected: Unrepresentable Claude usage reset",
+	]);
 }
 
 /// Translate "control_response" event to control/response.
