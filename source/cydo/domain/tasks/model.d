@@ -2067,6 +2067,27 @@ enum ResourceRunState
 	}
 }
 
+enum NativeRunOutcome { none, completed, failed }
+
+struct NativeRunView
+{
+	bool running;
+	NativeRunOutcome outcome;
+	bool hostGone;
+}
+
+interface NativeRunWatch
+{
+	void cancel();
+}
+
+interface NativeRunHost
+{
+	/// Push the current view synchronously, then changes and confirmed host exit.
+	NativeRunWatch watch(string threadId, void delegate(NativeRunView) push);
+	Promise!void interruptThread(string threadId);
+}
+
 struct ResourceDiscovery
 {
 	TaskResource resource;

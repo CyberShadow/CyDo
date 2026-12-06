@@ -5775,7 +5775,7 @@ unittest
 			case "turn/started":
 				// As accepting the turn's turn/start does.
 				session.turnInProgress = true;
-				session.handleTurnStarted(jsonParse!TurnStartedParams(params).turn, line);
+				session.handleTurnStarted(TurnRef(jsonParse!TurnStartedParams(params).turn.id), line);
 				break;
 			case "item/started":
 				auto started = jsonParse!ItemStartedParams(params);
@@ -8329,6 +8329,8 @@ unittest
 	drainNextTicks();
 	connection.respond(connection.takeRequest!TurnStartParams("turn/start", "prompt"),
 		oneShotPoolResult(`{"turn":{"id":"turn"}}`));
+	connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"one-shot-thread",`
+		~ `"turn":{"id":"turn","rootTurnId":"turn"}}}`);
 	connection.receiveNotification(`{"method":"item/completed","params":{"threadId":"one-shot-thread",`
 		~ `"turnId":"turn","item":{"id":"message","type":"agentMessage","text":"Reply"}}}`);
 	connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"one-shot-thread",`
@@ -9222,7 +9224,7 @@ unittest
 			case "turn/started":
 				// As accepting the turn/start response does.
 				session.turnInProgress = true;
-				session.handleTurnStarted(jsonParse!TurnStartedParams(params).turn, line);
+				session.handleTurnStarted(TurnRef(jsonParse!TurnStartedParams(params).turn.id), line);
 				break;
 			case "item/started":
 				auto started = jsonParse!ItemStartedParams(params);

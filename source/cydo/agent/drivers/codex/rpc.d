@@ -11,6 +11,34 @@ import ae.utils.json : JSONExtras, JSONFragment, JSONOptional, JSONPartial, JSON
 import ae.utils.serialization.json : JSONName;
 import ae.utils.serialization.store : SerializedObject;
 
+@JSONPartial
+struct CodexThreadStatus
+{
+	string type;
+	@JSONOptional string[] activeFlags;
+}
+
+@RPCFlatten @JSONPartial
+struct ThreadStatusChangedParams
+{
+	string threadId;
+	CodexThreadStatus status;
+}
+
+enum NativeThreadStatus { active, idle, notLoaded, systemError }
+
+NativeThreadStatus nativeThreadStatus(string type) pure
+{
+	switch (type)
+	{
+		case "active": return NativeThreadStatus.active;
+		case "idle": return NativeThreadStatus.idle;
+		case "notLoaded": return NativeThreadStatus.notLoaded;
+		case "systemError": return NativeThreadStatus.systemError;
+		default: throw new Exception("Unknown Codex thread status: " ~ type);
+	}
+}
+
 package alias SO = SerializedObject!(immutable char);
 
 // ---------------------------------------------------------------------------
@@ -373,8 +401,20 @@ struct ModelReroutedParams
 @RPCFlatten @JSONPartial
 struct TurnStartedParams
 {
+	@JSONPartial static struct StartedTurn
+	{
+		string id;
+		string rootTurnId;
+	}
+
 	string threadId;
-	TurnRef turn;
+	StartedTurn turn;
+
+	version (unittest) this(string threadId, TurnRef turn)
+	{
+		this.threadId = threadId;
+		this.turn = StartedTurn(turn.id, turn.id);
+	}
 }
 
 @RPCFlatten @JSONPartial

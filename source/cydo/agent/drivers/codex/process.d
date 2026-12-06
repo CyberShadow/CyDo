@@ -6,7 +6,7 @@ version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import std.conv : to;
 import std.exception : enforce;
-import std.logger : warningf;
+import std.logger : tracef, warningf;
 import std.typecons : Nullable;
 
 import ae.net.jsonrpc.binding : JsonRpcDispatcher, jsonRpcDispatcher;
@@ -25,6 +25,7 @@ import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, ProcessEnd
 	SandboxInitLaunch, scheduleOwnerExit;
 import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TranslatedEvent,
 	makeUnrecognizedEvent, markdownLiteral;
+import cydo.domain.tasks.model : NativeRunHost, NativeRunOutcome, NativeRunView, NativeRunWatch;
 
 // ---------------------------------------------------------------------------
 // AppServerProcess — manages a `codex app-server` process via JSON-RPC 2.0.
@@ -34,7 +35,7 @@ import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TranslatedEv
 /// Startup opens readiness. Retirement stops new RPCs and evicts the owner.
 /// Only confirmed exit,
 /// deferred behind codec continuations, closes readiness and notifies routes.
-class AppServerProcess
+class AppServerProcess : NativeRunHost
 {
 	private SandboxInitLaunch launch;
 	private AgentProcess process;
@@ -62,6 +63,148 @@ class AppServerProcess
 	private ReadinessQueue readiness_;
 	private Exception readinessError_;
 	private State stateBeforeRetirement_;
+
+	private struct ThreadRun
+	{
+		bool active;
+		bool systemError;
+		string turnId;
+		NativeRunOutcome outcome;
+
+		NativeRunView view() const
+		{
+			return NativeRunView(active, active ? NativeRunOutcome.none : outcome);
+		}
+	}
+
+	private ThreadRun[string] threads_;
+	private bool[ThreadWatch][string] watches_;
+
+	private final class ThreadWatch : NativeRunWatch
+	{
+		string threadId;
+		void delegate(NativeRunView) push;
+
+		this(string threadId, void delegate(NativeRunView) push)
+		{
+			this.threadId = threadId;
+			this.push = push;
+		}
+
+		void cancel()
+		{
+			if (auto watches = threadId in watches_)
+			{
+				(*watches).remove(this);
+				if (!(*watches).length)
+					watches_.remove(threadId);
+			}
+			push = null;
+		}
+	}
+
+	NativeRunWatch watch(string threadId, void delegate(NativeRunView) push)
+	{
+		if (state_ == State.dead)
+		{
+			push(exitView(threadId));
+			return null;
+		}
+		auto handle = new ThreadWatch(threadId, push);
+		watches_[threadId][handle] = true;
+		push(threads_.get(threadId, ThreadRun.init).view);
+		return handle;
+	}
+
+	private NativeRunView exitView(string threadId) const
+	{
+		auto run = threads_.get(threadId, ThreadRun.init);
+		return NativeRunView(false, run.active ? NativeRunOutcome.failed : run.outcome, true);
+	}
+
+	private void publishThreadRun(string threadId, NativeRunView previous)
+	{
+		auto view = threads_[threadId].view;
+		if (view == previous)
+			return;
+		if (auto watches = threadId in watches_)
+			foreach (handle; (*watches).keys)
+				if (handle.push)
+					handle.push(view);
+	}
+
+	private void noteTurnStarted(TurnStartedParams params)
+	{
+		if (state_ == State.dead)
+			return;
+		auto run = &threads_.require(params.threadId);
+		auto previous = run.view;
+		run.turnId = params.turn.id;
+		run.outcome = NativeRunOutcome.none;
+		publishThreadRun(params.threadId, previous);
+
+	}
+
+	private bool noteTurnCompleted(TurnCompletedParams params)
+	{
+		if (state_ == State.dead)
+			return false;
+		auto run = params.threadId in threads_;
+		if (run is null || run.turnId != params.turn.id)
+		{
+			tracef("Ignoring completion of non-current Codex turn %s on thread %s",
+				params.turn.id, params.threadId);
+			return false;
+		}
+		auto previous = run.view;
+		run.outcome = run.systemError || params.turn.status == "failed"
+			? NativeRunOutcome.failed : NativeRunOutcome.completed;
+		publishThreadRun(params.threadId, previous);
+		return true;
+	}
+
+	Promise!void interruptThread(string threadId)
+	{
+		return sendRequest("turn/interrupt", toJson(TurnInterruptParams(threadId, "")))
+			.then((JsonRpcResponse response) {
+				if (response.isError)
+					throw new Exception(response.error.get.message);
+			});
+	}
+
+	private void noteThreadStatus(ThreadStatusChangedParams params)
+	{
+		if (state_ == State.dead)
+			return;
+		auto status = nativeThreadStatus(params.status.type);
+		auto run = &threads_.require(params.threadId);
+		auto previous = run.view;
+		final switch (status)
+		{
+			case NativeThreadStatus.active:
+				if (!run.active)
+				{
+					run.active = true;
+					run.systemError = false;
+					run.turnId = null;
+					run.outcome = NativeRunOutcome.none;
+				}
+				break;
+			case NativeThreadStatus.idle:
+			case NativeThreadStatus.notLoaded:
+				if (run.active && run.outcome != NativeRunOutcome.failed)
+					run.outcome = NativeRunOutcome.completed;
+				run.active = false;
+				run.systemError = false;
+				break;
+			case NativeThreadStatus.systemError:
+				run.active = false;
+				run.systemError = true;
+				run.outcome = NativeRunOutcome.failed;
+				break;
+		}
+		publishThreadRun(params.threadId, previous);
+	}
 
 	this(SandboxInitLaunch launch)
 	{
@@ -138,10 +281,15 @@ class AppServerProcess
 	private void installDispatcher()
 	{
 		// Dispatcher for incoming notifications/requests from Codex.
-		auto owner = CodexServerOwner(&sessionForThread, &allSessions, &onLoginCompleted, () => inputClosed);
-		auto router = new CodexServerRouter(owner);
-		serverDispatcher = jsonRpcDispatcher!ICodexServer(router);
+		serverDispatcher = jsonRpcDispatcher!ICodexServer(makeRouter());
 		codec.handleRequest = &handleServerRequest;
+	}
+
+	package CodexServerRouter makeRouter()
+	{
+		return new CodexServerRouter(CodexServerOwner(&sessionForThread, &allSessions,
+			&onLoginCompleted, () => inputClosed, &noteThreadStatus, &noteTurnStarted,
+			&noteTurnCompleted));
 	}
 
 	private Promise!JsonRpcResponse handleServerRequest(JsonRpcRequest request)
@@ -578,6 +726,16 @@ class AppServerProcess
 			warningf("Codex app-server startup failed (pid %s, state %s): %s: %s",
 				pid, stateBeforeRetirement_, typeid(failure).name, failure.msg);
 		state_ = State.dead;
+		auto hostWatches = watches_;
+		watches_ = null;
+		foreach (threadId, watches; hostWatches)
+			foreach (handle; watches.keys)
+			{
+				auto push = handle.push;
+				handle.push = null;
+				if (push)
+					push(exitView(threadId));
+			}
 		releaseStartupGateOnce();
 		void closeReadiness()
 		{
@@ -1023,4 +1181,170 @@ unittest
 	guard.assertNotFired();
 	auto expected = Nullable!MemoryKill(MemoryKill(MemoryKiller.kernelTaskLimit, 1));
 	assert(statuses == [137, 137] && observations == [expected, expected]);
+}
+
+@("R8-2b and R8-3: Codex status and outcome agree for every short notification ordering")
+unittest
+{
+	import cydo.agent.drivers.codex : TestCodexConnection;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	enum Event { active, idle, unloaded, error, startA, startB, failA, failB, finishA }
+	enum string[] notifications = [
+		`{"method":"thread/status/changed","params":{"threadId":"child","status":{"type":"active"}}}`,
+		`{"method":"thread/status/changed","params":{"threadId":"child","status":{"type":"idle"}}}`,
+		`{"method":"thread/status/changed","params":{"threadId":"child","status":{"type":"notLoaded"}}}`,
+		`{"method":"thread/status/changed","params":{"threadId":"child","status":{"type":"systemError"}}}`,
+		`{"method":"turn/started","params":{"threadId":"child","turn":{"id":"a","rootTurnId":"a"}}}`,
+		`{"method":"turn/started","params":{"threadId":"child","turn":{"id":"b","rootTurnId":"b"}}}`,
+		`{"method":"turn/completed","params":{"threadId":"child","turn":{"id":"a","status":"failed"}}}`,
+		`{"method":"turn/completed","params":{"threadId":"child","turn":{"id":"b","status":"failed"}}}`,
+		`{"method":"turn/completed","params":{"threadId":"child","turn":{"id":"a","status":"completed"}}}`,
+	];
+
+	foreach (length; 1 .. 5)
+	{
+		size_t count = 1;
+		foreach (_; 0 .. length)
+			count *= notifications.length;
+		foreach (sequence; 0 .. count)
+		{
+			auto connection = new TestCodexConnection;
+			auto server = makeTestAppServerProcess(connection);
+			struct Observer { NativeRunView view; int exits; }
+			auto observers = new Observer[length + 1];
+			void attach(size_t index)
+			{
+				server.watch("child", (NativeRunView view) {
+					observers[index].view = view;
+					observers[index].exits += view.hostGone;
+				});
+			}
+
+			bool running, systemError;
+			string currentTurn;
+			NativeRunOutcome outcome;
+			size_t digits = sequence;
+			foreach (position; 0 .. length)
+			{
+				attach(position);
+				assert(observers[position].view == NativeRunView(running,
+					running ? NativeRunOutcome.none : outcome));
+				auto event = cast(Event)(digits % notifications.length);
+				digits /= notifications.length;
+				final switch (event)
+				{
+					case Event.active:
+						if (!running)
+						{
+							currentTurn = null;
+							outcome = NativeRunOutcome.none;
+							systemError = false;
+						}
+						running = true;
+						break;
+					case Event.idle:
+					case Event.unloaded:
+						if (running && outcome == NativeRunOutcome.none)
+							outcome = NativeRunOutcome.completed;
+						running = false;
+						systemError = false;
+						break;
+					case Event.error:
+						running = false;
+						systemError = true;
+						outcome = NativeRunOutcome.failed;
+						break;
+					case Event.startA:
+					case Event.startB:
+						currentTurn = event == Event.startA ? "a" : "b";
+						outcome = NativeRunOutcome.none;
+						break;
+					case Event.failA:
+					case Event.failB:
+					case Event.finishA:
+						if (currentTurn == (event == Event.failB ? "b" : "a"))
+							outcome = event == Event.finishA && !systemError
+								? NativeRunOutcome.completed : NativeRunOutcome.failed;
+						break;
+				}
+
+				connection.receiveNotification(notifications[event]);
+				foreach (observer; observers[0 .. position + 1])
+					assert(observer.view == NativeRunView(running,
+						running ? NativeRunOutcome.none : outcome));
+			}
+
+			server.confirmedExit(0);
+			drainNextTicksAndDueTimers();
+			// A later event in the same stream cannot revive an exited host.
+			server.makeRouter().threadStatusChanged(ThreadStatusChangedParams("child",
+				CodexThreadStatus("active"))).ignoreResult();
+			attach(length);
+			foreach (observer; observers)
+			{
+				assert(observer.exits == 1);
+				assert(observer.view == NativeRunView(false,
+					running ? NativeRunOutcome.failed : outcome, true));
+			}
+		}
+	}
+}
+
+@("Codex native run watches survive retirement and stop pushing after cancel")
+unittest
+{
+	import std.exception : assertThrown;
+	import cydo.agent.drivers.codex : TestCodexConnection;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection);
+	NativeRunView[] retained, cancelled;
+	server.watch("child", (NativeRunView view) { retained ~= view; });
+	auto handle = server.watch("child", (NativeRunView view) { cancelled ~= view; });
+	assert(retained == [NativeRunView.init] && retained == cancelled);
+	handle.cancel();
+
+	CodexSessionRouteTarget route;
+	route.onServerExit = (int) {};
+	server.registerSessionByTid(1, route);
+	connection.receiveNotification(`{"method":"thread/status/changed","params":{"threadId":"child","status":{"type":"active","activeFlags":[]}}}`);
+	server.unregisterSessionByTid(1, route.onServerExit);
+	assert(server.state == AppServerProcess.State.retiring);
+	server.makeRouter().threadStatusChanged(ThreadStatusChangedParams("child",
+		CodexThreadStatus("idle"))).ignoreResult();
+	assert(retained == [NativeRunView.init, NativeRunView(true),
+		NativeRunView(false, NativeRunOutcome.completed)]);
+	server.confirmedExit(0);
+	drainNextTicksAndDueTimers();
+	assert(retained[$ - 1] == NativeRunView(false, NativeRunOutcome.completed, true));
+	assert(cancelled == [NativeRunView.init]);
+	assertThrown!Exception(nativeThreadStatus("unknown"));
+	assertThrown!Exception(server.makeRouter().turnStarted(
+		jsonParse!TurnStartedParams(`{"threadId":"child","turn":{"id":"turn"}}`)));
+}
+
+@("Interrupting a native thread uses an empty turn ID and propagates the RPC failure")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcError;
+	import cydo.agent.drivers.codex : TestCodexConnection;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection);
+	bool finished;
+	string error;
+	server.interruptThread("child").then(() { finished = true; },
+		(Exception e) { error = e.msg; }).ignoreResult();
+	auto request = connection.takeRequest("turn/interrupt");
+	assert(jsonParse!TurnInterruptParams(toJson(request.params)) == TurnInterruptParams("child", ""));
+	drainNextTicks();
+	assert(!finished && error is null);
+	JsonRpcResponse refused;
+	refused.error = JsonRpcError.fromCode(JsonRpcErrorCode.internalError, "submission failed");
+	connection.respond(request, refused);
+	drainNextTicks();
+	assert(!finished && error == "submission failed");
 }

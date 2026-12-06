@@ -9769,6 +9769,8 @@ unittest
 				assert(running.messages_removed == 2 && running.scope_ != original.scope_);
 				assertUndoRefused();
 
+				connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"submission-thread",`
+					~ `"turn":{"id":"internal","rootTurnId":"internal"}}}`);
 				deliverCodexUserEchoForTest(session, prompt, "internal");
 				enum item = `"threadId":"submission-thread","turnId":"internal","item":{"id":"reply","type":"agentMessage","text":"Done"}`;
 				connection.receiveNotification(`{"method":"item/started","params":{` ~ item ~ "}}");

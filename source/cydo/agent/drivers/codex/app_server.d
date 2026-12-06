@@ -1,5 +1,6 @@
 module cydo.agent.drivers.codex.app_server;
 
+import std.exception : enforce;
 import std.logger : warningf;
 
 import ae.net.jsonrpc.binding : RPCName, RPCNamedParams;
@@ -48,6 +49,9 @@ package struct CodexServerOwner
 	CodexSessionRouteTarget[] delegate() allSessions;
 	void delegate() onLoginCompleted;
 	bool delegate() inputClosed;
+	void delegate(ThreadStatusChangedParams) noteThreadStatus;
+	void delegate(TurnStartedParams) noteTurnStarted;
+	bool delegate(TurnCompletedParams) noteTurnCompleted;
 }
 
 // ---------------------------------------------------------------------------
@@ -91,7 +95,7 @@ package interface ICodexServer
 	Promise!void threadStarted(IgnoredParams params);
 
 	@RPCName("thread/status/changed")
-	Promise!void threadStatusChanged(IgnoredParams params);
+	Promise!void threadStatusChanged(ThreadStatusChangedParams params);
 
 	@RPCName("turn/started")
 	Promise!void turnStarted(TurnStartedParams params);
@@ -400,6 +404,8 @@ package class CodexServerRouter : ICodexServer
 
 	Promise!void turnCompleted(TurnCompletedParams params)
 	{
+		if (!owner.noteTurnCompleted(params))
+			return resolve();
 		auto raw = buildRawNotification("turn/completed", toJson(params));
 		routeToSession(params.threadId,
 			(session) => session.handleTurnCompleted(params, raw));
@@ -407,13 +413,19 @@ package class CodexServerRouter : ICodexServer
 	}
 
 	Promise!void threadStarted(IgnoredParams params) { return resolve(); }
-	Promise!void threadStatusChanged(IgnoredParams params) { return resolve(); }
+	Promise!void threadStatusChanged(ThreadStatusChangedParams params)
+	{
+		owner.noteThreadStatus(params);
+		return resolve();
+	}
 
 	Promise!void turnStarted(TurnStartedParams params)
 	{
+		enforce(params.turn.rootTurnId.length, "Codex turn/started has no rootTurnId");
+		owner.noteTurnStarted(params);
 		auto raw = buildRawNotification("turn/started", toJson(params));
 		routeToSession(params.threadId,
-			(session) => session.handleTurnStarted(params.turn, raw));
+			(session) => session.handleTurnStarted(TurnRef(params.turn.id), raw));
 		return resolve();
 	}
 

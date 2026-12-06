@@ -201,8 +201,15 @@ version (unittest)
 			return connection.takeRequest("turn/start");
 		}
 
+		void threadTurnStarted(string threadId, string turnId)
+		{
+			connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"` ~ threadId
+				~ `","turn":{"id":"` ~ turnId ~ `","rootTurnId":"` ~ turnId ~ `"}}}`);
+		}
+
 		void complete(string status = "completed")
 		{
+			threadTurnStarted("thread", "turn");
 			connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"thread",`
 				~ `"turn":{"id":"turn","status":"` ~ status ~ `"}}}`);
 			drainNextTicks();
@@ -273,6 +280,8 @@ unittest
 	test.start();
 	auto turn = test.startTurn("01a24351-1107-7320-a6ca-16992fe225c9");
 	test.connection.respond(turn, oneShotResult(`{"turn":{"id":"01a24351-1111-7130-ad8a-2c768279810c"}}`));
+	test.threadTurnStarted("01a24351-1107-7320-a6ca-16992fe225c9",
+		"01a24351-1111-7130-ad8a-2c768279810c");
 	// Received frames from the Codex 0.171.0 absent.jsonl spike.
 	test.connection.receiveNotification(`{"method": "error", "params": {"error": {"message": "Reconnecting... 1/5", "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 401}}, "additionalDetails": "unexpected status 401 Unauthorized: Missing mock ChatGPT bearer token, url: http://127.0.0.1:9000/v1/responses", "misalignment": null}, "willRetry": true, "threadId": "01a24351-1107-7320-a6ca-16992fe225c9", "turnId": "01a24351-1111-7130-ad8a-2c768279810c"}, "emittedAtMs": 1796425716033}`);
 	drainNextTicks();
@@ -293,6 +302,8 @@ unittest
 	test.start();
 	auto turn = test.startTurn("01a24351-30f4-7661-8ad8-ca7112d23de0");
 	test.connection.respond(turn, oneShotResult(`{"turn":{"id":"01a24351-31c7-7c90-b271-5d548df86191"}}`));
+	test.threadTurnStarted("01a24351-30f4-7661-8ad8-ca7112d23de0",
+		"01a24351-31c7-7c90-b271-5d548df86191");
 	// Received frame from the Codex 0.171.0 wrong.jsonl spike.
 	test.connection.receiveNotification(`{"method": "turn/completed", "params": {"threadId": "01a24351-30f4-7661-8ad8-ca7112d23de0", "turn": {"id": "01a24351-31c7-7c90-b271-5d548df86191", "rootTurnId": "01a24351-31c7-7c90-b271-5d548df86191", "items": [], "itemsView": "notLoaded", "status": "failed", "error": {"message": "Your access token could not be refreshed. Please log out and sign in again.", "codexErrorInfo": "unauthorized", "additionalDetails": null, "misalignment": null}, "startedAt": 1796425724, "completedAt": 1796425725, "durationMs": 936}}, "emittedAtMs": 1796425725298}`);
 	drainNextTicks();
@@ -326,6 +337,8 @@ unittest
 	test.start();
 	auto turn = test.startTurn("01a24351-42e0-7103-a11b-bb50d4c84f5a");
 	test.connection.respond(turn, oneShotResult(`{"turn":{"id":"01a24351-4366-7652-a402-2c4a606ee66a"}}`));
+	test.threadTurnStarted("01a24351-42e0-7103-a11b-bb50d4c84f5a",
+		"01a24351-4366-7652-a402-2c4a606ee66a");
 	// Received frame from the Codex 0.171.0 interrupt.jsonl spike.
 	test.connection.receiveNotification(`{"method": "turn/completed", "params": {"threadId": "01a24351-42e0-7103-a11b-bb50d4c84f5a", "turn": {"id": "01a24351-4366-7652-a402-2c4a606ee66a", "rootTurnId": "01a24351-4366-7652-a402-2c4a606ee66a", "items": [], "itemsView": "notLoaded", "status": "interrupted", "error": null, "startedAt": 1796425728, "completedAt": 1796425728, "durationMs": 1}}, "emittedAtMs": 1796425728874}`);
 	drainNextTicks();

@@ -138,7 +138,7 @@ unittest
 			break;
 		case Outcome.notification:
 			connection.readDataHandler(Data(
-				`{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"turn-1","status":"inProgress"}}}`.asBytes));
+				`{"method":"turn/started","params":{"threadId":"thread","turn":{"id":"turn-1","rootTurnId":"turn-1","status":"inProgress"}}}`.asBytes));
 			drainNextTicks();
 			assert(loaded.length == 1 && failure is null, "The notification supplies the turn ID");
 			assert(workingEvents.length == 1);
