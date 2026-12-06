@@ -1080,7 +1080,7 @@ struct JsonlTracker
 	private static bool includeClaudeContextRow(ref ClaudeHistoryRowEligibility eligibility,
 		const ref ClassifiedRow input, bool inactive)
 	{
-		import cydo.domain.tasks.model : isQueueOperationType;
+		import cydo.agent.queue_operation : isQueueOperationType;
 
 		if (!eligibility.includes(input.row, inactive))
 			return false;

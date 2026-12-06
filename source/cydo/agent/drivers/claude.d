@@ -855,7 +855,7 @@ class ClaudeCodeAgent : Agent
 			import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, claudeMergeMembers,
 				claudeQueueString, requireClaudeQueueUuid;
 			import cydo.agent.drivers.claude_queue : versionBefore;
-			import cydo.domain.tasks.model : isQueueOperationType;
+			import cydo.agent.queue_operation : isQueueOperationType;
 
 			try
 			{
@@ -902,7 +902,7 @@ class ClaudeCodeAgent : Agent
 
 	package(cydo) static HistoryRow parseHistoryRow(string line, bool fromStdout = false)
 	{
-		import cydo.domain.tasks.model : isQueueOperationType;
+		import cydo.agent.queue_operation : isQueueOperationType;
 
 		version (unittest)
 			++historyRowClassifications;
@@ -1175,7 +1175,7 @@ class ClaudeCodeAgent : Agent
 		import cydo.foundation.text.jsonl : jsonlRows;
 		import cydo.agent.drivers.claude_branches : claudeRewoundLines;
 		import cydo.agent.drivers.claude_queue : claudeQueueRecordsDependentOn;
-		import cydo.domain.tasks.model : isQueueOperationType;
+		import cydo.agent.queue_operation : isQueueOperationType;
 
 		@JSONPartial static struct TypeProbe { string type; }
 		bool isQueueRow(string line)
@@ -3115,7 +3115,7 @@ class ClaudeCodeSession : AgentSession, UsageSource
 		}
 
 		// Broadcast consumes these records by type. Serialize only queue fields.
-		import cydo.domain.tasks.model : isQueueOperationType;
+		import cydo.agent.queue_operation : isQueueOperationType;
 		if (isQueueOperationType(probe.type))
 		{
 			if (completeMessage_.id.length > 0)
@@ -5328,7 +5328,7 @@ unittest
 @("Claude translates Grep input containing queue-operation as a tool call")
 unittest
 {
-	import cydo.domain.tasks.model : parseQueueOperation, QueueOperationProbe;
+	import cydo.agent.queue_operation : parseQueueOperation, QueueOperationProbe;
 	import cydo.protocol : ItemStartedEvent;
 
 	foreach (input; [`{"pattern":"queue-operation"}`, `{"type":"queue-operation"}`])
@@ -6677,7 +6677,7 @@ private string translateClaudeEventInner(string rawLine, string agentName)
 
 private string translateClaudeEventInner(string rawLine, string agentName, string type, string subtype)
 {
-	import cydo.domain.tasks.model : isQueueOperationType;
+	import cydo.agent.queue_operation : isQueueOperationType;
 	if (isQueueOperationType(type))
 		return null; // Queue reconstruction owns these events.
 

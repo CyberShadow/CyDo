@@ -32,9 +32,10 @@ import cydo.protocol : ContentBlock, ItemStartedEvent, TaskEventEnvelope,
 import cydo.runtime.config : AgentDriver;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.domain.storage.persistence : LoadedHistory;
-import cydo.domain.tasks.model : ErrorMessage, PendingSubmission, QueueOperationProbe, HistoryReplayDelivery, HistoryStore, TaskData, TaskStatus, TaskHistoryEndMessage,
+import cydo.agent.queue_operation : QueueOperationProbe, parseQueueOperation;
+import cydo.domain.tasks.model : ErrorMessage, PendingSubmission, HistoryReplayDelivery, HistoryStore, TaskData, TaskStatus, TaskHistoryEndMessage,
 	TaskHistoryStartMessage, HistoryOperationsMessage, Watermark, buildSyntheticUserEvent,
-	TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, parseQueueOperation, watermarkFromPath;
+	TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, watermarkFromPath;
 import cydo.workflow.history.native_history : HistoryAccess,
 	TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory,
 	UnavailableHistoryKind;

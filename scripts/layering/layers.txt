@@ -55,7 +55,7 @@ layer core
   copilot: cydo.agent.drivers.copilot
 
 layer agent-api
-  agent: cydo.agent.contract cydo.agent.session cydo.agent.session_output cydo.agent.sdk
+  agent: cydo.agent.contract cydo.agent.session cydo.agent.session_output cydo.agent.sdk cydo.agent.queue_operation
 
 layer domain-services
   auth_sessions: cydo.auth.sessions

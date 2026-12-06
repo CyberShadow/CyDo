@@ -685,7 +685,7 @@ struct Row
 
 	static Row fromHistory(const ref ClaudeCodeAgent.HistoryRow history, int lineNum, bool runOpen)
 	{
-		import cydo.domain.tasks.model : isQueueOperationType;
+		import cydo.agent.queue_operation : isQueueOperationType;
 
 		Row row;
 		auto wire = &history.wire;

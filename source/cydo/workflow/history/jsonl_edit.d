@@ -5,7 +5,7 @@ module cydo.workflow.history.jsonl_edit;
 string replaceUserMessageContent(string line, string newContent)
 {
 	import std.json : parseJSON, JSONValue;
-	import cydo.domain.tasks.model : isQueueOperationType;
+	import cydo.agent.queue_operation : isQueueOperationType;
 
 	auto json = parseJSON(line);
 	if ("type" in json && isQueueOperationType(json["type"].str))
