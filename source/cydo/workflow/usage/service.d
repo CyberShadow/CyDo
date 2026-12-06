@@ -6,7 +6,7 @@ import std.logger : errorf, tracef;
 import std.typecons : Nullable;
 
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsageSourceClosed;
-import cydo.domain.usage.tracker : AgentUsageTracker, PlanUsageObservation;
+import cydo.domain.usage.tracker : AgentUsageTracker, EffectiveUsageWindows, PlanUsageObservation;
 import cydo.protocol : translatedEventHead;
 import cydo.runtime.config : AgentConfig, CydoConfig, UsagePollingPeriod;
 
@@ -308,6 +308,11 @@ class PlanUsageService
 			cancelRollover_ = null;
 			reconcileRollover(nowUnix_());
 		});
+	}
+
+	EffectiveUsageWindows windowsFor(string profile, long nowUnix)
+	{
+		return tracker_.windowsFor(profile, nowUnix);
 	}
 
 	string[] snapshotMessages()

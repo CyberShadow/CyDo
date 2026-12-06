@@ -58,6 +58,9 @@ layer core
 layer agent-api
   agent: cydo.agent.contract cydo.agent.session cydo.agent.session_output cydo.agent.sdk cydo.agent.queue_operation
 
+layer pool-selection
+  agent_pools: cydo.domain.agents.pool_selection
+
 layer domain-services
   auth_sessions: cydo.auth.sessions
   tool_descriptions: cydo.mcp.tool_descriptions

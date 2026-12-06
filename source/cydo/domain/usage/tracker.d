@@ -15,6 +15,7 @@ private struct WindowState
 {
 	PlanUsageWindow window;
 	MonoTime observedAt;
+	Nullable!long observedAtUnix;
 }
 
 private struct ProfileUsage
@@ -24,6 +25,12 @@ private struct ProfileUsage
 	string[] modelOrder;
 	MonoTime completeModelReportAt;
 	string credentialExpiresAt;
+}
+
+struct EffectiveUsageWindows
+{
+	PlanUsageWindow[] windows;
+	Nullable!long[string] observedAt;
 }
 
 class AgentUsageTracker
@@ -37,6 +44,18 @@ class AgentUsageTracker
 			if (state.updatedAt != 0)
 				payloads ~= toJson(buildAgentUsageMessage(profile, state, nowUnix));
 		return payloads;
+	}
+
+	EffectiveUsageWindows windowsFor(string profile, long nowUnix)
+	{
+		EffectiveUsageWindows result;
+		if (auto state = profile in usageByProfile)
+			foreach (id, ref entry; state.windows)
+			{
+				result.windows ~= effectiveWindow(entry.window, nowUnix);
+				result.observedAt[id] = entry.observedAtUnix;
+			}
+		return result;
 	}
 
 	Nullable!long nextRollover(long nowUnix)
@@ -109,7 +128,8 @@ class AgentUsageTracker
 			{
 				const hasObservation = window.scope_ == PlanWindowScope.model
 					|| !window.utilization.isNull || !window.resetsAt.isNull || !window.status.isNull;
-				state.windows[window.id] = WindowState(window, hasObservation ? observedAt : MonoTime.init);
+				state.windows[window.id] = WindowState(window, hasObservation ? observedAt : MonoTime.init,
+					hasObservation ? Nullable!long(nowUnix) : Nullable!long.init);
 				if (window.scope_ == PlanWindowScope.model && !replace)
 					state.modelOrder ~= window.id;
 				changed = true;
@@ -133,7 +153,7 @@ class AgentUsageTracker
 						merged.status = entry.window.status;
 				}
 				changed |= (!replace && expired) || merged != entry.window;
-				*entry = WindowState(merged, observedAt);
+				*entry = WindowState(merged, observedAt, Nullable!long(nowUnix));
 			}
 		}
 
@@ -173,13 +193,19 @@ private AgentUsageMessage buildAgentUsageMessage(string profile, ref ProfileUsag
 	return msg;
 }
 
-private AgentUsageWindowMessage usageWindowMessage(PlanUsageWindow window, long nowUnix)
+private PlanUsageWindow effectiveWindow(PlanUsageWindow window, long nowUnix)
 {
 	if (rolledOver(window.resetsAt, nowUnix))
 	{
 		window.utilization = Nullable!double.init;
 		window.status = Nullable!PlanUsageStatus.init;
 	}
+	return window;
+}
+
+private AgentUsageWindowMessage usageWindowMessage(PlanUsageWindow window, long nowUnix)
+{
+	window = effectiveWindow(window, nowUnix);
 	return AgentUsageWindowMessage(window.id, window.label, window.scope_,
 		window.length.total!"seconds", window.utilization, window.resetsAt, window.status);
 }
@@ -605,4 +631,35 @@ unittest
 	auto polled = jsonParse!AgentUsageMessage(payload);
 	assert(byId(polled, window.id).utilization.get == 42.00005);
 	assert(polled.updated_at == 102);
+}
+
+unittest // Allocation sees effective windows and their original wall-clock observation times.
+{
+	import std.algorithm : filter;
+
+	auto tracker = new AgentUsageTracker;
+	assert(tracker.windowsFor("unknown", 100).windows.length == 0);
+	PlanUsageWindow fiveHour;
+	fiveHour.id = "five_hour";
+	fiveHour.utilization = 80;
+	fiveHour.resetsAt = 200;
+	fiveHour.status = PlanUsageStatus.rejected;
+	PlanUsageWindow weekly;
+	weekly.id = "seven_day";
+	string payload;
+	tracker.applyReport("a", PlanUsageReport([fiveHour, weekly]), MonoTime.currTime, 100, payload);
+	fiveHour.utilization = 10;
+	tracker.applyReport("b", PlanUsageReport([fiveHour]), MonoTime.currTime, 110, payload);
+
+	auto before = tracker.windowsFor("a", 199);
+	auto window = before.windows.filter!(w => w.id == "five_hour").front;
+	assert(window.utilization.get == 80 && window.status.get == PlanUsageStatus.rejected);
+	assert(before.observedAt["five_hour"].get == 100);
+	assert(before.observedAt["seven_day"].isNull);
+	auto after = tracker.windowsFor("a", 200);
+	window = after.windows.filter!(w => w.id == "five_hour").front;
+	assert(window.utilization.isNull && window.status.isNull);
+	assert(window.resetsAt.get == 200 && after.observedAt["five_hour"].get == 100);
+	assert(tracker.windowsFor("b", 199).windows[0].utilization.get == 10);
+	assert(tracker.windowsFor("b", 199).observedAt["five_hour"].get == 110);
 }
