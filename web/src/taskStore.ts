@@ -143,6 +143,7 @@ export class TaskStore implements TaskReader {
     sidebar: new TaskIndex(taskIndexKeys.sidebar),
     catalog: new TaskIndex(taskIndexKeys.catalog),
     panes: new TaskIndex(taskIndexKeys.panes),
+    lineage: new TaskIndex(taskIndexKeys.lineage),
     attention: new TaskIndex(taskIndexKeys.attention),
   };
   private readonly projections = new Map<

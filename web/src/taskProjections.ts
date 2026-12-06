@@ -162,6 +162,17 @@ function sidebarKey(task: TaskState) {
 
 export const taskSnapshot = (task: TaskState) => task;
 
+export function paneIdentity(task: TaskState) {
+  return {
+    tid: task.tid,
+    workspace: task.workspace,
+    projectPath: task.projectPath,
+    taskType: task.taskType,
+    agentName: task.agentName || task.sessionInfo?.agent_name,
+    creatorTid: task.creatorTid,
+  };
+}
+
 export function draftBannerMetadata(task: TaskState) {
   return {
     creatorTid: task.creatorTid,
@@ -192,6 +203,12 @@ export const taskIndexKeys = {
     everLoaded: task.everLoaded,
     historyLoaded: task.historyLoaded,
   }),
+  lineage: (task: TaskState) => ({
+    tid: task.tid,
+    parentTid: task.parentTid,
+    relationType: task.relationType,
+    status: task.status,
+  }),
   attention: (task: TaskState) => ({
     tid: task.tid,
     projectPath: task.projectPath,
@@ -199,6 +216,30 @@ export const taskIndexKeys = {
     hasPendingQuestion: task.hasPendingQuestion,
   }),
 };
+
+type LineageKey = ReturnType<typeof taskIndexKeys.lineage>;
+type LineageSnapshot = ReadonlyMap<string, LineageKey>;
+const lineageLookups = new WeakMap<
+  LineageSnapshot,
+  { byTid: ReadonlyMap<number, LineageKey>; predecessors: ReadonlySet<number> }
+>();
+
+export function lineageLookup(snapshot: LineageSnapshot) {
+  const cached = lineageLookups.get(snapshot);
+  if (cached) return cached;
+
+  const byTid = new Map<number, LineageKey>();
+  const predecessors = new Set<number>();
+  for (const entry of snapshot.values()) {
+    if (entry.tid !== null) byTid.set(entry.tid, entry);
+    if (entry.relationType === "continuation" && entry.parentTid) {
+      predecessors.add(entry.parentTid);
+    }
+  }
+  const lookup = { byTid, predecessors };
+  lineageLookups.set(snapshot, lookup);
+  return lookup;
+}
 
 export type AttentionKey = ReturnType<typeof taskIndexKeys.attention>;
 

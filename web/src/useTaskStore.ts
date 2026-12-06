@@ -37,8 +37,11 @@ export function useTidProjection<Value>(
 
 const subscribeNothing = () => () => {};
 
-export function useTaskIndex<Name extends TaskIndexName>(name: Name) {
-  const store = useTaskStore();
+export function useTaskIndex<Name extends TaskIndexName>(
+  name: Name,
+  reader?: TaskReader,
+) {
+  const store = useTaskStore(reader);
   return useLayoutExternalStore(store.subscribeIndex(name), () =>
     store.index(name),
   );

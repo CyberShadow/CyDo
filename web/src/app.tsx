@@ -1,17 +1,20 @@
 import { createDraftImageUploads } from "./draftImageUploads";
 import { uploadDraftImage } from "./draftImages";
-import type { TaskState } from "./types";
+import type { ComponentProps } from "preact";
 import { memo } from "preact/compat";
 import {
   attentionTids,
   draftBannerMetadata,
-  taskIndexKeys,
+  lineageLookup,
+  paneIdentity,
+  taskSnapshot,
   taskTitle,
 } from "./taskProjections";
 import { projectSidebarTasks } from "./sidebarLayout";
 import {
   TaskStoreContext,
   useTaskIndex,
+  useTaskProjection,
   useTidProjection,
 } from "./useTaskStore";
 import { Modal, OverlayProvider } from "./overlay";
@@ -28,7 +31,7 @@ import {
   useState,
 } from "preact/hooks";
 import { Router, Route } from "preact-iso";
-import { useTaskManager } from "./useSessionManager";
+import { useTaskManager, type TaskManager } from "./useSessionManager";
 import { parseTaskId } from "./routing";
 import { NotificationEffects } from "./useNotifications";
 import { useToast } from "./useToast";
@@ -106,6 +109,68 @@ const DocumentTitleSync = memo(function DocumentTitleSync({
   return null;
 });
 
+type TaskPaneProps = Omit<
+  Extract<ComponentProps<typeof SessionView>, { exportMode?: false }>,
+  "task" | "createdByTid" | "settingsAgent" | "agentDisplayName" | "subtaskEnd"
+> & {
+  uuid: string;
+  tasksLoaded: boolean;
+  taskAllowedAgents: TaskManager["taskAllowedAgents"];
+  agents: NonNullable<ComponentProps<typeof SessionView>["settingsAgents"]>;
+};
+
+const TaskPane = memo(function TaskPane({
+  uuid,
+  tasksLoaded,
+  agents,
+  taskAllowedAgents,
+  ...props
+}: TaskPaneProps) {
+  const task = useTaskProjection(uuid, taskSnapshot);
+  const identity = useTaskProjection(uuid, paneIdentity);
+  const lineage = useTaskIndex("lineage");
+  const result = lineage.get(uuid);
+  const parentTid = useMemo(() => {
+    if (
+      !tasksLoaded ||
+      !result ||
+      result.tid === null ||
+      (result.status !== "completed" && result.status !== "failed")
+    )
+      return undefined;
+
+    const { byTid, predecessors } = lineageLookup(lineage);
+    return subtaskResultParent(
+      { ...result, tid: result.tid },
+      predecessors,
+      (tid) => byTid.get(tid),
+    );
+  }, [lineage, result, tasksLoaded]);
+  const failed = result?.status === "failed";
+  const subtaskEnd = useMemo(
+    () => (parentTid === undefined ? undefined : { parentTid, failed }),
+    [parentTid, failed],
+  );
+  if (!task || !identity) return null;
+  const agent = agents.find(({ name }) => name === identity.agentName);
+  return (
+    <div
+      data-tid={identity.tid}
+      style={{ display: props.isActive ? "contents" : "none" }}
+    >
+      <SessionView
+        {...props}
+        task={task}
+        createdByTid={identity.creatorTid}
+        settingsAgent={agent}
+        settingsAllowedAgents={taskAllowedAgents(identity)}
+        agentDisplayName={agent?.display_name ?? agent?.driver}
+        subtaskEnd={subtaskEnd}
+      />
+    </div>
+  );
+});
+
 function AppContent() {
   const [controlledImageStore] = useState(createControlledImageStore);
   const [draftImageUploads] = useState(() =>
@@ -113,7 +178,6 @@ function AppContent() {
   );
   const { toasts, addToast, dismissToast, clearToasts } = useToast();
   const {
-    tasks,
     store,
     activeTaskId,
     getActiveTaskId,
@@ -212,17 +276,7 @@ function AppContent() {
   );
   const browserTaskId = getActiveTaskId();
   const tasksLoading = connected && !tasksLoaded;
-  const { continuationPredecessors, tasksByTid } = useMemo(() => {
-    const predecessors = new Set<number>();
-    const tasksByTid = new Map<number, TaskState>();
-    for (const task of tasks.values()) {
-      if (task.tid !== null) tasksByTid.set(task.tid, task);
-      if (task.relationType === "continuation" && task.parentTid) {
-        predecessors.add(task.parentTid);
-      }
-    }
-    return { continuationPredecessors: predecessors, tasksByTid };
-  }, [tasks]);
+  const panes = useTaskIndex("panes", store);
   const previousConnectedRef = useRef(connected);
   useLayoutEffect(() => {
     const wasConnected = previousConnectedRef.current;
@@ -282,7 +336,10 @@ function AppContent() {
 
   const activeTid = parseTaskId(activeTaskId);
   const active =
-    useTidProjection(activeTid, taskIndexKeys.panes, store) ?? null;
+    (activeTid === null
+      ? undefined
+      : Array.from(panes.values()).find((pane) => pane.tid === activeTid)) ??
+    null;
   const activeTaskPaneRenderable =
     active !== null &&
     !active.pendingEmpty &&
@@ -703,133 +760,95 @@ function AppContent() {
                       />
                     </div>
                   )}
-                  {Array.from(tasks.values())
-                    .filter((t) => {
-                      if (
-                        draftView?.kind === "resolved" &&
-                        draftView.remoteTid === t.tid
-                      )
-                        return false;
-                      if (
-                        t.status === "pending" &&
-                        t.messages.length === 0 &&
-                        !t.isProcessing
-                      )
-                        return false;
-                      return (
-                        t.everLoaded ||
-                        t.historyLoaded ||
-                        String(t.tid) === activeTaskId ||
-                        String(t.tid) === browserTaskId
-                      );
-                    })
-                    .map((task) => {
-                      if (task.tid === null) {
+                  {Array.from(panes.values())
+                    .filter(
+                      (pane) =>
+                        !(
+                          draftView?.kind === "resolved" &&
+                          draftView.remoteTid === pane.tid
+                        ) &&
+                        !pane.pendingEmpty &&
+                        (pane.everLoaded ||
+                          pane.historyLoaded ||
+                          String(pane.tid) === activeTaskId ||
+                          String(pane.tid) === browserTaskId),
+                    )
+                    .map((pane) => {
+                      if (pane.tid === null) {
                         throw new Error("Task pane requires a numeric tid");
                       }
-                      const isActive =
-                        String(task.tid) === activeTaskId ||
-                        String(task.tid) === browserTaskId;
-                      const resultParentTid = tasksLoaded
-                        ? subtaskResultParent(
-                            {
-                              tid: task.tid,
-                              status: task.status,
-                              parentTid: task.parentTid,
-                              relationType: task.relationType,
-                            },
-                            continuationPredecessors,
-                            (tid) => tasksByTid.get(tid),
-                          )
-                        : undefined;
-                      const agent = agents.find(
-                        ({ name }) =>
-                          name ===
-                          (task.agentName || task.sessionInfo?.agent_name),
-                      );
                       return (
-                        <div
-                          key={task.uuid}
-                          data-tid={task.tid}
-                          style={{ display: isActive ? "contents" : "none" }}
-                        >
-                          <SessionView
-                            addToast={addToast}
-                            heicConversion={heicConversion}
-                            getHeicConversion={getHeicConversion}
-                            task={task}
-                            createdByTid={task.creatorTid}
-                            connectionStatus={connectionStatus}
-                            tasksLoading={tasksLoading}
-                            isActive={isActive}
-                            onSend={send}
-                            draftImageUploads={draftImageUploads}
-                            onInterrupt={interrupt}
-                            onKill={kill}
-                            onCloseStdin={closeStdin}
-                            onResume={resume}
-                            onPromote={promote}
-                            onFork={fork}
-                            onUndo={undoPreview}
-                            onLoadMoreHistory={loadMoreHistory}
-                            onLoadAllHistory={loadAllHistory}
-                            outlineOpen={outlineOpen}
-                            onToggleOutline={toggleOutline}
-                            onCloseOutline={closeOutline}
-                            onUnsend={unsendMessage}
-                            onBackgroundToolCall={backgroundToolCall}
-                            onApproveRetry={approveRetry}
-                            onUndoConfirm={undoConfirm}
-                            onUndoDismiss={undoDismiss}
-                            onAcknowledgeRecoveredDrafts={
-                              acknowledgeRecoveredDrafts
-                            }
-                            ordinaryDraftStore={ordinaryDraftStore}
-                            onSaveDraft={saveDraft}
-                            theme={theme}
-                            onToggleTheme={toggleTheme}
-                            onToggleSidebar={toggleSidebar}
-                            titleSavePending={pendingTitleSaves.has(task.tid)}
-                            onSetTaskTitle={setTaskTitle}
-                            settingsAgent={agent}
-                            settings={taskSettings.get(task.tid)}
-                            settingsPrompts={taskPrompts[task.tid]}
-                            requestTaskSettings={requestTaskSettings}
-                            onExistingOverridesChange={
-                              onExistingOverridesChange
-                            }
-                            onExistingAgentChange={onExistingAgentChange}
-                            onExistingTaskTypeChange={onExistingTaskTypeChange}
-                            settingsAgents={agents}
-                            settingsAllowedAgents={taskAllowedAgents(task)}
-                            onSetArchived={setArchived}
-                            onAskUserDraftEdit={editAskUserDraft}
-                            onAskUserDraftSave={saveAskUserDraft}
-                            onAskUserResponse={sendAskUserResponse}
-                            onPermissionDraftEdit={editPermissionDraft}
-                            onPermissionDraftSave={savePermissionDraft}
-                            onPermissionPromptResponse={
-                              sendPermissionPromptResponse
-                            }
-                            onPermissionPromptCancelTimeout={
-                              sendPermissionPromptCancelTimeout
-                            }
-                            onEditMessage={editMessage}
-                            onSuggestionFeedback={sendSuggestionFeedback}
-                            onEditRawEvent={editRawEvent}
-                            agentDisplayName={
-                              agent?.display_name ?? agent?.driver
-                            }
-                            subtaskEnd={
-                              resultParentTid === undefined
-                                ? undefined
-                                : {
-                                    parentTid: resultParentTid,
-                                    failed: task.status === "failed",
-                                  }
-                            }
-                          />
-                        </div>
+                        <TaskPane
+                          key={pane.uuid}
+                          uuid={pane.uuid}
+                          tasksLoaded={tasksLoaded}
+                          agents={agents}
+                          isActive={
+                            String(pane.tid) === activeTaskId ||
+                            String(pane.tid) === browserTaskId
+                          }
+                          addToast={addToast}
+                          heicConversion={heicConversion}
+                          getHeicConversion={getHeicConversion}
+                          connectionStatus={connectionStatus}
+                          tasksLoading={tasksLoading}
+                          onSend={send}
+                          draftImageUploads={draftImageUploads}
+                          outlineOpen={
+                            outlineOpen &&
+                            (String(pane.tid) === activeTaskId ||
+                              String(pane.tid) === browserTaskId)
+                          }
+                          onToggleOutline={toggleOutline}
+                          onCloseOutline={closeOutline}
+                          onInterrupt={interrupt}
+                          onKill={kill}
+                          onCloseStdin={closeStdin}
+                          onResume={resume}
+                          onPromote={promote}
+                          onFork={fork}
+                          onUndo={undoPreview}
+                          onLoadMoreHistory={loadMoreHistory}
+                          onLoadAllHistory={loadAllHistory}
+                          onUnsend={unsendMessage}
+                          onBackgroundToolCall={backgroundToolCall}
+                          onApproveRetry={approveRetry}
+                          onUndoConfirm={undoConfirm}
+                          onUndoDismiss={undoDismiss}
+                          onAcknowledgeRecoveredDrafts={
+                            acknowledgeRecoveredDrafts
+                          }
+                          ordinaryDraftStore={ordinaryDraftStore}
+                          onSaveDraft={saveDraft}
+                          theme={theme}
+                          onToggleTheme={toggleTheme}
+                          onToggleSidebar={toggleSidebar}
+                          titleSavePending={pendingTitleSaves.has(pane.tid)}
+                          onSetTaskTitle={setTaskTitle}
+                          settings={taskSettings.get(pane.tid)}
+                          settingsPrompts={taskPrompts[pane.tid]}
+                          requestTaskSettings={requestTaskSettings}
+                          onExistingOverridesChange={onExistingOverridesChange}
+                          onExistingAgentChange={onExistingAgentChange}
+                          onExistingTaskTypeChange={onExistingTaskTypeChange}
+                          settingsAgents={agents}
+                          taskAllowedAgents={taskAllowedAgents}
+                          onSetArchived={setArchived}
+                          onAskUserDraftEdit={editAskUserDraft}
+                          onAskUserDraftSave={saveAskUserDraft}
+                          onAskUserResponse={sendAskUserResponse}
+                          onPermissionDraftEdit={editPermissionDraft}
+                          onPermissionDraftSave={savePermissionDraft}
+                          onPermissionPromptResponse={
+                            sendPermissionPromptResponse
+                          }
+                          onPermissionPromptCancelTimeout={
+                            sendPermissionPromptCancelTimeout
+                          }
+                          onEditMessage={editMessage}
+                          onSuggestionFeedback={sendSuggestionFeedback}
+                          onEditRawEvent={editRawEvent}
+                        />
                       );
                     })}
                   {!draftView && !activeTaskPaneRenderable && (
