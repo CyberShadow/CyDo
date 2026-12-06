@@ -923,7 +923,7 @@ void run(string[] args)
 	import configy.exceptions : ConfigException;
 	import core.stdc.stdlib : exit;
 	import cydo.runtime.launch.sandbox_materialization : RuntimeDirectoryError;
-	import cydo.web.control : ControlError;
+	import cydo.runtime.launch.control_directory : ControlError;
 	import dyaml.exception : MarkedYAMLException;
 
 	enum config = () { import std.getopt : config; FunOptConfig c; c.getoptConfig = [config.stopOnFirstNonOption]; return c; }();

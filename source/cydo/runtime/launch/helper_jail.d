@@ -11,7 +11,7 @@ import std.exception : enforce;
 import cydo.runtime.config : PathMode;
 import cydo.runtime.launch.sandbox_paths : PlannedSandboxMount, SandboxPaths;
 import cydo.runtime.launch.sandbox_resolver : isStrictlyInside, planMounts;
-import cydo.web.control : prepareControlDirectory;
+import cydo.runtime.launch.control_directory : prepareControlDirectory;
 
 struct HelperJail
 {

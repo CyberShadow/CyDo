@@ -5,16 +5,13 @@ version (unittest) import core.time : Duration;
 version (unittest) import cydo.foundation.testing : HangGuard, ScopedEnv, TestDir;
 
 import cydo.runtime.launch.types : RuntimeDirBase;
-import core.stdc.errno : ECONNREFUSED, ENOENT, errno;
-import core.sys.posix.sys.stat : S_ISDIR, lstat, stat_t;
-import core.sys.posix.unistd : getuid;
+import core.stdc.errno : ECONNREFUSED, ENOENT;
 import core.time : seconds;
-import std.conv : octal, to;
-import std.exception : enforce, errnoEnforce;
+import std.conv : to;
 import std.file : exists, remove;
 import std.path : buildPath, dirName;
 import std.socket : AddressFamily, AddressInfo, ProtocolType, Socket, SocketOSException, SocketType, UnixAddress;
-import std.string : indexOf, toStringz;
+import std.string : indexOf;
 
 version (unittest) import ae.net.asockets : DisconnectType;
 import ae.net.asockets : IConnection, SocketConnection, disconnectable, socketManager;
@@ -28,45 +25,10 @@ import ae.utils.array : asBytes;
 import ae.utils.json : jsonParse, toJson;
 
 import cydo.auth.credential : loadCredential;
-import cydo.runtime.launch.sandbox_materialization : makePrivateDirectory, runtimeDir;
+import cydo.runtime.launch.control_directory : ControlError, checkDirectories, controlDirectory;
 import cydo.web.auth_http : AuthGate, sanitizeNext;
 
 package(cydo):
-
-string controlDirectory(RuntimeDirBase runtimeBase)
-{
-	return buildPath(runtimeDir(runtimeBase), "control");
-}
-
-string prepareControlDirectory(RuntimeDirBase runtimeBase)
-{
-	auto directory = controlDirectory(runtimeBase);
-	checkDirectories(directory, true);
-	return directory;
-}
-
-private bool checkDirectories(string directory, bool create)
-{
-	auto runtime = dirName(directory);
-	stat_t metadata;
-	errnoEnforce(lstat(runtime.toStringz, &metadata) == 0, "Cannot inspect " ~ runtime);
-	enforce!ControlError(S_ISDIR(metadata.st_mode) && metadata.st_uid == getuid()
-		&& !(metadata.st_mode & octal!22),
-		"CyDo runtime directory must be owned by the current user and not writable by group or others: " ~ runtime);
-
-	auto path = directory.toStringz;
-	if (create)
-		makePrivateDirectory(directory);
-	if (lstat(path, &metadata) != 0)
-	{
-		errnoEnforce(!create && errno == ENOENT, "Cannot inspect " ~ directory);
-		return false;
-	}
-	enforce!ControlError(S_ISDIR(metadata.st_mode) && metadata.st_uid == getuid()
-		&& (metadata.st_mode & octal!7777) == octal!700,
-		"CyDo control directory must be owned by the current user and have mode 0700: " ~ directory);
-	return true;
-}
 
 private string linkBase(string listenAddress, ushort port, bool tls)
 {
@@ -174,14 +136,6 @@ private HttpRequest controlRequest(string endpoint, string body)
 	request.headers["Content-Type"] = "application/json";
 	request.data = DataVec(Data(body.asBytes));
 	return request;
-}
-
-final class ControlError : Exception
-{
-	this(string message, string file = __FILE__, size_t line = __LINE__)
-	{
-		super(message, file, line);
-	}
 }
 
 private final class ControlConnection : SocketConnection
@@ -330,35 +284,6 @@ version (unittest) private HttpResponse requestDuringControlTest(ControlServer s
 	guard.assertNotFired();
 	assert(result !is null, reason);
 	return result;
-}
-
-unittest // Both peers reject unsafe directories.
-{
-	import core.sys.posix.sys.stat : chmod, umask;
-	import std.exception : assertThrown;
-	import std.file : rmdirRecurse, tempDir;
-	import std.uuid : randomUUID;
-
-	auto scratch = TestDir("w");
-	auto root = scratch.path;
-	auto directory = buildPath(root, "control");
-
-	foreach (mode; [octal!720, octal!702])
-	{
-		assert(chmod(root.toStringz, mode) == 0);
-		assertThrown(checkDirectories(directory, true));
-		assertThrown(checkDirectories(directory, false));
-	}
-	assert(chmod(root.toStringz, octal!700) == 0);
-	{
-		auto previousUmask = umask(octal!777);
-		scope (exit) umask(previousUmask);
-		assert(checkDirectories(directory, true));
-	}
-	assert(checkDirectories(directory, false));
-	assert(chmod(directory.toStringz, octal!750) == 0);
-	assertThrown(checkDirectories(directory, true));
-	assertThrown(checkDirectories(directory, false));
 }
 
 unittest // Reload works through a Unix web listener, and revokes sessions only on an epoch change.

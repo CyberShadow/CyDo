@@ -16,7 +16,7 @@ import core.sys.posix.unistd : X_OK, access;
 import ae.sys.file : realPath;
 
 import cydo.runtime.config : PathMode;
-import cydo.web.control : prepareControlDirectory;
+import cydo.runtime.launch.control_directory : prepareControlDirectory;
 import cydo.runtime.launch.sandbox_materialization : createGitConfigOverlay, createGroupTempFile,
 	createPasswdTempFile, cleanup, emptyFilePath, globalGitConfigSources;
 import cydo.runtime.launch.environment : effectiveChildEnvValue,

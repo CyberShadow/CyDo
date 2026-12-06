@@ -1,0 +1,87 @@
+module cydo.runtime.launch.control_directory;
+
+version (unittest) import cydo.foundation.testing : TestDir;
+
+import core.stdc.errno : ENOENT, errno;
+import core.sys.posix.sys.stat : S_ISDIR, lstat, stat_t;
+import core.sys.posix.unistd : getuid;
+import cydo.runtime.launch.sandbox_materialization : makePrivateDirectory, runtimeDir;
+import cydo.runtime.launch.types : RuntimeDirBase;
+import std.conv : octal;
+import std.exception : enforce, errnoEnforce;
+import std.path : buildPath, dirName;
+import std.string : toStringz;
+
+package(cydo):
+
+string controlDirectory(RuntimeDirBase runtimeBase)
+{
+	return buildPath(runtimeDir(runtimeBase), "control");
+}
+
+string prepareControlDirectory(RuntimeDirBase runtimeBase)
+{
+	auto directory = controlDirectory(runtimeBase);
+	checkDirectories(directory, true);
+	return directory;
+}
+
+bool checkDirectories(string directory, bool create)
+{
+	auto runtime = dirName(directory);
+	stat_t metadata;
+	errnoEnforce(lstat(runtime.toStringz, &metadata) == 0, "Cannot inspect " ~ runtime);
+	enforce!ControlError(S_ISDIR(metadata.st_mode) && metadata.st_uid == getuid()
+		&& !(metadata.st_mode & octal!22),
+		"CyDo runtime directory must be owned by the current user and not writable by group or others: " ~ runtime);
+
+	auto path = directory.toStringz;
+	if (create)
+		makePrivateDirectory(directory);
+	if (lstat(path, &metadata) != 0)
+	{
+		errnoEnforce(!create && errno == ENOENT, "Cannot inspect " ~ directory);
+		return false;
+	}
+	enforce!ControlError(S_ISDIR(metadata.st_mode) && metadata.st_uid == getuid()
+		&& (metadata.st_mode & octal!7777) == octal!700,
+		"CyDo control directory must be owned by the current user and have mode 0700: " ~ directory);
+	return true;
+}
+
+final class ControlError : Exception
+{
+	this(string message, string file = __FILE__, size_t line = __LINE__)
+	{
+		super(message, file, line);
+	}
+}
+
+unittest // Both peers reject unsafe directories.
+{
+	import core.sys.posix.sys.stat : chmod, umask;
+	import std.exception : assertThrown;
+	import std.file : rmdirRecurse, tempDir;
+	import std.uuid : randomUUID;
+
+	auto scratch = TestDir("w");
+	auto root = scratch.path;
+	auto directory = buildPath(root, "control");
+
+	foreach (mode; [octal!720, octal!702])
+	{
+		assert(chmod(root.toStringz, mode) == 0);
+		assertThrown(checkDirectories(directory, true));
+		assertThrown(checkDirectories(directory, false));
+	}
+	assert(chmod(root.toStringz, octal!700) == 0);
+	{
+		auto previousUmask = umask(octal!777);
+		scope (exit) umask(previousUmask);
+		assert(checkDirectories(directory, true));
+	}
+	assert(checkDirectories(directory, false));
+	assert(chmod(directory.toStringz, octal!750) == 0);
+	assertThrown(checkDirectories(directory, true));
+	assertThrown(checkDirectories(directory, false));
+}

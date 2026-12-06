@@ -433,7 +433,7 @@ unittest // Init requires an existing absolute HOME before writing.
 version (unittest) private string makeStaleControlSocket(string root)
 {
 	import cydo.runtime.launch.types : RuntimeDirBase;
-	import cydo.web.control : prepareControlDirectory;
+	import cydo.runtime.launch.control_directory : prepareControlDirectory;
 	import std.socket : AddressFamily, Socket, SocketType, UnixAddress;
 
 	auto directory = prepareControlDirectory(RuntimeDirBase(root, "cydo"));

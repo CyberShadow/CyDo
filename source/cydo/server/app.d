@@ -47,7 +47,8 @@ import cydo.runtime.storage.disk_usage : DiskScanInput;
 import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost,
 	WorktreePreparationFailure;
 import cydo.web.client_hub : ClientHub;
-import cydo.web.control : ControlServer, controlDirectory, prepareControlDirectory;
+import cydo.runtime.launch.control_directory : controlDirectory, prepareControlDirectory;
+import cydo.web.control : ControlServer;
 import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost;
 import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
 	DiscoveryTaskSnapshot, ImportableReconciliationCommit, ImportableScanRecord,
