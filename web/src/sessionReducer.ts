@@ -1470,6 +1470,7 @@ function reduceItemStarted(
   const driver = s.driver ?? s.sessionInfo?.agent;
   const block = b.adopt<Block>({
     itemId: event.item_id,
+    isSidechain: event.is_sidechain,
     ...(blockType === "other"
       ? { type: blockType, itemType: event.item_type }
       : { type: blockType }),

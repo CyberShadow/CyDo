@@ -41,7 +41,10 @@ export function replayInitialState(driver: Driver): TaskState {
 export function* replayStream(
   driver: Driver,
   seed: number,
-  { windowed = false } = {},
+  {
+    windowed = false,
+    topLevelSidechain,
+  }: { windowed?: boolean; topLevelSidechain?: "block" | "turn" } = {},
 ): Generator<ReplayOperation> {
   let seq = windowed ? -1 : 0;
   function* emit(event: BoundaryEvent): Generator<ReplayOperation> {
@@ -234,6 +237,16 @@ export function* replayStream(
       content: " delta",
     });
     yield* emit({ type: "item/completed", item_id: item });
+    if (topLevelSidechain === "block" && turn === 0) {
+      yield* emit({
+        type: "item/started",
+        item_type: "text",
+        item_id: "top-level-sidechain",
+        text: "Sidechain text",
+        is_sidechain: true,
+      });
+      yield* emit({ type: "item/completed", item_id: "top-level-sidechain" });
+    }
     if (windowed && turn === 0) {
       for (const [item_id, name] of [
         [backgroundTool, "Bash"],
@@ -470,7 +483,14 @@ export function* replayStream(
     });
     yield* emit({ type: "process/stderr", text: "stderr line 1" });
     yield* emit({ type: "process/stderr", text: "stderr line 2" });
-    yield* emit({ type: "turn/delta", model: "updated-model", uuid: prefix });
+    yield* emit({
+      type: "turn/delta",
+      model: "updated-model",
+      uuid: prefix,
+      ...(topLevelSidechain === "turn" && turn === 0
+        ? { is_sidechain: true }
+        : {}),
+    });
     yield* emit({
       type: "turn/stop",
       uuid: prefix,

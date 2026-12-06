@@ -244,6 +244,7 @@ export interface TrackedFile {
  *  Present in TaskState.blocks, keyed by itemId. */
 interface BlockBase {
   itemId: string;
+  isSidechain?: boolean;
   text: string; // accumulated text content
   name?: string; // tool name (tool_use)
   toolServer?: string; // MCP server name (e.g. "cydo"); absent for built-ins

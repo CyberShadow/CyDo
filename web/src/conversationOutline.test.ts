@@ -1,0 +1,143 @@
+import { describe, expect, it } from "vitest";
+import { conversationOutline, outlinePreview } from "./conversationOutline";
+import { reduceMessage } from "./sessionReducer";
+import { replayInitialState, replayStream } from "./testing/replayStreams";
+
+describe("conversation overview", () => {
+  it("uses the display order of user and text rows from a replay stream", () => {
+    let task = replayInitialState("claude");
+    for (const op of replayStream("claude", 1)) {
+      if (op.kind !== "event") continue;
+      if (op.event.type === "turn/stop") break;
+      task = reduceMessage(task, op.event, op.seq, op.ts);
+      if (
+        op.event.type === "item/started" &&
+        op.event.item_id === "turn-0-item"
+      ) {
+        expect(conversationOutline(task).slice(-2)).toMatchObject([
+          { kind: "user", preview: "Generated text 1015568748", final: false },
+          {
+            kind: "agent",
+            preview: "Generated text 1015568748",
+            key: task.itemIdMap.get(op.event.item_id),
+            final: true,
+          },
+        ]);
+        return;
+      }
+    }
+    expect.unreachable("The first turn must contain its text item");
+  });
+
+  it("omits queued and scoped sidechain rows from the replay stream", () => {
+    let task = replayInitialState("claude");
+    for (const op of replayStream("claude", 1, { windowed: true })) {
+      if (op.kind !== "event") continue;
+      task = reduceMessage(task, op.event, op.seq, op.ts);
+      if (op.event.type === "turn/stop" && !op.event.parent_tool_use_id) break;
+    }
+    const sidechainBlocks = [...task.blocks].filter(
+      ([, block]) => block.isSidechain,
+    );
+    expect(sidechainBlocks.length).toBeGreaterThan(0);
+    const outlineKeys = conversationOutline(task).map(({ key }) => key);
+    for (const [key] of sidechainBlocks) expect(outlineKeys).not.toContain(key);
+    expect(task.messages.some((message) => message.pending)).toBe(true);
+    expect(
+      conversationOutline(task).map(({ kind, preview }) => [kind, preview]),
+    ).toEqual([
+      ["user", "replay"],
+      ["user", "queued"],
+      ["user", "Generated text 1015568748"],
+      ["agent", "Generated text 1015568748 delta"],
+    ]);
+  });
+
+  it("omits a top-level sidechain block from a visible assistant turn", () => {
+    let task = replayInitialState("claude");
+    for (const op of replayStream("claude", 1, {
+      topLevelSidechain: "block",
+    })) {
+      if (op.kind !== "event") continue;
+      task = reduceMessage(task, op.event, op.seq, op.ts);
+      if (
+        op.event.type !== "item/completed" ||
+        op.event.item_id !== "top-level-sidechain"
+      )
+        continue;
+      expect(
+        conversationOutline(task)
+          .filter(({ kind }) => kind === "agent")
+          .map(({ preview }) => preview),
+      ).toEqual(["Generated text 1015568748 delta"]);
+      return;
+    }
+    expect.unreachable("The replay stream must complete the sidechain block");
+  });
+
+  it("hides visible text when late turn metadata marks its turn as sidechain", () => {
+    let task = replayInitialState("claude");
+    for (const op of replayStream("claude", 1, {
+      topLevelSidechain: "turn",
+    })) {
+      if (op.kind !== "event") continue;
+      if (op.event.type === "turn/delta" && op.event.is_sidechain) {
+        expect(conversationOutline(task)).toContainEqual(
+          expect.objectContaining({
+            kind: "agent",
+            preview: "Generated text 1015568748 delta",
+          }),
+        );
+        task = reduceMessage(task, op.event, op.seq, op.ts);
+        expect(
+          conversationOutline(task).some(({ kind }) => kind === "agent"),
+        ).toBe(false);
+        return;
+      }
+      task = reduceMessage(task, op.event, op.seq, op.ts);
+    }
+    expect.unreachable("The replay stream must mark the turn as sidechain");
+  });
+
+  it("marks the last text entry before the next prompt as final", () => {
+    let task = replayInitialState("claude");
+    for (const op of replayStream("claude", 1)) {
+      if (op.kind !== "event") continue;
+      task = reduceMessage(task, op.event, op.seq, op.ts);
+      if (
+        op.event.type === "item/started" &&
+        op.event.item_id === "turn-0-abandoned"
+      ) {
+        expect(
+          conversationOutline(task)
+            .slice(-2)
+            .map(({ kind, final }) => [kind, final]),
+        ).toEqual([
+          ["agent", false],
+          ["agent", true],
+        ]);
+      }
+      if (
+        op.event.type !== "item/started" ||
+        op.event.item_id !== "turn-1-item"
+      )
+        continue;
+      expect(
+        conversationOutline(task)
+          .slice(-3)
+          .map(({ kind, preview, final }) => [kind, preview, final]),
+      ).toEqual([
+        ["agent", "Generated text 1015568748 delta", true],
+        ["user", "Generated text 1586005467", false],
+        ["agent", "Generated text 1586005467", true],
+      ]);
+      return;
+    }
+    expect.unreachable("The replay stream must start the second turn's text");
+  });
+
+  it("collapses whitespace and truncates by Unicode code point", () => {
+    const text = "🙂".repeat(76);
+    expect(outlinePreview(`\uFEFF a\t\nb \u00a0${text}界`)).toBe(`a b ${text}`);
+  });
+});
