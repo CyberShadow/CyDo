@@ -1,3 +1,4 @@
+import { permissionAwaitingAgent } from "./permissionHandoff";
 import type { TaskHistoryStartMessage, TaskReloadMessage } from "./protocol";
 import { historyBoundaryOf } from "./historyBoundary";
 import type { DisplayMessage, PreReloadDraft, TaskState } from "./types";
@@ -18,8 +19,38 @@ function isRecoverableUserInput(message: DisplayMessage): boolean {
   );
 }
 
-function isOutboxOwnedUserInput(message: DisplayMessage): boolean {
-  return message.type === "user" && message.ackState === 4 && !!message.nonce;
+export function isOutboxOwnedUserInput(message: DisplayMessage): boolean {
+  return (
+    message.type === "user" &&
+    message.ackState === 4 &&
+    message.nonce !== undefined
+  );
+}
+
+export function loadingView(task: TaskState) {
+  return {
+    permission: permissionAwaitingAgent(task),
+    optimistic: [...(task.optimisticNonces ?? [])],
+    hasMessages: task.messages.length > 0,
+  };
+}
+
+export function placeOptimisticAfterHistory(task: TaskState): TaskState {
+  const firstOptimistic = task.messages.findIndex(isOutboxOwnedUserInput);
+  if (
+    firstOptimistic < 0 ||
+    !task.messages.some(
+      (row, index) => index > firstOptimistic && !isOutboxOwnedUserInput(row),
+    )
+  )
+    return task;
+  return {
+    ...task,
+    messages: [
+      ...task.messages.filter((row) => !isOutboxOwnedUserInput(row)),
+      ...task.messages.filter(isOutboxOwnedUserInput),
+    ],
+  };
 }
 
 /** Exclude an explicitly removed user message by its snapshot identity. */
@@ -209,6 +240,8 @@ function resetTaskTimeline(
     historyLoaded: false,
     historyTotal: undefined,
     historyReceived: undefined,
+    storedSubmissions: undefined,
+    merges: undefined,
     historyOperations: null,
     error: undefined,
     undoPending: undefined,

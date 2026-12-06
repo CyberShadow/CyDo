@@ -225,7 +225,12 @@ export const outbox = {
   subscribe: (fn: Listener): (() => void) => {
     listeners.add(fn);
     const onStorage = (event: StorageEvent) => {
-      if (event.key === STORAGE_KEY || event.key === ACCEPTED_IMAGES_KEY) fn();
+      if (
+        event.key === STORAGE_KEY ||
+        event.key === ACCEPTED_IMAGES_KEY ||
+        event.key === null
+      )
+        fn();
     };
     const browser = typeof window === "undefined" ? undefined : window;
     browser?.addEventListener("storage", onStorage);

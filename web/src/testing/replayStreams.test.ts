@@ -1,9 +1,6 @@
 import { describe, expect, it } from "vitest";
-import {
-  reduceMessage,
-  rejectOrdinarySubmission,
-  replaceHistoryBoundary,
-} from "../sessionReducer";
+import { reduceMessage, replaceHistoryBoundary } from "../sessionReducer";
+import { applyTaskControl } from "../taskFrames";
 import { replayReferenceRecorder } from "./replayReferences";
 import { replayInitialState, replayStream } from "./replayStreams";
 
@@ -273,17 +270,14 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
             );
             expect(placeholder).toMatchObject({ pending: true });
             state = reduceMessage(state, event, seq, ts, refs);
+            expect(state.messages).toContain(placeholder);
             expect(
-              state.messages.filter(
-                (message) => message.id === placeholder!.id,
-              ),
-            ).toEqual([
-              expect.objectContaining({
-                uuid: event.uuid,
-                pending: true,
-                ackState: 3,
-              }),
-            ]);
+              state.messages.find((message) => message.originSeq === seq),
+            ).toMatchObject({
+              uuid: event.uuid,
+              pending: true,
+              ackState: 3,
+            });
           } else if (event.type === "cydo/item_enriched") {
             const key = state.itemIdMap.get(event.item_id)!;
             const previous = state.itemEnrichments.get(key);
@@ -385,7 +379,12 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
           expect(state.messages.some((m) => m.nonce === operation.nonce)).toBe(
             true,
           );
-          state = rejectOrdinarySubmission(state, operation.nonce);
+          state = applyTaskControl(state, {
+            type: "cydo/submission_rejected",
+            correlation_id: operation.nonce,
+            kind: "validation",
+            reason: "Invalid submission",
+          });
           expect(state.messages.some((m) => m.nonce === operation.nonce)).toBe(
             false,
           );

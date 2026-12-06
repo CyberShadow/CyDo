@@ -5,6 +5,11 @@ import { describe, expect, it } from "vitest";
 import type { AgnosticEvent, AgentContextEvent } from "./protocol";
 import { reduceMessage } from "./sessionReducer";
 import { ownedRoots } from "./test-support/preactAct";
+import {
+  measureBatchCopies,
+  receiptAndCancellation,
+} from "./test-support/receiptCopyWorkload";
+import { applyTaskControl } from "./taskFrames";
 import { makeTaskState } from "./types";
 import {
   parseExportDataText,
@@ -129,6 +134,46 @@ describe("useExportedTaskManager", () => {
         ...expected,
         uuid: actual?.uuid,
       });
+    } finally {
+      data.remove();
+    }
+  });
+  it("replays cancelled browser receipts in one bounded-copy export batch", () => {
+    const tid = 42;
+    const count = 1_000;
+    const frames = Array.from({ length: count }, (_, index) =>
+      receiptAndCancellation(tid, index),
+    ).flat();
+    const data = document.createElement("script");
+    data.id = "cydo-export-data";
+    data.type = "application/json";
+    data.textContent = JSON.stringify({
+      tasks: [{ tid }],
+      events: { [tid]: frames },
+    });
+    document.body.appendChild(data);
+    let manager: ReturnType<typeof useExportedTaskManager> | undefined;
+    function Probe() {
+      manager = useExportedTaskManager();
+      return null;
+    }
+    try {
+      const copies = measureBatchCopies(() => {
+        roots.render(h(Probe, {}), roots.create());
+      });
+      expect(copies).toBeGreaterThan(0);
+      expect(copies).toBeLessThan(100);
+      const task = manager!.getByTid(tid)!;
+      expect(task.messages).toEqual([]);
+      expect(() =>
+        applyTaskControl(task, {
+          type: "cydo/submission_rejected",
+          tid,
+          correlation_id: receiptAndCancellation(tid, 0)[0].browser_nonce,
+          kind: "session_ended",
+          reason: "Rejected",
+        }),
+      ).toThrow(/rejection matches stored user row/);
     } finally {
       data.remove();
     }

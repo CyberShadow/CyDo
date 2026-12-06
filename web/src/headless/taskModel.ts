@@ -68,6 +68,7 @@ export class TaskModel {
     agentAcked?: boolean,
     seq?: number,
     correlationId?: string,
+    base?: number | null,
   ) {
     const task = this.tasks.get(tid);
     if (task)
@@ -81,6 +82,7 @@ export class TaskModel {
           agentAcked,
           seq,
           correlationId,
+          base,
         ),
       );
   }

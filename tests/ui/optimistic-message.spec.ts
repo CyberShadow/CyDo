@@ -1,3 +1,4 @@
+import { serverEndpoints } from "../../web/src/serverEndpoints";
 import {
   test,
   expect,
@@ -364,4 +365,254 @@ test("backend deduplicates message sent twice with same nonce", async ({
   });
   await page.waitForTimeout(2_000);
   await expect(assistantText(page, "dedupe-test")).toHaveCount(1);
+});
+
+test("recovers a replayed outbox prompt when initial history fails", async ({
+  page,
+  agentType,
+}) => {
+  const seed = "history-failure-established";
+  const pending = "history-failure-pending";
+  const prompt = `Please reply with "${pending}"`;
+  let phase: "normal" | "withhold" | "fail-history" = "normal";
+  let withheldNonce: string | undefined;
+  let rejectedNonce: string | undefined;
+  const replayWrites: string[] = [];
+
+  await page.routeWebSocket(
+    (url) => url.pathname === serverEndpoints.ws,
+    (socket) => {
+      const server = socket.connectToServer();
+      server.onMessage((data) => {
+        const frame = JSON.parse(data.toString());
+        if (
+          frame.type === "cydo/submission_rejected" &&
+          frame.kind === "validation"
+        )
+          rejectedNonce = frame.correlation_id;
+        socket.send(data);
+      });
+      socket.onMessage((data) => {
+        const frame = JSON.parse(data.toString());
+        if (phase === "withhold" && frame.type === "message") {
+          withheldNonce = frame.correlation_id;
+          return;
+        }
+        if (phase === "fail-history" && frame.type === "request_history") {
+          replayWrites.push("request_history");
+          server.send(JSON.stringify({ ...frame, start_before: 1_000_000 }));
+          return;
+        }
+        if (phase === "fail-history" && frame.type === "message") {
+          replayWrites.push(frame.correlation_id);
+        }
+        server.send(data);
+      });
+    },
+  );
+
+  await enterSession(page);
+  await sendMessage(page, `Please reply with "${seed}"`);
+  await expect(assistantText(page, seed)).toBeVisible({
+    timeout: responseTimeout(agentType),
+  });
+
+  phase = "withhold";
+  await sendMessage(page, prompt);
+  const pendingBubble = page.locator(".user-message.ack-4", {
+    hasText: pending,
+  });
+  await expect(pendingBubble).toBeVisible();
+  await expect.poll(() => withheldNonce).toBeTruthy();
+
+  phase = "fail-history";
+  await page.reload();
+  await expect.poll(() => rejectedNonce).toBe(withheldNonce);
+  await page.getByRole("button", { name: "Dismiss" }).click();
+  await expect(page.locator(".input-textarea:visible").first()).toHaveValue(
+    prompt,
+  );
+  await expect(pendingBubble).toHaveCount(0);
+  expect(replayWrites).toEqual(["request_history", withheldNonce]);
+});
+
+import {
+  currentTaskTid,
+  expectNoUnknownAgentData,
+  type Page,
+} from "./fixtures";
+
+async function pendingOutbox(
+  page: Page,
+): Promise<{ tid: number; nonce: string }[]> {
+  return page.evaluate(() =>
+    JSON.parse(localStorage.getItem("cydo.outbox.v1") ?? "[]"),
+  );
+}
+
+test("an already connected tab sends the shared outbox once when opening the task", async ({
+  page,
+  agentType,
+}) => {
+  const seed = "cross-tab-outbox-established";
+  const pending = "cross-tab-outbox-pending";
+  await enterSession(page);
+  await sendMessage(page, `Please reply with "${seed}"`);
+  await expect(assistantText(page, seed)).toBeVisible({
+    timeout: responseTimeout(agentType),
+  });
+  const tid = currentTaskTid(page);
+  const origin = await page.context().newPage();
+  const peer = await page.context().newPage();
+  let withheld: string | undefined;
+  await origin.routeWebSocket(
+    (url) => url.pathname === serverEndpoints.ws,
+    (socket) => {
+      const server = socket.connectToServer();
+      socket.onMessage((data) => {
+        const frame = JSON.parse(data.toString());
+        if (frame.tid === tid && frame.type === "message") {
+          withheld = frame.correlation_id;
+          return;
+        }
+        server.send(data);
+      });
+    },
+  );
+  const writes: string[] = [];
+  const receipts: string[] = [];
+  await peer.routeWebSocket(
+    (url) => url.pathname === serverEndpoints.ws,
+    (socket) => {
+      const server = socket.connectToServer();
+      socket.onMessage((data) => {
+        const frame = JSON.parse(data.toString());
+        if (frame.tid === tid && frame.type === "request_history")
+          writes.push("request_history");
+        if (frame.tid === tid && frame.type === "message")
+          writes.push(frame.correlation_id);
+        server.send(data);
+      });
+      server.onMessage((data) => {
+        const frame = JSON.parse(data.toString());
+        if (
+          frame.tid === tid &&
+          frame.unconfirmedUserEvent &&
+          frame.browser_nonce
+        )
+          receipts.push(frame.browser_nonce);
+        socket.send(data);
+      });
+    },
+  );
+  try {
+    await peer.goto(new URL("/", page.url()).href);
+    const task = peer.locator(".sidebar-item .sidebar-label", {
+      hasText: seed,
+    });
+    await expect(task).toBeVisible();
+
+    await origin.goto(page.url());
+    await expect(assistantText(origin, seed)).toBeVisible();
+    await sendMessage(origin, `Please reply with "${pending}"`);
+    await expect.poll(() => withheld).toBeTruthy();
+    await expect
+      .poll(() => pendingOutbox(peer))
+      .toEqual([expect.objectContaining({ tid, nonce: withheld })]);
+    await origin.close();
+    expect(writes).toEqual([]);
+
+    await task.click();
+    await expect.poll(() => receipts).toContain(withheld);
+    await expect.poll(() => pendingOutbox(peer)).toEqual([]);
+    await expect(assistantText(peer, pending)).toBeVisible({
+      timeout: responseTimeout(agentType),
+    });
+    await expect(
+      peer.locator(".user-message", { hasText: pending }),
+    ).toHaveCount(1);
+    expect(writes).toEqual(["request_history", withheld]);
+    await expectNoUnknownAgentData(peer);
+  } finally {
+    await origin.close();
+    await peer.close();
+  }
+});
+
+test("keeps a pending bubble visible on reload while the initial timeline is empty", async ({
+  page,
+  agentType,
+}) => {
+  const seed = "outbox-visibility-established";
+  const pending = "outbox-visible-with-empty-timeline";
+  let phase: "seed" | "withhold" | "reload" = "seed";
+  let releaseSend: (() => void) | undefined;
+  let nonce: string | undefined;
+  let replayedNonce: string | undefined;
+
+  await page.routeWebSocket(
+    (url) => url.pathname === serverEndpoints.ws,
+    (socket) => {
+      const server = socket.connectToServer();
+      socket.onMessage((data) => {
+        const frame = JSON.parse(data.toString());
+        // An invalid history window produces a real server error and leaves
+        // the initial timeline empty. Delay the send so it cannot settle yet.
+        if (phase === "reload" && frame.type === "request_history") {
+          server.send(JSON.stringify({ ...frame, start_before: 1_000_000 }));
+          return;
+        }
+        if (frame.type === "message" && phase === "withhold") {
+          nonce = frame.correlation_id;
+          return;
+        }
+        if (frame.type === "message" && phase === "reload") {
+          replayedNonce = frame.correlation_id;
+          releaseSend = () => server.send(data);
+          return;
+        }
+        server.send(data);
+      });
+    },
+  );
+
+  await enterSession(page);
+  await sendMessage(page, `Please reply with "${seed}"`);
+  await expect(assistantText(page, seed)).toBeVisible({
+    timeout: responseTimeout(agentType),
+  });
+  const tid = currentTaskTid(page);
+
+  phase = "withhold";
+  const prompt = `Please reply with "${pending}"`;
+  await sendMessage(page, prompt);
+  await expect.poll(() => nonce).toBeTruthy();
+  await expect
+    .poll(() => pendingOutbox(page))
+    .toEqual([expect.objectContaining({ tid, nonce })]);
+
+  phase = "reload";
+  await page.reload();
+  await expect.poll(() => replayedNonce).toBe(nonce);
+  await expect(
+    page.getByText("History start_before exceeds history length", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Dismiss" }).click();
+  await expect(
+    page.locator(".user-message.ack-4", { hasText: pending }),
+  ).toBeVisible();
+  await expect(page.locator(".welcome-prompt:visible")).toHaveCount(0);
+  await expect(assistantText(page, seed)).toHaveCount(0);
+
+  releaseSend!();
+  await expect(page.getByRole("button", { name: "Dismiss" })).toBeVisible();
+  await page.getByRole("button", { name: "Dismiss" }).click();
+  await expect(page.locator(".input-textarea:visible").first()).toHaveValue(
+    prompt,
+  );
+  await expect(page.locator(".user-message", { hasText: pending })).toHaveCount(
+    0,
+  );
 });

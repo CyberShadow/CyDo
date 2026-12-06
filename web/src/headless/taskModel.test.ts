@@ -1,3 +1,7 @@
+import {
+  measureBatchCopies,
+  receiptAndCancellation,
+} from "../test-support/receiptCopyWorkload";
 import { applyFixtureEvent } from "../testing/isolatedEventFixtures";
 import { describe, expect, it } from "vitest";
 import {
@@ -464,10 +468,19 @@ it("throws on a server error with its task and message", () => {
   }).toThrow(JSON.stringify(frame));
 });
 
-it("routes unconfirmed messages and acknowledgments into the task transcript", () => {
+it("routes a creating receipt and ignores a receipt referencing that row", () => {
   const model = new TaskModel();
   model.applyControl({ type: "task_created", tid: 1 });
-  model.applyUnconfirmed(1, userMessage("Pending prompt"), "nonce-1");
+  model.applyUnconfirmed(
+    1,
+    userMessage("Pending prompt"),
+    "nonce-1",
+    "native-1",
+    false,
+    0,
+    undefined,
+    null,
+  );
   expect(model.tasks.get(1)?.messages).toMatchObject([
     {
       type: "user",
@@ -479,11 +492,16 @@ it("routes unconfirmed messages and acknowledgments into the task transcript", (
   model.applyUnconfirmed(
     1,
     userMessage("Pending prompt"),
-    "nonce-1",
     undefined,
+    "native-1",
     true,
+    1,
+    undefined,
+    0,
   );
-  expect(model.tasks.get(1)?.messages).toMatchObject([{ ackState: 2 }]);
+  expect(model.tasks.get(1)?.messages).toMatchObject([
+    { ackState: 3, originSeq: 0 },
+  ]);
 });
 
 it("rejects history bookkeeping for an unknown task without creating it", () => {
@@ -538,4 +556,67 @@ it("applies a draft image broadcast to the addressed headless task", () => {
       draft_images: { images: [], seq: 0 },
     });
   }).toThrow("Draft image sequence went backwards");
+});
+
+it("bounds receipt copies in headless live delivery and history replay", () => {
+  const tid = 1;
+  const count = 1_000;
+  const model = new TaskModel();
+  model.applyControl({ type: "task_created", tid });
+  const deliver = (index: number) => {
+    const [receipt, cancellation] = receiptAndCancellation(tid, index);
+    model.applyUnconfirmed(
+      tid,
+      receipt.unconfirmedUserEvent,
+      receipt.browser_nonce,
+      undefined,
+      false,
+      receipt.seq,
+      receipt.correlation_id,
+      receipt.base,
+    );
+    model.applyEvent(
+      tid,
+      cancellation.event,
+      cancellation.seq,
+      cancellation.ts,
+      { base: cancellation.base },
+    );
+  };
+
+  for (const phase of ["live", "replay"] as const) {
+    if (phase === "replay") {
+      model.requestHistory(tid);
+      model.applyControl({
+        type: "task_history_start",
+        tid,
+        total: 2 * count,
+        window_start: 0,
+        history_length: 2 * count,
+        user_before_window: false,
+      });
+    }
+    const copies = measureBatchCopies(() => {
+      for (let index = 0; index < count; index++) deliver(index);
+    });
+    if (phase === "replay")
+      model.applyControl({ type: "task_history_end", tid });
+    expect(copies, phase).toBeGreaterThan(0);
+    expect(copies, phase).toBeLessThan(150 * count);
+    expect(model.tasks.get(tid)?.messages).toEqual([]);
+
+    const [first] = receiptAndCancellation(tid, 0);
+    expect(() => {
+      model.applyUnconfirmed(
+        tid,
+        first.unconfirmedUserEvent,
+        first.browser_nonce,
+        undefined,
+        false,
+        2 * count,
+        first.correlation_id,
+        null,
+      );
+    }).toThrow(/duplicate user receipt/i);
+  }
 });

@@ -33,7 +33,7 @@ describe.each([
   ],
   ["control message", { type: "task_history_end", tid: 1 }],
 ] as const)("%s references", (_, frame) => {
-  it.each(["base", "anchor_base", "launcher_base"])(
+  it.each(["base", "anchor_base", "launcher_base", "merge_base"])(
     "rejects %s before invoking a handler",
     (field) => {
       const callbacks = handlers();
@@ -66,6 +66,22 @@ it("rejects anchor_base on a context frame without a setup anchor", () => {
       handlers(),
     );
   }).toThrow("Unexpected anchor_base on agent/context");
+});
+
+it("forwards the explicit merge-member marker and requires a canonical base", () => {
+  const callbacks = handlers();
+  const frame = { tid: 1, seq: 3, event: user, merge_base: 2 };
+  dispatchServerFrame({ ...frame, base: 1 }, callbacks);
+  expect(callbacks.onTaskMessage).toHaveBeenCalledWith(
+    1,
+    user,
+    3,
+    undefined,
+    expect.objectContaining({ base: 1, mergeBase: 2 }),
+  );
+  expect(() => {
+    dispatchServerFrame({ ...frame, base: null }, callbacks);
+  }).toThrow("Null history base on item/started");
 });
 
 it.each([
@@ -232,4 +248,44 @@ it("does not deliver an unknown typed envelope as an ordinary task event", () =>
   );
   expect(callbacks.onTaskMessage).not.toHaveBeenCalled();
   expect(callbacks.reportClientError).toHaveBeenCalledOnce();
+});
+
+describe.each([
+  [
+    "receipt",
+    (nonce: unknown) => ({
+      tid: 1,
+      seq: 2,
+      base: null,
+      unconfirmedUserEvent: user,
+      browser_nonce: nonce,
+    }),
+  ],
+  [
+    "echo",
+    (nonce: unknown) => ({
+      tid: 1,
+      seq: 2,
+      base: null,
+      event: { ...user, browser_nonce: nonce },
+    }),
+  ],
+  [
+    "duplicate",
+    (nonce: unknown) => ({
+      type: "cydo/submission_duplicate",
+      tid: 1,
+      correlation_id: "send",
+      browser_nonce: nonce,
+    }),
+  ],
+] as const)("%s browser nonce validation", (_, frame) => {
+  it.each(["", 42, null, false, {}])("rejects %j before delivery", (nonce) => {
+    const callbacks = handlers();
+    expect(() => {
+      dispatchServerFrame(frame(nonce), callbacks);
+    }).toThrow("Invalid browser_nonce");
+    for (const callback of Object.values(callbacks))
+      expect(callback).not.toHaveBeenCalled();
+  });
 });

@@ -76,14 +76,18 @@ export class HistoryRequests {
       .map(([tid]) => tid);
   }
 
-  private sendRequest(tid: number, serverReload: boolean) {
+  expectReply(tid: number) {
     const request: HistoryRequest = this.requests.get(tid) ?? {
       outstanding: 0,
       started: false,
     };
-    this.send(tid, serverReload);
     ++request.outstanding;
     this.requests.set(tid, request);
     return request;
+  }
+
+  private sendRequest(tid: number, serverReload: boolean) {
+    this.send(tid, serverReload);
+    return this.expectReply(tid);
   }
 }

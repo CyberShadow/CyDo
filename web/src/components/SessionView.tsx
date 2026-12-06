@@ -66,6 +66,7 @@ import {
 } from "../conversationOutline";
 import { ConversationOutline } from "./ConversationOutline";
 import { MessageList } from "./MessageList";
+import { usePendingOutbox } from "../usePendingOutbox";
 import { InputBox } from "./InputBox";
 import type { ControlledImageStore } from "../controlledImageStore";
 import { SessionConfig } from "./SessionConfig";
@@ -322,6 +323,7 @@ function SessionViewInner({
     [onCloseOutline],
   );
 
+  const pendingOutbox = usePendingOutbox(tid);
   const canMutateHistory = task.status !== "importable";
   const [settingsOpen, setSettingsOpen] = useState(initiallyOpenSettings);
   const orphan =
@@ -865,6 +867,7 @@ function SessionViewInner({
             total={task.historyTotal}
           />
         ) : !task.hasMessages &&
+          pendingOutbox.length === 0 &&
           !task.isProcessing &&
           subtaskEnd === undefined ? (
           <div class="welcome-prompt">

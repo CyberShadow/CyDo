@@ -1,3 +1,11 @@
+import userReferenceStreams from "./testing/user-reference-streams.json";
+import {
+  applyTaskControl,
+  enqueueHistoryRequest,
+  reduceTaskEvent,
+  reduceUnconfirmedUserMessage,
+  insertOptimisticUserInput,
+} from "./taskFrames";
 import { describe, expect, it } from "vitest";
 import {
   append,
@@ -6,7 +14,6 @@ import {
   replay,
   stampHistoryOperations,
   transcript,
-  unconfirmedPositions,
   type HistoryOperation,
 } from "./historyWindowTestHelpers";
 import {
@@ -16,7 +23,50 @@ import {
   unconfirmedStderrStream,
 } from "./testing/rowBoundaryStreams";
 import type { AgnosticEvent } from "./protocol";
-import { makeTaskState } from "./types";
+import { makeTaskState, type TaskState } from "./types";
+
+function fullTranscriptAtCut(
+  full: TaskState,
+  cut: number,
+  operations: HistoryOperation[],
+) {
+  const view = transcript(full, cut);
+  const receipts = new Set(
+    operations.flatMap((op) => (op.kind === "unconfirmed" ? [op.seq] : [])),
+  );
+  const outsideReceiptEchoes = new Map(
+    operations.flatMap((op) =>
+      op.kind === "event" &&
+      op.event.type === "item/started" &&
+      op.event.item_type === "user_message" &&
+      typeof op.refs?.base === "number" &&
+      op.refs.base < cut &&
+      receipts.has(op.refs.base)
+        ? [[op.seq, op.event] as const]
+        : [],
+    ),
+  );
+  // Rule B gives an echo with an omitted receipt its own presentation.
+  // Keep the row and its origin in the comparison.
+  return {
+    ...view,
+    messages: view.messages.map((row) => {
+      const echo =
+        row.originSeq === undefined
+          ? undefined
+          : outsideReceiptEchoes.get(row.originSeq);
+      if (!echo) return row;
+      return {
+        ...row,
+        nativeSubmissionUuid: echo.native_submission_uuid,
+        correlationId: echo.correlation_id,
+        ackState: echo.pending ? 3 : undefined,
+        pending: echo.pending || undefined,
+        echoPending: undefined,
+      };
+    }),
+  };
+}
 
 function contractStarts(operations: HistoryOperation[], resultCloses: boolean) {
   let open = false;
@@ -41,7 +91,6 @@ describe.each(rowBoundaryStreams)("$name", (stream) => {
   const { driver, operations, allSplits } = stream;
   const initial = { ...makeTaskState(1), driver };
   const starts = reducerStarts(initial, operations);
-  const positions = unconfirmedPositions(operations);
   const notifications = operations.filter((op) => {
     if (op.kind !== "event" || op.event.type !== "task/notification")
       return false;
@@ -66,9 +115,19 @@ describe.each(rowBoundaryStreams)("$name", (stream) => {
     (start) => {
       const full = replay(initial, operations, 0);
       const window = replay(initial, operations, start);
-      expect(transcript(window, start, positions)).toEqual(
-        transcript(full, start, positions),
+      expect(transcript(window, start)).toEqual(
+        fullTranscriptAtCut(full, start, operations),
       );
+      if (stream.userOrigins) {
+        const userOrigins = (state: TaskState) =>
+          state.messages
+            .filter((row) => row.type === "user")
+            .map((row) => row.originSeq);
+        expect(userOrigins(full)).toEqual(stream.userOrigins);
+        expect(userOrigins(window)).toEqual(
+          stream.userOrigins.filter((seq) => seq >= start),
+        );
+      }
       for (const notification of notifications) {
         if (start > notification.seq) continue;
         for (const state of [full, window]) {
@@ -96,9 +155,9 @@ describe.each(rowBoundaryStreams)("$name", (stream) => {
         const fullLive = append(replay(initial, history, 0), live);
         const windowLive = append(replay(initial, history, start), live);
         expect(
-          transcript(windowLive, start, positions),
+          transcript(windowLive, start),
           `history/live split ${split}`,
-        ).toEqual(transcript(fullLive, start, positions));
+        ).toEqual(fullTranscriptAtCut(fullLive, start, operations));
       }
     },
   );
@@ -235,7 +294,7 @@ it.each(["stored", "live"])(
   },
 );
 
-it("keeps the nonce when the native echo at the cut is reduced live", () => {
+it("uses the receipt in full replay and starts a fresh echo at the cut", () => {
   const { driver, operations } = confirmedEchoStream;
   const initial = { ...makeTaskState(1), driver };
   const cut = 3;
@@ -244,11 +303,19 @@ it("keeps the nonce when the native echo at the cut is reduced live", () => {
   const full = append(replay(initial, history, 0), live);
   const window = append(replay(initial, history, cut), live);
   expect(transcript(window, cut)).toEqual(transcript(full, cut));
+  const pending = replay(initial, history, 0).messages.at(-1)!;
+  expect(pending).toMatchObject({ originSeq: 2, pending: true });
+  expect(full.messages.find((row) => row.originSeq === cut)).toMatchObject({
+    id: pending.id,
+    nativeSubmissionUuid: "native-uuid",
+  });
+  expect(
+    window.messages.find((row) => row.originSeq === cut)?.nativeSubmissionUuid,
+  ).toBeUndefined();
 });
 
 it("detects a missing in-window unconfirmed row without relying on stderr", () => {
   const { operations } = unconfirmedStderrStream;
-  const positions = unconfirmedPositions(operations);
   const initial = makeTaskState(1);
   const cut = 1;
   const full = replay(initial, operations, 0);
@@ -257,12 +324,8 @@ it("detects a missing in-window unconfirmed row without relying on stderr", () =
     ...window,
     messages: window.messages.filter((row) => !row.isProvisional),
   };
-  expect(transcript(window, cut, positions)).toEqual(
-    transcript(full, cut, positions),
-  );
-  expect(transcript(missing, cut, positions)).not.toEqual(
-    transcript(full, cut, positions),
-  );
+  expect(transcript(window, cut)).toEqual(transcript(full, cut));
+  expect(transcript(missing, cut)).not.toEqual(transcript(full, cut));
 });
 
 it("Load all closes Copilot's historically outstanding nested tools", () => {
@@ -305,5 +368,177 @@ it.each([
     expect(
       expanded.messages.find((row) => row.nativeId === merge.uuid)?.mergedUuids,
     ).toEqual(merge.merged_uuids);
+  },
+);
+
+interface UserReferenceFrame {
+  seq: number;
+  base?: number | null;
+  merge_base?: number;
+  event?: object;
+  unconfirmedUserEvent?: object;
+  browser_nonce?: string;
+  correlation_id?: string;
+  native_uuid?: string;
+  agent_acked?: boolean;
+}
+
+const receiptStreams: {
+  name: string;
+  driver: string;
+  frames: UserReferenceFrame[];
+}[] = userReferenceStreams;
+
+it.each(
+  receiptStreams.filter(
+    ({ frames }) =>
+      frames.some(
+        (frame) => frame.unconfirmedUserEvent && frame.browser_nonce,
+      ) &&
+      !frames.some(
+        (frame) =>
+          (frame.event as AgnosticEvent | undefined)?.type ===
+            "user_message/merged" && frame.base === null,
+      ),
+  ),
+)(
+  "preserves stored rows and settles only stamped nonces at every cut of $name",
+  ({ frames, driver }) => {
+    const initial: TaskState = { ...makeTaskState(1), driver };
+    const operations = frames.map(
+      (frame): HistoryOperation =>
+        frame.unconfirmedUserEvent
+          ? {
+              kind: "unconfirmed",
+              seq: frame.seq,
+              base: frame.base,
+              event: frame.unconfirmedUserEvent as AgnosticEvent,
+              browserNonce: frame.browser_nonce,
+              correlationId: frame.correlation_id,
+              nativeUuid: frame.native_uuid,
+              agentAcked: frame.agent_acked,
+            }
+          : {
+              kind: "event",
+              seq: frame.seq,
+              event: frame.event as AgnosticEvent,
+              ts: frame.seq,
+              refs:
+                frame.base === undefined
+                  ? undefined
+                  : {
+                      base: frame.base,
+                      ...(frame.merge_base !== undefined && {
+                        mergeBase: frame.merge_base,
+                      }),
+                    },
+            },
+    );
+    const nonceOf = (op: HistoryOperation) => {
+      if (op.kind === "unconfirmed") return op.browserNonce;
+      if (
+        op.kind === "event" &&
+        op.event.type === "item/started" &&
+        op.event.item_type === "user_message"
+      )
+        return op.event.browser_nonce;
+      return undefined;
+    };
+    const nonces = [
+      ...new Set(
+        operations.map(nonceOf).filter((nonce) => nonce !== undefined),
+      ),
+    ];
+    const initiator = nonces.reduce(
+      (task, nonce, index) =>
+        insertOptimisticUserInput(task, {
+          id: `opt-${index}`,
+          nonce,
+          content: [{ type: "text", text: nonce }],
+        }),
+      { ...initial, msgIdCounter: nonces.length },
+    );
+
+    const reduce = (task: TaskState, op: HistoryOperation) => {
+      if (op.kind === "unconfirmed")
+        return reduceUnconfirmedUserMessage(
+          task,
+          op.event,
+          op.browserNonce,
+          op.nativeUuid,
+          op.agentAcked,
+          op.seq,
+          op.correlationId,
+          op.base,
+        );
+      if (op.kind === "boundary")
+        throw new Error("Unexpected boundary replacement in fixture");
+      return reduceTaskEvent(task, op.event, op.seq, op.ts, op.refs);
+    };
+    const stored = (task: TaskState) =>
+      task.messages
+        .filter((row) => row.type === "user" && row.ackState !== 4)
+        .map(({ id: _id, ...row }) => row);
+
+    for (const cut of new Set([0, ...reducerStarts(initial, operations)])) {
+      const selected = operations.filter((op) => op.seq >= cut);
+      for (let split = 0; split <= selected.length; split++) {
+        const start = (task: TaskState) =>
+          applyTaskControl(enqueueHistoryRequest(task, "replace"), {
+            type: "task_history_start",
+            tid: 1,
+            total: split,
+            window_start: cut,
+            history_length: frames.at(-1)!.seq + 1,
+            user_before_window: cut > 0,
+          });
+        let sender = start(initiator);
+        let observer = start(initial);
+        const pending = new Set(nonces);
+        const compare = (where: string) => {
+          const label = `cut ${cut}; split ${split}; ${where}`;
+          expect(stored(sender), label).toEqual(stored(observer));
+          expect(
+            stored(sender).every((row) => row.originSeq! >= cut),
+            label,
+          ).toBe(true);
+          expect(
+            sender.messages
+              .filter((row) => row.ackState === 4)
+              .map((row) => row.nonce),
+            label,
+          ).toEqual([...pending]);
+        };
+        for (const [index, op] of selected.entries()) {
+          if (index === split) {
+            sender = applyTaskControl(sender, {
+              type: "task_history_end",
+              tid: 1,
+            });
+            observer = applyTaskControl(observer, {
+              type: "task_history_end",
+              tid: 1,
+            });
+            compare("history end");
+          }
+          sender = reduce(sender, op);
+          observer = reduce(observer, op);
+          const nonce = nonceOf(op);
+          if (nonce !== undefined) pending.delete(nonce);
+          compare(`seq ${op.seq}`);
+        }
+        if (split === selected.length) {
+          sender = applyTaskControl(sender, {
+            type: "task_history_end",
+            tid: 1,
+          });
+          observer = applyTaskControl(observer, {
+            type: "task_history_end",
+            tid: 1,
+          });
+          compare("history end");
+        }
+      }
+    }
   },
 );

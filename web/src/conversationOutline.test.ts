@@ -47,6 +47,8 @@ describe("conversation overview", () => {
       conversationOutline(task).map(({ kind, preview }) => [kind, preview]),
     ).toEqual([
       ["user", "replay"],
+      ["user", "steering"],
+      ["user", "removed"],
       ["user", "queued"],
       ["user", "Generated text 1015568748"],
       ["agent", "Generated text 1015568748 delta"],

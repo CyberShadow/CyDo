@@ -11,7 +11,7 @@ import cydo.protocol.references : ReferenceIndex;
 {
     string stream, driver;
     size_t seq;
-    JSONFragment envelope, base, anchor_base, launcher_base;
+    JSONFragment envelope, base, anchor_base, launcher_base, merge_base;
 }
 
 @JSONPartial struct Event
@@ -45,9 +45,8 @@ int main(string[] args)
             }
             auto actual = index.commit(frame.seq, frame.envelope.json);
             frames++;
-            void compare(string field, JSONFragment recorded, int indexed)
+            void compare(string field, JSONFragment recorded, JSONFragment expected)
             {
-                auto expected = Base.wire(indexed);
                 if (recorded.json == expected.json) return;
                 auto envelope = jsonParse!Envelope(frame.envelope.json);
                 auto eventType = envelope.unconfirmedUserEvent.json.length
@@ -57,9 +56,10 @@ int main(string[] args)
                     field, "\t", recorded.json.length ? recorded.json : "absent", "\t",
                     expected.json.length ? expected.json : "absent");
             }
-            compare("base", frame.base, actual.primary);
-            compare("anchor_base", frame.anchor_base, actual.anchor);
-            compare("launcher_base", frame.launcher_base, actual.launcher);
+            compare("base", frame.base, Base.wire(actual.primary));
+            compare("anchor_base", frame.anchor_base, Base.wire(actual.anchor));
+            compare("launcher_base", frame.launcher_base, Base.wire(actual.launcher));
+            compare("merge_base", frame.merge_base, Base.wire(actual.merge));
         }
     }
 

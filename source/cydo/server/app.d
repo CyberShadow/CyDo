@@ -1873,7 +1873,7 @@ class App
 	/// Send a terminal submission disposition to its originating browser.
 	private void sendBrowserSubmissionRejected(WebSocketAdapter ws,
 		string correlationId, int tid, BrowserSubmissionRejectionKind kind,
-		string reason, int attachment = -1, string errorField = null)
+		string reason, int attachment = -1, string errorField = null, bool publish = true)
 	{
 		if (kind == BrowserSubmissionRejectionKind.native_undo_refused)
 			clientHub.sendToSubscribed(tid,
@@ -1889,7 +1889,10 @@ class App
 		event.reason = reason;
 		event.attachment = attachment;
 		event.error_field = errorField;
-		sendBrowserSubmissionReceipt(ws, tid, Data(toJson(event).representation), true);
+		auto payload = Data(toJson(event).representation);
+		clientHub.sendTo(ws, payload);
+		if (publish)
+			clientHub.sendToSubscribedExcept(tid, ws, payload);
 	}
 
 	private void sendBrowserSubmissionDuplicate(WebSocketAdapter ws, int tid, string nonce)
@@ -2837,6 +2840,10 @@ class App
 			persistence.setTitle(tid, title);
 		if (json.overrides != TaskOverrides.init)
 			persistence.setOverrides(tid, toJson(json.overrides));
+		const nonce = json.correlation_id;
+		const lineage = td.history.lineage;
+		if (blocks.length > 0)
+			td.inFlightUiNonceLineage[nonce] = lineage;
 		// Send task_created only to the requesting client (unicast) so that
 		// parallel test workers don't steal each other's task IDs.
 		clientHub.sendTo(ws, Data(toJson(TaskCreatedMessage("task_created", tid, json.workspace, projectPath, 0, "", json.correlation_id, td.agentName)).representation));
@@ -2844,12 +2851,25 @@ class App
 		// Broadcast updated task state so all other clients see the new task.
 		broadcastTaskUpdate(tid);
 
-		// If content is provided, send it as the first message atomically
+		// The initial replay subscribes the origin before the atomic send.
 		if (blocks.length > 0)
-			submitInitialMessage(tid, blocks, MessageSource.user, json.correlation_id, (Exception failure) {
-				sendBrowserSubmissionRejected(ws, json.correlation_id, tid,
-					submissionRejectionKind(failure), browserSubmissionRejectionReason(failure));
-			}, ws).ignoreResult();
+		{
+			handleRequestHistory(ws, RequestHistory(tid: tid));
+			if (!requireSubmissionSubscription(ws, &tasks[tid], nonce))
+			{
+				releaseUiNonceLease(&tasks[tid], nonce, lineage);
+				return;
+			}
+			submitInitialMessage(tid, blocks, MessageSource.user, nonce, (Exception failure) {
+				auto kind = submissionRejectionKind(failure);
+				auto reason = browserSubmissionRejectionReason(failure);
+				releaseUiNonceLease(&tasks[tid], nonce, lineage, kind, reason);
+				sendBrowserSubmissionRejected(ws, nonce, tid, kind, reason);
+			}, ws).then((SubmissionOutcome outcome) {
+				if (outcome.rejection is null)
+					releaseUiNonceLease(&tasks[tid], nonce, lineage);
+			}).ignoreResult();
+		}
 	}
 
 	/// Create a top-level task at an entry point. It has no session until it
@@ -3436,7 +3456,26 @@ class App
 		return false;
 	}
 
+	private enum submissionSubscriptionReason = "Request task history before sending a message";
+
+	private bool requireSubmissionSubscription(WebSocketAdapter ws, TaskData* task, string nonce)
+	{
+		if (clientHub.isSubscribed(ws, task.tid))
+			return true;
+		task.cancelledNonces[nonce] = BrowserSubmissionRejection(
+			BrowserSubmissionRejectionKind.validation, submissionSubscriptionReason);
+		sendBrowserSubmissionRejected(ws, nonce, task.tid, BrowserSubmissionRejectionKind.validation,
+			submissionSubscriptionReason, publish: false);
+		return false;
+	}
+
 	private void handleUserMessage(WebSocketAdapter ws, WsMessage json)
+	{
+		if (!historyPipeline.deferSubmission(json.tid, ws, () { admitUserMessage(ws, json); }))
+			admitUserMessage(ws, json);
+	}
+
+	private void admitUserMessage(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		auto msgNonce = json.correlation_id;
@@ -3486,6 +3525,10 @@ class App
 				return;
 			}
 		}
+
+		// Loading durable history can itself invalidate the submission lineage.
+		if (td.history.lineage == submissionLineage && !requireSubmissionSubscription(ws, td, msgNonce))
+			return;
 
 		if (workspaceRefusal !is null)
 		{
@@ -5331,7 +5374,7 @@ class App
 	private void sendBrowserSubmissionReceipt(WebSocketAdapter submitter, int tid,
 		Data payload, bool publishLive)
 	{
-		if (submitter !is null)
+		if (submitter !is null && clientHub.isSubscribed(submitter, tid))
 			clientHub.sendTo(submitter, payload);
 		if (publishLive)
 			clientHub.sendToSubscribedExcept(tid, submitter, payload);
@@ -7110,6 +7153,9 @@ unittest
 	enum tid = 91;
 	auto configScratch = TestDir("a");
 	auto app = new App(configScratch.path);
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int id) => id in app.tasks,
+	));
 	app.tasks[tid] = TaskData(tid, "local", "/tmp");
 	app.tasks[tid].taskType = "implement";
 	app.tasks[tid].processQueue = new TaskProcessQueue(
@@ -7274,7 +7320,9 @@ unittest
 				getTask: (int tid) => tid in app.tasks,
 				snapshotTaskIds: () => app.tasks.keys,
 			));
-			app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost());
+			app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+				getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
+			));
 			auto exited = new Promise!ProcessState;
 			if (scenario == "send behind Dead")
 			{
@@ -8306,7 +8354,7 @@ version (unittest) private final class GatedSubmissionFixture
 		return image;
 	}
 
-	this(string dbPath, string root)
+	this(string dbPath, string root, Promise!DriverHistory delegate(int, HistoryAccess) loadDriverHistory = null)
 	{
 		app = new App(buildPath(root, "config"));
 		app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
@@ -8452,7 +8500,17 @@ version (unittest) private final class GatedSubmissionFixture
 			planBroadcast: (int broadcastTid, TranslatedEvent event) {
 				return app.planHistoryBroadcast(broadcastTid, event);
 			},
+			isSubscribed: &app.clientHub.isSubscribed,
+			subscribe: (WebSocketAdapter ws, int id, Nullable!HistoryOperations operations) {
+				app.clientHub.subscribe(ws, id, operations);
+			},
+			lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
+			recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
+			historyOperations: &app.historyOperationsForTask,
+			sendReplaySupplementalState: &app.sendHistoryReplaySupplementalState,
+			onHistorySubscribed: &app.onHistorySubscribed,
 			broadcastHistoryOperations: (int) {},
+			loadDriverHistory: loadDriverHistory,
 		));
 		app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 			getTask: (int lookupTid) {
@@ -8468,6 +8526,9 @@ version (unittest) private final class GatedSubmissionFixture
 				titlePromptTids ~= lookupTid;
 				return "";
 			},
+		));
+		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+			getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
 		));
 		session = new GatedSubmissionSession;
 		app.taskSessionRunner = new GatedSubmissionRunner(session, app);
@@ -9314,6 +9375,28 @@ unittest
 	verifyPersistedBrowserDuplicate(canonicalBrowserTranscript, persistedBrowserNonce);
 }
 
+@("A persisted Claude nonce gets the same duplicate reply before and after subscribing")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		auto app = fixture.app;
+		auto task = &app.tasks[fixture.tid];
+		assert(task.recentNonces.length == 0 && task.cancelledNonces.length == 0);
+		app.clientHub.unsubscribeAll(fixture.tid);
+		submitBrowserTestMessage(fixture, persistedBrowserNonce);
+		assertBrowserDuplicate(fixture, persistedBrowserNonce);
+		assert(!app.clientHub.isSubscribed(fixture.socket, fixture.tid));
+		assert(persistedBrowserNonce !in task.cancelledNonces);
+
+		app.handleRequestHistory(fixture.socket, RequestHistory(tid: fixture.tid));
+		assert(app.clientHub.isSubscribed(fixture.socket, fixture.tid));
+		fixture.socket.sent = null;
+		submitBrowserTestMessage(fixture, persistedBrowserNonce);
+		assertBrowserDuplicate(fixture, persistedBrowserNonce);
+		assert(fixture.session.sendCalls == 0);
+	});
+}
+
 @("Claude retires browser resends of both UUIDs in a persisted merge")
 unittest
 {
@@ -9499,6 +9582,7 @@ unittest
 		auto first = fixture.socket.sent[$-1];
 		auto receipt = jsonParse!SubmissionRejectionProbe(first);
 		assert(receipt.kind == "history_cancelled" && receipt.correlation_id == freshBrowserNonce);
+		fixture.app.clientHub.subscribe(fixture.socket, fixture.tid);
 		fixture.socket.sent = null;
 		submitBrowserTestMessage(fixture, freshBrowserNonce);
 		assert(fixture.session.sendCalls == 0 && fixture.socket.sent == [first]);
@@ -9613,46 +9697,7 @@ unittest
 	assert(!fixture.app.persistence.loadDraftImage(fixture.tid, stored.id).isNull);
 }
 
-@("A Claude local enqueue reaches its origin once regardless of subscription")
-unittest
-{
-	import std.algorithm : filter;
-	import std.array : array;
-
-	foreach (subscribed; [false, true])
-	{
-		auto projectScratch = TestDir("a");
-		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
-		auto app = fixture.app;
-		auto tid = fixture.tid;
-		app.tasks[tid].agentName = "claude";
-		app.tasks[tid].agentSessionId = "claude-session";
-		if (!subscribed)
-			app.clientHub.unsubscribeAll(tid);
-
-		auto observer = new SubmissionCaptureWebSocket;
-		scope(exit) observer.disconnect("test complete", DisconnectType.requested);
-		app.clientHub.add(observer);
-		app.clientHub.subscribe(observer, tid);
-
-		enum nonce = "00000000-0000-4000-8000-000000000051";
-		app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "prompt", nonce));
-		drainNextTicks();
-		assert(fixture.session.sendCalls == 1);
-
-		fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
-		drainNextTicks();
-		auto receipts = fixture.socket.sent.filter!(frame => "unconfirmedUserEvent" in parseJSON(frame)).array;
-		assert(receipts.length == 1);
-		auto receipt = jsonParse!UnconfirmedUserEventEnvelope(receipts[0]);
-		assert(receipt.tid == tid && receipt.browser_nonce == nonce && !receipt.agent_acked);
-		assert(observer.sent.filter!(frame => "unconfirmedUserEvent" in parseJSON(frame)).array == receipts);
-		assert(app.tasks[tid].history.length == 1);
-	}
-}
-
-@("An unsubscribed browser receives the stored agent-acknowledged submission immediately")
+@("A subscribed Claude browser and its observer receive one local-enqueue receipt")
 unittest
 {
 	import std.algorithm : filter;
@@ -9663,23 +9708,157 @@ unittest
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
-	auto task = &app.tasks[tid];
-	task.agentName = "test";
-	app.clientHub.unsubscribeAll(tid);
-	assert(!app.clientHub.hasSubscribers(tid) && task.history.isLoaded);
+	app.tasks[tid].agentName = "claude";
+	app.tasks[tid].agentSessionId = "claude-session";
+
+	auto observer = new SubmissionCaptureWebSocket;
+	scope(exit) observer.disconnect("test complete", DisconnectType.requested);
+	app.clientHub.add(observer);
+	app.clientHub.subscribe(observer, tid);
 
 	enum nonce = "00000000-0000-4000-8000-000000000051";
 	app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "prompt", nonce));
 	drainNextTicks();
-	assert(fixture.session.sendCalls == 1 && fixture.socket.sent.length == 0);
+	assert(fixture.session.sendCalls == 1);
 
-	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	fixture.session.accept(0, AgentSubmissionReceipt.localEnqueued);
 	drainNextTicks();
 	auto receipts = fixture.socket.sent.filter!(frame => "unconfirmedUserEvent" in parseJSON(frame)).array;
 	assert(receipts.length == 1);
 	auto receipt = jsonParse!UnconfirmedUserEventEnvelope(receipts[0]);
-	assert(receipt.tid == tid && receipt.correlation_id == nonce && receipt.agent_acked);
-	assert(task.history.length == 1 && parseJSON(receipts[0])["seq"].integer == 0);
+	assert(receipt.tid == tid && receipt.browser_nonce == nonce && !receipt.agent_acked);
+	assert(observer.sent.filter!(frame => "unconfirmedUserEvent" in parseJSON(frame)).array == receipts);
+	assert(app.tasks[tid].history.length == 1);
+}
+
+version (unittest) private enum HistorySubmissionCase { ordered, invalidWindow, disconnected }
+
+version (unittest) private void testDeferredBrowserSubmission(HistorySubmissionCase scenario)
+{
+	import std.algorithm : countUntil;
+	import cydo.workflow.history.native_history : DriverHistoryTestAgent;
+
+	auto scratch = TestDir("a");
+	auto read = new Promise!DriverHistory;
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path,
+		(int, HistoryAccess) => read);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "test";
+	task.history.reset(Watermark.driverServed());
+	auto agent = new DriverHistoryTestAgent;
+	auto access = HistoryAccess.driverServed(agent,
+		NativeHistoryProfile(agent.driver, "/unused-profile"), "driver-session");
+	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(access));
+
+	enum first = "00000000-0000-4000-8000-0000000000a1";
+	enum second = "00000000-0000-4000-8000-0000000000a2";
+	enum third = "00000000-0000-4000-8000-0000000000a3";
+	auto message = testBrowserSubmission(tid, "first", first);
+	SubmissionCaptureWebSocket sender;
+	sender = new SubmissionCaptureWebSocket((string frame) {
+		if (scenario == HistorySubmissionCase.ordered
+			&& jsonParse!TestPublicationProbe(frame).type == "task_history_end")
+			app.handleUserMessage(sender, testBrowserSubmission(tid, "third", third));
+	});
+	app.clientHub.add(sender);
+	scope(exit)
+		if (scenario != HistorySubmissionCase.disconnected)
+			sender.disconnect("test complete", DisconnectType.requested);
+	app.handleRequestHistory(sender, RequestHistory(tid: tid,
+		start_before: scenario == HistorySubmissionCase.invalidWindow ? 1 : 0));
+	app.handleUserMessage(sender, message);
+	if (scenario == HistorySubmissionCase.ordered)
+		app.handleUserMessage(sender, testBrowserSubmission(tid, "second", second));
+	assert(task.history.isLoading && sender.sent.length == 0 && fixture.session.sendCalls == 0);
+	if (scenario == HistorySubmissionCase.disconnected)
+		sender.disconnect("sender left", DisconnectType.requested);
+	read.fulfill(DriverHistory.init);
+	drainNextTicks();
+
+	if (scenario == HistorySubmissionCase.disconnected)
+	{
+		assert(sender.sent.length == 0 && fixture.session.sendCalls == 0 && task.history.length == 0);
+		return;
+	}
+	if (scenario == HistorySubmissionCase.invalidWindow)
+	{
+		assert(jsonParse!TestPublicationProbe(sender.sent[0]).type == "error");
+		auto rejection = assertBrowserRejection(sender, first, tid, BrowserSubmissionRejectionKind.validation);
+		assert(!app.clientHub.isSubscribed(sender, tid));
+		app.handleUserMessage(fixture.socket, message);
+		assert(assertBrowserRejection(fixture.socket, first, tid,
+			BrowserSubmissionRejectionKind.validation)["reason"] == rejection["reason"]);
+		drainNextTicks();
+		assert(fixture.session.sendCalls == 0 && task.history.length == 0);
+		return;
+	}
+
+	assert(app.clientHub.isSubscribed(sender, tid));
+	const historyEnd = sender.sent.countUntil!(frame =>
+		jsonParse!TestPublicationProbe(frame).type == "task_history_end");
+	assert(historyEnd >= 0);
+	assert(sender.sent[0 .. historyEnd].countUntil!(frame =>
+		("unconfirmedUserEvent" in parseJSON(frame)) !is null) == -1);
+	foreach (i, text; ["first", "second", "third"])
+	{
+		assert(fixture.session.sendCalls > i);
+		assert(fixture.session.contents[i] == [ContentBlock("text", text)]);
+		fixture.session.accept(i, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+	}
+	string[] receiptNonces;
+	foreach (frame; sender.sent[historyEnd + 1 .. $])
+		if ("unconfirmedUserEvent" in parseJSON(frame))
+			receiptNonces ~= jsonParse!UnconfirmedUserEventEnvelope(frame).browser_nonce;
+	assert(receiptNonces == [first, second, third]);
+	assert(fixture.session.sendCalls == 3 && task.history.length == 3);
+	auto outsider = new SubmissionCaptureWebSocket;
+	app.clientHub.add(outsider);
+	scope(exit) outsider.disconnect("test complete", DisconnectType.requested);
+	app.handleUserMessage(outsider, message);
+	assert(outsider.sent.length == 1);
+	assert(jsonParse!TestPublicationProbe(outsider.sent[0]).type == "cydo/submission_duplicate");
+	assert(fixture.session.sendCalls == 3);
+}
+
+@("Driver history ends before deferred browser receipts, preserving send order and deduplication")
+unittest { testDeferredBrowserSubmission(HistorySubmissionCase.ordered); }
+
+@("An initial asynchronous history error settles the deferred nonce for every tab")
+unittest { testDeferredBrowserSubmission(HistorySubmissionCase.invalidWindow); }
+
+@("A disconnected browser's deferred submission is dropped")
+unittest { testDeferredBrowserSubmission(HistorySubmissionCase.disconnected); }
+
+@("An unsubscribed browser submission is rejected before agent dispatch or storage")
+unittest
+{
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.agentName = "test";
+	app.clientHub.unsubscribeAll(tid);
+
+	auto observer = new SubmissionCaptureWebSocket;
+	scope(exit) observer.disconnect("test complete", DisconnectType.requested);
+	app.clientHub.add(observer);
+	app.clientHub.subscribe(observer, tid);
+
+	enum nonce = "00000000-0000-4000-8000-000000000051";
+	app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "prompt", nonce));
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 0 && task.history.length == 0);
+	assert(fixture.socket.sent.length == 1 && observer.sent.length == 0);
+	auto rejection = jsonParse!BrowserSubmissionRejectedEvent(fixture.socket.sent[0]);
+	assert(rejection.tid == tid && rejection.correlation_id == nonce
+		&& rejection.kind == BrowserSubmissionRejectionKind.validation
+		&& rejection.reason == "Request task history before sending a message");
 }
 @("Delayed acceptance preserves draft edits saved after submission")
 unittest
@@ -11097,14 +11276,14 @@ unittest
 
 			auto receipts = fixture.socket.sent
 				.filter!(frame => "unconfirmedUserEvent" in parseJSON(frame)).array;
-			assert(nonce in app.tasks[tid].recentNonces && receipts.length == 1
-				&& jsonParse!UnconfirmedUserEventEnvelope(receipts[0]).agent_acked);
+			assert(nonce in app.tasks[tid].recentNonces && receipts.length == 0);
 		}
 		else
 		{
 			auto receipt = jsonParse!SubmissionRejectionProbe(fixture.socket.sent[$ - 1]);
 			assert(receipt.type == "cydo/submission_rejected" && receipt.correlation_id == nonce
 				&& receipt.tid == tid && receipt.kind == "history_cancelled");
+			app.clientHub.subscribe(fixture.socket, tid);
 			app.handleUserMessage(fixture.socket, message);
 			drainNextTicks();
 			assert(submissionRejectionCount(fixture.socket.sent) == 2);
@@ -11577,13 +11756,15 @@ unittest
 	fixture.app.handleCreateTaskMsg(fixture.socket,
 		createMessage("rejected direct first message", "00000000-0000-4000-8000-000000000031"));
 	auto rejectedTid = latestTid();
-	fixture.app.clientHub.subscribe(fixture.socket, rejectedTid);
+	assert(fixture.app.clientHub.isSubscribed(fixture.socket, rejectedTid));
 	auto rejected = &fixture.app.tasks[rejectedTid];
 	auto rejectedCreationPublications = fixture.socket.sent.dup;
-	assert(rejectedCreationPublications.length == 3
+	assert(rejectedCreationPublications.length == 5
 		&& jsonParse!TaskCreatedMessage(rejectedCreationPublications[0]).type == "task_created"
 		&& jsonParse!FocusHintMessage(rejectedCreationPublications[1]).type == "focus_hint"
-		&& jsonParse!TaskUpdatedMessage(rejectedCreationPublications[2]).type == "task_updated");
+		&& jsonParse!TaskUpdatedMessage(rejectedCreationPublications[2]).type == "task_updated"
+		&& jsonParse!TaskHistoryStartMessage(rejectedCreationPublications[3]).tid == rejectedTid
+		&& jsonParse!TaskHistoryEndMessage(rejectedCreationPublications[4]).tid == rejectedTid);
 	assert(rejected.worktreeTid == rejectedTid
 		&& exists(fixture.app.taskPathResolver.worktreePath(rejected)));
 	auto beforeRejectedReceipt = rowFor(rejectedTid);
@@ -11656,13 +11837,15 @@ unittest
 	fixture.app.handleCreateTaskMsg(fixture.socket,
 		createMessage("accepted direct first message", "00000000-0000-4000-8000-000000000032"));
 	auto acceptedTid = latestTid();
-	fixture.app.clientHub.subscribe(fixture.socket, acceptedTid);
+	assert(fixture.app.clientHub.isSubscribed(fixture.socket, acceptedTid));
 	auto accepted = &fixture.app.tasks[acceptedTid];
 	auto acceptedCreationPublications = fixture.socket.sent.dup;
-	assert(acceptedCreationPublications.length == 3
+	assert(acceptedCreationPublications.length == 5
 		&& jsonParse!TaskCreatedMessage(acceptedCreationPublications[0]).type == "task_created"
 		&& jsonParse!FocusHintMessage(acceptedCreationPublications[1]).type == "focus_hint"
-		&& jsonParse!TaskUpdatedMessage(acceptedCreationPublications[2]).type == "task_updated");
+		&& jsonParse!TaskUpdatedMessage(acceptedCreationPublications[2]).type == "task_updated"
+		&& jsonParse!TaskHistoryStartMessage(acceptedCreationPublications[3]).tid == acceptedTid
+		&& jsonParse!TaskHistoryEndMessage(acceptedCreationPublications[4]).tid == acceptedTid);
 	assert(accepted.worktreeTid == acceptedTid
 		&& exists(fixture.app.taskPathResolver.worktreePath(accepted)));
 	auto beforeAcceptedReceipt = rowFor(acceptedTid);
@@ -11682,8 +11865,20 @@ unittest
 		&& accepted.lastSuggestions.items.length == 0 && fixture.titlePromptReads == 0
 		&& fixture.socket.sent.length == 0 && fixture.submissionMessages.length == 0
 		&& fixture.publicationOrder.length == 0);
+	enum atomicNonce = "00000000-0000-4000-8000-000000000032";
+	assert(accepted.inFlightUiNonceLineage[atomicNonce] == accepted.history.lineage);
+	auto peer = new SubmissionCaptureWebSocket;
+	fixture.app.clientHub.add(peer);
+	scope (exit) peer.disconnect("test complete", DisconnectType.requested);
+	auto replay = testBrowserSubmission(acceptedTid, "duplicate first send", atomicNonce);
+	fixture.app.handleUserMessage(peer, replay);
+	fixture.app.handleUserMessage(fixture.socket, replay);
+	drainNextTicks();
+	assert(peer.sent.length == 0 && fixture.socket.sent.length == 0);
+	assert(fixture.session.sendCalls == 4 && atomicNonce !in accepted.cancelledNonces);
 	fixture.session.accept(3, AgentSubmissionReceipt.localEnqueued);
 	drainNextTicks();
+	assert(atomicNonce !in accepted.inFlightUiNonceLineage && atomicNonce in accepted.recentNonces);
 	auto afterAcceptedReceipt = rowFor(acceptedTid);
 	assert(accepted.description == "accepted direct first message"
 		&& accepted.title == truncateTitle("accepted direct first message", 80)
@@ -12340,6 +12535,7 @@ unittest
 	}
 	fixture.app.tasks[draftTid].agentName = "claude";
 
+	fixture.app.clientHub.subscribe(fixture.socket, draftTid);
 	auto previewSendIndex = fixture.session.sendCalls;
 	fixture.app.handleUserMessage(fixture.socket,
 		testBrowserSubmission(draftTid, previewContent, "10000000-0000-4000-8000-000000000207"));
@@ -12530,6 +12726,7 @@ unittest
 		assert(afterSwitch.first_message.outcome == TaskPromptOutcome.rendered);
 		assert(afterSwitch.system_prompt.outcome == TaskPromptOutcome.none && afterSwitch.system_prompt_template.isNull);
 		assert(afterSwitch.first_message.text.canFind("later binding Blank prompt"));
+		fixture.app.clientHub.subscribe(fixture.socket, amendmentTid);
 		auto sendIndex = fixture.session.sendCalls;
 		fixture.app.handleUserMessage(fixture.socket,
 			testBrowserSubmission(amendmentTid, "description after type switch", "10000000-0000-4000-8000-000000000208"));
@@ -12645,6 +12842,7 @@ unittest
 		type.allowed_agents = SetInfo!(string[])(["test"], true);
 		assert(!resolveTaskAgentPolicy(fixture.app.config, type, task.workspace).allowed.canFind(task.agentName));
 
+		fixture.app.clientHub.subscribe(fixture.socket, tid);
 		auto sendIndex = fixture.session.sendCalls;
 		fixture.app.handleUserMessage(fixture.socket,
 			testBrowserSubmission(tid, description, "10000000-0000-4000-8000-000000000209"));
@@ -12700,6 +12898,7 @@ unittest
 
 		auto sends = fixture.session.sendCalls;
 		fixture.socket.sent = null;
+		fixture.app.clientHub.subscribe(fixture.socket, tid);
 		fixture.app.handleUserMessage(fixture.socket, testBrowserSubmission(tid, "first request", "10000000-0000-4000-8000-00000000020a"));
 		drainNextTicks();
 		assert(submissionRejectionCount(fixture.socket.sent) == 1);
@@ -12735,6 +12934,7 @@ unittest
 		auto imageOnly = testBrowserSubmission(tid, "", "10000000-0000-4000-8000-00000000020c");
 		auto image = fixture.uploadTestDraftPng(tid, imageOnly.correlation_id);
 		imageOnly.content = JSONFragment(toJson([ContentBlock(type: "draft_image", id: image.id)]));
+		fixture.app.clientHub.subscribe(fixture.socket, tid);
 		fixture.app.handleUserMessage(fixture.socket, imageOnly);
 		drainNextTicks();
 		assert(fixture.session.sendCalls == sends + 1);
@@ -12761,6 +12961,7 @@ unittest
 		auto sends = fixture.session.sendCalls;
 		auto ep = fixture.app.taskTypeCatalog.getEntryPointsForProject(projectPath).byName("isolated");
 		auto tid = fixture.app.createEntryPointTask("create", projectPath, "claude", ep);
+		fixture.app.clientHub.subscribe(fixture.socket, tid);
 		auto imageSend = testBrowserSubmission(tid, "", "10000000-0000-4000-8000-00000000020e");
 		auto image = fixture.uploadTestDraftPng(tid, imageSend.correlation_id);
 		imageSend.content = JSONFragment(toJson([ContentBlock(type: "draft_image", id: image.id)]));
@@ -12900,7 +13101,10 @@ unittest
 				if (launchPath == LaunchPath.resume)
 					app.handleWsMessage(socket, toJson(WsMessage(type: "resume", tid: tid)));
 				else
+				{
+					app.clientHub.subscribe(socket, tid);
 					app.handleWsMessage(socket, toJson(testBrowserSubmission(tid, "first request", "10000000-0000-4000-8000-000000000210")));
+				}
 			}
 
 			drainNextTicks();
@@ -13005,6 +13209,7 @@ unittest
 		drainNextTicks();
 		assert(app.tasks[childTid].status == TaskStatus.failed);
 
+		app.clientHub.subscribe(fixture.socket, childTid);
 		enum recovery = "Continue from the browser";
 		app.handleWsMessage(fixture.socket, toJson(testBrowserSubmission(childTid, recovery, "10000000-0000-4000-8000-000000000211")));
 		drainNextTicks();
@@ -13711,6 +13916,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	}
 	if (scenario == "send then delete")
 	{
+		fixture.app.clientHub.subscribe(fixture.socket, createdTid);
 		fixture.app.handleUserMessage(fixture.socket,
 			testBrowserSubmission(createdTid, "pending message", "00000000-0000-4000-8000-000000000101"));
 		auto deletingQueue = task.processQueue;
@@ -13725,8 +13931,11 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	{
 		bool atomic = scenario == "atomic create then end";
 		if (!atomic)
+		{
+			fixture.app.clientHub.subscribe(fixture.socket, createdTid);
 			fixture.app.handleUserMessage(fixture.socket,
 				testBrowserSubmission(createdTid, "first Codex message", "00000000-0000-4000-8000-000000000102"));
+		}
 		while (latestSession is null)
 			drainSubmissionTick();
 		auto session = latestSession;
@@ -14767,6 +14976,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			auto request = WsMessage(tid: createdTid);
 			if (scenario == "pending-successor-kill-wire")
 				task.relationType = "subtask";
+			fixture.app.clientHub.subscribe(sender, createdTid);
 			fixture.app.handleUserMessage(sender,
 				testBrowserSubmission(createdTid, "preserve in draft", nonce));
 			drainNextTicks();
@@ -14810,6 +15020,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			assert(relevant == ["task_reload", "session_ended"], to!string(relevant));
 			assert(submissionRejectionCount(fixture.socket.sent) == 0);
 			assert(nonce !in task.inFlightUiNonceLineage);
+			fixture.app.clientHub.subscribe(fixture.socket, createdTid);
 			fixture.app.handleUserMessage(fixture.socket, replay);
 			drainNextTicks();
 			assert(submissionRejectionCount(fixture.socket.sent) == 1);
@@ -14960,8 +15171,12 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			}
 			return;
 		}
+		// The separate sending tab holds the subscription. The original
+		// creation socket stays unsubscribed in these routing scenarios.
+		fixture.app.clientHub.unsubscribeAll(createdTid);
 		auto tab = new SubmissionCaptureWebSocket;
 		fixture.app.clientHub.add(tab);
+		fixture.app.clientHub.subscribe(tab, createdTid);
 		scope(exit)
 		{
 			fixture.app.clientHub.remove(tab);
@@ -14970,6 +15185,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		auto request = WsMessage(tid: createdTid);
 		void submit(string nonce = "00000000-0000-4000-8000-000000000106")
 		{
+			fixture.app.clientHub.subscribe(tab, createdTid);
 			fixture.app.handleUserMessage(tab, testBrowserSubmission(createdTid, "stale tab prompt", nonce));
 		}
 		void resume()
@@ -15309,6 +15525,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			if (reset || scenario == "kill after send")
 			{
 				auto oldCount = latestSession.sendCalls;
+				fixture.app.clientHub.subscribe(fixture.socket, createdTid);
 				fixture.app.handleUserMessage(fixture.socket,
 					testBrowserSubmission(createdTid, "stale tab prompt", "00000000-0000-4000-8000-000000000106"));
 				drainNextTicks();
@@ -17902,6 +18119,7 @@ unittest // Sending the first message to a pending task requires a project snaps
 	), new TreeTurns);
 	auto socket = new SubmissionCaptureWebSocket;
 	app.clientHub.add(socket);
+	app.clientHub.subscribe(socket, tid);
 	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
 
 	enum nonce = "00000000-0000-4000-8000-00000000003c";
@@ -19793,16 +20011,15 @@ unittest
 		assert(subscriber.sent.length == 3);
 		assert(jsonParse!ErrorMessage(subscriber.sent[0]).operation == "request_history");
 		assert(liveSubscriber.sent == subscriber.sent[1 .. $]);
-		assert(origin.sent.length >= 6);
+		assert(origin.sent.length >= 5);
 		assert(jsonParse!ErrorMessage(origin.sent[0]).operation == "request_history");
-		auto receipt = jsonParse!UnconfirmedUserEventEnvelope(origin.sent[1]);
+		assert(jsonParse!TaskHistoryStartMessage(origin.sent[1]).type == "task_history_start");
+		auto receipt = jsonParse!UnconfirmedUserEventEnvelope(origin.sent[2]);
 		assert(receipt.agent_acked && receipt.browser_nonce == nonce);
-		assert(parseJSON(origin.sent[1])["seq"].integer == 0);
-		assert(subscriber.sent[1] == origin.sent[1]);
+		assert(parseJSON(origin.sent[2])["seq"].integer == 0);
+		assert(subscriber.sent[1] == origin.sent[2]);
 		assert(parseJSON(subscriber.sent[2])["seq"].integer == 1);
 		assert(parseJSON(subscriber.sent[2])["event"]["item_id"].str == "retained");
-		assert(jsonParse!TaskHistoryStartMessage(origin.sent[2]).type == "task_history_start");
-		assert(origin.sent[3] == origin.sent[1]);
 		assert(jsonParse!TaskHistoryEndMessage(origin.sent[$ - 1]).type == "task_history_end");
 	}
 }
@@ -19870,7 +20087,7 @@ unittest
 		auto expected = rejectRequest ? ["error", "0", "1", "2"] :
 			["task_history_start", "0", "1", "2", "history_operations", "task_history_end"];
 		assert(summarize(outsider.sent) == ["error"]);
-		assert(summarize(origin.sent) == ["0"]);
+		assert(origin.sent.length == 0);
 		assert(summarize(observer.sent) == ["0", "1", "2"]);
 		if (received != expected)
 			failures ~= format!"reject=%s: expected %s, received %s; subscriber frames: %s"
@@ -22393,6 +22610,7 @@ version (unittest) private void testUnexpectedFirstPromptFailure(bool savedDraft
 	auto send = testBrowserSubmission(tid, prompt, nonce);
 	if (savedDraft)
 	{
+		app.clientHub.subscribe(fixture.socket, tid);
 		assert(task.status == TaskStatus.pending);
 		app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "set_draft",
 			tid: tid, content: JSONFragment(toJson(prompt)))));
@@ -25645,6 +25863,7 @@ version (unittest) private void assertUnavailableLiveBrowserSend(GatedSubmission
 	next.history.reset(Watermark.none());
 	next.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
 	auto message = testBrowserSubmission(nextTid, "follow-up", "00000000-0000-4000-8000-000000000078");
+	app.clientHub.subscribe(fixture.socket, nextTid);
 	app.handleUserMessage(fixture.socket, message);
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 1);

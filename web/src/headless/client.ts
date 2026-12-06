@@ -60,6 +60,7 @@ export class HarnessClient {
   private readonly sent: Readonly<Record<string, unknown>>[] = [];
   readonly sentFrames: readonly Readonly<Record<string, unknown>>[] = this.sent;
   private historyRequests = this.createHistoryRequests();
+  private readonly atomicCreates = new Set<string>();
   private readonly createdTasks = new Map<
     string,
     { tid: number; accepted: boolean }
@@ -137,6 +138,7 @@ export class HarnessClient {
               agentAcked,
               seq,
               correlationId,
+              base,
             ) => {
               if (this.historyRequests.isDeleted(tid)) return;
               const created = this.createdTasks.get(
@@ -151,6 +153,7 @@ export class HarnessClient {
                 agentAcked,
                 seq,
                 correlationId,
+                base,
               );
             },
             reportClientError: (message) => {
@@ -198,14 +201,23 @@ export class HarnessClient {
       case "tasks_list":
         this.ready ||= msg.complete;
         break;
-      case "task_created":
+      case "task_created": {
         if (msg.correlation_id)
           this.createdTasks.set(msg.correlation_id, {
             tid: msg.tid,
             accepted: false,
           });
-        this.historyRequests.subscribe(msg.tid);
+        if (
+          msg.correlation_id &&
+          this.atomicCreates.delete(msg.correlation_id)
+        ) {
+          this.historyRequests.expectReply(msg.tid);
+          this.model.requestHistory(msg.tid);
+        } else {
+          this.historyRequests.subscribe(msg.tid);
+        }
         break;
+      }
       case "task_updated":
         if (normalizeParentTid(msg.task.parent_tid) !== undefined)
           this.historyRequests.subscribe(msg.task.tid);
@@ -393,14 +405,15 @@ export class HarnessClient {
   ) {
     const correlation_id = crypto.randomUUID();
     const cursor = this.frames.length;
-    this.send({
-      entry_point: "agentic",
-      ...fields,
-      type: "create_task",
-      correlation_id,
-    });
     const needsReceipt = (fields.content?.length ?? 0) > 0;
+    if (needsReceipt) this.atomicCreates.add(correlation_id);
     try {
+      this.send({
+        entry_point: "agentic",
+        ...fields,
+        type: "create_task",
+        correlation_id,
+      });
       return await this.waitFor(
         needsReceipt ? "first submission receipt" : "task_created",
         () => {
@@ -419,6 +432,7 @@ export class HarnessClient {
         timeoutMs,
       );
     } finally {
+      this.atomicCreates.delete(correlation_id);
       this.createdTasks.delete(correlation_id);
     }
   }
@@ -657,7 +671,6 @@ export class HarnessClient {
       this.priorDiagnostics.add(diagnostic);
     this.model = new TaskModel();
     this.historyRequests = this.createHistoryRequests();
-    this.createdTasks.clear();
     this.ready = false;
     this.close();
   }

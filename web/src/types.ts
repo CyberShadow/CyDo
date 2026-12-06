@@ -1,3 +1,4 @@
+import type { StoredSubmissions } from "./storedSubmissions";
 // Shared display types for the UI.
 //
 // These are the frontend's internal representations — distinct from the
@@ -65,9 +66,13 @@ export interface DisplayMessage {
   ackState?: 1 | 2 | 3 | 4;
   /** Nonce correlating this message to a send; present on ackState≥3 messages. */
   nonce?: string;
+  /** The local send had no durable outbox entry because its write failed. */
+  outboxWriteFailed?: boolean;
   nativeSubmissionUuid?: string;
   correlationId?: string;
   mergedUuids?: string[];
+  /** Creating-frame identities used only for merge membership. */
+  mergeIdentities?: readonly (string | undefined)[];
   pending?: boolean;
   /** Agent echoed this message on receipt (submitted to the harness), but no
    *  assistant output has proven it reached the LLM's context yet. */
@@ -148,6 +153,10 @@ export interface DisplayMessage {
   nativeId?: string;
   /** Stored event that created the current base target. */
   originSeq?: number;
+  /** Kind of stored user entity at originSeq. */
+  userOrigin?: "receipt" | "start" | "echo";
+  /** Earliest origin of the stored user entity visible to this replay. */
+  userEntity?: number;
   noticeOrigins?: Map<string, number | undefined>;
   contextRecords?: AgentContextEvent[];
   setupContext?: AgentContextEvent[];
@@ -414,6 +423,9 @@ export interface TaskState {
   /** Number of history events received so far during loading. */
   historyReceived?: number;
   historyWindowStart: number;
+  storedSubmissions?: StoredSubmissions;
+  merges?: Map<number, { entity: number; members: ReadonlySet<string> }>;
+  optimisticNonces?: ReadonlySet<string>;
   historyLength: number;
   historyUserBeforeWindow: boolean;
   historyWindowRequest?: number;

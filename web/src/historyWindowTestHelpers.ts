@@ -10,10 +10,13 @@ export type HistoryOperation =
   | Extract<ReplayOperation, { seq: number }>
   | {
       kind: "unconfirmed";
+      base?: number | null;
       seq: number;
       event: AgnosticEvent;
-      correlationId: string;
+      browserNonce?: string;
+      correlationId?: string;
       nativeUuid?: string;
+      agentAcked?: boolean;
     };
 
 export function stampHistoryOperations(
@@ -23,12 +26,10 @@ export function stampHistoryOperations(
   const references = replayReferenceRecorder(driver);
   return operations.map((op): HistoryOperation => {
     if (op.kind === "unconfirmed") {
-      references.recordReceipt(op.seq, {
-        event: op.event,
-        browserNonce: op.correlationId,
-        correlationId: op.correlationId,
-        nativeUuid: op.nativeUuid,
-      });
+      return {
+        ...op,
+        base: references.recordReceipt(op.seq, op),
+      };
     } else if (op.kind === "event") {
       return { ...op, refs: references.emit(op.event, op.seq) };
     }
@@ -44,8 +45,12 @@ export function append(state: TaskState, operations: HistoryOperation[]) {
       state = reduceUnconfirmedUserMessage(
         state,
         op.event,
-        op.correlationId,
+        op.browserNonce,
         op.nativeUuid,
+        op.agentAcked,
+        op.seq,
+        op.correlationId,
+        op.base,
       );
     } else if (op.seq >= state.historyWindowStart) {
       state = replaceHistoryBoundary(state, op.event, op.seq);
@@ -82,21 +87,12 @@ function firstSeq(message: DisplayMessage) {
   return Array.isArray(message.seq) ? message.seq[0] : message.seq;
 }
 
-// Unconfirmed envelopes have a position in the store but no wire seq.
-export function unconfirmedPositions(operations: HistoryOperation[]) {
-  return new Map(
-    operations.flatMap((op) =>
-      op.kind === "unconfirmed" ? [[op.correlationId, op.seq] as const] : [],
-    ),
-  );
-}
-
 // Resolve display references using only the selected rows so allocation order
 // in the discarded prefix cannot affect the comparison.
 export function transcript(
   state: TaskState,
   start: number,
-  unconfirmed?: ReadonlyMap<string, number> | "all",
+  includeLocalRows = false,
 ) {
   const included = new Set<DisplayMessage>();
   const children = new Map<string, DisplayMessage[]>();
@@ -107,13 +103,9 @@ export function transcript(
       else children.set(row.parentToolUseId, [row]);
     } else {
       const seq = firstSeq(row);
-      const storedPosition =
-        row.isProvisional && row.nonce !== undefined && unconfirmed !== "all"
-          ? unconfirmed?.get(row.nonce)
-          : undefined;
       if (
-        (seq ?? storedPosition ?? -1) >= start ||
-        (unconfirmed === "all" && row.isProvisional && seq === undefined)
+        (seq ?? -1) >= start ||
+        (includeLocalRows && row.isProvisional && seq === undefined)
       ) {
         included.add(row);
       }
@@ -137,29 +129,31 @@ export function transcript(
   const messages = state.messages.filter((row) => included.has(row));
   const messageIds = new Map(messages.map(({ id }, index) => [id, index]));
   return {
-    messages: messages.map(({ id, blockIds, ...message }) => ({
-      ...message,
-      // A receipt before the cut can add a second copy of the echo's native
-      // identity. Compare that identity once in bounded transcript views.
-      nativeSubmissionUuid:
-        start > 0 && message.nativeSubmissionUuid === message.nativeId
-          ? undefined
-          : message.nativeSubmissionUuid,
-      id: messageIds.get(id),
-      blocks: blockIds?.map((key, index) => {
-        const block = state.blocks.get(key)!;
-        return {
-          ...block,
-          itemId:
-            block.type === "diagnostic" ||
-            block.type === "unrecognized" ||
-            block.type === "command_output"
-              ? index
-              : block.itemId,
-          enrichment: state.itemEnrichments.get(key),
-        };
+    messages: messages.map(
+      ({ id, blockIds, userEntity: _userEntity, ...message }) => ({
+        ...message,
+        // A receipt before the cut can add a second copy of the echo's native
+        // identity. Compare that identity once in bounded transcript views.
+        nativeSubmissionUuid:
+          start > 0 && message.nativeSubmissionUuid === message.nativeId
+            ? undefined
+            : message.nativeSubmissionUuid,
+        id: messageIds.get(id),
+        blocks: blockIds?.map((key, index) => {
+          const block = state.blocks.get(key)!;
+          return {
+            ...block,
+            itemId:
+              block.type === "diagnostic" ||
+              block.type === "unrecognized" ||
+              block.type === "command_output"
+                ? index
+                : block.itemId,
+            enrichment: state.itemEnrichments.get(key),
+          };
+        }),
       }),
-    })),
+    ),
     trackedFiles: [...state.trackedFiles].flatMap(([path, file]) => {
       const edits = file.edits
         .filter((edit) => toolIds.has(edit.toolUseId))
@@ -197,7 +191,7 @@ export function reducerStarts(
 
 export function canonicalReplay(state: TaskState, before: TaskState) {
   return {
-    ...transcript(state, 0, "all"),
+    ...transcript(state, 0, true),
     msgIdCounter: state.msgIdCounter - before.msgIdCounter,
     historyWindowStart: state.historyWindowStart,
     historyLength: state.historyLength,

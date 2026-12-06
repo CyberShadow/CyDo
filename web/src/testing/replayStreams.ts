@@ -1,3 +1,4 @@
+import { insertOptimisticUserInput } from "../taskFrames";
 import type { HistoryReferences } from "../frameDispatch";
 import type { AgnosticEvent, ItemStartedEvent } from "../protocol";
 import { makeTaskState, type TaskState } from "../types";
@@ -20,30 +21,31 @@ export type ReplayOperation =
   | { kind: "reject"; nonce: string };
 
 type Driver = "claude" | "codex";
-const queuedMessages = [
-  "reject",
-  "replay",
-  "pending-replay",
-  "steering",
-  "removed",
-  "cancelled",
-] as const;
+const queuedMessages = ["reject", "replay", "pending-replay"] as const;
 
 export function replayInitialState(driver: Driver): TaskState {
-  return {
-    ...makeTaskState(1),
-    driver,
-    messages: queuedMessages.map((nonce, index) => ({
-      id: `opt-${index + 1}`,
-      type: "user",
-      content: [{ type: "text", text: nonce }],
-      ackState: nonce === "replay" || nonce === "pending-replay" ? 3 : 4,
-      pending: true,
-      nonce,
-      isProvisional: true,
-    })),
-    msgIdCounter: queuedMessages.length,
-  };
+  return insertOptimisticUserInput(
+    {
+      ...makeTaskState(1),
+      driver,
+      messages: queuedMessages.slice(1).map((nonce, index) => ({
+        id: `opt-${index + 2}`,
+        type: "user",
+        content: [{ type: "text", text: nonce }],
+        ackState: 3,
+        pending: true,
+        nonce,
+        isProvisional: true,
+      })),
+      msgIdCounter: queuedMessages.length,
+    },
+    {
+      id: "opt-1",
+      nonce: "reject",
+      content: [{ type: "text", text: "reject" }],
+    },
+    0,
+  );
 }
 
 export function* replayStream(
@@ -55,7 +57,7 @@ export function* replayStream(
   }: { windowed?: boolean; topLevelSidechain?: "block" | "turn" } = {},
 ): Generator<ReplayOperation> {
   let seq = windowed ? -1 : 0;
-  const references = replayReferenceRecorder();
+  const references = replayReferenceRecorder(driver);
   function* emit(event: BoundaryEvent): Generator<ReplayOperation> {
     const eventSeq = ++seq;
     const refs = references.emit(event, eventSeq);
@@ -86,6 +88,15 @@ export function* replayStream(
   yield* emit({
     type: "item/started",
     item_type: "user_message",
+    item_id: "enqueue-replay",
+    uuid: "enqueue-replay",
+    browser_nonce: "replay",
+    pending: true,
+    content: [{ type: "text", text: "replay" }],
+  });
+  yield* emit({
+    type: "item/started",
+    item_type: "user_message",
     item_id: "replay-user",
     uuid: "replay-user",
     browser_nonce: "replay",
@@ -104,11 +115,19 @@ export function* replayStream(
     is_replay: true,
   });
   for (const consumed_as of ["steering", "removed", "cancelled"]) {
+    const uuid = `enqueue-${consumed_as}`;
+    yield* emit({
+      type: "item/started",
+      item_type: "user_message",
+      item_id: uuid,
+      uuid,
+      pending: true,
+      content: [{ type: "text", text: consumed_as }],
+    });
     yield* emit({
       type: "user_message/consumed",
-      uuid: "",
+      uuid,
       consumed_as,
-      correlation_id: consumed_as,
     });
   }
   yield* emit({

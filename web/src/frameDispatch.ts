@@ -57,6 +57,7 @@ export interface HistoryReferences {
   base?: number | null;
   anchorBase?: number | null;
   launcherBase?: number | null;
+  mergeBase?: number | null;
 }
 
 type ReferenceRule = "absent" | "nullable" | "non-null";
@@ -69,11 +70,12 @@ export function validateHistoryReferences(
     ? event
     : (event?.type ?? "unconfirmedUserEvent"),
 ): void {
-  const targets = historyReferenceTargets(event);
+  const targets = historyReferenceTargets(event, refs?.mergeBase !== undefined);
   for (const [field, value] of [
     ["base", refs?.base],
     ["anchor_base", refs?.anchorBase],
     ["launcher_base", refs?.launcherBase],
+    ["merge_base", refs?.mergeBase],
   ] as const) {
     const target = targets[field];
     const rule = target
@@ -182,18 +184,29 @@ export class ServerFrameGate {
   }
 }
 
+function validateBrowserNonce(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value.length === 0)
+    throw new Error("Invalid browser_nonce");
+  return value;
+}
+
 export function dispatchServerFrame(
   raw: Record<string, unknown>,
   handlers: FrameHandlers,
   gate?: ServerFrameGate,
 ) {
   const seq = typeof raw.seq === "number" ? raw.seq : undefined;
-  const refs =
-    "base" in raw || "anchor_base" in raw || "launcher_base" in raw
+  const refs: HistoryReferences | undefined =
+    "base" in raw ||
+    "anchor_base" in raw ||
+    "launcher_base" in raw ||
+    "merge_base" in raw
       ? {
           base: readBase(raw.base, "base"),
           anchorBase: readBase(raw.anchor_base, "anchor_base"),
           launcherBase: readBase(raw.launcher_base, "launcher_base"),
+          mergeBase: readBase(raw.merge_base, "merge_base"),
         }
       : undefined;
   const tid = raw.tid;
@@ -203,8 +216,16 @@ export function dispatchServerFrame(
       ? (raw.event as AgnosticEvent | undefined)
       : undefined;
   const receipt = taskEnvelope && "unconfirmedUserEvent" in raw;
-  const browserNonce =
-    typeof raw.browser_nonce === "string" ? raw.browser_nonce : undefined;
+  const browserNonce = receipt
+    ? validateBrowserNonce(raw.browser_nonce)
+    : undefined;
+  if (
+    ordinary?.type === "item/started" &&
+    ordinary.item_type === "user_message"
+  )
+    validateBrowserNonce(ordinary.browser_nonce);
+  if (raw.type === "cydo/submission_duplicate")
+    validateBrowserNonce(raw.browser_nonce);
   const nativeUuid =
     typeof raw.native_uuid === "string" ? raw.native_uuid : undefined;
   validateHistoryReferences(

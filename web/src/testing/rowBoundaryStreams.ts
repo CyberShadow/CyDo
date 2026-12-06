@@ -79,6 +79,7 @@ function fixture(
 ) {
   const operations = stampHistoryOperations(
     events.map((event, seq) => ({ kind: "event", event, seq, ts: seq + 1 })),
+    driver,
   );
   return { name, driver, ...options, operations };
 }
@@ -158,6 +159,7 @@ export const unconfirmedStderrStream = {
           ? {
               ...op,
               kind: "unconfirmed",
+              browserNonce: "persisted-submission",
               correlationId: "persisted-submission",
             }
           : op,
@@ -175,6 +177,7 @@ const confirmedEcho = fixture(
     {
       ...user("confirmed-echo"),
       correlation_id: "submission-nonce",
+      browser_nonce: "submission-nonce",
       uuid: "native-uuid",
     },
     start("next-reply"),
@@ -189,12 +192,42 @@ export const confirmedEchoStream = {
     confirmedEcho.operations.map(
       (op): HistoryOperation =>
         op.event.type === "item/started" && op.event.item_id === "pending-echo"
-          ? { ...op, kind: "unconfirmed", correlationId: "submission-nonce" }
+          ? {
+              ...op,
+              kind: "unconfirmed",
+              browserNonce: "submission-nonce",
+              correlationId: "submission-nonce",
+              nativeUuid: "native-uuid",
+            }
           : op,
     ),
     "codex",
   ),
 };
+
+const enqueueStreams = (["steering", "removed", "turn_start"] as const).map(
+  (consumed_as) => {
+    const queued = { ...user("queued"), uuid: "enqueue-1", pending: true };
+    const echo = { ...user("confirmed"), uuid: "native-1" };
+    return fixture(
+      `queued user consumed as ${consumed_as}`,
+      "codex",
+      [
+        queued,
+        user("window-start"),
+        {
+          type: "user_message/consumed",
+          uuid: queued.uuid,
+          native_uuid: echo.uuid,
+          consumed_as,
+        },
+        ...(consumed_as === "turn_start" ? [echo] : []),
+        ...secondReply,
+      ],
+      { allSplits: true },
+    );
+  },
+);
 
 // Stored merge batches from task 57920's hold-repeat and hold-delayed traces.
 // Preserve the original seqs for the batch, then extend it with a second turn.
@@ -221,6 +254,7 @@ function claudeMergeStream(
       kind: "unconfirmed",
       seq: 18 + i,
       event: { ...userMessage(prompts[i]!), pending: true },
+      browserNonce: nativeUuid,
       correlationId: nativeUuid,
       nativeUuid,
     }),
@@ -265,25 +299,28 @@ function claudeMergeStream(
     name,
     driver: "claude" as const,
     allSplits: true,
-    operations: stampHistoryOperations([
-      ...receipts,
-      event(26, echo(first, prompts[0]!)),
-      event(27, echo(second, prompts[1]!)),
-      event(28, {
-        type: "session/init",
-        session_id: sessionId,
-        model: "claude-opus-5-5",
-        cwd: "/tmp/cydo-test-workspace",
-        tools: [],
-        agent_version: "2.1.330",
-        permission_mode: "default",
-        supports_file_revert: true,
-      }),
-      event(29, echo(canonical, prompts.join("\n"))),
-      ...(mergeSeq === 30 ? [merge, ...reply] : [...reply, merge]),
-      event(36, result),
-      ...secondReply.map((next, i) => event(38 + i, next)),
-    ]),
+    operations: stampHistoryOperations(
+      [
+        ...receipts,
+        event(26, echo(first, prompts[0]!)),
+        event(27, echo(second, prompts[1]!)),
+        event(28, {
+          type: "session/init",
+          session_id: sessionId,
+          model: "claude-opus-5-5",
+          cwd: "/tmp/cydo-test-workspace",
+          tools: [],
+          agent_version: "2.1.330",
+          permission_mode: "default",
+          supports_file_revert: true,
+        }),
+        event(29, echo(canonical, prompts.join("\n"))),
+        ...(mergeSeq === 30 ? [merge, ...reply] : [...reply, merge]),
+        event(36, result),
+        ...secondReply.map((next, i) => event(38 + i, next)),
+      ],
+      "claude",
+    ),
   };
 }
 
@@ -313,7 +350,131 @@ const heldClaudeMergeStream = claudeMergeStream(
   "[Request interrupted by user for tool use]\n",
 );
 
-export const rowBoundaryStreams = [
+const echoBeforeReceiptStream = {
+  name: "matched receipt after echo",
+  driver: "codex" as const,
+  allSplits: true,
+  operations: stampHistoryOperations(
+    [
+      {
+        kind: "event",
+        seq: 10,
+        ts: 11,
+        event: {
+          ...user("echo"),
+          uuid: "native-echo",
+          correlation_id: "receipt-submission",
+        },
+      },
+      { kind: "event", seq: 11, ts: 12, event: start("reply") },
+      {
+        kind: "unconfirmed",
+        seq: 12,
+        browserNonce: "receipt-submission",
+        correlationId: "receipt-submission",
+        event: { ...user("receipt"), pending: true },
+        agentAcked: true,
+      },
+      {
+        kind: "event",
+        seq: 14,
+        ts: 15,
+        event: {
+          type: "user_message/consumed",
+          uuid: "native-echo",
+          consumed_as: "steering",
+        },
+      },
+      { kind: "event", seq: 15, ts: 16, event: stop() },
+    ],
+    "codex",
+  ),
+};
+
+const claudeMergeIdentityStreams = [
+  {
+    name: "Claude merge names the member echo UUID",
+    memberEchoUuid: "00000000-0000-4000-8000-000000000001",
+    userOrigins: [3],
+  },
+  {
+    name: "Claude merge names only the replaced receipt's native UUID",
+    memberEchoUuid: "member-echo",
+    userOrigins: [2, 3],
+  },
+].map(({ name, memberEchoUuid, userOrigins }) => {
+  // The Claude 2.1.330 interrupt capture uses the member echo UUID in
+  // mergedSendUuids. The verifier's variant changes only that echo UUID.
+  const nativeUuid = "00000000-0000-4000-8000-000000000001";
+  const canonicalUuid = "00000000-0000-4000-8000-000000000002";
+  const nonce =
+    memberEchoUuid === nativeUuid ? nativeUuid : "member-browser-nonce";
+  const operations = stampHistoryOperations(
+    [
+      {
+        kind: "unconfirmed",
+        seq: 1,
+        event: { ...user("member"), pending: true },
+        browserNonce: nonce,
+        correlationId: nonce,
+        nativeUuid,
+      },
+      {
+        kind: "event",
+        seq: 2,
+        ts: 2,
+        event: {
+          ...user("member"),
+          uuid: memberEchoUuid,
+          browser_nonce: nonce,
+          is_replay: true,
+        },
+      },
+      {
+        kind: "event",
+        seq: 3,
+        ts: 3,
+        event: {
+          ...user("member\ncanonical"),
+          uuid: canonicalUuid,
+          is_replay: true,
+        },
+      },
+      {
+        kind: "event",
+        seq: 4,
+        ts: 4,
+        event: {
+          type: "user_message/merged",
+          uuid: canonicalUuid,
+          merged_uuids: [nativeUuid],
+        },
+      },
+      {
+        kind: "event",
+        seq: 5,
+        ts: 5,
+        event: { ...user("late member"), uuid: nativeUuid },
+      },
+    ],
+    "claude",
+  );
+  return {
+    name,
+    driver: "claude" as const,
+    allSplits: true,
+    operations,
+    userOrigins,
+  };
+});
+
+export const rowBoundaryStreams: {
+  name: string;
+  driver: TaskState["driver"];
+  allSplits?: boolean;
+  operations: HistoryOperation[];
+  userOrigins?: number[];
+}[] = [
   fixture("standalone run owner for a backgrounding-only update", "claude", [
     { type: "task/started", task_id: "standalone" },
     user("window-start"),
@@ -327,10 +488,13 @@ export const rowBoundaryStreams = [
     { type: "task/updated", task_id: "run", extras: {} },
   ]),
   ...seeded,
+  echoBeforeReceiptStream,
   unconfirmedStderrStream,
   confirmedEchoStream,
+  ...enqueueStreams,
   lateClaudeMergeStream,
   heldClaudeMergeStream,
+  ...claudeMergeIdentityStreams,
   fixture(
     "Claude retraction names a pre-window reply",
     "claude",

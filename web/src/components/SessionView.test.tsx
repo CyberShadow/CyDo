@@ -178,6 +178,8 @@ it("hides stale overview entries during replacement replay", ({
   expect(published.querySelector('[role="status"]')).toBeNull();
   expect(entries(published)).toEqual([
     "replay",
+    "steering",
+    "removed",
     "queued",
     "Generated text 1017233273",
     "Generated text 1017233273 delta",
@@ -414,6 +416,53 @@ it("shows the pool assignment label until the task has a concrete agent", () => 
   expect(chip()?.textContent).toBe("member");
   expect(chip()?.querySelector(".task-bar-pool-marker")).toBeNull();
   expect(infoAgent()).toBe("member (Work)");
+});
+
+it("shows a shared pending send when a storage event reaches an empty timeline", async () => {
+  const root = roots.create();
+  const key = "cydo.outbox.v1";
+  roots.render(session({ historyLoaded: true, isProcessing: false }), root);
+  expect(root.querySelector(".welcome-prompt")).not.toBeNull();
+
+  const newValue = JSON.stringify([
+    {
+      tid: 7,
+      nonce: "pending-from-another-tab",
+      content: [{ type: "text", text: "Shared pending message" }],
+      createdAt: 0,
+    },
+  ]);
+  try {
+    await act(() => {
+      localStorage.setItem(key, newValue);
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key,
+          newValue,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(root.querySelector(".user-message.ack-4")?.textContent).toContain(
+      "Shared pending message",
+    );
+    expect(root.querySelector(".welcome-prompt")).toBeNull();
+
+    await act(() => {
+      localStorage.removeItem(key);
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key,
+          oldValue: newValue,
+          storageArea: localStorage,
+        }),
+      );
+    });
+    expect(root.querySelector(".user-message")).toBeNull();
+    expect(root.querySelector(".welcome-prompt")).not.toBeNull();
+  } finally {
+    localStorage.removeItem(key);
+  }
 });
 
 it("ignores an acknowledged recovery when AskUser releases the composer", async () => {

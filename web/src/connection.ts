@@ -277,7 +277,7 @@ export class Connection {
   }
 
   sendMessage(tid: number, content: ContentBlock[], nonce: string) {
-    this.send(
+    return this.send(
       JSON.stringify({
         type: "message",
         tid,

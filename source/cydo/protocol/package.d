@@ -980,7 +980,9 @@ enum BrowserSubmissionRejectionKind : string
 /// cydo/submission_rejected — sender-only terminal disposition for a browser
 /// submission. `correlation_id` is the create_task correlation or message
 /// nonce supplied by the browser. `tid` is absent when create validation
-/// or attachment conversion failed before a task was allocated.
+/// or attachment conversion failed before a task was allocated. An admission
+/// rejection for an unsubscribed socket is final for the nonce within one
+/// server process. After a restart that nonce can still be accepted once.
 struct BrowserSubmissionRejectedEvent
 {
 	string type = "cydo/submission_rejected";
@@ -1348,7 +1350,9 @@ struct TranslatedEvent
 
 // ── Envelope structs ───────────────────────────────────────────────────────
 
-/// The workspace is empty for an unscoped task view.
+/// The workspace is empty for an unscoped task view. A message is judged
+/// after the same socket's earlier history request for the task. An atomic
+/// create with a first prompt receives the history reply as part of creation.
 struct RequestHistory
 {
 	string type = "request_history";

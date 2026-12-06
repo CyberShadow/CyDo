@@ -7,8 +7,10 @@ import type { AgnosticEvent } from "./protocol";
 import { makeTaskState } from "./types";
 import type { TaskState, TaskStatus } from "./types";
 import { dispatchServerFrame } from "./frameDispatch";
-import { reduceMessageIn } from "./sessionReducer";
-import { reduceUnconfirmedUserMessage } from "./taskFrames";
+import {
+  reduceTaskEventIn,
+  reduceUnconfirmedUserMessageIn,
+} from "./taskFrames";
 import { WriteBatch } from "./writeBatch";
 import { createOrdinaryDraftStore } from "./ordinaryDraftStore";
 
@@ -48,6 +50,7 @@ type ExportEventEnvelope = { tid: number; seq: number } & (
     }
   | {
       unconfirmedUserEvent: AgnosticEvent;
+      base?: number | null;
       browser_nonce?: string;
       native_uuid?: string;
       agent_acked?: boolean;
@@ -125,7 +128,7 @@ function buildTasksFromExportData(data: ExportData): Map<string, TaskState> {
     for (const frame of events) {
       dispatchServerFrame(frame, {
         onTaskMessage: (_tid, event, seq, _ts, refs) => {
-          state = reduceMessageIn(batch, state, event, seq, undefined, refs);
+          state = reduceTaskEventIn(batch, state, event, seq, undefined, refs);
         },
         onUnconfirmedUserMessage: (
           _tid,
@@ -135,8 +138,10 @@ function buildTasksFromExportData(data: ExportData): Map<string, TaskState> {
           acked,
           seq,
           correlation,
+          base,
         ) => {
-          state = reduceUnconfirmedUserMessage(
+          state = reduceUnconfirmedUserMessageIn(
+            batch,
             state,
             event,
             nonce,
@@ -144,6 +149,7 @@ function buildTasksFromExportData(data: ExportData): Map<string, TaskState> {
             acked,
             seq,
             correlation,
+            base,
           );
         },
         onHistoryBoundaryReplaced: null,

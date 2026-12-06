@@ -1,3 +1,4 @@
+import type { AgnosticEvent } from "./protocol";
 import type { CydoMeta, DisplayMessage } from "./types";
 
 type UserTextBlock = { type: string; text?: string };
@@ -39,4 +40,13 @@ export function submissionIdentities(message: DisplayMessage): string[] {
     message.nonce,
     ...(message.mergedUuids ?? []),
   ].filter((identity) => identity !== undefined);
+}
+
+/** Only a stamped user echo confirms a browser submission. */
+export function browserSubmissionNonce(
+  event: AgnosticEvent,
+): string | undefined {
+  return event.type === "item/started" && event.item_type === "user_message"
+    ? event.browser_nonce
+    : undefined;
 }

@@ -4,18 +4,22 @@ import {
 } from "./testing/isolatedEventFixtures";
 import { describe, expect, it } from "vitest";
 import {
-  rejectOrdinarySubmission,
-  rejectOrdinarySubmissionIn,
   replaceHistoryBoundary,
   replaceHistoryBoundaryIn,
 } from "./sessionReducer";
 import { deepFreeze } from "./testing/deepFreeze";
+import { receiptAndCancellation } from "./test-support/receiptCopyWorkload";
 import {
   replayInitialState,
   replayStream,
   type ReplayOperation,
 } from "./testing/replayStreams";
 import { makeTaskState, type TaskState } from "./types";
+import {
+  applyTaskControl,
+  reduceTaskEventIn,
+  reduceUnconfirmedUserMessageIn,
+} from "./taskFrames";
 import { WriteBatch } from "./writeBatch";
 
 type Driver = Parameters<typeof replayStream>[0];
@@ -31,9 +35,12 @@ function apply(state: TaskState, op: ReplayOperation, batch?: WriteBatch) {
         ? replaceHistoryBoundaryIn(batch, state, op.event, op.seq)
         : replaceHistoryBoundary(state, op.event, op.seq);
     case "reject":
-      return batch
-        ? rejectOrdinarySubmissionIn(batch, state, op.nonce)
-        : rejectOrdinarySubmission(state, op.nonce);
+      return applyTaskControl(state, {
+        type: "cydo/submission_rejected",
+        correlation_id: op.nonce,
+        kind: "validation",
+        reason: "Invalid submission",
+      });
   }
 }
 
@@ -293,8 +300,12 @@ const readB = { ...readA, item_id: "read-b" };
 it("promotes every replayed pending user message on assistant output", () => {
   const initial: TaskState = {
     ...makeTaskState(1),
-    messages: ["first", "second"].map((prompt) => ({
+    messages: ["first", "second"].map((prompt, originSeq) => ({
       id: prompt,
+      seq: originSeq,
+      originSeq,
+      userOrigin: "receipt",
+      userEntity: originSeq,
       type: "user",
       content: [{ type: "text", text: prompt }],
       nonce: prompt,
@@ -316,7 +327,9 @@ it("promotes every replayed pending user message on assistant output", () => {
           content: [{ type: "text", text: message.id }],
           is_replay: true,
         },
-        index + 1,
+        index + 2,
+        undefined,
+        { base: index },
       ),
     initial,
   );
@@ -327,7 +340,7 @@ it("promotes every replayed pending user message on assistant output", () => {
     true,
   ]);
 
-  const promoted = reduceMessage(deepFreeze(echoes), readA, 3);
+  const promoted = reduceMessage(deepFreeze(echoes), readA, 4);
   const users = promoted.messages.filter((message) => message.type === "user");
   expect(users.map((message) => message.uuid)).toEqual([
     "replayed-first",
@@ -563,15 +576,59 @@ it("returns the original state for a batch of no-ops", () => {
   const output = reduceMessageIn(batch, input, unknownItemDelta, 1, undefined, {
     base: 0,
   });
-  const afterReject = rejectOrdinarySubmissionIn(
-    batch,
-    output,
-    "unknown-nonce",
-  );
+  const afterReject = applyTaskControl(output, {
+    type: "cydo/submission_rejected",
+    correlation_id: "unknown-nonce",
+    kind: "validation",
+    reason: "Invalid submission",
+  });
   batch.close();
   expect(output).toBe(input);
   expect(afterReject).toBe(input);
 });
+
+it.each([
+  { count: 16_000, size: 16_000, copiesPerBatch: 100 },
+  { count: 4_000, size: 100, copiesPerBatch: 100 },
+  { count: 4_000, size: 1, copiesPerBatch: 100 },
+])(
+  "bounds copies for $count browser receipts published in batches of $size",
+  ({ count, size, copiesPerBatch }) => {
+    let batch = new WriteBatch();
+    let copies = 0;
+    let state = makeTaskState(1);
+    for (let i = 0; i < count; i++) {
+      const [receipt, cancellation] = receiptAndCancellation(1, i);
+      state = reduceUnconfirmedUserMessageIn(
+        batch,
+        state,
+        receipt.unconfirmedUserEvent,
+        receipt.browser_nonce,
+        undefined,
+        false,
+        receipt.seq,
+        receipt.correlation_id,
+        receipt.base,
+      );
+      state = reduceTaskEventIn(
+        batch,
+        state,
+        cancellation.event,
+        cancellation.seq,
+        cancellation.ts,
+        { base: cancellation.base },
+      );
+      if ((i + 1) % size === 0) {
+        copies += batch.copiedEntries;
+        batch.close();
+        batch = new WriteBatch();
+      }
+    }
+    batch.close();
+    expect(copies).toBeLessThan((copiesPerBatch * count) / size);
+    expect(state.messages).toEqual([]);
+  },
+);
 
 it("allocates a message ID without mutating the wrapper input", () => {
   const input = deepFreeze(makeTaskState(1));

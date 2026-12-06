@@ -889,5 +889,77 @@
       }
     ],
     "origins": [0, 1]
+  },
+  {
+    "name": "An echo clears the receipt’s expected native identity",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 0,
+        "unconfirmedUserEvent": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "receipt",
+          "uuid": "receipt",
+          "content": [
+            {
+              "type": "text",
+              "text": "receipt"
+            }
+          ],
+          "pending": true
+        },
+        "browser_nonce": "B",
+        "native_uuid": "N",
+        "correlation_id": "Q",
+        "base": null
+      },
+      {
+        "seq": 1,
+        "event": {
+          "type": "user_message/consumed",
+          "uuid": "receipt",
+          "correlation_id": "B",
+          "native_uuid": "X",
+          "consumed_as": "turn_start"
+        },
+        "base": 0
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "A",
+          "uuid": "A",
+          "content": [
+            {
+              "type": "text",
+              "text": "A"
+            }
+          ],
+          "browser_nonce": "B"
+        },
+        "base": 0
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "X",
+          "uuid": "X",
+          "content": [
+            {
+              "type": "text",
+              "text": "X"
+            }
+          ],
+          "native_submission_uuid": "independent"
+        },
+        "base": null
+      }
+    ],
+    "origins": [2, 3]
   }
 ]

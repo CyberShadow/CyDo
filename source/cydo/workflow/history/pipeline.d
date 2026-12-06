@@ -163,6 +163,7 @@ class HistoryEventPipeline
 		bool requiresLoad = true;
 		HistoryReply reply;
 		void delegate(string message) fail;
+		WebSocketAdapter deferredSender;
 	}
 
 	private static final class HistoryQueue
@@ -298,6 +299,28 @@ class HistoryEventPipeline
 		drainHistoryQueue(tid, queue);
 	}
 
+	/// Preserve wire order for a sender with an outstanding history reply or send.
+	bool deferSubmission(int tid, WebSocketAdapter sender, HistoryLoaded submit)
+	{
+		auto entry = tid in historyQueues_;
+		if (entry is null)
+			return false;
+		auto queue = *entry;
+		foreach (ref item; queue.pending)
+		{
+			if (item.deferredSender == sender
+				|| (item.reply !is null && item.reply.requester == sender))
+			{
+				queue.pending ~= PendingHistory({
+					if (sender.state == ConnectionState.connected)
+						submit();
+				}, null, false, null, null, sender);
+				return true;
+			}
+		}
+		return false;
+	}
+
 	/// Run queued replies after publication has removed the task.
 	void taskDeleted(int tid)
 	{
@@ -354,7 +377,7 @@ class HistoryEventPipeline
 						if (preview.isNull)
 						{
 							if (next.reply.requester.state == ConnectionState.connected)
-								next.reply.publishOmitted();
+								publishAfterHistoryError(tid, next.reply);
 							queue.pending = queue.pending[1 .. $];
 							continue;
 						}
@@ -995,7 +1018,7 @@ class HistoryEventPipeline
 			if (!terminal && ws.state == ConnectionState.connected)
 			{
 				sendHistoryRequestError(ws, tid, message);
-				reply.publishOmitted();
+				publishAfterHistoryError(tid, reply);
 			}
 			else if (terminal)
 				warningf("Post-replay history publication failed for task %d: %s", tid, message);
@@ -1010,7 +1033,7 @@ class HistoryEventPipeline
 			if (ws.state == ConnectionState.connected)
 			{
 				sendHistoryRequestError(ws, tid, message);
-				reply.publishOmitted();
+				publishAfterHistoryError(tid, reply);
 			}
 		}
 
@@ -1021,6 +1044,13 @@ class HistoryEventPipeline
 		}
 		else
 			sendError();
+	}
+
+	private void publishAfterHistoryError(int tid, HistoryReply reply)
+	{
+		// A failed initial reply did not establish the history prefix.
+		if (host_.isSubscribed !is null && host_.isSubscribed(reply.requester, tid))
+			reply.publishOmitted();
 	}
 
 	private static void sendHistoryRequestError(WebSocketAdapter ws, int tid, string message)
@@ -1046,7 +1076,7 @@ class HistoryEventPipeline
 		{
 			terminal = true;
 			sendHistoryRequestError(ws, tid, "Task history is unavailable");
-			reply.publishOmitted();
+			publishAfterHistoryError(tid, reply);
 			return;
 		}
 
@@ -1057,7 +1087,7 @@ class HistoryEventPipeline
 		{
 			terminal = true;
 			sendHistoryRequestError(ws, tid, "History start_before exceeds history length");
-			reply.publishOmitted();
+			publishAfterHistoryError(tid, reply);
 			return;
 		}
 
@@ -2860,6 +2890,36 @@ version (unittest) package(cydo) final class DriverHistoryPipelineFixture
 
 version (unittest) private import cydo.foundation.testing : drainNextTicks;
 
+@("A submission arriving during drain stays behind earlier deferred submissions")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+
+	auto fixture = new DriverHistoryPipelineFixture;
+	auto pipeline = fixture.pipeline;
+	enum tid = DriverHistoryPipelineFixture.tid;
+	auto sender = new StubWebSocketAdapter;
+	scope(exit) sender.disconnect("test complete", DisconnectType.requested);
+	pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
+	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
+	pipeline.host_.onHistorySubscribed = (int) {};
+
+	pipeline.handleRequestHistory(sender, tid);
+	int[] order;
+	assert(pipeline.deferSubmission(tid, sender, {
+		assert(jsonParse!TaskHistoryEndMessage(sender.sent[$ - 1]).type == "task_history_end");
+		order ~= 1;
+		assert(pipeline.deferSubmission(tid, sender, { order ~= 3; }));
+	}));
+	assert(pipeline.deferSubmission(tid, sender, { order ~= 2; }));
+	assert(order.length == 0);
+	fixture.reads[0].fulfill(DriverHistory.init);
+	drainNextTicks();
+	assert(order == [1, 2, 3]);
+	assert(!pipeline.deferSubmission(tid, sender, { assert(0); }));
+}
+
 @("Buffered acceptance survives a superseding history reset")
 unittest
 {
@@ -2929,7 +2989,7 @@ unittest
 	}
 }
 
-@("A receipt for an origin without a request waits for the driver history store")
+@("A receipt for a subscribed origin with no pending request waits for the driver history store")
 unittest
 {
 	import ae.net.asockets : DisconnectType;
@@ -2939,6 +2999,7 @@ unittest
 	enum tid = DriverHistoryPipelineFixture.tid;
 	auto origin = new StubWebSocketAdapter;
 	scope(exit) origin.disconnect("test complete", DisconnectType.requested);
+	pipeline.host_.isSubscribed = (WebSocketAdapter ws, int) => ws is origin;
 	pipeline.host_.sendBrowserSubmissionReceipt = (WebSocketAdapter ws, int, Data data, bool) {
 		assert(fixture.task.history.isLoaded && fixture.task.history.length == 1);
 		ws.send(data);
@@ -2954,7 +3015,7 @@ unittest
 	assert(jsonParse!UnconfirmedUserEventEnvelope(origin.sent[0]).agent_acked);
 }
 
-@("A buffered acknowledgement is replayed or sent once after a window error")
+@("A buffered acknowledgement follows a successful replay or a subscribed window error")
 unittest
 {
 	import std.json : parseJSON;
@@ -2962,12 +3023,14 @@ unittest
 
 	foreach (invalidBound; [false, true])
 	foreach (readFails; [false, true])
+	foreach (subscribed; [false, true])
 	{
 		auto fixture = new DriverHistoryPipelineFixture;
 		auto pipeline = fixture.pipeline;
 		enum tid = DriverHistoryPipelineFixture.tid;
 		auto origin = new StubWebSocketAdapter;
 		scope(exit) origin.disconnect("test complete", DisconnectType.requested);
+		pipeline.host_.isSubscribed = (WebSocketAdapter ws, int) => subscribed && ws is origin;
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 		pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
 		pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
@@ -2991,7 +3054,7 @@ unittest
 		drainNextTicks();
 		if (invalidBound)
 		{
-			assert(origin.sent.length == 2);
+			assert(origin.sent.length == (subscribed ? 2 : 1));
 			assert(jsonParse!ErrorMessage(origin.sent[0]).operation == "request_history");
 		}
 		else
@@ -3010,7 +3073,7 @@ unittest
 			assert(receipt.tid == tid && receipt.correlation_id == nonce && receipt.agent_acked);
 			assert(fixture.task.history.length == 1 && parseJSON(frame)["seq"].integer == 0);
 		}
-		assert(receipts == 1);
+		assert(receipts == (invalidBound && !subscribed ? 0 : 1));
 	}
 }
 

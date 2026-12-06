@@ -1,3 +1,4 @@
+import { matchesHistoryReceipt } from "./historyReferenceTargets";
 import type { HistoryReferences } from "./frameDispatch";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
@@ -11,22 +12,32 @@ import type {
 import {
   beginTaskHistoryReplay,
   excludeReloadDraft,
+  isOutboxOwnedUserInput,
   mergeReloadDrafts,
+  placeOptimisticAfterHistory,
   reconcileInputDraft,
   resetTaskForReload,
   snapshotUserDrafts,
 } from "./historyReplayReset";
 import { applyPromptControl, applyPromptDraftUpdate } from "./promptControls";
 import {
+  beginStoredFrame,
+  historyUserIdentity,
   invalidateUndoPreviewIn,
+  resolveUserRow,
   reduceMessageIn,
-  rejectOrdinarySubmission,
   replaceHistoryBoundaryIn,
 } from "./sessionReducer";
+import {
+  hasStoredSubmission,
+  recordStoredSubmission,
+} from "./storedSubmissions";
+import { browserSubmissionNonce } from "./userText";
 import { WriteBatch } from "./writeBatch";
 import {
   makeTaskState,
   type CydoMeta,
+  type DisplayMessage,
   type HistoryRequestKind,
   type TaskState,
   type UndoPending,
@@ -335,11 +346,15 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       return next;
     }
     case "cydo/submission_duplicate":
-      return (
-        settleBrowserRow(task, msg.browser_nonce, msg.correlation_id, 3) ?? task
-      );
-    case "cydo/submission_rejected":
-      return rejectOrdinarySubmission(task, msg.correlation_id);
+      return removeOptimisticRow(task, msg.browser_nonce);
+    case "cydo/submission_rejected": {
+      const nonce = msg.correlation_id;
+      if (hasStoredSubmission(task.storedSubmissions, nonce))
+        throw new Error(
+          `Submission rejection matches stored user row for nonce ${nonce}`,
+        );
+      return removeOptimisticRow(task, nonce);
+    }
     case "undo_preview": {
       if (
         task.undoPending?.kind !== "requesting" ||
@@ -394,7 +409,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         started: task.historyReplyStarted,
       });
       return finishReloadDrafts({
-        ...task,
+        ...placeOptimisticAfterHistory(task),
         historyLoaded: true,
         everLoaded: true,
         historyTotal: undefined,
@@ -436,9 +451,13 @@ export function reduceTaskEventIn(
   refs?: HistoryReferences,
 ): TaskState {
   const beforeWindow = isLiveBeforeHistoryWindow(task, seq);
+  const nonce = browserSubmissionNonce(msg);
+  if (nonce !== undefined)
+    task = recordStoredSubmissionIn(batch, task, nonce, "echo");
   let updated = reduceMessageIn(batch, task, msg, seq, ts, refs, beforeWindow);
   if (beforeWindow) return updated;
   if (
+    refs?.mergeBase === undefined &&
     seq !== undefined &&
     (hasHistoryBoundary(msg) ||
       (msg.type === "item/started" &&
@@ -494,46 +513,88 @@ function extractTextContent(msg: AgnosticEvent): string {
   return msg.text ?? "";
 }
 
-function settleBrowserRow(
+export function insertOptimisticUserInput(
   task: TaskState,
-  browserNonce: string,
-  correlationId: string | undefined,
-  ackState: 2 | 3,
-  nativeUuid?: string,
-): TaskState | undefined {
-  const index = task.messages.findIndex(
-    (row) =>
-      row.type === "user" &&
-      row.parentToolUseId == null &&
-      row.nonce === browserNonce &&
-      (row.ackState === 4 || (row.ackState === 3 && ackState === 2)),
-  );
-  if (index < 0) return undefined;
+  {
+    id,
+    nonce,
+    content,
+    outboxWriteFailed,
+  }: {
+    id: string;
+    nonce: string;
+    content: DisplayMessage["content"];
+    outboxWriteFailed?: boolean;
+  },
+  index = task.messages.length,
+): TaskState {
   const messages = task.messages.slice();
-  const existing =
-    correlationId &&
-    messages.some(
-      (row, i) =>
-        i !== index &&
-        row.type === "user" &&
-        row.parentToolUseId == null &&
-        !row.isProvisional &&
-        row.ackState === undefined &&
-        row.correlationId === correlationId,
-    );
-  if (existing) messages.splice(index, 1);
-  else {
-    const row = messages[index]!;
-    messages[index] = {
-      ...row,
-      ackState,
-      pending: true,
-      isProvisional: true,
-      nativeSubmissionUuid: nativeUuid ?? row.nativeSubmissionUuid,
-      correlationId: correlationId ?? row.correlationId,
-    };
+  messages.splice(index, 0, {
+    id,
+    nonce,
+    content,
+    type: "user",
+    ackState: 4,
+    pending: true,
+    isProvisional: true,
+    ...(outboxWriteFailed ? { outboxWriteFailed } : {}),
+  });
+  return {
+    ...task,
+    messages,
+    optimisticNonces: new Set(task.optimisticNonces).add(nonce),
+  };
+}
+
+export function optimisticRowIndex(task: TaskState, nonce: string): number {
+  if (!task.optimisticNonces?.has(nonce)) return -1;
+  // Local sends append their rows, so search only as far back as that send.
+  for (let index = task.messages.length - 1; index >= 0; index--) {
+    const row = task.messages[index]!;
+    if (isOutboxOwnedUserInput(row) && row.nonce === nonce) return index;
   }
-  return { ...task, messages };
+  throw new Error(`Missing optimistic row for nonce ${nonce}`);
+}
+
+function removeOptimisticRowIn(
+  batch: WriteBatch,
+  task: TaskState,
+  nonce: string,
+): TaskState {
+  const index = optimisticRowIndex(task, nonce);
+  if (index < 0) return task;
+  const nonces = new Set(task.optimisticNonces);
+  nonces.delete(nonce);
+  const next = batch.object(task);
+  next.optimisticNonces = nonces;
+  next.messages = batch.array(task.messages);
+  next.messages.splice(index, 1);
+  return next;
+}
+
+function removeOptimisticRow(task: TaskState, nonce: string): TaskState {
+  const batch = new WriteBatch();
+  const next = removeOptimisticRowIn(batch, task, nonce);
+  batch.close();
+  return next;
+}
+
+function recordStoredSubmissionIn(
+  batch: WriteBatch,
+  task: TaskState,
+  nonce: string,
+  kind: "receipt" | "echo",
+): TaskState {
+  const submissions = recordStoredSubmission(
+    task.storedSubmissions,
+    nonce,
+    kind,
+  );
+  const next = removeOptimisticRowIn(batch, task, nonce);
+  if (submissions === next.storedSubmissions) return next;
+  const updated = batch.object(next);
+  updated.storedSubmissions = submissions;
+  return updated;
 }
 
 export function reduceUnconfirmedUserMessage(
@@ -541,64 +602,90 @@ export function reduceUnconfirmedUserMessage(
   msg: AgnosticEvent,
   browserNonce?: string,
   nativeUuid?: string,
+  agentAcked?: boolean,
+  seq?: number,
+  correlationId?: string,
+  base?: number | null,
+): TaskState {
+  const batch = new WriteBatch();
+  const next = reduceUnconfirmedUserMessageIn(
+    batch,
+    prev,
+    msg,
+    browserNonce,
+    nativeUuid,
+    agentAcked,
+    seq,
+    correlationId,
+    base,
+  );
+  batch.close();
+  return next;
+}
+
+export function reduceUnconfirmedUserMessageIn(
+  batch: WriteBatch,
+  prev: TaskState,
+  msg: AgnosticEvent,
+  browserNonce?: string,
+  nativeUuid?: string,
   agentAcked = false,
   seq?: number,
   correlationId?: string,
+  base?: number | null,
 ): TaskState {
-  // An identity-less receipt has no provisional row for its echo to settle.
-  if (!browserNonce && !nativeUuid) return prev;
-  const ackState = agentAcked ? 2 : 3;
-  const next = { ...prev, lastStderrRowId: undefined };
-  const messages = prev.messages;
-  if (browserNonce) {
-    const settled = settleBrowserRow(
-      next,
-      browserNonce,
-      correlationId,
-      ackState,
-      nativeUuid,
-    );
-    if (settled) return settled;
-  }
-  if (
-    messages.some(
-      (row) =>
-        row.type === "user" &&
-        row.parentToolUseId == null &&
-        ((browserNonce !== undefined && row.nonce === browserNonce) ||
-          (nativeUuid !== undefined &&
-            (row.uuid === nativeUuid ||
-              row.nativeSubmissionUuid === nativeUuid)) ||
-          (correlationId !== undefined && row.correlationId === correlationId)),
-    )
-  )
-    return next;
+  const beforeWindow = seq !== undefined && seq < prev.historyWindowStart;
+  const state = beginStoredFrame(batch, prev, seq);
+  if (browserNonce === undefined && !nativeUuid) return state;
+  if (base === undefined)
+    throw new Error("Missing history base on unconfirmed user event");
 
-  if (isLiveBeforeHistoryWindow(prev, seq)) return prev;
+  const ackState = agentAcked ? 2 : 3;
+  let next =
+    browserNonce === undefined
+      ? state
+      : recordStoredSubmissionIn(batch, state, browserNonce, "receipt");
+
+  if (beforeWindow) return next;
+  if (base !== null) {
+    resolveUserRow(
+      next,
+      base,
+      (row) =>
+        matchesHistoryReceipt(historyUserIdentity(row), {
+          nonce: browserNonce,
+          nativeUuid,
+          correlation: correlationId,
+        }),
+      "receipt user row",
+    );
+    return next;
+  }
 
   const meta = (msg as Record<string, unknown>).meta as CydoMeta | undefined;
   const content = ((msg as Record<string, unknown>).content as
     | AssistantContentBlock[]
     | undefined) ?? [{ type: "text" as const, text: extractTextContent(msg) }];
 
-  const msgIdCounter = prev.msgIdCounter + 1;
-  return {
-    ...next,
-    msgIdCounter,
-    messages: [
-      ...messages,
-      {
-        id: `pending-${msgIdCounter}`,
-        type: "user" as const,
-        content,
-        ackState,
-        pending: true,
-        nonce: browserNonce,
-        correlationId,
-        nativeSubmissionUuid: nativeUuid,
-        cydoMeta: meta,
-        isProvisional: true,
-      },
-    ],
+  next = batch.object(next);
+  const receipt: DisplayMessage = {
+    id: `pending-${++next.msgIdCounter}`,
+    type: "user",
+    content,
+    seq,
+    originSeq: seq,
+    userOrigin: "receipt",
+    userEntity: seq,
+    ackState,
+    pending: true,
+    nonce: browserNonce,
+    correlationId,
+    nativeSubmissionUuid: nativeUuid,
+    mergeIdentities: [browserNonce, nativeUuid],
+    cydoMeta: meta,
+    isProvisional: true,
   };
+  next.messages = batch.array(next.messages);
+  next.messages.push(receipt);
+  return next;
 }

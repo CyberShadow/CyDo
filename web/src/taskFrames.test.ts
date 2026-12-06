@@ -1,3 +1,5 @@
+import { dispatchServerFrame } from "./frameDispatch";
+import { submissionIdentityCases } from "./testing/submissionIdentityCases";
 import { reduceFixtureTaskEvent as reduceTaskEvent } from "./testing/isolatedEventFixtures";
 import { expect, it } from "vitest";
 import type {
@@ -13,6 +15,7 @@ import {
   enqueueHistoryRequest,
   taskStateFromCreated,
   taskStateFromEntry,
+  insertOptimisticUserInput,
 } from "./taskFrames";
 import { replaceHistoryBoundary } from "./sessionReducer";
 import { makeTaskState, type TaskState, type UndoPending } from "./types";
@@ -653,32 +656,72 @@ it("displays only the echo after an identity-less receipt", () => {
   expect(echoed.messages[0]?.rawSource).toEqual(userEvent);
 });
 
-it("inserts an unconfirmed user message once and acknowledges it by nonce", () => {
+it("creates a receipt row and leaves it unchanged when a later receipt names it", () => {
+  const task = makeTaskState(tid);
   const pending = reduceUnconfirmedUserMessage(
-    makeTaskState(tid),
+    task,
     userEvent,
     "nonce-1",
+    "shared-native",
+    false,
+    10,
+    undefined,
+    null,
   );
   expect(pending.messages).toMatchObject([
-    {
-      type: "user",
-      content: [{ type: "text", text: "Check replay" }],
-      nonce: "nonce-1",
-      ackState: 3,
-      pending: true,
-    },
+    { nonce: "nonce-1", ackState: 3, originSeq: 10 },
   ]);
-  const repeated = reduceUnconfirmedUserMessage(pending, userEvent, "nonce-1");
-  expect(repeated.messages).toEqual(pending.messages);
   expect(
     reduceUnconfirmedUserMessage(
-      repeated,
+      pending,
+      userEvent,
+      "nonce-2",
+      "shared-native",
+      true,
+      11,
+      undefined,
+      10,
+    ).messages,
+  ).toBe(pending.messages);
+
+  expect(() =>
+    reduceUnconfirmedUserMessage(
+      pending,
       userEvent,
       "nonce-1",
       undefined,
       true,
-    ).messages,
-  ).toMatchObject([{ nonce: "nonce-1", ackState: 2 }]);
+      11,
+      undefined,
+      10,
+    ),
+  ).toThrow("Duplicate user receipt for browser nonce nonce-1");
+
+  const windowed = { ...task, historyLoaded: true, historyWindowStart: 10 };
+  expect(
+    reduceUnconfirmedUserMessage(
+      windowed,
+      userEvent,
+      "nonce-1",
+      undefined,
+      true,
+      11,
+      undefined,
+      9,
+    ),
+  ).toMatchObject({ messages: windowed.messages });
+  expect(() =>
+    reduceUnconfirmedUserMessage(
+      windowed,
+      userEvent,
+      "nonce-1",
+      undefined,
+      true,
+      11,
+      undefined,
+      10,
+    ),
+  ).toThrow("History base 10 does not match receipt user row origin undefined");
 });
 
 it("maps and clears a held End in task snapshots", () => {
@@ -711,8 +754,17 @@ it("ignores live stored rows before the loaded window", () => {
   } satisfies ItemStartedEvent;
   expect(reduceTaskEvent(task, event, 9)).toBe(task);
   expect(
-    reduceUnconfirmedUserMessage(task, event, "nonce", undefined, true, 9),
-  ).toBe(task);
+    reduceUnconfirmedUserMessage(
+      task,
+      event,
+      "nonce",
+      undefined,
+      true,
+      9,
+      undefined,
+      null,
+    ),
+  ).toMatchObject({ messages: task.messages });
 });
 
 it("maps ordered draft image metadata from a task snapshot", () => {
@@ -756,3 +808,59 @@ it("replaces the full draft image list when the server broadcasts an update", ()
     }),
   ).toThrow("Draft image sequence went backwards");
 });
+
+const optimisticNonce = "optimistic-nonce";
+it.each(submissionIdentityCases(optimisticNonce))(
+  "uses only the browser nonce for settlement and rejection after $name",
+  ({ name, settles, frames }) => {
+    let task = insertOptimisticUserInput(
+      insertOptimisticUserInput(makeTaskState(tid), {
+        id: "local",
+        nonce: optimisticNonce,
+        content: [],
+      }),
+      { id: "other", nonce: "other-nonce", content: [] },
+    );
+    const [optimistic, other] = task.messages;
+    for (const frame of frames) {
+      dispatchServerFrame(
+        { tid, ...frame },
+        {
+          onHistoryBoundaryReplaced: null,
+          onControlMessage: null,
+          reportClientError: (message) => {
+            throw new Error(message);
+          },
+          onTaskMessage: (_tid, ...args) => {
+            task = reduceTaskEvent(task, ...args);
+          },
+          onUnconfirmedUserMessage: (_tid, ...args) => {
+            task = reduceUnconfirmedUserMessage(task, ...args);
+          },
+        },
+      );
+    }
+    const localRows = (state: TaskState) =>
+      state.messages.filter((row) => row.ackState === 4);
+    expect(localRows(task)).toEqual(settles ? [other] : [optimistic, other]);
+    if (name === "steering consumption native_uuid") {
+      expect(task.messages.find((row) => row.originSeq === 1)).toMatchObject({
+        nativeSubmissionUuid: optimisticNonce,
+        expectedNativeUuid: optimisticNonce,
+      });
+    }
+    const reject = () =>
+      applyTaskControl(task, {
+        type: "cydo/submission_rejected",
+        tid,
+        correlation_id: optimisticNonce,
+        kind: "session_ended",
+        reason: "Rejected",
+      });
+    if (settles) {
+      expect(reject).toThrow(/rejection matches stored user row/);
+    } else {
+      expect(localRows(reject())).toEqual([other]);
+    }
+  },
+);

@@ -15,14 +15,9 @@ import {
 import type { DisplayMessage, ItemEnrichment, UndoPending } from "../types";
 import type { SubtaskEnd } from "../subtaskResultParent";
 import type { AgnosticEvent, TurnEndReason } from "../protocol";
-import {
-  displayedSendContent,
-  isPendingSend,
-  outbox,
-  type OutboxEntry,
-} from "../outbox";
+import { displayedSendContent, type OutboxEntry } from "../outbox";
 import { useTaskBlocks, useToolChildren } from "../useTaskStore";
-import { useLayoutExternalStore } from "../useLayoutExternalStore";
+import { usePendingOutbox } from "../usePendingOutbox";
 import { submissionIdentities } from "../userText";
 import { hasAnsi, renderAnsi } from "../ansi";
 import { ContextDisclosure } from "./ContextDisclosure";
@@ -1095,9 +1090,7 @@ export function MessageList({
   itemEnrichments,
   subtaskEnd,
 }: Props) {
-  const pending = useLayoutExternalStore(outbox.subscribe, () =>
-    outbox.byTidSnapshot(taskTid),
-  );
+  const pending = usePendingOutbox(taskTid);
 
   // Compose outbox entries at render time: show synthetic ack-4 placeholders
   // for sends whose identity is absent from the timeline.
@@ -1109,7 +1102,7 @@ export function MessageList({
       ),
     );
     const extras = pending
-      .filter((e) => isPendingSend(e) && !existingIdentities.has(e.nonce))
+      .filter((e) => !existingIdentities.has(e.nonce))
       .map(outboxPlaceholder);
     return extras.length === 0 ? messages : [...messages, ...extras];
   }, [messages, pending]);

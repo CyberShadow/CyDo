@@ -27,6 +27,10 @@ import {
 } from "../types";
 
 import { outbox } from "../outbox";
+import {
+  reduceUnconfirmedUserMessage,
+  insertOptimisticUserInput,
+} from "../taskFrames";
 import type { AgnosticEvent } from "../protocol";
 import { TaskStore } from "../taskStore";
 import { TaskStoreContext, useTaskProjection } from "../useTaskStore";
@@ -409,27 +413,16 @@ describe("MessageList top-edge badges", () => {
 });
 
 it.each([true, false])(
-  "shows one user bubble when a Claude echo precedes the outbox receipt (browser nonce: %s)",
+  "shows one user bubble after a late Claude receipt (browser nonce: %s)",
   (hasBrowserNonce) => {
     const root = roots.create();
     const tid = 7;
     const nonce = "send-nonce";
     const content = [{ type: "text" as const, text: "Review the plan" }];
-    const pending: TaskState = {
-      ...makeTaskState(tid),
-      driver: "claude",
-      messages: [
-        {
-          id: "optimistic",
-          type: "user",
-          content,
-          nonce,
-          ackState: 4,
-          pending: true,
-          isProvisional: true,
-        },
-      ],
-    };
+    const pending = insertOptimisticUserInput(
+      { ...makeTaskState(tid), driver: "claude" },
+      { id: "optimistic", nonce, content },
+    );
     const show = (state: TaskState) => {
       roots.render(
         <MessageListWithTaskLinks
@@ -449,19 +442,32 @@ it.each([true, false])(
       show(pending);
       expect(root.querySelectorAll(".user-message")).toHaveLength(1);
 
-      const echoed = reduceMessage(pending, {
+      const echo = {
         type: "item/started",
         item_id: "cc-user-msg",
         item_type: "user_message",
         content,
         is_replay: true,
         uuid: nonce,
+        correlation_id: nonce,
         ...(hasBrowserNonce && { browser_nonce: nonce }),
-      });
-      expect(echoed.messages[0]?.nonce).toBe(
+      } satisfies AgnosticEvent;
+      const echoed = reduceMessage(pending, echo, 1, undefined, { base: null });
+      const settled = reduceUnconfirmedUserMessage(
+        echoed,
+        echo,
+        nonce,
+        nonce,
+        false,
+        2,
+        nonce,
+        1,
+      );
+      expect(settled.messages).toHaveLength(1);
+      expect(settled.messages[0]?.nonce).toBe(
         hasBrowserNonce ? nonce : undefined,
       );
-      show(echoed);
+      show(settled);
 
       expect(outbox.byTid(tid)).toHaveLength(1);
       expect(root.querySelectorAll(".user-message")).toHaveLength(1);
@@ -1786,6 +1792,10 @@ describe("MessageList approval reconciliation", () => {
           ...(streaming ? [assistant] : []),
           {
             id: "pending-1",
+            seq: 19,
+            originSeq: 19,
+            userOrigin: "receipt",
+            userEntity: 19,
             type: "user",
             content,
             cydoMeta: { label },
@@ -1833,7 +1843,9 @@ describe("MessageList approval reconciliation", () => {
           uuid: "native-approval",
           meta: { label },
         };
-        const echoed = reduceMessage(pending, echo, 20);
+        const echoed = reduceMessage(pending, echo, 20, undefined, {
+          base: 19,
+        });
         expect(echoed.messages[0]).toMatchObject({
           uuid: "native-approval",
           seq: 20,

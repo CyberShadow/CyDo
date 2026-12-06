@@ -8,6 +8,7 @@ import {
   appendRecoveredDraft,
   applyTaskControl,
   reduceUnconfirmedUserMessage,
+  insertOptimisticUserInput,
 } from "./taskFrames";
 import { makeTaskState, type TaskState } from "./types";
 import type { ItemStartedEvent } from "./protocol";
@@ -51,27 +52,31 @@ it.each(["codex", "copilot"])(
   (driver) => {
     const recent = prompt("recent", "A different recent prompt");
     const task = confirm({ ...makeTaskState(1), driver }, 5, [recent]);
-    const held = {
+    const nonce = "browser-pending";
+    const withPending = insertOptimisticUserInput(task, {
       id: "local",
-      type: "user" as const,
-      nonce: "browser-pending",
-      ackState: 4 as const,
-      pending: true,
-      isProvisional: true,
-      content: [{ type: "text" as const, text }],
-    };
-    const replayed = confirm(
-      reload({ ...task, messages: [...task.messages, held] }),
-      0,
-      [prompt("older"), recent],
-    );
+      nonce,
+      content: [{ type: "text", text }],
+    });
+    const held = withPending.messages.at(-1)!;
+    const replayed = confirm(reload(withPending), 0, [prompt("older"), recent]);
     expect(replayed.messages).toContain(held);
     expect(replayed.recoveredDrafts).toEqual([]);
-    const echo = { ...prompt("saved"), browser_nonce: held.nonce };
-    const settled = reduceTaskEvent(replayed, echo, 2);
-    expect(
-      settled.messages.filter((row) => row.nonce === held.nonce),
-    ).toMatchObject([{ id: held.id, uuid: "saved" }]);
+    const echo = { ...prompt("saved"), browser_nonce: nonce };
+    const recorded = reduceUnconfirmedUserMessage(
+      replayed,
+      prompt("receipt"),
+      nonce,
+      undefined,
+      false,
+      2,
+      undefined,
+      null,
+    );
+    const settled = reduceTaskEvent(recorded, echo, 3, undefined, { base: 2 });
+    const matching = settled.messages.filter((row) => row.nonce === nonce);
+    expect(matching).toMatchObject([{ uuid: "saved" }]);
+    expect(matching[0]?.id).not.toBe(held.id);
   },
 );
 
@@ -87,6 +92,7 @@ it.each(["claude", "codex"])(
       true,
       6,
       "send",
+      null,
     );
     const reloading = reload(pending);
     expect(
@@ -113,6 +119,8 @@ it("does not restore a Copilot send without a durable reload identity", () => {
     undefined,
     true,
     6,
+    undefined,
+    null,
   );
   const reloading = reload(pending);
   expect(confirm(reloading, 7, []).recoveredDrafts).toEqual([]);

@@ -89,7 +89,7 @@ import {
   historyBusy,
   stagesHistoryReplay,
   reduceTaskEventIn,
-  reduceUnconfirmedUserMessage,
+  reduceUnconfirmedUserMessageIn,
   acknowledgeRecoveredDrafts as acknowledgeTaskRecoveredDrafts,
   appendRecoveredDraft,
   enqueueHistoryRequest,
@@ -97,9 +97,11 @@ import {
   taskStateFromCreated,
   taskStateFromEntry,
   type HistoryBoundaryEvent,
+  insertOptimisticUserInput,
+  optimisticRowIndex,
 } from "./taskFrames";
+import { loadingView, placeOptimisticAfterHistory } from "./historyReplayReset";
 import { deepFreeze } from "./testing/deepFreeze";
-import { permissionAwaitingAgent } from "./permissionHandoff";
 import { WriteBatch } from "./writeBatch";
 import {
   displayedSendContent,
@@ -111,6 +113,7 @@ import {
   canonicalUserTextFromContentAndMeta,
   canonicalUserTextFromDisplayMessage,
   submissionIdentities,
+  browserSubmissionNonce,
 } from "./userText";
 import {
   agentPickerReady,
@@ -741,10 +744,14 @@ const subscribeNothing = () => () => {};
 function useTaskPublication() {
   const [store] = useState(() => new TaskStore());
   const operations = useMemo(() => {
-    const publishState = (state: TaskState) =>
-      import.meta.env.DEV || import.meta.env.MODE === "test"
-        ? deepFreeze(state)
+    const publishState = (state: TaskState) => {
+      const ordered = isReplaying(state)
+        ? placeOptimisticAfterHistory(state)
         : state;
+      return import.meta.env.DEV || import.meta.env.MODE === "test"
+        ? deepFreeze(ordered)
+        : ordered;
+    };
 
     const stageReplay = (uuid: string, next: TaskState) => {
       if (!isReplaying(next) || !store.getTask(uuid))
@@ -811,9 +818,10 @@ function useTaskPublication() {
           const published = store.getTask(uuid);
           if (!published)
             throw new Error(`Missing published replay task ${uuid}`);
-          // Rule 4: the composer's permission handoff is derived from timeline and must be current while loading.
           if (
-            permissionAwaitingAgent(live) === permissionAwaitingAgent(published)
+            stagesHistoryReplay(live) ||
+            JSON.stringify(loadingView(live)) ===
+              JSON.stringify(loadingView(published))
           ) {
             state = {
               ...published,
@@ -1483,6 +1491,35 @@ export function useTaskManager(
     [expandHistory],
   );
 
+  const flushOutbox = useCallback(
+    (tid: number, inHand?: OutboxEntry) => {
+      const entries = outbox.byTid(tid);
+      const pending = entries.filter(isPendingSend);
+      if (inHand && !entries.some(({ nonce }) => nonce === inHand.nonce))
+        pending.push(inHand);
+      if (
+        !pending.length ||
+        !historyConfigRef.current ||
+        !requestTaskHistory(tid)
+      )
+        return;
+
+      for (const entry of pending) {
+        if (outboxAttemptedNoncesRef.current.has(entry.nonce)) continue;
+        if (
+          !connRef.current?.sendMessage(
+            tid,
+            entry.content as ContentBlock[],
+            entry.nonce,
+          )
+        )
+          break;
+        outboxAttemptedNoncesRef.current.add(entry.nonce);
+      }
+    },
+    [requestTaskHistory],
+  );
+
   const sendMessageAttempt = useCallback(
     (
       tid: number,
@@ -1490,23 +1527,21 @@ export function useTaskManager(
       nonce: string,
       options?: { attachmentNames?: string[] },
     ) => {
+      const createdAt = Date.now();
       const stored = outbox.add({
         tid,
         nonce,
         content,
-        createdAt: Date.now(),
+        createdAt,
         ...options,
       });
       if (!stored && content.some((block) => block.type === "draft_image")) {
-        return false;
+        return;
       }
-      if (outboxReplayedEpochRef.current !== openConnectionEpochRef.current) {
-        outboxAttemptedNoncesRef.current.add(nonce);
-      }
-      connRef.current?.sendMessage(tid, content, nonce);
-      return true;
+      flushOutbox(tid, { tid, nonce, content, createdAt, ...options });
+      return { stored };
     },
-    [],
+    [flushOutbox],
   );
 
   const [pendingTitleSaves, setPendingTitleSaves] = useState<
@@ -1631,25 +1666,22 @@ export function useTaskManager(
         showServerError(IMAGE_OUTBOX_WRITE_ERROR, tid);
         return false;
       }
-      const msgIdCounter = task.msgIdCounter + 1;
-      const updated: TaskState = {
-        ...task,
-        msgIdCounter,
-        messages: [
-          ...task.messages,
-          {
-            id: `opt-${msgIdCounter}`,
-            type: "user",
-            content: displayContent,
-            ackState: 4,
-            pending: true,
-            nonce,
-            isProvisional: true,
-          },
-        ],
-        isProcessing: true,
-        suggestions: undefined,
-      };
+      const current = liveStates.get(uuid)!;
+      const msgIdCounter = current.msgIdCounter + 1;
+      const updated = insertOptimisticUserInput(
+        {
+          ...current,
+          msgIdCounter,
+          isProcessing: true,
+          suggestions: undefined,
+        },
+        {
+          id: `opt-${msgIdCounter}`,
+          nonce,
+          content: displayContent,
+          outboxWriteFailed: !sent.stored,
+        },
+      );
       commitTask(uuid, updated);
       return true;
     },
@@ -1899,7 +1931,6 @@ export function useTaskManager(
       returnFromDeletedDraft,
       ordinaryDraftStore,
       projectDraft,
-      requestTaskHistory,
       saveDraft,
       showServerError,
       sendMessageAttempt,
@@ -1991,6 +2022,7 @@ export function useTaskManager(
       agentAcked = false,
       seq?: number,
       correlationId?: string,
+      base?: number | null,
     ) => {
       if (tombstoneTidToEditorRef.current.has(tid)) return;
       const editorId = controlledOwnerByTidRef.current.get(tid)?.editorId;
@@ -2018,7 +2050,9 @@ export function useTaskManager(
         ...makeTaskState(tid, true),
         uuid,
       };
-      const updated = reduceUnconfirmedUserMessage(
+      const batch = batchFor(uuid);
+      const updated = reduceUnconfirmedUserMessageIn(
+        batch,
         prev,
         msg,
         nonce,
@@ -2026,19 +2060,17 @@ export function useTaskManager(
         agentAcked,
         seq,
         correlationId,
+        base,
       );
       const replaying = isReplaying(prev);
-      const next = replaying
-        ? { ...updated, historyReceived: (updated.historyReceived ?? 0) + 1 }
-        : updated;
-      if (stagesHistoryReplay(prev)) {
-        markDirty(dirty, uuid, next);
-      } else if (next !== prev) {
-        commitTask(uuid, next);
+      const next = replaying ? batch.object(updated) : updated;
+      if (replaying) {
+        next.historyReceived = (next.historyReceived ?? 0) + 1;
       }
+      markDirty(dirty, uuid, next);
       executeDraftEffectsRef.current(effects);
     },
-    [applyDraftEvent, commitTask],
+    [applyDraftEvent],
   );
 
   const handleTaskMessage = useCallback(
@@ -2556,8 +2588,11 @@ export function useTaskManager(
             if (
               desired.kind === "submitting" &&
               desired.attempt.delivery === "atomic-create"
-            )
-              requestTaskHistory(tid);
+            ) {
+              const task = findByTid(tid)!;
+              requestedHistoryRef.current.set(task.uuid, "");
+              commitTask(task.uuid, enqueueHistoryRequest(task, "replace"));
+            }
             executeDraftEffects(result.effects);
             if (desired.kind !== "none" && attachedProjectName) {
               navigate(
@@ -2692,6 +2727,10 @@ export function useTaskManager(
           // Only the live submission receipt recovers a draft. History
           // diagnostics are display events and never settle the outbox.
           const { correlation_id, tid, kind, reason, attachment } = msg;
+          const task = tid === undefined ? undefined : findByTid(tid);
+          const updated = task && applyTaskControl(task, msg);
+          if (task && updated && updated !== task)
+            commitTask(task.uuid, updated);
           const attachmentError = (name?: string) =>
             `Could not send ${
               name ?? `image ${(attachment ?? 0) + 1}`
@@ -2729,15 +2768,20 @@ export function useTaskManager(
             .find(
               (entry) => entry.nonce === correlation_id && isPendingSend(entry),
             );
-          // Another tab may have claimed the entry, or acceptance may
-          // already have settled it.
-          if (!entry) break;
-          const task = findByTid(tid);
-          if (task) {
-            const updated = applyTaskControl(task, msg);
-            if (updated !== task) commitTask(task.uuid, updated);
-          }
-          if (task && kind !== "task_unavailable") {
+          if (!entry) {
+            const optimistic =
+              task?.messages[optimisticRowIndex(task, correlation_id)];
+            if (!optimistic) break;
+            if (
+              optimistic.outboxWriteFailed &&
+              updated &&
+              kind !== "task_unavailable"
+            ) {
+              const text = canonicalUserTextFromDisplayMessage(optimistic);
+              if (text.trim())
+                commitTask(updated.uuid, appendRecoveredDraft(updated, text));
+            }
+          } else if (task && kind !== "task_unavailable") {
             const text = canonicalUserTextFromContentAndMeta(
               entry.content as ContentBlock[],
             );
@@ -2762,7 +2806,7 @@ export function useTaskManager(
               attachmentError(
                 attachment === undefined
                   ? undefined
-                  : entry.attachmentNames?.[attachment],
+                  : entry?.attachmentNames?.[attachment],
               ),
               tid,
             );
@@ -2809,8 +2853,6 @@ export function useTaskManager(
           if (tombstoneTidToEditorRef.current.has(tid)) break;
           const t = findByTid(tid);
           if (!t) break;
-          requestedHistoryRef.current.delete(t.uuid);
-
           const reset = applyTaskControl(t, msg);
 
           // Re-request history if this is the active task — the useEffect
@@ -2828,6 +2870,7 @@ export function useTaskManager(
           }
 
           commitTask(t.uuid, final, "if-present");
+          if (final !== reset) flushOutbox(tid);
           break;
         }
         case "task_history_start": {
@@ -3063,7 +3106,7 @@ export function useTaskManager(
       invalidatePanelCatalog,
       applyTaskSnapshotEntry,
       requestHistory,
-      requestTaskHistory,
+      flushOutbox,
       recoverSubmission,
       mergeRecoveredDraft,
       ordinaryDraftStore,
@@ -3106,6 +3149,7 @@ export function useTaskManager(
           agentAcked?: boolean;
           seq?: number;
           correlationId?: string;
+          base?: number | null;
         }
       | {
           kind: "draftUpdated";
@@ -3151,6 +3195,7 @@ export function useTaskManager(
             item.agentAcked,
             item.seq,
             item.correlationId,
+            item.base,
           );
         else if (item.kind === "historyBoundary") {
           if (tombstoneTidToEditorRef.current.has(item.tid)) continue;
@@ -3358,7 +3403,6 @@ export function useTaskManager(
         ordinaryDraftStore.clear();
         requestedHistoryRef.current.clear();
         outboxReplayedEpochRef.current = null;
-        outboxAttemptedNoncesRef.current.clear();
         tasksListEpochRef.current = null;
         tasksListAcceptedTidsRef.current.clear();
         tasksListPhaseRef.current = "awaiting";
@@ -3382,6 +3426,7 @@ export function useTaskManager(
           return rest;
         });
         openConnectionEpochRef.current = connectionEpochRef.current;
+        outboxAttemptedNoncesRef.current.clear();
         tasksListAcceptedTidsRef.current.clear();
         tasksListPhaseRef.current = "awaiting";
         initialNoticeLoadRef.current = true;
@@ -3400,7 +3445,17 @@ export function useTaskManager(
       } else scheduleFlush();
     };
 
+    const acceptOutboxSend = (tid: number, nonce: string) => {
+      outbox.acceptSend(tid, nonce);
+    };
+
     conn.onTaskMessage = (tid, msg, seq, ts, refs) => {
+      const nonce = browserSubmissionNonce(msg);
+      if (
+        nonce !== undefined &&
+        isCurrentOpenEpoch(openConnectionEpochRef.current)
+      )
+        acceptOutboxSend(tid, nonce);
       enqueue({ kind: "task", tid, msg, seq, ts, refs });
     };
     conn.onHistoryBoundaryReplaced = (tid, msg, seq) => {
@@ -3414,10 +3469,14 @@ export function useTaskManager(
       agentAcked,
       seq,
       correlationId,
+      base,
     ) => {
       // Settle delivery immediately while keeping history replay batched.
-      if (browserNonce && isCurrentOpenEpoch(openConnectionEpochRef.current))
-        outbox.acceptSend(tid, browserNonce);
+      if (
+        browserNonce !== undefined &&
+        isCurrentOpenEpoch(openConnectionEpochRef.current)
+      )
+        acceptOutboxSend(tid, browserNonce);
       enqueue({
         kind: "unconfirmed",
         tid,
@@ -3427,12 +3486,20 @@ export function useTaskManager(
         agentAcked,
         seq,
         correlationId,
+        base,
       });
     };
     conn.onControlMessage = (msg) => {
+      if (!isCurrentOpenEpoch(openConnectionEpochRef.current)) return;
+      if (
+        msg.type === "task_reload" ||
+        (msg.type === "error" && msg.operation === "request_history")
+      ) {
+        const uuid = msg.tid === undefined ? undefined : tidToUuid.get(msg.tid);
+        if (uuid !== undefined) requestedHistoryRef.current.delete(uuid);
+      }
       if (msg.type === "cydo/submission_duplicate") {
-        if (!isCurrentOpenEpoch(openConnectionEpochRef.current)) return;
-        outbox.acceptSend(msg.tid, msg.browser_nonce);
+        acceptOutboxSend(msg.tid, msg.browser_nonce);
         enqueue({ kind: "control", msg }, true);
         return;
       }
@@ -3607,29 +3674,44 @@ export function useTaskManager(
     navigate,
   ]);
 
-  // Request the initial window after the current connection's config arrives.
+  // Retry on a new visit, without requesting again on each history update.
+  const activeHistoryTid =
+    activeTaskId === null ? null : parseTaskId(activeTaskId);
+  const activeHistoryTask =
+    activeHistoryTid === null ? undefined : findByTid(activeHistoryTid);
+  const activeHistoryUuid = activeHistoryTask?.uuid;
+  const activeHistoryWorkspace =
+    activeHistoryTask?.status === "importable" ? (activeWorkspace ?? "") : "";
   useEffect(() => {
-    if (!connected || activeTaskId === null || !historyConfigRef.current)
+    const tid = activeHistoryTid;
+    if (
+      !connected ||
+      tid === null ||
+      !activeHistoryUuid ||
+      !historyConfigRef.current
+    )
       return;
-    const tid = parseTaskId(activeTaskId);
-    if (tid === null) return;
     if (tombstoneTidToEditorRef.current.has(tid)) return;
     if (controlledOwnerByTidRef.current.has(tid)) return;
     const t = findByTid(tid);
     if (!t) return;
-    const workspace = t.status === "importable" ? (activeWorkspace ?? "") : "";
-    if (requestedHistoryRef.current.get(t.uuid) === workspace) return;
-    if (t.historyLoaded && t.status !== "importable") return;
-    const requested = requestHistory(t, "replace", workspace);
-    if (requested) commitTask(t.uuid, requested, "if-present");
+    if (requestedHistoryRef.current.get(t.uuid) !== activeHistoryWorkspace) {
+      const requested = requestHistory(t, "replace", activeHistoryWorkspace);
+      if (!requested) return;
+      commitTask(t.uuid, requested, "if-present");
+    }
+    flushOutbox(tid);
   }, [
     connected,
-    activeTaskId,
-    activeWorkspace,
-    activeRouteKey,
+    activeHistoryTid,
+    activeHistoryWorkspace,
+    activeHistoryUuid,
+    routeEditorId,
+    tombstoned,
     ui.history,
     commitTask,
     requestHistory,
+    flushOutbox,
   ]);
 
   // Replay outbox entries after tasks_list arrives and WS is connected.
@@ -3650,6 +3732,7 @@ export function useTaskManager(
     draftImageUploads?.forgetMissingTasks(taskIsMissing);
     const entries = outbox.all();
     let dropped = 0;
+    const flushed = new Set<number>();
     for (const entry of entries) {
       if (!tidToUuid.has(entry.tid)) {
         outbox.remove(entry.nonce);
@@ -3665,20 +3748,11 @@ export function useTaskManager(
         );
         continue;
       }
-      if (
-        !isPendingSend(entry) ||
-        outboxAttemptedNoncesRef.current.has(entry.nonce)
-      )
-        continue;
-      if (!requestTaskHistory(entry.tid)) break;
-      outboxAttemptedNoncesRef.current.add(entry.nonce);
-      connRef.current?.sendMessage(
-        entry.tid,
-        entry.content as import("./protocol").AssistantContentBlock[],
-        entry.nonce,
-      );
+      if (isPendingSend(entry) && !flushed.has(entry.tid)) {
+        flushed.add(entry.tid);
+        flushOutbox(entry.tid);
+      }
     }
-    outboxAttemptedNoncesRef.current.clear();
     if (dropped > 0) {
       console.warn(
         `[outbox] dropped ${dropped} unsent message(s): task no longer exists`,
@@ -3692,7 +3766,7 @@ export function useTaskManager(
     draftImageUploads,
     ordinaryDraftStore,
     saveDraft,
-    requestTaskHistory,
+    flushOutbox,
   ]);
 
   // Project task types are keyed by the canonical workspace metadata path,
