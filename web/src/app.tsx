@@ -92,7 +92,6 @@ function AppContent() {
     setTaskTitle,
     setArchived,
     saveDraft,
-    removeDraftImages,
     editAskUserDraft,
     saveAskUserDraft,
     sendAskUserResponse,
@@ -661,6 +660,12 @@ function AppContent() {
                       onToggleSidebar={toggleSidebar}
                       globalAttention={globalAttention}
                       imageStore={controlledImageStore}
+                      draftImageUploads={draftImageUploads}
+                      serverDraftImages={
+                        draftView.remoteTid === null
+                          ? undefined
+                          : getByTid(draftView.remoteTid)?.serverDraftImages
+                      }
                     />
                   </div>
                 )}
@@ -724,7 +729,6 @@ function AppContent() {
                           tasksLoading={tasksLoading}
                           isActive={isActive}
                           onSend={send}
-                          onRemoveDraftImages={removeDraftImages}
                           draftImageUploads={draftImageUploads}
                           onInterrupt={interrupt}
                           onKill={kill}

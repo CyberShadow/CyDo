@@ -17,7 +17,7 @@ type UploadState =
   | { kind: "cancelled"; seq?: number; removalEpoch?: number };
 
 interface UploadRecord {
-  controller: AbortController;
+  controller?: AbortController;
   state: UploadState;
 }
 
@@ -51,7 +51,7 @@ export function createDraftImageUploads(upload: DraftImageUploader) {
     const task = records.get(tid);
     const removed = records.delete(tid);
     const cleared = refusals.delete(tid);
-    for (const record of task?.values() ?? []) record.controller.abort();
+    for (const record of task?.values() ?? []) record.controller?.abort();
     if (removed || cleared) notify();
   };
 
@@ -103,16 +103,30 @@ export function createDraftImageUploads(upload: DraftImageUploader) {
       notify();
     },
 
-    cancel(tid: number, id: string) {
-      const record = records.get(tid)?.get(id);
-      if (!record || record.state.kind === "cancelled")
-        throw new Error("Cannot cancel an image that is not pending");
-      const state = record.state;
-      record.state = {
-        kind: "cancelled",
-        seq: state.kind === "committed" ? state.seq : undefined,
-      };
-      record.controller.abort();
+    remove(tid: number, id: string, list: DraftImageList) {
+      let task = records.get(tid);
+      const record = task?.get(id);
+      if (record?.state.kind === "cancelled")
+        throw new Error("Cannot remove an already cancelled image");
+
+      if (list.images.some((image) => image.id === id)) {
+        if (!task) {
+          task = new Map();
+          records.set(tid, task);
+        }
+        // The mirror already proves insertion. Keep the removal if the
+        // original upload request subsequently fails or loses its response.
+        task.set(id, { state: { kind: "cancelled", seq: list.seq } });
+        record?.controller?.abort();
+      } else {
+        if (!record) throw new Error("Cannot remove an unknown draft image");
+        const state = record.state;
+        record.state = {
+          kind: "cancelled",
+          seq: state.kind === "committed" ? state.seq : undefined,
+        };
+        record.controller!.abort();
+      }
       notify();
     },
 
@@ -179,7 +193,7 @@ export function createDraftImageUploads(upload: DraftImageUploader) {
       records.clear();
       refusals.clear();
       for (const task of tasks) {
-        for (const record of task.values()) record.controller.abort();
+        for (const record of task.values()) record.controller?.abort();
       }
     },
 

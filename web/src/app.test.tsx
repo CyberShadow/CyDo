@@ -97,6 +97,11 @@ const liveManager = vi.hoisted(() => ({
   undoTask: vi.fn(),
 }));
 
+vi.mock("./draftImages", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./draftImages")>()),
+  uploadDraftImage: () => new Promise<never>(() => {}),
+}));
+
 vi.mock("./connection", () => ({
   Connection: class {
     onControlMessage?: (message: ControlMessage) => void;
@@ -436,6 +441,7 @@ function makeDraftView(): DraftViewSnapshot {
     submitReady: true,
     composerResetToken: 0,
     onTextChange: vi.fn(),
+    onRemoveAttachment: vi.fn(),
     onEntryPointChange: vi.fn(),
     onAgentChange: vi.fn(),
     onSubmit: vi.fn(),
@@ -955,6 +961,7 @@ describe("server command errors", () => {
       submitReady: true,
       composerResetToken: 0,
       onTextChange: vi.fn(),
+      onRemoveAttachment: vi.fn(),
       onEntryPointChange: vi.fn(),
       onAgentChange: vi.fn(),
       onSubmit: vi.fn(),
@@ -1027,6 +1034,7 @@ describe("server command errors", () => {
       submitReady: false,
       composerResetToken: 0,
       onTextChange: vi.fn(),
+      onRemoveAttachment: vi.fn(),
       onEntryPointChange: vi.fn(),
       onAgentChange: vi.fn(),
       onSubmit: vi.fn(),
@@ -1100,6 +1108,7 @@ describe("server command errors", () => {
       submitReady: true,
       composerResetToken: 0,
       onTextChange: vi.fn(),
+      onRemoveAttachment: vi.fn(),
       onEntryPointChange: vi.fn(),
       onAgentChange: vi.fn(),
       onSubmit: controlledSubmit,
@@ -1238,6 +1247,7 @@ describe("server command errors", () => {
       submitReady: true,
       composerResetToken: 11,
       onTextChange: vi.fn(),
+      onRemoveAttachment: vi.fn(),
       onEntryPointChange: vi.fn(),
       onAgentChange: vi.fn(),
       onSubmit: vi.fn(),
@@ -1262,7 +1272,7 @@ describe("server command errors", () => {
       await waitFor(() => {
         expect(readers.length).toBeGreaterThan(0);
       });
-      await act(() => {
+      await actStep(() => {
         completeNextReader();
       });
       await waitFor(() => {
@@ -1309,7 +1319,7 @@ describe("server command errors", () => {
       expect(container.textContent).not.toContain("Loading task…");
       expect(container.querySelectorAll(".image-preview")).toHaveLength(1);
 
-      await act(() => {
+      await actStep(() => {
         completeNextReader();
       });
       await waitFor(() => {
@@ -1397,6 +1407,7 @@ describe("server command errors", () => {
       submitReady: true,
       composerResetToken: 15,
       onTextChange: vi.fn(),
+      onRemoveAttachment: vi.fn(),
       onEntryPointChange: vi.fn(),
       onAgentChange: vi.fn(),
       onSubmit: vi.fn(),
@@ -1431,7 +1442,7 @@ describe("server command errors", () => {
       await waitFor(() => {
         expect(readers.length).toBeGreaterThan(0);
       });
-      await act(() => {
+      await actStep(() => {
         completeNextReader();
         pasteImage(beforeTextarea);
       });
@@ -1470,7 +1481,7 @@ describe("server command errors", () => {
       expect(
         container.querySelector<HTMLSelectElement>(".agent-picker")?.value,
       ).toBe("agent");
-      await act(() => {
+      await actStep(() => {
         completeNextReader();
       });
       await waitFor(() => {
@@ -1551,6 +1562,7 @@ describe("server command errors", () => {
       submitReady: false,
       composerResetToken: 19,
       onTextChange: vi.fn(),
+      onRemoveAttachment: vi.fn(),
       onEntryPointChange: vi.fn(),
       onAgentChange: vi.fn(),
       onSubmit: vi.fn(),
@@ -1614,7 +1626,7 @@ describe("server command errors", () => {
       await waitFor(() => {
         expect(readers.length).toBeGreaterThan(0);
       });
-      await act(() => {
+      await actStep(() => {
         completeNextReader();
         pasteImage(rootTextarea);
       });
@@ -1628,7 +1640,7 @@ describe("server command errors", () => {
       state.activeTaskId = "72";
       state.tasks = new Map([[realTaskB.uuid, realTaskB]]);
       state.draftView = null;
-      await act(() => {
+      await actStep(() => {
         render(h(App, {}), container);
         completeNextReader();
       });
@@ -1758,6 +1770,7 @@ describe("server command errors", () => {
       submitReady: true,
       composerResetToken: 0,
       onTextChange: vi.fn(),
+      onRemoveAttachment: vi.fn(),
       onEntryPointChange: vi.fn(),
       onAgentChange: vi.fn(),
       onSubmit: submitA,
@@ -1807,7 +1820,7 @@ describe("server command errors", () => {
       await waitFor(() => {
         expect(readers).toHaveLength(1);
       });
-      await act(() => {
+      await actStep(() => {
         complete(readers[0]!);
         pasteImage(aTextarea);
       });
@@ -1828,7 +1841,7 @@ describe("server command errors", () => {
 
       state.activeProject = "project-a";
       state.draftView = draftA;
-      await act(() => {
+      await actStep(() => {
         render(h(App, {}), container);
         complete(heldAcrossHome);
       });
@@ -1862,7 +1875,7 @@ describe("server command errors", () => {
       await waitFor(() => {
         expect(readers).toHaveLength(4);
       });
-      await act(() => {
+      await actStep(() => {
         complete(readers[3]!);
       });
       await waitFor(() => {
@@ -1929,7 +1942,7 @@ describe("server command errors", () => {
       await waitFor(() => {
         expect(readers).toHaveLength(5);
       });
-      await act(() => {
+      await actStep(() => {
         complete(readers[4]!);
       });
       await waitFor(() => {
@@ -2040,6 +2053,7 @@ describe("server command errors", () => {
       metadataReady: true,
       submitReady: true,
       onTextChange: vi.fn(),
+      onRemoveAttachment: vi.fn(),
       onEntryPointChange: vi.fn(),
       onAgentChange: vi.fn(),
       onSubmit: vi.fn(),
@@ -2109,7 +2123,7 @@ describe("server command errors", () => {
       await waitFor(() => {
         expect(readers.length).toBeGreaterThan(0);
       });
-      await act(() => {
+      await actStep(() => {
         completeNextReader();
       });
       await waitFor(() => {

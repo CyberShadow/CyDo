@@ -881,7 +881,12 @@ test("settings stay locked during an attached Send", async ({ page }) => {
       "base64",
     ),
   });
-  await expect(page.locator(".image-preview img")).toBeVisible();
+  const preview = page.locator(".image-preview img");
+  await expect(preview).toBeVisible();
+  await expect(preview).toHaveAttribute("src", /^\/api\/draft-image\?/);
+  const imageId = new URL((await preview.getAttribute("src"))!, page.url())
+    .searchParams.get("id");
+  expect(imageId).toBeTruthy();
   await page.locator(".btn-send:visible").click();
   await expect(page.locator(".input-textarea:visible")).toBeDisabled();
   await taskDetailsToggle(page).click();
@@ -890,7 +895,7 @@ test("settings stay locked during an attached Send", async ({ page }) => {
   release!();
   await expect.poll(() => submitted).toBeDefined();
   expect(submitted).toEqual(
-    expect.arrayContaining([expect.objectContaining({ type: "image" })]),
+    expect.arrayContaining([{ type: "draft_image", id: imageId }]),
   );
   const launchedTitle = await page
     .locator(".task-bar-title:visible")

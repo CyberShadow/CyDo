@@ -23,7 +23,6 @@ import type { SubtaskEnd } from "../subtaskResultParent";
 import type { ToastEntry } from "../useToast";
 import type { Theme } from "../useTheme";
 import type {
-  ImageAttachment,
   EntryPointInfo,
   AgentInfo,
   DraftView,
@@ -32,6 +31,7 @@ import type {
 import type {
   AskUserQuestionDraftAnswer,
   DraftImage,
+  DraftImageList,
   HeicConversionStatus,
   Notice,
   PermissionPromptDraft,
@@ -70,7 +70,6 @@ interface SessionViewProps {
   tasksLoading: boolean;
   isActive: boolean;
   onSend: (uuid: string, text: string, images?: readonly DraftImage[]) => void;
-  onRemoveDraftImages?: (tid: number, ids: string[]) => void;
   onInterrupt: (uuid: string) => void;
   onKill: (uuid: string) => void;
   onCloseStdin: (uuid: string) => void;
@@ -196,7 +195,6 @@ function SessionViewInner({
   tasksLoading,
   isActive,
   onSend,
-  onRemoveDraftImages,
   draftImageUploads,
   onInterrupt,
   onKill,
@@ -968,7 +966,6 @@ function SessionViewInner({
             onInputDraftConsumed={handleInputDraftConsumed}
             serverDraft={task.serverDraft}
             serverDraftImages={task.serverDraftImages}
-            onRemoveDraftImages={onRemoveDraftImages}
             draftImageUploads={draftImageUploads}
             ordinaryDraftStore={ordinaryDraftStore}
             onSaveDraft={onSaveDraft ? handleSaveDraft : undefined}
@@ -1015,6 +1012,8 @@ interface DraftSessionViewProps {
   onToggleSidebar: () => void;
   globalAttention?: GlobalAttention;
   imageStore?: ControlledImageStore;
+  draftImageUploads?: DraftImageUploads;
+  serverDraftImages?: DraftImageList;
   createdByTid?: number;
   archived?: boolean;
   archiving?: boolean;
@@ -1037,6 +1036,8 @@ export function DraftSessionView({
   onToggleSidebar,
   globalAttention,
   imageStore,
+  draftImageUploads,
+  serverDraftImages,
   createdByTid,
   archived,
   archiving,
@@ -1156,7 +1157,7 @@ export function DraftSessionView({
   const changeAgent = (agent: string) => {
     if (draftView.kind === "resolved") draftView.onAgentChange(agent);
   };
-  const submit = (text: string, images: ImageAttachment[]) => {
+  const submit = (text: string, images: readonly DraftImage[]) => {
     if (draftView.kind === "resolved") {
       if (hasSettingsError) {
         setSettingsOpen(true);
@@ -1271,6 +1272,14 @@ export function DraftSessionView({
             }
             composerResetToken={draftView.composerResetToken}
             imageStore={imageStore}
+            tid={draftView.remoteTid ?? undefined}
+            serverDraftImages={serverDraftImages}
+            draftImageUploads={draftImageUploads}
+            onRemoveAttachment={
+              draftView.kind === "resolved"
+                ? draftView.onRemoveAttachment
+                : undefined
+            }
             imageKey={
               draftView.kind === "resolved" ? draftView.editorId : undefined
             }

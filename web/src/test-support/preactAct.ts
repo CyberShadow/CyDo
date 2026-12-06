@@ -83,6 +83,28 @@ export function actPoll(...stages: [PollStage, ...PollStage[]]): Promise<void> {
   return pollStages(undefined, ...stages);
 }
 
+export async function actWaitFor(description: string, assertion: () => void) {
+  let failure: unknown;
+  try {
+    await actPoll({
+      description,
+      ready: () => {
+        try {
+          assertion();
+          return true;
+        } catch (error) {
+          if (!(error instanceof Error) || error.name !== "AssertionError")
+            throw error;
+          failure = error;
+          return false;
+        }
+      },
+    });
+  } catch (error) {
+    throw failure ?? error;
+  }
+}
+
 async function pollStages(
   signal: AbortSignal | undefined,
   ...stages: [PollStage, ...PollStage[]]

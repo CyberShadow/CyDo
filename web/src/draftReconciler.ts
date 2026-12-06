@@ -8,7 +8,12 @@ import {
   rebaseField,
   type FieldSync,
 } from "./fieldSync";
-import type { AgentInfo, EntryPointInfo, TaskOverrides } from "./protocol";
+import type {
+  AgentInfo,
+  DraftImage,
+  EntryPointInfo,
+  TaskOverrides,
+} from "./protocol";
 import type { TaskStatus } from "./types";
 
 export type { AgentInfo, EntryPointInfo, ModelChoice } from "./protocol";
@@ -24,6 +29,7 @@ const MAX_TASK_ID = 2_147_483_647;
 const PERSISTED_SNAPSHOT_FIELDS = [
   "tid",
   "text",
+  "attachmentCount",
   "entryPoint",
   "agent",
   "title",
@@ -54,17 +60,9 @@ export interface ResolvedDraftForm extends DraftForm {
   agent: string;
 }
 
-export interface ImageAttachment {
-  id: string;
-  name: string;
-  dataURL: string;
-  base64: string;
-  mediaType: string;
-}
-
 export interface DraftContent {
   text: string;
-  images: readonly ImageAttachment[];
+  images: readonly DraftImage[];
 }
 
 type EditableForm = Omit<DraftForm, "overrides">;
@@ -82,7 +80,7 @@ export type Desired =
   | ({ kind: "editing"; recovered?: true; send?: SendIntent } & EditableForm)
   | ({
       kind: "submitting";
-      images: readonly ImageAttachment[];
+      images: readonly DraftImage[];
       attempt: SubmissionAttempt;
     } & EditableForm);
 
@@ -130,6 +128,8 @@ export interface EditorState {
   observed: DraftForm;
   desired: Desired;
   remote: Remote;
+  // Current at lifecycle decisions. Counts reads, staged files, uploads, and saved images.
+  attachmentCount: number;
   formVersion: number;
   createSchedule: DraftId | null;
   saveSchedule: SaveSchedule | null;
@@ -165,6 +165,7 @@ export interface TaskSnapshot extends ResolvedDraftForm {
 
 export type PersistedSnapshot = Omit<TaskSnapshot, "agent"> & {
   agent: string | null;
+  attachmentCount: number;
 };
 export type ProjectedDraftForm = DraftForm & { entryPoint: string };
 
@@ -271,6 +272,17 @@ export type DraftEvent =
       text: string;
       successor?: CompositionId;
     }
+  | {
+      type: "set-attachment-count";
+      editorId: EditorId;
+      count: number;
+    }
+  | {
+      type: "remove-attachment";
+      editorId: EditorId;
+      attachmentCount: number;
+      successor?: CompositionId;
+    }
   | { type: "clear"; editorId: EditorId; successor?: CompositionId }
   | {
       type: "change-entry-point";
@@ -292,7 +304,7 @@ export type DraftEvent =
       type: "submit";
       editorId: EditorId;
       messageCorrelationId: string;
-      images: readonly ImageAttachment[];
+      images: readonly DraftImage[];
     }
   | { type: "flush"; editorId: EditorId; trigger: DraftFlushTrigger }
   | {
@@ -387,6 +399,7 @@ function createEditor(
     overrideWrites: [],
     desired: { kind: "editing", ...formOf(form) },
     remote: { kind: "absent" },
+    attachmentCount: 0,
     formVersion: 0,
     createSchedule: null,
     saveSchedule: null,
@@ -454,6 +467,10 @@ export function reduceDraft(state: DraftState, event: DraftEvent): DraftResult {
         return { state, effects: [] };
       return updateDraftMetadata(state, { ...state.metadata, agents, agent });
     }
+    case "set-attachment-count":
+      return setAttachmentCount(state, event);
+    case "remove-attachment":
+      return removeAttachment(state, event);
     case "edit-text":
       return editText(state, event);
     case "clear":
@@ -821,7 +838,13 @@ function changeSettings(
   const next = replaceEditor(state, editorId, updated);
   if (current.remote.kind !== "absent")
     return afterLocalFormChange(next, editorId);
-  if (!hasDraftContent({ ...desired, overrides: editorOverrides(updated) }))
+  if (
+    !hasDraftContent({
+      ...desired,
+      attachmentCount: updated.attachmentCount,
+      overrides: editorOverrides(updated),
+    })
+  )
     return {
       state: replaceEditor(next, editorId, {
         ...updated,
@@ -874,6 +897,47 @@ function absentOverrideEdit(
     : { kind: "unsent", value };
 }
 
+function hasEditorContent(editor: EditorState, text: string): boolean {
+  if (editor.desired.kind !== "editing")
+    throw new Error("Only an editing draft can change content");
+  return hasDraftContent({
+    ...editor.desired,
+    text,
+    overrides: editorOverrides(editor),
+    attachmentCount: editor.attachmentCount,
+  });
+}
+
+function setAttachmentCount(
+  state: DraftState,
+  { editorId, count }: Extract<DraftEvent, { type: "set-attachment-count" }>,
+): DraftResult {
+  const current = getEditor(state, editorId);
+  if (current.attachmentCount === count) return { state, effects: [] };
+  const editor = { ...current, attachmentCount: count };
+  const next = replaceEditor(state, editorId, editor);
+  if (editor.desired.kind !== "editing" || editor.desired.send)
+    return { state: next, effects: [] };
+  return reconcileCore(next, editorId);
+}
+
+function removeAttachment(
+  state: DraftState,
+  {
+    editorId,
+    attachmentCount,
+    successor,
+  }: Extract<DraftEvent, { type: "remove-attachment" }>,
+): DraftResult {
+  const current = getEditor(state, editorId);
+  if (current.desired.kind !== "editing" || current.desired.send)
+    throw new Error("Only an editing draft can remove attachments");
+  const editor = { ...current, attachmentCount };
+  if (!hasEditorContent(editor, current.desired.text))
+    return clearEditor(state, editorId, successor);
+  return reconcileCore(replaceEditor(state, editorId, editor), editorId);
+}
+
 function editText(
   state: DraftState,
   event: Extract<DraftEvent, { type: "edit-text" }>,
@@ -882,13 +946,7 @@ function editText(
   if (current.desired.kind !== "editing" || current.desired.send) {
     throw new Error("Only an editing draft can change text");
   }
-  if (
-    !hasDraftContent({
-      ...current.desired,
-      text: event.text,
-      overrides: editorOverrides(current),
-    })
-  )
+  if (!hasEditorContent(current, event.text))
     return clearEditor(state, event.editorId, event.successor);
   if (current.desired.text === event.text) return { state, effects: [] };
   const next = replaceEditor(state, event.editorId, {
@@ -915,6 +973,7 @@ function clearEditor(
     !hasDraftContent({
       ...current.desired,
       overrides: editorOverrides(current),
+      attachmentCount: current.attachmentCount,
     })
   ) {
     return { state, effects: [] };
@@ -928,6 +987,7 @@ function clearEditor(
         ? replaceEditor(next, editorId, {
             ...current,
             desired: { kind: "none" },
+            attachmentCount: 0,
           })
         : removeEditor(next, editorId),
     effects: cancelCreateEffect(current, editorId),
@@ -1041,7 +1101,7 @@ function submit(
   if (!editorSubmittable(state, event.editorId))
     throw new Error("Draft metadata does not allow submission");
   const images = [...event.images];
-  if (!hasDraftMessage(current.desired.text, images)) {
+  if (!hasDraftMessage(current.desired.text, images.length)) {
     throw new Error("Cannot submit an empty draft");
   }
   const editorId = event.editorId;
@@ -1082,6 +1142,8 @@ function submit(
     current.overrideEdit === undefined &&
     !transitioning(current.sync, form)
   ) {
+    if (images.length !== 0)
+      throw new Error("Cannot atomically create a task with draft images");
     assertResolvedDraftForm(form);
     const correlationId = compositionCorrelation(editorId);
     const desired = {
@@ -1215,6 +1277,14 @@ function createTimerDue(
   ) {
     return { state, effects: [] };
   }
+  if (!hasEditorContent(current, current.desired.text))
+    return {
+      state: replaceEditor(state, event.editorId, {
+        ...current,
+        createSchedule: null,
+      }),
+      effects: [],
+    };
   const entryPoint = current.sync.entryPoint.base;
   const agent = current.sync.agent.base;
   if (entryPoint === null || agent === null)
@@ -1489,6 +1559,7 @@ function openPersisted(
   const form = formOf(snapshot);
   const next = insertEditor(state, editorId, {
     ...createEditor(project, defaultsOf(form)),
+    attachmentCount: snapshot.attachmentCount,
     observed: { ...form, overrides: snapshot.overrides },
     sync: syncForm(form),
     desired: { kind: "editing", ...form },
@@ -1813,6 +1884,7 @@ function reconcileCore(state: DraftState, editorId: EditorId): DraftResult {
             !hasDraftContent({
               ...current.desired,
               overrides: editorOverrides(current),
+              attachmentCount: current.attachmentCount,
             }) ||
             current.desired.entryPoint === null ||
             current.desired.agent === null ||
@@ -1882,6 +1954,7 @@ function closePresentEditor(
     ...current,
     remote: { kind: "deleting", tid },
     desired: { kind: "none" },
+    attachmentCount: 0,
     createSchedule: null,
     saveSchedule: null,
   });
@@ -2194,23 +2267,21 @@ export function hasDraftTitle(title: string): boolean {
   return title !== "";
 }
 
-function hasDraftMessage(
-  text: string,
-  images: readonly ImageAttachment[] = [],
-): boolean {
-  return text.trim() !== "" || images.length !== 0;
+function hasDraftMessage(text: string, imageCount: number): boolean {
+  return text.trim() !== "" || imageCount !== 0;
 }
 
 export function hasDraftContent({
   text,
   title,
   overrides,
-  send,
+  attachmentCount,
 }: Pick<DraftForm, "text" | "title" | "overrides"> & {
-  send?: Pick<SendIntent, "images">;
+  attachmentCount: number;
 }): boolean {
   return (
-    hasDraftMessage(text, send?.images) ||
+    text.trim() !== "" ||
+    attachmentCount > 0 ||
     hasDraftTitle(title) ||
     Object.keys(overrides).length !== 0
   );

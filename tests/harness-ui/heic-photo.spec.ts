@@ -15,10 +15,9 @@ test(
   { tag: "@claude-only" },
   async ({ page, agentType }) => {
     await enterSession(page);
-    await expect(page.locator(".input-box:visible .input-file")).toHaveAttribute(
-      "accept",
-      /\.heic/,
-    );
+    await expect(
+      page.locator(".input-box:visible .input-file"),
+    ).toHaveAttribute("accept", /\.heic/);
 
     const chooser = page.waitForEvent("filechooser");
     await page.getByRole("button", { name: "Attach images" }).click();
@@ -28,10 +27,16 @@ test(
       buffer: readFileSync(join(__dirname, "..", "data", "colors.heic")),
     });
 
-    await expect(page.locator(".image-preview-label")).toHaveText(
-      "HEIC IMG_0001.HEIC",
+    const preview = page.locator(".input-box:visible .image-preview img");
+    await expect(preview).toHaveAttribute("src", /^\/api\/draft-image\?/);
+    const uploaded = await page.request.get(
+      (await preview.getAttribute("src"))!,
     );
-    await expect(page.locator(".image-preview img")).toHaveCount(0);
+    expect(uploaded.ok()).toBe(true);
+    expect(uploaded.headers()["content-type"]).toBe("image/jpeg");
+    expect((await uploaded.body()).subarray(0, 3).toString("hex")).toBe(
+      "ffd8ff",
+    );
 
     const prompt = "describe this photo";
     await sendMessage(page, prompt);

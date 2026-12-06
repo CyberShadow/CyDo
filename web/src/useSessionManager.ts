@@ -64,6 +64,8 @@ import type {
   HeicConversionStatus,
 } from "./protocol";
 import {
+  controlledIntakeCount,
+  publishControlledImageEntry,
   resetControlledImageStore,
   retireControlledImage,
   type ControlledImageStore,
@@ -125,7 +127,6 @@ import {
   type DraftState,
   type CompositionId,
   type EditorId,
-  type ImageAttachment,
   type EntryPointInfo,
   type ProjectedDraftForm,
   type TaskObservation,
@@ -138,24 +139,14 @@ import {
   parseRoute,
 } from "./routing";
 
-export type { ImageAttachment } from "./draftReconciler";
+const IMAGE_OUTBOX_WRITE_ERROR =
+  "Could not send: browser storage is full or unavailable. Free storage and send again.";
 
-function buildContentBlocks(
-  text: string,
-  images?: readonly ImageAttachment[],
-): ContentBlock[] {
-  const blocks: ContentBlock[] = [];
-  if (text) blocks.push({ type: "text", text });
-  if (images) {
-    for (const img of images) {
-      blocks.push({
-        type: "image",
-        data: img.base64,
-        media_type: img.mediaType,
-      });
-    }
-  }
-  return blocks;
+function buildContentBlocks(text: string, images?: readonly DraftImage[]) {
+  return [
+    ...(text ? [{ type: "text", text }] : []),
+    ...(images ?? []).map(({ id }) => ({ type: "draft_image", id })),
+  ];
 }
 
 function bindDraftRecovery(tid: number, text: string): string | undefined {
@@ -253,9 +244,10 @@ export interface DraftViewSnapshot extends DraftViewBase {
   requestPrompts: () => void;
   editorId: EditorId;
   onTextChange: (text: string) => void;
+  onRemoveAttachment: (id: string) => void;
   onEntryPointChange: (entryPoint: string) => void;
   onAgentChange: (agent: string) => void;
-  onSubmit: (text: string, images: ImageAttachment[]) => void;
+  onSubmit: (text: string, images: readonly DraftImage[]) => void;
 }
 
 export type DraftView = UnresolvedDraftView | DraftViewSnapshot;
@@ -273,6 +265,7 @@ export interface TaskPanelSettings {
 }
 
 export interface TaskManager {
+  dispatchDraftIntentForTest?: (event: DraftEvent) => void;
   taskSettings: ReadonlyMap<number, TaskPanelSettings>;
   taskPrompts: Readonly<Record<number, TaskPromptsMessage>>;
   requestTaskSettings: (tid: number) => void;
@@ -291,7 +284,6 @@ export interface TaskManager {
   signedOut: boolean;
   tasksLoaded: boolean;
   send: (uuid: string, text: string, images?: readonly DraftImage[]) => void;
-  removeDraftImages?: (tid: number, ids: string[]) => void;
   interrupt: (uuid: string) => void;
   kill: (uuid: string) => void;
   closeStdin: (uuid: string) => void;
@@ -439,8 +431,9 @@ function makeDraftViewSnapshot(
   submitReady: boolean,
   composerResetToken: number,
   editText: (editorId: EditorId, text: string) => void,
+  removeAttachment: (editorId: EditorId, id: string) => void,
   dispatch: (event: DraftEvent) => void,
-  submit: (editorId: EditorId, images: ImageAttachment[]) => void,
+  submit: (editorId: EditorId, images: readonly DraftImage[]) => void,
   preview: Pick<DraftViewSnapshot, "prompts" | "requestPrompts">,
 ): DraftViewSnapshot {
   const form =
@@ -512,6 +505,14 @@ function makeDraftViewSnapshot(
       )
         return;
       editText(editorId, text);
+    },
+    onRemoveAttachment: (id) => {
+      if (
+        disabled ||
+        (editor.desired.kind === "editing" && editor.desired.send)
+      )
+        return;
+      removeAttachment(editorId, id);
     },
     onEntryPointChange: (entryPoint) => {
       if (disabled || !metadataReady) return;
@@ -1224,26 +1225,101 @@ export function useTaskManager(
     [ordinaryDraftStore, removeTask],
   );
 
+  const drainControlledEntryRef = useRef<(editorId: EditorId) => void>(() => {
+    throw new Error("Controlled image drain is not installed");
+  });
+
   const applyDraftEvent = useCallback(
     (event: DraftEvent) => {
       const previous = draftStateRef.current;
       const result = reduceDraft(previous, event);
       if (result.state === previous) return result;
       draftStateRef.current = result.state;
+      rebuildDraftIndexes(result.state);
       if (controlledImageStore) {
         for (const key of Object.keys(previous.editors) as EditorId[]) {
           const editor = result.state.editors[key];
           if (!editor || editor.desired.kind === "none") {
             retireControlledImage(controlledImageStore, key);
+          } else if (
+            editor.remote.kind === "present" &&
+            previous.editors[key]!.remote.kind !== "present" &&
+            controlledImageStore.entries.has(key)
+          ) {
+            drainControlledEntryRef.current(key);
           }
         }
       }
-      rebuildDraftIndexes(result.state);
       refreshDraftView();
       return result;
     },
     [controlledImageStore, rebuildDraftIndexes, refreshDraftView],
   );
+
+  const taskAttachmentView = useCallback(
+    (
+      tid: number,
+      list = findByTid(tid)?.serverDraftImages ?? { images: [], seq: 0 },
+    ) =>
+      draftImageUploads?.view(tid, list, new Set()) ?? {
+        persisted: list.images,
+        pending: [],
+      },
+    [draftImageUploads],
+  );
+
+  const editorAttachmentCount = useCallback(
+    (editorId: EditorId, excludeId?: string) => {
+      const { remote } = getEditor(draftStateRef.current, editorId);
+      const entry = controlledImageStore?.entries.get(editorId);
+      if (remote.kind === "present") {
+        const { persisted, pending } = taskAttachmentView(remote.tid);
+        return (entry?.reading.size ?? 0) + persisted.length + pending.length;
+      }
+      if (!entry) return 0;
+      const count = controlledIntakeCount(entry);
+      return entry.images.some(({ id }) => id === excludeId)
+        ? count - 1
+        : count;
+    },
+    [controlledImageStore, taskAttachmentView],
+  );
+
+  const drainControlledEntry = useCallback(
+    (editorId: EditorId) => {
+      const entry = controlledImageStore!.entries.get(editorId)!;
+      const { remote } = getEditor(draftStateRef.current, editorId);
+      if (remote.kind === "present" && entry.images.length) {
+        draftImageUploads!.start(remote.tid, entry.images);
+        publishControlledImageEntry(entry, [], entry.refusals);
+        return;
+      }
+      executeDraftEffectsRef.current(
+        applyDraftEvent({
+          type: "set-attachment-count",
+          editorId,
+          count: editorAttachmentCount(editorId),
+        }).effects,
+      );
+    },
+    [
+      applyDraftEvent,
+      controlledImageStore,
+      draftImageUploads,
+      editorAttachmentCount,
+    ],
+  );
+  drainControlledEntryRef.current = drainControlledEntry;
+
+  useLayoutEffect(() => {
+    if (!controlledImageStore) return;
+    controlledImageStore.onChange = (key) => {
+      drainControlledEntry(key as EditorId);
+    };
+    return () => {
+      delete controlledImageStore.onChange;
+    };
+  }, [controlledImageStore, drainControlledEntry]);
 
   const entryPointFor = useCallback(
     (projectPath: string, entryPointName: string) => {
@@ -1488,10 +1564,7 @@ export function useTaskManager(
       if (!task || task.tid === null) {
         throw new Error(`Cannot send to missing real task ${uuid}`);
       }
-      const content = [
-        ...(text ? [{ type: "text", text }] : []),
-        ...(images ?? []).map(({ id }) => ({ type: "draft_image", id })),
-      ];
+      const content = buildContentBlocks(text, images);
       const displayContent = displayedSendContent(content);
       const nonce = crypto.randomUUID();
       const sent = sendMessageAttempt(task.tid, content, nonce, {
@@ -1503,10 +1576,7 @@ export function useTaskManager(
           ordinaryDraftStore.write(uuid, draft);
           saveDraft(task.tid, draft, "recovery");
         }
-        showServerError(
-          "Could not send: browser storage is full or unavailable. Free storage and send again.",
-          task.tid,
-        );
+        showServerError(IMAGE_OUTBOX_WRITE_ERROR, task.tid);
         return;
       }
       const msgIdCounter = task.msgIdCounter + 1;
@@ -1685,9 +1755,16 @@ export function useTaskManager(
             showServerError(effect.message, effect.tid);
             break;
 
-          case "clear-task-draft":
+          case "clear-task-draft": {
             saveDraft(effect.tid, "", "controlled-clear");
+            const list = findByTid(effect.tid)?.serverDraftImages;
+            if (list) {
+              for (const { id } of taskAttachmentView(effect.tid, list)
+                .persisted)
+                draftImageUploads!.remove(effect.tid, id, list);
+            }
             break;
+          }
 
           case "restore-started-draft": {
             const task = findByTid(effect.tid);
@@ -1712,14 +1789,27 @@ export function useTaskManager(
             break;
           }
 
-          case "send-first-message":
+          case "send-first-message": {
             requestTaskHistory(effect.tid);
-            sendMessageAttempt(
+            const { text, images } = effect.content;
+            const sent = sendMessageAttempt(
               effect.tid,
-              buildContentBlocks(effect.content.text, effect.content.images),
+              buildContentBlocks(text, images),
               effect.messageCorrelationId,
+              { attachmentNames: images.map(({ name }) => name) },
             );
+            if (!sent) {
+              executeDraftEffectsRef.current(
+                applyDraftEvent({
+                  type: "submission-rejected",
+                  editorId: effect.editorId,
+                  tid: effect.tid,
+                  reason: IMAGE_OUTBOX_WRITE_ERROR,
+                }).effects,
+              );
+            }
             break;
+          }
 
           default:
             assertNeverDraftEffect(effect);
@@ -1728,6 +1818,8 @@ export function useTaskManager(
     },
     [
       applyDraftEvent,
+      draftImageUploads,
+      taskAttachmentView,
       returnFromDeletedDraft,
       ordinaryDraftStore,
       projectDraft,
@@ -3435,9 +3527,14 @@ export function useTaskManager(
         !task.entryPoint
       )
         return null;
+      const { persisted, pending } = taskAttachmentView(
+        tid,
+        task.serverDraftImages,
+      );
       return {
         tid,
         text: task.serverDraft ?? "",
+        attachmentCount: persisted.length + pending.length,
         title: task.title ?? "",
         overrides: task.overrides ?? {},
         entryPoint: task.entryPoint,
@@ -3447,7 +3544,7 @@ export function useTaskManager(
         hasMessages: false,
       };
     },
-    [],
+    [taskAttachmentView],
   );
 
   const selectedTid = activeTaskId === null ? null : parseTaskId(activeTaskId);
@@ -3528,11 +3625,14 @@ export function useTaskManager(
 
   const editDraftText = useCallback(
     (editorId: EditorId, text: string) => {
+      const count = editorAttachmentCount(editorId);
+      dispatchDraftIntent({ type: "set-attachment-count", editorId, count });
       const editor = getEditor(draftStateRef.current, editorId);
       const blank = text.trim() === "";
       let successor: CompositionId | undefined;
       if (
         blank &&
+        count === 0 &&
         editor.desired.kind === "editing" &&
         editor.desired.text !== "" &&
         editor.remote.kind !== "present"
@@ -3541,11 +3641,55 @@ export function useTaskManager(
       }
       dispatchDraftIntent({ type: "edit-text", editorId, text, successor });
     },
-    [dispatchDraftIntent],
+    [dispatchDraftIntent, editorAttachmentCount],
+  );
+
+  const removeDraftAttachment = useCallback(
+    (editorId: EditorId, id: string) => {
+      const { remote, desired } = getEditor(draftStateRef.current, editorId);
+      if (desired.kind !== "editing" || desired.send)
+        throw new Error("Only an editing draft can remove attachments");
+      if (remote.kind === "present") {
+        const task = findByTid(remote.tid)!;
+        draftImageUploads!.remove(remote.tid, id, task.serverDraftImages);
+      }
+      const attachmentCount = editorAttachmentCount(editorId, id);
+      const successor =
+        attachmentCount === 0 &&
+        desired.text.trim() === "" &&
+        (remote.kind === "absent" || remote.kind === "creating")
+          ? mintCompositionId()
+          : undefined;
+      const event = {
+        type: "remove-attachment" as const,
+        editorId,
+        attachmentCount,
+        successor,
+      };
+      const entry = controlledImageStore?.entries.get(editorId);
+      if (entry?.images.some((image) => image.id === id)) {
+        dispatchDraftIntent(event);
+        if (controlledImageStore!.entries.get(editorId) === entry)
+          publishControlledImageEntry(
+            entry,
+            entry.images.filter((image) => image.id !== id),
+            entry.refusals,
+          );
+        return;
+      }
+      if (remote.kind !== "present") throw new Error("Attachment has no task");
+      dispatchDraftIntent(event);
+    },
+    [
+      controlledImageStore,
+      dispatchDraftIntent,
+      draftImageUploads,
+      editorAttachmentCount,
+    ],
   );
 
   const submitDraft = useCallback(
-    (editorId: EditorId, images: ImageAttachment[]) => {
+    (editorId: EditorId, images: readonly DraftImage[]) => {
       dispatchDraftIntent({
         type: "submit",
         editorId,
@@ -3563,10 +3707,6 @@ export function useTaskManager(
     [sendRealTask],
   );
 
-  const removeDraftImages = useCallback((tid: number, ids: string[]) => {
-    connRef.current?.removeDraftImages(tid, ids);
-  }, []);
-
   useEffect(() => {
     if (!draftImageUploads) return;
     const reconcile = () => {
@@ -3576,7 +3716,9 @@ export function useTaskManager(
       draftImageUploads.reconcile(
         (tid) => getPublishedTask(tid)?.serverDraftImages,
         epoch,
-        removeDraftImages,
+        (tid, ids) => {
+          connRef.current?.removeDraftImages(tid, ids);
+        },
       );
     };
     reconcile();
@@ -3586,7 +3728,6 @@ export function useTaskManager(
     tasksListEpoch,
     getPublishedTask,
     isCurrentOpenEpoch,
-    removeDraftImages,
     draftImageUploads,
   ]);
 
@@ -4006,6 +4147,7 @@ export function useTaskManager(
       editorSubmittable(state, editorId),
       composerResetEpochRef.current,
       editDraftText,
+      removeDraftAttachment,
       dispatchDraftIntent,
       submitDraft,
       {
@@ -4032,6 +4174,7 @@ export function useTaskManager(
     taskPrompts,
     draftRevision,
     editDraftText,
+    removeDraftAttachment,
     openPersistedEvent,
     routeDraftProject,
     selectedTid,
@@ -4169,6 +4312,8 @@ export function useTaskManager(
     isCurrentOpenEpoch(renderedConnectionEpoch);
 
   return {
+    dispatchDraftIntentForTest:
+      import.meta.env.MODE === "test" ? dispatchDraftIntent : undefined,
     tasks,
     ordinaryDraftStore,
     activeTaskId,
@@ -4179,7 +4324,6 @@ export function useTaskManager(
     signedOut,
     tasksLoaded,
     send,
-    removeDraftImages,
     interrupt,
     kill,
     closeStdin,

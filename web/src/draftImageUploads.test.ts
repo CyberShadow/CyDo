@@ -92,7 +92,7 @@ it.each([
     for (const { list, visible } of cases) {
       const { store, succeed, view, reconcile } = setup();
       if (commit) await succeed();
-      if (cancel) store.cancel(tid, image.id);
+      if (cancel) store.remove(tid, image.id, older);
 
       const before = view(list);
       expect(before, `list ${JSON.stringify(list)}`).toEqual({
@@ -107,7 +107,7 @@ it.each([
 
 it("collects a cancelled upload once its late HTTP sequence is covered", async () => {
   const { store, succeed, view, reconcile } = setup();
-  store.cancel(tid, image.id);
+  store.remove(tid, image.id, older);
   await succeed();
 
   reconcile(older);
@@ -118,7 +118,7 @@ it("collects a cancelled upload once its late HTTP sequence is covered", async (
 
 it("clears a cancelled upload on server refusal without leaving a refusal message", async () => {
   const { store, fail, view } = setup();
-  store.cancel(tid, image.id);
+  store.remove(tid, image.id, older);
   await fail(new DraftImageUploadRefused("Image exceeds the upload limit"));
 
   expect(view(listed).persisted).toEqual([stored]);
@@ -127,7 +127,7 @@ it("clears a cancelled upload on server refusal without leaving a refusal messag
 
 it("keeps a cancelled upload after AbortError until the server lists and removes it", async () => {
   const { store, fail, view, reconcile, requestRemoval } = setup();
-  store.cancel(tid, image.id);
+  store.remove(tid, image.id, older);
   await fail(new DOMException("Aborted", "AbortError"));
 
   reconcile(covered);
@@ -141,7 +141,7 @@ it("keeps a cancelled upload after AbortError until the server lists and removes
 
 it("requests removal of a listed cancellation once per connection epoch", () => {
   const { store, reconcile, requestRemoval } = setup();
-  store.cancel(tid, image.id);
+  store.remove(tid, image.id, older);
 
   reconcile(listed, 1);
   reconcile(listed, 1);
@@ -153,6 +153,37 @@ it("requests removal of a listed cancellation once per connection epoch", () => 
     [tid, [image.id]],
     [tid, [image.id]],
   ]);
+});
+
+it("keeps a removed persisted image hidden through reconnect until the list drops it", () => {
+  const upload = vi.fn<DraftImageUploader>();
+  const store = createDraftImageUploads(upload);
+  const requestRemoval = vi.fn();
+  const reconcile = (list: DraftImageList, epoch: number) => {
+    store.reconcile(() => list, epoch, requestRemoval);
+  };
+  store.remove(tid, image.id, listed);
+  expect(store.view(tid, listed, hidden).persisted).toEqual([]);
+  reconcile(listed, 1);
+  reconcile(listed, 1);
+  reconcile(listed, 2);
+  expect(requestRemoval.mock.calls).toEqual([
+    [tid, [image.id]],
+    [tid, [image.id]],
+  ]);
+  expect(store.view(tid, listed, hidden).persisted).toEqual([]);
+  reconcile(covered, 2);
+  expect(store.view(tid, listed, hidden).persisted).toEqual([stored]);
+  expect(upload).not.toHaveBeenCalled();
+});
+
+it("keeps a removed persisted image hidden when its old HTTP request fails", async () => {
+  const { store, fail, view, reconcile, requestRemoval } = setup();
+  store.remove(tid, image.id, listed);
+  await fail(new DraftImageUploadRefused("The original response was lost"));
+  expect(view(listed).persisted).toEqual([]);
+  reconcile(listed);
+  expect(requestRemoval).toHaveBeenCalledExactlyOnceWith(tid, [image.id]);
 });
 
 it("aborts and drops uploads only for the forgotten task", () => {

@@ -16,8 +16,7 @@ import {
   createDraftImageUploads,
   type DraftImageUploader,
 } from "../draftImageUploads";
-import type { DraftImageList } from "../protocol";
-import type { ImageAttachment } from "../useSessionManager";
+import type { DraftImage, DraftImageList } from "../protocol";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 
 const animationFrames = vi.hoisted(() => {
@@ -119,7 +118,7 @@ function mockImageReader() {
     waitForRead,
     async completeNext() {
       await waitForRead();
-      await act(() => {
+      await actStep(() => {
         complete(readers.shift()!);
       });
     },
@@ -136,7 +135,7 @@ function mockImageReader() {
 describe("controlled InputBox", () => {
   let container: HTMLDivElement;
   let changes: string[];
-  let submits: Array<{ text: string; images: ImageAttachment[] }>;
+  let submits: Array<{ text: string; images: readonly DraftImage[] }>;
 
   const mount = (
     value: string,
@@ -246,11 +245,12 @@ describe("controlled InputBox", () => {
     const entryA = {
       resetToken: 3,
       generation: 4,
+      reading: new Set<symbol>(),
       images: [
         {
           id: "a",
           dataURL: "data:image/png;base64,YQ==",
-          base64: "YQ==",
+          file: new Blob(["a"], { type: "image/png" }),
           name: "image.png",
           mediaType: "image/png",
         },
@@ -261,11 +261,12 @@ describe("controlled InputBox", () => {
     const entryB = {
       resetToken: 7,
       generation: 8,
+      reading: new Set<symbol>(),
       images: [
         {
           id: "b",
           dataURL: "data:image/png;base64,Yg==",
-          base64: "Yg==",
+          file: new Blob(["b"], { type: "image/png" }),
           name: "image.png",
           mediaType: "image/png",
         },
@@ -297,85 +298,182 @@ describe("controlled InputBox", () => {
     expect(entryB.generation).toBe(9);
   });
 
-  it("retains controlled text and submitted images until its reset token changes", async () => {
+  it("retains controlled text and persisted previews until the draft resets", async () => {
+    const image = { id: "stored", name: "image.png", media_type: "image/png" };
+    const attachments = {
+      tid: 71,
+      serverDraftImages: { images: [image], seq: 1 },
+    };
+    mount("  send this  ", 0, attachments);
+    expect(
+      container.querySelector(".image-preview img")?.getAttribute("src"),
+    ).toBe("/api/draft-image?tid=71&id=stored");
+
+    await updateInput(() => {
+      send().click();
+    });
+    expect(changes).toEqual([]);
+    expect(submits).toEqual([{ text: "send this", images: [image] }]);
+    expect(textarea().value).toBe("  send this  ");
+
+    mount("  send this  ", 0, {
+      ...attachments,
+      disabled: true,
+      submitLabel: "Submitting…",
+    });
+    expect(send().textContent).toBe("Submitting…");
+    expect(send().disabled).toBe(true);
+    expect(container.querySelectorAll(".image-preview img")).toHaveLength(1);
+
+    mount("", 1);
+    expect(container.querySelectorAll(".image-preview img")).toHaveLength(0);
+  });
+
+  it("disables Send for an unbound image-only composition", async () => {
     const imageReader = mockImageReader();
-    const randomUUID = vi
-      .spyOn(crypto, "randomUUID")
-      .mockReturnValue("00000000-0000-4000-8000-000000000000");
     try {
-      mount("  send this  ");
-      await updateInput(() => {
-        pasteImage(textarea());
-      });
+      mount("", 0);
+      await updateInput(() => pasteImage(textarea()));
       await imageReader.completeNext();
       await waitFor(() => {
-        expect(container.querySelectorAll(".image-preview")).toHaveLength(1);
+        expect(container.querySelectorAll(".image-preview img")).toHaveLength(
+          1,
+        );
       });
-
-      await updateInput(() => {
-        send().click();
-      });
-
-      expect(changes).toEqual([]);
-      expect(submits).toEqual([
-        {
-          text: "send this",
-          images: [
-            {
-              id: "00000000-0000-4000-8000-000000000000",
-              dataURL: "data:image/png;base64,aW1hZ2U=",
-              base64: "aW1hZ2U=",
-              name: "image.png",
-              mediaType: "image/png",
-            },
-          ],
-        },
-      ]);
-      expect(textarea().value).toBe("  send this  ");
-      expect(container.querySelectorAll(".image-preview")).toHaveLength(1);
-
-      mount("  send this  ", 0, { disabled: true, submitLabel: "Submitting…" });
-      expect(send().textContent).toBe("Submitting…");
       expect(send().disabled).toBe(true);
-      expect(container.querySelectorAll(".image-preview")).toHaveLength(1);
-
-      mount("  send this  ");
-      expect(send().disabled).toBe(false);
-      await updateInput(() => {
-        send().click();
-      });
-      expect(submits).toEqual([submits[0], submits[0]]);
-
-      mount("", 1);
-      expect(container.querySelectorAll(".image-preview")).toHaveLength(0);
     } finally {
       imageReader.restore();
-      randomUUID.mockRestore();
     }
   });
 
-  it("submits an image-only controlled draft", async () => {
+  it("reports a staged image removal and replaces the intake token in one publication", async () => {
     const imageReader = mockImageReader();
+    const store = createControlledImageStore();
+    const onRemoveAttachment = vi.fn();
+    const changes: Array<[number, number]> = [];
+    store.onChange = (key) => {
+      const entry = store.entries.get(key)!;
+      changes.push([entry.reading.size, entry.images.length]);
+    };
     try {
-      mount("");
-      await updateInput(() => {
-        pasteImage(textarea());
-      });
+      mount("", 0, { imageStore: store, imageKey: "test", onRemoveAttachment });
+      await updateInput(() => pasteImage(textarea()));
+      expect(changes).toEqual([[1, 0]]);
       await imageReader.completeNext();
-      await waitFor(() => {
-        expect(send().disabled).toBe(false);
+      expect(changes).toEqual([
+        [1, 0],
+        [0, 1],
+      ]);
+      await act(() => {
+        container
+          .querySelector<HTMLButtonElement>('[aria-label="Remove image"]')!
+          .click();
       });
-      await updateInput(() => {
-        send().click();
-      });
-
-      expect(submits).toHaveLength(1);
-      expect(submits[0]?.text).toBe("");
-      expect(submits[0]?.images).toHaveLength(1);
+      expect(onRemoveAttachment).toHaveBeenCalledExactlyOnceWith(
+        store.entries.get("test")!.images[0]!.id,
+      );
     } finally {
       imageReader.restore();
     }
   });
+
+  it("drops the read token when the composer generation changes mid-read", async () => {
+    const imageReader = mockImageReader();
+    const store = createControlledImageStore();
+    const options = { imageStore: store, imageKey: "test" };
+    try {
+      mount("", 0, options);
+      await updateInput(() => pasteImage(textarea()));
+      const entry = store.entries.get("test")!;
+      expect(entry.reading.size).toBe(1);
+      mount("", 0, { ...options, disabled: true });
+      await imageReader.completeNext();
+      expect(entry.reading.size).toBe(0);
+      expect(entry.images).toEqual([]);
+    } finally {
+      imageReader.restore();
+    }
+  });
+
+  it("drops the read token when intake throws", async () => {
+    const store = createControlledImageStore();
+    const imageReader = mockImageReader();
+    const failure = new Error("conversion status unavailable");
+    const schedule = globalThis.queueMicrotask.bind(globalThis);
+    let thrown: unknown;
+    const microtask = vi
+      .spyOn(globalThis, "queueMicrotask")
+      .mockImplementation((callback) => {
+        schedule(() => {
+          try {
+            callback();
+          } catch (error) {
+            if (!(error instanceof Error) || error.cause !== failure)
+              throw error;
+            thrown = error;
+          }
+        });
+      });
+    try {
+      mount("", 0, {
+        imageStore: store,
+        imageKey: "test",
+        getHeicConversion: () => {
+          throw failure;
+        },
+      });
+      await updateInput(() => pasteImage(textarea()));
+      const entry = store.entries.get("test")!;
+      expect(entry.reading.size).toBe(1);
+      await imageReader.completeNext();
+      expect(entry.reading.size).toBe(0);
+      expect(entry.images).toEqual([]);
+      expect(thrown).toMatchObject({
+        message: "Attachment intake failed",
+        cause: failure,
+      });
+    } finally {
+      microtask.mockRestore();
+      imageReader.restore();
+    }
+  });
+
+  it.each(["uploading", "persisted"] as const)(
+    "reports removal of a %s image",
+    async (state) => {
+      const uploads = createDraftImageUploads(
+        vi.fn<DraftImageUploader>(() => new Promise(() => {})),
+      );
+      const onRemoveAttachment = vi.fn();
+      const image = { id: "img", name: "photo.png", media_type: "image/png" };
+      if (state === "uploading") {
+        uploads.start(71, [
+          {
+            id: image.id,
+            name: image.name,
+            dataURL: "data:image/png;base64,aQ==",
+            file: new Blob(["i"]),
+            mediaType: image.media_type,
+          },
+        ]);
+      }
+      mount("", 0, {
+        tid: 71,
+        serverDraftImages: {
+          images: state === "persisted" ? [image] : [],
+          seq: 1,
+        },
+        draftImageUploads: uploads,
+        onRemoveAttachment,
+      });
+      await act(() => {
+        container
+          .querySelector<HTMLButtonElement>('[aria-label="Remove image"]')!
+          .click();
+      });
+      expect(onRemoveAttachment).toHaveBeenCalledExactlyOnceWith(image.id);
+    },
+  );
 
   it("rejects disabled image ingestion without carrying it into an enabled draft", async () => {
     const imageReader = mockImageReader();
@@ -402,7 +500,7 @@ describe("controlled InputBox", () => {
       await waitFor(() => {
         expect(container.querySelectorAll(".image-preview")).toHaveLength(1);
       });
-      expect(send().disabled).toBe(false);
+      expect(send().disabled).toBe(true);
     } finally {
       imageReader.restore();
     }

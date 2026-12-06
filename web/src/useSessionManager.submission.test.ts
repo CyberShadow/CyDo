@@ -10,20 +10,23 @@ import {
   type DraftImageUploader,
   type DraftImageUploads,
 } from "./draftImageUploads";
+import { DraftImageUploadRefused } from "./draftImages";
 import type { DraftImageUploadResponse } from "./protocol";
 import { DraftSessionView } from "./components/SessionView";
 import { TaskSettingsForm } from "./components/TaskSettingsForm";
 import renderToString from "preact-render-to-string";
-import { actPoll } from "./test-support/preactAct";
 import { waitFor } from "./test-support/waitFor";
-import { DRAFT_SAVE_DELAY_MS } from "./draftReconciler";
+import { CREATE_DELAY_MS, DRAFT_SAVE_DELAY_MS } from "./draftReconciler";
 import { h, render, type ComponentChildren } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  controlledImageEntry,
   createControlledImageStore,
+  publishControlledImageEntry,
   type ControlledImageStore,
 } from "./controlledImageStore";
+import { actStep } from "./test-support/preactAct";
 import { isPendingSend, outbox, type OutboxEntry } from "./outbox";
 import type { AgnosticEvent, ContentBlock, ControlMessage } from "./protocol";
 import { parseRoute } from "./routing";
@@ -319,15 +322,32 @@ let showDraftComposer: boolean;
 let imageStore: ControlledImageStore;
 let draftImageUploads: DraftImageUploads;
 
+const storedDraftImage = {
+  id: "image",
+  name: "image.png",
+  media_type: "image/png",
+};
+
+async function publishDraftImages(tid: number, images = [storedDraftImage]) {
+  await act(() => {
+    testState.connection!.onControlMessage?.({
+      type: "draft_images_updated",
+      tid,
+      draft_images: { images, seq: 1 },
+    });
+  });
+}
+
 function seedEditorImage(editorId: string) {
   const entry = {
     resetToken: 0,
     generation: 0,
+    reading: new Set<symbol>(),
     images: [
       {
         id: "image",
         dataURL: "data:image/png;base64,aQ==",
-        base64: "aQ==",
+        file: new Blob(["i"], { type: "image/png" }),
         name: "image.png",
         mediaType: "image/png",
       },
@@ -356,6 +376,11 @@ function ManagerProbe() {
       key: draftView.viewKey,
       draftView,
       imageStore,
+      draftImageUploads,
+      serverDraftImages:
+        draftView.remoteTid === null
+          ? undefined
+          : manager.getByTid(draftView.remoteTid)?.serverDraftImages,
       heicConversion: manager.heicConversion,
       getHeicConversion: manager.getHeicConversion,
       connectionStatus: manager.connectionStatus,
@@ -594,7 +619,7 @@ async function bootstrapGlobalDefaultProject(
   });
 }
 
-async function prepareSubmittingDraft(withImage = false) {
+async function prepareSubmittingDraft() {
   await bootstrapProject();
 
   const draftManager = await renderManager();
@@ -602,25 +627,18 @@ async function prepareSubmittingDraft(withImage = false) {
   if (!draftView || draftView.kind !== "resolved") {
     throw new Error("Project root draft view did not resolve");
   }
-  const image = withImage ? seedEditorImage(draftView.editorId) : undefined;
   await act(() => {
     draftView.onTextChange("submit before acknowledgement");
-    draftView.onSubmit("submit before acknowledgement", image?.images ?? []);
+    draftView.onSubmit("submit before acknowledgement", []);
   });
   expect(testState.connection!.createTask).toHaveBeenCalledWith(
     "source",
     "/source-project",
     "entry",
-    [
-      { type: "text", text: "submit before acknowledgement" },
-      ...(image
-        ? [{ type: "image", data: "aQ==", media_type: "image/png" }]
-        : []),
-    ],
+    [{ type: "text", text: "submit before acknowledgement" }],
     "agent",
     "submission-uuid",
   );
-  return image;
 }
 
 async function prepareEditableDraft(): Promise<DraftViewSnapshot> {
@@ -836,7 +854,9 @@ describe("submission acknowledgement routing", () => {
     renderOrdinaryComposer = undefined;
     root = document.createElement("div");
     imageStore = createControlledImageStore();
-    draftImageUploads = createDraftImageUploads(vi.fn<DraftImageUploader>());
+    draftImageUploads = createDraftImageUploads(
+      vi.fn<DraftImageUploader>(() => new Promise(() => {})),
+    );
   });
 
   afterEach(async () => {
@@ -2120,10 +2140,8 @@ describe("submission acknowledgement routing", () => {
       unavailable.onSubmit("", [
         {
           id: "unavailable-image",
-          dataURL: "data:image/png;base64,dW5hdmFpbGFibGU=",
-          base64: "dW5hdmFpbGFibGU=",
           name: "image.png",
-          mediaType: "image/png",
+          media_type: "image/png",
         },
       ]);
     });
@@ -4111,109 +4129,658 @@ describe("submission acknowledgement routing", () => {
     },
   );
 
-  it("names the rejected image and restores both controlled attachments", async () => {
-    const view = await prepareEditableDraft();
-    const connection = testState.connection!;
-    await act(() => {
-      connection.onControlMessage?.({
-        type: "server_status",
-        protocol_fingerprint: PROTOCOL_FINGERPRINT,
-        dev_mode: false,
-        build_id: "",
-        ui: {
-          history: { initial_events: 500 },
-          usage: { coloring: "pace", remaining: false },
-          sidebar: { order: "oldest_first", sort: "creation" },
-        },
-        heic_conversion: { available: true },
-        auth_enabled: false,
-      });
-    });
+  it("schedules creation after a detached composer finishes reading and uploads on the detached acknowledgement", async () => {
+    await bootstrapProject();
     showDraftComposer = true;
-    await renderManager();
-
-    const readAsDataURL = vi
+    const view = (await renderManager()).draftView as DraftViewSnapshot;
+    const read = vi
       .spyOn(FileReader.prototype, "readAsDataURL")
-      .mockImplementation(function (this: FileReader, file) {
-        const data = (file as File).name === "a.png" ? "cG5n" : "aGVpYw==";
-        queueMicrotask(() => {
-          this.onload?.({
-            target: { result: `data:application/octet-stream;base64,${data}` },
-          } as ProgressEvent<FileReader>);
-        });
-      });
+      .mockImplementation(() => {});
     try {
-      const picker =
-        root.querySelector<HTMLInputElement>('input[type="file"]')!;
-      Object.defineProperty(picker, "files", {
-        value: [
-          new File(["png"], "a.png", { type: "image/png" }),
-          new File(["\0\0\0\x10ftypheic\0\0\0\0"], "IMG.HEIC"),
-        ],
-      });
-      const pngPreviews = () => root.querySelectorAll(".image-preview img");
-      const heicLabels = () => root.querySelectorAll(".image-preview-label");
-      const sendButton = () =>
-        root.querySelector<HTMLButtonElement>(".btn-send")!;
-
-      await act(() => {
+      const file = new File(["i"], "detached.png", { type: "image/png" });
+      const picker = root.querySelector<HTMLInputElement>(".input-file")!;
+      Object.defineProperty(picker, "files", { value: [file] });
+      await actStep(() => {
         picker.dispatchEvent(new Event("change", { bubbles: true }));
       });
-      await actPoll({
-        description: "the PNG preview and HEIC label",
-        ready: () => pngPreviews().length === 1 && heicLabels().length === 1,
-      });
+      expect(read).toHaveBeenCalledOnce();
+      const reader = read.mock.contexts[0] as FileReader;
+      showDraftComposer = false;
+      await renderManager();
+      expect(root.querySelector(".input-file")).toBeNull();
 
-      await act(() => {
-        sendButton().click();
+      const connection = testState.connection!;
+      await actStep(() => {
+        reader.onload?.({
+          target: { result: "data:image/png;base64,aQ==" },
+        } as ProgressEvent<FileReader>);
       });
-      expect(testState.outboxEntries).toHaveLength(1);
-      const nonce = testState.outboxEntries[0]!.nonce;
+      await waitForManagerCall(() => {
+        expect(connection.createTask).toHaveBeenCalledExactlyOnceWith(
+          "source",
+          "/source-project",
+          "entry",
+          undefined,
+          "agent",
+          "submission-uuid",
+        );
+      });
+      const entry = imageStore.entries.get(view.editorId)!;
+      expect(entry.images.map(({ file }) => file)).toEqual([file]);
+      const staged = entry.images[0]!;
       await act(() => {
-        connection.onControlMessage?.({
-          type: "cydo/submission_rejected",
-          correlation_id: nonce,
-          tid: 71,
-          kind: "attachment_rejected",
-          attachment: 1,
-          reason: "Conversion failed",
+        acknowledgeSubmission(71);
+      });
+      expect(entry.images).toEqual([]);
+      expect(
+        draftImageUploads.view(71, { images: [], seq: 0 }, new Set()).pending,
+      ).toEqual([staged]);
+      expect(root.querySelector(".input-file")).toBeNull();
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it.each(["absent read", "bound read", "bound sniff"] as const)(
+    "keeps the editor when text is erased during a held %s",
+    async (stage) => {
+      const upload = vi.fn<DraftImageUploader>(() => new Promise(() => {}));
+      draftImageUploads = createDraftImageUploads(upload);
+      const absent = stage === "absent read";
+      if (absent) await bootstrapProject();
+      else await prepareEditableDraft();
+      showDraftComposer = true;
+      const view = (await renderManager()).draftView as DraftViewSnapshot;
+      const connection = testState.connection!;
+      const sniff = vi
+        .spyOn(FileReader.prototype, "readAsArrayBuffer")
+        .mockImplementation(() => {});
+      const read = vi
+        .spyOn(FileReader.prototype, "readAsDataURL")
+        .mockImplementation(() => {});
+      try {
+        const mime =
+          stage === "bound sniff" ? "application/octet-stream" : "image/png";
+        const file = new File(["i"], "photo.png", { type: mime });
+        const textarea =
+          root.querySelector<HTMLTextAreaElement>(".input-textarea")!;
+        const paste = new Event("paste", { bubbles: true, cancelable: true });
+        Object.defineProperty(paste, "clipboardData", {
+          value: { items: [{ kind: "file", getAsFile: () => file }] },
         });
-      });
+        await actStep(() => {
+          if (absent) view.onTextChange("hello");
+          textarea.dispatchEvent(paste);
+        });
+        expect(stage === "bound sniff" ? sniff : read).toHaveBeenCalledOnce();
+        testState.uuid = "replacement";
+        await act(() => {
+          view.onTextChange("");
+        });
+        expect(connection.deleteTask).not.toHaveBeenCalled();
+        expect(manager!.draftView).toMatchObject({
+          editorId: view.editorId,
+          remoteTid: absent ? null : 71,
+          text: "",
+        });
+        if (stage === "bound sniff") {
+          const reader = sniff.mock.contexts[0] as FileReader;
+          Object.defineProperty(reader, "result", {
+            value: Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10).buffer,
+          });
+          await actStep(() => {
+            reader.onload?.({} as ProgressEvent<FileReader>);
+          });
+          expect(read).toHaveBeenCalledOnce();
+        }
+        const reader = read.mock.contexts[0] as FileReader;
+        await actStep(() => {
+          reader.onload?.({
+            target: { result: "data:image/png;base64,aQ==" },
+          } as ProgressEvent<FileReader>);
+        });
+        if (absent) {
+          await waitForManagerCall(() => {
+            expect(connection.createTask).toHaveBeenCalledOnce();
+          });
+          await act(() => {
+            acknowledgeSubmission(71);
+          });
+        }
+        expect(upload).toHaveBeenCalledExactlyOnceWith(
+          71,
+          expect.objectContaining({ file }),
+          expect.any(AbortSignal),
+        );
+      } finally {
+        sniff.mockRestore();
+        read.mockRestore();
+      }
+    },
+  );
 
-      expect(manager!.draftView).toMatchObject({
-        editorId: view.editorId,
-        lifecycle: "present",
-        text: view.text,
+  it.each(["unbound", "bound"] as const)(
+    "blocks Send while a %s draft is reading an image and sends its reference after upload",
+    async (stage) => {
+      const upload = vi.fn<DraftImageUploader>(() => new Promise(() => {}));
+      draftImageUploads = createDraftImageUploads(upload);
+      const unbound = stage === "unbound";
+      if (unbound) await bootstrapProject();
+      else await prepareEditableDraft();
+      showDraftComposer = true;
+      const view = (await renderManager()).draftView as DraftViewSnapshot;
+      const connection = testState.connection!;
+      const text = unbound ? "send after attaching" : view.text;
+      const read = vi
+        .spyOn(FileReader.prototype, "readAsDataURL")
+        .mockImplementation(() => {});
+      const send = () => root.querySelector<HTMLButtonElement>(".btn-send")!;
+      const enter = () => {
+        root
+          .querySelector<HTMLTextAreaElement>(".input-textarea")!
+          .dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: "Enter",
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+      };
+      if (unbound) vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        if (unbound)
+          await act(() => {
+            view.onTextChange(text);
+          });
+        const picker = root.querySelector<HTMLInputElement>(".input-file")!;
+        const file = new File(["i"], "photo.png", { type: "image/png" });
+        Object.defineProperty(picker, "files", { value: [file] });
+        connection.createTask.mockClear();
+        await act(() => {
+          expect(send().disabled).toBe(false);
+          picker.dispatchEvent(new Event("change", { bubbles: true }));
+          enter();
+        });
+        expect(send().disabled).toBe(true);
+        await act(() => {
+          send().click();
+          enter();
+        });
+        expect(connection.createTask).not.toHaveBeenCalled();
+        expect(connection.sendMessage).not.toHaveBeenCalled();
+        expect(read).toHaveBeenCalledOnce();
+        const reader = read.mock.contexts[0] as FileReader;
+        const finishRead = () => {
+          reader.onload?.({
+            target: { result: "data:image/png;base64,aQ==" },
+          } as ProgressEvent<FileReader>);
+        };
+        if (unbound) await act(finishRead);
+        else await actStep(finishRead);
+        if (unbound) {
+          expect(send().disabled).toBe(true);
+          await act(() => {
+            vi.advanceTimersByTime(CREATE_DELAY_MS);
+          });
+          expect(connection.createTask).toHaveBeenCalledExactlyOnceWith(
+            "source",
+            "/source-project",
+            "entry",
+            undefined,
+            "agent",
+            "submission-uuid",
+          );
+          await act(() => {
+            acknowledgeSubmission(71);
+          });
+          testState.route.tid = "71";
+          await renderManager();
+        }
+        expect(upload).toHaveBeenCalledOnce();
+        expect(send().disabled).toBe(true);
+        expect(connection.sendMessage).not.toHaveBeenCalled();
+        const [, image] = upload.mock.calls[0]!;
+        await publishDraftImages(71, [
+          { id: image.id, name: image.name, media_type: image.mediaType },
+        ]);
+        expect(send().disabled).toBe(false);
+        testState.uuid = "send-after-read";
+        await act(() => {
+          send().click();
+        });
+        expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
+          71,
+          [
+            { type: "text", text },
+            { type: "draft_image", id: image.id },
+          ],
+          "send-after-read",
+        );
+      } finally {
+        read.mockRestore();
+      }
+    },
+  );
+
+  it.each(["before timer", "while creating"] as const)(
+    "handles the last image removal %s after erasing text in the staging turn",
+    async (when) => {
+      await bootstrapProject();
+      const view = (await renderManager()).draftView as DraftViewSnapshot;
+      const connection = testState.connection!;
+      const entry = controlledImageEntry(imageStore, view.editorId, 0);
+      const file = new File(["i"], "image.png", { type: "image/png" });
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      await act(() => {
+        view.onTextChange("some text");
+        publishControlledImageEntry(
+          entry,
+          [
+            {
+              id: "image",
+              name: file.name,
+              file,
+              mediaType: file.type,
+              dataURL: "data:image/png;base64,aQ==",
+            },
+          ],
+          [],
+        );
+        view.onTextChange("");
       });
-      expect(pngPreviews()).toHaveLength(1);
-      expect(heicLabels()).toHaveLength(1);
-      expect(heicLabels()[0]!.textContent).toContain("IMG.HEIC");
-      expect(manager!.serverError?.message).toBe(
-        "Could not send IMG.HEIC: Conversion failed",
+      expect(imageStore.entries.get(view.editorId)).toBe(entry);
+      if (when === "while creating") {
+        await act(() => {
+          vi.advanceTimersByTime(CREATE_DELAY_MS);
+        });
+        expect(connection.createTask).toHaveBeenCalledOnce();
+      }
+      testState.uuid = "replacement";
+      await act(() => {
+        view.onRemoveAttachment("image");
+        vi.advanceTimersByTime(CREATE_DELAY_MS);
+      });
+      expect(imageStore.entries.has(view.editorId)).toBe(false);
+      if (when === "while creating") {
+        await act(() => {
+          acknowledgeSubmission(71);
+        });
+        expect(connection.deleteTask).toHaveBeenCalledExactlyOnceWith(71);
+      } else {
+        expect(connection.createTask).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  describe("controlled upload refusals", () => {
+    async function startImageOnlyUpload() {
+      let rejectUpload!: (error: Error) => void;
+      const response = new Promise<DraftImageUploadResponse>(
+        (_resolve, reject) => {
+          rejectUpload = reject;
+        },
+      );
+      const upload = vi.fn<DraftImageUploader>(() => response);
+      draftImageUploads = createDraftImageUploads(upload);
+      await bootstrapProject();
+      const view = (await renderManager()).draftView as DraftViewSnapshot;
+      const entry = controlledImageEntry(imageStore, view.editorId, 0);
+      const file = new File(["i"], storedDraftImage.name, {
+        type: "image/png",
+      });
+      await act(() => {
+        publishControlledImageEntry(
+          entry,
+          [
+            {
+              id: storedDraftImage.id,
+              name: file.name,
+              file,
+              mediaType: file.type,
+              dataURL: "data:image/png;base64,aQ==",
+            },
+          ],
+          [],
+        );
+      });
+      const connection = testState.connection!;
+      await waitForManagerCall(() => {
+        expect(connection.createTask).toHaveBeenCalledOnce();
+      });
+      await act(() => {
+        acknowledgeSubmission(71);
+      });
+      expect(upload).toHaveBeenCalledExactlyOnceWith(
+        71,
+        expect.objectContaining({ file }),
+        expect.any(AbortSignal),
+      );
+      expect(root.querySelector(".input-file")).toBeNull();
+      return { connection, rejectUpload, signal: upload.mock.calls[0]![2] };
+    }
+
+    async function showComposer() {
+      showDraftComposer = true;
+      testState.route.tid = "71";
+      await renderManager();
+    }
+
+    it("keeps a refused image-only task and shows the refusal on remount", async () => {
+      const { connection, rejectUpload } = await startImageOnlyUpload();
+      await actStep(() => {
+        rejectUpload(new DraftImageUploadRefused("Unsupported image format"));
+      });
+      expect(connection.deleteTask).not.toHaveBeenCalled();
+      expect(manager!.getByTid(71)?.status).toBe("pending");
+      await showComposer();
+      expect(root.querySelector(".attach-error")?.textContent).toContain(
+        "image.png cannot be attached: Unsupported image format",
+      );
+      expect(root.querySelector<HTMLButtonElement>(".btn-send")?.disabled).toBe(
+        true,
+      );
+    });
+
+    it("keeps an image-only task after a network failure so the stored image can appear", async () => {
+      const { connection, rejectUpload } = await startImageOnlyUpload();
+      await actStep(() => {
+        rejectUpload(new TypeError("Failed to fetch"));
+      });
+      expect(connection.deleteTask).not.toHaveBeenCalled();
+      await publishDraftImages(71);
+      await showComposer();
+      await act(() => {
+        (manager!.draftView as DraftViewSnapshot).onTextChange(
+          "temporary text",
+        );
+        (manager!.draftView as DraftViewSnapshot).onTextChange("");
+      });
+      expect(root.querySelector(".attach-error")?.textContent).toContain(
+        "Failed to fetch",
+      );
+      expect(
+        root.querySelector(".image-preview img")?.getAttribute("src"),
+      ).toBe("/api/draft-image?tid=71&id=image");
+      expect(connection.deleteTask).not.toHaveBeenCalled();
+    });
+
+    it("cancels the last uploading image and deletes the empty pending task", async () => {
+      const { connection, signal } = await startImageOnlyUpload();
+      await showComposer();
+      await act(() => {
+        root
+          .querySelector<HTMLButtonElement>('[aria-label="Remove image"]')!
+          .click();
+      });
+      expect(signal.aborted).toBe(true);
+      expect(connection.deleteTask).toHaveBeenCalledExactlyOnceWith(71);
+    });
+
+    it("keeps the task when a persisted image is removed while another upload is pending", async () => {
+      const { connection } = await startImageOnlyUpload();
+      const saved = { ...storedDraftImage, id: "another-image" };
+      await act(() => {
+        connection.onControlMessage?.(tasksList([persistedSnapshot(71, "")]));
+      });
+      await publishDraftImages(71, [saved]);
+      await showComposer();
+      await act(() => {
+        root
+          .querySelector<HTMLButtonElement>('[aria-label="Remove image"]')!
+          .click();
+      });
+      expect(connection.removeDraftImages).toHaveBeenCalledExactlyOnceWith(71, [
+        saved.id,
+      ]);
+      expect(connection.deleteTask).not.toHaveBeenCalled();
+    });
+
+    it("dismisses the upload refusal without deleting the empty task", async () => {
+      const { connection, rejectUpload } = await startImageOnlyUpload();
+      await actStep(() => {
+        rejectUpload(new DraftImageUploadRefused("Unsupported image format"));
+      });
+      await showComposer();
+      expect(connection.deleteTask).not.toHaveBeenCalled();
+      await act(() => {
+        root
+          .querySelector<HTMLButtonElement>(
+            '[aria-label="Dismiss attachment errors"]',
+          )!
+          .click();
+        expect(connection.deleteTask).not.toHaveBeenCalled();
+      });
+      expect(draftImageUploads.refusals(71)).toEqual([]);
+    });
+  });
+
+  it.each(["", "keep this text"])(
+    "removes a persisted attachment with draft text %j",
+    async (text) => {
+      await bootstrapProject();
+      testState.route.tid = "71";
+      showDraftComposer = true;
+      await act(() => {
+        testState.connection!.onControlMessage?.(
+          tasksList([
+            {
+              ...persistedSnapshot(71, text),
+              draft_images: { images: [storedDraftImage], seq: 1 },
+            },
+          ]),
+        );
+      });
+      await renderManager();
+      await act(() => {
+        root
+          .querySelector<HTMLButtonElement>('[aria-label="Remove image"]')!
+          .click();
+      });
+      const connection = testState.connection!;
+      expect(connection.removeDraftImages).toHaveBeenCalledExactlyOnceWith(71, [
+        storedDraftImage.id,
+      ]);
+      if (text) expect(connection.deleteTask).not.toHaveBeenCalled();
+      else expect(connection.deleteTask).toHaveBeenCalledExactlyOnceWith(71);
+    },
+  );
+
+  describe("persisted attachment removal while the broadcast is held", () => {
+    const second = { ...storedDraftImage, id: "second-image" };
+    const removeButtons = () =>
+      Array.from(
+        root.querySelectorAll<HTMLButtonElement>('[aria-label="Remove image"]'),
       );
 
+    async function openControlledDraft(
+      text: string,
+      images = [storedDraftImage],
+    ) {
+      await bootstrapProject();
+      testState.route.tid = "71";
+      showDraftComposer = true;
+      const connection = testState.connection!;
       await act(() => {
-        sendButton().click();
+        connection.onControlMessage?.(
+          tasksList([
+            {
+              ...persistedSnapshot(71, text),
+              draft_images: { images, seq: 1 },
+            },
+          ]),
+        );
       });
-      expect(connection.sendMessage).toHaveBeenCalledTimes(2);
-      expect(connection.sendMessage).toHaveBeenLastCalledWith(
+      await renderManager();
+      return connection;
+    }
+
+    it("deletes the draft when the text is erased after removing its only image", async () => {
+      const connection = await openControlledDraft("erase this");
+      const view = manager!.draftView as DraftViewSnapshot;
+      await act(() => {
+        removeButtons()[0]!.click();
+        expect(connection.deleteTask).not.toHaveBeenCalled();
+        view.onTextChange("");
+      });
+      expect(connection.removeDraftImages).toHaveBeenCalledExactlyOnceWith(71, [
+        storedDraftImage.id,
+      ]);
+      expect(connection.deleteTask).toHaveBeenCalledExactlyOnceWith(71);
+    });
+
+    it("deletes the draft when both images are removed before either acknowledgement", async () => {
+      const connection = await openControlledDraft("", [
+        storedDraftImage,
+        second,
+      ]);
+      const [removeFirst, removeSecond] = removeButtons();
+      await act(() => {
+        removeFirst!.click();
+        expect(connection.deleteTask).not.toHaveBeenCalled();
+        removeSecond!.click();
+      });
+      expect(connection.removeDraftImages.mock.calls).toEqual([
+        [71, [storedDraftImage.id]],
+        [71, [second.id]],
+      ]);
+      expect(connection.deleteTask).toHaveBeenCalledExactlyOnceWith(71);
+    });
+
+    it("sends only the remaining image when Send follows removal in the same turn", async () => {
+      const connection = await openControlledDraft("send this", [
+        storedDraftImage,
+        second,
+      ]);
+      await act(() => {
+        removeButtons()[0]!.click();
+        root.querySelector<HTMLButtonElement>(".btn-send")!.click();
+      });
+      expect(connection.removeDraftImages).toHaveBeenCalledExactlyOnceWith(71, [
+        storedDraftImage.id,
+      ]);
+      expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
         71,
         [
-          { type: "text", text: view.text },
-          { type: "image", data: "cG5n", media_type: "image/png" },
-          { type: "image", data: "aGVpYw==", media_type: "image/heic" },
+          { type: "text", text: "send this" },
+          { type: "draft_image", id: second.id },
         ],
         expect.any(String),
       );
-    } finally {
-      readAsDataURL.mockRestore();
-    }
+      expect(connection.deleteTask).not.toHaveBeenCalled();
+    });
+  });
+
+  it("opens a snapshot containing only a persisted draft image", async () => {
+    await bootstrapProject();
+    testState.route.tid = "71";
+    showDraftComposer = true;
+    await act(() => {
+      testState.connection!.onControlMessage?.(
+        tasksList([
+          {
+            ...persistedSnapshot(71, ""),
+            draft_images: { images: [storedDraftImage], seq: 1 },
+          },
+        ]),
+      );
+    });
+    await renderManager();
+    expect(manager!.draftView).toMatchObject({ remoteTid: 71, text: "" });
+    expect(root.querySelector(".image-preview img")?.getAttribute("src")).toBe(
+      "/api/draft-image?tid=71&id=image",
+    );
+    expect(root.querySelector<HTMLButtonElement>(".btn-send")?.disabled).toBe(
+      false,
+    );
+  });
+
+  it("keeps a controlled image-only draft editable when outbox staging fails", async () => {
+    await bootstrapProject();
+    testState.route.tid = "71";
+    showDraftComposer = true;
+    const connection = testState.connection!;
+    await act(() => {
+      connection.onControlMessage?.(
+        tasksList([
+          {
+            ...persistedSnapshot(71, ""),
+            draft_images: { images: [storedDraftImage], seq: 1 },
+          },
+        ]),
+      );
+    });
+    await renderManager();
+    testState.outbox.add.mockReturnValueOnce(false);
+    await act(() => {
+      root.querySelector<HTMLButtonElement>(".btn-send")!.click();
+    });
+    expect(connection.sendMessage).not.toHaveBeenCalled();
+    expect(manager!.draftView).toMatchObject({
+      remoteTid: 71,
+      disabled: false,
+    });
+    expect(root.querySelector(".image-preview img")).not.toBeNull();
+    expect(manager!.serverError?.message).toContain(
+      "browser storage is full or unavailable",
+    );
+  });
+
+  it("restores persisted previews and names the rejected controlled attachment", async () => {
+    const view = await prepareEditableDraft();
+    const connection = testState.connection!;
+    const photos = [
+      { id: "png", name: "a.png", media_type: "image/png" },
+      { id: "heic", name: "IMG.HEIC", media_type: "image/jpeg" },
+    ];
+    await publishDraftImages(71, photos);
+    showDraftComposer = true;
+    await renderManager();
+
+    const sendButton = () =>
+      root.querySelector<HTMLButtonElement>(".btn-send")!;
+    const previewUrls = () =>
+      Array.from(root.querySelectorAll(".image-preview img"), (image) =>
+        image.getAttribute("src"),
+      );
+    const urls = photos.map(({ id }) => `/api/draft-image?tid=71&id=${id}`);
+    expect(previewUrls()).toEqual(urls);
+
+    await act(() => {
+      sendButton().click();
+    });
+    expect(testState.outboxEntries).toHaveLength(1);
+    const { nonce, content } = testState.outboxEntries[0]!;
+    expect(content).toEqual([
+      { type: "text", text: view.text },
+      { type: "draft_image", id: "png" },
+      { type: "draft_image", id: "heic" },
+    ]);
+    expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
+      71,
+      content,
+      nonce,
+    );
+
+    await act(() => {
+      connection.onControlMessage?.({
+        type: "cydo/submission_rejected",
+        correlation_id: nonce,
+        tid: 71,
+        kind: "attachment_rejected",
+        attachment: 1,
+        reason: "image is no longer in the draft",
+      });
+    });
+    expect(previewUrls()).toEqual(urls);
+    expect(manager!.serverError?.message).toBe(
+      "Could not send IMG.HEIC: image is no longer in the draft",
+    );
   });
 
   it("recovers only the rejected normal-message attempt and permits a new nonce", async () => {
     const view = await prepareEditableDraft();
     const connection = testState.connection!;
-    const image = seedEditorImage(view.editorId);
+    await publishDraftImages(71);
     testState.navigate.mockClear();
     testState.outbox.add({
       tid: 94,
@@ -4223,7 +4790,7 @@ describe("submission acknowledgement routing", () => {
     });
     testState.uuid = "rejected-nonce";
     await act(() => {
-      view.onSubmit(view.text, image.images);
+      view.onSubmit(view.text, [storedDraftImage]);
     });
     await act(() => {
       rejectSubmission("unmatched-nonce", 71);
@@ -4244,8 +4811,9 @@ describe("submission acknowledgement routing", () => {
       entryPoint: view.entryPoint,
       agent: view.agent,
     });
-    expect(imageStore.entries.get(view.editorId)).toBe(image);
-    expect(image.images).toHaveLength(1);
+    expect(manager!.getByTid(71)?.serverDraftImages.images).toEqual([
+      storedDraftImage,
+    ]);
     expect(testState.outboxEntries.map((entry) => entry.nonce)).toEqual([
       "another-attempt",
       "rejected-nonce",
@@ -4260,7 +4828,7 @@ describe("submission acknowledgement routing", () => {
     });
     testState.uuid = "retry-nonce";
     await act(() => {
-      recovered.onSubmit(recovered.text, image.images);
+      recovered.onSubmit(recovered.text, [storedDraftImage]);
     });
     await act(() => {
       rejectSubmission("rejected-nonce", 71);
@@ -4293,9 +4861,10 @@ describe("submission acknowledgement routing", () => {
       const tid = validation ? undefined : 71;
       const correlation = validation ? "submission-uuid" : "native-undo-nonce";
       if (!validation) {
+        await publishDraftImages(71);
         testState.uuid = correlation;
         await act(() => {
-          view.onSubmit(view.text, image.images);
+          view.onSubmit(view.text, [storedDraftImage]);
         });
       }
       const reason = validation
@@ -4499,7 +5068,7 @@ describe("submission acknowledgement routing", () => {
   ] as const)(
     "persists a rejected atomic draft through %s and retries it as a message",
     async (outcome) => {
-      const image = (await prepareSubmittingDraft(true))!;
+      await prepareSubmittingDraft();
       await act(() => {
         acknowledgeSubmission(61);
       });
@@ -4575,20 +5144,11 @@ describe("submission acknowledgement routing", () => {
         remoteTid: 61,
         disabled: false,
       });
-      expect(imageStore.entries.get(pending.editorId)).toBe(image);
-      expect(image.images).toHaveLength(1);
       await act(() => {
         vi.advanceTimersByTime(DRAFT_SAVE_DELAY_MS);
       });
       if (outcome !== "receipt") {
-        const [retained, recovery] = testState.outboxEntries;
-        expect(retained).toMatchObject({
-          nonce: "submission-uuid",
-          cancelledWithAttachments: true,
-        });
-        expect(retained?.content).toEqual(
-          expect.arrayContaining([expect.objectContaining({ type: "image" })]),
-        );
+        const [recovery] = testState.outboxEntries;
         expect(recovery).toMatchObject({
           tid: 61,
           recoveredDraft: pending.text,
@@ -4608,7 +5168,7 @@ describe("submission acknowledgement routing", () => {
             ),
           }),
         );
-        expect(testState.outboxEntries).toEqual([retained]);
+        expect(testState.outboxEntries).toEqual([]);
       } else {
         expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
           61,
@@ -4626,15 +5186,12 @@ describe("submission acknowledgement routing", () => {
 
       testState.uuid = "atomic-retry";
       await act(() => {
-        recovered.onSubmit(recovered.text, image.images);
+        recovered.onSubmit(recovered.text, []);
       });
       expect(connection.createTask).toHaveBeenCalledTimes(1);
       expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
         61,
-        [
-          { type: "text", text: pending.text },
-          { type: "image", data: "aQ==", media_type: "image/png" },
-        ],
+        [{ type: "text", text: pending.text }],
         "atomic-retry",
       );
       await act(() => {
@@ -4702,11 +5259,24 @@ describe("submission acknowledgement routing", () => {
         disabled: false,
       });
       expect(imageStore.entries.get(recovered.editorId)).toBe(image);
+      await act(() => {
+        connection.onControlMessage?.(tasksList([]));
+      });
+      await publishDraftImages(tid);
+      showDraftComposer = true;
+      await renderManager();
+      expect(
+        root.querySelector(".image-preview img")?.getAttribute("src"),
+      ).toBe(`/api/draft-image?tid=${tid}&id=${storedDraftImage.id}`);
+      expect(connection.removeDraftImages).not.toHaveBeenCalled();
       connection.saveDraft.mockClear();
       testState.navigate.mockClear();
       await act(() => {
         manager!.dismissServerError();
-        recovered.onTextChange("");
+        manager!.dispatchDraftIntentForTest!({
+          type: "clear",
+          editorId: recovered.editorId,
+        });
       });
 
       await act(() => {
@@ -4725,6 +5295,10 @@ describe("submission acknowledgement routing", () => {
           "",
           "controlled-clear",
         );
+      expect(connection.removeDraftImages).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        [storedDraftImage.id],
+      );
       expect(testState.navigate).not.toHaveBeenCalled();
       expect(testState.route.tid).toBe(String(tid));
       const closed = await renderManager();
@@ -5053,7 +5627,7 @@ describe("submission acknowledgement routing", () => {
         draft_images: stored,
       } satisfies ControlMessage;
       await act(() => {
-        draftImageUploads.cancel(tid, image.id);
+        draftImageUploads.remove(tid, image.id, empty);
       });
       expect(connection.removeDraftImages).not.toHaveBeenCalled();
 
@@ -5082,7 +5656,7 @@ describe("submission acknowledgement routing", () => {
     it("removes a cancelled upload once when its POST settles during reconnect", async () => {
       const { connection, finishUpload } = await startUpload();
       await act(() => {
-        draftImageUploads.cancel(tid, image.id);
+        draftImageUploads.remove(tid, image.id, empty);
       });
       expect(connection.removeDraftImages).not.toHaveBeenCalled();
 
@@ -6383,15 +6957,17 @@ describe("submission acknowledgement routing", () => {
 
   it("retains a cancelled existing draft submission's images in the outbox", async () => {
     const view = await prepareEditableDraft();
-    const image = seedEditorImage(view.editorId);
+    await publishDraftImages(71);
     const nonce = "cancelled-first-send";
     testState.uuid = nonce;
     await act(() => {
-      view.onSubmit(view.text, image.images);
+      view.onSubmit(view.text, [storedDraftImage]);
     });
     const entry = testState.outboxEntries.find((item) => item.nonce === nonce);
     expect(entry?.content).toEqual(
-      expect.arrayContaining([expect.objectContaining({ type: "image" })]),
+      expect.arrayContaining([
+        { type: "draft_image", id: storedDraftImage.id },
+      ]),
     );
     const reason = "Session ended";
     await act(() =>
@@ -8192,32 +8768,6 @@ describe("submission acknowledgement routing", () => {
     expect(manager!.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
   });
 
-  it("retires images when clearing an unsent or in-flight composition", async () => {
-    await bootstrapProject();
-    const initial = (await renderManager()).draftView as DraftViewSnapshot;
-    const first = seedEditorImage(initial.editorId);
-    await act(() => {
-      initial.onTextChange("discard before timer");
-      initial.onTextChange("");
-    });
-    expect(imageStore.entries.has(initial.editorId)).toBe(false);
-    expect(first.images).toEqual([]);
-
-    const successor = (await renderManager()).draftView as DraftViewSnapshot;
-    await act(() => {
-      successor.onTextChange("discard while creating");
-    });
-    await waitForManagerCall(() => {
-      expect(testState.connection!.createTask).toHaveBeenCalledTimes(1);
-    });
-    const second = seedEditorImage(successor.editorId);
-    await act(() => {
-      successor.onTextChange("");
-    });
-    expect(imageStore.entries.has(successor.editorId)).toBe(false);
-    expect(second.images).toEqual([]);
-  });
-
   it.each([
     "clear",
     "submit",
@@ -8244,7 +8794,7 @@ describe("submission acknowledgement routing", () => {
             break;
           case "submit":
             testState.uuid = "attachment-send";
-            attached.onSubmit(attached.text, entry.images);
+            attached.onSubmit(attached.text, []);
             acceptSubmission(71, "attachment-send", attached.text);
             break;
           case "external delete":

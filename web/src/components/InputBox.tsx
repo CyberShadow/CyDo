@@ -14,7 +14,6 @@ import { useDevMode } from "../devMode";
 import { draftImageUrl, type PendingImage } from "../draftImages";
 import type { DraftImageUploads } from "../draftImageUploads";
 import { outbox } from "../outbox";
-import type { ImageAttachment } from "../draftReconciler";
 import { isHeicType, sniffImageType } from "../imageSniff";
 import type {
   DraftImage,
@@ -22,9 +21,11 @@ import type {
   HeicConversionStatus,
 } from "../protocol";
 import {
-  invalidateControlledImageEntry,
+  beginControlledRead,
+  endControlledRead,
+  controlledImageEntry,
+  controlledIntakeCount,
   publishControlledImageEntry,
-  type ControlledImageEntry,
   type ControlledImageStore,
 } from "../controlledImageStore";
 import type { OrdinaryDraftStore } from "../ordinaryDraftStore";
@@ -49,7 +50,6 @@ interface OrdinaryProps extends CommonProps {
   onSend: (text: string, images?: readonly DraftImage[]) => void;
   serverDraftImages?: DraftImageList;
   draftImageUploads: DraftImageUploads;
-  onRemoveDraftImages?: (tid: number, ids: string[]) => void;
   sessionId: string;
   tid?: number;
   inputDraft?: string;
@@ -66,7 +66,11 @@ interface ControlledProps extends CommonProps {
   mode: "controlled";
   value: string;
   onChange: (value: string) => void;
-  onSubmit: (text: string, images: ImageAttachment[]) => void;
+  onSubmit: (text: string, images: readonly DraftImage[]) => void;
+  tid?: number;
+  serverDraftImages?: DraftImageList;
+  draftImageUploads?: DraftImageUploads;
+  onRemoveAttachment?: (id: string) => void;
   submitDisabled?: boolean;
   submitLabel?: string;
   composerResetToken: number;
@@ -75,25 +79,6 @@ interface ControlledProps extends CommonProps {
 }
 
 export type InputBoxProps = OrdinaryProps | ControlledProps;
-
-function controlledImageEntry(
-  store: ControlledImageStore,
-  key: string,
-  resetToken: number,
-): ControlledImageEntry {
-  const existing = store.entries.get(key);
-  if (existing?.resetToken === resetToken) return existing;
-  const entry: ControlledImageEntry = {
-    resetToken,
-    generation: existing ? existing.generation + 1 : 0,
-    images: [],
-    refusals: [],
-    listeners: new Set(),
-  };
-  store.entries.set(key, entry);
-  if (existing) invalidateControlledImageEntry(existing, false);
-  return entry;
-}
 
 const SUPPORTED_IMAGE_TYPES = new Set([
   "image/jpeg",
@@ -117,7 +102,7 @@ function useImageAttachments(
         ? controlledImageEntry(imageStore, imageKey, resetToken)
         : null
       : null;
-  const [localImages, setLocalImages] = useState<ImageAttachment[]>([]);
+  const [localImages, setLocalImages] = useState<PendingImage[]>([]);
   const [localImagesGeneration, setLocalImagesGeneration] = useState(0);
   const [localRefusals, setLocalRefusals] = useState<readonly string[]>([]);
   const [, setEntryVersion] = useState(0);
@@ -125,6 +110,10 @@ function useImageAttachments(
   const enabledRef = useRef(enabled);
   const ownerIdentity = useRef({ resetToken, imageKey });
   const localGeneration = useRef(0);
+  const localReads = useRef(new Set<symbol>());
+  const refreshIntake = () => {
+    setEntryVersion((version) => version + 1);
+  };
   const localImagesRef = useRef(localImages);
   const invalidatedRef = useRef(false);
 
@@ -137,6 +126,7 @@ function useImageAttachments(
       imageEntry.generation++;
     } else {
       localGeneration.current++;
+      localReads.current = new Set();
       if (reset) localImagesRef.current = [];
     }
     invalidatedRef.current = true;
@@ -146,19 +136,18 @@ function useImageAttachments(
 
   const entryImages = imageEntry?.images;
   const entryRefusals = imageEntry?.refusals;
+  const entryReading = imageEntry?.reading.size;
   useLayoutEffect(() => {
     if (!imageEntry) return;
-    const receive = () => {
-      setEntryVersion((version) => version + 1);
-    };
-    imageEntry.listeners.add(receive);
+    imageEntry.listeners.add(refreshIntake);
     if (
       entryImages !== imageEntry.images ||
-      entryRefusals !== imageEntry.refusals
+      entryRefusals !== imageEntry.refusals ||
+      entryReading !== imageEntry.reading.size
     )
-      receive();
+      refreshIntake();
     return () => {
-      imageEntry.listeners.delete(receive);
+      imageEntry.listeners.delete(refreshIntake);
     };
   }, [imageEntry]);
 
@@ -191,24 +180,6 @@ function useImageAttachments(
     setLocalRefusals([]);
   };
 
-  const setImages = (
-    next:
-      | ImageAttachment[]
-      | ((previous: ImageAttachment[]) => ImageAttachment[]),
-  ) => {
-    if (imageEntry) {
-      if (imageStore!.entries.get(imageKey!) !== imageEntry) return;
-      const resolved =
-        typeof next === "function" ? next(imageEntry.images) : next;
-      publishControlledImageEntry(imageEntry, resolved, imageEntry.refusals);
-      return;
-    }
-    const resolved =
-      typeof next === "function" ? next(localImagesRef.current) : next;
-    localImagesRef.current = resolved;
-    setLocalImages(resolved);
-  };
-
   const readFile = (file: File) =>
     new Promise<string | null>((resolve) => {
       const reader = new FileReader();
@@ -231,94 +202,103 @@ function useImageAttachments(
           entry.generation === generation
         : generation === localGeneration.current;
 
-    clearRefusals();
-    onBatchStart?.();
-    const batch = await Promise.all(
-      Array.from(files, async (file) => ({
-        file,
-        type:
-          !file.type ||
-          file.type === "application/octet-stream" ||
-          isHeicType(file.type)
-            ? await sniffImageType(file)
-            : file.type,
-      })),
-    );
-    if (!isCurrent()) return;
-
-    const results = await Promise.all(
-      batch.map(async ({ file, type }) => {
-        const validType =
-          type === "image/heic" ||
-          (type && !isHeicType(file.type) && SUPPORTED_IMAGE_TYPES.has(type));
-        return {
+    const reads = localReads.current;
+    const readToken = entry ? beginControlledRead(entry) : Symbol();
+    if (!entry) {
+      reads.add(readToken);
+      refreshIntake();
+    }
+    try {
+      clearRefusals();
+      onBatchStart?.();
+      const batch = await Promise.all(
+        Array.from(files, async (file) => ({
           file,
-          type,
-          dataURL: validType ? await readFile(file) : undefined,
-        };
-      }),
-    );
-    if (!isCurrent()) return;
-
-    const conversion = getHeicConversion();
-    const unsupported: string[] = [];
-    const refused: string[] = [];
-    const attachments: PendingImage[] = [];
-    for (const { file, type, dataURL } of results) {
-      if (type === undefined || dataURL === null) {
-        refused.push(`Could not read ${file.name}.`);
-      } else if (isHeicType(file.type) && type !== "image/heic") {
-        refused.push(
-          `${file.name} cannot be attached: not a HEIC/HEIF still image.`,
-        );
-      } else if (type === "image/heic" && !conversion.available) {
-        refused.push(
-          `${file.name} (HEIC) cannot be attached: HEIC conversion is unavailable on this server: ${conversion.reason}`,
-        );
-      } else if (type !== null && dataURL !== undefined) {
-        const base64 = dataURL.split(",")[1]!;
-        attachments.push({
-          id: crypto.randomUUID(),
-          name: file.name,
-          dataURL: `data:${type};base64,${base64}`,
-          file,
-          mediaType: type,
-        });
-      } else {
-        unsupported.push(file.type ? `${file.name} (${file.type})` : file.name);
-      }
-    }
-    if (unsupported.length) {
-      const formats = conversion.available
-        ? "JPEG, PNG, GIF, WebP, or HEIC"
-        : "JPEG, PNG, GIF, or WebP";
-      refused.push(`Cannot attach ${unsupported.join(", ")}. Use ${formats}.`);
-    }
-    if (onAccepted) {
-      setLocalRefusals((previous) => [...previous, ...refused]);
-      onAccepted(attachments);
-      return;
-    }
-    const inlineImages = attachments.map(
-      ({ id, name, dataURL, mediaType }) => ({
-        id,
-        name,
-        dataURL,
-        mediaType,
-        base64: dataURL.split(",")[1]!,
-      }),
-    );
-    if (entry) {
-      publishControlledImageEntry(
-        entry,
-        [...entry.images, ...inlineImages],
-        [...entry.refusals, ...refused],
+          type:
+            !file.type ||
+            file.type === "application/octet-stream" ||
+            isHeicType(file.type)
+              ? await sniffImageType(file)
+              : file.type,
+        })),
       );
-      return;
+      if (!isCurrent()) return;
+
+      const results = await Promise.all(
+        batch.map(async ({ file, type }) => {
+          const validType =
+            type === "image/heic" ||
+            (type && !isHeicType(file.type) && SUPPORTED_IMAGE_TYPES.has(type));
+          return {
+            file,
+            type,
+            dataURL: validType ? await readFile(file) : undefined,
+          };
+        }),
+      );
+      if (!isCurrent()) return;
+
+      const conversion = getHeicConversion();
+      const unsupported: string[] = [];
+      const refused: string[] = [];
+      const attachments: PendingImage[] = [];
+      for (const { file, type, dataURL } of results) {
+        if (type === undefined || dataURL === null) {
+          refused.push(`Could not read ${file.name}.`);
+        } else if (isHeicType(file.type) && type !== "image/heic") {
+          refused.push(
+            `${file.name} cannot be attached: not a HEIC/HEIF still image.`,
+          );
+        } else if (type === "image/heic" && !conversion.available) {
+          refused.push(
+            `${file.name} (HEIC) cannot be attached: HEIC conversion is unavailable on this server: ${conversion.reason}`,
+          );
+        } else if (type !== null && dataURL !== undefined) {
+          const base64 = dataURL.split(",")[1]!;
+          attachments.push({
+            id: crypto.randomUUID(),
+            name: file.name,
+            dataURL: `data:${type};base64,${base64}`,
+            file,
+            mediaType: type,
+          });
+        } else {
+          unsupported.push(
+            file.type ? `${file.name} (${file.type})` : file.name,
+          );
+        }
+      }
+      if (unsupported.length) {
+        const formats = conversion.available
+          ? "JPEG, PNG, GIF, WebP, or HEIC"
+          : "JPEG, PNG, GIF, or WebP";
+        refused.push(
+          `Cannot attach ${unsupported.join(", ")}. Use ${formats}.`,
+        );
+      }
+      if (onAccepted) {
+        setLocalRefusals((previous) => [...previous, ...refused]);
+        onAccepted(attachments);
+        return;
+      }
+      if (entry) {
+        publishControlledImageEntry(
+          entry,
+          [...entry.images, ...attachments],
+          [...entry.refusals, ...refused],
+          true,
+          readToken,
+        );
+        return;
+      }
+      localImagesRef.current = [...localImagesRef.current, ...attachments];
+      setLocalImages(localImagesRef.current);
+      setLocalImagesGeneration(generation);
+      setLocalRefusals((previous) => [...previous, ...refused]);
+    } finally {
+      if (entry) endControlledRead(entry, readToken);
+      else if (reads.delete(readToken) && isCurrent()) refreshIntake();
     }
-    setImages((previous) => [...previous, ...inlineImages]);
-    setLocalImagesGeneration(generation);
-    setLocalRefusals((previous) => [...previous, ...refused]);
   };
 
   const addFiles = (files: FileList | File[]) => {
@@ -368,7 +348,11 @@ function useImageAttachments(
       (localImagesGeneration === localGeneration.current
         ? localImages
         : localImagesRef.current),
-    setImages,
+    attachmentsBusy: (pending: readonly PendingImage[]) =>
+      pending.length > 0 ||
+      (imageEntry
+        ? controlledIntakeCount(imageEntry) > 0
+        : localReads.current.size + localImagesRef.current.length > 0),
     isDragging: enabled && isDragging,
     addFiles,
     refusals: entryRefusals ?? localRefusals,
@@ -439,7 +423,7 @@ function ImagePreviews({
   disabled = false,
 }: {
   images: readonly (Pick<
-    ImageAttachment,
+    PendingImage,
     "id" | "name" | "dataURL" | "mediaType"
   > & { uploading?: boolean })[];
   onRemove: (id: string) => void;
@@ -517,7 +501,6 @@ function OrdinaryInputBox({
   serverDraft,
   serverDraftImages = emptyDraftImageList,
   draftImageUploads,
-  onRemoveDraftImages,
   ordinaryDraftStore,
   onSaveDraft,
   inputRef,
@@ -590,8 +573,8 @@ function OrdinaryInputBox({
           outbox.hiddenDraftImageIds(tid),
         );
   const { persisted: images, pending } = imageView();
-  const uploading = pending.length > 0;
   const {
+    attachmentsBusy,
     isDragging,
     addFiles,
     refusals: intakeRefusals,
@@ -712,17 +695,18 @@ function OrdinaryInputBox({
     onInputDraftConsumed?.();
   }, [inputDraft, onInputDraftConsumed, ordinaryDraftStore, sessionId]);
 
+  const sendBlocked = (pending: readonly PendingImage[]) =>
+    disabled || !!ending || attachmentsBusy(pending);
+
   const sendMessage: OrdinaryProps["onSend"] = (...args) => {
-    if (uploading || disabled || ending) return;
     clearRefusals();
     onSend(...args);
   };
 
   const send = () => {
-    if (!draftActive.current || uploading || disabled || ending) return;
-    const trimmed = text.trim();
     const { persisted: images, pending } = imageView();
-    if (pending.length > 0) return;
+    if (!draftActive.current || sendBlocked(pending)) return;
+    const trimmed = text.trim();
     if (!trimmed && images.length === 0) return;
     if (textRef.current) {
       writeText("");
@@ -760,7 +744,7 @@ function OrdinaryInputBox({
               <button
                 key={suggestion}
                 class="btn btn-suggestion"
-                disabled={uploading}
+                disabled={sendBlocked(pending)}
                 draggable
                 onDragStart={(event) => {
                   event.dataTransfer!.setData("text/plain", suggestion);
@@ -770,7 +754,7 @@ function OrdinaryInputBox({
                   if (event.shiftKey) {
                     handleChange(suggestion);
                     textareaRef.current?.focus();
-                  } else {
+                  } else if (!sendBlocked(imageView().pending)) {
                     sendMessage(suggestion);
                   }
                 }}
@@ -814,11 +798,7 @@ function OrdinaryInputBox({
         ]}
         disabled={disabled}
         onRemove={(id) => {
-          if (pending.some((image) => image.id === id)) {
-            draftImageUploads.cancel(tid!, id);
-          } else {
-            onRemoveDraftImages?.(tid!, [id]);
-          }
+          draftImageUploads.remove(tid!, id, serverDraftImages);
         }}
       />
       {refusals.length > 0 && (
@@ -859,12 +839,7 @@ function OrdinaryInputBox({
         key="send"
         class="btn btn-send"
         onClick={send}
-        disabled={
-          disabled ||
-          !!ending ||
-          uploading ||
-          (!text.trim() && images.length === 0)
-        }
+        disabled={sendBlocked(pending) || (!text.trim() && images.length === 0)}
       >
         Send
       </button>
@@ -887,18 +862,22 @@ function ControlledInputBox({
   composerResetToken,
   imageStore,
   imageKey,
+  tid,
+  serverDraftImages,
+  draftImageUploads,
+  onRemoveAttachment,
   inputRef,
   insertTextRef,
   pasteTextRef,
   onEscape,
 }: ControlledProps) {
   const {
-    images,
-    setImages,
+    images: staged,
+    attachmentsBusy,
     isDragging,
     addFiles,
     refusals,
-    clearRefusals,
+    clearRefusals: clearIntakeRefusals,
     onPaste,
     onDragOver,
     onDragLeave,
@@ -910,6 +889,41 @@ function ControlledInputBox({
     imageStore,
     imageKey,
   );
+
+  const [, setImageVersion] = useState(0);
+  useLayoutEffect(() => {
+    const refresh = () => {
+      setImageVersion((version) => version + 1);
+    };
+    const unsubscribe = draftImageUploads?.subscribe(refresh);
+    const unsubscribeOutbox = outbox.subscribe(refresh);
+    return () => {
+      unsubscribe?.();
+      unsubscribeOutbox();
+    };
+  }, [draftImageUploads]);
+
+  const imageView = () => {
+    if (tid === undefined) return { persisted: [], pending: [] };
+    const list = serverDraftImages ?? { images: [], seq: 0 };
+    const hidden = outbox.hiddenDraftImageIds(tid);
+    return (
+      draftImageUploads?.view(tid, list, hidden) ?? {
+        persisted: list.images.filter(({ id }) => !hidden.has(id)),
+        pending: [],
+      }
+    );
+  };
+  const { persisted: images, pending } = imageView();
+  const sendBlocked = (pending: readonly PendingImage[]) =>
+    disabled || submitDisabled || !!ending || attachmentsBusy(pending);
+  const uploadRefusals =
+    tid === undefined ? [] : (draftImageUploads?.refusals(tid) ?? []);
+  const allRefusals = [...refusals, ...uploadRefusals];
+  const clearRefusals = () => {
+    clearIntakeRefusals();
+    if (tid !== undefined) draftImageUploads?.clearRefusals(tid);
+  };
   const internalRef = useRef<HTMLTextAreaElement>(null);
   const textareaRef = inputRef ?? internalRef;
   const valueRef = useRef(value);
@@ -975,11 +989,11 @@ function ControlledInputBox({
   }, [value]);
 
   const submit = () => {
-    if (disabled || submitDisabled) return;
+    const { persisted, pending } = imageView();
     const text = valueRef.current.trim();
-    if (!text && images.length === 0) return;
+    if (sendBlocked(pending) || (!text && !persisted.length)) return;
+    onSubmit(text, persisted);
     clearRefusals();
-    onSubmit(text, [...images]);
     textareaRef.current?.focus();
   };
 
@@ -1001,15 +1015,36 @@ function ControlledInputBox({
       onDrop={onDrop}
     >
       <ImagePreviews
-        images={images}
+        images={[
+          ...images.map(({ id, name, media_type }) => ({
+            id,
+            name,
+            mediaType: media_type,
+            dataURL: draftImageUrl(tid!, id),
+          })),
+          ...staged.map((image) => ({ ...image, uploading: true })),
+          ...pending.map((image) => ({ ...image, uploading: true })),
+        ]}
         disabled={disabled}
-        onRemove={(id) => {
-          setImages((previous) => previous.filter((image) => image.id !== id));
-        }}
+        onRemove={(id) => onRemoveAttachment?.(id)}
       />
-      {refusals.length > 0 && (
-        <div key="attach-error" class="attach-error" role="status">
-          {refusals.join(" ")}
+      {allRefusals.length > 0 && (
+        <div key="attach-error" class="attach-error">
+          <span role="status">{allRefusals.join(" ")}</span>
+          {uploadRefusals.length > 0 && (
+            <>
+              {" "}
+              <button
+                type="button"
+                class="btn"
+                aria-label="Dismiss attachment errors"
+                onClick={clearRefusals}
+                disabled={disabled}
+              >
+                Dismiss
+              </button>
+            </>
+          )}
         </div>
       )}
       <textarea
@@ -1042,10 +1077,7 @@ function ControlledInputBox({
         class="btn btn-send"
         onClick={submit}
         disabled={
-          disabled ||
-          submitDisabled ||
-          !!ending ||
-          (!value.trim() && images.length === 0)
+          sendBlocked(pending) || (!value.trim() && images.length === 0)
         }
       >
         {submitLabel}

@@ -17,7 +17,7 @@ import {
   type EditorId,
   type DraftState,
   type ProjectIdentity,
-  type TaskSnapshot,
+  type PersistedSnapshot,
 } from "./draftReconciler";
 
 const project = { workspace: "workspace", projectPath: "/project" };
@@ -153,10 +153,11 @@ function editorTrace(initial = createDraftState()) {
   };
 }
 
-function snapshot(tid: number, text: string): TaskSnapshot {
+function snapshot(tid: number, text: string): PersistedSnapshot {
   return {
     tid,
     text,
+    attachmentCount: 0,
     title: "",
     overrides: {},
     ...defaults,
@@ -388,57 +389,242 @@ describe("identity-keyed draft editors", () => {
     expect(trace.dispatch({ type: "clear", editorId: b })).toEqual([]);
   });
 
-  it("includes image attachments in an atomic create with the composition correlation", () => {
+  it("creates a draft task for an image-only composition", () => {
     const trace = editorTrace();
-    const image = {
-      id: "image-one",
-      dataURL: "data:image/png;base64,aW1hZ2U=",
-      base64: "aW1hZ2U=",
-      name: "image.png",
-      mediaType: "image/png",
-    };
     trace.dispatch(metadata);
     trace.dispatch({ type: "attach-new-task", editorId: a, project });
     expect(
-      trace.dispatch({
-        type: "submit",
-        editorId: a,
-        images: [image],
-        messageCorrelationId: "first-message",
-      }),
-    ).toEqual([
-      {
-        type: "create-task",
+      trace.dispatch({ type: "set-attachment-count", editorId: a, count: 1 }),
+    ).toContainEqual(
+      expect.objectContaining({
+        type: "schedule-create",
         editorId: a,
         correlationId: uuidA,
-        ...defaults,
-        content: { text: "", images: [image] },
-      },
-    ]);
+      }),
+    );
+    expect(
+      trace.dispatch({
+        type: "create-timer-due",
+        editorId: a,
+        correlationId: uuidA,
+      }),
+    ).toContainEqual(
+      expect.objectContaining({
+        type: "create-task",
+        editorId: a,
+        content: null,
+      }),
+    );
+  });
+
+  it("keeps a pending task when its text is erased and an image remains", () => {
+    const trace = editorTrace();
+    const editorId = "task:71";
+    trace.dispatch(metadata);
+    trace.dispatch({
+      type: "open-persisted",
+      editorId,
+      project,
+      snapshot: { ...snapshot(71, "erase me"), attachmentCount: 1 },
+    });
+    const effects = trace.dispatch({ type: "edit-text", editorId, text: "" });
+    expect(effects).not.toContainEqual(
+      expect.objectContaining({ type: "delete-task" }),
+    );
+    expect(getEditor(trace.state, editorId)).toMatchObject({
+      remote: { kind: "present", tid: 71 },
+      desired: { kind: "editing", text: "" },
+    });
+  });
+
+  it("cancels draft creation when the last image is removed before binding", () => {
+    const trace = editorTrace();
+    trace.dispatch(metadata);
+    trace.dispatch({ type: "attach-new-task", editorId: a, project });
+    trace.dispatch({ type: "set-attachment-count", editorId: a, count: 1 });
+    expect(
+      trace.dispatch({
+        type: "remove-attachment",
+        editorId: a,
+        attachmentCount: 0,
+        successor: b,
+      }),
+    ).toContainEqual({
+      type: "cancel-create-schedule",
+      editorId: a,
+      correlationId: uuidA,
+    });
+  });
+
+  it("deletes the late task when its last image is removed during creation", () => {
+    const trace = editorTrace();
+    trace.dispatch(metadata);
+    trace.dispatch({ type: "attach-new-task", editorId: a, project });
+    trace.dispatch({ type: "set-attachment-count", editorId: a, count: 1 });
+    trace.dispatch({
+      type: "create-timer-due",
+      editorId: a,
+      correlationId: uuidA,
+    });
+    trace.dispatch({
+      type: "remove-attachment",
+      editorId: a,
+      attachmentCount: 0,
+      successor: b,
+    });
+
+    expect(getEditor(trace.state, a).desired.kind).toBe("none");
     expect(
       trace.dispatch({
         type: "task-created",
         editorId: a,
-        correlationId: uuidA,
         tid: 71,
-        successor: b,
+        correlationId: uuidA,
+      }),
+    ).toContainEqual({ type: "delete-task", editorId: a, tid: 71 });
+  });
+
+  it("deletes a pending task when its last image is removed", () => {
+    const trace = editorTrace();
+    const editorId = "task:71";
+    trace.dispatch(metadata);
+    trace.dispatch({
+      type: "open-persisted",
+      editorId,
+      project,
+      snapshot: { ...snapshot(71, ""), attachmentCount: 1 },
+    });
+    expect(
+      trace.dispatch({
+        type: "remove-attachment",
+        editorId,
+        attachmentCount: 0,
+      }),
+    ).toContainEqual({ type: "delete-task", editorId, tid: 71 });
+  });
+
+  it.each(["creating", "present"] as const)(
+    "records a passive drop to zero while %s without clearing",
+    (remote) => {
+      const trace = editorTrace();
+      trace.dispatch(metadata);
+      const editorId = remote === "creating" ? a : "task:71";
+      if (remote === "creating") {
+        trace.dispatch({ type: "attach-new-task", editorId: a, project });
+        trace.dispatch({ type: "set-attachment-count", editorId: a, count: 1 });
+        trace.dispatch({
+          type: "create-timer-due",
+          editorId: a,
+          correlationId: uuidA,
+        });
+      } else {
+        trace.dispatch({
+          type: "open-persisted",
+          editorId,
+          project,
+          snapshot: { ...snapshot(71, ""), attachmentCount: 1 },
+        });
+      }
+      expect(
+        trace.dispatch({ type: "set-attachment-count", editorId, count: 0 }),
+      ).toEqual([]);
+      expect(getEditor(trace.state, editorId)).toMatchObject({
+        desired: { kind: "editing" },
+        attachmentCount: 0,
+      });
+    },
+  );
+
+  it("skips a stale create timer after the last read finishes without an image", () => {
+    const trace = editorTrace();
+    trace.dispatch(metadata);
+    trace.dispatch({ type: "attach-new-task", editorId: a, project });
+    trace.dispatch({ type: "set-attachment-count", editorId: a, count: 1 });
+    trace.dispatch({ type: "set-attachment-count", editorId: a, count: 0 });
+    expect(
+      trace.dispatch({
+        type: "create-timer-due",
+        editorId: a,
+        correlationId: uuidA,
       }),
     ).toEqual([]);
-    expect(getEditor(trace.state, a)).toMatchObject({
-      remote: { kind: "present", tid: 71, status: "pending" },
-      desired: {
-        kind: "submitting",
-        text: "",
-        ...defaults,
-        images: [image],
-        attempt: {
-          delivery: "atomic-create",
-          correlationId: uuidA,
-        },
-      },
+    expect(getEditor(trace.state, a).createSchedule).toBeNull();
+    expect(
+      trace.dispatch({ type: "set-attachment-count", editorId: a, count: 1 }),
+    ).toContainEqual(
+      expect.objectContaining({ type: "schedule-create", editorId: a }),
+    );
+  });
+
+  it.each([
+    ["", 1],
+    ["keep text", 0],
+  ] as const)(
+    "keeps a pending editor with text %j and %d remaining attachments",
+    (text, attachmentCount) => {
+      const trace = editorTrace();
+      const editorId = "task:71";
+      trace.dispatch(metadata);
+      trace.dispatch({
+        type: "open-persisted",
+        editorId,
+        project,
+        snapshot: { ...snapshot(71, text), attachmentCount: 2 },
+      });
+      expect(
+        trace.dispatch({
+          type: "remove-attachment",
+          editorId,
+          attachmentCount,
+        }),
+      ).toEqual([]);
+      expect(getEditor(trace.state, editorId)).toMatchObject({
+        desired: { kind: "editing", text },
+        attachmentCount,
+      });
+    },
+  );
+
+  it("rejects removing an attachment while submitting", () => {
+    const trace = editorTrace();
+    const editorId = "task:71";
+    trace.dispatch(metadata);
+    trace.dispatch({
+      type: "open-persisted",
+      editorId,
+      project,
+      snapshot: { ...snapshot(71, "send this"), attachmentCount: 1 },
     });
-    trace.dispatch({ type: "submission-accepted", editorId: a, tid: 71 });
-    expect(trace.state.editors[a]).toBeUndefined();
+    trace.dispatch({
+      type: "submit",
+      editorId,
+      images: [],
+      messageCorrelationId: "send",
+    });
+    expect(() =>
+      trace.dispatch({
+        type: "remove-attachment",
+        editorId,
+        attachmentCount: 0,
+      }),
+    ).toThrow("Only an editing draft can remove attachments");
+  });
+
+  it("rejects atomic create with a draft image reference", () => {
+    const trace = editorTrace();
+    trace.dispatch(metadata);
+    trace.dispatch({ type: "attach-new-task", editorId: a, project });
+    trace.dispatch({ type: "edit-text", editorId: a, text: "send this" });
+    expect(() =>
+      trace.dispatch({
+        type: "submit",
+        editorId: a,
+        images: [
+          { id: "image-one", name: "image.png", media_type: "image/png" },
+        ],
+        messageCorrelationId: "first-message",
+      }),
+    ).toThrow(/imag/i);
   });
 
   it("flushes only the pending save of the same editor after a catalog drop", () => {
@@ -1058,7 +1244,7 @@ describe("draft reducer validation and full observations", () => {
       const trace = editorTrace();
       reject(
         trace,
-        { ...open, snapshot: { ...open.snapshot, tid } as TaskSnapshot },
+        { ...open, snapshot: { ...open.snapshot, tid } as PersistedSnapshot },
         "positive signed 32-bit integer",
       );
       trace.dispatch(metadata);
@@ -1094,17 +1280,17 @@ describe("draft reducer validation and full observations", () => {
     },
   );
 
-  it.each(Object.keys(open.snapshot) as (keyof TaskSnapshot)[])(
+  it.each(Object.keys(open.snapshot) as (keyof PersistedSnapshot)[])(
     "rejects inherited persisted field %s",
     (field) => {
       const { [field]: inherited, ...own } = open.snapshot;
       const incomplete = Object.assign(
-        Object.create({ [field]: inherited }) as Partial<TaskSnapshot>,
+        Object.create({ [field]: inherited }) as Partial<PersistedSnapshot>,
         own,
       );
       reject(
         editorTrace(),
-        { ...open, snapshot: incomplete as TaskSnapshot },
+        { ...open, snapshot: incomplete as PersistedSnapshot },
         "snapshot must be complete",
       );
     },
@@ -1130,7 +1316,7 @@ describe("draft reducer validation and full observations", () => {
     (value) => {
       reject(
         editorTrace(),
-        { ...open, snapshot: value as unknown as TaskSnapshot },
+        { ...open, snapshot: value as unknown as PersistedSnapshot },
         "snapshot must be complete",
       );
     },
@@ -1153,6 +1339,25 @@ describe("draft reducer validation and full observations", () => {
     expect(getEditor(trace.state, "task:71").desired).toMatchObject({
       kind: "editing",
       text: "",
+    });
+  });
+
+  it("keeps a reopened image-only draft when the empty input is reported", () => {
+    const trace = editorTrace();
+    trace.dispatch({
+      ...open,
+      snapshot: { ...snapshot(71, ""), attachmentCount: 1 },
+    });
+    expect(
+      trace.dispatch({
+        type: "edit-text",
+        editorId: open.editorId,
+        text: "",
+      }),
+    ).toEqual([]);
+    expect(getEditor(trace.state, open.editorId).remote).toMatchObject({
+      kind: "present",
+      tid: 71,
     });
   });
 
@@ -1999,7 +2204,7 @@ describe("per-task settings", () => {
 
   function settingsTrace(
     editorId: EditorId = id,
-    persisted: Partial<TaskSnapshot> = {},
+    persisted: Partial<PersistedSnapshot> = {},
   ) {
     const trace = editorTrace();
     trace.dispatch({
@@ -2027,7 +2232,7 @@ describe("per-task settings", () => {
         editorId,
         title,
       });
-    const overrides = (overrides: TaskSnapshot["overrides"]) =>
+    const overrides = (overrides: PersistedSnapshot["overrides"]) =>
       dispatch({
         type: "change-overrides",
         editorId,
@@ -2105,15 +2310,10 @@ describe("per-task settings", () => {
           : wait === "title"
             ? draft.title(preset)
             : [];
-      const images = [
-        {
-          id: "photo",
-          name: "photo.png",
-          dataURL: "data:image/png;base64,AA==",
-          base64: "AA==",
-          mediaType: "image/png",
-        },
-      ];
+      const images =
+        wait === "background create"
+          ? []
+          : [{ id: "photo", name: "photo.png", media_type: "image/png" }];
       expect(
         draft.dispatch({
           type: "submit",
@@ -2750,6 +2950,38 @@ describe("per-task settings", () => {
     expect(draft.editor().remote).toMatchObject({ kind: "present", tid });
   });
 
+  it("records a passive drop to zero while recovered without clearing", () => {
+    const draft = settingsTrace(id);
+    draft.submit();
+    draft.observe({ status: "failed" });
+    draft.reject(tid);
+    draft.dispatch({ type: "set-attachment-count", editorId: id, count: 1 });
+    draft.dispatch({ type: "edit-text", editorId: id, text: "" });
+    expect(
+      draft.dispatch({ type: "set-attachment-count", editorId: id, count: 0 }),
+    ).toEqual([]);
+    expect(draft.editor().desired).toMatchObject({
+      kind: "editing",
+      recovered: true,
+    });
+  });
+
+  it("clears a recovered started draft after the last image is removed", () => {
+    const draft = settingsTrace(id);
+    draft.submit();
+    draft.observe({ status: "failed" });
+    draft.reject(tid);
+    draft.dispatch({ type: "set-attachment-count", editorId: id, count: 1 });
+    draft.dispatch({ type: "edit-text", editorId: id, text: "" });
+    expect(
+      draft.dispatch({
+        type: "remove-attachment",
+        editorId: id,
+        attachmentCount: 0,
+      }),
+    ).toContainEqual({ type: "clear-task-draft", editorId: id, tid });
+  });
+
   it.each(["title", "overrides"] as const)(
     "settles the last %s reset in a recovered failed draft",
     (field) => {
@@ -2822,6 +3054,7 @@ describe("image-only Send with a pending settings write", () => {
         project,
         snapshot: {
           ...snapshot(91, ""),
+          attachmentCount: 1,
           title: field === "title" ? "Original" : "",
           overrides: field === "overrides" ? { model_class: "original" } : {},
         },
@@ -2841,9 +3074,7 @@ describe("image-only Send with a pending settings write", () => {
         {
           id: "image",
           name: "image.png",
-          dataURL: "data:image/png;base64,AA==",
-          base64: "AA==",
-          mediaType: "image/png",
+          media_type: "image/png",
         },
       ];
       expect(
@@ -2851,7 +3082,7 @@ describe("image-only Send with a pending settings write", () => {
           text: "",
           title: "",
           overrides: {},
-          send: { images },
+          attachmentCount: 1,
         }),
       ).toBe(true);
       trace.dispatch({

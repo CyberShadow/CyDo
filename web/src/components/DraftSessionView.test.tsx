@@ -269,6 +269,7 @@ describe("DraftSessionView draft availability", () => {
       submitReady: true,
       composerResetToken: 0,
       onTextChange: vi.fn(),
+      onRemoveAttachment: vi.fn(),
       onEntryPointChange: vi.fn(),
       onAgentChange: vi.fn(),
       onSubmit: vi.fn(),
@@ -287,7 +288,7 @@ describe("DraftSessionView draft availability", () => {
         });
       };
       await pasteAndWaitForRead();
-      await act(() => {
+      await actStep(() => {
         reader.complete();
       });
       const entry = store.entries.get(editorId)!;
@@ -296,7 +297,7 @@ describe("DraftSessionView draft availability", () => {
       });
       await pasteAndWaitForRead();
       mount(successor, store);
-      await act(() => {
+      await actStep(() => {
         reader.complete();
       });
       await waitFor(() => {
@@ -394,6 +395,7 @@ describe("DraftSessionView draft availability", () => {
       submitReady: false,
       composerResetToken: 0,
       onTextChange,
+      onRemoveAttachment: vi.fn(),
       onEntryPointChange,
       onAgentChange,
       onSubmit,
@@ -460,6 +462,7 @@ describe("DraftSessionView draft availability", () => {
       submitReady: false,
       composerResetToken: 0,
       onTextChange,
+      onRemoveAttachment: vi.fn(),
       onEntryPointChange,
       onAgentChange: vi.fn(),
       onSubmit,
@@ -512,6 +515,7 @@ describe("DraftSessionView draft availability", () => {
     onTitleChange: vi.fn(),
     onOverridesChange: vi.fn(),
     onTextChange: vi.fn(),
+    onRemoveAttachment: vi.fn(),
     onEntryPointChange: vi.fn(),
     onAgentChange: vi.fn(),
     onSubmit: vi.fn(),
@@ -713,6 +717,7 @@ describe("DraftSessionView draft availability", () => {
       submitReady: true,
       composerResetToken: 0,
       onTextChange: vi.fn(),
+      onRemoveAttachment: vi.fn(),
       onEntryPointChange,
       onAgentChange: vi.fn(),
       onSubmit: vi.fn(),
