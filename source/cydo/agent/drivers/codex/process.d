@@ -4,6 +4,7 @@ import cydo.runtime.launch.types : MemoryKill;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
+import core.exception : AssertError;
 import std.conv : to;
 import std.exception : enforce;
 import std.logger : tracef, warningf;
@@ -69,6 +70,8 @@ class AppServerProcess : NativeRunHost
 		bool active;
 		bool systemError;
 		string turnId;
+		string root;
+		Promise!void requestedInterrupt;
 		NativeRunOutcome outcome;
 
 		NativeRunView view() const
@@ -78,6 +81,15 @@ class AppServerProcess : NativeRunHost
 	}
 
 	private ThreadRun[string] threads_;
+	private string[string] turnThreads_;
+
+	private struct StoppedTree
+	{
+		Promise!void pending;
+		void delegate(string) diagnostic;
+	}
+
+	private StoppedTree[string] stoppedTrees_;
 	private bool[ThreadWatch][string] watches_;
 
 	private final class ThreadWatch : NativeRunWatch
@@ -139,10 +151,28 @@ class AppServerProcess : NativeRunHost
 			return;
 		auto run = &threads_.require(params.threadId);
 		auto previous = run.view;
+		// An interrupt sent on the initial active notification already covers
+		// the first start. A different known turn needs its own interrupt.
+		if (run.turnId.length && run.turnId != params.turn.id)
+			run.requestedInterrupt = null;
 		run.turnId = params.turn.id;
+		turnThreads_[params.turn.id] = params.threadId;
+		if (run.root is null)
+		{
+			if (params.turn.rootTurnId == params.turn.id)
+				run.root = params.threadId;
+			else
+			{
+				auto rootThread = params.turn.rootTurnId in turnThreads_;
+				if (rootThread is null || threads_[*rootThread].root is null)
+					throw new AssertError("Codex started a turn with an unknown root turn: " ~ params.turn.rootTurnId);
+				run.root = threads_[*rootThread].root;
+			}
+		}
 		run.outcome = NativeRunOutcome.none;
 		publishThreadRun(params.threadId, previous);
-
+		if (run.active)
+			interruptStoppedThread(params.threadId, run.root);
 	}
 
 	private bool noteTurnCompleted(TurnCompletedParams params)
@@ -170,6 +200,69 @@ class AppServerProcess : NativeRunHost
 				if (response.isError)
 					throw new Exception(response.error.get.message);
 			});
+	}
+
+	package Promise!void stopTree(string root, void delegate(string) diagnostic, out bool drained)
+	{
+		assert(root.length && stoppedTrees_.get(root, StoppedTree.init).pending is null);
+		auto pending = new Promise!void;
+		stoppedTrees_[root] = StoppedTree(pending, diagnostic);
+		foreach (threadId, run; threads_)
+			if (run.active && run.root == root)
+				interruptStoppedThread(threadId, root);
+		settleStoppedTrees();
+		drained = stoppedTrees_[root].pending is null;
+		return pending;
+	}
+
+	private void interruptStoppedThread(string threadId, string root)
+	{
+		if (root !in stoppedTrees_)
+			return;
+		auto run = &threads_[threadId];
+		if (run.requestedInterrupt)
+			return;
+		auto interrupt = run.requestedInterrupt = interruptThread(threadId);
+		interrupt.then(() {}, (Exception e) {
+			auto current = &threads_[threadId];
+			if (current.requestedInterrupt !is interrupt)
+				return;
+			current.requestedInterrupt = null;
+			auto message = "Could not interrupt Codex "
+				~ (threadId == root ? "root" : "child") ~ " thread " ~ threadId ~ ": " ~ e.msg;
+			warningf("%s", message);
+			if (auto stopped = root in stoppedTrees_)
+				if (stopped.diagnostic)
+					stopped.diagnostic(message);
+		}).ignoreResult();
+	}
+
+	package void settleStoppedTrees()
+	{
+		foreach (root; stoppedTrees_.keys)
+		{
+			auto stopped = root in stoppedTrees_;
+			if (stopped is null || stopped.pending is null)
+				continue;
+			bool waiting;
+			foreach (threadId, run; threads_)
+			{
+				if (run.active && (run.root is null || run.root == root))
+					waiting = true;
+				if (run.root != root)
+					continue;
+
+				if (auto route = threadId in sessions)
+					if (route.turnInFlight && route.turnInFlight())
+						waiting = true;
+			}
+			if (waiting)
+				continue;
+			auto pending = stopped.pending;
+			stopped.pending = null;
+			stopped.diagnostic = null;
+			pending.fulfill();
+		}
 	}
 
 	private void noteThreadStatus(ThreadStatusChangedParams params)
@@ -203,7 +296,12 @@ class AppServerProcess : NativeRunHost
 				run.outcome = NativeRunOutcome.failed;
 				break;
 		}
+		if (!run.active)
+			run.requestedInterrupt = null;
 		publishThreadRun(params.threadId, previous);
+		if (run.active)
+			interruptStoppedThread(params.threadId, run.root);
+		settleStoppedTrees();
 	}
 
 	this(SandboxInitLaunch launch)
@@ -289,7 +387,7 @@ class AppServerProcess : NativeRunHost
 	{
 		return new CodexServerRouter(CodexServerOwner(&sessionForThread, &allSessions,
 			&onLoginCompleted, () => inputClosed, &noteThreadStatus, &noteTurnStarted,
-			&noteTurnCompleted));
+			&noteTurnCompleted, &settleStoppedTrees));
 	}
 
 	private Promise!JsonRpcResponse handleServerRequest(JsonRpcRequest request)
@@ -396,7 +494,8 @@ class AppServerProcess : NativeRunHost
 
 	@property State state() { return state_; }
 
-	void registerSession(string threadId, CodexSessionRouteTarget session)
+	void registerSession(string threadId, CodexSessionRouteTarget session,
+		bool root = false, bool resumesTask = false)
 	{
 		enforce(state_ != State.dead, "Cannot register a route on an exited Codex app-server");
 		enforce(threadId.length > 0, "Codex thread route requires a thread ID");
@@ -404,6 +503,15 @@ class AppServerProcess : NativeRunHost
 		enforce(threadId !in sessions,
 			"Codex thread route is already registered");
 		sessions[threadId] = session;
+		if (root)
+		{
+			auto run = &threads_.require(threadId);
+			assert(run.root is null || run.root == threadId);
+			run.root = threadId;
+			if (resumesTask)
+				stoppedTrees_.remove(threadId);
+			settleStoppedTrees();
+		}
 	}
 
 	void unregisterSession(string threadId, void delegate(int) ownerExit)
@@ -414,6 +522,7 @@ class AppServerProcess : NativeRunHost
 		// Send before removing the last route, which can stop the server.
 		releaseThreadSubscription(threadId);
 		sessions.remove(threadId);
+		settleStoppedTrees();
 		shutdownIfUnrouted();
 	}
 
@@ -737,6 +846,11 @@ class AppServerProcess : NativeRunHost
 				if (push)
 					push(exitView(threadId));
 			}
+		auto stoppedTrees = stoppedTrees_;
+		stoppedTrees_ = null;
+		foreach (stopped; stoppedTrees)
+			if (stopped.pending)
+				stopped.pending.reject(failure);
 		releaseStartupGateOnce();
 		void closeReadiness()
 		{

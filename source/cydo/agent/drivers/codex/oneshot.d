@@ -67,7 +67,7 @@ private final class CodexOneShotOperation
 			send("thread/start", toJson(params), (JsonRpcResponse response) {
 				auto id = response.getResult!ThreadStartResult().thread.id;
 				enforce(id.length, "empty thread ID");
-				server.registerSession(id, route);
+				server.registerSession(id, route, root: true);
 				threadId = id;
 
 				TurnStartParams turn;

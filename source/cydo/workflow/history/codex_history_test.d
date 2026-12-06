@@ -161,6 +161,11 @@ unittest
 			break;
 		case Outcome.closed:
 			owner.end(EndMode.finishTurn);
+			drainNextTicks();
+			assert(owner.alive && loaded.length == 0 && failure is null);
+			JsonRpcResponse refused;
+			refused.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "start rejected during End");
+			connection.respond(start, refused);
 			break;
 		case Outcome.invalidated:
 			owner.invalidatePendingSubmittedMessages();

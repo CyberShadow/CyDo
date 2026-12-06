@@ -37,6 +37,7 @@ package struct CodexSessionRouteTarget
 	void delegate(PlanUsageReport) planUsage;
 	void delegate(string) planUsageRejected;
 	bool delegate(string) admitsDiagnostic;
+	bool delegate() turnInFlight;
 
 	@property bool valid() const
 	{
@@ -53,6 +54,7 @@ package struct CodexServerOwner
 	void delegate(ThreadStatusChangedParams) noteThreadStatus;
 	void delegate(TurnStartedParams) noteTurnStarted;
 	bool delegate(TurnCompletedParams) noteTurnCompleted;
+	void delegate() settleStoppedTrees;
 }
 
 // ---------------------------------------------------------------------------
@@ -414,6 +416,7 @@ package class CodexServerRouter : ICodexServer
 		auto raw = buildRawNotification("turn/completed", toJson(params));
 		routeToSession(params.threadId,
 			(session) => session.handleTurnCompleted(params, raw));
+		owner.settleStoppedTrees();
 		return resolve();
 	}
 
@@ -431,6 +434,7 @@ package class CodexServerRouter : ICodexServer
 		auto raw = buildRawNotification("turn/started", toJson(params));
 		routeToSession(params.threadId,
 			(session) => session.handleTurnStarted(TurnRef(params.turn.id), raw));
+		owner.settleStoppedTrees();
 		return resolve();
 	}
 

@@ -10181,6 +10181,7 @@ unittest
 			eof();
 			break;
 		case Scenario.endBeforeTurn:
+			assert(!claim.accepted && !task.turns.quiescent);
 			receive(null, false);
 			task.ending = true;
 			session.end(EndMode.finishTurn);
@@ -10462,7 +10463,7 @@ unittest
 
 unittest
 {
-	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
+	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest, retireCodexResourceOwnerForTest;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 
 	auto projectScratch = TestDir("a");
@@ -10481,9 +10482,11 @@ unittest
 		cancelled = outcome.cancelled;
 	}).ignoreResult();
 	session.end(EndMode.finishTurn);
-	assert(fixture.app.sessionForTask(fixture.tid) is null);
 	drainNextTicksAndDueTimers();
-	assert(cancelled);
+	assert(fixture.app.sessionForTask(fixture.tid) is session && !cancelled);
+	retireCodexResourceOwnerForTest(session);
+	drainNextTicksAndDueTimers();
+	assert(fixture.app.sessionForTask(fixture.tid) is null && cancelled);
 }
 
 unittest
@@ -30896,7 +30899,7 @@ unittest
 @("R8-1: an unsubscribed Codex child still follows its hosting server")
 unittest
 {
-	import cydo.agent.drivers.codex : AppServerProcess, CodexChildRouteFixture;
+	import cydo.agent.drivers.codex : AppServerProcess, CodexChildRouteFixture, completeCodexResourceTurnForTest;
 	import cydo.workflow.workspace.archive_manager : ArchiveExecutionPlan;
 	import std.typecons : tuple;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
@@ -30947,6 +30950,7 @@ unittest
 	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"` ~ ownerThread
 		~ `","turn":{"id":"root-turn","rootTurnId":"root-turn"}}}`);
 	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"child","turn":{"id":"prior","rootTurnId":"root-turn"}}}`);
+	completeCodexResourceTurnForTest(f.owner, "root-turn");
 	auto tid = app.allocateResourceTasks(owner, [ResourceDiscovery(child, null, "Child")])[0];
 	assert(f.hasThreadRoute(child.id));
 	auto finishOneShot = f.reserveOperation();
@@ -30955,6 +30959,10 @@ unittest
 	assert(!f.hasThreadRoute(child.id) && f.server.state == AppServerProcess.State.ready);
 
 	f.status(child.id, "active");
+	f.connection.takeRequest("thread/unsubscribe");
+	f.connection.takeRequest("thread/unsubscribe");
+	auto interrupt = f.connection.takeRequest("turn/interrupt");
+	assert(toJson(interrupt.params) == `{"threadId":"child","turnId":""}`);
 	assert(app.tasks[tid].isRunning(false));
 	app.archiveManager.handleSetArchived(null, owner, true);
 	drainNextTicks();

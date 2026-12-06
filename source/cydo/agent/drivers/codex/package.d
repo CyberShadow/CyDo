@@ -1786,6 +1786,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 	private string systemKeyword_;
 
 	private enum SubmissionOperation { queued, starting, steering }
+	private enum EchoLifetime { awaiting, superseded, completed }
 
 	/// One caller-owned submission through readiness, request response, and echo.
 	private static final class PendingMessage
@@ -1800,7 +1801,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		Promise!AgentSubmissionReceipt promise;
 		bool settled;
 		bool nativeEchoSeen;
-		string startedTurnId;
+		string turnId;
+		EchoLifetime echoLifetime;
 		SessionOutput.Barrier echoBarrier;
 		bool cancelled;
 
@@ -2010,7 +2012,16 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 					planUsageRejectedHandler_(reason);
 			},
 			(string turnId) => admitsTurnEvent(turnId, TurnScope.diagnostic),
+			&routeTurnInFlight,
 		);
+	}
+
+	private bool routeTurnInFlight()
+	{
+		import std.algorithm : any;
+
+		return observedTurn_.id.length > 0 || turnInProgress || inFlightMessages_.length > 0
+			|| expectedEchoMessages_.any!(submission => submission.echoLifetime == EchoLifetime.awaiting);
 	}
 
 	protected Promise!JsonRpcResponse sendCodexRequest(string method, string params)
@@ -2083,7 +2094,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 			return;
 		}
 
-		server.registerSession(loadedThreadId, asRouteTarget());
+		server.registerSession(loadedThreadId, asRouteTarget(), root: true,
+			resumesTask: ownerKind_ == RouteOwnerKind.task);
 		updateThreadIdle(() {
 			threadId = sessionId = loadedThreadId;
 			notifyNativeSessionStarted(threadId);
@@ -2175,6 +2187,32 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		assert(false, "Codex submission response has no expected user echo");
 	}
 
+	private void finishTurnEchoes(string turnId, EchoLifetime lifetime)
+	{
+		import std.algorithm : canFind;
+
+		size_t kept;
+		foreach (submission; expectedEchoMessages_)
+		{
+			if (submission.turnId == turnId && submission.echoLifetime == EchoLifetime.awaiting)
+			{
+				submission.echoLifetime = lifetime;
+				// A pending reply still owns its record and can reject the submission.
+				if (lifetime == EchoLifetime.completed && !inFlightMessages_.canFind(submission))
+					continue;
+			}
+			expectedEchoMessages_[kept++] = submission;
+		}
+		expectedEchoMessages_ = expectedEchoMessages_[0 .. kept];
+	}
+
+	private void takeAcceptedReply(PendingMessage submission)
+	{
+		removeInFlightMessage(submission);
+		if (submission.echoLifetime == EchoLifetime.completed && !submission.nativeEchoSeen)
+			removeExpectedEchoMessage(submission);
+	}
+
 	private void rejectSubmission(PendingMessage submission, Exception error)
 	{
 		assert(!submission.nativeEchoSeen, "Codex cannot reject an echoed submission");
@@ -2242,23 +2280,26 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 			// in the UI, so Codex must not correlate an echo back to one.
 			steerParams.clientUserMessageId = submission.wireId;
 			steerParams.input = [TurnStartInput("text", submission.text)];
-			steerParams.expectedTurnId = observedTurn_.id;
+			submission.turnId = steerParams.expectedTurnId = observedTurn_.id;
 			sendCodexRequest("turn/steer", toJson(steerParams))
 				.then((JsonRpcResponse response) {
+					scope (exit) settleClosingTree();
 					if (response.isError && submission.nativeEchoSeen)
 						assert(false, "Codex rejected a submission it already echoed");
 					if (!alive_)
 						return;
-					removeInFlightMessage(submission);
 					if (response.isError)
 					{
+						removeInFlightMessage(submission);
 						removeExpectedEchoMessage(submission);
 						rejectSubmission(submission,
 							new Exception(response.error.get.message));
 						return;
 					}
+					takeAcceptedReply(submission);
 					fulfillSubmission(submission);
 				}, (Exception e) {
+					scope (exit) settleClosingTree();
 					// Transport retirement leaves written submissions to confirmed exit.
 					if (server.dead || !alive_)
 						return;
@@ -2288,7 +2329,11 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		assert(turnId.length);
 		updateThreadIdle(() {
 			if (observedTurn_.id != turnId)
+			{
+				if (observedTurn_.id.length)
+					finishTurnEchoes(observedTurn_.id, EchoLifetime.superseded);
 				observedTurn_ = ObservedTurn(turnId);
+			}
 		});
 		if (startSource.length)
 			observedTurn_.startSource = startSource;
@@ -2507,7 +2552,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 
 	private void acceptStart(PendingMessage submission, string turnId)
 	{
-		removeInFlightMessage(submission);
+		submission.turnId = turnId;
 		reportModel(requestedModel);
 		updateThreadIdle(() {
 			if (turnInProgress && !observedTurn_.id.length)
@@ -2641,7 +2686,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 			startParams.sandboxPolicy = SandboxPolicy("externalSandbox", "enabled");
 			sendCodexRequest("turn/start", toJson(startParams))
 				.then((JsonRpcResponse response) {
-					auto alreadyStarted = submission.startedTurnId.length > 0;
+					scope (exit) settleClosingTree();
+					auto alreadyStarted = submission.turnId.length > 0;
 					if (response.isError && (alreadyStarted || submission.nativeEchoSeen))
 						assert(false, "Codex rejected a submission it already started or echoed");
 					if (!alive_ && !alreadyStarted && !submission.nativeEchoSeen)
@@ -2665,9 +2711,11 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 						drainPendingMessages();
 						return;
 					}
+					if (alive_)
+						takeAcceptedReply(submission);
 					if (alreadyStarted)
 					{
-						if (result.turn.id != submission.startedTurnId)
+						if (result.turn.id != submission.turnId)
 							assert(false, "Codex turn/start reply disagrees with turn/started");
 						return;
 					}
@@ -2675,6 +2723,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 						return;
 					acceptStart(submission, result.turn.id);
 				}, (Exception e) {
+					scope (exit) settleClosingTree();
 					// Transport retirement leaves written submissions to confirmed exit.
 					if (server.dead || !alive_)
 						return;
@@ -2687,6 +2736,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		}
 		catch (Exception e)
 		{
+			scope (exit) settleClosingTree();
 			assert(!submission.nativeEchoSeen,
 				"Codex synchronous send failure followed a native echo");
 			removeInFlightMessage(submission);
@@ -2727,7 +2777,6 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 				|| inFlightMessages_[$ - 1].operation != SubmissionOperation.starting)
 				assert(false, "Codex turn/started has no in-flight start submission");
 			auto submission = inFlightMessages_[$ - 1];
-			submission.startedTurnId = turn.id;
 			if (!submission.settled)
 				output_.hold(submission.echoBarrier);
 			output_.publish(TranslatedEvent(toJson(TurnWorkingEvent()), rawNotification));
@@ -2968,18 +3017,54 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 			closeThread();
 	}
 
+	private bool drainingTree_;
+
+	private void settleClosingTree()
+	{
+		if (drainingTree_)
+			server.settleStoppedTrees();
+	}
+
 	private void closeThread()
 	{
-		if (!alive_ || server.dead)
+		if (!alive_ || server.dead || drainingTree_)
 			return;
-		closeThreadWork("Codex session closed");
-		abandonPendingCorrection();
+		closing_ = true;
+		rejectQueuedMessages(new Exception("Codex session closed before accepting message submission"));
 		if (startupOutstanding_)
-		{
-			closing_ = true;
 			return;
+		if (ownerKind_ == RouteOwnerKind.task && threadId.length)
+		{
+			drainingTree_ = true;
+			return drainTreeAndClose();
 		}
 		finishClose(threadStartError_ is null ? 0 : 1);
+	}
+
+	private void drainTreeAndClose()
+	{
+		bool drained;
+		auto pending = server.stopTree(threadId, (string message) {
+			import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity;
+			TaskDiagnosticEvent event;
+			event.severity = TaskDiagnosticSeverity.warning;
+			event.subject = "Codex interrupt failed";
+			event.body = message;
+			output_.publish(TranslatedEvent(toJson(event), null));
+		}, drained);
+		if (drained)
+		{
+			pending.ignoreResult();
+			finishClose(threadStartError_ is null ? 0 : 1);
+			return;
+		}
+		pending.then(() {
+			// More notifications can arrive before this continuation runs.
+			if (alive_ && !server.dead)
+				drainTreeAndClose();
+		}, (Exception) {
+			// Confirmed server exit closes the session through onServerExit.
+		}).ignoreResult();
 	}
 
 	private SessionEnding ending_;
@@ -2994,6 +3079,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 	}
 	private void finishClose(int status)
 	{
+		closeThreadWork("Codex session closed");
+		abandonPendingCorrection();
 		rejectRouteReadiness();
 		if (threadId.length > 0)
 			server.unregisterSession(threadId, &onServerExit);
@@ -3205,6 +3292,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 				"Codex native user echo has no expected submission");
 			assert(userMessageText(item) == submission.text,
 				"Codex native user echo text does not match expected submission");
+			scope (exit) settleClosingTree();
 			removeExpectedEchoMessage(submission);
 			matchedUserEchoIds_[item.id] = true;
 			notifyNativeSessionPersisted();
@@ -3340,6 +3428,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 	{
 		// Native completions have already been matched against the host cache.
 		auto turn = params.turn;
+		if (turn.id.length)
+			finishTurnEchoes(turn.id, EchoLifetime.completed);
 		bool observed = observedTurn_.id.length && observedTurn_.id == turn.id;
 		auto finished = observed ? observedTurn_ : ObservedTurn.init;
 		updateThreadIdle(() {
@@ -5066,6 +5156,10 @@ unittest // The diagnostic callback can re-enter after the echo match.
 
 	test.receiveItem(`{"threadId":"echo-order","turnId":"turn","item":{"id":"native","type":"userMessage","clientId":"nonce","content":[{"type":"text","text":"prompt"},{"type":"unknown"}]}}`);
 	assert(test.order == ["diagnostic"], toJson(test.order));
+	drainNextTicks();
+	assert(test.session.alive && test.order == ["diagnostic"]);
+	test.connection.respond(test.request, test.success());
+	test.complete();
 	drainNextTicks();
 	assert(test.rejections.length == 0);
 	assert(test.order == ["diagnostic", "accepted", "echo", "Answer", "exit"],
@@ -9062,6 +9156,7 @@ unittest
 			drainNextTicks();
 			break;
 		case Input.running:
+			status("active");
 			connection.receiveNotification(failedCodexCompactTrace[0]);
 			drainNextTicks();
 			break;
@@ -9101,7 +9196,19 @@ unittest
 		{
 			final switch (scenario.stop)
 			{
-			case Stop.end: session.end(EndMode.finishTurn); break;
+			case Stop.end:
+				session.end(EndMode.finishTurn);
+				if (scenario.input == Input.running)
+				{
+					drainNextTicks();
+					assert(exits.length == 0);
+					auto interrupt = connection.takeRequest("turn/interrupt");
+					connection.respond(interrupt, jsonParse!JsonRpcResponse(`{"result":{}}`));
+					foreach (line; failedCodexCompactTrace[1 .. $])
+						connection.receiveNotification(line);
+					status("idle");
+				}
+				break;
 			case Stop.eof:
 				connection.peerDisconnected("stdout EOF");
 				goto case Stop.exit;
@@ -9134,8 +9241,6 @@ unittest
 			assert(rejections.length == 0 && order[0] == "accept");
 			if (scenario.input == Input.acknowledged)
 				assert(order == ["accept", "exit"]);
-			else if (scenario.input == Input.running)
-				assert(order == ["accept", "turn/working", "exit"]);
 			else
 			{
 				assert(order == ["accept", "turn/working", "session/status",
@@ -10455,6 +10560,379 @@ version (unittest) package(cydo) void completeCodexResourceTurnForTest(CodexSess
 	session.server.makeRouter().turnCompleted(complete).ignoreResult();
 }
 
+@("End closes a quiescent Codex tree synchronously")
+unittest
+{
+	auto f = new CodexChildRouteFixture("owner");
+	auto keepAlive = f.reserveOperation();
+	scope (exit) keepAlive();
+	bool exited;
+	f.owner.onExit = (int) { exited = true; };
+	f.owner.end(EndMode.finishTurn);
+	assert(exited && !f.owner.alive);
+	f.connection.takeRequest("thread/unsubscribe");
+	assert(f.connection.sentMessages.length == 0);
+}
+
+@("A late V2 result item cannot delay End after the owner turn completed")
+unittest
+{
+	auto f = new CodexChildRouteFixture("owner");
+	auto keepAlive = f.reserveOperation();
+	scope (exit) keepAlive();
+	f.owner.turnInProgress = true;
+	f.status("owner", "active");
+	f.router.turnStarted(TurnStartedParams("owner", TurnRef("root"))).ignoreResult();
+	f.status("owner", "idle");
+	f.router.turnCompleted(TurnCompletedParams("owner", Turn("root", "completed"))).ignoreResult();
+	f.router.itemStarted(jsonParse!ItemStartedParams(
+		`{"threadId":"owner","turnId":"root","item":{"type":"subAgentActivity","id":"finished",`
+		~ `"kind":"completed","agentThreadId":"child","agentPath":"/root/child"}}`)).ignoreResult();
+	assert(!f.owner.observedTurn_.id.length && !f.owner.turnInProgress);
+
+	f.owner.end(EndMode.finishTurn);
+	assert(!f.owner.alive);
+	f.connection.takeRequest("thread/unsubscribe");
+	assert(f.connection.sentMessages.length == 0);
+}
+
+@("End publishes the observed child's result before closing after idle")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new CodexChildRouteFixture("owner");
+	auto keepAlive = f.reserveOperation();
+	scope (exit) keepAlive();
+	auto child = f.attach(ResourceDiscovery(
+		TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
+	startCodexResourceTurnForTest(f.owner, "root");
+	f.status("child", "active");
+	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"child","turn":{"id":"child-turn","rootTurnId":"root"}}}`);
+	completeCodexResourceTurnForTest(f.owner, "root");
+	f.connection.receiveNotification(`{"method":"item/started","params":{"threadId":"child","turnId":"child-turn",`
+		~ `"item":{"type":"agentMessage","id":"answer","text":"Child reply"}}}`);
+	f.status("child", "idle");
+
+	bool exited;
+	f.owner.onExit = (int) {
+		assert(f.hasThreadRoute("child") && f.results("child") == ["Child reply"]);
+		child.end(EndMode.finishTurn);
+		exited = true;
+	};
+	f.owner.end(EndMode.finishTurn);
+	drainNextTicks();
+	assert(!exited && f.owner.alive && f.hasThreadRoute("child"));
+	assert(f.results("child").length == 0 && f.connection.sentMessages.length == 0);
+
+	f.connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"child",`
+		~ `"turn":{"id":"child-turn","status":"completed"}}}`);
+	drainNextTicks();
+	assert(exited && !f.owner.alive && !f.hasThreadRoute("child"));
+	f.connection.takeRequest("thread/unsubscribe");
+	f.connection.takeRequest("thread/unsubscribe");
+	assert(f.connection.sentMessages.length == 0);
+}
+
+@("End drains observed Codex members and the root before removing their routes")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : TurnResultEvent;
+
+	foreach (member; ["child", "owner"])
+	{
+		auto f = new CodexChildRouteFixture("owner");
+		auto keepAlive = f.reserveOperation();
+		scope (exit) keepAlive();
+		bool exited;
+		f.owner.onExit = (int) { exited = true; };
+		auto child = f.attach(ResourceDiscovery(
+			TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
+
+		startCodexResourceTurnForTest(f.owner, "root");
+		if (member == "child")
+		{
+			f.status("child", "active");
+			f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"child","turn":{"id":"child-turn","rootTurnId":"root"}}}`);
+			completeCodexResourceTurnForTest(f.owner, "root");
+		}
+		f.owner.end(EndMode.finishTurn);
+		auto request = f.connection.takeRequest("turn/interrupt");
+		auto params = jsonParse!TurnInterruptParams(toJson(request.params));
+		assert(params.threadId == member && params.turnId == "");
+		JsonRpcResponse reply;
+		reply.result = jsonParse!SO("{}");
+		f.connection.respond(request, reply);
+		assert(f.owner.alive && f.owner.inputClosed && !exited);
+
+		f.status(member, "idle");
+		drainNextTicks();
+		assert(f.owner.alive && !exited && f.hasThreadRoute(member));
+		auto turn = member == "child" ? "child-turn" : "root";
+		f.router.turnCompleted(TurnCompletedParams(member, Turn(turn, "interrupted"))).ignoreResult();
+		drainNextTicks();
+		assert(exited && !f.owner.alive && !f.hasThreadRoute("owner"));
+		assert(jsonParse!TurnResultEvent(f.output[member][$ - 1].translated).end_reason == "interrupted");
+		assert(f.server.state == AppServerProcess.State.ready);
+		child.end(EndMode.finishTurn);
+	}
+}
+
+version (unittest) private void checkEndDuringCodexTurnStart(bool runningChild)
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : ItemStartedEvent, TurnResultEvent;
+
+	auto f = new CodexChildRouteFixture("owner");
+	CodexSession child;
+	string[] titles;
+	if (runningChild)
+	{
+		child = f.attach(ResourceDiscovery(
+			TaskResource(TaskResourceKind.codex_thread, "child"), title: "Child"));
+		startCodexResourceTurnForTest(f.owner, "previous");
+		f.status("child", "active");
+		f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"child",`
+			~ `"turn":{"id":"child-turn","rootTurnId":"previous"}}}`);
+		completeCodexResourceTurnForTest(f.owner, "previous");
+	}
+	else
+	{
+		runCodexOneShot(f.server, "Generate a title", "model", "low", "/work")
+			.then((string title) { titles ~= title; },
+				(Exception error) { assert(false, error.msg); }).ignoreResult();
+		drainNextTicks();
+		f.connection.respond(f.connection.takeRequest("thread/start"),
+			oneShotPoolResult(`{"thread":{"id":"title"}}`));
+		drainNextTicks();
+		f.connection.respond(f.connection.takeRequest!TurnStartParams("turn/start", "Generate a title"),
+			oneShotPoolResult(`{"turn":{"id":"title-turn"}}`));
+		f.status("title", "active");
+		f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"title",`
+			~ `"turn":{"id":"title-turn","rootTurnId":"title-turn"}}}`);
+		drainNextTicks();
+	}
+
+	bool exited;
+	f.owner.onExit = (int) {
+		auto result = f.output["owner"][$ - 1];
+		assert(result.turnBoundary.anchor == "through:root");
+		assert(jsonParse!TurnResultEvent(result.translated).end_reason == "interrupted");
+		if (child !is null)
+			child.end(EndMode.finishTurn);
+		exited = true;
+	};
+	auto submission = new TestSubmissionOutcome(f.owner.sendMessage(
+		[ContentBlock("text", "prompt")], "nonce"));
+	auto start = f.connection.takeRequest!TurnStartParams("turn/start", "prompt");
+	assert(jsonParse!TurnStartParams(toJson(start.params)).threadId == "owner");
+
+	// The driver receives finishTurn when the repeated End starts closing.
+	f.owner.end(EndMode.finishTurn);
+	drainNextTicks();
+	assert(!exited && f.owner.alive && f.owner.inputClosed && f.hasThreadRoute("owner"));
+	assert(submission.acceptedCount == 0 && submission.rejectedCount == 0);
+	if (runningChild)
+	{
+		auto interrupt = f.connection.takeRequest("turn/interrupt");
+		assert(jsonParse!TurnInterruptParams(toJson(interrupt.params)) == TurnInterruptParams("child", ""));
+		f.connection.respond(interrupt, oneShotPoolResult("{}"));
+	}
+	assert(f.connection.sentMessages.length == 0);
+
+	f.status("owner", "active");
+	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"owner",`
+		~ `"turn":{"id":"root","rootTurnId":"root"}}}`);
+	f.connection.receiveNotification(`{"method":"item/started","params":{"threadId":"owner","turnId":"root",`
+		~ `"item":{"id":"echo","type":"userMessage","clientId":"nonce","content":[{"type":"text","text":"prompt"}]}}}`);
+	if (runningChild)
+		f.connection.respond(start, oneShotPoolResult(`{"turn":{"id":"root"}}`));
+	drainNextTicks();
+	assert(submission.acceptedCount == 1 && submission.rejectedCount == 0);
+	size_t echoes;
+	foreach (event; f.output["owner"])
+		if (jsonParse!SO(event.translated)["type"].toJson() == `"item/started"`)
+		{
+			auto item = jsonParse!ItemStartedEvent(event.translated);
+			if (item.correlation_id == "nonce")
+				++echoes;
+		}
+	assert(echoes == 1);
+	auto interrupt = f.connection.takeRequest("turn/interrupt");
+	assert(jsonParse!TurnInterruptParams(toJson(interrupt.params)) == TurnInterruptParams("owner", ""));
+	f.connection.respond(interrupt, oneShotPoolResult("{}"));
+
+	f.status("owner", "idle");
+	drainNextTicks();
+	assert(!exited && f.hasThreadRoute("owner") && f.connection.sentMessages.length == 0);
+	f.connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"owner",`
+		~ `"turn":{"id":"root","status":"interrupted"}}}`);
+	drainNextTicks();
+	if (runningChild)
+	{
+		assert(!exited && f.hasThreadRoute("owner") && f.hasThreadRoute("child"));
+		f.status("child", "idle");
+		f.connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"child",`
+			~ `"turn":{"id":"child-turn","status":"interrupted"}}}`);
+		drainNextTicks();
+	}
+	else
+	{
+		assert(!exited && f.hasThreadRoute("owner"));
+		f.connection.respond(start, oneShotPoolResult(`{"turn":{"id":"root"}}`));
+		drainNextTicks();
+	}
+	assert(exited && !f.owner.alive && !f.hasThreadRoute("owner"));
+	auto unsubscribe = f.connection.takeRequest("thread/unsubscribe");
+	assert(jsonParse!ThreadUnsubscribeParams(toJson(unsubscribe.params)).threadId == "owner");
+	if (runningChild)
+	{
+		unsubscribe = f.connection.takeRequest("thread/unsubscribe");
+		assert(jsonParse!ThreadUnsubscribeParams(toJson(unsubscribe.params)).threadId == "child");
+		assert(!f.hasThreadRoute("child"));
+	}
+	else
+	{
+		assert(f.server.state == AppServerProcess.State.ready && f.hasThreadRoute("title"));
+		assert(titles.length == 0 && f.connection.sentMessages.length == 0);
+		f.connection.receiveNotification(`{"method":"item/completed","params":{"threadId":"title",`
+			~ `"turnId":"title-turn","item":{"id":"title-answer","type":"agentMessage","text":"Title"}}}`);
+		f.status("title", "idle");
+		f.connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"title",`
+			~ `"turn":{"id":"title-turn","status":"completed"}}}`);
+		drainNextTicks();
+		assert(titles == ["Title"]);
+		unsubscribe = f.connection.takeRequest("thread/unsubscribe");
+		assert(jsonParse!ThreadUnsubscribeParams(toJson(unsubscribe.params)).threadId == "title");
+	}
+	assert(f.connection.sentMessages.length == 0);
+}
+
+@("Repeated End drains a written Codex turn/start while a child is running")
+unittest
+{
+	checkEndDuringCodexTurnStart(true);
+}
+
+@("Repeated End drains a written Codex turn/start while only a one-shot keeps the host alive")
+unittest
+{
+	checkEndDuringCodexTurnStart(false);
+}
+
+@("End settles when the written Codex turn/start is rejected before native activity")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new CodexChildRouteFixture("owner");
+	auto keepAlive = f.reserveOperation();
+	scope (exit) keepAlive();
+	auto submission = new TestSubmissionOutcome(f.owner.sendMessage(
+		[ContentBlock("text", "prompt")], "nonce"));
+	auto start = f.connection.takeRequest!TurnStartParams("turn/start", "prompt");
+
+	f.owner.end(EndMode.finishTurn);
+	drainNextTicks();
+	assert(f.owner.alive && f.hasThreadRoute("owner"));
+	assert(submission.rejectedCount == 0 && f.connection.sentMessages.length == 0);
+
+	JsonRpcResponse reply;
+	reply.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "start rejected");
+	f.connection.respond(start, reply);
+	drainNextTicks();
+	assert(submission.acceptedCount == 0 && submission.rejectedCount == 1);
+	assert(!f.owner.alive && !f.hasThreadRoute("owner") && f.results("owner").length == 0);
+	f.connection.takeRequest("thread/unsubscribe");
+	assert(f.connection.sentMessages.length == 0);
+}
+
+@("End waits for unclaimed activity and settles an unsubscribed Codex child on idle")
+unittest
+{
+	import std.exception : assertThrown;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new CodexChildRouteFixture("owner");
+	auto keepAlive = f.reserveOperation();
+	scope (exit) keepAlive();
+	startCodexResourceTurnForTest(f.owner, "root");
+	completeCodexResourceTurnForTest(f.owner, "root");
+	auto invalid = TurnStartedParams("unclaimed", TurnRef("child"));
+	invalid.turn.rootTurnId = "unknown";
+	assertThrown!AssertError(f.router.turnStarted(invalid));
+	f.router.turnStarted(TurnStartedParams("one-shot", TurnRef("title"))).ignoreResult();
+	f.status("one-shot", "active");
+	f.router.turnStarted(TurnStartedParams("other", TurnRef("other-root"))).ignoreResult();
+	f.status("other", "active");
+	f.status("child", "active");
+	f.owner.end(EndMode.finishTurn);
+	assert(f.owner.alive && f.connection.sentMessages.length == 0);
+
+	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"child","turn":{"id":"child-turn","rootTurnId":"root"}}}`);
+	auto request = f.connection.takeRequest("turn/interrupt");
+	assert(jsonParse!TurnInterruptParams(toJson(request.params)) == TurnInterruptParams("child", ""));
+	JsonRpcResponse reply;
+	reply.result = jsonParse!SO("{}");
+	f.connection.respond(request, reply);
+
+	f.status("child", "idle");
+	f.status("child", "active");
+	drainNextTicks();
+	assert(f.owner.alive);
+	request = f.connection.takeRequest("turn/interrupt");
+	assert(jsonParse!TurnInterruptParams(toJson(request.params)) == TurnInterruptParams("child", ""));
+	f.connection.respond(request, reply);
+
+	f.status("child", "idle");
+	drainNextTicks();
+	assert(!f.owner.alive && f.server.state == AppServerProcess.State.ready);
+	f.connection.takeRequest("thread/unsubscribe");
+	// The prior root association suffices before the new turn/start.
+	f.status("child", "active");
+	request = f.connection.takeRequest("turn/interrupt");
+	assert(jsonParse!TurnInterruptParams(toJson(request.params)) == TurnInterruptParams("child", ""));
+	f.connection.respond(request, reply);
+	f.status("child", "idle");
+	f.server.registerSession("owner", f.owner.asRouteTarget(), root: true, resumesTask: true);
+	f.status("child", "active");
+	assert(f.connection.sentMessages.length == 0);
+}
+
+@("A failed Codex drain interrupt reports a warning and confirmed Kill settles End")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode;
+	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
+	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity;
+
+	auto f = new CodexChildRouteFixture("owner");
+	startCodexResourceTurnForTest(f.owner, "root");
+	completeCodexResourceTurnForTest(f.owner, "root");
+	f.status("child", "active");
+	f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"child","turn":{"id":"child-turn","rootTurnId":"root"}}}`);
+	f.owner.end(EndMode.finishTurn);
+	auto request = f.connection.takeRequest("turn/interrupt");
+	JsonRpcResponse reply;
+	reply.error = JsonRpcError.fromCode(JsonRpcErrorCode.internalError, "submission failed");
+	f.connection.respond(request, reply);
+	drainNextTicks();
+	assert(f.owner.alive && f.owner.inputClosed);
+	auto warning = jsonParse!TaskDiagnosticEvent(f.output["owner"][$ - 1].translated);
+	assert(warning.severity == TaskDiagnosticSeverity.warning
+		&& warning.body == "Could not interrupt Codex child thread child: submission failed");
+	f.status("child", "active");
+	f.connection.takeRequest("turn/interrupt");
+	f.owner.kill();
+	f.exitAppServer();
+	drainNextTicksAndDueTimers();
+	assert(!f.owner.alive);
+}
+
+// Round 10 Codex notification replays.
+
 version (unittest) private void replayCodexStart(CodexChildRouteFixture f,
 	string thread, string turn, string rootTurn)
 {
@@ -10469,12 +10947,152 @@ version (unittest) private void replayCodexCompletion(CodexChildRouteFixture f,
 		~ thread ~ `","turn":{"id":"` ~ turn ~ `","status":"` ~ status ~ `"}}}`);
 }
 
+version (unittest) private void acceptReplayInterrupt(CodexChildRouteFixture f, string thread)
+{
+	auto request = f.connection.takeRequest("turn/interrupt");
+	assert(jsonParse!TurnInterruptParams(toJson(request.params)) == TurnInterruptParams(thread, ""));
+	f.connection.respond(request, oneShotPoolResult("{}"));
+}
+
 version (unittest) private void replayCodexEcho(CodexChildRouteFixture f, string turn,
 	string item, string nonce, string text)
 {
 	f.connection.receiveNotification(`{"method":"item/started","params":{"threadId":"owner",`
 		~ `"turnId":"` ~ turn ~ `","item":{"id":"` ~ item ~ `","type":"userMessage","clientId":"`
 		~ nonce ~ `","content":[{"type":"text","text":"` ~ text ~ `"}]}}}`);
+}
+
+@("End drains an accepted Codex steer discarded by interruption")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (replyAfterCompletion; [false, true])
+	{
+		auto f = new CodexChildRouteFixture("owner");
+		auto keepAlive = f.reserveOperation();
+		scope (exit) keepAlive();
+		f.status("owner", "active");
+		replayCodexStart(f, "owner", "A", "A");
+		auto outcome = new TestSubmissionOutcome(f.owner.sendMessage(
+			[ContentBlock("text", "queued steer")], "steer-nonce"));
+		auto steer = f.connection.takeRequest!TurnSteerParams("turn/steer", "queued steer");
+		assert(jsonParse!TurnSteerParams(toJson(steer.params)).expectedTurnId == "A");
+		auto reply = oneShotPoolResult(`{"turnId":"A"}`);
+		if (!replyAfterCompletion)
+			f.connection.respond(steer, reply);
+		drainNextTicks();
+		assert(outcome.acceptedCount == (replyAfterCompletion ? 0 : 1));
+
+		f.owner.end(EndMode.finishTurn);
+		acceptReplayInterrupt(f, "owner");
+		f.status("owner", "idle");
+		drainNextTicks();
+		assert(f.owner.alive && f.hasThreadRoute("owner"));
+
+		replayCodexCompletion(f, "owner", "A");
+		drainNextTicks();
+		if (replyAfterCompletion)
+		{
+			assert(f.owner.alive && f.hasThreadRoute("owner"));
+			f.connection.respond(steer, reply);
+			drainNextTicks();
+		}
+		assert(outcome.acceptedCount == 1 && outcome.rejectedCount == 0);
+		assert(!f.owner.alive && !f.hasThreadRoute("owner"));
+		assert(f.output["owner"][$ - 1].turnBoundary.anchor == "through:A");
+		f.connection.takeRequest("thread/unsubscribe");
+		assert(f.connection.sentMessages.length == 0);
+	}
+}
+
+@("End interrupts a superseding Codex turn while the thread stays active")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new CodexChildRouteFixture("owner");
+	auto keepAlive = f.reserveOperation();
+	scope (exit) keepAlive();
+	f.status("owner", "active");
+	replayCodexStart(f, "owner", "A", "A");
+
+	f.owner.end(EndMode.finishTurn);
+	acceptReplayInterrupt(f, "owner");
+	drainNextTicks();
+	replayCodexStart(f, "owner", "B", "B");
+	acceptReplayInterrupt(f, "owner");
+
+	f.status("owner", "idle");
+	auto outputCount = f.output["owner"].length;
+	replayCodexCompletion(f, "owner", "A");
+	drainNextTicks();
+	assert(f.owner.alive && f.hasThreadRoute("owner"));
+	assert(f.output["owner"].length == outputCount && f.connection.sentMessages.length == 0);
+
+	replayCodexCompletion(f, "owner", "B");
+	drainNextTicks();
+	assert(!f.owner.alive && !f.hasThreadRoute("owner"));
+	assert(f.output["owner"][$ - 1].turnBoundary.anchor == "through:B");
+	f.connection.takeRequest("thread/unsubscribe");
+	assert(f.connection.sentMessages.length == 0);
+}
+
+@("A one-shot keeps the Codex stop policy active across overlapping descendant turns")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto f = new CodexChildRouteFixture("owner");
+	string[] titles;
+	runCodexOneShot(f.server, "Generate a title", "model", "low", "/work")
+		.then((string title) { titles ~= title; },
+			(Exception error) { assert(false, error.msg); }).ignoreResult();
+	drainNextTicks();
+	f.connection.respond(f.connection.takeRequest("thread/start"),
+		oneShotPoolResult(`{"thread":{"id":"title"}}`));
+	drainNextTicks();
+	f.connection.respond(f.connection.takeRequest!TurnStartParams("turn/start", "Generate a title"),
+		oneShotPoolResult(`{"turn":{"id":"title-turn"}}`));
+	f.status("title", "active");
+	replayCodexStart(f, "title", "title-turn", "title-turn");
+	drainNextTicks();
+
+	f.status("owner", "active");
+	replayCodexStart(f, "owner", "root", "root");
+	f.status("child", "active");
+	replayCodexStart(f, "child", "previous", "root");
+	f.status("child", "idle");
+	replayCodexCompletion(f, "child", "previous", "completed");
+	f.status("owner", "idle");
+	replayCodexCompletion(f, "owner", "root", "completed");
+	f.owner.end(EndMode.finishTurn);
+	drainNextTicks();
+	assert(!f.owner.alive && !f.hasThreadRoute("owner") && f.hasThreadRoute("title"));
+	f.connection.takeRequest("thread/unsubscribe");
+
+	f.status("child", "active");
+	acceptReplayInterrupt(f, "child");
+	drainNextTicks();
+	replayCodexStart(f, "child", "A", "root");
+	assert(f.connection.sentMessages.length == 0);
+	replayCodexStart(f, "child", "B", "root");
+	acceptReplayInterrupt(f, "child");
+	f.status("child", "active");
+	f.status("child", "idle");
+	replayCodexCompletion(f, "child", "B");
+	replayCodexCompletion(f, "child", "A");
+	drainNextTicks();
+	assert(f.connection.sentMessages.length == 0 && titles.length == 0);
+
+	f.connection.receiveNotification(`{"method":"item/completed","params":{"threadId":"title",`
+		~ `"turnId":"title-turn","item":{"id":"title-answer","type":"agentMessage","text":"Title"}}}`);
+	f.status("title", "idle");
+	replayCodexCompletion(f, "title", "title-turn", "completed");
+	drainNextTicks();
+	assert(titles == ["Title"]);
+	f.connection.takeRequest("thread/unsubscribe");
+	assert(f.connection.sentMessages.length == 0);
 }
 
 @("A superseding Codex root turn has its own opener and result")
@@ -10523,4 +11141,59 @@ unittest
 	drainNextTicks();
 	assert(f.results("owner") == ["Next reply"]);
 	assert(f.output["owner"][$ - 1].turnBoundary.anchor == "through:B");
+}
+
+@("End drains a superseded Codex steer with or without an echo in the successor")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : ItemStartedEvent;
+
+	struct Scenario { bool echoInSuccessor; bool replyAfterCompletion; }
+	foreach (scenario; [Scenario(true, false), Scenario(false, false), Scenario(false, true)])
+	{
+		auto f = new CodexChildRouteFixture("owner");
+		auto keepAlive = f.reserveOperation();
+		scope (exit) keepAlive();
+		f.status("owner", "active");
+		replayCodexStart(f, "owner", "A", "A");
+		auto outcome = new TestSubmissionOutcome(f.owner.sendMessage(
+			[ContentBlock("text", "queued steer")], "steer-nonce"));
+		auto steer = f.connection.takeRequest("turn/steer");
+		assert(jsonParse!TurnSteerParams(toJson(steer.params)).expectedTurnId == "A");
+		auto reply = oneShotPoolResult(`{"turnId":"A"}`);
+		if (!scenario.replyAfterCompletion)
+			f.connection.respond(steer, reply);
+		drainNextTicks();
+		assert(outcome.acceptedCount == (scenario.replyAfterCompletion ? 0 : 1));
+
+		replayCodexStart(f, "owner", "B", "B");
+		f.owner.end(EndMode.finishTurn);
+		acceptReplayInterrupt(f, "owner");
+		if (scenario.echoInSuccessor)
+		{
+			replayCodexEcho(f, "B", "queued-user", "steer-nonce", "queued steer");
+			drainNextTicks();
+			auto echo = jsonParse!ItemStartedEvent(f.output["owner"][$ - 1].translated);
+			assert(echo.item_id == "queued-user" && echo.correlation_id == "steer-nonce");
+			assert(echo.history_boundary.anchor == "before:B");
+		}
+
+		f.status("owner", "idle");
+		replayCodexCompletion(f, "owner", "A");
+		drainNextTicks();
+		assert(f.owner.alive && f.hasThreadRoute("owner"));
+		replayCodexCompletion(f, "owner", "B");
+		drainNextTicks();
+		if (scenario.replyAfterCompletion)
+		{
+			assert(f.owner.alive && f.hasThreadRoute("owner"));
+			f.connection.respond(steer, reply);
+			drainNextTicks();
+		}
+		assert(outcome.acceptedCount == 1 && outcome.rejectedCount == 0);
+		assert(!f.owner.alive && !f.hasThreadRoute("owner"));
+		f.connection.takeRequest("thread/unsubscribe");
+		assert(f.connection.sentMessages.length == 0);
+	}
 }
