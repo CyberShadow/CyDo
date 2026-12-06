@@ -624,7 +624,7 @@ string renderSandboxEnvValue(string raw, const string[string] hostEnv)
 
 	import uninode.node : UniNode;
 
-	import cydo.foundation.text.template_functions : loadTemplate, registerTemplateFunctions;
+	import cydo.foundation.text.template_functions : createTemplateRenderer, loadTemplate, TemplateHelpers;
 
 	UniNode[string] envMap;
 	foreach (k, v; hostEnv)
@@ -633,8 +633,7 @@ string renderSandboxEnvValue(string raw, const string[string] hostEnv)
 	UniNode[string] data;
 	data["env"] = UniNode(envMap);
 
-	auto renderer = new SandboxEnvRender(loadTemplate(raw), home);
-	registerTemplateFunctions(renderer);
+	auto renderer = createTemplateRenderer!SandboxEnvRender(loadTemplate(raw), TemplateHelpers.fileReading, home);
 	return renderer.render(UniNode(data));
 }
 
@@ -645,6 +644,11 @@ void mergeEnv(ref string[string] dest, string[string] source)
 		return;
 	foreach (k, v; source)
 		dest[k] = v;
+}
+
+unittest // Sandbox environment templates expose numeric helpers.
+{
+	assert(renderSandboxEnvValue("{{ env.PREFIX }}{{ min(5, 2) }}", ["PREFIX": "value-"]) == "value-2");
 }
 
 unittest // File contents can be piped through trim.

@@ -275,8 +275,7 @@ McpToolDispatcher!I mcpToolDispatcher(I)(I impl) if (is(I == interface))
 string buildToolsListJson(I)(string[string] vars, string[] includeTools)
 {
 	import std.algorithm : canFind;
-	import cydo.foundation.text.template_functions : loadTemplate;
-	import djinja.render : Render;
+	import cydo.foundation.text.template_functions : createTemplateRenderer, loadTemplate, TemplateHelpers;
 	import uninode.serialization : serialize = serializeToUniNode;
 
 	// Cache the template tool definitions (generated from interface on first call)
@@ -296,12 +295,25 @@ string buildToolsListJson(I)(string[string] vars, string[] includeTools)
 		if (copy.description.length > 0)
 		{
 			auto tmpl = loadTemplate(copy.description);
-			copy.description = (new Render(tmpl)).render(data);
+			copy.description = createTemplateRenderer(tmpl, TemplateHelpers.common).render(data);
 		}
 		result ~= copy;
 	}
 
 	return toJson(ToolsList(result));
+}
+
+unittest // MCP tool descriptions expose numeric helpers.
+{
+	interface TestTools
+	{
+		@Description("Use at most {{ min(5, 2) }} items.")
+		McpResult example();
+	}
+
+	auto list = buildToolsListJson!TestTools(null, ["example"]).jsonParse!ToolsList;
+	assert(list.tools.length == 1);
+	assert(list.tools[0].description == "Use at most 2 items.");
 }
 
 unittest

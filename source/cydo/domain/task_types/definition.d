@@ -7,7 +7,8 @@ module cydo.domain.task_types.definition;
 
 import std.typecons : Nullable;
 import cydo.protocol : TaskOverrides;
-import djinja.ast.node : TemplateAstNode = Node, TemplateNode;
+import djinja.ast.node : TemplateNode;
+import uninode.serialization : serialize = serializeToUniNode;
 
 version (unittest) import std.path : buildPath;
 
@@ -17,7 +18,8 @@ import configy.attributes : Key, Name, Optional, SetInfo;
 import cydo.domain.policy.unsandboxed_command : defaultUnsandboxedCommandExecutionExpr,
 	evaluateUnsandboxedCommandExecution;
 
-import cydo.foundation.text.template_functions : PromptConfigException;
+import cydo.foundation.text.template_functions : ParsedTemplateOverride, PromptConfigException,
+	TemplateHelpers, parseTemplateAst = parseTemplateOverride, renderStrictTemplate;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException, loadConfigYaml, parseConfigNode, readConfigText;
 
 import std.algorithm : canFind, filter, map, reverse, sort;
@@ -2191,7 +2193,8 @@ private TemplateNode parsePromptTemplate(string text)
 string substituteVars(string text, string[string] vars)
 {
 	try
-		return renderPromptTemplate(parsePromptTemplate(text), vars, true);
+		return renderStrictTemplate(parsePromptTemplate(text), serialize(vars),
+			promptVariableNames(vars), TemplateHelpers.fileReading);
 	catch (PromptConfigException e)
 		throw new PromptConfigException(e.msg ~ " in " ~ text, e);
 }
@@ -2273,190 +2276,9 @@ private TaskTemplateSource resolveTemplateSource(string[] typesDirs, string name
 	return TaskTemplateSource(source, defaultSource, field, parsed);
 }
 
-private struct ParsedTemplateOverride
-{
-	TemplateNode ast;
-	bool[string] locals;
-	bool[string] localFunctions;
-	bool[string] localMacros;
-	string[] references;
-	string[] assignmentReferences;
-
-	struct Callable
-	{
-		string name;
-		string kind;
-	}
-	Callable[] callables;
-
-	bool isAmendment;
-
-	void validateNames(string[string] vars)
-	{
-		import djinja.algo.functions : globalFunctions;
-		import djinja.algo.filters : globalFilters;
-		import djinja.algo.tests : globalTests;
-
-		// Djinja registers functions, filters and tests in the same namespace.
-		bool[string] globalCallables = ["read_file": true];
-		foreach (name; globalFunctions().keys ~ globalFilters().keys ~ globalTests().keys)
-			globalCallables[name] = true;
-		foreach (name; references)
-			if (name !in vars && name !in locals)
-				throw new PromptConfigException("Unknown template variable: " ~ name);
-		foreach (name; assignmentReferences)
-			if (name !in vars && name !in locals)
-				throw new PromptConfigException("Unknown template variable: " ~ name);
-		foreach (call; callables)
-			if (call.name !in localMacros
-				&& (call.kind == "macro" || (call.name !in globalCallables && call.name !in localFunctions)))
-				throw new PromptConfigException("Unknown template " ~ call.kind ~ ": " ~ call.name);
-	}
-}
-
 private ParsedTemplateOverride parseTemplateOverride(string source)
 {
-	import djinja.ast.node;
-	import std.traits : isArray, isAssociativeArray;
-
-	ParsedTemplateOverride parsed;
-	parsed.ast = parsePromptTemplate(source);
-
-	void visit(TemplateAstNode node)
-	{
-		if (node is null)
-			return;
-
-		void children(T)(T value)
-		{
-			static if (is(T : TemplateAstNode))
-				visit(value);
-			else static if (is(T == Nullable!U, U) && is(U : TemplateAstNode))
-			{
-				if (!value.isNull)
-					visit(value.get);
-			}
-			else static if ((isArray!T || isAssociativeArray!T) && !is(T == string))
-				foreach (child; value)
-					children(child);
-		}
-
-		void collectCall(TemplateAstNode expression, string kind)
-		{
-			auto args = cast(DictNode) expression;
-			auto nameNode = "name" in args.dict;
-			auto name = nameNode is null ? null : cast(StringNode) *nameNode;
-			enforce(name !is null && "varargs" in args.dict && "kwargs" in args.dict,
-				"Template call requires a named callable");
-			parsed.callables ~= ParsedTemplateOverride.Callable(name.str, kind);
-			children(args.dict["varargs"]);
-			children(args.dict["kwargs"]);
-		}
-
-		void collectArguments(Arg[] arguments)
-		{
-			foreach (argument; arguments)
-			{
-				parsed.locals[argument.name] = true;
-				children(argument.defaultExpr);
-			}
-			parsed.locals["varargs"] = true;
-			parsed.locals["kwargs"] = true;
-		}
-
-		if (auto templateNode = cast(TemplateNode) node)
-			children(templateNode.stmt);
-		else if (auto ident = cast(IdentNode) node)
-		{
-			if (ident.name.length > 0)
-				parsed.references ~= ident.name;
-			foreach (selector; ident.subIdents)
-			{
-				if (cast(CallArgsNode) selector)
-					collectCall(selector, "callable");
-				else
-					children(selector);
-			}
-		}
-		else if (auto binary = cast(BinOpNode) node)
-		{
-			import djinja.lexer : Operator;
-			children(binary.lhs);
-			if (binary.op == Operator.Filter || binary.op == Operator.Is)
-				collectCall(binary.rhs, binary.op == Operator.Filter ? "filter" : "test");
-			else
-				children(binary.rhs);
-		}
-		else if (auto block = cast(BlockNode) node)
-		{
-			// Render.visit(BlockNode) supplies super to an overriding block.
-			parsed.localFunctions["super"] = true;
-			children(block.stmt);
-		}
-		else if (auto filterBlock = cast(FilterBlockNode) node)
-		{
-			collectCall(filterBlock.args.get, "block filter");
-			children(filterBlock.block);
-		}
-		else if (auto target = cast(AssignableNode) node)
-		{
-			if (target.subIdents.length == 0)
-				parsed.locals[target.name] = true;
-			else
-				parsed.assignmentReferences ~= target.name;
-			children(target.subIdents);
-		}
-		else if (auto loop = cast(ForNode) node)
-		{
-			foreach (name; loop.keys)
-				parsed.locals[name] = true;
-			parsed.locals["loop"] = true;
-			parsed.localFunctions["cycle"] = true;
-			parsed.localFunctions["changed"] = true;
-			if (loop.isRecursive)
-				parsed.localFunctions["loop"] = true;
-			children(loop.iterable);
-			children(loop.cond);
-			children(loop.block);
-			children(loop.other);
-		}
-		else if (auto imported = cast(ImportNode) node)
-		{
-			foreach (name; imported.macrosNames)
-				parsed.localMacros[name.become] = true;
-			children(imported.tmplBlock);
-		}
-		else if (auto macroNode = cast(MacroNode) node)
-		{
-			parsed.localMacros[macroNode.name] = true;
-			collectArguments(macroNode.args);
-			children(macroNode.block);
-		}
-		else if (auto call = cast(CallNode) node)
-		{
-			parsed.localMacros["caller"] = true;
-			parsed.callables ~= ParsedTemplateOverride.Callable(call.macroName, "macro");
-			collectArguments(call.formArgs);
-			children(call.factArgs);
-			children(call.block);
-		}
-		else
-		{
-			static foreach (T; NodeTypes)
-				if (auto typed = cast(T) node)
-				{
-					static foreach (i; 0 .. T.tupleof.length)
-						children(typed.tupleof[i]);
-					return;
-				}
-			assert(false, "Unknown template AST node");
-		}
-	}
-
-	// Macro bodies can see bindings established after their declaration.
-	visit(parsed.ast);
-	parsed.isAmendment = parsed.references.canFind("default") || parsed.assignmentReferences.canFind("default");
-	return parsed;
+	return parseTemplateAst(parsePromptTemplate(source));
 }
 
 private ParsedTemplateOverride parseTaskTemplateOverride(string source, string field)
@@ -2479,28 +2301,12 @@ TaskTemplateAmendments taskTemplateAmendments(TaskOverrides overrides)
 	return result;
 }
 
-private string renderPromptTemplate(TemplateNode ast, string[string] vars, bool checkEvaluatedNames)
+private bool[string] promptVariableNames(string[string] vars)
 {
-	import djinja.ast.node : IdentNode;
-	import djinja.render : Render;
-	import cydo.foundation.text.template_functions : registerTemplateFunctions;
-	import uninode.serialization : serialize = serializeToUniNode;
-
-	class PromptRenderer : Render
-	{
-		this() { super(ast); }
-
-		override void visit(IdentNode node)
-		{
-			if (checkEvaluatedNames && node.name.length != 0 && node.name !in vars)
-				throw new PromptConfigException("Unknown template variable: " ~ node.name);
-			super.visit(node);
-		}
-	}
-
-	auto renderer = new PromptRenderer;
-	registerTemplateFunctions(renderer);
-	return renderer.render(serialize(vars));
+	bool[string] names;
+	foreach (name; vars.byKey)
+		names[name] = true;
+	return names;
 }
 
 private string validateTemplateOverride(ParsedTemplateOverride parsed, string defaultSource, string[string] vars)
@@ -2510,8 +2316,8 @@ private string validateTemplateOverride(ParsedTemplateOverride parsed, string de
 		enforce(defaultSource !is null, "Template references default, but has no default to extend");
 		vars["default"] = substituteVars(defaultSource, vars);
 	}
-	parsed.validateNames(vars);
-	return renderPromptTemplate(parsed.ast, vars, false);
+	parsed.validateNames(promptVariableNames(vars), TemplateHelpers.fileReading);
+	return renderStrictTemplate(parsed.ast, serialize(vars), null, TemplateHelpers.fileReading, false);
 }
 
 private string renderTaskTemplate(TaskTemplateSource source, string[string] vars)
@@ -2767,6 +2573,12 @@ unittest // 2. resolveAgent substitutes parent_agent_type correctly
 	assert(resolveModelClass(DjinjaTemplate(
 		"{{ 'best' if agent == 'claude-personal' else 'large' }}"),
 		"work", "codex") == "large");
+}
+
+unittest // Task configuration expressions expose numeric helpers.
+{
+	assert(resolveAgent(DjinjaTemplate("{{ parent_agent_type }}-{{ min(5, 2) }}"), "worker") == "worker-2");
+	assert(resolveModelClass(DjinjaTemplate("{{ agent }}-{{ min(5, 2) }}"), "work", "worker") == "worker-2");
 }
 
 unittest // 3. Validator emits error for unconfigured hardcoded literal
@@ -3480,6 +3292,15 @@ unittest
 	auto skippedOverride = resolvePromptSource(type, [root], "", Nullable!string(skippedName));
 	auto skippedError = collectException!ConfigFileException(renderTaskTemplate(skippedOverride, vars));
 	assert(skippedError !is null && skippedError.msg.canFind("Unknown template variable: unused_value"));
+}
+
+unittest // Prompt templates and overrides both expose numeric helpers.
+{
+	enum templateText = "{{ min(5, 2) }} {{ task_description }}";
+	TaskTypeDef type;
+	assert(substituteVars(templateText, ["task_description": "items"]) == "2 items");
+	auto prompt = resolvePromptSource(type, [], "", Nullable!string(templateText));
+	assert(renderPromptSource(type, "items", prompt) == "2 items");
 }
 
 unittest // Invalid arithmetic and selectors fail as template render errors.

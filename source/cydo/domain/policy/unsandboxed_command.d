@@ -23,8 +23,7 @@ enum string defaultUnsandboxedCommandExecutionExpr = `{{ "ask" if interactive el
 UnsandboxedCommandExecution evaluateUnsandboxedCommandExecution(string expression,
 	string source, string taskType, bool interactive, string taskDefault = null)
 {
-	import cydo.foundation.text.template_functions : loadTemplate;
-	import djinja.render : Render;
+	import cydo.foundation.text.template_functions : createTemplateRenderer, loadTemplate, TemplateHelpers;
 	import std.algorithm : canFind;
 	import std.string : strip;
 	import uninode.node : UniNode;
@@ -38,11 +37,18 @@ UnsandboxedCommandExecution evaluateUnsandboxedCommandExecution(string expressio
 		if (taskDefault !is null)
 			context["default"] = UniNode(taskDefault);
 		try
-			expression = (new Render(loadTemplate(expression))).render(UniNode(context)).strip();
+			expression = createTemplateRenderer(loadTemplate(expression), TemplateHelpers.common).render(UniNode(context)).strip();
 		catch (Exception e)
 			throw new Exception(source ~ ": unsandboxed commands: " ~ e.msg, e);
 	}
 	return parseUnsandboxedCommandExecution(expression, source);
+}
+
+unittest // Unsandboxed-command policy expressions expose numeric helpers.
+{
+	assert(evaluateUnsandboxedCommandExecution(
+		`{{ "ask" if min(5, 2) == 2 else "no" }}`, "sandbox", "worker", true)
+		== UnsandboxedCommandExecution.ask);
 }
 
 unittest

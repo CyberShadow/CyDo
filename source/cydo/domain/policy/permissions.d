@@ -134,11 +134,10 @@ string evaluatePermissionPolicy(string policy, bool autoMode, string toolName,
 	// Evaluate as Djinja template expression
 	try
 	{
-		import cydo.foundation.text.template_functions : loadTemplate;
-		import djinja.render : Render;
+		import cydo.foundation.text.template_functions : createTemplateRenderer, loadTemplate, TemplateHelpers;
 		import std.string : strip;
 
-		auto renderer = new Render(loadTemplate(policy));
+		auto renderer = createTemplateRenderer(loadTemplate(policy), TemplateHelpers.common);
 
 		UniNode[string] ctx;
 		ctx["tool_name"] = UniNode(toolName);
@@ -165,6 +164,13 @@ string evaluatePermissionPolicy(string policy, bool autoMode, string toolName,
 private bool isPermissionDecision(string value)
 {
 	return value == "allow" || value == "deny" || value == "ask" || value == "auto";
+}
+
+unittest // Permission policy expressions expose numeric helpers.
+{
+	assert(evaluatePermissionPolicy(
+		`{{ "allow" if min(input.limit, 3) == 2 else "deny" }}`,
+		false, "Bash", `{"limit":2}`, false, true) == "allow");
 }
 
 unittest

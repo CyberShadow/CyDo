@@ -162,6 +162,30 @@ taken as it is. The path is absolute or starts with `~`:
 
 Use `| trim` to remove leading and trailing whitespace from a string.
 
+All CyDo DJinja templates provide `min(a, b, ...)` and `max(a, b, ...)`.
+They return the smallest or largest of one or more positional numbers.
+Missing values, non-numeric arguments, and NaN raise an error. For example,
+`{{ max(0, min(percent | default(0), 100)) }}` bounds a numeric percentage
+between 0 and 100.
+
+Prompt templates, `agent:` and `model_class:` expressions, and sandbox
+environment templates also provide `read_file(path)`.
+Project discovery expressions provide `has_entry(name)`, `has_file(name)`
+and `has_dir(name)` to check paths relative to the directory being scanned.
+Helper names are reserved where available. Helpers take precedence over
+same-named macros in function calls, pipe and block filters, `is` tests, and
+attribute lookups when the mapping key is missing. Use `{% call %}` to invoke
+a same-named macro. Plain variable lookup is unaffected. Avoid naming macros
+or variables after helpers.
+
+Keep these DJinja rules in mind when writing expressions:
+
+- Parenthesize membership tests when combining them, as in `(a in b) and (c in d)`.
+- Dividing two integers truncates the result. Use a floating-point operand, as in
+  `10 / 4.0`.
+- Floats render with six significant digits. For example, `1700000000.5`
+  renders as `1.7e+09`. Keep Unix timestamp arithmetic in integers.
+
 ## Singletons
 
 The top-level `singletons:` map in `task-types.yaml` defines named tasks that

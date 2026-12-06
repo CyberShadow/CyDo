@@ -30,26 +30,6 @@ package(cydo) string discoveryProjectName(string path, string workspaceRoot)
 // Djinja expression evaluation helpers
 // ---------------------------------------------------------------------------
 
-// Thread-local directory path used by has_* predicates during evaluation
-private string _evalDirPath;
-
-private bool has_entry(string name)
-{
-	return exists(buildPath(_evalDirPath, name));
-}
-
-private bool has_file(string name)
-{
-	auto p = buildPath(_evalDirPath, name);
-	return exists(p) && !isDir(p);
-}
-
-private bool has_dir(string name)
-{
-	auto p = buildPath(_evalDirPath, name);
-	return exists(p) && isDir(p);
-}
-
 // Context struct for djinja evaluation
 private struct DiscoverCtx
 {
@@ -61,26 +41,20 @@ private struct DiscoverCtx
 
 private Render compileExpression(string expr)
 {
-	import cydo.foundation.text.template_functions : loadTemplate;
-	import djinja.render : registerFunction;
+	import cydo.foundation.text.template_functions : compileDiscoveryExpression, loadTemplate;
 
-	auto renderer = new Render(loadTemplate(expr));
-	registerFunction!has_entry(renderer);
-	registerFunction!has_file(renderer);
-	registerFunction!has_dir(renderer);
-	return renderer;
+	return compileDiscoveryExpression(loadTemplate(expr));
 }
 
 private bool evalExprBool(Render renderer, string dirPath,
 	uint depth, string relativePath, string dirName,
 	bool isProject = false)
 {
+	import cydo.foundation.text.template_functions : renderDiscoveryExpression;
 	import uninode.serialization : serialize = serializeToUniNode;
 
-	_evalDirPath = dirPath;
-
 	auto data = serialize(DiscoverCtx(cast(long) depth, relativePath, dirName, isProject));
-	string result = renderer.render(data);
+	string result = renderDiscoveryExpression(renderer, data, dirPath);
 
 	import std.string : strip;
 	return result.strip() == "true";
@@ -246,4 +220,21 @@ unittest
 	auto customProjects = discoverProjects(root, "test", exclude, custom);
 	assert(customProjects.map!(p => tuple(p.name, p.path)).array.sort().release ==
 		[tuple("child", child), tuple(buildPath("child", "nested"), nested), tuple("workspace", root)]);
+}
+
+unittest // Project discovery expressions expose numeric helpers.
+{
+	import cydo.foundation.testing : TestDir;
+	import std.file : mkdir;
+
+	auto scratch = TestDir("discovery-min");
+	auto project = buildPath(scratch.path, "project");
+	mkdir(project);
+
+	ProjectDiscoveryConfig config;
+	config.is_project = "{{ min(depth, 2) == 1 }}";
+	config.recurse_when = "{{ min(depth, 2) == 0 }}";
+	auto projects = discoverProjects(scratch.path, "work", null, config);
+	assert(projects.length == 1);
+	assert(projects[0].path == project);
 }
