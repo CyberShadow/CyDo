@@ -259,6 +259,16 @@ unittest
 	}
 }
 
+version (unittest) private void assertScopeDescriptorsClosed(string dir, string lifetimePipe, string mode)
+{
+	import cydo.foundation.testing : openDescriptorTargets;
+	import std.algorithm : startsWith;
+
+	foreach (target; openDescriptorTargets())
+		assert(target != lifetimePipe && target != dir && !target.startsWith(dir ~ "/"),
+			format("%s leaked scope descriptor targeting %s", mode, target));
+}
+
 @("Scope attachment accounts for kernel events and reaps the holder on release or rollback")
 unittest
 {
@@ -269,15 +279,15 @@ unittest
 	import core.sys.posix.unistd : getpid, getsid;
 	import cydo.runtime.launch.types : MemoryKiller;
 	import std.logger : Logger;
-	import cydo.foundation.testing : HangGuard, hangTimeout, TestDir;
+	import cydo.foundation.testing : HangGuard, hangTimeout, openDescriptorTargets, TestDir;
 	import std.algorithm : endsWith;
-	import std.algorithm : canFind, map;
+	import std.algorithm : canFind, count, map;
 	import std.array : array;
 	import std.exception : collectException;
+	import ae.sys.file : realPath;
 	import std.file : SpanMode, dirEntries, exists, mkdir, readLink, readText, write;
 	import std.logger.core : LogLevel, stdThreadLocalLog;
 	import std.path : baseName;
-	import std.range : walkLength;
 
 	foreach (mode; ["release", "missing events", "missing procs", "holder killed", "pre-join kill"])
 	{
@@ -285,6 +295,7 @@ unittest
 		enum path = "/run-test.scope";
 		auto dir = fixture.path ~ path;
 		mkdir(dir);
+		auto dirTarget = realPath(dir);
 		auto events = dir ~ "/memory.events.local";
 		auto procs = dir ~ "/cgroup.procs";
 		if (mode != "missing events")
@@ -311,7 +322,7 @@ unittest
 		}
 		auto log = new HolderExitLog;
 		stdThreadLocalLog = log;
-		const fdCount = dirEntries("/proc/self/fd", SpanMode.shallow).walkLength;
+		string lifetimePipe;
 		const children = readText(format("/proc/self/task/%d/children", getpid()));
 		ScopeHolder holder;
 		int childPid;
@@ -330,7 +341,9 @@ unittest
 			errnoEnforce(result == 0 || errno == ENOTSUP);
 		}
 		auto failure = collectException!ErrnoException(holder = ScopeHolder.attachAt(fixture.path, path, mode,
-			mode == "pre-join kill" ? &beforeJoin : null));
+			mode == "pre-join kill" ? &beforeJoin : null, beforeWait: (int pid) {
+				lifetimePipe = readLink(format("/proc/%d/fd/0", pid));
+			}));
 		if (mode == "missing events" || mode == "missing procs")
 			assert(failure && failure.errno == ENOENT, mode);
 		else
@@ -346,6 +359,9 @@ unittest
 		}
 		if (holder)
 		{
+			auto targets = openDescriptorTargets();
+			assert(targets.count(dirTarget) == 1, mode ~ " must hold one scope directory descriptor");
+			assert(targets.count(lifetimePipe) == 1, mode ~ " must hold one lifetime pipe descriptor");
 			assert(readText(procs).to!int == childPid);
 			auto proc = format("/proc/%d", childPid);
 			// exec can finish before the dynamic loader has closed its files.
@@ -389,7 +405,7 @@ unittest
 		}
 		else
 			assert(log.exits.length == 0);
-		assert(dirEntries("/proc/self/fd", SpanMode.shallow).walkLength == fdCount, mode);
+		assertScopeDescriptorsClosed(dirTarget, lifetimePipe, mode);
 	}
 }
 
@@ -398,10 +414,11 @@ unittest
 {
 	import core.stdc.errno : ECHILD, EMFILE;
 	import core.sys.posix.sys.wait : waitpid, WNOHANG;
-	import cydo.foundation.testing : TestDir;
+	import cydo.foundation.testing : openDescriptorTargets, TestDir;
+	import std.algorithm : count;
 	import std.exception : collectException;
-	import std.file : SpanMode, dirEntries, mkdir, write;
-	import std.range : walkLength;
+	import ae.sys.file : realPath;
+	import std.file : mkdir, readLink, write;
 
 	auto fixture = TestDir("scope-holder-wait-failure");
 	enum path = "/run-test.scope";
@@ -409,17 +426,23 @@ unittest
 	mkdir(dir);
 	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
 	write(dir ~ "/cgroup.procs", "");
-	const fdCount = dirEntries("/proc/self/fd", SpanMode.shallow).walkLength;
+	auto dirTarget = realPath(dir);
+	string lifetimePipe;
 	int pid;
 	auto failure = collectException!ErrnoException(ScopeHolder.attachAt(fixture.path, path,
 		"wait failure", beforeWait: (int holderPid) {
 			pid = holderPid;
+			lifetimePipe = readLink(format("/proc/%d/fd/0", pid));
+			auto targets = openDescriptorTargets();
+			assert(targets.count(dirTarget) == 1, "Wait setup must hold one scope directory descriptor");
+			// spawnProcess has already closed the parent copy of the child end.
+			assert(targets.count(lifetimePipe) == 1, "Wait setup must hold the lifetime pipe writer");
 			throw new ErrnoException("Register scope holder wait", EMFILE);
 		}));
 	assert(failure && failure.errno == EMFILE && pid > 0);
 	int status;
 	assert(waitpid(pid, &status, WNOHANG) == -1 && errno == ECHILD);
-	assert(dirEntries("/proc/self/fd", SpanMode.shallow).walkLength == fdCount);
+	assertScopeDescriptorsClosed(dirTarget, lifetimePipe, "wait failure");
 }
 
 version (unittest) package(cydo) ScopeHolder attachScopeHolderFixture(string root, string path)

@@ -221,11 +221,11 @@ version (unittest)
 	import core.stdc.errno : EINVAL;
 	import core.sys.posix.sys.stat : S_IRUSR, S_IWUSR, mkfifo;
 	import core.sys.posix.unistd : alarm, symlink;
-	import std.file : SpanMode, dirEntries, mkdir, mkdirRecurse, readLink, readText, remove,
+	import std.file : mkdir, mkdirRecurse, readLink, readText, remove,
 		rmdir, rmdirRecurse, tempDir, write;
+	import ae.sys.file : realPath;
 	import std.conv : to;
 	import std.path : buildPath;
-	import std.range : walkLength;
 	import std.uuid : randomUUID;
 
 	private struct DedupTestTrees
@@ -410,6 +410,9 @@ unittest // The real ioctl preserves both trees on supported and unsupported fil
 
 unittest // Repeated real passes release their descriptors without garbage collection.
 {
+	import cydo.foundation.testing : openDescriptorTargets;
+	import std.algorithm : startsWith;
+
 	auto trees = DedupTestTrees.create();
 	foreach (root; [trees.source, trees.dest])
 		mkdir(buildPath(root, "sub"));
@@ -417,11 +420,13 @@ unittest // Repeated real passes release their descriptors without garbage colle
 
 	GC.disable();
 	scope(exit) GC.enable();
-	auto before = dirEntries("/proc/self/fd", SpanMode.shallow).walkLength;
 	foreach (pass; 0 .. 5)
 		dedupWorktree(trees.source, trees.dest);
-	auto after = dirEntries("/proc/self/fd", SpanMode.shallow).walkLength;
-	assert(after == before);
+	auto targets = openDescriptorTargets();
+	foreach (root; [realPath(trees.source), realPath(trees.dest)])
+		foreach (target; targets)
+			assert(target != root && !target.startsWith(root ~ "/"),
+				"Worktree dedup leaked a descriptor targeting " ~ target);
 }
 
 unittest // A missing destination is handled at the pass boundary.

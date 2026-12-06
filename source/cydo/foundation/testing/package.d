@@ -8,6 +8,27 @@ import ae.sys.timing : TimerTask, setTimeout;
 
 enum hangTimeout = 540.seconds;
 
+/// Snapshot the link targets of the descriptors visible in this process.
+string[] openDescriptorTargets()
+{
+	import core.stdc.errno : ENOENT;
+	import std.file : FileException, SpanMode, dirEntries, readLink;
+
+	string[] targets;
+	foreach (entry; dirEntries("/proc/self/fd", SpanMode.shallow))
+	{
+		try
+			targets ~= readLink(entry.name);
+		catch (FileException e)
+		{
+			// A GC finalizer can close a descriptor between enumeration and readlink.
+			if (e.errno != ENOENT)
+				throw e;
+		}
+	}
+	return targets;
+}
+
 bool fixtureProcessStopped(int pid, bool includePendingKill = false)
 {
 	import core.stdc.errno : ENOENT, ESRCH;

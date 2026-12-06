@@ -23,11 +23,13 @@ version (X86_64)
 {
 	private enum __NR_pidfd_open = 434;
 	private enum __NR_pidfd_send_signal = 424;
+	version (unittest) private enum __NR_kcmp = 312;
 }
 else version (AArch64)
 {
 	private enum __NR_pidfd_open = 434;
 	private enum __NR_pidfd_send_signal = 424;
+	version (unittest) private enum __NR_kcmp = 272;
 }
 else
 	static assert(0, "Unsupported architecture for pidfd syscalls");
@@ -68,7 +70,7 @@ class TerminalProcess
 	private ubyte[] outputBuf;
 	private size_t outputByteLimit_;
 
-	version (unittest) private static void delegate() launchFaultForTest;
+	version (unittest) private static void delegate(int) launchFaultForTest;
 
 	/// Called after the leader is reaped, output is drained, and group supervision ends.
 	void delegate() onExit;
@@ -109,7 +111,7 @@ class TerminalProcess
 
 		version (unittest)
 			if (launchFaultForTest !is null)
-				launchFaultForTest();
+				launchFaultForTest(outPipe.writeEnd.fileno);
 
 		pid = spawnDetached(
 			args,
@@ -281,7 +283,6 @@ unittest
 
 	GC.disable();
 	scope (exit) GC.enable();
-	auto baseline = openPidfds();
 
 	// Close the grandchild's output descriptors so the exit callback can
 	// fire even if a regression leaves the grandchild running.
@@ -289,6 +290,9 @@ unittest
 		"/bin/sh", "-c",
 		"sleep 60 >/dev/null 2>&1 & printf '%s\\n' \"$!\"; wait",
 	], null, "", 1024, true);
+	const pidfd = TerminalPidfd(terminal);
+	scope (exit) close(pidfd.reference);
+	pidfd.assertCount(1);
 
 	int grandchild;
 	bool exited;
@@ -308,9 +312,11 @@ unittest
 		readiness.cancel();
 		grandchild = output[0 .. newline].to!int;
 		assert(grandchild > 0 && !fixtureProcessStopped(grandchild), "expected a running grandchild");
-		assert(terminal.alive && openPidfds() == baseline + 1);
+		assert(terminal.alive);
+		pidfd.assertCount(1);
 		terminal.forceKill();
-		assert(!exited && openPidfds() == baseline);
+		assert(!exited);
+		pidfd.assertCount(0);
 	}, 10.msecs);
 	scope (exit) if (readiness.isWaiting()) readiness.cancel();
 
@@ -332,13 +338,55 @@ unittest
 	terminal.kill();
 }
 
-version (unittest) private size_t openPidfds()
+version (unittest) private struct TerminalPidfd
 {
-	import std.algorithm : count;
-	import std.file : dirEntries, SpanMode, readLink;
+	private int leader;
+	private int reference;
 
-	return dirEntries("/proc/self/fd", SpanMode.shallow)
-		.count!(entry => readLink(entry.name) == "anon_inode:[pidfd]");
+	this(TerminalProcess terminal)
+	{
+		import std.algorithm : canFind;
+		import std.file : readText;
+		import std.format : format;
+		import std.string : lineSplitter;
+
+		leader = terminal.processGroup;
+		auto fd = terminal.groupFd;
+		auto info = readText(format("/proc/self/fdinfo/%d", fd));
+		assert(info.lineSplitter.canFind(format("Pid:\t%d", leader)),
+			format("Expected pidfd %d for terminal leader %d", fd, leader));
+		// Pin the open file description across reap and release. A separate
+		// pidfd_open may share an inode without sharing this description.
+		reference = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+		errnoEnforce(reference >= 0, "Cannot duplicate terminal pidfd for comparison");
+	}
+
+	void assertCount(size_t expected) const
+	{
+		import core.stdc.errno : EBADF;
+		import core.sys.posix.unistd : getpid;
+		import std.conv : to;
+		import std.file : dirEntries, SpanMode;
+		import std.format : format;
+		import std.path : baseName;
+
+		enum KCMP_FILE = 0;
+		auto pid = getpid();
+		size_t count;
+		foreach (entry; dirEntries("/proc/self/fd", SpanMode.shallow))
+		{
+			auto fd = entry.name.baseName.to!int;
+			if (fd == reference)
+				continue;
+			auto comparison = syscall(__NR_kcmp, pid, pid, KCMP_FILE, cast(c_long) reference, cast(c_long) fd);
+			// A GC finalizer can close a descriptor after it was enumerated.
+			errnoEnforce(comparison >= 0 || errno == EBADF, "Cannot compare terminal pidfd with " ~ entry.name);
+			count += comparison == 0;
+		}
+		assert(count == expected, format(
+			"Terminal leader %d pidfd (reference fd %d): expected %s descriptors, found %s",
+			leader, reference, expected, count));
+	}
 }
 
 version (unittest) import cydo.foundation.testing : fixtureProcessStopped;
@@ -372,12 +420,14 @@ static foreach (forceFallback; [false, true]) unittest
 	scope (exit) pidfdGroupSignalSupported = groupSignalSupported;
 	static if (forceFallback)
 		pidfdGroupSignalSupported = false;
-	auto baseline = openPidfds();
 
 	// The shell exits, leaving the grandchild holding the output pipe open.
 	auto terminal = new TerminalProcess([
 		"/bin/sh", "-c", "sleep 60 & printf '%s\\n' \"$!\"",
 	], null, "", 1024, true);
+	const pidfd = TerminalPidfd(terminal);
+	scope (exit) close(pidfd.reference);
+	pidfd.assertCount(1);
 	int grandchild;
 	scope (failure) if (grandchild > 0) signalProcess(grandchild, SIGKILL);
 
@@ -391,9 +441,9 @@ static foreach (forceFallback; [false, true]) unittest
 		grandchild = output[0 .. newline].to!int;
 		assert(grandchild > 0 && !fixtureProcessStopped(grandchild));
 		assert(!terminal.done, "expected the grandchild to hold the output pipe open");
-		assert(openPidfds() == baseline + 1);
+		pidfd.assertCount(1);
 		terminal.forceKill();
-		assert(openPidfds() == baseline);
+		pidfd.assertCount(0);
 	}, 10.msecs);
 	scope (exit) if (readiness.isWaiting()) readiness.cancel();
 
@@ -427,7 +477,6 @@ unittest
 
 	GC.disable();
 	scope (exit) GC.enable();
-	auto baseline = openPidfds();
 
 	// Both grandchildren close the output pipe. Only the second ignores SIGTERM.
 	// The leader ignores SIGTERM and waits for the sensitive child, so completion
@@ -438,6 +487,9 @@ unittest
 		"trap '' TERM; sleep infinity >/dev/null 2>&1 & " ~
 		"printf '%s %s\\n' \"$sensitive\" \"$!\"; wait \"$sensitive\"; trap - TERM; kill -TERM \"$$\"",
 	], null, "", 1024, true);
+	const pidfd = TerminalPidfd(terminal);
+	scope (exit) close(pidfd.reference);
+	pidfd.assertCount(1);
 	int sensitive;
 	int grandchild;
 	bool killIssued;
@@ -474,7 +526,7 @@ unittest
 		readiness.cancel();
 		assert(sensitive > 0 && !fixtureProcessStopped(sensitive));
 		assert(grandchild > 0 && !fixtureProcessStopped(grandchild));
-		assert(openPidfds() == baseline + 1);
+		pidfd.assertCount(1);
 		terminal.kill();
 		killIssued = true;
 	}, 10.msecs);
@@ -500,7 +552,7 @@ unittest
 
 	guard.assertNotFired();
 	assert(terminal.done && terminal.exitSignal() == "SIGTERM");
-	assert(openPidfds() == baseline);
+	pidfd.assertCount(0);
 	assert(sensitive > 0 && grandchild > 0, "the terminal exited before reporting both PIDs");
 	assert(exitedAfterKill, "onExit must follow the fixture kill");
 	waitForGrandchildToStop(sensitive);
@@ -520,12 +572,13 @@ unittest
 
 	GC.disable();
 	scope (exit) GC.enable();
-	auto baseline = openPidfds();
 
 	auto terminal = new TerminalProcess([
 		"/bin/sh", "-c", "sleep 60 >/dev/null 2>&1 & printf '%s\\n' \"$!\"",
 	], null, "", 1024, true);
-	assert(openPidfds() == baseline + 1);
+	const pidfd = TerminalPidfd(terminal);
+	scope (exit) close(pidfd.reference);
+	pidfd.assertCount(1);
 
 	int grandchild;
 	scope (exit) if (grandchild > 0 && !fixtureProcessStopped(grandchild))
@@ -537,7 +590,7 @@ unittest
 	terminal.onExit = {
 		grandchild = terminal.output().strip().to!int;
 		assert(grandchild > 0);
-		assert(openPidfds() == baseline);
+		pidfd.assertCount(0);
 		watchdog.cancel();
 	};
 	scope (exit) terminal.onExit = null;
@@ -563,7 +616,6 @@ unittest
 
 	GC.disable();
 	scope (exit) GC.enable();
-	auto baseline = openPidfds();
 
 	foreach (signal; [0, SIGKILL, SIGTERM])
 	{
@@ -572,8 +624,10 @@ unittest
 			auto terminal = new TerminalProcess([
 				"/bin/sh", "-c", signal == 0 ? "exit 0" : "exec sleep 60",
 			], null, "", 1024, true);
+			const pidfd = TerminalPidfd(terminal);
+			scope (exit) close(pidfd.reference);
 			scope (failure) terminal.forceKill();
-			assert(openPidfds() == baseline + 1);
+			pidfd.assertCount(1);
 
 			bool exited;
 			auto watchdog = setTimeout({
@@ -593,7 +647,7 @@ unittest
 			socketManager.loop();
 
 			assert(exited && terminal.done);
-			assert(openPidfds() == baseline);
+			pidfd.assertCount(0);
 		}
 	}
 }
@@ -646,31 +700,32 @@ unittest
 {
 	import std.exception : collectException;
 	import ae.sys.process : pendingAsyncWaits, prepareAsyncWait;
-	import std.algorithm : map, sort;
-	import std.array : array;
-	import std.file : SpanMode, dirEntries, readText;
-
-	auto openFds()
-	{
-		return dirEntries("/proc/self/fd", SpanMode.shallow)
-			.map!(entry => entry.name).array.sort.release;
-	}
+	import cydo.foundation.testing : openDescriptorTargets;
+	import std.algorithm : canFind, count, startsWith;
+	import std.file : readLink, readText;
+	import std.format : format;
 
 	{ auto reservation = prepareAsyncWait(); }
 	enum childrenPath = "/proc/thread-self/children";
 	const children = readText(childrenPath);
-	const fds = openFds();
 	auto fault = new Exception("injected terminal launch failure");
-	TerminalProcess.launchFaultForTest = { throw fault; };
-	scope (exit) TerminalProcess.launchFaultForTest = null;
 
 	foreach (ownProcessGroup; [false, true])
 	{
+		string outputPipe;
+		TerminalProcess.launchFaultForTest = (int outputWriter) {
+			outputPipe = readLink(format("/proc/self/fd/%d", outputWriter));
+			assert(outputPipe.startsWith("pipe:[") && openDescriptorTargets().count(outputPipe) == 2,
+				"Terminal launch must hold both ends of " ~ outputPipe);
+			throw fault;
+		};
+		scope (exit) TerminalProcess.launchFaultForTest = null;
 		auto failure = collectException(new TerminalProcess(
 			["/bin/sh", "-c", "exit 0"], null, "", 1024, ownProcessGroup));
 		assert(failure is fault);
 		assert(readText(childrenPath) == children);
-		assert(openFds() == fds);
+		assert(!openDescriptorTargets().canFind(outputPipe),
+			"Terminal setup leaked a descriptor targeting " ~ outputPipe);
 		assert(pendingAsyncWaits() == 0);
 	}
 }

@@ -1352,20 +1352,22 @@ unittest
 	import std.process : ProcessException;
 	import std.traits : EnumMembers;
 	import ae.sys.process : pendingAsyncWaits, prepareAsyncWait;
-	import std.algorithm : map, sort;
+	import cydo.foundation.testing : openDescriptorTargets;
+	import std.algorithm : canFind, filter, startsWith;
 	import std.array : array;
-	import std.file : SpanMode, dirEntries, readText;
+	import std.file : readText;
 
-	auto openFds()
+	string[] ownedTargets(string[] before)
 	{
-		return dirEntries("/proc/self/fd", SpanMode.shallow)
-			.map!(entry => entry.name).array.sort.release;
+		// Only the operation under test runs between snapshots, synchronously on
+		// this thread. GC finalizers can only close descriptors.
+		return openDescriptorTargets().filter!(target =>
+			(target.startsWith("pipe:[") || target.startsWith("socket:[")) && !before.canFind(target)).array;
 	}
 
 	{ auto reservation = prepareAsyncWait(); }
 	enum childrenPath = "/proc/thread-self/children";
 	const children = readText(childrenPath);
-	const fds = openFds();
 
 	auto previousLog = stdThreadLocalLog;
 	scope (exit) stdThreadLocalLog = previousLog;
@@ -1373,11 +1375,14 @@ unittest
 	stdThreadLocalLog = log;
 
 	withAgentProcessRegistryForTest({
-		void assertClean()
+		void assertClean(string[] owned, string mode, SetupPhase phase)
 		{
 			assert(liveAgentProcesses().length == 0);
 			assert(pendingAsyncWaits() == 0);
-			assert(openFds() == fds);
+			auto remaining = openDescriptorTargets();
+			foreach (target; owned)
+				assert(!remaining.canFind(target),
+					format("%s setup at %s leaked a descriptor targeting %s", mode, phase, target));
 			socketManager.loop();
 		}
 
@@ -1386,11 +1391,33 @@ unittest
 		{
 			foreach (target; [EnumMembers!SetupPhase])
 			{
+				const reportPhase = target == SetupPhase.execStatusPipe || target == SetupPhase.bwrapInfoPipe
+					|| target == SetupPhase.execStatusReader || target == SetupPhase.bwrapReportReader;
+				const allowSpawn = !sandboxed && reportPhase;
 				auto fault = new ErrnoException("injected", EMFILE);
+				auto before = openDescriptorTargets();
+				string[] owned;
 				AgentProcess.setupFaultForTest = (SetupPhase phase) {
+					if (allowSpawn && phase == SetupPhase.spawning)
+					{
+						owned = ownedTargets(before);
+						assert(owned.length == 6, format("Plain setup for %s must hold six stdio descriptors: %s",
+							target, owned));
+					}
 					if (phase == target)
 					{
 						reached[phase] = true;
+						owned = ownedTargets(before);
+						// Three stdio pipes, with an extra dup of each until the parent ends close.
+						size_t expected = 0;
+						if (phase >= SetupPhase.pipesDuplicated)
+							expected = phase == SetupPhase.pipesDuplicated ? 9 : 6;
+						// Both ends of each sandbox report pipe are still held before spawn.
+						if (sandboxed && phase > SetupPhase.execStatusPipe)
+							expected += phase == SetupPhase.bwrapInfoPipe ? 2 : 4;
+						assert(owned.length == expected, format(
+							"sandboxed=%s phase=%s: expected %s owned descriptors, found %s",
+							sandboxed, phase, expected, owned));
 						throw fault;
 					}
 				};
@@ -1401,11 +1428,9 @@ unittest
 					? collectException(new AgentProcess(SandboxInitLaunch(
 						["sh", "-c", "exit 0", "wrapper"], ["true"], Nullable!size_t(3)), logName: "sandbox probe"))
 					: collectException(new AgentProcess(["sh", "-c", "exit 0"], logName: "plain probe"));
-				const reportPhase = target == SetupPhase.execStatusPipe || target == SetupPhase.bwrapInfoPipe
-					|| target == SetupPhase.execStatusReader || target == SetupPhase.bwrapReportReader;
-				if (!sandboxed && reportPhase)
+				if (allowSpawn)
 				{
-					assert(failure is null);
+					assert(failure is null && owned.length != 0);
 					socketManager.loop();
 					assert(log.messages.length == 0);
 				}
@@ -1416,20 +1441,28 @@ unittest
 						sandboxed ? "sandbox probe" : "plain probe", target)], format("%s", log.messages));
 				}
 				assert(readText(childrenPath) == children);
-				assertClean();
+				assertClean(owned, sandboxed ? "Sandboxed" : "Plain", target);
 			}
 		}
 		foreach (phase; [EnumMembers!SetupPhase])
 			assert(phase in reached, format("Setup phase %s was never reached", phase));
 
 		log.messages = null;
+		auto before = openDescriptorTargets();
+		string[] owned;
+		AgentProcess.setupFaultForTest = (SetupPhase phase) {
+			if (phase == SetupPhase.spawning)
+				owned = ownedTargets(before);
+		};
+		scope (exit) AgentProcess.setupFaultForTest = null;
 		auto failure = collectException!ProcessException(
 			new AgentProcess(["/nonexistent/cydo-spawn-probe"], logName: "spawn probe"));
 		assert(failure !is null);
 		assert(log.messages == [format("agent process setup failed before spawn: spawn probe purpose agent phase spawning: %s: %s",
 			typeid(failure), failure.msg)], format("%s", log.messages));
 		// Phobos can leave a zombie behind when exec fails.
-		assertClean();
+		assert(owned.length == 6, format("Spawn probe must hold six stdio descriptors: %s", owned));
+		assertClean(owned, "Spawn probe", SetupPhase.spawning);
 	});
 }
 
