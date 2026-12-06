@@ -51,7 +51,7 @@ import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, Pr
 	UnavailableHistoryKind, resolveNativeHistoryContext;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
-import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState, ResourceDiscovery,
+import cydo.domain.tasks.model : NativeRunHost, NativeRunView, NativeRunWatch, NativeUndoState, PendingContinuation, ProcessState, ResourceDiscovery,
 	TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake,
 	TaskData, TaskResource, TaskStatus, ownerTid;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
@@ -517,6 +517,8 @@ struct TaskSessionRunnerHost
 	void delegate(string sessionId) nativeSessionOwnershipChanged;
 	void delegate(int tid, TranslatedEvent ev) broadcastTask;
 	bool delegate(int owner, ref ResourceDiscovery discovery) discoverResource;
+	int[] delegate(int owner) codexRunResources;
+	void delegate(int tid, NativeRunView view) applyNativeRun;
 	void delegate(int owner, TaskResource resource, string[] rows) appendResourceRows;
 	void delegate(int owner) deliverResourceRuns;
 	void delegate(int owner) releaseResourceRuns;
@@ -693,6 +695,8 @@ version (unittest) package(cydo) TaskSessionRunnerHost withTestAdmissionDefaults
 		host.taskCreationRefusal = (const TaskData*) => null;
 	if (host.permissionSettings is null)
 		host.permissionSettings = (const TaskData*) => PermissionSettings.init;
+	if (host.codexRunResources is null)
+		host.codexRunResources = delegate int[](int) { return null; };
 	return host;
 }
 
@@ -725,6 +729,22 @@ class TaskSessionRunner
 	package(cydo) SessionBinding[int] sessions_;
 	private LiveUsageBinding[int] liveUsageBindings_;
 	package(cydo) SharedTmpRuns sharedTmpRuns_;
+	private final class RunHostBinding
+	{
+		NativeRunHost host;
+		NativeRunWatch[int] watches;
+
+		this(NativeRunHost host) { this.host = host; }
+
+		void cancel()
+		{
+			foreach (watch; watches)
+				watch.cancel();
+		}
+	}
+
+	private RunHostBinding[int] runHosts_;
+
 	private AgentSession[int][int] resourceSessions_;
 	private Rebindable!(immutable(SharedTmpBaseline))[int] sharedTmpBaselines_;
 	private string[ConfiguredNativeHistoryContext] usageProfiles_;
@@ -761,6 +781,7 @@ class TaskSessionRunner
 		assert(host.currentNativeHistoryEnv !is null, "Task session runner requires currentNativeHistoryEnv");
 		assert(host.taskCreationRefusal !is null, "Task session runner requires taskCreationRefusal");
 		assert(host.permissionSettings !is null, "Task session runner requires permissionSettings");
+		assert(host.codexRunResources !is null, "Task session runner requires codexRunResources");
 		host_ = host;
 		version (unittest)
 		{
@@ -1129,6 +1150,23 @@ class TaskSessionRunner
 		}
 	}
 
+	package(cydo) static string resourceKindSubject(TaskResourceKind kind)
+	{
+		final switch (kind)
+		{
+		case TaskResourceKind.claude_subagent:
+			return "Claude subagent";
+		case TaskResourceKind.claude_pre_undo:
+			return "Claude pre-undo";
+		case TaskResourceKind.codex_thread:
+			return "Codex child thread";
+		case TaskResourceKind.copilot_subagent:
+			return "Copilot subagent";
+		case TaskResourceKind.whole_session:
+			assert(0, "Whole sessions have no resource subject");
+		}
+	}
+
 	final Agent taskAgent(int tid, Agent* configured = null, const(SessionBinding)** resolvedBinding = null)
 	{
 		auto task = host_.getTask is null ? null : host_.getTask(tid);
@@ -1413,6 +1451,7 @@ class TaskSessionRunner
 	{
 		withTestProcessQueue(host_.getTask(tid));
 		sessions_[tid] = SessionBinding(session, agent, profile);
+		bindRunHost(tid, session.resourceRunHost);
 		session.onExit = (int) {
 			if (host_.releaseResourceRuns !is null)
 				host_.releaseResourceRuns(tid);
@@ -1427,6 +1466,74 @@ class TaskSessionRunner
 		launch.processLaunch.nativeHistoryProfile = profile;
 		auto sharedTmpRun = sharedTmpRuns_.start(launch.processLaunch.sandbox.sharedTmpPath, tid, (int) => 0);
 		installTaskSession(tid, StartedTaskSession(session, agent, launch, sharedTmpRun: sharedTmpRun));
+	}
+
+	private void bindRunHost(int owner, NativeRunHost host)
+	{
+		if (host is null)
+			return;
+		if (auto previous = owner in runHosts_)
+		{
+			if (previous.host is host)
+				return;
+			previous.cancel();
+		}
+		auto binding = new RunHostBinding(host);
+		runHosts_[owner] = binding;
+		foreach (tid; host_.codexRunResources(owner))
+			associateResource(owner, tid, binding);
+	}
+
+	void associateResource(int owner, int tid)
+	{
+		if (auto binding = owner in runHosts_)
+			associateResource(owner, tid, *binding);
+	}
+
+	private void associateResource(int owner, int tid, RunHostBinding binding)
+	{
+		auto task = requireTask(tid, "Native run association requires a row");
+		assert(task.resource.kind == TaskResourceKind.codex_thread && tid !in binding.watches);
+		bool registered;
+		auto watch = binding.host.watch(task.resource.id, (NativeRunView view) {
+			auto current = runHosts_.get(owner, null);
+			if (view.hostGone)
+			{
+				binding.watches.remove(tid);
+				if (!binding.watches.length && current is binding)
+					runHosts_.remove(owner);
+				if (!registered)
+					view = NativeRunView.init;
+			}
+			if ((current is null || current is binding) && !host_.shuttingDown())
+				host_.applyNativeRun(tid, view);
+		});
+		if (watch)
+		{
+			binding.watches[tid] = watch;
+			registered = true;
+		}
+	}
+
+	void taskDeleted(ref TaskData task)
+	{
+		auto tid = task.tid;
+		if (!task.resource.isVirtual)
+		{
+			if (auto binding = tid in runHosts_)
+			{
+				binding.cancel();
+				runHosts_.remove(tid);
+			}
+			return;
+		}
+		if (task.resource.kind == TaskResourceKind.codex_thread)
+			if (auto binding = ownerTid(task, host_.getTask) in runHosts_)
+				if (auto watch = tid in binding.watches)
+				{
+					watch.cancel();
+					binding.watches.remove(tid);
+				}
 	}
 
 	void registerResourceSession(int owner, int tid, AgentSession route)
@@ -1444,6 +1551,14 @@ class TaskSessionRunner
 				&& (*currentRoutes).get(tid, null) is route && !host_.shuttingDown())
 				host_.appendResourceEvent(tid, event);
 		};
+		// The turns a route starts are live in its own task's history.
+		if (auto codex = cast(CodexSession) route)
+			codex.onLiveTurn = (string id) {
+				auto current = requireTask(tid, "Live native turn requires its route's task");
+				enforce(tid in resourceSessions_[owner] && resourceSessions_[owner][tid] is route,
+					"Live native turn callback does not own the resource route");
+				current.history.noteLiveNativeTurn(id);
+			};
 		host_.publishTaskSnapshot(tid);
 	}
 
@@ -2405,6 +2520,7 @@ public:
 		liveUsageBindings_.remove(tid);
 		if (cast(PlanUsageSource) session !is null)
 			liveUsageBindings_[tid] = LiveUsageBinding(taskAgent.driver, launch.sessionConfig.model);
+		bindRunHost(tid, session.resourceRunHost);
 		if (host_.resourceOwnerBindingChanged !is null && !host_.shuttingDown())
 			host_.resourceOwnerBindingChanged(tid);
 		sharedTmpBaselines_[tid] = started.sharedBaseline;

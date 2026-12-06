@@ -138,6 +138,7 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	tryKnownSystemMessageMatch, KnownSystemMessageMatch;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.agent.queue_operation : isQueueOperationType;
+import cydo.domain.tasks.model : NativeRunOutcome, NativeRunView;
 import cydo.domain.tasks.model;
 import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange, TaskTypeChange;
 import cydo.foundation.text.title : truncateTitle;
@@ -901,6 +902,7 @@ class App
 			planBroadcast: &planHistoryBroadcast,
 			loadDriverHistory: (int tid, HistoryAccess access) =>
 				taskSessionRunner.loadDriverHistory(tid, access),
+			shuttingDown: () => shuttingDown,
 		));
 		derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
@@ -969,6 +971,8 @@ class App
 				historyPipeline.broadcastTask(tid, ev);
 			},
 			discoverResource: &discoverLiveResourceTask,
+			codexRunResources: &codexRunResources,
+			applyNativeRun: &applyNativeRun,
 			appendResourceRows: &routeResourceMirrorRows,
 			deliverResourceRuns: &deliverResourceRuns,
 			releaseResourceRuns: &releaseResourceRuns,
@@ -4473,6 +4477,7 @@ class App
 		if (auto task = tid in tasks)
 		{
 			const sessionId = taskSessionRunner.nativeSessionIdForOwnership(*task);
+			taskSessionRunner.taskDeleted(*task);
 			if (auto queue = task.processQueue)
 				queue.markTaskDeleted();
 			clientHub.forgetTask(tid);
@@ -5395,7 +5400,7 @@ class App
 			return null;
 		}
 
-		bool scanned = !scanAncestors;
+		bool scanned;
 		string scanError;
 		void scanSidecars()
 		{
@@ -5422,7 +5427,8 @@ class App
 			if (discovery.resource in accepted)
 				continue;
 			auto current = discovery;
-			if (scanAncestors && !current.toolUseId.length)
+			auto scanClaudeSidecars = scanAncestors && current.resource.kind == TaskResourceKind.claude_subagent;
+			if (scanClaudeSidecars && !current.toolUseId.length)
 			{
 				if (!scanned)
 					scanSidecars();
@@ -5457,12 +5463,13 @@ class App
 					error = "Cycle in resource discoveries.";
 					break;
 				}
-				if (parent !in candidates && !scanned)
+				if (scanClaudeSidecars && parent !in candidates && !scanned)
 					scanSidecars();
 				auto ancestor = parent in candidates;
 				if (ancestor is null)
 				{
-					error = scanError is null ? "Could not resolve ancestor " ~ parent.id ~ "." : scanError;
+					error = scanClaudeSidecars && scanError !is null
+						? scanError : "Could not resolve ancestor " ~ parent.id ~ ".";
 					break;
 				}
 				current = *ancestor;
@@ -5485,8 +5492,9 @@ class App
 
 	private void reportResourceDiscoveryFailure(int owner, ResourceDiscovery discovery, string detail)
 	{
-		auto message = makeTaskDiagnosticEventJson("Claude subagent discovery failed",
-			"Subagent " ~ discovery.resource.id ~ ": " ~ detail);
+		auto subject = TaskSessionRunner.resourceKindSubject(discovery.resource.kind);
+		auto message = makeTaskDiagnosticEventJson(subject ~ " discovery failed",
+			discovery.resource.id ~ ": " ~ detail);
 		reportResourceDiagnostic(owner, discovery.resource, TranslatedEvent(message, discovery.discoverySource));
 	}
 
@@ -5596,8 +5604,12 @@ class App
 						parent = applied[parentResource].tid;
 				}
 				auto existingTid = indexed(resource);
-				auto run = HistoryEventPipeline.prepareResourceRun(
-					existingTid is null ? null : &tasks[*existingTid], discovery);
+				HistoryEventPipeline.ResourceRunUpdate run;
+				if (resource.kind == TaskResourceKind.codex_thread)
+					assert(discovery.runState == ResourceRunState.unknown);
+				else
+					run = historyPipeline.prepareResourceRun(
+						existingTid is null ? null : &tasks[*existingTid], discovery);
 				auto status = run.state == ResourceRunState.failed
 					? TaskStatus.failed : TaskStatus.completed;
 				if (existingTid !is null)
@@ -5649,7 +5661,10 @@ class App
 			task.resourceDirectInput = discovery.directInput;
 			task.resourceHistoryByteLimit = discovery.historyByteLimit;
 			task.resourceMarkerAbsent = false;
-			historyPipeline.applyResourceRun(tid, row.run);
+			if (resource.kind != TaskResourceKind.codex_thread)
+				historyPipeline.applyResourceRun(tid, row.run);
+			else if (row.created)
+				taskSessionRunner.associateResource(owner, tid);
 
 			updates ~= tid;
 		}
@@ -5661,6 +5676,35 @@ class App
 			historyPipeline.resolveResource(tid);
 		broadcastTaskUpdates(updates);
 		return tids;
+	}
+
+	private int[] codexRunResources(int owner)
+	{
+		int[] tids;
+		if (auto resources = owner in resourceTasks)
+			foreach (resource, tid; *resources)
+				if (resource.kind == TaskResourceKind.codex_thread)
+					tids ~= tid;
+		return tids;
+	}
+
+	private void applyNativeRun(int tid, NativeRunView view)
+	{
+		auto task = &tasks[tid];
+		assert(task.resource.kind == TaskResourceKind.codex_thread);
+		if (task.resourceNativeRun == view)
+			return;
+		task.resourceNativeRun = view;
+		if (!view.running && view.outcome != NativeRunOutcome.none)
+		{
+			auto status = view.outcome == NativeRunOutcome.failed ? TaskStatus.failed : TaskStatus.completed;
+			if (task.status != status)
+			{
+				persistence.setStatus(tid, status);
+				task.status = status;
+			}
+		}
+		broadcastTaskUpdate(tid);
 	}
 
 	private void routeResourceMirrorRows(int owner, TaskResource resource, string[] rows)
@@ -5690,8 +5734,9 @@ class App
 	private void releaseResourceRuns(int owner)
 	{
 		if (auto resources = owner in resourceTasks)
-			foreach (tid; *resources)
-				historyPipeline.releaseResourceRun(tid);
+			foreach (resource, tid; *resources)
+				if (resource.kind != TaskResourceKind.codex_thread)
+					historyPipeline.releaseResourceRun(tid);
 	}
 
 	private void refreshOwnerResourceHistory(int owner)
@@ -24983,6 +25028,14 @@ version (unittest) private App makeResourceTestApp(string configDir)
 	app.archiveManager = new ArchiveManager(ArchiveManagerHost.init, new TreeTurns);
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 		getTask: &app.lookupTask,
+		currentConfig: () => &app.config,
+		taskTypeCatalog: app.taskTypeCatalog,
+		codexRunResources: &app.codexRunResources,
+		applyNativeRun: &app.applyNativeRun,
+		shuttingDown: () => false,
+		closeToolCalls: (int) {},
+		broadcastHistoryOperations: (int) {},
+		publishTaskSnapshot: &app.broadcastTaskUpdate,
 		snapshotTaskIds: () => app.tasks.keys,
 		taskAgent: &app.taskAgent,
 	));
@@ -25318,9 +25371,11 @@ unittest
 	assert(app.taskSessionRunner.sessionForTask(tid) is null);
 }
 
-@("A running virtual resource blocks archiving itself and its inactive owner")
+@("Running Claude and hosted Codex rows block archive; pooled discovery stays idle")
 unittest
 {
+	import cydo.agent.drivers.codex : CodexHostedRunFixture;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 	import cydo.workflow.workspace.archive_manager : ArchiveExecutionPlan;
 	import std.typecons : Tuple, tuple;
 
@@ -25344,28 +25399,101 @@ unittest
 		return resolve(plan.goal);
 	});
 
-	foreach (kind; [TaskResourceKind.claude_subagent, TaskResourceKind.codex_thread])
-	{
-		auto owner = createResourceTestOwner(app);
-		auto discovery = ResourceDiscovery(TaskResource(kind, "child"),
-			title: "Child", runState: ResourceRunState.running);
-		discovery.toolUseId = "tool-child";
-		discovery.runId = "child-run";
-		auto tid = app.allocateResourceTasks(owner, [discovery])[0];
-		auto error = format!"Cannot archive: task %d is still running"(tid);
-		assert(!app.taskAlive(owner));
+	auto resource = TaskResource(TaskResourceKind.codex_thread, "child");
+	auto discovery = ResourceDiscovery(resource, title: "Child");
+	auto pooledOwner = createResourceTestOwner(app);
+	auto reader = new CodexHostedRunFixture("reader");
+	reader.status(resource.id, "active");
+	auto pooledTid = app.allocateResourceTasks(pooledOwner, [discovery])[0];
+	assert(!app.tasks[pooledTid].isRunning(false));
+	app.archiveManager.handleSetArchived(null, pooledTid, true);
+	drainNextTicks();
+	assert(app.tasks[pooledTid].archived && errors.length == 0);
+	writes = null;
+	plans = null;
 
-		errors = null;
-		foreach (target; [tid, owner])
-		{
-			app.archiveManager.handleSetArchived(null, target, true);
-			drainNextTicks();
-			assert(!app.tasks[target].archived && !app.tasks[target].archiving);
-		}
-		assert(errors == [tuple(tid, error), tuple(owner, error)]);
-		assert(writes.length == 0);
-		assert(plans.length == 0);
+	auto claudeOwner = createResourceTestOwner(app);
+	auto claudeTid = app.allocateResourceTasks(claudeOwner, [
+		ResourceDiscovery(TaskResource(TaskResourceKind.claude_subagent, "claude-child"),
+			title: "Claude Child", runState: ResourceRunState.running, toolUseId: "tool", runId: "run")
+	])[0];
+	auto owner = createResourceTestOwner(app);
+	auto f = new CodexHostedRunFixture(app.tasks[owner].agentSessionId);
+	app.taskSessionRunner.bindResourceTestOwner(owner, f.owner, f.agent,
+		NativeHistoryProfile(AgentDriver.codex));
+	f.status(resource.id, "active");
+	auto tid = app.allocateResourceTasks(owner, [discovery])[0];
+	auto entry = buildTaskEntry(app.tasks[tid], 0, false, false, app.tasks[tid].projectPath, f.agent, "", false, 0, app.currentTaskCapabilities(app.tasks[tid]));
+	assert(entry.status == "active" && entry.isProcessing && !entry.capabilities.fork);
+	foreach (target; [claudeTid, claudeOwner, tid, owner])
+	{
+		app.archiveManager.handleSetArchived(null, target, true);
+		drainNextTicks();
 	}
+	assert(errors == [
+		tuple(claudeTid, format!"Cannot archive: task %d is still running"(claudeTid)),
+		tuple(claudeOwner, format!"Cannot archive: task %d is still running"(claudeTid)),
+		tuple(tid, format!"Cannot archive: task %d is still running"(tid)),
+		tuple(owner, format!"Cannot archive: task %d is still running"(owner))
+	], format!"Unexpected archive refusals: %s"(errors));
+	assert(writes.length == 0 && plans.length == 0);
+
+	reader.status(resource.id, "idle");
+	assert(app.allocateResourceTasks(owner, [discovery]) == [tid]);
+	assert(app.tasks[tid].isRunning(false));
+	f.status(resource.id, "systemError");
+	assert(!app.tasks[tid].isRunning(false) && app.tasks[tid].status == TaskStatus.failed);
+	foreach (nativeStatus, expected; ["failed": TaskStatus.failed, "interrupted": TaskStatus.completed])
+	{
+		f.status(resource.id, "active");
+		f.connection.receiveNotification(`{"method":"turn/started","params":{"threadId":"child","turn":{"id":"`
+			~ nativeStatus ~ `","rootTurnId":"` ~ nativeStatus ~ `"}}}`);
+		f.status(resource.id, "idle");
+		f.connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"child","turn":{"id":"`
+			~ nativeStatus ~ `","status":"` ~ nativeStatus ~ `"}}}`);
+		assert(app.tasks[tid].status == expected);
+	}
+	f.status(resource.id, "active");
+	f.exitAppServer();
+	drainNextTicksAndDueTimers();
+	assert(!app.tasks[tid].isRunning(false) && app.tasks[tid].resourceNativeRun.hostGone);
+	assert(app.tasks[tid].status == TaskStatus.failed);
+	import std.algorithm : find;
+	assert(app.persistence.loadTasks().find!(row => row.tid == tid)[0].status == "failed");
+}
+
+@("Codex bindings survive same-host resume and move existing rows to a new host")
+unittest
+{
+	import cydo.agent.drivers.codex : CodexHostedRunFixture;
+
+	auto scratch = TestDir("a");
+	auto app = makeResourceTestApp(scratch.path);
+	auto owner = createResourceTestOwner(app);
+	auto resource = TaskResource(TaskResourceKind.codex_thread, "child");
+	auto tid = app.allocateResourceTasks(owner, [ResourceDiscovery(resource, null, "Child")])[0];
+	auto first = new CodexHostedRunFixture(app.tasks[owner].agentSessionId);
+	auto second = new CodexHostedRunFixture(app.tasks[owner].agentSessionId);
+	auto profile = NativeHistoryProfile(AgentDriver.codex);
+	assert(!app.tasks[tid].isRunning(false));
+	first.status("child", "active");
+	app.taskSessionRunner.bindResourceTestOwner(owner, first.owner, first.agent, profile);
+	assert(app.tasks[tid].isRunning(false));
+	app.taskSessionRunner.bindResourceTestOwner(owner, first.owner, first.agent, profile);
+	first.status("child", "idle");
+	assert(!app.tasks[tid].isRunning(false));
+	first.status("child", "active");
+	assert(app.tasks[tid].isRunning(false));
+
+	app.taskSessionRunner.bindResourceTestOwner(owner, second.owner, second.agent, profile);
+	assert(!app.tasks[tid].isRunning(false));
+	first.status("child", "systemError");
+	assert(app.tasks[tid].status == TaskStatus.completed);
+	second.status("child", "active");
+	assert(app.tasks[tid].isRunning(false));
+	app.taskSessionRunner.taskDeleted(app.tasks[owner]);
+	app.tasks.remove(tid);
+	second.status("child", "idle");
 }
 
 @("Archiving a virtual resource changes only its archive bit")
@@ -26966,6 +27094,91 @@ unittest
 	auto backupViewAccess = app.resolveTaskHistory(backupView).requireAccess();
 	assert(backupViewAccess.path == backupPath && backupViewAccess.byteLimit.get == marker.offset);
 }
+
+version (unittest) private final class ColdCodexDiscoveryTestAgent : CodexAgent
+{
+	int scans;
+
+	override ResourceDiscovery[] discoverResources(const ref HistoryAccess owner, string content)
+	{
+		scans++;
+		return null;
+	}
+}
+
+@("Cold Codex discovery allocates nested tasks without scanning Claude sidecars")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	app.tasks[owner].agentName = "test";
+	app.tasks[owner].agentSessionId = "owner-thread";
+	auto agent = new ColdCodexDiscoveryTestAgent;
+	app.agentsByName["test"] = agent;
+	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &app.lookupTask,
+		taskAgent: &app.taskAgent,
+	));
+	auto profile = NativeHistoryProfile(AgentDriver.codex, "/profile");
+	app.taskSessionRunner.bindResourceTestOwner(owner, fixture.session, agent, profile);
+	assert(app.resolveTaskHistory(owner).requireAccess().agent is agent);
+	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: &app.lookupTask,
+		resolveTaskHistory: &app.resolveTaskHistory,
+	));
+
+	auto child = TaskResource(TaskResourceKind.codex_thread, "child-thread");
+	auto grandchild = TaskResource(TaskResourceKind.codex_thread, "grandchild-thread");
+	auto discoveries = [
+		ResourceDiscovery(grandchild, child.id, "Grandchild"),
+		ResourceDiscovery(child, null, "Child"),
+	];
+	auto historyLength = app.tasks[owner].history.length;
+	assert(app.discoverResourceTasks(owner, discoveries, scanAncestors: true).length == 2);
+	auto childTid = app.resourceTasks[owner][child];
+	auto grandchildTid = app.resourceTasks[owner][grandchild];
+	assert(app.tasks[childTid].parentTid == owner);
+	assert(app.tasks[grandchildTid].parentTid == childTid);
+
+	assert(app.discoverResourceTasks(owner, discoveries, scanAncestors: true).length == 2);
+	assert(app.resourceTasks[owner].length == 2 && app.persistence.loadTasks().length == 3);
+	assert(app.resourceTasks[owner][child] == childTid && app.resourceTasks[owner][grandchild] == grandchildTid);
+	assert(agent.scans == 0);
+	assert(app.tasks[owner].history.length == historyLength, "Discovery emitted an unexpected diagnostic");
+}
+
+@("An orphaned Codex discovery reports a Codex diagnostic")
+unittest
+{
+	import std.algorithm : startsWith;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	auto agent = new ColdCodexDiscoveryTestAgent;
+	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+	auto profile = NativeHistoryProfile(AgentDriver.codex, "/profile");
+	runner.resolveTaskHistoryOverride = (int tid) =>
+		TaskHistoryResolution.access(HistoryAccess.driverServed(agent, profile, "owner-thread"));
+	auto resource = TaskResource(TaskResourceKind.codex_thread, "orphan");
+	auto discovery = ResourceDiscovery(resource, "missing-parent", "Orphan");
+	auto history = &app.tasks[owner].history;
+	auto initialLength = history.length;
+	assert(app.discoverResourceTasks(owner, [discovery], scanAncestors: true).length == 0);
+	assert(agent.scans == 0);
+	assert(owner !in app.resourceTasks);
+	assert(history.length == initialLength + 1);
+	@JSONPartial static struct DiagnosticSubject { string subject; }
+	auto diagnostic = jsonParse!DiagnosticSubject(
+		extractEventFromEnvelope(cast(string) (*history)[initialLength].toGC()));
+	assert(diagnostic.subject.startsWith("Codex"), diagnostic.subject);
+}
+
 
 
 

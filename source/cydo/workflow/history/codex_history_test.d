@@ -64,6 +64,9 @@ unittest
 			owner = null;
 		connection.respond(items, result(`{"data":[],"nextCursor":null}`));
 		drainNextTicks();
+		connection.respond(connection.takeRequest("thread/list"),
+			result(`{"data":[],"nextCursor":null}`));
+		drainNextTicks();
 
 		assert(loaded.length == 1, "Expected only the thread init after excluding turn-1: " ~ failure);
 		assert(jsonParse!SessionInitEvent(loaded[0].translated).session_id == "thread");
@@ -125,6 +128,9 @@ unittest
 			`{"data":[{"id":"turn-1","status":"inProgress"}],"nextCursor":null}`));
 		drainNextTicks();
 		connection.respond(connection.takeRequest("thread/items/list"),
+			result(`{"data":[],"nextCursor":null}`));
+		drainNextTicks();
+		connection.respond(connection.takeRequest("thread/list"),
 			result(`{"data":[],"nextCursor":null}`));
 		drainNextTicks();
 		assert(loaded.length == 0 && failure is null, "History must wait for the turn ID");

@@ -190,13 +190,20 @@ struct ModelChange
 	Nullable!string effort;
 }
 
-import cydo.domain.tasks.model : ResourceDiscovery, TaskResource;
+import cydo.domain.tasks.model : NativeRunHost, ResourceDiscovery, TaskResource;
 
 mixin template ResourceSessionCallbacks()
 {
-	import cydo.domain.tasks.model : ResourceDiscovery, TaskResource;
+	import cydo.domain.tasks.model : NativeRunHost, ResourceDiscovery, TaskResource;
 	private bool delegate(ref ResourceDiscovery) resourceDiscovered;
 	private void delegate(TaskResource, string[]) resourceRows;
+
+	@property NativeRunHost resourceRunHost() { return null; }
+
+	AgentSession attachResource(ResourceDiscovery identity)
+	{
+		return null;
+	}
 
 	@property void onResourceDiscovered(bool delegate(ref ResourceDiscovery) callback)
 	{
@@ -279,6 +286,8 @@ interface AgentSession
 
 	/// Accept a live discovery, completing deferred launch identity before rows are delivered.
 	@property void onResourceDiscovered(bool delegate(ref ResourceDiscovery) callback);
+	@property NativeRunHost resourceRunHost();
+
 	@property void onResourceRows(void delegate(TaskResource, string[]) callback);
 
 	/// Callback: called for each line of stderr from the agent.

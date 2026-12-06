@@ -4,7 +4,7 @@ module cydo.agent.drivers.codex.history;
 
 import std.exception : enforce;
 
-import ae.utils.jsonrpc : JsonRpcResponse;
+import ae.utils.jsonrpc : JsonRpcErrorCode, JsonRpcResponse;
 import ae.utils.json : jsonParse, toJson;
 import ae.utils.promise : Promise;
 
@@ -13,12 +13,13 @@ import cydo.agent.drivers.codex.rollout : computeRollbackSkipLines, scanRollout;
 import cydo.agent.drivers.codex : CodexAgent;
 import cydo.agent.drivers.codex.user_message : CodexUserItemKind;
 import cydo.agent.drivers.codex.rpc : ThreadItemEntry, ThreadItemsListParams,
-	ThreadItemsListResult, ThreadMetadata, ThreadMetadataResult, ThreadReadParams,
+	ThreadItemsListResult, ThreadListParams, ThreadListResult, ThreadMetadata, ThreadMetadataResult, ThreadReadParams,
 	ThreadTurnsListParams, ThreadTurnsListResult, Turn;
-import cydo.agent.drivers.codex.thread_items : attachUserBoundary, translateThreadHistory;
+import cydo.agent.drivers.codex.thread_items : attachUserBoundary, codexChildTitle, translateThreadHistory;
+import cydo.domain.tasks.model : ResourceDiscovery, ResourceRunState, TaskResource;
 import cydo.foundation.system.framing : isSystemFramed;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ItemStartedEvent,
-	TranslatedEvent, TurnStopEvent, translatedEventAs;
+	TaskResourceKind, TranslatedEvent, TurnStopEvent, translatedEventAs;
 
 package(cydo):
 
@@ -43,7 +44,7 @@ private T resultOf(T)(JsonRpcResponse response)
 /// final page and any pending turn start settle.
 Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, string systemKeyword,
 	const(bool[string]) delegate() liveTurnIds, Promise!void delegate() turnStartSettled,
-	string delegate(string path) readRollout)
+	string delegate(string path) readRollout, bool listDescendants = false, bool hasChildRoute = false)
 {
 	auto result = new Promise!DriverHistory;
 	ThreadMetadata thread;
@@ -56,11 +57,21 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 	}
 
 	// A handler that throws rejects the read.
-	void step(T)(Promise!JsonRpcResponse response, void delegate(T) next)
+	void step(T)(Promise!JsonRpcResponse response,
+		void delegate(T, JsonRpcResponse) next, bool historyPage = false)
 	{
 		response.then((JsonRpcResponse raw) {
 			try
-				next(resultOf!T(raw));
+			{
+				if (historyPage && !listDescendants && raw.isError
+					&& raw.error.get.code == JsonRpcErrorCode.methodNotFound)
+				{
+					result.fulfill(DriverHistory(mode: CodexHistoryMode.paginated,
+						recheckResource: !hasChildRoute));
+					return;
+				}
+				next(resultOf!T(raw), raw);
+			}
 			catch (Exception e)
 				fail(e);
 		}, &fail).ignoreResult();
@@ -76,6 +87,41 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 		}, &fail).ignoreResult();
 	}
 
+	void completeHistory(DriverHistory delegate() translate)
+	{
+		ResourceDiscovery[] resources;
+		void readDescendants(string cursor)
+		{
+			auto params = ThreadListParams(threadId, 100, cursor);
+			step!ThreadListResult(request("thread/list", toJson(params)),
+				(ThreadListResult page, JsonRpcResponse raw) {
+					auto source = toJson(raw);
+					foreach (entry; page.data)
+					{
+						resources ~= ResourceDiscovery(
+							resource: TaskResource(TaskResourceKind.codex_thread, entry.id),
+							parentId: entry.parentThreadId == threadId ? null : entry.parentThreadId,
+							title: codexChildTitle(entry.source.subAgent.thread_spawn.agent_path,
+								entry.preview, entry.agentNickname),
+							directInput: entry.canAcceptDirectInput,
+							discoverySource: source);
+					}
+					if (page.nextCursor.length > 0)
+						return readDescendants(page.nextCursor);
+					translateWhenReady(() {
+						auto history = translate();
+						history.resources = resources;
+						return history;
+					});
+				});
+		}
+
+		if (listDescendants)
+			readDescendants(null);
+		else
+			translateWhenReady(translate);
+	}
+
 	void readItems(string cursor)
 	{
 		ThreadItemsListParams params;
@@ -84,11 +130,11 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 		params.limit = 100;
 		params.cursor = cursor;
 		step!ThreadItemsListResult(request("thread/items/list", toJson(params)),
-			(ThreadItemsListResult page) {
+			(ThreadItemsListResult page, JsonRpcResponse) {
 				items ~= page.data;
 				if (page.nextCursor.length > 0)
 					return readItems(page.nextCursor);
-				translateWhenReady(() {
+				completeHistory(() {
 					auto live = liveTurnIds();
 					string[] nativeTurns;
 					foreach (ref turn; turns)
@@ -97,7 +143,7 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 					return DriverHistory(translateThreadHistory(thread, turns, items, systemKeyword, live),
 						CodexHistoryMode.paginated, nativeTurnIds: nativeTurns);
 				});
-			});
+			}, true);
 	}
 
 	void readTurns(string cursor)
@@ -109,16 +155,16 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 		params.limit = 100;
 		params.cursor = cursor;
 		step!ThreadTurnsListResult(request("thread/turns/list", toJson(params)),
-			(ThreadTurnsListResult page) {
+			(ThreadTurnsListResult page, JsonRpcResponse) {
 				turns ~= page.data;
 				if (page.nextCursor.length > 0)
 					return readTurns(page.nextCursor);
 				readItems(null);
-			});
+			}, true);
 	}
 
 	step!ThreadMetadataResult(request("thread/read", toJson(ThreadReadParams(threadId, false))),
-		(ThreadMetadataResult metadata) {
+		(ThreadMetadataResult metadata, JsonRpcResponse) {
 			thread = metadata.thread;
 			enforce(thread.id == threadId, "thread/read returned a different thread");
 			switch (thread.historyMode)
@@ -129,8 +175,7 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 				case "legacy":
 					enforce(thread.path.length > 0, "Codex named no rollout file for a legacy thread");
 					auto rollout = readRollout(thread.path);
-					translateWhenReady(() => DriverHistory(
-						decodeLegacyRollout(rollout, systemKeyword, liveTurnIds()),
+					completeHistory(() => DriverHistory(decodeLegacyRollout(rollout, systemKeyword, liveTurnIds()),
 						CodexHistoryMode.legacy));
 					break;
 				default:
@@ -479,13 +524,14 @@ version (unittest) private final class FakeAppServer
 	/// What to answer each request with, in order: a result, or an error message.
 	string[] results;
 	string failWith;
+	JsonRpcErrorCode errorCode = JsonRpcErrorCode.invalidRequest;
 
 	Promise!JsonRpcResponse request(string method, string params)
 	{
 		auto answer = new Promise!JsonRpcResponse;
 		JsonRpcResponse response;
 		if (calls.length == results.length)
-			response.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, failWith);
+			response.error = JsonRpcError.fromCode(errorCode, failWith);
 		else
 			response.result = jsonParse!SO(results[calls.length]);
 		calls ~= Call(method, params);
@@ -502,20 +548,20 @@ version (unittest) private struct ReadOutcome
 
 version (unittest) private ReadOutcome readWith(FakeAppServer server,
 	const(bool[string]) delegate() liveTurnIds = null, string rollout = null,
-	string* rolloutPath = null)
+	string* rolloutPath = null, bool listDescendants = false,
+	string threadId = "01a1feae-9e4c-7d83-a43c-dbd595e0221d")
 {
 	import ae.utils.promise : resolve;
 	import cydo.foundation.testing : drainNextTicks;
-
 	ReadOutcome outcome;
 	bool settled;
-	readThreadHistory(&server.request, "01a1feae-9e4c-7d83-a43c-dbd595e0221d", "SYSTEM",
+	readThreadHistory(&server.request, threadId, "SYSTEM",
 		liveTurnIds is null ? delegate const(bool[string])() => null : liveTurnIds,
 		() => resolve(), (string path) {
 			assert(rolloutPath !is null, "a paginated thread is read over the app-server only");
 			*rolloutPath = path;
 			return rollout;
-		})
+		}, listDescendants, false)
 	.then((DriverHistory history) { outcome.history = history; settled = true; },
 		(Exception e) { outcome.failure = e.msg; settled = true; }).ignoreResult();
 	drainNextTicks();
@@ -761,4 +807,89 @@ unittest
 	assertReadFailure(twoItems, `["user.text","environments.environment_context"]`,
 		"mixes user.text with other content kinds");
 	assertReadFailure(twoItems, `["user.text"]`, "1 content kinds for 2 content items");
+}
+
+@("Session history pages through descendant threads after turns and items")
+unittest
+{
+	import ae.utils.json : JSONFragment, JSONPartial;
+	import cydo.agent.drivers.codex.thread_items_fixtures : coldDescendantsCapture;
+	import cydo.domain.tasks.model : ResourceDiscovery, ResourceRunState;
+	import cydo.foundation.text.jsonl : jsonlRows;
+	import std.algorithm : map;
+	import std.array : array;
+
+	enum owner = "01a226c8-d971-7153-a970-15754f74eb07";
+	enum child = "01a226c8-db15-79d1-8435-e3edb1a1e409";
+	enum grandchild = "01a226c8-dc18-7e10-bfa0-9f2ea269b01a";
+	@JSONPartial static struct Page { JSONFragment[] data; }
+	@JSONPartial static struct Response { Page result; }
+	auto frames = coldDescendantsCapture[1 .. $].jsonlRows.array;
+	auto rows = jsonParse!Response(frames[1][4 .. $]).result.data;
+	assert(rows.length == 2);
+
+	enum emptyPage = `{"data":[],"nextCursor":null}`;
+	auto server = new FakeAppServer;
+	server.results = [
+		toJson(ThreadMetadataResult(ThreadMetadata(owner, "paginated", null, "/work",
+			"0.171.0", null, "openai", ""))),
+		`{"data":[],"nextCursor":"turns-2"}`, emptyPage,
+		`{"data":[],"nextCursor":"items-2"}`, emptyPage,
+		`{"data":[` ~ rows[0].json ~ `],"nextCursor":"descendants-2"}`,
+		`{"data":[` ~ rows[1].json ~ `],"nextCursor":null}`,
+	];
+	auto read = readWith(server, null, null, null, true, owner);
+	assert(read.failure is null, read.failure);
+	assert(server.calls.map!(call => call.method).array == ["thread/read",
+		"thread/turns/list", "thread/turns/list", "thread/items/list", "thread/items/list",
+		"thread/list", "thread/list"]);
+	@JSONPartial static struct ListQuery { string ancestorThreadId; int limit; string cursor; }
+	auto queries = server.calls[$ - 2 .. $].map!(call => jsonParse!ListQuery(call.params)).array;
+	assert(queries == [ListQuery(owner, 100, null), ListQuery(owner, 100, "descendants-2")]);
+
+	ResourceDiscovery[string] resources;
+	foreach (discovery; read.history.resources)
+	{
+		assert(discovery.resource.kind == TaskResourceKind.codex_thread);
+		assert(discovery.toolUseId.length == 0);
+		assert(discovery.runState == ResourceRunState.unknown && discovery.directInput.isNull);
+		resources[discovery.resource.id] = discovery;
+	}
+	assert(read.history.resources.length == 2);
+	assert(resources[child].parentId is null && resources[child].title == "SPIKE_CHILD");
+	assert(resources[grandchild].parentId == child && resources[grandchild].title == "SPIKE_GRAND");
+}
+
+@("Cold Codex discoveries ignore native status and preserve direct input and titles")
+unittest
+{
+	import cydo.domain.tasks.model : ResourceDiscovery, ResourceRunState;
+
+	auto thread = toJson(ThreadMetadataResult(ThreadMetadata("root", "paginated", null,
+		"/work", "0.171.0", null, "openai", "")));
+	enum emptyPage = `{"data":[],"nextCursor":null}`;
+	auto server = new FakeAppServer;
+	server.results = [thread, emptyPage, emptyPage,
+		`{"data":[`
+		~ `{"id":"idle","parentThreadId":"root","status":{"type":"idle"},"canAcceptDirectInput":true,`
+		~ `"agentNickname":"Ignored","preview":"first line\nsecond line"},`
+		~ `{"id":"failed","parentThreadId":"root","status":{"type":"systemError"},"canAcceptDirectInput":false,`
+		~ `"preview":"Ignored","source":{"subAgent":{"thread_spawn":{"agent_path":"/root/path_title"}}}},`
+		~ `{"id":"active","parentThreadId":"root","status":{"type":"active"},"agentNickname":"Busy"}`
+		~ `],"nextCursor":null}`];
+	auto read = readWith(server, null, null, null, true, "root");
+	assert(read.failure is null, read.failure);
+	assert(read.history.resources.length == 3);
+	ResourceDiscovery[string] resources;
+	foreach (discovery; read.history.resources)
+		resources[discovery.resource.id] = discovery;
+	auto idle = resources["idle"];
+	auto failed = resources["failed"];
+	auto active = resources["active"];
+	assert(idle.runState == ResourceRunState.unknown && idle.directInput.get
+		&& idle.title == "first line");
+	assert(failed.runState == ResourceRunState.unknown && !failed.directInput.get
+		&& failed.title == "path_title");
+	assert(active.runState == ResourceRunState.unknown && active.directInput.isNull
+		&& active.title == "Busy");
 }

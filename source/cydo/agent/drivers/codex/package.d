@@ -1,5 +1,7 @@
 module cydo.agent.drivers.codex;
 
+version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner;
+
 import cydo.runtime.launch.types : MemoryKill;
 
 version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
@@ -34,7 +36,7 @@ version (unittest) import ae.net.asockets : ConnectionState, DisconnectType,
 version (unittest) import ae.utils.jsonrpc : JsonRpcRequest;
 
 import cydo.foundation.system.framing : isSystemFramed;
-import cydo.domain.tasks.model : ResourceDiscovery;
+import cydo.domain.tasks.model : NativeRunHost, NativeRunView, RawHistorySource, ResourceDiscovery, TaskResource;
 import cydo.workflow.history.native_history : HistoryAccess;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, InterruptedToolCallRepair,
@@ -225,7 +227,7 @@ class CodexAgent : DriverServedHistoryAgent
 	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
 	{
 		if (kind == TaskResourceKind.codex_thread)
-			return TaskCapabilities(manage: true, respond: state.routeAttached);
+			return TaskCapabilities(manage: true);
 		assert(kind == TaskResourceKind.whole_session);
 		return wholeSessionCapabilities;
 	}
@@ -391,7 +393,8 @@ class CodexAgent : DriverServedHistoryAgent
 		const(bool[string]) delegate() liveTurnIds,
 		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init)
 	{
-		assert(target.isSession, "Driver supports only whole-session history");
+		assert(target.isSession || target.kind == TaskResourceKind.codex_thread,
+			"Codex history requires a session or child thread");
 		CodexSession liveOwner()
 		{
 			auto owner = currentOwner();
@@ -401,11 +404,16 @@ class CodexAgent : DriverServedHistoryAgent
 			return codexOwner;
 		}
 
+		auto threadId = target.isSession ? sessionId : target.id;
+		bool hasChildRoute;
 		AppServerProcess server;
 		try
 		{
 			if (auto owner = liveOwner())
+			{
 				server = owner.server;
+				hasChildRoute = !target.isSession && owner.currentThreadId == threadId;
+			}
 			else
 			{
 				auto launch = obtainLaunch();
@@ -424,14 +432,16 @@ class CodexAgent : DriverServedHistoryAgent
 			unavailable.reject(e);
 			return unavailable;
 		}
-		return readHistoryOn(server, sessionId, liveTurnIds, () {
+		return readHistoryOn(server, threadId, liveTurnIds, () {
 			auto owner = liveOwner();
-			return owner !is null && owner.alive ? owner.whenTurnStartSettled() : resolve();
-		});
+			return owner !is null && owner.alive && (target.isSession || owner.currentThreadId == threadId)
+				? owner.whenTurnStartSettled() : resolve();
+		}, target.isSession, hasChildRoute);
 	}
 
 	private Promise!DriverHistory readHistoryOn(AppServerProcess server, string threadId,
-		const(bool[string]) delegate() liveTurnIds, Promise!void delegate() turnStartSettled)
+		const(bool[string]) delegate() liveTurnIds, Promise!void delegate() turnStartSettled,
+		bool listDescendants = true, bool hasChildRoute = false)
 	{
 		import std.file : readText;
 
@@ -444,7 +454,8 @@ class CodexAgent : DriverServedHistoryAgent
 		}
 		server.onReady(() {
 			readThreadHistory((string method, string params) => server.sendRequest(method, params),
-				threadId, systemKeyword_, liveTurnIds, turnStartSettled, (string path) => readText(path))
+				threadId, systemKeyword_, liveTurnIds, turnStartSettled, (string path) => readText(path),
+				listDescendants, hasChildRoute)
 			.then((DriverHistory history) {
 				server.cancelOperationRouteReservation(reservation);
 				result.fulfill(history);
@@ -1805,7 +1816,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 	private void delegate(int status) exitHandler_;
 	private Nullable!ExecFailure execFailure_;
 	private Nullable!MemoryKill memoryKill_;
-	private immutable RouteOwnerKind ownerKind;
+	private immutable RouteOwnerKind ownerKind_;
 	private void delegate() toolCallsAbandonedHandler_;
 	private void delegate() threadIdleChangedHandler_;
 	private void delegate() undoTurnChangedHandler_;
@@ -1864,12 +1875,13 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 			});
 	}
 
+
 	this(AppServerProcess server, int tid, SessionConfig config, string systemKeyword,
 		RouteOwnerKind ownerKind = RouteOwnerKind.task)
 	{
 		this.server = server;
+		this.ownerKind_ = ownerKind;
 		this.tid = tid;
-		this.ownerKind = ownerKind;
 		this.alive_ = true;
 		this.output_ = new SessionOutput;
 		this.agentName_ = config.agentName;
@@ -2708,7 +2720,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		if (!alive_)
 			return;
 		execFailure_ = server.execFailure;
-		if (ownerKind == RouteOwnerKind.task)
+		if (ownerKind_ == RouteOwnerKind.task)
 			memoryKill_ = server.memoryKill;
 		if (!ownerKilled && threadId.length == 0 && !closing_ && threadStartError_ is null)
 			threadStartError_ = new Exception("Codex app-server exited (status "
@@ -2990,6 +3002,11 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 
 	mixin ResourceSessionCallbacks;
+
+	@property NativeRunHost resourceRunHost()
+	{
+		return ownerKind_ == RouteOwnerKind.task ? server : null;
+	}
 
 	@property void onOutput(void delegate(TranslatedEvent) dg) { output_.sink = dg; }
 	package(cydo) void delegate() onSharedKill;
@@ -4962,6 +4979,8 @@ unittest
 	drainNextTicks();
 	test.connection.respond(test.connection.takeRequest("thread/items/list"), result(emptyPage));
 	drainNextTicks();
+	test.connection.respond(test.connection.takeRequest("thread/list"), result(emptyPage));
+	drainNextTicks();
 	assert(replayed);
 }
 
@@ -6277,6 +6296,8 @@ unittest
 	drainNextTicks();
 	connection.respond(connection.takeRequest("thread/items/list"), result(emptyPage));
 	drainNextTicks();
+	connection.respond(connection.takeRequest("thread/list"), result(emptyPage));
+	drainNextTicks();
 	assert(outcomes == ["read"] && server.dead, "the settled read lets the app-server go");
 
 	// Without a session: the app-server of the task's own pool key.
@@ -6334,6 +6355,8 @@ unittest
 	connection.respond(connection.takeRequest("thread/turns/list"), result(emptyPage));
 	drainNextTicks();
 	connection.respond(connection.takeRequest("thread/items/list"), result(emptyPage));
+	drainNextTicks();
+	connection.respond(connection.takeRequest("thread/list"), result(emptyPage));
 	connection.disconnect("after final history page", DisconnectType.graceful);
 	server.confirmedExit(0);
 	drainNextTicksAndDueTimers();
@@ -9260,4 +9283,169 @@ unittest
 		"item/started completed", "item/completed completed",
 		"stop " ~ nextTurn, "through:" ~ nextTurn ~ " SPIKE_FOLLOW released",
 	], to!string(turnEvents));
+}
+
+version (unittest) private enum ChildHistoryServer { registered, liveOwner, pooled }
+
+version (unittest) private void readChildHistoryUsing(ChildHistoryServer source)
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.domain.tasks.model : TaskData, TaskResource, Watermark;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : TurnStopEvent;
+	import cydo.workflow.sessions.task_runner : TaskSessionRunner, TaskSessionRunnerHost;
+
+	enum ownerId = "owner";
+	enum childId = "child";
+	enum ownerTid = 1;
+	enum childTid = 2;
+	auto agent = new CodexAgent;
+	agent.setSystemKeyword("SYSTEM");
+	auto profile = NativeHistoryProfile(AgentDriver.codex, "/profile");
+	auto ownerConnection = new TestCodexConnection;
+	auto ownerServer = makeTestAppServerProcess(ownerConnection);
+	auto ownerTask = TaskData(ownerTid, "workspace", "/work");
+	ownerTask.history.reset(Watermark.driverServed());
+	auto owner = agent.makeSession(ownerServer, ownerTid, SessionConfig.init, RouteOwnerKind.task);
+	owner.onLiveTurn = &ownerTask.history.noteLiveNativeTurn;
+	SessionThreadStartResult opened;
+	opened.thread.id = ownerId;
+	opened.model = "model";
+	owner.onThreadStarted(opened, ownerId, "/work", "");
+	owner.handleTurnStarted(TurnRef("historical"), null);
+
+	auto readerConnection = ownerConnection;
+	auto child = TaskData(childTid, "workspace", "/work");
+	child.resource = TaskResource(TaskResourceKind.codex_thread, childId);
+	child.parentTid = ownerTid;
+	child.history.reset(Watermark.driverServed());
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => tid == childTid ? &child : &ownerTask,
+		codexRunResources: (int) => [child.tid],
+		applyNativeRun: (int, NativeRunView view) { child.resourceNativeRun = view; },
+		shuttingDown: () => false,
+		appendResourceEvent: (int, TranslatedEvent) {},
+		publishTaskSnapshot: (int) {},
+	));
+	runner.bindResourceTestOwner(ownerTid, owner, agent, profile);
+
+	auto target = HistoryTarget(TaskResourceKind.codex_thread, childId);
+	Promise!DriverHistory read;
+	int launches;
+	final switch (source)
+	{
+		case ChildHistoryServer.registered:
+			readerConnection = new TestCodexConnection;
+			auto childServer = makeTestAppServerProcess(readerConnection);
+			auto route = agent.makeSession(childServer, childTid, SessionConfig.init, RouteOwnerKind.task);
+			opened.thread.id = childId;
+			route.onThreadStarted(opened, childId, "/work", "");
+			runner.registerResourceSession(ownerTid, childTid, route);
+			route.handleTurnStarted(TurnRef("latest"), null);
+			goto case ChildHistoryServer.liveOwner;
+		case ChildHistoryServer.liveOwner:
+			read = runner.loadDriverHistory(childTid, HistoryAccess.driverServed(agent, profile, ownerId, target));
+			break;
+		case ChildHistoryServer.pooled:
+			readerConnection = new TestCodexConnection;
+			auto pooled = makeTestAppServerProcess(readerConnection);
+			ProcessLaunch launch;
+			launch.nativeHistoryProfile = profile;
+			launch.executablePath = "/bin/codex";
+			SessionConfig config;
+			config.workspace = "workspace";
+			agent.serverPool[agent.serverPoolKey(config.workspace, launch)] = pooled;
+			read = agent.loadHistory(ownerId, profile, () => null,
+				() => cast(const(bool[string])) null, () {
+				launches++;
+				return DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config);
+			}, target);
+			break;
+	}
+	assert(launches == (source == ChildHistoryServer.pooled ? 1 : 0));
+
+	string[] stops;
+	bool settled;
+	read.then((DriverHistory history) {
+		@JSONPartial static struct EventType { string type; }
+		assert(history.resources.length == 0);
+		foreach (event; history.events)
+			if (jsonParse!EventType(event.translated).type == "turn/stop")
+				stops ~= jsonParse!TurnStopEvent(event.translated).history_boundary.anchor;
+		settled = true;
+	}, (Exception error) { assert(false, error.msg); }).ignoreResult();
+
+	void respond(string method, string result)
+	{
+		auto request = readerConnection.takeRequest(method);
+		@JSONPartial static struct ThreadQuery { string threadId; }
+		assert(jsonParse!ThreadQuery(toJson(request.params)).threadId == childId);
+		JsonRpcResponse response;
+		response.result = jsonParse!SO(result);
+		readerConnection.respond(request, response);
+		drainNextTicks();
+	}
+
+	respond("thread/read", `{"thread":{"id":"child","historyMode":"paginated","cwd":"/work",`
+		~ `"cliVersion":"0.171.0","modelProvider":"openai","preview":""}}`);
+	respond("thread/turns/list", `{"data":[{"id":"historical","status":"completed"},`
+		~ `{"id":"latest","status":"completed"}],"nextCursor":null}`);
+	respond("thread/items/list", `{"data":[{"turnId":"historical",`
+		~ `"item":{"type":"agentMessage","id":"first","text":"Earlier reply"}},`
+		~ `{"turnId":"latest","item":{"type":"agentMessage","id":"second","text":"Later reply"}}],`
+		~ `"nextCursor":null}`);
+	assert(settled && readerConnection.sentMessages.length == 0 && ownerConnection.sentMessages.length == 0);
+	assert(stops == (source == ChildHistoryServer.registered ? ["through:historical"] : ["through:historical", "through:latest"]));
+}
+
+@("Child history prefers the registered route server and excludes its own live turns")
+unittest
+{
+	readChildHistoryUsing(ChildHistoryServer.registered);
+}
+
+@("Child history on the live owner server keeps the child's durable turns")
+unittest
+{
+	readChildHistoryUsing(ChildHistoryServer.liveOwner);
+}
+
+@("Cold child history takes one launch and reads on the owner's pooled server")
+unittest
+{
+	readChildHistoryUsing(ChildHistoryServer.pooled);
+}
+
+version (unittest) package(cydo) final class CodexHostedRunFixture
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+
+	CodexAgent agent;
+	CodexSession owner;
+	TestCodexConnection connection;
+	private AppServerProcess server;
+
+	this(string ownerId)
+	{
+		agent = new CodexAgent;
+		connection = new TestCodexConnection;
+		server = makeTestAppServerProcess(connection);
+		owner = agent.makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
+		owner.onLiveTurn = (string) {};
+		SessionThreadStartResult opened;
+		opened.thread.id = ownerId;
+		opened.model = "model";
+		owner.onThreadStarted(opened, ownerId, "/work", "");
+	}
+
+	void status(string threadId, string type)
+	{
+		connection.receiveNotification(`{"method":"thread/status/changed","params":{"threadId":"`
+			~ threadId ~ `","status":{"type":"` ~ type ~ `"}}}`);
+	}
+
+	void exitAppServer()
+	{
+		server.confirmedExit(1);
+	}
 }

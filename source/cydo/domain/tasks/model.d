@@ -305,11 +305,11 @@ struct ResourceRunTail
 		string id;
 		const(PriorRun)* previous;
 	}
-	private const(PriorRun)* priorRuns_;
+	private const(PriorRun)* previousRuns_;
 
 	@property ResourceRunState state() const pure { return state_; }
 
-	void observeCold(ResourceRunState state)
+	void observeWithoutRun(ResourceRunState state)
 	{
 		assert(state != ResourceRunState.running, "Running resource requires a native run ID");
 		if (runId_ is null && state != ResourceRunState.unknown)
@@ -331,11 +331,11 @@ struct ResourceRunTail
 		Transition transition;
 		if (runId_ != runId)
 		{
-			for (auto prior = priorRuns_; prior !is null; prior = prior.previous)
+			for (auto prior = previousRuns_; prior !is null; prior = prior.previous)
 				if (prior.id == runId)
 					return transition;
 			if (runId_ !is null)
-				priorRuns_ = new PriorRun(runId_, priorRuns_);
+				previousRuns_ = new PriorRun(runId_, previousRuns_);
 			transition.invalidate = phase_ == Phase.settled;
 			runId_ = runId;
 			phase_ = Phase.open;
@@ -361,7 +361,7 @@ struct ResourceRunTail
 	{
 		auto flush = holds;
 		runId_ = null;
-		priorRuns_ = null;
+		previousRuns_ = null;
 		phase_ = Phase.settled;
 		if (state_ == ResourceRunState.running)
 			state_ = ResourceRunState.unknown;
@@ -391,7 +391,9 @@ unittest
 			assert(same.state == (phase == Phase.open ? state : initial.state));
 
 			auto next = initial;
-			assert(next.observe("next", state).invalidate == (phase == Phase.settled));
+			auto transition = next.observe("next", state);
+			assert(transition.invalidate == (phase == Phase.settled));
+			assert(next.observe("run", ResourceRunState.finished) == ResourceRunTail.Transition.init);
 			assert(next.runId_ == "next" && next.state == state);
 			assert(next.phase_ == (state == ResourceRunState.running ? Phase.open : Phase.ended));
 		}
@@ -437,12 +439,13 @@ private:
     string[] pendingRaw_;
     bool[string] liveNativeTurnIds_;
     string[] nativeTurnIds_;
-    enum State : ubyte { uninitialized, loaded, resourceLoaded, deferred, resourceDeferred, loading }
+    enum State : ubyte { uninitialized, loaded, resourceLoaded, resourceProvisional, deferred, resourceDeferred, loading }
     State     state_ = State.uninitialized;
     Watermark watermark_;
     ubyte historyMode_;
     TaskHistoryResolution resourceResolution_;
     ResourceHistoryReplay resourceReplay_;
+    bool resourceReloadPending_;
     // The run tail survives replay invalidation and replacement.
     ResourceRunTail resourceTail_;
     Object resourceDiagnosticScope_;
@@ -496,7 +499,7 @@ public:
 
     @property bool hasResourceResolution() const
     {
-        return state_ == State.resourceDeferred || state_ == State.resourceLoaded;
+        return state_ == State.resourceDeferred || isLoadedResource;
     }
 
     @property ref const(TaskHistoryResolution) resourceResolution() const
@@ -525,7 +528,13 @@ public:
 
     // -------- queries (any initialized state) --------
 
-    @property bool isLoaded() const { return state_ == State.loaded || state_ == State.resourceLoaded; }
+    private @property bool isLoadedResource() const
+    {
+        return state_ == State.resourceLoaded || state_ == State.resourceProvisional;
+    }
+
+    package(cydo) @property bool needsResourceRecheck() const { return state_ == State.resourceProvisional; }
+    @property bool isLoaded() const { return state_ == State.loaded || isLoadedResource; }
     @property bool isLoading() const { return state_ == State.loading; }
     @property bool isDriverServed() const { return watermark_.isDriverServed; }
 
@@ -768,21 +777,37 @@ public:
 		import std.algorithm : sort;
 		retained.sort!((a, b) => a.index < b.index);
 		bufferedReceiptIndices_ = null;
-		assert(state_ != State.resourceDeferred && state_ != State.resourceLoaded);
+		assert(!hasResourceResolution);
 		resetState(wm, wm.isDeferred ? State.deferred : State.loaded, retained);
 	}
 
-	package(cydo) void resetResource(TaskHistoryResolution resolution)
+	/// Return whether the reset can be announced immediately.
+	package(cydo) bool resetResource(TaskHistoryResolution resolution, bool recheck = false)
 	{
 		assert(state_ == State.uninitialized || hasResourceResolution);
 		assert(resolution.kind == TaskHistoryResolutionKind.access ||
 			resolution.kind == TaskHistoryResolutionKind.missingResource ||
 			resolution.kind == TaskHistoryResolutionKind.unavailable);
 		assert(bufferedReceiptIndices_.length == 0);
+		assert(!recheck || needsResourceRecheck);
+		// Pending reloads survive superseded reads and further provisional installs.
+		resourceReloadPending_ |= recheck;
+		const announce = isLoaded && !resourceReloadPending_;
 		resourceResolution_ = resolution;
 		lineage_++;
 		resetState(resolution.kind == TaskHistoryResolutionKind.access && resolution.requireAccess().isDriverServed
 			? Watermark.driverServed() : Watermark.unreadable(), State.resourceDeferred);
+		return announce;
+	}
+
+	package(cydo) bool takeResourceReload()
+	{
+		assert(isLoadedResource);
+		if (needsResourceRecheck)
+			return false;
+		const announce = resourceReloadPending_;
+		resourceReloadPending_ = false;
+		return announce;
 	}
 
 	private struct RetainedEvent { size_t index; bool receipt; Data data; string raw; }
@@ -834,7 +859,7 @@ public:
 
     package(cydo) bool installResource(ulong generation, ref LoadedHistory loaded,
         ResourceHistoryReplay replay, ubyte mode, bool diagnostic,
-        ref LoadedHistory feeds, bool missing = false)
+        ref LoadedHistory feeds, bool missing = false, bool recheck = false)
     {
         if (generation != generation_)
             return false;
@@ -850,7 +875,7 @@ public:
         resourceReplay_ = replay;
         if (missing)
             resourceResolution_.markResourceMissing();
-        state_ = State.resourceLoaded;
+        state_ = recheck ? State.resourceProvisional : State.resourceLoaded;
         return true;
     }
 
@@ -947,7 +972,7 @@ private:
         assert(base_.length == history_.length, "history/base length mismatch");
         assert(pendingEvents_.length == pendingRaw_.length,
                "pending events/raw length mismatch");
-        if (state_ == State.resourceDeferred || state_ == State.resourceLoaded)
+        if (state_ == State.resourceDeferred || isLoadedResource)
             assert(resourceResolution_.kind == TaskHistoryResolutionKind.access ||
                 resourceResolution_.kind == TaskHistoryResolutionKind.missingResource ||
                 resourceResolution_.kind == TaskHistoryResolutionKind.unavailable);
@@ -960,6 +985,7 @@ private:
                 break;
             case State.loaded:
             case State.resourceLoaded:
+            case State.resourceProvisional:
                 assert(pendingEvents_.length == 0,
                        "loaded state must have empty pending buffer");
                 break;
@@ -2127,9 +2153,12 @@ struct TaskData
 
 	bool isRunning(bool sessionAlive) const pure
 	{
+		if (resource.kind == TaskResourceKind.codex_thread)
+			return resourceNativeRun.running;
 		return resource.isVirtual ? resourceRunState == ResourceRunState.running : sessionAlive;
 	}
 
+	NativeRunView resourceNativeRun;
 	int tid;
 	string agentSessionId;
 
@@ -3584,20 +3613,23 @@ unittest
 {
     import cydo.workflow.history.native_history : TaskHistoryResolution;
 
-    HistoryStore store;
-    store.resetResource(TaskHistoryResolution.unavailableResourceLookup("test resource"));
-    LoadedHistory loaded, feeds;
-    loaded.history ~= Data("resource prefix");
-    auto installed = store.installResource(store.generation, loaded, null, 0, false, feeds);
-    assert(installed);
-    assert(store.length == 1);
-    assert(cast(string) store.replayFrameAt(0).unsafeContents == "resource prefix");
+    foreach (recheck; [false, true])
+    {
+        HistoryStore store;
+        store.resetResource(TaskHistoryResolution.unavailableResourceLookup("test resource"));
+        LoadedHistory loaded, feeds;
+        loaded.history ~= Data("resource prefix");
+        auto installed = store.installResource(store.generation, loaded, null, 0, false, feeds, recheck: recheck);
+        assert(installed && store.needsResourceRecheck == recheck);
+        assert(store.length == 1);
+        assert(cast(string) store.replayFrameAt(0).unsafeContents == "resource prefix");
 
-    auto seq = store.appendLive(Data("resource live"), null);
-    assert(seq == 1);
-    assert(store.length == 2);
-    assert(cast(string) store.replayFrameAt(0).unsafeContents == "resource prefix");
-    assert(cast(string) store.replayFrameAt(1).unsafeContents == "resource live");
+        auto seq = store.appendLive(Data("resource live"), null);
+        assert(seq == 1);
+        assert(store.length == 2);
+        assert(cast(string) store.replayFrameAt(0).unsafeContents == "resource prefix");
+        assert(cast(string) store.replayFrameAt(1).unsafeContents == "resource live");
+    }
 }
 
 @("Native submission records receipt before echo and mirror tail")

@@ -2,6 +2,7 @@ module cydo.web.history_delivery_test;
 
 version (unittest):
 
+import std.algorithm : canFind;
 import std.format : format;
 import std.path : buildPath;
 import std.string : representation;
@@ -11,11 +12,12 @@ import std.uuid : randomUUID;
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import ae.utils.promise : Promise, resolve;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.contract : Agent, DriverHistory, HistoryTarget;
 import cydo.domain.tasks.history_operations : HistoryOperations;
-import cydo.domain.tasks.model : HistoryOperationsMessage, TaskData, TaskHistoryEndMessage,
+import cydo.domain.tasks.model : ErrorMessage, HistoryOperationsMessage, TaskData, TaskHistoryEndMessage,
 	TaskHistoryStartMessage, Watermark, parseRawTaskEnvelope;
 import cydo.foundation.testing : TestDir, drainNextTicks;
 import cydo.protocol : TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent, historyFrame;
@@ -836,4 +838,310 @@ unittest
 
 	tabs.assertRows(f.tid, tabs.survivor.sent, [prefix, live]);
 	tabs.assertReply(f.tid, tabs.requester.sent, [prefix, live]);
+}
+
+version (unittest) private string resourceHistoryReloadFrame(int tid)
+{
+	import cydo.protocol : TaskReloadMessage, TaskReloadReason;
+
+	return toJson(TaskReloadMessage("task_reload", tid, TaskReloadReason.history_lineage));
+}
+
+version (unittest) private void wireProvisionalResourceReload(DriverHistoryPipelineFixture f,
+	ResourceHistoryTabs tabs)
+{
+	f.pipeline.host_.resourceHistoryInvalidated = (int tid) {
+		assert(tid == f.tid);
+		assert(f.task.history.isLoaded && !f.task.history.needsResourceRecheck);
+		tabs.hub.unsubscribeAll(tid);
+		tabs.hub.broadcast(resourceHistoryReloadFrame(tid));
+	};
+}
+
+version (unittest) private void openProvisionalResourceTabs(DriverHistoryPipelineFixture f,
+	ResourceHistoryTabs tabs)
+{
+	wireProvisionalResourceReload(f, tabs);
+	foreach (ws; [tabs.requester, tabs.survivor])
+	{
+		f.pipeline.handleRequestHistory(ws, f.tid);
+		f.reads[$ - 1].fulfill(DriverHistory(recheckResource: true));
+		drainNextTicks();
+		tabs.assertReply(f.tid, ws.sent, []);
+		assert(tabs.hub.isSubscribed(ws, f.tid));
+		ws.sent = null;
+	}
+	assert(f.reads.length == 2 && f.task.history.needsResourceRecheck);
+}
+
+@("A failed provisional child recheck reloads both tabs before replying with a diagnostic")
+unittest
+{
+	enum diagnostic = `{"type":"turn/stop","uuid":"diagnostic"}`;
+	enum row = `{"type":"turn/stop","uuid":"untranslatable"}`;
+	foreach (translationFails; [false, true])
+	{
+		auto f = new DriverHistoryPipelineFixture(true);
+		auto pipeline = f.pipeline;
+		auto tabs = new ResourceHistoryTabs(pipeline);
+		scope (exit) tabs.close();
+		openProvisionalResourceTabs(f, tabs);
+		pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string detail) {
+			assert(detail.canFind("child history fault"));
+			return diagnostic;
+		};
+		pipeline.handleRequestHistory(tabs.requester, f.tid);
+		assert(f.reads.length == 3);
+		if (translationFails)
+		{
+			pipeline.host_.injectAgentNameIntoSessionInit = (string event, string agentName) {
+				throw new Exception("child history fault");
+			};
+			f.reads[2].fulfill(DriverHistory([TranslatedEvent(row, row)]));
+		}
+		else
+			f.reads[2].reject(new Exception("child history fault"));
+		drainNextTicks();
+
+		auto reload = resourceHistoryReloadFrame(f.tid);
+		assert(tabs.survivor.sent == [reload]);
+		assert(!tabs.hub.isSubscribed(tabs.survivor, f.tid));
+		assert(tabs.requester.sent[0] == reload);
+		tabs.assertReply(f.tid, tabs.requester.sent[1 .. $], [diagnostic]);
+	}
+}
+
+@("A definitive child recheck reloads open tabs and serves cached history when they reopen")
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+
+	enum prefix = `{"type":"turn/stop","uuid":"child-prefix"}`;
+	enum live = `{"type":"turn/stop","uuid":"child-live"}`;
+	auto f = new DriverHistoryPipelineFixture(true);
+	auto pipeline = f.pipeline;
+	auto tabs = new ResourceHistoryTabs(pipeline);
+	scope (exit) tabs.close();
+	pipeline.host_.resourceFeedActivity = (int) {};
+	openProvisionalResourceTabs(f, tabs);
+	auto queued = new StubWebSocketAdapter;
+	tabs.hub.add(queued);
+	scope (exit) queued.disconnect("test complete", DisconnectType.requested);
+
+	pipeline.resolveResource(f.tid);
+	assert(f.task.history.needsResourceRecheck);
+	pipeline.handleRequestHistory(tabs.requester, f.tid);
+	pipeline.handleRequestHistory(queued, f.tid);
+	assert(f.reads.length == 3);
+	pipeline.appendLive(f.tid, TranslatedEvent(live, live));
+	f.reads[2].fulfill(DriverHistory([TranslatedEvent(prefix, prefix)], 2));
+	drainNextTicks();
+
+	auto reload = resourceHistoryReloadFrame(f.tid);
+	assert(tabs.survivor.sent == [reload]);
+	assert(!tabs.hub.isSubscribed(tabs.survivor, f.tid));
+	assert(tabs.requester.sent[0] == reload);
+	tabs.assertReply(f.tid, tabs.requester.sent[1 .. $], [prefix, live]);
+	assert(queued.sent[0] == reload);
+	tabs.assertReply(f.tid, queued.sent[1 .. $], [prefix, live]);
+
+	enum later = `{"type":"turn/stop","uuid":"after-reload"}`;
+	pipeline.appendLive(f.tid, TranslatedEvent(later, later));
+	assert(tabs.survivor.sent == [reload]);
+
+	auto requesterFrames = tabs.requester.sent.length;
+	pipeline.handleRequestHistory(tabs.survivor, f.tid);
+	drainNextTicks();
+	assert(f.reads.length == 3 && !f.task.history.needsResourceRecheck);
+	assert(tabs.requester.sent.length == requesterFrames);
+	tabs.assertReply(f.tid, tabs.survivor.sent[1 .. $], [prefix, live, later]);
+	assert(tabs.hub.isSubscribed(tabs.survivor, f.tid));
+}
+
+@("Queued resource replies omit live rows from an earlier generation")
+unittest
+{
+	enum live = `{"type":"turn/stop","uuid":"first-generation-live"}`;
+	enum current = `{"type":"turn/stop","uuid":"current-prefix"}`;
+	enum Reply { success, invalidBound, normalizationFault }
+	foreach (reply; [Reply.success, Reply.invalidBound, Reply.normalizationFault])
+	{
+		auto f = new DriverHistoryPipelineFixture(true);
+		auto pipeline = f.pipeline;
+		auto tabs = new ResourceHistoryTabs(pipeline);
+		scope (exit) tabs.close();
+		openProvisionalResourceTabs(f, tabs);
+		pipeline.host_.resourceFeedActivity = (int) {};
+		pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) {
+			if (reply == Reply.normalizationFault && event == current)
+				throw new Exception("replay normalization fault");
+			return event;
+		};
+
+		pipeline.handleRequestHistory(tabs.survivor, f.tid);
+		pipeline.handleRequestHistory(tabs.requester, f.tid, 0, reply == Reply.invalidBound ? 100 : 0);
+		assert(f.reads.length == 3);
+		const firstGeneration = f.task.history.generation;
+		pipeline.appendLive(f.tid, TranslatedEvent(live, live));
+		assert(tabs.survivor.sent.length == 0 && tabs.requester.sent.length == 0);
+
+		f.reads[2].fulfill(DriverHistory(recheckResource: true));
+		drainNextTicks();
+		tabs.assertReply(f.tid, tabs.survivor.sent, [live]);
+		tabs.survivor.sent = null;
+		assert(tabs.requester.sent.length == 0 && f.reads.length == 4);
+		assert(f.task.history.generation != firstGeneration);
+
+		f.reads[3].fulfill(DriverHistory([TranslatedEvent(current, current)]));
+		drainNextTicks();
+		auto reload = resourceHistoryReloadFrame(f.tid);
+		assert(tabs.survivor.sent == [reload]);
+		assert(!tabs.hub.isSubscribed(tabs.survivor, f.tid));
+		assert(tabs.requester.sent[0] == reload);
+		if (reply == Reply.success)
+			tabs.assertReply(f.tid, tabs.requester.sent[1 .. $], [current]);
+		else
+		{
+			assert(tabs.requester.sent.length == 2);
+			assert(!tabs.hub.isSubscribed(tabs.requester, f.tid));
+			auto error = jsonParse!ErrorMessage(tabs.requester.sent[1]);
+			assert(error.type == "error" && error.operation == "request_history");
+			if (reply == Reply.normalizationFault)
+				assert(error.message.canFind("replay normalization fault"));
+		}
+	}
+}
+
+@("A child run or resolution change cannot drop a pending lineage reload")
+unittest
+{
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+
+	enum prefix = `{"type":"turn/stop","uuid":"replacement-prefix"}`;
+	foreach (changeResolution; [false, true])
+	{
+		auto f = new DriverHistoryPipelineFixture(true);
+		auto pipeline = f.pipeline;
+		auto tabs = new ResourceHistoryTabs(pipeline);
+		scope (exit) tabs.close();
+		openProvisionalResourceTabs(f, tabs);
+		pipeline.handleRequestHistory(tabs.requester, f.tid, 0, changeResolution ? 100 : 0);
+		assert(f.reads.length == 3);
+
+		if (changeResolution)
+		{
+			auto access = f.resolution.requireAccess();
+			access.profile = NativeHistoryProfile(access.agent.driver, "/replacement-profile");
+			f.resolution = TaskHistoryResolution.access(access);
+			pipeline.resolveResource(f.tid);
+		}
+		else
+			pipeline.resourceHistoryStale(f.tid);
+		drainNextTicks();
+		assert(f.reads.length == 4);
+		f.reads[2].fulfill(DriverHistory([TranslatedEvent(prefix, prefix)]));
+		drainNextTicks();
+		assert(tabs.requester.sent.length == 0 && tabs.survivor.sent.length == 0);
+
+		f.reads[3].fulfill(DriverHistory([TranslatedEvent(prefix, prefix)]));
+		drainNextTicks();
+		auto reload = resourceHistoryReloadFrame(f.tid);
+		assert(tabs.survivor.sent == [reload]);
+		assert(!tabs.hub.isSubscribed(tabs.survivor, f.tid));
+		assert(tabs.requester.sent[0] == reload);
+		if (changeResolution)
+		{
+			assert(tabs.requester.sent.length == 2);
+			assert(jsonParse!ErrorMessage(tabs.requester.sent[1]).operation == "request_history");
+			assert(!tabs.hub.isSubscribed(tabs.requester, f.tid));
+		}
+		else
+			tabs.assertReply(f.tid, tabs.requester.sent[1 .. $], [prefix]);
+
+		pipeline.handleRequestHistory(tabs.survivor, f.tid);
+		assert(f.reads.length == 4);
+		tabs.assertReply(f.tid, tabs.survivor.sent[1 .. $], [prefix]);
+	}
+}
+
+@("A route-less Codex child re-reads provisional history on the next open")
+unittest
+{
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcResponse;
+	import ae.utils.serialization.store : SerializedObject;
+	alias SO = SerializedObject!(immutable(char));
+	import cydo.agent.drivers.codex.history : readThreadHistory;
+	import ae.utils.promise : resolve;
+	import ae.net.asockets : DisconnectType;
+
+	auto f = new DriverHistoryPipelineFixture(true);
+	bool indexReady;
+	int requests;
+	f.pipeline.host_.loadDriverHistory = (int tid, HistoryAccess access) {
+		++requests;
+		return readThreadHistory((string method, string params) {
+			auto pending = new Promise!JsonRpcResponse;
+			JsonRpcResponse response;
+			switch (method)
+			{
+				case "thread/read":
+					response.result = jsonParse!SO(
+						`{"thread":{"id":"child","historyMode":"paginated","cwd":"/work","cliVersion":"0.171.0","modelProvider":"openai","preview":""}}`);
+					break;
+				case "thread/turns/list":
+					if (!indexReady)
+						response.error = JsonRpcError.fromCode(JsonRpcErrorCode.methodNotFound, "index not ready");
+					else
+						response.result = jsonParse!SO(`{"data":[{"id":"turn","status":"completed"}],"nextCursor":null}`);
+					break;
+				case "thread/items/list":
+					response.result = jsonParse!SO(`{"data":[{"turnId":"turn","item":{"type":"agentMessage","id":"reply","text":"ready"}}],"nextCursor":null}`);
+					break;
+				default: assert(0, method);
+			}
+			pending.fulfill(response);
+			return pending;
+		}, access.target.id, "SYSTEM", delegate const(bool[string])() => null,
+			delegate Promise!void() => resolve(), delegate string(string path) {
+			assert(0, "Child history is paginated");
+		});
+	};
+	auto pipeline = f.pipeline;
+	pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
+	pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
+	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
+	pipeline.host_.onHistorySubscribed = (int) {};
+	int reloads;
+	pipeline.host_.resourceHistoryInvalidated = (int tid) {
+		assert(tid == f.tid);
+		assert(f.task.history.isLoaded && !f.task.history.needsResourceRecheck);
+		reloads++;
+	};
+
+	auto first = new StubWebSocketAdapter;
+	auto concurrent = new StubWebSocketAdapter;
+	auto second = new StubWebSocketAdapter;
+	scope (exit)
+	{
+		first.disconnect("test complete", DisconnectType.requested);
+		concurrent.disconnect("test complete", DisconnectType.requested);
+		second.disconnect("test complete", DisconnectType.requested);
+	}
+	pipeline.handleRequestHistory(first, f.tid);
+	pipeline.handleRequestHistory(concurrent, f.tid);
+	drainNextTicks();
+	assert(reloads == 0 && requests == 2 && f.task.history.isLoaded && f.task.history.length == 0);
+	assert(first.sent == concurrent.sent && first.sent.length > 0);
+	assert(jsonParse!TaskHistoryEndMessage(first.sent[$ - 1]).type == "task_history_end");
+
+	indexReady = true;
+	pipeline.handleRequestHistory(second, f.tid);
+	drainNextTicks();
+	assert(reloads == 1 && requests == 3 && f.task.history.length > 0);
+	assert(second.sent.canFind!(frame => frame.canFind(`"anchor":"through:turn"`)));
+	auto replied = second.sent.length;
+	pipeline.handleRequestHistory(second, f.tid);
+	drainNextTicks();
+	assert(reloads == 1 && requests == 3 && second.sent.length == 2 * replied);
 }

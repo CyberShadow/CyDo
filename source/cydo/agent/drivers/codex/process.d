@@ -374,7 +374,7 @@ class AppServerProcess : NativeRunHost
 		return TranslatedEvent(toJson(event), serializeRequest(request));
 	}
 
-	package void confirmedExit(int status)
+	package(cydo) void confirmedExit(int status)
 	{
 		observeTransportEnding(EndingCause.exited, "Codex app-server exited");
 		if (exitQueued_)
@@ -1184,6 +1184,7 @@ unittest
 }
 
 @("R8-2b and R8-3: Codex status and outcome agree for every short notification ordering")
+@("Codex thread run holds use native status ordering and confirmed process exit")
 unittest
 {
 	import cydo.agent.drivers.codex : TestCodexConnection;

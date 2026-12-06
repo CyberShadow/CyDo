@@ -428,6 +428,8 @@ struct DriverHistory
 	TranslatedEvent[] events;
 	ubyte mode;
 	ResourceDiscovery[] resources;
+	/// The current request can consume this prefix, but the next must re-read it.
+	bool recheckResource;
 	/// Native replay turns, including those without a visible history boundary.
 	string[] nativeTurnIds;
 }

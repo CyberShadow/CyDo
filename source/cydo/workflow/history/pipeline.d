@@ -6,6 +6,7 @@ version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
 import std.algorithm : any, canFind, startsWith;
 import std.algorithm.mutation : move;
+import std.exception : enforce;
 import std.file : append, exists, getSize, mkdirRecurse, read;
 import std.format : format;
 import std.logger : infof, tracef, warningf;
@@ -102,6 +103,7 @@ struct HistoryEventPipelineHost
 		ClaudeCodeAgent.HistoryPromptUuids uuids, const(string)[] ambiguous) seedClaudePromptVerdict;
 	void delegate(int tid, ResourceDiscovery[] discoveries) discoverResources;
 	void delegate(int tid) resourceFeedActivity;
+	bool delegate() shuttingDown;
 }
 
 /// The user_message/consumed confirmations recorded at `lineNum`.
@@ -200,7 +202,6 @@ class HistoryEventPipeline
 	}
 
 	private ResourceLoad[int] resourceLoads_;
-
 	this(HistoryEventPipelineHost host)
 	{
 		host_ = host;
@@ -292,12 +293,11 @@ class HistoryEventPipeline
 		return resolution;
 	}
 
-	private bool resetResourceHistory(TaskData* task, TaskHistoryResolution resolution)
+	private bool resetResourceHistory(TaskData* task, TaskHistoryResolution resolution,
+		bool recheck = false)
 	{
-		auto loaded = task.history.isLoaded;
 		resourceLoads_.remove(task.tid);
-		task.history.resetResource(resolution);
-		return loaded;
+		return task.history.resetResource(resolution, recheck);
 	}
 
 	void prepareRewindView(int tid)
@@ -412,6 +412,8 @@ class HistoryEventPipeline
 					{
 						prepareRewindView(tid);
 						auto resolution = resolveResource(tid);
+						if (td.history.needsResourceRecheck)
+							resetResourceHistory(td, resolution, recheck: true);
 						queue.pending[0].resolvedGeneration = td.history.generation;
 						if (!td.history.isLoaded)
 						{
@@ -465,8 +467,7 @@ class HistoryEventPipeline
 
 	private void startDriverLoad(int tid, TaskData* td, HistoryQueue queue, HistoryAccess access)
 	{
-		bool resource = td.resource.isVirtual;
-		if (resource)
+		if (td.resource.isVirtual)
 		{
 			startResourceDriverLoad(tid, td, queue, access);
 			return;
@@ -669,7 +670,7 @@ class HistoryEventPipeline
 				if (failure !is null)
 					throw failure;
 				outcome.history = translatedDriverHistory(tid, task.agentName, value);
-			}, value.mode, &unavailable);
+			}, value.mode, &unavailable, value.recheckResource);
 		catch (Exception error)
 			publicationFailure = error;
 		drainHistoryQueue(tid, queue, publicationFailure);
@@ -677,7 +678,7 @@ class HistoryEventPipeline
 
 	private bool settleResourceLoad(int tid, ResourceLoad load,
 		scope void delegate(ref ResourceOutcome) build, ubyte mode = 0,
-		UnavailableHistory* failureContext = null)
+		UnavailableHistory* failureContext = null, bool recheck = false)
 	{
 		auto task = host_.getTask(tid);
 		if (task is null || task.history.generation != load.generation)
@@ -687,7 +688,7 @@ class HistoryEventPipeline
 				resourceLoads_.remove(tid);
 		auto outcome = buildResourceOutcome(task, load, build, failureContext);
 		if (!task.history.installResource(load.generation, outcome.history, load.replay, mode,
-			outcome.diagnostic, outcome.feedHistory, outcome.missing))
+			outcome.diagnostic, outcome.feedHistory, missing: outcome.missing, recheck: recheck))
 			return false;
 		task.visibleTurnAnchors = outcome.anchors;
 		if (outcome.missing)
@@ -695,6 +696,9 @@ class HistoryEventPipeline
 			task.resourceMissing = true;
 			host_.publishTaskSnapshot(tid);
 		}
+		// Reload-driven requests must see definitive history, or they would recheck again.
+		if (task.history.takeResourceReload())
+			host_.resourceHistoryInvalidated(tid);
 		publishInstalledGeneration(tid, task);
 		foreach (_; outcome.feeds)
 			host_.resourceFeedActivity(tid);
@@ -1708,17 +1712,18 @@ class HistoryEventPipeline
 		@property ResourceRunState state() const { return tail.state; }
 	}
 
-	static ResourceRunUpdate prepareResourceRun(TaskData* task, ResourceDiscovery discovery)
+	ResourceRunUpdate prepareResourceRun(TaskData* task, ResourceDiscovery discovery)
 	{
 		ResourceRunUpdate update;
 		if (task !is null)
 			update.tail = task.history.resourceTail;
+		assert(discovery.resource.kind != TaskResourceKind.codex_thread);
 		if (discovery.runId.length)
 			update.invalidate = update.tail.observe(discovery.runId, discovery.runState).invalidate;
 		else
 		{
 			auto previous = update.tail.state;
-			update.tail.observeCold(discovery.runState);
+			update.tail.observeWithoutRun(discovery.runState);
 			update.invalidate = update.tail.state != previous;
 		}
 		return update;
@@ -1733,11 +1738,19 @@ class HistoryEventPipeline
 			resolveResource(tid, invalidate: true);
 	}
 
+	void resourceHistoryStale(int tid)
+	{
+		auto task = host_.getTask(tid);
+		if (task.history.isLoaded || tid in resourceLoads_)
+			resolveResource(tid, invalidate: true);
+	}
+
 	version (unittest)
 	void observeResourceRun(int tid, string runId, ResourceRunState state)
 	{
-		applyResourceRun(tid, prepareResourceRun(host_.getTask(tid),
-			ResourceDiscovery(runId: runId, runState: state)));
+		auto task = host_.getTask(tid);
+		applyResourceRun(tid, prepareResourceRun(task,
+			ResourceDiscovery(resource: task.resource, runId: runId, runState: state)));
 	}
 
 	void deliverResourceRun(int tid)

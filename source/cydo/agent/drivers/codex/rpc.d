@@ -191,6 +191,14 @@ struct ThreadReadParams
 }
 
 @RPCFlatten @JSONPartial
+struct ThreadListParams
+{
+	string ancestorThreadId;
+	uint limit;
+	@JSONOptional string cursor;
+}
+
+@RPCFlatten @JSONPartial
 struct ThreadTurnsListParams
 {
 	string threadId;
@@ -547,6 +555,35 @@ struct ThreadMetadata
 struct ThreadMetadataResult
 {
 	ThreadMetadata thread;
+}
+
+@JSONPartial
+struct ThreadListEntry
+{
+	@JSONPartial static struct Source
+	{
+		@JSONPartial static struct SubAgent
+		{
+			@JSONPartial static struct ThreadSpawn { @JSONOptional string agent_path; }
+			@JSONOptional ThreadSpawn thread_spawn;
+		}
+		@JSONOptional SubAgent subAgent;
+	}
+
+	string id;
+	string parentThreadId;
+	CodexThreadStatus status;
+	@JSONOptional string agentNickname;
+	@JSONOptional Nullable!bool canAcceptDirectInput;
+	@JSONOptional string preview;
+	@JSONOptional Source source;
+}
+
+@JSONPartial
+struct ThreadListResult
+{
+	ThreadListEntry[] data;
+	@JSONOptional string nextCursor;
 }
 
 /// One page of thread/turns/list.
