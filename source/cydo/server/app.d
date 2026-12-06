@@ -1192,26 +1192,13 @@ class App
 		{
 			transport.stopAuthSweep();
 			server.close();
-			// server.close() only disconnects idle connections; force-close any
-			// remaining active ones (e.g. in-flight HTTP requests) so the event
-			// loop can drain. WebSocket-upgraded connections have conn = null
-			// (set during upgrade in ae's BaseHttpServerConnection), so guard
-			// against that before accessing conn.state.
+			// server.close() only disconnects idle connections; force-close in-flight requests so the loop can drain.
 			{
 				import std.array : array;
 				import ae.net.asockets : disconnectable;
 				foreach (c; server.connections.iterator.array)
-					if (c.conn !is null && c.conn.state.disconnectable)
+					if (c.conn.state.disconnectable)
 						c.conn.disconnect("shutting down");
-			}
-			// WebSocket-upgraded connections have conn=null but retain a non-daemon
-			// idle TimerTask in ae's mainTimer, which prevents the event loop from
-			// exiting. Cancel those timers so the event loop can drain cleanly.
-			{
-				import std.array : array;
-				foreach (c; server.connections.iterator.array)
-					if (c.conn is null && c.timer !is null && !c.timer.when().isNull)
-						c.timer.cancelIdleTimeout();
 			}
 		}
 		jsonlTracker.stopAllWatches();
@@ -1263,7 +1250,7 @@ class App
 				import std.array : array;
 				import ae.net.asockets : disconnectable;
 				foreach (c; mcpServer.connections.iterator.array)
-					if (c.conn !is null && c.conn.state.disconnectable)
+					if (c.conn.state.disconnectable)
 						c.conn.disconnect("shutting down");
 			}
 		}
