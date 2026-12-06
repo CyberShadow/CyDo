@@ -1,4 +1,3 @@
-test cydo.agent.contract -> cydo.agent.resolver
 test cydo.agent.drivers.claude -> cydo.domain.tasks.model
 test cydo.agent.drivers.claude -> cydo.workflow.history.jsonl_tracker
 test cydo.agent.drivers.claude -> cydo.workflow.history.native_history
