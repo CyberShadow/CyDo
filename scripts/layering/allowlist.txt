@@ -1,4 +1,3 @@
-test cydo.agent.drivers.copilot -> cydo.workflow.history.jsonl_store
 test cydo.runtime.config.watcher -> cydo.domain.task_types.catalog
 test cydo.runtime.config.watcher -> cydo.domain.task_types.definition
 test cydo.runtime.config.watcher -> cydo.server.config_resolution
