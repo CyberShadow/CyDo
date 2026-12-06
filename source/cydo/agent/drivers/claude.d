@@ -716,6 +716,61 @@ class ClaudeCodeAgent : Agent
 		int line;
 	}
 
+	package(cydo) static struct HistoryPromptUuids
+	{
+		private struct UserRow
+		{
+			string firstPrompt;
+			bool ambiguous;
+		}
+
+		private UserRow[string] users;
+
+		bool observe(const ref ClassifiedRow input)
+		{
+			auto uuid = input.probe.uuid;
+			if (input.probe.kind != HistoryRowKind.prompt || uuid.length == 0)
+				return false;
+			auto row = &users.require(uuid);
+			if (row.ambiguous)
+				return false;
+			if (row.firstPrompt.length == 0)
+				row.firstPrompt = input.row;
+			else if (row.firstPrompt != input.row)
+			{
+				row.ambiguous = true;
+				row.firstPrompt = null;
+				return true;
+			}
+			return false;
+		}
+
+		bool contains(string uuid) const
+		{
+			return (uuid in users) !is null;
+		}
+
+		bool ambiguous(string uuid) const
+		{
+			auto row = uuid in users;
+			return row !is null && row.ambiguous;
+		}
+	}
+
+	package(cydo) static HistoryPromptUuids historyPromptUuids(string content)
+	{
+		import cydo.foundation.text.jsonl : jsonlRows;
+
+		HistoryPromptUuids verdict;
+		foreach (row; content.jsonlRows)
+			if (row.length)
+			{
+				auto input = ClassifiedRow(row, parseHistoryRow(row));
+				verdict.observe(input);
+			}
+		return verdict;
+	}
+
 	version (unittest) package(cydo) static size_t historyRowClassifications;
 
 	import cydo.agent.drivers.claude_branches : ClaudeRewindFailure, ClaudeRewindRow;

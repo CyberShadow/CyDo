@@ -21198,3 +21198,87 @@ unittest
 		task.turns.closeTurnForTest();
 	}
 }
+
+@("Opening Claude history with a repeated user UUID")
+unittest
+{
+	import std.exception : collectException;
+	import cydo.domain.tasks.model : parseTaskEnvelope;
+	import cydo.protocol : HistoryBoundaryKind;
+	import cydo.workflow.history.jsonl_store : AmbiguousClaudePromptUuid, editClaudeJsonlMessage, HistorySnapshotBoundary;
+	import cydo.workflow.history.operations : HistoryBoundaryEvent;
+
+	enum repeatedUuid = "01d1f1a2-9785-409e-b4fb-32bf13cf435e";
+
+	withDeferredBrowserTranscript(import("claude-repeated-user-uuid.ldjson"), "claude", (fixture) {
+		fixture.app.historyPipeline.ensureHistoryLoaded(fixture.tid);
+		auto td = &fixture.app.tasks[fixture.tid];
+		assert(td.history.isLoaded);
+		size_t prompts;
+		bool firstReply, secondReply;
+		foreach (ref entry; td.history)
+		{
+			auto raw = cast(string) entry.toGC();
+			auto view = parseTaskEnvelope!JSONFragment(raw);
+			if (view.isUnconfirmed)
+				continue;
+			auto event = jsonParse!HistoryBoundaryEvent(view.event.json);
+			assert(event.history_boundary.anchor != repeatedUuid, raw);
+			if (event.type == "cydo/task_diagnostic")
+			{
+				auto diagnostic = jsonParse!TaskDiagnosticEvent(view.event.json);
+				assert(diagnostic.subject != "Failed to load session history", diagnostic.body);
+			}
+			if (event.type != "item/started")
+				continue;
+			auto item = jsonParse!ItemStartedEvent(view.event.json);
+			if (item.item_type == "text")
+			{
+				firstReply |= item.text == "First reply.";
+				secondReply |= item.text == "Second reply.";
+			}
+			if (!event.isConversationUser)
+				continue;
+			assert(extractContentText(item.content) == "same prompt", raw);
+			assert(item.history_boundary.anchor.length == 0, raw);
+			++prompts;
+		}
+		assert(prompts == 2, format("Expected two canonical Claude prompts, got %s", prompts));
+		assert(firstReply && secondReply,
+			format("Expected both Claude replies, got first=%s second=%s", firstReply, secondReply));
+
+		auto access = fixture.app.resolveTaskHistory(fixture.tid).requireAccess();
+		auto snapshot = fixture.app.historyPipeline.readHistorySnapshot(fixture.tid, access);
+		assert(snapshot.lastUserAnchorAmbiguous);
+		HistorySnapshotBoundary boundary;
+		assert(!snapshot.find(repeatedUuid, boundary));
+		foreach (anchor; ["msg_01FirstReply", "msg_02SecondReply"])
+		{
+			assert(snapshot.find(anchor, boundary), anchor);
+			assert(boundary.boundary.kind == HistoryBoundaryKind.agent_turn, anchor);
+		}
+		auto editError = collectException!AmbiguousClaudePromptUuid(
+			editClaudeJsonlMessage(access.path, access.agent, repeatedUuid, "edited"));
+		assert(editError !is null && editError.msg == "Message UUID is ambiguous in history: " ~ repeatedUuid);
+	});
+}
+
+@("Claude replay uses the full file's prompt verdict across its watermark")
+unittest
+{
+	import cydo.domain.tasks.model : parseTaskEnvelope;
+
+	enum first = `{"type":"user","uuid":"shared","message":{"role":"user","content":"first"}}` ~ "\n";
+	enum second = `{"type":"user","uuid":"shared","message":{"role":"user","content":"second"}}` ~ "\n";
+
+	foreach (transcript; [first, first ~ second])
+		withDeferredBrowserTranscript(transcript, "claude", (fixture) {
+			auto td = &fixture.app.tasks[fixture.tid];
+			td.history.reset(Watermark.atBytes(first.length));
+			fixture.app.historyPipeline.ensureHistoryLoaded(fixture.tid);
+			assert(td.history.length == 1);
+			auto event = parseTaskEnvelope!ItemStartedEvent(cast(string) td.history[0].toGC()).event;
+			assert(event.history_boundary.anchor == (transcript == first ? "shared" : null));
+			assert(extractContentText(event.content) == "first");
+		});
+}

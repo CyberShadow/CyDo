@@ -1670,6 +1670,7 @@ EOF
               fileset = lib.fileset.unions [
                 backendFiles
                 ./defs
+                ./tests/data/claude-repeated-user-uuid.ldjson
                 ./web/public/manifest.json
                 ./web/src/components/TaskTypeIcon.tsx
               ];

@@ -4,6 +4,10 @@ version (unittest) import cydo.foundation.testing : TestDir;
 
 import core.lifetime : move;
 
+import cydo.agent.contract : Agent;
+
+import cydo.workflow.history.jsonl_edit : replaceUserMessageContent;
+
 import std.format : format;
 import std.string : representation;
 
@@ -33,6 +37,7 @@ struct HistorySnapshot
 	string content;
 	bool[int] ineligible;
 	HistorySnapshotBoundary[] boundaries;
+	bool lastUserAnchorAmbiguous;
 
 	bool find(string anchor, out HistorySnapshotBoundary result) const
 	{
@@ -56,6 +61,7 @@ struct HistorySnapshot
 
 	string lastUserAnchor() const
 	{
+		assert(!lastUserAnchorAmbiguous, "Native conversation undo requires an unambiguous user UUID");
 		foreach_reverse (ref entry; boundaries)
 			if (entry.boundary.kind == HistoryBoundaryKind.user)
 				return entry.boundary.anchor;
@@ -237,43 +243,75 @@ ForkResult forkTask(ref Persistence persistence, int sourceTid,
 		destination.sessionId, destination.path);
 }
 
-/// Edit a message in a JSONL file by replacing its content.
-/// matchFn checks whether a line matches the target ID.
-/// editFn transforms the matched line (receives original, returns replacement).
-/// Returns true if the message was found and edited, false otherwise.
+class AmbiguousClaudePromptUuid : Exception
+{
+	this(string uuid)
+	{
+		super("Message UUID is ambiguous in history: " ~ uuid);
+	}
+}
+
+bool editClaudeJsonlMessage(string path, Agent agent, string uuid, string content)
+{
+	import std.file : exists, write;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+
+	if (path.length == 0 || !exists(path))
+		return false;
+	string tail;
+	auto prefix = readCompleteJsonl(path, tail);
+	auto verdict = ClaudeCodeAgent.historyPromptUuids(prefix);
+	if (verdict.ambiguous(uuid))
+		throw new AmbiguousClaudePromptUuid(uuid);
+	auto isPrompt = verdict.contains(uuid);
+	auto output = editJsonlMessageContent(prefix, uuid,
+		(line, number, id) => agent.historyRecordIdMatchesLine(line, number, id)
+			&& (!isPrompt || agent.isHistoryPrompt(line)),
+		line => replaceUserMessageContent(line, content), isPrompt);
+	if (output.length == 0)
+		return false;
+	write(path, output ~ tail);
+	return true;
+}
+
+/// Edit the first matching message in a JSONL file.
 bool editJsonlMessage(string jsonlPath, string targetId,
 	bool delegate(string line, int lineNum, string id) matchFn,
-	string delegate(string line) editFn, bool completeOnly = false)
+	string delegate(string line) editFn)
 {
 	import std.file : exists, readText, write;
 	if (jsonlPath.length == 0 || !exists(jsonlPath))
 		return false;
+	auto output = editJsonlMessageContent(readText(jsonlPath), targetId, matchFn, editFn, false);
+	if (output.length == 0)
+		return false;
+	write(jsonlPath, output);
+	return true;
+}
 
-	string tail;
-	auto prefix = completeOnly ? readCompleteJsonl(jsonlPath, tail) : readText(jsonlPath);
-	string output;
-	bool found = false;
-	int lineNum = 0;
-	foreach (line; prefix.jsonlRows)
+private string editJsonlMessageContent(string content, string targetId,
+	bool delegate(string, int, string) matchFn, string delegate(string) editFn, bool editIdenticalCopies)
+{
+	string output, matched, replacement;
+	int lineNum;
+	foreach (line; content.jsonlRows)
 	{
-		lineNum++;
+		++lineNum;
 		if (line.length == 0)
 			continue;
 
-		if (!found && matchFn(line, lineNum, targetId))
+		if (matched.length == 0 && matchFn(line, lineNum, targetId))
 		{
-			found = true;
-			output ~= editFn(line) ~ "\n";
+			matched = line;
+			replacement = editFn(line);
+			output ~= replacement ~ "\n";
 		}
+		else if (editIdenticalCopies && line == matched)
+			output ~= replacement ~ "\n";
 		else
 			output ~= line ~ "\n";
 	}
-
-	if (!found)
-		return false;
-
-	write(jsonlPath, output ~ tail);
-	return true;
+	return matched.length ? output : null;
 }
 
 /// Apply a driver's interrupted-tool-call repair to an on-disk session file.
@@ -974,4 +1012,32 @@ unittest
 	assert(outcomes.length == 2);
 	assert(outcomes[1].kind == ClaudeQueueOutcomeKind.turnStart);
 	assert(outcomes[7].kind == ClaudeQueueOutcomeKind.queued);
+}
+
+@("Claude editing uses prompt ambiguity and selects the prompt over a tool result")
+unittest
+{
+	import std.array : array;
+	import std.file : readText, write;
+	import std.path : buildPath;
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+
+	auto scratch = TestDir("js");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	auto agent = new ClaudeCodeAgent();
+	enum tool = `{"type":"user","uuid":"shared","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu","content":"result"}]}}` ~ "\n";
+	enum prompt = `{"type":"user","uuid":"shared","message":{"role":"user","content":"before"}}` ~ "\n";
+	write(path, tool ~ prompt);
+	assert(editClaudeJsonlMessage(path, agent, "shared", "after"));
+	@JSONPartial static struct EditedPrompt
+	{
+		@JSONPartial static struct Message { string role, content; }
+		string type, uuid;
+		Message message;
+	}
+	auto rows = readText(path).jsonlRows.array;
+	assert(rows.length == 2 && rows[0] == tool[0 .. $ - 1]);
+	auto edited = jsonParse!EditedPrompt(rows[1]);
+	assert(edited.type == "user" && edited.uuid == "shared");
+	assert(edited.message.role == "user" && edited.message.content == "after");
 }

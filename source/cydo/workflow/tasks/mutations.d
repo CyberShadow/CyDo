@@ -39,7 +39,7 @@ import cydo.workflow.history.operations : NativeSessionState, HistoryOperation,
 	HistoryBoundaryEvent, HistoryOperationMechanism, allowsFileRevert, allowsOperation, operationMechanism,
 	selectHistoryOperations, supportsMessageEditing, supportsRawEventEditing;
 import cydo.workflow.history.jsonl_store : countHistoryLinesAfter,
-	editJsonlMessage, forkTask, HistoryForkDestination, HistorySnapshot, HistorySnapshotBoundary, spliceJsonlByLine,
+	AmbiguousClaudePromptUuid, editClaudeJsonlMessage, editJsonlMessage, forkTask, HistoryForkDestination, HistorySnapshot, HistorySnapshotBoundary, spliceJsonlByLine,
 	truncateJsonl;
 import cydo.workflow.history.native_history : HistoryAccess,
 	TaskHistoryResolution, TaskHistoryResolutionKind;
@@ -390,6 +390,12 @@ public:
 			}
 			auto mechanism = operationMechanism(entry.boundary, entry.opensConversation, operations,
 				HistoryOperation.undo);
+			if (mechanism == HistoryOperationMechanism.claude_native
+				&& json.revert_conversation && snapshot.lastUserAnchorAmbiguous)
+			{
+				ws.sendError(tid, "Native undo is unavailable because the latest Claude prompt UUID is ambiguous");
+				return;
+			}
 			auto canRevertFiles = offersFileRevert(ta, boundary);
 			if (json.revert_files && !canRevertFiles)
 			{
@@ -542,15 +548,23 @@ public:
 				}
 			}
 		}
-		else
-			edited = editJsonlMessage(jsonlPath, targetUuid,
-				&ta.historyRecordIdMatchesLine,
-				(string line) => replaceUserMessageContent(line, newContent), ta.driver == AgentDriver.claude);
-		if (!edited && fallbackUuid.length > 0)
+		try
 		{
-			edited = editJsonlMessage(jsonlPath, fallbackUuid,
-				&ta.historyRecordIdMatchesLine,
-				(string line) => replaceUserMessageContent(line, newContent), ta.driver == AgentDriver.claude);
+			if (ta.driver == AgentDriver.claude)
+			{
+				if (!targetUuid.startsWith("enqueue-"))
+					edited = editClaudeJsonlMessage(jsonlPath, ta, targetUuid, newContent);
+				if (!edited && fallbackUuid.length > 0)
+					edited = editClaudeJsonlMessage(jsonlPath, ta, fallbackUuid, newContent);
+			}
+			else
+				edited = editJsonlMessage(jsonlPath, targetUuid, &ta.historyRecordIdMatchesLine,
+					line => replaceUserMessageContent(line, newContent));
+		}
+		catch (AmbiguousClaudePromptUuid error)
+		{
+			ws.send(Data(toJson(ErrorMessage("error", error.msg, tid)).representation));
+			return;
 		}
 		if (!edited)
 		{
@@ -3792,9 +3806,10 @@ unittest
 
 	enum prompt = `{"type":"user","uuid":"shared","sessionId":"source-session","message":{"content":"first"}}` ~ "\n";
 	enum reply = `{"type":"assistant","uuid":"reply","parentUuid":"shared","sessionId":"source-session","message":{"id":"M","content":[{"type":"text","text":"reply"}]}}` ~ "\n";
+	enum ambiguous = `{"type":"user","uuid":"shared","parentUuid":"reply","sessionId":"source-session","message":{"content":"second"}}` ~ "\n";
 	enum boundaryless = `{"type":"file-history-snapshot","uuid":"trailing","sessionId":"source-session"}` ~ "\n";
 
-	foreach (trailing; [boundaryless])
+	foreach (trailing; [ambiguous, boundaryless])
 	{
 		auto scratch = TestDir("mu");
 		auto path = buildPath(scratch.path, "history.jsonl");

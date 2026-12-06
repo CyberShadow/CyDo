@@ -581,16 +581,28 @@ class HistoryEventPipeline
 			if (orphan || ta is null)
 				return LoadedHistory.init;
 
-			string content;
+			string content, claudeVerdictContent;
 			if (scratch !is null)
 				content = scratch.content;
 			else if (jsonlPath.length > 0 && maxBytes > 0 && exists(jsonlPath))
-				content = completeJsonlPrefix(cast(string) read(jsonlPath, cast(size_t) maxBytes));
+			{
+				if (ta.driver == AgentDriver.claude)
+				{
+					claudeVerdictContent = cast(string) read(jsonlPath);
+					import std.algorithm : min;
+					content = completeJsonlPrefix(claudeVerdictContent[0 .. min(maxBytes, claudeVerdictContent.length)]);
+				}
+				else
+					content = completeJsonlPrefix(cast(string) read(jsonlPath, cast(size_t) maxBytes));
+			}
 			auto inactiveLines = ta.inactiveHistoryLines(content, jsonlPath);
 			queueClassification = ClaudeQueueClassification.init;
 			queueOutcomeTargets = null;
+			ClaudeCodeAgent.HistoryPromptUuids claudePromptUuids;
 			if (ta.driver == AgentDriver.claude && content.length > 0)
 			{
+				claudePromptUuids = ClaudeCodeAgent.historyPromptUuids(
+					completeJsonlPrefix(claudeVerdictContent.length ? claudeVerdictContent : content));
 				queueClassification = classifyClaudeQueueRecords(content, inactiveLines, jsonlPath);
 				foreach (enqueueLine, outcome; queueClassification.outcomes)
 					if (outcome.kind != ClaudeQueueOutcomeKind.queued)
@@ -742,6 +754,14 @@ class HistoryEventPipeline
 					probe.uuid.length > 0 ? probe.uuid : probe.item_id, boundary);
 				if (ta.driver == AgentDriver.claude)
 				{
+					if (boundary.kind == PersistedHistoryBoundaryKind.user)
+					{
+						auto ambiguous = claudePromptUuids.ambiguous(boundary.anchor);
+						if (scratch !is null)
+							scratch.lastUserAnchorAmbiguous = ambiguous;
+						if (ambiguous)
+							continue;
+					}
 					if (boundary.anchor in claudeAnchors)
 						throw new ClaudeHistoryError("Claude persisted history boundary anchor must be unique",
 							line, claudeBoundaryField(boundary.kind));
