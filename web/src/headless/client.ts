@@ -112,12 +112,12 @@ export class HarnessClient {
               this.received.push(msg);
               this.control(msg);
             },
-            onTaskMessage: (tid, event, seq, ts) => {
+            onTaskMessage: (tid, event, seq, ts, refs) => {
               this.received.push(
                 seq === undefined ? { tid, event } : { tid, event, seq },
               );
               if (!this.historyRequests.isDeleted(tid))
-                this.model.applyEvent(tid, event, seq, ts);
+                this.model.applyEvent(tid, event, seq, ts, refs);
             },
             onHistoryBoundaryReplaced: (tid, event, seq) => {
               this.received.push({

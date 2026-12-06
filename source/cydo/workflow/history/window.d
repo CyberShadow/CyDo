@@ -308,3 +308,54 @@ unittest
 
 	assert(selectReplayWindow(history, 1, 0).start == rootStart);
 }
+
+@("Shared window reference streams preserve stamped bases at every selected cut")
+unittest
+{
+	import std.algorithm : sort, uniq;
+	import std.array : array;
+	import std.format : format;
+	import ae.utils.json : JSONFragment, JSONPartial;
+	import cydo.protocol : Base;
+
+	@JSONPartial static struct Frame
+	{
+		size_t seq;
+		JSONFragment event, base, anchor_base;
+	}
+
+	@JSONPartial static struct Stream
+	{
+		string name, driver;
+		Frame[] frames;
+		size_t[] cuts;
+	}
+
+	foreach (stream; jsonParse!(Stream[])(import("window-reference-streams.json")))
+	{
+		HistoryStore history;
+		history.reset(Watermark.none());
+		history.configureDriver(stream.driver);
+		foreach (frame; stream.frames)
+		{
+			assert(frame.seq == history.length, stream.name);
+			auto envelope = format(`{"tid":1,"ts":%s,"event":%s}`, frame.seq, frame.event.json);
+			history.appendLive(Data(envelope.representation), null);
+			auto actual = history.baseAt(frame.seq);
+			assert(Base.wire(actual.primary).json == frame.base.json,
+				format("%s, seq %s: primary base was %s, expected %s",
+					stream.name, frame.seq, Base.wire(actual.primary).json, frame.base.json));
+			assert(Base.wire(actual.anchor).json == frame.anchor_base.json,
+				format("%s, seq %s: anchor base was %s, expected %s",
+					stream.name, frame.seq, Base.wire(actual.anchor).json, frame.anchor_base.json));
+		}
+
+		size_t[] starts = [0];
+		foreach (budget; 1 .. history.length)
+			starts ~= selectReplayWindow(history, budget, 0).start;
+		assert(starts.sort.uniq.array == stream.cuts,
+			format("%s: selected cuts %s, expected %s", stream.name, starts, stream.cuts));
+		if (stream.name == "S1: split nested context owner")
+			assert(selectReplayWindow(history, 3, 0).start == 3, stream.name);
+	}
+}

@@ -1,3 +1,4 @@
+import { reduceFixtureTaskEvent as reduceTaskEvent } from "./testing/isolatedEventFixtures";
 import { expect, it } from "vitest";
 import type {
   ControlMessage,
@@ -8,7 +9,6 @@ import {
   acknowledgeRecoveredDrafts,
   appendRecoveredDraft,
   applyTaskControl,
-  reduceTaskEvent,
   reduceUnconfirmedUserMessage,
   enqueueHistoryRequest,
   taskStateFromCreated,

@@ -4,6 +4,7 @@ import {
   canonicalReplay,
   reducerStarts,
   replay,
+  stampHistoryOperations,
   transcript,
   unconfirmedPositions,
   type HistoryOperation,
@@ -37,34 +38,24 @@ function contractStarts(operations: HistoryOperation[], resultCloses: boolean) {
 }
 
 describe.each(rowBoundaryStreams)("$name", (stream) => {
-  const { driver, operations, allSplits, preWindowNotification } = stream;
+  const { driver, operations, allSplits } = stream;
   const initial = { ...makeTaskState(1), driver };
   const starts = reducerStarts(initial, operations);
   const positions = unconfirmedPositions(operations);
-
-  function expectedWindowTranscript(
-    state: ReturnType<typeof replay>,
-    start: number,
-  ) {
-    if (
-      preWindowNotification === undefined ||
-      start <= preWindowNotification.start
-    )
-      return transcript(state, start, positions);
-    // Accepted limitation for this fixture's standalone start outside the cut.
-    return transcript(
-      {
-        ...state,
-        messages: state.messages.filter(
-          (row) =>
-            row.subtype !== "task_lifecycle" ||
-            row.seq !== preWindowNotification.completion,
-        ),
-      },
-      start,
-      positions,
+  const notifications = operations.filter((op) => {
+    if (op.kind !== "event" || op.event.type !== "task/notification")
+      return false;
+    const { task_id, run_id } = op.event;
+    return !operations.some(
+      (start) =>
+        start.kind === "event" &&
+        start.seq < op.seq &&
+        start.event.type === "task/started" &&
+        start.event.tool_use_id !== undefined &&
+        start.event.task_id === task_id &&
+        start.event.run_id === run_id,
     );
-  }
+  });
 
   it("has exactly the reducer's cuts under the root boundary contract", () => {
     expect(contractStarts(operations, true)).toEqual(starts);
@@ -76,8 +67,16 @@ describe.each(rowBoundaryStreams)("$name", (stream) => {
       const full = replay(initial, operations, 0);
       const window = replay(initial, operations, start);
       expect(transcript(window, start, positions)).toEqual(
-        expectedWindowTranscript(full, start),
+        transcript(full, start, positions),
       );
+      for (const notification of notifications) {
+        if (start > notification.seq) continue;
+        for (const state of [full, window]) {
+          expect(
+            state.messages.find((row) => row.seq === notification.seq)?.subtype,
+          ).toBe("task_lifecycle");
+        }
+      }
       expect(canonicalReplay(replay(window, operations, 0), window)).toEqual(
         canonicalReplay(full, initial),
       );
@@ -99,7 +98,7 @@ describe.each(rowBoundaryStreams)("$name", (stream) => {
         expect(
           transcript(windowLive, start, positions),
           `history/live split ${split}`,
-        ).toEqual(expectedWindowTranscript(fullLive, start));
+        ).toEqual(transcript(fullLive, start, positions));
       }
     },
   );
@@ -214,12 +213,14 @@ it.each(["stored", "live"])(
       },
       { type: "turn/stop" },
     ];
-    const ops: HistoryOperation[] = events.map((event, seq) => ({
-      kind: "event",
-      event,
-      seq,
-      ts: seq + 1,
-    }));
+    const ops: HistoryOperation[] = stampHistoryOperations(
+      events.map((event, seq) => ({
+        kind: "event",
+        event,
+        seq,
+        ts: seq + 1,
+      })),
+    );
     const cut = 2;
     const initial = makeTaskState(1, false);
     const build = (start: number) =>

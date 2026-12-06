@@ -35,3 +35,14 @@ subPackage {
 	dflags "-lowmem" platform="ldc"
 	dependency "ae" version="~>0.0.4055"
 }
+
+subPackage {
+	name "reference-parity"
+	description "Compare Vitest history reference streams with the server index"
+	targetType "executable"
+	targetPath "build"
+	sourcePaths "tools/reference-parity"
+	importPaths "source"
+	sourceFiles "source/cydo/protocol/package.d" "source/cydo/protocol/references.d" "source/cydo/protocol/context_order.d"
+	dependency "ae" version="~>0.0.3817"
+}

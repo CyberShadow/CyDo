@@ -1,3 +1,4 @@
+import { historyReferenceTargets } from "./historyReferenceTargets";
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import type { AgnosticEvent, ControlMessage } from "./protocol";
 
@@ -58,10 +59,65 @@ export interface HistoryReferences {
   launcherBase?: number | null;
 }
 
-function readBase(value: unknown): number | null | undefined {
+type ReferenceRule = "absent" | "nullable" | "non-null";
+
+export function validateHistoryReferences(
+  event: AgnosticEvent | "receipt" | undefined,
+  seq: number | undefined,
+  refs: HistoryReferences | undefined,
+  frameType = typeof event === "string"
+    ? event
+    : (event?.type ?? "unconfirmedUserEvent"),
+): void {
+  const targets = historyReferenceTargets(event);
+  for (const [field, value] of [
+    ["base", refs?.base],
+    ["anchor_base", refs?.anchorBase],
+    ["launcher_base", refs?.launcherBase],
+  ] as const) {
+    const target = targets[field];
+    const rule = target
+      ? target.nullable
+        ? "nullable"
+        : "non-null"
+      : "absent";
+    validateReference(value, rule, seq, field, frameType);
+  }
+}
+
+function validateReference(
+  value: number | null | undefined,
+  rule: ReferenceRule,
+  seq: number | undefined,
+  field: string,
+  frameType: string,
+): void {
+  if (rule === "absent") {
+    if (value !== undefined)
+      throw new Error(`Unexpected ${field} on ${frameType}`);
+    return;
+  }
+  if (value === undefined)
+    throw new Error(`Missing history ${field} on ${frameType}`);
+  if (value === null) {
+    if (rule === "non-null")
+      throw new Error(`Null history ${field} on ${frameType}`);
+    return;
+  }
+  if (
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    seq === undefined ||
+    !Number.isSafeInteger(seq) ||
+    value >= seq
+  )
+    throw new Error(`Invalid history base reference (${field})`);
+}
+
+function readBase(value: unknown, field: string): number | null | undefined {
   if (value === undefined || value === null || typeof value === "number")
     return value;
-  throw new Error("Invalid history base reference");
+  throw new Error(`Invalid history base reference (${field})`);
 }
 
 interface FrameHandlers {
@@ -131,11 +187,42 @@ export function dispatchServerFrame(
   handlers: FrameHandlers,
   gate?: ServerFrameGate,
 ) {
-  if (gate && !gate.accept(raw)) return;
+  const seq = typeof raw.seq === "number" ? raw.seq : undefined;
+  const refs =
+    "base" in raw || "anchor_base" in raw || "launcher_base" in raw
+      ? {
+          base: readBase(raw.base, "base"),
+          anchorBase: readBase(raw.anchor_base, "anchor_base"),
+          launcherBase: readBase(raw.launcher_base, "launcher_base"),
+        }
+      : undefined;
+  const tid = raw.tid;
+  const taskEnvelope = raw.type === undefined && typeof tid === "number";
+  const ordinary =
+    taskEnvelope && !("unconfirmedUserEvent" in raw)
+      ? (raw.event as AgnosticEvent | undefined)
+      : undefined;
+  const receipt = taskEnvelope && "unconfirmedUserEvent" in raw;
+  const browserNonce =
+    typeof raw.browser_nonce === "string" ? raw.browser_nonce : undefined;
+  const nativeUuid =
+    typeof raw.native_uuid === "string" ? raw.native_uuid : undefined;
+  validateHistoryReferences(
+    receipt && (browserNonce || nativeUuid) ? "receipt" : ordinary,
+    seq,
+    refs,
+    receipt
+      ? "unconfirmed user event"
+      : typeof raw.type === "string"
+        ? raw.type
+        : undefined,
+  );
+  const accept = (frame: Record<string, unknown> | null = raw) =>
+    gate?.accept(frame) ?? true;
   if (raw.type === "tasks_list") {
     if (typeof raw.complete !== "boolean" || !Array.isArray(raw.tasks))
       throw new Error("Invalid tasks list message");
-    handlers.onControlMessage?.(raw as unknown as ControlMessage);
+    if (accept()) handlers.onControlMessage?.(raw as unknown as ControlMessage);
   } else if (raw.type === "task_history_boundary_replaced") {
     if (
       typeof raw.tid !== "number" ||
@@ -143,6 +230,7 @@ export function dispatchServerFrame(
       !raw.event
     )
       throw new Error("Invalid task replacement envelope");
+    if (!accept()) return;
     handlers.onHistoryBoundaryReplaced?.(
       raw.tid,
       raw.event as AgnosticEvent,
@@ -152,7 +240,7 @@ export function dispatchServerFrame(
   } else if (raw.type === "history_operations") {
     if (!isHistoryOperationsMessage(raw))
       throw new Error("Invalid history operations message");
-    handlers.onControlMessage?.(raw as unknown as ControlMessage);
+    if (accept()) handlers.onControlMessage?.(raw as unknown as ControlMessage);
   } else if (
     raw.type === "task_created" ||
     raw.type === "task_updated" ||
@@ -187,68 +275,41 @@ export function dispatchServerFrame(
     raw.type === "focus_hint" ||
     raw.type === "scan_status"
   ) {
-    handlers.onControlMessage?.(raw as unknown as ControlMessage);
-  } else if ("tid" in raw && typeof raw.tid === "number") {
-    if ("unconfirmedUserEvent" in raw) {
+    if (accept()) handlers.onControlMessage?.(raw as unknown as ControlMessage);
+  } else if (taskEnvelope) {
+    if (receipt) {
       if (typeof raw.seq !== "number") {
+        if (!accept(null)) return;
         handlers.reportClientError(
           "Unconfirmed user event is missing its sequence",
           raw,
         );
         return;
       }
-      const browserNonce =
-        typeof raw.browser_nonce === "string" ? raw.browser_nonce : undefined;
-      const nativeUuid =
-        typeof raw.native_uuid === "string" ? raw.native_uuid : undefined;
-      const base = readBase(raw.base);
-      if (browserNonce || nativeUuid) {
-        if (base === undefined)
-          throw new Error("Missing history base on unconfirmed user event");
-        if (
-          base !== null &&
-          (!Number.isSafeInteger(base) ||
-            base < 0 ||
-            !Number.isSafeInteger(raw.seq) ||
-            base >= raw.seq)
-        )
-          throw new Error("Invalid history base reference");
-      } else if (base !== undefined) {
-        throw new Error("Unexpected base on unconfirmed user event");
-      }
-      if (raw.anchor_base !== undefined || raw.launcher_base !== undefined)
-        throw new Error("Unexpected additional base on unconfirmed user event");
+      if (!accept()) return;
       handlers.onUnconfirmedUserMessage?.(
-        raw.tid,
+        tid,
         raw.unconfirmedUserEvent as AgnosticEvent,
         browserNonce,
         nativeUuid,
         raw.agent_acked === true,
         raw.seq,
         typeof raw.correlation_id === "string" ? raw.correlation_id : undefined,
-        base,
+        refs?.base,
       );
-    } else if ("event" in raw) {
-      const event = raw.event as AgnosticEvent;
-      const seq = typeof raw.seq === "number" ? raw.seq : undefined;
+    } else if (ordinary) {
       const ts =
         typeof raw.ts === "number" && raw.ts !== 0 ? raw.ts : undefined;
-      const refs =
-        "base" in raw || "anchor_base" in raw || "launcher_base" in raw
-          ? {
-              base: readBase(raw.base),
-              anchorBase: readBase(raw.anchor_base),
-              launcherBase: readBase(raw.launcher_base),
-            }
-          : undefined;
-      handlers.onTaskMessage?.(raw.tid, event, seq, ts, refs);
+      if (accept()) handlers.onTaskMessage?.(tid, ordinary, seq, ts, refs);
     } else {
+      if (!accept(null)) return;
       handlers.reportClientError(
-        `Invalid task envelope for task ${raw.tid}: missing event payload`,
+        `Invalid task envelope for task ${tid}: missing event payload`,
         raw,
       );
     }
   } else {
+    if (!accept(null)) return;
     const kind = typeof raw.type === "string" ? raw.type : "unknown";
     handlers.reportClientError(`Unknown WebSocket message type: ${kind}`, raw);
   }

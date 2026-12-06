@@ -1,3 +1,8 @@
+import {
+  fixtureEventStream,
+  reduceFixtureMessage as reduceMessage,
+} from "../testing/isolatedEventFixtures";
+import type { HistoryReferences } from "../frameDispatch";
 /** @vitest-environment jsdom */
 
 import { createRef } from "preact";
@@ -20,7 +25,7 @@ import {
   type TaskState,
   type UndoPending,
 } from "../types";
-import { reduceMessage } from "../sessionReducer";
+
 import { outbox } from "../outbox";
 import type { AgnosticEvent } from "../protocol";
 import { TaskStore } from "../taskStore";
@@ -1848,19 +1853,31 @@ describe("MessageList approval reconciliation", () => {
 });
 
 it("renders lifecycle notification extras once", () => {
-  const started = reduceMessage(makeTaskState(1), {
-    type: "task/started",
-    task_id: "task-1",
-    run_id: "run-1",
-    description: "watch logs",
-  });
-  const completed = reduceMessage(started, {
-    type: "task/notification",
-    task_id: "task-1",
-    run_id: "run-1",
-    status: "completed",
-    extras: { notificationDetail: "diagnostic marker" },
-  });
+  const started = reduceMessage(
+    makeTaskState(1),
+    {
+      type: "task/started",
+      task_id: "task-1",
+      run_id: "run-1",
+      description: "watch logs",
+    },
+    0,
+    undefined,
+    { base: null },
+  );
+  const completed = reduceMessage(
+    started,
+    {
+      type: "task/notification",
+      task_id: "task-1",
+      run_id: "run-1",
+      status: "completed",
+      extras: { notificationDetail: "diagnostic marker" },
+    },
+    1,
+    undefined,
+    { base: 0, launcherBase: null },
+  );
   const root = document.createElement("div");
   root.innerHTML = renderToString(
     <DevModeContext.Provider value={true}>
@@ -1901,7 +1918,8 @@ it("renders a nested text item whose ID was used in its parent turn", () => {
     },
   ];
   let task = makeTaskState(7);
-  for (const event of events) task = reduceMessage(task, event);
+  const frame = fixtureEventStream();
+  for (const event of events) task = reduceMessage(task, ...frame(event));
   expect(
     [...task.blocks.values()].filter((block) => block.itemId === "cc-block-0"),
   ).toHaveLength(2);
@@ -1971,8 +1989,9 @@ it("renders both child turns once when their text IDs collide with their Agent t
     },
     { type: "turn/stop", parent_tool_use_id: "cc-block-0" },
   ];
+  const frame = fixtureEventStream();
   const task = events.reduce(
-    (task, event) => reduceMessage(task, event),
+    (task, event) => reduceMessage(task, ...frame(event)),
     makeTaskState(7),
   );
   const root = document.createElement("div");
@@ -1997,8 +2016,9 @@ it("bounds nesting work for sibling text rows with reused item IDs", () => {
     ids.map((id) => `Output for ${parent} item ${id}`),
   );
   let task = makeTaskState(7);
+  const frame = fixtureEventStream();
   const apply = (event: AgnosticEvent) => {
-    task = reduceMessage(task, event);
+    task = reduceMessage(task, ...frame(event));
   };
   for (const id of ids) {
     apply({
@@ -2107,8 +2127,9 @@ it("bounds child comparisons when an outbox row is added beside owners sharing a
       { type: "turn/stop", parent_tool_use_id: toolId },
     );
   }
+  const frame = fixtureEventStream();
   const task = events.reduce(
-    (task, event) => reduceMessage(task, event),
+    (task, event) => reduceMessage(task, ...frame(event)),
     makeTaskState(7),
   );
   const root = roots.create();
@@ -2191,8 +2212,9 @@ it("shows a child published before its newly mounted owner runs passive effects"
   let task = makeTaskState(7);
   const uuid = task.uuid;
   let committedMessages = 0;
+  const frame = fixtureEventStream();
   function publish(...events: AgnosticEvent[]) {
-    for (const event of events) task = reduceMessage(task, event);
+    for (const event of events) task = reduceMessage(task, ...frame(event));
     store.publish([[uuid, task]], "always");
   }
   function Transcript() {
@@ -2259,8 +2281,9 @@ it("shows a text delta published before its newly mounted row runs passive effec
   const store = new TaskStore();
   let task = makeTaskState(7);
   const uuid = task.uuid;
+  const frame = fixtureEventStream();
   function publish(event: AgnosticEvent) {
-    task = reduceMessage(task, event);
+    task = reduceMessage(task, ...frame(event));
     store.publish([[uuid, task]], "always");
   }
   function Transcript() {
@@ -2317,8 +2340,10 @@ describe("native task status in tool headers", () => {
   it("shows the background state and completion on the nested launching call", async () => {
     const root = document.createElement("div");
     let s = makeTaskState(1);
-    const apply = (...events: AgnosticEvent[]) => {
-      for (const event of events) s = reduceMessage(s, event);
+    let seq = 0;
+    const apply = (...events: [AgnosticEvent, HistoryReferences?][]) => {
+      for (const [event, refs] of events)
+        s = reduceMessage(s, event, seq++, undefined, refs);
     };
     const draw = () =>
       act(() => {
@@ -2355,75 +2380,94 @@ describe("native task status in tool headers", () => {
 
     try {
       apply(
-        {
-          type: "item/started",
-          item_type: "tool_use",
-          item_id: "parent-agent",
-          name: "Agent",
-        },
-        { type: "item/completed", item_id: "parent-agent" },
-        foregroundStart,
-        {
-          type: "item/started",
-          item_type: "tool_use",
-          item_id: "child-agent",
-          parent_tool_use_id: "parent-agent",
-          name: "Agent",
-        },
-        { type: "item/completed", item_id: "child-agent" },
+        [
+          {
+            type: "item/started",
+            item_type: "tool_use",
+            item_id: "parent-agent",
+            name: "Agent",
+          },
+        ],
+        [{ type: "item/completed", item_id: "parent-agent" }, { base: 0 }],
+        [foregroundStart, { base: 0 }],
+        [
+          {
+            type: "item/started",
+            item_type: "tool_use",
+            item_id: "child-agent",
+            parent_tool_use_id: "parent-agent",
+            name: "Agent",
+          },
+        ],
+        [{ type: "item/completed", item_id: "child-agent" }, { base: 3 }],
       );
       await draw();
       expect(root.querySelector(`${child} .tool-icon-spinner`)).not.toBeNull();
 
       apply(
-        {
-          type: "task/started",
-          task_id: "child-task",
-          run_id: "run-1",
-          tool_use_id: "child-agent",
-          is_backgrounded: true,
-        },
-        {
-          type: "item/result",
-          item_id: "child-agent",
-          content: "Agent launched",
-        },
+        [
+          {
+            type: "task/started",
+            task_id: "child-task",
+            run_id: "run-1",
+            tool_use_id: "child-agent",
+            is_backgrounded: true,
+          },
+          { base: 3 },
+        ],
+        [
+          {
+            type: "item/result",
+            item_id: "child-agent",
+            content: "Agent launched",
+          },
+          { base: 3 },
+        ],
       );
       await draw();
       expect(root.querySelector(`${child} ${running}`)).not.toBeNull();
       expect(root.querySelector(`${child} .tool-icon-spinner`)).toBeNull();
       expect(root.querySelector(`${parent} ${running}`)).toBeNull();
 
-      apply({
-        type: "task/notification",
-        task_id: "child-task",
-        run_id: "run-1",
-        tool_use_id: "child-agent",
-        status: "completed",
-        summary: "Child finished",
-      });
+      apply([
+        {
+          type: "task/notification",
+          task_id: "child-task",
+          run_id: "run-1",
+          tool_use_id: "child-agent",
+          status: "completed",
+          summary: "Child finished",
+        },
+        { base: null, launcherBase: 3 },
+      ]);
       await draw();
       expect(
         root.querySelector(`${child} [title="Child finished"]`),
       ).not.toBeNull();
       expect(root.querySelector(`${child} ${running}`)).toBeNull();
-      apply({
-        ...foregroundStart,
-        type: "task/notification",
-        status: "completed",
-        summary: "Parent finished",
-      });
+      apply([
+        {
+          ...foregroundStart,
+          type: "task/notification",
+          status: "completed",
+          summary: "Parent finished",
+        },
+        { base: null, launcherBase: 0 },
+      ]);
       await draw();
       expect(root.querySelector(`${parent} .tool-icon-spinner`)).not.toBeNull();
       expect(
         root.querySelector(`${parent} [title="Parent finished"]`),
       ).toBeNull();
 
-      apply({
-        type: "item/result",
-        item_id: "parent-agent",
-        content: "Agent done",
-      });
+      apply([
+        {
+          type: "item/result",
+          item_id: "parent-agent",
+          content: "Agent done",
+        },
+        { base: 0 },
+      ]);
       await draw();
       expect(root.querySelector(`${parent} .tool-icon svg`)).not.toBeNull();
       expect(root.querySelector(`${parent} .tool-icon-spinner`)).toBeNull();
@@ -2500,8 +2544,9 @@ it("shares one nesting evaluation across two mounted lists", async () => {
   const tid = 7;
   let task = makeTaskState(tid);
   const { uuid } = task;
+  const frame = fixtureEventStream();
   function publish(...events: AgnosticEvent[]) {
-    for (const event of events) task = reduceMessage(task, event);
+    for (const event of events) task = reduceMessage(task, ...frame(event));
     store.publish([[uuid, task]], "always");
   }
   function Transcript() {

@@ -14,6 +14,7 @@
     "pretest": "npm run generate",
     "test": "vitest run",
     "pretest:watch": "npm run generate",
+    "test:references": "sh scripts/test-references.sh",
     "test:watch": "vitest",
     "lint:css": "stylelint 'src/**/*.css'"
   },

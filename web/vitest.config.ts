@@ -16,6 +16,7 @@ export default defineConfig({
     runner: "./src/test-support/preactEffectRunner.ts",
     setupFiles: [
       "./src/test-support/dialogPolyfill.ts",
+      "./src/test-support/referenceCapture.ts",
       "./src/test-support/preactCompat.ts",
       "./src/test-support/preactEffectSetup.ts",
       "./src/test-support/shikiFullTokenization.ts",

@@ -1,3 +1,4 @@
+import type { HistoryReferences } from "../frameDispatch";
 import { eventFindings } from "./diagnostics";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 import type { AgnosticEvent, ControlMessage, TaskListEntry } from "../protocol";
@@ -43,9 +44,15 @@ export class TaskModel {
     this.tasks.set(tid, update(this.tasks.get(tid) ?? makeTaskState(tid)));
   }
 
-  applyEvent(tid: number, event: AgnosticEvent, seq?: number, ts?: number) {
+  applyEvent(
+    tid: number,
+    event: AgnosticEvent,
+    seq?: number,
+    ts?: number,
+    refs?: HistoryReferences,
+  ) {
     this.classify(tid, event);
-    this.update(tid, (state) => reduceTaskEvent(state, event, seq, ts));
+    this.update(tid, (state) => reduceTaskEvent(state, event, seq, ts, refs));
   }
 
   replaceBoundary(tid: number, event: AgnosticEvent, seq: number) {

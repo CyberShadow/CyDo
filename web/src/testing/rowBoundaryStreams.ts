@@ -1,4 +1,7 @@
-import type { HistoryOperation } from "../historyWindowTestHelpers";
+import {
+  stampHistoryOperations,
+  type HistoryOperation,
+} from "../historyWindowTestHelpers";
 import type { AgnosticEvent } from "../protocol";
 import type { TaskState } from "../types";
 import { replayStream } from "./replayStreams";
@@ -72,24 +75,12 @@ function fixture(
   name: string,
   driver: TaskState["driver"],
   events: AgnosticEvent[],
-  options: {
-    allSplits?: boolean;
-    preWindowNotification?: { start: number; completion: number };
-  } = {},
+  options: { allSplits?: boolean } = {},
 ) {
-  return {
-    name,
-    driver,
-    ...options,
-    operations: events.map(
-      (event, seq): HistoryOperation => ({
-        kind: "event",
-        event,
-        seq,
-        ts: seq + 1,
-      }),
-    ),
-  };
+  const operations = stampHistoryOperations(
+    events.map((event, seq) => ({ kind: "event", event, seq, ts: seq + 1 })),
+  );
+  return { name, driver, ...options, operations };
 }
 
 // replayStream is unbounded. Keep four complete turns, including its
@@ -111,7 +102,6 @@ const seeded = (["claude", "codex"] as const).flatMap((driver) =>
     driver,
     operations: seededOperations(driver, seed),
     allSplits: false,
-    preWindowNotification: undefined,
   })),
 );
 
@@ -161,11 +151,17 @@ const unconfirmedUserStream = fixture(
 
 export const unconfirmedStderrStream = {
   ...unconfirmedUserStream,
-  operations: unconfirmedUserStream.operations.map(
-    (op): HistoryOperation =>
-      op.event.type === "item/started" && op.event.item_id === "pending-user"
-        ? { ...op, kind: "unconfirmed", correlationId: "persisted-submission" }
-        : op,
+  operations: stampHistoryOperations(
+    unconfirmedUserStream.operations.map(
+      (op): HistoryOperation =>
+        op.event.type === "item/started" && op.event.item_id === "pending-user"
+          ? {
+              ...op,
+              kind: "unconfirmed",
+              correlationId: "persisted-submission",
+            }
+          : op,
+    ),
   ),
 };
 
@@ -189,11 +185,14 @@ const confirmedEcho = fixture(
 
 export const confirmedEchoStream = {
   ...confirmedEcho,
-  operations: confirmedEcho.operations.map(
-    (op): HistoryOperation =>
-      op.event.type === "item/started" && op.event.item_id === "pending-echo"
-        ? { ...op, kind: "unconfirmed", correlationId: "submission-nonce" }
-        : op,
+  operations: stampHistoryOperations(
+    confirmedEcho.operations.map(
+      (op): HistoryOperation =>
+        op.event.type === "item/started" && op.event.item_id === "pending-echo"
+          ? { ...op, kind: "unconfirmed", correlationId: "submission-nonce" }
+          : op,
+    ),
+    "codex",
   ),
 };
 
@@ -266,8 +265,7 @@ function claudeMergeStream(
     name,
     driver: "claude" as const,
     allSplits: true,
-    preWindowNotification: undefined,
-    operations: [
+    operations: stampHistoryOperations([
       ...receipts,
       event(26, echo(first, prompts[0]!)),
       event(27, echo(second, prompts[1]!)),
@@ -285,7 +283,7 @@ function claudeMergeStream(
       ...(mergeSeq === 30 ? [merge, ...reply] : [...reply, merge]),
       event(36, result),
       ...secondReply.map((next, i) => event(38 + i, next)),
-    ],
+    ]),
   };
 }
 
@@ -316,6 +314,18 @@ const heldClaudeMergeStream = claudeMergeStream(
 );
 
 export const rowBoundaryStreams = [
+  fixture("standalone run owner for a backgrounding-only update", "claude", [
+    { type: "task/started", task_id: "standalone" },
+    user("window-start"),
+    { type: "task/updated", task_id: "standalone", is_backgrounded: true },
+  ]),
+  fixture("launcher owner for an empty update", "codex", [
+    start("launcher", "tool_use"),
+    { type: "task/started", task_id: "run", tool_use_id: "launcher" },
+    stop(),
+    user("window-start"),
+    { type: "task/updated", task_id: "run", extras: {} },
+  ]),
   ...seeded,
   unconfirmedStderrStream,
   confirmedEchoStream,
@@ -336,6 +346,23 @@ export const rowBoundaryStreams = [
     { allSplits: true },
   ),
   ...[0, 42, 673].map(composedStream),
+  fixture("split nested row with a repeated start", "copilot", [
+    start("launcher", "tool_use"),
+    stop(),
+    start("child", "text", "launcher"),
+    user("root-user"),
+    start("root-reply"),
+    start("child", "text", "launcher"),
+    {
+      type: "item/delta",
+      item_id: "child",
+      delta_type: "text_delta",
+      content: "child delta",
+    },
+    start("child-tool", "tool_use", "launcher"),
+    ...finishTool("child-tool", "launcher"),
+    stop(),
+  ]),
   fixture("Copilot live turn end", "copilot", [
     user("first-user"),
     start("launcher", "tool_use"),
@@ -414,7 +441,7 @@ export const rowBoundaryStreams = [
     { allSplits: true },
   ),
   fixture(
-    "stderr across a dropped task notification",
+    "stderr across a standalone task notification",
     "claude",
     [
       { type: "task/started", task_id: "background" },
@@ -423,7 +450,7 @@ export const rowBoundaryStreams = [
       { type: "task/notification", task_id: "background", status: "completed" },
       stderr("second warning"),
     ],
-    { allSplits: true, preWindowNotification: { start: 0, completion: 3 } },
+    { allSplits: true },
   ),
   fixture("Claude complete abandonment", "claude", [
     user("first-user"),

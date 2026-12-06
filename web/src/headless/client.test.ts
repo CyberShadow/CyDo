@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PROTOCOL_FINGERPRINT } from "../generated/protocol";
 import type { AgnosticEvent, ServerStatusMessage } from "../protocol";
 import { makeTaskState } from "../types";
+import { isolatedUserReferences } from "../testing/isolatedEventFixtures";
 import { HarnessClient } from "./client";
 
 const sockets: MockWebSocket[] = [];
@@ -45,6 +46,16 @@ class MockWebSocket {
   }
 
   receive(frame: unknown) {
+    if (
+      frame &&
+      typeof frame === "object" &&
+      "event" in frame &&
+      !("type" in frame) &&
+      !("base" in frame)
+    ) {
+      const refs = isolatedUserReferences(frame.event as AgnosticEvent);
+      if (refs) frame = { ...frame, base: refs.base };
+    }
     this.onmessage?.(
       new MessageEvent("message", { data: JSON.stringify(frame) }),
     );
@@ -186,7 +197,7 @@ it("records original and replacement events with their history sequence", () => 
     },
   } satisfies HarnessClient["frames"][number];
 
-  const wireOriginal = { ...original, ts: 123 };
+  const wireOriginal = { ...original, ts: 123, base: null };
   const ack = {
     tid: 7,
     unconfirmedUserEvent: event,

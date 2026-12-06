@@ -146,7 +146,9 @@ export interface DisplayMessage {
   uuid?: string;
   /** Owner identity for transcript context. History actions use uuid. */
   nativeId?: string;
-  noticeNativeIds?: string[];
+  /** Stored event that created the current base target. */
+  originSeq?: number;
+  noticeOrigins?: Map<string, number | undefined>;
   contextRecords?: AgentContextEvent[];
   setupContext?: AgentContextEvent[];
   /** Timestamp of the first event that built this message (AbsTime stdTime units). */
@@ -248,6 +250,7 @@ export interface TrackedFile {
 interface BlockBase {
   itemId: string;
   isSidechain?: boolean;
+  originSeq?: number;
   text: string; // accumulated text content
   name?: string; // tool name (tool_use)
   toolServer?: string; // MCP server name (e.g. "cydo"); absent for built-ins

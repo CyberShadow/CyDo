@@ -1,3 +1,4 @@
+import { fixtureEventStream } from "./testing/isolatedEventFixtures";
 /** @vitest-environment jsdom */
 
 import { options, type VNode } from "preact";
@@ -219,8 +220,21 @@ function taskEntry(
   };
 }
 
+const referenceStreams = new Map<
+  number,
+  ReturnType<typeof fixtureEventStream>
+>();
+function deliver(tid: number, event: AgnosticEvent, seq: number) {
+  let stream = referenceStreams.get(tid);
+  if (!stream || seq === 0) {
+    stream = fixtureEventStream("claude");
+    referenceStreams.set(tid, stream);
+  }
+  connection.onTaskMessage(tid, ...stream(event, seq));
+}
+
 function streamBackgroundDelta() {
-  connection.onTaskMessage(
+  deliver(
     backgroundTid,
     {
       type: "item/delta",
@@ -441,7 +455,7 @@ async function mountTranscript(
     for (let i = 0; i < 10; i++) {
       const user = `user-${i}`;
       const assistant = `assistant-${i}`;
-      connection.onTaskMessage(
+      deliver(
         tid,
         {
           type: "item/started",
@@ -452,7 +466,7 @@ async function mountTranscript(
         },
         4 * i,
       );
-      connection.onTaskMessage(
+      deliver(
         tid,
         {
           type: "item/started",
@@ -463,7 +477,7 @@ async function mountTranscript(
         4 * i + 1,
       );
       if (streamLastAnswer && i === 9) break;
-      connection.onTaskMessage(
+      deliver(
         tid,
         {
           type: "item/completed",
@@ -471,11 +485,11 @@ async function mountTranscript(
         },
         4 * i + 2,
       );
-      connection.onTaskMessage(tid, { type: "turn/stop" }, 4 * i + 3);
+      deliver(tid, { type: "turn/stop" }, 4 * i + 3);
     }
     connection.onControlMessage({ type: "task_history_end", tid });
     if (!importableTarget) {
-      connection.onTaskMessage(
+      deliver(
         backgroundTid,
         {
           type: "item/started",
@@ -725,7 +739,7 @@ it("updates only the last assistant row on a text delta in a ten-turn transcript
   expect(setup.listTids).toContain(tid);
 
   await flushPublication(() => {
-    connection.onTaskMessage(
+    deliver(
       tid,
       {
         type: "item/delta",
@@ -777,7 +791,7 @@ it("renders the list and only the completed row on item completion", async () =>
   takeTranscriptRenders();
 
   await flushPublication(() => {
-    connection.onTaskMessage(
+    deliver(
       tid,
       {
         type: "item/completed",
@@ -797,7 +811,7 @@ it("isolates sub-agent text renders on delta and completion", async () => {
   const { root, flushPublication, takeCounts, takeTranscriptRenders } =
     await mountTranscript("Answer", undefined, false, { ask: false });
   await flushPublication(() => {
-    connection.onTaskMessage(
+    deliver(
       tid,
       {
         type: "item/started",
@@ -807,7 +821,7 @@ it("isolates sub-agent text renders on delta and completion", async () => {
       },
       40,
     );
-    connection.onTaskMessage(
+    deliver(
       tid,
       {
         type: "item/completed",
@@ -816,7 +830,7 @@ it("isolates sub-agent text renders on delta and completion", async () => {
       },
       41,
     );
-    connection.onTaskMessage(
+    deliver(
       tid,
       {
         type: "item/started",
@@ -835,7 +849,7 @@ it("isolates sub-agent text renders on delta and completion", async () => {
   takeCounts();
 
   await flushPublication(() => {
-    connection.onTaskMessage(
+    deliver(
       tid,
       {
         type: "item/delta",
@@ -861,7 +875,7 @@ it("isolates sub-agent text renders on delta and completion", async () => {
   takeTranscriptRenders();
 
   await flushPublication(() => {
-    connection.onTaskMessage(
+    deliver(
       tid,
       {
         type: "item/completed",
@@ -918,7 +932,7 @@ it("updates only the owning row when nested completion shares its tool ID with e
       user_before_window: false,
     });
     for (const [seq, event] of events.entries()) {
-      connection.onTaskMessage(tid, event, seq);
+      deliver(tid, event, seq);
     }
     connection.onControlMessage({ type: "task_history_end", tid });
   });
@@ -943,7 +957,7 @@ it("updates only the owning row when nested completion shares its tool ID with e
   takeRowRenders();
 
   await flushPublication(() => {
-    connection.onTaskMessage(
+    deliver(
       tid,
       {
         type: "item/completed",
@@ -1821,7 +1835,7 @@ async function mountTwoTranscripts() {
       history_length: 1,
       user_before_window: false,
     });
-    connection.onTaskMessage(
+    deliver(
       backgroundTid,
       {
         type: "item/started",
@@ -2076,7 +2090,7 @@ it("leaves an owner row idle when a later top-level row completes", async () => 
       user_before_window: false,
     });
     for (const [seq, event] of events.entries()) {
-      connection.onTaskMessage(tid, event, seq);
+      deliver(tid, event, seq);
     }
     connection.onControlMessage({ type: "task_history_end", tid });
   });
@@ -2097,7 +2111,7 @@ it("leaves an owner row idle when a later top-level row completes", async () => 
   takeTranscriptRenders();
 
   await flushPublication(() => {
-    connection.onTaskMessage(
+    deliver(
       tid,
       { type: "item/completed", item_id: "later", text: "Final answer" },
       events.length,
@@ -2189,7 +2203,7 @@ async function mountPaneCapApp({ editable = false, taskCount = 5 } = {}) {
               item_id: "answer",
               text: `Answer for ${id}`,
             };
-      connection.onTaskMessage(id, event, 0);
+      deliver(id, event, 0);
       connection.onControlMessage({ type: "task_history_end", tid: id });
       if (editable && id === tid) {
         connection.onControlMessage({
@@ -2643,7 +2657,7 @@ it("updates the store without rendering when a delta arrives for an evicted pane
   );
   try {
     await flushPublication(() => {
-      connection.onTaskMessage(
+      deliver(
         tid,
         {
           type: "item/delta",

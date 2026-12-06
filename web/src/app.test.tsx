@@ -2359,7 +2359,9 @@ describe("project routes", () => {
           item_id: "first-prompt",
           content: [{ type: "text", text: "Review project" }],
         },
-        1,
+        0,
+        undefined,
+        { base: null },
       );
       receive({ type: "task_history_end", tid: stoppedTask.tid });
     });

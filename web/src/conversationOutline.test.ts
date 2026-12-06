@@ -9,7 +9,7 @@ describe("conversation overview", () => {
     for (const op of replayStream("claude", 1)) {
       if (op.kind !== "event") continue;
       if (op.event.type === "turn/stop") break;
-      task = reduceMessage(task, op.event, op.seq, op.ts);
+      task = reduceMessage(task, op.event, op.seq, op.ts, op.refs);
       if (
         op.event.type === "item/started" &&
         op.event.item_id === "turn-0-item"
@@ -33,7 +33,7 @@ describe("conversation overview", () => {
     let task = replayInitialState("claude");
     for (const op of replayStream("claude", 1, { windowed: true })) {
       if (op.kind !== "event") continue;
-      task = reduceMessage(task, op.event, op.seq, op.ts);
+      task = reduceMessage(task, op.event, op.seq, op.ts, op.refs);
       if (op.event.type === "turn/stop" && !op.event.parent_tool_use_id) break;
     }
     const sidechainBlocks = [...task.blocks].filter(
@@ -59,7 +59,7 @@ describe("conversation overview", () => {
       topLevelSidechain: "block",
     })) {
       if (op.kind !== "event") continue;
-      task = reduceMessage(task, op.event, op.seq, op.ts);
+      task = reduceMessage(task, op.event, op.seq, op.ts, op.refs);
       if (
         op.event.type !== "item/completed" ||
         op.event.item_id !== "top-level-sidechain"
@@ -88,13 +88,13 @@ describe("conversation overview", () => {
             preview: "Generated text 1015568748 delta",
           }),
         );
-        task = reduceMessage(task, op.event, op.seq, op.ts);
+        task = reduceMessage(task, op.event, op.seq, op.ts, op.refs);
         expect(
           conversationOutline(task).some(({ kind }) => kind === "agent"),
         ).toBe(false);
         return;
       }
-      task = reduceMessage(task, op.event, op.seq, op.ts);
+      task = reduceMessage(task, op.event, op.seq, op.ts, op.refs);
     }
     expect.unreachable("The replay stream must mark the turn as sidechain");
   });
@@ -103,7 +103,7 @@ describe("conversation overview", () => {
     let task = replayInitialState("claude");
     for (const op of replayStream("claude", 1)) {
       if (op.kind !== "event") continue;
-      task = reduceMessage(task, op.event, op.seq, op.ts);
+      task = reduceMessage(task, op.event, op.seq, op.ts, op.refs);
       if (
         op.event.type === "item/started" &&
         op.event.item_id === "turn-0-abandoned"

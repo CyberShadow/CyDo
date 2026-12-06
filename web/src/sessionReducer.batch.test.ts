@@ -1,7 +1,9 @@
+import {
+  reduceFixtureMessage as reduceMessage,
+  reduceFixtureMessageIn as reduceMessageIn,
+} from "./testing/isolatedEventFixtures";
 import { describe, expect, it } from "vitest";
 import {
-  reduceMessage,
-  reduceMessageIn,
   rejectOrdinarySubmission,
   rejectOrdinarySubmissionIn,
   replaceHistoryBoundary,
@@ -22,8 +24,8 @@ function apply(state: TaskState, op: ReplayOperation, batch?: WriteBatch) {
   switch (op.kind) {
     case "event":
       return batch
-        ? reduceMessageIn(batch, state, op.event, op.seq, op.ts)
-        : reduceMessage(state, op.event, op.seq, op.ts);
+        ? reduceMessageIn(batch, state, op.event, op.seq, op.ts, op.refs)
+        : reduceMessage(state, op.event, op.seq, op.ts, op.refs);
     case "boundary":
       return batch
         ? replaceHistoryBoundaryIn(batch, state, op.event, op.seq)
@@ -528,6 +530,10 @@ describe.each(imageCompanionStreams)("$name", ({ events }) => {
       event,
       seq: i + 1,
       ts: 1_700_000_000_000 + i,
+      refs:
+        event.type === "item/completed" || event.type === "item/result"
+          ? { base: event.item_id === "read-a" ? 1 : 5 }
+          : undefined,
     }));
     checkBatches(initial, operations, size());
   });
@@ -543,9 +549,9 @@ const unknownItemDelta = {
 it("throws for a delta targeting an unknown item in full replay", () => {
   const input = deepFreeze(replayInitialState("claude"));
 
-  expect(() => reduceMessage(input, unknownItemDelta, 1)).toThrow(
-    "Cannot apply delta to unknown item unknown-item",
-  );
+  expect(() =>
+    reduceMessage(input, unknownItemDelta, 1, undefined, { base: 0 }),
+  ).toThrow("Missing item unknown-item for history base 0");
 });
 
 it("returns the original state for a batch of no-ops", () => {
@@ -554,7 +560,9 @@ it("returns the original state for a batch of no-ops", () => {
     historyWindowStart: 1,
   });
   const batch = new WriteBatch();
-  const output = reduceMessageIn(batch, input, unknownItemDelta);
+  const output = reduceMessageIn(batch, input, unknownItemDelta, 1, undefined, {
+    base: 0,
+  });
   const afterReject = rejectOrdinarySubmissionIn(
     batch,
     output,
@@ -614,7 +622,15 @@ it("parses the streamed tool input before replacing the completed text", () => {
     },
   ] satisfies Parameters<typeof reduceMessage>[1][];
   const output = events.reduce(
-    (state, event) => reduceMessageIn(batch, state, event),
+    (state, event, seq) =>
+      reduceMessageIn(
+        batch,
+        state,
+        event,
+        seq,
+        undefined,
+        seq === 0 ? undefined : { base: 0 },
+      ),
     input,
   );
   batch.close();

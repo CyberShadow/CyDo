@@ -1,10 +1,10 @@
+import { reduceFixtureTaskEvent as reduceTaskEvent } from "./testing/isolatedEventFixtures";
 import { expect, it } from "vitest";
 import type { ItemStartedEvent } from "./protocol";
 import {
   applyTaskControl,
   enqueueHistoryRequest,
   historyBusy,
-  reduceTaskEvent,
   settleHistoryRequestError,
   stagesHistoryReplay,
 } from "./taskFrames";

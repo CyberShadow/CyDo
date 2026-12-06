@@ -69,9 +69,21 @@ describe("useExportedTaskManager", () => {
       { type: "session/compacted", uuid: "boundary" },
       record,
     ];
-    const expected = events.reduce(
-      (state, event, index) =>
-        reduceMessage(state, event, index + 100, undefined),
+    const frames = events.map((event, index) => ({
+      tid,
+      seq: index + 100,
+      ts: 1_700_000_000_000 + index,
+      event,
+      base:
+        index === 0 ? null : index === 2 ? 101 : index === 5 ? 100 : undefined,
+      anchor_base: index === 5 ? 104 : undefined,
+    }));
+    const expected = frames.reduce(
+      (state, { event, seq, base, anchor_base }) =>
+        reduceMessage(state, event, seq, undefined, {
+          base,
+          anchorBase: anchor_base,
+        }),
       makeTaskState(
         tid,
         false,
@@ -92,12 +104,7 @@ describe("useExportedTaskManager", () => {
     data.textContent = JSON.stringify({
       tasks: [{ tid }],
       events: {
-        [tid]: events.map((event, index) => ({
-          tid,
-          seq: index + 100,
-          ts: 1_700_000_000_000 + index,
-          event,
-        })),
+        [tid]: frames,
       },
     });
     document.body.appendChild(data);

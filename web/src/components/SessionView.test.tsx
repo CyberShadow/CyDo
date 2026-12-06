@@ -140,7 +140,7 @@ it("hides stale overview entries during replacement replay", ({
     let task = replayInitialState("claude");
     for (const op of replayStream("claude", seed)) {
       if (op.kind !== "event") continue;
-      task = reduceMessage(task, op.event, op.seq, op.ts);
+      task = reduceMessage(task, op.event, op.seq, op.ts, op.refs);
       if (op.event.type === "turn/stop") return task;
     }
     return expect.unreachable("The replay stream must complete its first turn");
@@ -549,19 +549,29 @@ it.each([
         ...capability,
       },
     );
-    task = reduceMessage(task, {
-      type: "item/started",
-      item_id: "bash-call",
-      item_type: "tool_use",
-      name: "Bash",
-      input: { command: "echo hello" },
-    });
-    task = reduceMessage(task, {
-      type: "task/started",
-      task_id: "bash-task",
-      tool_use_id: "bash-call",
-      is_backgrounded: false,
-    });
+    task = reduceMessage(
+      task,
+      {
+        type: "item/started",
+        item_id: "bash-call",
+        item_type: "tool_use",
+        name: "Bash",
+        input: { command: "echo hello" },
+      },
+      0,
+    );
+    task = reduceMessage(
+      task,
+      {
+        type: "task/started",
+        task_id: "bash-task",
+        tool_use_id: "bash-call",
+        is_backgrounded: false,
+      },
+      1,
+      undefined,
+      { base: 0 },
+    );
 
     const root = document.createElement("div");
     root.innerHTML = renderToString(session(task, false, undefined, vi.fn()));
@@ -790,18 +800,28 @@ describe("SessionView linked files", () => {
       agent: "claude",
       supports_file_revert: false,
     });
-    task = reduceMessage(task, {
-      type: "item/started",
-      item_type: "tool_use",
-      item_id: "write-report",
-      name: "Write",
-      input: { file_path: "./docs/report.md", content: "# Report" },
-    });
-    task = reduceMessage(task, {
-      type: "item/result",
-      item_id: "write-report",
-      content: [],
-    });
+    task = reduceMessage(
+      task,
+      {
+        type: "item/started",
+        item_type: "tool_use",
+        item_id: "write-report",
+        name: "Write",
+        input: { file_path: "./docs/report.md", content: "# Report" },
+      },
+      0,
+    );
+    task = reduceMessage(
+      task,
+      {
+        type: "item/result",
+        item_id: "write-report",
+        content: [],
+      },
+      1,
+      undefined,
+      { base: 0 },
+    );
     return reduceMessage(task, {
       type: "item/started",
       item_type: "text",
@@ -845,18 +865,28 @@ describe("SessionView linked files", () => {
   it("keeps edit-derived views available without Live in an exported session", async () => {
     const root = roots.create();
     const initial = { ...linkedSession(), driver: "claude" as const };
-    let task = reduceMessage(initial, {
-      type: "item/started",
-      item_type: "tool_use",
-      item_id: "write-export",
-      name: "Write",
-      input: { file_path: report, content: "# Exported edit" },
-    });
-    task = reduceMessage(task, {
-      type: "item/result",
-      item_id: "write-export",
-      content: [],
-    });
+    let task = reduceMessage(
+      initial,
+      {
+        type: "item/started",
+        item_type: "tool_use",
+        item_id: "write-export",
+        name: "Write",
+        input: { file_path: report, content: "# Exported edit" },
+      },
+      0,
+    );
+    task = reduceMessage(
+      task,
+      {
+        type: "item/result",
+        item_id: "write-export",
+        content: [],
+      },
+      1,
+      undefined,
+      { base: 0 },
+    );
 
     const fetchMock = vi.spyOn(globalThis, "fetch");
     try {

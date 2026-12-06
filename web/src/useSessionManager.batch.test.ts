@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
 
 import { TaskStoreContext } from "./useTaskStore";
+import {
+  deliverFixtureEvent,
+  reduceFixtureMessage as reduceMessage,
+} from "./testing/isolatedEventFixtures";
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import { OverlayProvider } from "./overlay";
 import { h, render } from "preact";
@@ -21,7 +25,7 @@ import { configureTreeSitterAssets } from "./lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "./test-support/treeSitterAssets";
 import { createDraftImageUploads } from "./draftImageUploads";
 import type { Connection } from "./connection";
-import { reduceMessage, replaceHistoryBoundary } from "./sessionReducer";
+import { replaceHistoryBoundary } from "./sessionReducer";
 import { isReplaying } from "./taskFrames";
 import { sidebarRow } from "./taskProjections";
 import { deepFreeze } from "./testing/deepFreeze";
@@ -122,12 +126,12 @@ function Probe() {
 
 type ReplayEvent = Extract<ReplayOperation, { kind: "event" }>;
 
-function deliver({ event, seq, ts }: ReplayEvent) {
-  connection.onTaskMessage(tid, event, seq, ts);
+function deliver({ event, seq, ts, refs }: ReplayEvent) {
+  deliverFixtureEvent(connection.onTaskMessage, tid, event, seq, ts, refs);
 }
 
-function reduceEvent(task: TaskState, { event, seq, ts }: ReplayEvent) {
-  const next = reduceMessage(task, event, seq, ts);
+function reduceEvent(task: TaskState, { event, seq, ts, refs }: ReplayEvent) {
+  const next = reduceMessage(task, event, seq, ts, refs);
   if (
     !isReplaying(task) &&
     (event.type === "turn/result" || event.type === "process/exit")
@@ -518,7 +522,7 @@ describe("task event batches", () => {
   it("keeps a task deleted after an event in the same flush", async () => {
     const { uuid } = currentTask();
     await flush(() => {
-      connection.onTaskMessage(tid, {
+      deliverFixtureEvent(connection.onTaskMessage, tid, {
         type: "item/started",
         item_type: "user_message",
         item_id: "before-control",
@@ -533,7 +537,7 @@ describe("task event batches", () => {
 
   it("keeps events on both sides of a title update in the same flush", async () => {
     await flush(() => {
-      connection.onTaskMessage(tid, {
+      deliverFixtureEvent(connection.onTaskMessage, tid, {
         type: "item/started",
         item_type: "user_message",
         item_id: "before-control",
@@ -544,7 +548,7 @@ describe("task event batches", () => {
         tid,
         title: "Renamed",
       });
-      connection.onTaskMessage(tid, {
+      deliverFixtureEvent(connection.onTaskMessage, tid, {
         type: "item/started",
         item_type: "user_message",
         item_id: "after-title",
@@ -652,7 +656,7 @@ describe("task event batches", () => {
     const survivor = manager.getByTid(survivorTid);
     expect(survivor?.historyRequests).toEqual(["replace"]);
     await flush(() => {
-      connection.onTaskMessage(tid, user, 0);
+      deliverFixtureEvent(connection.onTaskMessage, tid, user, 0);
       endHistory();
       connection.onControlMessage({
         type: "error",
@@ -674,7 +678,7 @@ describe("task event batches", () => {
         history_length: 1,
         user_before_window: false,
       });
-      connection.onTaskMessage(survivorTid, user, 0);
+      deliverFixtureEvent(connection.onTaskMessage, survivorTid, user, 0);
       connection.onControlMessage({
         type: "task_history_end",
         tid: survivorTid,
@@ -709,7 +713,12 @@ describe("task event batches", () => {
   async function publishWindow() {
     await flush(() => {
       startWindow(9, 1);
-      connection.onTaskMessage(tid, historyUser("recent"), 9);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("recent"),
+        9,
+      );
       endHistory();
     });
   }
@@ -735,7 +744,12 @@ describe("task event batches", () => {
     });
     const before = currentTask().messages;
     await flush(() => {
-      connection.onTaskMessage(tid, historyUser("omitted-event"), 7);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("omitted-event"),
+        7,
+      );
     });
     expect(currentTask().messages).toEqual(before);
     accept.mockClear();
@@ -749,7 +763,12 @@ describe("task event batches", () => {
         8,
       );
       expect(accept.mock.calls).toEqual([[tid, "receipt-under-window"]]);
-      connection.onTaskMessage(tid, historyUser("after-omitted-receipt"), 11);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("after-omitted-receipt"),
+        11,
+      );
     });
     expect(currentTask().messages.slice(0, -1)).toEqual(before);
     expect(currentTask().messages.at(-1)?.uuid).toBe("after-omitted-receipt");
@@ -773,7 +792,12 @@ describe("task event batches", () => {
         true,
         8,
       );
-      connection.onTaskMessage(tid, historyUser("next"), 11);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("next"),
+        11,
+      );
     });
     expect(currentTask().messages).toMatchObject([
       { uuid: "recent" },
@@ -786,7 +810,12 @@ describe("task event batches", () => {
     await requestInitialHistory(3);
     await flush(() => {
       startWindow(9, 3);
-      connection.onTaskMessage(tid, historyUser("persisted"), 9);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("persisted"),
+        9,
+      );
     });
     expect(currentTask().historyReceived).toBe(1);
     await flush(() => {
@@ -812,8 +841,18 @@ describe("task event batches", () => {
 
     await flush(() => {
       startWindow(6, 2);
-      connection.onTaskMessage(tid, historyUser("earlier"), 6);
-      connection.onTaskMessage(tid, historyUser("recent"), 9);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("earlier"),
+        6,
+      );
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("recent"),
+        9,
+      );
       endHistory();
     });
     await act(() => {
@@ -833,7 +872,12 @@ describe("task event batches", () => {
     });
     await flush(() => {
       startWindow(6, 2);
-      connection.onTaskMessage(tid, historyUser("earlier"), 6);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("earlier"),
+        6,
+      );
     });
 
     const hasOrdinaryDraft = () =>
@@ -855,7 +899,12 @@ describe("task event batches", () => {
     }
 
     await flush(() => {
-      connection.onTaskMessage(tid, historyUser("recent"), 9);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("recent"),
+        9,
+      );
       endHistory();
     });
     expect(currentTask().messages.map((message) => message.uuid)).toEqual([
@@ -918,13 +967,23 @@ describe("task event batches", () => {
     expect(present()).toBe(false);
 
     await flush(() => {
-      connection.onTaskMessage(tid, historyUser("earlier"), 6);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("earlier"),
+        6,
+      );
     });
     expect(currentTask().messages).toBe(messages);
     expect(present()).toBe(true);
 
     await flush(() => {
-      connection.onTaskMessage(tid, historyUser("recent"), 9);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("recent"),
+        9,
+      );
       endHistory();
     });
     expect(currentTask().publishedReplay).toBeUndefined();
@@ -956,7 +1015,12 @@ describe("task event batches", () => {
     });
     expectProgress(0);
     await flush(() => {
-      connection.onTaskMessage(tid, historyUser("earlier"), 6);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("earlier"),
+        6,
+      );
     });
     expectProgress(1);
     await flush(() => {
@@ -997,7 +1061,12 @@ describe("task event batches", () => {
     });
     await flush(() => {
       startWindow(6, 1);
-      connection.onTaskMessage(tid, historyUser("recent"), 9);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("recent"),
+        9,
+      );
       endHistory();
     });
     connection.requestHistory.mockClear();
@@ -1034,7 +1103,8 @@ describe("task event batches", () => {
     await requestInitialHistory(3);
     await publishWindow();
     await flush(() => {
-      connection.onTaskMessage(
+      deliverFixtureEvent(
+        connection.onTaskMessage,
         tid,
         { ...historyUser("not-persisted"), pending: true },
         12,
@@ -1054,8 +1124,14 @@ describe("task event batches", () => {
 
     await flush(() => {
       startWindow(0, 2);
-      connection.onTaskMessage(tid, historyUser("recent"), 0);
-      connection.onTaskMessage(
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("recent"),
+        0,
+      );
+      deliverFixtureEvent(
+        connection.onTaskMessage,
         tid,
         {
           type: "item/started",
@@ -1068,7 +1144,8 @@ describe("task event batches", () => {
       endHistory();
     });
     await flush(() => {
-      connection.onTaskMessage(
+      deliverFixtureEvent(
+        connection.onTaskMessage,
         tid,
         {
           type: "item/delta",
@@ -1077,6 +1154,8 @@ describe("task event batches", () => {
           content: " and after",
         },
         2,
+        undefined,
+        { base: 1 },
       );
     });
     const task = currentTask();
@@ -1139,7 +1218,12 @@ describe("task event batches", () => {
     expect(socket.requestHistory).toHaveBeenLastCalledWith(tid, "local", 3, 0);
     await flush(() => {
       startWindow(9, 1);
-      socket.onTaskMessage(tid, historyUser("valid preview"), 9);
+      deliverFixtureEvent(
+        socket.onTaskMessage,
+        tid,
+        historyUser("valid preview"),
+        9,
+      );
       endHistory();
     });
     expect(currentTask()).toMatchObject({
@@ -1219,8 +1303,18 @@ describe("task event batches", () => {
 
     await flush(() => {
       startWindow(3, 2);
-      connection.onTaskMessage(tid, historyUser("earlier"), 3);
-      connection.onTaskMessage(tid, historyUser("recent"), 9);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("earlier"),
+        3,
+      );
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("recent"),
+        9,
+      );
       endHistory();
     });
     expect(currentTask()).toMatchObject({
@@ -1247,7 +1341,8 @@ describe("task event batches", () => {
     await publishServerStatus(3);
     await publishWindow();
     await flush(() => {
-      connection.onTaskMessage(
+      deliverFixtureEvent(
+        connection.onTaskMessage,
         tid,
         { ...historyUser("unpersisted"), pending: true },
         12,
@@ -1271,7 +1366,12 @@ describe("task event batches", () => {
     for (const [index, uuid] of ["recent", "newer replay"].entries()) {
       await flush(() => {
         startWindow(0, 1);
-        connection.onTaskMessage(tid, historyUser(uuid), 0);
+        deliverFixtureEvent(
+          connection.onTaskMessage,
+          tid,
+          historyUser(uuid),
+          0,
+        );
         endHistory();
       });
       expect(currentTask()).toMatchObject({
@@ -1306,7 +1406,8 @@ describe("task event batches", () => {
       });
     };
     await flush(() => {
-      connection.onTaskMessage(
+      deliverFixtureEvent(
+        connection.onTaskMessage,
         tid,
         { ...historyUser("draft A"), pending: true },
         12,
@@ -1325,7 +1426,8 @@ describe("task event batches", () => {
     await route(true);
 
     await flush(() => {
-      connection.onTaskMessage(
+      deliverFixtureEvent(
+        connection.onTaskMessage,
         tid,
         { ...historyUser("draft B"), pending: true },
         12,
@@ -1364,7 +1466,12 @@ describe("task event batches", () => {
       async function reply(start: number) {
         await flush(() => {
           startWindow(start, 1);
-          connection.onTaskMessage(tid, historyUser(`user-${start}`), start);
+          deliverFixtureEvent(
+            connection.onTaskMessage,
+            tid,
+            historyUser(`user-${start}`),
+            start,
+          );
           endHistory();
         });
       }
@@ -1420,7 +1527,12 @@ describe("task event batches", () => {
     });
     await flush(() => {
       startWindow(0, 4);
-      connection.onTaskMessage(tid, historyUser("partially-replayed"), 0);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("partially-replayed"),
+        0,
+      );
     });
     expect(currentTask()).toMatchObject({
       historyRequests: ["expand"],
@@ -1460,8 +1572,18 @@ describe("task event batches", () => {
         history_length: 3,
         user_before_window: true,
       });
-      connection.onTaskMessage(tid, historyUser("older"), 1);
-      connection.onTaskMessage(tid, historyUser("recent"), 2);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("older"),
+        1,
+      );
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("recent"),
+        2,
+      );
       endHistory();
     });
     await act(() => {
@@ -1469,7 +1591,12 @@ describe("task event batches", () => {
     });
     expect(connection.requestHistory).toHaveBeenLastCalledWith(tid, "", 0, 0);
     await flush(() => {
-      connection.onTaskMessage(tid, historyUser("live-before"), 3);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("live-before"),
+        3,
+      );
       connection.onControlMessage({
         type: "task_history_start",
         tid,
@@ -1484,10 +1611,20 @@ describe("task event batches", () => {
         "recent",
         "live-before",
       ].entries()) {
-        connection.onTaskMessage(tid, historyUser(uuid), seq);
+        deliverFixtureEvent(
+          connection.onTaskMessage,
+          tid,
+          historyUser(uuid),
+          seq,
+        );
       }
       endHistory();
-      connection.onTaskMessage(tid, historyUser("live-after"), 4);
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        tid,
+        historyUser("live-after"),
+        4,
+      );
     });
     expect(currentTask()).toMatchObject({
       historyLoaded: true,
@@ -1525,7 +1662,7 @@ describe("task event batches", () => {
         history_length: 3,
         user_before_window: true,
       });
-      connection.onTaskMessage(tid, laterUser, 2);
+      deliverFixtureEvent(connection.onTaskMessage, tid, laterUser, 2);
       endHistory();
     });
 
@@ -1554,8 +1691,8 @@ describe("task event batches", () => {
         history_length: 3,
         user_before_window: false,
       });
-      connection.onTaskMessage(tid, olderUser, 1);
-      connection.onTaskMessage(tid, laterUser, 2);
+      deliverFixtureEvent(connection.onTaskMessage, tid, olderUser, 1);
+      deliverFixtureEvent(connection.onTaskMessage, tid, laterUser, 2);
       endHistory();
     });
     expect(currentTask()).toMatchObject({
@@ -1851,6 +1988,7 @@ describe("task event batches", () => {
       event: { type: "item/permission", item_id: permissionToolId, stage },
       seq: 102,
       ts: 102,
+      refs: { base: 101 },
     };
   }
 
@@ -2082,7 +2220,7 @@ describe("task event batches", () => {
       ]);
 
       const confirm = (nonce: string) => {
-        connection.onTaskMessage(tid, {
+        deliverFixtureEvent(connection.onTaskMessage, tid, {
           type: "user_message/consumed",
           uuid: nonce,
           consumed_as: "cancelled",
@@ -2151,7 +2289,12 @@ describe("task event batches", () => {
       });
       expect(currentTask().recoveredDrafts).toEqual([firstDraft]);
       await flush(() => {
-        connection.onTaskMessage(tid, historyUser("earlier"), 6);
+        deliverFixtureEvent(
+          connection.onTaskMessage,
+          tid,
+          historyUser("earlier"),
+          6,
+        );
         endHistory();
       });
       expect(currentTask().recoveredDrafts).toEqual([secondDraft]);
@@ -2202,7 +2345,7 @@ describe("task event batches", () => {
         }
       });
       await flush(() => {
-        connection.onTaskMessage(tid, {
+        deliverFixtureEvent(connection.onTaskMessage, tid, {
           type: "user_message/consumed",
           uuid: nonce,
           consumed_as: "cancelled",
@@ -2264,7 +2407,8 @@ describe("task event batches", () => {
     });
     await flush(() => {
       deliver(replayEvents[1]!);
-      connection.onTaskMessage(
+      deliverFixtureEvent(
+        connection.onTaskMessage,
         tid,
         {
           type: "user_message/consumed",
@@ -2346,7 +2490,8 @@ describe("task event batches", () => {
       });
       await flush(() => {
         startHistory(1);
-        connection.onTaskMessage(
+        deliverFixtureEvent(
+          connection.onTaskMessage,
           tid,
           {
             type: "user_message/consumed",
@@ -2389,7 +2534,8 @@ describe("task event batches", () => {
         await publishTaskList();
       }
       const confirm = () => {
-        connection.onTaskMessage(
+        deliverFixtureEvent(
+          connection.onTaskMessage,
           tid,
           {
             type: "user_message/consumed",
@@ -2429,7 +2575,8 @@ describe("task event batches", () => {
     await flush(() => {
       startHistory(2);
       connection.onUnconfirmedUserMessage(tid, user, "root-nonce");
-      connection.onTaskMessage(
+      deliverFixtureEvent(
+        connection.onTaskMessage,
         tid,
         {
           ...user,
@@ -2458,14 +2605,14 @@ describe("task event batches", () => {
       await flush(() => {
         startHistory(0);
         endHistory();
-        connection.onTaskMessage(tid, first, 0);
+        deliverFixtureEvent(connection.onTaskMessage, tid, first, 0);
         // The pipeline broadcasts status without a sequence and does not
         // include it in the stored bundle.
-        connection.onTaskMessage(tid, {
+        deliverFixtureEvent(connection.onTaskMessage, tid, {
           type: "session/status",
           status: "busy",
         });
-        connection.onTaskMessage(tid, second, 1);
+        deliverFixtureEvent(connection.onTaskMessage, tid, second, 1);
       });
       const stderrContent = () =>
         currentTask()
@@ -2485,8 +2632,8 @@ describe("task event batches", () => {
       });
       await flush(() => {
         startHistory(2);
-        connection.onTaskMessage(tid, first, 0);
-        connection.onTaskMessage(tid, second, 1);
+        deliverFixtureEvent(connection.onTaskMessage, tid, first, 0);
+        deliverFixtureEvent(connection.onTaskMessage, tid, second, 1);
         endHistory();
       });
       expect(stderrContent()).toEqual([
@@ -2501,7 +2648,8 @@ describe("task event batches", () => {
         await requestInitialHistory(3);
         await flush(() => {
           startHistory(live ? 1 : 3);
-          connection.onTaskMessage(
+          deliverFixtureEvent(
+            connection.onTaskMessage,
             tid,
             { type: "process/stderr", text: "first" },
             0,
@@ -2520,7 +2668,8 @@ describe("task event batches", () => {
             },
             "new-submission",
           );
-          connection.onTaskMessage(
+          deliverFixtureEvent(
+            connection.onTaskMessage,
             tid,
             { type: "process/stderr", text: "second" },
             2,
@@ -2539,7 +2688,8 @@ describe("task event batches", () => {
 
     it("merges adjacent wire stderr even when an optimistic user row is inserted locally", async () => {
       await flush(() => {
-        connection.onTaskMessage(
+        deliverFixtureEvent(
+          connection.onTaskMessage,
           tid,
           { type: "process/stderr", text: "first" },
           0,
@@ -2549,7 +2699,8 @@ describe("task event batches", () => {
         manager.send(currentTask().uuid, "local optimistic message");
       });
       await flush(() => {
-        connection.onTaskMessage(
+        deliverFixtureEvent(
+          connection.onTaskMessage,
           tid,
           { type: "process/stderr", text: "second" },
           1,

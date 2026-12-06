@@ -1,0 +1,235 @@
+import { describe, expect, it, vi } from "vitest";
+import { dispatchServerFrame, ServerFrameGate } from "./frameDispatch";
+import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
+
+const user = {
+  type: "item/started",
+  item_type: "user_message",
+  item_id: "user",
+  uuid: "user",
+};
+const context = {
+  type: "agent/context",
+  category: "date",
+  kind: "model_context",
+  owner: { kind: "message", id: "user" },
+};
+
+function handlers() {
+  return {
+    onTaskMessage: vi.fn(),
+    onUnconfirmedUserMessage: vi.fn(),
+    onHistoryBoundaryReplaced: vi.fn(),
+    onControlMessage: vi.fn(),
+    reportClientError: vi.fn(),
+  };
+}
+
+describe.each([
+  ["receipt", { tid: 1, seq: 3, unconfirmedUserEvent: user }],
+  [
+    "boundary replacement",
+    { type: "task_history_boundary_replaced", tid: 1, seq: 3, event: user },
+  ],
+  ["control message", { type: "task_history_end", tid: 1 }],
+] as const)("%s references", (_, frame) => {
+  it.each(["base", "anchor_base", "launcher_base"])(
+    "rejects %s before invoking a handler",
+    (field) => {
+      const callbacks = handlers();
+      expect(() => {
+        dispatchServerFrame({ ...frame, [field]: null }, callbacks);
+      }).toThrow(
+        `Unexpected ${field} on ${"type" in frame ? frame.type : "unconfirmed user event"}`,
+      );
+      for (const callback of Object.values(callbacks))
+        expect(callback).not.toHaveBeenCalled();
+    },
+  );
+});
+
+it.each([
+  { type: "session/init", session_id: "session" },
+  { type: "item/started", item_type: "text", item_id: "assistant" },
+  { ...user, pending: true },
+  { ...user, uuid: "enqueue-1" },
+])("rejects base on a non-dependent $type frame", (event) => {
+  expect(() => {
+    dispatchServerFrame({ tid: 1, seq: 3, event, base: null }, handlers());
+  }).toThrow(`Unexpected base on ${event.type}`);
+});
+
+it("rejects anchor_base on a context frame without a setup anchor", () => {
+  expect(() => {
+    dispatchServerFrame(
+      { tid: 1, seq: 3, event: context, base: 1, anchor_base: null },
+      handlers(),
+    );
+  }).toThrow("Unexpected anchor_base on agent/context");
+});
+
+it.each([
+  [user, { base: 1 }, { base: 1 }],
+  [
+    { type: "user_message/consumed", uuid: "user" },
+    { base: null },
+    { base: null },
+  ],
+  [
+    { ...context, setup_anchor: "earlier" },
+    { base: 1, anchor_base: 0 },
+    { base: 1, anchorBase: 0 },
+  ],
+  [
+    { type: "task/notification", task_id: "task" },
+    { base: null, launcher_base: 1 },
+    { base: null, launcherBase: 1 },
+  ],
+] as const)(
+  "forwards applicable references on $type",
+  (event, wire, expected) => {
+    const callbacks = handlers();
+    dispatchServerFrame({ tid: 1, seq: 3, event, ...wire }, callbacks);
+    expect(callbacks.onTaskMessage).toHaveBeenCalledWith(
+      1,
+      event,
+      3,
+      undefined,
+      expect.objectContaining(expected),
+    );
+  },
+);
+
+it("validates the first status frame before opening the protocol gate", () => {
+  const onOpen = vi.fn();
+  const onMismatch = vi.fn();
+  const gate = new ServerFrameGate(onMismatch, onOpen);
+  const callbacks = handlers();
+  const status = {
+    type: "server_status",
+    protocol_fingerprint: PROTOCOL_FINGERPRINT,
+  };
+
+  expect(() => {
+    dispatchServerFrame({ ...status, launcher_base: null }, callbacks, gate);
+  }).toThrow("Unexpected launcher_base on server_status");
+  expect(gate.isOpen).toBe(false);
+  expect(onOpen).not.toHaveBeenCalled();
+  expect(onMismatch).not.toHaveBeenCalled();
+  expect(callbacks.onControlMessage).not.toHaveBeenCalled();
+
+  dispatchServerFrame(status, callbacks, gate);
+  expect(gate.isOpen).toBe(true);
+  expect(onOpen).toHaveBeenCalledOnce();
+  expect(callbacks.onControlMessage).toHaveBeenCalledExactlyOnceWith(status);
+});
+
+it("validates a recognized envelope before offering it to the gate", () => {
+  const onMismatch = vi.fn();
+  const gate = new ServerFrameGate(onMismatch);
+  expect(() => {
+    dispatchServerFrame(
+      { type: "tasks_list", complete: true },
+      handlers(),
+      gate,
+    );
+  }).toThrow("Invalid tasks list message");
+  expect(onMismatch).not.toHaveBeenCalled();
+});
+
+describe.each([
+  ["base", user, {}],
+  ["anchor_base", { ...context, setup_anchor: "earlier" }, { base: 0 }],
+  [
+    "launcher_base",
+    { type: "task/notification", task_id: "task" },
+    { base: null },
+  ],
+] as const)("%s predecessor validation", (field, event, refs) => {
+  it.each([
+    { seq: 3, value: -1 },
+    { seq: 3, value: 0.5 },
+    { seq: 3, value: 3 },
+    { seq: 3, value: 4 },
+    { seq: 3, value: 2 ** 53 },
+    { seq: 3, value: "1" },
+    { seq: 3, value: Number.NaN },
+    { seq: undefined, value: 0 },
+    { seq: 1.5, value: 0 },
+    { seq: 2 ** 53, value: 0 },
+  ])("rejects $value at seq $seq", ({ seq, value }) => {
+    const callbacks = handlers();
+    expect(() => {
+      dispatchServerFrame(
+        { tid: 1, seq, event, ...refs, [field]: value },
+        callbacks,
+      );
+    }).toThrow(
+      `Invalid history base reference (${field === "anchor_base" && (seq === undefined || !Number.isSafeInteger(seq)) ? "base" : field})`,
+    );
+    expect(callbacks.onTaskMessage).not.toHaveBeenCalled();
+  });
+});
+
+it("allows a null reference on an applicable frame without a sequence", () => {
+  const callbacks = handlers();
+  dispatchServerFrame({ tid: 1, event: user, base: null }, callbacks);
+  expect(callbacks.onTaskMessage).toHaveBeenCalledExactlyOnceWith(
+    1,
+    user,
+    undefined,
+    undefined,
+    expect.objectContaining({ base: null }),
+  );
+});
+
+it.each([
+  [
+    { type: "item/completed", item_id: "tool" },
+    {},
+    "Missing history base on item/completed",
+  ],
+  [
+    { type: "item/completed", item_id: "tool" },
+    { base: null },
+    "Null history base on item/completed",
+  ],
+  [user, {}, "Missing history base on item/started"],
+  [
+    { type: "task/notification", task_id: "task" },
+    { base: null },
+    "Missing history launcher_base on task/notification",
+  ],
+  [
+    { ...context, setup_anchor: "anchor" },
+    { base: 1 },
+    "Missing history anchor_base on agent/context",
+  ],
+  [
+    { ...context, setup_anchor: "anchor" },
+    { base: 1, anchor_base: null },
+    "Null history anchor_base on agent/context",
+  ],
+] as const)(
+  "rejects an incomplete or illegal reference before delivery",
+  (event, refs, error) => {
+    const callbacks = handlers();
+    const onMismatch = vi.fn();
+    const gate = new ServerFrameGate(onMismatch);
+    expect(() => {
+      dispatchServerFrame({ tid: 1, seq: 4, event, ...refs }, callbacks, gate);
+    }).toThrow(error);
+    expect(onMismatch).not.toHaveBeenCalled();
+    expect(callbacks.onTaskMessage).not.toHaveBeenCalled();
+  },
+);
+
+it("does not deliver an unknown typed envelope as an ordinary task event", () => {
+  const callbacks = handlers();
+  dispatchServerFrame(
+    { type: "future_protocol", tid: 1, seq: 4, event: user },
+    callbacks,
+  );
+  expect(callbacks.onTaskMessage).not.toHaveBeenCalled();
+  expect(callbacks.reportClientError).toHaveBeenCalledOnce();
+});

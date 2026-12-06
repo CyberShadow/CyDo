@@ -1,3 +1,7 @@
+import {
+  deliverFixtureEvent,
+  reduceFixtureMessage as reduceMessage,
+} from "./testing/isolatedEventFixtures";
 /** @vitest-environment jsdom */
 
 import { draftBannerMetadata, sidebarRow } from "./taskProjections";
@@ -34,7 +38,7 @@ import { actStep } from "./test-support/preactAct";
 import { isPendingSend, outbox, type OutboxEntry } from "./outbox";
 import type { AgnosticEvent, ContentBlock, ControlMessage } from "./protocol";
 import { parseRoute } from "./routing";
-import { reduceMessage, replaceHistoryBoundary } from "./sessionReducer";
+import { replaceHistoryBoundary } from "./sessionReducer";
 import { replayStream, type ReplayOperation } from "./testing/replayStreams";
 import type { TaskState } from "./types";
 import { WriteBatch } from "./writeBatch";
@@ -91,14 +95,7 @@ const testState = vi.hoisted(() => {
     autoConnect: true,
     reload: vi.fn<() => void>(),
     connection: null as {
-      onTaskMessage:
-        | ((
-            tid: number,
-            event: AgnosticEvent,
-            seq?: number,
-            ts?: number,
-          ) => void)
-        | null;
+      onTaskMessage: Connection["onTaskMessage"];
       onHistoryBoundaryReplaced: ((...args: unknown[]) => void) | null;
       onUnconfirmedUserMessage:
         | ((
@@ -268,9 +265,7 @@ vi.mock("preact-iso", () => ({
 
 vi.mock("./connection", () => {
   class MockConnection {
-    onTaskMessage:
-      | ((tid: number, event: AgnosticEvent, seq?: number, ts?: number) => void)
-      | null = null;
+    onTaskMessage: Connection["onTaskMessage"] = null;
     onHistoryBoundaryReplaced: ((...args: unknown[]) => void) | null = null;
     onUnconfirmedUserMessage: ((...args: unknown[]) => void) | null = null;
     onControlMessage: ((message: ControlMessage) => void) | null = null;
@@ -1041,7 +1036,7 @@ describe("submission acknowledgement routing", () => {
     expect(messages?.[0]?.nonce).toBeUndefined();
 
     await act(() => {
-      connection.onTaskMessage?.(42, {
+      deliverFixtureEvent(connection.onTaskMessage, 42, {
         ...event,
         uuid: nativeUuid,
         is_replay: true,
@@ -1256,7 +1251,8 @@ describe("submission acknowledgement routing", () => {
         history_length: 1,
         user_before_window: false,
       });
-      connection.onTaskMessage?.(
+      deliverFixtureEvent(
+        connection.onTaskMessage,
         2,
         {
           type: "item/started",
@@ -1693,21 +1689,23 @@ describe("submission acknowledgement routing", () => {
           nonce,
           nonce,
         );
-      const echo = () =>
-        connection.onTaskMessage?.(tid, {
+      const echo = () => {
+        deliverFixtureEvent(connection.onTaskMessage, tid, {
           ...userEvent,
           is_replay: true,
           uuid: nonce,
           browser_nonce: nonce,
           correlation_id: nonce,
         });
+      };
 
-      const reply = () =>
-        connection.onTaskMessage?.(tid, {
+      const reply = () => {
+        deliverFixtureEvent(connection.onTaskMessage, tid, {
           type: "item/started",
           item_id: "claude-reply",
           item_type: "text",
         });
+      };
       const userMessages = () =>
         manager!
           .getByTid(tid)!
@@ -1754,7 +1752,7 @@ describe("submission acknowledgement routing", () => {
     });
     const nonce = connection.sendMessage.mock.calls[0]![2] as string;
     await act(() => {
-      connection.onTaskMessage?.(tid, {
+      deliverFixtureEvent(connection.onTaskMessage, tid, {
         ...event,
         item_id: "first-user",
         uuid: nonce,
@@ -3223,7 +3221,7 @@ describe("submission acknowledgement routing", () => {
 
     try {
       await act(() => {
-        connection.onTaskMessage?.(71, {
+        deliverFixtureEvent(connection.onTaskMessage, 71, {
           type: "item/started",
           item_id: "active-a-message",
           item_type: "user_message",
@@ -3603,7 +3601,8 @@ describe("submission acknowledgement routing", () => {
         type: "task_updated",
         task: persistedSnapshot(95),
       });
-      connection.onTaskMessage?.(
+      deliverFixtureEvent(
+        connection.onTaskMessage,
         95,
         {
           type: "item/started",
@@ -5527,7 +5526,8 @@ describe("submission acknowledgement routing", () => {
           manager!.dismissServerError();
         });
         await act(() => {
-          connection.onTaskMessage?.(
+          deliverFixtureEvent(
+            connection.onTaskMessage,
             61,
             {
               type: "cydo/task_diagnostic",
@@ -5650,7 +5650,8 @@ describe("submission acknowledgement routing", () => {
             error: "Agent executable missing",
           },
         });
-        connection.onTaskMessage?.(
+        deliverFixtureEvent(
+          connection.onTaskMessage,
           tid,
           {
             type: "cydo/task_diagnostic",
@@ -6145,8 +6146,9 @@ describe("submission acknowledgement routing", () => {
     it("keeps the preview pending until the live image list is published", async () => {
       testState.route.tid = String(tid);
       const { connection, finishUpload } = await startUpload();
-      const historyEvent = (seq: number) =>
-        connection.onTaskMessage?.(
+      const historyEvent = (seq: number) => {
+        deliverFixtureEvent(
+          connection.onTaskMessage,
           tid,
           {
             type: "item/started",
@@ -6156,6 +6158,7 @@ describe("submission acknowledgement routing", () => {
           },
           seq,
         );
+      };
       await act(() => connection.onControlMessage?.(serverStatus(1)));
       await act(() => {
         connection.onControlMessage?.({
@@ -6511,7 +6514,8 @@ describe("submission acknowledgement routing", () => {
       const stored = { images, seq: images.length };
       const consumed = { images: [], seq: stored.seq };
       const historyEvent = (seq: number) => {
-        connection.onTaskMessage?.(
+        deliverFixtureEvent(
+          connection.onTaskMessage,
           tid,
           {
             type: "item/started",
@@ -7545,7 +7549,7 @@ describe("submission acknowledgement routing", () => {
       manager!.ordinaryDraftStore.ensure(task.uuid, "current ordinary draft");
       manager!.ordinaryDraftStore.register(task.uuid, draftListener);
       manager!.send(task.uuid, "retry this message");
-      connection.onTaskMessage?.(901, {
+      deliverFixtureEvent(connection.onTaskMessage, 901, {
         type: "cydo/task_diagnostic",
         severity: "error",
         subject: "Failed to submit message",
@@ -8660,8 +8664,15 @@ describe("submission acknowledgement routing", () => {
         for (let offset = 0; offset < count; offset += 20) {
           const before = manager!.store.version;
           const chunk = events.slice(offset, offset + 20);
-          for (const { event, seq, ts } of chunk) {
-            connection.onTaskMessage?.(71, event, seq, ts);
+          for (const { event, seq, ts, refs } of chunk) {
+            deliverFixtureEvent(
+              connection.onTaskMessage,
+              71,
+              event,
+              seq,
+              ts,
+              refs,
+            );
           }
           expect(manager!.store.version).toBe(before);
           await flushAnimationFrames();
@@ -10336,7 +10347,7 @@ describe("submission acknowledgement routing", () => {
         history_boundary: { anchor: "stale", kind: "user" },
       } satisfies AgnosticEvent;
       connection.onHistoryBoundaryReplaced?.(71, event, 1);
-      connection.onTaskMessage?.(71, event, 1);
+      deliverFixtureEvent(connection.onTaskMessage, 71, event, 1);
     };
     emitPeerTraffic();
     await act(() => {
@@ -10704,8 +10715,8 @@ describe("submission acknowledgement routing", () => {
     return events;
   }
 
-  function reduceEvent(task: TaskState, { event, seq, ts }: ReplayEvent) {
-    const next = reduceMessage(task, event, seq, ts);
+  function reduceEvent(task: TaskState, { event, seq, ts, refs }: ReplayEvent) {
+    const next = reduceMessage(task, event, seq, ts, refs);
     return (event.type === "item/started" || event.type === "turn/stop") &&
       event.history_boundary
       ? replaceHistoryBoundary(next, event, seq)
@@ -10763,8 +10774,18 @@ describe("submission acknowledgement routing", () => {
         for (let offset = 0; offset < events.length; offset += 30) {
           const before = manager!.store.version;
           close.mockClear();
-          for (const { event, seq, ts } of events.slice(offset, offset + 30)) {
-            connection.onTaskMessage?.(71, event, seq, ts);
+          for (const { event, seq, ts, refs } of events.slice(
+            offset,
+            offset + 30,
+          )) {
+            deliverFixtureEvent(
+              connection.onTaskMessage,
+              71,
+              event,
+              seq,
+              ts,
+              refs,
+            );
           }
           expect(manager!.store.version).toBe(before);
           await flushAnimationFrames();

@@ -1,16 +1,19 @@
+import {
+  replay as replayHistory,
+  type HistoryOperation,
+} from "./historyWindowTestHelpers";
+import {
+  reduceFixtureMessage as reduceMessage,
+  reduceFixtureTaskEvent as reduceTaskEvent,
+} from "./testing/isolatedEventFixtures";
 import { describe, expect, it } from "vitest";
 import {
-  reduceMessage,
   replaceHistoryBoundary,
   rejectOrdinarySubmission,
 } from "./sessionReducer";
 import { makeTaskState, TaskState } from "./types";
 import { deriveBandStatus } from "./components/StatusBand";
-import {
-  applyTaskControl,
-  enqueueHistoryRequest,
-  reduceTaskEvent,
-} from "./taskFrames";
+import { applyTaskControl, enqueueHistoryRequest } from "./taskFrames";
 import { toolInputView } from "./components/ToolCall";
 import { applyPatchCompetingAliases } from "./test-support/toolInputFixtures";
 import type {
@@ -1412,15 +1415,19 @@ describe("queue history reducer", () => {
     const content = [
       { type: "text" as const, text: "reply with text 1\nreply with text 2" },
     ];
-    state = reduceMessage(state, {
-      type: "item/started",
-      item_type: "user_message",
-      item_id: merge.uuid,
-      uuid: merge.uuid,
-      content,
-    });
+    state = reduceMessage(
+      state,
+      {
+        type: "item/started",
+        item_type: "user_message",
+        item_id: merge.uuid,
+        uuid: merge.uuid,
+        content,
+      },
+      4,
+    );
 
-    const next = reduceMessage(state, merge);
+    const next = reduceMessage(state, merge, 5, undefined, { base: 4 });
 
     expect(next.messages).toEqual([
       expect.objectContaining({
@@ -1433,7 +1440,9 @@ describe("queue history reducer", () => {
   });
 
   it("rejects a merge when its canonical user message is missing", () => {
-    expect(() => reduceMessage(makeState(), merge)).toThrow(/canonical/i);
+    expect(() =>
+      reduceMessage(makeState(), merge, 1, undefined, { base: 0 }),
+    ).toThrow(/canonical/i);
   });
 
   it("keeps the provisional enqueue bubble when steering carries a native UUID", () => {
@@ -1529,18 +1538,28 @@ describe("tracked file edits", () => {
       ["relative", "./docs/x.md"],
       ["absolute", "/w//docs/../docs/x.md"],
     ] as const) {
-      state = reduceMessage(state, {
-        type: "item/started",
-        item_type: "tool_use",
-        item_id: id,
-        name: "Write",
-        input: { file_path: path, content: id },
-      });
-      state = reduceMessage(state, {
-        type: "item/result",
-        item_id: id,
-        content: [],
-      });
+      state = reduceMessage(
+        state,
+        {
+          type: "item/started",
+          item_type: "tool_use",
+          item_id: id,
+          name: "Write",
+          input: { file_path: path, content: id },
+        },
+        0,
+      );
+      state = reduceMessage(
+        state,
+        {
+          type: "item/result",
+          item_id: id,
+          content: [],
+        },
+        1,
+        undefined,
+        { base: 0 },
+      );
     }
 
     const path = "/w/docs/x.md";
@@ -1560,6 +1579,7 @@ describe("tracked file edits", () => {
         name: "Bash",
         input: { command: "git diff" },
       }),
+      0,
     );
 
     const next = reduceMessage(
@@ -1571,6 +1591,9 @@ describe("tracked file edits", () => {
         is_error: false,
         tool_result: { bashEditDiff },
       }),
+      1,
+      undefined,
+      { base: 0 },
     );
 
     const impexp = next.trackedFiles.get("/workspace/source/btdu/impexp.d");
@@ -1614,6 +1637,9 @@ describe("tracked file edits", () => {
         is_error: false,
         tool_result: { bashEditDiff },
       }),
+      2,
+      undefined,
+      { base: 0 },
     );
     expect(
       duplicate.trackedFiles.get("/workspace/source/btdu/impexp.d")?.edits,
@@ -1634,6 +1660,7 @@ describe("tracked file edits", () => {
           name: "Bash",
           input: { command: "true" },
         }),
+        0,
       );
     const result = (
       state: TaskState,
@@ -1650,6 +1677,9 @@ describe("tracked file edits", () => {
           is_error: error,
           tool_result: sidecar === undefined ? {} : { bashEditDiff: sidecar },
         }),
+        1,
+        undefined,
+        { base: 0 },
       );
     const hunk = {
       oldStart: 1,
@@ -1721,6 +1751,7 @@ describe("tracked file edits", () => {
         name: "Bash",
         input: { command: "true" },
       }),
+      0,
     );
     const next = reduceMessage(
       started,
@@ -1731,6 +1762,9 @@ describe("tracked file edits", () => {
         is_error: false,
         tool_result: {},
       }),
+      1,
+      undefined,
+      { base: 0 },
     );
 
     expect(next.trackedFiles).toEqual(started.trackedFiles);
@@ -1749,6 +1783,7 @@ describe("tracked file edits", () => {
           name,
           input,
         }),
+        0,
       );
     const result = (state: TaskState, id: string, tool_result?: object) =>
       reduceMessage(
@@ -1760,6 +1795,9 @@ describe("tracked file edits", () => {
           is_error: false,
           tool_result,
         }),
+        1,
+        undefined,
+        { base: 0 },
       );
     let state: TaskState = { ...makeState(), driver: "claude" };
     state = result(
@@ -1835,6 +1873,7 @@ describe("tracked file edits", () => {
         name: "Bash",
         input: {},
       }),
+      0,
     );
     const deliver = (bashEditDiff: unknown) =>
       reduceMessage(
@@ -1846,6 +1885,9 @@ describe("tracked file edits", () => {
           is_error: false,
           tool_result: { bashEditDiff },
         }),
+        1,
+        undefined,
+        { base: 0 },
       );
     expect(() => deliver({ files: "bad", moreFiles: 0 })).toThrow();
   });
@@ -1873,6 +1915,7 @@ describe("tracked file edits", () => {
           ],
         },
       }),
+      0,
     );
 
     const tracked = next.trackedFiles.get("/tmp/project/docs/new.md");
@@ -1913,6 +1956,7 @@ describe("tracked file edits", () => {
           ].join("\n"),
         },
       }),
+      0,
     );
 
     const tracked = next.trackedFiles.get("/tmp/project/docs/readme.md");
@@ -1936,6 +1980,7 @@ describe("tracked file edits", () => {
         name: "apply_patch",
         input,
       }),
+      0,
     );
     const [viewPath] =
       toolInputView("apply_patch", undefined, "codex", input, {
@@ -1958,6 +2003,7 @@ describe("tracked file edits", () => {
           content: "# Hello",
         },
       }),
+      0,
     );
 
     const next = reduceMessage(
@@ -1968,6 +2014,9 @@ describe("tracked file edits", () => {
         content: [{ type: "text", text: "ok" }],
         is_error: false,
       }),
+      1,
+      undefined,
+      { base: 0 },
     );
 
     const tracked = next.trackedFiles.get("/tmp/project/notes.md");
@@ -2066,7 +2115,14 @@ describe("task diagnostic streaming sequence", () => {
     ];
 
     const next = events.reduce<TaskState>(
-      (state, event) => reduceMessage(state, asEvent(event)),
+      (state, event, seq) =>
+        reduceMessage(
+          state,
+          asEvent(event),
+          seq,
+          undefined,
+          event.type === "item/delta" ? { base: seq - 1 } : undefined,
+        ),
       makeState(),
     );
     const assistant = next.messages[0]!;
@@ -2116,6 +2172,9 @@ describe("item/started idempotency", () => {
         delta_type: "text_delta",
         content: "pre-tool-visible-text",
       }),
+      2,
+      undefined,
+      { base: 1 },
     );
 
     const next = reduceMessage(
@@ -2125,7 +2184,7 @@ describe("item/started idempotency", () => {
         item_id: "cp-text-0",
         item_type: "text",
       }),
-      2,
+      3,
     );
 
     const msg = next.messages[0]!;
@@ -2140,23 +2199,33 @@ describe("item/started idempotency", () => {
 });
 
 describe("cydo/item_enriched reducer", () => {
-  function startAnswer(s: TaskState, itemId: string) {
-    return reduceMessage(s, {
-      type: "item/started",
-      item_type: "tool_use",
-      item_id: itemId,
-      name: "Answer",
-      tool_server: "cydo",
-    });
+  function startAnswer(s: TaskState, itemId: string, seq = 0) {
+    return reduceMessage(
+      s,
+      {
+        type: "item/started",
+        item_type: "tool_use",
+        item_id: itemId,
+        name: "Answer",
+        tool_server: "cydo",
+      },
+      seq,
+    );
   }
 
   it("records the target of a pending tool call", () => {
     const before = startAnswer(makeState(), "answer");
-    const after = reduceMessage(before, {
-      type: "cydo/item_enriched",
-      item_id: "answer",
-      target_tid: 7,
-    });
+    const after = reduceMessage(
+      before,
+      {
+        type: "cydo/item_enriched",
+        item_id: "answer",
+        target_tid: 7,
+      },
+      1,
+      undefined,
+      { base: 0 },
+    );
 
     expect(after.itemEnrichments.get(after.itemIdMap.get("answer")!)).toEqual({
       targetTid: 7,
@@ -2167,18 +2236,30 @@ describe("cydo/item_enriched reducer", () => {
   });
 
   it("attaches targets to two pending Answers in reverse start order", () => {
-    let s = startAnswer(startAnswer(makeState(), "first"), "second");
-    s = reduceMessage(s, {
-      type: "cydo/item_enriched",
-      item_id: "second",
-      target_tid: 8,
-    });
+    let s = startAnswer(startAnswer(makeState(), "first"), "second", 1);
+    s = reduceMessage(
+      s,
+      {
+        type: "cydo/item_enriched",
+        item_id: "second",
+        target_tid: 8,
+      },
+      2,
+      undefined,
+      { base: 1 },
+    );
     expect(s.itemEnrichments.has(s.itemIdMap.get("first")!)).toBe(false);
-    s = reduceMessage(s, {
-      type: "cydo/item_enriched",
-      item_id: "first",
-      target_tid: 7,
-    });
+    s = reduceMessage(
+      s,
+      {
+        type: "cydo/item_enriched",
+        item_id: "first",
+        target_tid: 7,
+      },
+      3,
+      undefined,
+      { base: 0 },
+    );
     expect(s.itemEnrichments.get(s.itemIdMap.get("first")!)?.targetTid).toBe(7);
     expect(s.itemEnrichments.get(s.itemIdMap.get("second")!)?.targetTid).toBe(
       8,
@@ -2192,7 +2273,7 @@ describe("cydo/item_enriched reducer", () => {
       item_id: "answer",
       target_tid: 7,
     } as const;
-    const after = reduceMessage(before, target);
+    const after = reduceMessage(before, target, 1, undefined, { base: 0 });
     expect(after.messages.at(-1)?.rawSource).toEqual([
       before.messages.at(-1)?.rawSource,
       target,
@@ -2203,86 +2284,137 @@ describe("cydo/item_enriched reducer", () => {
     const itemId = "answer";
     const first = startAnswer(makeState(), itemId);
     const firstKey = first.itemIdMap.get(itemId)!;
-    const enriched = reduceMessage(first, {
-      type: "cydo/item_enriched",
-      item_id: itemId,
-      target_tid: 7,
-    });
+    const enriched = reduceMessage(
+      first,
+      {
+        type: "cydo/item_enriched",
+        item_id: itemId,
+        target_tid: 7,
+      },
+      1,
+      undefined,
+      { base: 0 },
+    );
 
     const second = startAnswer(
       reduceMessage(enriched, asEvent({ type: "turn/stop" })),
       itemId,
+      1,
     );
     const secondKey = second.itemIdMap.get(itemId)!;
     expect(secondKey).not.toBe(firstKey);
     expect(second.itemEnrichments.has(secondKey)).toBe(false);
 
-    const result = reduceMessage(second, {
-      type: "cydo/item_enriched",
-      item_id: itemId,
-      target_tid: 8,
-    });
+    const result = reduceMessage(
+      second,
+      {
+        type: "cydo/item_enriched",
+        item_id: itemId,
+        target_tid: 8,
+      },
+      2,
+      undefined,
+      { base: 1 },
+    );
     expect(result.itemEnrichments.get(firstKey)?.targetTid).toBe(7);
     expect(result.itemEnrichments.get(secondKey)?.targetTid).toBe(8);
   });
 
   it("rejects enrichment for an unknown item", () => {
     expect(() =>
-      reduceMessage(makeState(), {
-        type: "cydo/item_enriched",
-        item_id: "unknown",
-        target_tid: 7,
-      }),
-    ).toThrow(/unknown or non-tool item unknown/);
+      reduceMessage(
+        makeState(),
+        {
+          type: "cydo/item_enriched",
+          item_id: "unknown",
+          target_tid: 7,
+        },
+        1,
+        undefined,
+        { base: 0 },
+      ),
+    ).toThrow(/Missing item unknown for history base/);
   });
 
   it("rejects enrichment for a non-tool item", () => {
-    const s = reduceMessage(makeState(), {
-      type: "item/started",
-      item_type: "thinking",
-      item_id: "thought",
-    });
-    expect(() =>
-      reduceMessage(s, {
-        type: "cydo/item_enriched",
+    const s = reduceMessage(
+      makeState(),
+      {
+        type: "item/started",
+        item_type: "thinking",
         item_id: "thought",
-        target_tid: 7,
-      }),
-    ).toThrow(/non-tool item thought/);
+      },
+      0,
+    );
+    expect(() =>
+      reduceMessage(
+        s,
+        {
+          type: "cydo/item_enriched",
+          item_id: "thought",
+          target_tid: 7,
+        },
+        1,
+        undefined,
+        { base: 0 },
+      ),
+    ).toThrow(/Missing item thought for history base/);
   });
 
   it("rejects an empty enrichment for a known tool", () => {
     const s = startAnswer(makeState(), "answer");
     expect(() =>
-      reduceMessage(s, { type: "cydo/item_enriched", item_id: "answer" }),
+      reduceMessage(
+        s,
+        { type: "cydo/item_enriched", item_id: "answer" },
+        1,
+        undefined,
+        { base: 0 },
+      ),
     ).toThrow(/Empty enrichment for item answer/);
   });
 
   it("rejects a second target for the same tool call", () => {
-    const s = reduceMessage(startAnswer(makeState(), "answer"), {
-      type: "cydo/item_enriched",
-      item_id: "answer",
-      target_tid: 7,
-    });
-    expect(() =>
-      reduceMessage(s, {
+    const s = reduceMessage(
+      startAnswer(makeState(), "answer"),
+      {
         type: "cydo/item_enriched",
         item_id: "answer",
-        target_tid: 8,
-      }),
+        target_tid: 7,
+      },
+      1,
+      undefined,
+      { base: 0 },
+    );
+    expect(() =>
+      reduceMessage(
+        s,
+        {
+          type: "cydo/item_enriched",
+          item_id: "answer",
+          target_tid: 8,
+        },
+        2,
+        undefined,
+        { base: 0 },
+      ),
     ).toThrow(/Duplicate target task enrichment for item answer/);
   });
 });
 
 describe("spawned child enrichment", () => {
-  function startTask(s: TaskState, itemId: string) {
-    return reduceMessage(s, {
-      type: "item/started",
-      item_type: "tool_use",
-      item_id: itemId,
-      name: "Task",
-      tool_server: "cydo",
-    });
+  function startTask(s: TaskState, itemId: string, seq = 0) {
+    return reduceMessage(
+      s,
+      {
+        type: "item/started",
+        item_type: "tool_use",
+        item_id: itemId,
+        name: "Task",
+        tool_server: "cydo",
+      },
+      seq,
+    );
   }
 
   function recordChild(
@@ -2290,12 +2422,19 @@ describe("spawned child enrichment", () => {
     itemId: string,
     specIndex: number,
     childTid: number,
+    base = 0,
   ) {
-    return reduceMessage(s, {
-      type: "cydo/item_enriched",
-      item_id: itemId,
-      spawned_child: { spec_index: specIndex, child_tid: childTid },
-    });
+    return reduceMessage(
+      s,
+      {
+        type: "cydo/item_enriched",
+        item_id: itemId,
+        spawned_child: { spec_index: specIndex, child_tid: childTid },
+      },
+      base + 1,
+      undefined,
+      { base },
+    );
   }
 
   it("replaces a Task's waiting snapshot while preserving its spawned child links", () => {
@@ -2317,11 +2456,11 @@ describe("spawned child enrichment", () => {
       },
     };
     const itemKey = started.itemIdMap.get("task")!;
-    const waiting = reduceMessage(started, first);
+    const waiting = reduceMessage(started, first, 2, undefined, { base: 0 });
     expect(waiting.itemEnrichments.get(itemKey)?.waiting).toEqual(
       first.waiting,
     );
-    const updated = reduceMessage(waiting, update);
+    const updated = reduceMessage(waiting, update, 3, undefined, { base: 0 });
     expect(updated.itemEnrichments.get(itemKey)).toEqual({
       spawnedTids: new Map([[0, 3]]),
       waiting: update.waiting,
@@ -2339,8 +2478,8 @@ describe("spawned child enrichment", () => {
   });
 
   it("attributes interleaved children to parallel Task calls by item id", () => {
-    const started = startTask(startTask(makeState(), "first"), "second");
-    const secondChild = recordChild(started, "second", 0, 20);
+    const started = startTask(startTask(makeState(), "first"), "second", 1);
+    const secondChild = recordChild(started, "second", 0, 20, 1);
     expect(
       secondChild.itemEnrichments.get(secondChild.itemIdMap.get("first")!),
     ).toBeUndefined();
@@ -2350,7 +2489,7 @@ describe("spawned child enrichment", () => {
     ).toEqual(new Map([[0, 20]]));
 
     const firstChild = recordChild(secondChild, "first", 0, 10);
-    const bothChildren = recordChild(firstChild, "second", 1, 21);
+    const bothChildren = recordChild(firstChild, "second", 1, 21, 1);
 
     expect(
       bothChildren.itemEnrichments.get(bothChildren.itemIdMap.get("first")!)
@@ -2379,18 +2518,30 @@ describe("spawned child enrichment", () => {
   });
 
   it("retains child links when replay reaches the Task result", () => {
-    const completed = reduceMessage(startTask(makeState(), "task"), {
-      type: "item/completed",
-      item_id: "task",
-      is_error: false,
-    });
+    const completed = reduceMessage(
+      startTask(makeState(), "task"),
+      {
+        type: "item/completed",
+        item_id: "task",
+        is_error: false,
+      },
+      1,
+      undefined,
+      { base: 0 },
+    );
     const enriched = recordChild(completed, "task", 0, 77);
-    const withResult = reduceMessage(enriched, {
-      type: "item/result",
-      item_id: "task",
-      content: [],
-      is_error: false,
-    });
+    const withResult = reduceMessage(
+      enriched,
+      {
+        type: "item/result",
+        item_id: "task",
+        content: [],
+        is_error: false,
+      },
+      2,
+      undefined,
+      { base: 0 },
+    );
 
     expect(
       withResult.itemEnrichments.get(withResult.itemIdMap.get("task")!)
@@ -2647,12 +2798,16 @@ describe("task state reducer", () => {
   } as const;
 
   function issueTool() {
-    return reduceMessage(makeState(), {
-      type: "item/started",
-      item_type: "tool_use",
-      item_id: start.tool_use_id,
-      name: "Agent",
-    });
+    return reduceMessage(
+      makeState(),
+      {
+        type: "item/started",
+        item_type: "tool_use",
+        item_id: start.tool_use_id,
+        name: "Agent",
+      },
+      0,
+    );
   }
 
   function toolBlock(s: TaskState) {
@@ -2660,22 +2815,37 @@ describe("task state reducer", () => {
   }
 
   it("tracks a background launch and completion on its tool call", () => {
-    let s = reduceMessage(issueTool(), {
-      type: "item/completed",
-      item_id: start.tool_use_id,
-    });
+    let s = reduceMessage(
+      issueTool(),
+      {
+        type: "item/completed",
+        item_id: start.tool_use_id,
+      },
+      1,
+      undefined,
+      { base: 0 },
+    );
     expect(toolBlock(s)).toBeDefined();
     expect(toolBlock(s)?.nativeTask).toBeUndefined();
-    s = reduceMessage(s, start);
-    s = reduceMessage(s, {
-      type: "item/result",
-      item_id: start.tool_use_id,
-      content: "Agent launched",
-    });
+    s = reduceMessage(s, start, 2, undefined, { base: 0 });
+    s = reduceMessage(
+      s,
+      {
+        type: "item/result",
+        item_id: start.tool_use_id,
+        content: "Agent launched",
+      },
+      3,
+      undefined,
+      { base: 0 },
+    );
     expect(toolBlock(s)?.result?.content).toBe("Agent launched");
     expect(toolBlock(s)?.nativeTask?.status).toBe("running");
 
-    s = reduceMessage(s, completed);
+    s = reduceMessage(s, completed, 4, undefined, {
+      base: null,
+      launcherBase: 0,
+    });
     expect(toolBlock(s)?.nativeTask).toMatchObject({
       status: "completed",
       summary: "Agent finished",
@@ -2684,16 +2854,25 @@ describe("task state reducer", () => {
   });
 
   it("tracks a foreground tool call through backgrounding and completion", () => {
-    let s = reduceMessage(issueTool(), { ...start, is_backgrounded: false });
+    let s = reduceMessage(
+      issueTool(),
+      { ...start, is_backgrounded: false },
+      1,
+      undefined,
+      { base: 0 },
+    );
     expect(toolBlock(s)?.nativeTask?.foreground).toBe(true);
 
-    s = reduceMessage(s, backgrounded);
+    s = reduceMessage(s, backgrounded, 2, undefined, { base: 0 });
     expect(toolBlock(s)?.nativeTask).toMatchObject({
       foreground: false,
       status: "running",
     });
 
-    s = reduceMessage(s, completed);
+    s = reduceMessage(s, completed, 3, undefined, {
+      base: null,
+      launcherBase: 0,
+    });
     expect(toolBlock(s)?.nativeTask).toMatchObject({
       foreground: false,
       status: "completed",
@@ -2701,25 +2880,42 @@ describe("task state reducer", () => {
   });
 
   it("keeps the same state when a backgrounding update has no matching tool block", () => {
-    const s = reduceMessage(makeState(), start, 1);
+    const s = reduceMessage(makeState(), start, 1, undefined, { base: null });
     expect(startedRow(s)?.taskState).toEqual({ status: "running" });
 
-    expect(reduceMessage(s, backgrounded, 2)).toBe(s);
+    expect(reduceMessage(s, backgrounded, 2, undefined, { base: 1 })).toBe(s);
   });
 
   it("returns a completed agent to running when it resumes under a new run ID", () => {
-    let s = reduceMessage(issueTool(), {
-      type: "item/completed",
-      item_id: start.tool_use_id,
+    let s = reduceMessage(
+      issueTool(),
+      {
+        type: "item/completed",
+        item_id: start.tool_use_id,
+      },
+      1,
+      undefined,
+      { base: 0 },
+    );
+    s = reduceMessage(s, start, 2, undefined, { base: 0 });
+    s = reduceMessage(
+      s,
+      {
+        type: "item/result",
+        item_id: start.tool_use_id,
+        content: "Agent launched",
+      },
+      3,
+      undefined,
+      { base: 0 },
+    );
+    s = reduceMessage(s, completed, 4, undefined, {
+      base: null,
+      launcherBase: 0,
     });
-    s = reduceMessage(s, start);
-    s = reduceMessage(s, {
-      type: "item/result",
-      item_id: start.tool_use_id,
-      content: "Agent launched",
+    s = reduceMessage(s, { ...start, run_id: "run-2" }, 5, undefined, {
+      base: 0,
     });
-    s = reduceMessage(s, completed);
-    s = reduceMessage(s, { ...start, run_id: "run-2" });
     expect(toolBlock(s)?.nativeTask).toEqual({
       taskId: start.task_id,
       runId: "run-2",
@@ -2727,18 +2923,30 @@ describe("task state reducer", () => {
       foreground: false,
     });
 
-    s = reduceMessage(s, {
-      type: "task/updated",
-      task_id: start.task_id,
-      run_id: "run-2",
-      status: "completed",
-    });
+    s = reduceMessage(
+      s,
+      {
+        type: "task/updated",
+        task_id: start.task_id,
+        run_id: "run-2",
+        status: "completed",
+      },
+      6,
+      undefined,
+      { base: 0 },
+    );
     expect(toolBlock(s)?.nativeTask?.status).toBe("completed");
-    s = reduceMessage(s, {
-      ...completed,
-      run_id: "run-2",
-      summary: "Resumed agent finished",
-    });
+    s = reduceMessage(
+      s,
+      {
+        ...completed,
+        run_id: "run-2",
+        summary: "Resumed agent finished",
+      },
+      7,
+      undefined,
+      { base: null, launcherBase: 0 },
+    );
     expect(toolBlock(s)?.nativeTask?.summary).toBe("Resumed agent finished");
     expect(s.messages.map((m) => m.type)).toEqual(["assistant"]);
   });
@@ -2753,6 +2961,8 @@ describe("task state reducer", () => {
         task_type: "local_bash",
       }),
       1,
+      undefined,
+      { base: null },
     );
     expect(startedRow(s)?.taskState).toEqual({ status: "running" });
 
@@ -2760,6 +2970,8 @@ describe("task state reducer", () => {
       s,
       asEvent({ type: "task/updated", task_id: "t1", status: "killed" }),
       2,
+      undefined,
+      { base: 1 },
     );
     expect(startedRow(s)?.taskState).toEqual({ status: "killed" });
     expect(s.messages).toHaveLength(1);
@@ -2768,6 +2980,8 @@ describe("task state reducer", () => {
       s,
       asEvent({ type: "task/updated", task_id: "t1", error: "exit 137" }),
       3,
+      undefined,
+      { base: 1 },
     );
     expect(startedRow(s)?.taskState).toEqual({
       status: "killed",
@@ -2775,8 +2989,26 @@ describe("task state reducer", () => {
     });
   });
 
+  it.each([0, 1])(
+    "checks a notification's standalone base before prioritizing the launcher at cut %i",
+    (historyWindowStart) => {
+      const state =
+        historyWindowStart === 0
+          ? reduceMessage(issueTool(), start, 1, undefined, { base: 0 })
+          : { ...makeState(), historyWindowStart };
+      expect(() => {
+        reduceMessage(state, completed, 3, undefined, {
+          base: 2,
+          launcherBase: 0,
+        });
+      }).toThrow(`Missing standalone start for run ${start.task_id}`);
+    },
+  );
+
   it("keeps lifecycle rows when the launching tool call is absent", () => {
-    let s: TaskState = reduceMessage(makeState(), start, 1);
+    let s: TaskState = reduceMessage(makeState(), start, 1, undefined, {
+      base: null,
+    });
     const updatedExtras = { updatedDetail: "update-only" };
     const notificationExtras = { notificationDetail: "notification-only" };
     s = reduceMessage(
@@ -2788,11 +3020,15 @@ describe("task state reducer", () => {
         extras: updatedExtras,
       },
       2,
+      undefined,
+      { base: 1 },
     );
     s = reduceMessage(
       s,
       { ...completed, status: "failed", extras: notificationExtras },
       3,
+      undefined,
+      { base: 1, launcherBase: null },
     );
     expect(startedRow(s)?.taskState).toEqual({ status: "failed" });
     expect(s.messages).toMatchObject([
@@ -2835,6 +3071,8 @@ describe("item denial reducer", () => {
       started,
       asEvent({ type: "item/denied", item_id: "toolu_1", by: "settingsRule" }),
       2,
+      undefined,
+      { base: 1 },
     );
     expect(toolBlock(denied)?.denial).toEqual({
       by: "settingsRule",
@@ -2850,6 +3088,8 @@ describe("item denial reducer", () => {
         reason: "risky",
       }),
       2,
+      undefined,
+      { base: 1 },
     );
     expect(toolBlock(classified)?.denial).toEqual({
       by: "classifier",
@@ -2887,11 +3127,15 @@ describe("narration reducer", () => {
         is_narration: true,
       }),
       3,
+      undefined,
+      { base: 1 },
     );
     s = reduceMessage(
       s,
       asEvent({ type: "item/completed", item_id: "reasoning-1" }),
       4,
+      undefined,
+      { base: 2 },
     );
 
     expect(thinkingBlock(s, "narration-1")?.narration).toBe(true);
@@ -3006,7 +3250,18 @@ describe("Claude image companion replay", () => {
       stop,
     ];
     const landed = events.reduce<TaskState>(
-      (state, event, index) => reduceMessage(state, event, index + 1),
+      (state, event, index) =>
+        reduceMessage(
+          state,
+          event,
+          index + 1,
+          undefined,
+          index === 1 || index === 2
+            ? { base: 1 }
+            : index === 5
+              ? { base: 5 }
+              : undefined,
+        ),
       makeState(),
     );
     expect(landed.messages.map((message) => message.type)).toEqual([
@@ -3061,15 +3316,22 @@ describe("Claude image companion replay", () => {
 });
 
 describe("item/abandoned reducer", () => {
-  function startText(state: TaskState, item_id: string) {
+  function startText(state: TaskState, item_id: string, seq = 0) {
     return reduceMessage(
       state,
       asEvent({ type: "item/started", item_type: "text", item_id }),
+      seq,
     );
   }
 
-  function abandon(state: TaskState, item_id: string) {
-    return reduceMessage(state, asEvent({ type: "item/abandoned", item_id }));
+  function abandon(state: TaskState, item_id: string, base = 0) {
+    return reduceMessage(
+      state,
+      asEvent({ type: "item/abandoned", item_id }),
+      base + 1,
+      undefined,
+      { base },
+    );
   }
 
   it("removes the discarded text block and keeps the thinking block", () => {
@@ -3080,12 +3342,13 @@ describe("item/abandoned reducer", () => {
         item_type: "thinking",
         item_id: "thinking",
       }),
+      0,
     );
-    const streamed = startText(thinking, "text");
+    const streamed = startText(thinking, "text", 1);
     const thinkingKey = streamed.itemIdMap.get("thinking")!;
     const textKey = streamed.itemIdMap.get("text")!;
 
-    const next = abandon(streamed, "text");
+    const next = abandon(streamed, "text", 1);
 
     expect(next.messages).toHaveLength(1);
     expect(next.messages[0]?.blockIds).toEqual([thinkingKey]);
@@ -3099,10 +3362,10 @@ describe("item/abandoned reducer", () => {
       startText(makeState(), "earlier"),
       asEvent({ type: "turn/stop", uuid: "earlier-turn", api_block_count: 1 }),
     );
-    const streamed = startText(completed, "discarded");
+    const streamed = startText(completed, "discarded", 2);
     expect(streamed.messages).toHaveLength(2);
 
-    const next = abandon(streamed, "discarded");
+    const next = abandon(streamed, "discarded", 2);
     expect(next.messages).toEqual(completed.messages);
 
     const stopped = reduceMessage(
@@ -3117,9 +3380,58 @@ describe("item/abandoned reducer", () => {
     expect(stopped.blocks).toEqual(completed.blocks);
   });
 
+  const nestedStart = (item_id: string): AgnosticEvent => ({
+    type: "item/started",
+    item_type: "text",
+    item_id,
+    parent_tool_use_id: "T",
+  });
+  const prefix: AgnosticEvent[] = [
+    { type: "item/started", item_type: "tool_use", item_id: "T" },
+    { type: "turn/stop", uuid: "root" },
+    nestedStart("first"),
+    {
+      type: "item/started",
+      item_type: "user_message",
+      item_id: "u",
+      uuid: "u",
+      content: [{ type: "text", text: "Prompt" }],
+    },
+  ];
+
+  it.each([
+    { variant: "V2: a second nested block", item: "second", base: 4 },
+    { variant: "R2: a repeated nested start", item: "first", base: 2 },
+  ])(
+    "rejects nested abandonment in full replay ($variant)",
+    ({ item, base }) => {
+      const events: AgnosticEvent[] = [...prefix, nestedStart(item)];
+      const operations = events.map(
+        (event, seq): HistoryOperation => ({
+          kind: "event",
+          event,
+          seq,
+          ts: seq,
+          refs: seq === 3 ? { base: null } : undefined,
+        }),
+      );
+      expect(() => replayHistory(makeState(), operations, 0)).not.toThrow();
+      const abandonment: HistoryOperation = {
+        kind: "event",
+        event: { type: "item/abandoned", item_id: item },
+        seq: operations.length,
+        ts: operations.length,
+        refs: { base },
+      };
+      expect(() =>
+        replayHistory(makeState(), [...operations, abandonment], 0),
+      ).toThrow(`Nested item abandonment for ${item}`);
+    },
+  );
+
   it("throws for an unknown item ID", () => {
     expect(() => abandon(makeState(), "unknown")).toThrow(
-      /unknown item unknown/,
+      /Missing item unknown for history base/,
     );
   });
 });
@@ -3148,9 +3460,9 @@ describe("live Claude merged sends", () => {
   };
 
   it("rejects a merge with no canonical row in full history", () => {
-    expect(() => reduceMessage(makeState(), merge)).toThrow(
-      `Missing canonical user message for merge ${canonical}`,
-    );
+    expect(() =>
+      reduceMessage(makeState(), merge, 1, undefined, { base: null }),
+    ).toThrow("Null history base on user_message/merged");
   });
 
   it("removes visible members when a live merge names a pre-window canonical row", () => {
@@ -3194,6 +3506,8 @@ describe("live Claude merged sends", () => {
       { ...loaded, messages: [...loaded.messages, optimistic] },
       { ...merge, merged_uuids: [member, optimisticNonce] },
       start + 2,
+      undefined,
+      { base: start - 1 },
     );
     expect(merged.messages).toEqual(withUnrelated.messages);
     // A later member echo can only be suppressed by a visible canonical row.
@@ -3209,31 +3523,45 @@ describe("live Claude merged sends", () => {
     owner: { kind: "message", id: canonical },
   } satisfies AgentContextEvent;
 
-  it("shows canonical context on the sole merged bubble", () => {
-    let state: TaskState = { ...makeState(), driver: "claude" };
-    for (const event of [memberEcho, canonicalEcho, merge, context]) {
-      state = reduceMessage(state, event);
-    }
+  it.each([
+    { order: "after", historyWindowStart: 0 },
+    { order: "before", historyWindowStart: 0 },
+    { order: "before", historyWindowStart: 4 },
+  ])(
+    "shows canonical context $order the merge at cut $historyWindowStart",
+    ({ order, historyWindowStart }) => {
+      let state: TaskState = {
+        ...makeState(),
+        driver: "claude",
+        historyWindowStart,
+      };
+      state = reduceMessage(state, memberEcho, 4);
+      state = reduceMessage(state, canonicalEcho, 5);
+      const events = order === "before" ? [context, merge] : [merge, context];
+      for (const [index, event] of events.entries())
+        state = reduceMessage(state, event, 6 + index, undefined, { base: 5 });
 
-    expect(state.messages).toEqual([
-      expect.objectContaining({
-        type: "user",
-        nativeId: canonical,
-        content: canonicalEcho.content,
-        mergedUuids: [member],
-        rawSource: [canonicalEcho, context],
-        contextRecords: [context],
-      }),
-    ]);
-  });
+      expect(state.messages).toEqual([
+        expect.objectContaining({
+          type: "user",
+          nativeId: canonical,
+          originSeq: 5,
+          content: canonicalEcho.content,
+          mergedUuids: [member],
+          rawSource: [canonicalEcho, context],
+          seq: [5, order === "before" ? 6 : 7],
+          contextRecords: [context],
+        }),
+      ]);
+    },
+  );
 
   it.each([
-    ["after both echoes", [memberEcho, canonicalEcho, merge]],
-    ["between the echoes", [memberEcho, merge, canonicalEcho]],
-    ["before both echoes", [merge, memberEcho, canonicalEcho]],
+    ["after both echoes", [memberEcho, canonicalEcho, merge], 1],
+    ["between the echoes", [canonicalEcho, merge, memberEcho], 0],
   ] as const)(
     "shows one canonical bubble when the tail arrives %s",
-    (_, events) => {
+    (_, events, base) => {
       let state: TaskState = {
         ...makeState(),
         driver: "claude",
@@ -3251,13 +3579,22 @@ describe("live Claude merged sends", () => {
         })),
       };
 
-      for (const event of events) {
-        state = reduceMessage(state, event);
+      for (const [seq, event] of events.entries()) {
+        state = reduceMessage(
+          state,
+          event,
+          seq,
+          undefined,
+          event === merge ? { base } : undefined,
+        );
       }
 
       const replay = reduceMessage(
-        reduceMessage(makeState(), replayEcho),
+        reduceMessage(makeState(), replayEcho, 0),
         merge,
+        1,
+        undefined,
+        { base: 0 },
       );
       const expected = [
         expect.objectContaining({
@@ -3321,13 +3658,17 @@ describe("Claude merge ordering with other pending sends", () => {
           ),
         );
 
-  it("retains one canonical browser bubble across all 24 orders with cancellation and steering", () => {
+  it("retains one canonical browser bubble for every stored order with cancellation and steering", () => {
     for (const events of permutations([
       echo(a, "a", true, true),
       echo(b, "b", true, true),
       echo(c, "a\nb\nc", true, true),
       merge,
     ])) {
+      const base = events.findIndex(
+        (event) => event.type === "item/started" && event.uuid === c,
+      );
+      if (base > events.indexOf(merge)) continue;
       let state: TaskState = {
         ...makeState(),
         driver: "claude",
@@ -3343,11 +3684,22 @@ describe("Claude merge ordering with other pending sends", () => {
         }),
       );
       state = reduceMessage(state, echo(steering, "steering", true, true));
-      for (const event of events) state = reduceMessage(state, event);
+      for (const [seq, event] of events.entries()) {
+        state = reduceMessage(
+          state,
+          event,
+          seq,
+          undefined,
+          event === merge ? { base } : undefined,
+        );
+      }
       expect(state.messages.map((m) => m.uuid).sort()).toEqual([c, steering]);
       const replay = reduceMessage(
-        reduceMessage(makeState(), echo(c, "a\nb\nc")),
+        reduceMessage(makeState(), echo(c, "a\nb\nc"), 0),
         merge,
+        1,
+        undefined,
+        { base: 0 },
       );
       expect(replay.messages[0]?.isSteering).toBeUndefined();
       expect(state.messages.find((m) => m.uuid === steering)?.isSteering).toBe(
@@ -3373,12 +3725,19 @@ describe("Claude merge ordering with other pending sends", () => {
       ],
     };
     const state = [
+      echo(c, "a\nb\nc", false),
       merge,
       echo(a, "a", false),
       echo(b, "b", false),
-      echo(c, "a\nb\nc", false),
     ].reduce<TaskState>(
-      (current, event) => reduceMessage(current, event),
+      (current, event, seq) =>
+        reduceMessage(
+          current,
+          event,
+          seq,
+          undefined,
+          event === merge ? { base: 0 } : undefined,
+        ),
       init,
     );
     expect(state.messages).toEqual([
@@ -3412,12 +3771,19 @@ describe("Claude merge ordering with other pending sends", () => {
       ],
     };
     const state = [
+      echo(c, mergedText, false),
       merge,
       echo(a, "a", false),
       echo(b, "b", false),
-      echo(c, mergedText, false),
     ].reduce<TaskState>(
-      (current, event) => reduceMessage(current, event),
+      (current, event, seq) =>
+        reduceMessage(
+          current,
+          event,
+          seq,
+          undefined,
+          event === merge ? { base: 0 } : undefined,
+        ),
       init,
     );
     expect(state.messages).toEqual([
@@ -3442,7 +3808,14 @@ describe("Claude merge ordering with other pending sends", () => {
       echo(a, "a", false),
       echo(b, "b", false),
     ].reduce<TaskState>(
-      (current, event) => reduceMessage(current, event),
+      (current, event, seq) =>
+        reduceMessage(
+          current,
+          event,
+          seq,
+          undefined,
+          event === merge ? { base: 0 } : undefined,
+        ),
       init,
     );
     expect(state.messages).toEqual([
@@ -3508,13 +3881,41 @@ describe("agent context ownership", () => {
     owner: { kind: "message", id: prompt.uuid },
   } satisfies AgentContextEvent;
 
-  function replay(events: readonly AgnosticEvent[], start = 0) {
-    return events
-      .slice(start)
-      .reduce(
-        (state, event, index) => reduceMessage(state, event, start + index),
-        { ...makeTaskState(1), historyWindowStart: start },
-      );
+  function replay(
+    events: readonly AgnosticEvent[],
+    start = 0,
+    assistantOrigin?: number,
+  ) {
+    return events.slice(start).reduce(
+      (state, event, index) => {
+        const seq = start + index;
+        if (event.type !== "agent/context")
+          return reduceMessage(state, event, seq);
+        const origin = (id: string, kind: "tool" | "message") => {
+          for (let base = seq - 1; base >= 0; base--) {
+            const prior = events[base]!;
+            const matches =
+              kind === "tool"
+                ? prior.type === "item/started" && prior.item_id === id
+                : prior.type !== "agent/context" &&
+                  "uuid" in prior &&
+                  prior.uuid === id;
+            if (matches)
+              return prior.type === "turn/stop"
+                ? (assistantOrigin ?? null)
+                : base;
+          }
+          return null;
+        };
+        return reduceMessage(state, event, seq, undefined, {
+          base: origin(event.owner.id, event.owner.kind),
+          anchorBase: event.setup_anchor
+            ? origin(event.setup_anchor, "message")
+            : undefined,
+        });
+      },
+      { ...makeTaskState(1), historyWindowStart: start },
+    );
   }
 
   const stop = {
@@ -3543,7 +3944,12 @@ describe("agent context ownership", () => {
 
   it.each([
     { target: "user echo", events: [prompt], id: prompt.uuid },
-    { target: "assistant stop", events: [reply, stop], id: stop.uuid },
+    {
+      target: "assistant row",
+      events: [reply, stop],
+      id: stop.uuid,
+      assistantOrigin: 0,
+    },
     { target: "standalone notice", events: [notice], id: notice.uuid },
     { target: "folded notice", events: [reply, notice, stop], id: notice.uuid },
     { target: "compact boundary", events: [boundary], id: boundary.uuid },
@@ -3551,13 +3957,13 @@ describe("agent context ownership", () => {
     { target: "tool call", events: [tool, stop], id: tool.item_id },
   ])(
     "routes $target context in full replay and drops it past its owner",
-    ({ events, id }) => {
+    ({ events, id, assistantOrigin }) => {
       const record = {
         ...reminder,
         owner: { kind: id === tool.item_id ? "tool" : "message", id },
       } satisfies AgentContextEvent;
       const history = [...events, user, record];
-      const full = replay(history);
+      const full = replay(history, 0, assistantOrigin);
       expect(full.messages[0]).toMatchObject({
         rawSource: [...events, record],
         seq: [...events.map((_, index) => index), events.length + 1],
@@ -3571,11 +3977,11 @@ describe("agent context ownership", () => {
       } else {
         expect(full.messages[0]?.contextRecords).toEqual([record]);
       }
-      expect(replay(history, events.length).messages).toEqual(
+      expect(replay(history, events.length, assistantOrigin).messages).toEqual(
         replay([...events, user], events.length).messages,
       );
       expect(() => replay([user, record])).toThrow(
-        `Missing context target ${record.owner.kind}:${id}`,
+        "Null history base on agent/context",
       );
     },
   );
@@ -3589,19 +3995,33 @@ describe("agent context ownership", () => {
       isProvisional: true,
       pending: true,
     };
-    const initial = { ...makeTaskState(1), messages: [placeholder] };
-    expect(() => reduceMessage(initial, reminder, 1)).toThrow(
-      `Missing context target message:${prompt.uuid}`,
-    );
+    const initial = {
+      ...makeTaskState(1),
+      messages: [{ ...placeholder, originSeq: 0, seq: 0 }],
+    };
+    expect(() =>
+      reduceMessage(initial, reminder, 1, undefined, { base: 0 }),
+    ).toThrow(`Missing context target message:${prompt.uuid}`);
 
     const echo = { ...prompt, is_replay: true };
-    const state = reduceMessage(reduceMessage(initial, echo, 0), reminder, 1);
+    const nextReminder = { ...reminder, uuid: "next-reminder" };
+    const withContext = reduceMessage(
+      reduceMessage(initial, echo, 1),
+      reminder,
+      2,
+      undefined,
+      { base: 1 },
+    );
+    const state = reduceMessage(withContext, nextReminder, 3, undefined, {
+      base: 1,
+    });
     expect(state.messages).toEqual([
       expect.objectContaining({
         nativeId: prompt.uuid,
-        rawSource: [echo, reminder],
-        seq: [0, 1],
-        contextRecords: [reminder],
+        rawSource: [echo, reminder, nextReminder],
+        originSeq: 1,
+        seq: [1, 2, 3],
+        contextRecords: [reminder, nextReminder],
       }),
     ]);
     expect(state.messages[0]?.isProvisional).toBeUndefined();
@@ -3617,14 +4037,11 @@ describe("agent context ownership", () => {
       uuid: "assistant-record",
       owner: { kind: "message", id: stop.uuid },
     } satisfies AgentContextEvent;
-    const state = replay([
-      user,
-      reply,
-      notice,
-      stop,
-      assistantRecord,
-      noticeRecord,
-    ]);
+    const state = replay(
+      [user, reply, notice, stop, assistantRecord, noticeRecord],
+      0,
+      1,
+    );
     expect(state.messages[1]).toMatchObject({
       nativeId: stop.uuid,
       rawSource: [reply, notice, stop, assistantRecord, noticeRecord],
@@ -3636,7 +4053,7 @@ describe("agent context ownership", () => {
   it("puts tool context on the tool block and in its assistant message's source", () => {
     const record = toolRecord;
     const before = replay([user, tool]);
-    const after = reduceMessage(before, record, 2);
+    const after = reduceMessage(before, record, 2, undefined, { base: 1 });
     expect(after.messages[0]).toBe(before.messages[0]);
     expect(after.messages[1]?.rawSource).toEqual([tool, record]);
     expect(after.messages[1]?.contextRecords).toBeUndefined();
@@ -3654,7 +4071,7 @@ describe("agent context ownership", () => {
       setup_anchor: anchor.uuid,
     } satisfies AgentContextEvent;
     expect(() => replay([anchor, reply, record])).toThrow(
-      `Context owner ${reply.item_id} is not a tool call`,
+      `Missing item ${reply.item_id} for history base 1`,
     );
   });
 
@@ -3770,6 +4187,21 @@ describe("agent context ownership", () => {
     expect(owner?.contextRecords).toBeUndefined();
   });
 
+  it("resolves a setup anchor after its source has accumulated context", () => {
+    const boundaryRecord = {
+      ...reminder,
+      uuid: "boundary-context",
+      owner: { kind: "message", id: boundary.uuid },
+    } satisfies AgentContextEvent;
+    const state = replay([boundary, boundaryRecord, stdout, setup]);
+    expect(state.messages[0]).toMatchObject({
+      originSeq: 0,
+      seq: [0, 1],
+      contextRecords: [boundaryRecord],
+      setupContext: [setup],
+    });
+  });
+
   it("omits compact setup when the window starts at the next prompt", () => {
     const state = replay(capturedLog, 4);
     expect(state.messages).toMatchObject([
@@ -3791,7 +4223,7 @@ describe("agent context ownership", () => {
       }),
     ]);
     expect(() => replay([user, boundary, record])).toThrow(
-      `Missing context target message:${prompt.uuid}`,
+      "Null history base on agent/context",
     );
   });
 
@@ -3799,28 +4231,37 @@ describe("agent context ownership", () => {
     {
       target: "command output",
       events: [boundary, summary, setup],
-      id: stdout.uuid,
+      field: "base",
     },
     {
       target: "setup anchor",
       events: [summary, stdout, setup],
-      id: boundary.uuid,
+      field: "anchor_base",
     },
-  ])("rejects a missing compact $target in full replay", ({ events, id }) => {
-    expect(() => replay(events)).toThrow(
-      `Missing context target message:${id}`,
-    );
-  });
+  ])(
+    "rejects a missing compact $target in full replay",
+    ({ events, field }) => {
+      expect(() => replay(events)).toThrow(
+        `Null history ${field} on agent/context`,
+      );
+    },
+  );
 
   it("preserves messages and blocks outside the source and context fields", () => {
     const shape = (state: ReturnType<typeof replay>) => ({
       messages: state.messages.map(
-        ({ rawSource, seq, contextRecords, setupContext, ...message }) =>
-          message,
+        ({
+          rawSource,
+          seq,
+          originSeq,
+          contextRecords,
+          setupContext,
+          ...message
+        }) => message,
       ),
       blocks: [...state.blocks].map(([key, block]) => {
         if (block.type !== "tool_use") return [key, block];
-        const { contextRecords, ...rest } = block;
+        const { contextRecords, originSeq, ...rest } = block;
         return [key, rest];
       }),
     });

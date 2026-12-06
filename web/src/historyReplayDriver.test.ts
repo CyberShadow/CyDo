@@ -136,8 +136,9 @@ describe.each([
     const started = reduceMessage(
       makeReloadedTask(agentName, "claude"),
       EDIT_STARTED,
+      0,
     );
-    const next = reduceMessage(started, EDIT_RESULT);
+    const next = reduceMessage(started, EDIT_RESULT, 1, undefined, { base: 0 });
 
     const tracked = next.trackedFiles.get("/tmp/project/notes.md");
     expect(tracked).toBeTruthy();
@@ -158,12 +159,19 @@ describe.each([
           msgIdCounter: initialized.msgIdCounter,
         },
         BASH_STARTED,
+        0,
       ),
       BASH_EDIT_DIFF_RESULT,
+      1,
+      undefined,
+      { base: 0 },
     );
     const live = reduceMessage(
-      reduceMessage(initialized, BASH_STARTED),
+      reduceMessage(initialized, BASH_STARTED, 0),
       BASH_EDIT_DIFF_RESULT,
+      1,
+      undefined,
+      { base: 0 },
     );
     const paths = bashEditDiff.files.map((file) => file.filePath);
     const replayRecords = paths.map(
@@ -247,8 +255,8 @@ describe("live Claude session (session/init present) — control", () => {
       makeReloadedTask("claude", "claude"),
       SESSION_INIT,
     );
-    const started = reduceMessage(initialized, EDIT_STARTED);
-    const next = reduceMessage(started, EDIT_RESULT);
+    const started = reduceMessage(initialized, EDIT_STARTED, 0);
+    const next = reduceMessage(started, EDIT_RESULT, 1, undefined, { base: 0 });
 
     const tracked = next.trackedFiles.get("/tmp/project/notes.md");
     expect(tracked).toBeTruthy();

@@ -1,4 +1,5 @@
 import { createRef } from "preact";
+import { applyFixtureEvent } from "../testing/isolatedEventFixtures";
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 import renderToString from "preact-render-to-string";
@@ -68,16 +69,28 @@ function renderMessages(task: TaskState, devMode: boolean): HTMLElement {
 }
 
 function startText(model: TaskModel) {
-  model.applyEvent(2, {
-    type: "item/started",
-    item_id: "text-1",
-    item_type: "text",
-    text: "Assistant response",
-  });
-  model.applyEvent(2, {
-    type: "item/completed",
-    item_id: "text-1",
-  });
+  applyFixtureEvent(
+    model,
+    2,
+    {
+      type: "item/started",
+      item_id: "text-1",
+      item_type: "text",
+      text: "Assistant response",
+    },
+    0,
+  );
+  applyFixtureEvent(
+    model,
+    2,
+    {
+      type: "item/completed",
+      item_id: "text-1",
+    },
+    1,
+    undefined,
+    { base: 0 },
+  );
 }
 
 describe("unknownAgentData", () => {
@@ -125,7 +138,7 @@ describe("unknownAgentData", () => {
     const model = new TaskModel();
     model.applyControl({ type: "task_created", tid: 1 });
     model.applyControl({ type: "task_created", tid: 2, parent_tid: 1 });
-    model.applyEvent(2, unrecognized);
+    applyFixtureEvent(model, 2, unrecognized);
 
     expect(model.unknownAgentData()).toEqual([
       'Task 2: Unrecognized agent data: "Unsupported event: vendor/new-event"',
@@ -135,7 +148,7 @@ describe("unknownAgentData", () => {
   it("reports the same unrecognized block that the assistant renders", () => {
     const model = new TaskModel();
     startText(model);
-    model.applyEvent(2, unrecognized);
+    applyFixtureEvent(model, 2, unrecognized);
 
     expect(model.unknownAgentData()).toEqual([
       'Task 2: Unrecognized agent data: "Unsupported event: vendor/new-event"',
@@ -152,13 +165,20 @@ describe("unknownAgentData", () => {
   it("reports the unknown tool-result field shown for a completed Claude Bash tool", () => {
     configureTreeSitterAssets(installedTreeSitterBytes);
     const model = completedBash();
-    model.applyEvent(2, {
-      ...toolResult,
-      tool_result: {
-        stdout: "command output",
-        vendorResult: "unexpected result",
+    applyFixtureEvent(
+      model,
+      2,
+      {
+        ...toolResult,
+        tool_result: {
+          stdout: "command output",
+          vendorResult: "unexpected result",
+        },
       },
-    });
+      2,
+      undefined,
+      { base: 0 },
+    );
 
     expect(model.unknownAgentData()).toEqual([
       'Task 2: Unknown tool result fields: {"vendorResult":"unexpected result"}',
@@ -175,7 +195,7 @@ describe("unknownAgentData", () => {
   it("reports message extras shown by the assistant", () => {
     const model = new TaskModel();
     startText(model);
-    model.applyEvent(2, {
+    applyFixtureEvent(model, 2, {
       type: "turn/stop",
       extras: { vendorTurn: "unexpected turn metadata" },
     });
@@ -193,17 +213,29 @@ describe("unknownAgentData", () => {
     model: TaskModel,
     caller: Record<string, unknown>,
   ) {
-    model.applyEvent(2, {
-      type: "item/started",
-      item_id: "text-1",
-      item_type: "text",
-      text: "Assistant response",
-    });
-    model.applyEvent(2, {
-      type: "item/completed",
-      item_id: "text-1",
-      extras: { caller },
-    });
+    applyFixtureEvent(
+      model,
+      2,
+      {
+        type: "item/started",
+        item_id: "text-1",
+        item_type: "text",
+        text: "Assistant response",
+      },
+      0,
+    );
+    applyFixtureEvent(
+      model,
+      2,
+      {
+        type: "item/completed",
+        item_id: "text-1",
+        extras: { caller },
+      },
+      1,
+      undefined,
+      { base: 0 },
+    );
   }
 
   it("exempts an exact direct caller from diagnostics and rendering", () => {
@@ -254,17 +286,17 @@ describe("unknownAgentData", () => {
         driver: "claude",
       },
     });
-    model.applyEvent(2, toolStart);
-    model.applyEvent(2, toolComplete);
+    applyFixtureEvent(model, 2, toolStart, 0);
+    applyFixtureEvent(model, 2, toolComplete, 1, undefined, { base: 0 });
     return model;
   }
 
   it("keeps extras sent only at item start after completion and result", () => {
     const model = new TaskModel();
     const extras = { vendorStart: "start metadata" };
-    model.applyEvent(2, { ...toolStart, extras });
-    model.applyEvent(2, toolComplete);
-    model.applyEvent(2, toolResult);
+    applyFixtureEvent(model, 2, { ...toolStart, extras }, 0);
+    applyFixtureEvent(model, 2, toolComplete, 1, undefined, { base: 0 });
+    applyFixtureEvent(model, 2, toolResult, 2, undefined, { base: 0 });
 
     expectExtraFields(model, extras);
   });
@@ -272,23 +304,37 @@ describe("unknownAgentData", () => {
   it("reports extras sent only at item result", () => {
     const model = new TaskModel();
     const extras = { vendorResult: "result metadata" };
-    model.applyEvent(2, toolStart);
-    model.applyEvent(2, toolComplete);
-    model.applyEvent(2, { ...toolResult, extras });
+    applyFixtureEvent(model, 2, toolStart, 0);
+    applyFixtureEvent(model, 2, toolComplete, 1, undefined, { base: 0 });
+    applyFixtureEvent(model, 2, { ...toolResult, extras }, 2, undefined, {
+      base: 0,
+    });
 
     expectExtraFields(model, extras);
   });
 
   it("retains an unknown caller after the displayed caller changes", () => {
     const model = new TaskModel();
-    model.applyEvent(2, {
-      ...toolStart,
-      extras: { caller: { type: "vendor" } },
-    });
-    model.applyEvent(2, {
-      ...toolComplete,
-      extras: { caller: { type: "direct" } },
-    });
+    applyFixtureEvent(
+      model,
+      2,
+      {
+        ...toolStart,
+        extras: { caller: { type: "vendor" } },
+      },
+      0,
+    );
+    applyFixtureEvent(
+      model,
+      2,
+      {
+        ...toolComplete,
+        extras: { caller: { type: "direct" } },
+      },
+      1,
+      undefined,
+      { base: 0 },
+    );
 
     expect(model.unknownAgentData()).toEqual([
       'Task 2: Unknown extra fields: {"caller":{"type":"vendor"}}',
@@ -300,11 +346,25 @@ describe("unknownAgentData", () => {
 
   it("retains an unknown result field after a subsequent result replaces it", () => {
     const model = completedBash();
-    model.applyEvent(2, { ...toolResult, tool_result: { vendorResult: 1 } });
-    model.applyEvent(2, {
-      ...toolResult,
-      tool_result: { stdout: "command output" },
-    });
+    applyFixtureEvent(
+      model,
+      2,
+      { ...toolResult, tool_result: { vendorResult: 1 } },
+      2,
+      undefined,
+      { base: 0 },
+    );
+    applyFixtureEvent(
+      model,
+      2,
+      {
+        ...toolResult,
+        tool_result: { stdout: "command output" },
+      },
+      3,
+      undefined,
+      { base: 0 },
+    );
 
     expect(model.unknownAgentData()).toEqual([
       'Task 2: Unknown tool result fields: {"vendorResult":1}',
@@ -318,16 +378,23 @@ describe("unknownAgentData", () => {
     "reports a vendor caller with frame caller $frameCaller and content caller $contentCaller",
     ({ frameCaller, contentCaller }) => {
       const model = completedBash();
-      model.applyEvent(2, {
-        ...toolResult,
-        extras: { caller: { type: frameCaller } },
-        content: [
-          {
-            ...toolResult.content[0],
-            extras: { caller: { type: contentCaller } },
-          },
-        ],
-      });
+      applyFixtureEvent(
+        model,
+        2,
+        {
+          ...toolResult,
+          extras: { caller: { type: frameCaller } },
+          content: [
+            {
+              ...toolResult.content[0],
+              extras: { caller: { type: contentCaller } },
+            },
+          ],
+        },
+        2,
+        undefined,
+        { base: 0 },
+      );
 
       expect(model.unknownAgentData()).toEqual([
         'Task 2: Unknown extra fields: {"caller":{"type":"vendor"}}',
@@ -338,8 +405,8 @@ describe("unknownAgentData", () => {
   it("reports overwritten turn extras from both frames", () => {
     const model = new TaskModel();
     startText(model);
-    model.applyEvent(2, { type: "turn/delta", extras: { x: "first" } });
-    model.applyEvent(2, { type: "turn/stop", extras: { x: "second" } });
+    applyFixtureEvent(model, 2, { type: "turn/delta", extras: { x: "first" } });
+    applyFixtureEvent(model, 2, { type: "turn/stop", extras: { x: "second" } });
 
     expect(model.unknownAgentData()).toEqual([
       'Task 2: Unknown extra fields: {"x":"first"}',
@@ -350,7 +417,7 @@ describe("unknownAgentData", () => {
   it("reports nested extras from a user message content block", () => {
     const model = new TaskModel();
     const extras = { vendorContent: { source: "user" } };
-    model.applyEvent(2, {
+    applyFixtureEvent(model, 2, {
       type: "item/started",
       item_id: "user-1",
       item_type: "user_message",
@@ -363,12 +430,19 @@ describe("unknownAgentData", () => {
   it("reports nested extras from a tool result content block", () => {
     const model = new TaskModel();
     const extras = { vendorContent: { source: "tool" } };
-    model.applyEvent(2, toolStart);
-    model.applyEvent(2, toolComplete);
-    model.applyEvent(2, {
-      ...toolResult,
-      content: [{ ...toolResult.content[0], extras }],
-    });
+    applyFixtureEvent(model, 2, toolStart, 0);
+    applyFixtureEvent(model, 2, toolComplete, 1, undefined, { base: 0 });
+    applyFixtureEvent(
+      model,
+      2,
+      {
+        ...toolResult,
+        content: [{ ...toolResult.content[0], extras }],
+      },
+      2,
+      undefined,
+      { base: 0 },
+    );
 
     expectExtraFields(model, extras);
   });
@@ -376,14 +450,20 @@ describe("unknownAgentData", () => {
   it.each([
     { type: "session/status", status: "compacting" },
     { type: "task/updated", task_id: "missing-task" },
-    { type: "item/completed", item_id: "missing-item" },
     { type: "turn/stop" },
   ] satisfies AgnosticEvent[])(
     "reports $type extras without adding a row",
     (event) => {
       const model = new TaskModel();
       const extras = { vendorMetadata: event.type };
-      model.applyEvent(2, { ...event, extras });
+      applyFixtureEvent(
+        model,
+        2,
+        { ...event, extras },
+        1,
+        undefined,
+        event.type === "task/updated" ? { base: null } : undefined,
+      );
 
       expect(model.unknownAgentData()).toEqual([
         `Task 2: Unknown extra fields: ${JSON.stringify(extras)}`,
@@ -392,9 +472,9 @@ describe("unknownAgentData", () => {
     },
   );
 
-  it("reports an unmatched tool result without changing the transcript", () => {
+  it("rejects a tool result with no recorded start without changing the transcript", () => {
     const model = new TaskModel();
-    model.applyEvent(2, {
+    applyFixtureEvent(model, 2, {
       type: "item/started",
       item_id: "user-1",
       item_type: "user_message",
@@ -407,8 +487,9 @@ describe("unknownAgentData", () => {
       ...toolResult,
       tool_result: { vendorResult: "unmatched payload" },
     };
-    model.applyEvent(2, event);
-
+    expect(() => {
+      applyFixtureEvent(model, 2, event, 1, undefined, { base: null });
+    }).toThrow("Null history base on item/result");
     expect(model.unknownAgentData()).toEqual([
       `Task 2: Unmatched tool result: ${JSON.stringify(event)}`,
     ]);
@@ -425,7 +506,7 @@ describe("unknownAgentData", () => {
   it("reports the unknown user block shown only in dev mode", () => {
     const model = new TaskModel();
     const vendorBlock = { type: "vendor_block", data: "vendor payload" };
-    model.applyEvent(2, {
+    applyFixtureEvent(model, 2, {
       type: "item/started",
       item_id: "user-1",
       item_type: "user_message",
@@ -466,7 +547,7 @@ describe("unknownAgentData", () => {
       item_id: "vendor-1",
       item_type: "vendor/custom-block",
     } as const;
-    model.applyEvent(2, event);
+    applyFixtureEvent(model, 2, event);
 
     expect(model.unknownAgentData()).toEqual([
       `Task 2: Unknown block: ${JSON.stringify(event)}`,

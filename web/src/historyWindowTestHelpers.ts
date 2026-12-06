@@ -2,6 +2,7 @@ import { beginTaskHistoryReplay } from "./historyReplayReset";
 import { reduceMessage, replaceHistoryBoundary } from "./sessionReducer";
 import { reduceUnconfirmedUserMessage } from "./taskFrames";
 import type { AgnosticEvent } from "./protocol";
+import { replayReferenceRecorder } from "./testing/replayReferences";
 import type { ReplayOperation } from "./testing/replayStreams";
 import type { DisplayMessage, TaskState } from "./types";
 
@@ -15,10 +16,30 @@ export type HistoryOperation =
       nativeUuid?: string;
     };
 
+export function stampHistoryOperations(
+  operations: HistoryOperation[],
+  driver?: string,
+) {
+  const references = replayReferenceRecorder(driver);
+  return operations.map((op): HistoryOperation => {
+    if (op.kind === "unconfirmed") {
+      references.recordReceipt(op.seq, {
+        event: op.event,
+        browserNonce: op.correlationId,
+        correlationId: op.correlationId,
+        nativeUuid: op.nativeUuid,
+      });
+    } else if (op.kind === "event") {
+      return { ...op, refs: references.emit(op.event, op.seq) };
+    }
+    return op;
+  });
+}
+
 export function append(state: TaskState, operations: HistoryOperation[]) {
   for (const op of operations) {
     if (op.kind === "event") {
-      state = reduceMessage(state, op.event, op.seq, op.ts);
+      state = reduceMessage(state, op.event, op.seq, op.ts, op.refs);
     } else if (op.kind === "unconfirmed") {
       state = reduceUnconfirmedUserMessage(
         state,

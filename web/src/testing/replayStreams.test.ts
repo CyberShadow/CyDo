@@ -4,6 +4,7 @@ import {
   rejectOrdinarySubmission,
   replaceHistoryBoundary,
 } from "../sessionReducer";
+import { replayReferenceRecorder } from "./replayReferences";
 import { replayInitialState, replayStream } from "./replayStreams";
 
 type Driver = Parameters<typeof replayStream>[0];
@@ -16,6 +17,43 @@ function prefix(driver: Driver, seed: number) {
     return next.value;
   });
 }
+
+it("stamps updates from the emitted start for the same run", () => {
+  const recorder = replayReferenceRecorder();
+  recorder.emit(
+    { type: "item/started", item_type: "tool_use", item_id: "launcher" },
+    0,
+  );
+  const started = {
+    type: "task/started",
+    task_id: "task",
+    run_id: "first",
+  } as const;
+  const notification = {
+    type: "task/notification",
+    task_id: "task",
+    run_id: "first",
+    status: "completed",
+  } as const;
+  expect(recorder.emit(notification, 1)).toEqual({
+    base: null,
+    launcherBase: null,
+  });
+  recorder.emit(started, 2);
+  recorder.emit({ ...started, run_id: "second", tool_use_id: "launcher" }, 3);
+  expect(recorder.emit(notification, 4)).toEqual({
+    base: 2,
+    launcherBase: null,
+  });
+  expect(recorder.emit({ ...notification, run_id: "second" }, 5)).toEqual({
+    base: null,
+    launcherBase: 0,
+  });
+  expect(recorder.emit({ ...notification, run_id: "unstarted" }, 6)).toEqual({
+    base: null,
+    launcherBase: null,
+  });
+});
 
 const commonCases = [
   "session/init",
@@ -220,7 +258,7 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
       inlineBoundary = undefined;
       switch (operation.kind) {
         case "event": {
-          const { event, seq, ts } = operation;
+          const { event, seq, ts, refs } = operation;
           const streaming = state.messages.some(
             (m) => m.type === "assistant" && m.streaming,
           );
@@ -234,7 +272,7 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
                 message.isProvisional && message.nonce === event.browser_nonce,
             );
             expect(placeholder).toMatchObject({ pending: true });
-            state = reduceMessage(state, event, seq, ts);
+            state = reduceMessage(state, event, seq, ts, refs);
             expect(
               state.messages.filter(
                 (message) => message.id === placeholder!.id,
@@ -250,7 +288,7 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
             const key = state.itemIdMap.get(event.item_id)!;
             const previous = state.itemEnrichments.get(key);
             const previousSpecs = previous?.spawnedTids?.size ?? 0;
-            state = reduceMessage(state, event, seq, ts);
+            state = reduceMessage(state, event, seq, ts, refs);
             const enrichment = state.itemEnrichments.get(key);
             if (event.waiting)
               expect(enrichment?.waiting).toEqual(event.waiting);
@@ -269,7 +307,7 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
             const owner = state.messages.find((message) =>
               message.blockIds?.includes(key),
             )!;
-            state = reduceMessage(state, event, seq, ts);
+            state = reduceMessage(state, event, seq, ts, refs);
             expect(state.blocks.has(key)).toBe(false);
             expect(state.itemIdMap.has(event.item_id)).toBe(false);
             const survivor = state.messages.find(({ id }) => id === owner.id);
@@ -283,7 +321,7 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
               abandonments.add("message");
             }
           } else {
-            state = reduceMessage(state, event, seq, ts);
+            state = reduceMessage(state, event, seq, ts, refs);
           }
           if ("history_boundary" in event && event.history_boundary)
             inlineBoundary = { event, seq };
@@ -384,9 +422,9 @@ describe.each(["claude", "codex"] as const)("%s replay stream", (driver) => {
     const cancelled = new Set<string>();
     for (const operation of prefix(driver, 42)) {
       if (operation.kind !== "event") continue;
-      const { event, seq, ts } = operation;
+      const { event, seq, ts, refs } = operation;
       const previousFiles = state.trackedFiles;
-      state = reduceMessage(state, event, seq, ts);
+      state = reduceMessage(state, event, seq, ts, refs);
       for (const [path, file] of state.trackedFiles) {
         for (const edit of file.edits) {
           if (edit.status === "applied")

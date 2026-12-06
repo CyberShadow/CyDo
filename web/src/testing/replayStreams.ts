@@ -1,5 +1,7 @@
+import type { HistoryReferences } from "../frameDispatch";
 import type { AgnosticEvent, ItemStartedEvent } from "../protocol";
 import { makeTaskState, type TaskState } from "../types";
+import { replayReferenceRecorder } from "./replayReferences";
 import bashEditDiff from "../testFixtures/claude-bash-edit-diff.json";
 
 type BoundaryEvent = AgnosticEvent & {
@@ -7,7 +9,13 @@ type BoundaryEvent = AgnosticEvent & {
 };
 
 export type ReplayOperation =
-  | { kind: "event"; event: AgnosticEvent; seq: number; ts: number }
+  | {
+      kind: "event";
+      event: AgnosticEvent;
+      seq: number;
+      ts: number;
+      refs?: HistoryReferences;
+    }
   | { kind: "boundary"; event: BoundaryEvent; seq: number }
   | { kind: "reject"; nonce: string };
 
@@ -47,13 +55,16 @@ export function* replayStream(
   }: { windowed?: boolean; topLevelSidechain?: "block" | "turn" } = {},
 ): Generator<ReplayOperation> {
   let seq = windowed ? -1 : 0;
+  const references = replayReferenceRecorder();
   function* emit(event: BoundaryEvent): Generator<ReplayOperation> {
     const eventSeq = ++seq;
+    const refs = references.emit(event, eventSeq);
     yield {
       kind: "event",
       event,
       seq: eventSeq,
       ts: 1_700_000_000_000 + eventSeq,
+      refs,
     };
     if (event.history_boundary)
       yield { kind: "boundary", event, seq: eventSeq };
@@ -154,6 +165,9 @@ export function* replayStream(
     const item = `${prefix}-item`;
     const task = `${prefix}-task`;
     const text = `Generated text ${seed}`;
+    if (windowed && turn === 0) {
+      yield* emit({ type: "task/started", task_id: "standalone" });
+    }
     const user = {
       type: "item/started",
       item_type: "user_message",
@@ -172,6 +186,17 @@ export function* replayStream(
       };
     }
     if (windowed && turn === 2) {
+      yield* emit({
+        type: "task/notification",
+        task_id: "standalone",
+        status: "completed",
+      });
+      yield* emit({
+        type: "task/notification",
+        task_id: "never-started",
+        status: "completed",
+      });
+      yield* emit({ type: "item/permission", item_id: item, stage: "asked" });
       yield* emit({
         type: "task/updated",
         task_id: backgroundTask,

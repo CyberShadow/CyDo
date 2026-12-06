@@ -1,7 +1,10 @@
-import { applyTaskControl, reduceTaskEvent } from "./taskFrames";
+import {
+  reduceFixtureMessage as reduceMessage,
+  reduceFixtureTaskEvent as reduceTaskEvent,
+} from "./testing/isolatedEventFixtures";
+import { applyTaskControl } from "./taskFrames";
 import { describe, expect, it } from "vitest";
 import type { ItemStartedEvent } from "./protocol";
-import { reduceMessage } from "./sessionReducer";
 import {
   beginTaskHistoryReplay,
   reconcileInputDraft,
@@ -155,11 +158,25 @@ describe("history replay reset", () => {
     ];
     const initial = makeTaskState(1, true, true);
     const live = events.reduce<TaskState>(
-      (state, event) => reduceMessage(state, asEvent(event)),
+      (state, event, seq) =>
+        reduceMessage(
+          state,
+          asEvent(event),
+          seq,
+          undefined,
+          event.type === "item/delta" ? { base: seq - 1 } : undefined,
+        ),
       initial,
     );
     const replayed = events.reduce<TaskState>(
-      (state, event) => reduceMessage(state, asEvent(event)),
+      (state, event, seq) =>
+        reduceMessage(
+          state,
+          asEvent(event),
+          seq,
+          undefined,
+          event.type === "item/delta" ? { base: seq - 1 } : undefined,
+        ),
       resetTaskForHistoryReplay(live, events.length),
     );
 
@@ -759,18 +776,28 @@ describe("history replay reset", () => {
   });
 
   it("clears live tool-call enrichments before replay", () => {
-    let before = reduceMessage(makeTaskState(1), {
-      type: "item/started",
-      item_type: "tool_use",
-      item_id: "answer",
-      name: "Answer",
-      tool_server: "cydo",
-    });
-    before = reduceMessage(before, {
-      type: "cydo/item_enriched",
-      item_id: "answer",
-      target_tid: 7,
-    });
+    let before = reduceMessage(
+      makeTaskState(1),
+      {
+        type: "item/started",
+        item_type: "tool_use",
+        item_id: "answer",
+        name: "Answer",
+        tool_server: "cydo",
+      },
+      0,
+    );
+    before = reduceMessage(
+      before,
+      {
+        type: "cydo/item_enriched",
+        item_id: "answer",
+        target_tid: 7,
+      },
+      1,
+      undefined,
+      { base: 0 },
+    );
     expect(
       before.itemEnrichments.get(before.itemIdMap.get("answer")!)?.targetTid,
     ).toBe(7);
@@ -881,6 +908,9 @@ describe("history replay reset", () => {
     const firstBundle = reduceMessage(
       reduceMessage(initial, userEvent),
       systemEvent,
+      1,
+      undefined,
+      { base: null, launcherBase: null },
     );
     expect(firstBundle.messages.filter((m) => m.type === "user")).toHaveLength(
       1,
@@ -892,6 +922,9 @@ describe("history replay reset", () => {
     const duplicateWithoutReset = reduceMessage(
       reduceMessage(firstBundle, userEvent),
       systemEvent,
+      1,
+      undefined,
+      { base: null, launcherBase: null },
     );
     expect(
       duplicateWithoutReset.messages.filter((m) => m.type === "user"),
@@ -904,6 +937,9 @@ describe("history replay reset", () => {
     const secondBundle = reduceMessage(
       reduceMessage(reset, userEvent),
       systemEvent,
+      1,
+      undefined,
+      { base: null, launcherBase: null },
     );
     expect(secondBundle.messages.filter((m) => m.type === "user")).toHaveLength(
       1,
@@ -1046,7 +1082,14 @@ it("restores context when a suffix replay expands to include its owner", () => {
   } as const;
 
   const suffix = [next, record].reduce(
-    (state, event, index) => reduceMessage(state, event, index + 1),
+    (state, event, index) =>
+      reduceMessage(
+        state,
+        event,
+        index + 1,
+        undefined,
+        event === record ? { base: 0, anchorBase: 1 } : undefined,
+      ),
     beginTaskHistoryReplay(makeTaskState(1), header),
   );
   expect(suffix.messages).toEqual([
@@ -1064,7 +1107,14 @@ it("restores context when a suffix replay expands to include its owner", () => {
     user_before_window: false,
   });
   const replayed = [echo, next, record].reduce(
-    (state, event, seq) => reduceMessage(state, event, seq),
+    (state, event, seq) =>
+      reduceMessage(
+        state,
+        event,
+        seq,
+        undefined,
+        event === record ? { base: 0, anchorBase: 1 } : undefined,
+      ),
     expanded,
   );
   expect(replayed.messages).toEqual([

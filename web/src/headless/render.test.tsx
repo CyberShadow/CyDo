@@ -1,10 +1,7 @@
+import { reduceFixtureTaskEvent as reduceTaskEvent } from "../testing/isolatedEventFixtures";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
-import {
-  applyTaskControl,
-  reduceTaskEvent,
-  enqueueHistoryRequest,
-} from "../taskFrames";
+import { applyTaskControl, enqueueHistoryRequest } from "../taskFrames";
 import { makeTaskState, type Block, type TaskState } from "../types";
 import type { HarnessClient } from "./client";
 import { closeSnapshots } from "./snapshot";

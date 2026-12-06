@@ -484,6 +484,34 @@ EOF
             '';
           });
 
+          reference-parity = pkgs.buildDubPackage (nativeDubCache pkgs "debug" // {
+            pname = "cydo-reference-parity";
+            inherit version;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [ backendFiles ./tools/reference-parity ];
+            };
+            CYDO_SKIP_VERSION_GENERATION = "1";
+            dubLock = ./dub-lock.json;
+            dontStrip = true;
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.openssl pkgs.zlib ];
+
+            buildPhase = ''
+              runHook preBuild
+              dub build cydo:reference-parity --skip-registry=all "''${dubFlags[@]}"
+              bash tools/reference-parity/test-cli.sh build/cydo_reference-parity
+              runHook postBuild
+            '';
+
+            installPhase = ''
+              runHook preInstall
+              mkdir -p $out/bin
+              install -Dm755 build/cydo_reference-parity $out/bin/reference-parity
+              runHook postInstall
+            '';
+          });
+
           backend = pkgs.buildDubPackage (backendCommon // nativeDubCache pkgs "release-checked" // {
             dubBuildType = "release-checked";
           });
@@ -887,7 +915,7 @@ EOF
           };
         in
         {
-          inherit frontend frontendSrc exportCdnFixtures backend backendDebug protocol-codegen codex-cli copilot-cli copilot-extracted cydo cydoDebug cydoTest service fake-bwrap screenshots;
+          inherit frontend frontendSrc exportCdnFixtures backend backendDebug protocol-codegen reference-parity codex-cli copilot-cli copilot-extracted cydo cydoDebug cydoTest service fake-bwrap screenshots;
           pi-cli = pkgs.callPackage ./nix/pi.nix {};
           default = cydo;
         } // lib.optionalAttrs (system == "x86_64-linux") {
@@ -1872,6 +1900,7 @@ EOF
                 ./web/public/manifest.json
                 ./web/src/components/TaskTypeIcon.tsx
                 ./web/src/testing/user-reference-streams.json
+                ./web/src/testing/window-reference-streams.json
               ];
             };
             CYDO_SKIP_VERSION_GENERATION = "1";
@@ -2065,12 +2094,14 @@ EOF
             nodejs = pkgs.nodejs_22;
             npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
 
-            nativeBuildInputs = [ (testPython pkgs) ];
+            nativeBuildInputs = [ (testPython pkgs) self.packages.${system}.reference-parity ];
             CYDO_TEST_PYTHON = "${testPython pkgs}/bin/python3";
 
             buildPhase = ''
               runHook preBuild
+              export CYDO_REFERENCE_STREAMS_OUT=$(mktemp -d)
               npx vitest run
+              reference-parity "$CYDO_REFERENCE_STREAMS_OUT"
               runHook postBuild
             '';
 

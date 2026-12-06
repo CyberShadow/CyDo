@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import type { AgnosticEvent } from "../protocol";
+import { fixtureEventStream } from "../testing/isolatedEventFixtures";
 import { reduceMessage } from "../sessionReducer";
 import { timelineNesting } from "../taskProjections";
 import { TaskStore } from "../taskStore";
@@ -8,8 +9,9 @@ import { makeTaskState } from "../types";
 function makeTimeline() {
   const store = new TaskStore();
   let task = makeTaskState(1);
+  const frame = fixtureEventStream();
   const publish = (...events: AgnosticEvent[]) => {
-    for (const event of events) task = reduceMessage(task, event);
+    for (const event of events) task = reduceMessage(task, ...frame(event));
     store.publish([[task.uuid, task]], "always");
     return task;
   };

@@ -1,0 +1,375 @@
+[
+  {
+    "name": "S1: split nested context owner",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 0,
+        "event": {
+          "type": "item/started",
+          "item_type": "tool_use",
+          "item_id": "T",
+          "name": "Agent"
+        }
+      },
+      {
+        "seq": 1,
+        "event": {
+          "type": "turn/stop",
+          "uuid": "root"
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "item/started",
+          "item_type": "text",
+          "item_id": "first",
+          "text": "first",
+          "parent_tool_use_id": "T"
+        }
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "u",
+          "uuid": "u",
+          "content": [
+            {
+              "type": "text",
+              "text": "Prompt"
+            }
+          ]
+        },
+        "base": null
+      },
+      {
+        "seq": 4,
+        "event": {
+          "type": "turn/stop",
+          "uuid": "nested-message",
+          "parent_tool_use_id": "T"
+        }
+      },
+      {
+        "seq": 5,
+        "event": {
+          "type": "agent/context",
+          "uuid": "ctx",
+          "owner": {
+            "kind": "message",
+            "id": "nested-message"
+          },
+          "kind": "model_context",
+          "category": "date",
+          "model_text": ["Today"]
+        },
+        "base": 2
+      }
+    ],
+    "cuts": [0, 3]
+  },
+  {
+    "name": "S2: split nested setup anchor",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 0,
+        "event": {
+          "type": "item/started",
+          "item_type": "tool_use",
+          "item_id": "T",
+          "name": "Agent"
+        }
+      },
+      {
+        "seq": 1,
+        "event": {
+          "type": "turn/stop",
+          "uuid": "root"
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "item/started",
+          "item_type": "text",
+          "item_id": "first",
+          "text": "first",
+          "parent_tool_use_id": "T"
+        }
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "u",
+          "uuid": "u",
+          "content": [
+            {
+              "type": "text",
+              "text": "Prompt"
+            }
+          ]
+        },
+        "base": null
+      },
+      {
+        "seq": 4,
+        "event": {
+          "type": "turn/stop",
+          "uuid": "nested-message",
+          "parent_tool_use_id": "T"
+        }
+      },
+      {
+        "seq": 5,
+        "event": {
+          "type": "agent/context",
+          "uuid": "ctx",
+          "owner": {
+            "kind": "message",
+            "id": "u"
+          },
+          "kind": "model_context",
+          "category": "date",
+          "model_text": ["Today"],
+          "setup_anchor": "nested-message"
+        },
+        "base": 3,
+        "anchor_base": 2
+      }
+    ],
+    "cuts": [0, 3]
+  },
+  {
+    "name": "S3: complete nested context owner after the cut",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 0,
+        "event": {
+          "type": "item/started",
+          "item_type": "tool_use",
+          "item_id": "T",
+          "name": "Agent"
+        }
+      },
+      {
+        "seq": 1,
+        "event": {
+          "type": "turn/stop",
+          "uuid": "root"
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "u",
+          "uuid": "u",
+          "content": [
+            {
+              "type": "text",
+              "text": "Prompt"
+            }
+          ]
+        },
+        "base": null
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "item/started",
+          "item_type": "text",
+          "item_id": "first",
+          "text": "first",
+          "parent_tool_use_id": "T"
+        }
+      },
+      {
+        "seq": 4,
+        "event": {
+          "type": "turn/stop",
+          "uuid": "nested-message",
+          "parent_tool_use_id": "T"
+        }
+      },
+      {
+        "seq": 5,
+        "event": {
+          "type": "agent/context",
+          "uuid": "ctx",
+          "owner": {
+            "kind": "message",
+            "id": "nested-message"
+          },
+          "kind": "model_context",
+          "category": "date",
+          "model_text": ["Today"]
+        },
+        "base": 3
+      }
+    ],
+    "cuts": [0, 2]
+  },
+  {
+    "name": "S4: notice shares a UUID with a rebuilt nested row",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 0,
+        "event": {
+          "type": "item/started",
+          "item_type": "tool_use",
+          "item_id": "T",
+          "name": "Agent"
+        }
+      },
+      {
+        "seq": 1,
+        "event": {
+          "type": "turn/stop",
+          "uuid": "root"
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "item/started",
+          "item_type": "text",
+          "item_id": "first",
+          "text": "first",
+          "parent_tool_use_id": "T"
+        }
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "u",
+          "uuid": "u",
+          "content": [
+            {
+              "type": "text",
+              "text": "Prompt"
+            }
+          ]
+        },
+        "base": null
+      },
+      {
+        "seq": 4,
+        "event": {
+          "type": "agent/notice",
+          "uuid": "nested-message",
+          "severity": "info",
+          "subject": "Test",
+          "body": "Notice"
+        }
+      },
+      {
+        "seq": 5,
+        "event": {
+          "type": "item/started",
+          "item_type": "text",
+          "item_id": "second",
+          "text": "second",
+          "parent_tool_use_id": "T"
+        }
+      },
+      {
+        "seq": 6,
+        "event": {
+          "type": "turn/stop",
+          "uuid": "nested-message",
+          "parent_tool_use_id": "T"
+        }
+      },
+      {
+        "seq": 7,
+        "event": {
+          "type": "agent/context",
+          "uuid": "ctx",
+          "owner": {
+            "kind": "message",
+            "id": "nested-message"
+          },
+          "kind": "model_context",
+          "category": "date",
+          "model_text": ["Today"]
+        },
+        "base": 4
+      }
+    ],
+    "cuts": [0, 3]
+  },
+  {
+    "name": "S5: root assistant context owner",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 0,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "u",
+          "uuid": "u",
+          "content": [
+            {
+              "type": "text",
+              "text": "Prompt"
+            }
+          ]
+        },
+        "base": null
+      },
+      {
+        "seq": 1,
+        "event": {
+          "type": "item/started",
+          "item_type": "text",
+          "item_id": "first",
+          "text": "first"
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "item/started",
+          "item_type": "text",
+          "item_id": "second",
+          "text": "second"
+        }
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "turn/stop",
+          "uuid": "root"
+        }
+      },
+      {
+        "seq": 4,
+        "event": {
+          "type": "agent/context",
+          "uuid": "ctx",
+          "owner": {
+            "kind": "message",
+            "id": "root"
+          },
+          "kind": "model_context",
+          "category": "date",
+          "model_text": ["Today"]
+        },
+        "base": 1
+      }
+    ],
+    "cuts": [0, 1]
+  }
+]

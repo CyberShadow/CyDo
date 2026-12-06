@@ -1,3 +1,4 @@
+import { reduceFixtureTaskEvent as reduceTaskEvent } from "./testing/isolatedEventFixtures";
 import {
   beginTaskHistoryReplay,
   reconcileInputDraft,
@@ -6,7 +7,6 @@ import { expect, it } from "vitest";
 import {
   appendRecoveredDraft,
   applyTaskControl,
-  reduceTaskEvent,
   reduceUnconfirmedUserMessage,
 } from "./taskFrames";
 import { makeTaskState, type TaskState } from "./types";

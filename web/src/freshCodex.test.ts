@@ -1,10 +1,7 @@
+import { reduceFixtureTaskEvent as reduceTaskEvent } from "./testing/isolatedEventFixtures";
 import { beginTaskHistoryReplay } from "./historyReplayReset";
 import { expect, it } from "vitest";
-import {
-  applyTaskControl,
-  reduceTaskEvent,
-  reduceUnconfirmedUserMessage,
-} from "./taskFrames";
+import { applyTaskControl, reduceUnconfirmedUserMessage } from "./taskFrames";
 import type { ItemStartedEvent } from "./protocol";
 import { makeTaskState } from "./types";
 

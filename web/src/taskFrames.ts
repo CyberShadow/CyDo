@@ -435,8 +435,9 @@ export function reduceTaskEventIn(
   ts?: number,
   refs?: HistoryReferences,
 ): TaskState {
-  if (isLiveBeforeHistoryWindow(task, seq)) return task;
-  let updated = reduceMessageIn(batch, task, msg, seq, ts, refs);
+  const beforeWindow = isLiveBeforeHistoryWindow(task, seq);
+  let updated = reduceMessageIn(batch, task, msg, seq, ts, refs, beforeWindow);
+  if (beforeWindow) return updated;
   if (
     seq !== undefined &&
     (hasHistoryBoundary(msg) ||
@@ -478,9 +479,10 @@ export function reduceTaskEvent(
   msg: AgnosticEvent,
   seq?: number,
   ts?: number,
+  refs?: HistoryReferences,
 ): TaskState {
   const batch = new WriteBatch();
-  const updated = reduceTaskEventIn(batch, task, msg, seq, ts);
+  const updated = reduceTaskEventIn(batch, task, msg, seq, ts, refs);
   batch.close();
   return updated;
 }

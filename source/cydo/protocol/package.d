@@ -1087,7 +1087,7 @@ struct ItemCompletedEvent
 	@JSONOptional JSONFragment extras;
 }
 
-/// item/abandoned — the agent discarded a provisional stream block.
+/// item/abandoned — the agent discarded a provisional block in a root streaming row.
 /// Claude's abandoned_blocks contract allows removing these blocks even
 /// after content_block_stop because no assistant frame will arrive.
 struct ItemAbandonedEvent
