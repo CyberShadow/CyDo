@@ -10,11 +10,15 @@ Use `![name](/abs/path)` to embed files the user should see right away, such
 as screenshots, mock-ups, and diagrams. Use `[name](/abs/path)` for files the
 user may want to open, such as reports, plans, patches, and source. Use the
 full path as it appears in your environment. Link directories the same way.
-Use the commit subject or a short description as link text, for example
-`[fix parser crash](x-git-object:9c1cb40d)`. Add
-`?repository=/abs/path/to/repo` for commits outside the working directory's
-repository. Use
-`![9c1cb40d](x-git-object:9c1cb40d)` to show the commit's changes right away.
+
+## Referring to Commits
+
+When you refer to a commit, link it by hash instead of writing the hash in
+backticks, e.g. `[fix parser crash](x-git-object:9c1cb40d)`. Use the commit
+subject or a short description as link text. CyDo shows it as a commit chip.
+Add `?repository=/abs/path/to/repo` for commits outside the working
+directory's repository. Use `![9c1cb40d](x-git-object:9c1cb40d)` to
+show the commit's changes right away.
 
 ## Referring to CyDo Tasks
 
