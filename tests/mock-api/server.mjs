@@ -1303,6 +1303,26 @@ function handleResponses(req, res) {
       return;
     }
 
+    if (fixtureText?.includes("follow up with child")) {
+      if (hasToolOutput(input.slice(fixtureInputIndex))) {
+        oaiStreamTextResponse(res, "Child follow-up delegated");
+      } else {
+        oaiStreamFunctionCallResponse(
+          res,
+          "followup_task",
+          { target: "spike_child", message: "SPIKE_CHILD_FOLLOWUP" },
+          undefined,
+          undefined,
+          "collaboration",
+        );
+      }
+      return;
+    }
+    if (fixtureText === "SPIKE_CHILD_FOLLOWUP") {
+      oaiStreamTextResponse(res, "Second child reply");
+      return;
+    }
+
     if (fixtureText === "SPIKE_CHILD") {
       oaiStreamTextResponse(res, "SPIKE_CHILD reply");
       return;
