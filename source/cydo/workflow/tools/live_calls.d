@@ -1,5 +1,20 @@
 module cydo.workflow.tools.live_calls;
 
+version (unittest)
+{
+	import std.typecons : Nullable;
+
+	import ae.net.http.websocket : WebSocketAdapter;
+	import ae.utils.json : jsonParse;
+
+	import cydo.agent.contract : Agent;
+	import cydo.domain.tasks.history_operations : HistoryOperations;
+	import cydo.domain.tasks.model : Watermark;
+	import cydo.protocol : TaskEventSeqEnvelope;
+	import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture, StubWebSocketAdapter,
+		enrichmentTestResult, enrichmentTestStart, enrichmentTestStop, finishEnrichmentHistoryRead, historyEvent;
+}
+
 import std.datetime : Clock;
 import std.logger : tracef;
 
@@ -480,4 +495,150 @@ debug unittest
 	assertThrown!AssertError(call.enrich(CydoItemEnrichedEvent.init));
 	f.calls.settle(call);
 	assertThrown!AssertError(call.enrich(CydoItemEnrichedEvent(target_tid: 3)));
+}
+
+version (unittest) private final class LiveEnrichmentPipelineFixture
+{
+	DriverHistoryPipelineFixture driver;
+	LiveToolCalls calls;
+
+	this()
+	{
+		driver = new DriverHistoryPipelineFixture;
+		calls = new LiveToolCalls(LiveToolCallsHost(
+			appendTaskEvent: (int tid, TranslatedEvent event) {
+				driver.pipeline.appendAndBroadcastTaskEvent(tid, event);
+			},
+			historyGeneration: (int tid) => driver.task.history.generation,
+		));
+		driver.pipeline.host_.liveToolStarted = &calls.toolStarted;
+		driver.pipeline.host_.liveTurnEnded = &calls.turnEnded;
+		calls.openTask(driver.tid);
+	}
+
+	void append(string event)
+	{
+		driver.pipeline.appendAndBroadcastTaskEvent(driver.tid, TranslatedEvent(event, null));
+	}
+
+	void enrich()
+	{
+		auto call = calls.register(driver.tid, "x", new ToolCallCancellation);
+		call.enrich(CydoItemEnrichedEvent(target_tid: 3));
+		calls.settle(call);
+	}
+
+	void assertHistory(string[] expected)
+	{
+		auto expectedEnrichment = CydoItemEnrichedEvent(item_id: "x", target_tid: 3);
+		assert(driver.task.history.length == expected.length);
+		foreach (i, event; expected)
+		{
+			auto entry = driver.task.history[i];
+			auto actual = historyEvent(entry);
+			if (event == "enrichment")
+				assert(jsonParse!CydoItemEnrichedEvent(actual) == expectedEnrichment);
+			else
+				assert(actual == event);
+		}
+	}
+}
+
+unittest
+{
+	foreach (enrichmentFirst; [false, true])
+	{
+		auto f = new LiveEnrichmentPipelineFixture;
+		f.driver.pipeline.whenHistoryLoaded(f.driver.tid, () {});
+		assert(f.driver.reads.length == 1 && !f.driver.task.history.isLoaded);
+		if (enrichmentFirst)
+			f.enrich();
+		f.append(enrichmentTestStart);
+		if (!enrichmentFirst)
+			f.enrich();
+		f.append(enrichmentTestResult);
+		finishEnrichmentHistoryRead(f.driver, [enrichmentTestStop]);
+		f.assertHistory([enrichmentTestStop, enrichmentTestStart, "enrichment", enrichmentTestResult]);
+	}
+}
+
+unittest
+{
+	foreach (liveStart; [false, true])
+	{
+		auto f = new LiveEnrichmentPipelineFixture;
+		f.driver.pipeline.whenHistoryLoaded(f.driver.tid, () {});
+		finishEnrichmentHistoryRead(f.driver, [enrichmentTestStart, enrichmentTestStop]);
+		f.enrich();
+		f.assertHistory([enrichmentTestStart, enrichmentTestStop]);
+		if (liveStart)
+		{
+			f.append(enrichmentTestStart);
+			f.assertHistory([enrichmentTestStart, enrichmentTestStop, enrichmentTestStart, "enrichment"]);
+		}
+		else
+		{
+			f.append(enrichmentTestResult);
+			f.assertHistory([enrichmentTestStart, enrichmentTestStop, enrichmentTestResult]);
+		}
+	}
+}
+
+unittest
+{
+	auto f = new LiveEnrichmentPipelineFixture;
+	f.driver.pipeline.whenHistoryLoaded(f.driver.tid, () {});
+	finishEnrichmentHistoryRead(f.driver, []);
+	f.append(enrichmentTestStart);
+	f.driver.task.history.reset(Watermark.driverServed());
+	f.driver.pipeline.whenHistoryLoaded(f.driver.tid, () {});
+	finishEnrichmentHistoryRead(f.driver, [enrichmentTestStart]);
+	f.enrich();
+	f.assertHistory([enrichmentTestStart]);
+	f.append(enrichmentTestStart);
+	f.assertHistory([enrichmentTestStart, enrichmentTestStart, "enrichment"]);
+}
+
+// A tool input containing a status payload must still release held enrichment.
+unittest
+{
+	import ae.net.asockets : DisconnectType;
+
+	enum start = `{"type":"item/started","item_type":"tool_use","item_id":"x","input":{"type":"session/status"}}`;
+	auto f = new LiveEnrichmentPipelineFixture;
+	auto pipeline = f.driver.pipeline;
+	pipeline.host_.normalizeKnownSystemMessageMeta = (string translated, int tid) => translated;
+	pipeline.host_.historyOperations = (int tid, Agent agent) => HistoryOperations.init;
+	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter ws, int tid) {};
+	pipeline.host_.subscribe = (WebSocketAdapter ws, int tid, Nullable!HistoryOperations) {};
+	pipeline.host_.onHistorySubscribed = (int tid) {};
+
+	auto ws = new StubWebSocketAdapter;
+	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
+	pipeline.handleRequestHistory(ws, f.driver.tid);
+	f.enrich();
+	f.append(start);
+	assert(ws.sent.length == 0);
+	finishEnrichmentHistoryRead(f.driver, []);
+	f.assertHistory([start, "enrichment"]);
+
+	assert(ws.sent.length == 5);
+	foreach (i; 0 .. 2)
+	{
+		auto entry = f.driver.task.history[i];
+		assert(jsonParse!TaskEventSeqEnvelope(ws.sent[i + 1]).event.json == historyEvent(entry));
+	}
+}
+
+// A nested delta with the same ID cannot merge the next delta into a tool start.
+unittest
+{
+	enum start = `{"type":"item/started","item_type":"tool_use","item_id":"x","input":{"type":"item/delta","item_id":"x"},"content":"start"}`;
+	enum delta = `{"type":"item/delta","item_id":"x","content":"delta"}`;
+	auto f = new LiveEnrichmentPipelineFixture;
+	f.driver.pipeline.whenHistoryLoaded(f.driver.tid, () {});
+	finishEnrichmentHistoryRead(f.driver, []);
+	f.append(start);
+	f.append(delta);
+	f.assertHistory([start, delta]);
 }
