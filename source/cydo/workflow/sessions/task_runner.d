@@ -1,5 +1,7 @@
 module cydo.workflow.sessions.task_runner;
 
+version (unittest) import cydo.agent.resolver : resolveTaskAgentName, testTaskAgent;
+
 version (unittest) import cydo.domain.tasks.model : receiveForTest, withTestProcessQueue;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, checkedTestGit, testGitEnvironment, TestDir;
@@ -20,7 +22,7 @@ import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, SessionConfig;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
-import cydo.agent.resolver : PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
+import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	resolveUnsandboxedCommandExecution;
 import cydo.agent.session : AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
@@ -161,7 +163,7 @@ TaskSandboxPolicy resolveTaskSandboxPolicy(ref CydoConfig config, string agentNa
 }
 
 TaskSandboxPolicy resolveCheckedTaskSandboxPolicy(ref CydoConfig config, const TaskData* task,
-	const TaskTypeDef inherited, const TaskOverrides overrides, bool interactive,
+	TaskAgentName taskAgent, const TaskTypeDef inherited, const TaskOverrides overrides, bool interactive,
 	bool rendersDeveloperPrompt, string* errorField = null)
 {
 	try
@@ -172,13 +174,14 @@ TaskSandboxPolicy resolveCheckedTaskSandboxPolicy(ref CydoConfig config, const T
 			*errorField = "read_only";
 		throw e;
 	}
-	auto policy = resolveTaskSandboxPolicy(config, task.agentName, task.workspace,
+	auto agentName = taskAgent.require();
+	auto policy = resolveTaskSandboxPolicy(config, agentName, task.workspace,
 		inherited, overrides, interactive, errorField);
 	TaskOverrides renderedOverrides;
 	if (rendersDeveloperPrompt)
 		renderedOverrides.system_prompt_template = overrides.system_prompt_template;
-	auto error = privilegedTaskOverrideError(renderedOverrides, task.agentName, task.workspace,
-		resolveAllowPrivilegedTaskOverrides(config, task.agentName, task.workspace), policy.loosenedFields, errorField: errorField);
+	auto error = privilegedTaskOverrideError(renderedOverrides, taskAgent.stored, task.workspace,
+		resolveAllowPrivilegedTaskOverrides(config, agentName, task.workspace), policy.loosenedFields, errorField: errorField);
 	if (error !is null)
 		throw new PrivilegedTaskOverrideRefusal(error);
 	return policy;
@@ -368,13 +371,13 @@ struct TaskSessionRunnerHost
 	string delegate(const TaskData* td) worktreePath;
 	CydoConfig* delegate() currentConfig;
 	Nullable!AgentScopeHost delegate() currentAgentScopeHost;
-	PermissionSettings delegate(string agentName, string workspaceName) permissionSettings;
+	PermissionSettings delegate(const TaskData*) permissionSettings;
 	void delegate(string projectPath, string taskType,
 		ToolDescriptionViolation[] violations) reportMcpToolDescriptionLimit;
 	string delegate(int tid) resolveSharedTmpPath;
 	string delegate() mcpSocketPath;
 	Agent delegate(int tid) agentForTask;
-	Agent delegate(int tid) tryAgentForTask;
+	TaskAgent delegate(const TaskData*) taskAgent;
 	void delegate(int tid, string agentSessionId) setAgentSessionId;
 	void delegate(int tid, TranslatedEvent ev) broadcastTask;
 	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
@@ -889,12 +892,13 @@ class TaskSessionRunner
 		if (liveProfile.length > 0)
 			return liveProfile;
 
-		auto agent = host_.tryAgentForTask(tid);
-		if (agent is null || !driverSupportsPlanUsage(agent.driver))
+		auto td = host_.getTask(tid);
+		auto selected = host_.taskAgent(td);
+		auto agent = selected.agent;
+		if (selected.name.state != TaskAgentState.configured || !driverSupportsPlanUsage(agent.driver))
 			return null;
 
-		auto td = host_.getTask(tid);
-		auto context = ConfiguredNativeHistoryContext(td.agentName, td.workspace,
+		auto context = ConfiguredNativeHistoryContext(selected.name.configured, td.workspace,
 			td.repoPath, taskReadOnly(td), TaskIsolationOverrides(td.overrides));
 		if (auto cached = context in usageProfiles_)
 			return *cached;
@@ -937,7 +941,8 @@ class TaskSessionRunner
 			"Codex fork source operation requires Codex history access");
 		enforce(source.sessionId == td.agentSessionId,
 			"Codex fork source operation must use the task's exact session ID");
-		auto configuredAgent = host_.tryAgentForTask(tid);
+		auto selected = host_.taskAgent(td);
+		auto configuredAgent = selected.require();
 		enforce(configuredAgent !is null && configuredAgent is sourceAgent,
 			"Codex fork source operation must use the task's configured Agent");
 		enforce(sessionForTask(tid) is null,
@@ -950,7 +955,7 @@ class TaskSessionRunner
 		CodexForkSourceOperation operation;
 		try
 		{
-			launch = prepareOperationSessionLaunch(tid, sourceAgent, typeDef);
+			launch = prepareOperationSessionLaunch(tid, selected, typeDef);
 			enforce(launch.processLaunch.nativeHistoryProfile.driver == source.profile.driver
 				&& launch.processLaunch.nativeHistoryProfile.root == source.profile.root,
 				"Codex fork source operation launch must use the captured source profile");
@@ -1013,7 +1018,7 @@ class TaskSessionRunner
 
 		if (td.agentSessionId.length == 0)
 			return TaskHistoryResolution.noSession();
-		auto agent = host_.tryAgentForTask(tid);
+		auto agent = host_.taskAgent(td).agent;
 		if (agent is null)
 			return TaskHistoryResolution.orphanAgent(td.agentName, td.agentSessionId);
 
@@ -1123,7 +1128,7 @@ public:
 			}, () {
 				assert(!launched, "A history read obtains one launch");
 				auto td = requireTask(tid, "History launch requires an existing task");
-				auto launch = buildTaskSessionLaunch(tid, access.agent, inheritedTaskTypeDef(td),
+				auto launch = buildTaskSessionLaunch(tid, TaskAgent(host_.taskAgent(td).name, access.agent), inheritedTaskTypeDef(td),
 					LaunchOwnership.operation, access.previewWorkspace);
 				readLaunch = launch.processLaunch;
 				launched = true;
@@ -1232,16 +1237,26 @@ public:
 			endSessionToolCalls(tid, session);
 	}
 
-	TaskSessionLaunch prepareTaskSessionLaunch(int tid, Agent taskAgent,
+	TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent taskAgent,
 		TaskTypeDef* typeDef)
 	{
 		return buildTaskSessionLaunch(tid, taskAgent, typeDef,
 			LaunchOwnership.task);
 	}
 
+	version (unittest) TaskSessionLaunch prepareTaskSessionLaunch(int tid, Agent agent, TaskTypeDef* def)
+	{
+		return prepareTaskSessionLaunch(tid, testTaskAgent(host_.getTask(tid).agentName, agent), def);
+	}
+
+	version (unittest) TaskSessionLaunch prepareOperationSessionLaunch(int tid, Agent agent, TaskTypeDef* def)
+	{
+		return prepareOperationSessionLaunch(tid, testTaskAgent(host_.getTask(tid).agentName, agent), def);
+	}
+
 	/// Build a current-config launch for a one-shot operation without assigning
 	/// it to TaskData.launch. The operation caller owns sandbox cleanup.
-	TaskSessionLaunch prepareOperationSessionLaunch(int tid, Agent taskAgent,
+	TaskSessionLaunch prepareOperationSessionLaunch(int tid, TaskAgent taskAgent,
 		TaskTypeDef* typeDef)
 	{
 		return buildTaskSessionLaunch(tid, taskAgent, typeDef,
@@ -1262,9 +1277,8 @@ public:
 		enforce(td.status != TaskStatus.importable, "The task is importable");
 		bool owned = td.launch.nativeHistoryProfile.root.length == 0;
 		auto launch = owned
-			? buildTaskSessionLaunch(tid, host_.agentForTask(tid),
-				inheritedTaskTypeDef(td), LaunchOwnership.operation,
-				prefixTempDir: prefixTempDir).processLaunch
+			? buildTaskSessionLaunch(tid, host_.taskAgent(td), inheritedTaskTypeDef(td),
+				LaunchOwnership.operation, prefixTempDir: prefixTempDir).processLaunch
 			: td.launch;
 
 		AgentProcess child;
@@ -1296,12 +1310,13 @@ public:
 		return result;
 	}
 
-	private TaskSessionLaunch buildTaskSessionLaunch(int tid, Agent taskAgent,
+	private TaskSessionLaunch buildTaskSessionLaunch(int tid, TaskAgent selected,
 		TaskTypeDef* typeDef, LaunchOwnership ownership, Nullable!string previewWorkspace = Nullable!string.init,
 		lazy string prefixTempDir = tempDir())
 	{
 		auto td = requireTask(tid,
 			"Task must exist before preparing session launch");
+		auto taskAgent = selected.require();
 		if (ownership == LaunchOwnership.operation)
 			enforce(td.launch.nativeHistoryProfile.root.length == 0,
 				"Operation launch requires TaskData.launch to have been cleared");
@@ -1320,7 +1335,7 @@ public:
 		const rendersDeveloperPrompt = ownership == LaunchOwnership.task && taskAgent.supportsDeveloperPrompt;
 		if (ownership == LaunchOwnership.task)
 		{
-			auto policy = resolveCheckedTaskSandboxPolicy(*host_.currentConfig(), td,
+			auto policy = resolveCheckedTaskSandboxPolicy(*host_.currentConfig(), td, selected.name,
 				inherited, td.overrides, interactive, rendersDeveloperPrompt);
 			verdict = policy.verdict;
 			mount = policy.mount;
@@ -1359,7 +1374,7 @@ public:
 		auto chdir = taskCwd.length > 0 ? taskCwd : workDir;
 
 		bool readOnly = mount.readOnly;
-		auto context = ConfiguredNativeHistoryContext(td.agentName, workspace, workDir, readOnly,
+		auto context = ConfiguredNativeHistoryContext(selected.name.configured, workspace, workDir, readOnly,
 			mount.isolation);
 		auto nativeHistoryContext = resolveNativeHistoryContext(*host_.currentConfig(),
 			taskAgent, context, host_.currentAgentScopeHost(), host_.runtimeBase);
@@ -1496,11 +1511,11 @@ public:
 		sessionConfig.includeTools = sessionTools.includeTools;
 		sessionConfig.allowScheduledWakeups = interactive;
 
-		sessionConfig.permissions = host_.permissionSettings(td.agentName, td.workspace);
+		sessionConfig.permissions = host_.permissionSettings(td);
 
 		host_.reportMcpToolDescriptionLimit(td.projectPath, td.taskType,
 			checkToolDescriptionViolations(td.taskType, buildRenderedCydoToolsList(sessionTools)));
-		sessionConfig.agentName = td.agentName;
+		sessionConfig.agentName = selected.name.stored;
 
 		return TaskSessionLaunch(processLaunch, sessionConfig);
 	}
@@ -1530,9 +1545,11 @@ public:
 		auto td = requireTask(tid, "Task must exist before spawning session");
 		assert(td.taskType.length > 0,
 			"Task must have a task_type before spawning session");
-		auto taskAgent = host_.agentForTask(tid);
+		auto selected = host_.taskAgent(td);
+		auto taskAgent = selected.require();
 		auto typeDef = inheritedTaskTypeDef(td);
-		auto launch = prepareTaskSessionLaunch(tid, taskAgent, typeDef);
+		scope (failure) releaseTaskLaunch(td);
+		auto launch = prepareTaskSessionLaunch(tid, selected, typeDef);
 		td = requireTask(tid, "Task disappeared before session creation");
 		discardPendingExit(tid);
 		td.wasKilledByUser = false;
@@ -1897,9 +1914,7 @@ public:
 				removeSession(tid);
 				if (current !is null)
 				{
-					cleanupTaskLaunch(current);
-					current.launch = ProcessLaunch.init;
-					current.unsandboxedCommandExecution = UnsandboxedCommandExecution.no;
+					releaseTaskLaunch(current);
 					settleProcessExit(tid, current);
 				}
 				return;
@@ -1980,9 +1995,7 @@ public:
 				notice = MemoryKillNotice(memoryKill.get, max.isNull ? null : max.get.toDisplay(),
 					current.memoryKillResumes + 1);
 			}
-			cleanupTaskLaunch(current);
-			current.launch = ProcessLaunch.init;
-			current.unsandboxedCommandExecution = UnsandboxedCommandExecution.no;
+			releaseTaskLaunch(current);
 
 			host_.cancelExitBackgroundWork(tid);
 
@@ -2143,8 +2156,9 @@ public:
 			inherited.name = task.taskType;
 			auto types = host_.taskTypeCatalog.getTaskTypesForProject(task.projectPath);
 			auto entries = host_.taskTypeCatalog.getEntryPointsForProject(task.projectPath);
-			resolveCheckedTaskSandboxPolicy(*host_.currentConfig(), task, inherited, task.overrides,
-				types.isInteractive(entries, task.taskType), host_.agentForTask(tid).supportsDeveloperPrompt);
+			auto selected = host_.taskAgent(task);
+			resolveCheckedTaskSandboxPolicy(*host_.currentConfig(), task, selected.name, inherited, task.overrides,
+				types.isInteractive(entries, task.taskType), selected.require().supportsDeveloperPrompt);
 		}
 		catch (PrivilegedTaskOverrideRefusal e)
 			throw e;
@@ -2192,8 +2206,7 @@ public:
 		catch (Exception e)
 		{
 			resetFailedStartupHistory(tid);
-			finalizeLaunchFailure(tid, e.msg,
-				"Failed to resume session", buildLaunchFailureBody(e));
+			reportLaunchFailure(tid, e);
 			return reject!ProcessState(e);
 		}
 		installTaskSession(tid, started);
@@ -2644,10 +2657,25 @@ private:
 		cleanup(td.launch.sandbox);
 	}
 
+	private void releaseTaskLaunch(TaskData* td)
+	{
+		cleanupTaskLaunch(td);
+		td.launch = ProcessLaunch.init;
+		td.unsandboxedCommandExecution = UnsandboxedCommandExecution.no;
+	}
+
 	string currentStatusForLog(int tid)
 	{
 		auto td = host_.getTask(tid);
 		return td is null ? "(gone)" : td.status;
+	}
+
+	package(cydo) void reportLaunchFailure(int tid, Exception failure)
+	{
+		if (cast(TaskAgentUnavailable) failure)
+			warningf("Task %d: Failed to resume session: %s", tid, failure.msg);
+		finalizeLaunchFailure(tid, failure.msg,
+			"Failed to resume session", buildLaunchFailureBody(failure));
 	}
 
 	private void finalizeLaunchFailure(int tid, string message, string subject, string body,
@@ -2705,7 +2733,7 @@ private:
 		import std.string : toUpper;
 
 		auto td = requireTask(tid, "Task must exist while rendering launch failure");
-		auto ta = host_.tryAgentForTask(tid);
+		auto ta = host_.taskAgent(td).agent;
 		auto driverName = ta is null ? td.agentName : to!string(ta.driver);
 		auto binEnvVar = "CYDO_" ~ driverName.toUpper ~ "_BIN";
 		auto pathAdvice = " the `" ~ binEnvVar
@@ -3133,12 +3161,14 @@ version (unittest) package(cydo) TaskSessionRunner gitMetadataTestRunner(
 		worktreePath: (const TaskData* td) => worktreePath,
 		currentConfig: () => config,
 		currentAgentScopeHost: () => Nullable!AgentScopeHost.init,
-		permissionSettings: (string agentName, string workspaceName) => PermissionSettings.init,
+		permissionSettings: (const TaskData*) => PermissionSettings.init,
 		reportMcpToolDescriptionLimit: (string projectPath, string taskType,
 			ToolDescriptionViolation[] violations) {},
 		resolveSharedTmpPath: (int tid) => buildPath(fixture.root, "shared-tmp"),
 		mcpSocketPath: () => mcpSocketPath,
 		agentForTask: agentForTask,
+		taskAgent: (const TaskData* task) => TaskAgent(
+			resolveTaskAgentName(*config, task.tid, task.agentName, task.agentBound), agentForTask(task.tid)),
 		abandonToolCalls: (int tid) {},
 		closeToolCalls: (int tid) {},
 		openToolCalls: (int tid) {},
@@ -3444,15 +3474,15 @@ unittest
 			task.status = TaskStatus.importable;
 			task.agentName = "codex";
 			task.agentSessionId = "imported-thread";
+			auto agent = new ColdImportPreviewTestAgent;
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
-				workspaceSandbox, "", fixture.linkedCheckout, driver: AgentDriver.codex);
+				workspaceSandbox, "", fixture.linkedCheckout, driver: AgentDriver.codex, agentForTask: (int) => agent);
 			auto config = runner.host_.currentConfig();
 			auto otherWorkspace = config.workspaces[0];
 			otherWorkspace.name = "other";
 			otherWorkspace.sandbox.env = ["CODEX_HOME": buildPath(fixture.root, "other-profile")];
 			config.workspaces = [otherWorkspace, config.workspaces[0]];
 
-			auto agent = new ColdImportPreviewTestAgent;
 			auto profile = NativeHistoryProfile(AgentDriver.codex, workspaceProfile);
 			auto access = HistoryAccess.driverServed(agent, profile, task.agentSessionId);
 			access.previewWorkspace = Nullable!string("local");
@@ -3526,7 +3556,7 @@ unittest
 		effectiveCwd: (const TaskData* td) => td.effectiveCwd(""),
 		currentConfig: () => config,
 		currentAgentScopeHost: () => Nullable!AgentScopeHost.init,
-		tryAgentForTask: (int tid) => agent,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 		taskTypeCatalog: catalog,
 	));
 
@@ -3596,13 +3626,13 @@ version (unittest) package(cydo) void assertRunnerMcpConfigCleanup(scope ref con
 				worktreePath: (const TaskData* td) => "",
 				currentConfig: () => config,
 				currentAgentScopeHost: () => Nullable!AgentScopeHost.init,
-				permissionSettings: (string agentName, string workspaceName) => PermissionSettings.init,
+				permissionSettings: (const TaskData*) => PermissionSettings.init,
 				reportMcpToolDescriptionLimit: (string projectPath, string taskType,
 					ToolDescriptionViolation[] violations) {},
 				resolveSharedTmpPath: (int tid) => buildPath(fixture.root, "shared-tmp"),
 					mcpSocketPath: () => mcpSocket,
 					agentForTask: (int tid) => agent,
-					tryAgentForTask: (int tid) => agent,
+					taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 					setAgentSessionId: (int tid, string sessionId) {
 						tasks[tid].agentSessionId = sessionId;
 					},
@@ -5222,6 +5252,7 @@ unittest
 			with (runner.host_)
 			{
 				agentForTask = (int tid) => agent;
+				taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 
 				touchAndPersistLastActive = (int tid) {};
 				persistResultText = (int tid, string result) {};
@@ -5277,7 +5308,7 @@ version (unittest) final class FollowUpExitRunner : TaskSessionRunner
 		mkdirRecurse(sharedTmpPath_);
 	}
 
-	override TaskSessionLaunch prepareTaskSessionLaunch(int tid, Agent taskAgent,
+	override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent taskAgent,
 		TaskTypeDef* typeDef)
 	{
 		TaskSessionLaunch launch;
@@ -5290,7 +5321,7 @@ version (unittest) package(cydo) void configureControllableSessionHost(
 	ref TaskSessionRunnerHost host, Agent agent)
 {
 	host.agentForTask = (int tid) => agent;
-	host.tryAgentForTask = host.agentForTask;
+	host.taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 	host.broadcastTask = (int tid, TranslatedEvent event) {};
 	host.publishTaskSnapshot = (int tid) {};
 	host.failSessionQuestionsOnExit = (int tid, bool plannedContinuation) {};
@@ -5528,7 +5559,7 @@ unittest
 	with (runner.host_)
 	{
 		agentForTask = (int tid) => agent;
-		tryAgentForTask = agentForTask;
+		taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agentForTask(task.tid));
 		shuttingDown = () => false;
 		publishTaskSnapshot = (int tid) {};
 		broadcastTask = (int tid, TranslatedEvent event) {};
@@ -5615,7 +5646,8 @@ unittest
 	scope(exit) runner.cleanupTaskLaunch(task);
 	with (runner.host_)
 	{
-		agentForTask = (int) => agent;
+		agentForTask = (int tid) => agent;
+		taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 		shuttingDown = () => false;
 		publishTaskSnapshot = (int) {};
 		broadcastTask = (int, TranslatedEvent) {};
@@ -5706,7 +5738,7 @@ unittest
 				with (runner.host_)
 				{
 					agentForTask = (int tid) => agent;
-					tryAgentForTask = agentForTask;
+					taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agentForTask(task.tid));
 					shuttingDown = () => false;
 					publishTaskSnapshot = (int tid) {};
 					broadcastTask = (int tid, TranslatedEvent event) {};
@@ -5872,9 +5904,10 @@ version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)
 		with (runner.host_)
 		{
 			agentForTask = (int tid) => agent;
+			taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 			applyTaskTransition = &lifecycle.applyTransition;
 			persistResultText = (int tid, string result) {};
-			tryAgentForTask = agentForTask;
+			taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agentForTask(task.tid));
 			shuttingDown = () => false;
 			publishTaskSnapshot = (int tid) {};
 			broadcastTask = (int tid, TranslatedEvent event) {
@@ -6132,6 +6165,7 @@ unittest
 				with (runner.host_)
 				{
 					agentForTask = (int tid) => agent;
+					taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 					shuttingDown = () => false;
 					openToolCalls = (int tid) {};
 					transitionTask = (int tid, TaskStatus from, TaskStatus to,
@@ -6264,11 +6298,10 @@ unittest // Only launches that render developer prompts check the stored role te
 		td.taskType = "worker";
 		auto agent = new LinkedWorktreeSandboxTestAgent();
 		auto runner = gitMetadataTestRunner(&tasks, catalog, fixture, unrestrictedLaunchTestSandbox(),
-			"", fixture.linkedCheckout);
+			"", fixture.linkedCheckout, agentForTask: (int) => agent);
 		auto config = runner.host_.currentConfig();
 
 		td.overrides.system_prompt_template = "Role override";
-		runner.host_.agentForTask = (int tid) => agent;
 		runner.host_.shuttingDown = () => false;
 		import std.exception : collectException;
 		auto refusal = collectException!PrivilegedTaskOverrideRefusal(runner.preflightRetryableTaskLaunch(1));
@@ -6462,7 +6495,7 @@ unittest // A historical task's usage profile is cached even if its workspace di
 			unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout);
 		auto config = runner.host_.currentConfig();
 		runner.host_.usageProfileForSession = (int tid) => string.init;
-		runner.host_.tryAgentForTask = (int tid) => agent;
+		runner.host_.taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 		size_t lookups;
 		runner.host_.currentConfig = () {
 			lookups++;
@@ -6515,7 +6548,7 @@ version (unittest) package(cydo) final class MemoryExitFixture
 		with (runner.host_)
 		{
 			agentForTask = (int tid) => agent;
-			tryAgentForTask = agentForTask;
+			taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 			shuttingDown = () => this.shuttingDown;
 			publishTaskSnapshot = (int tid) {};
 			broadcastTask = (int tid, TranslatedEvent event) {};

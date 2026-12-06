@@ -1,5 +1,6 @@
 module cydo.workflow.tools.backend;
 
+import cydo.agent.resolver : TaskAgentUnavailable, resolveTaskAgentName;
 version (unittest) import cydo.domain.tasks.model : withTestProcessQueue;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir, initTestRepo, testGitEnvironment, checkedTestGit;
@@ -111,7 +112,6 @@ struct WorkflowToolsHost
 	bool[string] delegate(string projectPath) treeReadOnlyForProject;
 	string delegate(DjinjaTemplate requestedAgent, string parentAgent, string workspace) resolveTaskAgent;
 	string delegate(const TaskTypeDef* type, string workspace, lazy string agent) resolveTaskAgentChoice;
-	Agent delegate(int tid) agentForTask;
 	string delegate(const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) taskSystemPromptForMessage;
 	string delegate(string relativePath, string projectPath,
 		string[string] vars) readPromptFile;
@@ -180,7 +180,7 @@ struct WorkflowToolsHost
 	void delegate(int tid) clearPermissionPrompt;
 	void delegate(TaskCreatedMessage message) broadcastTaskCreated;
 
-	PermissionSettings delegate(string agentName, string workspaceName) permissionSettings;
+	PermissionSettings delegate(const TaskData*) permissionSettings;
 	void delegate(void delegate() cb) onNextTick;
 	void delegate(int tid, string toolUseId) notifyPermissionPromptTimeoutCancelled;
 }
@@ -261,7 +261,6 @@ unittest
 		treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 		resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
 		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent) => agent,
-		agentForTask: (int tid) { assert(0); return cast(Agent) null; },
 		taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
 		readPromptFile: (string relativePath, string projectPath, string[string] vars) => "",
 		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject, string[string] vars, string bodyVar) => "{}",
@@ -310,7 +309,7 @@ unittest
 		clearAskUserQuestionPrompt: (int tid) {},
 		sendPermissionPrompt: (int tid, const PendingPermission pending) {},
 		clearPermissionPrompt: (int tid) {},
-		broadcastTaskCreated: (TaskCreatedMessage message) {}, permissionSettings: (string agentName, string workspaceName) => PermissionSettings.init,
+		broadcastTaskCreated: (TaskCreatedMessage message) {}, permissionSettings: (const TaskData*) => PermissionSettings.init,
 		onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 	));
 
@@ -1003,7 +1002,14 @@ public:
 		if (cancellation.cancelled)
 			return resolve(McpResult(cancelled, true));
 
-		auto settings = host_.permissionSettings(td.agentName, td.workspace);
+		PermissionSettings settings;
+		try
+			settings = host_.permissionSettings(td);
+		catch (TaskAgentUnavailable e)
+		{
+			reportUnavailablePermission(td.tid, e.msg);
+			return resolve(McpResult(e.msg, true));
+		}
 		auto id = format("unsandboxed_command_%s_%s", tid, ++nextUnsandboxedCommandPromptId_);
 		static struct Input
 		{
@@ -1443,7 +1449,14 @@ public:
 		PermissionEscalation escalation)
 	{
 		auto td = requireTask(tid, "Tool permission request for a missing task");
-		auto settings = host_.permissionSettings(td.agentName, td.workspace);
+		PermissionSettings settings;
+		try
+			settings = host_.permissionSettings(td);
+		catch (TaskAgentUnavailable e)
+		{
+			reportUnavailablePermission(td.tid, e.msg);
+			return resolve(makePermissionDenyJson(e.msg));
+		}
 		auto askUser()
 		{
 			return promptUserForPermission(tid, prompt, settings.promptTimeout)
@@ -1495,10 +1508,23 @@ public:
 		return rulePolicy(td, toolName, input, false);
 	}
 
+	private void reportUnavailablePermission(int tid, string reason)
+	{
+		warningf("Task %d: Permission denied: %s", tid, reason);
+		host_.appendTaskDiagnostic(tid, "Permission denied", reason);
+	}
+
 	private ToolCallRuling rulePolicy(TaskData* td, string toolName,
 		JSONFragment input, bool dangerous)
 	{
-		auto settings = host_.permissionSettings(td.agentName, td.workspace);
+		PermissionSettings settings;
+		try
+			settings = host_.permissionSettings(td);
+		catch (TaskAgentUnavailable e)
+		{
+			reportUnavailablePermission(td.tid, e.msg);
+			return ToolCallRuling(ToolCallDecision.deny, e.msg);
+		}
 		final switch (evaluatePermissionPolicy(settings.policy, settings.autoMode,
 			toolName, input.json, dangerous, isInteractiveTask(td)))
 		{
@@ -3162,10 +3188,6 @@ import std.typecons : Nullable;
 		treeReadOnlyForProject: (string projectPath) => cast(bool[string]) null,
 		resolveTaskAgent: (DjinjaTemplate requestedAgent, string parentAgent, string workspace) => "fake",
 		resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent) => agent,
-		agentForTask: (int tid) {
-			assert(0, "agentForTask should not be needed for this test");
-			return cast(Agent) null;
-		},
 		taskSystemPromptForMessage: (const TaskData* task, TaskTypeDef* typeDef, Nullable!string sourceOverride) => "",
 		readPromptFile: (string relativePath, string projectPath,
 			string[string] vars) => "",
@@ -3253,7 +3275,7 @@ import std.typecons : Nullable;
 			foreach (batch; persistence.loadTaskDeps())
 				assert(!batch.childTids.canFind(message.tid));
 		},
-		permissionSettings: (string agentName, string workspaceName) => PermissionSettings.init,
+		permissionSettings: (const TaskData*) => PermissionSettings.init,
 		onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 	));
 
@@ -3687,7 +3709,7 @@ version (unittest)
 				clearAskUserQuestionPrompt: (int tid) {},
 				sendPermissionPrompt: (int tid, const PendingPermission pending) {},
 				clearPermissionPrompt: (int tid) {},
-				permissionSettings: (string agentName, string workspaceName) => PermissionSettings.init,
+				permissionSettings: (const TaskData*) => PermissionSettings.init,
 				onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
 			));
 			return backend;
@@ -4175,7 +4197,7 @@ unittest // An exit-driven keep-context refusal settles the child and releases i
 				throw new PrivilegedTaskOverrideRefusal(error);
 		};
 		backend.host_.validateContinuationLaunch = (const TaskData* task, const TaskTypeDef destination, const TaskOverrides overrides) {
-			resolveCheckedTaskSandboxPolicy(config, task, destination, overrides, false, false);
+			resolveCheckedTaskSandboxPolicy(config, task, resolveTaskAgentName(config, task.tid, task.agentName, task.agentBound), destination, overrides, false, false);
 		};
 		backend.host_.persistResultText = &f.persistence.setResultText;
 
@@ -6537,7 +6559,7 @@ unittest
 	host.getTask = (int tid) => &tasks[tid];
 	host.taskTypesForProject = (string projectPath) => [conversation, worker];
 	host.entryPointsForProject = (string projectPath) => [entryPoint];
-	host.permissionSettings = (string agentName, string workspaceName) => PermissionSettings.init;
+	host.permissionSettings = (const TaskData*) => PermissionSettings.init;
 	host.sendPermissionPrompt = (int tid, const PendingPermission pending) { prompted ~= tid; };
 	host.persistNeedsAttention = (int tid, bool needsAttention) {};
 	host.touchTask = (int tid) {};
@@ -7599,7 +7621,7 @@ package(cydo) final class PermissionQueueTest
 			assert(id == tid);
 			return &task;
 		};
-		host.permissionSettings = (string agentName, string workspaceName) =>
+		host.permissionSettings = (const TaskData*) =>
 			PermissionSettings(policy, false, timeout);
 		host.taskTypesForProject = (string projectPath) => TaskTypeDef[].init;
 		host.entryPointsForProject = (string projectPath) => UserEntryPointDef[].init;

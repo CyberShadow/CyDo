@@ -1,5 +1,7 @@
 module cydo.workflow.tools.session_integration_test;
 
+version (unittest) import cydo.agent.resolver : testTaskAgent;
+
 version (unittest):
 
 import cydo.workflow.tools.backend : RecordingEnricher, makeTestWorkflowToolsBackend;
@@ -57,7 +59,7 @@ version (unittest) private void assertPermissionPromptTeardown(scope ref const(S
 			bool[] attentionWrites;
 			backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 				getTask: (int tid) => tid in *tasks,
-				permissionSettings: (string agentName, string workspaceName) => PermissionSettings.init,
+				permissionSettings: (const TaskData*) => PermissionSettings.init,
 				sendPermissionPrompt: (int tid, const PendingPermission pending) {
 					assert(tid == 1);
 					assert(pending.prompt.toolName == "UnsandboxedCommand");
@@ -318,7 +320,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				worktreePath: (const TaskData* td) => "",
 				currentConfig: () => config,
 				currentAgentScopeHost: () => Nullable!AgentScopeHost.init,
-				permissionSettings: (string agentName, string workspaceName) => PermissionSettings.init,
+				permissionSettings: (const TaskData*) => PermissionSettings.init,
 				reportMcpToolDescriptionLimit: (string path, string type,
 					ToolDescriptionViolation[] violations) {},
 				resolveSharedTmpPath: (int tid) {
@@ -335,7 +337,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				},
 				mcpSocketPath: () => "",
 				agentForTask: (int tid) => agent,
-				tryAgentForTask: (int tid) => agent,
+				taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 				broadcastTask: (int tid, TranslatedEvent event) {},
 				appendTaskDiagnostic: (int tid, string subject, string body) {
 					diagnostics ~= subject;

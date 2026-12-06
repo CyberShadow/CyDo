@@ -1,5 +1,6 @@
 module cydo.workflow.tasks.derived_text;
 
+import cydo.agent.resolver : TaskAgentUnavailable;
 version (unittest) import cydo.foundation.testing : TestDir;
 
 import std.datetime : Clock;
@@ -32,6 +33,7 @@ struct DerivedTextJobsHost
 	void delegate(int tid, string title) broadcastTitleUpdate;
 	void delegate(int tid, GeneratedSuggestions suggestions) broadcastSuggestionsUpdate;
 	void delegate(int tid, string text) emitTitleGenerationFailure;
+	void delegate(int tid, string subject, string reason) reportUnavailableAgent;
 	bool delegate() devMode;
 	string delegate() suggestionDebugRoot;
 }
@@ -117,7 +119,15 @@ public:
 		if (prompt.length == 0)
 			return;
 
-		auto titleHandle = host_.agentForTask(tid).completeOneShot(prompt, "small", td.launch, td.workspace);
+		Agent agent;
+		try
+			agent = host_.agentForTask(tid);
+		catch (TaskAgentUnavailable e)
+		{
+			host_.reportUnavailableAgent(tid, "Title generation skipped", e.msg);
+			return;
+		}
+		auto titleHandle = agent.completeOneShot(prompt, "small", td.launch, td.workspace);
 		td.titleGenHandle = titleHandle;
 		titleHandle.then((string title) {
 			auto task = host_.getTask(tid);
@@ -263,7 +273,15 @@ public:
 					traceId, td.history.length, td.history.generation)));
 		}
 
-		auto suggestHandle = host_.agentForTask(tid).completeOneShot(prompt, "small", td.launch, td.workspace);
+		Agent agent;
+		try
+			agent = host_.agentForTask(tid);
+		catch (TaskAgentUnavailable e)
+		{
+			host_.reportUnavailableAgent(tid, "Suggestion generation skipped", e.msg);
+			return;
+		}
+		auto suggestHandle = agent.completeOneShot(prompt, "small", td.launch, td.workspace);
 		td.suggestGenHandle = suggestHandle;
 		void settle(TaskData* task)
 		{
@@ -748,3 +766,46 @@ unittest
 	drainNextTicks();
 	assert(tasks[1].title.length == 0 && tasks[1].lastSuggestions.items.length == 0);
 }
+
+version (unittest) private void testUnavailableDerivedText(bool title)
+{
+	import ae.sys.data : Data;
+	import std.string : representation;
+	import cydo.agent.resolver : TaskAgentState;
+	import cydo.domain.tasks.model : Watermark;
+
+	auto task = TaskData(1, "local", "/tmp");
+	task.history.reset(Watermark.none());
+	task.history.appendLive(Data((`{"tid":1,"ts":0,"event":{"type":"item/started",`
+		~ `"item_type":"user_message","text":"hello"}}`).representation), null);
+	enum reason = "Unknown configured agent: removed";
+	string[] diagnostics;
+	auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+		getTask: (int tid) => &task,
+		suggestionsEnabled: () => true,
+		hasSubscribers: (int tid) => true,
+		whenHistoryLoaded: (int tid, void delegate() ready) { ready(); },
+		readPromptFile: (int tid, string path, string[string] vars) => "Generate text",
+		devMode: () => false,
+		agentForTask: delegate Agent(int tid) {
+			throw new TaskAgentUnavailable(TaskAgentState.unconfigured, reason);
+		},
+		reportUnavailableAgent: (int tid, string subject, string message) {
+			assert(tid == task.tid);
+			diagnostics ~= subject ~ ": " ~ message;
+		},
+	));
+
+	if (title)
+		jobs.generateTitle(task.tid, "hello");
+	else
+		jobs.generateSuggestions(task.tid);
+	assert(task.titleGenHandle is null && task.suggestGenHandle is null);
+	assert(diagnostics == [(title ? "Title" : "Suggestion") ~ " generation skipped: " ~ reason]);
+}
+
+@("Title generation reports an unavailable agent and skips the one-shot")
+unittest { testUnavailableDerivedText(true); }
+
+@("Suggestion generation reports an unavailable agent and skips the one-shot")
+unittest { testUnavailableDerivedText(false); }

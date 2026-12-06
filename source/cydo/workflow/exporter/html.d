@@ -9,7 +9,7 @@ import ae.utils.json : JSONFragment, jsonParse, toJson;
 
 import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch,
 	DriverServedHistoryAgent, SessionConfig;
-import cydo.agent.resolver : tryCreateConfiguredAgent;
+import cydo.agent.resolver : tryCreateConfiguredAgent, resolveTaskAgentName;
 import cydo.runtime.config : AgentDriver, CydoConfig, memoryLimitingInUse;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, TaskIsolationOverrides;
 import cydo.protocol : TaskEventSeqEnvelope, TaskOverrides, TranslatedEvent;
@@ -150,7 +150,8 @@ string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
 	TaskExport[] taskExports;
 	foreach (ref t; taskRows)
 	{
-		auto agent = getAgent(t.agentName);
+		auto selected = resolveTaskAgentName(config, t.tid, t.agentName, t.agentSessionId.length > 0);
+		auto agent = selected.configured is null ? null : getAgent(selected.configured);
 		taskExports ~= TaskExport(t.tid, t.title, t.status, t.parentTid,
 			t.relationType, t.workspace, t.projectPath, t.taskType,
 			t.entryPoint, t.agentName, agent is null ? "" : to!string(agent.driver),

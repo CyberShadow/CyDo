@@ -36,6 +36,62 @@ bool isConfiguredAgentName(ref CydoConfig config, string agentName)
 	return (agentName in config.agents) !is null;
 }
 
+enum TaskAgentState { configured, unconfigured }
+
+final class TaskAgentUnavailable : Exception
+{
+	TaskAgentState state;
+
+	this(TaskAgentState state, string diagnostic)
+	{
+		super(diagnostic);
+		this.state = state;
+	}
+}
+
+struct TaskAgentName
+{
+	TaskAgentState state;
+	string stored;
+	string configured;
+	string unavailable;
+
+	string require() const
+	{
+		if (configured is null)
+			throw new TaskAgentUnavailable(state, unavailable);
+		return configured;
+	}
+}
+
+TaskAgentName resolveTaskAgentName(ref CydoConfig config, int tid, string stored, bool bound)
+{
+	if (isConfiguredAgentName(config, stored))
+		return TaskAgentName(TaskAgentState.configured, stored, stored);
+	return TaskAgentName(TaskAgentState.unconfigured, stored, null, "Unknown configured agent: " ~ stored);
+}
+
+struct TaskAgent
+{
+	TaskAgentName name;
+	Agent agent;
+
+	Agent require()
+	{
+		name.require();
+		assert(agent !is null);
+		return agent;
+	}
+}
+
+version (unittest) TaskAgent testTaskAgent(string name, Agent agent)
+{
+	return agent is null
+		? TaskAgent(TaskAgentName(TaskAgentState.unconfigured, name, null,
+			"Unknown configured agent: " ~ name))
+		: TaskAgent(TaskAgentName(TaskAgentState.configured, name, name), agent);
+}
+
 Agent createAgentByDriver(AgentDriver driver)
 {
 	auto driverName = to!string(driver);
@@ -580,4 +636,22 @@ unittest // Entry point defaults and runtime choices use the same workspace inte
 	policy = resolveTaskAgentPolicy(config, &type, "client");
 	assert(policy.allowed.length == 0);
 	assertThrown(policy.entryDefault(config, "review"));
+}
+
+unittest
+{
+	import std.exception : collectException;
+
+	CydoConfig config;
+	config.agents["member"] = AgentConfig.init;
+	foreach (bound; [false, true])
+	{
+		auto member = resolveTaskAgentName(config, 7, "member", bound);
+		assert(member.state == TaskAgentState.configured && member.require() == "member");
+		auto missing = resolveTaskAgentName(config, 7, "missing", bound);
+		assert(missing.state == TaskAgentState.unconfigured && missing.configured is null);
+		auto missingError = collectException!TaskAgentUnavailable(missing.require());
+		assert(missingError.state == TaskAgentState.unconfigured);
+		assert(missingError.msg == "Unknown configured agent: missing");
+	}
 }

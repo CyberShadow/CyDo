@@ -1,5 +1,7 @@
 module cydo.workflow.tools.task_mutations_test;
 
+version (unittest) import cydo.agent.resolver : testTaskAgent;
+
 version (unittest):
 
 import cydo.runtime.launch.types : MemoryKill;
@@ -155,7 +157,7 @@ unittest
 		auto runner = new MutationTestRunner(root, TaskSessionRunnerHost(
 			getTask: &getTask,
 			agentForTask: (int) => agent,
-			tryAgentForTask: (int) => agent,
+			taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 			taskTypeCatalog: catalog,
 			shuttingDown: () => false,
 			publishTaskSnapshot: (int) {},
@@ -198,6 +200,7 @@ unittest
 		string[] replies;
 		auto service = new TaskMutationService(TaskMutationServiceHost(
 			taskCreationRefusal: (const TaskData*) => cast(string) null,
+			historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 			getTask: &getTask,
 			putTask: (int, TaskData data) { backup = move(data); },
 			sessionForTask: &runner.sessionForTask,

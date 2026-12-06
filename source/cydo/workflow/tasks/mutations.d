@@ -2,6 +2,8 @@ module cydo.workflow.tasks.mutations;
 
 import cydo.runtime.launch.types : MemoryKill;
 
+import cydo.agent.resolver : TaskAgent, TaskAgentUnavailable;
+version (unittest) import cydo.agent.resolver : testTaskAgent;
 version (unittest) import cydo.foundation.testing : TestDir;
 
 import core.lifetime : move;
@@ -92,12 +94,13 @@ struct TaskMutationServiceHost
 	TaskData* delegate(int tid) getTask;
 	void delegate(int tid, TaskData td) putTask;
 
-	Agent delegate(int tid) agentForTask;
+	TaskAgent delegate(const TaskData*) historySourceAgent;
+	void delegate(int, string, string) appendTaskDiagnostic;
 	AgentSession delegate(int tid) sessionForTask;
 	AgentSession delegate(int tid) writableSession;
 	HistoryOwner delegate(int tid) historyOwner;
 
-	TaskSessionLaunch delegate(int tid, Agent taskAgent,
+	TaskSessionLaunch delegate(int tid, TaskAgent taskAgent,
 		TaskTypeDef* typeDef) prepareOperationSessionLaunch;
 	TaskTypeDef* delegate(string projectPath, string taskTypeName) taskTypeForProject;
 	Promise!ProcessState delegate(ProcessState) delegate(int tid) makeProcessQueueSF;
@@ -267,6 +270,7 @@ public:
 		import cydo.workflow.history.jsonl_store : ForkResult;
 
 		ForkResult result;
+		string sourceAgentName;
 		try
 		{
 			HistorySnapshotBoundary entry;
@@ -289,6 +293,7 @@ public:
 				HistoryOperation.fork) == HistoryOperationMechanism.jsonl,
 				"A file-backed history forks by its file");
 
+			sourceAgentName = requireSourceAgent(td, "Fork failed").name.configured;
 			HistoryForkDestination destination;
 			try
 				destination = host_.prepareHistoryForkDestination(tid);
@@ -300,7 +305,12 @@ public:
 			result = forkTask(*host_.persistence(), tid, source, snapshot.content, entry.lastLine,
 				td.projectPath, td.workspace, td.title, destination,
 				&ta.rewriteSessionId, &ta.historyLinesDependentOn, td.description, td.taskType,
-				td.agentName);
+				sourceAgentName);
+		}
+		catch (TaskAgentUnavailable error)
+		{
+			reply(Data(toJson(ErrorMessage("error", "Fork failed: " ~ error.msg, tid)).representation));
+			return;
 		}
 		catch (ClaudeHistoryError error)
 		{
@@ -324,7 +334,7 @@ public:
 		newTd.parentTid = tid;
 		newTd.relationType = "fork";
 		newTd.status = TaskStatus.completed;
-		newTd.agentName = td.agentName;
+		newTd.agentName = sourceAgentName;
 		newTd.description = td.description;
 		newTd.firstSubmissionAccepted = true;
 		newTd.taskType = td.taskType;
@@ -446,6 +456,7 @@ public:
 
 			try
 			{
+				requireSourceAgent(td, "Undo failed");
 				if (json.revert_conversation)
 					host_.validateForkDestination(td);
 			}
@@ -684,6 +695,25 @@ private:
 		return false;
 	}
 
+	private TaskAgent requireSourceAgent(const TaskData* task, string subject)
+	{
+		auto selected = host_.historySourceAgent(task);
+		try
+			selected.name.require();
+		catch (TaskAgentUnavailable e)
+		{
+			reportUnavailableSourceAgent(task.tid, subject, e.msg);
+			throw e;
+		}
+		return selected;
+	}
+
+	private void reportUnavailableSourceAgent(int tid, string subject, string reason)
+	{
+		warningf("Task %d: %s: %s", tid, subject, reason);
+		host_.appendTaskDiagnostic(tid, subject, reason);
+	}
+
 	private struct CodexNativeChildSpec
 	{
 		string titleSuffix;
@@ -784,7 +814,6 @@ private:
 		auto sourceTitle = td.title.idup;
 		auto sourceDescription = td.description.idup;
 		auto sourceTaskType = td.taskType.idup;
-		auto sourceAgentName = td.agentName.idup;
 		auto sourceWorktreeTid = td.worktreeTid;
 
 		try
@@ -797,6 +826,8 @@ private:
 					return;
 				}
 			}
+			auto selected = requireSourceAgent(td, childSpec.failurePrefix);
+			auto sourceAgentName = selected.name.configured;
 			host_.validateForkDestination(td);
 			childTid = createForkTask(*host_.persistence(), tid, "", sourceProjectPath,
 				sourceWorkspace, sourceTitle, sourceDescription, sourceTaskType,
@@ -830,10 +861,9 @@ private:
 			assert(child !is null, "Fork child task must exist after insertion");
 			child.history.reset(Watermark.none());
 
-			auto childAgent = host_.agentForTask(childTid);
 			auto childTypeDef = host_.taskTypeForProject(child.projectPath,
 				child.taskType);
-			auto launch = host_.prepareOperationSessionLaunch(childTid, childAgent,
+			auto launch = host_.prepareOperationSessionLaunch(childTid, selected,
 				childTypeDef);
 			childLaunch = launch.processLaunch;
 			ownsChildLaunch = true;
@@ -946,7 +976,9 @@ private:
 		CodexForkSourceOperation operation;
 		try
 		{
-			host_.validateForkDestination(host_.getTask(tid));
+			auto task = host_.getTask(tid);
+			requireSourceAgent(task, failurePrefix);
+			host_.validateForkDestination(task);
 			operation = host_.openCodexForkSourceOperation(tid, source);
 		}
 		catch (Exception e)
@@ -1131,6 +1163,11 @@ private:
 			if (td.nativeUndoState != NativeUndoState.idle)
 				return fail("An undo is already in progress");
 
+			try
+				requireSourceAgent(td, "Undo failed");
+			catch (TaskAgentUnavailable e)
+				return fail(e.msg);
+
 			auto turnId = codexTurnId(boundary);
 			auto mapped = host_.sessionForTask(tid);
 			auto session = cast(CodexSession) host_.writableSession(tid);
@@ -1217,7 +1254,11 @@ private:
 		{
 			Promise!void request;
 			try
+			{
+				if (kind_ != CodexRevertKind.live)
+					requireSourceAgent(host_.getTask(tid), "Undo failed");
 				request = session.revertThread(turnId);
+			}
 			catch (Exception e)
 				return settle(e);
 			request.then(() { settle(null); }, &settle).ignoreResult();
@@ -1232,6 +1273,16 @@ private:
 			{
 				if (operation_ !is null)
 					operation_.closeStdin();
+				if (cast(TaskAgentUnavailable) failure)
+				{
+					if (kind_ == CodexRevertKind.busy)
+						finishCodexUndoStop(tid, true);
+					auto task = host_.getTask(tid);
+					enforce(task !is null, "Task not found");
+					task.clearNativeUndoRefusalBeforeDispatch();
+					host_.historyOperationsChanged(tid);
+					throw failure;
+				}
 				if (kind_ == CodexRevertKind.live && failure !is null
 					&& host_.sessionForTask(tid) is live_ && live_.alive)
 				{
@@ -1278,7 +1329,10 @@ private:
 	{
 		CodexForkSourceOperation operation;
 		try
+		{
+			requireSourceAgent(host_.getTask(revert.tid), "Undo failed");
 			operation = host_.openCodexForkSourceOperation(revert.tid, access);
+		}
 		catch (Exception e)
 			return revert.settle(e);
 		revert.attach(operation);
@@ -1533,6 +1587,19 @@ private:
 				fail("Session ended before the conversation rewind was sent");
 				return;
 			}
+			// A dispatched file rewind already began the combined operation.
+			if (!json.revert_files)
+			{
+				try
+					requireSourceAgent(td, "Undo failed");
+				catch (TaskAgentUnavailable e)
+				{
+					td.clearNativeUndoRefusalBeforeDispatch();
+					fail("Undo failed: " ~ e.msg);
+					return;
+				}
+			}
+			string backupFailure;
 			session.rewindConversation(boundary.anchor, lastUserId, (string markerRow) {
 				auto content = readCompleteJsonl(access.path);
 				enforce(content.startsWith(snapshot.content),
@@ -1555,7 +1622,7 @@ private:
 				enforce(!confirmed.find(boundary.anchor, active),
 					"Claude rewind marker left the undo anchor active");
 
-				createUndoBackup(tid, access, snapshot.content, snapshot.completeRowCount);
+				backupFailure = createUndoBackup(tid, access, snapshot.content, snapshot.completeRowCount);
 				trimPendingSteeringTexts(tid, confirmed);
 				host_.resetSubmissionLineage(tid, Watermark.atBytes(prefix.length));
 				host_.emitTaskReload(tid, TaskReloadReason.undo, boundary.anchor);
@@ -1567,6 +1634,8 @@ private:
 					return fail("Task not found");
 				task.completeVerifiedNativeUndoCleanup();
 				ws.sendUndoResult(tid, rewindOutput);
+				if (backupFailure.length > 0)
+					reportUnavailableSourceAgent(tid, "Undo backup failed", backupFailure);
 			}, (Exception e) {
 				auto task = host_.getTask(tid);
 				if (task is null)
@@ -1601,17 +1670,23 @@ private:
 
 	/// Preserve the history about to be undone as a completed "(pre-undo)"
 	/// child task containing every complete row in the snapshot.
-	void createUndoBackup(int tid, HistoryAccess access, string content, int lastKeptLine)
+	string createUndoBackup(int tid, HistoryAccess access, string content, int lastKeptLine)
 	{
 		import std.datetime : Clock;
 
 		auto td = host_.getTask(tid);
 		auto ta = access.agent;
+		string sourceAgentName;
+		try
+			sourceAgentName = host_.historySourceAgent(td).name.require();
+		catch (TaskAgentUnavailable e)
+			// Publish after reconciliation resets the history lineage.
+			return e.msg;
 		auto destination = host_.prepareHistoryForkDestination(tid);
 		auto backup = forkTask(*host_.persistence(), tid, access, content,
 			lastKeptLine, td.projectPath, td.workspace, td.title, destination,
 			&ta.rewriteSessionId, &ta.historyLinesDependentOn,
-			td.description, td.taskType, td.agentName);
+			td.description, td.taskType, sourceAgentName);
 		if (backup.tid >= 0)
 		{
 			if (td.worktreeTid > 0)
@@ -1622,7 +1697,7 @@ private:
 			bTd.parentTid = tid;
 			bTd.relationType = "undo-backup";
 			bTd.status = TaskStatus.completed;
-			bTd.agentName = td.agentName;
+			bTd.agentName = sourceAgentName;
 			bTd.description = td.description;
 			bTd.firstSubmissionAccepted = true;
 			bTd.taskType = td.taskType;
@@ -1645,6 +1720,7 @@ private:
 				backup.tid, td.workspace, td.projectPath, tid, "undo-backup"));
 			host_.broadcastTaskUpdate(backup.tid);
 		}
+		return null;
 	}
 
 	void performUndoExecution(MutationReplySocket ws, int tid, WsMessage json,
@@ -1664,6 +1740,17 @@ private:
 			return;
 		}
 
+		TaskAgent selected;
+		try
+			selected = requireSourceAgent(td, "Undo failed");
+		catch (TaskAgentUnavailable e)
+		{
+			if (onFailure !is null)
+				onFailure(e.msg);
+			else
+				ws.sendError(tid, "Undo failed: " ~ e.msg);
+			return;
+		}
 		auto ta = access.agent;
 		assert(mechanism == HistoryOperationMechanism.jsonl,
 			"JSONL undo execution requires the JSONL mechanism");
@@ -1672,7 +1759,19 @@ private:
 		if (json.revert_files && rewindLaunch.nativeHistoryProfile.root.length == 0)
 		{
 			auto typeDef = host_.taskTypeForProject(td.projectPath, td.taskType);
-			auto fresh = host_.prepareOperationSessionLaunch(tid, ta, typeDef);
+			TaskSessionLaunch fresh;
+			try
+				fresh = host_.prepareOperationSessionLaunch(tid, TaskAgent(selected.name, ta), typeDef);
+			catch (TaskAgentUnavailable e)
+			{
+				warningf("Task %d: File rewind refused: %s", tid, e.msg);
+				host_.appendTaskDiagnostic(tid, "File rewind refused", e.msg);
+				if (onFailure !is null)
+					onFailure(e.msg);
+				else
+					ws.sendError(tid, e.msg);
+				return;
+			}
 			rewindLaunch = fresh.processLaunch;
 			ownsFreshLaunch = true;
 		}
@@ -1697,11 +1796,12 @@ private:
 			}
 		}
 
-		if (json.revert_conversation)
-			createUndoBackup(tid, access, snapshot.content, snapshot.completeRowCount);
-
+		auto backupFailure = json.revert_conversation
+			? createUndoBackup(tid, access, snapshot.content, snapshot.completeRowCount) : null;
 		finishUndoExecution(ws, tid, json, access, snapshot, firstRemovedLine, rewindOutput, onFailure,
 			onSuccess);
+		if (backupFailure.length > 0)
+			reportUnavailableSourceAgent(tid, "Undo backup failed", backupFailure);
 	}
 
 	void finishUndoExecution(MutationReplySocket ws, int tid, WsMessage json,
@@ -1984,7 +2084,7 @@ unittest
 
 	TaskMutationServiceHost host;
 	host.getTask = (int value) => value == tid ? &task : null;
-	host.agentForTask = (int) => agent;
+	host.historySourceAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 	host.sessionForTask = (int) => null;
 	host.historyOwner = (int) => HistoryOwner.none;
 	host.nativeSessionState = (int) => NativeSessionState.dead;
@@ -2166,6 +2266,7 @@ unittest
 		Agent agent = new ClaudeCodeAgent();
 		auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, root),
 			task.agentSessionId, sourcePath);
+		host.historySourceAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 		host.sessionForTask = (int) => null;
 		host.historyOwner = (int) => live ? HistoryOwner.unbound : HistoryOwner.none;
 		host.nativeSessionState = (int) => live ? NativeSessionState.liveBusy : NativeSessionState.dead;
@@ -2388,6 +2489,7 @@ unittest
 	string[] effects;
 	TaskMutationServiceHost host;
 	host.getTask = (int value) => value == tid ? &task : null;
+	host.historySourceAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 	host.sessionForTask = (int) => alive ? session : null;
 	host.writableSession = host.sessionForTask;
 	host.historyOwner = (int) => alive ? HistoryOwner.bound : HistoryOwner.none;
@@ -2697,7 +2799,7 @@ unittest
 	auto runner = new MutationTestRunner(root, TaskSessionRunnerHost(
 		getTask: host.getTask,
 		agentForTask: (int) => revertAgent,
-		tryAgentForTask: (int) => revertAgent,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, revertAgent),
 		taskTypeCatalog: new TaskTypeCatalog(buildPath(root, "config"), root, yaml, (string name) => name == "codex"),
 		shuttingDown: () => shuttingDown,
 		publishTaskSnapshot: (int) {},
@@ -2793,13 +2895,25 @@ unittest
 	host.getTask = (int id) => id == tid ? &task : id in forkChildren;
 	host.putTask = (int id, TaskData child) { forkChildren[id] = move(child); };
 	host.persistence = () => &forkDatabase;
-	host.validateForkDestination = (const TaskData* source) {};
 	host.taskCreationRefusal = (const TaskData*) => null;
-	host.agentForTask = (int) => revertAgent;
+	host.validateForkDestination = (const TaskData* source) {};
+	import cydo.agent.resolver : resolveTaskAgentName;
+	import cydo.runtime.config : AgentConfig, CydoConfig;
+	CydoConfig forkConfig;
+	forkConfig.agents[task.agentName] = AgentConfig.init;
+	host.historySourceAgent = (const TaskData* source) {
+		auto name = resolveTaskAgentName(forkConfig, source.tid, source.agentName, true);
+		return TaskAgent(name, name.configured is null ? null : revertAgent);
+	};
+	string[] forkDiagnostics;
+	host.appendTaskDiagnostic = (int id, string subject, string body) {
+		assert(id == tid && subject == "Fork failed");
+		forkDiagnostics ~= body;
+	};
 	host.nativeSessionState = (int) => runner.writableSession(tid) is null
 		? NativeSessionState.dead : NativeSessionState.liveReady;
 	host.taskTypeForProject = (string project, string type) => cast(TaskTypeDef*) null;
-	host.prepareOperationSessionLaunch = (int, Agent, TaskTypeDef*) {
+	host.prepareOperationSessionLaunch = (int, TaskAgent, TaskTypeDef*) {
 		TaskSessionLaunch launch;
 		launch.processLaunch.nativeHistoryProfile = access.profile;
 		return launch;
@@ -2928,6 +3042,29 @@ unittest
 
 	runner.resumeTask(tid).ignoreResult();
 	drainNextTicks();
+	// The live driver still owns readable Codex history across the reload.
+	loadHistory();
+	task.status = TaskStatus.active;
+	auto liveForkSource = runner.writableSession(tid);
+	assert(cast(CodexSession) liveForkSource !is null);
+	auto originalAgentName = task.agentName;
+	enum customAgentName = "fork-codex";
+	task.agentName = customAgentName;
+	forkConfig.agents[customAgentName] = AgentConfig.init;
+	const childrenBeforeReload = forkDatabase.loadTasks().length;
+	const forksBeforeReload = revertAgent.forkCalls;
+	forkConfig.agents.remove(customAgentName);
+	replies = null;
+	forkDiagnostics = null;
+	service.forkCodexTask(MutationReplySocket(reply), tid, "before:t2", access);
+	drainNextTicks();
+	const expected = "Unknown configured agent: " ~ customAgentName;
+	assert(replies.length == 1 && jsonParse!ErrorMessage(replies[0]).message.canFind(expected));
+	assert(forkDiagnostics.length == 1 && forkDiagnostics[0].canFind(expected));
+	assert(forkDatabase.loadTasks().length == childrenBeforeReload && revertAgent.forkCalls == forksBeforeReload);
+	assert(task.status == TaskStatus.active && runner.writableSession(tid) is liveForkSource);
+	task.agentName = originalAgentName;
+
 	// End owns this idle route before its state transition starts.
 	loadHistory();
 	auto ending = revertAgent.sessions[$-1];
@@ -3003,7 +3140,7 @@ version (unittest) package(cydo) final class MutationTestRunner : TaskSessionRun
 		mkdir(sharedTmpPath_);
 	}
 
-	override TaskSessionLaunch prepareTaskSessionLaunch(int, Agent, TaskTypeDef*)
+	override TaskSessionLaunch prepareTaskSessionLaunch(int, TaskAgent, TaskTypeDef*)
 	{
 		TaskSessionLaunch launch;
 		launch.processLaunch.sandbox.sharedTmpPath = sharedTmpPath_;
@@ -3069,6 +3206,7 @@ unittest
 		getTask: &getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
 	int stopRequests;
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+		historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 		getTask: &getTask,
 		putTask: (int, TaskData data) { backup = move(data); },
 		persistence: () => &persistence,
@@ -3465,6 +3603,7 @@ unittest
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 		getTask: getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
 	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+		historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 		getTask: getTask,
 		putTask: (int id, TaskData task) { tasks[id] = move(task); },
 		persistence: () => &persistence,
@@ -3539,6 +3678,7 @@ unittest
 		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 			getTask: getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
 		auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+			historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 			getTask: getTask,
 			putTask: (int id, TaskData task) { tasks[id] = move(task); },
 			persistence: () => &persistence,
@@ -3632,6 +3772,7 @@ unittest
 
 		auto destination = HistoryForkDestination("backup", buildPath(dir, "backup.jsonl"));
 		auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+			historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 			getTask: getTask,
 			putTask: (int id, TaskData data) { backup = move(data); },
 			persistence: () => &persistence,
@@ -3709,6 +3850,7 @@ unittest
 			getTask: getTask, injectAgentNameIntoSessionInit: (string event, string) => event));
 		auto service = makeTestTaskMutationService(TaskMutationServiceHost(
 			getTask: getTask,
+			historySourceAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 			putTask: (int id, TaskData task) { tasks[id] = move(task); },
 			persistence: () => &persistence,
 			sessionForTask: (int) => null,
@@ -3734,4 +3876,122 @@ unittest
 		assert(readText(path) == prompt);
 		assert(readText(destination.path) == complete.replace("source-session", "backup-session"));
 	}
+}
+
+@("A verified native rewind reconciles after a reload removes its backup agent")
+unittest
+{
+	import cydo.agent.resolver : resolveTaskAgentName;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.domain.tasks.model : PendingSubmission;
+	import cydo.runtime.config : AgentConfig, CydoConfig;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+	import std.algorithm : canFind;
+	import std.file : write;
+	import std.path : buildPath;
+
+	class RewindSession : ClaudeCodeSession
+	{
+		Promise!void reply;
+		void delegate(string) commitMarker;
+
+		this() { super("true"); }
+
+		override Promise!void rewindConversation(string target, string lastSeen,
+			void delegate(string markerRow) atMarker)
+		{
+			assert(target == "second" && lastSeen == "second");
+			assert(reply is null);
+			commitMarker = atMarker;
+			return reply = new Promise!void;
+		}
+	}
+
+	auto scratch = TestDir("mu");
+	auto path = buildPath(scratch.path, "history.jsonl");
+	enum original =
+		`{"type":"user","uuid":"first","message":{"content":"first"}}` ~ "\n"
+		~ `{"type":"assistant","uuid":"reply","parentUuid":"first","message":{"id":"m","content":[{"type":"text","text":"reply"}]}}` ~ "\n"
+		~ `{"type":"user","uuid":"second","parentUuid":"reply","message":{"content":"second"}}` ~ "\n";
+	enum marker = `{"type":"last-prompt","leafUuid":"reply","rewound":true,"cutUuid":"second"}`;
+	enum rewind = marker ~ "\n";
+	write(path, original);
+	auto agent = new ClaudeCodeAgent;
+	auto session = new RewindSession;
+	scope (exit)
+	{
+		session.end(EndMode.finishTurn);
+		socketManager.loop();
+	}
+	TaskData task = TaskData(1, "local", scratch.path);
+	task.agentName = "rewind-claude";
+	task.agentSessionId = "session";
+	task.history.reset(Watermark.atBytes(original.length));
+	task.pendingSubmissions = [PendingSubmission("keep", "first"), PendingSubmission("trim", "second")];
+	auto originalLineage = task.history.lineage;
+	auto access = HistoryAccess(agent, NativeHistoryProfile(agent.driver, scratch.path),
+		task.agentSessionId, path);
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task, injectAgentNameIntoSessionInit: (string event, string) => event));
+	CydoConfig config;
+	string[] diagnostics, replies;
+	bool updated;
+	auto service = makeTestTaskMutationService(TaskMutationServiceHost(
+		getTask: (int) => &task,
+		historySourceAgent: (const TaskData* source) {
+			auto name = resolveTaskAgentName(config, source.tid, source.agentName, true);
+			return TaskAgent(name, name.configured is null ? null : agent);
+		},
+		resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+		readHistorySnapshot: &pipeline.readHistorySnapshot,
+		validateHistorySnapshot: &pipeline.validateHistorySnapshot,
+		nativeSessionState: (int) => NativeSessionState.liveReady,
+		writableSession: (int) => session,
+		validateForkDestination: (const TaskData*) {},
+		appendTaskDiagnostic: (int, string subject, string body) {
+			if (subject == "Undo backup failed")
+				assert(task.nativeUndoState == NativeUndoState.idle && task.history.lineage > originalLineage);
+			diagnostics ~= subject ~ ": " ~ body;
+		},
+		prepareHistoryForkDestination: delegate HistoryForkDestination(int) {
+			assert(false, "Unavailable agent must not create a backup");
+		},
+		invalidateJsonlLineage: (int) {},
+		resetSubmissionLineage: (int, Watermark watermark) { task.history.reset(watermark); },
+		unsubscribeTaskHistorySubscribers: (int) {},
+		emitTaskReload: (int, TaskReloadReason reason, string anchor) {
+			assert(reason == TaskReloadReason.undo && anchor == "second");
+		},
+		attachClaudeRewindPrefix: (int, string prefix) { assert(prefix == original ~ rewind); },
+		broadcastTaskUpdate: (int) { updated = true; },
+	));
+	auto request = WsMessage(type: "undo_task", tid: 1, anchor: "second", revert_conversation: true);
+	void receive(Data data) { replies ~= cast(string) data.toGC(); }
+	service.handleUndoTaskMsg(&receive, request);
+	assert(session.reply is null && task.nativeUndoState == NativeUndoState.idle);
+	assert(replies.length == 1 && jsonParse!ErrorMessage(replies[0]).message.canFind("Unknown configured agent"));
+	assert(task.history.lineage == originalLineage && task.pendingSubmissions.length == 2);
+	assert(diagnostics.length == 1 && diagnostics[0].canFind("Undo failed"));
+
+	replies = null;
+	diagnostics = null;
+	config.agents[task.agentName] = AgentConfig.init;
+	service.handleUndoTaskMsg(&receive, request);
+	drainNextTicks();
+	assert(session.reply !is null && task.nativeUndoState == NativeUndoState.inFlight);
+	assert(replies.length == 0);
+
+	config.agents.remove(task.agentName);
+	write(path, original ~ rewind);
+	session.commitMarker(marker);
+	session.reply.fulfill();
+	drainNextTicks();
+	assert(replies.length == 1 && jsonParse!UndoResultMessage(replies[0]).type == "undo_result");
+	assert(diagnostics.length == 1
+		&& diagnostics[0] == "Undo backup failed: Unknown configured agent: rewind-claude");
+	assert(task.nativeUndoState == NativeUndoState.idle && updated);
+	assert(task.pendingSubmissions == [PendingSubmission("keep", "first")]);
+	assert(task.history.lineage > originalLineage);
+	assert(task.history.watermark == Watermark.atBytes((original ~ rewind).length));
 }

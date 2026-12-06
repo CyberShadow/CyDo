@@ -89,8 +89,9 @@ import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommi
 	readGitCommitSubjects;
 import cydo.workflow.usage.service : PlanUsageService;
 
+version (unittest) import cydo.agent.resolver : testTaskAgent;
 import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
-	effectiveDefaultAgentName, isConfiguredAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
+	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, effectiveDefaultAgentName, isConfiguredAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : Agent;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage;
@@ -169,7 +170,7 @@ private string validateLiveOverrideChange(string[] changed, bool supportsLive, b
 	return null;
 }
 
-private string validateTaskOverrides(ref CydoConfig config, const TaskData* td,
+private string validateTaskOverrides(ref CydoConfig config, const TaskData* td, TaskAgentName selected,
 	const TaskTypeDef inherited, const TaskOverrides replacement, bool interactive,
 	AgentDriver driver, void delegate(string field) validateTemplate, string* errorField = null)
 {
@@ -218,7 +219,7 @@ private string validateTaskOverrides(ref CydoConfig config, const TaskData* td,
 	{
 		try
 		{
-			auto policy = resolveTaskSandboxPolicy(config, td.agentName, td.workspace,
+			auto policy = resolveTaskSandboxPolicy(config, selected.require(), td.workspace,
 				inherited, sandboxChanges, interactive, errorField);
 			loosenedFields = policy.loosenedFields;
 		}
@@ -226,7 +227,7 @@ private string validateTaskOverrides(ref CydoConfig config, const TaskData* td,
 			return e.msg;
 	}
 	auto error = privilegedTaskOverrideError(privilegedChanges, td.agentName, td.workspace,
-		resolveAllowPrivilegedTaskOverrides(config, td.agentName, td.workspace), loosenedFields, errorField: errorField);
+		resolveAllowPrivilegedTaskOverrides(config, selected.require(), td.workspace), loosenedFields, errorField: errorField);
 	if (error !is null)
 		return error;
 
@@ -723,7 +724,6 @@ class App
 			resolveTaskAgentChoice: (const TaskTypeDef* type, string workspace, lazy string agent) {
 				return resolveTaskAgentPolicy(config, type, workspace).typeAgent(agent);
 			},
-			agentForTask: &agentForTask,
 			taskSystemPromptForMessage: &taskSystemPromptForMessage,
 			readPromptFile: &readPromptFile,
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
@@ -835,7 +835,7 @@ class App
 			broadcastTaskCreated: (TaskCreatedMessage message) {
 				clientHub.broadcast(toJson(message));
 			},
-			permissionSettings: &findPermissionSettings,
+			permissionSettings: &permissionSettings,
 			onNextTick: (void delegate() cb) {
 				onNextTick(socketManager, cb);
 			},
@@ -872,7 +872,8 @@ class App
 			noteLiveBoundaryCandidate: (int tid, size_t seq, string event, string raw, int sourceLine,
 				LocalUserProvenance localUserProvenance) {
 				// Boundaries of a driver-served history arrive with its events.
-				if (HistoryAccess.driverServingHistory(tryAgentForTask(tid)) is null)
+				if (!tasks[tid].history.isDriverServed
+					&& HistoryAccess.driverServingHistory(taskAgent(tid).agent) is null)
 					jsonlTracker.noteLiveBoundaryCandidate(tid, seq, event, raw, sourceLine,
 						localUserProvenance == LocalUserProvenance.registeredLocal);
 			},
@@ -900,6 +901,7 @@ class App
 			},
 			broadcastTitleUpdate: &broadcastTitleUpdate,
 			broadcastSuggestionsUpdate: &broadcastSuggestionsUpdate,
+			reportUnavailableAgent: &reportUnavailableTaskAgent,
 			emitTitleGenerationFailure: (int tid, string text) {
 				import ae.utils.json : toJson;
 				import cydo.protocol : ProcessStderrEvent;
@@ -929,12 +931,12 @@ class App
 			worktreePath: &taskPathResolver.worktreePath,
 			currentConfig: () => &config,
 			currentAgentScopeHost: () => agentScopeHost_,
-			permissionSettings: &findPermissionSettings,
+			permissionSettings: &permissionSettings,
 			reportMcpToolDescriptionLimit: &reportMcpToolDescriptionLimit,
 			resolveSharedTmpPath: &resolveSharedTmpPath,
 			mcpSocketPath: () => transport.mcpSocketPath,
 			agentForTask: &agentForTask,
-			tryAgentForTask: &tryAgentForTask,
+			taskAgent: &taskAgent,
 			setAgentSessionId: (int tid, string agentSessionId) {
 				persistence.setAgentSessionId(tid, agentSessionId);
 			},
@@ -1014,11 +1016,12 @@ class App
 			putTask: (int tid, TaskData td) {
 				tasks[tid] = move(td);
 			},
-			agentForTask: &agentForTask,
+			historySourceAgent: (const TaskData* task) => taskAgent(task, true),
+			appendTaskDiagnostic: &historyPipeline.appendTaskDiagnostic,
 			sessionForTask: &sessionForTask,
 			writableSession: &taskSessionRunner.writableSession,
 			historyOwner: &taskSessionRunner.historyOwner,
-			prepareOperationSessionLaunch: (int tid, Agent taskAgent,
+			prepareOperationSessionLaunch: (int tid, TaskAgent taskAgent,
 				TaskTypeDef* typeDef) {
 				return taskSessionRunner.prepareOperationSessionLaunch(tid,
 					taskAgent, typeDef);
@@ -1464,6 +1467,8 @@ class App
 
 		void unavailable(Exception e)
 		{
+			if (cast(TaskAgentUnavailable) e)
+				reportUnavailableTaskAgent(tid, "Sandbox read unavailable", e.msg);
 			ready(ContentFileResult(reason: e.msg));
 		}
 		Promise!(immutable(ubyte)[]) read;
@@ -1520,6 +1525,8 @@ class App
 		}
 		void unavailable(Exception e)
 		{
+			if (cast(TaskAgentUnavailable) e)
+				reportUnavailableTaskAgent(tid, "Sandbox read unavailable", e.msg);
 			ready(SandboxReadResult(status: Status.unavailable, reason: e.msg));
 		}
 		Promise!SandboxReadResult read;
@@ -1824,6 +1831,12 @@ class App
 		}
 	}
 
+	private void reportUnavailableTaskAgent(int tid, string subject, string reason)
+	{
+		warningf("Task %d: %s: %s", tid, subject, reason);
+		historyPipeline.appendTaskDiagnostic(tid, subject, reason);
+	}
+
 	private void failFast(Exception e)
 	{
 		onNextTick(socketManager, { throw e; });
@@ -2084,7 +2097,7 @@ class App
 			reconcileDraftAgentOverrides(nextAgent, carry);
 
 			validateStoredTemplateOverrides(task, carry.kept, usesPromptTemplate, nextAgent, &errorField);
-			resolveCheckedTaskSandboxPolicy(config, &proposed, *type, carry.kept,
+			resolveCheckedTaskSandboxPolicy(config, &proposed, taskAgent(&proposed).name, *type, carry.kept,
 				types.isInteractive(entries, typeName), false, &errorField);
 			if (!overrides.isNull)
 			{
@@ -2229,8 +2242,9 @@ class App
 		auto def = typeDef is null ? TaskTypeDef(name: td.taskType) : *typeDef;
 		auto ep = entryPoints.byName(td.entryPoint);
 		auto dirs = taskTypeCatalog.promptSearchPath(td.projectPath);
-		auto driver = resolveConfiguredAgent(config, td.agentName).driver;
-		auto error = validateTaskOverrides(config, td, def, replacement,
+		auto selected = taskAgent(td);
+		auto driver = selected.require().driver;
+		auto error = validateTaskOverrides(config, td, selected.name, def, replacement,
 			types.isInteractive(entryPoints, td.taskType), driver, (string field) {
 				auto output = taskPathResolver.outputPath(td);
 				if (field == "prompt_template")
@@ -2336,7 +2350,7 @@ class App
 		{
 			auto td = json.tid in tasks;
 			enforce(td !is null, "Task does not exist");
-			auto agent = agentForTask(td.tid);
+			auto agent = taskAgent(td).require();
 			auto entryPoints = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
 			auto types = taskTypeCatalog.getTaskTypesForProject(td.projectPath);
 			auto typeDef = types.byName(td.taskType);
@@ -2365,7 +2379,7 @@ class App
 			auto entryPoints = taskTypeCatalog.getEntryPointsForProject(td.projectPath);
 			auto ep = entryPoints.byName(td.entryPoint);
 			auto description = jsonParse!string(json.content.json);
-			auto agent = agentForTask(td.tid);
+			auto agent = taskAgent(td).require();
 			auto typeDef = taskTypeCatalog.getTaskTypesForProject(td.projectPath).byName(td.taskType);
 			string role;
 			try
@@ -2480,12 +2494,14 @@ class App
 
 	private string validateAgentChange(const TaskData* td, string newName)
 	{
-		if (td.status == TaskStatus.pending && td.agentSessionId.length == 0)
+		auto selected = taskAgent(td);
+		if (!td.agentBound && (td.status == TaskStatus.pending
+			|| selected.name.state == TaskAgentState.unconfigured))
 			return null;
-		if (!isConfiguredAgentName(config, td.agentName))
+		if (selected.agent is null)
 			return "Agent '" ~ td.agentName
 				~ "' is no longer configured; CyDo can't tell which driver this task's history needs";
-		auto current = resolveConfiguredAgent(config, td.agentName).driver;
+		auto current = selected.require().driver;
 		auto candidate = resolveConfiguredAgent(config, newName).driver;
 		if (current != candidate)
 			return format!"This task uses the %s driver; agent '%s' uses %s. A started task can only move to an agent with the same driver."(
@@ -2863,7 +2879,13 @@ class App
 			assert(failed !is null,
 				"Initial message submission task disappeared");
 			// TaskSessionRunner already owns a failed launch and its diagnostic.
-			if (!cast(SessionSubmissionCancelled) e && failed.status != TaskStatus.failed
+			if (cast(TaskAgentUnavailable) e)
+			{
+				if (failed.agentBound || taskAlive(tid)
+					|| (browserNonce.length > 0 && failed.status != TaskStatus.failed))
+					reportUnavailableTaskAgent(tid, "Failed to submit initial message", e.msg);
+			}
+			else if (!cast(SessionSubmissionCancelled) e && failed.status != TaskStatus.failed
 				&& !(source == MessageSource.user && cast(PrivilegedTaskOverrideRefusal) e))
 			{
 				assert(failed.status == TaskStatus.pending || failed.status == TaskStatus.active,
@@ -2887,7 +2909,7 @@ class App
 		string msgMeta;
 		SubmissionOutcome preparation;
 		try
-			preparation = preparePrompt({
+			preparation = prepareTaskLaunchPrompt(tid, {
 				if (source == MessageSource.user)
 					taskSessionRunner.preflightRetryableTaskLaunch(tid);
 				auto ep = taskTypeCatalog.getEntryPointsForProject(td.projectPath).byName(td.entryPoint);
@@ -2950,13 +2972,13 @@ class App
 		auto types = taskTypeCatalog.getTaskTypesForProject(task.projectPath);
 		auto entries = taskTypeCatalog.getEntryPointsForProject(task.projectPath);
 		// Carry has already checked the stored template before parsing it.
-		resolveCheckedTaskSandboxPolicy(config, task, destination, overrides,
+		resolveCheckedTaskSandboxPolicy(config, task, taskAgent(task).name, destination, overrides,
 			types.isInteractive(entries, destination.name), false);
 	}
 
 	private void validateStoredTemplateOverrides(const TaskData* td, const TaskOverrides overrides, bool usesPromptTemplate)
 	{
-		validateStoredTemplateOverrides(td, overrides, usesPromptTemplate, td.agentName);
+		validateStoredTemplateOverrides(td, overrides, usesPromptTemplate, taskAgent(td).name.require());
 	}
 
 	private void validateStoredTemplateOverrides(const TaskData* td, const TaskOverrides overrides,
@@ -3327,7 +3349,7 @@ class App
 			return;
 		const submissionLineage = td.history.lineage;
 		auto workspaceRefusal = browserLaunchRefusal(*td);
-		auto agent = tryAgentForTask(tid);
+		auto agent = taskAgent(td).agent;
 		if (agent !is null && agent.driver == AgentDriver.claude)
 		{
 			bool delivered;
@@ -3470,7 +3492,12 @@ class App
 					return resolve(SubmissionOutcome());
 				}
 			}
-			if (agentForTask(tid).driver == AgentDriver.claude)
+			Agent agent;
+			try
+				agent = agentForTask(tid);
+			catch (TaskAgentUnavailable e)
+				return resolve(SubmissionOutcome(e));
+			if (agent.driver == AgentDriver.claude)
 			{
 				assert(!queued.history.isDriverServed);
 				historyPipeline.ensureHistoryLoaded(tid);
@@ -3499,12 +3526,15 @@ class App
 		auto task = tid in tasks;
 		assert(task !is null, "User message submission task disappeared");
 		auto kind = submissionRejectionKind(e);
+		const unavailable = cast(TaskAgentUnavailable) e !is null;
 		if (kind != BrowserSubmissionRejectionKind.session_ended
 			&& kind != BrowserSubmissionRejectionKind.history_cancelled
-			&& task.status != TaskStatus.failed)
+			&& (task.status != TaskStatus.failed || (unavailable && (task.agentBound || taskAlive(tid)))))
 		{
-			historyPipeline.appendTaskDiagnostic(tid,
-				"Failed to submit message", e.msg);
+			if (unavailable)
+				reportUnavailableTaskAgent(tid, "Failed to submit message", e.msg);
+			else
+				historyPipeline.appendTaskDiagnostic(tid, "Failed to submit message", e.msg);
 			broadcastTaskUpdate(tid);
 		}
 		sendBrowserSubmissionRejected(ws, msgNonce, tid, kind, browserSubmissionRejectionReason(e));
@@ -3531,7 +3561,7 @@ class App
 		{
 			SubmissionOutcome preparation;
 			try
-				preparation = preparePrompt({
+				preparation = prepareTaskLaunchPrompt(tid, {
 					taskSessionRunner.preflightRetryableTaskLaunch(tid);
 					string entryPointTemplate;
 					if (td.entryPoint.length > 0)
@@ -4105,7 +4135,17 @@ class App
 		if (auto refusal = nativeUndoDeliveryRefusal(td))
 			return resolve(SubmissionOutcome(new NativeUndoSubmissionRefusal(refusal)));
 
-		const claude = agentForTask(tid).driver == AgentDriver.claude;
+		Agent agent;
+		try
+			agent = agentForTask(tid);
+		catch (TaskAgentUnavailable e)
+		{
+			if (!browserOriginated)
+				reportUnavailableTaskAgent(tid, "Failed to send task message", e.msg);
+			return resolve(SubmissionOutcome(e));
+		}
+
+		const claude = agent.driver == AgentDriver.claude;
 		if (claude)
 		{
 			assert(!td.history.isDriverServed);
@@ -4219,12 +4259,22 @@ class App
 		});
 	}
 
+	private SubmissionOutcome prepareTaskLaunchPrompt(int tid, scope void delegate() prepare)
+	{
+		auto outcome = preparePrompt(prepare);
+		if (auto failure = cast(TaskAgentUnavailable) outcome.rejection)
+			if (!tasks[tid].agentBound && !taskAlive(tid))
+				taskSessionRunner.reportLaunchFailure(tid, failure);
+		return outcome;
+	}
+
 	private string taskSystemPromptForMessage(const TaskData* td, TaskTypeDef* typeDef,
 		Nullable!string sourceOverride)
 	{
 		if (typeDef is null && sourceOverride.isNull)
 			return null;
-		auto embedsRole = !agentForTask(td.tid).supportsDeveloperPrompt;
+		auto agent = taskAgent(td).require();
+		auto embedsRole = !agent.supportsDeveloperPrompt;
 		auto role = renderTaskRolePrompt(td, typeDef, sourceOverride);
 		return embedsRole ? role : null;
 	}
@@ -4255,6 +4305,8 @@ class App
 
 		try
 			prepare();
+		catch (TaskAgentUnavailable e)
+			return SubmissionOutcome(e);
 		catch (PrivilegedTaskOverrideRefusal e)
 			return SubmissionOutcome(e);
 		catch (PromptConfigException e)
@@ -4401,8 +4453,7 @@ class App
 				assert(rejected !is null,
 					"Compaction reminder task disappeared during submission");
 				rejected.compactionReminderInFlight = false;
-				historyPipeline.appendTaskDiagnostic(tid,
-					"Failed to deliver post-compaction reminder", e.msg);
+				reportUnavailableTaskAgent(tid, "Failed to deliver post-compaction reminder", e.msg);
 				broadcastTaskUpdate(tid);
 			}).except(&failFast).ignoreResult();
 		return true;
@@ -4865,7 +4916,7 @@ class App
 		enforce(source.kind == TaskHistoryResolutionKind.access,
 			"History fork destination requires readable source history");
 		auto sourceAccess = source.requireAccess();
-		auto agent = tryAgentForTask(sourceTid);
+		auto agent = taskAgent(sourceTid).agent;
 		enforce(agent !is null, "History fork destination requires a configured agent");
 		enforce(agent.driver == sourceAccess.agent.driver,
 			"Generic history forks cannot convert between native history drivers");
@@ -4878,11 +4929,20 @@ class App
 				resolved.profile));
 	}
 
-	/// Return the Agent instance for a task's agent name, creating it on demand.
-	/// Returns null if the agent name isn't in config (orphan task).
-	private Agent tryAgentForTask(int tid)
+	private TaskAgent taskAgent(const TaskData* task)
 	{
-		return tryAgentByName(tasks[tid].agentName);
+		return taskAgent(task, task.agentBound);
+	}
+
+	private TaskAgent taskAgent(const TaskData* task, bool bound)
+	{
+		auto name = resolveTaskAgentName(config, task.tid, task.agentName, bound);
+		return TaskAgent(name, name.configured is null ? null : tryAgentByName(name.configured));
+	}
+
+	private TaskAgent taskAgent(int tid)
+	{
+		return taskAgent(&tasks[tid]);
 	}
 
 	private Agent tryAgentByName(string name)
@@ -4896,16 +4956,10 @@ class App
 		return a;
 	}
 
-	/// Like tryAgentForTask but throws if the configured agent is unknown.
-	/// Use this in happy-path code that has already established the task's
-	/// agent is configured; orphan-aware code should call tryAgentForTask
-	/// and null-check.
 	private Agent agentForTask(int tid)
 	{
-		auto a = tryAgentForTask(tid);
-		if (!a)
-			throw new Exception("Unknown configured agent: " ~ tasks[tid].agentName);
-		return a;
+		auto selected = taskAgent(tid);
+		return selected.require();
 	}
 
 	private Agent decorateConfiguredAgent(Agent a, ref AgentConfig ac)
@@ -4949,7 +5003,8 @@ class App
 	private void materializePendingTask(int tid)
 	{
 		auto td = &tasks[tid];
-		if (taskAlive(tid) || td.status != "pending" || td.firstSubmissionAccepted)
+		if (taskAlive(tid) || td.firstSubmissionAccepted || td.agentSessionId.length > 0
+			|| (td.status != TaskStatus.pending && td.status != TaskStatus.failed))
 			return;
 
 		if (td.entryPoint.length == 0)
@@ -5483,9 +5538,9 @@ class App
 		return config.default_task_type;
 	}
 
-	private PermissionSettings findPermissionSettings(string agentName, string workspaceName)
+	private PermissionSettings permissionSettings(const TaskData* task)
 	{
-		return resolvePermissionSettings(config, agentName, workspaceName);
+		return resolvePermissionSettings(config, taskAgent(task).name.require(), task.workspace);
 	}
 
 	/// Returns the HEAD SHA of the worktree (or main checkout) that the
@@ -6149,7 +6204,7 @@ class App
 	{
 		import std.conv : to;
 
-		auto a = tryAgentForTask(tid);
+		auto a = taskAgent(tid).agent;
 		return a is null ? "" : to!string(a.driver);
 	}
 
@@ -6426,12 +6481,18 @@ class App
 	/// Used for notification body when a task needs attention.
 	private string extractLastAssistantText(int tid)
 	{
+		auto selected = taskAgent(tid);
+		if (selected.agent is null)
+		{
+			reportUnavailableTaskAgent(tid, "Could not read the last assistant response", selected.name.unavailable);
+			return null;
+		}
 		foreach_reverse (ref d; tasks[tid].history)
 		{
 			auto view = parseRawTaskEnvelope(cast(string) d.toGC());
 			if (view.isUnconfirmed)
 				continue;
-			auto text = agentForTask(tid).extractAssistantText(view.event);
+			auto text = selected.agent.extractAssistantText(view.event);
 			if (text.length > 0)
 				return truncateTitle(text, 200);
 		}
@@ -7371,14 +7432,14 @@ version (unittest) private final class PreparedSubmissionExitRunner : TaskSessio
 		mkdirRecurse(sharedTmpPath_);
 	}
 
-	override TaskSessionLaunch prepareTaskSessionLaunch(int tid, Agent taskAgent,
+	override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent taskAgent,
 		TaskTypeDef* typeDef)
 	{
 		if (checkWorkspace_ !is null)
 			checkWorkspace_(tid);
 		TaskSessionLaunch launch;
 		launch.processLaunch.sandbox.sharedTmpPath = sharedTmpPath_;
-		launch.processLaunch.nativeHistoryProfile = NativeHistoryProfile(taskAgent.driver, sharedTmpPath_);
+		launch.processLaunch.nativeHistoryProfile = NativeHistoryProfile(taskAgent.require().driver, sharedTmpPath_);
 		host_.getTask(tid).launch = launch.processLaunch;
 		return launch;
 	}
@@ -9110,6 +9171,7 @@ unittest // A privileged refusal during restart settles the restored batch.
 			pump: &app.workflowTools.pump,
 			publishTaskSnapshot: (int id) {},
 			agentForTask: (int id) => agent,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 			currentConfig: () => &app.config,
 			shuttingDown: () => false,
 			taskTypeCatalog: app.taskTypeCatalog,
@@ -10850,7 +10912,7 @@ unittest
 			super(host);
 		}
 
-		override TaskSessionLaunch prepareTaskSessionLaunch(int tid, Agent taskAgent,
+		override TaskSessionLaunch prepareTaskSessionLaunch(int tid, TaskAgent taskAgent,
 			TaskTypeDef* typeDef)
 		{
 			++launchAttempts;
@@ -10860,7 +10922,7 @@ unittest
 
 	auto failingRunner = new FailingLaunchRunner(TaskSessionRunnerHost(
 		getTask: (int tid) => tid in fixture.app.tasks,
-		agentForTask: (int tid) => fixture.app.agentsByName["claude"],
+		taskAgent: &fixture.app.taskAgent,
 		shuttingDown: () => false,
 		hasLiveBatchOwner: (int tid) => false,
 		pump: (int tid) => false,
@@ -11861,7 +11923,7 @@ unittest
 		auto app = fixture.app;
 		auto blockedLaunchRunner = new FailingLaunchRunner(TaskSessionRunnerHost(
 			getTask: (int tid) => tid in app.tasks,
-			agentForTask: (int tid) => app.agentsByName["claude"],
+			taskAgent: &app.taskAgent,
 			currentConfig: () => &app.config,
 			shuttingDown: () => false,
 			hasLiveBatchOwner: (int tid) => false,
@@ -12572,7 +12634,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			return task is null ? null : task;
 		},
 		agentForTask: (int tid) => cast(Agent) agent,
-		tryAgentForTask: (int tid) => cast(Agent) agent,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 		setAgentSessionId: (int tid, string sessionId) {},
 		startJsonlWatch: (int tid) {},
 		broadcastHistoryOperations: (int tid) {},
@@ -14996,6 +15058,7 @@ version (unittest) private void verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCas
 	app.taskMutationService = new TaskMutationService(TaskMutationServiceHost(
 		taskCreationRefusal: (const TaskData* task) => app.taskLaunchRefusal(*task),
 		getTask: (int id) => id in app.tasks,
+		historySourceAgent: (const TaskData* task) => app.taskAgent(task, true),
 		putTask: (int id, TaskData task) { app.tasks[id] = move(task); },
 		persistence: () => &app.persistence,
 		setRelationType: &app.persistence.setRelationType,
@@ -16632,7 +16695,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 	auto agent = new FailingLaunchAgent;
 	TaskData* getTask(int id) { return id in app.tasks ? &app.tasks[id] : null; }
 
-	PermissionSettings permissionSettings(string agentName, string workspaceName)
+	PermissionSettings permissionSettings(const TaskData* task)
 	{
 		return PermissionSettings.init;
 	}
@@ -16653,6 +16716,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 		resolveSharedTmpPath: (int id) => buildPath(tmp, "shared-tmp"),
 		mcpSocketPath: () => "",
 		agentForTask: (int id) => agent,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
 		openToolCalls: &app.openToolCalls,
 		taskTypeCatalog: app.taskTypeCatalog,
 	));
@@ -16670,7 +16734,8 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 	assert(failure && failure.msg == FailingLaunchAgent.failure,
 		failure is null ? "Session creation did not fail" : failure.msg);
 	assert(app.sessionForTask(tid) is null);
-	assert(app.tasks[tid].unsandboxedCommandExecution == UnsandboxedCommandExecution.ask);
+	assert(!app.tasks[tid].agentBound);
+	assert(app.tasks[tid].unsandboxedCommandExecution == UnsandboxedCommandExecution.no);
 
 	static struct CommandArgs
 	{
@@ -16684,7 +16749,7 @@ unittest // Preparing an ask policy cannot authorize tools if session creation f
 	bool completed;
 	app.dispatchTool("UnsandboxedCommand", "41", "host-command-call", args, new ToolCallCancellation)
 		.then((McpResult result) {
-			assert(result.isError && result.text == "Cancelled by the agent", result.text);
+			assert(result.isError && result.text == "UnsandboxedCommand: UnsandboxedCommand is not available to this task", result.text);
 			completed = true;
 		});
 	socketManager.loop();
@@ -16889,7 +16954,7 @@ unittest
 		worktreePath: (const TaskData* td) => app.taskPathResolver.worktreePath(td),
 		currentConfig: () => &app.config,
 		currentAgentScopeHost: () => Nullable!AgentScopeHost.init,
-		permissionSettings: (string agentName, string workspaceName) => PermissionSettings.init,
+		permissionSettings: (const TaskData*) => PermissionSettings.init,
 		reportMcpToolDescriptionLimit: (string projectPath, string taskType,
 			ToolDescriptionViolation[] violations) {},
 		resolveSharedTmpPath: (int tid) => buildPath(tmp, "shared-tmp"),
@@ -17094,7 +17159,7 @@ unittest
 		worktreePath: (const TaskData* td) => taskPathResolver.worktreePath(td),
 		currentConfig: () => config,
 		currentAgentScopeHost: () => Nullable!AgentScopeHost.init,
-		permissionSettings: (string agentName, string workspaceName) => PermissionSettings("allow all"),
+		permissionSettings: (const TaskData*) => PermissionSettings("allow all"),
 		reportMcpToolDescriptionLimit: (string projectPathValue,
 			string taskTypeValue, ToolDescriptionViolation[] violations) {
 			reportedProjects ~= projectPathValue;
@@ -17989,7 +18054,7 @@ version (unittest) private final class CodexOfferFixture
 			getTask: (int taskId) => taskId in app.tasks,
 			currentConfig: () => &app.config,
 			currentAgentScopeHost: () => Nullable!AgentScopeHost.init,
-			tryAgentForTask: &app.tryAgentForTask,
+			taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog,
 		));
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
@@ -20395,8 +20460,8 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 	}
 	else if (launchFails)
 	{
-		host.agentForTask = delegate Agent(int tid) {
-			assert(tid == child);
+		host.taskAgent = delegate TaskAgent(const TaskData* task) {
+			assert(task.tid == child);
 			throw new Exception(launchReason);
 		};
 		app.taskSessionRunner = new TaskSessionRunner(host);
@@ -21372,19 +21437,19 @@ unittest // The sandbox gate rejects each loosening field and accepts tightening
 	{
 		auto replacement = jsonParse!TaskOverrides(changes);
 		config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
-		auto error = validateTaskOverrides(config, &td, inherited, replacement,
+		auto error = validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 			false, AgentDriver.claude, null);
 		assert(error.canFind(taskOverrideLabel(field)) && error.canFind("sandbox.allow_privileged_task_overrides"), error);
 
 		config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
-		assert(validateTaskOverrides(config, &td, inherited, replacement,
+		assert(validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 			false, AgentDriver.claude, null) is null, field);
 	}
 
 	config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
 	inherited.read_only = false;
 	auto tightening = jsonParse!TaskOverrides(`{"read_only":true,"unsandboxed_command_execution":"no"}`);
-	assert(validateTaskOverrides(config, &td, inherited, tightening,
+	assert(validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, tightening,
 		false, AgentDriver.claude, null) is null);
 }
 
@@ -21399,24 +21464,24 @@ unittest // Opting into loosening cannot make a shared worktree writable.
 	td.worktreeTid = 2;
 	auto inherited = TaskTypeDef(name: "worker", read_only: true);
 	auto replacement = jsonParse!TaskOverrides(`{"read_only":false}`);
-	auto error = validateTaskOverrides(config, &td, inherited, replacement,
+	auto error = validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 		false, AgentDriver.claude, null);
 	assert(error.canFind("Read-only") && error.canFind("sandbox.allow_privileged_task_overrides"), error);
 
 	config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	string errorField;
-	error = validateTaskOverrides(config, &td, inherited, replacement,
+	error = validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 		false, AgentDriver.claude, null, &errorField);
 	assert(errorField == "read_only" && error == "A shared worktree cannot be made writable. "
 		~ "Reset the override or use a task with its own worktree.", error);
 	replacement.model_class = "large";
 	string compoundErrorField;
-	assert(validateTaskOverrides(config, &td, inherited, replacement,
+	assert(validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 		false, AgentDriver.claude, null, &compoundErrorField) == error);
 	assert(compoundErrorField == "read_only");
 
 	td.worktreeTid = td.tid;
-	assert(validateTaskOverrides(config, &td, inherited, replacement,
+	assert(validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 		false, AgentDriver.claude, null) is null);
 }
 
@@ -21435,20 +21500,20 @@ unittest // A first message freezes its template. A stopped task can change its 
 	td.overrides.prompt_template = "First message";
 	td.overrides.system_prompt_template = "Role";
 
-	auto error = validateTaskOverrides(config, &td, inherited, TaskOverrides.init,
+	auto error = validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, TaskOverrides.init,
 		false, AgentDriver.claude, null);
 	assert(error == "The first message template cannot change after the first message", error);
 
 	auto replacement = td.overrides;
 	replacement.system_prompt_template.nullify();
-	assert(validateTaskOverrides(config, &td, inherited, replacement,
+	assert(validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 		false, AgentDriver.claude, null) is null);
 
 
 	config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	replacement.system_prompt_template = "Updated role";
 	bool validated;
-	assert(validateTaskOverrides(config, &td, inherited, replacement,
+	assert(validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 		false, AgentDriver.claude, (string field) {
 			assert(field == "system_prompt_template");
 			validated = true;
@@ -21474,11 +21539,11 @@ unittest // A launched, stopped task can change or reset isolation settings.
 		__traits(getMember, replacement, field) = false;
 
 		config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
-		assert(validateTaskOverrides(config, &td, inherited, replacement,
+		assert(validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 			false, AgentDriver.claude, null) is null);
 
 		config.sandbox.allow_privileged_task_overrides = SetInfo!bool(false);
-		assert(validateTaskOverrides(config, &td, inherited, TaskOverrides.init,
+		assert(validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, TaskOverrides.init,
 			false, AgentDriver.claude, null) is null);
 	}}
 }
@@ -21493,7 +21558,7 @@ unittest // A disabled gate permits clearing a stored sandbox-loosening override
 	td.agentName = "claude";
 	td.overrides.read_only = false;
 	auto inherited = TaskTypeDef(name: "worker", read_only: true);
-	assert(validateTaskOverrides(config, &td, inherited, TaskOverrides.init,
+	assert(validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, TaskOverrides.init,
 		false, AgentDriver.claude, null) is null);
 }
 
@@ -21510,7 +21575,7 @@ unittest // A template validation error names both the field and the unknown var
 	auto replacement = jsonParse!TaskOverrides(
 		`{"prompt_template":"{{ read_only }}"}`);
 	string errorField;
-	auto error = validateTaskOverrides(config, &td, inherited, replacement,
+	auto error = validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 		false, AgentDriver.claude, (string field) {
 			assert(field == "prompt_template");
 			throw new Exception("Unknown variable read_only");
@@ -21533,12 +21598,12 @@ unittest // Native subagents conflict with a type that can create CyDo tasks.
 			"Implement the requested change."),
 	];
 	auto replacement = jsonParse!TaskOverrides(`{"allow_native_subagents":true}`);
-	auto error = validateTaskOverrides(config, &td, inherited, replacement,
+	auto error = validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 		false, AgentDriver.claude, null);
 	assert(error.canFind("Native subagents"), error);
 
 	replacement.allow_native_subagents = false;
-	assert(validateTaskOverrides(config, &td, inherited, replacement,
+	assert(validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 		false, AgentDriver.claude, null) is null);
 }
 
@@ -21555,11 +21620,11 @@ unittest // Copilot rejects an effort override that a driver with effort support
 	auto td = TaskData(1, "", "");
 	auto inherited = TaskTypeDef(name: "worker");
 	auto replacement = jsonParse!TaskOverrides(`{"effort":"high"}`);
-	assert(validateTaskOverrides(config, &td, inherited, replacement,
+	assert(validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 		false, AgentDriver.claude, null) is null);
 
 	td.agentName = "copilot";
-	auto error = validateTaskOverrides(config, &td, inherited, replacement,
+	auto error = validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 		false, AgentDriver.copilot, null);
 	assert(error.canFind("effort"), error);
 }
@@ -21575,7 +21640,7 @@ unittest // The sandbox verdict override accepts literal verdicts only.
 	auto inherited = TaskTypeDef(name: "worker");
 	auto replacement = jsonParse!TaskOverrides(
 		`{"unsandboxed_command_execution":"{{ default }}"}`);
-	auto error = validateTaskOverrides(config, &td, inherited, replacement,
+	auto error = validateTaskOverrides(config, &td, resolveTaskAgentName(config, td.tid, td.agentName, td.agentBound), inherited, replacement,
 		false, AgentDriver.claude, null);
 	assert(error.canFind("unsandboxed commands"), error);
 }
@@ -22672,7 +22737,7 @@ version (unittest) private final class AgentChangeFixture
 			getTask: (int id) => id in app.tasks,
 			currentConfig: () => &app.config,
 			currentAgentScopeHost: () => app.agentScopeHost_,
-			tryAgentForTask: &app.tryAgentForTask,
+			taskAgent: &app.taskAgent,
 			taskTypeCatalog: app.taskTypeCatalog,
 		));
 	}
@@ -22874,6 +22939,7 @@ unittest
 	fixture.resolveHistoryWith(resolveHistory);
 	auto service = new TaskMutationService(TaskMutationServiceHost(
 		taskCreationRefusal: (const TaskData* td) => app.taskCreationRefusal(td.workspace, td.projectPath),
+		historySourceAgent: (const TaskData* task) => app.taskAgent(task, true),
 		getTask: (int id) => id in app.tasks,
 		putTask: (int id, TaskData task) { app.tasks[id] = move(task); },
 		persistence: () => &app.persistence,
@@ -23541,4 +23607,118 @@ unittest
 	assert(socket.sent.length == 1, toJson(socket.sent));
 	error = jsonParse!ErrorMessage(socket.sent[0]);
 	assert(error.tid == tid && error.message == "This importable session offer is no longer current");
+}
+
+version (unittest) private enum removedTestAgentReason = "Unknown configured agent: removed";
+version (unittest) private void configureUnavailableAgentTaskType(GatedSubmissionFixture fixture, string root)
+{
+	auto definitions = buildPath(root, "task-types.yaml");
+	write(definitions, "task_types:\n  test:\n    model_class: large\n");
+	fixture.app.taskTypeCatalog = new TaskTypeCatalog(fixture.app.configDir,
+		repositoryTestPath("defs"), definitions, (string name) => true);
+	fixture.app.tasks[fixture.tid].projectPath = root;
+	assert(fixture.app.taskTypeCatalog.getTaskTypesForProject(root).byName("test") !is null);
+	fixture.configureInitialSubmission(root);
+}
+
+version (unittest) private void testRemovedAgentFirstMessage(bool browser)
+{
+	import std.algorithm : find, map;
+
+	foreach (overrides; [
+		TaskOverrides(prompt_template: Nullable!string("{{ task_description }}")),
+		TaskOverrides(system_prompt_template: Nullable!string("Instructions")),
+		TaskOverrides.init,
+	])
+	{
+		auto scratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		configureUnavailableAgentTaskType(fixture, scratch.path);
+		auto app = fixture.app;
+		auto task = fixture.tid in app.tasks;
+		task.agentName = "removed";
+		task.status = TaskStatus.pending;
+		task.description = null;
+		task.firstSubmissionAccepted = false;
+		task.overrides = overrides;
+		app.taskSessionRunner = new GatedSubmissionRunner(fixture.session, app, true,
+			TaskSessionRunnerHost(
+				transitionTaskFrom: &app.transitionTask,
+				recordChildTerminal: &app.workflowTools.recordChildTerminal,
+				appendTaskDiagnostic: &app.historyPipeline.appendTaskDiagnostic,
+			));
+
+		enum nonce = "00000000-0000-4000-8000-000000000075";
+		Exception rejection;
+		if (browser)
+			app.handleUserMessage(fixture.socket, testBrowserSubmission(fixture.tid, "hello", nonce));
+		else
+			app.submitInitialMessage(fixture.tid, [ContentBlock("text", "hello")], MessageSource.harness)
+				.then((SubmissionOutcome outcome) { rejection = outcome.rejection; }).ignoreResult();
+
+		drainNextTicks();
+		assert(task.status == TaskStatus.failed && task.error.canFind(removedTestAgentReason));
+		auto diagnostic = task.history.lastEventContents();
+		assert(diagnostic.canFind("Failed to resume session") && diagnostic.canFind(removedTestAgentReason));
+		assert(fixture.session.sendCalls == 0);
+		if (browser)
+		{
+			assert(submissionRejectionCount(fixture.socket.sent) == 1);
+			auto receipt = fixture.socket.sent.map!(jsonParse!SubmissionRejectionProbe)
+				.find!(frame => frame.type == "cydo/submission_rejected").front;
+			assert(receipt.tid == fixture.tid && receipt.correlation_id == nonce
+				&& receipt.reason.canFind(removedTestAgentReason));
+		}
+		else
+			assert(cast(TaskAgentUnavailable) rejection && rejection.msg == removedTestAgentReason);
+	}
+}
+
+@("A first harness message records a failed launch when the concrete agent was removed")
+unittest { testRemovedAgentFirstMessage(false); }
+
+@("A first browser message records a failed launch and rejects the submission when the agent was removed")
+unittest { testRemovedAgentFirstMessage(true); }
+
+@("A live task with an unaccepted first submission rejects a removed agent without failing the task")
+unittest
+{
+	import std.algorithm : find, map;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	configureUnavailableAgentTaskType(fixture, scratch.path);
+	auto app = fixture.app;
+	auto task = fixture.tid in app.tasks;
+	task.agentName = "test";
+	task.status = TaskStatus.active;
+	task.firstSubmissionAccepted = false;
+	task.launch.nativeHistoryProfile.root = scratch.path;
+
+	auto first = testBrowserSubmission(fixture.tid, "hold the first receipt",
+		"00000000-0000-4000-8000-000000000079");
+	app.handleUserMessage(fixture.socket, first);
+	drainNextTicks();
+	assert(fixture.session.sendCalls == 1 && !task.firstSubmissionAccepted);
+	assert(app.taskAlive(fixture.tid));
+
+	app.config.agents.remove("test");
+	auto second = testBrowserSubmission(fixture.tid, "send before the first receipt",
+		"00000000-0000-4000-8000-00000000007a");
+	app.handleUserMessage(fixture.socket, second);
+	drainNextTicks();
+	assert(submissionRejectionCount(fixture.socket.sent) == 1);
+	auto receipt = fixture.socket.sent.map!(jsonParse!SubmissionRejectionProbe)
+		.find!(frame => frame.type == "cydo/submission_rejected").front;
+	assert(receipt.tid == fixture.tid && receipt.correlation_id == second.correlation_id);
+	assert(receipt.reason.canFind("Unknown configured agent: test"));
+	assert(task.history.lastEventContents().canFind("Unknown configured agent: test"));
+	assert(task.status == TaskStatus.active && app.taskAlive(fixture.tid));
+	assert(fixture.session.sendCalls == 1 && !task.firstSubmissionAccepted);
+
+	fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+	drainNextTicks();
+	assert(task.firstSubmissionAccepted && first.correlation_id in task.recentNonces);
 }

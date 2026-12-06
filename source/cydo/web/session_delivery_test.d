@@ -1,5 +1,7 @@
 module cydo.web.session_delivery_test;
 
+version (unittest) import cydo.agent.resolver : testTaskAgent;
+
 version (unittest):
 
 import cydo.workflow.tools.backend : makeTestWorkflowToolsBackend;
@@ -1280,7 +1282,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	with (runner.host_)
 	{
 		agentForTask = (int tid) => agent;
-		tryAgentForTask = agentForTask;
+		taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agentForTask(task.tid));
 		shuttingDown = () => false;
 		publishTaskSnapshot = lifecycle.publishSnapshot;
 		broadcastTask = (int tid, TranslatedEvent event) {
@@ -1368,6 +1370,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		assert(!task.processQueue.alivePending && !task.processQueue.deadPending);
 		assert(runner.sessionForTask(1) is null);
 		assert(agent.sessions.length == 0);
+		assert(task.launch.nativeHistoryProfile.root.length == 0);
+		assert(task.agentBound == (resumeId.length > 0));
 	}
 	else
 	{
@@ -1668,7 +1672,7 @@ unittest
 			agentForTask = (int tid) => agent;
 			applyTaskTransition = &lifecycle.applyTransition;
 			persistResultText = (int tid, string result) { persistedResult = result; };
-			tryAgentForTask = agentForTask;
+			taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agentForTask(task.tid));
 			shuttingDown = () => false;
 			publishTaskSnapshot = (int tid) {};
 			broadcastTask = (int tid, TranslatedEvent event) {

@@ -1571,6 +1571,12 @@ struct TaskData
 
 	int tid;
 	string agentSessionId;
+
+	@property bool agentBound() const
+	{
+		return agentSessionId.length > 0 || launch.nativeHistoryProfile.root.length > 0;
+	}
+
 	string description;
 	// The browser must leave the initial prompt alone once accepted or assigned by a workflow.
 	bool firstSubmissionAccepted;
@@ -3105,4 +3111,15 @@ unittest
 	assert(ledger.userOwned);
 	ledger.detach();
 	assert(ledger.userOwned);
+}
+
+unittest
+{
+	TaskData task;
+	assert(!task.agentBound);
+	task.agentSessionId = "native-session";
+	assert(task.agentBound);
+	task.agentSessionId = null;
+	task.launch.nativeHistoryProfile.root = "/running-profile";
+	assert(task.agentBound);
 }
