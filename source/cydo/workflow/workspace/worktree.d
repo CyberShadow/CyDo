@@ -617,7 +617,7 @@ version(unittest)
         return repoDir;
     }
 
-    private string testGit(string repoDir, string[] args...)
+    package(cydo) string testGit(string repoDir, string[] args...)
     {
         import std.string : stripRight;
 
@@ -1616,32 +1616,6 @@ unittest
 
     testGit(wtDir, "switch", "-c", "feature");
     assert(worktreeHeadStatus(wtDir, 125).currentBranch == "feature");
-}
-
-unittest
-{
-    import std.file : rmdirRecurse;
-    import cydo.domain.tasks.yield_gate : YieldGate;
-    import cydo.workflow.sessions.yield_gates : evaluateWorktreeBranchGate;
-
-    auto gitEnv = testGitEnvironment();
-
-    auto repoDirScratch = TestDir("wt");
-    auto repoDir = setupTestRepo(gitEnv, buildPath(repoDirScratch.path, "repo"));
-    scope(exit) rmdirRecurse(repoDir);
-    auto wtDir = buildPath(repoDir, "wt");
-    addWorktree(repoDir, 130, wtDir);
-    auto tip = testGit(wtDir, "rev-parse", "HEAD");
-    testGit(wtDir, "switch", "--orphan", "scratch");
-
-    auto status = worktreeHeadStatus(wtDir, 130);
-    assert(status.currentBranch == "scratch");
-    assert(status.headSha is null);
-    assert(status.branchTip == tip);
-
-    auto finding = evaluateWorktreeBranchGate(status, wtDir, 130);
-    assert(finding.found && finding.gate == YieldGate.worktreeBranch);
-    assert(finding.vars["head"] == "branch `scratch`");
 }
 
 unittest
