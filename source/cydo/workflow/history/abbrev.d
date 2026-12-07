@@ -800,3 +800,49 @@ unittest
 	assert(taskEnvelopeParses == envelopesBefore + 2);
 	assert(text == "[Session: 1 user messages, 0 tool uses]\n\nUSER: hello\n\nA: reply");
 }
+
+@("Claude live and replay history select the latest visible text block")
+unittest
+{
+	string envelope(string event)
+	{
+		return `{"tid":1,"ts":0,"event":` ~ event ~ `}`;
+	}
+
+	auto user = envelope(`{"type":"item/started","item_type":"user_message","text":"Latest question"}`);
+	auto earlier = envelope(`{"type":"item/started","item_id":"cc-block-0","item_type":"text"}`);
+	auto latest = envelope(`{"type":"item/started","item_id":"cc-block-1","item_type":"text"}`);
+	auto thinking = envelope(`{"type":"item/started","item_id":"cc-block-2","item_type":"thinking"}`);
+	auto live = [
+		user,
+		earlier,
+		envelope(`{"type":"item/delta","item_id":"cc-block-0","delta_type":"text_delta","content":"Earlier reply"}`),
+		envelope(`{"type":"item/completed","item_id":"cc-block-0"}`),
+		latest,
+		envelope(`{"type":"item/delta","item_id":"cc-block-1","delta_type":"text_delta","content":"Latest reply"}`),
+		envelope(`{"type":"item/completed","item_id":"cc-block-1"}`),
+		thinking,
+		envelope(`{"type":"item/delta","item_id":"cc-block-2","delta_type":"thinking_delta","content":"Internal note"}`),
+		envelope(`{"type":"item/completed","item_id":"cc-block-2"}`),
+	];
+	auto replayVisible = [
+		user,
+		earlier,
+		envelope(`{"type":"item/completed","item_id":"cc-block-0","text":"Earlier reply"}`),
+		latest,
+		envelope(`{"type":"item/completed","item_id":"cc-block-1","text":"Latest reply"}`),
+	];
+	auto replay = replayVisible ~ [
+		thinking,
+		envelope(`{"type":"item/completed","item_id":"cc-block-2","text":"Internal note"}`),
+	];
+
+	enum expected = "[Session: 1 user messages, 0 tool uses]\n\nUSER: Latest question\n\n[...]\n\nA: Latest reply";
+	assert(buildAbbreviatedHistoryFromStrings(live) == expected);
+
+	enum sourcePath = "history.jsonl";
+	foreach (history; [replayVisible, replay])
+	{
+		assert(buildAbbreviatedHistoryFromStrings(history, sourcePath) == expected);
+	}
+}
