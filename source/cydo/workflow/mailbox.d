@@ -12,6 +12,13 @@ struct MailboxEvent
 	int qid;
 	string error;
 	int answererTid;
+	ulong seq;
+
+	// Queue position is metadata rather than part of the event payload.
+	bool opEquals(const MailboxEvent other) const
+	{
+		return this.tupleof[0 .. $ - 1] == other.tupleof[0 .. $ - 1];
+	}
 }
 
 struct Mailbox
@@ -55,7 +62,7 @@ struct Mailbox
 
 	void push(MailboxEvent event)
 	{
-		++pushes_;
+		event.seq = ++pushes_;
 		if (!offer(event))
 			setEvents(events_ ~ event);
 	}
@@ -87,11 +94,15 @@ struct Mailbox
 
 	void putBack(MailboxEvent[] taken)
 	{
+		import std.algorithm : SwapStrategy, sort;
+
 		MailboxEvent[] remaining;
 		foreach (event; taken)
 			if (!offer(event))
 				remaining ~= event;
-		setEvents(remaining ~ events_);
+		auto events = remaining ~ events_;
+		events.sort!((a, b) => a.seq < b.seq, SwapStrategy.stable);
+		setEvents(events);
 	}
 
 	Promise!MailboxEvent take(bool delegate(in MailboxEvent) accepts)
@@ -264,4 +275,24 @@ unittest
 	mailbox.push(failure);
 	drainNextTicks();
 	assert(received == [failure] && mailbox.events == [question]);
+}
+
+@("Put-back restores push order across two waiters")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+	Mailbox mailbox;
+	MailboxEvent first, second;
+	mailbox.take((in MailboxEvent e) => true)
+		.then((MailboxEvent e) { first = e; }).ignoreResult();
+	mailbox.take((in MailboxEvent e) => true)
+		.then((MailboxEvent e) { second = e; }).ignoreResult();
+	mailbox.push(MailboxEvent(MailboxEvent.Kind.question, qid: 1));
+	mailbox.push(MailboxEvent(MailboxEvent.Kind.question, qid: 2));
+	drainNextTicks();
+	assert(first.qid == 1 && second.qid == 2 && mailbox.empty);
+	mailbox.putBack([first]);
+	mailbox.putBack([second]);
+	assert(mailbox.events.length == 2 && mailbox.events[0].qid == 1 && mailbox.events[1].qid == 2,
+		"Put-back reversed the original push order");
 }

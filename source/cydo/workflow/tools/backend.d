@@ -9854,6 +9854,115 @@ unittest
 	assert(b.questions_[qid].presented && b.mailbox(2).empty);
 }
 
+@("Two failed mailbox deliveries keep questions in push order")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[2].turns.observeTurn();
+	auto b = f.makeBackend();
+
+	McpResult[] first, second;
+	awaitTestMailboxEvent(b, 2).then((McpResult result) { first ~= result; }).ignoreResult();
+	awaitTestMailboxEvent(b, 2).then((McpResult result) { second ~= result; }).ignoreResult();
+	b.handleAsk("1", new RecordingEnricher, "first question", 2, new ToolCallCancellation).ignoreResult();
+	drainNextTicks();
+	assert(first.length == 1 && !first[0].isError && second.length == 0);
+	b.handleAsk("1", new RecordingEnricher, "second question", 2, new ToolCallCancellation).ignoreResult();
+	drainNextTicks();
+	assert(second.length == 1 && !second[0].isError && b.mailbox(2).empty);
+
+	auto firstQid = first[0].text.jsonParse!QuestionResult.qid;
+	auto secondQid = second[0].text.jsonParse!QuestionResult.qid;
+	first[0].settleDelivery(false);
+	second[0].settleDelivery(false);
+
+	assert(b.mailbox(2).events == [
+		MailboxEvent(MailboxEvent.Kind.question, qid: firstQid),
+		MailboxEvent(MailboxEvent.Kind.question, qid: secondQid),
+	], "Failed settlements reversed question push order");
+}
+
+@("An undelivered question keeps its place ahead of a question returned after EOF")
+unittest
+{
+	import cydo.agent.drivers.codex : makeCodexSubmissionSessionForTest;
+	import std.algorithm : map, sort;
+	import std.array : array;
+
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[2].turns.observeTurn();
+	auto b = f.makeBackend();
+	void delegate(int) replyThenExit;
+	auto session = makeCodexSubmissionSessionForTest(2, replyThenExit);
+	bool writable = true;
+	b.host_.sessionForTask = (int tid) => tid == 2 ? session : null;
+	b.host_.canWrite = (int tid, AgentSession target) => tid == 2 && target is session && writable;
+
+	McpResult[] first, second;
+	awaitTestMailboxEvent(b, 2).then((McpResult result) { first ~= result; }).ignoreResult();
+	awaitTestMailboxEvent(b, 2).then((McpResult result) { second ~= result; }).ignoreResult();
+	b.handleAsk("1", new RecordingEnricher, "first question", 2, new ToolCallCancellation).ignoreResult();
+	drainNextTicks();
+	assert(first.length == 1 && !first[0].isError && second.length == 0 && b.mailbox(2).hasWaiter);
+	auto firstQid = first[0].text.jsonParse!QuestionResult.qid;
+
+	int[] qids;
+	b.handleAsk("1", new RecordingEnricher, "second question", 2, new ToolCallCancellation).ignoreResult();
+	b.host_.onNextTick({
+		assert(!b.mailbox(2).hasWaiter && b.mailbox(2).empty && second.length == 0);
+		qids = b.questions_.keys.sort.array;
+		assert(qids.length == 2 && qids[0] == firstQid);
+
+		first[0].settleDelivery(false);
+		assert(b.mailbox(2).events.map!(e => e.qid).array == [firstQid]);
+		writable = false;
+	});
+	drainNextTicks();
+	assert(second.length == 0 && b.mailbox(2).hasWaiter);
+	assert(b.mailbox(2).events.map!(e => e.qid).array == qids,
+		"Returning the second question after EOF reversed question push order");
+}
+
+@("A waiter that resumes after termination returns its batch in push order")
+unittest
+{
+	auto scratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[3] = TaskData(3, "local", f.projectPath);
+	f.tasks[3].status = TaskStatus.active;
+	f.tasks[1].turns.observeTurn(); // Keep the terminal pump from draining the queue.
+	auto b = f.makeBackend();
+	auto firstBatch = f.createHeldBatch(b, 1, [2]);
+	auto secondBatch = f.createHeldBatch(b, 1, [3]);
+	auto firstEvent = MailboxEvent(MailboxEvent.Kind.batch, firstBatch.batchId);
+	auto secondEvent = MailboxEvent(MailboxEvent.Kind.batch, secondBatch.batchId);
+
+	McpResult[] first, second;
+	awaitTestMailboxEvent(b, 1).then((McpResult result) { first ~= result; }).ignoreResult();
+	awaitTestMailboxEvent(b, 1).then((McpResult result) { second ~= result; }).ignoreResult();
+	f.tasks[2].resultText = "first batch payload";
+	assert(b.finalizeCompletedSubTask(2));
+	drainNextTicks();
+	assert(first.length == 1 && !first[0].isError && first[0].text.canFind("first batch payload"));
+	assert(second.length == 0 && b.mailbox(1).hasWaiter);
+
+	f.tasks[3].resultText = "second batch payload";
+	assert(b.finalizeCompletedSubTask(3));
+	assert(!b.mailbox(1).hasWaiter && b.mailbox(1).empty && second.length == 0);
+	first[0].settleDelivery(false);
+	assert(b.mailbox(1).events == [firstEvent]);
+	f.tasks[1].status = TaskStatus.failed;
+	b.onTaskTerminal(1);
+	drainNextTicks();
+
+	assert(second.length == 1 && second[0].isError
+		&& second[0].text == "Session ended while waiting for Ask response");
+	assert(b.mailbox(1).events == [firstEvent, secondEvent],
+		"Returning the second batch after termination reversed batch push order");
+}
+
 version (unittest)
 private final class GatedTaskWorktreeFixture
 {
