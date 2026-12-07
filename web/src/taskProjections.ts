@@ -206,6 +206,8 @@ export function draftBannerMetadata(task: TaskState) {
     workspace: task.workspace,
     projectPath: task.projectPath,
     serverDraftImages: task.serverDraftImages,
+    canKill: task.canKill,
+    killScope: task.killScope,
     archived: task.archived,
     archiving: task.archiving,
   };

@@ -316,3 +316,127 @@ test("Kill ends a session that is slow to exit", { tag: "@claude-only" }, async 
     page.locator(".message.user-message", { hasText: command }),
   ).toBeVisible();
 });
+
+test.describe("Antigravity shutdown", () => {
+  const closeLog = "/tmp/cydo-agy-close.log";
+  test.use({
+    backendLog: closeLog,
+    cydoConfig: `default_agent: agy
+log_level: trace
+suggestions: false
+workspaces:
+  local:
+    root: /tmp/cydo-test-workspace
+`,
+  });
+
+  function findWorker(tid: number) {
+    const launchLine = new RegExp(
+      `agent process spawned: agy-${tid} pid (\\d+)$`,
+      "gm",
+    );
+    const launches = [...readFileSync(closeLog, "utf8").matchAll(launchLine)];
+    expect(launches).toHaveLength(1);
+    // Follow this task's launch through the sandbox supervisor.
+    const pids = [Number(launches[0]![1])];
+    const workers: number[] = [];
+    for (const pid of pids) {
+      try {
+        const args = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+        if (
+          args[0].endsWith("/agy") &&
+          args[1] === "acp" &&
+          args.includes("--worker")
+        )
+          workers.push(pid);
+
+        const children = readFileSync(
+          `/proc/${pid}/task/${pid}/children`,
+          "utf8",
+        ).trim();
+        if (children) pids.push(...children.split(/\s+/).map(Number));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+    }
+    expect(workers).toHaveLength(1);
+    return workers[0]!;
+  }
+
+  // Antigravity uses a native ACP close request when ending an idle session.
+  test(
+    "Kill remains available while agy awaits session close",
+    { tag: "@agy-only" },
+    async ({ page, agentType }) => {
+      const exits: { tid: number; code: number }[] = [];
+      page.on("websocket", (ws) => {
+        ws.on("framereceived", ({ payload }) => {
+          const { tid, event }: TaskMessage = JSON.parse(payload.toString());
+          if (event?.type === "process/exit")
+            exits.push({ tid, code: event.code });
+        });
+      });
+
+      await enterSession(page);
+      const prompt = "Agy shutdown first reply";
+      await sendMessage(page, prompt);
+      await expect(assistantText(page, prompt)).toBeVisible({
+        timeout: responseTimeout(agentType),
+      });
+      await expect(page.locator(".btn-stop:visible")).toHaveCount(0);
+
+      const tid = Number(new URL(page.url()).pathname.split("/").at(-1));
+      expect(tid).toBeGreaterThan(0);
+      const pid = findWorker(tid);
+      const beforeEnd = readFileSync(closeLog, "utf8").length;
+      const end = page.getByRole("button", { name: "End", exact: true });
+      const kill = page.getByRole("button", { name: "Kill", exact: true });
+      const archive = page.getByRole("button", {
+        name: "Archive",
+        exact: true,
+      });
+
+      const outbound = `[agy-${tid}] > `;
+      let exited = false;
+      process.kill(pid, "SIGSTOP");
+      try {
+        await expect
+          .poll(() => readFileSync(`/proc/${pid}/status`, "utf8"))
+          .toMatch(/^State:\s+T\b/m);
+        await end.click();
+        await expect
+          .poll(() =>
+            readFileSync(closeLog, "utf8")
+              .slice(beforeEnd)
+              .split("\n")
+              .slice(0, -1)
+              .filter((line) => line.includes(outbound))
+              .some((line) => {
+                const rpc: { method?: string } = JSON.parse(
+                  line.slice(line.indexOf(outbound) + outbound.length),
+                );
+                return rpc.method === "session/close";
+              }),
+          )
+          .toBe(true);
+
+        await expect(kill).toBeEnabled();
+        await expect(archive).toHaveCount(0);
+        await kill.click();
+        await expect
+          .poll(() => exits.filter((exit) => exit.tid === tid))
+          .toEqual([{ tid, code: -9 }]);
+        exited = true;
+        await expect(archive).toBeVisible();
+      } finally {
+        if (!exited) {
+          try {
+            process.kill(pid, "SIGCONT");
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+          }
+        }
+      }
+    },
+  );
+});

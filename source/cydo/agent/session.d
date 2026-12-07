@@ -306,6 +306,20 @@ struct ToolPermissionRequest
 	JSONFragment input;
 }
 
+/// A session whose worker spawns after the runner installs the session.
+interface DeferredProcessSession
+{
+	/// Called once after the worker exists, independently of native readiness.
+	@property void onWorkerSpawned(void delegate() callback);
+}
+
+/// A session that may keep the active turn's tools open after end returns.
+interface DeferredToolCallsSession
+{
+	/// Called when shutdown stops the driver from awaiting tool calls.
+	@property void onToolCallsClosed(void delegate() callback);
+}
+
 /// Optional interface for sessions that consult CyDo's permission policy and
 /// interactive permission prompts.
 interface PermissionPromptSession

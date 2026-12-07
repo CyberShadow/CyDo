@@ -501,6 +501,11 @@ function AppContent() {
     draftRoute?.kind === "resolved" ? draftRoute.remoteTid : null;
   const draftTask = useTidProjection(draftTid, draftBannerMetadata, store);
   const draftType = draftTask && taskTypeInfo(draftTask);
+  const handleDraftKill = useCallback(() => {
+    if (draftTid === null) return;
+    const task = store.getByTid(draftTid);
+    if (task) kill(task.uuid);
+  }, [draftTid, store, kill]);
   const handleDraftArchive = useCallback(() => {
     if (draftTid === null) return;
     const task = store.getByTid(draftTid);
@@ -890,6 +895,9 @@ function AppContent() {
                         savedTypeAllowedAgents={draftType?.allowed_agents}
                         savedTypeRetainedAgents={draftType?.retained_agents}
                         createdByTid={draftTask?.creatorTid}
+                        canKill={draftTask?.canKill}
+                        killScope={draftTask?.killScope}
+                        onKill={draftTask ? handleDraftKill : undefined}
                         archived={draftTask?.archived}
                         archiving={draftTask?.archiving}
                         onSetArchived={

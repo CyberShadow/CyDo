@@ -210,36 +210,38 @@ export const SystemBanner = memo(function SystemBanner({
         (tid === undefined && connection === "disconnected"
           ? connectionLabel
           : undefined);
+  const showKill = canKillTask({ canKill });
   const secondaryAction =
     !exportMode &&
-    (alive
-      ? canKillTask({ alive, canKill: canKill === true }) && (
-          <button class="btn-banner-stop" onClick={onKill} title={killScope}>
-            Kill
-          </button>
-        )
-      : onSetArchived && (
-          <button
-            class={`btn-banner-archive${archived ? " archived" : ""}`}
-            onClick={onSetArchived}
-            disabled={archiving}
-            title={
-              archiving
-                ? "Archive operation in progress…"
-                : archived
-                  ? "Unarchive task (Ctrl+Shift+A)"
-                  : "Archive task (Ctrl+Shift+A)"
-            }
-          >
-            {archiving
-              ? archived
-                ? "Archiving…"
-                : "Unarchiving…"
+    (showKill ? (
+      <button class="btn-banner-stop" onClick={onKill} title={killScope}>
+        Kill
+      </button>
+    ) : (
+      !alive &&
+      onSetArchived && (
+        <button
+          class={`btn-banner-archive${archived ? " archived" : ""}`}
+          onClick={onSetArchived}
+          disabled={archiving}
+          title={
+            archiving
+              ? "Archive operation in progress…"
               : archived
-                ? "Unarchive"
-                : "Archive"}
-          </button>
-        ));
+                ? "Unarchive task (Ctrl+Shift+A)"
+                : "Archive task (Ctrl+Shift+A)"
+          }
+        >
+          {archiving
+            ? archived
+              ? "Archiving…"
+              : "Unarchiving…"
+            : archived
+              ? "Unarchive"
+              : "Archive"}
+        </button>
+      )
+    ));
   return (
     <div class="task-bar" data-connection={connection}>
       {onToggleSidebar && (

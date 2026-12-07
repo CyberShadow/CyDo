@@ -993,68 +993,75 @@ describe("server command errors", () => {
     expect(renderToString(h(App, {}))).not.toContain("Command failed");
   });
 
-  it("renders an attached project draft view before its pending task pane", () => {
-    const pending = {
-      ...makeTaskState(
-        71,
-        false,
-        false,
-        undefined,
-        false,
-        "workspace",
-        "/project",
-      ),
-      uuid: "pending-draft",
-      status: "pending" as const,
-      serverDraft: "controlled draft",
-      entryPoint: "entry",
-      agentName: "agent",
-    };
-    state.tasks = new Map([[pending.uuid, pending]]);
-    state.activeWorkspace = "workspace";
-    state.activeProject = "project";
-    state.draftView = {
-      kind: "resolved",
-      title: "",
-      overrides: {},
-      settingsLocked: false,
-      errors: [],
-      serverSettings: {
+  it.each([false, true])(
+    "renders the attached draft and reflects worker killability %s",
+    (canKill) => {
+      const pending = {
+        ...makeTaskState(
+          71,
+          false,
+          false,
+          undefined,
+          false,
+          "workspace",
+          "/project",
+        ),
+        uuid: "pending-draft",
+        canKill,
+        killScope: canKill ? "test process" : undefined,
+        status: "pending" as const,
+        serverDraft: "controlled draft",
+        entryPoint: "entry",
+        agentName: "agent",
+      };
+      state.tasks = new Map([[pending.uuid, pending]]);
+      state.activeWorkspace = "workspace";
+      state.activeProject = "project";
+      state.draftView = {
+        kind: "resolved",
         title: "",
         overrides: {},
-        entryPoint: null,
-        agent: null,
-      },
-      onTitleChange: vi.fn(),
-      onOverridesChange: vi.fn(),
-      requestPrompts: vi.fn(),
-      editorId: "composition:test" as const,
-      viewKey: "composition:test",
-      workspace: "workspace",
-      projectName: "project",
-      projectPath: "/project",
-      remoteTid: 71,
-      text: "controlled draft",
-      entryPoint: "entry",
-      agent: "agent",
-      lifecycle: "present",
-      disabled: false,
-      metadataReady: true,
-      submitReady: true,
-      composerResetToken: 0,
-      onTextChange: vi.fn(),
-      onRemoveAttachment: vi.fn(),
-      onEntryPointChange: vi.fn(),
-      onAgentChange: vi.fn(),
-      onSubmit: vi.fn(),
-    } satisfies DraftViewSnapshot;
+        settingsLocked: false,
+        errors: [],
+        serverSettings: {
+          title: "",
+          overrides: {},
+          entryPoint: null,
+          agent: null,
+        },
+        onTitleChange: vi.fn(),
+        onOverridesChange: vi.fn(),
+        requestPrompts: vi.fn(),
+        editorId: "composition:test" as const,
+        viewKey: "composition:test",
+        workspace: "workspace",
+        projectName: "project",
+        projectPath: "/project",
+        remoteTid: 71,
+        text: "controlled draft",
+        entryPoint: "entry",
+        agent: "agent",
+        lifecycle: "present",
+        disabled: false,
+        metadataReady: true,
+        submitReady: true,
+        composerResetToken: 0,
+        onTextChange: vi.fn(),
+        onRemoveAttachment: vi.fn(),
+        onEntryPointChange: vi.fn(),
+        onAgentChange: vi.fn(),
+        onSubmit: vi.fn(),
+      } satisfies DraftViewSnapshot;
 
-    const html = renderToString(h(App, {}));
+      const html = renderToString(h(App, {}));
 
-    expect(html).toContain(">controlled draft</textarea>");
-    expect(html).not.toContain("Loading task");
-    expect(html.match(/input-textarea/g) ?? []).toHaveLength(1);
-  });
+      expect(html).toContain(">controlled draft</textarea>");
+      expect(html).not.toContain("Loading task");
+      expect(html.match(/input-textarea/g) ?? []).toHaveLength(1);
+      expect(html.includes("btn-banner-stop")).toBe(canKill);
+      expect(html.includes('title="test process"')).toBe(canKill);
+    },
+  );
 
   it("keeps the numeric-route draft editable with Submit disabled by the catalog", async () => {
     const pending = {

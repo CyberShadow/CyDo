@@ -27,14 +27,8 @@ export function isTaskWaiting(
   return task !== undefined && computeStatusClass(task) === "waiting";
 }
 
-export function canKillTask({
-  alive,
-  canKill,
-}: {
-  alive: boolean;
-  canKill: boolean;
-}): boolean {
-  return alive && canKill;
+export function canKillTask({ canKill }: { canKill?: boolean }): boolean {
+  return canKill === true;
 }
 
 export function canResumeTask({

@@ -149,7 +149,9 @@ interface Agent
 	/// Create a new session (or resume an existing one).
 	/// launch carries the full process launch context, including the command
 	/// prefix used to enforce sandbox policy and the effective working directory.
-	/// tid identifies the task for MCP tool routing.
+	/// tid identifies the task for MCP tool routing. No session callback may
+	/// fire before this returns. Synchronous failures throw. Later failures
+	/// are reported through onEnding and onExit.
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
 		SessionConfig config = SessionConfig.init);
 

@@ -24,7 +24,7 @@ import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverHi
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
-import cydo.agent.session : AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
+import cydo.agent.session : AbortedToolCallCorrection, AgentSession, DeferredProcessSession, DeferredToolCallsSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, PermissionPromptSession, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed, ToolPermissionRequest;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
@@ -1379,7 +1379,7 @@ public:
 	private void endSession(int tid, AgentSession session, EndMode mode)
 	{
 		session.end(mode);
-		if (!session.toolCallsSurviveStdinClose)
+		if (!session.toolCallsSurviveStdinClose && cast(DeferredToolCallsSession) session is null)
 			endSessionToolCalls(tid, session);
 	}
 
@@ -1797,6 +1797,11 @@ public:
 		const incarnation = td.sessionIncarnation = ++nextIncarnation_;
 		host_.openToolCalls(tid);
 
+		if (auto deferred = cast(DeferredProcessSession) session)
+			deferred.onWorkerSpawned = {
+				if (sessionForTask(tid) is session && !host_.shuttingDown())
+					host_.publishTaskSnapshot(tid);
+			};
 		session.onNativeSessionStarted = (string sessionId) {
 			enforce(sessionId.length > 0,
 				"Native session lifecycle callback returned an empty session ID");
@@ -2025,6 +2030,9 @@ public:
 			publishMappedSessionHistoryOperations(tid, session);
 			host_.publishTaskSnapshot(tid);
 		};
+
+		if (auto deferredTools = cast(DeferredToolCallsSession) session)
+			deferredTools.onToolCallsClosed = () => endSessionToolCalls(tid, session);
 
 		session.onToolCallsAbandoned = () {
 			auto stored = tid in sessions_;
@@ -5917,18 +5925,20 @@ unittest
 	assert(access.sessionId == "driver-session");
 }
 
-version (unittest) package(cydo) final class DeferredExitTestSession : AgentSession
+version (unittest) package(cydo) final class DeferredExitTestSession : AgentSession, DeferredProcessSession
 {
 	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 	import cydo.agent.session : AgentSubmissionReceipt, MessageSource;
 	import cydo.protocol : ContentBlock;
 
 	bool running = true;
+	bool killable;
 	string failureAtExit;
 	TranslatedEvent reportAtExit;
 	void delegate(TranslatedEvent) emit;
 	void delegate(int) exitCallback;
 	void delegate(string) nativeSessionStarted;
+	void delegate() workerSpawned, reaped;
 
 	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content,
 		string correlationId, bool isContextBootstrap, string nativeSubmissionUuid,
@@ -5940,7 +5950,8 @@ version (unittest) package(cydo) final class DeferredExitTestSession : AgentSess
 	bool kill() { assert(false, "unexpected stop"); }
 	void end(EndMode mode) { beginEnding(EndingCause.requested); }
 	private SessionEnding ending_;
-	@property void onReaped(void delegate() callback) {}
+	@property void onReaped(void delegate() callback) { reaped = callback; }
+	@property void onWorkerSpawned(void delegate() callback) { workerSpawned = callback; }
 	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
 	void beginEnding(EndingCause cause)
 	{
@@ -5954,7 +5965,7 @@ version (unittest) package(cydo) final class DeferredExitTestSession : AgentSess
 		beginEnding(EndingCause.exited);
 		exitCallback(status);
 	}
-	@property bool canKill() const { return false; }
+	@property bool canKill() const { return killable; }
 	@property string killScope() const { return "test process"; }
 	@property void onNativeSessionStarted(void delegate(string) callback) { nativeSessionStarted = callback; }
 	@property void onOutput(void delegate(TranslatedEvent) callback) { emit = callback; }
@@ -6122,12 +6133,13 @@ unittest
 	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 		unrestrictedLaunchTestSandbox(), "", workspace);
 	scope(exit) runner.cleanupTaskLaunch(task);
+	bool[] publishedKillCapabilities;
 	with (runner.host_)
 	{
 		agentForTask = (int tid) => agent;
 		taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
 		shuttingDown = () => false;
-		publishTaskSnapshot = (int) {};
+		publishTaskSnapshot = (int id) { publishedKillCapabilities ~= runner.taskCanKill(id); };
 		broadcastTask = (int, TranslatedEvent) {};
 		hasPendingChildQuestion = (int) => false;
 		hasLiveBatchOwner = (int) => false;
@@ -6151,13 +6163,27 @@ unittest
 	auto session = agent.sessions[0];
 	assert(runner.historyOwner(tid) == HistoryOwner.unbound);
 
+	assert(publishedKillCapabilities.length > 0 && !publishedKillCapabilities[$ - 1]);
+	publishedKillCapabilities.length = 0;
+	session.killable = true;
+	session.workerSpawned();
+	assert(runner.historyOwner(tid) == HistoryOwner.unbound);
+	assert(publishedKillCapabilities == [true]);
+
 	session.nativeSessionStarted(task.agentSessionId);
 	assert(runner.historyOwner(tid) == HistoryOwner.bound);
+	assert(publishedKillCapabilities == [true]);
 
 	runner.requestDead(tid).ignoreResult();
 	drainNextTicks();
 	assert(!session.alive && task.processQueue.deadPending);
 	assert(runner.historyOwner(tid) == HistoryOwner.bound);
+	assert(runner.taskCanKill(tid) && publishedKillCapabilities[$ - 1]);
+
+	session.killable = false;
+	session.reaped();
+	assert(!runner.taskCanKill(tid) && !publishedKillCapabilities[$ - 1]);
+
 	session.exit(0);
 	drainNextTicks();
 	assert(!task.processQueue.deadPending);

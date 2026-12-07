@@ -16,6 +16,8 @@ describe("task lifecycle controls", () => {
     ending?: boolean;
     endRequested?: boolean;
     onCloseStdin?: () => void;
+    onKill?: () => void;
+    onSetArchived?: () => void;
     killScope?: string;
   }) => {
     const root = roots.create();
@@ -41,8 +43,8 @@ describe("task lifecycle controls", () => {
     [true, true, true, "Kill", null],
     [true, false, false, null, "End"],
     [true, false, true, null, null],
-    [false, true, false, null, null],
-    [false, true, true, null, null],
+    [false, true, false, "Kill", null],
+    [false, true, true, "Kill", null],
     [false, false, false, null, null],
     [false, false, true, null, null],
   ] as const)(
@@ -63,7 +65,7 @@ describe("task lifecycle controls", () => {
   it.each([
     [true, false, "End now", "Kill", "Ending when it finishes…"],
     [true, true, null, "Kill", null],
-    [false, false, null, null, null],
+    [false, false, null, "Kill", null],
   ] as const)(
     "shows held End controls for alive=%s, ending=%s",
     (alive, ending, endLabel, killLabel, status) => {
@@ -97,6 +99,20 @@ describe("task lifecycle controls", () => {
       root.querySelector<HTMLButtonElement>(".btn-banner-end")?.title,
     ).toContain("gracefully");
     expect(root.querySelector(".task-bar-end-requested")).toBeNull();
+  });
+
+  it("keeps Kill actionable on a draining task snapshot", () => {
+    const onKill = vi.fn();
+    const root = renderBanner({
+      alive: false,
+      canKill: true,
+      ending: true,
+      onKill,
+      onSetArchived: vi.fn(),
+    });
+    root.querySelector<HTMLButtonElement>(".btn-banner-stop")?.click();
+    expect(onKill).toHaveBeenCalledOnce();
+    expect(root.querySelector(".btn-banner-archive")).toBeNull();
   });
 
   it("uses the kill scope as the Kill button title", () => {

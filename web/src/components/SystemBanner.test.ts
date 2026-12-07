@@ -233,27 +233,31 @@ describe("task bar", () => {
   );
 
   it.each([
-    [true, ["End", "Kill"]],
-    [false, ["Resume", "Archive"]],
-  ] as const)("shows lifecycle actions when alive is %s", (alive, actions) => {
-    const root = roots.create();
-    roots.render(
-      bar({
-        alive,
-        canKill: true,
-        resumable: true,
-        onResume: vi.fn(),
-        onSetArchived: vi.fn(),
-      }),
-      root,
-    );
-    expect(
-      Array.from(
-        root.querySelectorAll('button[class^="btn-banner-"]'),
-        (button) => button.textContent,
-      ),
-    ).toEqual(actions);
-  });
+    [true, true, ["End", "Kill"]],
+    [false, true, ["Resume", "Kill"]],
+    [false, false, ["Resume", "Archive"]],
+  ] as const)(
+    "shows lifecycle actions for alive=%s and canKill=%s",
+    (alive, canKill, actions) => {
+      const root = roots.create();
+      roots.render(
+        bar({
+          alive,
+          canKill,
+          resumable: true,
+          onResume: vi.fn(),
+          onSetArchived: vi.fn(),
+        }),
+        root,
+      );
+      expect(
+        Array.from(
+          root.querySelectorAll('button[class^="btn-banner-"]'),
+          (button) => button.textContent,
+        ),
+      ).toEqual(actions);
+    },
+  );
 
   it("copies the bare task number", async () => {
     const root = roots.create();
@@ -394,7 +398,7 @@ describe("task bar", () => {
         bar({
           tid: 42,
           alive,
-          canKill: true,
+          canKill: action === "Kill",
           onKill: vi.fn(),
           onSetArchived: vi.fn(),
         }),

@@ -1615,6 +1615,9 @@ interface DraftSessionViewProps {
   archived?: boolean;
   archiving?: boolean;
   onSetArchived?: () => void;
+  canKill?: boolean;
+  killScope?: string;
+  onKill?: () => void;
 }
 
 export function DraftSessionView({
@@ -1644,6 +1647,9 @@ export function DraftSessionView({
   archived,
   archiving,
   onSetArchived,
+  canKill,
+  killScope,
+  onKill,
 }: DraftSessionViewProps) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [blockedSendAttempt, setBlockedSendAttempt] = useState(0);
@@ -1928,6 +1934,9 @@ export function DraftSessionView({
         archived={archived}
         archiving={archiving}
         onSetArchived={onSetArchived}
+        canKill={canKill}
+        killScope={killScope}
+        onKill={onKill}
         connectionStatus={connectionStatus}
         tasksLoading={tasksLoading}
         theme={theme}

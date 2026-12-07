@@ -153,7 +153,10 @@ describe("DraftSessionView draft availability", () => {
       tasksLoading: false,
     },
     createdByTid?: number,
-    onSetArchived?: () => void,
+    actions?: Pick<
+      Parameters<typeof DraftSessionView>[0],
+      "onSetArchived" | "canKill" | "killScope" | "onKill"
+    >,
     taskDriver?: "codex",
     savedTypeAllowedAgents?: readonly string[],
     retained?: string,
@@ -176,7 +179,7 @@ describe("DraftSessionView draft availability", () => {
             savedTypeRetainedAgents={retained ? [retained] : undefined}
             imageStore={imageStore}
             createdByTid={createdByTid}
-            onSetArchived={onSetArchived}
+            {...actions}
             {...connection}
             entryPoints={entryPoints}
             agents={catalog}
@@ -567,12 +570,36 @@ describe("DraftSessionView draft availability", () => {
     expect(archiveButton()).toBeNull();
 
     const onSetArchived = vi.fn();
-    mount(settingsDraft(), undefined, undefined, undefined, onSetArchived);
+    mount(settingsDraft(), undefined, undefined, undefined, { onSetArchived });
     expect(archiveButton()?.textContent).toBe("Archive");
     await act(() => {
       archiveButton()!.click();
     });
     expect(onSetArchived).toHaveBeenCalledOnce();
+  });
+
+  it("offers Kill in the submitting draft and in the mobile header", async () => {
+    const onKill = vi.fn();
+    mount(
+      { ...settingsDraft(), lifecycle: "submitting" },
+      undefined,
+      undefined,
+      undefined,
+      { canKill: true, killScope: "process", onKill, onSetArchived: vi.fn() },
+    );
+    expect(container.querySelector(".btn-banner-stop")).not.toBeNull();
+    await toggleDetails();
+    const mobileKill =
+      panel()?.querySelector<HTMLButtonElement>(".btn-banner-stop");
+    expect(mobileKill?.title).toBe("process");
+    expect(
+      mobileKill?.closest("header .task-panel-mobile-action"),
+    ).toBeTruthy();
+    expect(panel()?.querySelector(".btn-banner-archive")).toBeNull();
+    await act(() => {
+      mobileKill!.click();
+    });
+    expect(onKill).toHaveBeenCalledOnce();
   });
 
   it("places editable draft settings in the task bar panel", async () => {

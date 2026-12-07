@@ -646,6 +646,7 @@ class AcpProcess
 	private AgentProcess process;
 	private AgentRpcCodec codec;
 	private JsonRpcDispatcher!IAcpServer serverDispatcher;
+	private void delegate() reapedHandler_;
 
 	enum State { starting, initializing, authenticating, ready, retiring, dead }
 	private State state_ = State.starting;
@@ -693,6 +694,10 @@ class AcpProcess
 
 		process.onStderrLine = &handleStderrLine;
 		process.onExit = (int status) { finishProcessExit(status, cleanup); };
+		process.onReaped = {
+			if (reapedHandler_ !is null)
+				reapedHandler_();
+		};
 
 		process.onEnding = (ProcessEnding cause, string reason) {
 			final switch (cause)
@@ -807,6 +812,8 @@ class AcpProcess
 			process.terminate();
 		shutdown();
 	}
+
+	@property void onReaped(void delegate() callback) { reapedHandler_ = callback; }
 
 	@property bool canKill() const
 	{
@@ -1021,9 +1028,7 @@ class AcpProcess
 		}
 		state_ = State.dead;
 		readiness_.close(failure);
-		// AgentProcess notifies OS reap before output drain and terminal
-		// exit. The ACP lifecycle consumes exit before releasing the lease
-		// on reap. Terminal fanout runs only after the actual reap.
+		// Release the worker lease after terminal output has drained.
 		scope (exit) handler_.notifyReaped();
 		handler_.handleServerExit(status, startupError_);
 	}
@@ -1226,6 +1231,41 @@ version (unittest)
 			reaps++;
 		}
 	}
+}
+
+@("ACP publishes OS reap while terminal output is still open")
+unittest
+{
+	import cydo.foundation.testing : TestDir;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto dir = TestDir("acp-reap");
+	auto release = buildPath(dir.path, "release");
+	scope (exit) write(release, "");
+	// The leader exits while its child keeps stdout open. The fake peer
+	// needs no ACP replies because this covers cooperative retirement.
+	auto handler = new TestAcpSessionHandler;
+	auto server = new AcpProcess(SandboxInitLaunch([], ["sh", "-c",
+		`IFS= read -r line
+(
+  tries=0
+  while [ ! -e "$1" ] && [ "$tries" -lt 500 ]; do
+    tries=$((tries+1))
+    sleep 0.01
+  done
+) </dev/null &
+exit 0`, "acp-peer", release]), null, dir.path, "acp-peer", handler);
+	int notifications;
+	server.onReaped = {
+		scope (exit) write(release, "");
+		assert(!server.canKill && handler.exits.length == 0 && handler.reaps == 0);
+		notifications++;
+	};
+	assert(server.canKill);
+	server.shutdown();
+	socketManager.loop();
+	assert(notifications == 1 && handler.exits == [0] && handler.reaps == 1);
 }
 
 @("ACP exit fans out even when disposable profile cleanup fails")
