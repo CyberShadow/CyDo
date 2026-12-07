@@ -528,6 +528,40 @@ private AcpProcess spawnAgyOneShot(ProcessLaunch launch)
 // AgySession — AgentSession backed by `agy acp`.
 // ---------------------------------------------------------------------------
 
+private TaskDiagnosticEvent unsolicitedAgyUpdate(string kind, bool turnInFlight, bool loadingHistory)
+{
+	if (turnInFlight || loadingHistory)
+		return TaskDiagnosticEvent.init;
+	switch (kind)
+	{
+	case "session_info_update":
+	case "config_option_update":
+	case "available_commands_update":
+	case "usage_update":
+		return TaskDiagnosticEvent.init;
+	default:
+		TaskDiagnosticEvent report;
+		report.severity = TaskDiagnosticSeverity.error;
+		report.subject = "Antigravity session failed";
+		report.body = "Antigravity produced turn output without a CyDo prompt (" ~ kind ~ ")";
+		return report;
+	}
+}
+
+@("Antigravity allows metadata while idle and identifies unsolicited turn output")
+unittest
+{
+	foreach (kind; ["session_info_update", "config_option_update", "available_commands_update", "usage_update"])
+		assert(unsolicitedAgyUpdate(kind, false, false).body is null);
+	foreach (kind; ["agent_message_chunk", "tool_call"])
+	{
+		assert(unsolicitedAgyUpdate(kind, false, false).body ==
+			"Antigravity produced turn output without a CyDo prompt (" ~ kind ~ ")");
+		assert(unsolicitedAgyUpdate(kind, true, false).body is null);
+		assert(unsolicitedAgyUpdate(kind, false, true).body is null);
+	}
+}
+
 private string ensureAgyLockDirectory(string profileRoot)
 {
 	import core.stdc.errno : EEXIST, errno;
@@ -1215,16 +1249,21 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 	void handleSessionUpdate(JSONFragment rawUpdate)
 	{
 		auto upd = jsonParse!AcpSessionUpdate(rawUpdate.json);
+		auto failure = unsolicitedAgyUpdate(upd.sessionUpdate, turnInFlight_, loadingResumedHistory_);
+		if (failure.body !is null)
+		{
+			endingRequested_ = true;
+			output_.publish(TranslatedEvent(toJson(failure), rawUpdate.json));
+			beginEnding(EndingCause.lost, failure.body);
+			end(EndMode.cancelTurn);
+			return;
+		}
 		if (loadingResumedHistory_)
 		{
 			resumedHistoryEvents_ ~= replayTranslator_.translate(upd, rawUpdate.json);
 			return;
 		}
 		if (!sessionReady_)
-			return;
-		if (!turnInFlight_
-			&& upd.sessionUpdate != "session_info_update"
-			&& upd.sessionUpdate != "config_option_update")
 			return;
 		if (resumeSessionId_.length == 0 && upd.sessionUpdate != "user_message_chunk")
 			resumedHistoryEvents_ ~= replayTranslator_.translate(upd, rawUpdate.json);

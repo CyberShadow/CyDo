@@ -288,6 +288,7 @@ private:
 
     DataVec  pendingEvents_;
     size_t[] bufferedReceiptIndices_;
+    size_t[] diagnosticIndices_;
     string[] pendingRaw_;
     bool[string] liveNativeTurnIds_;
     string[] nativeTurnIds_;
@@ -488,15 +489,19 @@ public:
     ///
     /// history is the durable replay source; live broadcasts must not be treated as
     /// the only delivery path for persisted events.
-    size_t appendLive(Data event, string raw, bool acceptedReceipt = false)
+    size_t appendLive(Data event, string raw, bool acceptedReceipt = false,
+        bool taskDiagnostic = false)
     {
         Base base;
-        return appendLive(event, raw, base, acceptedReceipt);
+        return appendLive(event, raw, base, acceptedReceipt, taskDiagnostic);
     }
 
-    size_t appendLive(Data event, string raw, out Base base, bool acceptedReceipt = false)
+    size_t appendLive(Data event, string raw, out Base base, bool acceptedReceipt = false,
+        bool taskDiagnostic = false)
     {
         assertInitialized();
+        if (taskDiagnostic)
+            diagnosticIndices_ ~= isLoaded ? history_.length : pendingEvents_.length;
         if (state_ != State.loaded)
         {
             if (acceptedReceipt)
@@ -566,15 +571,25 @@ public:
 	void reset(Watermark wm)
 	{
 		lineage_++;
+		diagnosticIndices_ = null;
 		reload(wm);
 	}
 
 	void reload(Watermark wm)
 	{
-		DataVec receipts;
+		struct RetainedEvent { size_t index; bool receipt; Data data; string raw; }
+		RetainedEvent[] retained;
 		foreach (index; bufferedReceiptIndices_)
-			receipts ~= state_ == State.loaded ? history_[index] : pendingEvents_[index];
+			retained ~= RetainedEvent(index, true,
+				isLoaded ? history_[index] : pendingEvents_[index], null);
+		foreach (index; diagnosticIndices_)
+			retained ~= RetainedEvent(index, false,
+				isLoaded ? history_[index] : pendingEvents_[index],
+				isLoaded ? rawSource_[index] : pendingRaw_[index]);
+		import std.algorithm : sort;
+		retained.sort!((a, b) => a.index < b.index);
 		bufferedReceiptIndices_ = null;
+		diagnosticIndices_ = null;
 		generation_++;
 		contextOrder = ContextOrder.init;
         history_ = DataVec();
@@ -593,10 +608,11 @@ public:
         historyMode_ = 0;
         watermark_ = wm;
         state_ = wm.isDeferred ? State.deferred : State.loaded;
-        foreach (ref receipt; receipts)
+        foreach (ref event; retained)
         {
-            bufferedReceiptIndices_ ~= isLoaded ? history_.length : pendingEvents_.length;
-            appendLive(receipt, null);
+            if (event.receipt && isLoaded)
+                bufferedReceiptIndices_ ~= history_.length;
+            appendLive(event.data, event.raw, event.receipt, !event.receipt);
         }
         if (onReset)
             onReset();
@@ -659,13 +675,15 @@ private:
             rawSource_ ~= raw;
             sourceLine_ ~= (i < loaded.sourceLine.length ? loaded.sourceLine[i] : noSourceLine);
         }
-        size_t nextReceipt;
+        size_t nextReceipt, nextDiagnostic;
         foreach (i, ref ev; pendingEvents_)
         {
             if (skipPending !is null && skipPending(cast(const(char)[]) ev.unsafeContents))
                 continue;
             if (nextReceipt < bufferedReceiptIndices_.length && bufferedReceiptIndices_[nextReceipt] == i)
                 bufferedReceiptIndices_[nextReceipt++] = history_.length;
+            if (nextDiagnostic < diagnosticIndices_.length && diagnosticIndices_[nextDiagnostic] == i)
+                diagnosticIndices_[nextDiagnostic++] = history_.length;
             auto raw = (i < pendingRaw_.length ? pendingRaw_[i] : null);
             indexReference(ev, raw);
             history_ ~= ev;
@@ -673,6 +691,7 @@ private:
             sourceLine_ ~= noSourceLine;
         }
         assert(nextReceipt == bufferedReceiptIndices_.length);
+        assert(nextDiagnostic == diagnosticIndices_.length);
         pendingEvents_ = DataVec();
         pendingRaw_ = null;
         state_ = State.loaded;

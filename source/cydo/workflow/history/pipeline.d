@@ -1228,7 +1228,8 @@ class HistoryEventPipeline
 		Base base;
 		auto seq = merged
 			? (td.history.isLoaded ? td.history.length - 1 : cast(size_t) -1)
-			: td.history.appendLive(historyData, ev.raw, base);
+			: td.history.appendLive(historyData, ev.raw, base,
+				taskDiagnostic: event.type == "cydo/task_diagnostic");
 
 		if (seq != cast(size_t) -1)
 		{
@@ -2880,6 +2881,32 @@ unittest
 	drainNextTicks();
 	assert(order == [1, 2, 3]);
 	assert(!pipeline.deferSubmission(tid, sender, { assert(0); }));
+}
+
+@("Antigravity diagnostics and their raw records survive a driver history reload")
+unittest
+{
+	auto f = new DriverHistoryPipelineFixture;
+	f.pipeline.whenHistoryLoaded(f.tid, () {});
+	f.reads[$ - 1].fulfill(DriverHistory.init);
+	drainNextTicks();
+
+	enum raw = `{"sessionUpdate":"agent_message_chunk"}`;
+	enum diagnostic = `{"type":"cydo/task_diagnostic","severity":"error","subject":"Antigravity session failed","body":"Unexpected turn output"}`;
+	f.pipeline.appendAndBroadcastTaskEvent(f.tid, TranslatedEvent(`{"type":"process/stderr","text":"old output"}`, null));
+	f.pipeline.appendAndBroadcastTaskEvent(f.tid, TranslatedEvent(diagnostic, raw, AbsTime(4243)));
+
+	f.task.history.reload(Watermark.driverServed());
+	f.task.history.reload(Watermark.driverServed());
+	auto generation = f.task.history.beginDriverLoad();
+	f.task.history.completeDriverLoad(generation, LoadedHistory.init, 0);
+	assert(f.task.history.length == 1);
+	assert(f.task.history.rawAt(0) == raw);
+	auto restored = jsonParse!TaskEventEnvelope(cast(string) f.task.history[0].toGC());
+	assert(restored.ts == 4243 && restored.event.json == diagnostic);
+
+	f.task.history.reset(Watermark.none());
+	assert(f.task.history.length == 0);
 }
 
 @("Buffered acceptance survives a superseding history reset")
