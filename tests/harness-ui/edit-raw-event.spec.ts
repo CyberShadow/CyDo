@@ -67,7 +67,7 @@ async function openRawEditorForMessageWrapper(page: Page, messageWrapper: Locato
   await expect(firstEventHeader).toBeVisible();
   await firstEventHeader.click();
 
-  const rawTab = sourceView.locator(".source-tab", { hasText: "Raw" });
+  const rawTab = sourceView.getByRole("button", { name: "Raw", exact: true });
   await expect(rawTab).toBeVisible();
   await rawTab.click();
 

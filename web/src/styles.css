@@ -1322,28 +1322,8 @@ button.task-bar-title {
   border-left: 3px solid var(--text-dim);
 }
 
-.source-tabs {
-  display: flex;
-  border-bottom: 1px solid var(--border);
+.source-view .tabs {
   margin-bottom: 8px;
-}
-
-.source-tab {
-  padding: 2px 10px;
-  font-size: 12px;
-  font-family: var(--font-mono);
-  background: transparent;
-  color: var(--text-dim);
-  border: 1px solid transparent;
-  border-bottom: none;
-  margin-bottom: -1px;
-  cursor: pointer;
-}
-
-.source-tab.active {
-  color: var(--text);
-  border-color: var(--border);
-  background: var(--bg-secondary);
 }
 
 .source-loading {
@@ -2821,33 +2801,9 @@ button.task-bar-title {
   padding: 16px;
 }
 
-/* View mode tabs */
 .content-viewer-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 4px 8px;
-  border-bottom: 1px solid var(--border);
+  padding: 4px 8px 0;
   flex-shrink: 0;
-}
-
-.content-viewer-tabs button {
-  padding: 2px 8px;
-  border: none;
-  background: none;
-  color: var(--text-dim);
-  cursor: pointer;
-  border-radius: 3px;
-  font-size: 12px;
-}
-
-.content-viewer-tabs button.active {
-  background: var(--overlay-light);
-  color: var(--text);
-}
-
-.content-viewer-tabs button:hover:not(.active) {
-  background: var(--overlay-light-less);
-  color: var(--text);
 }
 
 /* File viewer source view */
@@ -3160,10 +3116,6 @@ dialog.modal::backdrop {
   border-top: 1px solid var(--border);
   padding: 8px 12px;
   background: var(--overlay-dark);
-}
-
-.source-event-body > .source-tabs {
-  margin-bottom: 8px;
 }
 
 /* Mobile quote-selection button */

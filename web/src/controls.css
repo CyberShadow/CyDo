@@ -70,6 +70,41 @@ body,
   cursor: not-allowed;
 }
 
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  row-gap: 1px;
+  border-bottom: 1px solid var(--border);
+}
+
+.tabs > button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  margin-bottom: -1px;
+  padding: 2px 10px;
+  border: 1px solid transparent;
+  background: none;
+  color: var(--text-dim);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tabs > button.active {
+  border-color: var(--border);
+  border-bottom-color: var(--bg-secondary);
+  background: var(--bg-secondary);
+  color: var(--text);
+}
+
+.tabs > button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.tabs > button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .logo-banner {
   width: 300px;
   max-width: 100%;

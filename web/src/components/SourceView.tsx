@@ -223,9 +223,9 @@ function EventItem({
       </div>
       {expanded && (
         <div class="source-event-body">
-          <div class="source-tabs">
+          <div class="tabs">
             <button
-              class={`source-tab${tab === "abstract" ? " active" : ""}`}
+              class={tab === "abstract" ? "active" : ""}
               onClick={() => {
                 setTab("abstract");
               }}
@@ -233,7 +233,7 @@ function EventItem({
               Abstract
             </button>
             <button
-              class={`source-tab${tab === "raw" ? " active" : ""}`}
+              class={tab === "raw" ? "active" : ""}
               onClick={() => {
                 setTab("raw");
                 fetchRaw();

@@ -87,10 +87,46 @@ test("live codex fileChange markdown add renders inline preview and rendered vie
   await expect(page.locator(".file-viewer")).toBeVisible();
 
   const contentViewer = page.locator(".file-viewer .content-viewer");
-  await expect(
-    contentViewer.getByRole("button", { name: "Rendered" }),
-  ).toHaveClass(/active/);
-  await expect(contentViewer.locator(".content-viewer-body")).toContainText(
-    "Inline Preview",
-  );
+  const tabs = contentViewer.locator(".content-viewer-tabs");
+  const rendered = tabs.getByRole("button", { name: "Rendered", exact: true });
+  const live = tabs.getByRole("button", { name: "Live", exact: true });
+  const body = contentViewer.locator(".content-viewer-body");
+  await expect(rendered).toHaveClass(/\bactive\b/);
+  await expect(body).toContainText("Inline Preview");
+  await expect(tabs.getByRole("button")).toHaveText([
+    "Source",
+    "Diff",
+    "Cumulative",
+    "Rendered",
+    "Live",
+  ]);
+  await page.evaluate(() => document.fonts.ready.then(() => undefined));
+
+  for (const width of [665, 769, 821]) {
+    await test.step(`File viewer tabs at ${width} × 844`, async () => {
+      await page.setViewportSize({ width, height: 844 });
+
+      const clippedTabs = await tabs.evaluate((strip) => {
+        const bounds = strip.getBoundingClientRect();
+        return Array.from(strip.querySelectorAll("button"))
+          .filter((button) => {
+            const rect = button.getBoundingClientRect();
+            return (
+              rect.left < bounds.left ||
+              rect.right > bounds.right ||
+              rect.top < bounds.top ||
+              rect.bottom > bounds.bottom
+            );
+          })
+          .map((button) => button.textContent?.trim());
+      });
+      expect(clippedTabs, "Tabs outside the viewer tab strip").toEqual([]);
+
+      await live.click();
+      await expect(live).toHaveClass(/\bactive\b/);
+      await rendered.click();
+      await expect(rendered).toHaveClass(/\bactive\b/);
+      await expect(body).toContainText("Inline Preview");
+    });
+  }
 });

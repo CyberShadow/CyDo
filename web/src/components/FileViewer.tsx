@@ -778,7 +778,7 @@ const ContentViewer = memo(function ContentViewer({
 
   return (
     <div class="content-viewer">
-      <div class="content-viewer-tabs">
+      <div class="tabs content-viewer-tabs">
         {hasResolvedEdits && (
           <>
             <button

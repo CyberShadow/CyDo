@@ -83,7 +83,7 @@ test("source view abstract/raw events stay aligned across multi-turn streaming",
     await expect(eventBody).toBeVisible();
 
     // Check if a Raw tab exists (it may not if no raw data)
-    const rawTab = eventBody.locator(".source-tab", { hasText: "Raw" });
+    const rawTab = eventBody.getByRole("button", { name: "Raw", exact: true });
     const hasRawTab = (await rawTab.count()) > 0;
 
     if (hasRawTab) {
