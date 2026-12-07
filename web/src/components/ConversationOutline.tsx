@@ -37,7 +37,7 @@ export function ConversationOutline({
         <h2>Conversation overview</h2>
         <button
           type="button"
-          class="file-viewer-close"
+          class="close-btn"
           onClick={onClose}
           aria-label="Close conversation overview"
         >

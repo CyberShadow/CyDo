@@ -699,8 +699,7 @@ button.task-bar-title {
 .btn-banner-end,
 .btn-banner-stop,
 .btn-banner-archive,
-.btn-banner-resume,
-.task-panel header > button:last-child {
+.btn-banner-resume {
   background: none;
   border: 1px solid var(--border);
   color: var(--text-dim);
@@ -724,14 +723,12 @@ button.task-bar-title {
 .task-bar-outline[aria-pressed="true"],
 .task-bar-id:hover,
 .task-bar-panel-toggle:hover,
-.task-bar-panel-toggle[aria-expanded="true"],
-.task-panel header > button:last-child:hover {
+.task-bar-panel-toggle[aria-expanded="true"] {
   border-color: var(--accent);
   color: var(--accent);
 }
 
-.task-bar-panel-toggle,
-.task-panel header > button:last-child {
+.task-bar-panel-toggle {
   width: var(--icon-btn-size);
   height: var(--icon-btn-size);
   flex-shrink: 0;
@@ -932,9 +929,8 @@ button.task-bar-title {
   font-size: 14px;
   font-weight: 600;
 }
-.conversation-overview .file-viewer-close {
+.conversation-overview .close-btn {
   display: none;
-  border-radius: 0;
 }
 .overview-loading {
   margin: 0;
@@ -1020,8 +1016,9 @@ button.task-bar-title {
   .conversation-overview header {
     padding: 6px 8px;
   }
-  .conversation-overview .file-viewer-close {
-    display: block;
+  .conversation-overview .close-btn {
+    display: grid;
+    margin-block: -4px;
   }
   .conversation-overview ol {
     padding: 4px;
@@ -2719,30 +2716,8 @@ button.task-bar-title {
 }
 
 .file-viewer-close {
+  margin-block: -4px;
   margin-left: auto;
-  border: none;
-  background: none;
-  color: var(--text-dim);
-  cursor: pointer;
-  padding: 2px 6px;
-  border-radius: 3px;
-}
-
-.file-viewer-close:hover {
-  background: var(--overlay-light);
-  color: var(--text);
-}
-
-.file-viewer-close .action-icon {
-  display: block;
-  width: 12px;
-  height: 12px;
-}
-
-.file-viewer-close .action-icon > svg {
-  display: block;
-  width: 100%;
-  height: 100%;
 }
 
 .file-viewer-content {
@@ -3994,18 +3969,6 @@ dialog.modal::backdrop {
   justify-content: flex-end;
   gap: 8px;
 }
-.ask-abort-btn {
-  padding: 10px 20px;
-  border: 1px solid var(--border);
-  background: none;
-  color: var(--text-dim);
-  cursor: pointer;
-  font-size: 14px;
-}
-.ask-abort-btn:hover {
-  border-color: var(--error);
-  color: var(--error);
-}
 .ask-submit-btn {
   padding: 10px 20px;
   border: none;
@@ -4077,7 +4040,9 @@ dialog.modal::backdrop {
   font-weight: 600;
 }
 
-.task-panel header > button:last-child {
+.task-panel > header > .close-btn {
+  width: var(--icon-btn-size);
+  height: var(--icon-btn-size);
   margin-left: auto;
 }
 
@@ -4406,17 +4371,6 @@ div.task-panel-title .task-panel-title-control {
   right: 8px;
   top: 50%;
   transform: translateY(-50%);
-  background: transparent;
-  border: none;
-  color: var(--text-dim);
-  font-size: 18px;
-  cursor: pointer;
-  padding: 0;
-  line-height: 1;
-}
-
-.welcome-filter-clear:hover {
-  color: var(--text);
 }
 
 .active-sessions-table {
@@ -5585,18 +5539,9 @@ a.task-link:hover,
   font-weight: 600;
 }
 
-.toast-clear {
-  background: none;
-  border: 1px solid var(--error);
-  color: var(--error);
-  font-size: 11px;
+.toast-header > .btn {
   padding: 1px 8px;
-  cursor: pointer;
-}
-
-.toast-clear:hover {
-  background: var(--error);
-  color: var(--bg);
+  font-size: 11px;
 }
 
 .toast-item {
@@ -5607,6 +5552,11 @@ a.task-link:hover,
   background: var(--bg-secondary);
   border: 1px solid var(--border);
   border-left: 3px solid var(--error);
+}
+
+.toast-item > .close-btn {
+  margin-block: -5px;
+  margin-inline-end: -2px;
 }
 
 .toast-item-error,
@@ -5631,32 +5581,6 @@ a.task-link:hover,
   word-break: break-word;
   max-height: 80px;
   overflow-y: auto;
-}
-
-.toast-dismiss {
-  background: none;
-  border: none;
-  color: var(--text-dim);
-  cursor: pointer;
-  padding: 0 4px;
-  line-height: 1;
-  flex-shrink: 0;
-}
-
-.toast-dismiss:hover {
-  color: var(--error);
-}
-
-.toast-dismiss .action-icon {
-  display: block;
-  width: 14px;
-  height: 14px;
-}
-
-.toast-dismiss .action-icon > svg {
-  display: block;
-  width: 100%;
-  height: 100%;
 }
 
 .image-previews {
@@ -5695,22 +5619,11 @@ a.task-link:hover,
   height: 22px;
   border: 1px solid var(--border);
   background: var(--bg-tertiary);
-  color: var(--error);
-  font-size: 14px;
-  line-height: 1;
-  cursor: pointer;
-  padding: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   opacity: 0;
 }
 
-.image-preview-remove:hover {
-  border-color: var(--error);
-}
-
-.image-previews:hover .image-preview-remove {
+.image-previews:hover .image-preview-remove:not(:disabled),
+.image-preview-remove:focus-visible {
   opacity: 1;
 }
 
@@ -5991,17 +5904,9 @@ a.task-link:hover,
   font-size: 12px;
 }
 
-.permission-prompt-cancel-timeout {
-  background: none;
-  border: none;
-  color: var(--text-dim);
-  cursor: pointer;
-  padding: 0 4px;
-  font: inherit;
-}
-
-.permission-prompt-cancel-timeout:hover {
-  color: var(--text);
+.permission-prompt-timer > .close-btn {
+  margin-block: -5px;
+  margin-inline-end: -10px;
 }
 
 .permission-prompt-timeout {

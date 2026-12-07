@@ -181,7 +181,7 @@ export function AskUserForm({
       ))}
       <div class="ask-submit-row">
         <button
-          class="ask-abort-btn"
+          class="btn"
           onClick={() => {
             save.cancel();
             onAbort();

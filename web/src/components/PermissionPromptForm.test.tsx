@@ -450,7 +450,9 @@ it("keeps the editor tab's pending text when another tab cancels the timeout", a
     await editor.typeReason("Review the path");
     await act(() => {
       other.root
-        .querySelector<HTMLButtonElement>(".permission-prompt-cancel-timeout")!
+        .querySelector<HTMLButtonElement>(
+          '[aria-label="Cancel the automatic denial and wait for your answer"]',
+        )!
         .click();
     });
 

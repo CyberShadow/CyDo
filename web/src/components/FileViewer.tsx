@@ -1046,7 +1046,11 @@ export function FileViewer({
     >
       <div class="file-viewer-header">
         <span>Files</span>
-        <button class="file-viewer-close" onClick={onClose} title="Close">
+        <button
+          class="close-btn file-viewer-close"
+          onClick={onClose}
+          title="Close"
+        >
           <span
             class="action-icon"
             dangerouslySetInnerHTML={{ __html: closeIcon }}

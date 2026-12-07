@@ -70,6 +70,39 @@ body,
   cursor: not-allowed;
 }
 
+.close-btn {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.close-btn:hover:not(:disabled) {
+  color: var(--error);
+}
+
+.close-btn:disabled {
+  cursor: not-allowed;
+}
+
+.close-btn .action-icon {
+  display: block;
+  width: 14px;
+  height: 14px;
+}
+
+.close-btn .action-icon > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
 .tabs {
   display: flex;
   flex-wrap: wrap;

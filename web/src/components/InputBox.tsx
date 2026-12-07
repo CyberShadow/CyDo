@@ -1,3 +1,4 @@
+import closeIcon from "../icons/close.svg?raw";
 import { debounce } from "../debounce";
 import { RefObject } from "preact";
 import {
@@ -418,7 +419,7 @@ function ImagePreviews({
             <img src={image.dataURL} alt="Attached" />
           )}
           <button
-            class="image-preview-remove"
+            class="close-btn image-preview-remove"
             onClick={() => {
               if (disabled) return;
               onRemove(image.id);
@@ -426,7 +427,11 @@ function ImagePreviews({
             aria-label="Remove image"
             disabled={disabled}
           >
-            ×
+            <span
+              class="action-icon"
+              aria-hidden="true"
+              dangerouslySetInnerHTML={{ __html: closeIcon }}
+            />
           </button>
         </div>
       ))}

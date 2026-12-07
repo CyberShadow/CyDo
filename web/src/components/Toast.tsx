@@ -21,7 +21,8 @@ function ToastItem({ entry, onDismiss }: ItemProps) {
     <div class={`toast-item toast-item-${entry.level}`}>
       <pre class="toast-message">{entry.message}</pre>
       <button
-        class="toast-dismiss"
+        class="close-btn"
+        aria-label="Dismiss notification"
         onClick={() => {
           onDismiss(entry.id);
         }}
@@ -48,7 +49,7 @@ export function Toast({ toasts, onDismiss, onClearAll }: Props) {
     <div class="toast-container">
       <div class="toast-header">
         <span>Notifications ({toasts.length})</span>
-        <button class="toast-clear" onClick={onClearAll}>
+        <button class="btn" onClick={onClearAll}>
           Clear all
         </button>
       </div>

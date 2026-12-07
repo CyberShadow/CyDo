@@ -1,3 +1,4 @@
+import closeIcon from "../icons/close.svg?raw";
 import type { RefObject } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 
@@ -122,12 +123,16 @@ export function PermissionPromptForm({
               <PermissionPromptTimeout expiresAt={expiresAt} />
               <button
                 type="button"
-                class="permission-prompt-cancel-timeout"
+                class="close-btn"
                 title="Cancel the automatic denial and wait for your answer"
                 aria-label="Cancel the automatic denial and wait for your answer"
                 onClick={onCancelTimeout}
               >
-                ×
+                <span
+                  class="action-icon"
+                  aria-hidden="true"
+                  dangerouslySetInnerHTML={{ __html: closeIcon }}
+                />
               </button>
             </div>
           )

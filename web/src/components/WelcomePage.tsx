@@ -1,3 +1,4 @@
+import closeIcon from "../icons/close.svg?raw";
 import { useOverlayOpen } from "../overlay";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { TaskState } from "../types";
@@ -441,12 +442,17 @@ export function WelcomePage({
           />
           {filter && (
             <button
-              class="welcome-filter-clear"
+              class="close-btn welcome-filter-clear"
+              aria-label="Clear project filter"
               onClick={() => {
                 updateFilter("");
               }}
             >
-              ×
+              <span
+                class="action-icon"
+                aria-hidden="true"
+                dangerouslySetInnerHTML={{ __html: closeIcon }}
+              />
             </button>
           )}
         </div>

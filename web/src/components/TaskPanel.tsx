@@ -1,3 +1,4 @@
+import closeIcon from "../icons/close.svg?raw";
 import { useOverlay } from "../overlay";
 import { TaskOrigin } from "./TaskOrigin";
 import type { ComponentChildren, Ref } from "preact";
@@ -85,8 +86,17 @@ export function TaskPanel({
             Task <TaskId tid={tid} />
           </>
         )}
-        <button type="button" onClick={onClose} aria-label="Close task details">
-          ×
+        <button
+          class="close-btn"
+          type="button"
+          onClick={onClose}
+          aria-label="Close task details"
+        >
+          <span
+            class="action-icon"
+            aria-hidden="true"
+            dangerouslySetInnerHTML={{ __html: closeIcon }}
+          />
         </button>
       </header>
       {(onSetTitle || createdByTid !== undefined) && (
