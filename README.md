@@ -111,7 +111,7 @@ Instead of interacting with one agent at a time in a terminal, you get:
 </p>
 
 - **Multi-agent support** — Not locked to a single AI provider.
-  Supports Claude Code, OpenAI Codex, and GitHub Copilot CLI as agent backends, selectable per workspace or task.
+  Supports Claude Code, OpenAI Codex, GitHub Copilot CLI, and Pi as agent backends, selectable per workspace or task.
 
 - **Export to HTML** — Export any task (and its subtask tree) as a single compact HTML file
   for sharing or archival.
@@ -177,6 +177,7 @@ Task type definitions are customizable and extensible with per-project or global
 | <img src="https://www.google.com/s2/favicons?domain=claude.ai&sz=32"         width="16" height="16" align="absmiddle"> &nbsp;&nbsp;[Claude Code](https://docs.anthropic.com/en/docs/claude-code) | ✅ Fully supported |
 | <img src="https://www.google.com/s2/favicons?domain=openai.com&sz=32"        width="16" height="16" align="absmiddle"> &nbsp;&nbsp;[OpenAI Codex CLI](https://github.com/openai/codex)           | ✅ Fully supported |
 | <img src="https://www.google.com/s2/favicons?domain=github.com&sz=32"        width="16" height="16" align="absmiddle"> &nbsp;&nbsp;[GitHub Copilot CLI](https://github.com/github/copilot-cli)   | 💥 Experimental    |
+| [Pi](docs/PI.md) | 💥 Experimental |
 | <img src="https://www.google.com/s2/favicons?domain=opencode.ai&sz=32"       width="16" height="16" align="absmiddle"> &nbsp;&nbsp;[OpenCode](https://github.com/sst/opencode)                   | ⏳ Planned         |
 | <img src="https://www.google.com/s2/favicons?domain=gemini.google.com&sz=32" width="16" height="16" align="absmiddle"> &nbsp;&nbsp;[Gemini CLI](https://github.com/google-gemini/gemini-cli)     | ⏳ Planned         |
 
@@ -323,6 +324,7 @@ CyDo reads `~/.config/cydo/config.yaml` and `~/.config/cydo/task-types.yaml`.
 Run `cydo init` to generate fully commented versions. If you already have
 configuration, see the [config.yaml template](source/cydo/cli/init_templates/config.yaml)
 and the [task-types.yaml template](source/cydo/cli/init_templates/task-types.yaml).
+For Pi setup and agent configuration, see the [Pi guide](docs/PI.md).
 Run `cydo --help` for commands and see [docs/](docs/) for further documentation.
 
 ## Project Status
