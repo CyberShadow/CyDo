@@ -15,6 +15,8 @@ export class MockConnection {
   setPermissionDraft = vi.fn<Connection["setPermissionDraft"]>();
   sendAskUserResponse = vi.fn<Connection["sendAskUserResponse"]>();
   createTask = vi.fn<Connection["createTask"]>();
+  sendMessage = vi.fn<Connection["sendMessage"]>();
+  sendSuggestionOutcome = vi.fn<Connection["sendSuggestionOutcome"]>();
   saveDraft = vi.fn<Connection["saveDraft"]>();
   requestTaskTypes = vi.fn<Connection["requestTaskTypes"]>();
   requestTaskPrompts = vi.fn<Connection["requestTaskPrompts"]>();
@@ -126,11 +128,19 @@ export async function mountAppForRenderCounts(path: string, app: VNode) {
   });
   stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
   const observed = stubIntersectionObserver(stubGlobal);
+  const pendingLayout = new Map<object, () => void>();
   stubGlobal(
     "ResizeObserver",
     class {
-      observe() {}
-      disconnect() {}
+      constructor(private readonly callback: () => void) {}
+
+      observe() {
+        pendingLayout.set(this, this.callback);
+      }
+
+      disconnect() {
+        pendingLayout.delete(this);
+      }
     },
   );
   stubGlobal(
@@ -183,5 +193,19 @@ export async function mountAppForRenderCounts(path: string, app: VNode) {
     render(h(LocationProvider, null, app), root);
   });
 
-  return { root, flushPublication, takeCounts, observed };
+  async function stepFrame(beforeLayout?: () => void) {
+    await act(() => {
+      for (const [id, callback] of [...frames]) {
+        if (frames.delete(id)) callback(performance.now());
+      }
+      beforeLayout?.();
+    });
+    await act(() => {
+      for (const [observer, callback] of [...pendingLayout]) {
+        if (pendingLayout.delete(observer)) callback();
+      }
+    });
+  }
+
+  return { root, flushPublication, takeCounts, observed, stepFrame };
 }

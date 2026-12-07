@@ -511,6 +511,7 @@ export interface HistoryUiConfig {
 }
 
 export interface UiConfig {
+  performance?: import("./generated/protocol").ServerPerformanceUi;
   sidebar?: SidebarUiConfig;
   usage?: UsageUiConfig;
   history?: HistoryUiConfig;

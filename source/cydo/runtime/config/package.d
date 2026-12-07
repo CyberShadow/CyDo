@@ -9,7 +9,7 @@ import cydo.protocol : SidebarOrder, SidebarSort, UsageColoring, WorkspaceRouteS
 
 import dyaml.node : NodeID;
 
-import core.time : Duration, days, hours, minutes;
+import core.time : Duration, days, hours, minutes, seconds;
 import std.typecons : Nullable;
 
 public import cydo.runtime.config.memory : MemoryLimitsConfig, MemorySize, memoryLimitingInUse;
@@ -326,11 +326,34 @@ struct HistoryUiConfig
 	@Optional int initial_events = 1000;
 }
 
+struct RenderedTasksUiConfig
+{
+	@Optional int target = 4;
+	@Optional SetInfo!Duration unrender_after;
+	@Optional SetInfo!Duration idle_delay;
+
+	Duration unrenderAfter() const
+	{
+		return unrender_after.set ? unrender_after.value : 5.minutes;
+	}
+
+	Duration idleDelay() const
+	{
+		return idle_delay.set ? idle_delay.value : 2.seconds;
+	}
+}
+
+struct PerformanceUiConfig
+{
+	@Optional RenderedTasksUiConfig rendered_tasks;
+}
+
 struct UiConfig
 {
 	@Optional UsageUiConfig usage;
 	@Optional SidebarUiConfig sidebar;
 	@Optional CustomStylesheet custom_css;
+	@Optional PerformanceUiConfig performance;
 	@Optional HistoryUiConfig history;
 }
 
@@ -400,6 +423,12 @@ struct CydoConfig
 		}
 		if (ui.history.initial_events <= 0)
 			throw new Exception("ui.history.initial_events must be positive");
+		if (ui.performance.rendered_tasks.target <= 0)
+			throw new Exception("ui.performance.rendered_tasks.target must be positive");
+		if (ui.performance.rendered_tasks.unrenderAfter() <= Duration.zero)
+			throw new Exception("ui.performance.rendered_tasks.unrender_after must be positive");
+		if (ui.performance.rendered_tasks.idleDelay() <= Duration.zero)
+			throw new Exception("ui.performance.rendered_tasks.idle_delay must be positive");
 		validateSandbox(sandbox, "sandbox");
 		foreach (ref ws; workspaces)
 		{
@@ -1591,5 +1620,61 @@ unittest // Pool schema errors identify the offending field.
 		auto diagnostic = error.toString();
 		assert(diagnostic.canFind("agents[shared]." ~ testCase[1]), diagnostic);
 		assert(diagnostic.canFind(testCase[2]), diagnostic);
+	}
+}
+
+unittest // Rendered task retention defaults apply even when the ui section is omitted.
+{
+	import core.time : minutes, seconds;
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	foreach (ui; ["", "ui: {}\n"])
+	{
+		auto config = parseYamlConfigString!CydoConfig(
+			"workspaces: {}\n" ~ ui, "config.yaml");
+		assert(config.ui.performance.rendered_tasks.target == 4);
+		assert(config.ui.performance.rendered_tasks.unrenderAfter() == 5.minutes);
+		assert(config.ui.performance.rendered_tasks.idleDelay() == 2.seconds);
+	}
+}
+
+unittest // Rendered task retention accepts a target of one and millisecond durations.
+{
+	import core.time : msecs;
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	auto config = parseYamlConfigString!CydoConfig(q"YAML
+workspaces: {}
+ui:
+  performance:
+    rendered_tasks:
+      target: 1
+      unrender_after: {msecs: 125}
+      idle_delay: {msecs: 75}
+YAML", "config.yaml");
+	assert(config.ui.performance.rendered_tasks.target == 1);
+	assert(config.ui.performance.rendered_tasks.unrenderAfter() == 125.msecs);
+	assert(config.ui.performance.rendered_tasks.idleDelay() == 75.msecs);
+}
+
+unittest // Rendered task retention rejects invalid limits and names the offending field.
+{
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	foreach (testCase; [
+		["target", "0"],
+		["target", "-1"],
+		["unrender_after", "{msecs: 0}"],
+		["unrender_after", "{msecs: -1}"],
+		["idle_delay", "{msecs: 0}"],
+		["idle_delay", "{msecs: -1}"],
+	])
+	{
+		auto error = collectException(parseYamlConfigString!CydoConfig(
+			"workspaces: {}\nui:\n  performance:\n    rendered_tasks:\n      " ~ testCase[0] ~ ": " ~ testCase[1] ~ "\n", "config.yaml"));
+		assert(error, testCase[0]);
+		assert(error.toString().canFind("ui.performance.rendered_tasks." ~ testCase[0]), error.toString());
 	}
 }

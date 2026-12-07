@@ -277,7 +277,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 36;
+enum protocolRevision = 37;
 
 enum WorkspaceRouteSegment : string
 {
@@ -336,11 +336,24 @@ struct ServerHistoryUi
 	int initial_events;
 }
 
+struct ServerRenderedTasksUi
+{
+	int target;
+	double unrender_after_ms;
+	double idle_delay_ms;
+}
+
+struct ServerPerformanceUi
+{
+	ServerRenderedTasksUi rendered_tasks;
+}
+
 struct ServerUi
 {
 	ServerUsageUi usage;
 	ServerSidebarUi sidebar;
 	ServerHistoryUi history;
+	ServerPerformanceUi performance;
 }
 
 struct HeicConversionStatus

@@ -21,7 +21,7 @@ import cydo.protocol : DraftImageList, EntryPointEntry, TaskSettingsDefaults, Ty
 import cydo.runtime.config : CydoConfig, UiConfig;
 import cydo.agent.resolver : TaskAgentCheck, TaskAgentPolicy, resolveTaskAgentPolicy;
 import cydo.protocol.typescript : protocolFingerprint;
-import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, ServerStatusMessage, ServerUi, ServerUsageUi;
+import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, ServerPerformanceUi, ServerRenderedTasksUi, ServerStatusMessage, ServerUi, ServerUsageUi;
 
 TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 	bool canKill, string effectiveCwd, string driver, string usageProfile, bool nonOfferBrowseOnly, long draftImagesSeq,
@@ -263,6 +263,7 @@ string readBuildId(string webDistDir)
 string buildServerStatus(bool authEnabled, bool devMode, string webDistDir, UiConfig ui,
 	HeicConversionStatus heicConversion)
 {
+	const renderedTasks = ui.performance.rendered_tasks;
 	return toJson(ServerStatusMessage(
 		"server_status",
 		authEnabled,
@@ -271,7 +272,10 @@ string buildServerStatus(bool authEnabled, bool devMode, string webDistDir, UiCo
 		protocolFingerprint,
 		ServerUi(ServerUsageUi(ui.usage.coloring, ui.usage.remaining),
 			ServerSidebarUi(ui.sidebar.order, ui.sidebar.sort),
-			ServerHistoryUi(ui.history.initial_events)),
+			ServerHistoryUi(ui.history.initial_events),
+			ServerPerformanceUi(ServerRenderedTasksUi(renderedTasks.target,
+				renderedTasks.unrenderAfter().total!"hnsecs" / 10_000.0,
+				renderedTasks.idleDelay().total!"hnsecs" / 10_000.0))),
 		heicConversion,
 		ui.custom_css.contents,
 	));
@@ -280,6 +284,7 @@ string buildServerStatus(bool authEnabled, bool devMode, string webDistDir, UiCo
 unittest
 {
 	import ae.utils.json : JSONPartial, jsonParse;
+	import core.time : msecs;
 	import std.algorithm : canFind;
 
 	struct UsageProbe
@@ -297,6 +302,7 @@ unittest
 		UsageProbe usage;
 		SidebarProbe sidebar;
 		ServerHistoryUi history;
+		ServerPerformanceUi performance;
 	}
 	@JSONPartial struct StatusProbe
 	{
@@ -316,12 +322,19 @@ unittest
 	assert(status.protocol_fingerprint == protocolFingerprint);
 	assert(status.ui.usage == UsageProbe("pace", false));
 	assert(status.ui.history.initial_events == 1000);
+	assert(status.ui.performance.rendered_tasks.target == 4);
+	assert(status.ui.performance.rendered_tasks.unrender_after_ms == 300_000);
+	assert(status.ui.performance.rendered_tasks.idle_delay_ms == 2_000);
 	assert(status.ui.sidebar == SidebarProbe("oldest_first", "creation"));
 	assert(status.heic_conversion == HeicConversionStatus(false, "not configured"));
 	assert(status.custom_css is null);
 
 	write(dist ~ "index.html", `<script src="/assets/index-fixture.js"></script>`);
 	UiConfig ui;
+	auto renderedTasks = &ui.performance.rendered_tasks;
+	renderedTasks.target = 1;
+	renderedTasks.unrender_after = typeof(renderedTasks.unrender_after)(125.msecs);
+	renderedTasks.idle_delay = typeof(renderedTasks.idle_delay)(75.msecs);
 	ui.custom_css.path = "/private/custom.css";
 	ui.custom_css.contents = "body { color: red; }";
 	auto wireStatus = buildServerStatus(false, false, dist, ui,
@@ -330,6 +343,9 @@ unittest
 	assert(!wireStatus.canFind(ui.custom_css.path), wireStatus);
 	assert(status.heic_conversion == HeicConversionStatus(true));
 	assert(status.custom_css == ui.custom_css.contents);
+	assert(status.ui.performance.rendered_tasks.target == 1);
+	assert(status.ui.performance.rendered_tasks.unrender_after_ms == 125);
+	assert(status.ui.performance.rendered_tasks.idle_delay_ms == 75);
 	assert(readBuildId(dist) == "fixture");
 }
 

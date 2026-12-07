@@ -1,3 +1,4 @@
+import { usePaneHold } from "../mountedPanes";
 import { historyBoundaryOf, nativeUuidAmbiguousOf } from "../historyBoundary";
 import { Fragment, type RefObject } from "preact";
 import { TaskLink } from "./TaskLink";
@@ -52,6 +53,7 @@ import closeIcon from "../icons/close.svg?raw";
 import { HistoryWindowRow } from "./HistoryWindowRow";
 
 interface Props {
+  onScrollStateChange?: (scrolledUp: boolean) => void;
   containerRef: RefObject<HTMLDivElement>;
   historyWindow?: Parameters<typeof HistoryWindowRow>[0] & { start: number };
   userBeforeWindow?: boolean;
@@ -670,6 +672,7 @@ const MessageView = memo(
     const devMode = useDevMode();
     const [showSource, setShowSource] = useState(false);
     const [editing, setEditing] = useState(false);
+    usePaneHold(editing);
     const [editText, setEditText] = useState("");
     const uuid = actionUuid ?? (nativeUuidAmbiguous ? undefined : msg.uuid);
 
@@ -1056,8 +1059,13 @@ function outboxPlaceholder(entry: OutboxEntry): DisplayMessage {
   return placeholder;
 }
 
+function isScrolledUp(el: HTMLElement) {
+  return el.scrollTop < -1;
+}
+
 export function MessageList({
   containerRef,
+  onScrollStateChange,
   taskTid,
   messages,
   replacementEvents,
@@ -1187,6 +1195,8 @@ export function MessageList({
 
   // On session switch, scroll to bottom (scrollTop 0 = bottom in column-reverse).
   const prevTaskTid = useRef(taskTid);
+  const reportScroll = useRef(onScrollStateChange);
+  reportScroll.current = onScrollStateChange;
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -1197,7 +1207,7 @@ export function MessageList({
     // Toggle overflow-anchor based on scroll position:
     // - At bottom: disable so column-reverse naturally sticks to bottom
     // - Scrolled up: enable so browser anchors viewport when content grows
-    el.style.overflowAnchor = el.scrollTop >= -1 ? "none" : "auto";
+    el.style.overflowAnchor = isScrolledUp(el) ? "auto" : "none";
   });
 
   // Also toggle on user scroll (which happens between renders).
@@ -1205,7 +1215,9 @@ export function MessageList({
     const el = containerRef.current;
     if (!el) return;
     const onScroll = () => {
-      el.style.overflowAnchor = el.scrollTop >= -1 ? "none" : "auto";
+      const up = isScrolledUp(el);
+      el.style.overflowAnchor = up ? "auto" : "none";
+      reportScroll.current?.(up);
     };
     el.addEventListener("scroll", onScroll, { passive: true });
     return () => {

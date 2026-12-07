@@ -1,3 +1,4 @@
+import { usePaneHold } from "../mountedPanes";
 import { createContext } from "preact";
 import {
   useState,
@@ -69,6 +70,7 @@ function EditableRawJson({
   onEditRaw?: (seq: number, content: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
+  usePaneHold(editing);
   const [editText, setEditText] = useState("");
   const [preHeight, setPreHeight] = useState<number | undefined>(undefined);
   const preRef = useRef<HTMLPreElement>(null);

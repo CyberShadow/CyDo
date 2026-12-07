@@ -272,7 +272,8 @@ string generateAll() pure
 	static foreach (E; AliasSeq!(PlanUsageStatus, PlanWindowScope, UsageColoring, SidebarOrder, SidebarSort, DirectoryEntryKind,
 		GitChangeStatus, GitFileDiffKind, GitReferenceStatus, TaskReloadReason, WorkspaceDiscoveryState))
 		out_ ~= generateEnum!E() ~ "\n";
-	static foreach (S; AliasSeq!(AgentUsageWindowMessage, AgentUsageMessage, ServerUsageUi, ServerSidebarUi, ServerHistoryUi, ServerUi,
+	static foreach (S; AliasSeq!(AgentUsageWindowMessage, AgentUsageMessage, ServerUsageUi, ServerSidebarUi, ServerHistoryUi,
+		ServerRenderedTasksUi, ServerPerformanceUi, ServerUi,
 		HeicConversionStatus, ServerStatusMessage, ProjectInfo, WorkspaceInfo, WorkspacesListMessage,
 		DirectoryEntry, DirectoryListing,
 		GitPerson, GitChangedFile, GitMessageReference, GitCommitView, GitDiffHunk, GitFileTexts, GitFileDiff,

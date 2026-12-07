@@ -1054,6 +1054,26 @@ workspaces: {}
 ##     .input-box .btn { padding: 5px; }
 ##   }
 
+## ui.performance.rendered_tasks
+## Purpose: Tunes how many opened tasks CyDo keeps rendered. Keeping more
+##   tasks rendered makes switching faster and uses more memory and background
+##   processing. Changes reload live.
+## Type: A positive integer for target and positive duration mappings for
+##   unrender_after and idle_delay.
+## The active task, tasks scrolled up, and tasks with an open editor stay
+##   rendered, so the count can exceed the target.
+# ui:
+#   performance:
+#     # Opened tasks stay rendered so switching back to them is instant.
+#     rendered_tasks:
+#       # How many tasks to keep rendered.
+#       target: 4
+#       # A task not viewed for this long can be unrendered. Its history
+#       # stays loaded; switching back re-renders it.
+#       unrender_after: {minutes: 5}
+#       # Unrendering waits for this long without keyboard or mouse input.
+#       idle_delay: {seconds: 2}
+
 ## auth.session_lifetime
 ## Purpose: Sets how long an unused sign-in remains valid. Changes apply
 ##   to existing sessions when CyDo reloads the config.
@@ -1099,6 +1119,11 @@ workspaces: {}
 # system_keyword: SYSTEM
 # ui:
 #   custom_css: ~/.config/cydo/custom.css
+#   performance:
+#     rendered_tasks:
+#       target: 4
+#       unrender_after: {minutes: 5}
+#       idle_delay: {seconds: 2}
 #   usage:
 #     coloring: pace
 #     remaining: false

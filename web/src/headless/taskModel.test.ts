@@ -401,6 +401,13 @@ it("learns dev mode from server status", () => {
     build_id: "test",
     protocol_fingerprint: PROTOCOL_FINGERPRINT,
     ui: {
+      performance: {
+        rendered_tasks: {
+          target: 4,
+          unrender_after_ms: 300_000,
+          idle_delay_ms: 2_000,
+        },
+      },
       history: { initial_events: 1000 },
       usage: { coloring: "pace", remaining: false },
       sidebar: { order: "oldest_first", sort: "creation" },
@@ -415,6 +422,13 @@ it("learns dev mode from server status", () => {
     build_id: "test",
     protocol_fingerprint: PROTOCOL_FINGERPRINT,
     ui: {
+      performance: {
+        rendered_tasks: {
+          target: 4,
+          unrender_after_ms: 300_000,
+          idle_delay_ms: 2_000,
+        },
+      },
       history: { initial_events: 1000 },
       usage: { coloring: "pace", remaining: false },
       sidebar: { order: "oldest_first", sort: "creation" },

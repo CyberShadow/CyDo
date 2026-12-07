@@ -11,6 +11,7 @@ test("switching sessions does not re-render every mounted SessionView", async ({
   page,
   agentType,
 }) => {
+  await page.clock.install();
 
   // Hook into Preact's render pipeline. We count SessionViewInner renders by
   // matching the function name (preserved by keepNames:true in vite.config.ts).
@@ -63,9 +64,7 @@ test("switching sessions does not re-render every mounted SessionView", async ({
   const N = 5;
   const labels: string[] = [];
 
-  // Create N sessions, each with one completed reply so each task is fully
-  // loaded, has an in-flight history-loaded state, and the SessionView is
-  // mounted into the DOM (kept by the everLoaded filter in app.tsx).
+  // Create N sessions, each with one completed reply.
   for (let i = 0; i < N; i++) {
     const label = `session-${i}`;
     labels.push(label);
@@ -74,12 +73,19 @@ test("switching sessions does not re-render every mounted SessionView", async ({
     await expect(assistantText(page, label)).toBeVisible({ timeout });
   }
 
-  // Verify all N sidebar items are present.
+  // Session creation reloads the app. Visit all N tasks in the final app
+  // instance so each starts the probe with a mounted transcript.
   for (const label of labels) {
-    await expect(
-      page.locator(".sidebar-item .sidebar-label", { hasText: label }),
-    ).toBeVisible();
+    await page.locator(".sidebar-item .sidebar-label", { hasText: label }).click();
+    await expect(assistantText(page, label)).toBeVisible();
   }
+
+  const oldestTid = await page.locator(".sidebar-item", {
+    has: page.locator(".sidebar-label", { hasText: labels[1]! }),
+  }).getAttribute("data-tid");
+  expect(oldestTid).not.toBeNull();
+  const oldestPane = page.locator(`div[data-tid="${oldestTid}"]`);
+  await expect(oldestPane.locator(".message-list")).toHaveCount(1);
 
   // Sanity: confirm the filter actually matches SessionViewInner renders.
   // This is the positive control — if the filter never matches, the bound
@@ -106,6 +112,9 @@ test("switching sessions does not re-render every mounted SessionView", async ({
       "the test's function-name filter or keepNames:true config may be broken.",
   ).toBeGreaterThan(0);
 
+  await page.clock.fastForward(302_000);
+  await expect(oldestPane).toHaveCount(0);
+
   // Reset and run the cycle: 0 → 1 → 2 → 3 → 4 → 0  (6 switches).
   await page.evaluate(() => {
     const t = (window as any).__renderTracker;
@@ -128,6 +137,8 @@ test("switching sessions does not re-render every mounted SessionView", async ({
       .click();
     await expect(assistantText(page, label)).toBeVisible();
   }
+  await expect(oldestPane.locator(".message-list")).toHaveCount(1);
+
   // Final flush
   await page.waitForTimeout(200);
 

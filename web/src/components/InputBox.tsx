@@ -32,6 +32,7 @@ import {
 } from "../controlledImageStore";
 import {
   normalizeTextareaValue,
+  type DraftSuggestionOrigin,
   type OrdinaryDraftStore,
 } from "../ordinaryDraftStore";
 
@@ -604,13 +605,7 @@ function OrdinaryInputBox({
   const visibleTraceId = useRef<string>();
   visibleTraceId.current =
     devMode && showingSuggestions ? suggestionsTraceId : undefined;
-  type SuggestionOrigin = {
-    traceId: string;
-    index: number;
-    action: "typed" | "fill" | "drag";
-  };
-  const suggestionOrigin = useRef<SuggestionOrigin>();
-  const pendingChipDrag = useRef<SuggestionOrigin>();
+  const pendingChipDrag = useRef<DraftSuggestionOrigin>();
   const draftActive = useRef(false);
 
   const saveDraftDebounced = useMemo(
@@ -631,10 +626,7 @@ function OrdinaryInputBox({
   }, [onSaveDraft, ordinaryDraftStore, sessionId]);
   const applyText = useCallback(
     (next: string) => {
-      if (next !== textRef.current) {
-        suggestionOrigin.current = undefined;
-        saveDraftDebounced.cancel();
-      }
+      if (next !== textRef.current) saveDraftDebounced.cancel();
       textRef.current = next;
       setText(next);
     },
@@ -723,18 +715,21 @@ function OrdinaryInputBox({
     };
   }, []);
 
-  const handleChange = (next: string, origin?: SuggestionOrigin) => {
+  const handleChange = (next: string, origin?: DraftSuggestionOrigin) => {
     if (!draftActive.current || next === textRef.current) return;
-    let nextOrigin = origin ?? suggestionOrigin.current;
+    let nextOrigin =
+      origin ?? ordinaryDraftStore.readSuggestionOrigin(sessionId);
     if (!origin && !textRef.current.trim()) {
       const traceId = visibleTraceId.current;
       nextOrigin = traceId
         ? { traceId, index: -1, action: "typed" }
         : undefined;
     }
-    // The store notifies synchronously. Only local edits restore attribution.
-    ordinaryDraftStore.write(sessionId, next);
-    suggestionOrigin.current = next.trim() ? nextOrigin : undefined;
+    ordinaryDraftStore.write(
+      sessionId,
+      next,
+      next.trim() ? nextOrigin : undefined,
+    );
     saveDraftDebounced("edit");
   };
 
@@ -849,7 +844,7 @@ function OrdinaryInputBox({
     if (!draftActive.current || sendBlocked(pending)) return;
     const trimmed = text.trim();
     if (!trimmed && images.length === 0) return;
-    const origin = suggestionOrigin.current;
+    const origin = ordinaryDraftStore.readSuggestionOrigin(sessionId);
     if (textRef.current) {
       ordinaryDraftStore.discard(sessionId);
       saveDraftDebounced.cancel();
@@ -861,8 +856,9 @@ function OrdinaryInputBox({
       trimmed,
       images.length > 0 ? images : undefined,
     );
-    if (!accepted) suggestionOrigin.current = origin;
-    else if (devMode && origin)
+    if (!accepted && origin)
+      ordinaryDraftStore.write(sessionId, textRef.current, origin);
+    if (accepted && devMode && origin)
       onSuggestionOutcome?.(
         origin.traceId,
         origin.index,

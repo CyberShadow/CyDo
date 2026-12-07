@@ -9,7 +9,11 @@ import { TaskRoutesContext } from "./components/TaskLink";
 import { TaskOrigin } from "./components/TaskOrigin";
 import { PROTOCOL_FINGERPRINT } from "./generated/protocol";
 import { outbox } from "./outbox";
-import type { AgnosticEvent, TaskListEntry } from "./protocol";
+import type {
+  AgnosticEvent,
+  ServerStatusMessage,
+  TaskListEntry,
+} from "./protocol";
 import { buildTree } from "./sidebarLayout";
 import { linkView, sidebarRow } from "./taskProjections";
 import { TaskStore, type TaskReader } from "./taskStore";
@@ -21,6 +25,8 @@ import { makeTaskState, type DisplayMessage } from "./types";
 import { TaskStoreContext } from "./useTaskStore";
 
 vi.hoisted(() => {
+  vi.stubGlobal("requestIdleCallback", vi.fn());
+  vi.stubGlobal("cancelIdleCallback", vi.fn());
   vi.stubGlobal("CSS", {
     supports: () => false,
     escape: (value: string) => value,
@@ -249,23 +255,38 @@ function publishProject(
   backgroundProjectName?: string,
 ) {
   publishWorkspaces(backgroundProjectName);
-  connection.onControlMessage({
-    type: "server_status",
-    protocol_fingerprint: PROTOCOL_FINGERPRINT,
-    dev_mode: false,
-    build_id: "",
-    ui: {
-      history: { initial_events: 100 },
-      usage: { coloring: "pace", remaining: false },
-      sidebar: { order: "oldest_first", sort: "creation" },
-    },
-    heic_conversion: { available: true },
-    auth_enabled: false,
-  });
+  publishServerStatus();
   connection.onControlMessage({
     type: "tasks_list",
     complete: true,
     tasks,
+  });
+}
+
+function publishServerStatus(
+  ui: Partial<ServerStatusMessage["ui"]> = {},
+  devMode = false,
+) {
+  connection.onControlMessage({
+    type: "server_status",
+    protocol_fingerprint: PROTOCOL_FINGERPRINT,
+    dev_mode: devMode,
+    build_id: "",
+    ui: {
+      performance: {
+        rendered_tasks: {
+          target: 4,
+          unrender_after_ms: 300_000,
+          idle_delay_ms: 2_000,
+        },
+      },
+      history: { initial_events: 100 },
+      usage: { coloring: "pace", remaining: false },
+      sidebar: { order: "oldest_first", sort: "creation" },
+      ...ui,
+    },
+    heic_conversion: { available: true },
+    auth_enabled: false,
   });
 }
 
@@ -2090,4 +2111,745 @@ it("leaves an owner row idle when a later top-level row completes", async () => 
   const rows = takeRowRenders();
   expect(rows.get(owner!.id) ?? 0).toBe(0);
   expect(rows.get(later!.id)).toBe(1);
+});
+
+const defaultUnrenderAfter = 5 * 60 * 1000;
+const defaultIdleDelay = 2000;
+const paneTaskIds = [tid, backgroundTid, 44, 45, 46, 47];
+
+async function mountPaneCapApp({ editable = false, taskCount = 5 } = {}) {
+  vi.useFakeTimers({
+    toFake: ["Date", "performance", "setTimeout", "clearTimeout"],
+  });
+  const originalRequestIdle = globalThis.requestIdleCallback;
+  const originalCancelIdle = globalThis.cancelIdleCallback;
+  const pendingIdle = new Map<number, IdleRequestCallback>();
+  let idleId = 0;
+  vi.stubGlobal(
+    "requestIdleCallback",
+    (callback: IdleRequestCallback, options?: IdleRequestOptions) => {
+      expect(options?.timeout).toBeUndefined();
+      pendingIdle.set(++idleId, callback);
+      return idleId;
+    },
+  );
+  vi.stubGlobal("cancelIdleCallback", (id: number) => pendingIdle.delete(id));
+  onTestFinished(() => {
+    vi.stubGlobal("requestIdleCallback", originalRequestIdle);
+    vi.stubGlobal("cancelIdleCallback", originalCancelIdle);
+    vi.useRealTimers();
+  });
+
+  const ids = paneTaskIds.slice(0, taskCount);
+  const app = await mountProjectTask(
+    tid,
+    ids.map((id) =>
+      taskEntry(
+        id,
+        editable && id === tid ? { alive: false, status: "completed" } : {},
+      ),
+    ),
+  );
+  const { root, flushPublication } = app;
+  const pane = (id: number) =>
+    root.querySelector<HTMLDivElement>(`div[data-tid="${id}"]`);
+  const list = (id: number) =>
+    pane(id)?.querySelector<HTMLElement>(".message-list");
+  const expectMounted = (...expected: number[]) => {
+    expect(ids.filter((id) => pane(id) !== null)).toEqual(expected);
+  };
+  const openTask = (id: number) =>
+    act(() => {
+      root
+        .querySelector<HTMLElement>(`.sidebar-item[data-tid="${id}"]`)!
+        .click();
+    });
+  const loadHistory = (id: number) =>
+    flushPublication(() => {
+      connection.onControlMessage({
+        type: "task_history_start",
+        tid: id,
+        total: 1,
+        window_start: 0,
+        history_length: 1,
+        user_before_window: false,
+      });
+      const event: AgnosticEvent =
+        editable && id === tid
+          ? {
+              type: "item/started",
+              item_type: "user_message",
+              item_id: "original",
+              uuid: "original",
+              content: [{ type: "text", text: "Original message" }],
+            }
+          : {
+              type: "item/started",
+              item_type: "text",
+              item_id: "answer",
+              text: `Answer for ${id}`,
+            };
+      connection.onTaskMessage(id, event, 0);
+      connection.onControlMessage({ type: "task_history_end", tid: id });
+      if (editable && id === tid) {
+        connection.onControlMessage({
+          type: "history_operations",
+          tid: id,
+          history_operations: { fork: {}, undo: {}, edit_message: true },
+        });
+      }
+    });
+  const visitLoadedTask = async (id: number) => {
+    await openTask(id);
+    await loadHistory(id);
+    expect(pane(id)?.style.display).toBe("contents");
+    expect(list(id)?.textContent).toContain(`Answer for ${id}`);
+  };
+  const visitOtherTasks = async () => {
+    for (const id of ids.slice(1)) await visitLoadedTask(id);
+  };
+  const advance = (ms: number) =>
+    act(() => {
+      vi.advanceTimersByTime(ms);
+    });
+  const runIdle = async () => {
+    const next = pendingIdle.entries().next().value;
+    assert(next, "expected a pending browser idle callback");
+    const [id, callback] = next;
+    pendingIdle.delete(id);
+    await act(() => {
+      callback({ didTimeout: false, timeRemaining: () => 50 });
+    });
+  };
+  const scroll = (id: number, scrollTop: number) =>
+    act(() => {
+      const element = list(id)!;
+      element.scrollTop = scrollTop;
+      element.dispatchEvent(new Event("scroll"));
+    });
+  const revisitEvicted = async (id: number) => {
+    await openTask(id);
+    expect(root.querySelector(".session-loading")?.textContent).toContain(
+      "Loading session",
+    );
+    expect(list(id)).toBeNull();
+    await app.stepFrame();
+    expect(list(id)).toBeNull();
+    await advance(0);
+    expect(pane(id)?.style.display).toBe("contents");
+    expect(list(id)).not.toBeNull();
+  };
+
+  await loadHistory(tid);
+  expect(pane(tid)?.style.display).toBe("contents");
+  return {
+    ...app,
+    pane,
+    list,
+    expectMounted,
+    openTask,
+    visitLoadedTask,
+    visitOtherTasks,
+    advance,
+    runIdle,
+    pendingIdle,
+    scroll,
+    revisitEvicted,
+  };
+}
+
+it("waits for the grace period and evicts one pane per idle callback down to four", async () => {
+  const {
+    advance,
+    expectMounted,
+    pendingIdle,
+    pane,
+    runIdle,
+    visitOtherTasks,
+  } = await mountPaneCapApp({ taskCount: 6 });
+  await visitOtherTasks();
+
+  await advance(defaultUnrenderAfter - 1);
+  if (pendingIdle.size) await runIdle();
+  expectMounted(...paneTaskIds);
+
+  await advance(1);
+  expectMounted(...paneTaskIds);
+  await runIdle();
+  expectMounted(...paneTaskIds.slice(1));
+  expect(pane(47)?.style.display).toBe("contents");
+  await runIdle();
+  expectMounted(...paneTaskIds.slice(2));
+  expect(pane(47)?.style.display).toBe("contents");
+  expect(pendingIdle.size).toBe(0);
+});
+
+it.each([
+  { unrenderAfter: 1500, idleDelay: 500, evictionAt: 1500 },
+  { unrenderAfter: 1000, idleDelay: 1000, evictionAt: 1750 },
+])(
+  "reschedules mounted panes with $unrenderAfter ms before unrendering and a $idleDelay ms idle delay",
+  async ({ unrenderAfter, idleDelay, evictionAt }) => {
+    const {
+      advance,
+      expectMounted,
+      flushPublication,
+      pane,
+      pendingIdle,
+      runIdle,
+      visitLoadedTask,
+    } = await mountPaneCapApp({ taskCount: 2 });
+    await visitLoadedTask(backgroundTid);
+    await advance(750);
+    await act(() => {
+      pane(backgroundTid)!.dispatchEvent(new Event("input"));
+    });
+    await advance(250);
+
+    await flushPublication(() => {
+      publishServerStatus({
+        performance: {
+          rendered_tasks: {
+            target: 1,
+            unrender_after_ms: unrenderAfter,
+            idle_delay_ms: idleDelay,
+          },
+        },
+      });
+    });
+    // The visit was at t=0 and the input was at t=750, before the reload.
+    await advance(evictionAt - 1000 - 1);
+    if (pendingIdle.size) await runIdle();
+    expectMounted(tid, backgroundTid);
+
+    await advance(1);
+    await runIdle();
+    expectMounted(backgroundTid);
+  },
+);
+
+it("keeps a warm revisit mounted and evicts the least recently visited pane", async () => {
+  const {
+    advance,
+    expectMounted,
+    openTask,
+    pane,
+    runIdle,
+    visitLoadedTask,
+    list,
+  } = await mountPaneCapApp();
+  const firstPane = pane(tid);
+  const firstList = list(tid);
+  for (const id of [backgroundTid, 44, 45]) await visitLoadedTask(id);
+  await openTask(tid);
+  expect(pane(tid)).toBe(firstPane);
+  expect(list(tid)).toBe(firstList);
+  await visitLoadedTask(46);
+
+  await advance(defaultUnrenderAfter);
+  await runIdle();
+  expectMounted(tid, 44, 45, 46);
+});
+
+it("gives a warm pane a fresh grace period when revisited", async () => {
+  const {
+    advance,
+    expectMounted,
+    openTask,
+    pendingIdle,
+    runIdle,
+    scroll,
+    visitLoadedTask,
+  } = await mountPaneCapApp();
+  await advance(1000);
+  await visitLoadedTask(backgroundTid);
+  await scroll(backgroundTid, -500);
+  await openTask(tid);
+  for (const id of [44, 45, 46]) await visitLoadedTask(id);
+
+  await advance(defaultUnrenderAfter - 1000);
+  if (pendingIdle.size) await runIdle();
+  expectMounted(...paneTaskIds.slice(0, 5));
+  await advance(1000);
+  await runIdle();
+  expectMounted(backgroundTid, 44, 45, 46);
+});
+
+it("discards pending eviction when the pane host leaves for Home", async () => {
+  const { advance, expectMounted, list, pendingIdle, root, visitOtherTasks } =
+    await mountPaneCapApp();
+  await visitOtherTasks();
+  await advance(defaultUnrenderAfter);
+  expect(pendingIdle.size).toBe(1);
+  const taskUrl = new URL("/source/project/task/42", location.href);
+  await act(() => {
+    history.pushState(null, "", "/");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+  expectMounted();
+  expect(pendingIdle.size).toBe(0);
+  await advance(defaultUnrenderAfter);
+  expect(pendingIdle.size).toBe(0);
+
+  connection.requestHistory.mockClear();
+  await act(() => {
+    history.pushState(null, "", taskUrl);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  });
+  expect(list(tid)?.textContent).toContain(`Answer for ${tid}`);
+  expect(root.querySelector(".session-loading")).toBeNull();
+  expect(connection.requestHistory).not.toHaveBeenCalled();
+});
+
+it.each(["task", "animation frame"])(
+  "paints the remount placeholder once when navigation starts in a %s",
+  async (navigation) => {
+    const {
+      advance,
+      flushPublication,
+      list,
+      openTask,
+      pane,
+      root,
+      runIdle,
+      stepFrame,
+      visitOtherTasks,
+    } = await mountPaneCapApp();
+    await visitOtherTasks();
+    await advance(defaultUnrenderAfter);
+    await runIdle();
+    expect(pane(tid)).toBeNull();
+
+    if (navigation === "task") {
+      await openTask(tid);
+      expect(list(tid)).toBeNull();
+      await stepFrame();
+    } else {
+      await stepFrame(() => {
+        root
+          .querySelector<HTMLElement>(`.sidebar-item[data-tid="${tid}"]`)!
+          .click();
+      });
+    }
+    expect(pane(tid)?.querySelector(".session-loading")).not.toBeNull();
+    expect(list(tid)).toBeNull();
+    await flushPublication(() => {
+      connection.onControlMessage({ type: "task_deleted", tid: 44 });
+    });
+    expect(pane(44)).toBeNull();
+    await advance(0);
+    expect(list(tid)?.textContent).toContain(`Answer for ${tid}`);
+  },
+);
+
+it.each(["keydown", "pointerdown", "wheel", "input"])(
+  "waits for two quiet seconds after %s before evicting",
+  async (eventType) => {
+    const {
+      advance,
+      expectMounted,
+      pendingIdle,
+      pane,
+      runIdle,
+      visitOtherTasks,
+    } = await mountPaneCapApp();
+    await visitOtherTasks();
+    await advance(defaultUnrenderAfter);
+
+    await act(() => {
+      // The window listener must see activity even when it does not bubble.
+      pane(46)!.dispatchEvent(new Event(eventType));
+    });
+    await advance(500);
+    await runIdle();
+    expectMounted(...paneTaskIds.slice(0, 5));
+    await advance(defaultIdleDelay - 500 - 1);
+    expect(pendingIdle.size).toBe(0);
+    expectMounted(...paneTaskIds.slice(0, 5));
+    await advance(1);
+    expectMounted(...paneTaskIds.slice(0, 5));
+    await runIdle();
+    expectMounted(...paneTaskIds.slice(1, 5));
+  },
+);
+
+it("waits for held-button movement to stop and ignores hover", async () => {
+  const {
+    advance,
+    expectMounted,
+    pane,
+    pendingIdle,
+    runIdle,
+    visitOtherTasks,
+  } = await mountPaneCapApp();
+  await visitOtherTasks();
+  await advance(defaultUnrenderAfter);
+
+  const pointerMove = (buttons: number) =>
+    act(() => {
+      pane(46)!.dispatchEvent(new MouseEvent("pointermove", { buttons }));
+    });
+  await pointerMove(1);
+  await runIdle();
+  expectMounted(...paneTaskIds.slice(0, 5));
+
+  await advance(defaultIdleDelay - 1);
+  await pointerMove(1);
+  await advance(1);
+  await runIdle();
+  expectMounted(...paneTaskIds.slice(0, 5));
+
+  await advance(defaultIdleDelay - 2);
+  expect(pendingIdle.size).toBe(0);
+  await pointerMove(0);
+  await advance(1);
+  await runIdle();
+  expectMounted(...paneTaskIds.slice(1, 5));
+});
+
+it.each([false, true])(
+  "retains an actively scrolled-up pane (hidden bottom sample: %s)",
+  async (hiddenSample) => {
+    const { advance, expectMounted, pane, runIdle, scroll, visitOtherTasks } =
+      await mountPaneCapApp();
+    const firstPane = pane(tid);
+    await scroll(tid, -500);
+    await visitOtherTasks();
+    if (hiddenSample) {
+      expect(firstPane?.style.display).toBe("none");
+      await scroll(tid, 0);
+    }
+
+    await advance(defaultUnrenderAfter);
+    await runIdle();
+    expect(pane(tid)).toBe(firstPane);
+    expectMounted(tid, 44, 45, 46);
+  },
+);
+
+it("keeps five panes mounted when only the scrolled-up pane is old enough to evict", async () => {
+  const {
+    advance,
+    expectMounted,
+    pendingIdle,
+    runIdle,
+    scroll,
+    visitOtherTasks,
+  } = await mountPaneCapApp();
+  await scroll(tid, -2);
+  await advance(1000);
+  await visitOtherTasks();
+
+  await advance(defaultUnrenderAfter - 1000);
+  if (pendingIdle.size) await runIdle();
+  expectMounted(...paneTaskIds.slice(0, 5));
+  await advance(1000);
+  await runIdle();
+  expectMounted(tid, 44, 45, 46);
+});
+
+it("allows eviction after scrolling back to the bottom threshold", async () => {
+  const { advance, expectMounted, runIdle, scroll, visitOtherTasks } =
+    await mountPaneCapApp();
+  await scroll(tid, -2);
+  await scroll(tid, -1);
+  await visitOtherTasks();
+  await advance(defaultUnrenderAfter);
+  await runIdle();
+  expectMounted(backgroundTid, 44, 45, 46);
+});
+
+it("keeps an inline message edit until the user cancels it", async () => {
+  const {
+    advance,
+    expectMounted,
+    openTask,
+    pane,
+    runIdle,
+    visitOtherTasks,
+    revisitEvicted,
+  } = await mountPaneCapApp({ editable: true });
+  const firstPane = pane(tid)!;
+  await act(() => {
+    firstPane
+      .querySelector<HTMLButtonElement>('[title="Edit message"]')!
+      .click();
+  });
+  const edit = firstPane.querySelector<HTMLTextAreaElement>(".edit-textarea")!;
+  await act(() => {
+    edit.value = "Unsaved message edit";
+    edit.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await visitOtherTasks();
+  await advance(defaultUnrenderAfter);
+  await runIdle();
+  expect(pane(tid)).toBe(firstPane);
+  expect(edit.isConnected).toBe(true);
+  expect(edit.value).toBe("Unsaved message edit");
+
+  await openTask(tid);
+  await act(() => {
+    const cancel = Array.from(
+      firstPane.querySelectorAll<HTMLButtonElement>(".edit-actions button"),
+    ).find((button) => button.textContent === "Cancel");
+    assert(cancel);
+    cancel.click();
+  });
+  // Refresh the other four visits so the released pane is the oldest.
+  await revisitEvicted(backgroundTid);
+  for (const id of [44, 45, 46]) await openTask(id);
+  await advance(defaultUnrenderAfter);
+  await runIdle();
+  expectMounted(backgroundTid, 44, 45, 46);
+});
+
+it("remounts the evicted transcript from the store without requesting history", async () => {
+  const { advance, list, pane, runIdle, visitOtherTasks, revisitEvicted } =
+    await mountPaneCapApp();
+  const originalList = list(tid);
+  expect(originalList?.textContent).toContain(`Answer for ${tid}`);
+  await visitOtherTasks();
+  await advance(defaultUnrenderAfter);
+  await runIdle();
+  expect(pane(tid)).toBeNull();
+
+  connection.requestHistory.mockClear();
+  await revisitEvicted(tid);
+  expect(list(tid)).not.toBe(originalList);
+  expect(list(tid)?.textContent).toContain(`Answer for ${tid}`);
+  expect(connection.requestHistory).not.toHaveBeenCalled();
+});
+
+it("updates the store without rendering when a delta arrives for an evicted pane", async () => {
+  const {
+    advance,
+    flushPublication,
+    list,
+    pane,
+    runIdle,
+    takeCounts,
+    visitOtherTasks,
+    revisitEvicted,
+  } = await mountPaneCapApp();
+  await visitOtherTasks();
+  await advance(defaultUnrenderAfter);
+  await runIdle();
+  expect(pane(tid)).toBeNull();
+  takeCounts();
+
+  const renderHook = vi.spyOn(
+    options as { __r: (vnode: VNode) => void },
+    "__r",
+  );
+  try {
+    await flushPublication(() => {
+      connection.onTaskMessage(
+        tid,
+        {
+          type: "item/delta",
+          delta_type: "text_delta",
+          item_id: "answer",
+          content: " updated offscreen",
+        },
+        1,
+      );
+    });
+    expect(renderHook).not.toHaveBeenCalled();
+    expect(takeCounts()).toEqual(idlePaneCounts);
+  } finally {
+    renderHook.mockRestore();
+  }
+  expect(
+    [...store.getByTid(tid)!.blocks.values()].find(
+      (block) => block.itemId === "answer",
+    )?.text,
+  ).toBe(`Answer for ${tid} updated offscreen`);
+
+  await revisitEvicted(tid);
+  expect(list(tid)?.textContent).toContain(
+    `Answer for ${tid} updated offscreen`,
+  );
+});
+
+it("restores the ordinary composer draft after eviction", async () => {
+  const { advance, pane, runIdle, visitOtherTasks, revisitEvicted } =
+    await mountPaneCapApp();
+  const composer = () =>
+    pane(tid)?.querySelector<HTMLTextAreaElement>(".input-textarea");
+  const text = "Draft before eviction";
+  await act(() => {
+    composer()!.value = text;
+    composer()!.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+
+  await visitOtherTasks();
+  // The save debounce elapses during the eviction grace period.
+  await advance(defaultUnrenderAfter);
+  expect(
+    connection.saveDraft.mock.calls.map(([id, draft]) => [id, draft]),
+  ).toContainEqual([tid, text]);
+  await runIdle();
+  expect(pane(tid)).toBeNull();
+
+  await revisitEvicted(tid);
+  expect(composer()?.value).toBe(text);
+});
+
+it("flushes a pending composer draft save on eviction", async () => {
+  const {
+    advance,
+    flushPublication,
+    pane,
+    runIdle,
+    visitOtherTasks,
+    revisitEvicted,
+  } = await mountPaneCapApp();
+  const idleDelay = 100;
+  await flushPublication(() => {
+    publishServerStatus({
+      performance: {
+        rendered_tasks: {
+          target: 4,
+          unrender_after_ms: defaultUnrenderAfter,
+          idle_delay_ms: idleDelay,
+        },
+      },
+    });
+  });
+  const composer = () =>
+    pane(tid)?.querySelector<HTMLTextAreaElement>(".input-textarea");
+  await advance(defaultUnrenderAfter);
+  const text = "Draft awaiting its debounce";
+  await act(() => {
+    // Leave the composer unfocused so switching does not flush on blur.
+    composer()!.blur();
+    composer()!.value = text;
+    composer()!.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await visitOtherTasks();
+  await advance(idleDelay);
+  expect(connection.saveDraft).not.toHaveBeenCalled();
+
+  await runIdle();
+  expect(pane(tid)).toBeNull();
+  expect(connection.saveDraft).toHaveBeenCalledExactlyOnceWith(
+    tid,
+    text,
+    "unmount",
+  );
+
+  await revisitEvicted(tid);
+  expect(composer()?.value).toBe(text);
+});
+
+it.each([false, true])(
+  "preserves suggestion attribution through eviction unless a remote edit changes the draft (%s)",
+  async (remoteEdit) => {
+    const {
+      advance,
+      flushPublication,
+      pane,
+      runIdle,
+      visitOtherTasks,
+      revisitEvicted,
+    } = await mountPaneCapApp();
+    const text = "Suggested reply";
+    const traceId = "2026-11-28T12:00:00-7-1234abcd";
+    await flushPublication(() => {
+      publishServerStatus({}, true);
+      connection.onControlMessage({
+        type: "suggestions_update",
+        tid,
+        suggestions: [text],
+        trace_id: traceId,
+      });
+    });
+    await act(() => {
+      pane(tid)!
+        .querySelector(".btn-suggestion")!
+        .dispatchEvent(
+          new MouseEvent("click", { bubbles: true, shiftKey: true }),
+        );
+    });
+    await visitOtherTasks();
+    await advance(defaultUnrenderAfter);
+    await runIdle();
+    expect(pane(tid)).toBeNull();
+
+    const sentText = remoteEdit ? "Changed on another client" : text;
+    if (remoteEdit) {
+      await flushPublication(() => {
+        connection.onControlMessage({
+          type: "draft_updated",
+          tid,
+          old_draft: text,
+          new_draft: sentText,
+        });
+      });
+    }
+    await revisitEvicted(tid);
+    expect(
+      pane(tid)?.querySelector<HTMLTextAreaElement>(".input-textarea")?.value,
+    ).toBe(sentText);
+    await act(() => {
+      pane(tid)!.querySelector<HTMLButtonElement>(".btn-send")!.click();
+    });
+    onTestFinished(() => {
+      for (const [, , nonce] of connection.sendMessage.mock.calls)
+        outbox.remove(nonce);
+    });
+    expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
+      tid,
+      [{ type: "text", text: sentText }],
+      expect.any(String),
+    );
+    if (remoteEdit) {
+      expect(connection.sendSuggestionOutcome).not.toHaveBeenCalled();
+    } else {
+      expect(connection.sendSuggestionOutcome).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        traceId,
+        0,
+        "fill",
+        text,
+      );
+    }
+  },
+);
+
+it("wakes eviction when a hidden pane's editor closes on peer history reload", async () => {
+  const {
+    advance,
+    expectMounted,
+    flushPublication,
+    pane,
+    pendingIdle,
+    runIdle,
+    scroll,
+    visitLoadedTask,
+  } = await mountPaneCapApp({ editable: true });
+  const firstPane = pane(tid)!;
+  await act(() => {
+    firstPane
+      .querySelector<HTMLButtonElement>('[title="Edit message"]')!
+      .click();
+  });
+  expect(firstPane.querySelector(".edit-textarea")).not.toBeNull();
+  for (const id of [backgroundTid, 44, 45]) {
+    await visitLoadedTask(id);
+    await scroll(id, -500);
+  }
+  await visitLoadedTask(46);
+  await advance(defaultUnrenderAfter);
+  expectMounted(...paneTaskIds.slice(0, 5));
+  expect(pendingIdle.size).toBe(0);
+  expect(firstPane.style.display).toBe("none");
+
+  await flushPublication(() => {
+    connection.onControlMessage({ type: "task_reload", tid, reason: "edit" });
+  });
+  expect(firstPane.querySelector(".edit-textarea")).toBeNull();
+  expectMounted(...paneTaskIds.slice(0, 5));
+  await runIdle();
+  expectMounted(...paneTaskIds.slice(1, 5));
 });

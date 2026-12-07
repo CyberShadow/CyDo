@@ -1,6 +1,6 @@
 import { createDraftImageUploads } from "./draftImageUploads";
 import { uploadDraftImage } from "./draftImages";
-import type { ComponentProps } from "preact";
+import type { ComponentChildren, ComponentProps } from "preact";
 import { memo } from "preact/compat";
 import {
   attentionTids,
@@ -50,7 +50,16 @@ import {
   Sidebar,
   flatTaskOrder,
 } from "./components/Sidebar";
-import { DraftSessionView, SessionView } from "./components/SessionView";
+import {
+  DraftSessionView,
+  SessionLoading,
+  SessionView,
+} from "./components/SessionView";
+import {
+  PaneContext,
+  useMountedPanes,
+  type PaneRetention,
+} from "./mountedPanes";
 import { SystemBanner } from "./components/SystemBanner";
 import { WelcomePage } from "./components/WelcomePage";
 import { RefreshWorkspacesButton } from "./components/RefreshWorkspacesButton";
@@ -130,6 +139,9 @@ type TaskPaneProps = Omit<
   "createdByTid" | "settingsAgent" | "agentDisplayName" | "subtaskEnd"
 > & {
   tasksLoaded: boolean;
+  retention: PaneRetention;
+  loadingRemount: boolean;
+  onFinishRemount: (uuid: string) => void;
   taskTypeInfo: TaskManager["taskTypeInfo"];
   settingsAgents: NonNullable<
     ComponentProps<typeof SessionView>["settingsAgents"]
@@ -138,10 +150,46 @@ type TaskPaneProps = Omit<
 
 const TaskPane = memo(function TaskPane({
   tasksLoaded,
+  retention,
+  loadingRemount,
+  onFinishRemount,
   taskTypeInfo,
   ...props
 }: TaskPaneProps) {
   const { uuid, settingsAgents } = props;
+  const pane = useMemo(
+    () => ({
+      reportScroll: (up: boolean) => {
+        retention.setScrolledUp(uuid, up);
+      },
+      hold: () => retention.hold(uuid),
+    }),
+    [retention, uuid],
+  );
+  useLayoutEffect(
+    () => () => {
+      retention.forget(uuid);
+    },
+    [retention, uuid],
+  );
+  const loadingRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!loadingRemount) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const observer = new ResizeObserver(() => {
+      // The first layout of the placeholder precedes its paint, even if
+      // navigation committed inside this frame's animation callbacks.
+      observer.disconnect();
+      timer = setTimeout(() => {
+        onFinishRemount(uuid);
+      }, 0);
+    });
+    observer.observe(loadingRef.current!);
+    return () => {
+      observer.disconnect();
+      clearTimeout(timer);
+    };
+  }, [loadingRemount, onFinishRemount, uuid]);
   const identity = useTaskProjection(uuid, paneIdentity);
   const lineage = useTaskIndex("lineage");
   const result = lineage.get(uuid);
@@ -174,18 +222,93 @@ const TaskPane = memo(function TaskPane({
       data-tid={identity.tid}
       style={{ display: props.isActive ? "contents" : "none" }}
     >
-      <SessionView
-        {...props}
-        createdByTid={identity.creatorTid}
-        settingsAgent={agent}
-        settingsAllowedAgents={savedType?.allowed_agents}
-        settingsRetainedAgents={savedType?.retained_agents}
-        agentDisplayName={agent?.display_name ?? agent?.driver}
-        subtaskEnd={subtaskEnd}
-      />
+      {loadingRemount ? (
+        <div class="session-body" ref={loadingRef}>
+          <SessionLoading />
+        </div>
+      ) : (
+        <PaneContext.Provider value={pane}>
+          <SessionView
+            {...props}
+            createdByTid={identity.creatorTid}
+            settingsAgent={agent}
+            settingsAllowedAgents={savedType?.allowed_agents}
+            settingsRetainedAgents={savedType?.retained_agents}
+            agentDisplayName={agent?.display_name ?? agent?.driver}
+            subtaskEnd={subtaskEnd}
+          />
+        </PaneContext.Provider>
+      )}
     </div>
   );
 });
+
+type PaneIndex = ReturnType<typeof useTaskIndex<"panes">>;
+type PaneEntry = NonNullable<ReturnType<PaneIndex["get"]>>;
+
+function TaskPaneHost({
+  panes,
+  activeTaskId,
+  browserTaskId,
+  draftTid,
+  ui,
+  renderPane,
+}: {
+  panes: PaneIndex;
+  activeTaskId: string | null;
+  browserTaskId: string | null;
+  draftTid: number | null;
+  ui: TaskManager["ui"];
+  renderPane: (
+    pane: PaneEntry,
+    isActive: boolean,
+    loadingRemount: boolean,
+    retention: PaneRetention,
+    finishRemount: (uuid: string) => void,
+  ) => ComponentChildren;
+}) {
+  const isEligible = (uuid: string) => {
+    const pane = panes.get(uuid);
+    return (
+      pane !== undefined &&
+      (draftTid === null || pane.tid !== draftTid) &&
+      !pane.pendingEmpty &&
+      (pane.everLoaded ||
+        pane.historyLoaded ||
+        String(pane.tid) === activeTaskId ||
+        String(pane.tid) === browserTaskId)
+    );
+  };
+  let activeUuid: string | null = null;
+  let browserUuid: string | null = null;
+  for (const pane of panes.values()) {
+    if (!isEligible(pane.uuid)) continue;
+    if (String(pane.tid) === activeTaskId) activeUuid = pane.uuid;
+    else if (String(pane.tid) === browserTaskId) browserUuid = pane.uuid;
+  }
+  const { mountedSet, evicted, retention, finishRemount } = useMountedPanes(
+    activeUuid,
+    browserUuid,
+    isEligible,
+    ui,
+  );
+  return (
+    <>
+      {Array.from(panes.values(), (pane) => {
+        const isActive = pane.uuid === activeUuid || pane.uuid === browserUuid;
+        return isEligible(pane.uuid) && (isActive || mountedSet.has(pane.uuid))
+          ? renderPane(
+              pane,
+              isActive,
+              evicted.has(pane.uuid),
+              retention,
+              finishRemount,
+            )
+          : null;
+      })}
+    </>
+  );
+}
 
 function AppContent() {
   const [controlledImageStore] = useState(createControlledImageStore);
@@ -784,32 +907,31 @@ function AppContent() {
                       />
                     </div>
                   )}
-                  {Array.from(panes.values())
-                    .filter(
-                      (pane) =>
-                        !(
-                          draftRoute?.kind === "resolved" &&
-                          draftRoute.remoteTid === pane.tid
-                        ) &&
-                        !pane.pendingEmpty &&
-                        (pane.everLoaded ||
-                          pane.historyLoaded ||
-                          String(pane.tid) === activeTaskId ||
-                          String(pane.tid) === browserTaskId),
-                    )
-                    .map((pane) => {
+                  <TaskPaneHost
+                    panes={panes}
+                    activeTaskId={activeTaskId}
+                    browserTaskId={browserTaskId}
+                    draftTid={draftTid}
+                    ui={ui}
+                    renderPane={(
+                      pane,
+                      isActive,
+                      loadingRemount,
+                      retention,
+                      finishRemount,
+                    ) => {
                       if (pane.tid === null) {
                         throw new Error("Task pane requires a numeric tid");
                       }
-                      const isActive =
-                        String(pane.tid) === activeTaskId ||
-                        String(pane.tid) === browserTaskId;
                       return (
                         <TaskPane
                           key={pane.uuid}
                           uuid={pane.uuid}
                           tasksLoaded={tasksLoaded}
                           isActive={isActive}
+                          retention={retention}
+                          loadingRemount={loadingRemount}
+                          onFinishRemount={finishRemount}
                           importWorkspace={
                             pane.tid === activeTid ? activeWorkspace : undefined
                           }
@@ -825,11 +947,7 @@ function AppContent() {
                           tasksLoading={tasksLoading}
                           onSend={send}
                           draftImageUploads={draftImageUploads}
-                          outlineOpen={
-                            outlineOpen &&
-                            (String(pane.tid) === activeTaskId ||
-                              String(pane.tid) === browserTaskId)
-                          }
+                          outlineOpen={outlineOpen && isActive}
                           onToggleOutline={toggleOutline}
                           onCloseOutline={closeOutline}
                           onInterrupt={interrupt}
@@ -882,7 +1000,8 @@ function AppContent() {
                           onEditRawEvent={editRawEvent}
                         />
                       );
-                    })}
+                    }}
+                  />
                   {!draftRoute && !activeTaskPaneRenderable && (
                     <>
                       {placeholderBar}

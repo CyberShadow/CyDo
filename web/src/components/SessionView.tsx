@@ -1,3 +1,4 @@
+import { PaneContext } from "../mountedPanes";
 import type { TaskState } from "../types";
 import type { DraftImageUploads } from "../draftImageUploads";
 import { agentPickerReady } from "../draftReconciler";
@@ -11,6 +12,7 @@ import { isInteractiveTarget } from "../utils";
 import { LocalFileContext } from "./LocalFileContext";
 import { memo } from "preact/compat";
 import {
+  useContext,
   useRef,
   useEffect,
   useLayoutEffect,
@@ -844,22 +846,10 @@ function SessionViewInner({
       )}
       <div class="session-body">
         {!task.historyLoaded ? (
-          <div class="session-loading">
-            <span>Loading session…</span>
-            {task.historyTotal != null && task.historyTotal > 0 && (
-              <div class="session-loading-progress">
-                <div
-                  class="session-loading-bar"
-                  style={{
-                    width: `${Math.min(
-                      100,
-                      ((task.historyReceived ?? 0) / task.historyTotal) * 100,
-                    )}%`,
-                  }}
-                />
-              </div>
-            )}
-          </div>
+          <SessionLoading
+            received={task.historyReceived}
+            total={task.historyTotal}
+          />
         ) : !task.hasMessages &&
           !task.isProcessing &&
           subtaskEnd === undefined ? (
@@ -1004,6 +994,30 @@ const OutlineHost = memo(function OutlineHost({
   );
 });
 
+export function SessionLoading({
+  received,
+  total,
+}: {
+  received?: number | null;
+  total?: number | null;
+}) {
+  return (
+    <div class="session-loading">
+      <span>Loading session…</span>
+      {total != null && total > 0 && (
+        <div class="session-loading-progress">
+          <div
+            class="session-loading-bar"
+            style={{
+              width: `${Math.min(100, ((received ?? 0) / total) * 100)}%`,
+            }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
 type TranscriptHostProps = Pick<
   Props,
   | "uuid"
@@ -1047,11 +1061,13 @@ const TranscriptHost = memo(function TranscriptHost({
   openFileViewer,
   containerRef,
 }: TranscriptHostProps) {
+  const pane = useContext(PaneContext);
   const task = useTaskProjection(uuid, transcriptFrame)!;
   const canMutateHistory = task.status !== "importable";
   return (
     <MessageList
       containerRef={containerRef}
+      onScrollStateChange={isActive ? pane.reportScroll : undefined}
       taskUuid={uuid}
       taskTid={tid}
       messages={task.messages}

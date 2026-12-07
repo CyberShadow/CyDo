@@ -7,13 +7,20 @@ export type OrdinaryDraftUpdate = Pick<
 >;
 
 export type OrdinaryDraftListener = (text: string) => void;
+export type DraftSuggestionOrigin = {
+  traceId: string;
+  index: number;
+  action: "typed" | "fill" | "drag";
+};
+
 type SaveDraft = (text: string) => boolean;
 
 export interface OrdinaryDraftStore {
   ensure(taskUuid: string, initialText: string): string;
   read(taskUuid: string): string | undefined;
+  readSuggestionOrigin(taskUuid: string): DraftSuggestionOrigin | undefined;
   presence(taskUuid: string): boolean | undefined;
-  write(taskUuid: string, text: string): void;
+  write(taskUuid: string, text: string, origin?: DraftSuggestionOrigin): void;
   discard(taskUuid: string): void;
   save(taskUuid: string, save: SaveDraft): void;
   recover(taskUuid: string, drafts: readonly RecoveredDraft[]): boolean;
@@ -30,6 +37,7 @@ export interface OrdinaryDraftStore {
 
 type Entry = {
   text: string;
+  suggestionOrigin?: DraftSuggestionOrigin;
   recoveredSeq: number;
   recoveryPending: boolean;
   listener: OrdinaryDraftListener | null;
@@ -107,14 +115,19 @@ export function createOrdinaryDraftStore(
       return entries.get(taskUuid)?.text;
     },
 
+    readSuggestionOrigin(taskUuid) {
+      return entries.get(taskUuid)?.suggestionOrigin;
+    },
+
     presence(taskUuid) {
       const entry = entries.get(taskUuid);
       return entry && hasDraftText(entry.text);
     },
 
-    write(taskUuid, text) {
+    write(taskUuid, text, origin) {
       const entry = entryFor(taskUuid);
       const presenceChanged = hasDraftText(entry.text) !== hasDraftText(text);
+      if (text !== entry.text || origin) entry.suggestionOrigin = origin;
       entry.text = text;
       entry.listener?.(text);
       if (presenceChanged) onPresenceChange?.(taskUuid, hasDraftText(text));
@@ -124,6 +137,7 @@ export function createOrdinaryDraftStore(
       const entry = entryFor(taskUuid);
       const presenceChanged = hasDraftText(entry.text);
       entry.text = "";
+      entry.suggestionOrigin = undefined;
       entry.recoveryPending = false;
       entry.listener?.("");
       if (presenceChanged) onPresenceChange?.(taskUuid, false);
@@ -145,6 +159,7 @@ export function createOrdinaryDraftStore(
       if (next === current) return false;
       const presenceChanged = hasDraftText(current) !== hasDraftText(next);
       entry.text = next;
+      entry.suggestionOrigin = undefined;
       entry.recoveryPending = true;
       entry.listener?.(next);
       if (presenceChanged) onPresenceChange?.(taskUuid, hasDraftText(next));
@@ -170,6 +185,7 @@ export function createOrdinaryDraftStore(
         (entry.recoveryPending || entry.text !== "")
       )
         return false;
+      if (entry.text !== new_draft) entry.suggestionOrigin = undefined;
       entry.text = new_draft;
       entry.recoveryPending = false;
       entry.listener?.(new_draft);
