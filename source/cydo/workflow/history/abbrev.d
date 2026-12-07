@@ -82,13 +82,22 @@ package(cydo) string messageText(P)(const ref P event)
 private string abbreviateText(string text, size_t threshold)
 {
 	import std.regex : replaceAll;
+	import std.utf : validate;
 	import ae.utils.regex : re;
 
+	validate(text);
 	text = text.replaceAll(re!`\s+`, " ");
 	if (text.length <= threshold)
 		return text;
 	auto keepEach = threshold / 2 - 3;
-	return text[0 .. keepEach] ~ " [...] " ~ text[$ - keepEach .. $];
+	auto prefixEnd = keepEach;
+	auto suffixStart = text.length - keepEach;
+	// Move cuts inward past UTF-8 continuation bytes to stay within the byte budget.
+	while ((text[prefixEnd] & 0xC0) == 0x80)
+		prefixEnd--;
+	while (suffixStart < text.length && (text[suffixStart] & 0xC0) == 0x80)
+		suffixStart++;
+	return text[0 .. prefixEnd] ~ " [...] " ~ text[suffixStart .. $];
 }
 
 /// Build an abbreviated conversation history string from raw history envelope strings.
@@ -388,6 +397,29 @@ unittest
 	assert(!abbreviated.canFind("\n"));
 }
 
+@("Text abbreviation keeps whole UTF-8 characters at both cuts")
+unittest
+{
+	import std.array : replicate;
+	import std.utf : validate;
+
+	auto original = "🙂".replicate(40) ~ "🚀".replicate(40);
+	auto abbreviated = abbreviateText(original, 256);
+
+	validate(abbreviated);
+	assert(abbreviated == "🙂".replicate(31) ~ " [...] " ~ "🚀".replicate(31));
+}
+
+@("Text abbreviation rejects malformed UTF-8 before truncating")
+unittest
+{
+	import std.array : replicate;
+	import std.exception : assertThrown;
+	import std.utf : UTFException;
+
+	assertThrown!UTFException(abbreviateText("\x80".replicate(300), 256));
+}
+
 @("Message text decodes fields in priority order and preserves legacy fallbacks")
 unittest
 {
@@ -475,6 +507,31 @@ unittest
 		`{"tid":1,"event":{"item_id":"reply","text":"observable if misclassified","delta_type":"thinking_delta",`
 			~ `"input":{"delta_type":"text_delta"},"type":"item/delta"}}`,
 	]) == "[Session: 0 user messages, 0 tool uses]\n\n");
+}
+
+@("Abbreviated history preserves UTF-8 across matched assistant text deltas")
+unittest
+{
+	import std.array : replicate;
+	import std.utf : validate;
+
+	string delta(string content)
+	{
+		return `{"tid":1,"event":{"type":"item/delta","item_id":"reply","delta_type":"text_delta","content":"`
+			~ content ~ `"}}`;
+	}
+
+	auto history = buildAbbreviatedHistoryFromStrings([
+		`{"tid":1,"event":{"type":"item/started","item_type":"text","item_id":"reply"}}`,
+		delta("🙂".replicate(25)),
+		delta("🙂".replicate(10) ~ "🚀".replicate(15)),
+		delta("🚀".replicate(25)),
+		`{"tid":1,"event":{"type":"item/completed","item_id":"reply"}}`,
+	]);
+
+	validate(history);
+	assert(history == "[Session: 0 user messages, 0 tool uses]\n\nA: "
+		~ "🙂".replicate(31) ~ " [...] " ~ "🚀".replicate(31));
 }
 
 @("Abbreviated live history prefers completion text over streamed text")

@@ -9,6 +9,7 @@ import std.logger : tracef, warningf;
 import std.path : buildPath;
 import std.random : uniform;
 import std.regex : ctRegex, matchFirst;
+import std.utf : UTFException;
 
 import ae.utils.json : jsonParse, toJson;
 
@@ -206,7 +207,14 @@ public:
 		string[] envelopes;
 		foreach (ref d; td.history)
 			envelopes ~= cast(string) d.toGC();
-		auto history = buildAbbreviatedHistoryFromStrings(envelopes);
+		string history;
+		try
+			history = buildAbbreviatedHistoryFromStrings(envelopes);
+		catch (UTFException e)
+		{
+			warningf("generateSuggestions[%d]: invalid history text: %s", tid, e.msg);
+			return;
+		}
 		if (history.length == 0)
 		{
 			tracef("generateSuggestions[%d]: empty history, skipping", tid);
@@ -642,6 +650,37 @@ unittest
 	drainNextTicks();
 	assert(agent.requests.length == 2);
 	assert(broadcasts == [GeneratedSuggestions(["fresh"])] && task.lastSuggestions.items == ["fresh"]);
+}
+
+@("Delayed suggestion jobs discard malformed history without starting a request")
+unittest
+{
+	import ae.sys.data : Data;
+	import std.array : replicate;
+	import std.string : representation;
+	import cydo.domain.tasks.model : Watermark;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto task = TaskData(1, "local", "/tmp");
+	task.history.reset(Watermark.none());
+	task.history.appendLive(Data((`{"tid":1,"timestamp":0,"event":{"type":"item/started",`
+		~ `"item_type":"user_message","text":"` ~ "\x80".replicate(300) ~ `"}}`).representation), null);
+	void delegate() historyReady;
+	auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+		getTask: (int tid) => &task,
+		suggestionsEnabled: () => true,
+		hasSubscribers: (int tid) => true,
+		whenHistoryLoaded: (int tid, void delegate() ready) { historyReady = ready; },
+		readPromptFile: delegate string(int, string, string[string]) { assert(false, "suggestion prompt read"); },
+		agentForTask: delegate Agent(int) { assert(false, "suggestion agent requested"); },
+		broadcastSuggestionsUpdate: (int, GeneratedSuggestions) { assert(false, "suggestions broadcast"); },
+	));
+
+	jobs.generateSuggestions(1);
+	assert(historyReady !is null);
+	historyReady();
+	drainNextTicks();
+	assert(task.suggestGenHandle is null && !task.suggestPending);
 }
 
 @("Closing derived text jobs discards pending work and rejects new requests")
