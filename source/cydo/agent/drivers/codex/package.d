@@ -34,7 +34,7 @@ version (unittest) import ae.net.asockets : ConnectionState, DisconnectType,
 version (unittest) import ae.utils.jsonrpc : JsonRpcRequest;
 
 import cydo.foundation.system.framing : isSystemFramed;
-import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, DriverHistory, DriverHistoryLaunch,
+import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, RewindResult, SessionConfig,
 	SessionMeta, oneShotFailure;
@@ -6213,7 +6213,7 @@ unittest
 	SessionConfig config;
 	config.workspace = "workspace";
 	observe(agent.loadHistory("thread", profile, () => null, delegate const(bool[string])() => null,
-		() => DriverHistoryLaunch(launch, config)));
+		() => DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config)));
 	read = connection.takeRequest("thread/read");
 
 	// The codec settles the read when the app-server exits.
@@ -6266,7 +6266,7 @@ unittest
 	outcomes = null;
 	auto otherProfile = NativeHistoryProfile(AgentDriver.codex, "/other-codex-profile");
 	observe(agent.loadHistory("thread", otherProfile, () => null, delegate const(bool[string])() => null,
-		() => DriverHistoryLaunch(launch, config)));
+		() => DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config)));
 	drainNextTicks();
 	assert(outcomes == ["Codex history for session thread belongs to " ~ otherProfile.root
 		~ " but the launch resolves to " ~ profile.root]);
@@ -6313,7 +6313,7 @@ version (unittest) private struct TestCodexStartup
 		SessionConfig config;
 		config.workspace = workspace;
 		return agent.loadHistory("thread", launch.nativeHistoryProfile, () => null, delegate const(bool[string])() => null,
-			() => DriverHistoryLaunch(launch, config));
+			() => DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config));
 	}
 }
 
@@ -6593,7 +6593,7 @@ unittest
 		(Exception e) { routeFailure = e.msg; }).ignoreResult();
 	string historyFailure;
 	agent.loadHistory("thread", launch.nativeHistoryProfile, () => null, delegate const(bool[string])() => null,
-		() => DriverHistoryLaunch(launch, config))
+		() => DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config))
 		.then((DriverHistory) { assert(false, "failed startup loaded history"); },
 			(Exception e) { historyFailure = e.msg; }).ignoreResult();
 

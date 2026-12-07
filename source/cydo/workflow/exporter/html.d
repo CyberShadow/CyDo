@@ -7,7 +7,7 @@ import std.typecons : Nullable;
 import ae.sys.data : Data;
 import ae.utils.json : JSONFragment, jsonParse, toJson;
 
-import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch,
+import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, SessionConfig;
 import cydo.agent.resolver : checkedAgentExecutable, tryCreateConfiguredAgent, resolveTaskAgentName;
 import cydo.runtime.config : AgentDriver, CydoConfig, memoryLimitingInUse;
@@ -42,7 +42,7 @@ private string[] driverServedEvents(DriverServedHistoryAgent driver,
 		launched = true;
 		SessionConfig config;
 		config.workspace = t.workspace;
-		return DriverHistoryLaunch(launch, config);
+		return DriverHistoryLaunch(t.tid, DriverHistoryLockPolicy.failIfBusy, launch, config);
 	}).then((DriverHistory loaded) { history = loaded; },
 		(Exception e) { failure = e; }).ignoreResult();
 	socketManager.loop();

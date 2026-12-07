@@ -77,9 +77,22 @@ async function runSessionCycle(
   // master fd-leak.spec.ts:77
   // master fd-leak.spec.ts:121
   await expect(view.locator(".suggestions")).toBeVisible();
+  const beforeKill = client.frames.length;
   // master fd-leak.spec.ts:81
   // master fd-leak.spec.ts:124
   await killTask(client, tid);
+  // Agy can start a cold history worker after the task worker has exited.
+  // Wait for the exit reload before waiting for its tracked history response.
+  if (agentType === "agy") {
+    await client.waitFor(`task ${tid} reloads history after kill`, () =>
+      client.frames
+        .slice(beforeKill)
+        .some(
+          (frame) =>
+            "type" in frame && frame.type === "task_reload" && frame.tid === tid,
+        ),
+    );
+  }
   await client.waitForHistory();
   await client.waitFor("backend child processes from the session cycle to exit", () =>
     backendChildren(backendPid).every((pid) => previousChildren.has(pid)),

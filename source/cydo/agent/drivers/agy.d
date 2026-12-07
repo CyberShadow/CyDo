@@ -1,13 +1,13 @@
 module cydo.agent.drivers.agy;
 import cydo.runtime.launch.types : MemoryKill;
 
-import core.time : Duration, seconds;
+import core.time : Duration, msecs, seconds;
 
 import std.algorithm : startsWith;
 import std.array : join;
 import std.conv : to;
 import std.exception : enforce;
-import std.file : attrIsFile, exists, isDir, mkdirRecurse, rmdirRecurse;
+import std.file : attrIsDir, attrIsFile, exists, isDir, mkdirRecurse, rmdirRecurse;
 import std.format : format;
 import std.logger : warningf;
 import std.path : baseName, buildPath, dirName;
@@ -15,6 +15,7 @@ import std.string : indexOf, strip;
 import std.typecons : Nullable;
 
 import ae.net.asockets : onNextTick, socketManager;
+import ae.sys.timing : setTimeout;
 import ae.utils.array : nonNull;
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcResponse;
@@ -23,10 +24,10 @@ import ae.utils.promise.await : async, await;
 import ae.utils.time.types : AbsTime;
 
 import cydo.agent.acp;
-import cydo.agent.contract : Agent, DiscoveredSession, DriverHistory, DriverHistoryLaunch,
+import cydo.agent.contract : Agent, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, HistoryReplay, InterruptedToolCallRepair, NativeSessionMetadataAgent,
 	PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
-import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, SandboxInitLaunch;
+import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ReadinessQueue, SandboxInitLaunch;
 import cydo.agent.session : AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	betweenTurnsRejection, EndingCause, EndMode, MessageSource, ModelChange,
 	PermissionPromptSession, SessionEnding, SubmissionHistoryCancelled,
@@ -527,6 +528,113 @@ private AcpProcess spawnAgyOneShot(ProcessLaunch launch)
 // AgySession — AgentSession backed by `agy acp`.
 // ---------------------------------------------------------------------------
 
+private string ensureAgyLockDirectory(string profileRoot)
+{
+	import core.stdc.errno : EEXIST, errno;
+	import core.sys.posix.sys.stat : mkdir;
+	import std.conv : octal;
+	import std.exception : errnoEnforce;
+	import std.string : toStringz;
+
+	auto path = buildPath(profileRoot, "cydo-locks");
+	if (mkdir(path.toStringz, octal!700) != 0)
+	{
+		errnoEnforce(errno == EEXIST, "Cannot create " ~ path);
+		enforce(attrIsDir(existingPathAttributes(path, false)),
+			"Antigravity lock path is not a directory: " ~ path);
+	}
+	return path;
+}
+
+private struct AgyLease { void delegate() release; }
+
+private AgyLease acquireAgyWorkerLock(string profileRoot, int tid,
+	DriverHistoryLockPolicy policy, bool delegate() abandon = null) @async
+{
+	import core.stdc.errno : EINTR, EWOULDBLOCK, errno;
+	import core.sys.linux.sys.file : flock, LOCK_EX, LOCK_NB;
+	import core.sys.posix.fcntl : open, O_CLOEXEC, O_CREAT, O_NOFOLLOW, O_RDWR;
+	import core.sys.posix.unistd : close;
+	import std.conv : octal;
+	import std.exception : errnoEnforce;
+	import std.string : toStringz;
+
+	if (abandon !is null && abandon())
+		return AgyLease.init;
+	auto directory = ensureAgyLockDirectory(profileRoot);
+	auto path = buildPath(directory, format("task-%d.lock", tid));
+	// The host holds the lock through worker reap. A hard backend SIGKILL
+	// can release it just before bwrap's parent-death signal kills the worker.
+	auto fd = open(path.toStringz, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, octal!600);
+	errnoEnforce(fd >= 0, "Cannot open Antigravity worker lock " ~ path);
+	bool acquired;
+	scope (exit) if (!acquired) close(fd);
+	while (flock(fd, LOCK_EX | LOCK_NB) != 0)
+	{
+		if (errno == EINTR)
+			continue;
+		errnoEnforce(errno == EWOULDBLOCK, "Cannot acquire Antigravity worker lock " ~ path);
+		enforce(policy == DriverHistoryLockPolicy.wait,
+			format("Antigravity task %d has a live or loading worker. Export its history after the worker exits.", tid));
+		if (abandon !is null && abandon())
+			return AgyLease.init;
+		auto delay = new Promise!void;
+		setTimeout(() => delay.fulfill(), 50.msecs);
+		delay.await;
+	}
+	acquired = true;
+	return AgyLease(() { close(fd); });
+}
+
+@("Antigravity worker locks block replacement readers and reject busy exports")
+unittest
+{
+	import cydo.foundation.testing : TestDir;
+
+	auto dir = TestDir("agy-worker-lock");
+	auto profile = buildPath(dir.path, "profile");
+	mkdirRecurse(profile);
+	bool completed;
+	async({
+		auto owner = acquireAgyWorkerLock(profile, 1, DriverHistoryLockPolicy.wait).release;
+		scope (exit) if (owner !is null) owner();
+		auto original = new AgyAgent;
+		auto replacement = new AgyAgent;
+		auto launch = DriverHistoryLaunch(1, DriverHistoryLockPolicy.failIfBusy, ProcessLaunch.init, SessionConfig.init);
+		launch.processLaunch.nativeHistoryProfile.root = profile;
+		const(bool[string]) turnIds() { return null; }
+		foreach (agent; [original, replacement])
+		{
+			Exception failure;
+			try
+				agent.loadHistory("native", launch.processLaunch.nativeHistoryProfile, () => null,
+					&turnIds, () => launch).await;
+			catch (Exception e)
+				failure = e;
+			assert(failure !is null && failure.msg.startsWith("Antigravity task 1 has a live or loading worker"));
+		}
+		// The replacement must wait for the cold reader before spawning.
+		replacement.spawnWorkerForTest_ = () {
+			throw new Exception("Worker launch refused");
+		};
+		auto session = replacement.createSession(1, "native", launch.processLaunch);
+		auto exited = new Promise!void;
+		session.onExit = (int status) {
+			assert(status == 1);
+			exited.fulfill();
+		};
+		assert(session.startupFailure.length == 0);
+		assert(!session.canKill);
+		owner();
+		owner = null;
+		exited.await;
+		assert(session.startupFailure == "Worker launch refused");
+		completed = true;
+	}).then(() {}, (Exception e) { assert(false, e.msg); }).ignoreResult();
+	socketManager.loop();
+	assert(completed);
+}
+
 final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, PermissionPromptSession
 {
 	private struct QueuedPrompt
@@ -537,6 +645,7 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 	}
 
 	private AcpProcess server_;
+	private void delegate() releaseWorker_;
 	private int tid_;
 	private string resumeSessionId_;
 	private string sessionId_;
@@ -550,9 +659,9 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 
 	private bool sessionReady_;
 	private bool loadingResumedHistory_;
-	private bool resumedHistorySettled_;
+	private bool historySettled_;
 	private TranslatedEvent[] resumedHistoryEvents_;
-	private Promise!DriverHistory resumedHistory_;
+	private ReadinessQueue historyReady_;
 	private bool turnInFlight_;
 	private bool endingRequested_;
 	private bool exited_;
@@ -574,7 +683,8 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 	private ToolCallRuling delegate(ToolPermissionRequest) preToolUseHandler_;
 	private bool[string] pendingPermissionToolIds_;
 
-	this(int tid, string resumeSessionId, ProcessLaunch launch, SessionConfig config)
+	private this(int tid, string resumeSessionId, ProcessLaunch launch, SessionConfig config,
+		AcpProcess delegate() spawnWorker)
 	{
 		tid_ = tid;
 		resumeSessionId_ = resumeSessionId;
@@ -583,24 +693,26 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 		config_ = config;
 		translator_ = new AgyUpdateTranslator(false, config.model, config.effort);
 		output_ = new SessionOutput;
-		if (resumeSessionId_.length > 0)
-		{
-			replayTranslator_ = new AgyUpdateTranslator(replayMode: true);
-			resumedHistory_ = new Promise!DriverHistory;
-		}
-
-		server_ = spawnAgyAcp(launch, format("agy-%d", tid), "Antigravity ACP",
-			bypassPermissions: config.permissions.policy == "allow");
-		server_.registerSession("", this);
-		async(&startSession).ignoreResult();
+		replayTranslator_ = new AgyUpdateTranslator(replayMode: true);
+		async(() => startSession(spawnWorker)).ignoreResult();
 	}
 
 	// ---- Lifecycle setup after ACP initialize + authenticate ----
 
-	private void startSession() @async
+	private void startSession(AcpProcess delegate() spawnWorker) @async
 	{
 		try
 		{
+			releaseWorker_ = acquireAgyWorkerLock(launch_.nativeHistoryProfile.root, tid_,
+				DriverHistoryLockPolicy.wait, () => endingRequested_).release;
+			if (endingRequested_)
+			{
+				notifyReaped();
+				handleServerExit(0, null);
+				return;
+			}
+			server_ = spawnWorker();
+			server_.registerSession("", this);
 			server_.ready().await;
 			if (endingRequested_ || server_.dead)
 				return;
@@ -661,17 +773,16 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 					format("Antigravity ACP session/load returned unexpected sessionId %s (expected %s)",
 						sessionId_, resumeSessionId_));
 				resumedHistoryEvents_ ~= replayTranslator_.flushOpenItems();
-				if (resumedHistory_ !is null && !resumedHistorySettled_)
-				{
-					resumedHistorySettled_ = true;
-					resumedHistory_.fulfill(DriverHistory(resumedHistoryEvents_, 0));
-				}
+
 			}
 			else
 			{
 				server_.unregisterSession("");
 				server_.registerSession(sessionId_, this);
 			}
+
+			historySettled_ = true;
+			historyReady_.open();
 
 			// Seed translator model/effort from ACP response defaults.
 			foreach (opt; res.configOptions)
@@ -737,15 +848,22 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 	private void failSessionStart(string message)
 	{
 		loadingResumedHistory_ = false;
-		if (resumedHistory_ !is null && !resumedHistorySettled_)
+		if (!historySettled_)
 		{
-			resumedHistorySettled_ = true;
-			resumedHistory_.reject(new Exception(message));
+			historySettled_ = true;
+			historyReady_.close(new Exception(message));
 		}
 		if (startupFailure_.length == 0)
 			startupFailure_ = message;
 		rejectPendingPrompts(new Exception(message));
-		server_.shutdown();
+		if (server_ !is null)
+			server_.shutdown();
+		else
+		{
+			beginEnding(EndingCause.startupFailed, message);
+			notifyReaped();
+			handleServerExit(1, new Exception(message));
+		}
 	}
 
 	// ---- AgentSession implementation ----
@@ -813,6 +931,11 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 		userEv.content = cast(ContentBlock[]) prompt.content;
 		userEv.correlation_id = prompt.correlationId;
 		output_.publishEcho(barrier, TranslatedEvent(toJson(userEv), null, AbsTime.init, 0));
+		if (resumeSessionId_.length == 0)
+		{
+			userEv.is_replay = true;
+			resumedHistoryEvents_ ~= TranslatedEvent(toJson(userEv), null, AbsTime.init, 0);
+		}
 		output_.publish(TranslatedEvent(toJson(TurnWorkingEvent()), null, AbsTime.init, 0));
 
 		AcpPromptContentBlock[] blocks;
@@ -859,6 +982,8 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 
 		foreach (event; translator_.flushOpenItems())
 			output_.publish(event);
+		if (resumeSessionId_.length == 0)
+			resumedHistoryEvents_ ~= replayTranslator_.flushOpenItems();
 
 		if (decoded.isNull)
 		{
@@ -923,12 +1048,14 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 
 	bool kill()
 	{
+		if (!canKill)
+			return false;
 		endingRequested_ = true;
 		rejectPendingPrompts(new Exception("Antigravity session killed"));
 		return server_.kill();
 	}
 
-	@property bool canKill() const { return server_.canKill; }
+	@property bool canKill() const { return server_ !is null && server_.canKill; }
 	@property void onReaped(void delegate() callback) { onReaped_ = callback; }
 	@property string killScope() const { return "process"; }
 
@@ -936,6 +1063,8 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 	{
 		endingRequested_ = true;
 		rejectPendingPrompts(new Exception("Antigravity session ending"));
+		if (server_ is null)
+			return;
 		final switch (mode)
 		{
 		case EndMode.finishTurn:
@@ -981,8 +1110,15 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 	@property Nullable!MemoryKill memoryKill() { return Nullable!MemoryKill.init; }
 	@property void onExit(void delegate(int status) dg) { onExit_ = dg; }
 	@property void onToolCallsAbandoned(void delegate() dg) { onToolCallsAbandoned_ = dg; }
-	package @property ProcessLaunch launch() { return launch_; }
-	package @property Promise!DriverHistory resumedHistory() { return resumedHistory_; }
+	private DriverHistory liveHistory() @async
+	{
+		auto ready = new Promise!void;
+		historyReady_.wait(() => ready.fulfill(), (Exception e) => ready.reject(e));
+		ready.await;
+		// Resumed owners already deliver their new turns into the history
+		// store's live buffer. A fresh owner's replay is maintained locally.
+		return DriverHistory(resumedHistoryEvents_, 0);
+	}
 
 	// ---- PlanUsageSource implementation ----
 
@@ -1035,9 +1171,9 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 		};
 		return promise;
 	}
-	@property bool alive() { return !exited_ && !server_.dead; }
+	@property bool alive() { return !exited_ && (server_ is null || !server_.dead); }
 	@property bool toolCallsSurviveStdinClose() { return false; }
-	@property bool inputClosed() { return endingRequested_ || exited_ || server_.inputClosed; }
+	@property bool inputClosed() { return endingRequested_ || exited_ || (server_ !is null && server_.inputClosed); }
 	@property const(BackgroundWork)[] backgroundWork() { return null; }
 
 	// ---- PermissionPromptSession implementation ----
@@ -1085,6 +1221,8 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 			&& upd.sessionUpdate != "session_info_update"
 			&& upd.sessionUpdate != "config_option_update")
 			return;
+		if (resumeSessionId_.length == 0 && upd.sessionUpdate != "user_message_chunk")
+			resumedHistoryEvents_ ~= replayTranslator_.translate(upd, rawUpdate.json);
 		foreach (ev; translator_.translate(upd, rawUpdate.json))
 			output_.publish(ev);
 	}
@@ -1200,19 +1338,20 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 			return;
 		exited_ = true;
 		exitStatus_ = status;
-		execFailure_ = server_.execFailure;
+		if (server_ !is null)
+			execFailure_ = server_.execFailure;
 		if (startupError !is null && startupFailure_.length == 0)
 			startupFailure_ = agyStartupError(startupError).msg;
 		loadingResumedHistory_ = false;
-		if (resumedHistory_ !is null && !resumedHistorySettled_)
+		if (!historySettled_)
 		{
-			resumedHistorySettled_ = true;
-			resumedHistory_.reject(new Exception(
+			historySettled_ = true;
+			historyReady_.close(new Exception(
 				startupFailure_.length > 0 ? startupFailure_ : "Antigravity ACP server exited"));
 		}
 		if (sessionId_.length > 0)
 			server_.unregisterSession(sessionId_);
-		else if (resumeSessionId_.length > 0)
+		else if (resumeSessionId_.length > 0 && server_ !is null)
 			server_.unregisterSession(resumeSessionId_);
 		rejectPendingPrompts(new Exception("Antigravity ACP server exited"));
 		if (onToolCallsAbandoned_)
@@ -1230,6 +1369,11 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 
 	void notifyReaped()
 	{
+		if (releaseWorker_ !is null)
+		{
+			releaseWorker_();
+			releaseWorker_ = null;
+		}
 		if (onReaped_)
 			onReaped_();
 	}
@@ -1260,6 +1404,7 @@ private final class AgyHistoryLoadHandler : AgyPassiveSessionHandler
 {
 	AgyUpdateTranslator translator;
 	TranslatedEvent[] events;
+	void delegate() releaseWorker;
 
 	this()
 	{
@@ -1270,6 +1415,7 @@ private final class AgyHistoryLoadHandler : AgyPassiveSessionHandler
 	{
 		events ~= translator.translate(rawUpdate);
 	}
+	override void notifyReaped() { releaseWorker(); }
 }
 
 private final class AgyOneShotHandler : AgyPassiveSessionHandler
@@ -1295,6 +1441,7 @@ private final class AgyOneShotHandler : AgyPassiveSessionHandler
 final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, UncorrelatedMcpAgent
 {
 	private ModelSpec[string] modelAliases_;
+	version (unittest) private AcpProcess delegate() spawnWorkerForTest_;
 	private string systemKeyword_ = "SYSTEM";
 
 	void configureSandbox(ref SandboxPaths paths, ref string[string] env)
@@ -1379,7 +1526,13 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
 		SessionConfig config = SessionConfig.init)
 	{
-		return new AgySession(tid, resumeSessionId, launch, config);
+		return new AgySession(tid, resumeSessionId, launch, config, {
+			version (unittest)
+				if (spawnWorkerForTest_ !is null)
+					return spawnWorkerForTest_();
+			return spawnAgyAcp(launch, format("agy-%d", tid), "Antigravity ACP",
+				bypassPermissions: config.permissions.policy == "allow");
+		});
 	}
 
 	string extractResultText(string line)
@@ -1594,21 +1747,46 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 		DriverHistoryLaunch delegate() obtainLaunch)
 	{
 		return async({
-			auto owner = currentOwner();
-			auto agyOwner = cast(AgySession) owner;
-			enforce(owner is null || agyOwner !is null,
-				"An Antigravity history belongs to an Antigravity session");
-			if (agyOwner !is null && agyOwner.resumedHistory !is null)
-				return agyOwner.resumedHistory.await;
+			AgySession liveOwner()
+			{
+				auto owner = currentOwner();
+				auto agyOwner = cast(AgySession) owner;
+				enforce(owner is null || agyOwner !is null,
+					"An Antigravity history belongs to an Antigravity session");
+				return agyOwner;
+			}
+			if (auto owner = liveOwner())
+				return owner.liveHistory();
 
-			auto launch = agyOwner !is null ? agyOwner.launch : obtainLaunch().processLaunch;
-			auto server = spawnAgyAcp(launch, "agy-history", "Antigravity ACP (history)", "{}");
+			auto historyLaunch = obtainLaunch();
+			AgyLease lease;
+			for (;;)
+			{
+				lease = acquireAgyWorkerLock(historyLaunch.processLaunch.nativeHistoryProfile.root,
+					historyLaunch.tid, historyLaunch.lockPolicy, () => currentOwner() !is null);
+				if (auto owner = liveOwner())
+				{
+					if (lease.release !is null)
+						lease.release();
+					return owner.liveHistory();
+				}
+				if (lease.release !is null)
+					break;
+			}
+			auto release = lease.release;
+			auto launch = historyLaunch.processLaunch;
+			AcpProcess server;
+			scope (failure)
+				if (server is null)
+					release();
+			server = spawnAgyAcp(launch, "agy-history", "Antigravity ACP (history)", "{}");
 			auto sink = new AgyHistoryLoadHandler;
+			sink.releaseWorker = release;
 			server.registerSession(sessionId, sink);
 			scope (exit)
 			{
-				server.unregisterSession(sessionId);
 				server.shutdown();
+				server.whenExited().await;
 			}
 
 			server.ready().await;

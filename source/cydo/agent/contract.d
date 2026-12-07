@@ -378,10 +378,26 @@ unittest
 	}
 }
 
+enum DriverHistoryLockPolicy { wait, failIfBusy }
+
 struct DriverHistoryLaunch
 {
+	int tid;
+	DriverHistoryLockPolicy lockPolicy;
 	ProcessLaunch processLaunch;
 	SessionConfig sessionConfig;
+
+	@disable this();
+
+	this(int tid, DriverHistoryLockPolicy lockPolicy, ProcessLaunch processLaunch, SessionConfig sessionConfig)
+	{
+		import std.exception : enforce;
+		enforce(tid > 0, "Driver history launch requires a task ID");
+		this.tid = tid;
+		this.lockPolicy = lockPolicy;
+		this.processLaunch = processLaunch;
+		this.sessionConfig = sessionConfig;
+	}
 }
 
 struct DriverHistory

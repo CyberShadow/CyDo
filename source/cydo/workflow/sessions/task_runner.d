@@ -20,7 +20,7 @@ import ae.net.asockets : onNextTick, socketManager;
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
-import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, SessionConfig;
+import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, SessionConfig;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
 	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
@@ -1258,7 +1258,7 @@ public:
 					LaunchOwnership.operation, access.previewWorkspace);
 				readLaunch = launch.processLaunch;
 				launched = true;
-				return DriverHistoryLaunch(launch.processLaunch, launch.sessionConfig);
+				return DriverHistoryLaunch(tid, DriverHistoryLockPolicy.wait, launch.processLaunch, launch.sessionConfig);
 			});
 		void release()
 		{
@@ -3804,7 +3804,7 @@ unittest
 
 version (unittest) private final class ColdImportPreviewTestAgent : CodexAgent
 {
-	DriverHistoryLaunch launch;
+	Nullable!DriverHistoryLaunch launch;
 
 	override string executableName(string[string] env) { return "/bin/true"; }
 
@@ -3815,7 +3815,7 @@ version (unittest) private final class ColdImportPreviewTestAgent : CodexAgent
 	{
 		assert(currentOwner() is null);
 		launch = obtainLaunch();
-		assert(launch.processLaunch.nativeHistoryProfile.sameHistory(profile));
+		assert(launch.get.processLaunch.nativeHistoryProfile.sameHistory(profile));
 		return resolve(DriverHistory.init);
 	}
 }
@@ -3857,9 +3857,10 @@ unittest
 			drainNextTicks();
 
 			assert(loaded);
-			assert(agent.launch.sessionConfig.workspace == "local");
-			assert(agent.launch.sessionConfig.workDir == fixture.linkedCheckout);
-			assert(agent.launch.processLaunch.sandbox.env["CODEX_HOME"] == workspaceProfile);
+			assert(agent.launch.get.tid == task.tid);
+			assert(agent.launch.get.sessionConfig.workspace == "local");
+			assert(agent.launch.get.sessionConfig.workDir == fixture.linkedCheckout);
+			assert(agent.launch.get.processLaunch.sandbox.env["CODEX_HOME"] == workspaceProfile);
 			assert(task.launch.nativeHistoryProfile.root.length == 0);
 		});
 }
