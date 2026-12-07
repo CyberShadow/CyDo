@@ -88,7 +88,8 @@ enum EndMode
 {
 	finishTurn,
 	cancelTurn,
-	/// Application shutdown sends one cooperative SIGTERM and then closes input.
+	/// Application shutdown sends one cooperative SIGTERM and closes input.
+	/// Antigravity instead waits for its ACP cancel and session/close replies.
 	terminate,
 }
 

@@ -664,6 +664,7 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 	private ReadinessQueue historyReady_;
 	private bool turnInFlight_;
 	private bool endingRequested_;
+	private bool closing_;
 	private bool exited_;
 	private int exitStatus_;
 	private string startupFailure_;
@@ -1019,7 +1020,7 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 		output_.publish(TranslatedEvent(toJson(result), translator_.takeTurnRawSource(rawResponse), AbsTime.init, 0));
 
 		if (endingRequested_)
-			server_.shutdown();
+			closeAndShutdown();
 		else
 			drainPendingPrompts();
 	}
@@ -1068,30 +1069,34 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 		final switch (mode)
 		{
 		case EndMode.finishTurn:
-			if (!turnInFlight_)
-				closeAndShutdown();
 			break;
 		case EndMode.cancelTurn:
-			interrupt();
-			closeAndShutdown();
-			break;
 		case EndMode.terminate:
 			interrupt();
-			server_.terminate();
 			break;
+		}
+		if (!turnInFlight_)
+		{
+			import core.thread : Fiber;
+			import ae.utils.promise.await : defaultFiberSize;
+
+			(new Fiber(&closeAndShutdown, defaultFiberSize)).call();
 		}
 	}
 
-	private void closeAndShutdown()
+	private void closeAndShutdown() @async
 	{
+		if (closing_)
+			return;
+		closing_ = true;
+		scope (exit) server_.shutdown();
 		if (sessionId_.length > 0 && !server_.dead)
 		{
-			server_.sendRequest("session/close", toJson(AcpSessionCloseParams(sessionId_)))
-				.then((JsonRpcResponse) { server_.shutdown(); },
-					(Exception) { server_.shutdown(); }).ignoreResult();
+			try
+				server_.call("session/close", toJson(AcpSessionCloseParams(sessionId_))).await;
+			catch (Exception e)
+				warningf("Antigravity session/close failed: %s", e.msg);
 		}
-		else
-			server_.shutdown();
 	}
 
 	@property void onEnding(void delegate(EndingCause cause, string reason) callback) { ending_.handler = callback; }
