@@ -169,8 +169,11 @@ struct TaskLifecycle
 
 		persistStatus(tid, cast(string) to, td.resultText);
 		if (to == TaskStatus.completed || to == TaskStatus.failed)
+		{
+			td.turns.endUserOwnership();
 			if (onTaskTerminal !is null)
 				onTaskTerminal(tid);
+		}
 		if (attentionChanged)
 			persistNeedsAttention(tid, false);
 	}
@@ -252,4 +255,24 @@ unittest
 	assert(events.length == 0);
 	assertThrown!AssertError(lifecycle.transitionTask(2, TaskStatus.pending, TaskStatus.active));
 	assert(events.length == 0);
+}
+
+@("A terminal transition ends user ownership")
+unittest
+{
+	TaskData task;
+	task.status = TaskStatus.active;
+	auto lifecycle = TaskLifecycle(
+		getTask: (int tid) => &task,
+		persistStatus: (int tid, string status, string result) {},
+	);
+	task.turns.reopenForUser();
+	lifecycle.applyTransition(1, [TaskStatus.active], TaskStatus.alive, TaskNotificationChange.preserve);
+	assert(task.turns.userOwned);
+	lifecycle.applyTransition(1, [TaskStatus.alive], TaskStatus.completed, TaskNotificationChange.preserve);
+	assert(!task.turns.userOwned);
+	lifecycle.applyTransition(1, [TaskStatus.completed], TaskStatus.active, TaskNotificationChange.preserve);
+	task.turns.reopenForUser();
+	lifecycle.applyTransition(1, [TaskStatus.active], TaskStatus.failed, TaskNotificationChange.preserve);
+	assert(!task.turns.userOwned);
 }

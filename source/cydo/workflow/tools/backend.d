@@ -703,6 +703,8 @@ public:
 		auto td = host_.getTask(tid);
 		if (td is null)
 			return McpResult("Calling task not found", true);
+		if (td.turns.userOwned)
+			return McpResult(userSessionContinuationError, true);
 
 		auto typeDef = host_.taskTypesForProject(td.projectPath)
 			.byName(td.taskType);
@@ -763,6 +765,8 @@ public:
 		auto td = host_.getTask(tid);
 		if (td is null)
 			return McpResult("Calling task not found", true);
+		if (td.turns.userOwned)
+			return McpResult(userSessionContinuationError, true);
 
 		auto typeDef = host_.taskTypesForProject(td.projectPath)
 			.byName(td.taskType);
@@ -1979,6 +1983,7 @@ public:
 		}
 	}
 
+	private enum userSessionContinuationError = "This session was reopened by the user for interactive use. It ends only when the user presses End; reply to the user instead.";
 	private enum sessionEnded = "Session ended while waiting for Ask response";
 
 	void onTaskTerminal(int tid, bool deleting = false)
@@ -4007,6 +4012,25 @@ unittest // Failed destination rendering preserves type and overrides.
 	assert(f.tasks[1].overrides == original && stored.overrides.jsonParse!TaskOverrides == original);
 	assert(f.diagnosticSubjects == ["Continuation failed"]);
 	assert(f.diagnosticBodies == ["Destination role render failed"]);
+}
+
+@("User-reopened sessions refuse SwitchMode and Handoff")
+unittest
+{
+	import std.algorithm.searching : canFind;
+
+	auto batchScratch = TestDir("bi");
+	auto f = new BatchInvariantFixture(batchScratch.path);
+	f.tasks[1].turns.reopenForUser();
+	auto backend = f.makeBackend();
+
+	foreach (result; [backend.handleSwitchMode("1", "keep"),
+		backend.handleHandoff("1", "continue", "successor prompt")])
+	{
+		assert(result.isError);
+		assert(result.text.canFind("It ends only when the user presses End"));
+	}
+	assert(f.tasks[1].pendingContinuation is null);
 }
 
 unittest // An exit-driven keep-context refusal settles the child and releases its parent.

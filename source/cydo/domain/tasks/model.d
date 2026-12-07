@@ -1216,6 +1216,7 @@ enum TurnPurpose
 	aside,    // reminders and incoming questions: the report stays
 	gate,     // yield-gate retry, restart nudge after the yield, or End gate: appends a note
 	mainWork, // the task's own work: replaces the report
+	userWork, // a user reopen: replaces the report and takes ownership
 }
 
 final class TurnClaim
@@ -1242,6 +1243,7 @@ struct TurnLedger
 {
 	private size_t pending_;
 	private bool turnOpen_;
+	private bool userOwned_; // Set on reopen, kept through detach, cleared when the task finishes.
 	private TurnPurpose turnPurpose_;
 	private bool yielded_;
 	private bool endRequested_;
@@ -1252,6 +1254,9 @@ struct TurnLedger
 
 	@property bool quiescent() const { return pending_ == 0 && !turnOpen_; }
 	@property bool busy() const { return !quiescent; }
+	@property bool userOwned() const { return userOwned_; }
+	void reopenForUser() { userOwned_ = true; }
+	void endUserOwnership() { userOwned_ = false; }
 	version (unittest) @property bool turnOpen() const { return turnOpen_; }
 
 	version (unittest) @property TurnPurpose turnPurpose() const
@@ -1283,6 +1288,7 @@ struct TurnLedger
 	{
 		release(claim);
 		claim.accepted_ = true;
+		userOwned_ |= claim.purpose_ == TurnPurpose.userWork;
 		if (!turnOpen_ || claim.purpose_ > turnPurpose_)
 			turnPurpose_ = claim.purpose_;
 		turnOpen_ = true;
@@ -3077,4 +3083,23 @@ unittest
 	assertThrown!AssertError(ledger.requestEnd());
 	ledger.detach();
 	assert(!ledger.endRequested && ledger.yielded);
+}
+
+@("A user reopen is owned from acceptance through later turns and detach")
+unittest
+{
+	TurnLedger ledger;
+	auto rejected = ledger.claim(TurnPurpose.userWork);
+	assert(!ledger.userOwned);
+	ledger.release(rejected);
+	assert(!ledger.userOwned);
+
+	ledger.accept(ledger.claim(TurnPurpose.userWork));
+	assert(ledger.userOwned);
+	assert(ledger.turnResult(TurnResult.init) == TurnPurpose.userWork);
+	ledger.accept(ledger.claim(TurnPurpose.aside));
+	assert(ledger.turnResult(TurnResult.init) == TurnPurpose.aside);
+	assert(ledger.userOwned);
+	ledger.detach();
+	assert(ledger.userOwned);
 }

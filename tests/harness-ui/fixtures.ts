@@ -32,9 +32,9 @@ export function taskPane(page: Page, tid: number): Locator {
   return page.locator(`div[data-tid="${tid}"]`);
 }
 
-/** Send a message from whichever input is currently visible. */
-export async function sendMessage(page: Page, text: string) {
-  const input = page.locator(".input-textarea:visible").first();
+/** Send a message from the visible input within the supplied scope. */
+export async function sendMessage(scope: Page | Locator, text: string) {
+  const input = scope.locator(".input-textarea:visible").first();
   const inputBox = input.locator(
     "xpath=ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' input-box ')]",
   );

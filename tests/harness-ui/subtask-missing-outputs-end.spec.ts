@@ -79,7 +79,7 @@ test("subtask auto-ends after satisfying missing-outputs retry", async ({ page }
 });
 
 // Codex End during resume startup leaves the task alive (exitCode=1) and reinitializes before completed/resumable: the 02:54:09.305 initialize, .335 exit, .386 reinitialize trace.
-test("repro: manually ending a resumed completed subtask does not rerun output enforcement", { tag: "@no-codex" }, async ({
+test("a resumed subtask stays open until End runs output enforcement", { tag: "@no-codex" }, async ({
   backend,
   page,
 }) => {
@@ -151,16 +151,11 @@ test("repro: manually ending a resumed completed subtask does not rerun output e
   await expect
     .poll(() => doneMessages.count())
     .toBeGreaterThan(doneCountBeforeRemoval);
-  await expect(resume).toBeVisible();
-  await expect(subtaskItem).toHaveClass(/\bactive\b/);
+  await expect(end).toBeVisible();
+  await expect(subtaskItem.locator(".task-type-icon.alive")).toBeVisible();
   expect(existsSync(outputPath)).toBe(false);
   await expect(missingOutputs).toHaveCount(0);
 
-  // The removal turn auto-ended the child. Resume it without sending a
-  // message so the End button closes the child's session manually.
-  await resume.click();
-  await expect(end).toBeVisible();
-  await expect(subtaskItem.locator(".task-type-icon.alive")).toBeVisible();
   await end.click();
 
   await expect(resume).toBeVisible();
@@ -170,7 +165,6 @@ test("repro: manually ending a resumed completed subtask does not rerun output e
   await expect(subtaskItem.locator(".task-type-icon.processing")).not.toBeVisible();
   await expect(subtaskItem.locator(".task-type-icon.alive")).not.toBeVisible();
   await expect(subtaskItem.locator(".task-type-icon.failed")).not.toBeVisible();
-  await expect(missingOutputs).toHaveCount(0);
-  expect(existsSync(outputPath)).toBe(false);
+  await expect(missingOutputs).toHaveCount(1);
   await expect(parentItem.locator(".task-type-icon.alive")).toBeVisible();
 });

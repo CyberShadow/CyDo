@@ -521,7 +521,7 @@ test("handoff replay rebuilds known system message metadata", async ({
 
 // Codex can exit successfully on this stall before the test clicks Kill.
 test(
-  "on_yield does not fire on non-zero exit",
+  "on_yield stays dormant after a failed child resumes and Ends",
   { tag: "@no-codex" },
   async ({ page, agentType }) => {
     // Keep Codex skipped for now: in this mocked stall path, Codex/mock behavior
@@ -532,8 +532,18 @@ test(
       parent_tid: number;
       relation_type: string;
     }> = [];
-    const taskUpdatedEvents: Array<{ tid: number; alive: boolean }> = [];
+    const taskUpdatedEvents: Array<{
+      tid: number;
+      alive: boolean;
+      status: string;
+    }> = [];
+    const returnFocusSources = new Set<number>();
+    const messageTargets: number[] = [];
     page.on("websocket", (ws) => {
+      ws.on("framesent", ({ payload }) => {
+        const frame = JSON.parse(payload.toString());
+        if (frame.type === "message") messageTargets.push(frame.tid);
+      });
       ws.on("framereceived", (event) => {
         try {
           const data = JSON.parse(event.payload.toString());
@@ -543,10 +553,13 @@ test(
               parent_tid: data.parent_tid,
               relation_type: data.relation_type,
             });
+          } else if (data.type === "focus_hint" && data.to_tid === 1) {
+            returnFocusSources.add(data.from_tid);
           } else if (data.type === "task_updated") {
             taskUpdatedEvents.push({
               tid: data.task.tid,
               alive: data.task.alive,
+              status: data.task.status,
             });
           }
         } catch {}
@@ -592,6 +605,42 @@ test(
       (e) => e.relation_type === "continuation",
     );
     expect(continuationCreated).toBeFalsy();
+
+    await expect
+      .poll(() =>
+        taskUpdatedEvents.some(
+          (e) => e.tid === subTaskTid && !e.alive && e.status === "failed",
+        ),
+      )
+      .toBe(true);
+    const item = page.locator(`.sidebar-item[data-tid="${subTaskTid}"]`);
+    const child = taskPane(page, subTaskTid);
+    await expect.poll(() => returnFocusSources.has(subTaskTid)).toBe(true);
+    await item.click();
+    await expect(item).toHaveClass(/\bactive\b/);
+    await sendMessage(child, 'reply with "follow-up-replied"');
+    await expect.poll(() => messageTargets.at(-1)).toBe(subTaskTid);
+    await expect(
+      child.getByText("follow-up-replied", { exact: true }),
+    ).toBeVisible();
+    await expect(item.locator(".task-type-icon.alive")).toBeVisible();
+    const end = child.getByRole("button", { name: "End", exact: true });
+    await expect(end).toBeVisible();
+    expect(
+      taskCreatedEvents.some((e) => e.relation_type === "continuation"),
+    ).toBe(false);
+
+    await end.click();
+    await expect
+      .poll(() =>
+        taskUpdatedEvents.some(
+          (e) => e.tid === subTaskTid && !e.alive && e.status === "completed",
+        ),
+      )
+      .toBe(true);
+    expect(
+      taskCreatedEvents.some((e) => e.relation_type === "continuation"),
+    ).toBe(false);
   },
 );
 

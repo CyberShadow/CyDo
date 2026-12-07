@@ -1720,6 +1720,7 @@ public:
 				host_.persistResultText(tid, current.resultText);
 				break;
 			case TurnPurpose.mainWork:
+			case TurnPurpose.userWork:
 				current.resultText = turnText;
 				if (current.turns.yielded)
 					host_.persistResultText(tid, current.resultText);
@@ -2332,6 +2333,7 @@ public:
 			return;
 		auto owed = current.turns.takeResult();
 		auto result = owed.get(TurnResult(failedTurnSubject, false, host_.hasLiveBatchOwner(tid)));
+		assert(!(current.turns.userOwned && result.batchWaiting), "A user-owned session has no batch consumer");
 
 		auto session = sessionForTask(tid);
 		if (session is null)
@@ -2377,7 +2379,7 @@ public:
 
 		bool consumerWaiting = result.batchWaiting
 			|| current.pendingContinuation !is null || hasOnYield;
-		bool completesOnIdle = !consumerWaiting && current.relationType == "subtask"
+		bool completesOnIdle = !consumerWaiting && current.relationType == "subtask" && !current.turns.userOwned
 			&& !host_.shuttingDown();
 		// An accepted continuation owns the turn result and any owed question.
 		if (!result.failedYield && current.lastTurnFailed && current.pendingContinuation is null
@@ -2560,9 +2562,10 @@ public:
 	}
 
 private:
+	/// A user-owned session has no automatic successor.
 	TaskTypeDef* currentOnYieldDef(const TaskData* td)
 	{
-		if (td.pendingContinuation !is null)
+		if (td.pendingContinuation !is null || td.turns.userOwned)
 			return null;
 		auto typeDef = inheritedTaskTypeDef(td);
 		if (typeDef is null || typeDef.on_yield.task_type.length == 0)
@@ -6527,6 +6530,34 @@ unittest
 	assert(fixture.task.agentSessionId == nativeId && persisted == [nativeId]);
 	session.emit(TranslatedEvent(`{"type":"session/init"}`, null));
 	assert(persisted == [nativeId]);
+}
+
+@("A memory-killed user-reopened subtask resumes and stays open")
+unittest
+{
+	auto scratch = TestDir("memory-exit");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	auto runner = fixture.runner;
+	auto task = fixture.task;
+	task.relationType = "subtask";
+	runner.host_.hasLiveBatchOwner = (int tid) => false;
+	runner.host_.onTaskTurnCompletedAlive = (int tid) {};
+	runner.host_.startJsonlWatch = (int tid) {};
+	runner.host_.broadcastHistoryOperations = (int tid) {};
+	task.turns.accept(runner.claimTurn(1, TurnPurpose.userWork));
+	auto result = TranslatedEvent(`{"type":"turn/result","result":"Recovered"}`, null);
+	auto original = fixture.agent.sessions[0];
+	original.emit(result);
+	drainNextTicks();
+	assert(runner.writableSession(1) is original);
+
+	fixture.exit();
+	assert(fixture.nudges.length == 1 && fixture.agent.sessions.length == 2);
+	auto recovered = fixture.agent.sessions[1];
+	recovered.emit(result);
+	drainNextTicks();
+	assert(task.turns.userOwned && task.status == TaskStatus.active);
+	assert(runner.writableSession(1) is recovered && !recovered.inputClosed);
 }
 
 @("An active task resumes for its first three memory kills and reports failure to its parent on the fourth")

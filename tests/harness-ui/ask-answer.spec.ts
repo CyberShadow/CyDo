@@ -1,4 +1,4 @@
-import { test, expect, enterSession, sendMessage } from "./fixtures";
+import { test, expect, enterSession, sendMessage, taskPane } from "./fixtures";
 import {
   currentMessageList,
   lastTaskTool,
@@ -572,3 +572,40 @@ test(
     ).toBeVisible();
   },
 );
+
+test("a user follow-up keeps a completed child open until End", async ({
+  page,
+}) => {
+  const created = observeTaskCreatedEvents(page);
+  const returnedToParent = new Set<number>();
+  page.on("websocket", (ws) => {
+    ws.on("framereceived", ({ payload }) => {
+      const frame = JSON.parse(payload.toString());
+      if (frame.type === "focus_hint" && frame.to_tid === 1)
+        returnedToParent.add(frame.from_tid);
+    });
+  });
+  await enterSession(page);
+  await sendMessage(page, 'call task research reply with "initial-report"');
+  const child = () => created.find((event) => event.relation_type === "subtask");
+  await expect.poll(() => child()?.tid).toBeDefined();
+  const tid = child()!.tid;
+  await expect.poll(() => returnedToParent.has(tid)).toBe(true);
+  await expect(page.locator('.sidebar-item[data-tid="1"]')).toHaveClass(/\bactive\b/);
+
+  await openTask(page, tid);
+  const item = page.locator(`.sidebar-item[data-tid="${tid}"]`);
+  const pane = taskPane(page, tid);
+  const taskCount = created.length;
+  await sendMessage(pane, 'reply with "follow-up-report"');
+  await expect(pane.getByText("follow-up-report", { exact: true })).toBeVisible();
+  await expect(item.locator(".task-type-icon.alive")).toBeVisible();
+  const end = pane.getByRole("button", { name: "End", exact: true });
+  await expect(end).toBeVisible();
+  expect(created).toHaveLength(taskCount);
+
+  await end.click();
+  await expect(item.locator(".task-type-icon.completed, .task-type-icon.resumable")).toBeVisible();
+  await expect(item.locator(".task-type-icon.alive")).not.toBeVisible();
+  expect(created).toHaveLength(taskCount);
+});

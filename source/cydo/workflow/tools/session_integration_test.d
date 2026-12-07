@@ -190,6 +190,11 @@ version (unittest) private enum HeldEndProbe
 	sharedTmpOverlap, failedOwnTurn,
 }
 
+version (unittest) private enum FollowUpProbe
+{
+	none, user, parentDuringUser, endAfterFailure, parentAfterEnd,
+}
+
 version (unittest) private void assertYieldGateRunnerCase(scope ref const(ScopedEnv) gitEnv,
 	string caseName, bool outputsPresent, bool consumerWaiting, bool failedTurn,
 	int exitCode, bool continuation, bool onYield, bool secondExit,
@@ -201,7 +206,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 	bool unansweredFollowUp = false, bool branchOff = false,
 	bool isolateFilesystem = false, bool repeatReminderTurn = false, bool userEnd = false,
 	TaskStatus statusAtEnd = TaskStatus.active, bool overlappingSubtask = false,
-	bool failDiskSetup = false, bool failBranchProbe = false, HeldEndProbe endProbe = HeldEndProbe.none)
+	bool failDiskSetup = false, bool failBranchProbe = false, HeldEndProbe endProbe = HeldEndProbe.none,
+	FollowUpProbe followUp = FollowUpProbe.none)
 {
 	import ae.net.asockets : onNextTick, socketManager;
 	import std.algorithm.searching : canFind;
@@ -396,7 +402,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					TaskNotificationChange change) { tasks[tid].status = to; },
 				transitionTaskFrom: (int tid, TaskStatus[] from, TaskStatus to,
 					TaskNotificationChange change) {
-					if (repeatReminderTurn)
+					if (repeatReminderTurn || followUp == FollowUpProbe.parentAfterEnd)
 						lifecycle.applyTransition(tid, from, to, change);
 					else
 						tasks[tid].status = to;
@@ -472,7 +478,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			));
 
 			tasks[1].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1));
-			if (heldEventAtIdle || unansweredFollowUp || endProbe == HeldEndProbe.consumer)
+			if (heldEventAtIdle || unansweredFollowUp || endProbe == HeldEndProbe.consumer
+				|| followUp != FollowUpProbe.none)
 			{
 				assert(persistence.createTask("local", fixture.linkedCheckout) == 2);
 				persistence.setParentTid(1, 2);
@@ -483,18 +490,81 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				tasks[1].relationType = "subtask";
 			}
 
-			if (unansweredFollowUp)
+			enum originalReport = "Original task report";
+			enum userReport = "Report after user follow-up";
+			void expectUserSessionOpen(AgentSession session)
+			{
+				assert(runner.writableSession(1) is session, "the user's session must stay writable");
+				assert(tasks[1].status == TaskStatus.active);
+				assert(tasks[1].resultText == userReport);
+				assert(checks == 0 && scans == 0);
+				assert(onYieldContinuations == 0 && continuations == 0);
+			}
+			void runUserFollowUp(TaskStatus priorStatus)
+			{
+				tasks[1].status = priorStatus;
+				tasks[1].resultText = originalReport;
+				persistence.setLifecycleStatus(1, priorStatus, originalReport);
+				auto claim = runner.claimTurn(1, TurnPurpose.userWork);
+				runner.wakeSession(1, (AgentSession target) {
+					// Model the user message committing when the driver accepts it.
+					tasks[1].status = TaskStatus.active;
+					persistence.setLifecycleStatus(1, TaskStatus.active, originalReport);
+					tasks[1].turns.accept(claim);
+					return resolve();
+				}).then(() => runner.settleClaim(1, claim, SubmissionOutcome())).ignoreResult();
+				drainNextTicks();
+				agent.session.result(false, userReport);
+				drainNextTicks();
+				expectUserSessionOpen(agent.session);
+			}
+
+			if (followUp == FollowUpProbe.user)
+			{
+				runUserFollowUp(TaskStatus.completed);
+				return;
+			}
+			void endUserFollowUp()
+			{
+				runUserFollowUp(TaskStatus.failed);
+				auto session = agent.session;
+				runner.requestTaskEnd(1);
+				drainNextTicks();
+				assert(checks == 1 && scans == 1 && retries == 0, "End must run the pre-yield checks");
+				assert(!session.stdinClosed, "End must wait for the pending disk check");
+				pendingScan.fulfill(diskEvaluation);
+				drainNextTicks();
+				assert(session.stdinClosed && session.endModes == [EndMode.finishTurn]);
+				session.exit(0);
+				drainNextTicks();
+				assert(runner.sessionForTask(1) is null && tasks[1].status == TaskStatus.completed);
+				assert(persistence.loadTasks()[0].resultText == userReport);
+				assert(onYieldContinuations == 0 && continuations == 0);
+			}
+			if (followUp == FollowUpProbe.endAfterFailure)
+			{
+				endUserFollowUp();
+				return;
+			}
+
+			if (unansweredFollowUp || followUp == FollowUpProbe.parentDuringUser
+				|| followUp == FollowUpProbe.parentAfterEnd)
 			{
 				enum question = "What did you verify?";
 				tasks[1].status = TaskStatus.completed;
+				tasks[1].resultText = originalReport;
+				persistence.setResultText(1, originalReport);
 				string[] presented, reminders, batchSends;
 				auto reminderAcceptance = new Promise!SubmissionOutcome;
 				auto batchAcceptance = new Promise!SubmissionOutcome;
-				assert(persistence.createTask("local", fixture.linkedCheckout) == 3);
-				tasks[3] = TaskData(3, "local", fixture.linkedCheckout);
-				tasks[3].parentTid = 1;
-				tasks[3].status = TaskStatus.active;
-				persistence.addTaskDep(1, 3, 1, 0);
+				if (unansweredFollowUp)
+				{
+					assert(persistence.createTask("local", fixture.linkedCheckout) == 3);
+					tasks[3] = TaskData(3, "local", fixture.linkedCheckout);
+					tasks[3].parentTid = 1;
+					tasks[3].status = TaskStatus.active;
+					persistence.addTaskDep(1, 3, 1, 0);
+				}
 				backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 					getTask: (int tid) => withTestProcessQueue(tid in tasks),
 					shuttingDown: () => false,
@@ -502,6 +572,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					tasksShareWorkspace: (int asker, int answerer) => true,
 					persistInsertQuestion: &persistence.insertQuestion,
 					persistRemindQuestion: &persistence.remindQuestion,
+					persistAnswerQuestion: &persistence.answerQuestion,
 					persistTaskDepResult: &persistence.setTaskDepResult,
 					persistDeleteQuestion: &persistence.deleteQuestion,
 					loadTaskDeps: &persistence.loadTaskDeps,
@@ -523,7 +594,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					},
 					systemKeyword: () => "SYSTEM",
 					readPromptFile: (string path, string projectPath, string[string] vars) =>
-						vars[path == "prompts/follow_up_from_parent.md" ? "message" : "question"],
+						vars[path == "prompts/sub_task_waiting_for_answer.md" ? "question" : "message"],
 					buildKnownSystemMessageMeta: (KnownSystemMessageKind kind,
 						string subject, string[string] vars, string bodyVar) => "{}",
 					sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] blocks,
@@ -552,6 +623,11 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					},
 				));
 
+				if (followUp == FollowUpProbe.parentDuringUser)
+					runUserFollowUp(TaskStatus.completed);
+				else if (followUp == FollowUpProbe.parentAfterEnd)
+					endUserFollowUp();
+				auto userSession = agent.session;
 				backend.rebuildWaits();
 				McpResult askResult;
 				backend.handleAsk("2", new RecordingEnricher, question, 1, new ToolCallCancellation)
@@ -561,6 +637,34 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				assert(backend.hasPendingChildQuestion(1));
 				assert(!backend.hasLiveBatchOwner(1) && !backend.hasBatchChild(1));
 				assert(reminders.length == 0);
+
+				if (followUp == FollowUpProbe.parentDuringUser || followUp == FollowUpProbe.parentAfterEnd)
+				{
+					enum answer = "I verified the generated report.";
+					tasks[2].turns.observeTurn();
+					auto questions = persistence.loadQuestions();
+					assert(questions.length == 1);
+					backend.handleAnswer("1", new RecordingEnricher, questions[0].qid, answer)
+						.then((McpResult result) { assert(!result.isError); }).ignoreResult();
+					drainNextTicks();
+					assert(!askResult.isError && askResult.text.canFind(answer));
+					if (followUp == FollowUpProbe.parentDuringUser)
+					{
+						assert(agent.session is userSession);
+						userSession.result(false, "I answered the parent's question.");
+						drainNextTicks();
+						expectUserSessionOpen(userSession);
+					}
+					else
+					{
+						assert(agent.session !is userSession);
+						agent.session.result(false, answer);
+						drainNextTicks();
+						assert(agent.session.stdinClosed && tasks[1].status == TaskStatus.completed);
+						assert(persistence.loadTasks()[0].resultText == userReport);
+					}
+					return;
+				}
 
 				if (failedTurn)
 				{
@@ -607,6 +711,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					socketManager.loop();
 					assert(reminders.length == 1);
 					assert(tasks[1].status == TaskStatus.completed && agent.session.stdinClosed);
+					assert(persistence.loadTasks()[0].resultText == originalReport);
 					assert(!backend.hasPendingChildQuestion(1) && persistence.loadQuestions().length == 0);
 					assert(askResult.isError
 						&& askResult.text.canFind("Session ended while waiting for Ask response"));
@@ -1504,6 +1609,39 @@ unittest
 	assertYieldGateRunnerCase(gitEnv, "unanswered-follow-up", false, false, false, 0,
 		false, false, false, false, false, false, null, false, false, false,
 		false, false, false, false, true);
+}
+
+@("A completed subtask stays open after a user follow-up")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	foreach (onYield; [false, true])
+		assertYieldGateRunnerCase(gitEnv, "user-follow-up", true, false, false, 0,
+			false, onYield, false, followUp: FollowUpProbe.user);
+}
+
+@("A parent Ask leaves a user-reopened subtask session open")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "parent-ask-during-user-session", true, false, false, 0,
+		false, true, false, followUp: FollowUpProbe.parentDuringUser);
+}
+
+@("End checks and completes a user-reopened failed subtask")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "end-user-follow-up", true, false, false, 0,
+		false, true, false, deferredScan: true, followUp: FollowUpProbe.endAfterFailure);
+}
+
+@("After the user's End, a parent follow-up Ask closes the child again")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "parent-ask-after-end", true, false, false, 0,
+		false, false, false, deferredScan: true, followUp: FollowUpProbe.parentAfterEnd);
 }
 
 @("successful reminder turn does not remind a settled subtask again for the same question")

@@ -3287,6 +3287,14 @@ class App
 			draftAtSubmission, draftImagesAtSubmission);
 	}
 
+	/// A user action on a finished non-interactive child takes ownership of the session.
+	private bool reopensForUser(const TaskData* td)
+	{
+		return td.relationType == "subtask" && (td.status == TaskStatus.completed || td.status == TaskStatus.failed)
+			&& !taskTypeCatalog.getTaskTypesForProject(td.projectPath).isInteractive(
+				taskTypeCatalog.getEntryPointsForProject(td.projectPath), td.taskType);
+	}
+
 	private void dispatchBrowserSubmission(WebSocketAdapter ws, int tid, string msgNonce,
 		ulong submissionLineage, ContentBlock[] blocks,
 		string draftAtSubmission, const string[] draftImagesAtSubmission)
@@ -3353,6 +3361,7 @@ class App
 			if (queued.history.lineage != submissionLineage)
 				return resolve(SubmissionOutcome(new SubmissionHistoryCancelled(
 					"Submission was cancelled because task history changed")));
+			claim.bindPurpose(reopensForUser(queued) ? TurnPurpose.userWork : TurnPurpose.mainWork);
 			startedDispatch = true;
 			return sendTaskMessage(tid, target, claim, prepared.message, blocks, prepared.meta, msgNonce,
 				prepared.meta.length > 0, prepared.commit, MessageSource.user, true, ws);
@@ -3472,6 +3481,7 @@ class App
 			historyPipeline.appendTaskDiagnostic(tid, "Failed to resume session", e.msg);
 			return;
 		}
+		bool reopensChild = reopensForUser(td);
 		void markAlive()
 		{
 			if (tasks[tid].status != TaskStatus.alive)
@@ -3483,6 +3493,7 @@ class App
 			markAlive();
 		taskSessionRunner.wakeSession(tid, (AgentSession target) {
 			markAlive();
+			if (reopensChild) tasks[tid].turns.reopenForUser();
 			try
 				derivedTextJobs.generateSuggestions(tid);
 			catch (Exception e)
@@ -11869,7 +11880,8 @@ unittest
 		"terminal mailbox wake", "yield retry wake", "unrelated history reset",
 		"manual resume first", "manual resume second", "manual resume after drain",
 		"pre-exit wake after reset", "same tick", "two stale sends", "kill after send",
-		"kill before send", "send before end", "healthy send", "undo before exit",
+		"kill before send", "send before end", "healthy send", "live subtask steering", "undo before exit",
+		"reopen finished subtask by message", "reopen finished subtask interactive", "reopen finished subtask via Resume",
 		"transport closed", "transport closes after wake", "transport closes after wake with reset",
 		"transport exits between grants", "transport late third send",
 		"transport closes after wake and queues a late send", "retry genuine delivery failure",
@@ -12054,6 +12066,7 @@ unittest { testSubmissionThroughExit("held End overtaken by exit"); }
 version (unittest) private void testSubmissionThroughExit(string scenario)
 {
 	import std.algorithm : canFind, endsWith, find, startsWith;
+	import std.conv : to;
 	import cydo.protocol : AnswerResult;
 	import cydo.workflow.sessions.disk_usage : DiskEvaluation;
 	import cydo.domain.tasks.model : PendingContinuation;
@@ -12089,12 +12102,13 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	bool awaitedDeliveryRefusal = scenario == "refused awaited mailbox delivery";
 	bool senderPurpose = scenario.startsWith("purpose: ");
 	bool gatePurpose = scenario == "purpose: gate retry";
+	bool liveSubtaskSteering = scenario == "live subtask steering";
 	bool heldEnd = scenario.startsWith("held End");
 	bool heldEndGate = scenario.startsWith("held End gate");
 	bool historyCancelledGate = scenario == "held End gate history cancelled after send";
 	bool undoIdleAfterRefusal = scenario == "held End gate refused before undo becomes idle";
 	bool mootGateRefusal = historyCancelledGate || undoIdleAfterRefusal;
-	bool missingOutputs = !heldEnd || heldEndGate;
+	bool missingOutputs = (!heldEnd && !liveSubtaskSteering) || heldEndGate;
 	bool answerReminder = scenario.canFind("answer reminder");
 	bool emptyMailboxAtGrant = scenario == "empty mailbox at grant";
 	bool questionAutoEnd = consumerAutoEnd || scenario == "question during auto-end"
@@ -12132,6 +12146,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		~ "  direct_test:\n"
 		~ "    model_class: large\n"
 		~ (senderPurpose ? "    system_prompt_template: system_prompts/role.md\n" : "")
+		~ "  worker:\n    model_class: large\n"
 		~ "  yielding:\n"
 		~ "    model_class: large\n"
 		~ "    on_yield:\n"
@@ -12209,6 +12224,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		taskAlive: (int tid) => fixture.app.taskSessionRunner.sessionForTask(tid) !is null,
 		getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks),
 		loadTaskDeps: &fixture.app.persistence.loadTaskDeps,
+		persistAddTaskDep: &fixture.app.persistence.addTaskDep,
 		persistTaskDepResult: &fixture.app.persistence.setTaskDepResult,
 		persistResultText: &fixture.app.persistence.setResultText,
 		outputPath: (const TaskData* task) => "",
@@ -12292,7 +12308,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			fixture.app.broadcastTaskUpdate(tid);
 		},
 		pump: (int tid) => fixture.app.workflowTools.pump(tid),
-		hasLiveBatchOwner: (int tid) => (gatePurpose && fixture.app.workflowTools.hasLiveBatchOwner(tid))
+		hasLiveBatchOwner: (int tid) => ((gatePurpose || liveSubtaskSteering) && fixture.app.workflowTools.hasLiveBatchOwner(tid))
 			|| scenario == "yield retry wake" || consumerAutoEnd || answerReminder
 			|| emptyMailboxAtGrant || awaitedDeliveryRefusal,
 		checkOutputGate: (int tid) =>
@@ -13711,6 +13727,72 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			fixture.app.config.suggestions = false;
 			fixture.app.handleResumeMsg(request);
 			assert(task.processQueue.alivePending);
+		}
+
+		if (scenario.startsWith("reopen finished subtask"))
+		{
+			auto interactive = scenario.endsWith("interactive");
+			auto manual = scenario.endsWith("via Resume");
+			runner.endTask(createdTid);
+			drainNextTicks();
+			old.deliverServerExit(0);
+			drainNextTicks();
+			assert(task.status == TaskStatus.completed);
+			task.relationType = "subtask";
+			if (!interactive)
+				task.taskType = "worker";
+			task.agentSessionId = "finished-child";
+			if (manual)
+			{
+				fixture.app.config.suggestions = false;
+				fixture.app.handleResumeMsg(request);
+				drainNextTicks();
+				assert(task.turns.userOwned, "Resume must take ownership of a finished child");
+			}
+			submit();
+			drainNextTicks();
+			auto reopened = latestSession;
+			assert(reopened !is old && reopened.sendCalls == 1);
+			reopened.accept(0, AgentSubmissionReceipt.appServerAccepted);
+			drainNextTicks();
+			assert(task.turns.userOwned == !interactive);
+			reopened.outputHandler_(TranslatedEvent(
+				`{"type":"turn/result","subtype":"success","result":"follow-up"}`, null));
+			drainNextTicks();
+			assert(reopened.inputClosed == interactive);
+			return;
+		}
+
+		if (liveSubtaskSteering)
+		{
+			assert(task.status == TaskStatus.active);
+			task.relationType = "subtask";
+			task.taskType = "worker";
+			auto parentTid = fixture.app.persistence.createTask();
+			fixture.app.tasks[parentTid] = TaskData(parentTid, "test", projectPath);
+			fixture.app.tasks[parentTid].status = TaskStatus.active;
+			fixture.app.tasks[parentTid].turns.observeTurn();
+			task.parentTid = parentTid;
+			fixture.app.persistence.setParentTid(createdTid, parentTid);
+			McpResult parentResult;
+			fixture.app.workflowTools.registerBatchAndAwait(parentTid.to!string,
+				new RecordingEnricher, [LaunchedTask(createdTid)], new ToolCallCancellation)
+				.then((McpResult result) { parentResult = result; }).ignoreResult();
+			assert(fixture.app.workflowTools.hasLiveBatchOwner(createdTid));
+			submit();
+			drainNextTicks();
+			assert(old.sendCalls == 2);
+			old.accept(1, AgentSubmissionReceipt.appServerAccepted);
+			drainNextTicks();
+			old.outputHandler_(TranslatedEvent(
+				`{"type":"turn/result","subtype":"success","result":"steered result"}`, null));
+			drainNextTicks();
+			assert(old.inputClosed, "A browser message to an unfinished batch child must still let it settle");
+			old.deliverServerExit(0);
+			drainNextTicks();
+			assert(task.status == TaskStatus.completed);
+			assert(!parentResult.isError && parentResult.text.canFind("steered result"));
+			return;
 		}
 
 		if (scenario == "queued sends during startup failure")
