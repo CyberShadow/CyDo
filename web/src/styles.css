@@ -1459,7 +1459,6 @@ button.task-bar-title {
   display: inline-block;
   font-size: 11px;
   padding: 1px 6px;
-  border-radius: 3px;
   background: rgba(244, 67, 54, 0.15);
   color: var(--error);
   font-weight: 600;
@@ -1494,7 +1493,6 @@ button.task-bar-title {
 .task-lifecycle-type {
   font-size: 11px;
   padding: 1px 6px;
-  border-radius: 3px;
   background: rgba(136, 160, 176, 0.15);
   color: var(--info);
 }
@@ -1508,7 +1506,6 @@ button.task-bar-title {
 .task-lifecycle-state {
   font-size: 11px;
   padding: 1px 6px;
-  border-radius: 3px;
   color: var(--text-dim);
   border: 1px solid currentColor;
 }
@@ -1544,7 +1541,6 @@ button.task-bar-title {
 .control-response-subtype {
   font-size: 11px;
   padding: 1px 6px;
-  border-radius: 3px;
   background: rgba(160, 144, 176, 0.12);
   color: var(--special);
 }
@@ -1991,7 +1987,6 @@ button.task-bar-title {
   text-decoration: none;
   padding: 2px 8px;
   border: 1px solid var(--border);
-  border-radius: 4px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1999,7 +1994,7 @@ button.task-bar-title {
 }
 
 .web-search-link:hover {
-  background: var(--overlay-light);
+  border-color: var(--accent);
   text-decoration: underline;
 }
 
@@ -2942,7 +2937,6 @@ button.task-bar-title {
 .edit-history-item .edit-type {
   font-size: 11px;
   padding: 1px 4px;
-  border-radius: 3px;
   background: var(--overlay-light);
 }
 
@@ -5728,7 +5722,6 @@ a.task-link:hover,
 .image-preview img {
   max-height: 80px;
   max-width: 120px;
-  border-radius: 4px;
   border: 1px solid var(--border);
   object-fit: cover;
 }
@@ -5738,7 +5731,6 @@ a.task-link:hover,
   display: inline-block;
   padding: 6px 10px;
   border: 1px solid var(--border);
-  border-radius: 4px;
   background: var(--bg-tertiary);
   overflow-wrap: anywhere;
 }
@@ -5932,7 +5924,6 @@ a.task-link:hover,
   margin-top: 4px;
   padding: 8px;
   background: var(--tool-bg);
-  border-radius: 4px;
   white-space: pre-wrap;
   word-break: break-word;
   font-size: 11px;
@@ -5998,7 +5989,6 @@ a.task-link:hover,
   margin-top: 4px;
   padding: 8px;
   background: var(--tool-bg);
-  border-radius: 4px;
   white-space: pre-wrap;
   word-break: break-word;
   font-size: 11px;
