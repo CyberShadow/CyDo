@@ -72,6 +72,7 @@ import cydo.runtime.logging : installRobustLogger;
 import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
 	SystemMessageNormalizerHost;
 import cydo.workflow.tasks.derived_text : DerivedTextJobs, DerivedTextJobsHost;
+version (unittest) import cydo.workflow.tasks.derived_text : makeTestDerivedTextJobs;
 import cydo.workflow.tasks.mutations : TaskMutationService, TaskMutationServiceHost;
 import cydo.workflow.tools.backend : taskTypeChangeResetReasons, UserTaskSpec, WorkflowToolsBackend, WorkflowToolsHost;
 import cydo.domain.agents.pool_selection : MemberFacts, PoolAllocator;
@@ -892,11 +893,11 @@ class App
 			agentForTask: &agentForTask,
 			hasSubscribers: (int tid) => clientHub.hasSubscribers(tid),
 			whenHistoryLoaded: &historyPipeline.whenHistoryLoaded,
-			readPromptFile: (int tid, string relativePath, string[string] vars) {
+			loadPromptTemplate: (int tid, string relativePath) {
 				auto td = tid in tasks;
 				assert(td !is null,
 					format!"Prompt read requested for missing task %d"(tid));
-				return readPromptFile(relativePath, td.projectPath, vars);
+				return loadTemplateText(relativePath, td.projectPath);
 			},
 			persistTitle: (int tid, string title) {
 				persistence.setTitle(tid, title);
@@ -6280,8 +6281,7 @@ class App
 	/// Read a prompt template file from the prompt search path and substitute variables.
 	private string readPromptFile(string relativePath, string projectPath, string[string] vars)
 	{
-		auto source = promptTemplateSource(taskTypeCatalog.promptSearchPath(projectPath),
-			relativePath);
+		auto source = loadTemplateText(relativePath, projectPath);
 		enforce(source !is null, "Prompt file not found: " ~ relativePath);
 		auto prompt = substituteVars(source, vars);
 		return prompt.strip.length == 0 ? "" : prompt;
@@ -6993,7 +6993,7 @@ version (unittest) private void withShutdownTestApp(void delegate(App) test)
 		auto app = new App(configScratch.path);
 		app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
-		app.derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
+		app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 			snapshotTaskIds: () => app.tasks.keys,
 		));
 		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost());
@@ -7047,7 +7047,7 @@ unittest
 			auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 			auto app = fixture.app;
 			auto task = fixture.tid in app.tasks;
-			app.derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
+			app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 				getTask: (int tid) => tid in app.tasks,
 				snapshotTaskIds: () => app.tasks.keys,
 			));
@@ -8124,7 +8124,7 @@ version (unittest) private final class GatedSubmissionFixture
 			},
 			broadcastHistoryOperations: (int) {},
 		));
-		app.derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
+		app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 			getTask: (int lookupTid) {
 				auto task = lookupTid in app.tasks;
 				return task is null ? null : task;
@@ -8132,8 +8132,7 @@ version (unittest) private final class GatedSubmissionFixture
 			snapshotTaskIds: () => app.tasks.keys,
 			suggestionsEnabled: () => app.config.suggestions,
 			hasSubscribers: (int tid) { ++suggestionChecks; return false; },
-			readPromptFile: (int lookupTid, string relativePath,
-				string[string] vars) {
+			loadPromptTemplate: (int lookupTid, string relativePath) {
 				assert(relativePath == "prompts/generate-title.md");
 				titlePromptReads++;
 				titlePromptTids ~= lookupTid;
@@ -9473,7 +9472,7 @@ unittest
 			userEventBroadcasts++;
 		},
 	));
-	app.derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
+	app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 		getTask: (int lookupTid) {
 			auto task = lookupTid in app.tasks;
 			return task is null ? null : task;
@@ -17767,7 +17766,7 @@ unittest
 			return task is null ? null : task;
 		};
 		app.jsonlTracker.resolveTaskHistory = &app.resolveTaskHistory;
-		app.derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
+		app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 			getTask: (int lookupTid) {
 				auto task = lookupTid in app.tasks;
 				return task is null ? null : task;
@@ -19877,7 +19876,7 @@ unittest
 	auto socket = fixture.socket;
 	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.config.dev_mode = false;
-	fixture.app.derivedTextJobs = new DerivedTextJobs(DerivedTextJobsHost(
+	fixture.app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 		devMode: () => fixture.app.config.dev_mode,
 	));
 	auto before = socket.sent.length;

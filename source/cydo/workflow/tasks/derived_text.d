@@ -4,19 +4,22 @@ import cydo.agent.resolver : TaskAgentUnavailable;
 version (unittest) import cydo.foundation.testing : TestDir;
 
 import std.datetime : Clock;
+import std.exception : enforce;
 import std.file : exists, mkdir, mkdirRecurse, write;
 import std.format : format;
 import std.logger : tracef, warningf;
 import std.path : buildPath;
 import std.random : uniform;
 import std.regex : ctRegex, matchFirst;
-import std.utf : UTFException;
+import std.string : strip;
 
 import ae.utils.json : jsonParse, toJson;
 
 import cydo.agent.contract : Agent;
 import cydo.domain.tasks.model : GeneratedSuggestions, TaskData, TaskStatus;
-import cydo.workflow.history.abbrev : buildAbbreviatedHistoryFromStrings;
+import cydo.domain.task_types.definition : substituteVars;
+import cydo.workflow.tasks.suggestions : buildSuggestionPrompt, parseSuggestionOutput,
+	suggestionModelClass, suggestionTemplatePath;
 
 struct DerivedTextJobsHost
 {
@@ -28,7 +31,7 @@ struct DerivedTextJobsHost
 	Agent delegate(int tid) agentForTask;
 	bool delegate(int tid) hasSubscribers;
 	void delegate(int tid, void delegate() ready) whenHistoryLoaded;
-	string delegate(int tid, string relativePath, string[string] vars) readPromptFile;
+	string delegate(int tid, string relativePath) loadPromptTemplate;
 	void delegate(int tid, string title) persistTitle;
 	void delegate(int tid, string title) broadcastTitleUpdate;
 	void delegate(int tid, GeneratedSuggestions suggestions) broadcastSuggestionsUpdate;
@@ -47,6 +50,9 @@ private:
 public:
 	this(DerivedTextJobsHost host)
 	{
+		static foreach (name; __traits(allMembers, DerivedTextJobsHost))
+			enforce(__traits(getMember, host, name) !is null,
+				"Missing derived text jobs callback: " ~ name);
 		host_ = host;
 	}
 
@@ -113,10 +119,12 @@ public:
 			return;
 
 		auto msg = userMessage.length > 500 ? userMessage[0 .. 500] : userMessage;
-		auto prompt = host_.readPromptFile(tid, "prompts/generate-title.md",
-			["user_message": msg]);
+		enum titleTemplatePath = "prompts/generate-title.md";
+		auto source = host_.loadPromptTemplate(tid, titleTemplatePath);
+		enforce(source !is null, "Prompt file not found: " ~ titleTemplatePath);
+		auto prompt = substituteVars(source, ["user_message": msg]);
 		// An intentionally empty template disables title generation.
-		if (prompt.length == 0)
+		if (prompt.strip.length == 0)
 			return;
 
 		Agent agent;
@@ -217,29 +225,17 @@ public:
 		string[] envelopes;
 		foreach (ref d; td.history)
 			envelopes ~= cast(string) d.toGC();
-		string history;
-		try
-			history = buildAbbreviatedHistoryFromStrings(envelopes);
-		catch (UTFException e)
-		{
-			warningf("generateSuggestions[%d]: invalid history text: %s", tid, e.msg);
+		auto built = buildSuggestionPrompt(envelopes, host_.loadPromptTemplate(tid, suggestionTemplatePath));
+		if (built.history is null)
 			return;
-		}
-		if (history.length == 0)
-		{
-			tracef("generateSuggestions[%d]: empty history, skipping", tid);
-			return;
-		}
-
-		auto prompt = host_.readPromptFile(tid, "prompts/generate-suggestions.md",
-			["conversation": history]);
+		auto prompt = built.prompt;
 		// An intentionally empty template disables suggestion generation.
-		if (prompt.length == 0)
+		if (prompt.strip.length == 0)
 		{
 			warningf("generateSuggestions[%d]: prompt template is empty", tid);
 			return;
 		}
-		tracef("generateSuggestions[%d]: spawning one-shot (history.length=%d)", tid, history.length);
+		tracef("generateSuggestions[%d]: spawning one-shot (history.length=%d)", tid, built.history.length);
 
 		string debugDir;
 		string traceId;
@@ -281,7 +277,7 @@ public:
 			host_.reportUnavailableAgent(tid, "Suggestion generation skipped", e.msg);
 			return;
 		}
-		auto suggestHandle = agent.completeOneShot(prompt, "small", td.launch, td.workspace);
+		auto suggestHandle = agent.completeOneShot(prompt, suggestionModelClass, td.launch, td.workspace);
 		td.suggestGenHandle = suggestHandle;
 		void settle(TaskData* task)
 		{
@@ -308,7 +304,7 @@ public:
 
 			string[] suggestionList;
 			try
-				suggestionList = jsonParse!(string[])(result);
+				suggestionList = parseSuggestionOutput(result);
 			catch (Exception e)
 			{
 				warningf("generateSuggestions: failed to parse result: %s\n---\n%s\n---",
@@ -343,6 +339,30 @@ private string suggestionDebugTimestamp()
 		now.year, cast(int) now.month, now.day, now.hour, now.minute, now.second);
 }
 
+version (unittest) package(cydo) DerivedTextJobs makeTestDerivedTextJobs(DerivedTextJobsHost host)
+{
+	import std.traits : Parameters, ReturnType;
+
+	static foreach (name; __traits(allMembers, DerivedTextJobsHost))
+	{
+		if (__traits(getMember, host, name) is null)
+		{
+			alias Callback = typeof(__traits(getMember, host, name));
+			__traits(getMember, host, name) = delegate ReturnType!Callback(Parameters!Callback) {
+				assert(0, "Unexpected derived text jobs callback: " ~ name);
+			};
+		}
+	}
+	return new DerivedTextJobs(host);
+}
+
+@("Derived text jobs reject a missing host callback at construction")
+unittest
+{
+	import std.exception : assertThrown;
+	assertThrown!Exception(new DerivedTextJobs(DerivedTextJobsHost.init));
+}
+
 // A suggestion request is the job from the moment it is made: discarding
 // in-flight suggestions while its history is being read discards it.
 unittest
@@ -357,14 +377,14 @@ unittest
 		~ `"item_type":"user_message","text":"hello"}}`).representation), null);
 	void delegate()[] ready;
 	size_t promptReads;
-	auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+	auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 		getTask: (int tid) => &task,
 		suggestionsEnabled: () => true,
 		hasSubscribers: (int tid) => true,
 		whenHistoryLoaded: (int tid, void delegate() dg) { ready ~= dg; },
-		readPromptFile: (int tid, string relativePath, string[string] vars) {
+		loadPromptTemplate: (int tid, string relativePath) {
 			promptReads++;
-			return "";
+			return " ";
 		},
 	));
 
@@ -402,10 +422,10 @@ unittest
 	auto agent = new DelayedTitleAgent;
 	string[] persisted;
 	string[] broadcast;
-	auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+	auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 		getTask: (int tid) => &task,
 		agentForTask: (int tid) => agent,
-		readPromptFile: (int tid, string relativePath, string[string] vars) => vars["user_message"],
+		loadPromptTemplate: (int tid, string relativePath) => "{{ user_message }}",
 		persistTitle: (int tid, string title) { persisted ~= title; },
 		broadcastTitleUpdate: (int tid, string title) { broadcast ~= title; },
 	));
@@ -441,6 +461,7 @@ unittest
 	import ae.net.asockets : socketManager;
 	import ae.sys.data : Data;
 	import ae.utils.promise : Promise;
+	import std.algorithm : canFind;
 	import std.file : dirEntries, exists, readText, rmdirRecurse, SpanMode, tempDir;
 	import std.json : parseJSON;
 	import std.path : baseName;
@@ -478,12 +499,12 @@ unittest
 
 		auto agent = new SuggestionAgent;
 		GeneratedSuggestions[] broadcasts;
-		auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+		auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 			getTask: (int id) => id == tid ? &task : null,
 			suggestionsEnabled: () => true,
 			hasSubscribers: (int id) => true,
 			whenHistoryLoaded: (int id, void delegate() ready) { ready(); },
-			readPromptFile: (int id, string path, string[string] vars) => vars["conversation"],
+			loadPromptTemplate: (int id, string path) => path,
 			agentForTask: (int id) => agent,
 			broadcastSuggestionsUpdate: (int id, GeneratedSuggestions suggestions) {
 				assert(id == tid);
@@ -520,7 +541,6 @@ unittest
 		assert(traces.length == 2);
 		foreach (suggestions; broadcasts)
 		{
-			import std.algorithm : canFind;
 			auto traceId = suggestions.traceId;
 			assert(traces.canFind(traceId));
 			assert(!traceId.matchFirst(regex(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}-1-[0-9a-f]{8}$`)).empty);
@@ -533,6 +553,20 @@ unittest
 			assert(meta["historyLength"].integer == 1);
 			assert(meta["historyGeneration"].integer == task.history.generation);
 		}
+
+		enum invalidOutput = `{"suggestion":"expected an array"}`;
+		jobs.generateSuggestions(tid);
+		agent.completion.fulfill(invalidOutput);
+		socketManager.loop();
+		assert(broadcasts.length == 3 && broadcasts[$ - 1] == GeneratedSuggestions.init);
+
+		string[] failedTraces;
+		foreach (entry; dirEntries(root, SpanMode.shallow))
+			if (!traces.canFind(entry.name.baseName))
+				failedTraces ~= entry.name;
+		assert(failedTraces.length == 1);
+		assert(readText(buildPath(failedTraces[0], "output.txt")) == invalidOutput);
+
 	}
 }
 
@@ -546,7 +580,7 @@ unittest
 	auto root = buildPath(scratch.path, "cydo-suggestion-feedback");
 	mkdir(root);
 	scope(exit) rmdirRecurse(root);
-	auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+	auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 		devMode: () => true,
 		suggestionDebugRoot: () => root,
 	));
@@ -575,7 +609,7 @@ unittest
 	mkdirRecurse(root);
 	scope(exit) rmdirRecurse(scratch);
 	bool devMode = true;
-	auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+	auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 		devMode: () => devMode,
 		suggestionDebugRoot: () => root,
 	));
@@ -640,13 +674,13 @@ unittest
 		~ `"item_type":"user_message","text":"hello"}}`).representation), null);
 	auto agent = new ControlledSuggestionAgent;
 	GeneratedSuggestions[] broadcasts;
-	auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+	auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 		getTask: (int tid) => &task,
 		suggestionsEnabled: () => true,
 		agentForTask: (int tid) => agent,
 		hasSubscribers: (int tid) => true,
 		whenHistoryLoaded: (int tid, void delegate() ready) { ready(); },
-		readPromptFile: (int tid, string relativePath, string[string] vars) => vars["conversation"],
+		loadPromptTemplate: (int tid, string relativePath) => relativePath,
 		broadcastSuggestionsUpdate: (int tid, GeneratedSuggestions suggestions) { broadcasts ~= suggestions; },
 		devMode: () => false,
 	));
@@ -684,12 +718,12 @@ unittest
 	task.history.appendLive(Data((`{"tid":1,"timestamp":0,"event":{"type":"item/started",`
 		~ `"item_type":"user_message","text":"` ~ "\x80".replicate(300) ~ `"}}`).representation), null);
 	void delegate() historyReady;
-	auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+	auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 		getTask: (int tid) => &task,
 		suggestionsEnabled: () => true,
 		hasSubscribers: (int tid) => true,
 		whenHistoryLoaded: (int tid, void delegate() ready) { historyReady = ready; },
-		readPromptFile: delegate string(int, string, string[string]) { assert(false, "suggestion prompt read"); },
+		loadPromptTemplate: delegate string(int, string) { assert(false, "suggestion prompt read"); },
 		agentForTask: delegate Agent(int) { assert(false, "suggestion agent requested"); },
 		broadcastSuggestionsUpdate: (int, GeneratedSuggestions) { assert(false, "suggestions broadcast"); },
 	));
@@ -734,14 +768,14 @@ unittest
 	}
 	auto agent = new ShutdownTestAgent;
 	void delegate()[] historyReady;
-	auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+	auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 		getTask: (int tid) => tid in tasks,
 		agentForTask: (int tid) => agent,
 		suggestionsEnabled: () => true,
 		snapshotTaskIds: () => tasks.keys,
 		hasSubscribers: (int tid) => true,
 		whenHistoryLoaded: (int tid, void delegate() ready) { historyReady ~= ready; },
-		readPromptFile: (int tid, string path, string[string] vars) => path,
+		loadPromptTemplate: (int tid, string path) => path,
 		persistTitle: (int, string) { assert(false, "late title persisted"); },
 		broadcastTitleUpdate: (int, string) { assert(false, "late title broadcast"); },
 		broadcastSuggestionsUpdate: (int, GeneratedSuggestions) { assert(false, "late suggestions broadcast"); },
@@ -780,12 +814,12 @@ version (unittest) private void testUnavailableDerivedText(bool title)
 		~ `"item_type":"user_message","text":"hello"}}`).representation), null);
 	enum reason = "Unknown configured agent: removed";
 	string[] diagnostics;
-	auto jobs = new DerivedTextJobs(DerivedTextJobsHost(
+	auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 		getTask: (int tid) => &task,
 		suggestionsEnabled: () => true,
 		hasSubscribers: (int tid) => true,
 		whenHistoryLoaded: (int tid, void delegate() ready) { ready(); },
-		readPromptFile: (int tid, string path, string[string] vars) => "Generate text",
+		loadPromptTemplate: (int tid, string path) => "Generate text",
 		devMode: () => false,
 		agentForTask: delegate Agent(int tid) {
 			throw new TaskAgentUnavailable(TaskAgentState.unconfigured, reason);

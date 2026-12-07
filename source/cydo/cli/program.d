@@ -43,7 +43,7 @@ import cydo.web.snapshots : buildAgentsList, buildNoticesList,
 	buildTaskTypesListForProject, buildWorkspacesList;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
 	HistoryEventPipelineHost;
-import cydo.workflow.history.abbrev : buildAbbreviatedHistoryFromStrings;
+import cydo.workflow.tasks.suggestions : buildSuggestionPrompt, suggestionTemplatePath, suggestionModelClass;
 import cydo.workflow.history.jsonl_edit : replaceUserMessageContent;
 import cydo.runtime.logging : installRobustLogger;
 import cydo.workflow.questions.router : makeQuestionMessage;
@@ -108,13 +108,7 @@ private struct ReplayMeta
 {
 	@JSONOptional string agentName;
 	@JSONOptional string agentType;
-}
-
-private string replaySuggestionHistory(string context, string sourcePath)
-{
-	import std.string : splitLines;
-
-	return buildAbbreviatedHistoryFromStrings(context.splitLines(), sourcePath);
+	@JSONOptional string projectPath;
 }
 
 @("Suggestion replay splits CR-separated context and counts physical rows")
@@ -123,12 +117,17 @@ unittest
 	import std.algorithm : canFind;
 	import std.exception : collectException;
 
+	string render(string context)
+	{
+		import std.string : splitLines;
+		return buildSuggestionPrompt(context.splitLines(), "{{conversation}}", "context.jsonl").prompt;
+	}
+
 	enum first = `{"event":{"type":"item/started","item_type":"user_message","text":"First prompt"}}`;
 	enum second = `{"event":{"type":"item/started","item_type":"user_message","text":"Second prompt"}}`;
-	auto history = replaySuggestionHistory(first ~ "\r" ~ second, "context.jsonl");
+	auto history = render(first ~ "\r" ~ second);
 	assert(history.canFind("First prompt") && history.canFind("Second prompt"), history);
-	auto error = collectException(replaySuggestionHistory(
-		first ~ "\r\r" ~ second ~ "\r{", "context.jsonl"));
+	auto error = collectException(render(first ~ "\r\r" ~ second ~ "\r{"));
 	assert(error && error.msg.canFind("context.jsonl:4:"), error ? error.msg : "expected a parse error");
 }
 
@@ -733,7 +732,7 @@ static:
 		import std.path : buildPath;
 		import ae.utils.json : jsonParse;
 		import cydo.agent.contract : Agent;
-		import cydo.domain.task_types.definition : substituteVars;
+		import std.string : splitLines;
 		import cydo.runtime.launch.sandbox : prepareProcessLaunch;
 		import cydo.runtime.launch.types : AgentScopeHost, ProcessLaunch;
 		import cydo.runtime.config : memoryLimitingInUse;
@@ -741,7 +740,8 @@ static:
 			resolveNativeHistoryContext;
 
 		initLogger();
-		auto config = loadRuntimeConfig(resolveConfigDir());
+		auto configDir = resolveConfigDir();
+		auto config = loadRuntimeConfig(configDir);
 		applyConfiguredLogLevel(config.log_level);
 
 		if (memoryLimitingInUse(config))
@@ -766,21 +766,22 @@ static:
 		// Parse meta.json
 		auto meta = jsonParse!ReplayMeta(readText(metaPath));
 
-		auto history = replaySuggestionHistory(readText(contextPath), contextPath);
-		stderr.writeln("=== Abbreviated Context ===");
-		stderr.writeln(history);
-		stderr.writeln("===========================");
-
-		import ae.utils.path : findProgramDirectory;
-		auto defsBase = () { auto d = findProgramDirectory("defs/task-types.yaml"); return d !is null ? d : ""; }();
-		auto promptPath = buildPath(defsBase, "defs", "prompts/generate-suggestions.md");
-		if (!exists(promptPath))
+		import std.path : dirName;
+		import cydo.domain.task_types.catalog : discoverTaskTypeLayers;
+		import cydo.domain.task_types.definition : promptTemplateSource;
+		auto taskTypesPath = resolveTaskTypesPath();
+		auto layers = discoverTaskTypeLayers(configDir, dirName(taskTypesPath), taskTypesPath, meta.projectPath);
+		auto templateText = promptTemplateSource(layers.promptDirs, suggestionTemplatePath);
+		if (templateText is null)
 		{
-			stderr.writeln("Error: prompt file not found: ", promptPath);
+			stderr.writeln("Error: prompt file not found: ", suggestionTemplatePath);
 			import core.stdc.stdlib : exit;
 			exit(1);
 		}
-		auto prompt = substituteVars(readText(promptPath), ["conversation": history]);
+		auto built = buildSuggestionPrompt(readText(contextPath).splitLines(), templateText, contextPath);
+		stderr.writeln("=== Abbreviated Context ===");
+		stderr.writeln(built.history);
+		stderr.writeln("===========================");
 
 		auto selectedAgentName = replayConfiguredAgentName(meta, config);
 		Agent agent;
@@ -807,7 +808,7 @@ static:
 		{
 			// A concurrently running daemon owns its own app-server.
 			// This is equivalent to running codex by hand.
-			auto handle = agent.completeOneShot(prompt, "small", launch, "");
+			auto handle = agent.completeOneShot(built.prompt, suggestionModelClass, launch, "");
 			handle.then((string result) {
 				import std.stdio : writeln;
 				if (result.length == 0)
