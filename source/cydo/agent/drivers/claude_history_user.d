@@ -92,7 +92,6 @@ private string legacyCommandInvocation(string text)
 	@JSONOptional string parent_tool_use_id;
 	@JSONOptional bool isSidechain;
 	@JSONOptional JSONFragment turnCompanion;
-	@JSONOptional JSONFragment origin;
 	@JSONOptional JSONFragment mergedSendUuids;
 	@JSONOptional JSONFragment toolUseResult;
 	@JSONOptional JSONFragment tool_use_result;
@@ -241,13 +240,45 @@ private string legacyCommandInvocation(string text)
 		bool hasImage;
 	}
 
+	package(cydo) static Nullable!string decodeOriginKind(JSONFragment origin)
+	{
+		if (origin.json is null || origin.json == "null")
+			return Nullable!string.init;
+		auto object = claudeQueueObject!Origin(origin, 0, "origin");
+		if (object.kind.json is null)
+			throw new ClaudeHistoryError("missing required field", 0, "origin.kind");
+		return Nullable!string(claudeQueueString(object.kind, 0, "origin.kind", false));
+	}
+
+	package(cydo) static bool hasExactHumanOrigin(JSONFragment origin)
+	{
+		if (!origin.json.length || origin.json[0] != '{')
+			return false;
+		auto fields = jsonParse!(JSONFragment[string])(origin.json);
+		auto kind = fields.get("kind", JSONFragment.init).json;
+		return fields.length == 1 && kind.length && kind[0] == '"' && jsonParse!string(kind) == "human";
+	}
+
+	package(cydo) static Nullable!string decodeQueueOriginKind(JSONFragment origin)
+	{
+		auto kind = decodeOriginKind(origin);
+		return kind == "human" && !hasExactHumanOrigin(origin) ? Nullable!string.init : kind;
+	}
+
+	package(cydo) static string nativeOrigin(Nullable!string originKind)
+	{
+		if (originKind.isNull || originKind.get == "human")
+			return null;
+		return originKind.get;
+	}
+
 	static LocalCommandRecovery localCommandKind(const ContentBlock[] blocks,
-		JSONFragment origin, bool generated)
+		bool hasOrigin, bool generated)
 	{
 		if (generated || blocks.length != 1 || blocks[0].type != "text")
 			return LocalCommandRecovery.init;
 		auto text = blocks[0].text;
-		final switch (classifyClaudeScalarUser(text, false, origin.json.length != 0))
+		final switch (classifyClaudeScalarUser(text, false, hasOrigin))
 		{
 			case ClaudeScalarUserKind.prompt:
 				return LocalCommandRecovery.init;
@@ -259,7 +290,7 @@ private string legacyCommandInvocation(string text)
 		}
 	}
 
-	bool canEchoQueue(const Item[] items, bool scalar, out QueueEcho echo) const
+	bool canEchoQueue(const Item[] items, bool scalar, bool hasOrigin, out QueueEcho echo) const
 	{
 		import std.algorithm : any, endsWith, filter, map, startsWith;
 		import std.array : join;
@@ -277,12 +308,12 @@ private string legacyCommandInvocation(string text)
 
 		if (scalar)
 		{
-			auto kind = classifyClaudeScalarUser(text, isMeta, origin.json.length != 0);
+			auto kind = classifyClaudeScalarUser(text, isMeta, hasOrigin);
 			if (kind == ClaudeScalarUserKind.localCommandRecord || kind == ClaudeScalarUserKind.commandOutput)
 				return false;
 		}
 		// Retain the queue rule for older arrays containing wrapped output.
-		if (!scalar && !origin.json.length && ((text.startsWith("<local-command-stdout>") && text.endsWith("</local-command-stdout>"))
+		if (!scalar && !hasOrigin && ((text.startsWith("<local-command-stdout>") && text.endsWith("</local-command-stdout>"))
 			|| (text.startsWith("<local-command-stderr>") && text.endsWith("</local-command-stderr>"))))
 			return false;
 		// These rendered meta items accompany the turn without delivering a send.

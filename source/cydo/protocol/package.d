@@ -1033,6 +1033,8 @@ struct ItemStartedEvent
 	@JSONOptional string uuid;
 	/// Replay identity for legacy Claude prompts without an editable row UUID.
 	@JSONOptional string native_submission_uuid;
+	/// Agent-provided origin kind for a nonhuman user message.
+	@JSONOptional string native_origin;
 	@JSONOptional HistoryBoundary history_boundary;
 	@JSONOptional bool native_uuid_ambiguous;
 	@JSONOptional bool isCompactSummary;
@@ -1144,6 +1146,16 @@ struct UserMessageConsumedEvent
 	// swallows that line; live sessions display the message under this
 	// identity, so anchor resolution accepts either name.
 	@JSONOptional string native_uuid;
+	@JSONOptional string native_origin;
+}
+
+/// Typed origin discovered after an in-place steering confirmation.
+struct UserMessageOriginEvent
+{
+	string type = "user_message/origin";
+	string uuid;
+	string native_uuid;
+	string native_origin;
 }
 
 /// The canonical user message is the last send. Members are in send order.

@@ -634,7 +634,7 @@ class ClaudeCodeAgent : Agent
 		{
 			@JSONOptional JSONFragment type, uuid, timestamp, attachment, parentUuid, rendered;
 			@JSONOptional JSONFragment subtype, operation, message, parent_tool_use_id, reason, commandUuid;
-			@JSONOptional JSONFragment content, mergedSendUuids;
+			@JSONOptional JSONFragment content, mergedSendUuids, origin;
 			@JSONOptional @JSONName("version") JSONFragment version_;
 			@JSONOptional JSONFragment isSidechain, isMeta, is_meta, isCompactSummary, isApiErrorMessage, is_api_error_message;
 			@JSONOptional JSONFragment apiBlockIndex, joinedApiReply, rewound;
@@ -666,6 +666,7 @@ class ClaudeCodeAgent : Agent
 		bool invalidJson;
 		Message message;
 		string messageId;
+		Nullable!string originKind;
 		ClaudeHistoryUser user;
 		ClaudeHistoryUser.Item[] items;
 		ClaudeHistoryUser.BlockHeader[] userBlocks;
@@ -880,7 +881,10 @@ class ClaudeCodeAgent : Agent
 						requireClaudeQueueUuid(queue.commandUuid, 0, "commandUuid");
 				}
 				else if (row.type == "user")
+				{
+					row.originKind = ClaudeHistoryUser.decodeOriginKind(wire.origin);
 					queue.mergeMembers = claudeMergeMembers(wire.mergedSendUuids, 0, row.uuid);
+				}
 			}
 			catch (ClaudeHistoryError error)
 			{
@@ -3210,6 +3214,12 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 		tracef("%s: %s", context, error.msg);
 	}
 
+	@JSONPartial private static struct LiveProbe
+	{
+		string type, subtype;
+		JSONFragment event, operation, content, abandoned_blocks, origin;
+	}
+
 	package(cydo) void translateLiveLine(string rawLine)
 	{
 		import std.datetime : Clock;
@@ -3218,11 +3228,6 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 			if (rewind_.promise !is null)
 				finishRewind(new ClaudeRewindUnconfirmed("Claude stdout failed while waiting for its rewind marker"));
 		lineReceiptTs_ = AbsTime(Clock.currStdTime);
-		@JSONPartial static struct LiveProbe
-		{
-			string type, subtype;
-			JSONFragment event, operation, content, abandoned_blocks;
-		}
 		LiveProbe probe;
 		try
 			probe = jsonParse!LiveProbe(rawLine);
@@ -3271,6 +3276,14 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 			updateTurnState(() { turnRunning_ = true; });
 		else if (probe.type == "result")
 			updateTurnState(() { turnRunning_ = false; });
+
+		Nullable!string originKind;
+		if (probe.type == "user")
+		{
+			try originKind = ClaudeHistoryUser.decodeOriginKind(probe.origin);
+			catch (ClaudeHistoryError error)
+			{ reportLiveParseFailure("Claude live user origin parse error", error); return; }
+		}
 
 		if (completeMessage_.id.length > 0)
 		{
@@ -3364,7 +3377,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 				translateAssistantLive(rawLine);
 				return;
 			case "user":
-				normalizeUserLive(rawLine);
+				normalizeUserLive(rawLine, originKind);
 				return;
 			case "control_request":
 				handleCliControlRequest(rawLine);
@@ -4048,7 +4061,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 		@JSONOptional JSONFragment tool_use_result;
 	}
 
-	private void normalizeUserLive(string rawLine)
+	private void normalizeUserLive(string rawLine, Nullable!string originKind)
 	{
 		import cydo.agent.drivers.claude_history_user : classifyClaudeScalarUser, ClaudeScalarUserKind;
 		import cydo.protocol : ContentBlock, ItemStartedEvent, ItemResultEvent,
@@ -4078,13 +4091,16 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 		if (contentJson is null || contentJson.length == 0)
 			return;
 
+		// Claude 2.1.330 reports native background-task completion without a user
+		// echo. Its injected user row carries origin in the transcript.
+
 		if (contentJson[0] == '"')
 		{
 			// String content → user_message item.
 			string text;
 			try text = jsonParse!string(contentJson);
 			catch (Exception) {}
-			auto kind = classifyClaudeScalarUser(text, isMeta, raw.origin.json.length != 0);
+			auto kind = classifyClaudeScalarUser(text, isMeta, !originKind.isNull);
 			if (kind == ClaudeScalarUserKind.localCommandRecord)
 				return;
 			if (kind == ClaudeScalarUserKind.commandOutput)
@@ -4111,7 +4127,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 			ev.uuid               = uuid;
 			ev.parent_tool_use_id = raw.parent_tool_use_id;
 			ev.is_sidechain       = raw.isSidechain;
-			ev.local_command_recovery = ClaudeHistoryUser.localCommandKind(ev.content, raw.origin,
+			ev.native_origin = ClaudeHistoryUser.nativeOrigin(originKind);
+			ev.local_command_recovery = ClaudeHistoryUser.localCommandKind(ev.content, !originKind.isNull,
 				ev.is_synthetic || ev.is_meta || ev.isCompactSummary);
 			emitEvent(TranslatedEvent(toJson(ev), rawLine));
 		}
@@ -4196,7 +4213,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 				ev.uuid               = uuid;
 				ev.parent_tool_use_id = raw.parent_tool_use_id;
 				ev.is_sidechain       = raw.isSidechain;
-				ev.local_command_recovery = ClaudeHistoryUser.localCommandKind(ev.content, raw.origin,
+				ev.native_origin = ClaudeHistoryUser.nativeOrigin(originKind);
+				ev.local_command_recovery = ClaudeHistoryUser.localCommandKind(ev.content, !originKind.isNull,
 					ev.is_synthetic || ev.is_meta || ev.isCompactSummary);
 				emitEvent(TranslatedEvent(toJson(ev), rawLine));
 			}
@@ -6812,7 +6830,6 @@ private mixin template ClaudeUserUnhandledFields()
 	@JSONOptional JSONFragment type;
 	@JSONOptional JSONFragment priority;
 	@JSONOptional JSONFragment requeue_if_interrupted_within_ms;
-	@JSONOptional JSONFragment origin;
 	@JSONOptional JSONFragment client_platform;
 	@JSONOptional JSONFragment client_content_width;
 	@JSONOptional JSONFragment keeps_request_id;
@@ -7153,7 +7170,7 @@ private TranslatedEvent[] normalizeUserHistory(string rawLine, const ref ClaudeC
 	if (content.length && content[0] == '"')
 	{
 		auto text = row.items[0].text;
-		auto kind = classifyClaudeScalarUser(text, row.user.isMeta, row.user.origin.json.length != 0);
+		auto kind = classifyClaudeScalarUser(text, row.user.isMeta, !row.originKind.isNull);
 		if (kind == ClaudeScalarUserKind.localCommandRecord)
 			return [];
 		if (kind == ClaudeScalarUserKind.commandOutput)
@@ -7218,7 +7235,8 @@ private TranslatedEvent[] normalizeUserHistory(string rawLine, const ref ClaudeC
 		ev.uuid               = row.uuid;
 		ev.parent_tool_use_id = row.user.parent_tool_use_id;
 		ev.is_sidechain       = row.user.isSidechain;
-		ev.local_command_recovery = ClaudeHistoryUser.localCommandKind(ev.content, row.user.origin,
+		ev.native_origin = ClaudeHistoryUser.nativeOrigin(row.originKind);
+		ev.local_command_recovery = ClaudeHistoryUser.localCommandKind(ev.content, !row.originKind.isNull,
 			ev.is_synthetic || ev.is_meta || ev.isCompactSummary);
 		events ~= TranslatedEvent(toJson(ev), rawLine);
 	}
@@ -10346,20 +10364,21 @@ unittest
 		"too few distinct entries in the Claude StdoutMessage union");
 
 	string[] missingFields;
-	void checkFields(T)(string type, size_t minimum)
+	void checkFields(Probes...)(string type, size_t minimum)
 	{
 		import ae.utils.serialization.serialization : getSerializedName;
 
 		auto fields = stdoutMessageFields.get(type, null);
 		assert(fields.length >= minimum, "too few fields in Claude stdout " ~ type ~ " schemas");
-		static foreach (field; T.tupleof)
-			static if (!is(typeof(field) == JSONExtras))
-				fields.remove(getSerializedName!(T, __traits(identifier, field)));
+		static foreach (Probe; Probes)
+			static foreach (field; Probe.tupleof)
+				static if (!is(typeof(field) == JSONExtras))
+					fields.remove(getSerializedName!(Probe, __traits(identifier, field)));
 		foreach (key; fields.keys)
 			missingFields ~= type ~ "." ~ key;
 	}
 	checkFields!(ClaudeCodeSession.ClaudeAssistant)("assistant", 38);
-	checkFields!(ClaudeCodeSession.ClaudeUser)("user", 47);
+	checkFields!(ClaudeCodeSession.LiveProbe, ClaudeCodeSession.ClaudeUser)("user", 47);
 	checkFields!ClaudeResult("result", 110);
 	checkFields!ClaudeInit("system.init", 42);
 	checkFields!RawStatus("system.status", 9);
@@ -12536,31 +12555,89 @@ unittest
 @("Claude preserves local stdout wrappers with present origin metadata in live and saved history")
 unittest
 {
-	import cydo.protocol : ItemStartedEvent;
+	import cydo.protocol : CommandOutputEvent, ItemStartedEvent;
 
 	enum literal = "<local-command-stdout>Literal user text sentinel</local-command-stdout>";
 	enum record = `{"type":"user","uuid":"fa54ba00-d972-4ad4-a82c-f0830d2ce718","message":{"role":"user","content":"` ~ literal ~ `"},"origin":`;
 	enum live = `,"isReplay":true}`;
 	enum saved = `,"promptId":"e1930de5-31db-4ca0-b605-599e44364703","entrypoint":"sdk-cli"}`;
 
-	void assertPrompt(TranslatedEvent[] events)
+	void assertPrompt(TranslatedEvent[] events, string nativeKind)
 	{
 		assert(events.length == 1);
 		auto prompt = jsonParse!ItemStartedEvent(events[0].translated);
 		assert(prompt.item_type == "user_message" && prompt.content.length == 1
 			&& prompt.content[0].text == literal);
+		assert(prompt.native_origin == nativeKind);
 	}
 
 	TranslatedEvent[] events;
 	auto session = new ClaudeCodeSession("true");
 	scope(exit) endAndAwaitExit(session);
 	session.onOutput = (TranslatedEvent event) { events ~= event; };
-	foreach (origin; [`{"kind":"human"}`, "[]", `{"kind":7}`, "{}", "null"])
+	foreach (fixture; [
+		[`{"kind":"human"}`, null],
+		[`{"kind":"task-notification","producer":"session-task"}`, "task-notification"],
+		[`{"kind":"peer","from":"other-session"}`, "peer"],
+	])
 	{
 		events = null;
-		session.translateLiveLine(record ~ origin ~ live);
-		assertPrompt(events);
-		assertPrompt(translateClaudeHistoryEvent(record ~ origin ~ saved));
+		session.translateLiveLine(record ~ fixture[0] ~ live);
+		assertPrompt(events, fixture[1]);
+		assertPrompt(translateClaudeHistoryEvent(record ~ fixture[0] ~ saved), fixture[1]);
+	}
+
+	events = null;
+	session.translateLiveLine(record ~ "null" ~ live);
+	assert(events.length == 1);
+	assert(jsonParse!CommandOutputEvent(events[0].translated).text == "Literal user text sentinel");
+	auto replay = translateClaudeHistoryEvent(record ~ "null" ~ saved);
+	assert(replay.length == 1 && replay[0].translated == events[0].translated);
+
+	events = null;
+	session.translateLiveLine(`{"type":"user","message":{"content":[{"type":"text","text":"hello"}]},`
+		~ `"origin":{"kind":"task-notification"}}`);
+	assert(events.length == 1);
+	assert(jsonParse!ItemStartedEvent(events[0].translated).native_origin == "task-notification");
+}
+
+@("Claude live user origin survives complete-assistant boundary classification")
+unittest
+{
+	import cydo.protocol : ItemStartedEvent;
+
+	auto test = new ClaudeLiveReplyTest;
+	scope(exit) endAndAwaitExit(test.session);
+	test.assistant("reply", `{"type":"text","text":"First"}`);
+	test.expect("item/started", "item/completed", "turn/delta");
+
+	test.session.translateLiveLine(`{"type":"user","uuid":"prompt","message":{"content":"Next"},`
+		~ `"origin":{"kind":"peer"}}`);
+	auto events = test.expect("turn/stop", "item/started");
+	assert(jsonParse!ItemStartedEvent(events[1].translated).native_origin == "peer");
+}
+
+@("Claude rejects invalid origins before processing users without visible items")
+unittest
+{
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) endAndAwaitExit(session);
+	auto emitted = false;
+	session.onOutput = (TranslatedEvent event) { emitted = true; };
+
+	foreach (fixture; [
+		["[]", "origin"],
+		[`{}`, "origin.kind"],
+		[`{"kind":null}`, "origin.kind"],
+		[`{"kind":7}`, "origin.kind"],
+	])
+	{
+		auto line = `{"type":"user","uuid":"prompt","message":{"content":[]},`
+			~ `"retracted_message_uuids":["original"],"origin":` ~ fixture[0] ~ "}";
+		auto row = ClaudeCodeAgent.parseHistoryRow(line);
+		assert(row.structuralErrorField == fixture[1], line);
+		session.translateLiveLine(line);
+		assert(!emitted, line);
 	}
 }
 

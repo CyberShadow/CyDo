@@ -88,6 +88,7 @@
 /// An orphan can still shift FIFO attribution for a later merge after resume.
 module cydo.agent.drivers.claude_queue;
 
+import std.typecons : Nullable;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.drivers.claude_branches : ClaudeRewindRow;
 import cydo.agent.drivers.claude_history_user : ClaudeHistoryUser;
@@ -121,6 +122,8 @@ struct ClaudeQueueOutcome
 	string nativeUuid;
 	/// 1-based dequeue line for a turn opener; 0 for other outcomes.
 	int dequeueLine;
+	string nativeOrigin;
+	int originLine;
 }
 
 package(cydo) bool replayHistoryRowEligible(string row, bool inactive, bool duplicate)
@@ -236,7 +239,7 @@ struct Evidence
 struct Entry { int line; Evidence evidence; }
 
 enum PromptKind { text, blocks }
-struct AttachmentPrompt { int line; JSONFragment value; }
+struct AttachmentPrompt { int line; JSONFragment value, origin; }
 struct Dequeue
 {
 	int line;
@@ -265,6 +268,8 @@ struct Claim
 	string nativeUuid;
 	bool preferText;
 	bool acceptsOmittedContent;
+	string nativeOrigin;
+	int originLine;
 
 	bool isEvidenceConstrained() const
 	{
@@ -293,7 +298,7 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 	out bool[int] duplicateRows, const bool[int] inactiveLines = null, string path = null)
 {
 	Claim[] claims;
-	import cydo.agent.drivers.claude_history_user : ClaudeIdentityReservations;
+	import cydo.agent.drivers.claude_history_user : ClaudeIdentityReservations, ClaudeHistoryUser;
 
 	ClaudeIdentityReservations identities;
 	ClaudeHistoryRowEligibility eligibility;
@@ -338,7 +343,7 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 		auto row = Row.fromHistory(history, lineNum, run.dequeues.length > 0);
 		eligibility.remember(line, row.uuid, row.operation, row.reason, row.commandUuid);
 		if (row.attachmentSource.length)
-			attachmentPrompts[row.attachmentSource] ~= AttachmentPrompt(lineNum, row.attachmentPrompt);
+			attachmentPrompts[row.attachmentSource] ~= AttachmentPrompt(lineNum, row.attachmentPrompt, row.attachmentOrigin);
 		// Some bookkeeping rows omit the CLI version.
 		if (!history.queue.legacyVersion.isNull)
 			legacy = history.queue.legacyVersion.get;
@@ -483,6 +488,9 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 			continue;
 		enum field = "attachment.prompt";
 		PromptKind firstKind;
+		Nullable!string firstOrigin;
+		int originLine;
+		bool originConflict;
 		foreach (index, prompt; *prompts)
 		{
 			auto kind = validateClaudeQueuePrompt(prompt.value.json, prompt.line, true, field);
@@ -490,6 +498,26 @@ Claim[] extractClaims(const(string)[] rows, out Entry[] enqueues, out string[][i
 				firstKind = kind;
 			else if (kind != firstKind)
 				throw new ClaudeHistoryError("Conflicting Claude queue prompt kinds", prompt.line, field);
+			Nullable!string origin;
+			try origin = ClaudeHistoryUser.decodeQueueOriginKind(prompt.origin);
+			catch (ClaudeHistoryError error)
+				throw new ClaudeHistoryError(error.msg, prompt.line, "attachment.origin");
+			if (!origin.isNull)
+			{
+				if (firstOrigin.isNull)
+				{
+					firstOrigin = origin;
+					originLine = prompt.line;
+				}
+				else
+					originConflict |= firstOrigin != origin;
+			}
+		}
+		if (!originConflict)
+		{
+			claim.nativeOrigin = ClaudeHistoryUser.nativeOrigin(firstOrigin);
+			if (claim.nativeOrigin !is null)
+				claim.originLine = originLine;
 		}
 		claim.acceptsOmittedContent = firstKind == PromptKind.blocks;
 	}
@@ -654,7 +682,7 @@ struct QueueMatching
 		auto claim = claims[index];
 		outcomes[enqueues[match[index]].line] = ClaudeQueueOutcome(
 			claim.outcomeKind, claim.outcomeLine, claim.nativeUuid,
-			claim.kind == ClaimKind.consumption ? claim.deadline : 0);
+			claim.kind == ClaimKind.consumption ? claim.deadline : 0, claim.nativeOrigin, claim.originLine);
 	}
 }
 
@@ -670,7 +698,7 @@ struct Row
 	string queueContent;
 	bool omittedQueueContent;
 	string attachmentSource;
-	JSONFragment attachmentPrompt;
+	JSONFragment attachmentPrompt, attachmentOrigin;
 	string[] members;
 	string text;
 	bool canonicalUser;
@@ -703,7 +731,7 @@ struct Row
 			@JSONPartial static struct Attachment
 			{
 				@JSONOptional string type, source_uuid;
-				@JSONOptional JSONFragment prompt;
+				@JSONOptional JSONFragment prompt, origin;
 			}
 			Attachment attachment;
 			try attachment = jsonParse!Attachment(wire.attachment.json);
@@ -713,6 +741,7 @@ struct Row
 			{
 				row.attachmentSource = attachment.source_uuid;
 				row.attachmentPrompt = attachment.prompt;
+				row.attachmentOrigin = attachment.origin;
 			}
 		}
 		else if (runOpen && history.type == "assistant")
@@ -758,7 +787,7 @@ struct Row
 		@JSONPartial static struct User
 		{
 			@JSONOptional JSONFragment uuid, message, parent_tool_use_id, isMeta,
-				isReplay, isSynthetic, isSteering, pending, origin, turnCompanion,
+				isReplay, isSynthetic, isSteering, pending, turnCompanion,
 				timestamp, apiBlockIndex;
 		}
 		@JSONPartial static struct Message { @JSONOptional JSONFragment content; }
@@ -794,12 +823,7 @@ struct Row
 					throw new ClaudeHistoryError(error.msg, lineNum, "timestamp");
 			}
 		}
-		user.origin = data.origin;
-		if (data.origin.json.length && data.origin.json[0] != 'n')
-		{
-			auto origin = claudeQueueObject!(ClaudeHistoryUser.Origin)(data.origin, lineNum, "origin");
-			row.peerOrigin = claudeQueueString(origin.kind, lineNum, "origin.kind") == "peer";
-		}
+		row.peerOrigin = history.originKind.get(null) == "peer";
 
 		auto content = data.message.json.length && data.message.json[0] != 'n'
 			? claudeQueueObject!Message(data.message, lineNum, "message").content.json : null;
@@ -833,7 +857,8 @@ struct Row
 				lineNum, "message.content", false));
 
 		ClaudeHistoryUser.QueueEcho echo;
-		bool eligible = user.canEchoQueue(items, content.length > 0 && content[0] == '"', echo);
+		bool eligible = user.canEchoQueue(items, content.length > 0 && content[0] == '"',
+			!history.originKind.isNull, echo);
 		if (hasMembership)
 		{
 			validateClaudeQueuePrompt(content, lineNum);
@@ -1442,7 +1467,7 @@ unittest
 				{
 					matches[entry.line] = ClaudeQueueOutcome(
 						claim.outcomeKind, claim.outcomeLine, claim.nativeUuid,
-						claim.kind == ClaimKind.consumption ? claim.deadline : 0);
+						claim.kind == ClaimKind.consumption ? claim.deadline : 0, claim.nativeOrigin, claim.originLine);
 					return true;
 				}
 				used[i] = false;

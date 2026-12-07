@@ -2175,6 +2175,8 @@ function reduceEvent(
       return reduceUserMessageMerged(s, msg);
     case "user_message/consumed":
       return reduceUserMessageConsumed(b, s, msg);
+    case "user_message/origin":
+      return s;
 
     case "item/delta":
       return reduceItemDelta(b, s, msg);

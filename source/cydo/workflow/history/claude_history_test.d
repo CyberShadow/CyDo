@@ -10,6 +10,39 @@ import cydo.foundation.testing : TestDir;
 import cydo.foundation.text.jsonl : jsonlRows;
 import cydo.protocol : TranslatedEvent;
 
+@("Claude history translates native user origins and omits human and absent origins")
+unittest
+{
+	import std.algorithm : canFind;
+	import cydo.protocol : ItemStartedEvent, translatedEventAs;
+	import cydo.workflow.history.user_message_origin : UserMessageOrigin, UserMessageOriginHead,
+		classifyUserMessageOrigin;
+
+	enum prefix = `{"type":"user","uuid":"prompt","message":{"role":"user","content":"Message text"}`;
+	foreach (fixture; [
+		[`,"origin":{"kind":"task-notification"}`, "task-notification"],
+		[`,"origin":{"kind":""}`, ""],
+		[`,"origin":{"kind":"human"}`, null],
+		[`,"origin":null`, null],
+		["", null],
+	])
+	{
+		auto raw = prefix ~ fixture[0] ~ "}";
+		auto replay = new ClaudeCodeAgent().createHistoryReplay();
+		auto events = replay.translateHistoryLine(raw, 1);
+		assert(events.length == 1, raw);
+		auto item = jsonParse!ItemStartedEvent(events[0].translated);
+		assert(item.item_type == "user_message" && item.uuid == "prompt", raw);
+		assert(item.native_origin == fixture[1], raw);
+		assert(events[0].translated.canFind(`"native_origin":`) == (fixture[1] !is null), raw);
+		auto head = translatedEventAs!UserMessageOriginHead(events[0].translated);
+		auto origin = classifyUserMessageOrigin(head, "CYDO");
+		alias Kind = UserMessageOrigin.Kind;
+		assert(origin.kind == (fixture[1] is null ? Kind.human : Kind.agentInjected), raw);
+		assert(origin.nativeKind == fixture[1], raw);
+	}
+}
+
 @("Claude stdout echo with queue-operation text resolves to its own mirrored user row")
 unittest
 {

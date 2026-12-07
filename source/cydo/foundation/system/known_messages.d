@@ -74,6 +74,45 @@ string systemMessageSubject(KnownSystemMessageKind kind)
 	}
 }
 
+private string canonicalSystemMessageLabel(KnownSystemMessageKind kind)
+{
+	return kind == KnownSystemMessageKind.followUpFromParent
+		? "Follow-up from parent" : systemMessageSubject(kind);
+}
+
+private enum answerLabelPrefix = "Answer to your question ";
+
+Nullable!KnownSystemMessageKind knownSystemMessageLabelKind(string label)
+{
+	import std.algorithm : startsWith;
+	import std.traits : EnumMembers;
+
+	foreach (kind; EnumMembers!KnownSystemMessageKind)
+	{
+		auto canonical = canonicalSystemMessageLabel(kind);
+		if (label == canonical)
+			return Nullable!KnownSystemMessageKind(kind);
+		switch (kind)
+		{
+		case KnownSystemMessageKind.taskPrompt:
+		case KnownSystemMessageKind.sessionStart:
+		case KnownSystemMessageKind.handoff:
+		case KnownSystemMessageKind.modeSwitch:
+			auto prefix = canonical ~ ": ";
+			if (label.length > prefix.length && label.startsWith(prefix))
+				return Nullable!KnownSystemMessageKind(kind);
+			break;
+		default:
+			break;
+		}
+	}
+	int qid;
+	if (label.startsWith(answerLabelPrefix)
+		&& tryParseStrictPositiveInt(label[answerLabelPrefix.length .. $], qid) && qid > 0)
+		return Nullable!KnownSystemMessageKind(KnownSystemMessageKind.subTaskResults);
+	return Nullable!KnownSystemMessageKind.init;
+}
+
 /// Build the task-prompt subject line encoding the edge identity.
 /// When parentType and edgeName are both non-empty, encodes
 /// "Task prompt: <parentType> -> <edgeName>". Otherwise degrades to
@@ -189,7 +228,7 @@ bool tryKnownSystemMessageMatch(string subject, out KnownSystemMessageMatch matc
 	if (subject.startsWith(taskPromptPrefix) && subject.length > taskPromptPrefix.length)
 	{
 		match.kind = KnownSystemMessageKind.taskPrompt;
-		parseEdgeSuffix(subject[taskPromptPrefix.length .. $], match, "Task prompt");
+		parseEdgeSuffix(subject[taskPromptPrefix.length .. $], match, canonicalSystemMessageLabel(match.kind));
 		return true;
 	}
 
@@ -207,7 +246,7 @@ bool tryKnownSystemMessageMatch(string subject, out KnownSystemMessageMatch matc
 	if (subject.startsWith(modeSwitchPrefix) && subject.length > modeSwitchPrefix.length)
 	{
 		match.kind = KnownSystemMessageKind.modeSwitch;
-		parseEdgeSuffix(subject[modeSwitchPrefix.length .. $], match, "Mode switch");
+		parseEdgeSuffix(subject[modeSwitchPrefix.length .. $], match, canonicalSystemMessageLabel(match.kind));
 		return true;
 	}
 
@@ -215,7 +254,7 @@ bool tryKnownSystemMessageMatch(string subject, out KnownSystemMessageMatch matc
 	if (subject.startsWith(handoffPrefix) && subject.length > handoffPrefix.length)
 	{
 		match.kind = KnownSystemMessageKind.handoff;
-		parseEdgeSuffix(subject[handoffPrefix.length .. $], match, "Handoff");
+		parseEdgeSuffix(subject[handoffPrefix.length .. $], match, canonicalSystemMessageLabel(match.kind));
 		return true;
 	}
 
@@ -228,7 +267,7 @@ bool tryKnownSystemMessageMatch(string subject, out KnownSystemMessageMatch matc
 		if (!tryParseStrictPositiveInt(qidText, qid))
 			return false;
 		match.kind = KnownSystemMessageKind.followUpFromParent;
-		match.label = "Follow-up from parent";
+		match.label = canonicalSystemMessageLabel(match.kind);
 		match.qid = Nullable!int(qid);
 		return true;
 	}
@@ -248,7 +287,7 @@ bool tryKnownSystemMessageMatch(string subject, out KnownSystemMessageMatch matc
 		if (!tryParseStrictPositiveInt(tidText, tid) || !tryParseStrictPositiveInt(qidText, qid))
 			return false;
 		match.kind = KnownSystemMessageKind.questionFromTask;
-		match.label = "Question from task";
+		match.label = canonicalSystemMessageLabel(match.kind);
 		match.tid = Nullable!int(tid);
 		match.qid = Nullable!int(qid);
 		return true;
@@ -277,7 +316,7 @@ bool tryKnownSystemMessageMatch(string subject, out KnownSystemMessageMatch matc
 		if (!tryParseStrictPositiveInt(tidText, tid) || !tryParseStrictPositiveInt(qidText, qid))
 			return false;
 		match.kind = KnownSystemMessageKind.subTaskWaitingForAnswer;
-		match.label = "Sub-task waiting for answer";
+		match.label = canonicalSystemMessageLabel(match.kind);
 		match.tid = Nullable!int(tid);
 		match.qid = Nullable!int(qid);
 		match.title = Nullable!string(title);
@@ -302,11 +341,10 @@ bool tryKnownSystemMessageMatch(string subject, out KnownSystemMessageMatch matc
 		match.label = subject;
 		return true;
 	}
-	enum answerPrefix = "Answer to your question ";
-	if (subject.startsWith(answerPrefix))
+	if (subject.startsWith(answerLabelPrefix))
 	{
 		int qid;
-		if (!tryParseStrictPositiveInt(subject[answerPrefix.length .. $], qid) || qid <= 0)
+		if (!tryParseStrictPositiveInt(subject[answerLabelPrefix.length .. $], qid) || qid <= 0)
 			return false;
 		match.kind = KnownSystemMessageKind.subTaskResults;
 		match.label = subject;
@@ -408,6 +446,38 @@ unittest
 	assert(!tryKnownSystemMessageMatch("Answer to your question 42 more", match));
 }
 
+version (unittest)
+package(cydo) string sampleKnownSystemMessageSubject(KnownSystemMessageKind kind)
+{
+	final switch (kind)
+	{
+	case KnownSystemMessageKind.taskPrompt:
+		return "Task prompt: parent -> edge";
+	case KnownSystemMessageKind.sessionStart:
+		return "Session start: agentic";
+	case KnownSystemMessageKind.followUpFromParent:
+		return "Follow-up question from parent task (qid=1)";
+	case KnownSystemMessageKind.questionFromTask:
+		return "Question from task 1 (qid=2)";
+	case KnownSystemMessageKind.subTaskWaitingForAnswer:
+		return "Sub-task \"test\" (tid=1) is waiting for your answer (qid=2)";
+	case KnownSystemMessageKind.missingRequiredOutputs:
+	case KnownSystemMessageKind.diskCleanupRequest:
+	case KnownSystemMessageKind.worktreeBranchRequest:
+	case KnownSystemMessageKind.subTaskResults:
+	case KnownSystemMessageKind.restartNudge:
+	case KnownSystemMessageKind.memoryKillResume:
+	case KnownSystemMessageKind.postCompactionTaskModeReminder:
+	case KnownSystemMessageKind.approveRetry:
+	case KnownSystemMessageKind.backgroundWorkReminder:
+		return systemMessageSubject(kind);
+	case KnownSystemMessageKind.handoff:
+		return "Handoff: source -> target";
+	case KnownSystemMessageKind.modeSwitch:
+		return "Mode switch: source -> target";
+	}
+}
+
 unittest
 {
 	import std.conv : to;
@@ -416,40 +486,10 @@ unittest
 	import std.file : exists;
 	import std.traits : EnumMembers;
 
-	static string sampleSubject(KnownSystemMessageKind kind)
-	{
-		final switch (kind)
-		{
-		case KnownSystemMessageKind.taskPrompt:
-			return "Task prompt: parent -> edge";
-		case KnownSystemMessageKind.sessionStart:
-			return "Session start: agentic";
-		case KnownSystemMessageKind.followUpFromParent:
-			return "Follow-up question from parent task (qid=1)";
-		case KnownSystemMessageKind.questionFromTask:
-			return "Question from task 1 (qid=2)";
-		case KnownSystemMessageKind.subTaskWaitingForAnswer:
-			return "Sub-task \"test\" (tid=1) is waiting for your answer (qid=2)";
-		case KnownSystemMessageKind.missingRequiredOutputs:
-		case KnownSystemMessageKind.diskCleanupRequest:
-		case KnownSystemMessageKind.worktreeBranchRequest:
-		case KnownSystemMessageKind.subTaskResults:
-		case KnownSystemMessageKind.restartNudge:
-		case KnownSystemMessageKind.memoryKillResume:
-		case KnownSystemMessageKind.postCompactionTaskModeReminder:
-		case KnownSystemMessageKind.approveRetry:
-		case KnownSystemMessageKind.backgroundWorkReminder:
-			return systemMessageSubject(kind);
-		case KnownSystemMessageKind.handoff:
-			return "Handoff: source -> target";
-		case KnownSystemMessageKind.modeSwitch:
-			return "Mode switch: source -> target";
-		}
-	}
 
 	foreach (kind; EnumMembers!KnownSystemMessageKind)
 	{
-		auto subject = sampleSubject(kind);
+		auto subject = sampleKnownSystemMessageSubject(kind);
 
 		KnownSystemMessageMatch m;
 		assert(tryKnownSystemMessageMatch(subject, m),

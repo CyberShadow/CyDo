@@ -27,7 +27,7 @@ import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistor
 	classifyClaudeQueueRecords, replayHistoryRowEligible;
 import cydo.protocol : ContentBlock, ItemStartedEvent, TaskEventEnvelope,
 	TaskHistoryBoundaryReplacedEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
-	UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent, HistoryBoundary,
+	UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent, UserMessageOriginEvent, HistoryBoundary,
 	HistoryBoundaryKind, extractContentText, translatedEventAs;
 import cydo.runtime.config : AgentDriver;
 import cydo.protocol.context_order : ContextOrder;
@@ -119,7 +119,8 @@ private TranslatedEvent[] queueConfirmations(const ClaudeQueueOutcome[int] outco
 		}
 		result ~= TranslatedEvent(toJson(UserMessageConsumedEvent(
 			uuid: enqueueUuid, consumed_as: consumedAs,
-			native_uuid: outcome.kind == ClaudeQueueOutcomeKind.steering ? outcome.nativeUuid : null)),
+			native_uuid: outcome.kind == ClaudeQueueOutcomeKind.steering ? outcome.nativeUuid : null,
+			native_origin: outcome.originLine <= lineNum ? outcome.nativeOrigin : null)),
 			null, AbsTime.init, lineNum);
 	}
 	return result;
@@ -608,6 +609,7 @@ class HistoryEventPipeline
 			auto inactiveLines = ta.inactiveHistoryLines(content, jsonlPath);
 			queueClassification = ClaudeQueueClassification.init;
 			queueOutcomeTargets = null;
+			TranslatedEvent[][int] queueOriginUpdates;
 			ClaudeCodeAgent.HistoryPromptUuids claudePromptUuids;
 			if (ta.driver == AgentDriver.claude && content.length > 0)
 			{
@@ -616,7 +618,15 @@ class HistoryEventPipeline
 				queueClassification = classifyClaudeQueueRecords(content, inactiveLines, jsonlPath);
 				foreach (enqueueLine, outcome; queueClassification.outcomes)
 					if (outcome.kind != ClaudeQueueOutcomeKind.queued)
-						queueOutcomeTargets[outcome.line] ~= format!"enqueue-%d"(enqueueLine);
+					{
+						auto enqueueUuid = format!"enqueue-%d"(enqueueLine);
+						queueOutcomeTargets[outcome.line] ~= enqueueUuid;
+						// Claude 2.1.330 sends no live user echo for native task notifications.
+						if (outcome.originLine > outcome.line)
+							queueOriginUpdates[outcome.originLine] ~= TranslatedEvent(
+								toJson(UserMessageOriginEvent(uuid: enqueueUuid, native_uuid: outcome.nativeUuid,
+									native_origin: outcome.nativeOrigin)), null, AbsTime.init, outcome.originLine);
+					}
 			}
 
 			if (scratch !is null)
@@ -718,7 +728,8 @@ class HistoryEventPipeline
 				}
 				if (recoverHistoryRows && ta.isHistoryPrompt(line))
 					userMsgFromJsonl++;
-				return stripTransientStatus(replay.translateHistoryLine(line, lineNum));
+				return stripTransientStatus(replay.translateHistoryLine(line, lineNum)
+					~ queueOriginUpdates.get(lineNum, null));
 			}, replay.finishHistoryReplay);
 			persistedBoundaries.length = loaded.rawSource.length;
 			bool[string] claudeAnchors;
@@ -2435,6 +2446,84 @@ unittest
 		}
 		assert(sawLegacy && sawLegacyConfirmation);
 	}
+	// 38725 was replayed as an enqueue and an in-place steering confirmation.
+	import std.string : replace;
+
+	enum notificationUuid = "ec1f1aec-f9be-4802-bcb6-364e37ba79f9";
+	enum humanUuid = "00000000-0000-4000-8000-000000000002";
+	enum notification = "<task-notification>Build passed</task-notification>";
+	enum notifyEnqueue = `{"type":"queue-operation","operation":"enqueue","version":"2.1.330","content":"` ~ notification ~ `"}`;
+	enum humanEnqueue = `{"type":"queue-operation","operation":"enqueue","content":"Human steer"}`;
+	enum notifyRemove = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","commandUuid":"`
+		~ notificationUuid ~ `","content":"` ~ notification ~ `"}`;
+	enum humanRemove = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","commandUuid":"`
+		~ humanUuid ~ `","content":"Human steer"}`;
+	enum notifyAttachment = `{"type":"attachment","uuid":"notification-attachment","parentUuid":"root","timestamp":"2026-11-29T19:59:39Z","attachment":{"type":"queued_command","commandMode":"task-notification","source_uuid":"`
+		~ notificationUuid ~ `","prompt":"` ~ notification ~ `","origin":{"kind":"task-notification","producer":"session-task"}}}`;
+	enum humanAttachment = `{"type":"attachment","uuid":"human-attachment","parentUuid":"root","timestamp":"2026-11-29T19:59:39Z","attachment":{"type":"queued_command","source_uuid":"`
+		~ humanUuid ~ `","prompt":"Human steer","origin":{"kind":"human"}}}`;
+
+	string[] loadSteering(string[] suffix)
+	{
+		auto prefix = new string[1502];
+		prefix[0] = `{"type":"user","uuid":"root","message":{"role":"user","content":"Start"}}`;
+		write(jsonlPath, (prefix ~ [notifyEnqueue, humanEnqueue] ~ suffix).join("\n") ~ "\n");
+		td.history.reset(Watermark.atBytes(getSize(jsonlPath)));
+		pipeline.ensureHistoryLoaded(tid);
+		assert(td.history.isLoaded);
+		string[] frames;
+		foreach (ref frame; td.history)
+			frames ~= cast(string) frame.toGC();
+		return frames;
+	}
+
+	foreach (late; [false, true])
+	{
+		auto rows = late
+			? [notifyRemove, humanAttachment, humanRemove, notifyAttachment]
+			: [notifyAttachment, humanAttachment, notifyRemove, humanRemove];
+		auto frames = loadSteering(rows);
+		string[] queueEvents;
+		foreach (frame; frames)
+		{
+			auto event = parseRawTaskEnvelope(frame).event;
+			auto type = jsonParse!EventType(event).type;
+			if (type == "user_message/consumed" || type == "user_message/origin")
+				queueEvents ~= event;
+		}
+		auto notificationConfirmation = UserMessageConsumedEvent(uuid: "enqueue-1503", consumed_as: "steering",
+			native_uuid: notificationUuid, native_origin: late ? null : "task-notification");
+		auto humanConfirmation = UserMessageConsumedEvent(uuid: "enqueue-1504", consumed_as: "steering",
+			native_uuid: humanUuid);
+		assert(queueEvents.length == (late ? 3 : 2), queueEvents.join("\n"));
+		assert(jsonParse!UserMessageConsumedEvent(queueEvents[0]) == notificationConfirmation, queueEvents[0]);
+		assert(jsonParse!UserMessageConsumedEvent(queueEvents[1]) == humanConfirmation, queueEvents[1]);
+		if (late)
+			assert(jsonParse!UserMessageOriginEvent(queueEvents[2]) == UserMessageOriginEvent(
+				uuid: "enqueue-1503", native_uuid: notificationUuid, native_origin: "task-notification"));
+
+	}
+
+	auto conflictingAttachment = notifyAttachment.replace("notification-attachment", "peer-attachment")
+		.replace(`"kind":"task-notification","producer":"session-task"`, `"kind":"peer"`);
+	auto conflictingRows = [notifyAttachment, humanAttachment, notifyRemove, humanRemove, conflictingAttachment];
+	auto conflictingFrames = loadSteering(conflictingRows);
+	bool sawNotification;
+	foreach (frame; conflictingFrames)
+	{
+		auto event = parseRawTaskEnvelope(frame).event;
+		auto type = jsonParse!EventType(event).type;
+		assert(type != "user_message/origin", event);
+		if (type != "user_message/consumed")
+			continue;
+		auto confirmation = jsonParse!UserMessageConsumedEvent(event);
+		if (confirmation.uuid == "enqueue-1503")
+		{
+			assert(confirmation.native_uuid == notificationUuid && confirmation.native_origin is null, event);
+			sawNotification = true;
+		}
+	}
+	assert(sawNotification);
 
 	// A withdrawn message has left the conversation: no undo boundary.
 	foreach (item; users)
@@ -4442,7 +4531,7 @@ unittest
 	string[] mismatches;
 	foreach (fields; [
 		`"mergedSendUuids":[]`,
-		`"origin":{"kind":"peer"}`, `"origin":[]`,
+		`"origin":{"kind":"human"}`, `"origin":null`,
 		`"turnCompanion":true`, `"turnCompanion":[]`,
 	])
 		foreach (index, role; ["assistant", "user"])
