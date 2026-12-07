@@ -1338,7 +1338,7 @@ function QuoteSelectionButton({
 
   return (
     <button
-      class="quote-selection-btn"
+      class="btn quote-selection-btn"
       style={{ left: `${pos.x}px`, top: `${pos.y}px` }}
       onPointerDown={(e: PointerEvent) => {
         e.preventDefault();
