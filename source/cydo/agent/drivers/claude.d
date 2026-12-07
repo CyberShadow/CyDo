@@ -4037,7 +4037,7 @@ unittest
 	const(string)[] received;
 	session.onTranscriptRows = (const(string)[] rows) { received ~= rows; };
 	enum first = `{"type":"user","uuid":"user-row"}`;
-	enum second = `{"type":"queue-operation"}`;
+	enum second = `{"type":"queue-operation","content":"<literal>\u003c" }`;
 	enum third = `{"type":"attachment","uuid":"attachment-row","rendered":"<system-reminder>"}`;
 	session.translateLiveLine(
 		`{"type":"transcript_mirror","filePath":"/project/mirror-session.jsonl","entries":[`

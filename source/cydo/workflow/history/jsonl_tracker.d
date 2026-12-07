@@ -2590,6 +2590,64 @@ unittest
 	}
 }
 
+@("Claude applies a mirrored rewind marker containing literal angle brackets")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import ae.utils.json : JSONPartial, jsonParse, toJson;
+	import std.algorithm : canFind;
+	import std.array : join;
+	import std.file : write;
+	import cydo.agent.drivers.claude : ClaudeCodeSession;
+	import cydo.protocol : TaskDiagnosticEvent;
+
+	auto scratch = TestDir("jt");
+	auto path = buildPath(scratch.path, "session.jsonl");
+	enum root = `{"type":"user","uuid":"root","message":{"content":"first"}}` ~ "\n";
+	enum abandoned = `{"type":"user","uuid":"dead","parentUuid":"root","message":{"content":"abandoned"}}`;
+	enum marker = `{"type":"last-prompt","leafUuid":"root","rewound":true,"cutUuid":"dead","lastPrompt":"<PROBE>"}`;
+	enum active = `{"type":"user","uuid":"active","parentUuid":"root","message":{"content":"replacement"}}`;
+	auto suffix = [abandoned, marker, active];
+	write(path, root);
+
+	auto task = TaskData(1, "", "");
+	task.history.reset(Watermark.atBytes(root.length));
+	auto agent = new ClaudeCodeAgent;
+	JsonlTracker tracker;
+	tracker.getTask = (int) => &task;
+	tracker.historyGeneration = (int) => task.history.generation;
+	setTestLiveContext(tracker, 1, agent, true);
+	startTestClaudeFeed(tracker, 1, path);
+	string[] admitted;
+	tracker.onHistoryError = (int, string body) { assert(false, body); };
+	tracker.admitClaudeQueueRow = (int, string row, int, bool identityOnly, string) {
+		if (!identityOnly)
+			admitted ~= row;
+		return true;
+	};
+
+	write(path, root ~ suffix.join("\n") ~ "\n");
+	auto frame = `{"type":"transcript_mirror","filePath":` ~ toJson(path)
+		~ `,"entries":[` ~ suffix.join(",") ~ "]}";
+	enum init = `{"type":"system","subtype":"init","session_id":"session","claude_code_version":"fixture"}`;
+	auto session = new ClaudeCodeSession("true", "session", wrapperPrefix:
+		["sh", "-c", `printf '%s\n' "$1" "$2"`, "claude-mirror-test", init, frame]);
+	session.onTranscriptRows = (const(string)[] rows) { tracker.ingestMirrorRows(1, rows); };
+	@JSONPartial static struct EventType { string type; }
+	string[] stdoutErrors;
+	session.onOutput = (TranslatedEvent event) {
+		if (jsonParse!EventType(event.translated).type != "cydo/task_diagnostic")
+			return;
+		auto diagnostic = jsonParse!TaskDiagnosticEvent(event.translated);
+		if (diagnostic.body.canFind("Failed to process agent stdout"))
+			stdoutErrors ~= diagnostic.body;
+	};
+	socketManager.loop();
+
+	assert(stdoutErrors.length == 0, stdoutErrors.join("\n"));
+	assert(admitted == [active], "the rewind must admit the replacement and skip the abandoned row");
+}
+
 @("Claude rewind replaces an unpublished assistant boundary with its active span")
 unittest
 {
