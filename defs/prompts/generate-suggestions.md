@@ -34,3 +34,6 @@ Reply with [] if no obvious next step.
 
 Conversation:
 {{conversation}}
+
+Final assistant message:
+{{last_message}}

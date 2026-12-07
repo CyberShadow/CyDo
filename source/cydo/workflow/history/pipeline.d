@@ -2448,6 +2448,7 @@ unittest
 	}
 	// 38725 was replayed as an enqueue and an in-place steering confirmation.
 	import std.string : replace;
+	import cydo.workflow.history.abbrev : buildSuggestionContext;
 
 	enum notificationUuid = "ec1f1aec-f9be-4802-bcb6-364e37ba79f9";
 	enum humanUuid = "00000000-0000-4000-8000-000000000002";
@@ -2502,6 +2503,12 @@ unittest
 			assert(jsonParse!UserMessageOriginEvent(queueEvents[2]) == UserMessageOriginEvent(
 				uuid: "enqueue-1503", native_uuid: notificationUuid, native_origin: "task-notification"));
 
+		foreach (ref row; rows)
+			row = row.replace(`,"origin":{"kind":"task-notification","producer":"session-task"}`, "");
+		auto untyped = loadSteering(rows);
+		auto production = buildSuggestionContext(frames).conversation;
+		assert(production.canFind("SYSTEM (task-notification)") && production.canFind("USER: Human steer"), production);
+		assert(buildSuggestionContext(untyped).conversation.canFind("USER: " ~ notification));
 	}
 
 	auto conflictingAttachment = notifyAttachment.replace("notification-attachment", "peer-attachment")
@@ -2524,6 +2531,12 @@ unittest
 		}
 	}
 	assert(sawNotification);
+	auto conflictingProduction = buildSuggestionContext(conflictingFrames).conversation;
+	assert(conflictingProduction.canFind("USER: " ~ notification) && conflictingProduction.canFind("USER: Human steer"),
+		conflictingProduction);
+	conflictingRows[0] = conflictingRows[0].replace(`,"origin":{"kind":"task-notification","producer":"session-task"}`, "");
+	conflictingRows[$ - 1] = conflictingRows[$ - 1].replace(`,"origin":{"kind":"peer"}`, "");
+	assert(conflictingProduction == buildSuggestionContext(loadSteering(conflictingRows)).conversation, conflictingProduction);
 
 	// A withdrawn message has left the conversation: no undo boundary.
 	foreach (item; users)

@@ -69,17 +69,18 @@ test("multi-turn suggestion context has no spurious [...] markers", async ({
     `Conversation body should not contain a standalone [...] entry, got: ${convBody}`,
   ).not.toMatch(/(^|\n\n)\[\.\.\.]\s*(\n\n|$)/);
 
-  // Should contain USER: and A: entries for all 3 turns
+  // The latest reply follows the abbreviated history in its own section
   const userMatches = convBody.match(/USER:/g) ?? [];
   const aMatches = convBody.match(/\bA: /g) ?? [];
   expect(
     userMatches.length,
-    `Expected >= 3 USER: entries, got ${userMatches.length}`,
-  ).toBeGreaterThanOrEqual(3);
+    `Expected 2 USER: entries, got ${userMatches.length}`,
+  ).toBe(2);
   expect(
     aMatches.length,
-    `Expected >= 3 A: entries, got ${aMatches.length}`,
-  ).toBeGreaterThanOrEqual(3);
+    `Expected 2 A: entries, got ${aMatches.length}`,
+  ).toBe(2);
+  expect(convBody).toContain("Final assistant message:\ngamma");
 });
 
 test("suggestion context truncates by turns not entries", async ({
@@ -99,7 +100,7 @@ test("suggestion context truncates by turns not entries", async ({
   const header = texts.length >= 2 ? texts[1] : "";
   expect(header).toMatch(/5 user messages/);
 
-  // Conversation body should contain exactly 4 USER: and 4 A: entries (last 4 turns)
+  // Conversation body should contain exactly 4 USER: and 3 A: entries (last 4 turns)
   const convBody = texts.length >= 3 ? texts[2] : "";
   const userMatches = convBody.match(/USER:/g) ?? [];
   const aMatches = convBody.match(/\bA: /g) ?? [];
@@ -109,6 +110,7 @@ test("suggestion context truncates by turns not entries", async ({
   ).toBe(4);
   expect(
     aMatches.length,
-    `Expected exactly 4 A: entries in truncated body, got ${aMatches.length}. Body: ${convBody}`,
-  ).toBe(4);
+    `Expected exactly 3 A: entries in truncated body, got ${aMatches.length}. Body: ${convBody}`,
+  ).toBe(3);
+  expect(convBody).toContain("Final assistant message:\nfive");
 });

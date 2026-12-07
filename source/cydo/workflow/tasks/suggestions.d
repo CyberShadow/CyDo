@@ -3,7 +3,7 @@ module cydo.workflow.tasks.suggestions;
 import ae.utils.json : jsonParse;
 
 import cydo.domain.task_types.definition : substituteVars;
-import cydo.workflow.history.abbrev : buildAbbreviatedHistoryFromStrings;
+import cydo.workflow.history.abbrev : buildSuggestionContext, SuggestionContext;
 
 package(cydo) enum suggestionTemplatePath = "prompts/generate-suggestions.md";
 package(cydo) enum suggestionModelClass = "small";
@@ -21,22 +21,46 @@ package(cydo) SuggestionPrompt buildSuggestionPrompt(string[] envelopes,
 	import std.logger : warningf;
 	import std.utf : UTFException;
 
-	string history;
+	SuggestionContext context;
 	try
-		history = buildAbbreviatedHistoryFromStrings(envelopes, sourcePath);
+		context = buildSuggestionContext(envelopes, sourcePath);
 	catch (UTFException e)
 	{
 		warningf("generateSuggestions: invalid history text: %s", e.msg);
 		return SuggestionPrompt.init;
 	}
-	if (!history.length)
+	if (!context.conversation.length)
 		return SuggestionPrompt.init;
 	auto source = templateText;
 	enforce(source !is null, "Prompt file not found: " ~ suggestionTemplatePath);
-	return SuggestionPrompt(history, substituteVars(source, ["conversation": history]));
+	return SuggestionPrompt(context.conversation, substituteVars(source,
+		["conversation": context.conversation, "last_message": context.lastMessage]));
 }
 
 package(cydo) string[] parseSuggestionOutput(string result)
 {
 	return jsonParse!(string[])(result);
+}
+
+@("Shipped suggestion template places the final reply after the conversation")
+unittest
+{
+	import std.algorithm : canFind, count, startsWith;
+	import std.file : readText;
+	import std.string : indexOf;
+	import cydo.foundation.testing : repositoryTestPath;
+
+	enum body = "The distinctive relay is ready.\nUse terminal seven.";
+	auto history = [
+		`{"event":{"type":"item/started","item_type":"user_message","text":"Check the relay"}}`,
+		`{"event":{"type":"item/started","item_type":"tool_use","name":"Bash"}}`,
+		`{"event":{"type":"turn/result","result":"The distinctive relay is ready.\nUse terminal seven."}}`,
+	];
+	auto production = readText(repositoryTestPath("defs/" ~ suggestionTemplatePath));
+	auto prompt = buildSuggestionPrompt(history, production);
+	assert(prompt.prompt.startsWith("[SUGGESTION MODE:") && prompt.history.startsWith("[Session:"));
+	assert(!prompt.history.canFind(body) && prompt.prompt.count(body) == 1, prompt.prompt);
+	auto contextIndex = prompt.prompt.indexOf(prompt.history);
+	auto headingIndex = prompt.prompt.indexOf("Final assistant message:\n");
+	assert(contextIndex >= 0 && headingIndex > contextIndex && prompt.prompt.indexOf(body) > headingIndex);
 }

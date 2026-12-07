@@ -5,6 +5,7 @@ import std.logger : tracef;
 import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 
 import cydo.domain.tasks.model : extractEventFromEnvelope, parseRawTaskEnvelope;
+import cydo.workflow.history.user_message_origin : UserMessageOrigin, UserMessageOriginFields, UserMessageOriginHead, classifyUserMessageOrigin, mergeUserOriginSignals;
 import cydo.foundation.text.jsonl : JsonlRowError;
 import cydo.protocol : translatedEventAs;
 
@@ -109,11 +110,27 @@ private string truncateMiddle(string text, size_t headEnd, size_t tailBytes)
 	return text[0 .. headEnd] ~ omission ~ text[tailStart .. $];
 }
 
+private string abbreviateFinalAssistant(string text, size_t limit)
+{
+	import std.utf : validate;
+
+	validate(text);
+	if (text.length <= limit)
+		return text;
+	if (limit < omission.length)
+		return omission[1 .. $ - 1];
+	// Allocate three quarters of the retained bytes to the tail.
+	auto available = limit - omission.length;
+	auto headBytes = available / 4;
+	return truncateMiddle(text, headBytes, available - headBytes);
+}
+
 private struct ContextLimits
 {
-	size_t totalBudget = 2_500;
-	size_t perMessageLimit = 256;
+	size_t totalBudget = 5_000;
+	size_t perMessageLimit = 512;
 	int maxTurns = 4;
+	size_t finalAssistantLimit = 4_000;
 }
 
 private enum productionContext = ContextLimits();
@@ -130,7 +147,7 @@ package(cydo) bool isPendingEnqueue(string uuid, bool pending)
 
 private struct QueueEchoLinks
 {
-	import cydo.protocol : UserMessageConsumedEvent;
+	import cydo.protocol : UserMessageConsumedEvent, UserMessageOriginEvent;
 
 	private struct UserRow
 	{
@@ -149,6 +166,14 @@ private struct QueueEchoLinks
 	private UserRow[][string] confirmedRows, aliases;
 	private Consumption[string] consumptions;
 	private string[][string] incoming;
+	private UserMessageOriginEvent[][string] originUpdates;
+
+	void recordOriginUpdate(UserMessageOriginEvent update)
+	{
+		originUpdates.require(update.uuid) ~= update;
+	}
+
+
 	void recordConsumed(UserMessageConsumedEvent event)
 	{
 		auto consumption = &consumptions.require(event.uuid);
@@ -217,13 +242,63 @@ private struct QueueEchoLinks
 		return row.index;
 	}
 
+	private string uniqueEcho(string target) const
+	{
+		string result;
+		foreach (echo; incoming.get(target, null))
+			if (echo in pendingRows)
+			{
+				if (result.length)
+					return null;
+				result = echo;
+			}
+		return result;
+	}
+
+	const(UserMessageConsumedEvent)* inPlaceSteering(string echo) const
+	{
+		auto consumption = echo in consumptions;
+		auto pending = echo in pendingRows;
+		if (consumption is null || consumption.count != 1 || pending is null || pending.count != 1)
+			return null;
+		auto target = consumption.event.native_uuid;
+		if (consumption.event.consumed_as != "steering" || !target.length
+			|| laterConfirmations(target, pending.index).length || aliases.get(echo, null).length || uniqueEcho(target) != echo)
+			return null;
+		return &consumption.event;
+	}
+
+	string linkedOrigin(string echo, string target, out bool conflict) const
+	{
+		string kind;
+		if (auto consumption = echo in consumptions)
+			kind = consumption.event.native_origin;
+
+		conflict = kind == "human";
+		foreach (ref update; originUpdates.get(echo, null))
+		{
+			conflict |= !target.length || update.native_uuid != target || update.native_origin == "human"
+				|| (kind !is null && update.native_origin != kind);
+			kind = update.native_origin;
+		}
+		return conflict ? null : kind;
+	}
+
+	string linkedTarget(string echo, string confirmation) const
+	{
+		if (auto consumption = echo in consumptions)
+			if (consumption.event.native_uuid.length)
+				return consumption.event.native_uuid;
+		return confirmation;
+	}
+
 
 }
 
 @JSONPartial private struct QueueEvent
 {
 	@JSONOptional string item_type, uuid, native_submission_uuid, browser_nonce, correlation_id,
-		consumed_as, native_uuid, parent_tool_use_id;
+		consumed_as, native_uuid, native_origin, parent_tool_use_id;
 	@JSONOptional bool pending, is_replay, is_sidechain, is_steering;
 	@JSONOptional string[] merged_uuids;
 }
@@ -247,9 +322,24 @@ private struct QueuePresentation
 
 	private VisibleUser[] users;
 	private bool[size_t] removed;
+	private size_t[size_t] replacements;
 	private size_t[string] mergeOwners;
 
 	bool hidden(size_t row) const { return (row in removed) !is null; }
+
+	size_t replacement(size_t row) const
+	{
+		size_t target = replacements.get(row, size_t.max);
+		while (hidden(target))
+			target = replacements.get(target, size_t.max);
+		return target;
+	}
+
+	void supersede(size_t row, size_t replacement)
+	{
+		removed[row] = true;
+		replacements[row] = replacement;
+	}
 
 	void observe(string type, QueueEvent event, size_t index)
 	{
@@ -263,6 +353,7 @@ private struct QueuePresentation
 					if (!hidden(*owner))
 					{
 						removed[index] = true;
+						replacements[index] = *owner;
 						return;
 					}
 				string[] mergedMembers;
@@ -275,6 +366,7 @@ private struct QueuePresentation
 								|| (user.pending && start.browser_nonce.length && user.nonce == start.browser_nonce)))
 						{
 							removed[user.index] = true;
+							replacements[user.index] = index;
 							mergedMembers = user.merged;
 							if (!start.native_submission_uuid.length)
 								start.native_submission_uuid = user.aliasUuid;
@@ -316,7 +408,11 @@ private struct QueuePresentation
 					if (&user != canonical && !hidden(user.index) && !user.parent.length && !user.sidechain
 						&& (canonical !is null || !isPendingEnqueue(user.uuid, user.pending))
 						&& merge.merged_uuids.any!(member => user.matches(member)))
+					{
 						removed[user.index] = true;
+						if (canonical !is null)
+							replacements[user.index] = canonical.index;
+					}
 				if (canonical !is null)
 				{
 					foreach (member; canonical.merged)
@@ -336,14 +432,21 @@ private struct QueuePresentation
 
 package(cydo) struct QueueHistory
 {
-	import cydo.protocol : UserMessageConsumedEvent;
+	import cydo.protocol : UserMessageConsumedEvent, UserMessageOriginEvent;
 
 	private QueueEchoLinks links;
 	private QueuePresentation presentation;
-	private string[size_t] pendingEchoes;
+	private UserMessageOriginHead[size_t] heads;
+	private size_t[size_t] echoesByConfirmation;
+	private size_t[][size_t] mergedEchoes;
 
 	void observe(string type, string event, size_t index)
 	{
+		if (type == "user_message/origin")
+		{
+			links.recordOriginUpdate(jsonParse!UserMessageOriginEvent(event));
+			return;
+		}
 		if (type != "item/started" && type != "user_message/consumed" && type != "user_message/merged")
 			return;
 
@@ -352,29 +455,103 @@ package(cydo) struct QueueHistory
 		{
 			if (row.item_type != "user_message")
 				return;
-			auto queueEcho = isPendingEnqueue(row.uuid, row.pending);
-			if (queueEcho)
-				pendingEchoes[index] = row.uuid;
-			links.recordUser(row.uuid, row.native_submission_uuid, index, row.pending, queueEcho, row.is_steering);
+			auto head = jsonParse!UserMessageOriginHead(event);
+			heads[index] = head;
+			links.recordUser(head.uuid, row.native_submission_uuid, index, head.pending,
+				isPendingEnqueue(head.uuid, head.pending), row.is_steering);
 		}
 		else if (type == "user_message/consumed")
 			links.recordConsumed(UserMessageConsumedEvent(uuid: row.uuid, consumed_as: row.consumed_as,
-				native_uuid: row.native_uuid));
+				native_uuid: row.native_uuid, native_origin: row.native_origin));
 		presentation.observe(type, row, index);
 	}
 
 	void reconcile()
 	{
-		foreach (index, uuid; pendingEchoes)
-			if (!presentation.hidden(index))
+		foreach (index, ref head; heads)
+			if (isPendingEnqueue(head.uuid, head.pending) && !presentation.hidden(index))
 			{
-				auto target = links.supersedingRow(uuid);
+				auto target = links.supersedingRow(head.uuid);
 				if (target != size_t.max && !presentation.hidden(target))
-					presentation.removed[index] = true;
+				{
+					presentation.supersede(index, target);
+					echoesByConfirmation[target] = index;
+				}
 			}
+		foreach (index, ref head; heads)
+		{
+			auto target = presentation.replacement(index);
+			if (target != size_t.max && echoesByConfirmation.get(target, size_t.max) != index)
+				mergedEchoes.require(target) ~= index;
+		}
 	}
 
 	bool hidden(size_t row) const { return presentation.hidden(row); }
+
+	UserMessageOriginHead originHead(size_t row, string systemKeyword, out bool conflict) const
+	{
+		import std.typecons : Nullable;
+
+		UserMessageOriginHead head = heads[row];
+
+		if (auto echoIndex = row in echoesByConfirmation)
+		{
+			auto echo = &heads[*echoIndex];
+			auto echoOrigin = classifyUserMessageOrigin(*echo, systemKeyword);
+			auto confirmedOrigin = classifyUserMessageOrigin(head, systemKeyword);
+			auto target = links.linkedTarget(echo.uuid, head.uuid);
+			auto kind = links.linkedOrigin(echo.uuid, target, conflict);
+			if (echoOrigin.hasEvidence && confirmedOrigin.hasEvidence && echoOrigin.kind != confirmedOrigin.kind)
+				conflict = true;
+			if (!mergeUserOriginSignals(head, *echo))
+				conflict = true;
+			if (kind !is null)
+			{
+				auto mergedOrigin = classifyUserMessageOrigin(head, systemKeyword);
+				if ((head.uuid.length && target != head.uuid)
+					|| (mergedOrigin.hasEvidence && mergedOrigin.kind != UserMessageOrigin.Kind.agentInjected)
+					|| (!head.native_origin.isNull && kind != head.native_origin.get))
+					conflict = true;
+			}
+			applyKind(head, kind, conflict);
+		}
+		else if (isPendingEnqueue(head.uuid, head.pending))
+		{
+			if (auto consumed = links.inPlaceSteering(head.uuid))
+			{
+				auto kind = links.linkedOrigin(head.uuid, consumed.native_uuid, conflict);
+				applyKind(head, kind, conflict);
+			}
+		}
+
+		foreach (echoIndex; mergedEchoes.get(row, null))
+		{
+			auto echo = &heads[echoIndex];
+			auto echoOrigin = classifyUserMessageOrigin(*echo, systemKeyword);
+			auto origin = classifyUserMessageOrigin(head, systemKeyword);
+			bool linkedConflict;
+			auto kind = links.linkedOrigin(echo.uuid, links.linkedTarget(echo.uuid, head.uuid), linkedConflict);
+			conflict |= linkedConflict;
+			if (echoOrigin.hasEvidence && (echoOrigin.kind != origin.kind || echoOrigin.nativeKind != origin.nativeKind
+				|| echoOrigin.systemKind != origin.systemKind || echoOrigin.label != origin.label || echoOrigin.body != origin.body))
+				conflict = true;
+			if (kind !is null && (origin.kind != UserMessageOrigin.Kind.agentInjected || kind != origin.nativeKind))
+				conflict = true;
+		}
+		return head;
+	}
+
+	private static void applyKind(ref UserMessageOriginHead head, string kind, ref bool conflict)
+	{
+		import std.typecons : Nullable;
+
+		if (kind is null)
+			return;
+		if (!head.native_origin.isNull && kind != head.native_origin.get)
+			conflict = true;
+		else
+			head.native_origin = Nullable!string(kind);
+	}
 }
 
 private enum AssistantTextKind { none, item, completion, delta, result }
@@ -386,8 +563,12 @@ private struct HistoryEventHead
 	string type;
 	@JSONOptional string item_type, item_id, name;
 	@JSONOptional bool is_steering;
+	mixin UserMessageOriginFields;
 	@JSONOptional JSONFragment tool_result;
 	mixin MessageTextFields;
+
+	UserMessageOrigin origin;
+	bool originConflict;
 	string resolvedText;
 	AssistantTextKind assistantTextKind;
 
@@ -403,6 +584,7 @@ private HistoryEventHead[] parseHistory(string[] envelopes, string sourcePath)
 
 	QueueHistory queue;
 	HistoryEventHead[] history;
+
 	foreach (i, envelope; envelopes)
 	{
 		if (sourcePath !is null && envelope.strip.length == 0)
@@ -439,6 +621,12 @@ private HistoryEventHead[] parseHistory(string[] envelopes, string sourcePath)
 	}
 	resolveAssistantItems(history, sourcePath);
 	queue.reconcile();
+	foreach (ref event; history)
+		if (event.isUserMessage && !queue.hidden(event.row))
+		{
+			auto head = queue.originHead(event.row, "SYSTEM", event.originConflict);
+			event.origin = classifyUserMessageOrigin(head, "SYSTEM");
+		}
 	return history.filter!(head => !head.isUserMessage || !queue.hidden(head.row)).array;
 }
 
@@ -651,7 +839,48 @@ private void walkHistoryInReverse(HistoryEventHead[] history, bool delegate(Entr
 }
 
 /// Visit selected assistant text with the index of the preceding user envelope.
-private string buildAbbreviatedHistoryFromStrings(string[] envelopes, ContextLimits limits,
+private string renderUserLine(ref HistoryEventHead event, string text, size_t limit)
+{
+	auto origin = event.origin;
+	if (event.originConflict || origin.kind == UserMessageOrigin.Kind.human)
+		return text.length ? "USER: " ~ abbreviateText(text, limit) : null;
+
+	string label;
+	final switch (origin.kind)
+	{
+		case UserMessageOrigin.Kind.human:
+			assert(0);
+		case UserMessageOrigin.Kind.synthetic:
+			label = "synthetic";
+			break;
+		case UserMessageOrigin.Kind.agentInjected:
+			label = origin.nativeKind.length ? origin.nativeKind : "agent injection";
+			break;
+		case UserMessageOrigin.Kind.cydoSystem:
+			label = origin.label.length ? origin.label : "CyDo";
+			break;
+	}
+	return "SYSTEM (" ~ label ~ ")";
+}
+
+package(cydo) struct SuggestionContext
+{
+	string conversation, lastMessage;
+}
+
+/// A separate final message has its own cap and is excluded from the conversation budget.
+package(cydo) SuggestionContext buildSuggestionContext(string[] envelopes, string sourcePath = null)
+{
+	return buildSuggestionContext(envelopes, productionContext, sourcePath);
+}
+
+version (unittest)
+private string buildAbbreviatedHistoryFromStrings(string[] envelopes, string sourcePath = null)
+{
+	return buildSuggestionContext!false(envelopes, ContextLimits(2_500, 256, 4, 256), sourcePath).conversation;
+}
+
+private SuggestionContext buildSuggestionContext(bool separateFinalReply = true)(string[] envelopes, ContextLimits limits,
 	string sourcePath = null)
 {
 	import std.algorithm : filter, map, reverse;
@@ -674,12 +903,18 @@ private string buildAbbreviatedHistoryFromStrings(string[] envelopes, ContextLim
 		bool userBoundary;
 	}
 
+	SuggestionContext result;
 	Entry[] entries;
 	size_t totalLen;
+	bool budgetExhausted;
+	bool awaitingFinalAssistant = true;
 	bool append(string entry, bool userBoundary = false)
 	{
-		if (entry.length > limits.totalBudget - totalLen)
-			return false;
+		if (budgetExhausted || entry.length > limits.totalBudget - totalLen)
+		{
+			budgetExhausted = true;
+			return separateFinalReply && awaitingFinalAssistant;
+		}
 		totalLen += entry.length;
 		entries ~= Entry(entry, userBoundary);
 		return true;
@@ -692,6 +927,15 @@ private string buildAbbreviatedHistoryFromStrings(string[] envelopes, ContextLim
 			return true;
 		auto text = pendingAssistant;
 		pendingAssistant = null;
+		static if (separateFinalReply)
+		{
+			if (awaitingFinalAssistant)
+			{
+				awaitingFinalAssistant = false;
+				result.lastMessage = abbreviateFinalAssistant(text, limits.finalAssistantLimit);
+				return !budgetExhausted;
+			}
+		}
 		return append("A: " ~ abbreviateText(text, limits.perMessageLimit));
 	}
 
@@ -714,7 +958,7 @@ private string buildAbbreviatedHistoryFromStrings(string[] envelopes, ContextLim
 		final switch (kind)
 		{
 			case EntryKind.user:
-				return append(text.length ? "USER: " ~ abbreviateText(text, limits.perMessageLimit) : null, true);
+				return append(renderUserLine(event, text, limits.perMessageLimit), true);
 			case EntryKind.assistant:
 			case EntryKind.replaceAssistant:
 				pendingAssistant = text;
@@ -745,13 +989,9 @@ private string buildAbbreviatedHistoryFromStrings(string[] envelopes, ContextLim
 
 	string header = "[Session: " ~ userMsgCount.to!string ~ " user messages, "
 		~ toolUseCount.to!string ~ " tool uses]\n\n";
-	return header ~ entries.map!(entry => entry.text)
+	result.conversation = header ~ entries.map!(entry => entry.text)
 		.filter!(text => text !is null).join("\n\n");
-}
-
-package(cydo) string buildAbbreviatedHistoryFromStrings(string[] envelopes, string sourcePath = null)
-{
-	return buildAbbreviatedHistoryFromStrings(envelopes, productionContext, sourcePath);
+	return result;
 }
 
 @("Claude context is excluded from the abbreviated conversation")
@@ -766,10 +1006,10 @@ unittest
 	enum toolContext = `{"type":"agent/context","anchor_kind":"tool_result","text":"tool hook","extras":{"type":"item/started","item_type":"user_message"}}`;
 	auto prompt = envelope(`{"type":"item/started","item_type":"user_message","text":"prompt"}`);
 	auto reply = envelope(`{"type":"turn/result","result":"reply"}`);
-	auto history = buildAbbreviatedHistoryFromStrings([
+	auto history = buildSuggestionContext([
 		prompt, envelope(promptContext), reply, envelope(toolContext),
-	]);
-	assert(history == buildAbbreviatedHistoryFromStrings([prompt, reply]), history);
+	]).conversation;
+	assert(history == buildSuggestionContext([prompt, reply]).conversation, history);
 }
 
 unittest
@@ -779,9 +1019,9 @@ unittest
 		return `{"tid":1,"ts":0,"event":` ~ event ~ `}`;
 	}
 
-	auto history = buildAbbreviatedHistoryFromStrings([
+	auto history = buildSuggestionContext([
 		envelope(`{"type":"item/started","item_type":"user_message","text":"hello from user"}`),
-	]);
+	]).conversation;
 
 	assert(history == "[Session: 1 user messages, 0 tool uses]\n\nUSER: hello from user");
 }
@@ -793,11 +1033,12 @@ unittest
 		return `{"tid":1,"ts":0,"event":` ~ event ~ `}`;
 	}
 
-	auto history = buildAbbreviatedHistoryFromStrings([
+	auto context = buildSuggestionContext([
 		envelope(`{"type":"turn/result","result":"assistant reply"}`),
 	]);
 
-	assert(history == "[Session: 0 user messages, 0 tool uses]\n\nA: assistant reply");
+	assert(context.conversation == "[Session: 0 user messages, 0 tool uses]\n\n");
+	assert(context.lastMessage == "assistant reply");
 }
 
 unittest
@@ -807,14 +1048,14 @@ unittest
 		return `{"tid":1,"ts":0,"event":` ~ event ~ `}`;
 	}
 
-	auto history = buildAbbreviatedHistoryFromStrings([
+	auto history = buildSuggestionContext([
 		envelope(`{"type":"item/started","item_type":"user_message","text":"Run the command"}`),
 		envelope(`{"type":"item/started","item_type":"tool_use","text":"shell"}`),
 		envelope(`{"type":"item/result","tool_result":{"ok":true}}`),
 		envelope(`{"type":"turn/result","result":"Command finished."}`),
-	]);
+	]).conversation;
 
-	assert(history == "[Session: 1 user messages, 1 tool uses]\n\nUSER: Run the command\n\n[...]\n\nA: Command finished.");
+	assert(history == "[Session: 1 user messages, 1 tool uses]\n\nUSER: Run the command\n\n[...]");
 }
 
 unittest
@@ -858,19 +1099,19 @@ unittest
 
 unittest
 {
-	auto history = buildAbbreviatedHistoryFromStrings([
+	auto history = buildSuggestionContext([
 		`{"tid":1,"ts":0,"event":{"type":"item/started","item_type":"user_message","text":"Run the command"}}`,
 		`{"tid":1,"ts":0,"event":{"type":"item/started","item_type":"tool_use","text":"shell","input":{"query":"user_message"}}}`,
-	]);
+	]).conversation;
 
 	assert(history == "[Session: 1 user messages, 1 tool uses]\n\nUSER: Run the command");
 }
 
 unittest
 {
-	auto history = buildAbbreviatedHistoryFromStrings([
+	auto history = buildSuggestionContext([
 		`{"tid":1,"ts":0,"event":{"item_type":"user_message","text":"hello from user","type":"item\/started"}}`,
-	]);
+	]).conversation;
 
 	assert(history == "[Session: 1 user messages, 0 tool uses]\n\nUSER: hello from user");
 }
@@ -879,19 +1120,19 @@ unittest
 {
 	string historyWithResult(string result)
 	{
-		return buildAbbreviatedHistoryFromStrings([
+		return buildSuggestionContext([
 			`{"tid":1,"ts":0,"event":` ~ result ~ `}`,
 			`{"tid":1,"ts":0,"event":{"type":"turn/result","result":"Command finished."}}`,
-		]);
+		]).conversation;
 	}
 
 	enum header = "[Session: 0 user messages, 0 tool uses]\n\n";
 	assert(historyWithResult(`{"tool_result":{"ok":true},"type":"item\/result"}`)
-		== header ~ "[...]\n\nA: Command finished.");
+		== header ~ "[...]");
 	assert(historyWithResult(`{"type":"item/result"}`)
-		== header ~ "A: Command finished.");
+		== header);
 	assert(historyWithResult(`{"type":"item/result","metadata":{"tool_result":{"ok":true}}}`)
-		== header ~ "A: Command finished.");
+		== header);
 }
 
 @("Abbreviated history counts and collapses only outer tool starts")
@@ -903,10 +1144,10 @@ unittest
 	enum oneTool = "[Session: 0 user messages, 1 tool uses]\n\n";
 	enum noTools = "[Session: 0 user messages, 0 tool uses]\n\n";
 
-	assert(buildAbbreviatedHistoryFromStrings([tool]) == oneTool);
-	assert(buildAbbreviatedHistoryFromStrings([decoy]) == noTools);
-	assert(buildAbbreviatedHistoryFromStrings([tool, reply]) == oneTool ~ "[...]\n\nA: reply");
-	assert(buildAbbreviatedHistoryFromStrings([decoy, reply]) == noTools ~ "A: reply");
+	assert(buildSuggestionContext([tool]).conversation == oneTool);
+	assert(buildSuggestionContext([decoy]).conversation == noTools);
+	assert(buildSuggestionContext([tool, reply]).conversation == oneTool ~ "[...]");
+	assert(buildSuggestionContext([decoy, reply]).conversation == noTools);
 }
 
 @("Abbreviated history ignores nested text_delta on a non-text delta")
@@ -922,16 +1163,15 @@ unittest
 @("Abbreviated history recognizes escaped assistant event types")
 unittest
 {
-	enum header = "[Session: 0 user messages, 0 tool uses]\n\n";
-	assert(buildAbbreviatedHistoryFromStrings([
+	assert(buildSuggestionContext([
 		`{"tid":1,"ts":0,"event":{"result":"turn reply","type":"turn\/result"}}`,
-	]) == header ~ "A: turn reply");
-	assert(buildAbbreviatedHistoryFromStrings([
+	]).lastMessage == "turn reply");
+	assert(buildSuggestionContext([
 		`{"tid":1,"ts":0,"event":{"item_type":"text","text":"completed reply","type":"item\/completed"}}`,
-	]) == header ~ "A: completed reply");
-	assert(buildAbbreviatedHistoryFromStrings([
+	]).lastMessage == "completed reply");
+	assert(buildSuggestionContext([
 		`{"tid":1,"ts":0,"event":{"content":"streamed reply","delta_type":"text_delta","type":"item\/delta"}}`,
-	]) == header ~ "A: streamed reply");
+	]).lastMessage == "streamed reply");
 }
 
 @("Abbreviated history ignores assistant event types in tool inputs")
@@ -946,7 +1186,7 @@ unittest
 	{
 		auto envelope = `{"tid":1,"ts":0,"event":{"item_type":"tool_use","text":"tool label","input":`
 			~ input ~ `,"type":"item/started"}}`;
-		assert(buildAbbreviatedHistoryFromStrings([envelope]) == header);
+		assert(buildSuggestionContext([envelope]).conversation == header);
 	}
 }
 
@@ -960,7 +1200,7 @@ unittest
 		`{"type":"item/started","item_type":"user_message","text":"queued"}`), "nonce");
 	auto canonical = TaskEventEnvelope(1, 0, JSONFragment(
 		`{"type":"item/started","item_type":"user_message","text":"confirmed"}`));
-	auto history = buildAbbreviatedHistoryFromStrings([toJson(unconfirmed), toJson(canonical)]);
+	auto history = buildSuggestionContext([toJson(unconfirmed), toJson(canonical)]).conversation;
 
 	assert(history == "[Session: 1 user messages, 0 tool uses]\n\nUSER: confirmed");
 }
@@ -971,7 +1211,7 @@ unittest
 	import core.exception : AssertError;
 	import std.exception : assertThrown;
 
-	assertThrown!AssertError(buildAbbreviatedHistoryFromStrings([`{"tid":1,"ts":0}`]));
+	assertThrown!AssertError(buildSuggestionContext([`{"tid":1,"ts":0}`]));
 }
 
 @("Abbreviated live history rejects a malformed translated event")
@@ -980,7 +1220,7 @@ unittest
 	import core.exception : AssertError;
 	import std.exception : assertThrown;
 
-	assertThrown!AssertError(buildAbbreviatedHistoryFromStrings([
+	assertThrown!AssertError(buildSuggestionContext([
 		`{"tid":1,"ts":0,"event":{"type":"item/started","item_type":[]}}`,
 	]));
 }
@@ -997,7 +1237,7 @@ unittest
 		`{"sid":1,"timestamp":0,"event":{"type":"item/started","item_type":[]}}`,
 	])
 	{
-		auto message = collectExceptionMsg(buildAbbreviatedHistoryFromStrings([
+		auto message = collectExceptionMsg(buildSuggestionContext([
 			`{"sid":1,"timestamp":0}`,
 			" \t",
 			badRow,
@@ -1009,13 +1249,13 @@ unittest
 @("replay history skips blank lines and valid envelopes without events")
 unittest
 {
-	auto history = buildAbbreviatedHistoryFromStrings([
+	auto history = buildSuggestionContext([
 		`{"sid":1,"timestamp":0}`,
 		"",
 		`{"sid":1,"timestamp":0,"event":{"type":"item/started","item_type":"user_message","text":"hello"}}`,
 		" \t",
 		`{"sid":1,"timestamp":0,"metadata":{"event":{"type":"turn/result","result":"hidden"}}}`,
-	], "/replay/context.jsonl");
+	], "/replay/context.jsonl").conversation;
 
 	assert(history == "[Session: 1 user messages, 0 tool uses]\n\nUSER: hello");
 }
@@ -1027,13 +1267,87 @@ unittest
 	import cydo.domain.tasks.model : taskEnvelopeParses;
 	auto envelopesBefore = taskEnvelopeParses;
 	auto before = translatedEventParses;
-	auto text = buildAbbreviatedHistoryFromStrings([
+	auto text = buildSuggestionContext([
 		`{"tid":7,"event":{"type":"item/started","item_type":"user_message","text":"hello"}}`,
 		`{"tid":7,"event":{"type":"turn/result","result":"reply"}}`,
-	]);
+	]).conversation;
 	assert(translatedEventParses == before + 2);
 	assert(taskEnvelopeParses == envelopesBefore + 2);
-	assert(text == "[Session: 1 user messages, 0 tool uses]\n\nUSER: hello\n\nA: reply");
+	assert(text == "[Session: 1 user messages, 0 tool uses]\n\nUSER: hello");
+}
+
+@("Production context retains four turns and separates the final reply")
+unittest
+{
+	import std.array : replicate;
+	import ae.utils.json : toJson;
+
+	string envelope(string event)
+	{
+		return `{"tid":1,"ts":0,"event":` ~ event ~ `}`;
+	}
+
+	string user(string text)
+	{
+		return envelope(`{"type":"item/started","item_type":"user_message","text":` ~ toJson(text) ~ "}");
+	}
+
+	auto envelopes = [
+		user("Oldest question"),
+		envelope(`{"type":"turn/result","result":"Oldest reply"}`),
+		user("Check\n the logs"),
+		envelope(`{"type":"item/started","item_type":"tool_use","text":"read logs"}`),
+		envelope(`{"type":"item/result","tool_result":{"ok":true}}`),
+		envelope(`{"type":"turn/result","result":"Logs checked."}`),
+		user("Summarize"),
+		envelope(`{"type":"item/started","item_type":"text","item_id":"summary"}`),
+		envelope(`{"type":"item/completed","item_id":"summary","text":"Summary from completed."}`),
+		envelope(`{"type":"turn/result","result":"Summary from result."}`),
+		user("Confirm"),
+		envelope(`{"type":"item/delta","delta_type":"text_delta","content":"Confirmed from delta."}`),
+		envelope(`{"type":"item/completed","item_type":"text","text":"Confirmed from completed."}`),
+		envelope(`{"type":"turn/result","result":"Confirmed from result."}`),
+		user("Long question " ~ "x".replicate(270) ~ " end"),
+		envelope(`{"type":"turn/result","result":` ~ toJson("Long reply " ~ "y".replicate(270) ~ " end") ~ "}"),
+	];
+
+	auto expected = "[Session: 5 user messages, 1 tool uses]" ~ "\n\n"
+		~ "USER: Check the logs" ~ "\n\n"
+		~ "[...]" ~ "\n\n"
+		~ "A: Logs checked." ~ "\n\n"
+		~ "USER: Summarize" ~ "\n\n"
+		~ "A: Summary from completed." ~ "\n\n"
+		~ "USER: Confirm" ~ "\n\n"
+		~ "A: Confirmed from delta." ~ "\n\n"
+		~ "USER: Long question " ~ "x".replicate(270) ~ " end";
+	auto actual = buildSuggestionContext(envelopes, productionContext);
+	assert(actual.conversation == expected, actual.conversation);
+	assert(actual.lastMessage == "Long reply " ~ "y".replicate(270) ~ " end", actual.lastMessage);
+}
+
+@("Assistant history anchor preserves raw text and event precedence")
+unittest
+{
+	import std.array : replicate;
+	import ae.utils.json : toJson;
+
+	string envelope(string event)
+	{
+		return `{"tid":1,"ts":0,"event":` ~ event ~ `}`;
+	}
+
+	auto previous = envelope(`{"type":"item/delta","delta_type":"text_delta","content":"Previous turn"}`);
+	auto user = envelope(`{"type":"item/started","item_type":"user_message","text":"Latest question"}`);
+	auto rawDelta = "  Latest\n reply " ~ "x".replicate(270) ~ "  ";
+	auto delta = envelope(`{"type":"item/delta","delta_type":"text_delta","content":` ~ toJson(rawDelta) ~ "}");
+	auto started = envelope(`{"type":"item/started","item_type":"text","item_id":"reply"}`);
+	auto completed = envelope(`{"type":"item/completed","item_id":"reply","text":"Completed reply"}`);
+	auto result = envelope(`{"type":"turn/result","result":"Result reply"}`);
+	auto thinking = envelope(`{"type":"item/delta","delta_type":"thinking_delta","text":"Internal note"}`);
+
+	assert(buildSuggestionContext([previous, user, result, thinking]).lastMessage == "Result reply");
+	assert(buildSuggestionContext([previous, user, started, completed, result, thinking]).lastMessage == "Completed reply");
+	assert(buildSuggestionContext([previous, user, delta, result, thinking]).lastMessage == rawDelta);
 }
 
 @("Claude live and replay history select the latest visible text block")
@@ -1072,14 +1386,75 @@ unittest
 		envelope(`{"type":"item/completed","item_id":"cc-block-2","text":"Internal note"}`),
 	];
 
-	enum expected = "[Session: 1 user messages, 0 tool uses]\n\nUSER: Latest question\n\n[...]\n\nA: Latest reply";
-	assert(buildAbbreviatedHistoryFromStrings(live) == expected);
+	enum expected = "[Session: 1 user messages, 0 tool uses]\n\nUSER: Latest question\n\n[...]";
+	assert(buildSuggestionContext(live).lastMessage == "Latest reply");
+	assert(buildSuggestionContext(live).conversation == expected);
 
 	enum sourcePath = "history.jsonl";
 	foreach (history; [replayVisible, replay])
 	{
-		assert(buildAbbreviatedHistoryFromStrings(history, sourcePath) == expected);
+		assert(buildSuggestionContext(history, sourcePath).lastMessage == "Latest reply");
+		assert(buildSuggestionContext(history, sourcePath).conversation == expected);
 	}
+}
+
+@("Only the latest assistant reply uses the final assistant limit")
+unittest
+{
+	import std.array : replicate;
+	import ae.utils.json : toJson;
+
+	string envelope(string event)
+	{
+		return `{"tid":1,"ts":0,"event":` ~ event ~ `}`;
+	}
+
+	auto earlier = toJson("e".replicate(600));
+	auto latest = toJson("l".replicate(600));
+	auto options = productionContext;
+
+	auto expected = "[Session: 2 user messages, 0 tool uses]\n\n"
+		~ "USER: First question\n\nA: " ~ "e".replicate(253) ~ " [...] " ~ "e".replicate(253)
+		~ "\n\nUSER: Second question";
+
+	foreach (replace; [false, true])
+	{
+		auto envelopes = [
+			envelope(`{"type":"item/started","item_type":"user_message","text":"First question"}`),
+		];
+		if (replace)
+			envelopes ~= [
+				envelope(`{"type":"item/started","item_type":"text","item_id":"reply"}`),
+				envelope(`{"type":"item/completed","item_id":"reply","text":` ~ earlier ~ "}"),
+			];
+		envelopes ~= envelope(`{"type":"turn/result","result":` ~ (replace ? `"fallback"` : earlier) ~ "}");
+		envelopes ~= envelope(`{"type":"item/started","item_type":"user_message","text":"Second question"}`);
+		if (replace)
+			envelopes ~= [
+				envelope(`{"type":"item/started","item_type":"text","item_id":"reply"}`),
+				envelope(`{"type":"item/completed","item_id":"reply","text":` ~ latest ~ "}"),
+			];
+		envelopes ~= envelope(`{"type":"turn/result","result":` ~ (replace ? `"fallback"` : latest) ~ "}");
+
+		auto actual = buildSuggestionContext(envelopes, options);
+		assert(actual.conversation == expected, actual.conversation);
+		assert(actual.lastMessage == "l".replicate(600), actual.lastMessage);
+	}
+}
+
+@("Image-only user messages separate assistant turns in production and replay")
+unittest
+{
+	string[] lines = [
+		`{"event":{"type":"item/delta","delta_type":"text_delta","text":"Earlier"}}`,
+		`{"event":{"type":"item/started","item_type":"user_message","content":[{"type":"image"}]}}`,
+		`{"event":{"type":"turn/result","result":"Later"}}`,
+	];
+	enum expected = "[Session: 1 user messages, 0 tool uses]\n\nA: Earlier";
+	assert(buildSuggestionContext(lines).conversation == expected);
+	assert(buildSuggestionContext(lines, "context.jsonl").conversation == expected);
+	assert(buildSuggestionContext(lines, "context.jsonl").lastMessage == "Later");
+
 }
 
 @("Abbreviated history preserves UTF-8 at both truncation boundaries")
@@ -1087,13 +1462,12 @@ unittest
 {
 	import std.utf : validate;
 
-	auto history = buildAbbreviatedHistoryFromStrings([
+	auto history = buildSuggestionContext([
 		`{"tid":1,"event":{"type":"item/started","item_type":"user_message","text":"aéabcdefghéz"}}`,
-	], ContextLimits(perMessageLimit: 10));
+	], ContextLimits(perMessageLimit: 10)).conversation;
 	validate(history);
 	assert(history == "[Session: 1 user messages, 0 tool uses]\n\nUSER: a [...] z", history);
 }
-
 
 @("Replacement assistant text stays within the abbreviated history budget")
 unittest
@@ -1102,15 +1476,75 @@ unittest
 		`{"tid":1,"event":{"type":"item/started","item_type":"user_message","text":"Hi"}}`,
 		`{"tid":1,"event":{"type":"item/delta","delta_type":"text_delta","text":"A much longer streamed reply"}}`,
 		`{"tid":1,"event":{"type":"turn/result","result":"Short"}}`,
+		`{"tid":1,"event":{"type":"item/started","item_type":"user_message","text":"Next"}}`,
+		`{"tid":1,"event":{"type":"turn/result","result":"Latest"}}`,
 	];
-	enum header = "[Session: 1 user messages, 0 tool uses]\n\n";
-	assert(buildAbbreviatedHistoryFromStrings(history, ContextLimits(totalBudget: 16)) == header);
+	enum header = "[Session: 2 user messages, 0 tool uses]\n\n";
+	assert(buildSuggestionContext(history, ContextLimits(totalBudget: 16)).conversation == header ~ "USER: Next");
 
 	history[1] = `{"tid":1,"event":{"type":"item/delta","delta_type":"text_delta","text":"Yes"}}`;
-	assert(buildAbbreviatedHistoryFromStrings(history, ContextLimits(totalBudget: 14))
-		== header ~ "USER: Hi\n\nA: Yes");
+	assert(buildSuggestionContext(history, ContextLimits(totalBudget: 24)).conversation
+		== header ~ "USER: Hi\n\nA: Yes\n\nUSER: Next");
 }
 
+@("Final assistant preserves formatting and retains choices near the middle at a 4k cap")
+unittest
+{
+	import std.algorithm : canFind, endsWith, startsWith;
+	import std.array : replicate;
+	import ae.utils.json : toJson;
+
+	string render(string reply)
+	{
+		auto context = buildSuggestionContext([
+			`{"event":{"type":"turn/result","result":` ~ toJson(reply) ~ "}}",
+		], productionContext);
+		assert(!context.conversation.canFind("Head ") && !context.conversation.canFind(" Tail"));
+		return context.lastMessage;
+	}
+
+	enum choices = "\n(a) Retry\n(b) Wait\n(c) Tell the implementer to proceed\n";
+	assert(render("Three options:" ~ choices) == "Three options:" ~ choices);
+
+	auto text = "Head " ~ "é".replicate(1049) ~ choices ~ "x".replicate(2100) ~ " Tail";
+	auto clipped = render(text);
+	assert(clipped.length <= 4000, clipped);
+	assert(clipped.startsWith("Head ") && clipped.endsWith(" Tail"), clipped);
+	assert(clipped.canFind(omission) && clipped.canFind(choices), clipped);
+	import std.utf : validate;
+	validate(clipped);
+}
+
+@("Production labels system origins without including their bodies")
+unittest
+{
+	import std.algorithm : canFind;
+	import ae.utils.json : toJson;
+	import cydo.foundation.system.framing : wrapSystemMessage;
+
+	string user(string text, string flags = "")
+	{
+		return `{"event":{"type":"item/started","item_type":"user_message","text":` ~ toJson(text)
+			~ flags ~ "}}";
+	}
+
+	auto history = [
+		user("Review the build"),
+		user(wrapSystemMessage("SYSTEM", "Mode switch: oversee -> back", "hidden mode body")),
+		user("<task-notification>hidden native body</task-notification>", `,"native_origin":"task-notification"`),
+		user(wrapSystemMessage("SYSTEM", "Question from task 42 (qid=7)", "Should I retry?")),
+		user("result wrapper", `,"meta":{"label":"Sub-task results","bodyVar":"results","vars":{"results":"Build passed."}}`),
+	];
+	auto context = buildSuggestionContext(history, ContextLimits(maxTurns: 5)).conversation;
+	assert(context.canFind("USER: Review the build"), context);
+	assert(!context.canFind("USER: [") && !context.canFind("USER: <")
+		&& !context.canFind("USER: result wrapper"), context);
+	assert(!context.canFind("hidden mode body") && !context.canFind("hidden native body"), context);
+	foreach (label; ["Mode switch: back", "task-notification", "Question from task", "Sub-task results"])
+		assert(context.canFind("SYSTEM (" ~ label ~ ")"), context);
+	foreach (body; ["Should I retry?", "Build passed."])
+		assert(!context.canFind(body), context);
+}
 
 @("Abbreviated history drops only queue echoes superseded by a confirmed user message")
 unittest
@@ -1124,13 +1558,79 @@ unittest
 	foreach (echo; [pending, pending.replace(`"item_id":"synthetic-user",`, ""),
 		pending.replace("synthetic-user", "another-item")])
 	{
-		assert(buildAbbreviatedHistoryFromStrings([echo, consumed, canonical, reply])
-			== "[Session: 1 user messages, 0 tool uses]\n\nUSER: Confirmed request\n\nA: Ready.");
-		assert(buildAbbreviatedHistoryFromStrings([echo, canonical, reply])
-			== "[Session: 2 user messages, 0 tool uses]\n\nUSER: Provisional request\n\nUSER: Confirmed request\n\nA: Ready.");
+		assert(buildSuggestionContext([echo, consumed, canonical, reply]).conversation
+			== "[Session: 1 user messages, 0 tool uses]\n\nUSER: Confirmed request");
+		assert(buildSuggestionContext([echo, canonical, reply]).conversation
+			== "[Session: 2 user messages, 0 tool uses]\n\nUSER: Provisional request\n\nUSER: Confirmed request");
 	}
 }
 
+@("A consumption without an echo does not block a valid confirmation")
+unittest
+{
+	enum pending = `{"event":{"type":"item/started","item_type":"user_message","uuid":"enqueue-1","pending":true,"content":[{"type":"text","text":"Provisional request"}]}}`;
+	enum stray = `{"event":{"type":"user_message/consumed","uuid":"enqueue-2","consumed_as":"turn_start","native_uuid":"confirmed"}}`;
+	enum valid = `{"event":{"type":"user_message/consumed","uuid":"enqueue-1","consumed_as":"turn_start","native_uuid":"confirmed"}}`;
+	enum confirmed = `{"event":{"type":"item/started","item_type":"user_message","uuid":"confirmed","text":"Confirmed request"}}`;
+	assert(buildSuggestionContext([pending, stray, valid, confirmed]).conversation ==
+		"[Session: 1 user messages, 0 tool uses]\n\nUSER: Confirmed request");
+}
+
+@("Live suggestion history labels in-place steering from the linked native origin")
+unittest
+{
+	enum pending = `{"event":{"type":"item/started","item_type":"user_message","uuid":"enqueue-1","pending":true,"content":[{"type":"text","text":"Queued notification"}]}}`;
+	enum consumed = `{"event":{"type":"user_message/consumed","uuid":"enqueue-1","consumed_as":"steering","native_uuid":"command"}}`;
+	enum typed = `{"event":{"type":"user_message/consumed","uuid":"enqueue-1","consumed_as":"steering","native_uuid":"command","native_origin":"task-notification"}}`;
+	enum update = `{"event":{"type":"user_message/origin","uuid":"enqueue-1","native_uuid":"command","native_origin":"task-notification"}}`;
+	enum mismatched = `{"event":{"type":"user_message/origin","uuid":"enqueue-1","native_uuid":"other-command","native_origin":"task-notification"}}`;
+	enum conflicting = `{"event":{"type":"user_message/origin","uuid":"enqueue-1","native_uuid":"command","native_origin":"peer"}}`;
+	enum reply = `{"event":{"type":"turn/result","result":"Ready."}}`;
+	enum header = "[Session: 1 user messages, 0 tool uses]\n\n";
+
+	foreach (history; [[pending, typed, reply], [pending, consumed, reply, update]])
+	{
+		auto context = buildSuggestionContext(history, productionContext);
+		assert(context.conversation == header ~ "SYSTEM (task-notification)", context.conversation);
+		assert(context.lastMessage == "Ready.", context.lastMessage);
+	}
+
+	foreach (invalidUpdate; [mismatched, conflicting])
+	{
+		auto context = buildSuggestionContext([pending, typed, reply, invalidUpdate],
+			productionContext);
+		assert(context.conversation == header ~ "USER: Queued notification", context.conversation);
+		assert(context.lastMessage == "Ready.", context.lastMessage);
+	}
+}
+
+@("Live suggestion history keeps a unique confirmation and inherits queued CyDo metadata")
+unittest
+{
+	enum consumed = `{"event":{"type":"user_message/consumed","uuid":"enqueue-1","consumed_as":"turn_start","native_uuid":"confirmed"}}`;
+	enum confirmed = `{"event":{"type":"item/started","item_type":"user_message","uuid":"confirmed","text":"Confirmed request"}}`;
+	enum header = "[Session: 1 user messages, 0 tool uses]\n\n";
+
+	foreach (label; ["Mode switch: back", "Question from task"])
+	{
+		auto pending = `{"event":{"type":"item/started","item_type":"user_message","uuid":"enqueue-1","pending":true,"content":[{"type":"text","text":"Provisional request"}],"meta":{"label":"`
+			~ label ~ `"}}}`;
+		auto history = [pending, consumed, confirmed];
+		auto labeled = buildSuggestionContext(history, productionContext);
+		assert(labeled.conversation == header ~ "SYSTEM (" ~ label ~ ")", labeled.conversation);
+	}
+}
+
+@("Only confirmations after the echo count toward supersession")
+unittest
+{
+	enum prior = `{"event":{"type":"item/started","item_type":"user_message","uuid":"confirmed","text":"Earlier request"}}`;
+	enum pending = `{"event":{"type":"item/started","item_type":"user_message","uuid":"enqueue-1","pending":true,"content":[{"type":"text","text":"Provisional request"}]}}`;
+	enum link = `{"event":{"type":"user_message/consumed","uuid":"enqueue-1","consumed_as":"turn_start","native_uuid":"confirmed"}}`;
+	enum confirmed = `{"event":{"type":"item/started","item_type":"user_message","uuid":"confirmed","text":"Confirmed request"}}`;
+	assert(buildSuggestionContext([prior, pending, link, confirmed]).conversation ==
+		"[Session: 2 user messages, 0 tool uses]\n\nUSER: Earlier request\n\nUSER: Confirmed request");
+}
 
 @("Abbreviated history preserves ambiguous queue echoes")
 unittest
@@ -1140,9 +1640,48 @@ unittest
 	enum link = `{"event":{"type":"user_message/consumed","uuid":"enqueue-1","consumed_as":"turn_start","native_uuid":"confirmed"}}`;
 	enum confirmed = `{"event":{"type":"item/started","item_type":"user_message","uuid":"confirmed","text":"Confirmed request"}}`;
 	enum kept = "[Session: 2 user messages, 0 tool uses]\n\nUSER: Provisional request\n\nUSER: Confirmed request";
-	assert(buildAbbreviatedHistoryFromStrings([pending, link, link, confirmed]) == kept);
-	assert(buildAbbreviatedHistoryFromStrings([pending, confirmed, link, confirmed]).canFind("USER: Provisional request"));
-	assert(buildAbbreviatedHistoryFromStrings([confirmed, pending, link]).canFind("USER: Provisional request"));
+	assert(buildSuggestionContext([pending, link, link, confirmed]).conversation == kept);
+	assert(buildSuggestionContext([pending, confirmed, link, confirmed]).conversation.canFind("USER: Provisional request"));
+	assert(buildSuggestionContext([confirmed, pending, link]).conversation.canFind("USER: Provisional request"));
+}
+
+@("Suggestion context omits abandoned text and joins stored spans of visible items")
+unittest
+{
+	auto history = [
+		`{"event":{"type":"item/started","item_type":"text","item_id":"visible","text":"One"}}`,
+		`{"event":{"type":"item/delta","item_id":"visible","delta_type":"text_delta","content":" two"}}`,
+		`{"event":{"type":"item/delta","item_id":"visible","delta_type":"text_delta","content":" three."}}`,
+		`{"event":{"type":"item/completed","item_id":"visible"}}`,
+		`{"event":{"type":"item/started","item_type":"text","item_id":"abandoned"}}`,
+		`{"event":{"type":"item/delta","item_id":"abandoned","delta_type":"text_delta","content":"Discard this"}}`,
+		`{"event":{"type":"item/completed","item_id":"abandoned"}}`,
+		`{"event":{"type":"item/abandoned","item_id":"abandoned"}}`,
+		`{"event":{"type":"turn/result","result":"Discard this"}}`,
+	];
+	foreach (sourcePath; [null, "context.jsonl"])
+	{
+		auto context = buildSuggestionContext(history, sourcePath);
+		assert(context.lastMessage == "One two three.", context.lastMessage);
+		context = buildSuggestionContext(history[4 .. $], sourcePath);
+		assert(context.lastMessage is null, context.lastMessage);
+	}
+}
+
+@("A completed text block cannot replace a later block that reused its item ID")
+unittest
+{
+	auto history = [
+		`{"event":{"type":"item/started","item_type":"text","item_id":"reused"}}`,
+		`{"event":{"type":"item/delta","item_id":"reused","delta_type":"text_delta","content":"Earlier"}}`,
+		`{"event":{"type":"item/completed","item_id":"reused"}}`,
+		`{"event":{"type":"turn/result","result":"Earlier"}}`,
+		`{"event":{"type":"item/started","item_type":"text","item_id":"reused"}}`,
+		`{"event":{"type":"item/delta","item_id":"reused","delta_type":"text_delta","content":"Later"}}`,
+		`{"event":{"type":"item/completed","item_id":"reused"}}`,
+		`{"event":{"type":"turn/result","result":"Later"}}`,
+	];
+	assert(buildSuggestionContext(history).lastMessage == "Later");
 }
 
 @("Text abbreviation keeps whole UTF-8 characters at both cuts")
@@ -1344,6 +1883,17 @@ unittest
 	assert(history == "[Session: 0 user messages, 0 tool uses]\n\nA: assistant reply", history);
 }
 
+@("A non-text delta with a nested text_delta cannot populate the final reply")
+unittest
+{
+	auto context = buildSuggestionContext([
+		`{"tid":1,"event":{"type":"item/started","item_type":"text","item_id":"reply"}}`,
+		`{"tid":1,"event":{"item_id":"reply","text":"observable if misclassified","delta_type":"thinking_delta",`
+			~ `"input":{"delta_type":"text_delta"},"type":"item/delta"}}`,
+	]);
+	assert(context.lastMessage is null);
+}
+
 @("Empty text and orphan completions preserve the result fallback")
 unittest
 {
@@ -1358,5 +1908,5 @@ unittest
 			`{"event":{"type":"item/completed","item_id":"empty"}}`,
 		],
 	])
-		assert(buildAbbreviatedHistoryFromStrings(prefix ~ result) == "[Session: 0 user messages, 0 tool uses]\n\nA: assistant reply");
+		assert(buildSuggestionContext(prefix ~ result).lastMessage == "assistant reply");
 }

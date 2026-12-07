@@ -58,7 +58,7 @@ test("suggestion header reports correct user message count", async ({
 // Regression test: buildAbbreviatedHistory must include assistant text entries.
 // Bug: item/completed events from live streaming don't carry the text field,
 // so extractMessageText() returns empty and assistant entries are skipped.
-// The abbreviated history should contain "A: ..." entries for assistant responses.
+// The latest assistant reply should still appear in the generation prompt.
 test("suggestion history includes assistant text entries", async ({
   page,
   agentType,
@@ -79,14 +79,14 @@ test("suggestion history includes assistant text entries", async ({
   const count = await suggestions.count();
   const texts: string[] = [];
   for (let i = 0; i < count; i++) {
-    texts.push(await suggestions.nth(i).innerText());
+    texts.push((await suggestions.nth(i).textContent()) ?? "");
   }
 
   // The third suggestion should contain the conversation body
-  // which must include at least one "A: " entry for the assistant response.
+  // followed by the latest assistant reply.
   const convBody = texts.length >= 3 ? texts[2] : "";
   expect(
     convBody,
-    `Conversation body should contain assistant entry "A: ...", got suggestions: ${texts.join(" | ")}`,
-  ).toContain("A: ");
+    `Conversation body should contain the final reply, got suggestions: ${texts.join(" | ")}`,
+  ).toContain("Final assistant message:\ndone");
 });
