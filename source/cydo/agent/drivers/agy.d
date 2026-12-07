@@ -450,7 +450,7 @@ private string[] buildAgyAcpCmd(string exe, string geminiDir, string appDataName
 	return cmd;
 }
 
-private AcpProcess spawnAgyAcp(ProcessLaunch launch,
+private AcpProcess spawnAgyAcp(ProcessLaunch launch, AcpWorkerHandler handler,
 	string processLabel, string serverLabel,
 	string clientCapabilities = `{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}`,
 	bool bypassPermissions = true, string disposableProfile = null, void delegate() release = null)
@@ -486,10 +486,10 @@ private AcpProcess spawnAgyAcp(ProcessLaunch launch,
 	// is deferred until the session can report it for OOM recovery.
 	return new AcpProcess(
 		SandboxInitLaunch(prefix, cmd, launch.bwrapIndex, requireNonInitParent: true),
-		env, launch.workDir, processLabel, opts, release);
+		env, launch.workDir, processLabel, handler, opts, release);
 }
 
-private AcpProcess spawnAgyOneShot(ProcessLaunch launch)
+private AcpProcess spawnAgyOneShot(ProcessLaunch launch, AcpWorkerHandler handler)
 {
 	import core.sys.posix.sys.stat : mkdir;
 	import std.conv : octal;
@@ -520,7 +520,7 @@ private AcpProcess spawnAgyOneShot(ProcessLaunch launch)
 	auto workerLaunch = prepareProcessLaunch(sandbox, launch.nativeHistoryRule, launch.nativeHistoryProfile,
 		launch.workDir, launch.requestedExecutable, launch.prefixTempDir);
 	prefixTemps.tempFiles = workerLaunch.sandbox.tempFiles[sandbox.tempFiles.length .. $];
-	return spawnAgyAcp(workerLaunch, "agy-oneshot", "Antigravity ACP (one-shot)",
+	return spawnAgyAcp(workerLaunch, handler, "agy-oneshot", "Antigravity ACP (one-shot)",
 		bypassPermissions: false, disposableProfile: directory, release: &release);
 }
 
@@ -648,7 +648,7 @@ unittest
 			assert(failure !is null && failure.msg.startsWith("Antigravity task 1 has a live or loading worker"));
 		}
 		// The replacement must wait for the cold reader before spawning.
-		replacement.spawnWorkerForTest_ = () {
+		replacement.spawnWorkerForTest_ = (AcpWorkerHandler) {
 			throw new Exception("Worker launch refused");
 		};
 		auto session = replacement.createSession(1, "native", launch.processLaunch);
@@ -669,7 +669,7 @@ unittest
 	assert(completed);
 }
 
-final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, PermissionPromptSession
+final class AgySession : AgentSession, AcpWorkerHandler, PlanUsageSource, PermissionPromptSession
 {
 	private struct QueuedPrompt
 	{
@@ -719,7 +719,7 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 	private bool[string] pendingPermissionToolIds_;
 
 	private this(int tid, string resumeSessionId, ProcessLaunch launch, SessionConfig config,
-		AcpProcess delegate() spawnWorker)
+		AcpProcess delegate(AcpWorkerHandler) spawnWorker)
 	{
 		tid_ = tid;
 		resumeSessionId_ = resumeSessionId;
@@ -734,7 +734,7 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 
 	// ---- Lifecycle setup after ACP initialize + authenticate ----
 
-	private void startSession(AcpProcess delegate() spawnWorker) @async
+	private void startSession(AcpProcess delegate(AcpWorkerHandler) spawnWorker) @async
 	{
 		try
 		{
@@ -746,8 +746,7 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 				handleServerExit(0, null);
 				return;
 			}
-			server_ = spawnWorker();
-			server_.registerSession("", this);
+			server_ = spawnWorker(this);
 			server_.ready().await;
 			if (endingRequested_ || server_.dead)
 				return;
@@ -760,8 +759,6 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 			if (resumeSessionId_.length > 0)
 			{
 				loadingResumedHistory_ = true;
-				server_.unregisterSession("");
-				server_.registerSession(resumeSessionId_, this);
 				AcpSessionLoadParams params;
 				params.sessionId = resumeSessionId_;
 				params.cwd = workDir_;
@@ -809,11 +806,6 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 						sessionId_, resumeSessionId_));
 				resumedHistoryEvents_ ~= replayTranslator_.flushOpenItems();
 
-			}
-			else
-			{
-				server_.unregisterSession("");
-				server_.registerSession(sessionId_, this);
 			}
 
 			historySettled_ = true;
@@ -1244,7 +1236,24 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 				permissionRequestWithdrawnHandler_(id);
 	}
 
-	// ---- AcpSessionHandler implementation ----
+	// ---- AcpWorkerHandler implementation ----
+
+	void handleUnrouted(string method, string id, string raw)
+	{
+		TaskDiagnosticEvent failure;
+		failure.severity = TaskDiagnosticSeverity.error;
+		failure.subject = "Antigravity session failed";
+		failure.body = unroutedAgyMessage(server_, method, id);
+		failUnexpectedUpdate(failure, raw);
+	}
+
+	private void failUnexpectedUpdate(TaskDiagnosticEvent failure, string raw)
+	{
+		endingRequested_ = true;
+		output_.publish(TranslatedEvent(toJson(failure), raw));
+		beginEnding(EndingCause.lost, failure.body);
+		end(EndMode.cancelTurn);
+	}
 
 	void handleSessionUpdate(JSONFragment rawUpdate)
 	{
@@ -1252,10 +1261,7 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 		auto failure = unsolicitedAgyUpdate(upd.sessionUpdate, turnInFlight_, loadingResumedHistory_);
 		if (failure.body !is null)
 		{
-			endingRequested_ = true;
-			output_.publish(TranslatedEvent(toJson(failure), rawUpdate.json));
-			beginEnding(EndingCause.lost, failure.body);
-			end(EndMode.cancelTurn);
+			failUnexpectedUpdate(failure, rawUpdate.json);
 			return;
 		}
 		if (loadingResumedHistory_)
@@ -1393,10 +1399,6 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 			historyReady_.close(new Exception(
 				startupFailure_.length > 0 ? startupFailure_ : "Antigravity ACP server exited"));
 		}
-		if (sessionId_.length > 0)
-			server_.unregisterSession(sessionId_);
-		else if (resumeSessionId_.length > 0 && server_ !is null)
-			server_.unregisterSession(resumeSessionId_);
 		rejectPendingPrompts(new Exception("Antigravity ACP server exited"));
 		if (onToolCallsAbandoned_)
 			onToolCallsAbandoned_();
@@ -1427,8 +1429,24 @@ final class AgySession : AgentSession, AcpSessionHandler, PlanUsageSource, Permi
 // Transient ACP session handlers (history replay and one-shot completions).
 // ---------------------------------------------------------------------------
 
-private abstract class AgyPassiveSessionHandler : AcpSessionHandler
+private string unroutedAgyMessage(AcpProcess server, string method, string id)
 {
+	auto bound = server.boundSessionId;
+	return format("Antigravity sent %s for session %s while bound to %s",
+		method, id, bound.length > 0 ? bound : "none");
+}
+
+private abstract class AgyPassiveSessionHandler : AcpWorkerHandler
+{
+	AcpProcess server;
+	Exception unroutedFailure;
+
+	void handleUnrouted(string method, string id, string raw)
+	{
+		unroutedFailure = new Exception(unroutedAgyMessage(server, method, id));
+		server.shutdown();
+	}
+
 	@property bool inputClosed() { return false; }
 	Promise!AcpPermissionResult handlePermissionRequest(AcpPermissionRequest, string) { return resolve(AcpPermissionResult.cancelled); }
 	Promise!AcpFsReadTextFileResult handleFsReadTextFile(AcpFsReadTextFileParams) { return reject!AcpFsReadTextFileResult(new Exception("disabled")); }
@@ -1442,6 +1460,14 @@ private abstract class AgyPassiveSessionHandler : AcpSessionHandler
 	void handleServerExit(int, Exception) {}
 	void beginEnding(EndingCause, string) {}
 	void notifyReaped() {}
+}
+
+private final class AgySessionListHandler : AgyPassiveSessionHandler
+{
+	override void handleSessionUpdate(JSONFragment rawUpdate)
+	{
+		handleUnrouted("session/update", "", rawUpdate.json);
+	}
 }
 
 private final class AgyHistoryLoadHandler : AgyPassiveSessionHandler
@@ -1485,7 +1511,7 @@ private final class AgyOneShotHandler : AgyPassiveSessionHandler
 final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, UncorrelatedMcpAgent
 {
 	private ModelSpec[string] modelAliases_;
-	version (unittest) private AcpProcess delegate() spawnWorkerForTest_;
+	version (unittest) private AcpProcess delegate(AcpWorkerHandler) spawnWorkerForTest_;
 	private string systemKeyword_ = "SYSTEM";
 
 	void configureSandbox(ref SandboxPaths paths, ref string[string] env)
@@ -1570,11 +1596,11 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
 		SessionConfig config = SessionConfig.init)
 	{
-		return new AgySession(tid, resumeSessionId, launch, config, {
+		return new AgySession(tid, resumeSessionId, launch, config, (AcpWorkerHandler handler) {
 			version (unittest)
 				if (spawnWorkerForTest_ !is null)
-					return spawnWorkerForTest_();
-			return spawnAgyAcp(launch, format("agy-%d", tid), "Antigravity ACP",
+					return spawnWorkerForTest_(handler);
+			return spawnAgyAcp(launch, handler, format("agy-%d", tid), "Antigravity ACP",
 				bypassPermissions: config.permissions.policy == "allow");
 		});
 	}
@@ -1721,12 +1747,15 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	Promise!(SessionMeta[string]) listNativeSessionMetadata(ProcessLaunch launch)
 	{
 		return async({
-			auto server = spawnAgyAcp(launch, "agy-list", "Antigravity ACP (session list)",
+			auto sink = new AgySessionListHandler;
+			auto server = sink.server = spawnAgyAcp(launch, sink, "agy-list", "Antigravity ACP (session list)",
 				"{}", bypassPermissions: false);
 			scope (exit)
 			{
 				server.shutdown();
 				server.whenExited().await;
+				if (sink.unroutedFailure !is null)
+					throw sink.unroutedFailure;
 			}
 			try
 				server.ready().await;
@@ -1746,17 +1775,14 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	{
 		return async({
 			auto spec = resolveModelSpec(modelClass);
-			string createdSid;
-
-			auto server = spawnAgyOneShot(launch);
-
 			auto sink = new AgyOneShotHandler;
+			auto server = sink.server = spawnAgyOneShot(launch, sink);
 			scope (exit)
 			{
-				if (createdSid.length > 0)
-					server.unregisterSession(createdSid);
 				server.shutdown();
 				server.whenExited().await;
+				if (sink.unroutedFailure !is null)
+					throw sink.unroutedFailure;
 			}
 
 			try
@@ -1768,8 +1794,6 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 			auto sid = server.call("session/new", toJson(newParams)).await
 				.deserializeTo!AcpSessionResult().sessionId;
 			enforce(sid.length > 0, "Antigravity ACP session/new returned empty sessionId");
-			createdSid = sid;
-			server.registerSession(sid, sink);
 
 			if (spec.model.length > 0)
 				server.call("session/set_config_option",
@@ -1823,14 +1847,16 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 			scope (failure)
 				if (server is null)
 					release();
-			server = spawnAgyAcp(launch, "agy-history", "Antigravity ACP (history)", "{}");
 			auto sink = new AgyHistoryLoadHandler;
 			sink.releaseWorker = release;
-			server.registerSession(sessionId, sink);
+			server = sink.server = spawnAgyAcp(launch, sink,
+				"agy-history", "Antigravity ACP (history)", "{}");
 			scope (exit)
 			{
 				server.shutdown();
 				server.whenExited().await;
+				if (sink.unroutedFailure !is null)
+					throw sink.unroutedFailure;
 			}
 
 			server.ready().await;
