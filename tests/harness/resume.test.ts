@@ -29,6 +29,13 @@ import {
   readHistoryFile,
 } from "../lib/history";
 import type { TestBackend } from "../lib/backend";
+import { blockedCommand } from "../lib/blocked-command";
+import {
+  assertNoRequestBeforePrompt,
+  assertNoRequestWhilePending,
+  originalGeminiPrompt,
+  readGeminiRequests,
+} from "../lib/gemini-capture";
 import { harnessTest } from "../lib/harness";
 import {
   assistantText,
@@ -574,33 +581,22 @@ harnessTest(
   },
 );
 
-function assistantReplyLines(task: TaskState, messages: TaskState["messages"]) {
-  return messages
-    .filter((message) => message.type === "assistant")
-    .flatMap((message) =>
-      (message.blockIds ?? []).flatMap((id) => {
-        const block = task.blocks.get(id);
-        return block?.type === "text"
-          ? block.text.split(/\n+/).filter(Boolean)
-          : [];
-      }),
-    );
-}
-
 harnessTest(
   "active task receives nudge and continues after restart",
   {},
   async ({ client, agentType, backend }) => {
-    const tid = await client.createTask(
-      agentType,
-      agentType === "agy"
-        ? "run command sleep 20 # active-restart"
-        : "run command sleep 20",
-    );
+    const command = blockedCommand(backend.wsDir, "active-restart", "sleep 20");
+    const { prompt } = command;
+    const tid = await client.createTask(agentType, prompt);
     // master resume.spec.ts:515
     await expect(
       taskView(client, tid).locator(".tool-call", { hasText: "sleep 20" }),
     ).toBeVisible();
+    // strengthen: wait for the command-start marker before restarting
+    await expect(
+      taskView(client, tid).locator(".tool-call", { hasText: command.started }),
+    ).toBeVisible();
+    await command.waitForStart(client);
     assert.equal(
       queryLiveBackendDb<{ status: string }>(
         `${backend.workDir}/data/cydo/cydo.db`,
@@ -612,16 +608,14 @@ harnessTest(
     const beforeRestart = backend.pid;
     client.disconnect();
     await backend.stop();
-    const priorReplies =
+    const capture =
       agentType === "agy"
-        ? (historyRecordsIfPresent(tid) ?? [])
-            .filter(
-              (row) =>
-                row.type === "PLANNER_RESPONSE" &&
-                row.content?.startsWith("Interrupted command acknowledgement "),
-            )
-            .map((row) => row.content.trim())
-        : persistedReplyCount(tid, agentType);
+        ? {
+            ...originalGeminiPrompt(prompt),
+            restartOffset: readGeminiRequests().length,
+          }
+        : undefined;
+    const priorReplies = persistedReplyCount(tid, agentType);
     await backend.start();
     await reconnectAndRestore(client, tid);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
@@ -631,50 +625,23 @@ harnessTest(
     // master resume.spec.ts:529
     // strengthen: S3 master resume.spec.ts:529
     const view = await follow(welcome.locator(".sidebar-item").first(), tid);
-    if (typeof priorReplies === "number") {
-      // The restart interrupts the active sleep before it can produce a reply.
-      await waitForReplyAfter(
-        client,
-        view,
-        tid,
+    // The restart interrupts the blocked command before it can produce a reply.
+    await waitForReplyAfter(
+      client,
+      view,
+      tid,
+      "Restart nudge",
+      priorReplies,
+      0,
+    );
+    // master resume.spec.ts:533
+    await expect(assistantText(view, "Done.")).toBeVisible();
+    if (capture)
+      assertNoRequestBeforePrompt(
+        capture.original,
+        capture.restartOffset,
         "Restart nudge",
-        priorReplies,
-        0,
       );
-      // master resume.spec.ts:533
-      await expect(assistantText(view, "Done.")).toBeVisible();
-      return;
-    }
-
-    // Antigravity may acknowledge the cancelled command once during shutdown.
-    assert.deepEqual(
-      priorReplies,
-      ["Interrupted command acknowledgement 1."].slice(0, priorReplies.length),
-    );
-    const recovered = await client.waitForOne("Restart nudge", () =>
-      client.systemMessages(tid, "Restart nudge"),
-    );
-    await client.waitForTurnIdle(tid, undefined, (task) => {
-      const index = task.messages.findIndex((m) => m.id === recovered.id);
-      return (
-        index >= 0 &&
-        task.messages.slice(index + 1).some((m) => m.type === "result")
-      );
-    });
-    const task = client.tasks.get(tid)!;
-    const recoveryIndex = task.messages.findIndex((m) => m.id === recovered.id);
-    assert.ok(recoveryIndex >= 0);
-    assert.deepEqual(
-      assistantReplyLines(task, task.messages.slice(0, recoveryIndex)),
-      priorReplies,
-    );
-    assert.deepEqual(
-      assistantReplyLines(task, task.messages.slice(recoveryIndex + 1)),
-      ["Recovered active command."],
-    );
-    await expect(
-      assistantText(view, "Recovered active command."),
-    ).toBeVisible();
   },
 );
 
@@ -744,10 +711,9 @@ harnessTest(
   "sub-task result delivered to parent after backend restart",
   {},
   async ({ client, agentType, backend }) => {
-    const parent = await client.createTask(
-      agentType,
-      "call task research run command sleep 10",
-    );
+    const command = blockedCommand(backend.wsDir, "child-restart", "sleep 10");
+    const prompt = `call task research ${command.prompt}`;
+    const parent = await client.createTask(agentType, prompt);
     const child = await waitForChild(client, parent);
     // master resume.spec.ts:596
     await expect(
@@ -755,19 +721,31 @@ harnessTest(
         hasText: "sleep 10",
       }),
     ).toBeVisible();
+    // strengthen: wait for the command-start marker before restarting
+    await expect(
+      taskView(client, child).locator(".tool-call", {
+        hasText: command.started,
+      }),
+    ).toBeVisible();
+    await command.waitForStart(client);
     const beforeRestart = backend.pid;
     client.disconnect();
     await backend.stop();
-    const priorReplies =
+    const capture =
       agentType === "agy"
-        ? (historyRecordsIfPresent(parent) ?? [])
-            .filter(
-              (row) =>
-                row.type === "PLANNER_RESPONSE" &&
-                row.content?.startsWith("Task tool acknowledgement "),
-            )
-            .map((row) => row.content.trim())
-        : persistedReplyCount(parent, agentType);
+        ? {
+            parent: originalGeminiPrompt(prompt),
+            child: originalGeminiPrompt(command.prompt),
+            restartOffset: readGeminiRequests().length,
+          }
+        : undefined;
+    if (capture)
+      assertNoRequestWhilePending(
+        capture.parent.original,
+        capture.parent.afterInitial,
+        capture.restartOffset,
+      );
+    const priorReplies = persistedReplyCount(parent, agentType);
     await backend.start();
     await reconnectAndRestore(client, parent);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
@@ -779,48 +757,30 @@ harnessTest(
     // master resume.spec.ts:610
     // strengthen: S3 master resume.spec.ts:610
     const view = await follow(taskItems.last(), parent);
-    if (typeof priorReplies === "number") {
-      // master resume.spec.ts:613
-      await expect(assistantText(view, "Done.")).toBeVisible();
-      // The parent can acknowledge the pending single child once before stop.
-      await waitForReplyAfter(
-        client,
-        view,
-        parent,
+    // master resume.spec.ts:613
+    await expect(assistantText(view, "Done.")).toBeVisible();
+    // The parent can acknowledge the pending single child once before stop.
+    await waitForReplyAfter(
+      client,
+      view,
+      parent,
+      "Sub-task results",
+      priorReplies,
+      1,
+    );
+    if (capture) {
+      // The parent receives the batch after the child's recovery turn completes.
+      assertNoRequestBeforePrompt(
+        capture.parent.original,
+        capture.restartOffset,
         "Sub-task results",
-        priorReplies,
-        1,
       );
-      return;
+      assertNoRequestBeforePrompt(
+        capture.child.original,
+        capture.restartOffset,
+        "Restart nudge",
+      );
     }
-
-    // Antigravity can replay multiple Gemini tool follow-ups in one item.
-    assert.deepEqual(
-      priorReplies,
-      ["Task tool acknowledgement 1.", "Task tool acknowledgement 2."].slice(
-        0,
-        priorReplies.length,
-      ),
-    );
-    const recovered = await client.waitForOne("Sub-task results", () =>
-      client.systemMessages(parent, "Sub-task results"),
-    );
-    // strengthen: exact reply order across the recovery message
-    await expect(
-      assistantText(view, "Recovered sub-task result."),
-    ).toBeVisible();
-    await client.waitForTurnIdle(parent);
-    const task = client.tasks.get(parent)!;
-    const recoveryIndex = task.messages.findIndex((m) => m.id === recovered.id);
-    assert.ok(recoveryIndex >= 0);
-    assert.deepEqual(
-      assistantReplyLines(task, task.messages.slice(0, recoveryIndex)),
-      priorReplies,
-    );
-    assert.deepEqual(
-      assistantReplyLines(task, task.messages.slice(recoveryIndex + 1)),
-      ["Recovered sub-task result."],
-    );
   },
 );
 

@@ -1252,7 +1252,7 @@ function handleResponses(req, res) {
     // If input contains tool output, check for multi-command flow before
     // defaulting to "Done."
     if (isToolOutput) {
-      if (intent?.waitForExit) {
+      if (intent?.waitForExit || intent?.type === "timed_shell") {
         const result = input.findLast(
           (item) => item.type === "function_call_output",
         );
@@ -1399,6 +1399,11 @@ function handleResponses(req, res) {
       oaiStreamFunctionCallResponse(res, "exec_command", {
         cmd: intent.command,
         yield_time_ms: 500,
+      });
+    } else if (intent.type === "timed_shell") {
+      oaiStreamFunctionCallResponse(res, "exec_command", {
+        cmd: intent.command,
+        yield_time_ms: intent.timeout,
       });
     } else if (intent.type === "shell") {
       if (!intent.waitForExit && intent.command.match(/sleep\s+\d+/)) {
@@ -2171,7 +2176,7 @@ function handleMessages(req, res) {
 // Gemini GenerateContent API (Antigravity CLI / agy)
 // ---------------------------------------------------------------------------
 
-function geminiSend(res, stream, parts, model, totalTokens) {
+function geminiSend(res, stream, model, parts, totalTokens) {
   const promptTokens = 10;
   const candidateTokens =
     totalTokens != null
@@ -2333,11 +2338,6 @@ function extractGeminiTurnInfo(contents) {
   return { userText, isToolOutput, images };
 }
 
-const geminiResumeActivePrompt = "run command sleep 20 # active-restart";
-let geminiResumeActiveFollowUps = 0;
-const geminiResumeSubtaskPrompt = "call task research run command sleep 10";
-let geminiResumeSubtaskFollowUps = 0;
-
 function handleGeminiGenerateContent(req, res) {
   const stream = true;
   let body = "";
@@ -2346,12 +2346,16 @@ function handleGeminiGenerateContent(req, res) {
     let model, parsed;
     try {
       ({ model, request: parsed } = JSON.parse(body));
+      if (!Array.isArray(parsed?.contents)) {
+        throw new Error("Missing contents");
+      }
     } catch {
       res.writeHead(400, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: { message: "Invalid JSON" } }));
       return;
     }
 
+    const send = geminiSend.bind(null, res, stream, model);
     const systemText = extractGeminiSystemText(parsed);
     const workspaceDir = extractGeminiWorkspaceDir(systemText);
     const contents = parsed.contents;
@@ -2386,30 +2390,20 @@ function handleGeminiGenerateContent(req, res) {
           stream,
           isToolOutput,
           effort: variant?.effort ?? null,
+          priorUserTextBlocks,
           route: "cloud-code",
           routeModel: model,
-          priorUserTextBlocks,
         }) + "\n",
       );
     }
 
     // Antigravity runs a background title-generator call alongside user turns.
     if (systemText.includes("conversation title generator")) {
-      geminiSend(res, stream, [{ text: "Test Conversation" }], model);
+      send([{ text: "Test Conversation" }]);
       return;
     }
 
     if (isToolOutput) {
-      if (userText?.includes(geminiResumeActivePrompt)) {
-        const text = `Interrupted command acknowledgement ${++geminiResumeActiveFollowUps}.`;
-        geminiSend(res, stream, [{ text }], model);
-        return;
-      }
-      if (userText?.includes(geminiResumeSubtaskPrompt)) {
-        const text = `Task tool acknowledgement ${++geminiResumeSubtaskFollowUps}.`;
-        geminiSend(res, stream, [{ text }], model);
-        return;
-      }
       if (userText?.includes(stallOnFollowupMarker)) {
         res.writeHead(200, {
           "Content-Type": "text/event-stream",
@@ -2418,34 +2412,12 @@ function handleGeminiGenerateContent(req, res) {
         });
         return;
       }
-      geminiSend(res, stream, [{ text: "Done." }], model);
+      send([{ text: "Done." }]);
       return;
     }
 
     if (userText === null) {
-      geminiSend(res, stream, [{ text: "Done." }], model);
-      return;
-    }
-
-    if (
-      userText.startsWith("[SYSTEM: Restart nudge]") &&
-      contents.some((entry) =>
-        entry.parts.some(
-          (part) => part.text?.includes(geminiResumeActivePrompt),
-        ),
-      )
-    ) {
-      geminiSend(res, stream, [{ text: "Recovered active command." }], model);
-      return;
-    }
-
-    if (
-      userText.startsWith("[SYSTEM: Sub-task results]") &&
-      contents.some((entry) =>
-        entry.parts.some((part) => part.text?.includes(geminiResumeSubtaskPrompt)),
-      )
-    ) {
-      geminiSend(res, stream, [{ text: "Recovered sub-task result." }], model);
+      send([{ text: "Done." }]);
       return;
     }
 
@@ -2471,23 +2443,13 @@ function handleGeminiGenerateContent(req, res) {
       const needle = Buffer.from(intent.needle, "base64").toString("utf-8");
       const haystack = JSON.stringify(parsed);
       const found = haystack.includes(needle);
-      geminiSend(
-        res,
-        stream,
-        [{ text: found ? "context-check-passed" : "context-check-failed" }],
-        model,
-      );
+      send([{ text: found ? "context-check-passed" : "context-check-failed" }]);
       return;
     }
     if (intent.type === "check_user_text") {
       const needle = Buffer.from(intent.needle, "base64").toString("utf-8");
       const found = userText.includes(needle);
-      geminiSend(
-        res,
-        stream,
-        [{ text: found ? "context-check-passed" : "context-check-failed" }],
-        model,
-      );
+      send([{ text: found ? "context-check-passed" : "context-check-failed" }]);
       return;
     }
     if (intent.type === "stall") {
@@ -2500,19 +2462,14 @@ function handleGeminiGenerateContent(req, res) {
       return;
     }
     if (intent.type === "text") {
-      geminiSend(res, stream, [{ text: intent.text }], model, intent.totalTokens);
+      send([{ text: intent.text }], intent.totalTokens);
       return;
     }
     if (intent.type === "narration") {
-      geminiSend(
-        res,
-        stream,
-        [
-          { thought: true, text: intent.reasoning },
-          { text: intent.text },
-        ],
-        model,
-      );
+      send([
+        { thought: true, text: intent.reasoning },
+        { text: intent.text },
+      ]);
       return;
     }
     if (intent.type === "parallel_shell") {
@@ -2530,7 +2487,7 @@ function handleGeminiGenerateContent(req, res) {
           },
         };
       });
-      geminiSend(res, stream, parts, model);
+      send(parts);
       return;
     }
     if (intent.type === "multi_tool_call") {
@@ -2544,7 +2501,7 @@ function handleGeminiGenerateContent(req, res) {
           },
         };
       });
-      geminiSend(res, stream, parts, model);
+      send(parts);
       return;
     }
     if (
@@ -2565,20 +2522,15 @@ function handleGeminiGenerateContent(req, res) {
         workspaceDir,
       );
       const respond = () =>
-        geminiSend(
-          res,
-          stream,
-          [
-            {
-              functionCall: {
-                id: nextCallId(),
-                name: mapped.name,
-                args: mapped.args,
-              },
+        send([
+          {
+            functionCall: {
+              id: nextCallId(),
+              name: mapped.name,
+              args: mapped.args,
             },
-          ],
-          model,
-        );
+          },
+        ]);
       if (intent.delay) {
         const timer = setTimeout(respond, intent.delay);
         res.on("close", () => clearTimeout(timer));
@@ -2590,25 +2542,20 @@ function handleGeminiGenerateContent(req, res) {
     if (intent.type === "tool_call" || intent.type === "text_then_tool") {
       const name = intent.type === "text_then_tool" ? "Bash" : intent.name;
       const mapped = mapGeminiToolCall(name, intent.input, workspaceDir);
-      geminiSend(
-        res,
-        stream,
-        [
-          ...(intent.type === "text_then_tool" ? [{ text: intent.text }] : []),
-          {
-            functionCall: {
-              id: nextCallId(),
-              name: mapped.name,
-              args: mapped.args,
-            },
+      send([
+        ...(intent.type === "text_then_tool" ? [{ text: intent.text }] : []),
+        {
+          functionCall: {
+            id: nextCallId(),
+            name: mapped.name,
+            args: mapped.args,
           },
-        ],
-        model,
-      );
+        },
+      ]);
       return;
     }
 
-    geminiSend(res, stream, [{ text: "Done." }], model);
+    send([{ text: "Done." }]);
   });
 }
 

@@ -263,7 +263,7 @@ function respondToIntent(socket, intent, parsed, userText) {
     socket.write(buf);
     socket.write(`\r\n`);
     // Do NOT close the connection — leave it open so the process stalls.
-  } else if (intent.type === "shell") {
+  } else if (intent.type === "shell" || intent.type === "timed_shell") {
     // Use the CyDo MCP Bash tool — copilot's native bash fails in the sandbox
     const callId = `call_mock_${String(++callIdCounter).padStart(3, "0")}`;
     sendSse(socket, [
