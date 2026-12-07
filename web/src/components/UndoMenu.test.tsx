@@ -17,6 +17,7 @@ const userPreview = {
   anchor: "boundary-7",
   kind: "history_entries",
   messagesRemoved: 1,
+  scope: "scope-1",
   canRevertFiles: false,
   retainsPrompt: false,
 } satisfies UndoPending;
@@ -59,6 +60,7 @@ function renderMenu(
   const buttonRef = createRef<HTMLButtonElement>();
   const onSelect = vi.fn();
   const onDismiss = vi.fn();
+  const onRefresh = vi.fn();
   roots.render(
     <OverlayProvider>
       <div
@@ -94,6 +96,7 @@ function renderMenu(
             buttonRef={buttonRef}
             onSelect={onSelect}
             onDismiss={onDismiss}
+            onRefresh={onRefresh}
           />
         </div>
       </div>
@@ -119,6 +122,7 @@ function renderMenu(
     buttonRef,
     onSelect,
     onDismiss,
+    onRefresh,
   };
 }
 
@@ -204,6 +208,24 @@ describe("UndoMenu", () => {
     expect(frames.size).toBe(0);
   });
 
+  it("keeps the previous count and disables all choices while refreshing", () => {
+    const { menu, items, onRefresh, onSelect } = renderMenu({
+      anchor: filePreview.anchor,
+      kind: "stale",
+      retainsPrompt: filePreview.retainsPrompt,
+      shown: filePreview,
+    });
+
+    expect(menu.textContent).toContain("1 message will be removed.");
+    expect(items).toHaveLength(3);
+    for (const item of items) {
+      expect(item.disabled).toBe(true);
+      item.click();
+    }
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+  });
+
   it("shows a loading state without choices while requesting a preview", () => {
     const { menu, items } = renderMenu({
       anchor: "boundary-7",
@@ -245,6 +267,20 @@ describe("UndoMenu", () => {
     expect(menu.textContent).toContain("The preceding prompt will remain.");
     expect(menu.textContent).toContain("2 whole turns will be removed.");
     expect(items).toHaveLength(1);
+  });
+
+  it("shows a transitional Codex count without enabling confirmation", () => {
+    const { menu, items, onSelect, onRefresh } = renderMenu({
+      ...userPreview,
+      kind: "codex_turns",
+      scope: "",
+    });
+    expect(menu.textContent).toContain("1 whole turn will be removed.");
+    expect(items).toHaveLength(1);
+    expect(items[0]!.disabled).toBe(true);
+    items[0]!.click();
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onRefresh).not.toHaveBeenCalled();
   });
 
   it("offers only conversation undo when files cannot be reverted", () => {

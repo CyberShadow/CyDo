@@ -78,18 +78,19 @@ class ClientHub
 		return false;
 	}
 
-	void sendHistoryOperations(int tid, HistoryOperations operations)
+	void sendHistoryOperations(int tid, HistoryOperations operations, bool undoHistoryAppended = false)
 	{
 		Data payload;
 		foreach (ws; clients)
 			if (auto subs = ws in clientSubscriptions)
 				if (auto entry = tid in *subs)
 				{
-					if (!entry.active || (!entry.operations.isNull && entry.operations.get == operations))
+					if (!entry.active || (!undoHistoryAppended && !entry.operations.isNull
+						&& entry.operations.get == operations))
 						continue;
 					if (payload.length == 0)
 						payload = Data(toJson(HistoryOperationsMessage(
-							"history_operations", tid, operations)).representation);
+							"history_operations", tid, operations, undoHistoryAppended)).representation);
 					entry.operations = operations;
 					ws.send(payload);
 				}

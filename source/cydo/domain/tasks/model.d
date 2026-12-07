@@ -2121,24 +2121,18 @@ unittest
 	assertThrown!AssertError(task.completeVerifiedNativeUndoCleanup());
 	assertThrown!AssertError(task.markNativeUndoUnverified());
 
-	auto undoPreview = UndoPreviewMessage("undo_preview", 7, "preview-7", 3, "history_entries", true);
+	auto undoPreview = UndoPreviewMessage("undo_preview", 7, "preview-7", 3, "history_entries", true, "3 anchor");
 	assert(toJson(undoPreview)
-		== `{"type":"undo_preview","tid":7,"correlation_id":"preview-7","messages_removed":3,"count_unit":"history_entries","can_revert_files":true}`);
+		== `{"type":"undo_preview","tid":7,"correlation_id":"preview-7","messages_removed":3,"count_unit":"history_entries","can_revert_files":true,"scope":"3 anchor"}`);
 	undoPreview.file_changes = FileRevertPreview(Nullable!(string[])(["/work/file.txt"]), 1, 2);
 	assert(toJson(undoPreview)
-		== `{"type":"undo_preview","tid":7,"correlation_id":"preview-7","messages_removed":3,"count_unit":"history_entries","can_revert_files":true,`
+		== `{"type":"undo_preview","tid":7,"correlation_id":"preview-7","messages_removed":3,"count_unit":"history_entries","can_revert_files":true,"scope":"3 anchor",`
 		~ `"file_changes":{"files_changed":["/work/file.txt"],"insertions":1,"deletions":2}}`);
 
-	auto nativeConfirmation = jsonParse!WsMessage(
-		`{"type":"undo_task","tid":7,"expected_num_turns":3}`);
-	assert(nativeConfirmation.expected_num_turns
-		&& nativeConfirmation.expected_num_turns.get == 3);
-	auto historyConfirmation = jsonParse!WsMessage(`{"type":"undo_task","tid":7}`);
-	assert(!historyConfirmation.expected_num_turns);
-	auto zeroConfirmation = jsonParse!WsMessage(
-		`{"type":"undo_task","tid":7,"expected_num_turns":0}`);
-	assert(zeroConfirmation.expected_num_turns
-		&& zeroConfirmation.expected_num_turns.get == 0);
+	auto confirmation = jsonParse!WsMessage(
+		`{"type":"undo_task","tid":7,"expected_scope":"3 anchor"}`);
+	assert(confirmation.expected_scope == "3 anchor");
+	assert(jsonParse!WsMessage(`{"type":"undo_task","tid":7}`).expected_scope is null);
 }
 
 unittest
@@ -2268,7 +2262,7 @@ struct WsMessage
 	bool dry_run;
 	bool revert_conversation;
 	bool revert_files;
-	@JSONOptional Nullable!uint expected_num_turns;
+	@JSONOptional string expected_scope;
 	@JSONOptional int max_events;
 	@JSONOptional int start_before;
 	string correlation_id;
@@ -2465,6 +2459,7 @@ struct HistoryOperationsMessage
 	int tid;
 	import cydo.domain.tasks.history_operations : HistoryOperations;
 	HistoryOperations history_operations;
+	@JSONOptional bool undo_history_appended;
 }
 
 struct ErrorMessage
@@ -2484,6 +2479,7 @@ struct UndoPreviewMessage
 	int messages_removed;
 	string count_unit;
 	bool can_revert_files;
+	@JSONName("scope") string scope_;
 	@JSONOptional Nullable!FileRevertPreview file_changes;
 }
 

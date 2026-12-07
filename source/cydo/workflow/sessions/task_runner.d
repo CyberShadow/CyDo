@@ -444,6 +444,7 @@ struct TaskSessionRunnerHost
 		finalReconcileJsonlIfPresent;
 	void delegate(int tid) stopJsonlWatch;
 	void delegate(int tid) broadcastHistoryOperations;
+	void delegate(int tid) publishUndoTurnChange;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, bool retryToolCall) sendSystemRestartNudge;
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, MemoryKillNotice notice) sendMemoryKillResume;
 	int[] delegate() snapshotTaskIds;
@@ -1856,6 +1857,12 @@ public:
 		if (auto codex = cast(CodexSession) session)
 		{
 			codex.onRevertAvailabilityChanged = &publishSessionHistoryOperations;
+			if (host_.publishUndoTurnChange)
+				codex.onUndoTurnChanged = () {
+					auto stored = tid in sessions_;
+					if (stored !is null && *stored is session && !host_.shuttingDown())
+						host_.publishUndoTurnChange(tid);
+				};
 			codex.onSharedKill = () => codexOwnerKilled(tid, session);
 			codex.onStartupWait = (string line) { showProcessText(line); };
 			if (resumeSessionId.length > 0)

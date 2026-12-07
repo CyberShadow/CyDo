@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, type ProbeView } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
 import { harnessTest } from "../lib/harness";
@@ -10,6 +12,7 @@ import {
   previewUndo,
   replayPayload,
   taskFrames,
+  waitForReplyBoundary,
   waitForUserHistoryAnchor,
 } from "./history-actions";
 
@@ -246,9 +249,10 @@ harnessTest(
       // master undo-claude-live-middle.spec.ts:382
       await expect(assistantText(view, turn)).toBeVisible();
     }
+    await waitForReplyBoundary(client, tid, view, "live-five");
     const anchor = await waitForUserHistoryAnchor(client, tid, "live-three");
-    await previewUndo(client, tid, anchor);
-    await confirmConversationUndo(client, tid, anchor);
+    const preview = await previewUndo(client, tid, anchor);
+    await confirmConversationUndo(client, tid, preview);
 
     const userDeadline = Date.now() + socketAssertionTimeout;
     // master undo-claude-live-middle.spec.ts:390
@@ -325,8 +329,9 @@ harnessTest(
       assistantView,
       "assistant-undo-selected",
     );
-    await previewUndo(client, assistantTid, selected);
-    await confirmConversationUndo(client, assistantTid, selected);
+    await waitForReplyBoundary(client, assistantTid, assistantView, "assistant-undo-later");
+    const assistantPreview = await previewUndo(client, assistantTid, selected);
+    await confirmConversationUndo(client, assistantTid, assistantPreview);
     const assistantDeadline = Date.now() + socketAssertionTimeout;
     // master undo-claude-live-middle.spec.ts:445
     await client.waitFor(
@@ -371,5 +376,126 @@ harnessTest(
     await expect(
       assistantText(assistantView, "assistant-undo-follow-up"),
     ).toBeVisible();
+  },
+);
+
+// Requires Claude's joined API reply format and Stop hook.
+harnessTest(
+  "Claude joined transcript append makes an open Undo preview stale",
+  { only: ["claude"], because: "Requires a Claude joined API reply." },
+  async ({ client, agentType, backend }) => {
+    const profile = backend.env.CLAUDE_CONFIG_DIR!;
+    const workspace = "/tmp/cydo-test-workspace";
+    const replyRelease = join(workspace, "joined-undo-reply.release");
+    const stopRelease = join(profile, "joined-undo-stop.release");
+    const stopReached = join(profile, "joined-undo-stop.reached");
+    const settingsPath = join(profile, "settings.json");
+    const settings = existsSync(settingsPath)
+      ? JSON.parse(readFileSync(settingsPath, "utf8"))
+      : {};
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        ...settings,
+        env: {
+          ...settings.env,
+          CLAUDE_CODE_WEBSEARCH_CITATIONS: "1",
+        },
+        hooks: {
+          ...settings.hooks,
+          Stop: [
+            {
+              hooks: [
+                {
+                  type: "command",
+                  command: `case "$(cat)" in
+                *joined-undo-last*)
+                  touch ${stopReached}
+                  while [ ! -f ${stopRelease} ]; do sleep 0.1; done
+                  ;;
+              esac`,
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    const bootstrap = "joined-undo-bootstrap";
+    const tid = await client.createTask(agentType, userPrompt(bootstrap));
+    const anchor = await assistantUndoAnchor(
+      client,
+      tid,
+      taskView(client, tid),
+      bootstrap,
+    );
+    const started = client.frames.length;
+    client.sendMessage(tid, "Claude joined Undo fixture");
+    await client.waitFor(
+      "persisted prompt before opening Undo",
+      () =>
+        taskFrames(client, tid, started).some(
+          (frame) =>
+            "type" in frame &&
+            frame.type === "history_operations" &&
+            frame.undo_history_appended,
+        ),
+      30_000,
+    );
+    const preview = await previewUndo(client, tid, anchor);
+    const operations = client.tasks.get(tid)!.historyOperations;
+    const cursor = client.frames.length;
+    try {
+      writeFileSync(replyRelease, "");
+      await client.waitFor(
+        "Claude Stop hook holds the turn result",
+        () => existsSync(stopReached),
+        30_000,
+      );
+      await client.waitFor(
+        "joined reply makes the Undo preview stale",
+        () => client.tasks.get(tid)?.undoPending?.kind === "stale",
+        30_000,
+      );
+      const projects = join(profile, "projects");
+      const lines = readdirSync(projects, { recursive: true, encoding: "utf8" })
+        .filter((name) => name.endsWith(".jsonl"))
+        .flatMap((name) =>
+          readFileSync(join(projects, name), "utf8").split("\n"),
+        );
+      const joinedReplies = lines.filter(
+        (line) =>
+          line.includes("joined-undo-firstjoined-undo-last") &&
+          JSON.parse(line).joinedApiReply === true,
+      );
+      assert.equal(
+        joinedReplies.length,
+        1,
+        "Claude persisted one joined reply",
+      );
+
+      const pending = client.tasks.get(tid)!.undoPending;
+      assert.ok(pending?.kind === "stale");
+      assert.deepEqual(pending.shown, preview);
+      assert.deepEqual(client.tasks.get(tid)!.historyOperations, operations);
+      assert.ok(client.tasks.get(tid)!.isProcessing);
+      for (const frame of taskFrames(client, tid, cursor)) {
+        if ("type" in frame) {
+          assert.notEqual(frame.type, "task_history_boundary_replaced");
+        } else {
+          assert.notEqual(frame.event.type, "turn/result");
+          assert.notEqual(frame.event.type, "turn/working");
+          assert.equal(
+            "history_boundary" in frame.event &&
+              frame.event.history_boundary != null,
+            false,
+          );
+        }
+      }
+    } finally {
+      writeFileSync(stopRelease, "");
+    }
+    await client.waitForTurnIdle(tid);
   },
 );

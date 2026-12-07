@@ -276,6 +276,7 @@ it("allows only file undo in a browse-only task", () => {
         undoPending: {
           anchor: "before:turn",
           kind: "history_entries",
+          scope: "preview-scope",
           retainsPrompt: false,
           messagesRemoved: 1,
           canRevertFiles: true,

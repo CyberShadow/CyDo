@@ -3974,10 +3974,18 @@ export function useTaskManager(
             hasHistoryBoundary(event) &&
             event.history_boundary.anchor === anchor,
         );
+        const pending = t.undoPending;
+        const shown =
+          pending?.anchor === anchor
+            ? pending.kind === "stale" || pending.kind === "requesting"
+              ? pending.shown
+              : pending
+            : undefined;
         const undoPending: UndoPending = {
           anchor,
           kind: "requesting",
           requestId,
+          shown,
           retainsPrompt: boundary?.history_boundary.kind === "agent_turn",
         };
         const updated = {
@@ -4002,12 +4010,14 @@ export function useTaskManager(
   const undoConfirm = useCallback(
     (tid: number, revertConversation: boolean, revertFiles: boolean) => {
       const t = findByTid(tid);
-      const pending = t?.undoPending;
+      if (!t) return;
+      const pending = t.undoPending;
       if (
-        !t ||
         !pending ||
         pending.kind === "requesting" ||
-        pending.kind === "applying"
+        pending.kind === "stale" ||
+        pending.kind === "applying" ||
+        !pending.scope
       )
         return;
       const requestId = crypto.randomUUID();
@@ -4017,7 +4027,7 @@ export function useTaskManager(
         false,
         revertConversation,
         revertFiles,
-        pending.kind === "codex_turns" ? pending.messagesRemoved : undefined,
+        pending.scope,
         requestId,
       );
       commitTask(t.uuid, {

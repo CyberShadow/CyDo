@@ -656,6 +656,11 @@ class ClaudeCodeAgent : Agent
 		}
 		QueueFields queue;
 		HistoryRowKind kind;
+		bool isForkable() const
+		{
+			return kind == HistoryRowKind.prompt || kind == HistoryRowKind.assistant;
+		}
+
 		string type;
 		string subtype;
 		string uuid;
@@ -1340,8 +1345,7 @@ class ClaudeCodeAgent : Agent
 
 	bool isForkableLine(string line)
 	{
-		auto kind = parseHistoryRow(line).kind;
-		return kind == HistoryRowKind.prompt || kind == HistoryRowKind.assistant;
+		return parseHistoryRow(line).isForkable();
 	}
 
 	@property bool needsBash() { return false; }

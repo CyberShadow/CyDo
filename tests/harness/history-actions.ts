@@ -57,7 +57,7 @@ export function waitForUserHistoryAnchor(
   tid: number,
   marker: string,
 ) {
-  return client.waitFor(`undo anchor for ${marker}`, () => {
+  return client.waitFor(`reply boundary for ${marker}`, () => {
     const task = client.tasks.get(tid)!;
     const messages = task.messages.filter(
       (message) =>
@@ -117,11 +117,14 @@ export function waitForUserHistoryAnchor(
   });
 }
 
+/** A boundary published after you request a preview makes it stale. Settle the
+ * last reply before requesting a preview you intend to confirm. */
 export async function previewUndo(
   client: HarnessClient,
   tid: number,
   anchor: string,
 ) {
+  await client.waitForHistory();
   const correlationId = crypto.randomUUID();
   const start = client.frames.length;
   const task = client.tasks.get(tid)!;
@@ -163,6 +166,8 @@ export async function previewUndo(
     pending && pending.kind === preview.count_unit,
     "expected undo preview",
   );
+  assert.ok(pending.scope);
+  assert.equal(pending.scope, preview.scope);
   assert.ok(
     Number.isSafeInteger(pending.messagesRemoved) &&
       pending.messagesRemoved > 0,
@@ -170,12 +175,13 @@ export async function previewUndo(
   return pending;
 }
 
-export async function assistantUndoAnchor(
+export async function waitForReplyBoundary(
   client: HarnessClient,
   tid: number,
   view: ProbeView,
   marker: string,
 ) {
+  await client.waitForTurnIdle(tid);
   const wrapper = view
     .locator(".message-wrapper", {
       has: view.locator(".assistant-message", { hasText: marker }),
@@ -184,7 +190,6 @@ export async function assistantUndoAnchor(
   const id = await wrapper.getAttribute("id");
   return client.waitFor(`undo anchor for ${marker}`, () => {
     const task = client.tasks.get(tid)!;
-    if (!task.historyOperations?.undo.agent_turn) return;
     const message = task.messages.find((row) => `msg-${row.id}` === id);
     assert.ok(message?.type === "assistant");
     const seqs = Array.isArray(message.seq) ? message.seq : [message.seq];
@@ -206,14 +211,54 @@ export async function assistantUndoAnchor(
   });
 }
 
+export async function assistantUndoAnchor(
+  client: HarnessClient,
+  tid: number,
+  view: ProbeView,
+  marker: string,
+) {
+  const anchor = await waitForReplyBoundary(client, tid, view, marker);
+  await client.waitFor(`undo capability for ${marker}`, () =>
+    client.tasks.get(tid)?.historyOperations?.undo.agent_turn,
+  );
+  return anchor;
+}
+
+export async function assertStaleUndoRefused(
+  client: HarnessClient,
+  tid: number,
+  preview: Awaited<ReturnType<typeof previewUndo>>,
+) {
+  const cursor = client.frames.length;
+  const refusal = client.expectServerError(
+    tid,
+    "The conversation changed since Undo was opened. Open Undo again to review what will be removed.",
+  );
+  client.undoTask(tid, preview.anchor, false, true, false, preview.scope);
+  await refusal;
+  const frames = taskFrames(client, tid, cursor);
+  assert.equal(
+    frames.filter((frame) => "type" in frame && frame.type === "error").length,
+    1,
+  );
+  assert.ok(
+    !frames.some((frame) => "type" in frame && frame.type === "task_reload"),
+  );
+  assert.ok(
+    ![...client.tasks.values()].some(
+      (task) => task.relationType === "undo-backup",
+    ),
+  );
+}
+
 export async function confirmConversationUndo(
   client: HarnessClient,
   tid: number,
-  anchor: string,
+  preview: Awaited<ReturnType<typeof previewUndo>>,
 ) {
   await client.waitForHistory();
   const confirmation = client.frames.length;
-  client.undoTask(tid, anchor, false, true, false);
+  client.undoTask(tid, preview.anchor, false, true, false, preview.scope);
   return client.waitFor("history replay after undo confirmation", () => {
     const frames = taskFrames(client, tid, confirmation);
     const reloads = frames.flatMap((frame, index) =>

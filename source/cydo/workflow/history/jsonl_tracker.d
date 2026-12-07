@@ -106,6 +106,7 @@ struct JsonlTracker
 	void delegate(int tid, string body) onHistoryError;
 	/// Consume rows already translated by the Claude feed's context chain.
 	void delegate(int tid, string row, TranslatedEvent[] events) onClaudeTranscriptRow;
+	void delegate(int tid) onUndoHistoryAppended;
 	bool delegate(int tid, string row, int physicalLine, bool identityOnly, string promptUuid) admitClaudeQueueRow;
 
 	private alias ClassifiedRow = ClaudeCodeAgent.ClassifiedRow;
@@ -1362,6 +1363,8 @@ struct JsonlTracker
 			if (!admitClaudeIdentityRow(tid, input, delivered))
 				return false;
 			publishClaudeContextRow(tid, feed, input, delivered);
+			if (delivered && input.probe.isForkable() && onUndoHistoryAppended !is null)
+				onUndoHistoryAppended(tid);
 			if (delivered && hasBoundary)
 			{
 				auto state = &boundaryState[tid];
@@ -1384,15 +1387,19 @@ struct JsonlTracker
 
 	private void ingestPersistedRows(int tid, const(string)[] rows, int firstLine)
 	{
+		import std.algorithm : any;
 		import std.array : join;
 
+		auto agent = requireLiveContext(tid).agent;
 		auto state = &boundaryState[tid];
-		foreach (boundary; requireLiveContext(tid).agent.extractPersistedHistoryBoundaries(rows.join("\n") ~ "\n", firstLine - 1))
+		foreach (boundary; agent.extractPersistedHistoryBoundaries(rows.join("\n") ~ "\n", firstLine - 1))
 		{
 			state.persistedByKind[boundary.kind] ~= PersistedBoundaryCandidate(
 				boundary, false, historyGeneration(tid));
 			drainLiveBoundaries(tid, boundary.kind);
 		}
+		if (onUndoHistoryAppended !is null && rows.any!(row => agent.isForkableLine(row)))
+			onUndoHistoryAppended(tid);
 	}
 
 	/// Stop all JSONL watches during shutdown.
@@ -3141,6 +3148,8 @@ unittest
 		setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 		tracker.getTask = (int) => &task;
 		tracker.historyGeneration = (int) => task.history.generation;
+		int[] appends;
+		tracker.onUndoHistoryAppended = (int tid) { appends ~= tid; };
 		string[] resolved;
 		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
 			resolved ~= boundary.anchor;
@@ -3150,6 +3159,7 @@ unittest
 			? `{"type":"turn/stop","uuid":"msg_mock_00001","api_block_count":3}`
 			: `{"type":"turn/stop","uuid":"msg_mock_00001","api_block_count":2}`);
 		tracker.ingestMirrorRows(1, [joined]);
+		assert(appends == [1] && resolved.length == 0);
 		if (mixed)
 			tracker.ingestMirrorRows(1, [tool]);
 		assert(resolved.length == 0);
@@ -3593,6 +3603,8 @@ unittest
 		assert(boundary.anchor == "copilot-user" && publish);
 		resolved ~= seq;
 	};
+	int[] appends;
+	tracker.onUndoHistoryAppended = (int tid) { appends ~= tid; };
 	int[] invalidated;
 	tracker.onLineageInvalidated = (int tid) { invalidated ~= tid; };
 	tracker.attachAndCatchUp(1, path, false);
@@ -3600,12 +3612,20 @@ unittest
 		`{"type":"item/started","item_type":"user_message","uuid":"copilot-user"}`);
 	File(path, "a").write(prompt);
 	tracker.processNewJsonlContent(1, path);
-	assert(resolved.length == 0);
+	assert(resolved.length == 0 && appends.length == 0);
 	File(path, "a").write("\n");
 	tracker.processNewJsonlContent(1, path);
 	tracker.processNewJsonlContent(1, path);
 	assert(resolved == [7]);
-	assert(invalidated.length == 0);
+	assert(invalidated.length == 0 && appends == [1]);
+
+	File(path, "a").write(`{"type":"session.info","id":"info"}` ~ "\n");
+	tracker.processNewJsonlContent(1, path);
+	assert(appends == [1]);
+
+	File(path, "a").write(`{"type":"assistant.message","id":"copilot-reply","data":{"content":"hi"}}` ~ "\n");
+	tracker.processNewJsonlContent(1, path);
+	assert(appends == [1, 1] && resolved == [7]);
 
 	write(path, "");
 	tracker.processNewJsonlContent(1, path);

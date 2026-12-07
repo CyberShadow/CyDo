@@ -17,6 +17,7 @@ import {
 } from "./historyReplayReset";
 import { applyPromptControl, applyPromptDraftUpdate } from "./promptControls";
 import {
+  invalidateUndoPreviewIn,
   reduceMessageIn,
   rejectOrdinarySubmission,
   replaceHistoryBoundaryIn,
@@ -319,8 +320,19 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       return { ...task, serverDraftImages: msg.draft_images };
     case "draft_updated":
       return { ...task, serverDraft: msg.new_draft || undefined };
-    case "history_operations":
-      return { ...task, historyOperations: msg.history_operations };
+    case "history_operations": {
+      const updated = { ...task, historyOperations: msg.history_operations };
+      if (
+        !msg.undo_history_appended &&
+        task.historyOperations?.codex_undo_state ===
+          msg.history_operations.codex_undo_state
+      )
+        return updated;
+      const batch = new WriteBatch();
+      const next = invalidateUndoPreviewIn(batch, updated);
+      batch.close();
+      return next;
+    }
     case "cydo/submission_duplicate":
       return (
         settleBrowserRow(task, msg.browser_nonce, msg.correlation_id, 3) ?? task
@@ -336,6 +348,7 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       const undoPending: UndoPending = {
         anchor: task.undoPending.anchor,
         kind: msg.count_unit,
+        scope: msg.scope,
         messagesRemoved: msg.messages_removed,
         canRevertFiles: msg.can_revert_files,
         retainsPrompt: task.undoPending.retainsPrompt,
@@ -430,6 +443,13 @@ export function reduceTaskEventIn(
         msg.native_uuid_ambiguous))
   )
     updated = replaceHistoryBoundaryIn(batch, updated, msg, seq);
+  if (
+    msg.type === "turn/working" ||
+    (msg.type === "turn/result" &&
+      !("parent_tool_use_id" in msg && msg.parent_tool_use_id) &&
+      !("is_sidechain" in msg && msg.is_sidechain))
+  )
+    updated = invalidateUndoPreviewIn(batch, updated);
   if (msg.type === "user_message/consumed" && msg.consumed_as === "cancelled") {
     const drafts = excludeReloadDraft(
       updated.preReloadDrafts,

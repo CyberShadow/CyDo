@@ -932,6 +932,9 @@ const MessageView = memo(
                 onSelect={onUndoSelect}
                 conversationDisabledReason={browseOnlyReason}
                 onDismiss={onUndoDismiss}
+                onRefresh={() => {
+                  onUndo(undoMenu.anchor);
+                }}
               />
             )}
         </div>

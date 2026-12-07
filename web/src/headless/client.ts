@@ -7,6 +7,7 @@ import type {
   PermissionPromptDraft,
   ControlMessage,
   ContentBlock,
+  ErrorMessage,
   TaskOverrides,
   DraftImageUploadResponse,
   RemoveDraftImagesRequest,
@@ -64,6 +65,10 @@ export class HarnessClient {
     { tid: number; accepted: boolean }
   >();
   private failure?: Error;
+  private expectedServerError?: {
+    matches: (frame: ErrorMessage) => boolean;
+    receive: (frame: ErrorMessage) => void;
+  };
   private ready = false;
   private socket: WebSocket | undefined;
   private protocolGate?: ServerFrameGate;
@@ -162,6 +167,12 @@ export class HarnessClient {
   }
 
   private control(msg: ControlMessage) {
+    const expected = this.expectedServerError;
+    if (msg.type === "error" && expected?.matches(msg)) {
+      this.expectedServerError = undefined;
+      expected.receive(msg);
+      return;
+    }
     if (
       msg.type === "error" &&
       msg.operation === "request_history" &&
@@ -216,7 +227,7 @@ export class HarnessClient {
   ): Promise<T> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      this.assertHealthy();
+      if (this.failure) throw this.failure;
       const sample = find();
       const result = sample instanceof Promise ? await sample : sample;
       if (result !== undefined && result !== false) return result;
@@ -240,6 +251,29 @@ export class HarnessClient {
         return matches[0];
       },
       timeoutMs,
+    );
+  }
+
+  expectServerError(
+    tid: number,
+    message: string,
+    operation?: ErrorMessage["operation"],
+  ) {
+    if (this.expectedServerError)
+      throw new Error("A server error expectation is already pending");
+    let received: ErrorMessage | undefined;
+    this.expectedServerError = {
+      matches: (frame) =>
+        frame.tid === tid &&
+        frame.message === message &&
+        frame.operation === operation,
+      receive: (frame) => {
+        received = frame;
+      },
+    };
+    return this.waitFor(
+      `server error for task ${tid}: ${message}`,
+      () => received,
     );
   }
 
@@ -535,13 +569,17 @@ export class HarnessClient {
     this.send({ type: "resume", tid });
   }
 
+  editMessage(tid: number, anchor: string, content: string) {
+    this.send({ type: "edit_message", tid, anchor, content });
+  }
+
   undoTask(
     tid: number,
     anchor: string,
     dryRun: boolean,
     revertConversation = true,
     revertFiles = true,
-    expectedNumTurns?: number,
+    expectedScope?: string,
     correlationId?: string,
   ) {
     this.send({
@@ -552,7 +590,7 @@ export class HarnessClient {
       correlation_id: correlationId,
       revert_conversation: revertConversation,
       revert_files: revertFiles,
-      expected_num_turns: expectedNumTurns,
+      expected_scope: expectedScope,
     });
   }
 
@@ -605,6 +643,8 @@ export class HarnessClient {
 
   assertHealthy() {
     if (this.failure) throw this.failure;
+    if (this.expectedServerError)
+      throw new Error("Expected server error was not received");
   }
 
   disconnect() {

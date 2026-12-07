@@ -291,6 +291,7 @@ it.each<{ frame: ControlMessage; expected: Partial<TaskState> }>([
       correlation_id: "undo-request",
       can_revert_files: false,
       messages_removed: 2,
+      scope: "scope-2",
       count_unit: "history_entries",
     },
     expected: {
@@ -298,6 +299,7 @@ it.each<{ frame: ControlMessage; expected: Partial<TaskState> }>([
         anchor: "",
         kind: "history_entries",
         messagesRemoved: 2,
+        scope: "scope-2",
         canRevertFiles: false,
         retainsPrompt: false,
       },

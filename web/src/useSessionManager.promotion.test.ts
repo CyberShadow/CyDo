@@ -255,7 +255,7 @@ describe("task promotion", () => {
     return requestId as string;
   }
 
-  it("echoes a native preview count when confirming undo", async () => {
+  it("echoes a native preview scope when confirming undo", async () => {
     const connection = await seedImportableTask();
     const currentManager = await renderManager();
 
@@ -284,6 +284,7 @@ describe("task promotion", () => {
         tid: 42,
         correlation_id: requestId,
         messages_removed: 3,
+        scope: "scope-3",
         count_unit: "codex_turns",
         can_revert_files: false,
       } satisfies ControlMessage);
@@ -293,6 +294,7 @@ describe("task promotion", () => {
       anchor: "boundary-42",
       kind: "codex_turns",
       messagesRemoved: 3,
+      scope: "scope-3",
       canRevertFiles: false,
       retainsPrompt: false,
     });
@@ -309,7 +311,7 @@ describe("task promotion", () => {
       false,
       true,
       false,
-      3,
+      "scope-3",
       applyRequestId,
     );
     expect(manager!.getByTid(42)?.undoPending).toEqual({
@@ -343,6 +345,7 @@ describe("task promotion", () => {
           tid: 42,
           correlation_id: latestUndoRequestId(connection),
           messages_removed: 4,
+          scope: "scope-4",
           count_unit: "history_entries",
           can_revert_files: !revertFiles,
           file_changes: {
@@ -357,6 +360,7 @@ describe("task promotion", () => {
         anchor: "boundary-42",
         kind: "history_entries",
         messagesRemoved: 4,
+        scope: "scope-4",
         canRevertFiles: !revertFiles,
         fileChanges: { files: ["/project/a.txt"], insertions: 5, deletions: 2 },
         retainsPrompt: false,
@@ -372,7 +376,7 @@ describe("task promotion", () => {
         false,
         true,
         revertFiles,
-        undefined,
+        "scope-4",
         latestUndoRequestId(connection),
       );
     },
@@ -390,6 +394,7 @@ describe("task promotion", () => {
         tid: 42,
         correlation_id: previewRequestId,
         messages_removed: 1,
+        scope: "scope-1",
         count_unit: "history_entries",
         can_revert_files: false,
       } satisfies ControlMessage);
@@ -462,6 +467,7 @@ describe("task promotion", () => {
           correlation_id:
             scenario === "different request ID" ? "older-request" : requestId,
           messages_removed: 4,
+          scope: "scope-4",
           count_unit: "history_entries",
           can_revert_files: false,
         } satisfies ControlMessage);
@@ -494,6 +500,7 @@ describe("task promotion", () => {
           tid: 42,
           correlation_id,
           messages_removed,
+          scope: `scope-${messages_removed}`,
           count_unit: "history_entries",
           can_revert_files: false,
         } satisfies ControlMessage);
@@ -510,6 +517,7 @@ describe("task promotion", () => {
       anchor: "boundary-42",
       kind: "history_entries",
       messagesRemoved: 2,
+      scope: "scope-2",
     });
   });
 });

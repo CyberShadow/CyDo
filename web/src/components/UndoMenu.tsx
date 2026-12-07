@@ -1,6 +1,6 @@
 import { useModalOpen, useOverlay } from "../overlay";
 import type { RefObject } from "preact";
-import { useLayoutEffect, useRef } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef } from "preact/hooks";
 import type { UndoPending } from "../types";
 import { PathDisplay } from "./PathDisplay";
 
@@ -15,12 +15,14 @@ export function UndoMenu({
   onSelect,
   conversationDisabledReason,
   onDismiss,
+  onRefresh,
 }: {
   pending: Exclude<UndoPending, { kind: "applying" }>;
   buttonRef: RefObject<HTMLButtonElement>;
   onSelect: UndoSelection;
   conversationDisabledReason?: string;
   onDismiss: () => void;
+  onRefresh: () => void;
 }) {
   const overlayRef = useOverlay();
   const isModalOpen = useModalOpen();
@@ -96,6 +98,13 @@ export function UndoMenu({
     };
   }, [buttonRef, isModalOpen, onDismiss]);
 
+  useEffect(() => {
+    if (pending.kind === "stale") onRefresh();
+  }, [pending.kind, onRefresh]);
+
+  const refreshing = pending.kind === "stale" || pending.kind === "requesting";
+  const shown = refreshing ? pending.shown : pending;
+  const disabled = refreshing || !shown?.scope;
   return (
     <div
       class="undo-menu"
@@ -110,24 +119,24 @@ export function UndoMenu({
             ? "Remove this response and later history?"
             : "Remove this message and later history?"}
         </div>
-        {pending.kind === "requesting" ? (
+        {!shown ? (
           <div class="undo-menu-loading" role="status">
             Loading…
           </div>
         ) : (
           <>
-            {pending.messagesRemoved > 0 && (
+            {shown.messagesRemoved > 0 && (
               <div class="undo-menu-count">
-                {pending.messagesRemoved}{" "}
-                {pending.kind === "codex_turns" ? "whole turn" : "message"}
-                {pending.messagesRemoved !== 1 ? "s" : ""} will be removed.
+                {shown.messagesRemoved}{" "}
+                {shown.kind === "codex_turns" ? "whole turn" : "message"}
+                {shown.messagesRemoved !== 1 ? "s" : ""} will be removed.
               </div>
             )}
             <button
               type="button"
               role="menuitem"
               aria-label="Undo conversation"
-              disabled={conversationDisabledReason !== undefined}
+              disabled={disabled || conversationDisabledReason !== undefined}
               title={conversationDisabledReason}
               class="btn undo-menu-item"
               onClick={() => {
@@ -141,13 +150,15 @@ export function UndoMenu({
                   : "Its prompt will return to the composer."}
               </span>
             </button>
-            {pending.canRevertFiles && (
+            {shown.canRevertFiles && (
               <>
                 <button
                   type="button"
                   role="menuitem"
                   class="btn undo-menu-item"
-                  disabled={conversationDisabledReason !== undefined}
+                  disabled={
+                    disabled || conversationDisabledReason !== undefined
+                  }
                   title={conversationDisabledReason}
                   onClick={() => {
                     onSelect(true, true);
@@ -159,6 +170,7 @@ export function UndoMenu({
                   type="button"
                   role="menuitem"
                   class="btn undo-menu-item"
+                  disabled={disabled}
                   onClick={() => {
                     onSelect(false, true);
                   }}
@@ -167,25 +179,25 @@ export function UndoMenu({
                 </button>
               </>
             )}
-            {pending.fileChanges && (
+            {shown.fileChanges && (
               <div class="undo-menu-files">
                 <div>
-                  {pending.fileChanges.files && (
+                  {shown.fileChanges.files && (
                     <>
-                      Restores {pending.fileChanges.files.length} file
-                      {pending.fileChanges.files.length === 1 ? "" : "s"}{" "}
+                      Restores {shown.fileChanges.files.length} file
+                      {shown.fileChanges.files.length === 1 ? "" : "s"}{" "}
                     </>
                   )}
                   <span class="diffstat-added">
-                    +{pending.fileChanges.insertions}
+                    +{shown.fileChanges.insertions}
                   </span>{" "}
                   <span class="diffstat-removed">
-                    −{pending.fileChanges.deletions}
+                    −{shown.fileChanges.deletions}
                   </span>
                 </div>
-                {pending.fileChanges.files && (
+                {shown.fileChanges.files && (
                   <ul class="undo-menu-paths">
-                    {pending.fileChanges.files.map((path) => (
+                    {shown.fileChanges.files.map((path) => (
                       <li key={path}>
                         <PathDisplay path={path} />
                       </li>

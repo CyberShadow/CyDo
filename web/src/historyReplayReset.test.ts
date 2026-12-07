@@ -95,6 +95,7 @@ function makeRichState(): TaskState {
     undoPending: {
       anchor: "u-1",
       kind: "history_entries",
+      scope: "preview-scope",
       messagesRemoved: 1,
       canRevertFiles: true,
       retainsPrompt: false,

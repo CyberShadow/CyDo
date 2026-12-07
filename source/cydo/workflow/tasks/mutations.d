@@ -40,7 +40,7 @@ import cydo.workflow.history.jsonl_edit : replaceClaudeQueueMessageContent, repl
 import cydo.domain.tasks.history_operations : HistoryOperation, HistoryOperationMechanism, NativeSessionState;
 import cydo.workflow.history.operations : HistoryBoundaryEvent, allowsFileRevert, allowsOperation, operationMechanism,
 	selectHistoryOperations, supportsMessageEditing, supportsRawEventEditing;
-import cydo.workflow.history.jsonl_store : countHistoryLinesAfter,
+import cydo.workflow.history.jsonl_store : countedHistoryRowsAfter, historyRowAt,
 	AmbiguousClaudePromptUuid, editClaudeJsonlMessage, editJsonlMessage, forkTask, HistoryForkDestination, HistorySnapshot, HistorySnapshotBoundary, spliceJsonlByLine,
 	truncateJsonl;
 import cydo.workflow.history.native_history : HistoryAccess,
@@ -357,6 +357,37 @@ public:
 		host_.broadcastFocusHint(tid, result.tid);
 	}
 
+	private enum undoScopeChanged =
+		"The conversation changed since Undo was opened. Open Undo again to review what will be removed.";
+
+	private static string undoScope(int count, scope const(char[])[] identities)
+	{
+		import std.digest : LetterCase, toHexString;
+		import std.digest.sha : SHA256;
+		import std.format : format;
+		import std.string : representation;
+
+		SHA256 hash;
+		hash.start();
+		foreach (identity; identities)
+		{
+			hash.put(identity.representation);
+			hash.put("\n".representation);
+		}
+		return format("%d %s", count, toHexString!(LetterCase.lower)(hash.finish()));
+	}
+
+	private static string historyUndoScope(const ref HistorySnapshot snapshot,
+		const ref HistorySnapshotBoundary entry, Agent agent, out int count)
+	{
+		// Count the JSONL rows the undo removes. A single API-message span can
+		// cover several rows, so the tracker also publishes counted appends.
+		auto rows = countedHistoryRowsAfter(snapshot.content, entry.firstLine,
+			&agent.isForkableLine, snapshot.ineligible);
+		count = 1 + cast(int) rows.length;
+		return undoScope(count, historyRowAt(snapshot.content, entry.firstLine) ~ rows);
+	}
+
 	static void rejectUndoTask(WebSocketAdapter ws, WsMessage request, string message)
 	{
 		MutationReplySocket.forUndo((Data data) => ws.send(data), request)
@@ -430,12 +461,19 @@ public:
 				ws.sendError(tid, "File revert is unavailable for this history boundary");
 				return;
 			}
+			int count;
+			auto undoScope = historyUndoScope(snapshot, entry, ta, count);
+			// A running Claude or Copilot turn can write more of its already counted
+			// response while the process stops. Undo also removes that continuation.
+			if (!json.dry_run && json.expected_scope != undoScope)
+			{
+				ws.sendError(tid, undoScopeChanged);
+				return;
+			}
 			if (json.dry_run)
 			{
-				auto count = countHistoryLinesAfter(snapshot.content, entry.firstLine,
-					&ta.isForkableLine, snapshot.ineligible);
 				auto message = UndoPreviewMessage("undo_preview", tid, ws.correlationId,
-					count + 1, "history_entries", canRevertFiles);
+					count, "history_entries", canRevertFiles, undoScope);
 				auto claudeSession = cast(ClaudeCodeSession) host_.sessionForTask(tid);
 				if (canRevertFiles && claudeSession !is null && claudeSession.alive)
 				{
@@ -1008,16 +1046,14 @@ private:
 
 	/// The boundary `anchor` names in a loaded history.
 	/// `opensConversation`: no user message precedes it.
-	/// `userBoundariesFrom`: the user boundaries from it on, itself included.
 	static bool resolveLoadedBoundary(ref HistoryStore history, string anchor,
-		out HistoryBoundary boundary, out bool opensConversation, out int userBoundariesFrom,
-		out size_t matchedSeq)
+		out HistoryBoundary boundary, out bool opensConversation, out size_t matchedSeq)
 	{
 		import ae.utils.array : as;
 
 		if (anchor.length == 0)
 			return false;
-		bool found, userBefore;
+		bool userBefore;
 		foreach (seq, ref entry; history)
 		{
 			TaskEnvelope!HistoryBoundaryEvent view;
@@ -1028,18 +1064,63 @@ private:
 				continue;
 			auto probe = view.event;
 			auto current = probe.history_boundary;
-			if (!found && current.anchor == anchor)
+			if (current.anchor == anchor)
 			{
-				found = true;
 				boundary = current;
 				matchedSeq = seq;
 				opensConversation = current.kind == HistoryBoundaryKind.user && !userBefore;
+				return true;
 			}
 			userBefore = userBefore || probe.isConversationUser;
-			if (found && current.anchor.length > 0 && current.kind == HistoryBoundaryKind.user)
-				userBoundariesFrom++;
 		}
-		return found;
+		return false;
+	}
+
+	static string[] codexNativeTurnsFrom(ref HistoryStore history, size_t fromSeq)
+	{
+		import ae.utils.array : as;
+
+		string[] turns;
+		bool[string] seen;
+		for (auto seq = fromSeq; seq < history.length; seq++)
+		{
+			TaskEnvelope!HistoryBoundaryEvent view;
+			history[seq].enter((scope const(ubyte)[] bytes) {
+				view = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
+			});
+			if (view.isUnconfirmed)
+				continue;
+			auto boundary = view.event.history_boundary;
+			if (boundary.anchor.length == 0 || boundary.kind == HistoryBoundaryKind.provisional_user)
+				continue;
+			auto turn = codexTurnId(boundary);
+			if (turn !in seen)
+			{
+				seen[turn] = true;
+				turns ~= turn;
+			}
+		}
+		return turns;
+	}
+
+	private static string codexUndoScope(ref HistoryStore history, size_t matchedSeq,
+		CodexSession live, out int count, out bool bound)
+	{
+		import std.algorithm : canFind;
+
+		auto turns = codexNativeTurnsFrom(history, matchedSeq);
+		string openTurn;
+		bound = live is null || live.openNativeTurn(openTurn);
+		if (openTurn.length > 0 && !turns.canFind(openTurn))
+			turns ~= openTurn;
+		// Once a turn ends, its boundary requires a user opener or an output
+		// item other than context compaction. System-framed prompts do not
+		// supply a user opener. Without one, item-less and compaction-only
+		// turns can be removed by thread/revert without being counted, even
+		// if the turn completed successfully, as with standalone compaction.
+		// Confirmation still refuses a scope that differs from the current one.
+		count = cast(int) turns.length;
+		return undoScope(count, turns);
 	}
 
 	/// Fork a Codex thread at the boundary the client names, which must be
@@ -1065,10 +1146,9 @@ private:
 			}
 			HistoryBoundary boundary;
 			bool opensConversation;
-			int userBoundariesFrom;
 			size_t matchedSeq;
 			if (!resolveLoadedBoundary(td.history, anchor, boundary, opensConversation,
-				userBoundariesFrom, matchedSeq))
+				matchedSeq))
 				return refuse();
 			auto operations = selectHistoryOperations(ca.driver,
 				host_.nativeSessionState(tid), host_.servedHistoryMode(tid));
@@ -1138,10 +1218,9 @@ private:
 				return fail("Task not found");
 			HistoryBoundary boundary;
 			bool opensConversation;
-			int userBoundariesFrom;
 			size_t matchedSeq;
 			if (!resolveLoadedBoundary(td.history, json.anchor, boundary, opensConversation,
-				userBoundariesFrom, matchedSeq))
+				matchedSeq))
 				return fail("UUID not found in task history");
 			auto operations = selectHistoryOperations(access.agent.driver,
 				host_.nativeSessionState(tid), host_.servedHistoryMode(tid));
@@ -1149,10 +1228,14 @@ private:
 				return fail("UUID not found in task history");
 			if (json.revert_files)
 				return fail("File revert is unavailable for this history boundary");
+			auto mapped = host_.sessionForTask(tid);
+			int count;
+			bool bound;
+			auto undoScope = codexUndoScope(td.history, matchedSeq, cast(CodexSession) mapped, count, bound);
 			if (json.dry_run)
 			{
 				ws.send(Data(toJson(UndoPreviewMessage("undo_preview", tid, ws.correlationId,
-					userBoundariesFrom, "codex_turns", false)).representation));
+					count, "codex_turns", false, bound ? undoScope : "")).representation));
 				return;
 			}
 			if (!json.revert_conversation)
@@ -1162,6 +1245,8 @@ private:
 			}
 			if (td.nativeUndoState != NativeUndoState.idle)
 				return fail("An undo is already in progress");
+			if (!bound || json.expected_scope != undoScope)
+				return fail(undoScopeChanged);
 
 			try
 				requireSourceAgent(td, "Undo failed");
@@ -1169,7 +1254,6 @@ private:
 				return fail(e.msg);
 
 			auto turnId = codexTurnId(boundary);
-			auto mapped = host_.sessionForTask(tid);
 			auto session = cast(CodexSession) host_.writableSession(tid);
 			if (session !is null && session.canRevertThread)
 				(new CodexRevert(ws, tid, CodexRevertKind.live, boundary.anchor, session)).dispatch(session, turnId);
@@ -2080,6 +2164,8 @@ unittest
 	int sideEffects;
 	int unavailableReports;
 	enum Resolution { forged, stale, checkpoint, noCheckpoint, unavailable }
+	bool appendedLater;
+	enum appended = `{"type":"user","uuid":"later","message":{"content":"later prompt"}}` ~ "\n";
 	Resolution resolution;
 
 	TaskMutationServiceHost host;
@@ -2114,11 +2200,20 @@ unittest
 		sideEffects++; assert(false);
 	};
 	host.generateSuggestions = (int) { sideEffects++; assert(false); };
+	host.validateForkDestination = (const TaskData*) { sideEffects++; assert(false); };
+	host.requestTaskDead = (int, void delegate(), EndMode) { sideEffects++; assert(false); return Promise!void.init; };
 	host.readHistorySnapshot = (int, HistoryAccess) {
 		switch (resolution)
 		{
 			case Resolution.checkpoint:
-				return HistorySnapshot(history, null, [HistorySnapshotBoundary(HistoryBoundary("prompt", HistoryBoundaryKind.user, "prompt"), false, 3, 3)]);
+				auto content = readText(historyPath);
+				auto boundaries = [
+					HistorySnapshotBoundary(HistoryBoundary("prompt", HistoryBoundaryKind.user, "prompt"), false, 3, 3),
+					HistorySnapshotBoundary(HistoryBoundary("assistant", HistoryBoundaryKind.agent_turn), false, 4, 4),
+				];
+				if (appendedLater)
+					boundaries ~= HistorySnapshotBoundary(HistoryBoundary("later", HistoryBoundaryKind.user), false, 5, 5);
+				return HistorySnapshot(content, null, boundaries);
 			case Resolution.noCheckpoint:
 				return HistorySnapshot(history, null, [HistorySnapshotBoundary(HistoryBoundary("assistant", HistoryBoundaryKind.agent_turn), false, 4, 4)]);
 			default:
@@ -2171,16 +2266,59 @@ unittest
 	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
 		anchor: "prompt", dry_run: true, revert_conversation: true, correlation_id: "preview-prompt"));
 	assert(replies == [
-		`{"type":"undo_preview","tid":71,"correlation_id":"preview-prompt","messages_removed":2,"count_unit":"history_entries","can_revert_files":true}`
+		`{"type":"undo_preview","tid":71,"correlation_id":"preview-prompt","messages_removed":2,"count_unit":"history_entries","can_revert_files":true,"scope":"2 47c2ef2bf7e56af9467b3d3a868153eb8aded1a84bc91f9fd496de1d518acceb"}`
 	]);
 	assert(sideEffects == 0 && readText(historyPath) == history);
+
+	auto previewScope = jsonParse!UndoPreviewMessage(replies[0]).scope_;
+	replies = null;
+	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+		anchor: "prompt", dry_run: true, revert_conversation: true));
+	assert(replies.length == 1 && jsonParse!UndoPreviewMessage(replies[0]).scope_ == previewScope);
+
+	foreach (expected; [null, previewScope])
+	{
+		appendedLater = expected !is null;
+		auto current = appendedLater ? history ~ appended : history;
+		write(historyPath, current);
+		replies = null;
+		service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+			anchor: "prompt", revert_conversation: true, expected_scope: expected));
+		assert(replies.length == 1);
+		auto error = jsonParse!ErrorMessage(replies[0]);
+		assert(error.type == "error" && error.tid == tid
+			&& error.message == "The conversation changed since Undo was opened. Open Undo again to review what will be removed.");
+		assert(sideEffects == 0 && readText(historyPath) == current);
+	}
+	import std.algorithm : canFind;
+	import std.array : replace;
+
+	auto edited = history.replace("follow-up", "edited");
+	write(historyPath, edited);
+	appendedLater = false;
+	replies = null;
+	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+		anchor: "prompt", revert_conversation: true, expected_scope: previewScope));
+	assert(replies.length == 1 && jsonParse!ErrorMessage(replies[0]).message.canFind("changed since Undo was opened"));
+	assert(sideEffects == 0 && readText(historyPath) == edited);
+	replies = null;
+	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+		anchor: "prompt", dry_run: true, revert_conversation: true));
+	auto editedPreview = jsonParse!UndoPreviewMessage(replies[0]);
+	assert(editedPreview.messages_removed == 2 && editedPreview.scope_ != previewScope);
+	write(historyPath, edited ~ `{"type":"summary","summary":"untallied"}` ~ "\n");
+	replies = null;
+	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
+		anchor: "prompt", dry_run: true, revert_conversation: true));
+	assert(jsonParse!UndoPreviewMessage(replies[0]).scope_ == editedPreview.scope_);
+	write(historyPath, history);
 
 	replies = null;
 	resolution = Resolution.noCheckpoint;
 	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid,
 		anchor: "assistant", dry_run: true, revert_conversation: true, correlation_id: "preview-assistant"));
 	assert(replies == [
-		`{"type":"undo_preview","tid":71,"correlation_id":"preview-assistant","messages_removed":1,"count_unit":"history_entries","can_revert_files":false}`
+		`{"type":"undo_preview","tid":71,"correlation_id":"preview-assistant","messages_removed":1,"count_unit":"history_entries","can_revert_files":false,"scope":"1 53dd89350c0384452ff39b09fe905b2c08729013bd2239f142f5afbcace71a7c"}`
 	]);
 	assert(sideEffects == 0 && readText(historyPath) == history);
 
@@ -2292,6 +2430,12 @@ unittest
 		auto service = makeTestTaskMutationService(host);
 		auto ws = MutationReplySocket((Data data) { replies ~= cast(string) data.toGC(); });
 		auto request = WsMessage(type: "undo_task", tid: tid, anchor: "prompt", revert_conversation: rewind);
+		auto previewRequest = request;
+		previewRequest.dry_run = true;
+		service.handleUndoTaskMsg((Data data) => ws.send(data), previewRequest);
+		assert(replies.length == 1);
+		request.expected_scope = jsonParse!UndoPreviewMessage(replies[0]).scope_;
+		replies = null;
 		service.handleUndoTaskMsg((Data data) => ws.send(data), request);
 		drainNextTicks();
 		assert(anchors == [rewind && !failed ? "prompt" : null]);
@@ -2335,7 +2479,7 @@ unittest
 
 	enum tid = 72;
 	auto pending = UnconfirmedUserEventEnvelope(tid, JSONFragment(
-		`{"type":"item/started","item_type":"user_message","item_id":"cc-user-msg","text":"pending prompt","content":[{"type":"text","text":"pending prompt","event":{"type":"item/delta","item_id":"nested"}}],"pending":true}`),
+		`{"type":"item/started","item_type":"user_message","item_id":"cc-user-msg","text":"pending prompt","content":[{"type":"text","text":"pending prompt","event":{"type":"item/delta","item_id":"nested"}}],"pending":true,"history_boundary":{"anchor":"before:pending","kind":"user"}}`),
 		"pending-nonce");
 	auto canonical = TaskEventEnvelope(tid, 0, JSONFragment(
 		`{"type":"item/started","item_type":"user_message","history_boundary":{"anchor":"before:t1","kind":"user"}}`));
@@ -2351,13 +2495,13 @@ unittest
 
 	HistoryBoundary boundary;
 	bool opensConversation;
-	int userBoundariesFrom;
 	size_t matchedSeq;
 	assert(TaskMutationService.resolveLoadedBoundary(history, "before:t1", boundary,
-		opensConversation, userBoundariesFrom, matchedSeq));
+		opensConversation, matchedSeq));
 	assert(boundary.anchor == "before:t1" && boundary.kind == HistoryBoundaryKind.user);
 	assert(opensConversation);
 	assert(matchedSeq == 1);
+	assert(TaskMutationService.codexNativeTurnsFrom(history, 0) == ["t1"]);
 }
 
 // Codex fork and undo address the boundaries of the task's loaded history.
@@ -2461,26 +2605,28 @@ unittest
 
 	HistoryBoundary boundary;
 	bool opensConversation;
-	int userBoundariesFrom;
 	size_t matchedSeq;
 	assert(TaskMutationService.resolveLoadedBoundary(task.history, "before:t1", boundary,
-		opensConversation, userBoundariesFrom, matchedSeq));
-	assert(boundary.kind == HistoryBoundaryKind.user && opensConversation
-		&& userBoundariesFrom == 2);
+		opensConversation, matchedSeq));
+	assert(boundary.kind == HistoryBoundaryKind.user && opensConversation);
+	assert(TaskMutationService.codexNativeTurnsFrom(task.history, matchedSeq) == ["t1", "t2"]);
+	task.history.appendLive(Data(toJson(TaskEventEnvelope(tid, 0, JSONFragment(
+		`{"type":"turn/stop","history_boundary":{"anchor":"through:t3","kind":"agent_turn"}}`))).representation), null);
+	assert(TaskMutationService.codexNativeTurnsFrom(task.history, matchedSeq) == ["t1", "t2", "t3"]);
 	assert(TaskMutationService.resolveLoadedBoundary(task.history, "before:t2", boundary,
-		opensConversation, userBoundariesFrom, matchedSeq));
-	assert(!opensConversation && userBoundariesFrom == 1);
+		opensConversation, matchedSeq));
+	assert(!opensConversation);
 	assert(TaskMutationService.resolveLoadedBoundary(task.history, "through:t2", boundary,
-		opensConversation, userBoundariesFrom, matchedSeq));
-	assert(boundary.kind == HistoryBoundaryKind.agent_turn && userBoundariesFrom == 0);
+		opensConversation, matchedSeq));
+	assert(boundary.kind == HistoryBoundaryKind.agent_turn);
 	foreach (forged; ["", "before:t3", "through:t", "line:2"])
 		assert(!TaskMutationService.resolveLoadedBoundary(task.history, forged, boundary,
-			opensConversation, userBoundariesFrom, matchedSeq));
+			opensConversation, matchedSeq));
 
 	loadHistory(false);
 	assert(TaskMutationService.resolveLoadedBoundary(task.history, "before:t2", boundary,
-		opensConversation, userBoundariesFrom, matchedSeq));
-	assert(!opensConversation && userBoundariesFrom == 1);
+		opensConversation, matchedSeq));
+	assert(!opensConversation);
 	loadHistory();
 
 	auto session = makeSession();
@@ -2504,10 +2650,10 @@ unittest
 	host.nativeSessionState = (int) => !alive ? NativeSessionState.dead
 		: session.idle ? NativeSessionState.liveReady : NativeSessionState.liveBusy;
 	host.unsubscribeTaskHistorySubscribers = (int) { effects ~= "unsubscribe"; };
-	bool expectUndoAnchor;
+	string expectedUndoAnchor;
 	host.emitTaskReload = (int, TaskReloadReason reason, string anchor) {
 		assert(reason == TaskReloadReason.undo);
-		assert(anchor == (expectUndoAnchor ? "anchor" : null));
+		assert(anchor == expectedUndoAnchor);
 		effects ~= "reload";
 	};
 	bool expectResume, rejectStop;
@@ -2549,8 +2695,8 @@ unittest
 	};
 	auto service = makeTestTaskMutationService(host);
 	void delegate(Data) reply = (Data data) { replies ~= cast(string) data.toGC(); };
-	WsMessage undo(string anchor, bool dryRun = false) => WsMessage(type: "undo_task",
-		tid: tid, anchor: anchor, dry_run: dryRun, revert_conversation: true,
+	WsMessage undo(string anchor, bool dryRun = false, string scope_ = null) => WsMessage(type: "undo_task",
+		tid: tid, anchor: anchor, dry_run: dryRun, revert_conversation: true, expected_scope: scope_,
 		correlation_id: dryRun ? "preview-codex" : null);
 	import cydo.foundation.testing : drainNextTicks;
 
@@ -2577,9 +2723,38 @@ unittest
 	replies = null;
 	service.handleUndoTaskMsg(reply, undo("before:t1", true));
 	assert(replies == [
-		`{"type":"undo_preview","tid":72,"correlation_id":"preview-codex","messages_removed":2,"count_unit":"codex_turns","can_revert_files":false}`
+		`{"type":"undo_preview","tid":72,"correlation_id":"preview-codex","messages_removed":2,"count_unit":"codex_turns","can_revert_files":false,"scope":"2 101ad54f23e31be931e5d084f47b964f514a58d44ee3298f7c09202b8320117b"}`
 	]);
 	assert(effects.length == 0 && session.reverts.length == 0);
+
+	UndoPreviewMessage previewAt(string anchor)
+	{
+		replies = null;
+		service.handleUndoTaskMsg(reply, undo(anchor, true));
+		assert(replies.length == 1);
+		return jsonParse!UndoPreviewMessage(replies[0]);
+	}
+
+	auto firstScope = jsonParse!UndoPreviewMessage(replies[0]).scope_;
+	assert(previewAt("before:t1").scope_ == firstScope);
+	auto originalPreview = previewAt("before:t2");
+
+	void assertScopeRefused(string expected)
+	{
+		replies = null;
+		service.handleUndoTaskMsg(reply, undo("before:t2", false, expected));
+		drainNextTicks();
+		assert(replies.length == 1);
+		auto error = jsonParse!ErrorMessage(replies[0]);
+		assert(error.type == "error" && error.tid == tid
+			&& error.message == "The conversation changed since Undo was opened. Open Undo again to review what will be removed.");
+		assert(effects.length == 0 && session.reverts.length == 0
+			&& task.nativeUndoState == NativeUndoState.idle);
+	}
+
+	// A count match alone does not identify the native turn.
+	assert(originalPreview.messages_removed == 1);
+	assertScopeRefused("1 465c49ce69b998fd4f6d15bd24f74a9e9fc651f4902cbafb055252008e2d66f7");
 
 	// Both stopped-operation startup and child materialization can fail
 	// while a confirmed undo holds the backup claim.
@@ -2588,7 +2763,7 @@ unittest
 		replies = null;
 		alive = false;
 		openFails = failToOpen;
-		auto request = undo("before:t2");
+		auto request = undo("before:t2", false, originalPreview.scope_);
 		request.correlation_id = "confirm-codex";
 		service.handleUndoTaskMsg(reply, request);
 		if (!failToOpen)
@@ -2609,6 +2784,8 @@ unittest
 			(failToOpen ? "operation open failed" : "backup destination unavailable"));
 		assert(session.reverts.length == 0 && privateSession.reverts.length == 0);
 	}
+
+	alive = true;
 
 	alias Kind = TaskMutationService.CodexRevertKind;
 	enum Outcome { verified, rejected, exited, closed, dispatchFailure,
@@ -2635,7 +2812,7 @@ unittest
 		bool live = kind == Kind.live;
 		bool busy = kind == Kind.busy;
 		bool verified = outcome == Outcome.verified;
-		expectUndoAnchor = verified;
+		expectedUndoAnchor = verified ? "anchor" : null;
 		auto scenario = toJson(kind) ~ " " ~ toJson(outcome);
 		loadHistory();
 		task.status = kind == Kind.stopped ? TaskStatus.completed : TaskStatus.active;
@@ -2870,7 +3047,7 @@ unittest
 	assert(cast(TaskWakeFailed) refused && refused.msg.canFind("fork source operation"));
 	assert(revertAgent.sessions.length == 1 && replies.length == 0);
 
-	expectUndoAnchor = true;
+	expectedUndoAnchor = "anchor";
 	reverting.revert.fulfill();
 	drainNextTicks();
 	assert(replies.length == 1 && jsonParse!UndoResultMessage(replies[0]).type == "undo_result");
@@ -3078,8 +3255,9 @@ unittest
 	assert(ending.canRevertThread);
 	runner.endTask(tid);
 	assert(!ending.closed && runner.writableSession(tid) is null);
+	auto endingPreview = previewAt("before:t2");
 	replies = null;
-	service.handleUndoTaskMsg(reply, undo("before:t2"));
+	service.handleUndoTaskMsg(reply, undo("before:t2", false, endingPreview.scope_));
 	assert(ending.reverts.length == 0 && replies.length == 0);
 	assert(task.nativeUndoState == NativeUndoState.backingUp && task.undoStopInProgress);
 	assert(task.processQueue.deadIntentFor(task.sessionIncarnation).mode == EndMode.cancelTurn && !ending.inputClosed);
@@ -3169,10 +3347,9 @@ unittest
 
 	HistoryBoundary boundary;
 	bool opensConversation;
-	int userBoundariesFrom;
 	size_t matchedSeq;
 	assertThrown!AssertError(TaskMutationService.resolveLoadedBoundary(history, "before:t1",
-		boundary, opensConversation, userBoundariesFrom, matchedSeq));
+		boundary, opensConversation, matchedSeq));
 }
 
 @("JSONL undo of unbound history waits for the Dead transition")
@@ -3247,8 +3424,15 @@ unittest
 	));
 
 	string[] replies;
-	service.handleUndoTaskMsg((Data data) { replies ~= cast(string) data.toGC(); },
-		WsMessage(type: "undo_task", tid: tid, anchor: "undo", revert_conversation: true));
+	void reply(Data data) { replies ~= cast(string) data.toGC(); }
+	auto request = WsMessage(type: "undo_task", tid: tid, anchor: "undo",
+		dry_run: true, revert_conversation: true);
+	service.handleUndoTaskMsg(&reply, request);
+	assert(replies.length == 1);
+	request.expected_scope = jsonParse!UndoPreviewMessage(replies[0]).scope_;
+	request.dry_run = false;
+	replies = null;
+	service.handleUndoTaskMsg(&reply, request);
 	drainNextTicks();
 	assert(stopRequests == 1 && goals == [ProcessState.Dead]);
 	assert(task.undoStopInProgress && task.processQueue.deadPending);
@@ -3259,8 +3443,8 @@ unittest
 	assert(!task.undoStopInProgress && !task.processQueue.deadPending);
 	assert(readText(path) == retained);
 	assert(replies.length == 1);
-	auto reply = jsonParse!UndoResultMessage(replies[0]);
-	assert(reply.type == "undo_result" && reply.tid == tid);
+	auto result = jsonParse!UndoResultMessage(replies[0]);
+	assert(result.type == "undo_result" && result.tid == tid);
 }
 
 version (unittest) private final class MutationTestSocket : WebSocketAdapter
@@ -3956,6 +4140,7 @@ unittest
 		readHistorySnapshot: &pipeline.readHistorySnapshot,
 		validateHistorySnapshot: &pipeline.validateHistorySnapshot,
 		nativeSessionState: (int) => NativeSessionState.liveReady,
+		sessionForTask: (int) => null,
 		writableSession: (int) => session,
 		validateForkDestination: (const TaskData*) {},
 		appendTaskDiagnostic: (int, string subject, string body) {
@@ -3977,6 +4162,14 @@ unittest
 	));
 	auto request = WsMessage(type: "undo_task", tid: 1, anchor: "second", revert_conversation: true);
 	void receive(Data data) { replies ~= cast(string) data.toGC(); }
+	config.agents[task.agentName] = AgentConfig.init;
+	auto previewRequest = request;
+	previewRequest.dry_run = true;
+	service.handleUndoTaskMsg(&receive, previewRequest);
+	assert(replies.length == 1);
+	request.expected_scope = jsonParse!UndoPreviewMessage(replies[0]).scope_;
+	replies = null;
+	config.agents.remove(task.agentName);
 	service.handleUndoTaskMsg(&receive, request);
 	assert(session.reply is null && task.nativeUndoState == NativeUndoState.idle);
 	assert(replies.length == 1 && jsonParse!ErrorMessage(replies[0]).message.canFind("Unknown configured agent"));

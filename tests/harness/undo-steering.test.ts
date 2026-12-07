@@ -46,8 +46,8 @@ harnessTest(
     ).toBeVisible();
 
     const anchor = await waitForUserHistoryAnchor(client, tid, "steered-reply");
-    await previewUndo(client, tid, anchor);
-    await confirmConversationUndo(client, tid, anchor);
+    const preview = await previewUndo(client, tid, anchor);
+    await confirmConversationUndo(client, tid, preview);
 
     // strengthen: S4 master undo-steering.spec.ts:62
     // strengthen: S4 master undo-steering.spec.ts:67

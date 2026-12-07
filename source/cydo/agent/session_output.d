@@ -29,6 +29,12 @@ package(cydo.agent) final class SessionOutput
 	private Entry[] held;
 	private bool flushing_;
 	private void delegate() idleAction_;
+	void delegate() onHoldChanged;
+
+	@property bool hasHeldOutput() const
+	{
+		return held.length != 0;
+	}
 
 	@property void sink(void delegate(TranslatedEvent) handler)
 	{
@@ -43,6 +49,8 @@ package(cydo.agent) final class SessionOutput
 	/// Queue diagnostics and their echo before the sink can re-enter.
 	void publishEcho(Barrier barrier, TranslatedEvent event, TranslatedEvent[] diagnostics = null)
 	{
+		auto wasHeld = hasHeldOutput;
+		scope (exit) notifyHoldChange(wasHeld);
 		foreach (diagnostic; diagnostics)
 			held ~= Entry(diagnostic, null);
 		held ~= Entry(event, barrier);
@@ -51,7 +59,9 @@ package(cydo.agent) final class SessionOutput
 
 	void hold(Barrier barrier)
 	{
+		auto wasHeld = hasHeldOutput;
 		held ~= Entry(TranslatedEvent.init, barrier, () {});
+		notifyHoldChange(wasHeld);
 	}
 
 	void afterHeld(void delegate() action)
@@ -75,10 +85,18 @@ package(cydo.agent) final class SessionOutput
 	{
 		// Fulfillment has queued the App's acceptance continuation first.
 		onNextTick(socketManager, {
+			auto wasHeld = hasHeldOutput;
+			scope (exit) notifyHoldChange(wasHeld);
 			assert(!barrier.committed);
 			barrier.committed = true;
 			flush();
 		});
+	}
+
+	private void notifyHoldChange(bool wasHeld)
+	{
+		if (onHoldChanged && wasHeld != hasHeldOutput)
+			onHoldChanged();
 	}
 
 	private void flush()

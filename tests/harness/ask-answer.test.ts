@@ -9,7 +9,7 @@ import type {
   ItemResultEvent,
   ItemStartedEvent,
 } from "../../web/src/generated/protocol";
-import { follow, taskView } from "../../web/src/headless/render";
+import { follow, messageListView, taskView } from "../../web/src/headless/render";
 import type { ToolResultContent } from "../../web/src/types";
 import {
   getCydoTaskResultItems,
@@ -18,10 +18,19 @@ import {
 import { harnessTest } from "../lib/harness";
 import { killTask } from "../lib/session-lifecycle";
 import {
+  assistantText,
   currentMessageList,
   lastTaskTool,
   toolResult,
 } from "../lib/rendered-fixtures";
+
+import {
+  assertStaleUndoRefused,
+  confirmConversationUndo,
+  previewUndo,
+  waitForReplyBoundary,
+  waitForUserHistoryAnchor,
+} from "./history-actions";
 
 type Tool = "cydo:Task" | "cydo:Ask" | "cydo:Answer";
 type ResultItem = {
@@ -353,6 +362,80 @@ harnessTest(
     await expect(followUpLabel).toBeVisible();
     await client.reloadHistory(child);
     await expect(followUpLabel).toBeVisible();
+  },
+);
+
+// Pi lacks conversation undo. See session_integration_test.d:1622–1652 and
+// tools/backend.d:2620. End makes the child terminal and the ensuing follow-up
+// reload clears the preview, so use a real parent Ask against the reopened idle child.
+harnessTest(
+  "undo scope includes the parent follow-up turn",
+  { except: ["pi"], because: "Pi exposes no Undo history operation." },
+  async ({ client, agentType }) => {
+    const initial = "undo-initial-result";
+    const selected = "UNDO_SEL";
+    const question = "restart-follow-up";
+    const { parent, child } = await completedChild(client, agentType, initial);
+    const view = messageListView(client, child);
+    await client.reloadHistory(child);
+    client.sendMessage(child, `reply with "${selected}"`);
+    const anchor = await waitForUserHistoryAnchor(client, child, selected);
+    await expect(assistantText(view, selected)).toBeVisible();
+    await waitForReplyBoundary(client, child, view, selected);
+    const original = await previewUndo(client, child, anchor);
+
+    const start = client.frames.length;
+    client.sendMessage(parent, `call ask ${child} ${question}`);
+    const delivered = await waitForStart(
+      client,
+      child,
+      start,
+      (event) =>
+        event.item_type === "user_message" &&
+        (agentType === "claude" || !event.is_replay) &&
+        !event.is_synthetic &&
+        !event.is_meta &&
+        eventText(event).includes(question),
+    );
+    assert.match(
+      eventText(delivered.event),
+      new RegExp(`\\[SYSTEM: Question from task ${parent} \\(qid=\\d+\\)\\]`),
+    );
+    await waitForItem(client, parent, "cydo:Ask", {
+      status: "answered",
+      tid: child,
+      message: "follow-up-answered",
+    });
+    const reply = assistantText(view, "Done.");
+    await expect(reply).toBeVisible();
+    await waitForReplyBoundary(client, child, view, "Done.");
+    assert.equal(client.tasks.get(child)?.undoPending?.kind, "stale");
+    await expect(
+      view.locator('[aria-label="Undo conversation"]'),
+    ).toBeDisabled();
+
+    const followUp = view.locator(".message.user-message.system-user-message", {
+      hasText: question,
+    });
+    const selectedPrompt = view.locator(".message.user-message", {
+      hasText: selected,
+    });
+    await assertStaleUndoRefused(client, child, original);
+    await expect(followUp).toBeVisible();
+    await expect(reply).toBeVisible();
+    await expect(selectedPrompt).toBeVisible();
+    await expect(assistantText(view, selected)).toBeVisible();
+
+    const fresh = await previewUndo(client, child, anchor);
+    assert.ok(fresh.messagesRemoved > original.messagesRemoved);
+    if (agentType === "codex")
+      assert.equal(fresh.messagesRemoved, original.messagesRemoved + 1);
+    await confirmConversationUndo(client, child, fresh);
+    await expect(followUp).toHaveCount(0);
+    await expect(reply).toHaveCount(0);
+    await expect(selectedPrompt).toHaveCount(0);
+    await expect(assistantText(view, selected)).toHaveCount(0);
+    await expect(assistantText(view, initial)).toBeVisible();
   },
 );
 

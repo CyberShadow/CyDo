@@ -1008,6 +1008,20 @@ function tryParseJson(text: string): Record<string, unknown> {
   }
 }
 
+export function invalidateUndoPreviewIn(b: WriteBatch, task: SessionState) {
+  const pending = task.undoPending;
+  if (!pending || pending.kind === "stale" || pending.kind === "applying")
+    return task;
+  const t = b.object(task);
+  t.undoPending = {
+    kind: "stale",
+    anchor: pending.anchor,
+    retainsPrompt: pending.retainsPrompt,
+    shown: pending.kind === "requesting" ? pending.shown : pending,
+  };
+  return t;
+}
+
 export function replaceHistoryBoundaryIn(
   b: WriteBatch,
   s: SessionState,
@@ -1080,7 +1094,7 @@ export function replaceHistoryBoundaryIn(
   const t = b.object(s);
   t.replacementEvents = b.map(t.replacementEvents);
   t.replacementEvents.set(seq, event);
-  return t;
+  return invalidateUndoPreviewIn(b, t);
 }
 
 function reduceItemStartedUserMessage(

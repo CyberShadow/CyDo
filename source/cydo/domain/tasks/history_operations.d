@@ -24,4 +24,6 @@ struct HistoryOperations
 	HistoryOperationKinds undo;
 	@JSONOptional bool edit_message;
 	@JSONOptional bool edit_raw_event;
+	/// The mapped Codex session's open-turn snapshot for Undo invalidation.
+	@JSONOptional string codex_undo_state;
 }

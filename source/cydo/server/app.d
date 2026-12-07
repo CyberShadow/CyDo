@@ -1006,6 +1006,7 @@ class App
 				jsonlTracker.stopJsonlWatch(tid);
 			},
 			broadcastHistoryOperations: &scheduleHistoryOperations,
+			publishUndoTurnChange: (int tid) => publishHistoryOperations(tid, false),
 			sendSystemRestartNudge: &workflowTools.sendSystemRestartNudge,
 			sendMemoryKillResume: &sendMemoryKillResume,
 			snapshotTaskIds: &snapshotTaskIdsForResume,
@@ -1123,6 +1124,7 @@ class App
 		jsonlTracker.onLineageInvalidated = &handleHistoryLineageInvalidated;
 		jsonlTracker.admitClaudeQueueRow = &admitClaudeQueueRow;
 		jsonlTracker.onClaudeTranscriptRow = &onClaudeTranscriptRow;
+		jsonlTracker.onUndoHistoryAppended = (int tid) => scheduleHistoryOperationsUpdate(tid, true);
 
 		// Watch config file for hot-reload
 		configWatcher.start(config.ui.custom_css.path);
@@ -6352,6 +6354,14 @@ class App
 			nativeSessionState(tid), servedHistoryMode(tid));
 		operations.edit_message = supportsMessageEditing(agent);
 		operations.edit_raw_event = supportsRawEventEditing(agent);
+		if (auto codex = cast(CodexSession) sessionForTask(tid))
+		{
+			string turn;
+			if (!codex.openNativeTurn(turn))
+				operations.codex_undo_state = "unbound";
+			else
+				operations.codex_undo_state = turn.length ? "turn:" ~ turn : "idle";
+		}
 		return operations;
 	}
 
@@ -6359,19 +6369,37 @@ class App
 	/// Read the matrix once those synchronous changes have finished.
 	private void scheduleHistoryOperations(int tid)
 	{
-		if (shuttingDown || !clientHub.hasSubscribers(tid) || tid in pendingHistoryOperations)
+		scheduleHistoryOperationsUpdate(tid, false);
+	}
+
+	private void scheduleHistoryOperationsUpdate(int tid, bool undoHistoryAppended)
+	{
+		if (shuttingDown || !clientHub.hasSubscribers(tid))
 			return;
-		pendingHistoryOperations[tid] = true;
+		if (auto pending = tid in pendingHistoryOperations)
+		{
+			*pending |= undoHistoryAppended;
+			return;
+		}
+		pendingHistoryOperations[tid] = undoHistoryAppended;
 		onNextTick(socketManager, () {
+			auto appended = pendingHistoryOperations[tid];
 			pendingHistoryOperations.remove(tid);
-			if (shuttingDown || tid !in tasks || !clientHub.hasSubscribers(tid))
-				return;
-			auto resolution = resolveTaskHistory(tid);
-			auto operations = resolution.kind == TaskHistoryResolutionKind.access
-				? historyOperationsForTask(tid, resolution.requireAccess().agent)
-				: HistoryOperations.init;
-			clientHub.sendHistoryOperations(tid, operations);
+			publishHistoryOperations(tid, appended);
 		});
+	}
+
+	/// Publish Undo turn changes immediately so a preview taken while output
+	/// is held still receives the transition when that same turn can be named again.
+	private void publishHistoryOperations(int tid, bool undoHistoryAppended)
+	{
+		if (shuttingDown || tid !in tasks || !clientHub.hasSubscribers(tid))
+			return;
+		auto resolution = resolveTaskHistory(tid);
+		auto operations = resolution.kind == TaskHistoryResolutionKind.access
+			? historyOperationsForTask(tid, resolution.requireAccess().agent)
+			: HistoryOperations.init;
+		clientHub.sendHistoryOperations(tid, operations, undoHistoryAppended);
 	}
 
 	/// What the driver said of the history it served for the task: 0 when
@@ -8251,9 +8279,11 @@ version (unittest) private final class GatedSubmissionFixture
 				string raw, int sourceLine,
 				LocalUserProvenance localUserProvenance) {
 				liveProvenances ~= localUserProvenance;
-				app.jsonlTracker.noteLiveBoundaryCandidate(broadcastTid, seq, event, raw,
-					sourceLine,
-					localUserProvenance == LocalUserProvenance.registeredLocal);
+				if (!app.tasks[broadcastTid].history.isDriverServed
+					&& HistoryAccess.driverServingHistory(app.taskAgent(broadcastTid).agent) is null)
+					app.jsonlTracker.noteLiveBoundaryCandidate(broadcastTid, seq, event, raw,
+						sourceLine,
+						localUserProvenance == LocalUserProvenance.registeredLocal);
 			},
 			planBroadcast: (int broadcastTid, TranslatedEvent event) {
 				return app.planHistoryBroadcast(broadcastTid, event);
@@ -8358,6 +8388,217 @@ unittest
 	drainNextTicksAndDueTimers();
 
 	assert(accepted && echoes == 1 && task.status == TaskStatus.waiting);
+}
+
+@("Codex undo scope covers every native turn the revert removes")
+unittest
+{
+	import ae.utils.array : as;
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcResponse;
+	import cydo.agent.drivers.codex : deliverCodexUserEchoForTest, RouteOwnerKind, SO, TestCodexConnection, ThreadStartResult;
+	import cydo.agent.drivers.codex.rpc : ThreadRevertParams;
+	import cydo.agent.drivers.codex.history : CodexHistoryMode;
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.domain.tasks.model : parseTaskEnvelope, UndoPreviewMessage, UndoResultMessage;
+	import cydo.workflow.history.operations : HistoryBoundaryEvent;
+
+	foreach (rejectedStartOnly; [true, false])
+	{
+		auto scratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		fixture.configureInitialSubmission(scratch.path);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		task.agentName = "test";
+		task.agentSessionId = "submission-thread";
+		auto agent = cast(CodexAgent) app.agentsByName["test"];
+		agent.setSystemKeyword("SYSTEM");
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection);
+		auto session = agent.makeSession(server, tid, SessionConfig.init, RouteOwnerKind.task);
+		ThreadStartResult started;
+		started.thread.id = task.agentSessionId;
+		session.onThreadStarted(started, null, "model", scratch.path, "");
+		app.taskSessionRunner = new GatedSubmissionRunner(session, app);
+		auto access = HistoryAccess.driverServed(agent,
+			NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId);
+		fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(access));
+		task.history.reset(Watermark.driverServed());
+		LoadedHistory loaded;
+		task.history.completeDriverLoad(task.history.beginDriverLoad(), move(loaded), CodexHistoryMode.paginated);
+		task.history.appendLive(Data(toJson(TaskEventEnvelope(tid, 0, JSONFragment(
+			`{"type":"item/started","item_type":"user_message","history_boundary":{"anchor":"before:earlier","kind":"user"}}`))).representation), null);
+		session.onLiveTurn = (string) {};
+		session.onOutput = (TranslatedEvent event) => app.historyPipeline.broadcastTask(tid, event);
+
+		app.taskMutationService = new TaskMutationService(TaskMutationServiceHost(
+			taskCreationRefusal: (const TaskData* task) => app.taskLaunchRefusal(*task),
+			getTask: (int lookupTid) => lookupTid in app.tasks,
+			historySourceAgent: (const TaskData* task) => app.taskAgent(task, true),
+			resolveTaskHistory: (int) => TaskHistoryResolution.access(access),
+			whenHistoryLoaded: (int, void delegate() ready, void delegate(string)) { ready(); },
+			servedHistoryMode: (int) => CodexHistoryMode.paginated,
+			nativeSessionState: (int) => session.canRevertThread
+				? NativeSessionState.liveReady : NativeSessionState.liveBusy,
+			sessionForTask: (int) => session,
+			writableSession: (int) => session,
+			historyOperationsChanged: (int) {},
+			unsubscribeTaskHistorySubscribers: (int) {},
+			emitTaskReload: (int, TaskReloadReason reason, string anchor) {
+				assert(reason == TaskReloadReason.undo && anchor == "before:earlier");
+			},
+			broadcastTaskUpdate: (int) {},
+		));
+
+		auto undo = WsMessage(type: "undo_task", tid: tid, anchor: "before:earlier",
+			dry_run: true, revert_conversation: true, correlation_id: "preview");
+		UndoPreviewMessage preview()
+		{
+			auto request = undo;
+			request.dry_run = true;
+			app.handleUndoTaskMsg(fixture.socket, request);
+			return jsonParse!UndoPreviewMessage(fixture.socket.sent[$ - 1]);
+		}
+
+		auto original = preview();
+		assert(original.messages_removed == 1);
+		undo.dry_run = false;
+		undo.expected_scope = original.scope_;
+		void assertUndoRefused()
+		{
+			auto before = fixture.socket.sent.length;
+			app.handleUndoTaskMsg(fixture.socket, undo);
+			assert(fixture.socket.sent.length == before + 1);
+			auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
+			assert(error.type == "error" && error.tid == tid
+				&& error.message.canFind("The conversation changed since Undo was opened"));
+			assert(task.nativeUndoState == NativeUndoState.idle && connection.sentMessages.length == 0);
+		}
+
+		enum rejectedNonce = "00000000-0000-4000-8000-000000000033";
+		auto rejectedClaim = task.turns.claim(TurnPurpose.mainWork);
+		bool rejected;
+		app.sendPreparedTaskMessage(tid, session, rejectedClaim,
+			[ContentBlock("text", "rejected prompt")], nonce: rejectedNonce,
+			source: MessageSource.user, browserOriginated: true).then((SubmissionOutcome outcome) {
+				assert(outcome.rejection !is null && outcome.rejection.msg.canFind("submission rejected"));
+				task.turns.release(rejectedClaim);
+				rejected = true;
+			}).ignoreResult();
+		auto rejectedStart = connection.takeRequest("turn/start");
+		auto transitional = preview();
+		assert(transitional.messages_removed == original.messages_removed && transitional.scope_.length == 0);
+		assertUndoRefused();
+		undo.expected_scope = transitional.scope_;
+		assertUndoRefused();
+		undo.expected_scope = original.scope_;
+		JsonRpcResponse rejection;
+		rejection.error = JsonRpcError.fromCode(JsonRpcErrorCode.invalidRequest, "submission rejected");
+		connection.respond(rejectedStart, rejection);
+		drainNextTicksAndDueTimers();
+		string openTurn;
+		assert(rejected && session.openNativeTurn(openTurn) && openTurn is null);
+		assert(preview().scope_ == original.scope_);
+
+		if (!rejectedStartOnly)
+		{
+			enum kind = KnownSystemMessageKind.backgroundWorkReminder;
+			enum body = "Remember the background work";
+			auto prompt = wrapKnownSystemMessage(app.config.system_keyword, kind, body);
+			bool committed;
+			app.sendKnownSystemMessage(tid, session, task.turns.claim(TurnPurpose.mainWork), kind, body)
+				.then((SubmissionOutcome outcome) {
+					assert(outcome.rejection is null);
+					committed = true;
+				}).ignoreResult();
+			auto start = connection.takeRequest("turn/start");
+			assert(!committed);
+			assertUndoRefused();
+			connection.respond(start, JsonRpcResponse(result: jsonParse!SO(`{"turn":{"id":"internal"}}`)));
+			UndoPreviewMessage running;
+			onNextTick(socketManager, {
+				running = preview();
+				assert(running.messages_removed == 2 && running.scope_ != original.scope_);
+				assertUndoRefused();
+
+				deliverCodexUserEchoForTest(session, prompt, "internal");
+				enum item = `"threadId":"submission-thread","turnId":"internal","item":{"id":"reply","type":"agentMessage","text":"Done"}`;
+				connection.receiveNotification(`{"method":"item/started","params":{` ~ item ~ "}}");
+				connection.receiveNotification(`{"method":"item/completed","params":{` ~ item ~ "}}");
+				connection.receiveNotification(`{"method":"turn/completed","params":{"threadId":"submission-thread",`
+					~ `"turn":{"id":"internal","status":"completed"}}}`);
+				assert(!session.openNativeTurn(openTurn));
+				assert(preview().scope_.length == 0);
+				assertUndoRefused();
+			});
+			drainNextTicksAndDueTimers();
+			assert(committed);
+
+			bool completedBoundary;
+			foreach (ref stored; task.history)
+				stored.enter((scope const(ubyte)[] bytes) {
+					auto event = parseTaskEnvelope!HistoryBoundaryEvent(bytes.as!(const(char)[]));
+					if (!event.isUnconfirmed)
+					{
+						auto anchor = event.event.history_boundary.anchor;
+						assert(anchor != "before:internal");
+						completedBoundary = completedBoundary || anchor == "through:internal";
+					}
+				});
+			assert(completedBoundary);
+			auto fresh = preview();
+			assert(fresh.messages_removed == 2 && fresh.scope_ == running.scope_);
+			assertUndoRefused();
+			undo.expected_scope = fresh.scope_;
+		}
+		app.handleUndoTaskMsg(fixture.socket, undo);
+		auto revert = connection.takeRequest("thread/revert");
+		assert(jsonParse!ThreadRevertParams(toJson(revert.params)).beforeTurnId == "earlier");
+		connection.respond(revert, JsonRpcResponse(result: jsonParse!SO(`{"thread":{"id":"submission-thread"}}`)));
+		drainNextTicksAndDueTimers();
+		assert(jsonParse!UndoResultMessage(fixture.socket.sent[$ - 1]).type == "undo_result");
+		server.shutdown();
+		drainNextTicksAndDueTimers();
+	}
+}
+
+@("History operations publish a counted append with unchanged capabilities")
+unittest
+{
+	import cydo.domain.tasks.model : HistoryOperationsMessage;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+
+	HistoryOperationsMessage nextUpdate(bool append)
+	{
+		auto start = fixture.socket.sent.length;
+		app.scheduleHistoryOperations(tid);
+		if (append)
+			app.scheduleHistoryOperationsUpdate(tid, true);
+		drainNextTicksAndDueTimers();
+		auto frames = fixture.socket.sent[start .. $];
+		assert(frames.length == 1);
+		return jsonParse!HistoryOperationsMessage(frames[0]);
+	}
+
+	auto baseline = nextUpdate(false);
+	auto appended = nextUpdate(true);
+	assert(baseline.type == "history_operations" && baseline.tid == tid);
+	assert(appended.type == baseline.type && appended.tid == baseline.tid);
+	assert(appended.history_operations == baseline.history_operations);
+	assert(!baseline.undo_history_appended && appended.undo_history_appended);
+	auto published = fixture.socket.sent.length;
+	app.scheduleHistoryOperations(tid);
+	drainNextTicksAndDueTimers();
+	assert(fixture.socket.sent.length == published);
 }
 
 @("Admitted Task dispatch keeps the caller busy while registering a batch")
@@ -15339,6 +15580,7 @@ version (unittest) private void verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCas
 	import std.algorithm : any, count;
 	import std.array : join;
 	import std.exception : collectException;
+	import cydo.domain.tasks.model : UndoPreviewMessage;
 	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 	import cydo.agent.drivers.claude : ClaudeUndoTestSession;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
@@ -15395,6 +15637,7 @@ version (unittest) private void verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCas
 		readHistorySnapshot: &app.historyPipeline.readHistorySnapshot,
 		validateHistorySnapshot: &app.historyPipeline.validateHistorySnapshot,
 		attachClaudeRewindPrefix: &app.jsonlTracker.attachClaudeRewindPrefix,
+		sessionForTask: &app.sessionForTask,
 		nativeSessionState: &app.nativeSessionState,
 		writableSession: &app.taskSessionRunner.writableSession,
 		validateForkDestination: (const TaskData*) {},
@@ -15456,9 +15699,14 @@ version (unittest) private void verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCas
 		app.clientHub.add(fixture.socket);
 		app.clientHub.subscribe(fixture.socket, tid);
 	}
+	app.handleWsMessage(fixture.socket, `{"type":"undo_task","tid":` ~ to!string(tid)
+		~ `,"anchor":"dead","dry_run":true,"correlation_id":"undo-preview"}`);
+	driver.answer(`{"canRewind":false}`);
+	auto preview = jsonParse!UndoPreviewMessage(fixture.socket.sent[$ - 1]);
 	enum undoCorrelation = "undo-confirmation";
 	app.handleWsMessage(fixture.socket, `{"type":"undo_task","tid":` ~ to!string(tid)
-		~ `,"anchor":"dead","revert_conversation":true,"correlation_id":"` ~ undoCorrelation ~ `"}`);
+		~ `,"anchor":"dead","revert_conversation":true,"expected_scope":` ~ toJson(preview.scope_)
+		~ `,"correlation_id":"` ~ undoCorrelation ~ `"}`);
 	drainNextTicks();
 	assert(td.nativeUndoState == NativeUndoState.inFlight, fixture.socket.sent.join("\n"));
 

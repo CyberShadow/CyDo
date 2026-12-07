@@ -14,7 +14,8 @@ import {
   taskStateFromCreated,
   taskStateFromEntry,
 } from "./taskFrames";
-import { makeTaskState, type TaskState } from "./types";
+import { replaceHistoryBoundary } from "./sessionReducer";
+import { makeTaskState, type TaskState, type UndoPending } from "./types";
 
 it("acknowledges recoveries through a sequence without reusing it", () => {
   const first = appendRecoveredDraft(makeTaskState(), "First");
@@ -218,6 +219,7 @@ it("updates undo counts while retaining the selected target and file options", (
       correlation_id: "undo-request",
       can_revert_files: true,
       messages_removed: 3,
+      scope: "scope-3",
       count_unit: "codex_turns",
     },
   );
@@ -228,6 +230,173 @@ it("updates undo counts while retaining the selected target and file options", (
     fileChanges: undefined,
     kind: "codex_turns",
     messagesRemoved: 3,
+    scope: "scope-3",
+  });
+});
+
+const undoBoundaryEvent = {
+  ...userEvent,
+  history_boundary: { anchor: "line:13", kind: "user" },
+} satisfies ItemStartedEvent;
+const shownUndoPreview = {
+  anchor: "line:12",
+  retainsPrompt: false,
+  kind: "history_entries",
+  canRevertFiles: false,
+  messagesRemoved: 2,
+  scope: "scope-before",
+} satisfies UndoPending;
+
+it.each(["published", "replaced"] as const)(
+  "invalidates a ready undo preview when a boundary is %s",
+  (action) => {
+    const task = { ...makeTaskState(tid), undoPending: shownUndoPreview };
+    const next =
+      action === "published"
+        ? reduceTaskEvent(task, undoBoundaryEvent, 1)
+        : replaceHistoryBoundary(
+            reduceTaskEvent(task, userEvent, 1),
+            undoBoundaryEvent,
+            1,
+          );
+
+    expect(next.undoPending).toEqual({
+      kind: "stale",
+      anchor: shownUndoPreview.anchor,
+      retainsPrompt: false,
+      shown: shownUndoPreview,
+    });
+  },
+);
+
+const rootTurnResult = {
+  type: "turn/result",
+  subtype: "success",
+  is_error: false,
+  num_turns: 1,
+  duration_ms: 1,
+  usage: { input_tokens: 1, output_tokens: 1 },
+} as const;
+
+it.each([{ type: "turn/working" } as const, rootTurnResult])(
+  "invalidates an undo preview on $type without a history boundary",
+  (event) => {
+    const task = { ...makeTaskState(tid), undoPending: shownUndoPreview };
+    expect(reduceTaskEvent(task, event).undoPending).toMatchObject({
+      kind: "stale",
+      shown: shownUndoPreview,
+    });
+    expect(
+      reduceTaskEvent(makeTaskState(tid), event).undoPending,
+    ).toBeUndefined();
+  },
+);
+
+it("keeps an undo preview ready on a sidechain result", () => {
+  const task = { ...makeTaskState(tid), undoPending: shownUndoPreview };
+  for (const fields of [
+    { parent_tool_use_id: "parent" },
+    { is_sidechain: true },
+  ]) {
+    const event = { ...rootTurnResult, ...fields };
+    expect(reduceTaskEvent(task, event).undoPending).toBe(shownUndoPreview);
+  }
+});
+
+it("refreshes a non-confirmable preview when Codex history operations name the turn", () => {
+  const transitional = { ...shownUndoPreview, scope: "" };
+  const task = {
+    ...makeTaskState(tid),
+    undoPending: transitional,
+    historyOperations: { fork: {}, undo: {}, codex_undo_state: "unbound" },
+  };
+  const same = applyTaskControl(task, {
+    type: "history_operations",
+    tid,
+    history_operations: task.historyOperations,
+  });
+  expect(same.undoPending).toBe(transitional);
+  const updated = applyTaskControl(same, {
+    type: "history_operations",
+    tid,
+    history_operations: { fork: {}, undo: {}, codex_undo_state: "turn:new" },
+  });
+  expect(updated.undoPending).toMatchObject({
+    kind: "stale",
+    shown: transitional,
+  });
+});
+
+it("invalidates an undo preview on a counted append with unchanged history capabilities", () => {
+  const task = {
+    ...makeTaskState(tid),
+    undoPending: shownUndoPreview,
+    historyOperations: { fork: { user: "jsonl" }, undo: { user: "jsonl" } },
+  } satisfies TaskState;
+  const update = {
+    type: "history_operations",
+    tid,
+    history_operations: { ...task.historyOperations },
+  } as const;
+
+  const unchanged = applyTaskControl(task, update);
+  expect(unchanged.undoPending).toBe(shownUndoPreview);
+  expect(
+    applyTaskControl(unchanged, { ...update, undo_history_appended: true })
+      .undoPending,
+  ).toMatchObject({ kind: "stale", shown: shownUndoPreview });
+});
+
+it("does not create an undo preview when a boundary arrives", () => {
+  const task = makeTaskState(tid);
+  expect(reduceTaskEvent(task, undoBoundaryEvent, 1).undoPending).toBe(
+    task.undoPending,
+  );
+});
+
+it("ignores an invalidated preview response and accepts the refresh", () => {
+  const task = {
+    ...makeTaskState(tid),
+    undoPending: {
+      kind: "requesting",
+      requestId: "old",
+      anchor: shownUndoPreview.anchor,
+      retainsPrompt: false,
+      shown: shownUndoPreview,
+    } as const,
+  };
+  const stale = reduceTaskEvent(task, undoBoundaryEvent, 1);
+  expect(stale.undoPending).toEqual({
+    kind: "stale",
+    anchor: shownUndoPreview.anchor,
+    retainsPrompt: false,
+    shown: shownUndoPreview,
+  });
+
+  const reply = {
+    type: "undo_preview",
+    tid,
+    correlation_id: "old",
+    can_revert_files: false,
+    messages_removed: 3,
+    count_unit: "history_entries",
+    scope: "scope-after",
+  } satisfies ControlMessage;
+  expect(applyTaskControl(stale, reply)).toBe(stale);
+
+  const refreshing = {
+    ...stale,
+    undoPending: { ...task.undoPending, requestId: "refresh" },
+  };
+  expect(applyTaskControl(refreshing, reply)).toBe(refreshing);
+  const refreshed = applyTaskControl(refreshing, {
+    ...reply,
+    correlation_id: "refresh",
+  });
+  expect(refreshed.undoPending).toMatchObject({
+    ...shownUndoPreview,
+    messagesRemoved: 3,
+    scope: "scope-after",
   });
 });
 

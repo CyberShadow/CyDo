@@ -6,8 +6,11 @@ import { assistantText } from "../lib/rendered-fixtures";
 import { endTask } from "../lib/session-lifecycle";
 import {
   assistantUndoAnchor,
+  assertStaleUndoRefused,
   confirmConversationUndo,
   previewUndo,
+  waitForReplyBoundary,
+  waitForUserHistoryAnchor,
 } from "./history-actions";
 
 // Codex excluded: checks the non-Codex JSONL undo path rather than Codex
@@ -35,7 +38,7 @@ harnessTest(
     // master undo.spec.ts:169
     await expect(assistantText(view, selected)).toBeVisible();
     // master undo.spec.ts:170
-    client.sendMessage(tid, `Reply exactly with ${later}`);
+    client.sendMessage(tid, `reply with "${later}"`);
     // master undo.spec.ts:171
     await expect(assistantText(view, later)).toBeVisible();
 
@@ -70,7 +73,7 @@ harnessTest(
     const endedPreview = await previewUndo(client, tid, anchor);
     // master undo.spec.ts:195
     assert.equal(endedPreview.canRevertFiles, false);
-    await confirmConversationUndo(client, tid, anchor);
+    await confirmConversationUndo(client, tid, endedPreview);
 
     // master undo.spec.ts:206
     await expect(assistantText(view, selected)).toHaveCount(0);
@@ -80,5 +83,88 @@ harnessTest(
     await expect(
       view.locator(".message.user-message:not(.pending)", { hasText: prompt }),
     ).toBeVisible();
+  },
+);
+
+// Pi exposes no Undo history operation.
+harnessTest(
+  "refuses a stale undo preview and accepts a fresh scope",
+  { except: ["pi"], because: "Pi exposes no Undo history operation." },
+  async ({ client, agentType }) => {
+    const first = "UNDO_SCOPE_FIRST";
+    const selected = "UNDO_SCOPE_SELECTED";
+    const later = "UNDO_SCOPE_LATER";
+    const tid = await client.createTask(agentType, `reply with "${first}"`);
+    const view = messageListView(client, tid);
+
+    await expect(assistantText(view, first)).toBeVisible();
+    await client.waitForTurnIdle(tid);
+    client.sendMessage(tid, `reply with "${selected}"`);
+    const anchor = await waitForUserHistoryAnchor(client, tid, selected);
+    await expect(assistantText(view, selected)).toBeVisible();
+    await waitForReplyBoundary(client, tid, view, selected);
+    const original = await previewUndo(client, tid, anchor);
+
+    client.sendMessage(tid, `reply with "${later}"`);
+    await waitForUserHistoryAnchor(client, tid, later);
+    await expect(assistantText(view, later)).toBeVisible();
+    await waitForReplyBoundary(client, tid, view, later);
+    assert.equal(client.tasks.get(tid)?.undoPending?.kind, "stale");
+    await expect(
+      view.locator('[aria-label="Undo conversation"]'),
+    ).toBeDisabled();
+
+    await assertStaleUndoRefused(client, tid, original);
+    const refreshed = await previewUndo(client, tid, anchor);
+    await expect(assistantText(view, selected)).toBeVisible();
+    await expect(assistantText(view, later)).toBeVisible();
+
+    assert.ok(refreshed.messagesRemoved > original.messagesRemoved);
+    if (agentType === "codex") assert.equal(refreshed.messagesRemoved, 2);
+    await confirmConversationUndo(client, tid, refreshed);
+    await expect(assistantText(view, first)).toBeVisible();
+    await expect(assistantText(view, selected)).toHaveCount(0);
+    await expect(assistantText(view, later)).toHaveCount(0);
+    for (const marker of [selected, later]) {
+      await expect(
+        view.locator(".message.user-message", { hasText: marker }),
+      ).toHaveCount(0);
+    }
+  },
+);
+
+// Claude-only: edit_message is supported only for Claude histories.
+harnessTest(
+  "undo rejects a preview of a row edited in place",
+  { only: ["claude"], because: "Message editing requires Claude history." },
+  async ({ client, agentType }) => {
+    const prefix = "EDIT_PREFIX";
+    const target = "EDIT_TARGET";
+    const replacement = "EDIT_REPLACEMENT";
+    const tid = await client.createTask(agentType, `reply with "${prefix}"`);
+    const view = messageListView(client, tid);
+    await expect(assistantText(view, prefix)).toBeVisible();
+    await waitForReplyBoundary(client, tid, view, prefix);
+
+    client.sendMessage(tid, `reply with "${target}"`);
+    const anchor = await waitForUserHistoryAnchor(client, tid, target);
+    await expect(assistantText(view, target)).toBeVisible();
+    await waitForReplyBoundary(client, tid, view, target);
+    await endTask(client, tid);
+    const original = await previewUndo(client, tid, anchor);
+
+    client.editMessage(tid, anchor, replacement);
+    const editedRow = view.locator(".message.user-message", { hasText: replacement });
+    await expect(editedRow).toBeVisible();
+    assert.equal(client.tasks.get(tid)?.undoPending, undefined);
+    await assertStaleUndoRefused(client, tid, original);
+    await expect(editedRow).toBeVisible();
+
+    const fresh = await previewUndo(client, tid, anchor);
+    assert.equal(fresh.messagesRemoved, original.messagesRemoved);
+    assert.notEqual(fresh.scope, original.scope);
+    await confirmConversationUndo(client, tid, fresh);
+    await expect(editedRow).toHaveCount(0);
+    await expect(assistantText(view, prefix)).toBeVisible();
   },
 );

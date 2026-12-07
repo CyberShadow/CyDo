@@ -415,11 +415,13 @@ export interface HistoryOperations {
   undo: HistoryOperationKinds;
   edit_message?: boolean;
   edit_raw_event?: boolean;
+  codex_undo_state?: string;
 }
 export interface HistoryOperationsMessage {
   type: "history_operations";
   tid: number;
   history_operations: HistoryOperations;
+  undo_history_appended?: boolean;
 }
 export interface ErrorMessage {
   type: "error";
@@ -436,6 +438,7 @@ export interface UndoPreviewMessage {
   messages_removed: number;
   count_unit: UndoCountUnit;
   can_revert_files: boolean;
+  scope: string;
   file_changes?: {
     files_changed?: string[];
     insertions: number;

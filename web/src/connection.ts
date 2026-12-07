@@ -452,7 +452,7 @@ export class Connection {
     dryRun: boolean,
     revertConversation?: boolean,
     revertFiles?: boolean,
-    expectedNumTurns?: number,
+    expectedScope?: string,
     correlationId?: string,
   ) {
     this.send(
@@ -464,8 +464,8 @@ export class Connection {
         correlation_id: correlationId,
         revert_conversation: revertConversation ?? true,
         revert_files: revertFiles ?? true,
-        ...(expectedNumTurns !== undefined
-          ? { expected_num_turns: expectedNumTurns }
+        ...(expectedScope !== undefined
+          ? { expected_scope: expectedScope }
           : {}),
       }),
     );

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { conversationOutline } from "../../web/src/conversationOutline";
+import { messageListView } from "../../web/src/headless/render";
 import type { HarnessClient } from "../../web/src/headless/client";
 import type { TaskState } from "../../web/src/types";
 import { harnessTest } from "../lib/harness";
 import {
   confirmConversationUndo,
   previewUndo,
+  waitForReplyBoundary,
   waitForUserHistoryAnchor,
 } from "./history-actions";
 
@@ -93,8 +95,9 @@ harnessTest(
       tid,
       "outline-undone",
     );
-    await previewUndo(client, tid, anchor);
-    await confirmConversationUndo(client, tid, anchor);
+    await waitForReplyBoundary(client, tid, messageListView(client, tid), "outline-undone");
+    const preview = await previewUndo(client, tid, anchor);
+    await confirmConversationUndo(client, tid, preview);
     assert.deepEqual(overview(client.tasks.get(tid)!), kept);
   },
 );

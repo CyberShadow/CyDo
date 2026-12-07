@@ -17,7 +17,7 @@ import cydo.agent.contract : SessionConfig;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome;
 import cydo.domain.storage.persistence : Durability, Persistence;
-import cydo.domain.tasks.model : TaskCreatedMessage, TaskData, TaskProcessQueue, TaskStatus, TaskWakeWrite, UndoResultMessage, WsMessage, watermarkFromPath;
+import cydo.domain.tasks.model : TaskCreatedMessage, TaskData, TaskProcessQueue, TaskStatus, TaskWakeWrite, UndoPreviewMessage, UndoResultMessage, WsMessage, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.protocol : TaskReloadReason;
 import cydo.protocol : ContentBlock, TranslatedEvent;
@@ -288,9 +288,15 @@ unittest
 			runner.endTask(tid);
 			assert(original.closes == 0);
 		}
-		service.handleUndoTaskMsg((Data data) { replies ~= cast(string) data.toGC(); },
-			WsMessage(type: "undo_task", tid: tid, anchor: "second",
-				revert_conversation: true));
+		void reply(Data data) { replies ~= cast(string) data.toGC(); }
+		auto undo = WsMessage(type: "undo_task", tid: tid, anchor: "second",
+			dry_run: true, revert_conversation: true);
+		service.handleUndoTaskMsg(&reply, undo);
+		assert(replies.length == 1);
+		undo.expected_scope = jsonParse!UndoPreviewMessage(replies[0]).scope_;
+		undo.dry_run = false;
+		replies = null;
+		service.handleUndoTaskMsg(&reply, undo);
 		if (ordering == Ordering.wakeAfterUndo)
 			queueSubmission();
 		if (ordering == Ordering.mailboxAfterUndo)

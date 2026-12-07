@@ -580,7 +580,7 @@ function streamMultiToolUseResponse(
   res.end();
 }
 
-function streamMultiTextResponse(res, texts, model) {
+function streamMultiTextResponse(res, texts, model, releaseFile) {
   const msgId = nextMsgId();
   sseEvent(res, "message_start", {
     type: "message_start",
@@ -590,6 +590,12 @@ function streamMultiTextResponse(res, texts, model) {
       usage: { input_tokens: 10, output_tokens: 1 },
     },
   });
+  const finish = () => streamMultiTextBlocks(res, texts);
+  if (releaseFile) holdResponseUntilFile(res, releaseFile, finish);
+  else finish();
+}
+
+function streamMultiTextBlocks(res, texts) {
   for (let i = 0; i < texts.length; i++) {
     sseEvent(res, "content_block_start", {
       type: "content_block_start", index: i,
@@ -1535,13 +1541,12 @@ function attachDangerousToolUseVerdicts(res) {
 
 const piRetriedPrompts = new Set();
 
-function holdPiResponse(res, label, respond) {
+function holdResponseUntilFile(res, filename, respond) {
   const workspace = "/tmp/cydo-test-workspace";
-  const marker = `${workspace}/pi-${label}.release`;
+  const marker = `${workspace}/${filename}`;
   const release = () => {
     if (!existsSync(marker) || res.writableEnded || res.destroyed) return;
     watcher.close();
-    res.writeHead(200, { "Content-Type": "text/event-stream" });
     respond();
   };
   const watcher = watch(workspace, release);
@@ -1553,9 +1558,10 @@ function handlePiFixture(res, prompt, model) {
   const text = prompt?.replace(/\n+\[\/SYSTEM\]\s*$/, "").trimEnd();
   const hold = /\bpi hold ([a-z0-9-]+)$/.exec(text ?? "");
   if (hold) {
-    holdPiResponse(res, hold[1], () =>
-      streamTextResponse(res, `Released ${hold[1]}`, model),
-    );
+    holdResponseUntilFile(res, `pi-${hold[1]}.release`, () => {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      streamTextResponse(res, `Released ${hold[1]}`, model);
+    });
     return true;
   }
   if (text?.endsWith("pi retry once")) {
@@ -1693,6 +1699,13 @@ function handleMessages(req, res) {
       Connection: "keep-alive",
       ...usageTestHeaders,
     });
+
+    if (fixturePrompt === "Claude joined Undo fixture" && parsed.tools?.length) {
+      streamMultiTextResponse(
+        res, ["joined-undo-first", "joined-undo-last"], model, "joined-undo-reply.release",
+      );
+      return;
+    }
 
     if (
       Array.isArray(parsed.safeguards) &&

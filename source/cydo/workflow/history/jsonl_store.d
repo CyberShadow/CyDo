@@ -635,16 +635,42 @@ int truncateJsonl(string jsonlPath, string content, int firstRemovedLine,
 	return removedCount;
 }
 
-/// Count replay-eligible records after the resolved 1-based physical line.
-int countHistoryLinesAfter(string content, int targetLine,
+/// Replay-eligible records after the resolved 1-based physical line.
+string[] countedHistoryRowsAfter(string content, int targetLine,
 	bool delegate(string line) countFn, const bool[int] ineligible)
 {
 	assert(targetLine > 0, "History preview requires a resolved physical line");
-	int count, lineNum;
+	string[] rows;
+	int lineNum;
 	foreach (line; content.jsonlRows)
 		if (++lineNum > targetLine && line.length && lineNum !in ineligible && countFn(line))
-			count++;
-	return count;
+			rows ~= line;
+	return rows;
+}
+
+int countHistoryLinesAfter(string content, int targetLine,
+	bool delegate(string line) countFn, const bool[int] ineligible)
+{
+	return cast(int) countedHistoryRowsAfter(content, targetLine, countFn, ineligible).length;
+}
+
+string historyRowAt(string content, int targetLine)
+{
+	int lineNum;
+	foreach (line; content.jsonlRows)
+		if (++lineNum == targetLine)
+			return line;
+	assert(false, "History row must be a resolved physical line");
+}
+
+unittest
+{
+	bool forkable(string row) { return row != "meta"; }
+	enum content = "kept\nselected\ncounted\nmeta\nineligible\nlast\n";
+	auto rows = countedHistoryRowsAfter(content, 2, &forkable, [5: true]);
+	assert(rows == ["counted", "last"]);
+	assert(rows.length == countHistoryLinesAfter(content, 2, &forkable, [5: true]));
+	assert(historyRowAt(content, 2) == "selected");
 }
 
 /// Find the UUID of the first type:"user" message appearing after the line

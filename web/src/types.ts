@@ -325,15 +325,23 @@ interface UndoPendingBase {
   retainsPrompt: boolean;
 }
 
+type UndoPreview = UndoPendingBase & {
+  kind: UndoCountUnit;
+  scope: string;
+  messagesRemoved: number;
+  canRevertFiles: boolean;
+  fileChanges?: UndoFileChanges;
+};
+
 export type UndoPending =
-  | (UndoPendingBase & { kind: "requesting"; requestId: string })
+  | UndoPreview
   | (UndoPendingBase & { kind: "applying"; requestId: string })
   | (UndoPendingBase & {
-      kind: UndoCountUnit;
-      messagesRemoved: number;
-      canRevertFiles: boolean;
-      fileChanges?: UndoFileChanges;
-    });
+      kind: "requesting";
+      requestId: string;
+      shown?: UndoPreview;
+    })
+  | (UndoPendingBase & { kind: "stale"; shown?: UndoPreview });
 
 export interface PermissionPromptState {
   draft: PermissionPromptDraft;

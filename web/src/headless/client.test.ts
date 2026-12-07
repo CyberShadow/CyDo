@@ -75,7 +75,7 @@ it("sends undo requests with the browser's protocol fields", () => {
   client.undoTask(7, "line:4", false);
   client.undoTask(7, "line:4", false, true, false);
   client.undoTask(7, "line:4", false, true, true);
-  client.undoTask(7, "line:4", false, false, true, 3);
+  client.undoTask(7, "line:4", false, false, true, "scope-3");
 
   expect(client.sentFrames).toEqual(sockets[0]!.sentFrames());
 
@@ -120,9 +120,49 @@ it("sends undo requests with the browser's protocol fields", () => {
       dry_run: false,
       revert_conversation: false,
       revert_files: true,
-      expected_num_turns: 3,
+      expected_scope: "scope-3",
     },
   ]);
+  client.close();
+});
+
+it("records one matching expected error and still rejects a duplicate", async () => {
+  const client = new HarnessClient();
+  const socket = completeHandshake(sockets[0]!);
+  const error = { type: "error", tid: 7, message: "Undo scope changed" };
+  const expected = client.expectServerError(error.tid, error.message);
+  expect(() => {
+    client.assertHealthy();
+  }).toThrow("Expected server error was not received");
+
+  socket.receive(error);
+  await Promise.all([
+    expect(expected).resolves.toEqual(error),
+    vi.advanceTimersByTimeAsync(25),
+  ]);
+  expect(client.frames.at(-1)).toEqual(error);
+  client.assertHealthy();
+
+  socket.receive(error);
+  expect(() => {
+    client.assertHealthy();
+  }).toThrow(error.message);
+  client.close();
+});
+
+it("rejects an error for a different task while expecting a server error", async () => {
+  const client = new HarnessClient();
+  const socket = completeHandshake(sockets[0]!);
+  const expected = client.expectServerError(7, "Undo scope changed");
+
+  socket.receive({ type: "error", tid: 8, message: "Undo scope changed" });
+  await Promise.all([
+    expect(expected).rejects.toThrow('"tid":8'),
+    vi.advanceTimersByTimeAsync(25),
+  ]);
+  expect(() => {
+    client.assertHealthy();
+  }).toThrow('"tid":8');
   client.close();
 });
 

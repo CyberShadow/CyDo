@@ -1132,7 +1132,7 @@ describe("Connection client behavior", () => {
       return JSON.parse(call![0] as string) as Record<string, unknown>;
     }
 
-    it("serializes correlation without an expected turn count for previews", () => {
+    it("serializes correlation without an expected scope for previews", () => {
       const conn = new Connection();
       conn.connect();
       const ws = completeHandshake(MockWebSocket.instances[0]!);
@@ -1158,15 +1158,15 @@ describe("Connection client behavior", () => {
         revert_files: false,
       });
       expect(request).not.toHaveProperty("after_" + "uuid");
-      expect(request).not.toHaveProperty("expected_num_turns");
+      expect(request).not.toHaveProperty("expected_scope");
     });
 
-    it("serializes the expected native turn count for a confirmation", () => {
+    it("serializes the expected scope for a confirmation", () => {
       const conn = new Connection();
       conn.connect();
       const ws = completeHandshake(MockWebSocket.instances[0]!);
 
-      conn.undoTask(7, "boundary-7", false, true, false, 3);
+      conn.undoTask(7, "boundary-7", false, true, false, "scope-3");
 
       const request = lastSentJson(ws);
       expect(request).toEqual({
@@ -1176,12 +1176,12 @@ describe("Connection client behavior", () => {
         dry_run: false,
         revert_conversation: true,
         revert_files: false,
-        expected_num_turns: 3,
+        expected_scope: "scope-3",
       });
       expect(request).not.toHaveProperty("after_" + "uuid");
     });
 
-    it("omits the expected turn count for history-entry confirmations", () => {
+    it("omits the expected scope when none is provided", () => {
       const conn = new Connection();
       conn.connect();
       const ws = completeHandshake(MockWebSocket.instances[0]!);
@@ -1198,7 +1198,7 @@ describe("Connection client behavior", () => {
         revert_files: false,
       });
       expect(request).not.toHaveProperty("after_" + "uuid");
-      expect(request).not.toHaveProperty("expected_num_turns");
+      expect(request).not.toHaveProperty("expected_scope");
     });
   });
 });

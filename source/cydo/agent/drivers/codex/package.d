@@ -1721,6 +1721,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	private immutable RouteOwnerKind ownerKind;
 	private void delegate() toolCallsAbandonedHandler_;
 	private void delegate() revertAvailabilityChangedHandler_;
+	private void delegate() undoTurnChangedHandler_;
 
 	this(AppServerProcess server, int tid, SessionConfig config, string systemKeyword,
 		RouteOwnerKind ownerKind = RouteOwnerKind.task)
@@ -2052,7 +2053,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 
 	package(cydo) void noteLiveTurn(string turnId)
 	{
-		activeTurnId_ = turnId;
+		updateRevertAvailability(() { activeTurnId_ = turnId; });
 		assert(onLiveTurn !is null, "Codex live turn callback is not bound");
 		onLiveTurn(turnId);
 		settleTurnStartWaiters();
@@ -2209,8 +2210,10 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	private void acceptStart(PendingMessage submission, string turnId)
 	{
 		removeInFlightMessage(submission);
-		noteLiveTurn(turnId);
-		startInFlight_ = false;
+		updateRevertAvailability(() {
+			noteLiveTurn(turnId);
+			startInFlight_ = false;
+		});
 		fulfillSubmission(submission);
 		drainPendingMessages();
 	}
@@ -2443,7 +2446,16 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	private void updateRevertAvailability(scope void delegate() change)
 	{
 		auto wasAvailable = canRevertThread;
+		string previousTurn;
+		auto wasBound = openNativeTurn(previousTurn);
 		change();
+		if (undoTurnChangedHandler_)
+		{
+			string turn;
+			auto bound = openNativeTurn(turn);
+			if (wasBound != bound || previousTurn != turn)
+				undoTurnChangedHandler_();
+		}
 		auto callback = revertAvailabilityChangedHandler_;
 		if (callback && canRevertThread != wasAvailable)
 			output_.afterHeld(callback);
@@ -2455,9 +2467,27 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		revertAvailabilityChangedHandler_ = dg;
 	}
 
+	/// Published separately from ordinary turn status, including while output is held.
+	@property void onUndoTurnChanged(void delegate() callback)
+	{
+		undoTurnChangedHandler_ = callback;
+		output_.onHoldChanged = callback;
+	}
+
 	@property bool canRevertThread()
 	{
 		return threadRequestReady && betweenTurns;
+	}
+
+	/// The open native turn, if it can be named for an Undo preview.
+	final bool openNativeTurn(out string turnId) const
+	{
+		// A completion held behind an echo barrier has not reached history.
+		if (startInFlight_ || pendingMessages_.length || output_.hasHeldOutput
+			|| (turnInProgress && activeTurnId_.length == 0))
+			return false;
+		turnId = turnInProgress ? activeTurnId_ : null;
+		return true;
 	}
 
 	private bool threadRequestReady()
@@ -3972,6 +4002,73 @@ version (unittest) private final class TestCodexEchoOrder
 			"submission rejected");
 		connection.respond(request, response);
 	}
+}
+
+@("Codex publishes the named Undo turn after either start acknowledgement")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (notificationFirst; [false, true])
+	{
+		auto test = new TestCodexEchoOrder;
+		string[] published;
+		test.session.onUndoTurnChanged = () {
+			string openTurn;
+			if (test.session.openNativeTurn(openTurn))
+				published ~= openTurn;
+		};
+		string turnId;
+		assert(!test.session.openNativeTurn(turnId));
+		if (notificationFirst)
+			test.session.handleTurnStarted(TurnRef("turn"), null);
+		else
+			test.connection.respond(test.request, test.success());
+		drainNextTicks();
+		assert(published == ["turn"]);
+		assert(test.session.openNativeTurn(turnId) && turnId == "turn");
+
+		if (notificationFirst)
+			test.connection.respond(test.request, test.success());
+		else
+			test.session.handleTurnStarted(TurnRef("turn"), null);
+		test.echo();
+		test.complete();
+		drainNextTicks();
+		assert(published == ["turn", null]);
+		assert(test.session.openNativeTurn(turnId) && turnId is null);
+		test.submit("second");
+		test.connection.takeRequest("turn/start");
+		assert(!test.session.openNativeTurn(turnId));
+		test.submit("queued behind second");
+		assert(!test.session.openNativeTurn(turnId));
+	}
+}
+
+@("Codex Undo waits for a completed turn held behind the user echo")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto test = new TestCodexEchoOrder;
+	test.observeTurn();
+	string turnId;
+	bool[] available;
+	test.session.onUndoTurnChanged = () {
+		string openTurn;
+		available ~= test.session.openNativeTurn(openTurn);
+	};
+	test.echo();
+	test.connection.respond(test.request, test.success());
+	onNextTick(socketManager, {
+		test.complete();
+		assert(!test.session.openNativeTurn(turnId));
+		assert(test.order.length == 0);
+	});
+	drainNextTicks();
+	assert(test.order == ["accepted", "user_message", "result"]);
+	assert(available == [false, true]);
+	assert(test.session.openNativeTurn(turnId) && turnId is null);
 }
 
 // An echo and following tool start in one batch retain their native order
@@ -6988,10 +7085,11 @@ unittest
 	}
 }
 
-version (unittest) package(cydo) void deliverCodexUserEchoForTest(CodexSession session, string text)
+version (unittest) package(cydo) void deliverCodexUserEchoForTest(CodexSession session, string text, string turnId = "started")
 {
 	auto params = jsonParse!ItemStartedParams(
-		`{"threadId":"submission-thread","turnId":"started","item":{"id":"echo","type":"userMessage","content":[{"type":"text","text":`
+		`{"threadId":"submission-thread","turnId":` ~ toJson(turnId)
+		~ `,"item":{"id":"echo","type":"userMessage","content":[{"type":"text","text":`
 		~ toJson(text) ~ `}]}}`);
 	params.item.clientId = session.expectedEchoMessages_[0].wireId;
 	session.handleItemStarted(params, null);

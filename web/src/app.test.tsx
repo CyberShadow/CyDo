@@ -891,6 +891,7 @@ describe("server command errors", () => {
         tid,
         correlation_id: latestUndoRequestId(),
         messages_removed: 2,
+        scope: "scope-2",
         count_unit: "history_entries",
         can_revert_files: false,
       });
@@ -3978,6 +3979,7 @@ describe("completion-aware task loading", () => {
       anchor: "before:first",
       retainsPrompt: false,
       messagesRemoved: 1,
+      scope: "scope-1",
       canRevertFiles: false,
     } satisfies UndoPending;
 
