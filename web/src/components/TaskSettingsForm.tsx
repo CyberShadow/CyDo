@@ -1051,6 +1051,16 @@ export function TaskSettingsForm({
         ) : (
           promptPreview()
         )}
+        {!defaultsLoading &&
+          !gate &&
+          !lockedReason &&
+          !formDisabled &&
+          !gateReasonId && (
+            <p class="task-settings-note">
+              Editing templates requires{" "}
+              <code>sandbox.allow_privileged_task_overrides</code>.
+            </p>
+          )}
         {mode === "draft" && renderInlineErrors(template)}
       </section>
     </>

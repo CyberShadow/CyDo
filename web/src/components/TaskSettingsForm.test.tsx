@@ -358,6 +358,46 @@ it("shows the rendered first message and system prompt on their respective tabs"
   expect(button("System prompt")?.getAttribute("aria-pressed")).toBe("true");
 });
 
+const templateEditingSetting = "sandbox.allow_privileged_task_overrides";
+const templateEditingNote = "p.task-settings-note";
+
+it.each(["draft", "existing"] as const)(
+  "explains why template editing is unavailable below the %s preview",
+  (mode) => {
+    const { root, button } = mount({ mode });
+    const preview = root.querySelector(".task-settings-prompt-body")!;
+    const note = preview.nextElementSibling;
+    expect(note?.matches(templateEditingNote)).toBe(true);
+    expect(note?.textContent).toBe(
+      `Editing templates requires ${templateEditingSetting}.`,
+    );
+    expect(note?.querySelector("code")?.textContent).toBe(
+      templateEditingSetting,
+    );
+    expect(button("Edit template")).toBeUndefined();
+  },
+);
+
+it.each([
+  ["defaults are loading", { mode: "existing", defaults: undefined }],
+  ["the gate is enabled", { defaults: taskDefaults(true) }],
+  ["overrides are locked", { overridesLocked: true }],
+  ["the existing task is live", { mode: "existing", alive: true }],
+  ["the form is disabled", { disabledReason: "Task settings are unavailable" }],
+  [
+    "a privileged override was refused",
+    {
+      defaults: { ...defaults, read_only: true },
+      overrides: { read_only: false },
+    },
+  ],
+] as const)("omits the template editing note when %s", (_, props) => {
+  const { root } = mount(props);
+  expect(
+    root.querySelector(".task-settings-prompt")?.textContent,
+  ).not.toContain(templateEditingSetting);
+});
+
 it("keeps preview and resets a stored template while editing is gated", async () => {
   const { button, root, onOverridesChange } = mount({
     overrides: { prompt_template: "stored" },
