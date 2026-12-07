@@ -123,7 +123,7 @@ function EditableRawJson({
           />
           <div class="edit-actions">
             <button
-              class="btn btn-sm"
+              class="btn"
               onClick={() => {
                 setEditing(false);
               }}
@@ -131,7 +131,7 @@ function EditableRawJson({
               Cancel
             </button>
             <button
-              class="btn btn-sm btn-primary"
+              class="btn"
               onClick={() => {
                 onEditRaw!(seq, editText);
                 setEditing(false);

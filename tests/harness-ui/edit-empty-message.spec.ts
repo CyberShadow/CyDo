@@ -63,7 +63,10 @@ test(
     const editor = page.locator(".message.user-message.editing");
     await expect(editor.locator(".edit-textarea")).toBeVisible();
     await editor.locator(".edit-textarea").fill("");
-    await editor.locator(".edit-actions .btn-primary").click();
+    await editor
+      .locator(".edit-actions")
+      .getByRole("button", { name: "Save", exact: true })
+      .click();
     await expect
       .poll(() => reloadReasons.slice(editReloadStart))
       .toContain("edit");

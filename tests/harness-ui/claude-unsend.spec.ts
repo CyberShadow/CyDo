@@ -114,7 +114,10 @@ test(
     await wrapper.hover();
     await wrapper.locator('[title="Edit message"]').click();
     await page.locator(".edit-textarea").fill(edited);
-    await page.locator(".edit-actions .btn-primary").click();
+    await page
+      .locator(".edit-actions")
+      .getByRole("button", { name: "Save", exact: true })
+      .click();
 
     await expect(
       page.locator(".message.user-message.steering-message", {

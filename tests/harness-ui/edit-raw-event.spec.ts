@@ -178,7 +178,10 @@ test("edit raw JSON event persists to disk across reload", { tag: "@no-codex" },
   parsed._test_edit_marker = marker;
   await page.locator(".raw-edit-textarea").fill(JSON.stringify(parsed, null, 2));
 
-  await page.locator(".edit-actions .btn-primary").click();
+  await page
+    .locator(".edit-actions")
+    .getByRole("button", { name: "Save", exact: true })
+    .click();
 
   await expect(lastAssistantText(page, "Done.")).toBeVisible();
 
@@ -199,7 +202,10 @@ test("clearing raw JSON deletes the source line instead of writing null", { tag:
 
   await openRawEditor(page, "Done.");
   await page.locator(".raw-edit-textarea").fill("");
-  await page.locator(".edit-actions .btn-primary").click();
+  await page
+    .locator(".edit-actions")
+    .getByRole("button", { name: "Save", exact: true })
+    .click();
 
   await expect(page.locator(".source-view")).toBeHidden();
 
@@ -227,7 +233,10 @@ test("editing raw JSON to two top-level objects expands into two history lines",
   await page
     .locator(".raw-edit-textarea")
     .fill(`${firstObject}\n${secondObject}`);
-  await page.locator(".edit-actions .btn-primary").click();
+  await page
+    .locator(".edit-actions")
+    .getByRole("button", { name: "Save", exact: true })
+    .click();
 
   await expect(lastAssistantText(page, firstText)).toBeVisible();
   await expect(lastAssistantText(page, secondText)).toBeVisible();
@@ -249,7 +258,10 @@ test("invalid raw JSON edit is rejected and leaves the JSONL file unchanged", { 
 
   await openRawEditor(page, "Done.");
   await page.locator(".raw-edit-textarea").fill("null");
-  await page.locator(".edit-actions .btn-primary").click();
+  await page
+    .locator(".edit-actions")
+    .getByRole("button", { name: "Save", exact: true })
+    .click();
   const dialog = page.locator(".command-error-dialog");
   await expect(dialog).toContainText(/Invalid JSON|JSON objects/);
   await dialog.getByRole("button", { name: "Dismiss" }).click();
@@ -318,7 +330,10 @@ isolatedTest("editing the second identical raw line rewrites that physical JSONL
         const rewrittenValue = rewriteVisibleText(duplicateValue, duplicatePrompt, replacement);
 
         await page.locator(".raw-edit-textarea").fill(rewrittenValue);
-        await page.locator(".edit-actions .btn-primary").click();
+        await page
+          .locator(".edit-actions")
+          .getByRole("button", { name: "Save", exact: true })
+          .click();
 
         await expect(duplicatePromptText(page)).toHaveCount(1);
         await expect(
@@ -430,7 +445,10 @@ isolatedTest("editing replayed steering raw JSON rewrites the earlier enqueue li
         const rewrittenValue = rewriteVisibleText(currentValue, steeringPrompt, replacement);
 
         await page.locator(".raw-edit-textarea").fill(rewrittenValue);
-        await page.locator(".edit-actions .btn-primary").click();
+        await page
+          .locator(".edit-actions")
+          .getByRole("button", { name: "Save", exact: true })
+          .click();
 
         await expect(
           page.locator(".message.user-message", { hasText: steeringPrompt }),

@@ -951,14 +951,14 @@ const MessageView = memo(
             />
             <div class="edit-actions">
               <button
-                class="btn btn-sm"
+                class="btn"
                 onClick={() => {
                   setEditing(false);
                 }}
               >
                 Cancel
               </button>
-              <button class="btn btn-sm btn-primary" onClick={saveEdit}>
+              <button class="btn" onClick={saveEdit}>
                 Save
               </button>
             </div>
