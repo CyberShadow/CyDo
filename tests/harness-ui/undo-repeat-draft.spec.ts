@@ -10,7 +10,8 @@ import {
   chooseUndo,
 } from "./fixtures";
 
-test("undo restores the removed prompt when an identical prompt remains", async ({
+// Pi does not support conversation undo.
+test("undo restores the removed prompt when an identical prompt remains", { tag: "@no-pi" }, async ({
   page,
   agentType,
 }) => {

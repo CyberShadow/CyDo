@@ -409,9 +409,10 @@ test(
 
 // Codex excluded: the generic JSONL undo coverage excludes native Codex
 // rollback, tested separately (40647c8e).
+// Pi does not support conversation undo.
 test(
   "non-Codex live idle undo removes selected user or assistant history",
-  { tag: "@no-codex" },
+  { tag: ["@no-codex", "@no-pi"] },
   async ({ page, agentType }) => {
     const backups: number[] = [];
     page.on("websocket", (socket) => {

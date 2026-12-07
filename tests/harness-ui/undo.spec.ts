@@ -10,7 +10,8 @@ import {
   assistantText,
 } from "./fixtures";
 
-test("undo moves user message text to input box", async ({
+// Pi does not support conversation undo.
+test("undo moves user message text to input box", { tag: "@no-pi" }, async ({
   page,
   agentType,
 }) => {
@@ -157,9 +158,10 @@ test(
 
 // Codex excluded: checks the non-Codex JSONL undo path rather than Codex
 // native rollback (15d7792c).
+// Pi does not support conversation undo.
 test(
   "offline assistant undo retains its prompt",
-  { tag: "@no-codex" },
+  { tag: ["@no-codex", "@no-pi"] },
   async ({ page }) => {
     const prompt = "ASSISTANT_UNDO_PROMPT";
     const selected = "ASSISTANT_UNDO_SELECTED";

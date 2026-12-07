@@ -183,6 +183,48 @@ export function piHistoryEntries(path: string): any[] {
   return ancestry.reverse();
 }
 
+export function assertPiContinuationHistory(
+  path: string,
+  tool: "SwitchMode" | "Handoff",
+) {
+  const entries = piHistoryEntries(path);
+  const calls = entries
+    .filter(
+      (entry) => entry.type === "message" && entry.message.role === "assistant",
+    )
+    .flatMap((entry) => entry.message.content)
+    .filter(
+      (block) => block.type === "toolCall" && block.name === `mcp__cydo__${tool}`,
+    );
+  assert.equal(calls.length, 1, `Expected one native Pi ${tool} call`);
+  const [{ id: toolCallId }] = calls;
+  assert.ok(toolCallId, `Pi ${tool} call has a native ID`);
+
+  const resultIndex = entries.findIndex(
+    (entry) =>
+      entry.type === "message" &&
+      entry.message.role === "toolResult" &&
+      entry.message.toolCallId === toolCallId,
+  );
+  assert.ok(resultIndex >= 0, `Pi keeps the interrupted ${tool} result`);
+  const result = entries[resultIndex].message;
+  assert.equal(result.isError, true, `Pi ${tool} abort is an error result`);
+  assert.equal(result.content.length, 1);
+  const [abort] = result.content;
+  assert.equal(abort.type, "text");
+  assert.match(abort.text, /^(The|This) operation was aborted$/);
+
+  const acceptance = `Your \`${tool}\` call was reported to you as aborted, but it was accepted and took effect.`;
+  const corrected = entries.slice(resultIndex + 1).some(
+    (entry) =>
+      entry.type === "custom_message" &&
+      entry.customType === "cydo" &&
+      typeof entry.content === "string" &&
+      entry.content.startsWith(acceptance),
+  );
+  assert.equal(corrected, tool === "SwitchMode", `Pi ${tool} correction`);
+}
+
 export function expectPiProviderTools(
   request: { tools: { name: string }[] },
   expectedNames: string[],

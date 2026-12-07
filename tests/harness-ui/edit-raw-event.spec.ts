@@ -166,7 +166,8 @@ function createImportWorkDir(suffix: string): { workDir: string; workerHome: str
 
 // Raw events are edited in an agent's history file. Codex keeps its own
 // history, which has no file for CyDo to edit, so these exclude it.
-test("edit raw JSON event persists to disk across reload", { tag: "@no-codex" }, async ({
+// Pi does not support raw event editing.
+test("edit raw JSON event persists to disk across reload", { tag: ["@no-codex", "@no-pi"] }, async ({
   page,
   agentType,
 }) => {
@@ -193,7 +194,8 @@ test("edit raw JSON event persists to disk across reload", { tag: "@no-codex" },
 });
 
 // Edits a writable JSONL transcript. Codex serves native conversation history.
-test("clearing raw JSON deletes the source line instead of writing null", { tag: "@no-codex" }, async ({
+// Pi does not support raw event editing.
+test("clearing raw JSON deletes the source line instead of writing null", { tag: ["@no-codex", "@no-pi"] }, async ({
   page,
   agentType,
 }) => {
@@ -218,7 +220,8 @@ test("clearing raw JSON deletes the source line instead of writing null", { tag:
 });
 
 // Edits a writable JSONL transcript. Codex serves native conversation history.
-test("editing raw JSON to two top-level objects expands into two history lines", { tag: "@no-codex" }, async ({
+// Pi does not support raw event editing.
+test("editing raw JSON to two top-level objects expands into two history lines", { tag: ["@no-codex", "@no-pi"] }, async ({
   page,
   agentType,
 }) => {
@@ -249,7 +252,8 @@ test("editing raw JSON to two top-level objects expands into two history lines",
 });
 
 // Edits a writable JSONL transcript. Codex serves native conversation history.
-test("invalid raw JSON edit is rejected and leaves the JSONL file unchanged", { tag: "@no-codex" }, async ({
+// Pi does not support raw event editing.
+test("invalid raw JSON edit is rejected and leaves the JSONL file unchanged", { tag: ["@no-codex", "@no-pi"] }, async ({
   page,
   agentType,
 }) => {

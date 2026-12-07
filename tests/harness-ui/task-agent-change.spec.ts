@@ -47,9 +47,10 @@ type CaptureRecord = {
 };
 
 // The native-session continuity assertions use the Anthropic and OpenAI capture formats.
+// This fixture has no Pi agent aliases for same-session model changes.
 test(
   "resumes the same native session using the selected agent's model alias",
-  { tag: "@no-copilot" },
+  { tag: ["@no-copilot", "@no-pi"] },
   async ({ page, agentType }) => {
     const claude = agentType === "claude";
     const [original, replacement] = aliases(agentType);

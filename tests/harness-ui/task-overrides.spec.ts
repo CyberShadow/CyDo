@@ -47,22 +47,16 @@ test("a new task keeps its preset title and custom model across resume", async (
     claude: "claude-sonnet-4-20250514",
     codex: "codex-mini-latest",
     copilot: "gpt-4.1",
+    pi: "anthropic/claude-opus-4-6",
   } as const;
   const timeout = responseTimeout(agentType);
-  if (
-    agentType !== "claude" &&
-    agentType !== "codex" &&
-    agentType !== "copilot"
-  ) {
-    throw new Error(`Unexpected agent type: ${agentType}`);
-  }
   const model = models[agentType];
   const capturePath =
     agentType === "codex"
       ? process.env.MOCK_OPENAI_CAPTURE
-      : agentType === "claude"
-        ? process.env.MOCK_ANTHROPIC_CAPTURE
-        : undefined;
+      : agentType === "copilot"
+        ? undefined
+        : process.env.MOCK_ANTHROPIC_CAPTURE;
   if (agentType !== "copilot" && !capturePath) {
     throw new Error(`API request capture is unset for ${agentType}`);
   }
@@ -90,7 +84,7 @@ test("a new task keeps its preset title and custom model across resume", async (
             )?.model,
         { timeout },
       )
-      .toBe(model);
+      .toBe(model.replace(/^anthropic\//, ""));
   };
 
   await enterSession(page);
@@ -114,14 +108,21 @@ test("a new task keeps its preset title and custom model across resume", async (
   await expectModel(resumed, resumeStart, false);
 });
 
-// Only Claude and Codex expose the conversation request model in the mock API capture.
+// Copilot does not expose the conversation request model in the mock API capture.
 test(
   "a model edited on a dead task is used after Resume",
   { tag: "@no-copilot" },
   async ({ page, agentType }) => {
     const first = "dead task model initial probe";
     const resumed = "dead task model resumed probe";
-    const model = agentType === "codex" ? "gpt-5.3-codex" : "claude-opus-4-8";
+    const models = {
+      claude: "claude-opus-4-8",
+      codex: "gpt-5.3-codex",
+      pi: "anthropic/claude-opus-4-6",
+    };
+    if (agentType === "copilot") throw new Error("Copilot has no API capture");
+    const model = models[agentType];
+    const requestedModel = model.replace(/^anthropic\//, "");
     const capturePath =
       agentType === "codex"
         ? process.env.MOCK_OPENAI_CAPTURE
@@ -154,7 +155,7 @@ test(
           userText.includes(first),
       );
     expect(initialRequest?.model).toBeTruthy();
-    expect(initialRequest?.model).not.toBe(model);
+    expect(initialRequest?.model).not.toBe(requestedModel);
 
     const bar = page.locator(".task-bar:visible");
     const resume = bar.getByRole("button", { name: "Resume", exact: true });
@@ -186,7 +187,7 @@ test(
             .find(({ userText }) => userText === resumed)?.model,
         { timeout },
       )
-      .toBe(model);
+      .toBe(requestedModel);
   },
 );
 

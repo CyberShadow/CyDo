@@ -14,7 +14,7 @@ async function lastShellToolCall(
   agentType: AgentType,
   timeout: number,
 ) {
-  const toolName = agentType === "codex" ? "commandExecution" : "Bash";
+  const toolName = agentType === "codex" ? "commandExecution" : agentType === "pi" ? "bash" : "Bash";
   const toolCall = page
     .locator(".tool-call")
     .filter({ has: page.locator(".tool-name", { hasText: toolName }) })
@@ -40,7 +40,7 @@ test("semantic shell: heredoc write renders header/body/footer", async ({
   await sendMessage(page, "semantic shell heredoc");
 
   // Wait for the tool call to appear
-  const toolName = agentType === "codex" ? "commandExecution" : "Bash";
+  const toolName = agentType === "codex" ? "commandExecution" : agentType === "pi" ? "bash" : "Bash";
   const toolCall = page
     .locator(".tool-call")
     .filter({ has: page.locator(".tool-name", { hasText: toolName }) })
@@ -81,7 +81,7 @@ test("semantic shell: pipe read renders through file content preview", async ({
 
   await sendMessage(page, "semantic shell pipe read README.md");
 
-  const toolName = agentType === "codex" ? "commandExecution" : "Bash";
+  const toolName = agentType === "codex" ? "commandExecution" : agentType === "pi" ? "bash" : "Bash";
   const toolCall = page
     .locator(".tool-call")
     .filter({ has: page.locator(".tool-name", { hasText: toolName }) })
@@ -111,7 +111,7 @@ test("semantic shell: unrecognized pipe stage falls back to normal rendering", a
 
   await sendMessage(page, "semantic shell pipe reject README.md");
 
-  const toolName = agentType === "codex" ? "commandExecution" : "Bash";
+  const toolName = agentType === "codex" ? "commandExecution" : agentType === "pi" ? "bash" : "Bash";
   const toolCall = page
     .locator(".tool-call")
     .filter({ has: page.locator(".tool-name", { hasText: toolName }) })

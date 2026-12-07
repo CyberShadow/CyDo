@@ -128,9 +128,10 @@ async function assertChild(
 
 // Codex excluded: the test targets inclusive JSONL forks, with native Codex
 // forks covered separately (40647c8e).
+// Pi does not support conversation forks.
 test(
   "non-Codex fork boundaries retain the inclusive prefix and isolate parents",
-  { tag: "@no-codex" },
+  { tag: ["@no-codex", "@no-pi"] },
   async ({ page, agentType }) => {
     const user = await createParent(page, "LIVE_USER_FORK", agentType);
     const userParentHistory = await activeHistory(page);
@@ -261,7 +262,11 @@ test(
     const statusBand = activeStatusBand(page);
     await expect(statusBand).toHaveAttribute("data-status", "idle");
     await earlierAssistant.hover();
-    await expect(forkButton).toBeVisible();
+    if (agentType === "pi") {
+      await expect(forkButton).toHaveCount(0);
+    } else {
+      await expect(forkButton).toBeVisible();
+    }
 
     await sendMessage(page, "stall session");
     await expect(
@@ -270,7 +275,7 @@ test(
     await expect(statusBand).toHaveAttribute("data-status", "working");
     await earlierAssistant.hover();
 
-    if (agentType === "codex") {
+    if (agentType === "codex" || agentType === "pi") {
       await expect(forkButton).toHaveCount(0);
     } else {
       const beforeFork = await snapshotTids(page);

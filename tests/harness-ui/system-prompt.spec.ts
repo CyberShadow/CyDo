@@ -4,6 +4,7 @@ import {
   enterSession,
   sendMessage,
   responseTimeout,
+  piPromptRequest,
 } from "./fixtures";
 
 // Codex excluded: asserts the provider prompt channel, while Codex uses a
@@ -45,6 +46,16 @@ test("system_prompt_template is sent to the LLM API", { tag: "@no-codex" }, asyn
   await expect.poll(() => passedResults.count(), { timeout }).toBeGreaterThan(
     passCount,
   );
+  if (agentType === "pi") {
+    for (const marker of [rolePromptMarker, childSessionMarker]) {
+      const request = piPromptRequest((text) =>
+        text.includes(`\n\ncheck context contains ${marker}`),
+      );
+      expect(request.systemTextBlocks.join("\n")).toContain(
+        Buffer.from(marker, "base64").toString("utf8"),
+      );
+    }
+  }
 });
 
 // Codex only: checks the Codex user-input fallback for task system prompts

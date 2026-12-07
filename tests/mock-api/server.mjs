@@ -1611,6 +1611,7 @@ function handleMessages(req, res) {
           userText: extractLastUserText(messages),
           systemText: textBlocks(parsed.system),
           lastUserTextBlocks: textBlocks(users.at(-1)?.content),
+          systemTextBlocks: textBlocks(parsed.system),
           priorUserTextBlocks: users
             .slice(0, -1)
             .flatMap((message) => textBlocks(message.content)),

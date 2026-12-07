@@ -42,7 +42,7 @@ test("CreateWorktree creates a worktree without changing the session cwd", async
   await expect(assistantText(page, "Done.")).toBeVisible({ timeout });
   await sendMessage(page, "run command pwd");
 
-  const shellName = agentType === "codex" ? "commandExecution" : "Bash";
+  const shellName = agentType === "codex" ? "commandExecution" : agentType === "pi" ? "bash" : "Bash";
   const shell = toolCalls.filter({
     has: page.locator(".tool-name", { hasText: shellName }),
   });

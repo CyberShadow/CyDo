@@ -27,9 +27,10 @@ function readRequests(path: string): CaptureRecord[] {
 }
 
 // Copilot cannot switch models in a running session.
+// Pi does not support live model switching.
 test(
   "uses the live model and effort on subsequent turns and after resume",
-  { tag: "@no-copilot" },
+  { tag: ["@no-copilot", "@no-pi"] },
   async ({ page, agentType }) => {
     const claude = agentType === "claude";
     const model = claude ? "claude-opus-4-8" : "gpt-5.3-codex";

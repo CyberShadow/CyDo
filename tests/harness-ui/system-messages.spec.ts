@@ -5,6 +5,7 @@ import {
   sendMessage,
   responseTimeout,
   assistantText,
+  piPromptRequest,
 } from "./fixtures";
 
 // Codex excluded: the original generic UI case was explicitly scheduled on
@@ -21,6 +22,13 @@ test("first message renders as collapsed system-user-message with entry point la
   await expect(assistantText(page, "system-msg-test")).toBeVisible({
     timeout: responseTimeout(agentType),
   });
+
+  if (agentType === "pi") {
+    const request = piPromptRequest((text) =>
+      text.startsWith("[SYSTEM: Session start:"),
+    );
+    expect(request.userText).toContain(messageText);
+  }
 
   const userMsg = page
     .locator(".message.user-message.system-user-message")

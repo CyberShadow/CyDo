@@ -10,10 +10,10 @@ import {
 const TINY_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
 
-// Claude-only: the Anthropic mock validates the attached image.
+// Claude and Pi receive the image acknowledgment from the Anthropic mock.
 test(
   "send a picked image and restore it after reload",
-  { tag: "@claude-only" },
+  { tag: ["@claude-only", "@pi-only"] },
   async ({ page, agentType }) => {
     await enterSession(page);
     await sendMessage(page, 'reply with "composer ready"');

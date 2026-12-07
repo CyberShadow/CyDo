@@ -4,6 +4,7 @@ import {
   enterSession,
   sendMessage,
   responseTimeout,
+  piPromptRequest,
 } from "./fixtures";
 
 test("new system prompt is present after keep_context mode switch", async ({
@@ -30,6 +31,14 @@ test("new system prompt is present after keep_context mode switch", async ({
       })
       .first(),
   ).toBeVisible({ timeout: responseTimeout(agentType) });
+  if (agentType === "pi") {
+    const marker = "CYDO_TEST_MODE_B_GUIDANCE_MARKER";
+    const encodedMarker = Buffer.from(marker).toString("base64");
+    const request = piPromptRequest((text) =>
+      text.includes(`\n\ncheck context contains ${encodedMarker}`),
+    );
+    expect(request.systemTextBlocks.join("\n")).toContain(marker);
+  }
 });
 
 // Codex excluded: Codex carries task prompts through user input instead of
@@ -57,4 +66,17 @@ test("old system prompt is absent after keep_context mode switch", { tag: "@no-c
       })
       .first(),
   ).toBeVisible({ timeout: responseTimeout(agentType) });
+  if (agentType === "pi") {
+    const marker = "CYDO_TEST_MODE_A_GUIDANCE_MARKER";
+    const before = piPromptRequest((text) =>
+      text.includes("\n\ncall switchmode check_old_absent\n"),
+    );
+    expect(before.systemTextBlocks.join("\n")).toContain(marker);
+
+    const encodedMarker = Buffer.from(marker).toString("base64");
+    const request = piPromptRequest((text) =>
+      text.includes(`\n\ncheck context contains ${encodedMarker}`),
+    );
+    expect(request.systemTextBlocks.join("\n")).not.toContain(marker);
+  }
 });

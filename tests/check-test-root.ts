@@ -35,7 +35,7 @@ export default class CheckTestRoot implements Reporter {
       const { file, line } = test.location;
       const location = `${file}:${line}`;
       if (test.parent.project()?.name === "harness-ui" &&
-          test.tags.some((tag) => /^@(?:(?:claude|codex|copilot)-only|no-(?:claude|codex|copilot))$/.test(tag))) {
+          test.tags.some((tag) => /^@(?:(?:claude|codex|copilot|pi)-only|no-(?:claude|codex|copilot|pi))$/.test(tag))) {
         let lines = sourceLines.get(file);
         if (!lines) {
           lines = readFileSync(file, "utf8").split("\n");

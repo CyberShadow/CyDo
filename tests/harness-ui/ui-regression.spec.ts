@@ -29,7 +29,7 @@ test("tool result with Bash output renders correctly", async ({
   await enterSession(page);
   await sendMessage(page, "Please run command echo tool-result-test");
 
-  const toolName = agentType === "codex" ? "commandExecution" : "Bash";
+  const toolName = agentType === "codex" ? "commandExecution" : agentType === "pi" ? "bash" : "Bash";
   await expect(page.locator(".tool-name", { hasText: toolName })).toBeVisible({
     timeout: responseTimeout(agentType),
   });
@@ -82,7 +82,8 @@ test("tool result with Bash output renders correctly", async ({
   }
 });
 
-test("fork stays focused on forked session", async ({ page, agentType }) => {
+// Pi does not support conversation forks.
+test("fork stays focused on forked session", { tag: "@no-pi" }, async ({ page, agentType }) => {
   const frames: any[] = [];
   let postReloadFrameStart = 0;
   page.on("websocket", (ws) => {

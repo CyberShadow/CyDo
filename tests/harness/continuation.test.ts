@@ -8,6 +8,7 @@ import type { AgentType } from "../lib/agent";
 import { assistantText } from "../lib/rendered-fixtures";
 import { harnessTest } from "../lib/harness";
 import {
+  assertPiContinuationHistory,
   historyPathForTask,
   piHistoryEntries,
   readHistoryFile,
@@ -536,26 +537,7 @@ harnessTest(
         after.subarray(0, piBefore.bytes.length),
         piBefore.bytes,
       );
-      const entries = piHistoryEntries(path);
-      const result = entries.findIndex(
-        (entry) =>
-          entry.type === "message" &&
-          entry.message.role === "toolResult" &&
-          entry.message.toolName === "mcp__cydo__SwitchMode" &&
-          entry.message.isError,
-      );
-      assert.ok(result >= 0, "Pi keeps the interrupted SwitchMode result");
-      assert.ok(
-        entries
-          .slice(result + 1)
-          .some(
-            (entry) =>
-              entry.type === "custom_message" &&
-              entry.customType === "cydo" &&
-              JSON.stringify(entry.content).includes("SwitchMode"),
-          ),
-        "Pi persists the in-conversation SwitchMode correction",
-      );
+      assertPiContinuationHistory(path, "SwitchMode");
       return;
     }
 

@@ -1477,10 +1477,10 @@ EOF
               "Playwright manifest contains errors: ${builtins.toJSON report.errors}";
             report;
 
-          allAgents = [ "claude" "codex" "copilot" ];
+          allAgents = [ "claude" "codex" "copilot" "pi" ];
           defaultTestAgent = builtins.fromJSON (builtins.readFile ./tests/default-agent.json);
           kinds = {
-            harness    = { runner = "node";       agents = allAgents ++ [ "pi" ]; };
+            harness    = { runner = "node";       agents = allAgents; };
             backend    = { runner = "node";       agents = [ defaultTestAgent ]; };
             harness-ui = { runner = "playwright"; agents = allAgents; };
             ui         = { runner = "playwright"; agents = [ defaultTestAgent ]; };
@@ -1741,7 +1741,7 @@ EOF
                   excludedAgents = if runner == "node" then test.except or [] else map (lib.removePrefix "no-")
                     (builtins.filter (lib.hasPrefix "no-") test.tags);
                   tagAgents = onlyAgents ++ excludedAgents;
-                  unknownAgents = lib.subtractLists (allAgents ++ lib.optional (kind == "harness") "pi") tagAgents;
+                  unknownAgents = lib.subtractLists allAgents tagAgents;
                   label = "tests/${test.file}${lib.optionalString (test ? line) ":${toString test.line}"} (${test.title})";
                   matchingAgents = builtins.filter (agent:
                     let actualAgent = agentConfig.${agent}.agentType;

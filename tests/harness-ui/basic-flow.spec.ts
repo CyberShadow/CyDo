@@ -19,7 +19,7 @@ test("tool call flow", async ({ page, agentType }) => {
   await page.getByRole("button", { name: "Send" }).click();
 
   const timeout = responseTimeout(agentType);
-  const toolName = agentType === "codex" ? "commandExecution" : "Bash";
+  const toolName = agentType === "codex" ? "commandExecution" : agentType === "pi" ? "bash" : "Bash";
 
   await expect(page.locator(".tool-name", { hasText: toolName })).toBeVisible({
     timeout,

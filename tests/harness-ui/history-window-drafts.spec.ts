@@ -72,7 +72,8 @@ test(
   },
 );
 
-test("bounded undo recovers only the removed prompt", async ({
+// Pi does not support conversation undo.
+test("bounded undo recovers only the removed prompt", { tag: "@no-pi" }, async ({
   page,
   agentType,
 }) => {

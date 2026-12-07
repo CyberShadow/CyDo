@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { expect } from "@playwright/test";
 import type { Locator, Page, TestInfo } from "@playwright/test";
 import { hangTimeout } from "../../web/src/test-support/hangTimeout";
@@ -339,3 +340,20 @@ export async function expectUndoRefusalForUserMessage(
 export { expect } from "@playwright/test";
 export type { Locator, Page } from "@playwright/test";
 export type { AgentType };
+
+export function piPromptRequest(matches: (text: string) => boolean): {
+  userText: string;
+  systemTextBlocks: string[];
+} {
+  const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
+  if (!capture) throw new Error("MOCK_ANTHROPIC_CAPTURE is unset");
+  const request = readFileSync(capture, "utf8")
+    .trimEnd()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .findLast(
+      (record) => typeof record.userText === "string" && matches(record.userText),
+    );
+  if (!request) throw new Error("No matching Pi provider request");
+  return request;
+}

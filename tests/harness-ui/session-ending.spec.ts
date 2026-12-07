@@ -131,7 +131,8 @@ test("End during a running turn lets it finish", async ({
 
 // Copilot excluded: Copilot did not support the background-command fixture
 // when introduced (26ce19f2).
-test("background command output re-enters processing state", { tag: "@no-copilot" }, async ({
+// Pi does not support background commands.
+test("background command output re-enters processing state", { tag: ["@no-copilot", "@no-pi"] }, async ({
   page,
   agentType,
 }) => {

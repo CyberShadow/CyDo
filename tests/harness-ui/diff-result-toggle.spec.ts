@@ -14,7 +14,7 @@ test("diff result: toggle reveals raw git log output and headers", { tag: "@no-c
   await enterSession(page);
   const timeout = responseTimeout(agentType);
   await sendMessage(page, "semantic shell diff");
-  const toolName = agentType === "codex" ? "commandExecution" : "Bash";
+  const toolName = agentType === "codex" ? "commandExecution" : agentType === "pi" ? "bash" : "Bash";
   const toolCall = page
     .locator(".tool-call")
     .filter({ has: page.locator(".tool-name", { hasText: toolName }) })
