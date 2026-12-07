@@ -55,7 +55,7 @@ interface Entry {
 
 export class GitSubjectBatch {
   private entries = new Map<string, Entry>();
-  private controller = new AbortController();
+  private controller: AbortController | null | undefined;
   private observer?: IntersectionObserver;
   private scheduled = false;
   private pendingTargets = new Map<Element, number>();
@@ -71,6 +71,7 @@ export class GitSubjectBatch {
     element: Element | null,
     listener: () => void,
   ): () => void {
+    if (this.controller === null) return () => {};
     const key = gitSubjectKey(reference);
     let entry = this.entries.get(key);
     if (!entry) {
@@ -87,6 +88,7 @@ export class GitSubjectBatch {
     if (element) {
       subscription.elements.add(element);
       if (subscription.state.kind === "pending") {
+        const controller = (this.controller ??= new AbortController());
         this.observer ??= new IntersectionObserver((records) => {
           if (
             this.scheduled ||
@@ -99,7 +101,7 @@ export class GitSubjectBatch {
           this.scheduled = true;
           queueMicrotask(() => {
             this.scheduled = false;
-            if (!this.controller.signal.aborted) this.flush();
+            if (!controller.signal.aborted) this.flush(controller.signal);
           });
         });
         this.pendingTargets.set(element, performance.now());
@@ -117,12 +119,15 @@ export class GitSubjectBatch {
   }
 
   dispose(): void {
-    this.observer?.disconnect();
+    const controller = this.controller;
+    this.controller = null;
+    if (!controller) return;
+    this.observer!.disconnect();
     this.pendingTargets.clear();
-    this.controller.abort();
+    controller.abort();
   }
 
-  private flush(): void {
+  private flush(signal: AbortSignal): void {
     const references = [];
     for (const entry of this.entries.values()) {
       if (entry.state.kind !== "pending" || entry.elements.size === 0) continue;
@@ -134,7 +139,7 @@ export class GitSubjectBatch {
       references.push(entry.reference);
     }
     for (const chunk of chunkReferences(references))
-      void this.fetchChunk(chunk);
+      void this.fetchChunk(chunk, signal);
   }
 
   private update(entry: Entry, state: GitSubjectState) {
@@ -142,11 +147,13 @@ export class GitSubjectBatch {
     for (const listener of entry.listeners) listener();
   }
 
-  private async fetchChunk(references: GitCommitReference[]) {
+  private async fetchChunk(
+    references: GitCommitReference[],
+    signal: AbortSignal,
+  ) {
     const entries = references.map(
       (reference) => this.entries.get(gitSubjectKey(reference))!,
     );
-    const signal = this.controller.signal;
     let states: GitSubjectState[];
     try {
       const response = await fetch(`/api/git-commit-subjects?tid=${this.tid}`, {

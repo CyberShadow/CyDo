@@ -259,3 +259,13 @@ it("ignores a queued intersection after the same element is observed for a new r
   expect(fetchMock).toHaveBeenCalledTimes(1);
   expectPost(0, [second, third]);
 });
+
+it("does not start work when a chip subscribes after an unused batch was disposed", async () => {
+  batch.dispose();
+  const { element } = subscribe(first);
+  const intersect = observed.get(element);
+  intersect?.(true);
+  await Promise.resolve();
+  expect(intersect).toBeUndefined();
+  expect(fetchMock).not.toHaveBeenCalled();
+});
