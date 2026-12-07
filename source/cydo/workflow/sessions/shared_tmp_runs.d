@@ -62,6 +62,11 @@ struct SharedTmpRuns
 		run.exited = true;
 	}
 
+	version (unittest) package(cydo) Run trackedRunForTest(string path, int tid)
+	{
+		return runs_.get(path, null).get(tid, null);
+	}
+
 	SharedTmpExclusivity finish(Run run)
 	{
 		if (auto group = run.path in runs_)

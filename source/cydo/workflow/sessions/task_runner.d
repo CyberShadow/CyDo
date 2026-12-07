@@ -58,7 +58,7 @@ import cydo.workflow.sessions.yield_gates : YieldGateFinding, appendYieldNote, a
 	checkDiskCleanupGate, shouldEvaluateDiskCleanup, shouldRetryYieldGate;
 import cydo.runtime.storage.disk_usage : SharedTmpBaseline, snapshotSharedTmp;
 import cydo.workflow.sessions.disk_usage : DiskEvaluation;
-import cydo.workflow.sessions.shared_tmp_runs : SharedTmpRuns;
+import cydo.workflow.sessions.shared_tmp_runs : SharedTmpExclusivity, SharedTmpRuns;
 import cydo.domain.tasks.yield_gate : YieldGate;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
 import cydo.workflow.workspace.worktree : linkCheckoutFiles;
@@ -645,6 +645,66 @@ class TaskSessionRunner
 	{
 		host_.markYieldGateNagged(tid, finding.gate);
 		host_.requestYieldGateRetry(tid, finding);
+	}
+
+	private void runYieldGates(TaskData* task, bool isolateFilesystem,
+		void delegate() beginScan, Nullable!SharedTmpExclusivity delegate() takeCurrentScan,
+		void delegate() pass, void delegate(Exception, string) fail)
+	{
+		auto tid = task.tid;
+		YieldGateFinding finding;
+		try
+			finding = checkYieldGates(task.naggedYieldGates,
+				tid, host_.checkOutputGate, host_.checkWorktreeBranchGate);
+		catch (Exception e)
+		{
+			fail(e, "Pre-yield check failed");
+			return;
+		}
+		if (shouldRetryYieldGate(task.naggedYieldGates, finding))
+		{
+			refuseYield(tid, finding);
+			return;
+		}
+		if (!shouldEvaluateDiskCleanup(task.naggedYieldGates))
+		{
+			pass();
+			return;
+		}
+
+		long threshold;
+		string taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir;
+		Promise!DiskEvaluation evaluationPromise;
+		try
+		{
+			threshold = host_.currentConfig().disk_cleanup_threshold_bytes;
+			taskDir = host_.taskDir(task);
+			auto sharedTmpPath = host_.resolveSharedTmpPath(tid);
+			temporaryDir = taskTmpAgentPath(sharedTmpPath, tid, isolateFilesystem);
+			sharedTmpDir = isolateFilesystem ? "/tmp" : sharedTmpPath;
+			hostTemporaryDir = taskTmpHostPath(sharedTmpPath, tid);
+			evaluationPromise = host_.evaluateDiskUsage(tid);
+		}
+		catch (Exception e)
+		{
+			fail(e, "Disk usage evaluation failed");
+			return;
+		}
+		beginScan();
+		evaluationPromise.then((DiskEvaluation evaluation) {
+			auto exclusivity = takeCurrentScan();
+			if (exclusivity.isNull)
+				return;
+			auto diskFinding = checkDiskCleanupGate(evaluation, threshold,
+				taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir, exclusivity.get);
+			if (shouldRetryYieldGate(host_.getTask(tid).naggedYieldGates, diskFinding))
+				refuseYield(tid, diskFinding);
+			else
+				pass();
+		}, (Exception e) {
+			if (!takeCurrentScan().isNull)
+				fail(e, "Disk usage evaluation failed");
+		}).except(&failFast).ignoreResult();
 	}
 
 	private void failDiskGateEvaluation(int tid, Exception e,
@@ -1952,73 +2012,26 @@ public:
 			if (cleanExit && consumerWaiting && !current.lastTurnFailed)
 			{
 				beginYieldWindow(current);
-				auto finding = checkYieldGates(current.naggedYieldGates,
-					tid, host_.checkOutputGate, host_.checkWorktreeBranchGate);
-				if (shouldRetryYieldGate(current.naggedYieldGates, finding))
-				{
-					refuseYield(tid, finding);
-					return;
-				}
-				if (shouldEvaluateDiskCleanup(current.naggedYieldGates))
-				{
-					auto token = ++nextDiskGateToken_;
+				ulong token;
+				runYieldGates(current, launch.processLaunch.sandbox.isolate_filesystem, {
+					token = ++nextDiskGateToken_;
 					pendingDiskExits_[tid] = PendingDiskExit(token,
 						current.history.generation, current.status, exitCode, sharedTmpRun);
 					diskExitPending = true;
-					try
-					{
-						auto threshold = host_.currentConfig().disk_cleanup_threshold_bytes;
-						auto taskDir = host_.taskDir(current);
-						auto sharedTmpPath = host_.resolveSharedTmpPath(tid);
-						auto isolateFilesystem = launch.processLaunch.sandbox.isolate_filesystem;
-						auto temporaryDir = taskTmpAgentPath(sharedTmpPath, tid, isolateFilesystem);
-						auto sharedTmpDir = isolateFilesystem ? "/tmp" : sharedTmpPath;
-						auto hostTemporaryDir = taskTmpHostPath(sharedTmpPath, tid);
-						auto evaluationPromise = host_.evaluateDiskUsage(tid);
-						evaluationPromise.then((DiskEvaluation evaluation) {
-							auto pending = tid in pendingDiskExits_;
-							if (pending is null || pending.token != token)
-								return;
-							auto exit = *pending;
-							auto sharedTmpExclusivity = sharedTmpRuns_.finish(exit.sharedTmpRun);
-							pendingDiskExits_.remove(tid);
-							if (!exitStillAwaited(tid, exit))
-							{
-								tracef("Discarding stale disk evaluation for tid=%d token=%s", tid, token);
-								return;
-							}
-							auto task = host_.getTask(tid);
-							auto finding = checkDiskCleanupGate(evaluation, threshold,
-								taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir, sharedTmpExclusivity);
-							if (shouldRetryYieldGate(task.naggedYieldGates, finding))
-							{
-								refuseYield(tid, finding);
-							}
-							else
-							{
-								finishTaskExit(tid, exitCode);
-							}
-						}, (Exception e) {
-							auto pending = tid in pendingDiskExits_;
-							if (pending is null || pending.token != token)
-								return;
-							auto exit = *pending;
-							discardPendingExit(tid);
-							if (!exitStillAwaited(tid, exit))
-							{
-								tracef("Discarding stale disk evaluation for tid=%d token=%s", tid, token);
-								return;
-							}
-							failDiskGateEvaluation(tid, e);
-						}).except(&failFast).ignoreResult();
-					}
-					catch (Exception e)
-					{
-						discardPendingExit(tid);
-						failDiskGateEvaluation(tid, e);
-					}
-					return;
-				}
+				}, () {
+					auto pending = tid in pendingDiskExits_;
+					if (pending is null || pending.token != token)
+						return Nullable!SharedTmpExclusivity.init;
+					auto exit = *pending;
+					auto exclusivity = sharedTmpRuns_.finish(exit.sharedTmpRun);
+					pendingDiskExits_.remove(tid);
+					if (exitStillAwaited(tid, exit))
+						return Nullable!SharedTmpExclusivity(exclusivity);
+					tracef("Discarding stale disk evaluation for tid=%d token=%s", tid, token);
+					return Nullable!SharedTmpExclusivity.init;
+				}, () => finishTaskExit(tid, exitCode),
+					(Exception e, string subject) => failDiskGateEvaluation(tid, e, subject));
+				return;
 			}
 			finishTaskExit(tid, exitCode);
 		};

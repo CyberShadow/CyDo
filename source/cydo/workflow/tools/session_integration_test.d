@@ -193,7 +193,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 	bool unansweredFollowUp = false, bool branchOff = false,
 	bool isolateFilesystem = false, bool repeatReminderTurn = false, bool userEnd = false,
 	TaskStatus statusAtEnd = TaskStatus.active, bool overlappingSubtask = false,
-	bool failDiskSetup = false)
+	bool failDiskSetup = false, bool failBranchProbe = false)
 {
 	import ae.net.asockets : onNextTick, socketManager;
 	import std.algorithm.searching : canFind;
@@ -213,7 +213,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 	import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost;
 	import cydo.runtime.config : AgentConfig, WorkspaceConfig;
 	import cydo.workflow.sessions.yield_gates : evaluateWorktreeBranchGate;
-	import cydo.workflow.workspace.worktree : WorktreeHeadStatus;
+	import cydo.workflow.workspace.worktree : worktreeHeadStatus, WorktreeHeadStatus;
 
 	withGitMetadataLaunchFixture(gitEnv, "cydo-yield-gate-" ~ caseName,
 		(GitMetadataLaunchFixture fixture) {
@@ -274,8 +274,9 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			auto diskRetryError = new Exception("simulated disk retry failure");
 			enum diskSetupError = "simulated disk setup failure";
 			bool diskSetupFailureArmed;
+			string exitingSharedTmpPath;
 			SharedTmpRuns.Run exitedRun;
-			int diagnostics;
+			string[] diagnostics;
 			DiskEvaluation diskEvaluation;
 			diskEvaluation.usage.totalBytes = highDisk ? 10_485_760 : 0;
 			auto sharedTmp = buildPath(fixture.root, "shared-tmp");
@@ -308,9 +309,9 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					if (diskSetupFailureArmed)
 					{
 						assert(tid == 1);
-						auto pending = tid in runner.pendingDiskExits_;
-						assert(pending !is null);
-						exitedRun = pending.sharedTmpRun;
+						assert(tid !in runner.pendingDiskExits_);
+						if (exitingSharedTmpPath !is null)
+							exitedRun = runner.sharedTmpRuns_.trackedRunForTest(exitingSharedTmpPath, tid);
 						diskSetupFailureArmed = false;
 						throw new Exception(diskSetupError);
 					}
@@ -321,7 +322,12 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				tryAgentForTask: (int tid) => agent,
 				broadcastTask: (int tid, TranslatedEvent event) {},
 				appendTaskDiagnostic: (int tid, string subject, string body) {
-					diagnostics++;
+					diagnostics ~= subject;
+					if (failBranchProbe)
+					{
+						assert(subject == "Pre-yield check failed" && body.canFind("rev-parse"));
+						return;
+					}
 					assert(subject == (diskRetryFails
 						? "Failed to request disk cleanup" : "Disk usage evaluation failed"));
 					assert(body == (diskRetryFails
@@ -345,6 +351,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				},
 				checkWorktreeBranchGate: (int tid) {
 					assert(tid == 1);
+					if (failBranchProbe)
+						worktreeHeadStatus(buildPath(fixture.root, "removed-worktree"), 7);
 					auto status = WorktreeHeadStatus(branchOff ? "abc" : null, "", "abc");
 					return evaluateWorktreeBranchGate(status, fixture.linkedCheckout, 7);
 				},
@@ -740,7 +748,11 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			}
 			else if (!consumerWaiting)
 				runner.requestDead(1).ignoreResult();
-			diskSetupFailureArmed = failDiskSetup;
+			if (failDiskSetup)
+			{
+				exitingSharedTmpPath = tasks[1].launch.sandbox.sharedTmpPath;
+				diskSetupFailureArmed = true;
+			}
 			if (retryFails)
 			{
 				bool failureObserved;
@@ -752,17 +764,28 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			}
 			else
 				agent.session.exit(exitCode);
+			if (failBranchProbe)
+			{
+				drainNextTicks();
+				assert(tasks[1].status == TaskStatus.failed && tasks[1].error.canFind("rev-parse"));
+				assert(diagnostics == ["Pre-yield check failed"]);
+				assert(1 !in runner.pendingDiskExits_);
+				assert(scans == 0 && retries == 0 && deliveries == 0 && failedDeliveries == 1);
+				return;
+			}
 			if (failDiskSetup)
 			{
+				drainNextTicks();
 				assert(exitedRun !is null);
+				assert(runner.sharedTmpRuns_.trackedRunForTest(exitingSharedTmpPath, 1) is null);
 				assert(scans == 0 && retries == 0 && diskRetries == 0);
 				assert((1 in runner.pendingDiskExits_) is null && !runner.taskCanKill(1));
-				assert(diagnostics == 1 && tasks[1].error == diskSetupError);
+				assert(diagnostics == ["Disk usage evaluation failed"] && tasks[1].error == diskSetupError);
 				assert(tasks[1].status == TaskStatus.failed);
 				assert(failedDeliveries == 1 && deliveries == 0);
 
 				// A later unrelated run would change attribution if the exited run were still tracked.
-				auto unrelatedRun = runner.sharedTmpRuns_.start(sharedTmp, 2, (int tid) => 0);
+				auto unrelatedRun = runner.sharedTmpRuns_.start(exitingSharedTmpPath, 2, (int tid) => 0);
 				scope (exit) runner.sharedTmpRuns_.finish(unrelatedRun);
 				assert(runner.sharedTmpRuns_.finish(exitedRun) == SharedTmpExclusivity.alone);
 				return;
@@ -1176,6 +1199,7 @@ unittest
 		false, false, false, false, true);
 }
 
+@("a clean child exit fails and releases its shared temporary run when scan setup throws")
 unittest
 {
 	auto gitEnv = testGitEnvironment();
@@ -1375,4 +1399,12 @@ unittest
 		else
 			assert(delivered && !backend.hasRestoredWork(1));
 	}
+}
+
+@("a clean child exit fails when the pre-yield branch probe throws")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "exit-branch-probe-throws", true, true, false, 0,
+		false, false, false, failBranchProbe: true);
 }
