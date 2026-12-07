@@ -4,13 +4,13 @@ import { act } from "preact/test-utils";
 import {
   afterAll,
   expect,
+  TestRunner,
   type RunnerTaskResult,
   type RunnerTestCase,
 } from "vitest";
-import { getCurrentTest } from "vitest/suite";
 
 type Flush = () => void;
-// Vitest 3.2.4 uses these fields internally for context.skip().
+// Vitest uses these fields internally for context.skip().
 type SkipResult = RunnerTaskResult & { pending?: boolean; note?: string };
 type Escape = {
   testName: string | undefined;
@@ -29,10 +29,12 @@ type Work = {
 const realSetTimeout = globalThis.setTimeout.bind(globalThis);
 const realClearTimeout = globalThis.clearTimeout.bind(globalThis);
 const workByTest = new Map<RunnerTestCase | undefined, Work>();
-const verdicts = new WeakMap<
-  RunnerTestCase,
-  { errors: string[]; skip: RunnerTestCase["context"]["skip"] }
->();
+type Verdict = {
+  errors: string[];
+  reported?: Pick<Error, "name" | "message" | "stack">;
+  skip: RunnerTestCase["context"]["skip"];
+};
+const verdicts = new WeakMap<RunnerTestCase, Verdict>();
 let installed = false;
 let closed = false;
 let component: string | undefined;
@@ -50,7 +52,7 @@ function schedule(flush: Flush) {
   // to the row current at commit time, whether it came from an ended row or
   // from file-scope work drained at row start. The run still fails and names
   // both components. Recovering the original scope would need timing heuristics.
-  const test = getCurrentTest();
+  const test = TestRunner.getCurrentTest();
   const work = workByTest.get(test) ?? {
     pending: new Set<Entry>(),
     deliveryErrors: [],
@@ -165,7 +167,7 @@ function rowVerdict(test: RunnerTestCase) {
   if (prior) return prior;
 
   const { skip } = test.context;
-  const verdict = { errors: [] as string[], skip };
+  const verdict: Verdict = { errors: [], skip };
   verdicts.set(test, verdict);
   // Failure callbacks run after our cleanup. They must not be able to
   // bypass onAfterRunTask by dynamically skipping an already-invalid row.
@@ -200,7 +202,7 @@ export function registerEffectCleanup(test: RunnerTestCase) {
     drain(work);
   }
   const verdict = rowVerdict(test);
-  // Vitest 3.2.4 runs onTestFinished in reverse registration order after
+  // Vitest runs onTestFinished in reverse registration order after
   // afterEach and fixture cleanup. The runner registers us before user hooks.
   // onTestFailed runs later, and afterAll reports any work it leaves behind.
   test.context.onTestFinished(() => {
@@ -219,17 +221,25 @@ export function registerEffectCleanup(test: RunnerTestCase) {
   });
 }
 
+export function reportEffectViolations(test: RunnerTestCase) {
+  const verdict = verdicts.get(test);
+  if (!verdict?.errors.length) return;
+  const { name, message, stack } = new Error(verdict.errors.join("\n\n"));
+  const reported = (verdict.reported ??= { name, message, stack });
+  Object.assign(reported, { name, message, stack });
+  test.result ??= { state: "fail" };
+  test.result.state = "fail";
+  const errors = (test.result.errors ??= []);
+  if (!errors.includes(reported)) errors.push(reported);
+}
+
 export function applyEffectVerdict(test: RunnerTestCase) {
   const verdict = verdicts.get(test);
   if (!verdict) return;
-  const { errors, skip } = verdict;
-  Object.assign(test.context, { skip });
+  // A clean retry or it.fails can turn an earlier violation into a pass.
+  reportEffectViolations(test);
+  Object.assign(test.context, { skip: verdict.skip });
   verdicts.delete(test);
-  if (!errors.length) return;
-  const { name, message, stack } = new Error(errors.join("\n\n"));
-  test.result ??= { state: "fail" };
-  test.result.state = "fail";
-  (test.result.errors ??= []).push({ name, message, stack });
 }
 
 function installScheduler() {

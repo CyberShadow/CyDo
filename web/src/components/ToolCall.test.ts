@@ -539,6 +539,15 @@ describe("tool input views", () => {
           if (JSON.stringify(value) === JSON.stringify(original)) continue;
           const input = structuredClone(sample);
           inputObject(input, ownerPath)[key] = value;
+          if (
+            ownerPath.length === 0 &&
+            key === "command" &&
+            typeof value === "string"
+          ) {
+            // The raw fallback can already show the text before parsing
+            // completes. Populate the cache before rendering that command.
+            await analyzeEmbedded(toolProgram("bash"), value);
+          }
           renderInput(root, fixture, input);
           const hasRemainder = () =>
             fieldRows(root, key).length > 0 ||

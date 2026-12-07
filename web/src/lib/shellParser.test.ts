@@ -507,7 +507,7 @@ it("uses every failure position regardless of traversal order", async () => {
   expect(earliestShellFailurePosition([])).toBeNull();
 });
 
-describe.sequential("shell parser service", () => {
+describe("shell parser service", { concurrent: false }, () => {
   it("normalizes all 4,000 commands in a long && chain", async () => {
     // A per-character sweep would repeatedly parse this generated 4,000-command chain.
     const service = await freshRealByteService(false);
@@ -1324,6 +1324,8 @@ describe.sequential("shell parser service", () => {
     expect(firstParse).toHaveBeenCalledTimes(9);
     expect(firstSetup.init).toHaveBeenCalledTimes(1);
 
+    // Resetting modules leaves spies on the external parser in place.
+    vi.restoreAllMocks();
     const secondService = await freshShellParser();
     const initGate = deferred<undefined>();
     const init = vi

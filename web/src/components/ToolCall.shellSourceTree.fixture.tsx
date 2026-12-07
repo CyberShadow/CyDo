@@ -1,6 +1,6 @@
 import { h, render } from "preact";
 import { act } from "preact/test-utils";
-import { expect, vi } from "vitest";
+import { expect, vi, type MockInstance } from "vitest";
 import * as treeSitter from "web-tree-sitter";
 import * as parser from "../lib/shellParser";
 import * as semanticApi from "../lib/shellSemantic";
@@ -163,7 +163,7 @@ export async function lifecycle(
   const bashLanguageGate = deferred<Uint8Array>(signal);
   const loadRuntime = vi.fn(() => runtimeGate.promise);
   const loadLanguage = vi.fn(() => bashLanguageGate.promise);
-  let init: ReturnType<typeof vi.spyOn> | undefined;
+  let init: MockInstance<typeof treeSitter.Parser.init> | undefined;
 
   if (mode === "urls") {
     const actualInit = treeSitter.Parser.init.bind(treeSitter.Parser);
@@ -299,7 +299,7 @@ export async function initFailure(
   const bashLanguageGate = deferred<Uint8Array>(signal);
   const loadRuntime = vi.fn(() => runtimeGate.promise);
   const loadLanguage = vi.fn(() => bashLanguageGate.promise);
-  let init: ReturnType<typeof vi.spyOn> | undefined;
+  let init: MockInstance<typeof treeSitter.Parser.init> | undefined;
 
   processLike.on("unhandledRejection", listener);
   try {

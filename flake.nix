@@ -329,7 +329,7 @@ EOF
             inherit version;
             src = frontendSrc;
             inherit nodejs;
-            npmDepsHash = "sha256-00QisDJcPlNE4gAWkXu12wIMvZnIWNNDS2jYMjshtaM=";
+            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
 
             buildPhase = ''
               runHook preBuild
@@ -358,7 +358,7 @@ EOF
             inherit version;
             src = frontendSrc;
             inherit nodejs;
-            npmDepsHash = "sha256-00QisDJcPlNE4gAWkXu12wIMvZnIWNNDS2jYMjshtaM=";
+            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
             dontNpmBuild = true;
 
             installPhase = ''
@@ -1446,7 +1446,7 @@ EOF
             version = "0.1.0";
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-00QisDJcPlNE4gAWkXu12wIMvZnIWNNDS2jYMjshtaM=";
+            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
             postPatch = ''
               mkdir -p workspace/web
               ln -s "$PWD/src" "$PWD/tsconfig.json" "$PWD/node_modules" workspace/web/
@@ -1809,7 +1809,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-00QisDJcPlNE4gAWkXu12wIMvZnIWNNDS2jYMjshtaM=";
+            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
 
             buildPhase = ''
               runHook preBuild
@@ -1826,7 +1826,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-00QisDJcPlNE4gAWkXu12wIMvZnIWNNDS2jYMjshtaM=";
+            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
 
             buildPhase = ''
               runHook preBuild
@@ -1843,7 +1843,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-00QisDJcPlNE4gAWkXu12wIMvZnIWNNDS2jYMjshtaM=";
+            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
 
             buildPhase = ''
               runHook preBuild
@@ -1860,7 +1860,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-00QisDJcPlNE4gAWkXu12wIMvZnIWNNDS2jYMjshtaM=";
+            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
 
             buildPhase = ''
               runHook preBuild
@@ -1878,7 +1878,7 @@ EOF
             inherit version;
             src = frontendSrc;
             nodejs = pkgs.nodejs_22;
-            npmDepsHash = "sha256-00QisDJcPlNE4gAWkXu12wIMvZnIWNNDS2jYMjshtaM=";
+            npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
 
             nativeBuildInputs = [ pkgs.python314 ];
             CYDO_TEST_PYTHON = "${pkgs.python314}/bin/python3";

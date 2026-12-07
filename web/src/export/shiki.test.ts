@@ -43,13 +43,13 @@ const generatedRuntime = {
   },
 };
 
-type FakeHighlighter = {
-  loadLanguage: ReturnType<typeof vi.fn>;
-};
+type FakeHighlighter = ReturnType<typeof fakeHighlighter>;
 
 function fakeHighlighter() {
   return {
-    loadLanguage: vi.fn().mockResolvedValue(undefined),
+    loadLanguage: vi
+      .fn<(...languages: unknown[]) => Promise<void>>()
+      .mockResolvedValue(undefined),
   };
 }
 

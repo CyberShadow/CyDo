@@ -590,9 +590,12 @@ describe("task bar", () => {
   });
 
   it.each([
-    new MouseEvent("click", { bubbles: true }),
-    new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
-  ])("closes on %s before passive effects run", async (event) => {
+    { name: "click", event: new MouseEvent("click", { bubbles: true }) },
+    {
+      name: "Escape",
+      event: new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+    },
+  ])("closes on $name before passive effects run", async ({ event }) => {
     const root = roots.create();
     roots.render(bar({ tid: 42 }), root);
     const toggle = root.querySelector<HTMLButtonElement>(

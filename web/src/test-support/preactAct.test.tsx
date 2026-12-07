@@ -2,7 +2,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { joinedRows } from "./preactAct";
 
-describe.sequential("joinedRows", { shuffle: false }, () => {
+describe("joinedRows", { concurrent: false, shuffle: false }, () => {
   const run = joinedRows();
   let xSettledAt: number | undefined;
   let xSignal: AbortSignal | undefined;

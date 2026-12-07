@@ -35,6 +35,13 @@ export default class PreactEffectRunner extends TimeoutIsolationRunner {
     if (task.type === "test") this.guard?.registerEffectCleanup(task);
   }
 
+  onAfterRetryTask(task: RunnerTask) {
+    // Vitest 4 requires an error entry to retry a failed attempt.
+    if (task.type === "test" && task.result?.state === "fail") {
+      this.guard?.reportEffectViolations(task);
+    }
+  }
+
   override onAfterRunTask(task: RunnerTask) {
     if (task.type === "test") this.guard?.applyEffectVerdict(task);
     super.onAfterRunTask(task);
