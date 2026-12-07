@@ -22,7 +22,11 @@ import { waitFor } from "./test-support/waitFor";
 import type { ControlledImageStore } from "./controlledImageStore";
 import { resetTaskForReload } from "./historyReplayReset";
 import type { ControlMessage } from "./protocol";
-import type { DraftViewSnapshot, TaskManager } from "./useSessionManager";
+import type {
+  DraftView,
+  DraftViewSnapshot,
+  TaskManager,
+} from "./useSessionManager";
 import { makeTaskState, type TaskState, type UndoPending } from "./types";
 import { createOrdinaryDraftStore } from "./ordinaryDraftStore";
 
@@ -37,7 +41,7 @@ const state = vi.hoisted(() => ({
   agentUsage: {} as TaskManager["agentUsage"],
   sendPermissionPromptResponse: vi.fn(),
   editPermissionDraft: vi.fn<TaskManager["editPermissionDraft"]>(),
-  draftView: null as TaskManager["draftView"],
+  draftView: null as DraftView | null,
   activeTaskId: null as string | null,
   activeWorkspace: null as string | null,
   activeProject: null as string | null,
@@ -140,6 +144,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
     });
   };
   return {
+    ...actual,
     useTaskManager: (...args: Parameters<typeof actual.useTaskManager>) => {
       if (liveManager.enabled) {
         liveManager.manager = actual.useTaskManager(...args);
@@ -220,7 +225,10 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         sendPermissionPromptCancelTimeout: vi.fn(),
         editMessage: vi.fn(),
         editRawEvent: vi.fn(),
-        draftView: state.draftView,
+        draftRoute: state.draftView,
+        draftComposer: state.draftView
+          ? { subscribe: () => () => {}, getSnapshot: () => state.draftView }
+          : null,
         routeProjectNotFound: null,
         workspaces: state.workspaces,
         entryPoints: state.entryPoints,

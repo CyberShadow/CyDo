@@ -39,6 +39,7 @@ import type { TaskState } from "./types";
 import { WriteBatch } from "./writeBatch";
 import { deepFreeze } from "./testing/deepFreeze";
 import type {
+  DraftView,
   DraftViewSnapshot,
   TaskManager,
   TaskSnapshotEntry,
@@ -317,9 +318,14 @@ vi.mock("./outbox", async (importOriginal) => {
   };
 });
 
-import { getLiveTaskForTest, useTaskManager } from "./useSessionManager";
+import {
+  getLiveTaskForTest,
+  useDraftComposer,
+  useTaskManager,
+} from "./useSessionManager";
 
-let manager: TaskManager | null = null;
+type ManagerUnderTest = TaskManager & { draftView: DraftView | null };
+let manager: ManagerUnderTest | null = null;
 let root: HTMLDivElement;
 let showDraftComposer: boolean;
 let imageStore: ControlledImageStore;
@@ -376,8 +382,14 @@ let renderOrdinaryComposer:
   | undefined;
 
 function ManagerProbe() {
-  manager = useTaskManager(testState.addToast, imageStore, draftImageUploads);
-  const { draftView, tasksLoaded } = manager;
+  const taskManager = useTaskManager(
+    testState.addToast,
+    imageStore,
+    draftImageUploads,
+  );
+  const draftView = useDraftComposer(taskManager.draftComposer);
+  manager = { ...taskManager, draftView };
+  const { tasksLoaded } = manager;
   const draftTask = useTidProjection(
     draftView?.remoteTid ?? null,
     draftBannerMetadata,
@@ -443,7 +455,7 @@ function replyWithEmptyHistory(
   connection.onControlMessage?.({ type: "task_history_end", tid });
 }
 
-async function renderManager(): Promise<TaskManager> {
+async function renderManager(): Promise<ManagerUnderTest> {
   await act(() => {
     render(h(ManagerProbe, {}), root);
   });
@@ -451,7 +463,7 @@ async function renderManager(): Promise<TaskManager> {
 }
 
 function commitRouteBeforePassiveEffects(
-  beforeEffects: (committed: TaskManager) => void,
+  beforeEffects: (committed: ManagerUnderTest) => void,
 ): Promise<void> {
   return act(() => {
     render(h(ManagerProbe, {}), root);

@@ -2,7 +2,7 @@ import { ordinaryDraftIndicatorPresent } from "./taskProjections";
 import type { TaskTypeChangeChoice } from "./protocol";
 import type { WorkspaceInfo } from "./generated/protocol";
 import { useLayoutExternalStore } from "./useLayoutExternalStore";
-import { TaskStore, type TaskReader } from "./taskStore";
+import { Channel, TaskStore, type TaskReader } from "./taskStore";
 import type { DraftImageUploads } from "./draftImageUploads";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
@@ -230,6 +230,7 @@ interface DraftViewBase {
 
 export interface UnresolvedDraftView extends DraftViewBase {
   kind: "unresolved";
+  remoteTid: null;
 }
 
 export interface DraftViewSnapshot extends DraftViewBase {
@@ -261,6 +262,46 @@ export interface DraftViewSnapshot extends DraftViewBase {
 }
 
 export type DraftView = UnresolvedDraftView | DraftViewSnapshot;
+
+type DraftRouteBase = Pick<
+  DraftViewBase,
+  "viewKey" | "workspace" | "projectName" | "projectPath" | "remoteTid"
+>;
+
+export type DraftRoute =
+  | (DraftRouteBase & { kind: "unresolved"; remoteTid: null })
+  | (DraftRouteBase & { kind: "resolved"; editorId: EditorId });
+
+export interface DraftComposer {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => DraftView | null;
+}
+
+export function useDraftComposer(composer: DraftComposer | null) {
+  return useLayoutExternalStore(
+    composer?.subscribe ?? subscribeNothing,
+    composer?.getSnapshot ?? noDraftView,
+  );
+}
+
+const noDraftView = () => null;
+
+function createDraftStore() {
+  const channel = new Channel();
+  return {
+    state: createDraftState(),
+    subscribe: channel.subscribe,
+    publish() {
+      for (const listener of channel.listeners) listener();
+    },
+  };
+}
+
+function draftRemoteTid(editor: EditorState) {
+  return editor.remote.kind === "present" || editor.remote.kind === "deleting"
+    ? editor.remote.tid
+    : null;
+}
 
 export interface TaskPanelSettings {
   defaults?: {
@@ -364,7 +405,8 @@ export interface TaskManager {
   editMessage: (tid: number, uuid: string, content: string) => void;
   sendSuggestionFeedback: (tid: number, traceId: string, note: string) => void;
   editRawEvent: (tid: number, seq: number, content: string) => void;
-  draftView: DraftView | null;
+  draftRoute: DraftRoute | null;
+  draftComposer: DraftComposer | null;
   routeProjectNotFound: { workspace: string; projectName: string } | null;
   workspaces: WorkspaceInfo[];
   entryPoints: EntryPointInfo[];
@@ -477,10 +519,7 @@ function makeDraftViewSnapshot(
     workspace: editor.project.workspace,
     projectName,
     projectPath: editor.project.projectPath,
-    remoteTid:
-      editor.remote.kind === "present" || editor.remote.kind === "deleting"
-        ? editor.remote.tid
-        : null,
+    remoteTid: draftRemoteTid(editor),
     text:
       editor.desired.kind === "editing"
         ? (editor.desired.send?.text ?? form.text)
@@ -1124,8 +1163,7 @@ export function useTaskManager(
   const tasksListPhaseRef = useRef<"awaiting" | "receiving" | "complete">(
     "awaiting",
   );
-  const draftStateRef = useRef<DraftState>(createDraftState());
-  const [draftRevision, setDraftRevision] = useState(0);
+  const [draftStore] = useState(createDraftStore);
   const requestedProjectTypesRef = useRef(new Map<string, number>());
   const createRuntimeRef = useRef(
     new Map<
@@ -1162,10 +1200,6 @@ export function useTaskManager(
   >(() => {
     throw new Error("Draft effect executor is not installed");
   });
-
-  const refreshDraftView = useCallback(() => {
-    setDraftRevision((revision) => revision + 1);
-  }, []);
 
   const rebuildDraftIndexes = useCallback(
     (state: DraftState) => {
@@ -1241,10 +1275,10 @@ export function useTaskManager(
 
   const applyDraftEvent = useCallback(
     (event: DraftEvent) => {
-      const previous = draftStateRef.current;
+      const previous = draftStore.state;
       const result = reduceDraft(previous, event);
       if (result.state === previous) return result;
-      draftStateRef.current = result.state;
+      draftStore.state = result.state;
       rebuildDraftIndexes(result.state);
       if (controlledImageStore) {
         for (const key of Object.keys(previous.editors) as EditorId[]) {
@@ -1260,10 +1294,10 @@ export function useTaskManager(
           }
         }
       }
-      refreshDraftView();
+      draftStore.publish();
       return result;
     },
-    [controlledImageStore, rebuildDraftIndexes, refreshDraftView],
+    [controlledImageStore, draftStore, rebuildDraftIndexes],
   );
 
   const taskAttachmentView = useCallback(
@@ -1280,7 +1314,7 @@ export function useTaskManager(
 
   const editorAttachmentCount = useCallback(
     (editorId: EditorId, excludeId?: string) => {
-      const { remote } = getEditor(draftStateRef.current, editorId);
+      const { remote } = getEditor(draftStore.state, editorId);
       const entry = controlledImageStore?.entries.get(editorId);
       if (remote.kind === "present") {
         const { persisted, pending } = taskAttachmentView(remote.tid);
@@ -1292,13 +1326,13 @@ export function useTaskManager(
         ? count - 1
         : count;
     },
-    [controlledImageStore, taskAttachmentView],
+    [controlledImageStore, draftStore, taskAttachmentView],
   );
 
   const drainControlledEntry = useCallback(
     (editorId: EditorId) => {
       const entry = controlledImageStore!.entries.get(editorId)!;
-      const { remote } = getEditor(draftStateRef.current, editorId);
+      const { remote } = getEditor(draftStore.state, editorId);
       if (remote.kind === "present" && entry.images.length) {
         draftImageUploads!.start(remote.tid, entry.images);
         publishControlledImageEntry(entry, [], entry.refusals);
@@ -1316,6 +1350,7 @@ export function useTaskManager(
       applyDraftEvent,
       controlledImageStore,
       draftImageUploads,
+      draftStore,
       editorAttachmentCount,
     ],
   );
@@ -1653,7 +1688,7 @@ export function useTaskManager(
           }
 
           case "create-task": {
-            const editor = getEditor(draftStateRef.current, effect.editorId);
+            const editor = getEditor(draftStore.state, effect.editorId);
             connRef.current?.createTask(
               editor.project.workspace,
               editor.project.projectPath,
@@ -1799,7 +1834,7 @@ export function useTaskManager(
           case "delete-task": {
             const uuid = tidToUuid.get(effect.tid);
             if (uuid !== undefined) unpublishTask(uuid);
-            const editor = getEditor(draftStateRef.current, effect.editorId);
+            const editor = getEditor(draftStore.state, effect.editorId);
             returnFromDeletedDraft(editor.project, effect.tid);
             connRef.current?.deleteTask(effect.tid);
             break;
@@ -1836,6 +1871,7 @@ export function useTaskManager(
       applyDraftEvent,
       draftImageUploads,
       taskAttachmentView,
+      draftStore,
       returnFromDeletedDraft,
       ordinaryDraftStore,
       projectDraft,
@@ -2212,7 +2248,7 @@ export function useTaskManager(
       reason?: string,
     ) => {
       const { desired, remote, observed } = getEditor(
-        draftStateRef.current,
+        draftStore.state,
         editorId,
       );
       if (desired.kind !== "submitting") {
@@ -2274,7 +2310,7 @@ export function useTaskManager(
       );
       return desired;
     },
-    [applyDraftEvent, executeDraftEffects],
+    [applyDraftEvent, draftStore, executeDraftEffects],
   );
 
   const handleControlMessage = useCallback(
@@ -2323,7 +2359,7 @@ export function useTaskManager(
             case "recovered-draft":
               break;
             case "draft":
-              if (draftStateRef.current.editors[owner.editorId])
+              if (draftStore.state.editors[owner.editorId])
                 executeDraftEffects(
                   applyDraftEvent({
                     type: "write-result",
@@ -2440,7 +2476,7 @@ export function useTaskManager(
             ? correlationToEditorRef.current.get(correlationId)
             : undefined;
           const before = editorId
-            ? getEditor(draftStateRef.current, editorId)
+            ? getEditor(draftStore.state, editorId)
             : undefined;
           if (editorId && correlationId && before?.remote.kind === "creating") {
             if (
@@ -2457,7 +2493,7 @@ export function useTaskManager(
               );
             const desired = before.desired;
             const attachedProjectName =
-              draftStateRef.current.newTaskByProject[
+              draftStore.state.newTaskByProject[
                 createProjectKey(workspace, projectPath)
               ] === editorId
                 ? currentDraftRouteProjectName(before.project, null)
@@ -2599,7 +2635,7 @@ export function useTaskManager(
           executeDraftEffects(effects);
           const owner = controlledOwnerByTidRef.current.get(tid);
           if (!owner) break;
-          const { desired } = getEditor(draftStateRef.current, owner.editorId);
+          const { desired } = getEditor(draftStore.state, owner.editorId);
           if (
             desired.kind === "submitting" &&
             status === "failed" &&
@@ -2628,7 +2664,7 @@ export function useTaskManager(
             submissionCorrelationToEditorRef.current.get(correlation_id) ??
             correlationToEditorRef.current.get(correlation_id);
           if (editorId) {
-            const { desired } = getEditor(draftStateRef.current, editorId);
+            const { desired } = getEditor(draftStore.state, editorId);
             const images =
               desired.kind === "submitting" ? desired.images : undefined;
             const display =
@@ -2818,7 +2854,7 @@ export function useTaskManager(
             controlledOwnerByTidRef.current.get(tid)?.editorId ??
             tombstoneTidToEditorRef.current.get(tid);
           const deletedSlot = editorId
-            ? getEditor(draftStateRef.current, editorId)
+            ? getEditor(draftStore.state, editorId)
             : null;
           const deletedProject = deletedSlot?.project ?? null;
           const wasDeleting = deletedSlot?.remote.kind === "deleting";
@@ -2984,6 +3020,7 @@ export function useTaskManager(
       taskRoute,
       executeDraftEffects,
       materializeDraftTask,
+      draftStore,
       removeTaskIdentity,
       draftImageUploads,
       updateTaskSettings,
@@ -3406,15 +3443,81 @@ export function useTaskManager(
   ]);
 
   const activeTid = parseTaskId(activeTaskId);
+  const routeDraftProject = useMemo(
+    () => resolveRouteProject(parsed),
+    [parsed, renderedConnectionEpoch, resolveRouteProject, workspaces],
+  );
+
+  const selectedTid = activeTid;
+  const draftProjectKey = routeDraftProject
+    ? createProjectKey(
+        routeDraftProject.workspace,
+        routeDraftProject.projectPath,
+      )
+    : null;
+  // Draft form edits preserve this snapshot, so only routing and metadata
+  // changes can schedule a manager render through the draft store.
+  const getDraftStructure = useMemo(() => {
+    let cached:
+      | {
+          metadata: DraftState["metadata"];
+          editorId: EditorId | undefined;
+          project: EditorState["project"] | undefined;
+          remoteTid: number | null;
+          tombstoned: boolean;
+        }
+      | undefined;
+    return () => {
+      const state = draftStore.state;
+      const editorId =
+        activeTaskId === null
+          ? draftProjectKey === null
+            ? undefined
+            : state.newTaskByProject[draftProjectKey]
+          : selectedTid === null
+            ? undefined
+            : controlledOwnerByTidRef.current.get(selectedTid)?.editorId;
+      const editor =
+        editorId === undefined ? undefined : getEditor(state, editorId);
+      const project = editor?.project;
+      const remoteTid = editor ? draftRemoteTid(editor) : null;
+      const tombstoned =
+        selectedTid !== null &&
+        tombstoneTidToEditorRef.current.has(selectedTid);
+      if (
+        cached?.metadata === state.metadata &&
+        cached.editorId === editorId &&
+        cached.project === project &&
+        cached.remoteTid === remoteTid &&
+        cached.tombstoned === tombstoned
+      )
+        return cached;
+      return (cached = {
+        metadata: state.metadata,
+        editorId,
+        project,
+        remoteTid,
+        tombstoned,
+      });
+    };
+  }, [activeTaskId, draftProjectKey, draftStore, selectedTid]);
+  const draftStructure = useLayoutExternalStore(
+    draftStore.subscribe,
+    getDraftStructure,
+  );
+  const {
+    metadata: draftMetadata,
+    editorId: routeEditorId,
+    tombstoned,
+  } = draftStructure;
+  const projectEntryPoints = draftMetadata.catalogs;
+
   // Track the task and ownership inputs to the redirect and history guards.
-  // Draft index changes bump draftRevision, so ownership is rechecked on render.
   const activeRouteKey = useLayoutExternalStore(
     activeTid === null ? subscribeNothing : store.subscribeTid(activeTid),
     () => {
       if (activeTid === null) return "null";
-      const held =
-        controlledOwnerByTidRef.current.has(activeTid) ||
-        tombstoneTidToEditorRef.current.has(activeTid);
+      const held = routeEditorId !== undefined || tombstoned;
       const task = store.getByTid(activeTid);
       return JSON.stringify(
         task
@@ -3546,13 +3649,6 @@ export function useTaskManager(
     requestTaskHistory,
   ]);
 
-  const routeDraftProject = useMemo(
-    () => resolveRouteProject(parsed),
-    [parsed, renderedConnectionEpoch, resolveRouteProject, workspaces],
-  );
-
-  const projectEntryPoints = draftStateRef.current.metadata.catalogs;
-
   // Project task types are keyed by the canonical workspace metadata path,
   // which only exists after the workspace bootstrap has arrived.
   useEffect(() => {
@@ -3609,8 +3705,8 @@ export function useTaskManager(
         activeTid === null ||
         !connected ||
         !routeDraftProject?.projectPath ||
-        controlledOwnerByTidRef.current.has(activeTid) ||
-        tombstoneTidToEditorRef.current.has(activeTid)
+        routeEditorId !== undefined ||
+        tombstoned
       )
         return null;
       const draft = store.projectTid(activeTid, persistedDraft);
@@ -3655,7 +3751,7 @@ export function useTaskManager(
     if (activeTaskId === null) {
       const { workspace, projectPath } = routeDraftProject;
       const projectKey = createProjectKey(workspace, projectPath);
-      if (!draftStateRef.current.newTaskByProject[projectKey]) {
+      if (!draftStore.state.newTaskByProject[projectKey]) {
         dispatchDraftIntent({
           type: "attach-new-task",
           project: { workspace, projectPath },
@@ -3669,7 +3765,8 @@ export function useTaskManager(
     activeTaskId,
     connected,
     dispatchDraftIntent,
-    draftRevision,
+    draftStore,
+    routeEditorId,
     isCurrentOpenEpoch,
     openPersistedEvent,
     renderedConnectionEpoch,
@@ -3680,7 +3777,7 @@ export function useTaskManager(
     (editorId: EditorId, text: string) => {
       const count = editorAttachmentCount(editorId);
       dispatchDraftIntent({ type: "set-attachment-count", editorId, count });
-      const editor = getEditor(draftStateRef.current, editorId);
+      const editor = getEditor(draftStore.state, editorId);
       const blank = text.trim() === "";
       let successor: CompositionId | undefined;
       if (
@@ -3694,12 +3791,12 @@ export function useTaskManager(
       }
       dispatchDraftIntent({ type: "edit-text", editorId, text, successor });
     },
-    [dispatchDraftIntent, editorAttachmentCount],
+    [dispatchDraftIntent, draftStore, editorAttachmentCount],
   );
 
   const removeDraftAttachment = useCallback(
     (editorId: EditorId, id: string) => {
-      const { remote, desired } = getEditor(draftStateRef.current, editorId);
+      const { remote, desired } = getEditor(draftStore.state, editorId);
       if (desired.kind !== "editing" || desired.send)
         throw new Error("Only an editing draft can remove attachments");
       if (remote.kind === "present") {
@@ -3737,6 +3834,7 @@ export function useTaskManager(
       controlledImageStore,
       dispatchDraftIntent,
       draftImageUploads,
+      draftStore,
       editorAttachmentCount,
     ],
   );
@@ -4176,7 +4274,7 @@ export function useTaskManager(
     [globalCatalogKey, projectTypeInfo, routeCatalogKey],
   );
 
-  const policyAgents = draftStateRef.current.metadata.agents;
+  const policyAgents = draftMetadata.agents;
   const taskAllowedAgents = useCallback<TaskManager["taskAllowedAgents"]>(
     (task) => {
       const types = projectTypeInfo.get(
@@ -4200,28 +4298,48 @@ export function useTaskManager(
         }
       : null;
 
-  const draftView = useMemo<DraftView | null>(() => {
+  const draftRoute = useMemo<DraftRoute | null>(() => {
     if (!routeDraftProject || routeProjectNotFound) return null;
-    const projectKey = createProjectKey(
-      routeDraftProject.workspace,
-      routeDraftProject.projectPath,
-    );
-    const editorId =
-      activeTaskId === null
-        ? draftStateRef.current.newTaskByProject[projectKey]
-        : activeTid === null
-          ? undefined
-          : (controlledOwnerByTidRef.current.get(activeTid)?.editorId ??
-            openPersistedEvent?.editorId);
+    const { workspace, projectName, projectPath } = routeDraftProject;
+    const editorId = routeEditorId ?? openPersistedEvent?.editorId;
     if (!editorId) {
       if (activeTaskId !== null) return null;
       return {
         kind: "unresolved",
-        viewKey: `route:${routeDraftProject.workspace}\0${routeDraftProject.projectName}`,
-        workspace: routeDraftProject.workspace,
-        projectName: routeDraftProject.projectName,
-        projectPath: routeDraftProject.projectPath,
+        viewKey: `route:${workspace}\0${projectName}`,
+        workspace,
+        projectName,
+        projectPath,
         remoteTid: null,
+      };
+    }
+    const project = openPersistedEvent?.project ?? draftStructure.project;
+    if (project?.workspace !== workspace || project.projectPath !== projectPath)
+      return null;
+    return {
+      kind: "resolved",
+      editorId,
+      viewKey: editorId,
+      workspace,
+      projectName,
+      projectPath,
+      remoteTid: openPersistedEvent?.snapshot.tid ?? draftStructure.remoteTid,
+    };
+  }, [
+    activeTaskId,
+    draftStructure,
+    openPersistedEvent,
+    routeDraftProject,
+    routeProjectNotFound,
+    routeEditorId,
+  ]);
+
+  const draftComposer = useMemo<DraftComposer | null>(() => {
+    if (!draftRoute) return null;
+    const { subscribe } = draftStore;
+    if (draftRoute.kind === "unresolved") {
+      const view: UnresolvedDraftView = {
+        ...draftRoute,
         text: "",
         entryPoint: "",
         agent: "",
@@ -4231,61 +4349,60 @@ export function useTaskManager(
         submitReady: false,
         composerResetToken: 0,
       };
+      return { subscribe: subscribeNothing, getSnapshot: () => view };
     }
-    // Render a qualifying numeric route in the same commit as its snapshot.
-    // The layout effect commits this same transition before the view can edit.
-    const state = openPersistedEvent
-      ? reduceDraft(draftStateRef.current, openPersistedEvent).state
-      : draftStateRef.current;
-    const editor = getEditor(state, editorId);
-    if (
-      editor.project.workspace !== routeDraftProject.workspace ||
-      editor.project.projectPath !== routeDraftProject.projectPath
-    )
-      return null;
-    return makeDraftViewSnapshot(
-      state,
-      editor,
-      editorId,
-      routeDraftProject.projectName,
-      !connected,
-      editorMetadataReady(state, editorId),
-      editorSubmittable(state, editorId),
-      composerResetEpochRef.current,
-      editDraftText,
-      removeDraftAttachment,
-      dispatchDraftIntent,
-      submitDraft,
-      {
-        prompts:
-          editor.remote.kind === "present"
-            ? taskPrompts[editor.remote.tid]
-            : undefined,
-        requestPrompts: () => {
-          if (
-            editor.remote.kind === "present" &&
-            editor.desired.kind !== "none"
-          )
-            connRef.current?.requestTaskPrompts(
-              editor.remote.tid,
-              editor.desired.text,
-            );
-        },
+    const { editorId, projectName } = draftRoute;
+    let previousState: DraftState | undefined;
+    let view: DraftViewSnapshot | null = null;
+    return {
+      subscribe,
+      getSnapshot: () => {
+        let state = draftStore.state;
+        if (state === previousState) return view;
+        previousState = state;
+        // A qualifying route can render before its layout effect opens it.
+        if (openPersistedEvent && !state.editors[editorId])
+          state = reduceDraft(state, openPersistedEvent).state;
+        const editor = state.editors[editorId];
+        if (!editor) return (view = null);
+        const remoteTid =
+          editor.remote.kind === "present" ? editor.remote.tid : null;
+        return (view = makeDraftViewSnapshot(
+          state,
+          editor,
+          editorId,
+          projectName,
+          !connected,
+          editorMetadataReady(state, editorId),
+          editorSubmittable(state, editorId),
+          composerResetEpochRef.current,
+          editDraftText,
+          removeDraftAttachment,
+          dispatchDraftIntent,
+          submitDraft,
+          {
+            prompts: remoteTid === null ? undefined : taskPrompts[remoteTid],
+            requestPrompts: () => {
+              if (remoteTid !== null && editor.desired.kind !== "none")
+                connRef.current?.requestTaskPrompts(
+                  remoteTid,
+                  editor.desired.text,
+                );
+            },
+          },
+        ));
       },
-    );
+    };
   }, [
-    activeTaskId,
     connected,
     dispatchDraftIntent,
-    taskPrompts,
-    draftRevision,
+    draftRoute,
+    draftStore,
     editDraftText,
-    removeDraftAttachment,
     openPersistedEvent,
-    routeDraftProject,
-    routeProjectNotFound,
-    activeTid,
+    removeDraftAttachment,
     submitDraft,
+    taskPrompts,
   ]);
 
   const tasksLoaded =
@@ -4344,7 +4461,8 @@ export function useTaskManager(
     editMessage,
     sendSuggestionFeedback,
     editRawEvent,
-    draftView,
+    draftRoute,
+    draftComposer,
     routeProjectNotFound,
     readInputDraft,
     workspaces,
@@ -4352,7 +4470,7 @@ export function useTaskManager(
     typeInfo: resolvedTypeInfo,
     taskAllowedAgents,
     agents: policyAgents ?? emptyAgents,
-    defaultTaskType: draftStateRef.current.metadata.entryPoint ?? "",
+    defaultTaskType: draftMetadata.entryPoint ?? "",
     activeWorkspace,
     activeProject,
     notices,

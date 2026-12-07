@@ -14,6 +14,7 @@ export class MockConnection {
   setAskUserDraft = vi.fn<Connection["setAskUserDraft"]>();
   setPermissionDraft = vi.fn<Connection["setPermissionDraft"]>();
   sendAskUserResponse = vi.fn<Connection["sendAskUserResponse"]>();
+  createTask = vi.fn<Connection["createTask"]>();
   saveDraft = vi.fn<Connection["saveDraft"]>();
   requestTaskTypes = vi.fn<Connection["requestTaskTypes"]>();
   requestTaskPrompts = vi.fn<Connection["requestTaskPrompts"]>();
@@ -52,7 +53,7 @@ function countRenders() {
   const restoreRender = replaceProperty(hooks, "__r", (vnode: VNode) => {
     if (typeof vnode.type === "function") {
       const name = vnode.type.name.replace(
-        /^(Sidebar|SidebarItem|MessageView|SystemBanner|WelcomePage|SearchPopup|SessionViewInner|TranscriptHost|ComposerArea|AskUserFormHost|PermissionPromptFormHost|DraftSessionView)2$/,
+        /^(DocumentTitleSync|Sidebar|SidebarItem|MessageView|SystemBanner|WelcomePage|SearchPopup|SessionViewInner|TranscriptHost|ComposerArea|AskUserFormHost|PermissionPromptFormHost|DraftSessionHost|DraftSessionView)2$/,
         "$1",
       );
       renders.set(name, (renders.get(name) ?? 0) + 1);
@@ -80,6 +81,7 @@ function countRenders() {
 
   return () => {
     const counts = {
+      DocumentTitleSync: renders.get("DocumentTitleSync") ?? 0,
       App: renders.get("App") ?? 0,
       AppContent: renders.get("AppContent") ?? 0,
       Sidebar: renders.get("Sidebar") ?? 0,
@@ -96,6 +98,7 @@ function countRenders() {
       AskUserFormHost: renders.get("AskUserFormHost") ?? 0,
       PermissionPromptFormHost: renders.get("PermissionPromptFormHost") ?? 0,
       PermissionPromptForm: renders.get("PermissionPromptForm") ?? 0,
+      DraftSessionHost: renders.get("DraftSessionHost") ?? 0,
       DraftSessionView: renders.get("DraftSessionView") ?? 0,
       AskUserForm: renders.get("AskUserForm") ?? 0,
     };

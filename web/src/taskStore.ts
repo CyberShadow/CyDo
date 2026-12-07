@@ -9,7 +9,7 @@ type IndexKey<Name extends TaskIndexName> = Exclude<
   undefined
 >;
 
-class Channel {
+export class Channel {
   readonly listeners = new Set<Listener>();
   constructor(
     readonly subscribe: Subscribe = (listener) => {

@@ -30,7 +30,12 @@ import {
   useState,
 } from "preact/hooks";
 import { Router, Route } from "preact-iso";
-import { useTaskManager, type TaskManager } from "./useSessionManager";
+import {
+  useDraftComposer,
+  useTaskManager,
+  type DraftComposer,
+  type TaskManager,
+} from "./useSessionManager";
 import { parseTaskId } from "./routing";
 import { NotificationEffects } from "./useNotifications";
 import { useToast } from "./useToast";
@@ -59,6 +64,16 @@ import {
   resetControlledImageStore,
 } from "./controlledImageStore";
 import "./e2e";
+
+function DraftSessionHost({
+  composer,
+  ...props
+}: Omit<Parameters<typeof DraftSessionView>[0], "draftView"> & {
+  composer: DraftComposer;
+}) {
+  const draftView = useDraftComposer(composer);
+  return draftView && <DraftSessionView {...props} draftView={draftView} />;
+}
 
 function shortProjectName(projectName: string): string {
   const slash = projectName.lastIndexOf("/");
@@ -223,7 +238,8 @@ function AppContent() {
     editMessage,
     sendSuggestionFeedback,
     editRawEvent,
-    draftView,
+    draftRoute,
+    draftComposer,
     routeProjectNotFound,
     workspaces,
     entryPoints,
@@ -340,13 +356,14 @@ function AppContent() {
   const activeTaskPaneRenderable =
     active !== null &&
     !active.pendingEmpty &&
-    !(draftView?.kind === "resolved" && draftView.remoteTid === active.tid);
+    !(draftRoute?.kind === "resolved" && draftRoute.remoteTid === active.tid);
 
   const { outlineOpen, closeOutline, toggleOutline } = useOutlinePane(
     activeTaskPaneRenderable && active.tid !== null,
   );
 
-  const draftTid = draftView?.kind === "resolved" ? draftView.remoteTid : null;
+  const draftTid =
+    draftRoute?.kind === "resolved" ? draftRoute.remoteTid : null;
   const draftTask = useTidProjection(draftTid, draftBannerMetadata, store);
   const handleDraftArchive = useCallback(() => {
     if (draftTid === null) return;
@@ -654,7 +671,7 @@ function AppContent() {
   );
 
   const unresolvedProjectMessage =
-    draftView?.kind === "unresolved" &&
+    draftRoute?.kind === "unresolved" &&
     workspaces.find((ws) => ws.name === activeWorkspace)?.discovery ===
       "pending"
       ? "Scanning projects…"
@@ -723,15 +740,15 @@ function AppContent() {
               </AgentUsageContext.Provider>
               {connected ? (
                 <>
-                  {draftView && (
+                  {draftRoute && draftComposer && (
                     <div
-                      key={draftView.viewKey}
+                      key={draftRoute.viewKey}
                       style={{ display: "contents" }}
                     >
-                      <DraftSessionView
+                      <DraftSessionHost
                         heicConversion={heicConversion}
                         getHeicConversion={getHeicConversion}
-                        draftView={draftView}
+                        composer={draftComposer}
                         unresolvedProjectMessage={unresolvedProjectMessage}
                         taskDriver={draftTask?.driver}
                         savedTypeAllowedAgents={
@@ -761,8 +778,8 @@ function AppContent() {
                     .filter(
                       (pane) =>
                         !(
-                          draftView?.kind === "resolved" &&
-                          draftView.remoteTid === pane.tid
+                          draftRoute?.kind === "resolved" &&
+                          draftRoute.remoteTid === pane.tid
                         ) &&
                         !pane.pendingEmpty &&
                         (pane.everLoaded ||
@@ -847,7 +864,7 @@ function AppContent() {
                         />
                       );
                     })}
-                  {!draftView && !activeTaskPaneRenderable && (
+                  {!draftRoute && !activeTaskPaneRenderable && (
                     <>
                       {placeholderBar}
                       <div class="session-empty">

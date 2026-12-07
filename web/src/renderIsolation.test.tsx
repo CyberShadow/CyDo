@@ -118,6 +118,7 @@ function observeTranscriptRenders() {
 }
 
 const idlePaneCounts = {
+  DocumentTitleSync: 0,
   App: 0,
   AppContent: 0,
   WelcomePage: 0,
@@ -132,6 +133,7 @@ const idlePaneCounts = {
   AskUserFormHost: 0,
   PermissionPromptFormHost: 0,
   PermissionPromptForm: 0,
+  DraftSessionHost: 0,
   DraftSessionView: 0,
   MessageView: 0,
   rowBuilds: 0,
@@ -235,28 +237,139 @@ async function mountProjectTask(
   const { root, flushPublication } = app;
   expect(root.querySelector(".error-boundary")?.textContent).toBeUndefined();
   await flushPublication(() => {
-    publishWorkspaces(backgroundProjectName);
-    connection.onControlMessage({
-      type: "server_status",
-      protocol_fingerprint: PROTOCOL_FINGERPRINT,
-      dev_mode: false,
-      build_id: "",
-      ui: {
-        history: { initial_events: 100 },
-        usage: { coloring: "pace", remaining: false },
-        sidebar: { order: "oldest_first", sort: "creation" },
-      },
-      heic_conversion: { available: true },
-      auth_enabled: false,
-    });
-    connection.onControlMessage({
-      type: "tasks_list",
-      complete: true,
-      tasks,
-    });
+    publishProject(tasks, backgroundProjectName);
   });
   return { ...app, ...transcriptRenders };
 }
+
+function publishProject(
+  tasks: TaskListEntry[],
+  backgroundProjectName?: string,
+) {
+  publishWorkspaces(backgroundProjectName);
+  connection.onControlMessage({
+    type: "server_status",
+    protocol_fingerprint: PROTOCOL_FINGERPRINT,
+    dev_mode: false,
+    build_id: "",
+    ui: {
+      history: { initial_events: 100 },
+      usage: { coloring: "pace", remaining: false },
+      sidebar: { order: "oldest_first", sort: "creation" },
+    },
+    heic_conversion: { available: true },
+    auth_enabled: false,
+  });
+  connection.onControlMessage({
+    type: "tasks_list",
+    complete: true,
+    tasks,
+  });
+}
+
+it("isolates new-task composer keystrokes before and after draft creation", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  try {
+    const { root, flushPublication, takeCounts } =
+      await mountAppForRenderCounts("/source/project", <App />);
+    await flushPublication(() => {
+      publishProject([taskEntry(backgroundTid)]);
+      const entry = {
+        name: "entry",
+        task_type: "blank",
+        default_agent: "agent",
+        allowed_agents: ["agent"],
+        description: "",
+        model_class: "",
+        read_only: false,
+      };
+      connection.onControlMessage({
+        type: "task_types_list",
+        workspace: "",
+        project_path: "",
+        entry_points: [entry],
+        type_info: [],
+        default_task_type: "entry",
+      });
+      connection.onControlMessage({
+        type: "project_task_types_list",
+        workspace: "source",
+        project_path: projectPath,
+        entry_points: [entry],
+        type_info: [],
+      });
+      connection.onControlMessage({
+        type: "agents_list",
+        agents: [{ name: "agent", driver: "claude" }],
+        default_agent: "agent",
+      });
+    });
+    const type = async (value: string) => {
+      const textarea =
+        root.querySelector<HTMLTextAreaElement>(".input-textarea")!;
+      expect(textarea.disabled).toBe(false);
+      await act(() => {
+        textarea.value = value;
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(
+        root.querySelector<HTMLTextAreaElement>(".input-textarea")?.value,
+      ).toBe(value);
+      return takeCounts();
+    };
+    takeCounts();
+    const beforeCreate = await type("A");
+    expect(connection.createTask).not.toHaveBeenCalled();
+    await act(() => {
+      vi.advanceTimersByTime(16);
+    });
+    expect(connection.createTask).toHaveBeenCalledTimes(1);
+    const correlationId = connection.createTask.mock.lastCall?.[5];
+    assert(correlationId);
+    await flushPublication(() => {
+      connection.onControlMessage({
+        type: "task_created",
+        tid,
+        workspace: "source",
+        project_path: projectPath,
+        correlation_id: correlationId,
+        agent_name: "agent",
+      });
+    });
+    expect(location.pathname).toBe(`/source/project/task/${tid}`);
+    const writeId = connection.saveDraft.mock.lastCall?.[3];
+    assert(writeId);
+    await act(() => {
+      connection.onControlMessage({
+        type: "task_write_result",
+        tid,
+        correlation_id: writeId,
+      });
+    });
+    connection.saveDraft.mockClear();
+    takeCounts();
+    const sameTitle = await type("A\nB");
+    const changedTitle = await type("AB\nB");
+    expect(connection.saveDraft).not.toHaveBeenCalled();
+    const composerCounts = {
+      ...idlePaneCounts,
+      DraftSessionHost: 1,
+      DraftSessionView: 1,
+      SystemBanner: 1,
+    };
+    expect({ beforeCreate, sameTitle, changedTitle }).toEqual({
+      beforeCreate: composerCounts,
+      sameTitle: composerCounts,
+      changedTitle: {
+        ...composerCounts,
+        SidebarItem: 1,
+        DocumentTitleSync: 1,
+      },
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 async function mountTranscript(
   lastAnswer: string,
@@ -1824,6 +1937,7 @@ it("updates the draft creator when the draft's keyed snapshot changes", async ()
   expect(takeCounts()).toMatchObject({
     ...idlePaneCounts,
     AppContent: 1,
+    DraftSessionHost: 1,
     DraftSessionView: 1,
     SystemBanner: 1,
     TaskLink: 1,
