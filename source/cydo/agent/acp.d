@@ -1,18 +1,19 @@
 module cydo.agent.acp;
 
+import std.algorithm : startsWith;
 import std.exception : enforce;
 import std.logger : warningf;
 import std.typecons : Nullable;
 
-import ae.net.asockets : DisconnectType, IConnection;
-import ae.net.jsonrpc.binding : JsonRpcDispatcher, jsonRpcDispatcher,
-	RPCFlatten, RPCName, RPCNamedParams;
+import ae.net.asockets : DisconnectType, IConnection, LineBufferedAdapter;
+import ae.sys.data : Data;
+import ae.utils.array : asBytes;
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.jsonrpc : JsonRpcError, JsonRpcException, JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.serialization.store : SerializedObject;
 
-import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, FramingMode,
+import cydo.agent.process : AgentProcess, ExecFailure, FramingMode,
 	ProcessEnding, ReadinessQueue, SandboxInitLaunch, scheduleOwnerExit;
 import cydo.agent.session : EndingCause;
 
@@ -41,7 +42,7 @@ struct AcpInitializeParams
 struct AcpAgentInfo
 {
 	@JSONOptional string name;
-	@JSONOptional @JSONName("version") string version_;
+	@JSONName("version") string version_;
 }
 
 @JSONPartial
@@ -83,7 +84,7 @@ struct AcpAgentCapabilities
 @JSONPartial
 struct AcpInitializeResult
 {
-	@JSONOptional long protocolVersion;
+	long protocolVersion;
 	@JSONOptional AcpAgentCapabilities agentCapabilities;
 	@JSONOptional AcpAgentInfo agentInfo;
 	@JSONOptional AcpAuthMethod[] authMethods;
@@ -145,11 +146,11 @@ struct AcpConfigOptionValue
 @JSONPartial
 struct AcpConfigOption
 {
-	@JSONOptional string id;
+	string id;
 	@JSONOptional string name;
 	@JSONOptional string category;
 	@JSONOptional string type;
-	@JSONOptional string currentValue;
+	string currentValue;
 	@JSONOptional AcpConfigOptionValue[] options;
 }
 
@@ -212,7 +213,7 @@ struct AcpSetConfigOptionParams
 @JSONPartial
 struct AcpSetConfigOptionResult
 {
-	@JSONOptional AcpConfigOption[] configOptions;
+	AcpConfigOption[] configOptions;
 }
 
 struct AcpSetModelParams
@@ -292,7 +293,7 @@ struct AcpUsage
 @JSONPartial
 struct AcpPromptResult
 {
-	@JSONOptional string stopReason;
+	string stopReason;
 	@JSONOptional AcpUsage usage;
 }
 
@@ -354,9 +355,6 @@ struct AcpSessionUpdate
 	@JSONOptional int used;
 	@JSONOptional int size;
 
-	// config_option_update
-	@JSONOptional AcpConfigOption[] configOptions;
-
 	// current_mode_update
 	@JSONOptional string currentModeId;
 
@@ -378,11 +376,11 @@ struct AcpSessionUpdate
 	}
 }
 
-@RPCFlatten @JSONPartial
+@JSONPartial
 struct AcpSessionUpdateParams
 {
 	string sessionId;
-	JSONFragment update;
+	AcpSessionUpdate update;
 }
 
 // ---- Permission (server -> client request) ----
@@ -427,202 +425,73 @@ struct AcpPermissionResult
 	enum cancelled = AcpPermissionResult(AcpPermissionOutcome("cancelled"));
 }
 
-// ---- Filesystem & terminal (server -> client requests) ----
-
-@RPCFlatten @JSONPartial
-struct AcpFsReadTextFileParams
-{
-	string sessionId;
-	string path;
-	@JSONOptional long line;
-	@JSONOptional long limit;
-}
-
-struct AcpFsReadTextFileResult { string content; }
-
-@RPCFlatten @JSONPartial
-struct AcpFsWriteTextFileParams
-{
-	string sessionId;
-	string path;
-	string content;
-}
-
+@JSONPartial
 struct AcpEmptyResult {}
 
-@RPCFlatten @JSONPartial
-struct AcpTerminalCreateParams
+package(cydo.agent) struct AcpPermissionResponse
 {
-	string sessionId;
-	string command;
-	@JSONOptional string[] args;
-	@JSONOptional string cwd;
-	@JSONPartial static struct EnvVar { string name; string value; }
-	@JSONOptional EnvVar[] env;
-	@JSONOptional long outputByteLimit;
+	AcpPermissionResult result;
+	Promise!AcpPermissionResult pending;
 }
-
-struct AcpTerminalCreateResult { string terminalId; }
-
-@RPCFlatten @JSONPartial
-struct AcpTerminalIdParams
-{
-	string sessionId;
-	string terminalId;
-}
-
-struct AcpTerminalOutputResult
-{
-	string output;
-	bool truncated;
-	@JSONOptional JSONFragment exitStatus;
-}
-
-struct AcpTerminalExitResult
-{
-	@JSONOptional int exitCode;
-	@JSONOptional string signal;
-}
-
-// ---------------------------------------------------------------------------
-// AcpWorkerHandler — per-session event sink wired up by an ACP driver.
-// ---------------------------------------------------------------------------
 
 package(cydo.agent) interface AcpWorkerHandler
 {
-	@property bool inputClosed();
-	void handleSessionUpdate(JSONFragment rawUpdate);
-	void handleUnrouted(string method, string sessionId, string raw);
-	Promise!AcpPermissionResult handlePermissionRequest(AcpPermissionRequest params, string rawRequest);
-	Promise!AcpFsReadTextFileResult handleFsReadTextFile(AcpFsReadTextFileParams params);
-	Promise!AcpEmptyResult handleFsWriteTextFile(AcpFsWriteTextFileParams params);
-	Promise!AcpTerminalCreateResult handleTerminalCreate(AcpTerminalCreateParams params);
-	Promise!AcpTerminalOutputResult handleTerminalOutput(AcpTerminalIdParams params);
-	Promise!AcpTerminalExitResult handleTerminalWaitForExit(AcpTerminalIdParams params);
-	Promise!AcpEmptyResult handleTerminalKill(AcpTerminalIdParams params);
-	Promise!AcpEmptyResult handleTerminalRelease(AcpTerminalIdParams params);
+	void handleSessionUpdate(const ref AcpSessionUpdate update, string raw);
+	void protocolFailure(string message, string raw);
+	AcpPermissionResponse handlePermissionRequest(AcpPermissionRequest params, string rawRequest);
 	void handleStderr(string line);
 	void handleServerExit(int status, Exception startupError);
 	void beginEnding(EndingCause cause, string reason);
 	void notifyReaped();
 }
 
-// ---------------------------------------------------------------------------
-// IAcpServer — server-initiated JSON-RPC methods dispatched to sessions.
-// ---------------------------------------------------------------------------
-
-@RPCNamedParams
-private interface IAcpServer
+struct AcpReply
 {
-	@RPCName("session/update")
-	Promise!void sessionUpdate(AcpSessionUpdateParams params);
+	enum Kind { result, error, lost, protocolError }
+	Kind kind;
+	SO result;
+	Nullable!JsonRpcError error;
+	string raw;
+	AcpProtocolFailure protocolError;
 
-	@RPCName("session/request_permission")
-	Promise!AcpPermissionResult requestPermission(JsonRpcRequest request);
-
-	@RPCName("fs/read_text_file")
-	Promise!AcpFsReadTextFileResult fsReadTextFile(AcpFsReadTextFileParams params);
-
-	@RPCName("fs/write_text_file")
-	Promise!AcpEmptyResult fsWriteTextFile(AcpFsWriteTextFileParams params);
-
-	@RPCName("terminal/create")
-	Promise!AcpTerminalCreateResult terminalCreate(AcpTerminalCreateParams params);
-
-	@RPCName("terminal/output")
-	Promise!AcpTerminalOutputResult terminalOutput(AcpTerminalIdParams params);
-
-	@RPCName("terminal/wait_for_exit")
-	Promise!AcpTerminalExitResult terminalWaitForExit(AcpTerminalIdParams params);
-
-	@RPCName("terminal/kill")
-	Promise!AcpEmptyResult terminalKill(AcpTerminalIdParams params);
-
-	@RPCName("terminal/release")
-	Promise!AcpEmptyResult terminalRelease(AcpTerminalIdParams params);
-}
-
-private final class AcpServerRouter : IAcpServer
-{
-	private AcpProcess server;
-
-	this(AcpProcess s) { server = s; }
-
-	private AcpWorkerHandler activeHandler()
+	/// ae uses field annotations when writing JSON. Its reader leaves absent
+	/// fields at their initial values, so check the required reply fields.
+	T decodeResult(T)()
 	{
-		if (server.inputClosed || server.handler_.inputClosed)
-			return null;
-		return server.handler_;
+		auto decoded = result.deserializeTo!T();
+		static if (is(T == AcpPromptResult))
+			enforce(decoded.stopReason.length > 0, "ACP prompt result omitted stopReason");
+		else static if (is(T == AcpSessionResult) || is(T == AcpSetConfigOptionResult))
+		{
+			static if (is(T == AcpSetConfigOptionResult))
+				enforce(("configOptions" in result) && result["configOptions"].type == SO.Type.array,
+					"ACP configuration result omitted configOptions");
+			foreach (ref option; decoded.configOptions)
+				enforce(option.id.length > 0 && option.currentValue !is null,
+					"ACP config option omitted id or currentValue");
+		}
+		return decoded;
 	}
 
-	Promise!void sessionUpdate(AcpSessionUpdateParams params)
+	Exception failure()
 	{
-		server.handler_.handleSessionUpdate(params.update);
-		return resolve();
-	}
-
-	Promise!AcpPermissionResult requestPermission(JsonRpcRequest request)
-	{
-		auto params = request.params.deserializeTo!AcpPermissionRequest();
-		if (auto session = activeHandler())
-			return session.handlePermissionRequest(params, toJson(request));
-		return resolve(AcpPermissionResult.cancelled);
-	}
-
-	Promise!AcpFsReadTextFileResult fsReadTextFile(AcpFsReadTextFileParams params)
-	{
-		if (auto session = activeHandler())
-			return session.handleFsReadTextFile(params);
-		return reject!AcpFsReadTextFileResult(new Exception("Unknown or closed ACP session: " ~ params.sessionId));
-	}
-
-	Promise!AcpEmptyResult fsWriteTextFile(AcpFsWriteTextFileParams params)
-	{
-		if (auto session = activeHandler())
-			return session.handleFsWriteTextFile(params);
-		return reject!AcpEmptyResult(new Exception("Unknown or closed ACP session: " ~ params.sessionId));
-	}
-
-	Promise!AcpTerminalCreateResult terminalCreate(AcpTerminalCreateParams params)
-	{
-		if (auto session = activeHandler())
-			return session.handleTerminalCreate(params);
-		return reject!AcpTerminalCreateResult(new Exception("Unknown or closed ACP session: " ~ params.sessionId));
-	}
-
-	Promise!AcpTerminalOutputResult terminalOutput(AcpTerminalIdParams params)
-	{
-		if (auto session = activeHandler())
-			return session.handleTerminalOutput(params);
-		return reject!AcpTerminalOutputResult(new Exception("Unknown or closed ACP session: " ~ params.sessionId));
-	}
-
-	Promise!AcpTerminalExitResult terminalWaitForExit(AcpTerminalIdParams params)
-	{
-		if (auto session = activeHandler())
-			return session.handleTerminalWaitForExit(params);
-		return reject!AcpTerminalExitResult(new Exception("Unknown or closed ACP session: " ~ params.sessionId));
-	}
-
-	Promise!AcpEmptyResult terminalKill(AcpTerminalIdParams params)
-	{
-		if (auto session = activeHandler())
-			return session.handleTerminalKill(params);
-		return reject!AcpEmptyResult(new Exception("Unknown or closed ACP session: " ~ params.sessionId));
-	}
-
-	Promise!AcpEmptyResult terminalRelease(AcpTerminalIdParams params)
-	{
-		if (auto session = activeHandler())
-			return session.handleTerminalRelease(params);
-		return reject!AcpEmptyResult(new Exception("Unknown or closed ACP session: " ~ params.sessionId));
+		final switch (kind)
+		{
+		case Kind.result: return null;
+		case Kind.error: return new JsonRpcException(error.get);
+		case Kind.lost: return new Exception("Antigravity ACP connection closed");
+		case Kind.protocolError: return protocolError;
+		}
 	}
 }
 
-// ---------------------------------------------------------------------------
-// AcpProcess — manages an NDJSON JSON-RPC 2.0 ACP subprocess.
-// Follows the same lifecycle/retirement contract as SdkProcess.
-// ---------------------------------------------------------------------------
+package(cydo.agent) final class AcpProtocolFailure : Exception
+{
+	this(string message, Exception cause = null)
+	{
+		super(message, cause);
+	}
+}
 
 package(cydo.agent) final class AcpAuthenticateFailed : Exception
 {
@@ -631,6 +500,35 @@ package(cydo.agent) final class AcpAuthenticateFailed : Exception
 		super(cause.msg, cause);
 	}
 }
+
+/// Passive workers can await a reply once their receive-time state is settled.
+Promise!AcpReply awaitReply(AcpProcess server, string method, string params,
+	void delegate(ref AcpReply) atReceipt = null)
+{
+	auto promise = new Promise!AcpReply;
+	server.request(method, params, (AcpReply reply) {
+		if (atReceipt !is null)
+		{
+			try
+				atReceipt(reply);
+			catch (Exception error)
+			{
+				promise.reject(new AcpProtocolFailure(error.msg, error));
+				throw error;
+			}
+		}
+		if (auto failure = reply.failure())
+			promise.reject(failure);
+		else
+			promise.fulfill(reply);
+	});
+	return promise;
+}
+
+// ---------------------------------------------------------------------------
+// AcpProcess — manages an NDJSON JSON-RPC 2.0 ACP subprocess.
+// Follows the same lifecycle/retirement contract as SdkProcess.
+// ---------------------------------------------------------------------------
 
 struct AcpStartOptions
 {
@@ -644,8 +542,7 @@ struct AcpStartOptions
 class AcpProcess
 {
 	private AgentProcess process;
-	private AgentRpcCodec codec;
-	private JsonRpcDispatcher!IAcpServer serverDispatcher;
+	private void delegate(string) writeLine_;
 	private void delegate() reapedHandler_;
 
 	enum State { starting, initializing, authenticating, ready, retiring, dead }
@@ -656,9 +553,18 @@ class AcpProcess
 	private struct OpeningFrame
 	{
 		JsonRpcRequest request;
-		string sessionId;
-		Promise!JsonRpcResponse response;
+		string raw;
 	}
+
+	private struct Pending
+	{
+		string method;
+		void delegate(AcpReply) onReply;
+		bool provisionalLoad;
+	}
+
+	private Pending[long] pending_;
+	private long nextId_ = 1;
 
 	private AcpWorkerHandler handler_;
 	private string boundId_;
@@ -668,11 +574,15 @@ class AcpProcess
 	private JSONFragment initializeSource_;
 	private AcpAuthenticateResult authenticateResult_;
 
-	private enum Retirement { transport, startupFailure, shutdown }
+	// An ordinary shutdown waits for the driver's cooperative close. A broken
+	// protocol cannot supply reliable replies, so retirement owns the writes.
+	private enum Retirement { transport, startupFailure, cooperative, protocolBroken }
 	private Retirement retirement_;
+	private bool shutdownCancelSent_;
+	private bool sessionCloseSent_;
 	private bool exitQueued_;
-	private ReadinessQueue readiness_;
 	private ReadinessQueue exitReady_;
+	private ReadinessQueue readiness_;
 	private Exception startupError_;
 	private State stateBeforeRetirement_;
 
@@ -687,10 +597,8 @@ class AcpProcess
 		options_ = normalizeOptions(options);
 		process = new AgentProcess(launch, env, workDir, false, FramingMode.ndjson, logName: logName);
 
-		codec = process.attachJsonRpcCodec(&onTransportDisconnect);
-		auto router = new AcpServerRouter(this);
-		serverDispatcher = jsonRpcDispatcher!IAcpServer(router);
-		codec.handleRequest = &dispatchServerRequest;
+		process.onStdoutLine = &receiveLine;
+		writeLine_ = &process.sendMessage;
 
 		process.onStderrLine = &handleStderrLine;
 		process.onExit = (int status) { finishProcessExit(status, cleanup); };
@@ -703,8 +611,7 @@ class AcpProcess
 			final switch (cause)
 			{
 			case ProcessEnding.transportLost:
-				beginRetiring(Retirement.transport, EndingCause.lost,
-					"lost contact with " ~ options_.serverLabel ~ ": " ~ reason);
+				onTransportDisconnect(reason);
 				break;
 			case ProcessEnding.reaped:
 				beginRetiring(Retirement.transport, EndingCause.exited,
@@ -722,10 +629,13 @@ class AcpProcess
 		handler_ = handler;
 		options_ = normalizeOptions(options);
 		exitOnRetireForTest = exitOnRetire;
-		codec = new AgentRpcCodec(connection, &onTransportDisconnect, () => dead);
-		auto router = new AcpServerRouter(this);
-		serverDispatcher = jsonRpcDispatcher!IAcpServer(router);
-		codec.handleRequest = &dispatchServerRequest;
+		auto lines = new LineBufferedAdapter(connection, "\n");
+		lines.handleReadData = (Data data) { receiveLine(cast(string) data.toGC()); };
+		lines.handleDisconnect = (string reason, DisconnectType) {
+			onTransportDisconnect(reason);
+			finishProcessExit(1, null);
+		};
+		writeLine_ = (string line) { lines.send(Data(line.asBytes)); };
 		if (runHandshake)
 			sendInitialize();
 		else
@@ -750,49 +660,192 @@ class AcpProcess
 	@property JSONFragment initializeSource() const { return initializeSource_; }
 	@property ref const(AcpAuthenticateResult) authenticateResult() const { return authenticateResult_; }
 
-	private Promise!JsonRpcResponse dispatchServerRequest(JsonRpcRequest request)
+	private void sendResponse(JsonRpcResponse response)
 	{
-		switch (request.method)
+		if (!inputClosed)
+			writeLine_(toJson(response));
+	}
+
+	private void receiveLine(string line)
+	{
+		if (protocolBroken || state_ == State.dead)
+			return;
+		SO requestId;
+		int errorCode = -32603;
+		try
 		{
-		case "session/update", "session/request_permission", "fs/read_text_file",
-			"fs/write_text_file", "terminal/create", "terminal/output",
-			"terminal/wait_for_exit", "terminal/kill", "terminal/release":
+			auto packet = jsonParse!SO(line);
+			enforce(packet.type != SO.Type.array, "ACP batches are not supported");
+			enforce(packet.type == SO.Type.object, "Expected an ACP JSON-RPC object");
+			if ("method" in packet)
+			{
+				if ("id" in packet)
+					requestId = packet["id"];
+				auto request = packet.deserializeTo!JsonRpcRequest();
+				enforce(("jsonrpc" in packet) && request.jsonrpc == "2.0", "Invalid ACP JSON-RPC version");
+				dispatchRequest(request, line, errorCode);
+			}
+			else
+				dispatchReply(packet, line);
+		}
+		catch (Exception error)
+		{
+			if (requestId.type != SO.Type.none)
+				sendResponse(JsonRpcResponse.failure(requestId, JsonRpcError(errorCode, error.msg)));
+			breakProtocol(error, line);
+		}
+	}
+
+	private void breakProtocol(Exception cause, string raw)
+	{
+		auto writable = !inputClosed;
+		auto failure = new AcpProtocolFailure(cause.msg, cause);
+		auto drainingTransport = state_ == State.retiring && retirement_ == Retirement.transport && !exitQueued_;
+		auto starting = (drainingTransport ? stateBeforeRetirement_ : state_) < State.ready;
+		if (drainingTransport)
+			retirement_ = Retirement.protocolBroken;
+		else if (!beginRetiring(Retirement.protocolBroken,
+			starting ? EndingCause.startupFailed : EndingCause.lost, failure.msg))
+			return;
+		scope (exit) retire(Retirement.protocolBroken);
+		if (starting)
+			startupError_ = failure;
+		handler_.protocolFailure(failure.msg, raw);
+		readiness_.close(failure);
+
+		auto pending = pending_;
+		pending_ = null;
+		openingFrames_.nullify();
+		foreach (ref request; pending)
+			request.onReply(AcpReply(AcpReply.Kind.protocolError, SO.init,
+				Nullable!JsonRpcError.init, raw, failure));
+
+		if (writable && boundId_.length > 0 && !sessionCloseSent_)
+		{
+			if (!shutdownCancelSent_)
+				writeRequest("session/cancel", toJson(AcpSessionCancelParams(boundId_)));
+			writeRequest("session/close", toJson(AcpSessionCloseParams(boundId_)), SO(nextId_++));
+		}
+	}
+
+	private void dispatchRequest(JsonRpcRequest request, string line, ref int errorCode)
+	{
+		auto supported = request.method == "session/update" || request.method == "session/request_permission";
+		if (supported || request.method.startsWith("fs/", "terminal/"))
+		{
 			auto address = request.params.deserializeTo!SessionAddress();
+			enforce(address.sessionId.length > 0, "Empty ACP sessionId");
 			if (!openingFrames_.isNull)
 			{
-				auto response = new Promise!JsonRpcResponse;
-				openingFrames_.get ~= OpeningFrame(request, address.sessionId, response);
-				return response;
+				openingFrames_.get ~= OpeningFrame(request, line);
+				return;
 			}
-			if (address.sessionId != boundId_ || boundId_.length == 0)
-			{
-				handler_.handleUnrouted(request.method, address.sessionId, toJson(request));
-				return resolve(unroutedResponse(request, address.sessionId));
-			}
-			break;
-		default:
-			break;
+			enforce(address.sessionId == boundId_, unroutedMessage(request.method, address.sessionId));
 		}
-		return dispatchRoutedRequest(request);
-	}
-
-	private static JsonRpcResponse unroutedResponse(JsonRpcRequest request, string sessionId)
-	{
-		if (request.method == "session/update")
-			return JsonRpcResponse.success(request.id);
-		if (request.method == "session/request_permission")
-			return JsonRpcResponse.success(request.id, AcpPermissionResult.cancelled);
-		return JsonRpcResponse.failure(request.id, JsonRpcError(-32602, "Unknown ACP session: " ~ sessionId));
-	}
-
-	private Promise!JsonRpcResponse dispatchRoutedRequest(JsonRpcRequest request)
-	{
-		if (request.method == "session/request_permission")
+		if (!supported)
 		{
-			static struct PermissionArgs { JsonRpcRequest request; }
-			request.params = SO.from(PermissionArgs(request));
+			errorCode = -32601;
+			throw new Exception("Unsupported ACP method: " ~ request.method);
 		}
-		return serverDispatcher.dispatch(request);
+
+		if (request.method == "session/update")
+		{
+			enforce(request.isNotification, "ACP session/update must be a notification");
+			auto params = request.params.deserializeTo!AcpSessionUpdateParams();
+			enforce(params.update.sessionUpdate.length > 0, "Missing ACP sessionUpdate");
+			handler_.handleSessionUpdate(params.update, line);
+			return;
+		}
+
+		enforce(!request.isNotification, "ACP permission request omitted its id");
+		auto params = request.params.deserializeTo!AcpPermissionRequest();
+		auto permission = handler_.handlePermissionRequest(params, line);
+		if (permission.pending is null)
+			sendResponse(JsonRpcResponse.success(request.id, permission.result));
+		else
+			permission.pending.then(
+				(AcpPermissionResult result) {
+					sendResponse(JsonRpcResponse.success(request.id, result));
+				},
+				(Exception error) {
+					sendResponse(JsonRpcResponse.failure(request.id, JsonRpcError(-32603, error.msg)));
+					breakProtocol(error, line);
+				}).ignoreResult();
+	}
+
+	private string unroutedMessage(string method, string id)
+	{
+		return "Antigravity sent " ~ method ~ " for session " ~ id ~ " while bound to "
+			~ (boundId_.length > 0 ? boundId_ : "none");
+	}
+
+	private void dispatchReply(ref SO packet, string line)
+	{
+		enforce(("id" in packet) && packet["id"].type == SO.Type.numeric, "Expected an integer ACP reply id");
+		auto id = packet["id"].deserializeTo!long();
+		auto entry = id in pending_;
+		enforce(entry !is null, "Unexpected ACP reply id: " ~ toJson(packet["id"]));
+		auto pending = *entry;
+
+		auto hasError = "error" in packet;
+		enforce(("result" in packet) != hasError, "ACP reply must have exactly one of result or error");
+		auto response = packet.deserializeTo!JsonRpcResponse();
+		enforce(("jsonrpc" in packet) && response.jsonrpc == "2.0", "Invalid ACP JSON-RPC version");
+		enforce(response.isError == hasError, "Invalid ACP JSON-RPC error");
+
+		AcpReply reply;
+		reply.raw = line;
+		if (response.isError)
+		{
+			auto error = packet["error"];
+			enforce(("code" in error) && ("message" in error) && error["message"].type == SO.Type.string_,
+				"ACP JSON-RPC error omitted code or message");
+			reply.kind = AcpReply.Kind.error;
+			reply.error = response.error;
+		}
+		else
+		{
+			reply.kind = AcpReply.Kind.result;
+			reply.result = response.result;
+			enforce(reply.result.type == SO.Type.object, "Expected an ACP result object for " ~ pending.method);
+			if (pending.method == "session/load" && "sessionId" in reply.result)
+			{
+				auto sessionId = reply.result.deserializeTo!SessionAddress().sessionId;
+				enforce(sessionId == boundId_, unroutedMessage(pending.method, sessionId));
+			}
+		}
+
+		if (pending.provisionalLoad && reply.kind == AcpReply.Kind.error)
+			boundId_ = null;
+		if (pending.method == "session/new")
+		{
+			completeSessionNew(reply);
+			if (retirement_ == Retirement.protocolBroken)
+				return; // Opening-frame dispatch already settled the request.
+		}
+		pending_.remove(id);
+		pending.onReply(reply);
+	}
+
+	private void completeSessionNew(ref AcpReply reply)
+	{
+		auto frames = openingFrames_.get;
+		openingFrames_.nullify();
+		if (reply.kind == AcpReply.Kind.result)
+		{
+			bindSession(reply.result.deserializeTo!SessionAddress().sessionId);
+			foreach (ref frame; frames)
+				receiveLine(frame.raw);
+		}
+		else
+		{
+			if (frames.length > 0)
+				handler_.protocolFailure("Antigravity sent frames for a failed session/new: " ~ reply.error.get.message,
+					frames[0].raw);
+			foreach (ref frame; frames)
+				if (!frame.request.isNotification)
+					sendResponse(JsonRpcResponse.failure(frame.request.id, reply.error.get));
+		}
 	}
 
 	private void bindSession(string sessionId)
@@ -804,7 +857,9 @@ class AcpProcess
 
 	@property string boundSessionId() const { return boundId_; }
 
-	void shutdown() { retire(Retirement.shutdown); }
+	@property bool protocolBroken() const { return retirement_ == Retirement.protocolBroken; }
+
+	void shutdown() { retire(Retirement.cooperative); }
 
 	void terminate()
 	{
@@ -834,7 +889,7 @@ class AcpProcess
 			auto effective = process.kill();
 			assert(effective);
 		}
-		beginRetiring(Retirement.shutdown, EndingCause.requested, "killing " ~ options_.serverLabel);
+		beginRetiring(Retirement.cooperative, EndingCause.requested, "killing " ~ options_.serverLabel);
 		return true;
 	}
 
@@ -850,110 +905,62 @@ class AcpProcess
 		return p;
 	}
 
+	void request(string method, string params, void delegate(AcpReply) onReply)
+	{
+		enforce(!inputClosed, "Antigravity ACP input is closed");
+		auto id = nextId_++;
+		bool provisionalLoad;
+		if (method == "session/new")
+		{
+			enforce(boundId_.length == 0 && openingFrames_.isNull, "ACP worker is already opening or bound");
+			openingFrames_ = (OpeningFrame[]).init;
+		}
+		else if (method == "session/load")
+		{
+			auto address = jsonParse!SessionAddress(params);
+			if (boundId_.length == 0)
+			{
+				enforce(openingFrames_.isNull, "ACP worker is already opening");
+				bindSession(address.sessionId);
+				provisionalLoad = true;
+			}
+			else
+				enforce(address.sessionId == boundId_, "Cannot load a different session in a bound ACP worker");
+		}
+		if (method == "session/close")
+			sessionCloseSent_ = true;
+		pending_[id] = Pending(method, onReply, provisionalLoad);
+		writeRequest(method, params, SO(id));
+	}
+
+	void sendNotification(string method, string params)
+	{
+		if (!inputClosed)
+			writeRequest(method, params);
+	}
+
+	void cancelForShutdown()
+	{
+		if (shutdownCancelSent_)
+			return;
+		shutdownCancelSent_ = true;
+		sendNotification("session/cancel", toJson(AcpSessionCancelParams(boundId_)));
+	}
+
+	private void writeRequest(string method, string params, SO id = SO.init)
+	{
+		JsonRpcRequest req;
+		req.method = method;
+		req.params = jsonParse!SO(params);
+		req.id = id;
+		writeLine_(toJson(req));
+	}
+
 	package(cydo.agent) Promise!void whenExited()
 	{
 		auto exited = new Promise!void;
 		exitReady_.wait(() => exited.fulfill(), (Exception e) => exited.reject(e));
 		return exited;
-	}
-
-	Promise!JsonRpcResponse sendRequest(string method, string params)
-	{
-		if (dead)
-			return reject!JsonRpcResponse(new Exception(options_.serverLabel ~ " is not running"));
-		JsonRpcRequest req;
-		req.method = method;
-		req.params = jsonParse!SO(params);
-		if (method == "session/new")
-		{
-			enforce(boundId_.length == 0 && openingFrames_.isNull, "ACP worker is already opening or bound");
-			openingFrames_ = (OpeningFrame[]).init;
-			// The codec defers promise continuations. Session-scoped frames
-			// received before this continuation runs remain in wire order.
-			return codec.sendRequest(req).then(&completeSessionNew, delegate JsonRpcResponse(Exception error) {
-				rejectOpeningFrames();
-				throw error;
-			});
-		}
-		if (method == "session/load")
-		{
-			auto id = req.params.deserializeTo!SessionAddress().sessionId;
-			if (boundId_.length == 0)
-			{
-				enforce(openingFrames_.isNull, "ACP worker is already opening");
-				bindSession(id);
-				return codec.sendRequest(req).then((JsonRpcResponse reply) {
-					if (reply.isError)
-						boundId_ = null;
-					return reply;
-				}, delegate JsonRpcResponse(Exception error) {
-					boundId_ = null;
-					throw error;
-				});
-			}
-			enforce(id == boundId_, "Cannot load a different session in a bound ACP worker");
-		}
-		return codec.sendRequest(req);
-	}
-
-	private JsonRpcResponse completeSessionNew(JsonRpcResponse reply)
-	{
-		if (reply.isError)
-		{
-			rejectOpeningFrames();
-			return reply;
-		}
-		scope (failure) if (!openingFrames_.isNull) rejectOpeningFrames();
-		auto address = reply.result.deserializeTo!SessionAddress();
-		bindSession(address.sessionId);
-
-		foreach (ref frame; openingFrames_.get)
-			if (frame.sessionId != boundId_)
-			{
-				// Fail the worker before dispatching any of the buffered frames.
-				rejectOpeningFrames(&frame);
-				return reply;
-			}
-		auto frames = openingFrames_.get;
-		openingFrames_.nullify();
-		foreach (ref frame; frames)
-			dispatchRoutedRequest(frame.request).then(&frame.response.fulfill, &frame.response.reject).ignoreResult();
-		return reply;
-	}
-
-	private void rejectOpeningFrames(OpeningFrame* mismatched = null)
-	{
-		auto frames = openingFrames_.get;
-		openingFrames_.nullify();
-		foreach (ref frame; frames)
-			frame.response.fulfill(unroutedResponse(frame.request, frame.sessionId));
-		if (frames.length > 0)
-		{
-			auto firstUnrouted = mismatched is null ? &frames[0] : mismatched;
-			handler_.handleUnrouted(firstUnrouted.request.method, firstUnrouted.sessionId,
-				toJson(firstUnrouted.request));
-		}
-	}
-
-	/// Send a JSON-RPC request and unwrap its result, rejecting with
-	/// `JsonRpcException` when the peer replies with an error object.
-	Promise!SO call(string method, string params)
-	{
-		return sendRequest(method, params).then((JsonRpcResponse resp) {
-			if (resp.isError)
-				throw new JsonRpcException(resp.error.get);
-			return resp.result;
-		});
-	}
-
-	void sendNotification(string method, string params)
-	{
-		if (inputClosed)
-			return;
-		JsonRpcRequest req;
-		req.method = method;
-		req.params = jsonParse!SO(params);
-		codec.sendNotification(req);
 	}
 
 	private void finishProcessExit(int status, void delegate() cleanup)
@@ -975,6 +982,13 @@ class AcpProcess
 		if (exitQueued_)
 			return;
 		exitQueued_ = true;
+		if (retirement_ == Retirement.transport && !readiness_.isOpen && startupError_ is null)
+			startupError_ = new Exception(options_.serverLabel ~ " exited before its ACP handshake completed");
+		auto pending = pending_;
+		pending_ = null;
+		openingFrames_.nullify();
+		foreach (ref request; pending)
+			request.onReply(AcpReply(AcpReply.Kind.lost));
 		scheduleOwnerExit({ fanout(status, cleanupError); });
 	}
 
@@ -996,7 +1010,8 @@ class AcpProcess
 		{
 		case Retirement.transport: reason = "lost contact with " ~ options_.serverLabel; break;
 		case Retirement.startupFailure: reason = options_.serverLabel ~ " startup failed"; break;
-		case Retirement.shutdown: reason = "shutting down"; break;
+		case Retirement.cooperative: reason = "shutting down"; break;
+		case Retirement.protocolBroken: reason = "ACP protocol failed"; break;
 		}
 		if (detail.length)
 			reason ~= ": " ~ detail;
@@ -1004,7 +1019,7 @@ class AcpProcess
 		auto started = beginRetiring(cause, routeCause, reason);
 		if (process !is null)
 			process.retire();
-		else if (started)
+		else if (started || cause == Retirement.protocolBroken)
 		{
 			version (unittest)
 				if (exitOnRetireForTest)
@@ -1014,11 +1029,6 @@ class AcpProcess
 
 	private void fanout(int status, Exception cleanupError)
 	{
-		auto failure = startupError_ is null ? new Exception(options_.serverLabel ~ " exited") : startupError_;
-		if (!readiness_.isOpen && (retirement_ == Retirement.transport || startupError_ !is null))
-			warningf("%s startup failed (pid %s, state %s): %s: %s",
-				options_.serverLabel, process is null ? 0 : process.registeredPid,
-				stateBeforeRetirement_, typeid(failure).name, failure.msg);
 		scope (exit)
 		{
 			if (cleanupError is null)
@@ -1026,8 +1036,14 @@ class AcpProcess
 			else
 				exitReady_.close(cleanupError);
 		}
+		auto failure = startupError_ is null ? new Exception(options_.serverLabel ~ " exited") : startupError_;
+		if (!readiness_.isOpen && (retirement_ == Retirement.transport || startupError_ !is null))
+			warningf("%s startup failed (pid %s, state %s): %s: %s",
+				options_.serverLabel, process is null ? 0 : process.registeredPid,
+				stateBeforeRetirement_, typeid(failure).name, failure.msg);
 		state_ = State.dead;
-		readiness_.close(failure);
+		if (!protocolBroken)
+			readiness_.close(failure);
 		// Release the worker lease after terminal output has drained.
 		scope (exit) handler_.notifyReaped();
 		handler_.handleServerExit(status, startupError_);
@@ -1038,25 +1054,20 @@ class AcpProcess
 	private void sendInitialize()
 	{
 		state_ = State.initializing;
-		sendRequest("initialize", toJson(options_.initializeParams))
-		.then((JsonRpcResponse resp) {
-			if (resp.isError)
-			{
-				recordStartupReplyFailure(new JsonRpcException(resp.error.get));
-				return;
-			}
+		request("initialize", toJson(options_.initializeParams), (AcpReply reply) {
 			if (state_ != State.initializing)
 				return;
-			try
+			if (auto error = reply.failure())
 			{
-				initializeResult_ = resp.result.deserializeTo!AcpInitializeResult();
-				initializeSource_ = JSONFragment(toJson(resp));
-			}
-			catch (Exception e)
-			{
-				recordStartupReplyFailure(new Exception("Invalid ACP initialize response: " ~ e.msg));
+				recordStartupReplyFailure(error);
 				return;
 			}
+			initializeResult_ = reply.result.deserializeTo!AcpInitializeResult();
+			enforce(initializeResult_.protocolVersion == options_.initializeParams.protocolVersion,
+				"Unexpected ACP protocolVersion: " ~ toJson(initializeResult_.protocolVersion));
+			if ("agentInfo" in reply.result)
+				enforce(initializeResult_.agentInfo.version_.length > 0, "ACP agentInfo omitted version");
+			initializeSource_ = JSONFragment(reply.raw);
 			if (options_.authMethodId.length > 0)
 				sendAuthenticate();
 			else
@@ -1064,50 +1075,31 @@ class AcpProcess
 				state_ = State.ready;
 				readiness_.open();
 			}
-		})
-		.except((Exception e) {
-			failStartup(e);
-		}).ignoreResult();
+		});
 	}
 
 	private void sendAuthenticate()
 	{
 		state_ = State.authenticating;
-		sendRequest("authenticate", toJson(AcpAuthenticateParams(options_.authMethodId)))
-		.then((JsonRpcResponse resp) {
-			if (resp.isError)
-			{
-				recordStartupReplyFailure(new AcpAuthenticateFailed(new JsonRpcException(resp.error.get)));
-				return;
-			}
+		request("authenticate", toJson(AcpAuthenticateParams(options_.authMethodId)), (AcpReply reply) {
 			if (state_ != State.authenticating)
 				return;
-			try
-				authenticateResult_ = resp.result.deserializeTo!AcpAuthenticateResult();
-			catch (Exception e)
+			if (auto error = reply.failure())
 			{
-				recordStartupReplyFailure(new Exception("Invalid ACP authenticate response: " ~ e.msg));
+				recordStartupReplyFailure(new AcpAuthenticateFailed(error));
 				return;
 			}
+			authenticateResult_ = reply.result.deserializeTo!AcpAuthenticateResult();
 			state_ = State.ready;
 			readiness_.open();
-		})
-		.except((Exception e) {
-			failStartup(e);
-		}).ignoreResult();
+		});
 	}
 
-	private void onTransportDisconnect(string reason, DisconnectType)
+	private void onTransportDisconnect(string reason)
 	{
 		if ((!dead || retirement_ == Retirement.transport) && !readiness_.isOpen && startupError_ is null)
 			startupError_ = new Exception("JSON-RPC connection closed: " ~ reason);
 		retire(Retirement.transport, reason);
-	}
-
-	private void failStartup(Exception error)
-	{
-		if (!dead)
-			recordStartupReplyFailure(error);
 	}
 
 	private void recordStartupReplyFailure(Exception error)
@@ -1154,15 +1146,27 @@ version (unittest)
 	package(cydo.agent) final class FakeAcpConnection : IConnection
 	{
 		ConnectionState state_ = ConnectionState.connected;
-		string[] sent;
+		private string[] sent_;
+		private string pendingWrite_;
 
 		@property ConnectionState state() { return state_; }
+		@property string[] sent() { return sent_; }
+		void assertWriteComplete()
+		{
+			assert(pendingWrite_.length == 0, "ACP test ended with an unterminated outbound frame");
+		}
+
 		void send(scope Data[] data, int priority)
 		{
-			string buf;
-			foreach (d; data)
-				buf ~= cast(string) d.toGC();
-			sent ~= buf;
+			import std.string : indexOf;
+
+			foreach (datum; data)
+				pendingWrite_ ~= cast(string) datum.toGC();
+			for (auto end = pendingWrite_.indexOf('\n'); end >= 0; end = pendingWrite_.indexOf('\n'))
+			{
+				sent_ ~= pendingWrite_[0 .. end];
+				pendingWrite_ = pendingWrite_[end + 1 .. $];
+			}
 		}
 		void disconnect(string reason = defaultDisconnectReason, DisconnectType type = DisconnectType.requested)
 		{
@@ -1175,7 +1179,7 @@ version (unittest)
 		void feed(string line)
 		{
 			if (handleReadData_)
-				handleReadData_(Data(line.asBytes));
+				handleReadData_(Data((line ~ "\n").asBytes));
 		}
 
 		private ConnectHandler handleConnect_;
@@ -1191,7 +1195,8 @@ version (unittest)
 
 	package(cydo.agent) final class TestAcpSessionHandler : AcpWorkerHandler
 	{
-		JSONFragment[] updates;
+		const(AcpSessionUpdate)[] updates;
+		void delegate(const ref AcpSessionUpdate) onUpdate;
 		string[] unrouted;
 		int reaps;
 		AcpPermissionRequest[] permissionRequests;
@@ -1199,23 +1204,19 @@ version (unittest)
 		int[] exits;
 		string[] startupErrors;
 		EndingCause[] endingCauses;
-		bool closed;
 
-		@property bool inputClosed() { return closed; }
-		void handleSessionUpdate(JSONFragment rawUpdate) { updates ~= rawUpdate; }
-		void handleUnrouted(string method, string sessionId, string raw) { unrouted ~= raw; }
-		Promise!AcpPermissionResult handlePermissionRequest(AcpPermissionRequest params, string rawRequest)
+		void handleSessionUpdate(const ref AcpSessionUpdate update, string)
+		{
+			updates ~= update;
+			if (onUpdate !is null)
+				onUpdate(update);
+		}
+		void protocolFailure(string, string raw) { unrouted ~= raw; }
+		AcpPermissionResponse handlePermissionRequest(AcpPermissionRequest params, string rawRequest)
 		{
 			permissionRequests ~= params;
-			return resolve(AcpPermissionResult(AcpPermissionOutcome("selected", "allow-once")));
+			return AcpPermissionResponse(AcpPermissionResult(AcpPermissionOutcome("selected", "allow-once")));
 		}
-		Promise!AcpFsReadTextFileResult handleFsReadTextFile(AcpFsReadTextFileParams) { assert(false); }
-		Promise!AcpEmptyResult handleFsWriteTextFile(AcpFsWriteTextFileParams) { assert(false); }
-		Promise!AcpTerminalCreateResult handleTerminalCreate(AcpTerminalCreateParams) { assert(false); }
-		Promise!AcpTerminalOutputResult handleTerminalOutput(AcpTerminalIdParams) { assert(false); }
-		Promise!AcpTerminalExitResult handleTerminalWaitForExit(AcpTerminalIdParams) { assert(false); }
-		Promise!AcpEmptyResult handleTerminalKill(AcpTerminalIdParams) { assert(false); }
-		Promise!AcpEmptyResult handleTerminalRelease(AcpTerminalIdParams) { assert(false); }
 		void handleStderr(string line) { stderrLines ~= line; }
 		void handleServerExit(int status, Exception startupError)
 		{
@@ -1277,6 +1278,7 @@ unittest
 	import std.string : indexOf;
 
 	auto conn = new FakeAcpConnection;
+	scope (exit) conn.assertWriteComplete();
 	auto handler = new TestAcpSessionHandler;
 	auto server = makeTestAcpProcess(conn, handler, AcpStartOptions.init, runHandshake: false);
 	server.bindSession("worker");
@@ -1296,6 +1298,7 @@ unittest
 unittest
 {
 	auto conn = new FakeAcpConnection;
+	scope (exit) conn.assertWriteComplete();
 	AcpStartOptions opts;
 	opts.authMethodId = "oauth-personal";
 	opts.serverLabel = "Antigravity ACP";
@@ -1335,16 +1338,9 @@ unittest
 	// Route a session/update notification.
 	conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid-1","update":{"sessionUpdate":"usage_update","used":9474,"size":1048576}}}`);
 	assert(handler.updates.length == 1);
-	auto upd = jsonParse!AcpSessionUpdate(handler.updates[0].json);
+	auto upd = handler.updates[0];
 	assert(upd.sessionUpdate == "usage_update");
 	assert(upd.used == 9474 && upd.size == 1048576);
-
-	enum unrouted = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk"}}}`;
-	conn.feed(unrouted);
-	assert(handler.updates.length == 1 && handler.unrouted.length == 1);
-	auto unexpected = jsonParse!JsonRpcRequest(handler.unrouted[0]);
-	assert(unexpected.method == "session/update");
-	assert(unexpected.params.deserializeTo!AcpSessionUpdateParams().sessionId == "other");
 
 	// Route a server-initiated session/request_permission RPC.
 	conn.feed(`{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"sessionId":"sid-1","toolCall":{"toolCallId":"c1","title":"Run ls","kind":"execute"},"options":[{"optionId":"allow-once","kind":"allow_once"}]}}`);
@@ -1363,6 +1359,7 @@ unittest
 unittest
 {
 	auto conn = new FakeAcpConnection;
+	scope (exit) conn.assertWriteComplete();
 	AcpStartOptions opts;
 	opts.authMethodId = "oauth-personal";
 	opts.serverLabel = "Antigravity ACP";
@@ -1407,85 +1404,247 @@ unittest
 	assert(promptRes.usage.inputTokens == 18579 && promptRes.usage.thoughtTokens == 157);
 }
 
-@("ACP binds session/new before dispatching frames from the opening read batch")
-unittest
-{
-	foreach (mismatch; [false, true])
-	{
-		auto conn = new FakeAcpConnection;
-		auto handler = new TestAcpSessionHandler;
-		auto server = makeTestAcpProcess(conn, handler);
-		bool settled;
-		server.sendRequest("session/new", `{"cwd":"/work","mcpServers":[]}`).then(
-			(JsonRpcResponse reply) { settled = !reply.isError; },
-			(Exception error) { assert(false, error.msg); }).ignoreResult();
-
-		enum first = `{"sessionUpdate":"usage_update","used":1,"size":100}`;
-		enum second = `{"sessionUpdate":"usage_update","used":2,"size":100}`;
-		conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"new","update":` ~ first ~ `}}`);
-		conn.feed(`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"new"}}`);
-		auto lastId = mismatch ? "other" : "new";
-		conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` ~ lastId
-			~ `","update":` ~ second ~ `}}`);
-		assert(handler.updates.length == 0 && handler.unrouted.length == 0 && !settled);
-		socketManager.loop();
-		assert(server.boundSessionId == "new" && settled);
-		if (mismatch)
-			assert(handler.updates.length == 0 && handler.unrouted.length == 1
-				&& jsonParse!JsonRpcRequest(handler.unrouted[0]).params.deserializeTo!(AcpProcess.SessionAddress).sessionId == "other");
-		else
-			assert(handler.updates == [JSONFragment(first), JSONFragment(second)] && handler.unrouted.length == 0);
-		server.shutdown();
-		socketManager.loop();
-	}
-}
-
-@("ACP faults buffered frames if session/new fails")
+@("ACP dispatches an opening reply and buffered updates in receive order")
 unittest
 {
 	auto conn = new FakeAcpConnection;
+	scope (exit) conn.assertWriteComplete();
 	auto handler = new TestAcpSessionHandler;
 	auto server = makeTestAcpProcess(conn, handler);
-	bool failed;
-	server.sendRequest("session/new", `{"cwd":"/work","mcpServers":[]}`).then(
-		(JsonRpcResponse reply) { failed = reply.isError; },
-		(Exception error) { assert(false, error.msg); }).ignoreResult();
-	conn.feed(`{"jsonrpc":"2.0","method":"session/request_permission","id":9,"params":{"sessionId":"unconfirmed"}}`);
-	conn.feed(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"could not create session"}}`);
+	int[] order;
+	handler.onUpdate = (const ref AcpSessionUpdate update) { order ~= update.used; };
+	server.request("session/new", `{"cwd":"/work","mcpServers":[]}`, (AcpReply reply) {
+		assert(reply.kind == AcpReply.Kind.result && server.boundSessionId == "new");
+		order ~= 0;
+	});
+	conn.feed(
+		`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"new","update":{"sessionUpdate":"usage_update","used":1}}}` ~ "\n"
+		~ `{"jsonrpc":"2.0","id":1,"result":{"sessionId":"new"}}` ~ "\n"
+		~ `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"new","update":{"sessionUpdate":"usage_update","used":2}}}`);
+	assert(order == [1, 0, 2]);
 	socketManager.loop();
-	assert(server.boundSessionId.length == 0 && failed);
-	assert(handler.permissionRequests.length == 0 && handler.unrouted.length == 1);
-	auto reply = jsonParse!JsonRpcResponse(conn.sent[$ - 1]);
-	assert(reply.result.deserializeTo!AcpPermissionResult().outcome.outcome == "cancelled");
-	server.shutdown();
-	socketManager.loop();
+	assert(order == [1, 0, 2]);
 }
 
-@("ACP provisionally binds session/load before the first replay frame")
+@("ACP binds a load before replay and settles its reply before later frames")
 unittest
 {
 	foreach (fail; [false, true])
 	{
 		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
 		auto handler = new TestAcpSessionHandler;
 		auto server = makeTestAcpProcess(conn, handler);
-		bool settled;
-		server.sendRequest("session/load", `{"sessionId":"loaded","cwd":"/work","mcpServers":[]}`).then(
-			(JsonRpcResponse reply) { settled = reply.isError == fail; },
-			(Exception error) { assert(false, error.msg); }).ignoreResult();
+		int[] order;
+		handler.onUpdate = (const ref AcpSessionUpdate update) { order ~= update.used; };
+		server.request("session/load", `{"sessionId":"loaded","cwd":"/work","mcpServers":[]}`, (AcpReply reply) {
+			assert(reply.kind == (fail ? AcpReply.Kind.error : AcpReply.Kind.result));
+			assert(server.boundSessionId == (fail ? "" : "loaded"));
+			order ~= 0;
+		});
 		assert(server.boundSessionId == "loaded");
-		enum first = `{"sessionUpdate":"usage_update","used":1,"size":100}`;
-		enum second = `{"sessionUpdate":"usage_update","used":2,"size":100}`;
-		conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"loaded","update":` ~ first ~ `}}`);
-		conn.feed(fail ? `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"cannot load"}}`
-			: `{"jsonrpc":"2.0","id":1,"result":{"sessionId":"loaded"}}`);
-		if (!fail)
-			conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"loaded","update":` ~ second ~ `}}`);
+		enum first = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"loaded","update":{"sessionUpdate":"usage_update","used":1}}}`;
+		enum second = `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"loaded","update":{"sessionUpdate":"usage_update","used":2}}}`;
+		auto reply = fail ? `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"cannot load"}}`
+			: `{"jsonrpc":"2.0","id":1,"result":{"sessionId":"loaded"}}`;
+		conn.feed(first ~ "\n" ~ reply ~ (fail ? "" : "\n" ~ second));
+		auto expected = fail ? [1, 0] : [1, 0, 2];
+		assert(order == expected);
+		assert(handler.unrouted.length == 0);
 		socketManager.loop();
-		assert(settled && handler.unrouted.length == 0);
-		assert(handler.updates == (fail ? [JSONFragment(first)] : [JSONFragment(first), JSONFragment(second)]));
-		assert(server.boundSessionId == (fail ? "" : "loaded"));
-		server.shutdown();
-		socketManager.loop();
+		assert(order == expected);
 	}
+}
+
+@("ACP retires on malformed and unsupported frames")
+unittest
+{
+	struct Case
+	{
+		string frame;
+		int responseId;
+		int errorCode;
+	}
+	foreach (test; [
+		Case(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"usage_update"}}}`, 0, 0),
+		Case(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":5}}`, 0, 0),
+		Case(`{"jsonrpc":"2.0","id":2,"method":"session/request_permission","params":{"sessionId":5}}`, 2, -32603),
+		Case(`{"jsonrpc":"2.0","id":3,"method":"fs/read_text_file","params":{"sessionId":5}}`, 3, -32603),
+		Case("not JSON", 0, 0),
+		Case("[]", 0, 0),
+		Case(`{"jsonrpc":"2.0","id":44,"result":{}}`, 0, 0),
+		Case(`{"jsonrpc":"2.0","id":"1","result":{}}`, 0, 0),
+		Case(`{"jsonrpc":"2.0","id":8,"method":"unknown","params":{}}`, 8, -32601),
+		Case(`{"jsonrpc":"2.0","id":9,"method":"terminal/create","params":{"sessionId":"X"}}`, 9, -32601),
+	])
+	{
+		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
+		auto handler = new TestAcpSessionHandler;
+		auto server = makeTestAcpProcess(conn, handler, exitOnRetire: false);
+		server.bindSession("X");
+		conn.feed(test.frame);
+		assert(handler.unrouted == [test.frame]);
+		assert(server.inputClosed && handler.endingCauses == [EndingCause.lost]);
+
+		if (test.responseId)
+		{
+			assert(conn.sent.length == 3);
+			auto reply = jsonParse!JsonRpcResponse(conn.sent[0]);
+			assert(reply.isError && reply.id.deserializeTo!int() == test.responseId);
+			assert(reply.error.get.code == test.errorCode);
+		}
+		else
+			assert(conn.sent.length == 2);
+
+		auto cancel = jsonParse!JsonRpcRequest(conn.sent[$ - 2]);
+		auto close = jsonParse!JsonRpcRequest(conn.sent[$ - 1]);
+		assert(cancel.isNotification && cancel.method == "session/cancel");
+		assert(!close.isNotification && close.method == "session/close");
+		assert(cancel.params["sessionId"].deserializeTo!string() == "X");
+		assert(close.params["sessionId"].deserializeTo!string() == "X");
+
+		conn.feed(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"X","update":{"sessionUpdate":"usage_update","used":1}}}`);
+		assert(handler.updates.length == 0 && handler.unrouted == [test.frame]);
+		socketManager.loop();
+		assert(handler.exits.length == 0 && handler.reaps == 0);
+		server.confirmedExit(1);
+		socketManager.loop();
+		assert(handler.exits == [1] && handler.reaps == 1);
+	}
+}
+
+@("ACP settles every pending request with lost before exit fanout")
+unittest
+{
+	auto conn = new FakeAcpConnection;
+	scope (exit) conn.assertWriteComplete();
+	auto handler = new TestAcpSessionHandler;
+	auto server = makeTestAcpProcess(conn, handler);
+	int lost;
+	foreach (method; ["first", "second"])
+		server.request(method, "{}", (AcpReply reply) {
+			assert(reply.kind == AcpReply.Kind.lost && handler.exits.length == 0);
+			lost++;
+		});
+	server.finishProcessExit(1, null);
+	assert(lost == 2 && handler.exits.length == 0);
+	socketManager.loop();
+	assert(lost == 2 && handler.exits == [1] && handler.reaps == 1);
+}
+
+@("ACP settles pending requests synchronously when a sole reply is malformed")
+unittest
+{
+	foreach (frame; [
+		`{"id":1,"result":{}}`,
+		`{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32000,"message":"invalid"}}`,
+		`{"jsonrpc":"2.0","id":1}`,
+		`{"jsonrpc":"2.0","id":1,"result":null}`,
+		`{"jsonrpc":"2.0","id":1,"error":null}`,
+	])
+	{
+		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
+		auto handler = new TestAcpSessionHandler;
+		auto server = makeTestAcpProcess(conn, handler);
+		int failures;
+		foreach (method; ["first", "second"])
+			server.request(method, "{}", (AcpReply reply) {
+				assert(reply.kind == AcpReply.Kind.protocolError && reply.raw == frame);
+				assert(cast(AcpProtocolFailure) reply.failure());
+				failures++;
+			});
+		conn.feed(frame);
+		assert(failures == 2 && handler.unrouted == [frame]);
+		assert(conn.sent.length == 2);
+		socketManager.loop();
+		assert(failures == 2 && handler.exits == [1] && handler.reaps == 1);
+	}
+}
+
+@("ACP preserves the provisional load ID when the matching reply is malformed")
+unittest
+{
+	foreach (frame; [
+		`{"jsonrpc":"2.0","id":1,"error":null}`,
+		`{"jsonrpc":"2.0","id":1,"error":{"message":"cannot load"}}`,
+		`{"jsonrpc":"2.0","id":1,"error":{"code":-32000}}`,
+		`{"jsonrpc":"2.0","id":1,"result":{"sessionId":"different"}}`,
+	])
+	{
+		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
+		auto handler = new TestAcpSessionHandler;
+		auto server = makeTestAcpProcess(conn, handler);
+		int failures;
+		server.request("session/load", `{"sessionId":"loaded","cwd":"/work","mcpServers":[]}`, (AcpReply reply) {
+			assert(reply.kind == AcpReply.Kind.protocolError && server.boundSessionId == "loaded");
+			failures++;
+		});
+		conn.feed(frame);
+		assert(failures == 1 && server.boundSessionId == "loaded");
+		assert(conn.sent.length == 3);
+		foreach (i, method; ["session/cancel", "session/close"])
+		{
+			auto request = jsonParse!JsonRpcRequest(conn.sent[i + 1]);
+			assert(request.method == method);
+			assert(request.params["sessionId"].deserializeTo!string() == "loaded");
+		}
+		socketManager.loop();
+		assert(failures == 1);
+	}
+}
+
+@("ACP rejects an initialize result without the negotiated protocol version")
+unittest
+{
+	foreach (frame; [
+		`{"jsonrpc":"2.0","id":1,"result":{}}`,
+		`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2}}`,
+		`{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"agy"}}}`,
+	])
+	{
+		auto conn = new FakeAcpConnection;
+		scope (exit) conn.assertWriteComplete();
+		auto handler = new TestAcpSessionHandler;
+		AcpStartOptions opts;
+		opts.authMethodId = "oauth-personal";
+		auto server = makeTestAcpProcess(conn, handler, opts, runHandshake: true, exitOnRetire: false);
+		Exception[] errors;
+		server.onReady({ assert(false, "should not become ready"); }, (Exception e) { errors ~= e; });
+
+		conn.feed(frame);
+		socketManager.loop();
+		assert(errors.length == 1 && cast(AcpProtocolFailure) errors[0]);
+		assert(handler.unrouted == [frame] && handler.startupErrors.length == 0 && handler.reaps == 0);
+		assert(handler.endingCauses == [EndingCause.startupFailed]);
+		assert(conn.sent.length == 1);
+
+		server.confirmedExit(1);
+		socketManager.loop();
+		assert(errors.length == 1 && handler.startupErrors == [errors[0].msg] && handler.reaps == 1);
+	}
+}
+
+@("ACP settles a malformed final reply while the reaped worker drains output")
+unittest
+{
+	auto conn = new FakeAcpConnection;
+	scope (exit) conn.assertWriteComplete();
+	auto handler = new TestAcpSessionHandler;
+	auto server = makeTestAcpProcess(conn, handler, exitOnRetire: false);
+	server.bindSession("X");
+	int failures;
+	server.request("session/prompt", "{}", (AcpReply reply) {
+		assert(reply.kind == AcpReply.Kind.protocolError && handler.exits.length == 0);
+		failures++;
+	});
+	server.beginRetiring(AcpProcess.Retirement.transport, EndingCause.exited, "reaped");
+	conn.feed(`{"id":1,"result":{}}`);
+	assert(failures == 1 && conn.sent.length == 1);
+	assert(handler.endingCauses == [EndingCause.exited]);
+	server.confirmedExit(1);
+	socketManager.loop();
+	assert(failures == 1 && handler.exits == [1] && handler.reaps == 1);
 }

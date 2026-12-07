@@ -327,3 +327,69 @@ test(
     }
   },
 );
+
+// Antigravity rejects Neon's xhigh effort after switching to Gemini 3.1 Pro.
+test(
+  "restores the live model and effort when the new model rejects the saved effort",
+  { tag: "@agy-only" },
+  async ({ page, agentType }) => {
+    const capturePath = process.env.MOCK_GEMINI_CAPTURE;
+    if (!capturePath) throw new Error("MOCK_GEMINI_CAPTURE is unset");
+    const timeout = responseTimeout(agentType);
+    const model = "gemini-4-neon";
+    const effort = "xhigh";
+    const bar = page.locator(".task-bar:visible");
+    const toggle = taskDetailsToggle(bar);
+    const panel = page.getByRole("region", {
+      name: "Task details",
+      exact: true,
+    });
+    const modelSelect = panel.getByRole("combobox", {
+      name: "Model",
+      exact: true,
+    });
+    const custom = panel.getByRole("textbox", { name: "Custom model" });
+    const effortInput = panel.getByLabel("Effort", { exact: true });
+
+    await enterSession(page);
+    await toggle.click();
+    await modelSelect.selectOption("custom");
+    await custom.fill(model);
+    await custom.press("Enter");
+    await effortInput.fill(effort);
+    await effortInput.press("Enter");
+    await toggle.click();
+    const first = "Live restore baseline turn";
+    await sendMessage(page, first);
+    await expect(assistantText(page, first)).toBeVisible({ timeout });
+    await expect(page.locator(".btn-stop:visible")).toHaveCount(0, { timeout });
+    await expect(bar.locator(".banner-model")).toHaveText(model);
+
+    await toggle.click();
+    await custom.fill("gemini-3.1-pro");
+    await custom.press("Enter");
+    await expect(panel.getByRole("alert")).toContainText(
+      'Thinking level "xhigh" is not offered',
+      { timeout },
+    );
+    await expect(bar.locator(".banner-model")).toHaveText(model);
+
+    await toggle.click();
+    await expect(panel).toBeHidden();
+    await page.reload();
+    await toggle.click();
+    await expect(custom).toHaveValue(model);
+    await expect(effortInput).toHaveValue(effort);
+    await toggle.click();
+
+    const offset = readRequests(capturePath).length;
+    const prompt = "Live restored model turn";
+    await sendMessage(page, prompt);
+    await expect(assistantText(page, prompt)).toBeVisible({ timeout });
+    expect(
+      readRequests(capturePath)
+        .slice(offset)
+        .find((record) => record.userText === prompt),
+    ).toMatchObject({ model, effort });
+  },
+);
