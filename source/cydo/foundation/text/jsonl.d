@@ -1,5 +1,26 @@
 module cydo.foundation.text.jsonl;
 
+package(cydo) class HistoryDataError : Exception
+{
+	size_t line;
+
+	this(string message, size_t line = 0)
+	{
+		this.line = line;
+		super(message);
+	}
+}
+
+package(cydo) class JsonlRowError : HistoryDataError
+{
+	this(string path, size_t line, Exception cause)
+	{
+		import std.format : format;
+
+		super(format!"%s:%d: %s"(path, line, cause.msg), line);
+	}
+}
+
 /// Iterate physical JSONL rows without interpreting bytes inside each record.
 auto jsonlRows(string content)
 {

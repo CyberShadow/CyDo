@@ -7,7 +7,7 @@ import std.datetime : Clock;
 import std.exception : enforce;
 import std.file : exists, mkdir, mkdirRecurse, write;
 import std.format : format;
-import std.logger : tracef, warningf;
+import std.logger : errorf, tracef, warningf;
 import std.path : buildPath;
 import std.random : uniform;
 import std.regex : ctRegex, matchFirst;
@@ -241,32 +241,41 @@ public:
 		string traceId;
 		if (host_.devMode())
 		{
-			auto timestamp = suggestionDebugTimestamp();
-			traceId = format("%s-%d-%08x", timestamp, tid, uniform!uint());
-			auto root = host_.suggestionDebugRoot();
-			mkdirRecurse(root);
-			debugDir = buildPath(root, traceId);
-			mkdir(debugDir);
-
-			string jsonlContent;
-			foreach (ref d; td.history)
-				jsonlContent ~= cast(string) d.toGC() ~ "\n";
-			write(debugDir ~ "/context.jsonl", jsonlContent);
-
-			static struct DebugMeta
+			try
 			{
-				int tid;
-				string agentName;
-				string taskType;
-				string timestamp;
-				string traceId;
-				size_t historyLength;
-				ulong historyGeneration;
-			}
+				auto timestamp = suggestionDebugTimestamp();
+				traceId = format("%s-%d-%08x", timestamp, tid, uniform!uint());
+				auto root = host_.suggestionDebugRoot();
+				mkdirRecurse(root);
+				debugDir = buildPath(root, traceId);
+				mkdir(debugDir);
 
-			write(debugDir ~ "/meta.json",
-				toJson(DebugMeta(tid, td.agentName, td.taskType, timestamp,
-					traceId, td.history.length, td.history.generation)));
+				string jsonlContent;
+				foreach (ref d; td.history)
+					jsonlContent ~= cast(string) d.toGC() ~ "\n";
+				write(debugDir ~ "/context.jsonl", jsonlContent);
+
+				static struct DebugMeta
+				{
+					int tid;
+					string agentName;
+					string taskType;
+					string timestamp;
+					string traceId;
+					size_t historyLength;
+					ulong historyGeneration;
+				}
+
+				write(debugDir ~ "/meta.json",
+					toJson(DebugMeta(tid, td.agentName, td.taskType, timestamp,
+						traceId, td.history.length, td.history.generation)));
+			}
+			catch (Exception e)
+			{
+				errorf("generateSuggestions[%d]: failed to set up trace: %s", tid, e);
+				debugDir = null;
+				traceId = null;
+			}
 		}
 
 		Agent agent;
@@ -288,6 +297,22 @@ public:
 				generateSuggestions(tid);
 			}
 		}
+		bool writeTrace(string filename, string content)
+		{
+			if (!debugDir.length)
+				return false;
+			auto path = buildPath(debugDir, filename);
+			try
+			{
+				write(path, content);
+				return true;
+			}
+			catch (Exception e)
+			{
+				errorf("generateSuggestions[%d]: failed to write %s: %s", tid, path, e);
+				return false;
+			}
+		}
 		suggestHandle.then((string result) {
 			auto task = host_.getTask(tid);
 			if (task is null || task.suggestGenHandle !is suggestHandle)
@@ -296,11 +321,8 @@ public:
 			if (task.suggestGeneration != capturedGen)
 				return;
 
-			if (debugDir.length)
-			{
-				write(debugDir ~ "/input.txt", prompt);
-				write(debugDir ~ "/output.txt", result);
-			}
+			writeTrace("input.txt", prompt);
+			auto outputWritten = writeTrace("output.txt", result);
 
 			string[] suggestionList;
 			try
@@ -313,7 +335,7 @@ public:
 				return;
 			}
 
-			task.lastSuggestions = GeneratedSuggestions(suggestionList, traceId);
+			task.lastSuggestions = GeneratedSuggestions(suggestionList, outputWritten ? traceId : null);
 			host_.broadcastSuggestionsUpdate(tid, task.lastSuggestions);
 		}, (Exception e) {
 			auto task = host_.getTask(tid);
@@ -323,11 +345,8 @@ public:
 			if (task.suggestGeneration != capturedGen)
 				return;
 			warningf("generateSuggestions[%d]: one-shot failed: %s", tid, e.msg);
-			if (debugDir.length)
-			{
-				write(debugDir ~ "/input.txt", prompt);
-				write(debugDir ~ "/error.txt", e.msg);
-			}
+			writeTrace("input.txt", prompt);
+			writeTrace("error.txt", e.msg);
 		}).ignoreResult();
 	}
 }
@@ -567,6 +586,41 @@ unittest
 		assert(failedTraces.length == 1);
 		assert(readText(buildPath(failedTraces[0], "output.txt")) == invalidOutput);
 
+		traces ~= failedTraces[0].baseName;
+		foreach (blockedFile; ["input.txt", "output.txt"])
+		{
+			jobs.generateSuggestions(tid);
+			string blockedTraceId;
+			foreach (entry; dirEntries(root, SpanMode.shallow))
+				if (!traces.canFind(entry.name.baseName))
+				{
+					assert(blockedTraceId.length == 0);
+					blockedTraceId = entry.name.baseName;
+					mkdir(buildPath(entry.name, blockedFile));
+				}
+			assert(blockedTraceId.length > 0);
+			traces ~= blockedTraceId;
+
+			enum validItems = ["Publish even when the trace write fails"];
+			auto previousBroadcasts = broadcasts.length;
+			agent.completion.fulfill(toJson(validItems));
+			socketManager.loop();
+			auto expected = GeneratedSuggestions(validItems.dup, blockedFile == "input.txt" ? blockedTraceId : null);
+			assert(broadcasts.length == previousBroadcasts + 1, blockedFile);
+			assert(broadcasts[$ - 1] == expected, blockedFile);
+			assert(task.lastSuggestions == expected, blockedFile);
+		}
+
+		// A file at the trace root makes directory creation fail regardless of permissions.
+		rmdirRecurse(root);
+		write(root, "");
+		auto previousBroadcasts = broadcasts.length;
+		jobs.generateSuggestions(tid);
+		agent.completion.fulfill(`["Suggestion without a trace"]`);
+		socketManager.loop();
+		assert(broadcasts.length == previousBroadcasts + 1);
+		assert(broadcasts[$ - 1] == GeneratedSuggestions(["Suggestion without a trace"]));
+		assert(task.lastSuggestions == broadcasts[$ - 1]);
 	}
 }
 
