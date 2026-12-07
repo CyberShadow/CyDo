@@ -747,7 +747,7 @@ function FragmentMarkdownView({
         .map(({ startLine, lines }) => `${startLine}:${lines.length}`)
         .join(",");
   return (
-    <LocalFileDocument key={layout} filePath={filePath}>
+    <LocalFileDocument key={layout} filePath={filePath} agentReported>
       {elements}
     </LocalFileDocument>
   );

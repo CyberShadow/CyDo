@@ -84,6 +84,7 @@ export function FileChangeRow({
         <FileDiffPreview
           path={path}
           source={diffSource}
+          agentReported
           raw={
             source === undefined
               ? undefined

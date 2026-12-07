@@ -241,7 +241,10 @@ function SourceRichEmbedView({
           }
           renderedView={
             piece.document ? (
-              <LocalFileDocument filePath={piece.document.filePath}>
+              <LocalFileDocument
+                filePath={piece.document.filePath}
+                agentReported
+              >
                 {markdown}
               </LocalFileDocument>
             ) : (
@@ -267,6 +270,7 @@ function SourceRichEmbedView({
     <div class={`source-tree-rich-block${blockClassName}`}>
       <FileContentPreview
         filePath={piece.document.filePath}
+        agentReported
         content={piece.text}
         sourceContent={sourceText}
         defaultSource={false}

@@ -1105,9 +1105,11 @@ function InlineLink({ node }: { node: FileLinkNode }) {
   }
   if (!access || link.kind === "unresolved") {
     const title =
-      link.kind === "unresolved"
-        ? link.reason
-        : `${link.kind === "local" ? link.path : node.url} (not available here)`;
+      base && "unavailableReason" in base
+        ? base.unavailableReason
+        : link.kind === "unresolved"
+          ? link.reason
+          : `${link.kind === "local" ? link.path : node.url} (not available here)`;
     return (
       <span
         {...globalAttrs}

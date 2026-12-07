@@ -43,6 +43,7 @@ export function SvgPreview({
 
 export function FileContentPreview({
   filePath,
+  agentReported,
   content,
   sourceContent,
   renderedView,
@@ -50,6 +51,7 @@ export function FileContentPreview({
   defaultSource = false,
 }: {
   filePath?: string;
+  agentReported?: boolean;
   content: string;
   sourceContent?: string;
   renderedView?: JSX.Element;
@@ -96,7 +98,10 @@ export function FileContentPreview({
         sourceView={sourceView}
         renderedView={
           filePath ? (
-            <LocalFileDocument filePath={filePath}>
+            <LocalFileDocument
+              filePath={filePath}
+              agentReported={agentReported}
+            >
               {markdown}
             </LocalFileDocument>
           ) : (

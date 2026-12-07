@@ -732,18 +732,19 @@ unittest // Reading a missing file fails template rendering.
 {
 	import core.stdc.errno : ENOENT;
 	import std.exception : collectException;
-	import std.file : FileException, mkdir, rmdirRecurse;
+	import std.file : FileException;
 	import std.path : buildPath;
-	import std.uuid : randomUUID;
+	import cydo.foundation.text.template_functions : PromptConfigException;
 
 	auto scratch = TestDir("sv");
 	auto root = scratch.path;
 	auto path = buildPath(root, "missing");
 
-	auto error = collectException!FileException(
+	auto error = collectException!PromptConfigException(
 		renderSandboxEnvValue("{{ read_file(env.VALUE_FILE) }}", ["VALUE_FILE" : path]));
 	assert(error !is null);
-	assert(error.errno == ENOENT && error.msg.canFind(path), error.msg);
+	auto cause = cast(FileException) error.next;
+	assert(cause !is null && cause.errno == ENOENT && error.msg.canFind(path), error.msg);
 }
 
 unittest // read_file requires an absolute path.

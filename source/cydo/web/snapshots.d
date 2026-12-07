@@ -24,7 +24,7 @@ import cydo.protocol.typescript : protocolFingerprint;
 import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, ServerStatusMessage, ServerUi, ServerUsageUi;
 
 TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
-	bool canKill, string driver, string usageProfile, bool nonOfferBrowseOnly, long draftImagesSeq,
+	bool canKill, string effectiveCwd, string driver, string usageProfile, bool nonOfferBrowseOnly, long draftImagesSeq,
 	string killScope = null, Nullable!(string[]) importWorkspaces = Nullable!(string[]).init,
 	string importUnavailableReason = null)
 {
@@ -34,7 +34,7 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 		td.agentSessionId.length > 0 && !alive && td.status != "importable",
 		browseOnly, td.agentBound, td.firstSubmissionAccepted,
 		td.processing, td.ending, td.turns.endRequested, canKill, killScope, td.needsAttention, td.hasPendingQuestion, td.notificationBody,
-		td.title, td.workspace, td.projectPath, td.parentTid, childCount, td.relationType,
+		td.title, td.workspace, td.projectPath, effectiveCwd, td.parentTid, childCount, td.relationType,
 		td.creatorTid, cast(string) td.status,
 		td.taskType, td.entryPoint, td.agentName, driver, usageProfile,
 		td.archiving ? td.archivingTo : td.archived, td.archiving, td.draft, DraftImageList(td.draftImages, draftImagesSeq), td.error,
@@ -44,21 +44,21 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 unittest
 {
 	auto task = TaskData(1, "local", "/workspace/project");
-	auto draft = buildTaskEntry(task, 0, false, false, "claude", null, false, 0);
+	auto draft = buildTaskEntry(task, 0, false, false, task.projectPath, "claude", null, false, 0);
 	assert(!draft.agent_bound && !draft.first_submission_accepted);
 
 	task.launch.nativeHistoryProfile.root = "/task-profile";
-	auto launching = buildTaskEntry(task, 0, true, false, "claude", null, false, 0);
+	auto launching = buildTaskEntry(task, 0, true, false, task.projectPath, "claude", null, false, 0);
 	assert(launching.agent_bound && !launching.resumable);
-	auto stoppedWithProfile = buildTaskEntry(task, 0, false, false, "claude", null, false, 0);
+	auto stoppedWithProfile = buildTaskEntry(task, 0, false, false, task.projectPath, "claude", null, false, 0);
 	assert(stoppedWithProfile.agent_bound && !stoppedWithProfile.resumable);
 
 	task.launch.nativeHistoryProfile.root = null;
 	task.agentSessionId = "native-session";
 	task.firstSubmissionAccepted = true;
-	auto running = buildTaskEntry(task, 0, true, false, "claude", null, false, 0);
+	auto running = buildTaskEntry(task, 0, true, false, task.projectPath, "claude", null, false, 0);
 	assert(running.agent_bound && !running.resumable && running.first_submission_accepted);
-	auto stopped = buildTaskEntry(task, 0, false, false, "claude", null, false, 0);
+	auto stopped = buildTaskEntry(task, 0, false, false, task.projectPath, "claude", null, false, 0);
 	assert(stopped.agent_bound && stopped.resumable);
 }
 
@@ -465,7 +465,7 @@ unittest // A queued archive exposes its requested state in the task list.
 	task.archiving = true;
 	task.archivingTo = true;
 
-	auto entry = buildTaskEntry(task, 0, false, false, null, null, false, 0);
+	auto entry = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, false, 0);
 	assert(entry.archived && entry.archiving);
 }
 

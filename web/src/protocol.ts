@@ -308,6 +308,7 @@ export interface TaskListEntry {
   title?: string;
   workspace?: string;
   project_path?: string;
+  effective_cwd?: string;
   parent_tid?: number;
   child_count: number;
   relation_type?: string;

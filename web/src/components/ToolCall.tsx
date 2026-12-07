@@ -22,6 +22,7 @@ import type { CarrierWait } from "../generated/protocol";
 import type {
   ItemEnrichment,
   NativeTaskRun,
+  TaskState,
   ToolResult,
   ToolResultContent,
 } from "../types";
@@ -42,6 +43,7 @@ import {
   LocalFileDocument,
   useLocalFileAccess,
 } from "./LocalFileContext";
+import { useTidProjection } from "../useTaskStore";
 import { ContextDisclosure } from "./ContextDisclosure";
 import { CodePre } from "./CopyButton";
 import checkIcon from "../icons/check.svg?raw";
@@ -329,6 +331,7 @@ function EditInput({
   return (
     <FileDiffPreview
       path={filePath}
+      agentReported
       source={
         before !== null && after !== null
           ? { kind: "texts", oldText: before, newText: after, hunks }
@@ -479,7 +482,7 @@ function ReadResult({
         defaultSource={false}
         sourceView={sourceView}
         renderedView={
-          <LocalFileDocument filePath={filePath}>
+          <LocalFileDocument filePath={filePath} agentReported>
             <Markdown text={codeOnly} enableSourceToggle={false} documentMode />
           </LocalFileDocument>
         }
@@ -1391,6 +1394,7 @@ const writeView =
       body: (
         <FileContentPreview
           filePath={filePath}
+          agentReported
           content={content}
           defaultSource={false}
         />
@@ -2422,6 +2426,29 @@ function addsCarrierWaitDetails(
   }
 }
 
+const taskDirectory = (task: TaskState) => task.effectiveCwd;
+
+function TaskResultMarkdown({
+  tid,
+  text,
+}: {
+  tid: number | null;
+  text: string;
+}) {
+  const baseDir = useTidProjection(tid, taskDirectory);
+  return (
+    <LocalFileContext.Provider
+      value={
+        tid !== null && baseDir
+          ? { tid, baseDir, ancestorPaths: [] }
+          : { unavailableReason: "The child task's directory is unavailable" }
+      }
+    >
+      <Markdown text={text} class="text-content" />
+    </LocalFileContext.Provider>
+  );
+}
+
 function CarrierWaitSection({
   waiting,
   answer,
@@ -3067,9 +3094,15 @@ export const ToolCall = memo(
                                   <span class="field-value"> {String(v)}</span>
                                 </div>
                               ))}
-                            {text && (
-                              <Markdown text={text} class="text-content" />
-                            )}
+                            {text &&
+                              (qKey === "cydo:Task" ? (
+                                <TaskResultMarkdown
+                                  tid={row ? tidVal : null}
+                                  text={text}
+                                />
+                              ) : (
+                                <Markdown text={text} class="text-content" />
+                              ))}
                           </div>
                         );
                       })}

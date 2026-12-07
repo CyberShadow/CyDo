@@ -28,15 +28,23 @@ function PatchSource({ text }: { text: string }) {
 export function FileDiffPreview({
   path,
   source,
+  agentReported,
   raw,
 }: {
   path: string | undefined;
   source: FileDiffSource;
+  agentReported?: boolean;
   raw?: { text: string; language: string | null };
 }): JSX.Element {
   let preview: JSX.Element;
   if (source.kind === "content") {
-    preview = <FileContentPreview filePath={path} content={source.content} />;
+    preview = (
+      <FileContentPreview
+        filePath={path}
+        agentReported={agentReported}
+        content={source.content}
+      />
+    );
   } else {
     let sourceView: JSX.Element;
     if (source.kind === "patch") {

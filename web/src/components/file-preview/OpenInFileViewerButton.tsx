@@ -9,6 +9,7 @@ export function OpenInFileViewerButton({
   path: string;
   access: LocalFileAccess;
 }) {
+  if (!access.openInFileViewer) return null;
   return (
     <button
       type="button"
@@ -16,7 +17,7 @@ export function OpenInFileViewerButton({
       aria-label={`Open ${path} in the file viewer`}
       title="Open in file viewer"
       onClick={() => {
-        access.openInFileViewer(path);
+        access.openInFileViewer?.(path);
       }}
     >
       <span

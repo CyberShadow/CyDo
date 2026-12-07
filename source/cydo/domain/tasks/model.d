@@ -32,9 +32,10 @@ import cydo.domain.tasks.yield_gate : NaggedYieldGates;
 
 import cydo.mcp : McpResult;
 import cydo.domain.task_types.definition : substituteVars;
+import cydo.foundation.text.template_functions : PromptConfigException;
 import std.exception : enforce;
 import std.format : format;
-import std.path : buildPath, expandTilde;
+import std.path : buildPath, expandTilde, isAbsolute;
 import std.typecons : Nullable;
 
 enum defaultTaskDirTemplate = "{{ workspace_root }}/.cydo/tasks/{{ tid }}";
@@ -105,7 +106,26 @@ string resolveTaskDir(int tid, string workspace, string workspaceRoot, string pr
 		"repo_path": repoPath,
 	];
 
-	return expandTilde(substituteVars(taskDirTemplate, vars));
+	auto path = expandTilde(substituteVars(taskDirTemplate, vars));
+	enforce!PromptConfigException(path.isAbsolute,
+		format!"task_dir must render an absolute path; got '%s' from template '%s'"(path, taskDirTemplate));
+	return path;
+}
+
+@("Task directory output must be absolute, failure rows 11–12")
+unittest
+{
+	import std.exception : assertThrown;
+
+	auto scratch = TestDir("td");
+	auto home = ScopedEnv(["HOME": scratch.path]);
+	foreach (template_; ["{% if false %}x{% endif %}", "tasks/{{ tid }}", "~cydo-no-such-user/{{ tid }}"])
+		assertThrown!PromptConfigException(resolveTaskDir(7, "local", scratch.path, "", "", template_));
+
+	assert(resolveTaskDir(7, "local", scratch.path, "", "", defaultTaskDirTemplate)
+		== buildPath(scratch.path, ".cydo", "tasks", "7"));
+	assert(resolveTaskDir(7, "local", scratch.path, "", "", "~/t/{{ tid }}")
+		== buildPath(scratch.path, "t", "7"));
 }
 
 string outputPathForTaskDir(string taskDir)
@@ -2312,6 +2332,7 @@ struct TaskListEntry
 	string title;
 	string workspace;
 	string project_path;
+	@JSONOptional string effective_cwd;
 	int parent_tid;
 	@JSONName("child_count") size_t childCount;
 	string relation_type;

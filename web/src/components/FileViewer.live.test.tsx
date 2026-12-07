@@ -43,14 +43,16 @@ function Viewer({
   file,
   linkedFiles,
   initialMode,
+  agentCwd,
 }: {
   file?: TrackedFile;
   linkedFiles: readonly string[];
   initialMode: ViewMode;
+  agentCwd?: string;
 }) {
   const [viewMode, setViewMode] = useState(initialMode);
   return (
-    <LocalFileContext.Provider value={access}>
+    <LocalFileContext.Provider value={{ ...access, agentCwd }}>
       <FileViewer
         trackedFiles={new Map(file ? [[file.path, file]] : [])}
         linkedFiles={linkedFiles}
@@ -152,6 +154,52 @@ describe("FileViewer Live view", () => {
     expect(root.querySelector(".edit-history")).not.toBeNull();
     expect(fetchPreview).not.toHaveBeenCalled();
   });
+
+  it.each([
+    {
+      agentCwd: "/agent",
+      expectedHref: "/api/live-file?tid=7&path=%2Fagent%2Fdocs%2Fnotes.txt",
+    },
+    { agentCwd: undefined, expectedHref: undefined },
+  ])(
+    "uses the session directory $agentCwd for relative tracked documents in Rendered",
+    async ({ agentCwd, expectedHref }) => {
+      const relative = "docs/report.md";
+      const file = {
+        ...edited,
+        path: relative,
+        edits: edited.edits.map((edit) => ({
+          ...edit,
+          filePath: relative,
+          payload: {
+            mode: "full_content" as const,
+            content: "[Notes](notes.txt)",
+          },
+        })),
+      };
+      await act(() => {
+        render(
+          <Viewer
+            file={file}
+            linkedFiles={[]}
+            initialMode="rendered"
+            agentCwd={agentCwd}
+          />,
+          root,
+        );
+      });
+
+      const content = root.querySelector(".content-viewer-body .markdown")!;
+      expect(content.textContent.trimEnd()).toBe("Notes");
+      expect(content.querySelector("a")?.getAttribute("href")).toBe(
+        expectedHref,
+      );
+      expect(content.querySelector(".local-file-link-inert")?.textContent).toBe(
+        expectedHref === undefined ? "Notes" : undefined,
+      );
+      expect(fetchPreview).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(["rendered", "live"] as const)(
     "collapses a cycle back to the selected document in %s view",

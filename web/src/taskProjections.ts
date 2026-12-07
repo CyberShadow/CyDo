@@ -288,6 +288,7 @@ export function sessionChrome(task: TaskState) {
     lastActive: task.lastActive,
     overrides: task.overrides,
     projectPath: task.projectPath,
+    effectiveCwd: task.effectiveCwd,
     resumable: task.resumable,
     sessionInfo: task.sessionInfo,
     status: task.status,

@@ -360,9 +360,10 @@ function SessionViewInner({
 
   const [linkedFiles, setLinkedFiles] = useState<readonly string[]>([]);
   const trackedFilesRef = useRef(task.trackedFiles);
-  const cwdRef = useRef(task.sessionInfo?.cwd);
+  const agentCwd = task.sessionInfo?.cwd;
+  const cwdRef = useRef(agentCwd);
   trackedFilesRef.current = task.trackedFiles;
-  cwdRef.current = task.sessionInfo?.cwd;
+  cwdRef.current = agentCwd;
 
   const openFileViewer = useCallback(
     (filePath: string, mode?: ViewMode) => {
@@ -480,15 +481,16 @@ function SessionViewInner({
     }
   }, [filesOpen, closeFileViewer, openFileViewer, task.trackedFiles]);
 
-  const baseDir = task.sessionInfo?.cwd || null;
+  const baseDir = task.effectiveCwd || null;
   const fileAccess = useMemo(
     () => ({
       tid,
       baseDir,
+      agentCwd,
       ancestorPaths: [],
       openInFileViewer: openLinkedFile,
     }),
-    [tid, baseDir, openLinkedFile],
+    [tid, baseDir, agentCwd, openLinkedFile],
   );
 
   const agentBound = task.agentBound;

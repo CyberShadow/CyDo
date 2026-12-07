@@ -10,6 +10,7 @@ import "../test-support/shikiFullTokenization";
 import { actPoll, ownedRoots } from "../test-support/preactAct";
 import { joinSourceHighlight } from "../test-support/sourceHighlight";
 import { withTaskLinks } from "../test-support/taskLinks";
+import { makeTaskState, type TaskState } from "../types";
 import { ThemeContext } from "../useTheme";
 import { LocalFileContext } from "./LocalFileContext";
 import { ApplyPatchChanges } from "./FileChangeRow";
@@ -48,6 +49,7 @@ async function mountResult(
   input: Record<string, unknown>,
   content: string,
   toolServer?: string,
+  tasks?: Map<string, TaskState>,
 ) {
   const root = roots.create();
   await act(() => {
@@ -58,6 +60,7 @@ async function mountResult(
             value={{
               tid: 7,
               baseDir: "/workspace",
+              agentCwd: "/agent",
               ancestorPaths: [],
               openInFileViewer() {},
             }}
@@ -75,6 +78,7 @@ async function mountResult(
             />
           </LocalFileContext.Provider>
         </ThemeContext.Provider>,
+        { tasks },
       ),
       root,
     );
@@ -146,6 +150,57 @@ it("renders a task link in a CyDo tool result as a chip", async () => {
 
   const chip = result.querySelector("a.task-link-chip");
   expect(chip?.getAttribute("href")).toBe("/task/5");
+});
+
+it("uses the child directory and tid for file and bare commit links in a Task result", async () => {
+  const child = { ...makeTaskState(8), effectiveCwd: "/child/worktree" };
+  const result = await mountResult(
+    "Task",
+    { tasks: [{ task_type: "spike", description: "Investigate" }] },
+    JSON.stringify({
+      status: "success",
+      tid: 8,
+      summary: "[Report](docs/report.md) [Fix](x-git-object:9c1cb40d)",
+    }),
+    "cydo",
+    new Map([[child.uuid, child]]),
+  );
+
+  const file = result.querySelector<HTMLAnchorElement>(".markdown a");
+  expect(file?.textContent).toBe("Report");
+  expect(file?.getAttribute("href")).toBe(
+    "/api/live-file?tid=8&path=%2Fchild%2Fworktree%2Fdocs%2Freport.md",
+  );
+  expect(result.querySelector('button[aria-label^="Open "]')).toBeNull();
+
+  await act(() => {
+    result
+      .querySelector<HTMLButtonElement>(
+        'button[aria-label="Expand commit 9c1cb40"]',
+      )!
+      .click();
+  });
+  expect(fetchMock.mock.calls.map(([url]) => url)).toContain(
+    "/api/git-commit?tid=8&hash=9c1cb40d&repository=%2Fchild%2Fworktree",
+  );
+});
+
+it("explains why Task result links are unavailable when child metadata is missing", async () => {
+  const result = await mountResult(
+    "Task",
+    { tasks: [{ task_type: "spike", description: "Investigate" }] },
+    JSON.stringify({
+      status: "success",
+      tid: 8,
+      summary: "[Report](docs/report.md)",
+    }),
+    "cydo",
+  );
+
+  const link = result.querySelector(".markdown span.local-file-link-inert");
+  expect(link?.textContent).toBe("Report");
+  expect(link?.getAttribute("title")).toMatch(/child task.*unavailable/i);
+  expect(fetchMock).not.toHaveBeenCalled();
 });
 
 it("resolves WebFetch destinations without URL.parse", async () => {
@@ -242,14 +297,14 @@ it.each(["", "\n"])(
 it("resolves a Markdown Read link against the read file's directory", async () => {
   const result = await mountResult(
     "Read",
-    { file_path: "/workspace/docs/example.md" },
+    { file_path: "docs/example.md" },
     "     1→[Notes](./notes.txt)",
   );
 
   const link = result.querySelector(".markdown a");
   expect(link?.textContent).toBe("Notes");
   expect(link?.getAttribute("href")).toBe(
-    "/api/live-file?tid=7&path=%2Fworkspace%2Fdocs%2Fnotes.txt",
+    "/api/live-file?tid=7&path=%2Fagent%2Fdocs%2Fnotes.txt",
   );
   await joinSourceHighlight(result);
 });
@@ -304,6 +359,39 @@ it("renders an added Markdown patch's soft wrap without a line break", async () 
   expect(paragraph?.querySelector("br")).toBeNull();
   await joinSourceHighlight(root);
 });
+
+it.each([
+  {
+    agentCwd: "/agent",
+    expectedHref: "/api/live-file?tid=7&path=%2Fagent%2Fdocs%2Fnotes.txt",
+  },
+  { agentCwd: undefined, expectedHref: undefined },
+])(
+  "uses the session directory $agentCwd for added patch documents",
+  async ({ agentCwd, expectedHref }) => {
+    const root = roots.create();
+    const patchText =
+      "*** Begin Patch\n*** Add File: docs/report.md\n+[Notes](notes.txt)\n*** End Patch";
+    await act(() => {
+      roots.render(
+        <LocalFileContext.Provider
+          value={{ tid: 7, baseDir: "/workspace", agentCwd, ancestorPaths: [] }}
+        >
+          <ApplyPatchChanges patchText={patchText} alwaysShowMeta={false} />
+        </LocalFileContext.Provider>,
+        root,
+      );
+    });
+
+    const content = root.querySelector(".write-content-markdown")!;
+    expect(content.textContent).toBe("Notes");
+    expect(content.querySelector("a")?.getAttribute("href")).toBe(expectedHref);
+    expect(content.querySelector(".local-file-link-inert")?.textContent).toBe(
+      expectedHref === undefined ? "Notes" : undefined,
+    );
+    await joinSourceHighlight(root);
+  },
+);
 
 it("preserves table, hard break and loose list source in a full Markdown Read quote", async () => {
   const blocks = [

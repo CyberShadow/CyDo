@@ -333,3 +333,61 @@ galleryTest(
     await directTab.close();
   },
 );
+
+test("A parent expands a relative file link in a child worktree report", async ({
+  page,
+  backend,
+}) => {
+  await enterSession(page);
+  await sendMessage(page, 'reply with "Parent ready"');
+  await expect(assistantText(page, "Parent ready")).toBeVisible();
+  const parentPath = new URL(page.url()).pathname;
+  const parentTid = Number(parentPath.split("/").at(-1));
+
+  await sendMessage(
+    page,
+    'call task spike reply with "[Spike findings](findings.md)"',
+  );
+  const report = page
+    .locator(
+      `div[data-tid="${parentTid}"] .tool-result-container .cydo-task-spec`,
+    )
+    .filter({ hasText: "Spike findings" });
+  const child = report.getByTestId("cydo-task-spec-open");
+  await expect(child).toHaveAttribute("href", /\/task\/\d+$/);
+  const childTid = Number(
+    (await child.getAttribute("href"))!.split("/").at(-1),
+  );
+
+  // The linked file exists only in the child's checkout.
+  const path = join(
+    backend.wsDir,
+    ".cydo",
+    "tasks",
+    String(childTid),
+    "worktree",
+    "findings.md",
+  );
+  writeFileSync(path, "# Findings from the child checkout\n");
+
+  await page.locator(`.sidebar-item[data-tid="${parentTid}"]`).click();
+  await expect(page).toHaveURL(new RegExp(`/task/${parentTid}$`));
+  const previewRequest = page.waitForRequest((request) => {
+    const url = new URL(request.url());
+    return (
+      url.pathname === "/api/live-file" && url.searchParams.get("path") === path
+    );
+  });
+  await report
+    .getByRole("link", { name: "Spike findings", exact: true })
+    .click();
+  expect(new URL((await previewRequest).url()).searchParams.get("tid")).toBe(
+    String(childTid),
+  );
+  await expect(
+    report.getByRole("heading", {
+      name: "Findings from the child checkout",
+      exact: true,
+    }),
+  ).toBeVisible();
+});

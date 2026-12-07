@@ -419,6 +419,7 @@ export interface TaskState {
   recoveredDraftSeq: number;
   workspace?: string;
   projectPath?: string;
+  effectiveCwd?: string;
   /** Parent task ID (0 or undefined = no parent). */
   parentTid?: number;
   /** Number of direct children in the current full task snapshot. */

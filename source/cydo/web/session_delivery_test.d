@@ -1254,7 +1254,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 			publications ~= status == "failed" ? "status:failed:" ~ resultText : "status:" ~ status;
 		},
 		publishSnapshot: (int tid) {
-			auto entry = buildTaskEntry(*task, 0, runner.taskAlive(tid), false, "claude", null, false, 0);
+			auto entry = buildTaskEntry(*task, 0, runner.taskAlive(tid), false, task.projectPath, "claude", null, false, 0);
 			publications ~= "snapshot:" ~ cast(string) task.status
 				~ ":" ~ task.error ~ ":" ~ task.resultText
 				~ (entry.agent_bound ? ":bound" : ":unbound");

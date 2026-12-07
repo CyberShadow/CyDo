@@ -711,6 +711,7 @@ describe("SessionView linked files", () => {
   function linkedSession() {
     const task = makeTaskState(7, false, false, undefined, true);
     task.status = "completed";
+    task.effectiveCwd = "/w";
     task.messages = [
       { id: "reply", type: "assistant", content: [], blockIds: ["text"] },
     ];
@@ -742,6 +743,19 @@ describe("SessionView linked files", () => {
       ?.getAttribute("title");
   }
 
+  it("resolves relative links without session init metadata", () => {
+    const task = linkedSession();
+    task.blocks.get("text")!.text = "[Report](docs/report.md)";
+    const root = roots.create();
+    roots.render(session(task), root);
+
+    expect(
+      root
+        .querySelector(".assistant-message .markdown a")
+        ?.getAttribute("href"),
+    ).toBe("/api/live-file?tid=7&path=%2Fw%2Fdocs%2Freport.md");
+  });
+
   it("opens a link in Live and keeps its tree entry when reopened via another link", async () => {
     const root = roots.create();
     const task = linkedSession();
@@ -762,14 +776,13 @@ describe("SessionView linked files", () => {
     ).toHaveLength(1);
   });
 
-  it("opens a relative Markdown link in the same entry as a tracked edit", async () => {
-    const root = roots.create();
+  function linkedEditSession(cwd: string) {
     let task = reduceMessage(linkedSession(), {
       type: "session/init",
       model: "claude-sonnet",
       agent_version: "1.0.0",
       session_id: "sid",
-      cwd: "/w",
+      cwd,
       tools: [],
       permission_mode: "default",
       agent: "claude",
@@ -787,13 +800,17 @@ describe("SessionView linked files", () => {
       item_id: "write-report",
       content: [],
     });
-    task = reduceMessage(task, {
+    return reduceMessage(task, {
       type: "item/started",
       item_type: "text",
       item_id: "link-report",
       text: "[Report](docs/report.md)",
     });
-    roots.render(session(task), root);
+  }
+
+  it("opens a relative Markdown link in the same entry as a tracked edit", async () => {
+    const root = roots.create();
+    roots.render(session(linkedEditSession("/w")), root);
 
     const path = "/w/docs/report.md";
     await click(root, 'button[title="View file"]');
@@ -810,6 +827,17 @@ describe("SessionView linked files", () => {
     expect(
       root.querySelector(".content-viewer-tabs .active")?.textContent,
     ).toBe("Live");
+  });
+
+  it("uses the session directory for tool paths and the task directory for Markdown", async () => {
+    const root = roots.create();
+    roots.render(session(linkedEditSession("/agent")), root);
+
+    await click(root, 'button[title="View file"]');
+    expect(selectedPath(root)).toBe("/agent/docs/report.md");
+
+    await openLink(root, "/w/docs/report.md");
+    expect(selectedPath(root)).toBe("/w/docs/report.md");
   });
 
   it("keeps edit-derived views available without Live in an exported session", async () => {

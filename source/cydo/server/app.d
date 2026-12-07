@@ -6170,6 +6170,10 @@ class App
 		foreach (tid, ref task; tasks)
 			if (task.status != TaskStatus.importable)
 				availabilityBefore[tid] = taskLaunchAvailability(task);
+		string[int] previousWorktreeCwds;
+		foreach (tid, ref task; tasks)
+			if (task.hasWorktree)
+				previousWorktreeCwds[tid] = taskPathResolver.tryEffectiveCwd(&task);
 		if (!tryApplyRuntimeConfig())
 			return;
 
@@ -6182,8 +6186,20 @@ class App
 		clientHub.broadcast(buildWorkspacesList(discoveryService.workspacesInfo));
 		clientHub.broadcast(buildAgentsList(snapshotAgentEntries(), config.default_agent));
 		foreach (tid, ref task; tasks)
-			publishAvailabilityChange(task, taskLaunchAvailability(task),
+		{
+			auto availability = taskLaunchAvailability(task);
+			if (auto previousCwd = tid in previousWorktreeCwds)
+			{
+				auto cwd = taskPathResolver.tryEffectiveCwd(&task);
+				if (cwd != *previousCwd)
+				{
+					sendTaskUpdate(task, availability, cwd, null);
+					continue;
+				}
+			}
+			publishAvailabilityChange(task, availability,
 				availabilityBefore.get(tid, TaskLaunchAvailability.init));
+		}
 		broadcastTaskTypeLists();
 		broadcastServerStatus();
 		infof("Config reloaded successfully");
@@ -6429,7 +6445,8 @@ class App
 				else
 					publishedImportAvailability_[td.tid] = availability;
 			}
-			entries ~= buildTaskEntry(*td, childCounts[taskScope.tid], alive, canKill, driver,
+			entries ~= buildTaskEntry(*td, childCounts[taskScope.tid], alive, canKill,
+				taskPathResolver.tryEffectiveCwd(td), driver,
 				taskSessionRunner.usageProfileForTask(taskScope.tid), availability.nonOfferBrowseOnly,
 				draftImageSequence(), killScope, availability.importDestinations, availability.importUnavailableReason);
 		}
@@ -6459,6 +6476,12 @@ class App
 
 	private void sendTaskUpdate(ref TaskData td, TaskLaunchAvailability availability, WebSocketAdapter excluded = null)
 	{
+		sendTaskUpdate(td, availability, taskPathResolver.tryEffectiveCwd(&td), excluded);
+	}
+
+	private void sendTaskUpdate(ref TaskData td, TaskLaunchAvailability availability,
+		string effectiveCwd, WebSocketAdapter excluded)
+	{
 		auto tid = td.tid;
 		if (td.status == TaskStatus.importable)
 			publishedImportAvailability_[tid] = availability;
@@ -6468,7 +6491,7 @@ class App
 		auto canKill = taskSessionRunner.taskCanKill(tid, killScope);
 		clientHub.broadcastExcept(excluded, Data(toJson(TaskUpdatedMessage("task_updated",
 			buildTaskEntry(td, countTaskListChildrenOf(tid), taskAlive(tid), canKill,
-				driverForTask(tid), taskSessionRunner.usageProfileForTask(tid), availability.nonOfferBrowseOnly,
+				effectiveCwd, driverForTask(tid), taskSessionRunner.usageProfileForTask(tid), availability.nonOfferBrowseOnly,
 				draftImageSequence(), killScope, availability.importDestinations, availability.importUnavailableReason))).representation));
 	}
 
@@ -7828,9 +7851,14 @@ unittest
 		&& childCounts[7] == 0 && childCounts[8] == 0);
 }
 
+@("Task snapshots, updates and reloads handle directory failure rows 7, 9, 12 and 15")
 unittest
 {
+	import std.file : remove;
+	import std.logger : sharedLog;
+	import cydo.runtime.config : configPath;
 	import cydo.runtime.image.converter : UnavailableHeicConverter;
+	import cydo.workflow.discovery.service : WorkspaceDiscoveryJob, WorkspaceDiscoveryOutcome;
 
 	@JSONPartial static struct FrameHeader { string type; }
 
@@ -7843,15 +7871,41 @@ unittest
 	write(buildPath(defs, "prompts", "blank.md"), "Blank prompt\n");
 
 	auto app = new App(buildPath(defsScratch.path, "config"));
+	mkdirRecurse(app.configDir);
+	auto templateBase = buildPath(defsScratch.path, "task-dir-base");
+	write(templateBase, buildPath(defsScratch.path, "tasks"));
+	app.taskDirTemplate = `{{ read_file("` ~ templateBase ~ `") }}/{{ tid }}`;
+	auto configFile = configPath(app.configDir);
+	string configWithWorkspace(string name, string root)
+	{
+		return "workspaces:\n  " ~ name ~ ": {root: " ~ root ~ "}\n"
+			~ "default_agent: claude\nagents: {claude: {driver: claude}}\n"
+			~ "task_dir: '" ~ app.taskDirTemplate ~ "'\n";
+	}
+	write(configFile, configWithWorkspace("main", defsScratch.path));
+	app.config = loadRuntimeConfig(app.configDir);
+	app.configWatcher = new ConfigWatcher(app.configDir, ConfigWatcherHost.init);
+	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		getTask: (int tid) => tid in app.tasks,
+		workspaces: () => app.config.workspaces,
+		taskDirTemplate: () => app.taskDirTemplate,
+	));
 	app.persistence = Persistence(":memory:", Durability.fast);
 	app.initializeDraftImageService();
-	AgentConfig agentConfig;
-	agentConfig.driver = typeof(agentConfig.driver)(AgentDriver.claude, true);
-	app.config.agents["claude"] = agentConfig;
-	app.config.default_agent = "claude";
 	app.agentsByName["claude"] = new TestClaudePromptAgent;
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
-	app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
+	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
+		snapshotTasks: &app.snapshotDiscoveryTasks,
+		broadcastWorkspaces: (WorkspaceInfo[]) {},
+		broadcastScanStatus: (bool) {},
+		workspacesDiscovered: () {},
+		reportDiscoveryFailures: (string[string]) {},
+	), null, (WorkspaceDiscoveryJob[] jobs) {
+		WorkspaceDiscoveryOutcome[] outcomes;
+		foreach (job; jobs)
+			outcomes ~= WorkspaceDiscoveryOutcome(job.workspace, true);
+		return resolve(outcomes);
+	});
 	app.heicConverter = new UnavailableHeicConverter("not configured");
 	auto runner = new GatedSubmissionRunner(new GatedSubmissionSession, app);
 	app.taskSessionRunner = runner;
@@ -7866,11 +7920,17 @@ unittest
 
 	addTask(1, 0, "main", "/repo");
 	addTask(2, 1, "main", "/repo", true);
-	addTask(3, 2, "main", "/repo");
+	addTask(3, 2, "main", defs);
 	addTask(4, 1, "main", "/other-project");
 	addTask(5, 1, "other", "/repo");
-	addTask(6, 0, "main", "");
-	addTask(7, 6, "main", "");
+	addTask(6, 0, "other", "");
+	addTask(7, 6, "other", "");
+	app.tasks[1].status = TaskStatus.completed;
+	app.tasks[1].agentSessionId = "ended-session";
+	app.tasks[3].worktreeTid = 3;
+
+	auto checkout = buildPath(defsScratch.path, "tasks", "3", "worktree");
+	string[int] expectedCwds = [1: "/repo", 4: "/other-project", 3: checkout];
 
 	auto bulkCounts = countTaskListChildren(app.captureTaskListScopes());
 	foreach (tid; [1, 2, 3, 4, 5, 6, 7])
@@ -7888,8 +7948,10 @@ unittest
 		assert(runner.sessionForTaskLookups[tid] == 2,
 			"Each snapshot task samples taskAlive and taskCanKill once");
 	app.broadcastTaskUpdate(1);
+	app.broadcastTaskUpdate(4);
+	app.broadcastTaskUpdate(3);
 
-	assert(ws.sent.length == 10);
+	assert(ws.sent.length == 12);
 	assert(jsonParse!FrameHeader(ws.sent[0]).type == "server_status");
 	assert(jsonParse!FrameHeader(ws.sent[1]).type == "workspaces_list");
 	assert(jsonParse!FrameHeader(ws.sent[2]).type == "task_types_list");
@@ -7905,6 +7967,8 @@ unittest
 		{
 			assert(!snapshotTids.canFind(entry.tid));
 			snapshotTids ~= entry.tid;
+			if (auto expected = entry.tid in expectedCwds)
+				assert(entry.effective_cwd == *expected, ws.sent[index]);
 		}
 	}
 	assert(snapshotTids == [1, 6, 4, 5, 7, 2, 3]);
@@ -7922,8 +7986,67 @@ unittest
 
 	auto update = jsonParse!TaskUpdatedMessage(ws.sent[9]);
 	assert(update.type == "task_updated" && update.task.tid == 1);
+	assert(update.task.effective_cwd == expectedCwds[1], ws.sent[9]);
+	foreach (index, tid; [4, 3])
+	{
+		auto frame = ws.sent[10 + index];
+		auto taskUpdate = jsonParse!TaskUpdatedMessage(frame);
+		assert(taskUpdate.type == "task_updated" && taskUpdate.task.tid == tid, frame);
+		assert(taskUpdate.task.effective_cwd == expectedCwds[tid], frame);
+	}
 	assert(update.task.childCount == 1,
 		"Raw-archived same-scope children count, while cross-scope rows do not");
+
+	auto oldLogLevel = (cast()sharedLog).logLevel;
+	scope (exit) (cast()sharedLog).logLevel = oldLogLevel;
+
+	void reloadAndCheckCwd(string workspace, string root, string cwd, bool browseOnly)
+	{
+		auto start = ws.sent.length;
+		write(configFile, configWithWorkspace(workspace, root));
+		app.onConfigChanged();
+		TaskListEntry[] updates;
+		foreach (frame; ws.sent[start .. $])
+			if (jsonParse!FrameHeader(frame).type == "task_updated")
+				updates ~= jsonParse!TaskUpdatedMessage(frame).task;
+		assert(updates.length == 1 && updates[0].tid == 3);
+		assert(updates[0].effective_cwd == cwd);
+		assert(updates[0].browse_only == browseOnly);
+	}
+	reloadAndCheckCwd("renamed", defsScratch.path, null, true);
+	reloadAndCheckCwd("main", defsScratch.path, checkout, false);
+
+	auto missingInputTemplate = app.taskDirTemplate;
+	app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
+	assert(!app.taskLaunchAvailability(app.tasks[3]).nonOfferBrowseOnly);
+	reloadAndCheckCwd("main", defs, buildPath(defs, "tasks", "3", "worktree"), false);
+	reloadAndCheckCwd("main", defsScratch.path, checkout, false);
+
+	remove(templateBase);
+	auto alternateRoot = buildPath(defsScratch.path, "alternate");
+	mkdirRecurse(alternateRoot);
+	foreach (template_; ["/x/{{ range(tid) }}", "tasks/{{ tid }}", missingInputTemplate])
+	{
+		app.taskDirTemplate = `{% if workspace_root == "` ~ alternateRoot ~ `" %}`
+			~ template_ ~ "{% else %}" ~ buildPath(defsScratch.path, "tasks")
+			~ "/{{ tid }}{% endif %}";
+		reloadAndCheckCwd("main", alternateRoot, null, true);
+
+		auto packets = app.buildCurrentTasksListPackets(ws);
+		string[int] directories;
+		foreach (packet; packets)
+			foreach (entry; jsonParse!TasksListMessage(packet).tasks)
+				directories[entry.tid] = entry.effective_cwd;
+		assert(directories.length == app.tasks.length);
+		assert(3 in directories && directories[3] is null);
+		assert(directories[4] == expectedCwds[4]);
+
+		app.broadcastTaskUpdate(3);
+		auto unavailableUpdate = jsonParse!TaskUpdatedMessage(ws.sent[$ - 1]);
+		assert(unavailableUpdate.task.tid == 3 && unavailableUpdate.task.effective_cwd is null);
+		assert(!ws.sent[$ - 1].canFind(`"effective_cwd"`));
+		reloadAndCheckCwd("main", defsScratch.path, checkout, false);
+	}
 }
 
 version (unittest)
@@ -7994,6 +8117,11 @@ version (unittest) private final class GatedSubmissionFixture
 	this(string dbPath, string root)
 	{
 		app = new App(buildPath(root, "config"));
+		app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+			getTask: (int tid) => tid in app.tasks,
+			workspaces: () => app.config.workspaces,
+			taskDirTemplate: () => app.taskDirTemplate,
+		));
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
 		app.config.workspaces = [WorkspaceConfig(name: "local", root: root)];
 		app.persistence = Persistence(dbPath, Durability.fast);
@@ -8154,11 +8282,6 @@ version (unittest) private final class GatedSubmissionFixture
 	{
 		app.config.workspaces = [WorkspaceConfig(name: "local", root: workspaceRoot)];
 		app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
-		app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
-			getTask: (int tid) => tid in app.tasks,
-			workspaces: () => app.config.workspaces,
-			taskDirTemplate: () => app.taskDirTemplate,
-		));
 		app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
 		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
 	}
@@ -9448,6 +9571,7 @@ unittest
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 
 	auto app = new App(buildPath(dbPathScratch.path, "config"));
+	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost.init);
 	app.persistence = Persistence(dbPath, Durability.fast);
 	app.initializeDraftImageService();
 	auto tid = app.persistence.createTask();
@@ -16357,7 +16481,7 @@ unittest // Launch eligibility and task snapshots agree on the stored workspace.
 		auto browseOnly = app.taskLaunchRefusal(task) !is null;
 		assert(browseOnly == entry[3]);
 		auto availability = app.taskLaunchAvailability(task);
-		auto snapshot = buildTaskEntry(task, 0, false, false, null, null,
+		auto snapshot = buildTaskEntry(task, 0, false, false, task.projectPath, null, null,
 			availability.nonOfferBrowseOnly, 0, null, availability.importDestinations, availability.importUnavailableReason);
 		assert(snapshot.browse_only == entry[3]);
 		if (task.status == TaskStatus.importable)
@@ -16882,6 +17006,7 @@ version (unittest) private struct TaskTypeLoadNoticeFixture
 			~ "user_entry_points:\n  start:\n    task_type: worker\n    description: Start work\n"
 			~ "    prompt_template: prompts/blank.md\n");
 		app = new App(configDir);
+		app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost.init);
 		app.config.workspaces = [WorkspaceConfig(name: "local", root: root)];
 		app.config.default_agent = "claude";
 		AgentConfig claudeConfig;
@@ -21357,13 +21482,14 @@ unittest
 	assert(app.tasks[tid].taskType == "caller");
 }
 
-@("Browser submissions and compaction reject broken system prompts before sending")
+@("Browser submissions and compaction reject broken templates before sending, rows 7, 12 and 15")
 unittest
 {
 	import std.algorithm : any, find;
 	import std.array : replicate;
 	import std.exception : collectException;
-	import std.process : execute;
+	import std.logger.core : LogLevel, stdThreadLocalLog;
+	import cydo.agent.process : DiagnosticTestLogger;
 
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
@@ -21395,7 +21521,8 @@ unittest
 	checkedTestGit(["-C", project, "commit", "--allow-empty", "-qm", "init"]);
 
 	enum Sender { create, message, compaction }
-	void checkSender(string agentName, Sender sender, string role, string reason, bool unexpected = false)
+	void checkSender(string agentName, Sender sender, string role, string reason,
+		string taskDirTemplate = null, bool renameWorkspace = false, bool unexpected = false)
 	{
 		auto projectScratch = TestDir("a");
 		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
@@ -21418,12 +21545,20 @@ unittest
 		), new TreeTurns);
 		auto tid = fixture.tid;
 		int launches;
-		auto runner = new GatedSubmissionRunner(fixture.session, fixture.app, sender != Sender.compaction);
+		// An already-running task can reach prompt preparation after its workspace is removed.
+		auto runner = new GatedSubmissionRunner(fixture.session, fixture.app,
+			sender != Sender.compaction && !renameWorkspace);
 		runner.onLaunch = (int launchedTid) { launches++; };
 		app.taskSessionRunner = runner;
 		auto td = &app.tasks[tid];
 		td.agentName = agentName;
 		td.projectPath = project;
+		if (taskDirTemplate.length || renameWorkspace)
+			td.worktreeTid = tid;
+		if (taskDirTemplate.length)
+			app.taskDirTemplate = taskDirTemplate;
+		if (renameWorkspace)
+			app.config.workspaces[0].name = "renamed";
 		size_t stops;
 		if (unexpected)
 		{
@@ -21436,6 +21571,11 @@ unittest
 			}, ProcessState.Alive);
 			assert(td.turns.quiescent && app.taskAlive(tid));
 		}
+
+		auto previousLog = stdThreadLocalLog;
+		scope (exit) stdThreadLocalLog = previousLog;
+		auto log = new DiagnosticTestLogger(LogLevel.error);
+		stdThreadLocalLog = log;
 
 		string subject;
 		onNextTick(socketManager, {
@@ -21468,6 +21608,9 @@ unittest
 		});
 		auto escaped = collectException(drainNextTicks());
 		assert(escaped is null, escaped is null ? "" : escaped.msg);
+		auto usedUnexpectedFallback = log.messages.any!(
+			message => message.canFind("Failed to prepare prompt for task"));
+		assert(usedUnexpectedFallback == unexpected, reason);
 		assert(launches == 0 && fixture.session.sendCalls == 0);
 		auto task = &app.tasks[tid];
 		auto diagnostic = task.history.lastEventContents();
@@ -21506,6 +21649,7 @@ unittest
 		`{{ read_file("relative.md") }}`: "relative.md",
 		"\xff": "role.md: invalid: ",
 		"{{ missing_var }}": "Unknown template variable: missing_var",
+		"{{ range(1.5) }}": "Trying to convert long",
 		`{{ read_file("` ~ invalidFile ~ `") }}`: "invalid-utf8.md",
 		`{% include "` ~ invalidFile ~ `" %}`: "Invalid UTF-8 in prompt template",
 		"{{ 9223372036854775808 }}": "Invalid numeric literal",
@@ -21516,7 +21660,10 @@ unittest
 			foreach (sender; [Sender.create, Sender.message, Sender.compaction])
 				checkSender(agentName, sender, role, reason);
 	checkSender("claude", Sender.compaction, "Valid role",
-		"Unexpected task directory failure during compaction", true);
+		"Unexpected task directory failure during compaction", null, false, true);
+	checkSender("claude", Sender.message, "Valid role", "Trying to convert long", "/x/{{ range(tid) }}");
+	checkSender("claude", Sender.message, "Valid role", "must render an absolute path", "tasks/{{ tid }}");
+	checkSender("claude", Sender.message, "Valid role", "unknown workspace 'local'", null, true);
 }
 
 version (unittest) private void testUnexpectedFirstPromptFailure(bool savedDraft)

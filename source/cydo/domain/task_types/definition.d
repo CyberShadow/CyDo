@@ -2216,8 +2216,7 @@ private TemplateNode parsePromptTemplate(string text)
 string substituteVars(string text, string[string] vars)
 {
 	try
-		return renderStrictTemplate(parsePromptTemplate(text), serialize(vars),
-			promptVariableNames(vars), TemplateHelpers.fileReading);
+		return renderPromptTemplate(parsePromptTemplate(text), vars, true);
 	catch (PromptConfigException e)
 		throw new PromptConfigException(e.msg ~ " in " ~ text, e);
 }
@@ -2257,7 +2256,42 @@ unittest
 	assert(substituteVars("a {{x}}\n{{ read_file(path) }}b", ["x": "1", "path": path])
 		== "a 1\nliteral {{not_a_var}}\nb");
 	assertThrown(substituteVars(`{{ read_file("relative.md") }}`, null));
-	assertThrown(substituteVars(`{{ read_file(path) }}`, ["path": buildPath(scratch.path, "missing.md")]));
+	assertThrown!PromptConfigException(substituteVars(`{{ read_file(path) }}`,
+		["path": buildPath(scratch.path, "missing.md")]));
+}
+
+@("Template configuration errors cover task directory failure rows 1–3 and 5–10")
+unittest
+{
+	import std.exception : assertThrown, collectException;
+	import std.file : write;
+	import std.path : buildPath;
+	import uninode.node : UniNodeException;
+
+	auto scratch = TestDir("tt");
+	auto missing = buildPath(scratch.path, "missing");
+	auto invalid = buildPath(scratch.path, "invalid");
+	write(invalid, "\xff");
+	auto vars = ["tid": "7"];
+	foreach (template_; [
+		"{{ tid",
+		"{{ 99999999999999999999 }}",
+		"\xff",
+		"{{ tidd }}",
+		"{{ tid + 1 }}",
+		"{{ range(tid) }}",
+		"{{ range(1.5) }}",
+		`{{ read_file("x") }}`,
+		`{{ read_file("` ~ missing ~ `") }}`,
+		`{{ read_file("` ~ scratch.path ~ `") }}`,
+		`{{ read_file("` ~ invalid ~ `") }}`,
+	])
+		assertThrown!PromptConfigException(substituteVars(template_, vars), template_);
+
+	auto error = collectException!PromptConfigException(substituteVars("{{ range(tid) }}", vars));
+	assert(error !is null);
+	auto renderingError = cast(PromptConfigException) error.next;
+	assert(renderingError !is null && cast(UniNodeException) renderingError.next !is null, error.msg);
 }
 
 struct TaskTemplateSource
@@ -2332,6 +2366,22 @@ private bool[string] promptVariableNames(string[string] vars)
 	return names;
 }
 
+private string renderPromptTemplate(TemplateNode ast, string[string] vars, bool checkEvaluatedNames)
+{
+	import djinja.exception : JinjaException;
+	import uninode.node : UniNodeException;
+
+	auto data = serialize(vars);
+	auto names = checkEvaluatedNames ? promptVariableNames(vars) : null;
+	try
+		return renderStrictTemplate(ast, data, names, TemplateHelpers.fileReading, checkEvaluatedNames);
+	// Djinja and its value model report template input errors separately.
+	catch (JinjaException e)
+		throw new PromptConfigException("Cannot render template: " ~ e.msg, e);
+	catch (UniNodeException e)
+		throw new PromptConfigException("Cannot render template: " ~ e.msg, e);
+}
+
 private string validateTemplateOverride(ParsedTemplateOverride parsed, string defaultSource, string[string] vars)
 {
 	if (parsed.isAmendment)
@@ -2340,7 +2390,7 @@ private string validateTemplateOverride(ParsedTemplateOverride parsed, string de
 		vars["default"] = substituteVars(defaultSource, vars);
 	}
 	parsed.validateNames(promptVariableNames(vars), TemplateHelpers.fileReading);
-	return renderStrictTemplate(parsed.ast, serialize(vars), null, TemplateHelpers.fileReading, false);
+	return renderPromptTemplate(parsed.ast, vars, false);
 }
 
 private string renderTaskTemplate(TaskTemplateSource source, string[string] vars)

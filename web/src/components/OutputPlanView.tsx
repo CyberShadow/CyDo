@@ -230,7 +230,13 @@ function StructuredContent({
       document?.preview &&
       detectRenderableFormat(document.filePath, text) != null
     ) {
-      return <FileContentPreview filePath={document.filePath} content={text} />;
+      return (
+        <FileContentPreview
+          filePath={document.filePath}
+          agentReported
+          content={text}
+        />
+      );
     }
 
     if (document && format.language === "markdown") {
@@ -243,7 +249,7 @@ function StructuredContent({
             </CodePre>
           }
           renderedView={
-            <LocalFileDocument filePath={document.filePath}>
+            <LocalFileDocument filePath={document.filePath} agentReported>
               <Markdown
                 text={text}
                 documentMode

@@ -2,7 +2,7 @@ module cydo.foundation.text.template_functions;
 
 import std.algorithm : canFind;
 import std.exception : enforce;
-import std.file : exists, isDir, readText;
+import std.file : FileException, exists, isDir, readText;
 import std.format : format;
 import std.math : isNaN;
 import std.meta : AliasSeq;
@@ -12,11 +12,12 @@ import std.utf : UTFException;
 
 import djinja.ast.node : IdentNode, TemplateAstNode = Node, TemplateNode;
 import djinja.djinja : loadData;
+import djinja.exception : JinjaException;
 import djinja.render : Render, registerFunction;
 import djinja.uninode : isNumericNode;
 import uninode.node : UniNode;
 
-/// A prompt template, or a file it reads, is unusable as configured.
+/// A configured template, its inputs, or the configuration it resolves against cannot produce a value.
 final class PromptConfigException : Exception
 {
 	this(string message, string file = __FILE__, size_t line = __LINE__)
@@ -32,7 +33,12 @@ final class PromptConfigException : Exception
 
 TemplateNode loadTemplate(string text)
 {
-	return loadData(text);
+	try
+		return loadData(text);
+	catch (JinjaException e)
+		throw new PromptConfigException("Invalid template: " ~ e.msg, e);
+	catch (FileException e)
+		throw new PromptConfigException("Cannot load template input: " ~ e.msg, e);
 }
 
 enum TemplateHelpers
@@ -120,6 +126,8 @@ private string read_file(string path)
 		"read_file(\"%s\"): the path must be absolute or start with ~", path));
 	try
 		return readText(expanded);
+	catch (FileException e)
+		throw new PromptConfigException(format!"Cannot read prompt file '%s': %s"(expanded, e.msg), e);
 	catch (UTFException e)
 		throw new PromptConfigException(format!"Invalid UTF-8 in prompt file '%s': %s"(expanded, e.msg), e);
 }
