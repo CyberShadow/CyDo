@@ -5,25 +5,44 @@ import std.typecons : Nullable;
 
 enum AgyPhase { leasing, handshake, opening, ready, closing, draining, exited, reaped }
 enum AgyOp { create, resumeLoad, overlayLoad, startupConfig, prompt, liveConfig, close }
-enum AgyStep { wait, continueOpening, dispatchPrompt, abandonLease, sendClose, closeInput }
-enum AgyUpdateClass { metadata, replay, turnOutput, unsolicited }
+enum AgyStep { wait, continueOpening, dispatchPrompt, abandonLease, sendCancel, sendClose, closeInput }
+enum AgyAdmission { metadata, replay, turnOutput, consult, cancel, unsolicited, ignore }
+
+struct AgyFrame
+{
+	enum Kind { update, permissionRequest }
+	Kind kind;
+	string updateKind;
+}
+
+bool isAgyMetadata(string kind)
+{
+	switch (kind)
+	{
+	case "session_info_update", "config_option_update", "available_commands_update", "usage_update":
+		return true;
+	default:
+		return false;
+	}
+}
 
 struct AgyWorkerLifecycle
 {
 	private AgyPhase phase_;
 	private Nullable!AgyOp op_;
-	private Nullable!EndMode end_;
+	private struct EndRequest
+	{
+		EndMode mode;
+		bool started;
+	}
+	private Nullable!EndRequest end_;
+	private bool failed_;
 	private bool promptInterrupted_;
 
 	@property AgyPhase phase() const { return phase_; }
 	@property Nullable!AgyOp outstanding() const { return op_; }
 	@property bool endRequested() const { return !end_.isNull; }
-
-	@property bool finishingPrompt() const
-	{
-		return endRequested && end_.get == EndMode.finishTurn
-			&& !op_.isNull && op_.get == AgyOp.prompt && !promptInterrupted_;
-	}
+	@property bool failed() const { return failed_; }
 
 	void leaseGranted()
 	{
@@ -78,9 +97,28 @@ struct AgyWorkerLifecycle
 	bool requestEnd(EndMode mode)
 	{
 		assert(phase_ < AgyPhase.exited);
-		if (!end_.isNull && mode <= end_.get)
+		if (end_.isNull)
+			end_ = EndRequest(mode);
+		else if (mode > end_.get.mode)
+			end_.get.mode = mode;
+		else
 			return false;
-		end_ = mode;
+		return true;
+	}
+
+	void startShutdown()
+	{
+		assert(endRequested && !end_.get.started);
+		end_.get.started = true;
+	}
+
+	bool fail()
+	{
+		assert(phase_ < AgyPhase.exited);
+		if (failed_)
+			return false;
+		failed_ = true;
+		requestEnd(EndMode.cancelTurn);
 		return true;
 	}
 
@@ -104,6 +142,10 @@ struct AgyWorkerLifecycle
 
 	AgyStep next(bool bound, bool processWritable, bool promptsQueued) const
 	{
+		if ((phase_ == AgyPhase.opening || phase_ == AgyPhase.ready)
+			&& endRequested && !end_.get.started && bound && processWritable
+			&& (end_.get.mode != EndMode.finishTurn || op_.isNull || op_.get != AgyOp.prompt))
+			return AgyStep.sendCancel;
 		if (!op_.isNull)
 			return AgyStep.wait;
 		final switch (phase_)
@@ -125,21 +167,26 @@ struct AgyWorkerLifecycle
 		}
 	}
 
-	AgyUpdateClass classify(string kind) const
+	AgyAdmission admit(AgyFrame frame) const
 	{
-		switch (kind)
+		if (failed_)
+			return AgyAdmission.ignore;
+		auto prompt = !op_.isNull && op_.get == AgyOp.prompt;
+		final switch (frame.kind)
 		{
-		case "session_info_update", "config_option_update", "available_commands_update", "usage_update":
-			return AgyUpdateClass.metadata;
-		default:
-			if (!op_.isNull)
-			{
-				if (op_.get == AgyOp.resumeLoad)
-					return AgyUpdateClass.replay;
-				if (op_.get == AgyOp.prompt)
-					return AgyUpdateClass.turnOutput;
-			}
-			return AgyUpdateClass.unsolicited;
+		case AgyFrame.Kind.permissionRequest:
+			if (!prompt)
+				return AgyAdmission.unsolicited;
+			return promptInterrupted_ || (endRequested && end_.get.mode != EndMode.finishTurn)
+				? AgyAdmission.cancel : AgyAdmission.consult;
+		case AgyFrame.Kind.update:
+			if (isAgyMetadata(frame.updateKind))
+				return AgyAdmission.metadata;
+			if (prompt)
+				return AgyAdmission.turnOutput;
+			if (!op_.isNull && op_.get == AgyOp.resumeLoad)
+				return AgyAdmission.replay;
+			return AgyAdmission.unsolicited;
 		}
 	}
 }
@@ -179,9 +226,9 @@ unittest
 		foreach (op; [AgyOp.resumeLoad, AgyOp.overlayLoad, AgyOp.startupConfig])
 		{
 			worker.begin(op);
-			assert(worker.classify("tool_call") == (op == AgyOp.resumeLoad
-				? AgyUpdateClass.replay : AgyUpdateClass.unsolicited));
-			assert(worker.classify("usage_update") == AgyUpdateClass.metadata);
+			assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "tool_call")) == (op == AgyOp.resumeLoad
+				? AgyAdmission.replay : AgyAdmission.unsolicited));
+			assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "usage_update")) == AgyAdmission.metadata);
 			worker.settle(op);
 		}
 		worker.opened();
@@ -189,20 +236,22 @@ unittest
 		assert(worker.next(true, true, false) == wait);
 		worker.begin(AgyOp.liveConfig);
 		assert(worker.next(true, true, true) == wait);
-		assert(worker.classify("agent_message_chunk") == AgyUpdateClass.unsolicited);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.unsolicited);
 		worker.settle(AgyOp.liveConfig);
 		worker.begin(AgyOp.prompt);
-		assert(worker.classify("agent_message_chunk") == AgyUpdateClass.turnOutput);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.turnOutput);
 		assert(worker.requestEnd(EndMode.finishTurn));
 		assert(worker.requestEnd(EndMode.terminate));
 		assert(!worker.requestEnd(EndMode.finishTurn));
+		assert(worker.next(true, true, true) == sendCancel);
+		worker.startShutdown();
 		assert(worker.next(true, true, true) == wait);
 		worker.settle(AgyOp.prompt);
 		assertThrown!AssertError(worker.begin(AgyOp.liveConfig));
 		assert(worker.next(true, true, false) == sendClose);
 		assert(worker.next(true, false, false) == closeInput);
 		worker.begin(AgyOp.close);
-		assert(worker.classify("agent_message_chunk") == AgyUpdateClass.unsolicited);
+		assert(worker.admit(AgyFrame(AgyFrame.Kind.update, "agent_message_chunk")) == AgyAdmission.unsolicited);
 		assert(worker.next(true, true, false) == wait);
 		worker.settle(AgyOp.close);
 		assert(worker.next(true, true, false) == closeInput);
@@ -212,4 +261,41 @@ unittest
 		worker.reaped();
 		assert(worker.next(true, false, true) == wait);
 	}
+}
+
+@("Antigravity admits permission requests only in an outstanding prompt")
+unittest
+{
+	auto permission = AgyFrame(AgyFrame.Kind.permissionRequest);
+	auto update = AgyFrame(AgyFrame.Kind.update, "tool_call");
+	AgyWorkerLifecycle worker;
+	assert(worker.admit(permission) == AgyAdmission.unsolicited);
+	worker.leaseGranted();
+	assert(worker.admit(permission) == AgyAdmission.unsolicited);
+	worker.handshakeDone();
+	foreach (op; [AgyOp.create, AgyOp.resumeLoad, AgyOp.overlayLoad, AgyOp.startupConfig])
+	{
+		worker.begin(op);
+		assert(worker.admit(permission) == AgyAdmission.unsolicited);
+		assert(worker.admit(update) == (op == AgyOp.resumeLoad ? AgyAdmission.replay : AgyAdmission.unsolicited));
+		worker.settle(op);
+	}
+	worker.opened();
+	assert(worker.admit(permission) == AgyAdmission.unsolicited);
+	worker.begin(AgyOp.liveConfig);
+	assert(worker.admit(permission) == AgyAdmission.unsolicited);
+	worker.settle(AgyOp.liveConfig);
+	worker.begin(AgyOp.prompt);
+	assert(worker.admit(permission) == AgyAdmission.consult);
+	worker.requestEnd(EndMode.finishTurn);
+	assert(worker.admit(permission) == AgyAdmission.consult);
+	worker.interruptPrompt();
+	assert(worker.admit(permission) == AgyAdmission.cancel);
+	assert(worker.admit(update) == AgyAdmission.turnOutput);
+	worker.settle(AgyOp.prompt);
+	worker.begin(AgyOp.close);
+	assert(worker.admit(permission) == AgyAdmission.unsolicited);
+	assert(worker.fail() && worker.failed && !worker.fail());
+	assert(worker.admit(permission) == AgyAdmission.ignore);
+	assert(worker.admit(update) == AgyAdmission.ignore);
 }

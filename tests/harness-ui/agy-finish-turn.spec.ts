@@ -107,6 +107,47 @@ workspaces:
       expect(readFileSync(marker, "utf8")).toBe("approved");
     },
   );
+  // Antigravity runs a native command after receiving ACP permission.
+  test(
+    "Stop cancels a running native command after Allow",
+    { tag: "@agy-only" },
+    async ({ page, agentType, backend }) => {
+      const { events } = observeTaskEvents(page);
+      const timeout = responseTimeout(agentType);
+      const started = join(backend.wsDir, "approved-command-started");
+      const release = `${started}.release`;
+      await enterSession(page);
+      await page
+        .locator(".task-type-row")
+        .filter({ has: page.getByText("direct", { exact: true }) })
+        .click();
+      try {
+        await sendMessage(
+          page,
+          `run command with timeout 600000 touch '${started}' && until test -f '${release}'; do sleep 0.1; done`,
+        );
+        const allow = page.locator(
+          ".permission-prompt-form .permission-allow-btn",
+        );
+        await expect(allow).toBeVisible({ timeout });
+        const tid = currentTaskTid(page);
+        expect(existsSync(started)).toBe(false);
+        await allow.click();
+        await expect.poll(() => existsSync(started), { timeout }).toBe(true);
+
+        const stop = page.getByRole("button", { name: "Stop", exact: true });
+        await expect(stop).toBeVisible({ timeout });
+        await stop.click();
+        await expect
+          .poll(() => events(tid).find((event) => event.type === "turn/result"), {
+            timeout,
+          })
+          .toMatchObject({ subtype: "interrupted", stop_reason: "cancelled" });
+      } finally {
+        writeFileSync(release, "");
+      }
+    },
+  );
 });
 
 test.describe("MCP command", () => {

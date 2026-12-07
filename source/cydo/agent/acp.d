@@ -431,7 +431,9 @@ struct AcpEmptyResult {}
 package(cydo.agent) struct AcpPermissionResponse
 {
 	AcpPermissionResult result;
-	Promise!AcpPermissionResult pending;
+	Promise!string pending;
+	AcpPermissionResult delegate(string decision) finalize;
+	void delegate() onSent;
 }
 
 package(cydo.agent) interface AcpWorkerHandler
@@ -660,10 +662,12 @@ class AcpProcess
 	@property JSONFragment initializeSource() const { return initializeSource_; }
 	@property ref const(AcpAuthenticateResult) authenticateResult() const { return authenticateResult_; }
 
-	private void sendResponse(JsonRpcResponse response)
+	private bool sendResponse(JsonRpcResponse response)
 	{
-		if (!inputClosed)
-			writeLine_(toJson(response));
+		if (inputClosed)
+			return false;
+		writeLine_(toJson(response));
+		return true;
 	}
 
 	private void receiveLine(string line)
@@ -763,14 +767,27 @@ class AcpProcess
 		if (permission.pending is null)
 			sendResponse(JsonRpcResponse.success(request.id, permission.result));
 		else
+		{
+			void fail(Exception error)
+			{
+				sendResponse(JsonRpcResponse.failure(request.id, JsonRpcError(-32603, error.msg)));
+				breakProtocol(error, line);
+			}
+
 			permission.pending.then(
-				(AcpPermissionResult result) {
-					sendResponse(JsonRpcResponse.success(request.id, result));
+				(string decision) {
+					try
+					{
+						auto result = permission.finalize(decision);
+						if (sendResponse(JsonRpcResponse.success(request.id, result))
+							&& result.outcome.outcome == "selected")
+							permission.onSent();
+					}
+					catch (Exception error)
+						fail(error);
 				},
-				(Exception error) {
-					sendResponse(JsonRpcResponse.failure(request.id, JsonRpcError(-32603, error.msg)));
-					breakProtocol(error, line);
-				}).ignoreResult();
+				&fail).ignoreResult();
+		}
 	}
 
 	private string unroutedMessage(string method, string id)
