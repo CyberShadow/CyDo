@@ -1630,6 +1630,30 @@ const liveModelAgent = {
   supports_live_model_change: true,
 };
 
+it("labels existing-task agent options with display and configured names", () => {
+  const { select } = mount({
+    mode: "existing",
+    agentPicker: {
+      agents: [
+        liveModelAgent,
+        { name: "work", driver: "claude" },
+        { name: "same", driver: "claude", display_name: "same" },
+        { ...liveModelAgent, name: "missing", is_available: false },
+      ],
+      selected: "claude",
+      onChange: vi.fn(),
+    },
+  });
+  const agent = select("Agent");
+  expect([...agent.options].map(({ value, text }) => [value, text])).toEqual([
+    ["claude", "Claude Code (claude)"],
+    ["work", "work"],
+    ["same", "same"],
+    ["missing", "Claude Code (missing) (not installed)"],
+  ]);
+  expect(agent.options[3]?.disabled).toBe(true);
+});
+
 it("locks both identity pickers while a stopped task is processing", () => {
   const { root, select } = mount({
     mode: "existing",

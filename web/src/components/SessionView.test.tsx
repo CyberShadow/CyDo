@@ -1123,7 +1123,7 @@ describe("existing task details", () => {
       "work",
     ]);
     const peerOption = picker()!.options.item(1)!;
-    expect(peerOption.textContent).toBe("work (not installed)");
+    expect(peerOption.textContent).toBe("Claude Code (work) (not installed)");
     expect(peerOption.disabled).toBe(true);
     expect(picker()!.disabled).toBe(false);
     expect(infoAgent()).toBeUndefined();

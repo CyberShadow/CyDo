@@ -8,7 +8,7 @@ interface Props {
   id?: string;
   className?: string;
   describedBy?: string;
-  useConfiguredNames?: boolean;
+  showConfiguredName?: boolean;
 }
 
 export function AgentPicker({
@@ -19,7 +19,7 @@ export function AgentPicker({
   id,
   className = "agent-picker",
   describedBy,
-  useConfiguredNames = false,
+  showConfiguredName = false,
 }: Props) {
   if (agents.length === 0) return null;
   return (
@@ -36,7 +36,9 @@ export function AgentPicker({
     >
       {agents.map((a) => (
         <option key={a.name} value={a.name} disabled={a.is_available === false}>
-          {useConfiguredNames ? a.name : a.display_name || a.name}
+          {showConfiguredName && a.display_name && a.display_name !== a.name
+            ? `${a.display_name} (${a.name})`
+            : a.display_name || a.name}
           {a.is_available === false ? " (not installed)" : ""}
         </option>
       ))}

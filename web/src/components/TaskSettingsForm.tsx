@@ -688,7 +688,7 @@ export function TaskSettingsForm({
               {...agentPicker}
               id={`${id}-agent`}
               className="text-input"
-              useConfiguredNames
+              showConfiguredName
               describedBy={agentReason ? `${id}-agent-reason` : undefined}
               disabled={Boolean(agentReason)}
             />
