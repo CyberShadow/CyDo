@@ -40,7 +40,10 @@ test(
     // keeping the session alive indefinitely.
     await sendMessage(page, "stall session");
 
-    // Confirm the session is still running (stop button visible means it's processing).
+    // Kill can appear before the stalled prompt has a history boundary.
+    await expect(
+      page.locator(".user-message:not(.pending)", { hasText: "stall session" }),
+    ).toBeVisible();
     await expect(page.locator(".btn-banner-stop")).toBeVisible();
 
     // Hover over the second user message to reveal the undo button.
