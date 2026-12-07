@@ -1,6 +1,6 @@
 module cydo.web.transport;
 
-import core.time : MonoTime;
+import core.time : MonoTime, minutes, seconds;
 version (unittest) import cydo.foundation.testing : HangGuard, TestDir, hangTimeout;
 
 import cydo.runtime.launch.sandbox_materialization : runtimeDir;
@@ -18,7 +18,7 @@ import ae.net.asockets : ConnectionAdapter, DisconnectType, IConnection, onNextT
 import ae.net.http.common : HttpRequest, HttpStatusCode;
 import ae.net.http.responseex : HttpResponseEx;
 import ae.net.http.server : HttpServer, HttpServerConnection, HttpsServer;
-import ae.net.http.websocket : WebSocketAdapter, accept;
+import ae.net.http.websocket : PerMessageDeflate, WebSocketAdapter, accept;
 import ae.sys.data : Data;
 import ae.sys.dataset : bytes, joinData;
 import ae.utils.json : JSONFragment, JSONPartial, jsonParse, toJson;
@@ -37,7 +37,7 @@ import cydo.web.request_policy : Authority, OriginRule, checkRequestPolicy, pars
 version (unittest) import cydo.auth.credential : PasswordCredential;
 version (unittest) import cydo.domain.storage.persistence : Durability, Persistence;
 version (unittest) import core.exception : AssertError;
-version (unittest) import core.time : Duration, msecs, seconds;
+version (unittest) import core.time : Duration, msecs;
 version (unittest) import std.file : exists, remove, tempDir;
 version (unittest) import std.format : format;
 version (unittest) import std.process : thisProcessID;
@@ -53,6 +53,10 @@ version (unittest) import ae.utils.array : asBytes;
 package(cydo):
 
 private enum webSocketResource = "/ws";
+// Keep idle connections open through intermediaries.
+private enum webSocketPingInterval = 1.minutes;
+// Match the project hang budget so event-loop stalls do not drop live clients.
+private enum webSocketPongTimeout = 540.seconds;
 
 enum RawSourceLookupStatus
 {
@@ -451,7 +455,8 @@ class TransportAdapter
 	{
 		WebSocketAdapter ws;
 		try
-			ws = accept(request, conn);
+			ws = accept(request, conn, PerMessageDeflate.negotiate, -1,
+				webSocketPingInterval, webSocketPongTimeout);
 		catch (Exception e)
 		{
 			auto response = new HttpResponseEx();
@@ -1455,8 +1460,6 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	void delegate() finishLogout;
 	WebSocketCallbacks callbacks;
 	callbacks.onAccepted = (WebSocketAdapter ws, string frontendBuildId) {
-		// The first idle tick can send a ping. Allow the guard's full wait for its pong.
-		ws.idleTimeout = hangTimeout;
 		accepted++;
 		if (acceptedBuildId !is null)
 			*acceptedBuildId = frontendBuildId;
@@ -1535,7 +1538,6 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 		wsClient.handleResponse = finish;
 		wsClient.handleWebSocketConnect = (WebSocketAdapter ws, HttpResponse response) {
 			connection = ws;
-			ws.idleTimeout = hangTimeout;
 			if (logoutAllCookie is null)
 			{
 				ws.disconnect();
@@ -1563,7 +1565,8 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 			};
 			logoutClient.request(logout);
 		};
-		wsClient.upgradeRequest(request);
+		wsClient.upgradeRequest(request, PerMessageDeflate.negotiate, -1,
+			webSocketPingInterval, webSocketPongTimeout);
 	}
 	else
 	{

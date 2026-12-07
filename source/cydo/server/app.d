@@ -1292,7 +1292,8 @@ class App
 	{
 		if (auto connection = ws in draftConnections)
 		{
-			infof("draft-connection event=close conn=%d build=%s", connection.id, connection.buildId);
+			infof("draft-connection event=close conn=%d build=%s type=%s reason=%s",
+				connection.id, connection.buildId, type, reason);
 			draftConnections.remove(ws);
 		}
 		clientHub.remove(ws);
@@ -9271,7 +9272,7 @@ unittest
 	peer.disconnect("test complete", DisconnectType.requested);
 	assert(logger.connections == [
 		"draft-connection event=open conn=1 build=frontend-test",
-		"draft-connection event=close conn=1 build=frontend-test",
+		"draft-connection event=close conn=1 build=frontend-test type=requested reason=test complete",
 	], logger.connections.to!string);
 }
 
