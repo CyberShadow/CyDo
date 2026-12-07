@@ -5755,6 +5755,69 @@ version (unittest) package(cydo) final class UnattachedExitTestCodexAgent : Code
 	}
 }
 
+@("Killing a Pi task after its owner exits kills the draining defaults probe")
+unittest
+{
+	import cydo.agent.drivers.pi : PiAgent;
+	import cydo.agent.drivers.pi.session : PiSession, checkTaskKillWithDrainingPiProbe;
+	import cydo.protocol : translatedEventHead;
+
+	enum tid = 1;
+	auto scratch = TestDir("pi-task-kill");
+	auto fixture = GitMetadataLaunchFixture(root: scratch.path, workspaceRoot: scratch.path);
+	auto catalog = gitMetadataTaskCatalog(fixture, "task_types:\n  runner:\n    model_class: large\n");
+	TaskData[int] tasks;
+	tasks[tid] = TaskData(tid, "local", "");
+	auto task = &tasks[tid];
+	task.taskType = "runner";
+	task.agentName = "pi";
+	task.status = TaskStatus.completed;
+	auto agent = new PiAgent;
+	auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+		unrestrictedLaunchTestSandbox(), "", scratch.path, driver: AgentDriver.pi);
+	configureControllableSessionHost(runner.host_, agent);
+	runner.host_.hasPendingChildQuestion = (int) => false;
+	runner.host_.hasLiveBatchOwner = (int) => false;
+	runner.host_.recordChildTerminal = (int) => true;
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+
+	bool killRequested, killDisabledWhileMapped;
+	int[] exitCodes;
+	checkTaskKillWithDrainingPiProbe((PiSession session, void delegate() startSwitch) {
+		runner.host_.broadcastTask = (int id, TranslatedEvent event) {
+			assert(id == tid);
+			switch (translatedEventHead(event.translated).type)
+			{
+			case "session/init":
+				startSwitch();
+				break;
+			case "process/exit":
+				exitCodes ~= jsonParse!ProcessExitEvent(event.translated).code;
+				break;
+			default:
+				break;
+			}
+		};
+		runner.host_.publishTaskSnapshot = (int id) {
+			assert(id == tid);
+			if (killRequested && runner.sessionForTask(tid) is session && !runner.taskCanKill(tid))
+				killDisabledWhileMapped = true;
+		};
+		runner.installControllableSession(tid, session, agent,
+			NativeHistoryProfile(AgentDriver.pi, scratch.path), "");
+	}, {
+		assert(task.ending && runner.taskCanKill(tid) && !exitCodes.length);
+		assert(!task.wasKilledByUser && !task.sessionKilled);
+		killRequested = true;
+		runner.killTask(tid);
+		assert(task.wasKilledByUser && task.sessionKilled);
+	});
+
+	assert(killRequested && killDisabledWhileMapped);
+	assert(exitCodes == [23]);
+	assert(runner.sessionForTask(tid) is null && !task.processQueue.deadPending);
+}
+
 version (unittest) private enum CodexExitScenario { startup, ready, kill }
 
 version (unittest) private void assertCodexTaskExit(CodexExitScenario scenario)

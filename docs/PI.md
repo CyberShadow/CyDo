@@ -88,7 +88,7 @@ sandboxed Pi agents.
 | Fork, undo and file revert | ✘ |
 | Message editing and raw-event editing | ✘ |
 | Importing existing Pi sessions | ✘ |
-| Live model switching | ✘ |
+| Live model and effort switching | ✔ Between turns. End the task before clearing an explicitly set model or effort. On resume, Pi applies the profile default for each cleared setting. |
 | Pi-native subagents and background commands | ✘ |
 
 ## Stop and queued messages
@@ -142,10 +142,10 @@ session starts. CyDo leaves Pi session files for Pi to manage.
 
 ### CI cost
 
-The full matrix includes 63 browserless and 75 Playwright Pi checks,
-for 138 Pi checks out of 926 end-to-end checks. A seven-day sample from
+The full matrix includes 63 browserless and 77 Playwright Pi checks,
+for 140 Pi checks out of 928 end-to-end checks. A seven-day sample from
 `docs/tools/e2e-cell-stats.py` averaged 8.1 CPU seconds per check across
-76 Pi Playwright log entries. Applying that rate to the current 75
+76 Pi Playwright log entries. Applying that rate to the current 77
 Playwright checks gives about 0.17 CPU hours. The browserless runner is
 outside that report. At the planning estimate of 8–20 CPU seconds each,
 the 63 browserless checks add about 0.14–0.35 CPU hours.

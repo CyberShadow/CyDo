@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "fs";
+import { existsSync, readFileSync, writeFileSync } from "fs";
 import {
   assistantText,
   enterSession,
@@ -13,6 +13,7 @@ type CaptureRecord = {
   model: string;
   userText: string | null;
   stream?: boolean;
+  tools?: { name: string }[];
   lastUserTextBlocks?: string[];
   effort?: string | null;
   reasoningEffort?: string | null;
@@ -27,15 +28,21 @@ function readRequests(path: string): CaptureRecord[] {
 }
 
 // Copilot cannot switch models in a running session.
-// Pi does not support live model switching.
 test(
   "uses the live model and effort on subsequent turns and after resume",
-  { tag: ["@no-copilot", "@no-pi"] },
+  { tag: "@no-copilot" },
   async ({ page, agentType }) => {
     const claude = agentType === "claude";
-    const model = claude ? "claude-opus-4-8" : "gpt-5.3-codex";
+    const pi = agentType === "pi";
+    const anthropic = claude || pi;
+    const model = {
+      claude: "claude-opus-4-8",
+      codex: "gpt-5.3-codex",
+      pi: "claude-opus-4-6",
+    }[agentType as "claude" | "codex" | "pi"];
+    const modelSetting = pi ? `anthropic/${model}` : model;
     const effort = "low";
-    const captureEnv = claude
+    const captureEnv = anthropic
       ? "MOCK_ANTHROPIC_CAPTURE"
       : "MOCK_OPENAI_CAPTURE";
     const capturePath = process.env[captureEnv];
@@ -55,20 +62,35 @@ test(
         timeout,
       });
     };
-    const expectSwitchedRequest = async (prompt: string) => {
+    const expectRequest = async (
+      prompt: string,
+      expectedModel = model,
+      expectedEffort = effort,
+    ) => {
       const offset = readRequests(capturePath).length;
       await sendAndWait(prompt);
       // Title and suggestion one-shots quote prompts inside their instructions.
       const request = readRequests(capturePath)
         .slice(offset)
-        .find((record) =>
-          claude
+        .find((record) => {
+          if (pi) {
+            return (
+              record.tools?.length &&
+              record.userText
+                ?.replace(/\n+\[\/SYSTEM\]\s*$/, "")
+                .trimEnd()
+                .endsWith(prompt)
+            );
+          }
+          return claude
             ? record.stream === true &&
-              record.lastUserTextBlocks?.includes(prompt)
-            : record.userText === prompt,
-        );
+                record.lastUserTextBlocks?.includes(prompt)
+            : record.userText === prompt;
+        });
       expect(request, `conversation request for "${prompt}"`).toMatchObject(
-        claude ? { model, effort } : { model, reasoningEffort: effort },
+        anthropic
+          ? { model: expectedModel, effort: expectedEffort }
+          : { model: expectedModel, reasoningEffort: expectedEffort },
       );
     };
 
@@ -83,23 +105,28 @@ test(
       .slice(offset)
       .find(
         ({ userText, stream }) =>
-          (!claude || stream === true) &&
+          (!anthropic || stream === true) &&
           userText?.startsWith("[SYSTEM: Session start:") &&
           userText.includes(first),
       );
     expect(baseline).toBeDefined();
-    expect(claude ? baseline?.effort : baseline?.reasoningEffort).toBe("high");
+    if (pi) {
+      expect(baseline?.model).toBe("claude-sonnet-4-6");
+    }
+    expect(anthropic ? baseline?.effort : baseline?.reasoningEffort).toBe(
+      "high",
+    );
     await expect(bannerModel).toBeVisible();
-    await expect(bannerModel).not.toHaveText(model);
+    await expect(bannerModel).not.toHaveText(modelSetting);
 
     await toggle.click();
     await panel
       .getByRole("combobox", { name: "Model", exact: true })
       .selectOption("custom");
     const custom = panel.getByRole("textbox", { name: "Custom model" });
-    await custom.fill(model);
+    await custom.fill(modelSetting);
     await custom.press("Enter");
-    await expect(bannerModel).toHaveText(model, { timeout });
+    await expect(bannerModel).toHaveText(modelSetting, { timeout });
 
     const effortInput = panel.getByLabel("Effort", { exact: true });
     await effortInput.fill(effort);
@@ -130,7 +157,7 @@ test(
     }
 
     const second = "Live switched turn B";
-    await expectSwitchedRequest(second);
+    await expectRequest(second);
     if (claude) {
       const sentinel = "Literal user text sentinel";
       const literal =
@@ -175,10 +202,124 @@ test(
         { timeout },
       );
     }
-    await expectSwitchedRequest("Live inherited turn C");
+    await expectRequest("Live inherited turn C");
 
     await bar.getByRole("button", { name: "Kill", exact: true }).click();
     await bar.getByRole("button", { name: "Resume", exact: true }).click();
-    await expectSwitchedRequest("Live resumed turn D");
+    await expectRequest("Live resumed turn D");
+    if (pi) {
+      const resume = bar.getByRole("button", { name: "Resume", exact: true });
+      await bar.getByRole("button", { name: "End", exact: true }).click();
+      await expect(resume).toBeVisible({ timeout });
+      await toggle.click();
+      const resetModel = panel.getByRole("button", {
+        name: "Reset Model",
+        exact: true,
+      });
+      await resetModel.click();
+      await expect(resetModel).toHaveCount(0, { timeout });
+      await resetEffort.click();
+      await expect(resetEffort).toHaveCount(0, { timeout });
+      await toggle.click();
+      await resume.click();
+      await expectRequest(
+        "Turn after clearing Pi overrides",
+        "claude-sonnet-4-6",
+        "medium",
+      );
+    }
+  },
+);
+
+// Pi keeps per-model effort defaults in its native profile.
+test(
+  "Pi uses the same profile effort for Opus on startup, resume, and live switch",
+  { tag: "@pi-only" },
+  async ({ page, agentType }) => {
+    const profile = process.env.PI_CODING_AGENT_DIR;
+    const capturePath = process.env.MOCK_ANTHROPIC_CAPTURE;
+    if (!profile || !capturePath)
+      throw new Error("Pi test environment is unset");
+    const settingsPath = profile + "/settings.json";
+    const original = readFileSync(settingsPath, "utf8");
+    const sonnet = "claude-sonnet-4-6";
+    const opus = "claude-opus-4-6";
+    const timeout = responseTimeout(agentType);
+    const bar = page.locator(".task-bar:visible");
+    const toggle = taskDetailsToggle(bar);
+    const panel = page.getByRole("region", {
+      name: "Task details",
+      exact: true,
+    });
+    const resume = bar.getByRole("button", { name: "Resume", exact: true });
+    const chooseModel = async (model: string) => {
+      await toggle.click();
+      await panel
+        .getByRole("combobox", { name: "Model", exact: true })
+        .selectOption("custom");
+      const custom = panel.getByRole("textbox", { name: "Custom model" });
+      await custom.fill("anthropic/" + model);
+      await custom.press("Enter");
+      await toggle.click();
+    };
+    const expectTurn = async (prompt: string, model: string) => {
+      const offset = readRequests(capturePath).length;
+      await sendMessage(page, prompt);
+      await expect(assistantText(page, prompt)).toBeVisible({ timeout });
+      await expect(page.locator(".btn-stop:visible")).toHaveCount(0, {
+        timeout,
+      });
+      const request = readRequests(capturePath)
+        .slice(offset)
+        .find(
+          (record) =>
+            record.tools?.length &&
+            record.userText
+              ?.replace(/\n+\[\/SYSTEM\]\s*$/, "")
+              .trimEnd()
+              .endsWith(prompt),
+        );
+      expect(request, prompt).toMatchObject({ model, effort: "high" });
+    };
+    const end = async () => {
+      await bar.getByRole("button", { name: "End", exact: true }).click();
+      await expect(resume).toBeVisible({ timeout });
+    };
+
+    try {
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({
+          ...JSON.parse(original),
+          defaultProvider: "anthropic",
+          defaultModel: sonnet,
+          modelThinkingLevels: { ["anthropic/" + sonnet]: "high" },
+        }),
+      );
+      await enterSession(page);
+      await chooseModel(opus);
+      await expectTurn("Fresh explicit Opus", opus);
+      await end();
+      await resume.click();
+      await expectTurn("Resumed explicit Opus", opus);
+
+      await chooseModel(sonnet);
+      await expect(bar.locator(".banner-model")).toHaveText(
+        "anthropic/" + sonnet,
+        {
+          timeout,
+        },
+      );
+      await chooseModel(opus);
+      await expect(bar.locator(".banner-model")).toHaveText(
+        "anthropic/" + opus,
+        {
+          timeout,
+        },
+      );
+      await expectTurn("Live switched Opus", opus);
+    } finally {
+      writeFileSync(settingsPath, original);
+    }
   },
 );

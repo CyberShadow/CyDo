@@ -40,6 +40,14 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	private PiConnection connection;
 	private SessionOutput output;
 	private Promise!void ready;
+	private AgentProcess delegate() launchDefaultsProbe;
+	private class DefaultsProbe
+	{
+		AgentProcess process;
+		Exception failure;
+	}
+	private DefaultsProbe defaultsProbe;
+	private void delegate() finishOwnerExit, reapedHandler;
 	private SessionEnding ending;
 	private EndMode requestedEnd;
 	private string startupError, startupStderr;
@@ -79,6 +87,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	private enum AbortState { none, deferred, sent }
 	private AbortState abort;
 	private bool runActive;
+	private bool switchingModel, explicitModel, explicitEffort;
 	private string[] reported;
 	private enum QueueClear { none, requested, reported }
 	private QueueClear clearing;
@@ -98,14 +107,24 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 
 	this(AgentProcess process, SessionConfig config, string resumeId, string sessionDir, string resumePath,
 		string correction, string[] tools, Promise!string delegate() probeVersion,
-		void delegate(string, string) registerPath, void delegate() cleanup)
+		void delegate(string, string) registerPath, void delegate() cleanup,
+		AgentProcess delegate() launchDefaultsProbe = null)
 	{
-		this(PiConnection(&process.sendMessage, &process.closeInput, &process.terminate,
+		this(connectionFor(process), config, resumeId, sessionDir, resumePath,
+			correction, tools, probeVersion, registerPath, launchDefaultsProbe);
+		bindProcess(process, cleanup);
+	}
+
+	private static PiConnection connectionFor(AgentProcess process)
+	{
+		return PiConnection(&process.sendMessage, &process.closeInput, &process.terminate,
 			() => process.inputClosed, () => process.exited, () => process.canKill,
 			() => process.execFailure, &process.kill, (callback) { process.onReaped = callback; },
-			() => process.memoryKill),
-			config, resumeId, sessionDir, resumePath,
-			correction, tools, probeVersion, registerPath);
+			() => process.memoryKill);
+	}
+
+	private void bindProcess(AgentProcess process, void delegate() cleanup)
+	{
 		process.onStdoutLine = &receive;
 		process.onStderrLine = (line) {
 			if (phase == Phase.starting)
@@ -136,23 +155,51 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		auto failure = new Exception(startupError.length ? startupError : "Pi exited before replying");
 		foreach (command; unanswered)
 			command.complete(Record.init, failure);
-		cleanup();
-		output.afterHeld({
-			abandonTools();
-			if (exitHandler)
-				exitHandler(status);
-		});
+		void finish()
+		{
+			cleanup();
+			output.afterHeld({
+				abandonTools();
+				if (exitHandler)
+					exitHandler(status);
+			});
+		}
+		if (defaultsProbe is null)
+			finish();
+		else
+			finishOwnerExit = &finish;
+	}
+
+	private void notifyReaped()
+	{
+		if (!canKill && reapedHandler)
+			reapedHandler();
+	}
+
+	private this(PiConnection connection)
+	{
+		this.connection = connection;
+		connection.onReaped(&notifyReaped);
+		output = new SessionOutput;
+		historyCheck = resolve();
 	}
 
 	private this(PiConnection connection, SessionConfig config, string resumeId, string sessionDir, string resumePath,
 		string correction, string[] tools, Promise!string delegate() probeVersion,
-		void delegate(string, string) registerPath)
+		void delegate(string, string) registerPath, AgentProcess delegate() launchDefaultsProbe = null)
 	{
-		this.connection = connection;
+		this(connection);
 		this.correction = correction;
 		this.registerPath = registerPath;
-		output = new SessionOutput;
-		historyCheck = resolve();
+		this.launchDefaultsProbe = launchDefaultsProbe;
+		explicitModel = config.model.length != 0;
+		explicitEffort = config.effort.length != 0;
+		auto defaults = launchDefaultsProbe
+			&& (resumeId.length ? !explicitModel || !explicitEffort : explicitModel && !explicitEffort)
+			? resolveProfileDefault(config.model) : null;
+		if (defaults !is null)
+			defaults.ignoreResult();
+		SessionState profileDefaults;
 		void validateResume(SessionState state)
 		{
 			if (resumeId.length)
@@ -162,7 +209,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			}
 		}
 
-		ready = startupRequest!SessionState(GetState()).then((SessionState state) {
+		ready = selectionRequest!(Phase.starting, SessionState)(GetState()).then((SessionState state) {
 			enforce(phase == Phase.starting, "Pi startup was retired");
 			enforce(dirName(state.sessionFile) == sessionDir, "Pi reported a session file outside " ~ sessionDir);
 			validateResume(state);
@@ -176,15 +223,22 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 				journalId = state.sessionId;
 				unregisteredJournalPath = state.sessionFile;
 			}
-			return selectModel(config.model);
-		}).then(() {
-			if (config.effort.length)
-				return startupRequest!void(SetThinkingLevel(level: config.effort));
-			return resolve();
-		}).then(() => startupRequest!EntriesReply(GetEntries()))
+			if (defaults is null)
+				return applySelection!(Phase.starting)(config.model, config.effort);
+			return defaults.then((SessionState profile) {
+				profileDefaults = profile;
+				auto model = config.model;
+				if (!model.length && modelKey(state.model) != modelKey(profile.model))
+					model = modelKey(profile.model);
+				auto effort = config.effort;
+				if (!effort.length && (model.length || state.thinkingLevel != profile.thinkingLevel))
+					effort = profile.thinkingLevel;
+				return applySelection!(Phase.starting)(model, effort);
+			});
+		}).then(() => selectionRequest!(Phase.starting, EntriesReply)(GetEntries()))
 			.then((EntriesReply entries) {
 				leaf = compactionsThrough = entries.leafId;
-				return startupRequest!SessionState(GetState());
+				return selectionRequest!(Phase.starting, SessionState)(GetState());
 			}).then((SessionState state) {
 				validateResume(state);
 				if (!resumeId.length)
@@ -194,6 +248,13 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 				enforce(model.id.length > 0
 					&& !(model.provider == "unknown" && model.id == "unknown" && model.api == "unknown"),
 					"Configure a default model in the Pi profile or set model_aliases");
+				if (defaults !is null)
+				{
+					enforce(explicitModel || modelKey(state.model) == modelKey(profileDefaults.model),
+						"Pi did not restore the profile default model");
+					enforce(explicitEffort || state.thinkingLevel == profileDefaults.thinkingLevel,
+						"Pi did not restore the profile default thinking level");
+				}
 				enforce(phase == Phase.starting, "Pi startup was retired");
 				return probeVersion().then((actual) {
 					enforce(phase == Phase.starting, "Pi startup was retired");
@@ -204,10 +265,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 						agent_name: config.agentName));
 					if (actual != piTestedVersion)
 						warn("Untested Pi version", "Pi " ~ actual ~ " differs from the tested version " ~ piTestedVersion);
-					if (config.effort.length && state.thinkingLevel != config.effort)
-						warn("Pi applied a different thinking level",
-							"Pi applied thinking level " ~ state.thinkingLevel ~ " (requested "
-							~ config.effort ~ ") for " ~ model);
+					reportEffortClamp(state, config.effort);
 				});
 			});
 		ready.then(&closeWhenIdle, (Exception error) {
@@ -261,17 +319,99 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 
 	private static string modelKey(Model model) { return model.provider ~ "/" ~ model.id; }
 
-	private Promise!void selectModel(string requested)
+	private Promise!SessionState resolveProfileDefault(string model)
+	{
+		assert(defaultsProbe is null, "A Pi profile defaults probe is already pending");
+		if (ending.begun)
+			return reject!SessionState(new Exception("Pi session is closing"));
+
+		auto result = new Promise!SessionState;
+		AgentProcess child;
+		try
+			child = launchDefaultsProbe();
+		catch (Exception error)
+			return reject!SessionState(new Exception("Could not launch Pi profile defaults probe: " ~ error.msg));
+
+		auto probe = defaultsProbe = new DefaultsProbe;
+		probe.process = child;
+		auto wire = new PiSession(connectionFor(child));
+		wire.bindProcess(child, {});
+		wire.onReaped = &notifyReaped;
+		SessionState state;
+		wire.onOutput = (event) {
+			probe.failure = new Exception("Unexpected Pi profile defaults event: " ~ event.translated);
+			child.closeInput();
+		};
+		wire.onExit = (status) {
+			defaultsProbe = null;
+			if (probe.failure)
+				result.reject(probe.failure);
+			else if (status != 0 || !state.model.id.length)
+				result.reject(new Exception("Could not read Pi profile defaults: "
+					~ wire.startupFailure ~ " (exit " ~ status.to!string ~ ")"));
+			else
+				result.fulfill(state);
+			if (finishOwnerExit)
+			{
+				auto finish = finishOwnerExit;
+				finishOwnerExit = null;
+				finish();
+			}
+		};
+		// Select through set_model on a fresh Pi session so its fallback
+		// starts at the profile model's thinking level.
+		wire.selectModel!(Phase.starting)(model)
+			.then(() => wire.selectionRequest!(Phase.starting, SessionState)(GetState()))
+			.then((SessionState selected) {
+				enforce(selected.model.id.length && selected.model.provider.length && selected.model.api != "unknown",
+					"Configure a default model in the Pi profile or set model_aliases");
+				state = selected;
+				child.closeInput();
+			}).except((Exception error) {
+				if (!probe.failure)
+					probe.failure = new Exception("Could not read Pi profile defaults: " ~ error.msg);
+				child.closeInput();
+			}).ignoreResult();
+		return result;
+	}
+
+	private void stopDefaultsProbe()
+	{
+		if (defaultsProbe is null)
+			return;
+		auto probe = defaultsProbe;
+		probe.failure = new Exception("Pi session is closing");
+		probe.process.closeInput();
+	}
+
+	private void reportEffortClamp(SessionState state, string requested)
+	{
+		if (requested.length && state.thinkingLevel != requested)
+			warn("Pi applied a different thinking level",
+				"Pi applied thinking level " ~ state.thinkingLevel ~ " (requested "
+				~ requested ~ ") for " ~ modelKey(state.model));
+	}
+
+	private Promise!void applySelection(Phase expected)(string model, string effort)
+	{
+		return selectModel!expected(model).then(() {
+			if (!effort.length)
+				return resolve();
+			return selectionRequest!(expected, void)(SetThinkingLevel(level: effort));
+		});
+	}
+
+	private Promise!void selectModel(Phase expected)(string requested)
 	{
 		if (requested.length == 0)
 			return resolve();
-		return startupRequest!AvailableModels(GetAvailableModels()).then((AvailableModels available) {
+		return selectionRequest!(expected, AvailableModels)(GetAvailableModels()).then((AvailableModels available) {
 			auto matches = available.models.filter!(model => modelKey(model) == requested).array;
 			if (matches.length == 0)
 				matches = available.models.filter!(model => model.id == requested).array;
 			enforce(matches.length == 1, "Pi model " ~ requested
 				~ " is missing or ambiguous. Available models: " ~ available.models.map!modelKey.join(", "));
-			return startupRequest!Model(SetModel(provider: matches[0].provider, modelId: matches[0].id))
+			return selectionRequest!(expected, Model)(SetModel(provider: matches[0].provider, modelId: matches[0].id))
 				.then((Model model) {});
 		});
 	}
@@ -301,12 +441,13 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		return reply;
 	}
 
-	private Promise!Reply startupRequest(Reply, T)(T command)
+	private Promise!Reply selectionRequest(Phase expected, Reply, T)(T command)
 	{
-		if (phase != Phase.starting)
-			return reject!Reply(new Exception("Pi startup was retired"));
+		enum retired = expected == Phase.starting ? "Pi startup was retired" : "Pi session is closing";
+		if (phase != expected || (expected == Phase.running && ending.begun))
+			return reject!Reply(new Exception(retired));
 		return rpc(command).then((record) {
-			enforce(phase == Phase.starting, "Pi startup was retired");
+			enforce(phase == expected, retired);
 			static if (!is(Reply == void))
 				return parseReply!Reply(record);
 		});
@@ -411,8 +552,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 
 	private void sendNext()
 	{
-		// No prompt or queue clear may overlap a prompt receipt or an abort.
-		if (!canWrite() || inFlight !is null || abort != AbortState.none || clearing != QueueClear.none
+		// Keep prompts and queue clears out of transitions that can change how a prompt runs.
+		if (!canWrite() || switchingModel || inFlight !is null || abort != AbortState.none || clearing != QueueClear.none
 			|| (ending.begun && !finishingTurn()))
 			return;
 		// Redrive retained steers before dispatching another user submission.
@@ -849,6 +990,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	{
 		if (!ending.begin(cause))
 			return;
+		stopDefaultsProbe();
 		auto unsent = queued;
 		queued = null;
 		foreach (submission; unsent)
@@ -935,19 +1077,85 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	private bool canFinish()
 	{
 		return phase == Phase.running && ending.begun && ending.cause == EndingCause.requested && !inputClosed()
-			&& !runActive && pending.length == 0
+			&& !runActive && !switchingModel && pending.length == 0
 			&& (!finishingTurn() || (clearing == QueueClear.none
 				&& !echoes.any!(s => s.accepted && s.steering) && !queued.any!(s => s.redelivery)));
 	}
 
-	Promise!void setModel(ModelChange change) { assert(false, "Pi live model changes are unsupported"); }
+	Promise!void setModel(ModelChange change)
+	{
+		assert(!switchingModel, "A Pi model switch is already pending");
+		if (phase != Phase.running || ending.begun || !canWrite() || runActive || inFlight !is null
+			|| abort != AbortState.none || clearing != QueueClear.none || queued.length || echoes.any!(s => s.accepted && s.steering))
+			return reject!void(new Exception(betweenTurnsRejection));
+
+		auto model = change.model.get("");
+		auto effort = change.effort.get("");
+		auto resetEffort = !change.effort.isNull && !effort.length;
+		if (!change.model.isNull && !model.length && explicitModel)
+			return reject!void(new Exception("Model can't be cleared on a running task. End the task to clear it."));
+		if (resetEffort && explicitEffort)
+			return reject!void(new Exception("Effort can't be cleared on a running task. End the task to clear it."));
+		if (!model.length && !effort.length)
+			return resolve();
+
+		switchingModel = true;
+		void finish()
+		{
+			switchingModel = false;
+			closeWhenIdle();
+			output.whenIdle(&sendNext);
+		}
+		string defaultEffort;
+		Promise!void prepareSelection()
+		{
+			if (!model.length || effort.length)
+				return resolve();
+			if (resetEffort)
+				return resolveProfileDefault(model).then((SessionState profile) { effort = profile.thinkingLevel; });
+			return selectionRequest!(Phase.running, SessionState)(GetState()).then((SessionState current) {
+				effort = current.thinkingLevel;
+				if (explicitEffort)
+					return resolve();
+				return resolveProfileDefault(model).then((SessionState profile) { defaultEffort = profile.thinkingLevel; });
+			});
+		}
+		return prepareSelection()
+			.then(() => applySelection!(Phase.running)(model, effort))
+			.then(() => selectionRequest!(Phase.running, SessionState)(GetState()))
+			.then((SessionState state) {
+				if (resetEffort)
+					enforce(state.thinkingLevel == effort, "Pi did not apply the profile default thinking level");
+				if (model.length)
+				{
+					explicitModel = true;
+					emit(SessionMetadataEvent(model: modelKey(state.model)));
+				}
+				explicitEffort = explicitEffort || change.effort.get("").length
+					|| (defaultEffort.length && state.thinkingLevel != defaultEffort);
+				reportEffortClamp(state, effort);
+			}).then(&finish, (Exception error) {
+				finish();
+				throw error;
+			});
+	}
 	void invalidatePendingSubmittedMessages() { assert(false, "Pi history changes are unsupported"); }
 	@property bool supportsImages() const { return true; }
-	bool kill() { return connection.kill(); }
-	@property bool canKill() const { return connection.canKill(); }
-	@property void onReaped(void delegate() callback) { connection.onReaped(callback); }
-	@property string killScope() const { return "SIGKILL the Pi process"; }
-	@property bool alive() { return !connection.exited(); }
+	bool kill()
+	{
+		const probeKilled = defaultsProbe !is null && defaultsProbe.process.kill();
+		const ownerKilled = connection.kill();
+		if (ownerKilled || probeKilled)
+		{
+			beginEnding(EndingCause.requested, "killing Pi session");
+			return true;
+		}
+		return false;
+	}
+	@property bool canKill() const { return connection.canKill() || (defaultsProbe !is null && defaultsProbe.process.canKill); }
+	@property void onReaped(void delegate() callback) { reapedHandler = callback; }
+	@property string killScope() const { return "SIGKILL the Pi session processes"; }
+	@property bool alive() { return !connection.exited() || defaultsProbe !is null; }
 	@property bool inputClosed() { return connection.inputClosed(); }
 	@property bool toolCallsSurviveStdinClose() { return false; }
 	@property const(BackgroundWork)[] backgroundWork() { return []; }
@@ -1205,9 +1413,9 @@ version (unittest)
 			drainNextTicks();
 		}
 
-		void state(string thinkingLevel = "off")
+		void state(string thinkingLevel = "off", string modelId = "fixture")
 		{
-			reply("get_state", `{"model":{"provider":"anthropic","id":"fixture"},"thinkingLevel":`
+			reply("get_state", `{"model":{"provider":"anthropic","id":` ~ toJson(modelId) ~ `},"thinkingLevel":`
 				~ toJson(thinkingLevel)
 				~ `,"steeringMode":"one-at-a-time","followUpMode":"one-at-a-time",`
 				~ `"sessionFile":` ~ toJson(journal) ~ `,"sessionId":"session"}`);
@@ -2662,4 +2870,307 @@ PEER", "pi-peer", gate, state]);
 		assert(ambiguous.closed && ambiguous.versionProbes == 0);
 		assert(ambiguous.session.startupFailure == "Pi model fixture is missing or ambiguous. Available models: anthropic/fixture, other/fixture");
 	}
+
+	@("Pi switches model and effort between completed turns")
+	unittest
+	{
+		auto test = new FakePi;
+		test.finishStartup();
+		test.start("first turn");
+		test.settle(false);
+		test.verifyHistory();
+
+		bool switched;
+		test.session.setModel(ModelChange(Nullable!string("anthropic/replacement"), Nullable!string("low")))
+			.then(() { switched = true; }).ignoreResult();
+		drainNextTicks();
+		test.reply("get_available_models",
+			`{"models":[{"provider":"other","id":"replacement"},{"provider":"anthropic","id":"replacement"}]}`);
+		assert(test.command.type == "set_model");
+		auto model = jsonParse!SetModel(test.writes[$ - 1]);
+		assert(model.provider == "anthropic" && model.modelId == "replacement");
+		test.reply("set_model", `{"provider":"anthropic","id":"replacement"}`);
+		assert(test.command.type == "set_thinking_level");
+		assert(jsonParse!SetThinkingLevel(test.writes[$ - 1]).level == "low");
+		test.reply("set_thinking_level");
+		assert(!switched && test.countEvents("session/metadata") == 0);
+		test.state("low", "replacement");
+		assert(switched && test.countEvents("session/metadata") == 1);
+		assert(jsonParse!SessionMetadataEvent(test.events[$ - 1].translated).model == "anthropic/replacement");
+	}
+
+	@("Pi rejects a model change during an active run")
+	unittest
+	{
+		auto test = new FakePi;
+		test.finishStartup();
+		test.start("active turn");
+		auto written = test.writes.length;
+		string error;
+		test.session.setModel(ModelChange(model: Nullable!string("anthropic/replacement")))
+			.except((Exception failure) { error = failure.msg; }).ignoreResult();
+		drainNextTicks();
+		assert(error == betweenTurnsRejection, error);
+		assert(test.writes.length == written && test.countEvents("session/metadata") == 0);
+	}
+
+	@("Pi reports the applied thinking level when a live effort change clamps")
+	unittest
+	{
+		auto test = new FakePi;
+		test.finishStartup();
+		bool switched;
+		test.session.setModel(ModelChange(effort: Nullable!string("xhigh")))
+			.then(() { switched = true; }).ignoreResult();
+		drainNextTicks();
+		test.reply("set_thinking_level");
+		test.state("max");
+		assert(switched && test.countEvents("agent/notice") == 1);
+		auto notice = jsonParse!AgentNoticeEvent(test.events[$ - 1].translated);
+		assert(notice.severity == TaskDiagnosticSeverity.warning);
+		assert(notice.subject == "Pi applied a different thinking level");
+		assert(notice.body == markdownLiteral("Pi applied thinking level max (requested xhigh) for anthropic/fixture"));
+	}
+
+	@("Pi preserves the running thinking level on a model-only switch")
+	unittest
+	{
+		foreach (appliedLevel; ["low", "off"])
+		{
+			auto test = new FakePi(SessionConfig(effort: "low"));
+			test.state();
+			assert(jsonParse!SetThinkingLevel(test.writes[$ - 1]).level == "low");
+			test.reply("set_thinking_level");
+			test.verifyHistory();
+			test.state("low");
+			assert(test.countEvents("session/init") == 1);
+
+			bool switched;
+			test.session.setModel(ModelChange(model: Nullable!string("anthropic/replacement")))
+				.then(() { switched = true; }).ignoreResult();
+			drainNextTicks();
+			test.state("low");
+			test.reply("get_available_models", `{"models":[{"provider":"anthropic","id":"replacement"}]}`);
+			assert(test.command.type == "set_model");
+			auto model = jsonParse!SetModel(test.writes[$ - 1]);
+			assert(model.provider == "anthropic" && model.modelId == "replacement");
+			test.reply("set_model", `{"provider":"anthropic","id":"replacement"}`);
+			assert(test.command.type == "set_thinking_level");
+			assert(jsonParse!SetThinkingLevel(test.writes[$ - 1]).level == "low");
+			test.reply("set_thinking_level");
+			assert(!switched && test.countEvents("session/metadata") == 0);
+
+			auto firstSwitchEvent = test.events.length;
+			test.state(appliedLevel, "replacement");
+			assert(switched && test.countEvents("session/metadata") == 1);
+			assert(jsonParse!SessionMetadataEvent(test.events[firstSwitchEvent].translated).model
+				== "anthropic/replacement");
+			assert(test.countEvents("agent/notice") == (appliedLevel == "low" ? 0 : 1));
+			if (appliedLevel == "off")
+			{
+				auto notice = jsonParse!AgentNoticeEvent(test.events[$ - 1].translated);
+				assert(notice.severity == TaskDiagnosticSeverity.warning);
+				assert(notice.subject == "Pi applied a different thinking level");
+				assert(notice.body == markdownLiteral("Pi applied thinking level off (requested low) for anthropic/replacement"));
+			}
+		}
+	}
+
+	private enum ProbeExitScenario { ownerFirst, finishTurn, probeError, shutdown, taskKill }
+
+	// The RPC peers keep running behind separate release FIFOs. Advance only
+	// when the probe has reported EOF and, where required, the owner has exited.
+	private void checkDefaultsProbeExit(ProbeExitScenario scenario,
+		void delegate(PiSession, void delegate()) install = null,
+		void delegate() killTask = null)
+	{
+		import ae.net.asockets : onNextTick, socketManager;
+		import core.sys.posix.fcntl : open, O_CLOEXEC, O_RDWR;
+		import core.sys.posix.signal : SIGKILL, SIGTERM;
+		import core.sys.posix.sys.stat : mkfifo, S_IRUSR, S_IWUSR;
+		import posix = core.sys.posix.unistd;
+		import cydo.foundation.testing : HangGuard, TestDir;
+		import cydo.protocol : translatedEventHead;
+		import std.path : buildPath;
+		import std.string : toStringz;
+
+		const finishTurn = scenario == ProbeExitScenario.finishTurn;
+		const probeError = scenario == ProbeExitScenario.probeError;
+		const shutdown = scenario == ProbeExitScenario.shutdown;
+		const taskKill = scenario == ProbeExitScenario.taskKill;
+		auto scratch = TestDir("pi-probe");
+		auto ownerGate = buildPath(scratch.path, "owner");
+		auto probeGate = buildPath(scratch.path, "probe");
+		int openGate(string path)
+		{
+			assert(mkfifo(path.toStringz, S_IRUSR | S_IWUSR) == 0);
+			auto fd = open(path.toStringz, O_RDWR | O_CLOEXEC);
+			assert(fd >= 0);
+			return fd;
+		}
+		void release(int fd) { assert(posix.write(fd, "go\n".ptr, 3) == 3); }
+		auto ownerFd = openGate(ownerGate);
+		scope (exit) posix.close(ownerFd);
+		auto probeFd = openGate(probeGate);
+		scope (exit) posix.close(probeFd);
+
+		enum state = `{"sessionFile":"/sessions/session.jsonl","sessionId":"session","model":{"provider":"anthropic","id":"fixture"},`
+			~ `"thinkingLevel":"off","steeringMode":"one-at-a-time","followUpMode":"one-at-a-time"}`;
+		auto owner = new AgentProcess(["sh", "-ec", q"PEER
+exec 3<"$2"
+IFS= read -r command
+printf '{"type":"response","id":"1","command":"get_state","success":true,"data":%s}\n' "$1"
+IFS= read -r command
+printf '%s\n' '{"type":"response","id":"2","command":"get_entries","success":true,"data":{"entries":[],"leafId":null}}'
+IFS= read -r command
+printf '{"type":"response","id":"3","command":"get_state","success":true,"data":%s}\n' "$1"
+IFS= read -r command
+printf '{"type":"response","id":"4","command":"get_state","success":true,"data":%s}\n' "$1"
+if test "$3" = finish; then
+	while IFS= read -r command; do :; done
+	exit 0
+fi
+IFS= read -r release <&3
+test "$release" = go
+exit 23
+PEER", "pi-owner", state, ownerGate, finishTurn ? "finish" : "pending"]);
+		AgentProcess probe;
+		auto guard = HangGuard("Pi owner and defaults probe exit", {
+			owner.kill();
+			if (probe)
+				probe.kill();
+		});
+		bool probeEOF, ownerExited;
+		int[] sessionExits, probeExits;
+		int cleanups, reaped;
+		string rejection;
+		PiSession session;
+
+		void drainCheckpoint()
+		{
+			if (!probeEOF || (!probeError && !finishTurn && !ownerExited))
+				return;
+			assert(!probe.exited && probe.canKill && session.alive && session.canKill);
+			assert(!cleanups && !sessionExits.length && !reaped && !rejection.length);
+			if (finishTurn)
+				assert(!owner.inputClosed && owner.canKill);
+			if (taskKill)
+				killTask();
+			else
+				release(probeFd);
+		}
+
+		session = new PiSession(owner, SessionConfig.init, "", "/sessions", "", "cydo-correct-nonce",
+			["read", "bash"], () => resolve(piTestedVersion), (id, path) {}, {
+				assert(owner.exited && probe.exited);
+				++cleanups;
+			}, {
+				probe = new AgentProcess(["sh", "-ec", q"PEER
+exec 3<"$1"
+IFS= read -r command
+if test "$2" = error; then
+	printf '%s\n' '{"type":"response","id":"1","command":"get_available_models","success":true,"data":{"models":[]}}'
+fi
+printf '%s\n' pending >&2
+while IFS= read -r command; do :; done
+printf '%s\n' eof >&2
+IFS= read -r release <&3
+test "$release" = go
+PEER", "pi-probe", probeGate, probeError ? "error" : "pending"]);
+				// PiSession installs its probe handlers before the event loop reads the peer.
+				socketManager.onNextTick({
+					auto onExit = probe.onExit;
+					probe.onExit = (status) {
+						probeExits ~= status;
+						onExit(status);
+						if (ownerExited)
+							guard.cancel();
+					};
+					auto onStderr = probe.onStderrLine;
+					probe.onStderrLine = (line) {
+						onStderr(line);
+						if (line == "pending")
+						{
+							if (shutdown)
+								session.end(EndMode.terminate);
+							else if (finishTurn)
+								session.end(EndMode.finishTurn);
+							else if (!probeError)
+								release(ownerFd);
+							return;
+						}
+						assert(line == "eof" && !probeEOF);
+						probeEOF = true;
+						drainCheckpoint();
+					};
+				});
+				return probe;
+			});
+		const ownerStatus = finishTurn ? 0 : shutdown ? -SIGTERM : 23;
+		auto ownerExit = owner.onExit;
+		owner.onExit = (status) {
+			assert(status == ownerStatus);
+			ownerExit(status);
+			ownerExited = true;
+			if (probe.exited)
+				guard.cancel();
+			else
+				drainCheckpoint();
+		};
+
+		void startSwitch()
+		{
+			session.setModel(ModelChange(model: Nullable!string("anthropic/replacement")))
+				.then(() { assert(false, "The model switch should fail"); }, (Exception error) {
+					rejection = error.msg;
+					if (probeError)
+						release(ownerFd);
+				}).ignoreResult();
+		}
+		if (taskKill)
+			install(session, &startSwitch);
+		else
+		{
+			session.onOutput = (event) {
+				if (translatedEventHead(event.translated).type == "session/init")
+					startSwitch();
+			};
+			session.onReaped = {
+				assert(!session.canKill && session.alive);
+				assert(!cleanups && !sessionExits.length);
+				++reaped;
+			};
+			session.onExit = (status) {
+				assert(!session.alive && !session.canKill && cleanups == 1 && reaped == 1);
+				sessionExits ~= status;
+			};
+		}
+
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(probeEOF && ownerExited && cleanups == 1);
+		assert(!session.alive && !session.canKill);
+		assert(probeExits == [taskKill ? -SIGKILL : 0]);
+		assert(rejection.canFind(probeError ? "is missing or ambiguous" : "Pi session is closing"), rejection);
+		if (!taskKill)
+			assert(sessionExits == [ownerStatus]);
+	}
+
+	package(cydo) void checkTaskKillWithDrainingPiProbe(
+		void delegate(PiSession, void delegate()) install, void delegate() killTask)
+	{
+		checkDefaultsProbeExit(ProbeExitScenario.taskKill, install, killTask);
+	}
+
+	@("Pi keeps its session alive while a defaults probe drains after the owner exits")
+	unittest { checkDefaultsProbeExit(ProbeExitScenario.ownerFirst); }
+
+	@("Pi Finish Turn waits for the defaults probe and retires the owner through EOF")
+	unittest { checkDefaultsProbeExit(ProbeExitScenario.finishTurn); }
+
+	@("Pi lets a failed defaults probe exit through EOF")
+	unittest { checkDefaultsProbeExit(ProbeExitScenario.probeError); }
+
+	@("Pi shutdown sends TERM to the owner and closes the defaults probe through EOF")
+	unittest { checkDefaultsProbeExit(ProbeExitScenario.shutdown); }
 }

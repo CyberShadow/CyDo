@@ -82,7 +82,7 @@ final class PiAgent : Agent
 	@property string lastMcpConfigPath() { return extensionPath; }
 	@property bool needsBash() { return false; }
 	@property bool supportsFileRevert() { return false; }
-	@property bool supportsLiveModelChange() { return false; }
+	@property bool supportsLiveModelChange() { return true; }
 	@property bool supportsDeveloperPrompt() { return true; }
 	@property bool supportsJsonlMessageEditing() const { return false; }
 	@property const(string)[] effortLevels()
@@ -191,7 +191,7 @@ final class PiAgent : Agent
 		auto profile = launch.nativeHistoryProfile;
 		auto session = new PiSession(process, config, resumeSessionId, rpc.sessionDir, rpc.resumePath, rpc.correction,
 			rpc.tools, () => versionFor(launch), (id, path) => registerHistoryPath(id, path, profile),
-			() => remove(rpc.prompt));
+			() => remove(rpc.prompt), () => launchDefaultsProbe(launch));
 		extensionPath = rpc.extension;
 		return session;
 	}
@@ -210,6 +210,14 @@ final class PiAgent : Agent
 		file.fdopen(fd, "wb");
 		file.rawWrite(content);
 		file.close();
+	}
+
+	private static AgentProcess launchDefaultsProbe(ProcessLaunch launch)
+	{
+		auto args = [launch.executablePath.length ? launch.executablePath : launch.requestedExecutable,
+			"--mode", "rpc", "--agent-dir", launch.nativeHistoryProfile.root, "--no-session"] ~ isolationFlags;
+		return new AgentProcess(SandboxInitLaunch(launch.wrapperPrefix, args,
+			launch.bwrapIndex), workDir: launch.workDir, logName: "pi-defaults");
 	}
 
 	private Promise!string versionFor(ProcessLaunch launch)
@@ -434,15 +442,21 @@ unittest
 			~ `"steeringMode":"one-at-a-time","followUpMode":"one-at-a-time"}`;
 		// Record argv beyond sandbox-init and answer the real startup writes.
 		auto launch = ProcessLaunch(nativeHistoryProfile: NativeHistoryProfile(AgentDriver.pi, scratch.path),
-			workDir: scratch.path, executablePath: "/bin/pi", wrapperPrefix: ["sh", "-ec",
+			workDir: scratch.path, executablePath: "/bin/pi", wrapperPrefix: ["bash", "-ec",
 			q"SH
 output="$1"
 state="$2"
 shift 2
-while test "$1" != "--"; do shift; done
-shift
+test "$2" = sandbox-init
+test "$3" = --exec-status-fd
+status_fd="$4"
+test "$5" = --
+shift 5
 if test "${2-}" = "--version"; then printf '%s\n' '1.8.0'; exit; fi
+if test "$6" = "--no-session"; then output="$output.probe"; fi
 printf '%s\n' "$@" > "$output"
+# Report successful exec before waiting on RPC, as sandbox-init would.
+exec {status_fd}>&-
 IFS= read -r request
 test "$request" = '{"type":"get_state","id":"1"}'
 printf '{"type":"response","id":"1","command":"get_state","success":true,"data":%s}\n' "$state"
@@ -465,10 +479,12 @@ SH", "pi-launch", argvFile, state]);
 		session.onNativeSessionStarted = (id) { registered = id; };
 		session.onOutput = (event) {
 			if (jsonParse!EventType(event.translated).type == "session/init")
+			{
 				initialized = jsonParse!SessionInitEvent(event.translated).session_id;
+				session.end(EndMode.finishTurn);
+			}
 		};
 		session.onExit = (status) { exitStatus = status; guard.cancel(); };
-		session.end(EndMode.finishTurn);
 		socketManager.loop();
 		guard.assertNotFired();
 
@@ -487,6 +503,9 @@ SH", "pi-launch", argvFile, state]);
 		{
 			import std.exception : assertThrown;
 
+			auto probeArgs = readText(argvFile ~ ".probe").splitLines();
+			assert(probeArgs == ["/bin/pi", "--mode", "rpc", "--agent-dir", scratch.path, "--no-session"]
+				~ isolationFlags);
 			assert(initialized == "resume" && registered == "resume" && !session.startupFailure.length,
 				session.startupFailure);
 			remove(journal);
