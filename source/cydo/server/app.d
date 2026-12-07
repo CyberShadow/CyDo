@@ -11884,6 +11884,7 @@ unittest
 		"pre-exit wake after reset", "same tick", "two stale sends", "kill after send",
 		"kill before send", "send before end", "healthy send", "live subtask steering", "undo before exit",
 		"reopen finished subtask by message", "reopen finished subtask interactive", "reopen finished subtask via Resume",
+		"reopen failed subtask by message",
 		"transport closed", "transport closes after wake", "transport closes after wake with reset",
 		"transport exits between grants", "transport late third send",
 		"transport closes after wake and queues a late send", "retry genuine delivery failure",
@@ -13731,15 +13732,17 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			assert(task.processQueue.alivePending);
 		}
 
-		if (scenario.startsWith("reopen finished subtask"))
+		if (scenario.startsWith("reopen finished subtask") || scenario == "reopen failed subtask by message")
 		{
 			auto interactive = scenario.endsWith("interactive");
 			auto manual = scenario.endsWith("via Resume");
-			runner.endTask(createdTid);
+			bool failed = scenario == "reopen failed subtask by message";
+			if (!failed)
+				runner.endTask(createdTid);
 			drainNextTicks();
-			old.deliverServerExit(0);
+			old.deliverServerExit(failed ? 7 : 0);
 			drainNextTicks();
-			assert(task.status == TaskStatus.completed);
+			assert(task.status == (failed ? TaskStatus.failed : TaskStatus.completed));
 			task.relationType = "subtask";
 			if (!interactive)
 				task.taskType = "worker";
@@ -13762,6 +13765,11 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 				`{"type":"turn/result","subtype":"success","result":"follow-up"}`, null));
 			drainNextTicks();
 			assert(reopened.inputClosed == interactive);
+			if (failed)
+			{
+				assert(task.status != TaskStatus.failed && task.turns.quiescent && task.turns.userOwned);
+				assert(task.resultText == "follow-up" && runner.sessionForTask(createdTid) is reopened);
+			}
 			return;
 		}
 
@@ -19673,11 +19681,13 @@ unittest
 		}
 }
 
-version (unittest) private enum RejectedYieldRetry { missingTemplate, stopped, blankRejection, launchFailure, blankLaunchFailure, endDuringLaunch, holdDuringLaunch }
+version (unittest) private enum RejectedYieldRetry { missingTemplate, stopped, blankRejection, launchFailure, blankLaunchFailure, endDuringLaunch, holdDuringLaunch, lateSuccess, lateError, resultBeforeRefusal }
 
 version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRetry retry)
 {
+	import std.algorithm : find;
 	import std.exception : collectException;
+	import std.range : empty, front;
 	import cydo.workflow.sessions.task_runner : FollowUpExitRunner, YieldGateTestAgent,
 		configureControllableSessionHost;
 	import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
@@ -19745,7 +19755,10 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 
 	bool launchFails = retry == RejectedYieldRetry.launchFailure || retry == RejectedYieldRetry.blankLaunchFailure;
 	bool endDuringLaunch = retry == RejectedYieldRetry.endDuringLaunch || holdDuringLaunch;
-	bool liveSession = retry == RejectedYieldRetry.missingTemplate || retry == RejectedYieldRetry.stopped;
+	bool resultBeforeRefusal = retry == RejectedYieldRetry.resultBeforeRefusal;
+	bool lateResult = retry == RejectedYieldRetry.lateSuccess || retry == RejectedYieldRetry.lateError;
+	bool overlappingTurn = resultBeforeRefusal || lateResult;
+	bool liveSession = retry == RejectedYieldRetry.missingTemplate || retry == RejectedYieldRetry.stopped || overlappingTurn;
 	enum launchError = "simulated gate reminder launch failure";
 	auto launchReason = retry == RejectedYieldRetry.blankLaunchFailure ? "" : launchError;
 	auto host = TaskSessionRunnerHost(
@@ -19824,7 +19837,23 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 		task.processQueue = new TaskProcessQueue(
 			(ProcessState state) => reject!(ProcessState, Exception)(new TaskWakeFailed(new Exception(""))), ProcessState.Dead);
 	}
+	if (overlappingTurn)
+	{
+		task.relationType = "subtask";
+		auto claim = app.taskSessionRunner.claimTurn(child, TurnPurpose.mainWork);
+		app.sendPreparedTaskMessage(child, agent.session, claim, [ContentBlock("text", "parallel turn")])
+			.ignoreResult();
+		drainNextTicks();
+		assert(claim.accepted && task.turns.turnOpen);
+	}
 	app.requestYieldGateRetry(child, YieldGateFinding(YieldGate.outputs, "missing report"));
+	if (resultBeforeRefusal)
+	{
+		agent.session.result(false, "parallel result");
+		assert(!task.turns.turnOpen && task.turns.busy);
+		assert(task.status == TaskStatus.active && app.workflowTools.hasLiveBatchOwner(child));
+		assert(results.length == 0 && !task.processQueue.deadPending && !agent.session.inputClosed);
+	}
 	auto escaped = collectException(drainNextTicks());
 	assert(escaped is null, escaped.toString());
 
@@ -19860,7 +19889,8 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 	final switch (retry)
 	{
 		case RejectedYieldRetry.endDuringLaunch, RejectedYieldRetry.holdDuringLaunch: assert(0);
-		case RejectedYieldRetry.missingTemplate, RejectedYieldRetry.stopped:
+		case RejectedYieldRetry.missingTemplate, RejectedYieldRetry.stopped,
+			RejectedYieldRetry.lateSuccess, RejectedYieldRetry.lateError, RejectedYieldRetry.resultBeforeRefusal:
 			reason = "Prompt file not found: gates/missing_outputs.md";
 			break;
 		case RejectedYieldRetry.launchFailure:
@@ -19870,28 +19900,41 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 			reason = subject;
 			break;
 	}
-	auto expected = "main report\n\nNote added after a pre-yield check: " ~ reason;
-	assert(fixture.session.sendCalls == 0);
-	assert(task.status == TaskStatus.failed && task.resultText == expected);
-	@JSONPartial static struct DiagnosticProbe
+	auto report = resultBeforeRefusal ? "parallel result" : "main report";
+	auto expected = report ~ "\n\nNote added after a pre-yield check: " ~ reason;
+	void assertFailedOutcome()
 	{
-		string type;
-		string subject;
+		assert(task.status == TaskStatus.failed && task.resultText == expected);
+		auto rows = app.persistence.loadTasks().find!(row => row.tid == child);
+		assert(!rows.empty && rows.front.status == "failed" && rows.front.resultText == expected);
+		size_t diagnostics;
+		foreach (ref entry; task.history)
+		{
+			auto event = parseRawTaskEnvelope(cast(string) entry.toGC());
+			if (event.isUnconfirmed
+				|| event.event.jsonParse!TestPublicationProbe.type != "cydo/task_diagnostic")
+				continue;
+			assert(event.event.jsonParse!TestDiagnosticProbe.subject == subject);
+			++diagnostics;
+		}
+		assert(diagnostics == 1);
+		assert(results.length == 1 && app.persistence.loadTaskDeps().length == 0);
+		auto outcomes = parseRecoveredBatchResults(results[0]);
+		assert(outcomes.length == 1 && outcomes[0].tid == child && outcomes[0].status == "error"
+			&& outcomes[0].summary == expected);
 	}
-	auto event = task.history.lastEventContents().jsonParse!TestPublicationProbe.event;
-	auto diagnostic = event.json.jsonParse!DiagnosticProbe;
-	assert(diagnostic.type == "cydo/task_diagnostic" && diagnostic.subject == subject);
-	assert(results.length == 1);
-	auto outcomes = parseRecoveredBatchResults(results[0]);
-	assert(outcomes.length == 1);
-	assert(outcomes[0].tid == child && outcomes[0].status == "error"
-		&& outcomes[0].summary == expected);
-	assert(app.persistence.loadTaskDeps().length == 0);
+	assert(fixture.session.sendCalls == 0);
+	assertFailedOutcome();
+	if (lateResult)
+	{
+		assert(task.turns.turnOpen && !task.processQueue.deadPending && !agent.session.inputClosed);
+		agent.session.result(retry == RejectedYieldRetry.lateError, "parallel result");
+		drainNextTicks();
+		assertFailedOutcome();
+	}
 	if (liveSession)
 	{
 		assert(app.taskSessionRunner.sessionForTask(child) is agent.session);
-		if (retry == RejectedYieldRetry.missingTemplate)
-			assert(task.turns.quiescent && task.processQueue.deadPending);
 		if (retry == RejectedYieldRetry.stopped)
 		{
 			WsMessage stop;
@@ -19899,15 +19942,28 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 			app.handleKillMsg(stop);
 			assert(task.wasKilledByUser);
 		}
+		else
+		{
+			assert(task.turns.quiescent && task.processQueue.deadPending);
+			assert(agent.session.endModes == [EndMode.finishTurn]);
+		}
 		agent.session.exit(0);
 		drainNextTicks();
-		assert(app.taskSessionRunner.sessionForTask(child) is null);
-		assert(task.status == TaskStatus.failed && task.resultText == expected);
-		auto row = app.persistence.loadTasks()[0];
-		assert(row.status == "failed" && row.resultText == expected);
-		assert(results.length == 1 && app.persistence.loadTaskDeps().length == 0);
+		assert(app.taskSessionRunner.sessionForTask(child) is null && task.turns.quiescent);
+		assertFailedOutcome();
+		if (retry != RejectedYieldRetry.stopped)
+			assert(agent.session.endModes == [EndMode.finishTurn]);
 	}
 }
+
+@("a late successful turn preserves the refused gate retry outcome through exit")
+unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.lateSuccess); }
+
+@("a late failed turn preserves the refused gate retry outcome through exit")
+unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.lateError); }
+
+@("a turn result waits for the pending gate refusal before closing the session")
+unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.resultBeforeRefusal); }
 
 @("a refused gate retry records the failure and closes the idle session")
 unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.missingTemplate); }

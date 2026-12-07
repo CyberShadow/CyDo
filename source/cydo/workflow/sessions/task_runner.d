@@ -1702,8 +1702,14 @@ public:
 			auto purpose = current.turns.turnResult(TurnResult(failureReason, failedYield, batchWaiting));
 			if (wasBusy && current.turns.quiescent)
 				host_.publishTaskSnapshot(tid);
-			if (current.status == TaskStatus.failed && sessionEnding(tid))
+			if (current.status == TaskStatus.failed)
+			{
+				if (current.turns.quiescent)
+					settleIdle(tid);
+				else if (!sessionEnding(tid))
+					host_.publishTaskSnapshot(tid);
 				return;
+			}
 			if (failedYield)
 			{
 				// Terminal cleanup fails unpresented Asks with the child-ended notice.
@@ -2350,7 +2356,7 @@ public:
 		{
 			requestDead(tid, userEnd: current.turns.endRequested).ignoreResult();
 		}
-		if (owed.isNull && exitKeepsStatus(current.status))
+		if (current.status == TaskStatus.failed || (owed.isNull && exitKeepsStatus(current.status)))
 		{
 			closeSettledSession();
 			host_.publishTaskSnapshot(tid);

@@ -831,13 +831,21 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 
 				if (endProbe == HeldEndProbe.failedOwnTurn)
 				{
+					enum failure = "settled failure";
 					task.status = TaskStatus.failed;
-					assert(!task.ending && !task.processQueue.deadPending && !session.stdinClosed);
+					task.resultText = failure;
+					persistence.setLifecycleStatus(1, TaskStatus.failed, failure);
 					session.outputCallback(TranslatedEvent(`{"type":"turn/working"}`, null));
+					assert(task.turns.turnOpen && !task.processQueue.deadPending && !session.stdinClosed);
 					session.result(false, "late");
+					assert(task.turns.quiescent && task.hadTurnResult && completedLiveTurns == 0);
+					closed(EndMode.finishTurn, false);
+					session.exit(0);
 					drainNextTicks();
-					assert(completedLiveTurns == 1);
-					assert(task.resultText == "late");
+					assert(runner.sessionForTask(1) is null);
+					assert(task.status == TaskStatus.failed && task.resultText == failure);
+					auto row = persistence.loadTasks()[0];
+					assert(row.status == "failed" && row.resultText == failure);
 					return;
 				}
 
@@ -2030,7 +2038,7 @@ unittest
 		false, false, false, highDisk: true, deferredScan: true, endProbe: HeldEndProbe.sharedTmpOverlap);
 }
 
-@("a failed task's own turn still settles")
+@("a failed task drains its own late turn and preserves the settled outcome")
 unittest
 {
 	auto gitEnv = testGitEnvironment();
