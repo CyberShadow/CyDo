@@ -75,6 +75,7 @@ function ordinaryInput(
       getHeicConversion={() => ({ available: false })}
       onSend={(text) => {
         sent.push(text);
+        return true;
       }}
       onInterrupt={() => {}}
       isProcessing={false}

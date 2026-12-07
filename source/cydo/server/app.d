@@ -1804,6 +1804,7 @@ class App
 			case "set_archived":      handleSetArchivedMsg(ws, json); break;
 			case "set_task_title":    handleSetTaskTitleMsg(ws, json); break;
 			case "suggestion_feedback": handleSuggestionFeedbackMsg(ws, json); break;
+			case "suggestion_outcome": handleSuggestionOutcomeMsg(ws, json); break;
 			case "set_task_overrides": handleSetTaskOverridesMsg(ws, json); break;
 			case "request_task_settings": handleRequestTaskSettingsMsg(ws, json); break;
 			case "request_task_prompts": handleRequestTaskPromptsMsg(ws, json); break;
@@ -4005,6 +4006,13 @@ class App
 
 		draftImages.remove(*task, json.ids);
 		finishTaskWrite(ws, json);
+	}
+
+	private void handleSuggestionOutcomeMsg(WebSocketAdapter ws, WsMessage json)
+	{
+		if (auto error = derivedTextJobs.recordSuggestionOutcome(
+			json.tid, json.trace_id, json.chip_index, json.action, json.note))
+			ws.send(Data(toJson(ErrorMessage("error", error, json.tid)).representation));
 	}
 
 	private void handleSetDraftMsg(WebSocketAdapter senderWs, WsMessage json)
@@ -19886,6 +19894,91 @@ unittest
 	auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
 	assert(error.type == "error" && error.tid == fixture.tid);
 	assert(error.message == "Suggestion feedback requires dev_mode");
+}
+
+@("Suggestion outcome requests validate the trace and record sent text")
+unittest
+{
+	import std.file : mkdir, readText, write;
+	import std.json : parseJSON;
+	import std.path : buildPath;
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto socket = fixture.socket;
+	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
+	auto root = buildPath(projectScratch.path, "suggestion-debug");
+	mkdir(root);
+	app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+		devMode: () => app.config.dev_mode,
+		suggestionDebugRoot: () => root,
+	));
+
+	string trace(int taskId, int number)
+	{
+		auto id = format("2026-11-28T12:00:00-%d-%08x", taskId, number);
+		auto dir = buildPath(root, id);
+		mkdir(dir);
+		write(buildPath(dir, "output.txt"), `["Run tests","Run lint"]`);
+		write(buildPath(dir, "suggestions.json"), `["Run tests","Run lint"]`);
+		return id;
+	}
+
+	void send(string id, int index, string action, string sentText)
+	{
+		app.handleWsMessage(socket, toJson(WsMessage(
+			type: "suggestion_outcome", tid: tid, trace_id: id,
+			chip_index: index, action: action, note: sentText)));
+	}
+
+	void reject(string id, string message, string sentText = "Run lint")
+	{
+		auto before = socket.sent.length;
+		send(id, 1, "click", sentText);
+		assert(socket.sent.length == before + 1);
+		auto error = jsonParse!ErrorMessage(socket.sent[$ - 1]);
+		assert(error.type == "error" && error.tid == tid);
+		assert(error.message == message, error.message);
+	}
+
+	auto clicked = trace(tid, 1);
+	auto wrongTask = trace(tid + 1, 1);
+	auto clickPath = buildPath(root, clicked, "outcome.json");
+	app.config.dev_mode = false;
+	reject(clicked, "Suggestion outcome requires dev_mode");
+	assert(!exists(clickPath));
+	app.config.dev_mode = true;
+	reject("../x", "Invalid suggestion trace ID");
+	reject(wrongTask, "Suggestion trace belongs to a different task");
+	assert(!exists(buildPath(root, wrongTask, "outcome.json")));
+
+	send(clicked, 1, "click", "Run lint");
+	auto original = readText(clickPath);
+	auto click = parseJSON(original);
+	assert(click["action"].str == "click");
+	assert(click["chip_index"].integer == 1);
+	assert(click["sent_text"].str == "Run lint");
+	assert(click["edit_distance"].integer == 0);
+	reject(clicked, "Suggestion outcome already recorded", "Replacement");
+	assert(readText(clickPath) == original);
+
+	auto filled = trace(tid, 2);
+	send(filled, 1, "fill", "Run lints");
+	auto fill = parseJSON(readText(buildPath(root, filled, "outcome.json")));
+	assert(fill["action"].str == "fill");
+	assert(fill["chip_text"].str == "Run lint");
+	assert(fill["sent_text"].str == "Run lints");
+	assert(fill["edit_distance"].integer == 1);
+
+	auto typed = trace(tid, 3);
+	send(typed, -1, "typed", "Run test");
+	auto outcome = parseJSON(readText(buildPath(root, typed, "outcome.json")));
+	assert(outcome["action"].str == "typed");
+	assert(outcome["chip_index"].integer == -1);
+	assert(outcome["nearest_chip_index"].integer == 0);
+	assert(outcome["nearest_edit_distance"].integer == 1);
 }
 
 @("Claude merged mirror retires both sends and publishes their canonical link")

@@ -15,7 +15,8 @@ import {
 } from "./draftImageUploads";
 import { DraftImageUploadRefused } from "./draftImages";
 import type { DraftImageUploadResponse } from "./protocol";
-import { DraftSessionView } from "./components/SessionView";
+import { DraftSessionView, SessionView } from "./components/SessionView";
+import { DevModeContext } from "./devMode";
 import { TaskSettingsForm } from "./components/TaskSettingsForm";
 import renderToString from "preact-render-to-string";
 import { waitFor } from "./test-support/waitFor";
@@ -116,6 +117,9 @@ const testState = vi.hoisted(() => {
       saveDraft: ReturnType<typeof vi.fn>;
       removeDraftImages: ReturnType<typeof vi.fn>;
       sendMessage: ReturnType<typeof vi.fn>;
+      sendSuggestionOutcome: ReturnType<
+        typeof vi.fn<Connection["sendSuggestionOutcome"]>
+      >;
       requestTaskTypes: ReturnType<typeof vi.fn>;
       requestHistory: ReturnType<typeof vi.fn>;
       setTaskTitle: ReturnType<typeof vi.fn>;
@@ -152,7 +156,9 @@ const testState = vi.hoisted(() => {
     supports: () => false,
     escape: (value: string) => value,
   });
-  vi.stubGlobal("matchMedia", () => ({ matches: false }));
+  vi.stubGlobal("matchMedia", () =>
+    Object.assign(new EventTarget(), { matches: false }),
+  );
   vi.stubGlobal("crypto", {
     randomUUID: () => {
       if (state.issuedUuids.has(state.uuid))
@@ -292,6 +298,8 @@ vi.mock("./connection", () => {
     readonly saveDraft = vi.fn();
     readonly removeDraftImages = vi.fn();
     readonly sendMessage = vi.fn();
+    readonly sendSuggestionOutcome =
+      vi.fn<Connection["sendSuggestionOutcome"]>();
     readonly requestTaskTypes = vi.fn();
     readonly requestHistory = vi.fn(() => true);
 
@@ -6204,7 +6212,10 @@ describe("submission acknowledgement routing", () => {
     const textarea = () => root.querySelector("textarea")!;
     const previews = () => root.querySelectorAll(".image-preview img");
 
-    async function openComposer(snapshot = taskWithImage) {
+    async function openComposer(
+      snapshot = taskWithImage,
+      renderSession?: typeof suggestionSession,
+    ) {
       testState.useRealOutbox = true;
       await bootstrapProject();
       const connection = testState.connection!;
@@ -6212,6 +6223,7 @@ describe("submission acknowledgement routing", () => {
       renderOrdinaryComposer = (published) => {
         const current = published.getByTid(tid);
         if (!current) return null;
+        if (renderSession) return renderSession(published, current.uuid);
         return h(InputBox, {
           tid,
           sessionId: current.uuid,
@@ -6225,7 +6237,7 @@ describe("submission acknowledgement routing", () => {
           isProcessing: current.isProcessing,
           onInterrupt: () => {},
           onSend: (text, attachments) => {
-            published.send(current.uuid, text, attachments);
+            return published.send(current.uuid, text, attachments);
           },
           onSaveDraft: (text, trigger) =>
             published.saveDraft(tid, text, trigger),
@@ -6233,6 +6245,51 @@ describe("submission acknowledgement routing", () => {
       };
       await renderManager();
       return connection;
+    }
+
+    function suggestionSession(published: TaskManager, uuid: string) {
+      const noop = () => {};
+      return h(
+        TaskStoreContext.Provider,
+        { value: published.store },
+        h(DevModeContext.Provider, {
+          value: true,
+          children: h(OverlayProvider, {
+            children: h(SessionView, {
+              uuid: uuid,
+              connectionStatus: published.connectionStatus,
+              tasksLoading: !published.tasksLoaded,
+              isActive: true,
+              heicConversion: published.heicConversion,
+              getHeicConversion: published.getHeicConversion,
+              draftImageUploads,
+              ordinaryDraftStore: published.ordinaryDraftStore,
+              onSend: published.send,
+              onSuggestionOutcome: published.sendSuggestionOutcome,
+              onSaveDraft: published.saveDraft,
+              onInterrupt: noop,
+              onKill: noop,
+              onCloseStdin: noop,
+              onResume: noop,
+              onFork: noop,
+              onUndo: noop,
+              onUndoConfirm: noop,
+              onUndoDismiss: noop,
+              onAcknowledgeRecoveredDrafts: noop,
+              onAskUserDraftEdit: noop,
+              onAskUserDraftSave: noop,
+              onAskUserResponse: noop,
+              onPermissionDraftEdit: noop,
+              onPermissionDraftSave: noop,
+              onPermissionPromptResponse: noop,
+              onPermissionPromptCancelTimeout: noop,
+              theme: "dark",
+              onToggleTheme: noop,
+              onToggleSidebar: noop,
+            }),
+          }),
+        }),
+      );
     }
 
     async function typePrompt(prompt: string) {
@@ -6336,10 +6393,26 @@ describe("submission acknowledgement routing", () => {
       );
     });
 
-    it("restores the draft and allows retry when an image send cannot be stored", async () => {
-      const connection = await openComposer();
+    it("records only the successful suggestion retry after an image outbox write fails", async () => {
+      const connection = await openComposer(taskWithImage, suggestionSession);
       const prompt = "retry this photo";
-      await typePrompt(prompt);
+      const traceId = "2026-11-28T12:00:00-7-1234abcd";
+      await act(() => {
+        connection.onControlMessage?.({
+          type: "suggestions_update",
+          tid,
+          suggestions: [prompt],
+          trace_id: traceId,
+        });
+      });
+      await act(() => {
+        root
+          .querySelector(".btn-suggestion")!
+          .dispatchEvent(
+            new MouseEvent("click", { bubbles: true, shiftKey: true }),
+          );
+      });
+      expect(textarea().value).toBe(prompt);
       const messages = manager!.getByTid(tid)!.messages;
       const quota = failWritesTo(storageKey);
       try {
@@ -6348,6 +6421,7 @@ describe("submission acknowledgement routing", () => {
         });
 
         expect.soft(connection.sendMessage).not.toHaveBeenCalled();
+        expect.soft(connection.sendSuggestionOutcome).not.toHaveBeenCalled();
         expect.soft(previews()).toHaveLength(1);
         expect.soft(button().disabled).toBe(false);
         expect.soft(textarea().value).toBe(prompt);
@@ -6363,17 +6437,26 @@ describe("submission acknowledgement routing", () => {
         quota.mockRestore();
       }
 
+      const retryPrompt = "retry this photo with a caption";
+      await typePrompt(retryPrompt);
       await act(() => {
         button().click();
       });
       const content = [
-        { type: "text", text: prompt },
+        { type: "text", text: retryPrompt },
         { type: "draft_image", id: image.id },
       ];
       expect(connection.sendMessage).toHaveBeenCalledExactlyOnceWith(
         tid,
         content,
         expect.any(String),
+      );
+      expect(connection.sendSuggestionOutcome).toHaveBeenCalledExactlyOnceWith(
+        tid,
+        traceId,
+        0,
+        "fill",
+        retryPrompt,
       );
       const nonce: unknown = connection.sendMessage.mock.calls[0]![2];
       expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual([
@@ -6475,7 +6558,7 @@ describe("submission acknowledgement routing", () => {
           isProcessing: false,
           onInterrupt: () => {},
           onSend: (text, attachments) => {
-            published.send(task.uuid, text, attachments);
+            return published.send(task.uuid, text, attachments);
           },
         });
       await renderManager();

@@ -51,7 +51,11 @@ import type {
 } from "../protocol";
 import type { OrdinaryDraftStore } from "../ordinaryDraftStore";
 import { NoticeBar } from "./NoticeBar";
-import type { ConnectionStatus, DraftSaveTrigger } from "../connection";
+import type {
+  ConnectionStatus,
+  DraftSaveTrigger,
+  SuggestionOutcomeAction,
+} from "../connection";
 import { SystemBanner, normalizeSessionStatus } from "./SystemBanner";
 import { deriveBandStatus } from "./StatusBand";
 import {
@@ -84,7 +88,11 @@ interface SessionViewProps {
   connectionStatus: ConnectionStatus;
   tasksLoading: boolean;
   isActive: boolean;
-  onSend: (uuid: string, text: string, images?: readonly DraftImage[]) => void;
+  onSend: (
+    uuid: string,
+    text: string,
+    images?: readonly DraftImage[],
+  ) => boolean;
   onInterrupt: (uuid: string) => void;
   onKill: (uuid: string) => void;
   onCloseStdin: (uuid: string) => void;
@@ -165,6 +173,13 @@ interface SessionViewProps {
   ) => void;
   onSetArchived?: (tid: number, archived: boolean) => void;
   onEditMessage?: (tid: number, uuid: string, content: string) => void;
+  onSuggestionOutcome?: (
+    tid: number,
+    traceId: string,
+    chipIndex: number,
+    action: SuggestionOutcomeAction,
+    sentText: string,
+  ) => void;
   onSuggestionFeedback?: (tid: number, traceId: string, note: string) => void;
   onEditRawEvent?: (tid: number, seq: number, content: string) => void;
   initiallyOpenSettings?: boolean;
@@ -265,6 +280,7 @@ function SessionViewInner({
   onSetArchived,
   onEditMessage,
   onSuggestionFeedback,
+  onSuggestionOutcome,
   onEditRawEvent,
   agentDisplayName,
   initiallyOpenSettings = false,
@@ -913,6 +929,7 @@ function SessionViewInner({
         onSaveDraft={onSaveDraft}
         onAcknowledgeRecoveredDrafts={onAcknowledgeRecoveredDrafts}
         onSuggestionFeedback={onSuggestionFeedback}
+        onSuggestionOutcome={onSuggestionOutcome}
         onAskUserDraftEdit={onAskUserDraftEdit}
         onAskUserDraftSave={onAskUserDraftSave}
         onAskUserResponse={onAskUserResponse}
@@ -1109,6 +1126,7 @@ type ComposerAreaProps = Pick<
   | "onSaveDraft"
   | "onAcknowledgeRecoveredDrafts"
   | "onSuggestionFeedback"
+  | "onSuggestionOutcome"
   | "onAskUserDraftEdit"
   | "onAskUserDraftSave"
   | "onAskUserResponse"
@@ -1140,6 +1158,7 @@ const ComposerArea = memo(function ComposerArea({
   onSaveDraft,
   onAcknowledgeRecoveredDrafts,
   onSuggestionFeedback,
+  onSuggestionOutcome,
   onAskUserDraftEdit,
   onAskUserDraftSave,
   onAskUserResponse,
@@ -1159,7 +1178,7 @@ const ComposerArea = memo(function ComposerArea({
   const handleSend = useCallback(
     (text: string, images?: readonly DraftImage[]) => {
       requestNotificationPermissionFromGesture();
-      onSend(task.uuid, text, images);
+      return onSend(task.uuid, text, images);
     },
     [onSend, task.uuid],
   );
@@ -1360,6 +1379,12 @@ const ComposerArea = memo(function ComposerArea({
           pasteTextRef={pasteTextRef}
           suggestions={task.suggestions?.items}
           suggestionsTraceId={task.suggestions?.traceId}
+          onSuggestionOutcome={
+            onSuggestionOutcome &&
+            ((traceId, chipIndex, action, sentText) => {
+              onSuggestionOutcome(tid, traceId, chipIndex, action, sentText);
+            })
+          }
           onSuggestionFeedback={
             onSuggestionFeedback &&
             ((traceId, note) => {

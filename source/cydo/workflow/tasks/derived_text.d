@@ -3,15 +3,19 @@ module cydo.workflow.tasks.derived_text;
 import cydo.agent.resolver : TaskAgentUnavailable;
 version (unittest) import cydo.foundation.testing : TestDir;
 
+import std.algorithm.comparison : levenshteinDistance, max;
+import std.array : array;
 import std.datetime : Clock;
 import std.exception : enforce;
-import std.file : exists, mkdir, mkdirRecurse, write;
+import std.file : exists, mkdir, mkdirRecurse, readText, write;
 import std.format : format;
 import std.logger : errorf, tracef, warningf;
 import std.path : buildPath;
 import std.random : uniform;
 import std.regex : ctRegex, matchFirst;
 import std.string : strip;
+import std.typecons : Nullable;
+import std.utf : byDchar;
 
 import ae.utils.json : jsonParse, toJson;
 
@@ -194,12 +198,8 @@ public:
 		if (!host_.devMode())
 			return "Suggestion feedback requires dev_mode";
 
-		static immutable tracePattern = ctRegex!`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}-(\d+)-[0-9a-f]{8}$`;
-		auto match = traceId.matchFirst(tracePattern);
-		if (match.empty || match.hit != traceId)
-			return "Invalid suggestion trace ID";
-		if (match[1] != format("%d", tid))
-			return "Suggestion trace belongs to a different task";
+		if (auto error = validateSuggestionTraceId(tid, traceId))
+			return error;
 
 		auto dir = buildPath(host_.suggestionDebugRoot(), traceId);
 		if (!exists(buildPath(dir, "output.txt")))
@@ -214,6 +214,86 @@ public:
 			string note;
 		}
 		write(marker, toJson(Feedback(suggestionDebugTimestamp(), note)));
+		return null;
+	}
+
+	string recordSuggestionOutcome(int tid, string traceId, int chipIndex, string action, string sentText)
+	{
+		if (!host_.devMode())
+			return "Suggestion outcome requires dev_mode";
+		if (auto error = validateSuggestionTraceId(tid, traceId))
+			return error;
+
+		auto dir = buildPath(host_.suggestionDebugRoot(), traceId);
+		auto chipsPath = buildPath(dir, "suggestions.json");
+		if (!exists(buildPath(dir, "output.txt")) || !exists(chipsPath))
+			return "Unknown suggestion trace";
+		auto marker = buildPath(dir, "outcome.json");
+		if (exists(marker))
+			return "Suggestion outcome already recorded";
+
+		auto chips = jsonParse!(string[])(readText(chipsPath));
+		switch (action)
+		{
+			case "click", "fill", "drag":
+				if (chipIndex < 0 || chipIndex >= chips.length)
+					return "Invalid suggestion chip index";
+				break;
+			case "typed":
+				if (chipIndex != -1)
+					return "Invalid suggestion chip index";
+				break;
+			default:
+				return "Invalid suggestion outcome action";
+		}
+
+		// Typed sends have no selected-chip metrics. Ratios divide by the longer
+		// code-point length. Nearest-chip ties keep the first index, and an empty
+		// list has no nearest chip.
+		static struct Outcome
+		{
+			string timestamp;
+			string action;
+			int chip_index;
+			Nullable!string chip_text;
+			string sent_text;
+			Nullable!size_t edit_distance;
+			Nullable!double edit_ratio;
+			Nullable!size_t nearest_chip_index;
+			Nullable!size_t nearest_edit_distance;
+		}
+		auto outcome = Outcome(suggestionDebugTimestamp(), action, chipIndex,
+			Nullable!string.init, sentText);
+		auto sent = sentText.byDchar.array;
+		foreach (index, chipText; chips)
+		{
+			auto chip = chipText.byDchar.array;
+			auto distance = levenshteinDistance(chip, sent);
+			if (outcome.nearest_edit_distance.isNull || distance < outcome.nearest_edit_distance.get)
+			{
+				outcome.nearest_chip_index = index;
+				outcome.nearest_edit_distance = distance;
+			}
+			if (index == chipIndex)
+			{
+				auto length = max(chip.length, sent.length);
+				outcome.chip_text = chipText;
+				outcome.edit_distance = distance;
+				outcome.edit_ratio = length ? cast(double) distance / length : 0.0;
+			}
+		}
+		write(marker, toJson(outcome));
+		return null;
+	}
+
+	private static string validateSuggestionTraceId(int tid, string traceId)
+	{
+		static immutable tracePattern = ctRegex!`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}-(\d+)-[0-9a-f]{8}$`;
+		auto match = traceId.matchFirst(tracePattern);
+		if (match.empty || match.hit != traceId)
+			return "Invalid suggestion trace ID";
+		if (match[1] != format("%d", tid))
+			return "Suggestion trace belongs to a different task";
 		return null;
 	}
 
@@ -264,11 +344,12 @@ public:
 					string traceId;
 					size_t historyLength;
 					ulong historyGeneration;
+					string projectPath;
 				}
 
 				write(debugDir ~ "/meta.json",
 					toJson(DebugMeta(tid, td.agentName, td.taskType, timestamp,
-						traceId, td.history.length, td.history.generation)));
+						traceId, td.history.length, td.history.generation, td.projectPath)));
 			}
 			catch (Exception e)
 			{
@@ -335,7 +416,8 @@ public:
 				return;
 			}
 
-			task.lastSuggestions = GeneratedSuggestions(suggestionList, outputWritten ? traceId : null);
+			auto suggestionsWritten = debugDir.length && writeTrace("suggestions.json", toJson(suggestionList));
+			task.lastSuggestions = GeneratedSuggestions(suggestionList, outputWritten && suggestionsWritten ? traceId : null);
 			host_.broadcastSuggestionsUpdate(tid, task.lastSuggestions);
 		}, (Exception e) {
 			auto task = host_.getTask(tid);
@@ -567,6 +649,7 @@ unittest
 			assert(exists(buildPath(dir, "context.jsonl")));
 			assert(exists(buildPath(dir, "input.txt")));
 			assert(jsonParse!(string[])(readText(buildPath(dir, "output.txt"))) == suggestions.items);
+			assert(jsonParse!(string[])(readText(buildPath(dir, "suggestions.json"))) == suggestions.items);
 			auto meta = parseJSON(readText(buildPath(dir, "meta.json")));
 			assert(meta["traceId"].str == traceId);
 			assert(meta["historyLength"].integer == 1);
@@ -585,9 +668,10 @@ unittest
 				failedTraces ~= entry.name;
 		assert(failedTraces.length == 1);
 		assert(readText(buildPath(failedTraces[0], "output.txt")) == invalidOutput);
+		assert(!exists(buildPath(failedTraces[0], "suggestions.json")));
 
 		traces ~= failedTraces[0].baseName;
-		foreach (blockedFile; ["input.txt", "output.txt"])
+		foreach (blockedFile; ["input.txt", "output.txt", "suggestions.json"])
 		{
 			jobs.generateSuggestions(tid);
 			string blockedTraceId;
@@ -697,6 +781,88 @@ unittest
 	auto original = readText(marker);
 	assert(jobs.recordSuggestionFeedback(7, validId, "replacement") !is null);
 	assert(readText(marker) == original);
+}
+
+@("Suggestion outcomes measure code-point edits and resolve nearest-chip ties")
+unittest
+{
+	import std.conv : to;
+	import std.file : readText;
+	import std.json : JSONType, parseJSON;
+
+	auto fixture = TestDir("dt");
+	auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+		devMode: () => true,
+		suggestionDebugRoot: () => fixture.path,
+	));
+
+	auto record(int number, string chips, int index, string action, string sent)
+	{
+		auto id = format("2026-11-28T12:00:00-7-%08x", number);
+		auto dir = buildPath(fixture.path, id);
+		mkdir(dir);
+		write(buildPath(dir, "output.txt"), chips);
+		write(buildPath(dir, "suggestions.json"), chips);
+		auto error = jobs.recordSuggestionOutcome(7, id, index, action, sent);
+		assert(error is null, error);
+		return parseJSON(readText(buildPath(dir, "outcome.json")));
+	}
+
+	auto drag = record(1, `["🐈","🐕"]`, 1, "drag", "🐈x");
+	assert(drag["timestamp"].str.length > 0);
+	assert(drag["action"].str == "drag");
+	assert(drag["chip_index"].integer == 1);
+	assert(drag["chip_text"].str == "🐕");
+	assert(drag["sent_text"].str == "🐈x");
+	assert(drag["edit_distance"].integer == 2);
+	assert(drag["edit_ratio"].toString.to!double == 1);
+	assert(drag["nearest_chip_index"].integer == 0);
+	assert(drag["nearest_edit_distance"].integer == 1);
+
+	auto typed = record(2, `["a","b"]`, -1, "typed", "c");
+	assert(typed["chip_text"].type == JSONType.null_);
+	assert(typed["edit_distance"].type == JSONType.null_);
+	assert(typed["edit_ratio"].type == JSONType.null_);
+	assert(typed["nearest_chip_index"].integer == 0);
+	assert(typed["nearest_edit_distance"].integer == 1);
+
+	auto emptyList = record(3, "[]", -1, "typed", "c");
+	assert(emptyList["nearest_chip_index"].type == JSONType.null_);
+	assert(emptyList["nearest_edit_distance"].type == JSONType.null_);
+
+	auto emptyText = record(4, `[""]`, 0, "fill", "");
+	assert(emptyText["edit_ratio"].toString.to!double == 0);
+
+	auto shortened = record(5, `["🐈x"]`, 0, "fill", "🐈");
+	assert(shortened["edit_distance"].integer == 1);
+	assert(shortened["edit_ratio"].toString.to!double == 0.5);
+}
+
+@("Suggestion outcomes reject invalid actions, chip indices, and incomplete traces")
+unittest
+{
+	auto fixture = TestDir("dt");
+	auto jobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+		devMode: () => true,
+		suggestionDebugRoot: () => fixture.path,
+	));
+	enum id = "2026-11-28T12:00:00-7-1234abcd";
+	auto dir = buildPath(fixture.path, id);
+	mkdir(dir);
+	write(buildPath(dir, "output.txt"), `["Next step"]`);
+	auto marker = buildPath(dir, "outcome.json");
+	assert(jobs.recordSuggestionOutcome(7, id, -1, "typed", "Reply") !is null);
+	assert(!exists(marker));
+
+	write(buildPath(dir, "suggestions.json"), `["Next step"]`);
+	foreach (action; ["", "CLICK", "unknown"])
+		assert(jobs.recordSuggestionOutcome(7, id, 0, action, "Reply") !is null, action);
+	assert(jobs.recordSuggestionOutcome(7, id, 0, "typed", "Reply") !is null);
+	foreach (index; [-2, -1, 1])
+		assert(jobs.recordSuggestionOutcome(7, id, index, "fill", "Reply") !is null);
+	assert(!exists(marker));
+	assert(jobs.recordSuggestionOutcome(7, id, 0, "fill", "Reply") is null);
+	assert(exists(marker));
 }
 
 @("Suggestion requests coalesce across history reload and publish only the latest result")

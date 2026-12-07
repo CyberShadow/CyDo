@@ -1853,7 +1853,7 @@ describe("task event batches", () => {
           connectionStatus: "connected",
           tasksLoading: false,
           isActive: true,
-          onSend: noop,
+          onSend: () => true,
           onInterrupt: noop,
           onKill: noop,
           onCloseStdin: noop,

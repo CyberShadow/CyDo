@@ -91,7 +91,7 @@ function mount(
     getHeicConversion?: () => HeicConversionStatus;
     imageStore?: ReturnType<typeof createControlledImageStore>;
     serverDraftImages?: DraftImageList;
-    onSend?: (text: string, images?: readonly DraftImage[]) => void;
+    onSend?: (text: string, images?: readonly DraftImage[]) => boolean;
   } = {},
 ) {
   currentConversion = options.heicConversion ?? unavailable;
@@ -113,7 +113,7 @@ function mount(
           tid={tid}
           ordinaryDraftStore={ordinaryDraftStore}
           draftImageUploads={draftImageUploads}
-          onSend={options.onSend ?? (() => {})}
+          onSend={options.onSend ?? (() => true)}
         />
       ) : (
         <InputBox
@@ -1362,7 +1362,7 @@ function mountSuggestionFlag(
           recoveredDrafts={[]}
           ordinaryDraftStore={createOrdinaryDraftStore()}
           draftImageUploads={draftImageUploads}
-          onSend={() => {}}
+          onSend={() => true}
           suggestions={["Describe the project", "Review the changes"]}
           suggestionsTraceId={traceId}
           onSuggestionFeedback={onSuggestionFeedback}

@@ -43,6 +43,7 @@ import {
   Connection,
   type ConnectionStatus,
   type DraftSaveTrigger,
+  type SuggestionOutcomeAction,
 } from "./connection";
 import {
   classifyProtocolMismatch,
@@ -335,7 +336,7 @@ export interface TaskManager {
   connectionStatus: ConnectionStatus;
   signedOut: boolean;
   tasksLoaded: boolean;
-  send: (uuid: string, text: string, images?: readonly DraftImage[]) => void;
+  send: (uuid: string, text: string, images?: readonly DraftImage[]) => boolean;
   interrupt: (uuid: string) => void;
   kill: (uuid: string) => void;
   closeStdin: (uuid: string) => void;
@@ -405,6 +406,13 @@ export interface TaskManager {
     content: string,
   ) => void;
   editMessage: (tid: number, uuid: string, content: string) => void;
+  sendSuggestionOutcome: (
+    tid: number,
+    traceId: string,
+    chipIndex: number,
+    action: SuggestionOutcomeAction,
+    sentText: string,
+  ) => void;
   sendSuggestionFeedback: (tid: number, traceId: string, note: string) => void;
   editRawEvent: (tid: number, seq: number, content: string) => void;
   draftRoute: DraftRoute | null;
@@ -1618,7 +1626,7 @@ export function useTaskManager(
           );
         }
         showServerError(IMAGE_OUTBOX_WRITE_ERROR, tid);
-        return;
+        return false;
       }
       const msgIdCounter = task.msgIdCounter + 1;
       const updated: TaskState = {
@@ -1640,6 +1648,7 @@ export function useTaskManager(
         suggestions: undefined,
       };
       commitTask(uuid, updated);
+      return true;
     },
     [
       sendMessageAttempt,
@@ -3881,7 +3890,7 @@ export function useTaskManager(
 
   const send = useCallback(
     (uuid: string, text: string, images?: readonly DraftImage[]) => {
-      sendRealTask(uuid, text, images);
+      return sendRealTask(uuid, text, images);
     },
     [sendRealTask],
   );
@@ -4274,6 +4283,25 @@ export function useTaskManager(
     [],
   );
 
+  const sendSuggestionOutcome = useCallback(
+    (
+      tid: number,
+      traceId: string,
+      chipIndex: number,
+      action: SuggestionOutcomeAction,
+      sentText: string,
+    ) => {
+      connRef.current?.sendSuggestionOutcome(
+        tid,
+        traceId,
+        chipIndex,
+        action,
+        sentText,
+      );
+    },
+    [],
+  );
+
   const sendSuggestionFeedback = useCallback(
     (tid: number, traceId: string, note: string) => {
       connRef.current?.sendSuggestionFeedback(tid, traceId, note);
@@ -4531,6 +4559,7 @@ export function useTaskManager(
     sendPermissionPromptCancelTimeout,
     editMessage,
     sendSuggestionFeedback,
+    sendSuggestionOutcome,
     editRawEvent,
     draftRoute,
     draftComposer,

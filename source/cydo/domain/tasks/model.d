@@ -2254,6 +2254,8 @@ struct WsMessage
 	string correlation_id;
 	string tool_use_id;
 	string trace_id;
+	int chip_index = -1;
+	string action;
 	string note;
 	@JSONOptional JSONFragment trigger;
 	@JSONOptional Nullable!TaskOverrides selection_overrides;

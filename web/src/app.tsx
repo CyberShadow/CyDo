@@ -241,6 +241,7 @@ function AppContent() {
     sendPermissionPromptCancelTimeout,
     editMessage,
     sendSuggestionFeedback,
+    sendSuggestionOutcome,
     editRawEvent,
     draftRoute,
     draftComposer,
@@ -877,6 +878,7 @@ function AppContent() {
                           }
                           onEditMessage={editMessage}
                           onSuggestionFeedback={sendSuggestionFeedback}
+                          onSuggestionOutcome={sendSuggestionOutcome}
                           onEditRawEvent={editRawEvent}
                         />
                       );

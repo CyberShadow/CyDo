@@ -292,6 +292,7 @@ vi.mock("./useSessionManager", async (importOriginal) => {
         refreshWorkspaces: vi.fn(),
         scanState: "idle",
         sendSuggestionFeedback: vi.fn(),
+        sendSuggestionOutcome: vi.fn(),
       } satisfies TaskManager;
     },
   };

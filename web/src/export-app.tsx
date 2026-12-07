@@ -87,7 +87,7 @@ export function ExportApp() {
                   connectionStatus="disconnected"
                   tasksLoading={false}
                   isActive={true}
-                  onSend={noop}
+                  onSend={() => false}
                   onInterrupt={noop}
                   onKill={noop}
                   onCloseStdin={noop}

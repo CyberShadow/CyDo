@@ -90,7 +90,7 @@ function session(
           : { draftImageUploads })}
         addToast={addToast}
         onBackgroundToolCall={onBackgroundToolCall}
-        onSend={() => {}}
+        onSend={() => true}
         onInterrupt={() => {}}
         onKill={() => {}}
         onCloseStdin={() => {}}

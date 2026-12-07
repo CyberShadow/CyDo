@@ -21,6 +21,8 @@ if (import.meta.hot) import.meta.hot.invalidate();
 
 export type ConnectionStatus = "connecting" | "connected" | "disconnected";
 
+export type SuggestionOutcomeAction = "click" | "fill" | "drag" | "typed";
+
 export type DraftSaveTrigger =
   | "mount"
   | "registration"
@@ -578,6 +580,25 @@ export class Connection {
         tid,
         trace_id: traceId,
         note,
+      }),
+    );
+  }
+
+  sendSuggestionOutcome(
+    tid: number,
+    traceId: string,
+    chipIndex: number,
+    action: SuggestionOutcomeAction,
+    sentText: string,
+  ) {
+    this.send(
+      JSON.stringify({
+        type: "suggestion_outcome",
+        tid,
+        trace_id: traceId,
+        chip_index: chipIndex,
+        action,
+        note: sentText,
       }),
     );
   }
