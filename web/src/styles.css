@@ -77,6 +77,7 @@
 .welcome-prompt {
   flex: 1;
   overflow-y: auto;
+  min-width: 0;
   padding: 16px;
   display: flex;
   flex-direction: column;
@@ -131,8 +132,7 @@
 
 .agent-picker {
   margin-top: 12px;
-  width: 100%;
-  max-width: 640px;
+  max-width: min(100%, 640px);
   padding: 8px 12px;
   background: var(--bg-secondary);
   color: var(--text);
@@ -624,6 +624,63 @@
     transparent
   );
   color: var(--agent-tint, var(--agent-neutral));
+}
+
+.task-bar-agent-pool {
+  display: grid;
+  min-width: calc(1em + 16px);
+  max-width: 65%;
+}
+
+/* The title supplies the chip's natural width independently of the query. */
+.task-bar-agent-pool::before {
+  content: attr(title);
+  grid-area: 1 / 1;
+  min-width: 0;
+  visibility: hidden;
+}
+
+.task-bar-pool-content {
+  grid-area: 1 / 1;
+  min-width: 0;
+  display: flex;
+  gap: 4px;
+  container: pool-chip / inline-size;
+}
+
+.task-bar-agent-name {
+  flex: 1 1 1ch;
+  min-width: 1ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.task-bar-pool-marker {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.task-bar-pool-marker-compact,
+.agent-picker-pool-status {
+  display: none;
+}
+
+@container pool-chip (width < 2em) {
+  .task-bar-agent-name {
+    display: none;
+  }
+}
+
+@container pool-chip (width < 18em) {
+  .task-bar-pool-marker-full {
+    display: none;
+  }
+
+  .task-bar-pool-marker-compact {
+    display: inline;
+  }
 }
 
 [data-theme="light"] .task-bar-agent {
@@ -4107,6 +4164,7 @@ div.task-panel-title .task-panel-title-control {
 .task-panel-info dd {
   margin: 0;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .task-panel-row > .task-link-chip {
@@ -4838,6 +4896,10 @@ div.task-panel-title .task-panel-title-control {
 
 /* Responsive: narrow screens */
 @media (max-width: 768px) {
+  .agent-picker-pool-status {
+    display: block;
+  }
+
   .task-bar {
     gap: 6px;
   }

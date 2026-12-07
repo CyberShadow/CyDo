@@ -388,6 +388,8 @@ export interface TaskState {
   browseOnly: boolean;
   importWorkspaces?: readonly string[];
   importUnavailableReason?: ImportUnavailableReason;
+  agentBound: boolean;
+  firstSubmissionAccepted: boolean;
   msgIdCounter: number;
   title?: string;
   /** Whether the task's JSONL history has been loaded from the backend. */
@@ -528,6 +530,8 @@ export function makeTaskState(
     alive,
     resumable,
     browseOnly: false,
+    agentBound: false,
+    firstSubmissionAccepted: false,
     msgIdCounter: 0,
     historyWindowStart: 0,
     historyLength: 0,

@@ -19,7 +19,7 @@ import cydo.domain.task_types.definition : TaskTypeDef, UserEntryPointDef, byNam
 
 import cydo.protocol : DraftImageList, EntryPointEntry, TaskSettingsDefaults, TypeInfoEntry, WorkspaceInfo, WorkspacesListMessage;
 import cydo.runtime.config : CydoConfig, UiConfig;
-import cydo.agent.resolver : TaskAgentPolicy, resolveTaskAgentPolicy;
+import cydo.agent.resolver : TaskAgentCheck, TaskAgentPolicy, resolveTaskAgentPolicy;
 import cydo.protocol.typescript : protocolFingerprint;
 import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, ServerStatusMessage, ServerUi, ServerUsageUi;
 
@@ -32,12 +32,34 @@ TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 	const browseOnly = importWorkspaces.isNull ? nonOfferBrowseOnly : importWorkspaces.get.length == 0;
 	return TaskListEntry(td.tid, alive,
 		td.agentSessionId.length > 0 && !alive && td.status != "importable",
-		browseOnly, td.processing, td.ending, td.turns.endRequested, canKill, killScope, td.needsAttention, td.hasPendingQuestion, td.notificationBody,
+		browseOnly, td.agentBound, td.firstSubmissionAccepted,
+		td.processing, td.ending, td.turns.endRequested, canKill, killScope, td.needsAttention, td.hasPendingQuestion, td.notificationBody,
 		td.title, td.workspace, td.projectPath, td.parentTid, childCount, td.relationType,
 		td.creatorTid, cast(string) td.status,
 		td.taskType, td.entryPoint, td.agentName, driver, usageProfile,
 		td.archiving ? td.archivingTo : td.archived, td.archiving, td.draft, DraftImageList(td.draftImages, draftImagesSeq), td.error,
 		stdTimeToUnixMillis(td.createdAt), stdTimeToUnixMillis(td.lastActive), td.overrides, importWorkspaces, importUnavailableReason);
+}
+
+unittest
+{
+	auto task = TaskData(1, "local", "/workspace/project");
+	auto draft = buildTaskEntry(task, 0, false, false, "claude", null, false, 0);
+	assert(!draft.agent_bound && !draft.first_submission_accepted);
+
+	task.launch.nativeHistoryProfile.root = "/task-profile";
+	auto launching = buildTaskEntry(task, 0, true, false, "claude", null, false, 0);
+	assert(launching.agent_bound && !launching.resumable);
+	auto stoppedWithProfile = buildTaskEntry(task, 0, false, false, "claude", null, false, 0);
+	assert(stoppedWithProfile.agent_bound && !stoppedWithProfile.resumable);
+
+	task.launch.nativeHistoryProfile.root = null;
+	task.agentSessionId = "native-session";
+	task.firstSubmissionAccepted = true;
+	auto running = buildTaskEntry(task, 0, true, false, "claude", null, false, 0);
+	assert(running.agent_bound && !running.resumable && running.first_submission_accepted);
+	auto stopped = buildTaskEntry(task, 0, false, false, "claude", null, false, 0);
+	assert(stopped.agent_bound && stopped.resumable);
 }
 
 string buildTasksList(TaskListEntry[] entries, bool complete)
@@ -316,6 +338,28 @@ string buildNoticesList(Notice[string] activeNotices)
 	return toJson(NoticesListMessage("notices_list", activeNotices));
 }
 
+@("Pool-only policy snapshots distinguish new choices from retained members")
+unittest
+{
+	import configy.attributes : SetInfo;
+	import cydo.runtime.config : AgentConfig, AgentPoolConfig, PoolSpec;
+	import std.json : parseJSON;
+
+	CydoConfig config;
+	config.agents["member"] = AgentConfig.init;
+	config.agents.pools["pool"] = AgentPoolConfig(pool: PoolSpec(members: ["member"]));
+	auto taskType = TaskTypeDef(name: "worker",
+		allowed_agents: SetInfo!(string[])(["pool"], true));
+	string[] agentErrors;
+	auto snapshot = parseJSON(buildTaskTypesList([taskType], [], "", "", config, agentErrors));
+	assert(agentErrors.length == 0);
+	auto worker = snapshot["type_info"].array[0];
+	assert(worker["allowed_agents"].array[0].str == "pool");
+	assert(worker["allowed_agents"].array.length == 1);
+	assert(worker["retained_agents"].array[0].str == "member");
+	assert(worker["retained_agents"].array.length == 1);
+}
+
 private EntryPointEntry[] buildEntryPointEntries(
 	TaskTypeDef[] types,
 	UserEntryPointDef[] entryPoints,
@@ -331,7 +375,12 @@ private EntryPointEntry[] buildEntryPointEntries(
 	{
 		auto policy = resolveTaskAgentPolicy(config, &def, workspace);
 		policies[def.name] = policy;
-		typeInfo ~= TypeInfoEntry(def.name, def.icon, policy.allowed);
+		string[] retained;
+		foreach (agent; config.agents.byKey)
+			if (!policy.allows(agent) && policy.allows(agent, TaskAgentCheck.keep))
+				retained ~= agent;
+		retained.sort();
+		typeInfo ~= TypeInfoEntry(def.name, def.icon, policy.allowed, retained);
 	}
 	EntryPointEntry[] entries;
 	foreach (ref ep; entryPoints)
@@ -447,7 +496,7 @@ unittest
 	}
 
 	auto exact = buildTasksList([entry(1, 0, false, false, "completed", 2)], true);
-	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"resumable":false,"browse_only":false,"isProcessing":false,"ending":false,"end_requested":false,"canKill":false,"killScope":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"usage_profile":null,"archived":false,"archiving":false,"draft":null,"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"last_active":0,"overrides":{}}]}`,
+	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"resumable":false,"browse_only":false,"agent_bound":false,"isProcessing":false,"ending":false,"end_requested":false,"canKill":false,"killScope":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"usage_profile":null,"archived":false,"archiving":false,"draft":null,"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"last_active":0,"overrides":{}}]}`,
 		exact);
 	assert(!exact.canFind(`"stage"`), exact);
 	assert(buildTasksList([], false).canFind(`"complete":false`));

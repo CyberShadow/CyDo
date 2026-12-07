@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { HarnessClient } from "../../web/src/headless/client";
+import { expect } from "../../web/src/headless/locator";
+import { taskView } from "../../web/src/headless/render";
+import { HarnessClient } from "../../web/src/headless/client";
 import { extractResultText } from "../../web/src/toolResultFields";
 import { parseTestAgent, type AgentType } from "../lib/agent";
 import type { TestBackend } from "../lib/backend";
@@ -38,6 +40,7 @@ workspaces:
 agents:
   ${driver}: {driver: ${driver}}
   a:
+    display_name: First member
     driver: ${driver}
     sandbox:
       env: {${profileVars[driver]}: ${profile("a")}, POOL_TEST_MEMBER: pool-profile-a}
@@ -197,13 +200,41 @@ harnessTest(
     );
     assert.ok("type" in snapshot && snapshot.type === "task_updated");
     assert.equal(snapshot.task.agent_name, "rr");
+    assert.equal(snapshot.task.agent_bound, false);
     assert.equal(snapshot.task.driver, agentType);
     assert.equal(snapshot.task.usage_profile, null);
     await restart(client, backend);
     assert.equal(client.tasks.get(tid)?.agentName, "rr");
+    assert.equal(client.tasks.get(tid)?.agentBound, false);
     await client.reloadHistory(tid);
+    const view = taskView(client, tid, { openInfo: true });
+    const infoAgent = view
+      .locator(".task-panel-info .task-panel-row")
+      .filter({ has: view.getByText("Agent", { exact: true }) })
+      .locator("dd");
+    await expect(infoAgent).toHaveText(
+      "Rotation (pool, assigned at first message)",
+    );
+
     await sendTurn(client, tid);
     assert.equal(client.tasks.get(tid)?.agentName, "a");
+    assert.equal(client.tasks.get(tid)?.agentBound, true);
+    assert.ok(
+      client.frames.some(
+        (frame) =>
+          "type" in frame &&
+          frame.type === "task_updated" &&
+          frame.task.tid === tid &&
+          frame.task.alive &&
+          frame.task.agent_name === "a" &&
+          frame.task.agent_bound,
+      ),
+      "the running task update publishes the bound pool member",
+    );
+    await expect(infoAgent).toHaveText("a (First member)");
+    await expect(view.getByText("pool, assigned at first message")).toHaveCount(
+      0,
+    );
   },
 );
 
@@ -473,6 +504,51 @@ harnessTest(
           ),
       ),
     );
+    for (const taskTid of [tid, liveTid]) {
+      const view = taskView(client, taskTid, { openInfo: true });
+      const chip = view.locator(".task-bar-agent");
+      const infoAgent = view
+        .locator(".task-panel-info .task-panel-row")
+        .filter({ has: view.getByText("Agent", { exact: true }) })
+        .locator("dd");
+      await expect(chip).toHaveText("replaced");
+      assert.equal(await chip.getAttribute("data-driver"), null);
+      await expect(infoAgent).toHaveText("replaced");
+      await expect(view.locator(".task-bar-pool-marker")).toHaveCount(0);
+    }
+    const live = client.tasks.get(liveTid);
+    assert(live?.workspace && live.projectPath);
+    await client.requestTaskTypes(live.workspace, live.projectPath);
+    const livePicker = taskView(client, liveTid, {
+      openSettings: true,
+    }).locator('select[id$="-agent"]');
+    await expect(livePicker.locator('option[value="codex"]')).toHaveCount(1);
+    const savedPoolOption = livePicker.locator('option[value="replaced"]');
+    await expect(savedPoolOption).toHaveCount(1);
+    await expect(savedPoolOption).toBeDisabled();
+    for (const pool of ["rr", "lru"])
+      await expect(livePicker.locator(`option[value="${pool}"]`)).toHaveCount(0);
+
+    const fresh = new HarnessClient();
+    try {
+      await fresh.waitForTaskList();
+      const running = fresh.tasks.get(liveTid);
+      assert.equal(running?.alive, true);
+      assert.equal(running?.resumable, false);
+      assert.equal(running?.sessionInfo, null);
+      assert.equal(running?.agentBound, true);
+
+      assert(running?.workspace && running.projectPath);
+      await fresh.requestTaskTypes(running.workspace, running.projectPath);
+      const view = taskView(fresh, liveTid, { openSettings: true });
+      await expect(view.locator(".task-bar-agent")).toHaveText("replaced");
+      await expect(view.locator(".task-bar-pool-marker")).toHaveCount(0);
+      // The catalog no longer supplies the original driver to a fresh client.
+      await expect(view.locator('select[id$="-agent"]')).toHaveCount(0);
+    } finally {
+      fresh.close();
+    }
+
     client.sendMessage(tid, "Resume this Codex task");
     await client.waitFor("task refuses the replacement pool", () => {
       const task = client.tasks.get(tid);

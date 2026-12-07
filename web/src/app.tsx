@@ -130,7 +130,7 @@ type TaskPaneProps = Omit<
   "createdByTid" | "settingsAgent" | "agentDisplayName" | "subtaskEnd"
 > & {
   tasksLoaded: boolean;
-  taskAllowedAgents: TaskManager["taskAllowedAgents"];
+  taskTypeInfo: TaskManager["taskTypeInfo"];
   settingsAgents: NonNullable<
     ComponentProps<typeof SessionView>["settingsAgents"]
   >;
@@ -138,7 +138,7 @@ type TaskPaneProps = Omit<
 
 const TaskPane = memo(function TaskPane({
   tasksLoaded,
-  taskAllowedAgents,
+  taskTypeInfo,
   ...props
 }: TaskPaneProps) {
   const { uuid, settingsAgents } = props;
@@ -167,6 +167,7 @@ const TaskPane = memo(function TaskPane({
     [parentTid, failed],
   );
   if (!identity) return null;
+  const savedType = taskTypeInfo(identity);
   const agent = settingsAgents.find(({ name }) => name === identity.agentName);
   return (
     <div
@@ -177,7 +178,8 @@ const TaskPane = memo(function TaskPane({
         {...props}
         createdByTid={identity.creatorTid}
         settingsAgent={agent}
-        settingsAllowedAgents={taskAllowedAgents(identity)}
+        settingsAllowedAgents={savedType?.allowed_agents}
+        settingsRetainedAgents={savedType?.retained_agents}
         agentDisplayName={agent?.display_name ?? agent?.driver}
         subtaskEnd={subtaskEnd}
       />
@@ -250,7 +252,7 @@ function AppContent() {
     workspaces,
     entryPoints,
     typeInfo,
-    taskAllowedAgents,
+    taskTypeInfo,
     agents,
     activeWorkspace,
     activeProject,
@@ -372,6 +374,7 @@ function AppContent() {
   const draftTid =
     draftRoute?.kind === "resolved" ? draftRoute.remoteTid : null;
   const draftTask = useTidProjection(draftTid, draftBannerMetadata, store);
+  const draftType = draftTask && taskTypeInfo(draftTask);
   const handleDraftArchive = useCallback(() => {
     if (draftTid === null) return;
     const task = store.getByTid(draftTid);
@@ -753,9 +756,13 @@ function AppContent() {
                         composer={draftComposer}
                         unresolvedProjectMessage={unresolvedProjectMessage}
                         taskDriver={draftTask?.driver}
-                        savedTypeAllowedAgents={
-                          draftTask && taskAllowedAgents(draftTask)
+                        agentBound={draftTask?.agentBound}
+                        firstSubmissionAccepted={
+                          draftTask?.firstSubmissionAccepted
                         }
+                        savedAgentName={draftTask?.agentName}
+                        savedTypeAllowedAgents={draftType?.allowed_agents}
+                        savedTypeRetainedAgents={draftType?.retained_agents}
                         createdByTid={draftTask?.creatorTid}
                         archived={draftTask?.archived}
                         archiving={draftTask?.archiving}
@@ -855,7 +862,7 @@ function AppContent() {
                           onExistingAgentChange={onExistingAgentChange}
                           onExistingTaskTypeChange={onExistingTaskTypeChange}
                           settingsAgents={agents}
-                          taskAllowedAgents={taskAllowedAgents}
+                          taskTypeInfo={taskTypeInfo}
                           onSetArchived={setArchived}
                           onAskUserDraftEdit={editAskUserDraft}
                           onAskUserDraftSave={saveAskUserDraft}

@@ -2297,6 +2297,8 @@ struct TaskListEntry
 	bool alive;
 	bool resumable;
 	bool browse_only;
+	bool agent_bound;
+	@JSONOptional bool first_submission_accepted;
 	bool isProcessing;
 	bool ending;
 	bool end_requested;
@@ -2365,6 +2367,8 @@ struct AgentInfoEntry
 	bool supports_effort;
 	bool supports_live_model_change;
 	ModelChoice[] models;
+	string[] pool_members;
+	string pool_strategy = "";
 }
 
 struct AgentsListMessage

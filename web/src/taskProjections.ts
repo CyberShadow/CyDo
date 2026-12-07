@@ -182,6 +182,9 @@ export function paneIdentity(task: TaskState) {
 
 export function draftBannerMetadata(task: TaskState) {
   return {
+    agentName: task.agentName,
+    agentBound: task.agentBound,
+    firstSubmissionAccepted: task.firstSubmissionAccepted,
     creatorTid: task.creatorTid,
     driver: task.driver,
     taskType: task.taskType,
@@ -265,6 +268,8 @@ export function attentionTids(tasks: Iterable<AttentionKey>): Set<number> {
 export function sessionChrome(task: TaskState) {
   return {
     browseOnly: task.browseOnly,
+    agentBound: task.agentBound,
+    firstSubmissionAccepted: task.firstSubmissionAccepted,
     agentName: task.agentName,
     alive: task.alive,
     archived: task.archived,

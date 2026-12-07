@@ -213,6 +213,7 @@ describe("unknownAgentData", () => {
         browse_only: false,
         alive: true,
         resumable: true,
+        agent_bound: true,
         isProcessing: true,
         driver: "claude",
       },

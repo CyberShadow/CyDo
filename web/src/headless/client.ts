@@ -289,6 +289,26 @@ export class HarnessClient {
     ];
   }
 
+  async requestTaskTypes(workspace: string, projectPath: string) {
+    const firstFrame = this.frames.length;
+    this.send({
+      type: "request_task_types",
+      workspace,
+      project_path: projectPath,
+    });
+    return this.waitFor("project task types", () =>
+      this.frames
+        .slice(firstFrame)
+        .find(
+          (frame) =>
+            "type" in frame &&
+            frame.type === "project_task_types_list" &&
+            frame.workspace === workspace &&
+            frame.project_path === projectPath,
+        ),
+    );
+  }
+
   createTask(
     agentName: string,
     text?: string,

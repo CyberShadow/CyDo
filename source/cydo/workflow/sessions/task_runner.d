@@ -1633,6 +1633,7 @@ public:
 			auto mapped = tid in sessions_;
 			enforce(mapped !is null && *mapped is session,
 				"Native session lifecycle callback does not own the mapped session");
+			const wasBound = current.agentBound;
 			if (session.nativeSessionResumable || current.agentSessionId.length > 0)
 				recordConfirmedNativeSession(current, sessionId);
 			enforce(launch.processLaunch.nativeHistoryProfile.driver == taskAgent.driver,
@@ -1640,7 +1641,11 @@ public:
 			liveHistoryBindings_[tid] = LiveHistoryBinding(session, taskAgent,
 				launch.processLaunch.nativeHistoryProfile, sessionId, resumeSessionId.length > 0);
 			if (!host_.shuttingDown())
+			{
+				if (!wasBound)
+					host_.publishTaskSnapshot(tid);
 				host_.startJsonlWatch(tid);
+			}
 		};
 
 		if (auto codex = cast(CodexSession) session)
@@ -2006,7 +2011,10 @@ public:
 				notice = MemoryKillNotice(memoryKill.get, max.isNull ? null : max.get.toDisplay(),
 					current.memoryKillResumes + 1);
 			}
+			const wasBound = current.agentBound;
 			releaseTaskLaunch(current);
+			if (wasBound && !current.agentBound)
+				host_.publishTaskSnapshot(tid);
 
 			host_.cancelExitBackgroundWork(tid);
 
@@ -2121,6 +2129,7 @@ public:
 			finishTaskExit(tid, exitCode);
 		};
 
+		// Publish the task-owned launch profile even before the native ID arrives.
 		td.error = null;
 		if (td.status == TaskStatus.pending)
 			host_.transitionTask(tid, TaskStatus.pending, TaskStatus.active,

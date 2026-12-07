@@ -3313,6 +3313,162 @@ describe("per-task settings", () => {
     });
   });
 
+  function queuedPoolSelection() {
+    const draft = settingsTrace();
+    draft.dispatch({
+      type: "agents-list",
+      agents: [
+        { name: "agent", driver: "claude" },
+        { name: "good-member", driver: "claude" },
+        { name: "broken-member", driver: "claude" },
+        {
+          name: "pool",
+          driver: "claude",
+          pool_members: ["good-member", "broken-member"],
+          pool_strategy: "round_robin",
+        },
+      ],
+    });
+    const [pick] = writes(selectAgent(draft, id, "pool"));
+    expect(pick).toMatchObject({ type: "write-selection", agent: "pool" });
+    expect(draft.form()).toMatchObject({ kind: "editing", agent: "pool" });
+    expect(draft.submit()).toEqual([]);
+    return { draft, writeId: pick!.id };
+  }
+
+  const poolMemberTimings = ["before", "after"] as const;
+
+  it.each([
+    ...poolMemberTimings.map((timing) => ({ timing, poolSnapshot: true })),
+    { timing: "before", poolSnapshot: false },
+  ])(
+    "releases Send once on pool success with a member snapshot $timing the receipt (pool snapshot: $poolSnapshot)",
+    ({ timing, poolSnapshot }) => {
+      const { draft, writeId } = queuedPoolSelection();
+      const observeMember = () => draft.observe({ agent: "good-member" });
+
+      if (poolSnapshot) {
+        const committed = draft.observe({ agent: "pool" });
+        expect(writes(committed)).toEqual([]);
+        expect(committed).not.toContainEqual(
+          expect.objectContaining({ type: "send-first-message" }),
+        );
+      }
+      if (timing === "before") {
+        const observed = observeMember();
+        expect(writes(observed)).toEqual([]);
+        expect(observed).not.toContainEqual(
+          expect.objectContaining({ type: "send-first-message" }),
+        );
+        expect(draft.form()).toMatchObject({
+          kind: "editing",
+          agent: poolSnapshot ? "good-member" : "pool",
+        });
+      }
+
+      const receipt = draft.result(writeId);
+      expect(writes(receipt)).toEqual([]);
+      expect(
+        receipt.filter(({ type }) => type === "send-first-message"),
+      ).toEqual([
+        expect.objectContaining({
+          tid,
+          content: { text, images: [] },
+        }),
+      ]);
+      expect(draft.form()).toMatchObject({
+        kind: "submitting",
+        agent: timing === "before" ? "good-member" : "pool",
+      });
+      if (timing === "after") {
+        const observed = observeMember();
+        expect(writes(observed)).toEqual([]);
+        expect(observed).not.toContainEqual(
+          expect.objectContaining({ type: "send-first-message" }),
+        );
+      }
+      expect(draft.form()).toMatchObject({
+        kind: "submitting",
+        agent: "good-member",
+      });
+      expect(editorSettingsView(draft.editor()).errors).toEqual([]);
+    },
+  );
+
+  it("releases Send once when the observed pool member is removed from the catalog before success", () => {
+    const { draft, writeId } = queuedPoolSelection();
+    const observed = draft.observe({ agent: "good-member" });
+    const refreshed = draft.dispatch({
+      type: "agents-list",
+      agents: [
+        { name: "agent", driver: "claude" },
+        { name: "broken-member", driver: "claude" },
+        {
+          name: "pool",
+          driver: "claude",
+          pool_members: ["broken-member"],
+          pool_strategy: "round_robin",
+        },
+      ],
+    });
+    const receipt = draft.result(writeId);
+    const laterObservation = draft.observe({ agent: "good-member" });
+
+    expect(
+      [...observed, ...refreshed, ...laterObservation].filter(
+        ({ type }) => type === "send-first-message",
+      ),
+    ).toEqual([]);
+    expect(receipt.filter(({ type }) => type === "send-first-message")).toEqual(
+      [expect.objectContaining({ tid, content: { text, images: [] } })],
+    );
+    expect(draft.form()).toMatchObject({
+      kind: "submitting",
+      agent: "good-member",
+    });
+  });
+
+  it.each(poolMemberTimings)(
+    "cancels Send on pool rejection with a member snapshot %s the receipt",
+    (timing) => {
+      const { draft, writeId } = queuedPoolSelection();
+      const observeMember = () => {
+        const observed = draft.observe({ agent: "good-member" });
+        expect(writes(observed)).toEqual([]);
+        expect(observed).not.toContainEqual(
+          expect.objectContaining({ type: "send-first-message" }),
+        );
+        expect(draft.form()).toMatchObject({
+          kind: "editing",
+          agent: timing === "before" ? "pool" : "good-member",
+          text,
+        });
+      };
+      if (timing === "before") {
+        observeMember();
+        expect(draft.editor().selectionWrite).toMatchObject({ id: writeId });
+        expect(draft.editor().selectionWrite?.confirmed).toBeUndefined();
+      }
+
+      const error = "Pool member 'broken-member' has invalid settings";
+      const receipt = draft.result(writeId, error);
+      expect(writes(receipt)).toEqual([]);
+      expect(receipt).not.toContainEqual(
+        expect.objectContaining({ type: "send-first-message" }),
+      );
+      expect(draft.form()).toMatchObject({
+        kind: "editing",
+        agent: timing === "before" ? "good-member" : "agent",
+        text,
+      });
+      expect(draft.form()).not.toHaveProperty("send", expect.anything());
+      expect(editorSettingsView(draft.editor()).errors).toEqual([
+        { message: error, field: "agent" },
+      ]);
+      if (timing === "after") observeMember();
+    },
+  );
+
   it("retries a rejected settings-only create under the newly selected entry point", () => {
     const draft = settingsTrace(a);
     draft.overrides(template);

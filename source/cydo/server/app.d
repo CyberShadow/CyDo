@@ -6582,6 +6582,8 @@ class App
 				driverSupportsEffort(agent.driver),
 				agent.supportsLiveModelChange,
 				models,
+				members,
+				pool.pool.strategy.to!string,
 			);
 		}
 
@@ -24433,8 +24435,18 @@ EOS");
 	assert(rows.length == 2 && rows[1].agentName == "pool");
 	auto tid = rows[1].tid;
 	assert(app.driverForTask(tid) == "claude");
-	auto poolCatalog = app.snapshotAgentEntries().find!(agent => agent.name == "pool");
+	auto catalog = app.snapshotAgentEntries();
+	auto poolCatalog = catalog.find!(agent => agent.name == "pool");
 	assert(poolCatalog.length && poolCatalog[0].driver == "claude");
+	assert(poolCatalog[0].pool_members == ["claude", "target"]);
+	assert(poolCatalog[0].pool_strategy == "round_robin");
+	foreach (member; poolCatalog[0].pool_members)
+	{
+		auto runnable = catalog.find!(agent => agent.name == member);
+		assert(runnable.length);
+		assert(runnable[0].pool_members.length == 0);
+		assert(runnable[0].pool_strategy.length == 0);
+	}
 	fixture.base.socket.sent = null;
 	fixture.send(WsMessage(type: "request_task_settings", tid: tid));
 	assert(fixture.base.socket.sent.length == 1);

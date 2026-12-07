@@ -1,3 +1,4 @@
+import type { TaskState } from "../types";
 import { hasDraftText } from "../ordinaryDraftStore";
 import { createDraftImageUploads } from "../draftImageUploads";
 import { TaskStore } from "../taskStore";
@@ -7,6 +8,7 @@ import renderToString from "preact-render-to-string";
 import { OverlayProvider } from "../overlay";
 import { DevModeContext } from "../devMode";
 import { buildProjectHref, taskPath, type TaskRouteFields } from "../routing";
+import { existingTaskSettings } from "../existingTaskSettings";
 import {
   locatorView,
   navigationIdentity,
@@ -136,7 +138,13 @@ function getTaskHref(id: string) {
   return taskPath(null, null, id);
 }
 
-function taskMarkup(client: RenderClient, tid: number) {
+function taskMarkup(
+  client: RenderClient,
+  tid: number,
+  catalog?: readonly import("../protocol").AgentInfo[],
+  openSettings = false,
+  typeInfo?: import("../useSessionManager").TypeInfo,
+) {
   const { connected, devMode, draftStore, tasks } = client;
   if (devMode === undefined)
     throw new Error("Cannot render before server_status sets devMode");
@@ -175,6 +183,10 @@ function taskMarkup(client: RenderClient, tid: number) {
                   tid={tid}
                   connected={connected}
                   draftStore={draftStore}
+                  task={tasks.get(tid)!}
+                  catalog={catalog}
+                  openSettings={openSettings}
+                  typeInfo={typeInfo}
                 />
               </div>
             </div>
@@ -189,10 +201,18 @@ function HeadlessSession({
   tid,
   connected,
   draftStore,
+  task,
+  catalog,
+  openSettings,
+  typeInfo,
 }: {
   tid: number;
   connected: RenderClient["connected"];
   draftStore: RenderClient["draftStore"];
+  task: TaskState;
+  catalog?: readonly import("../protocol").AgentInfo[];
+  openSettings: boolean;
+  typeInfo?: import("../useSessionManager").TypeInfo;
 }) {
   const uuid = useTidProjection(tid, taskUuid);
   if (!uuid) throw new Error(`Cannot render missing task ${tid}`);
@@ -200,9 +220,33 @@ function HeadlessSession({
   // handlers are stubbed, including Archive, whose presence is meaningful.
   // The task list is loaded and dark theme is fixed for this probe.
   const heicConversion = { available: false };
+  const agent = catalog?.find(
+    ({ name }) => name === (task.agentName || task.sessionInfo?.agent_name),
+  );
   return (
     <SessionView
       uuid={uuid}
+      initiallyOpenSettings={catalog !== undefined}
+      settingsAgent={agent}
+      agentDisplayName={agent?.display_name ?? agent?.driver}
+      settingsAgents={openSettings ? catalog : undefined}
+      settingsAllowedAgents={typeInfo?.allowed_agents}
+      settingsRetainedAgents={typeInfo?.retained_agents}
+      settings={
+        openSettings && agent
+          ? {
+              edit: existingTaskSettings(
+                task.overrides ?? {},
+                agent.name,
+                task.taskType ?? "",
+              ),
+            }
+          : undefined
+      }
+      onExistingAgentChange={openSettings ? unexpectedInteraction : undefined}
+      onExistingOverridesChange={
+        openSettings ? unexpectedInteraction : undefined
+      }
       connectionStatus={connected ? "connected" : "disconnected"}
       tasksLoading={false}
       isActive
@@ -349,10 +393,39 @@ const navigation = new WeakMap<
   { client: HarnessClient; welcome: boolean }
 >();
 
-export function taskView(client: HarnessClient, tid: number) {
+export function taskView(
+  client: HarnessClient,
+  tid: number,
+  { openInfo = false, openSettings = false } = {},
+) {
   const view = new ProbeView(
     client.waitFor.bind(client),
-    () => taskMarkup(client, tid),
+    () => {
+      if (!openInfo && !openSettings) return taskMarkup(client, tid);
+      const catalog = client.frames
+        .filter((frame) => "type" in frame && frame.type === "agents_list")
+        .at(-1);
+      if (!catalog) throw new Error("Cannot render Info before agents_list");
+      const task = client.tasks.get(tid);
+      const projectTypes = client.frames
+        .filter(
+          (frame) =>
+            "type" in frame && frame.type === "project_task_types_list",
+        )
+        .filter(
+          (frame) =>
+            frame.workspace === task?.workspace &&
+            frame.project_path === task.projectPath,
+        )
+        .at(-1);
+      return taskMarkup(
+        client,
+        tid,
+        catalog.agents,
+        openSettings,
+        projectTypes?.type_info.find(({ name }) => name === task?.taskType),
+      );
+    },
     `div[data-tid="${tid}"]`,
     (document) => {
       // Initial SSR markup cannot represent InputBox's draft recovery effect.

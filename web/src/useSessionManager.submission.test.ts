@@ -408,7 +408,7 @@ function ManagerProbe() {
         draftImageUploads,
         taskDriver: draftTask?.driver,
         savedTypeAllowedAgents:
-          draftTask && manager.taskAllowedAgents(draftTask),
+          draftTask && manager.taskTypeInfo(draftTask)?.allowed_agents,
         serverDraftImages: draftTask?.serverDraftImages,
         heicConversion: manager.heicConversion,
         getHeicConversion: manager.getHeicConversion,
@@ -767,6 +767,7 @@ function activeSnapshot(tid: number): TaskSnapshotEntry {
     browse_only: false,
     alive: true,
     resumable: false,
+    agent_bound: false,
     isProcessing: true,
     status: "active",
     workspace: "source",
@@ -784,6 +785,7 @@ function persistedSnapshot(
     browse_only: false,
     alive: false,
     resumable: false,
+    agent_bound: false,
     isProcessing: false,
     status: "pending",
     workspace: "source",
@@ -963,6 +965,7 @@ describe("submission acknowledgement routing", () => {
             ...activeSnapshot(42),
             alive: false,
             resumable: true,
+            agent_bound: true,
             isProcessing: false,
             status: "importable",
             import_workspaces: ["source"],
@@ -1357,6 +1360,7 @@ describe("submission acknowledgement routing", () => {
       (entry: TaskSnapshotEntry): Record<string, unknown> => ({
         ...entry,
         resumable: "false",
+        agent_bound: false,
       }),
     ],
     [

@@ -1202,6 +1202,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	import core.stdc.string : strerror;
 	import std.algorithm : canFind, startsWith;
 	import std.file : rmdirRecurse;
+	import std.format : format;
 	import std.string : fromStringz;
 	import std.uuid : randomUUID;
 
@@ -1211,6 +1212,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	import ae.net.http.websocket : WebSocketAdapter;
 	import cydo.web.client_hub : ClientHub;
 	import cydo.domain.tasks.history_operations : HistoryOperations;
+	import cydo.web.snapshots : buildTaskEntry;
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.domain.tasks.model : TaskHistoryEndMessage, TaskHistoryStartMessage, Watermark, parseRawTaskEnvelope;
 	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskReloadMessage, TaskReloadReason, TranslatedEventHead;
@@ -1252,8 +1254,10 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 			publications ~= status == "failed" ? "status:failed:" ~ resultText : "status:" ~ status;
 		},
 		publishSnapshot: (int tid) {
+			auto entry = buildTaskEntry(*task, 0, runner.taskAlive(tid), false, "claude", null, false, 0);
 			publications ~= "snapshot:" ~ cast(string) task.status
-				~ ":" ~ task.error ~ ":" ~ task.resultText;
+				~ ":" ~ task.error ~ ":" ~ task.resultText
+				~ (entry.agent_bound ? ":bound" : ":unbound");
 		},
 	);
 	TaskStatus[] terminalOutcomes;
@@ -1430,12 +1434,16 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	if (!failDuringCreate && !missingCredential)
 	{
 		auto startedStatus = initialStatus == TaskStatus.pending ? TaskStatus.active : initialStatus;
-		expectedPublications ~= "snapshot:" ~ cast(string) startedStatus ~ "::";
+		expectedPublications ~= "snapshot:" ~ cast(string) startedStatus ~ ":::bound";
+		if (resumeId.length == 0)
+			expectedPublications ~= "snapshot:" ~ cast(string) startedStatus ~ ":::unbound";
 	}
 	expectedPublications ~= initialStatus == TaskStatus.failed
 		? "result:" ~ failure : "status:failed:" ~ failure;
-	expectedPublications ~= "snapshot:failed:" ~ failure ~ ":" ~ failure;
-	assert(publications == expectedPublications);
+	expectedPublications ~= "snapshot:failed:" ~ failure ~ ":" ~ failure
+		~ (resumeId.length > 0 ? ":bound" : ":unbound");
+	assert(publications == expectedPublications,
+		format!"Expected publications %s, got %s"(expectedPublications, publications));
 	assert(terminalOutcomes == [TaskStatus.failed]);
 	assert(historyReloads == 1 && historyUnsubscriptions == (genericExit ? 0 : 1));
 	assert(ws.sent.length == 1);

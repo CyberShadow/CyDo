@@ -291,6 +291,8 @@ export interface TaskListEntry {
   browse_only: boolean;
   import_workspaces?: string[] | null;
   import_unavailable_reason?: ImportUnavailableReason;
+  agent_bound: boolean;
+  first_submission_accepted?: boolean;
   isProcessing: boolean;
   ending?: boolean;
   end_requested?: boolean;
@@ -368,6 +370,8 @@ export interface AgentInfo {
   supports_effort?: boolean;
   supports_live_model_change?: boolean;
   models?: ModelChoice[];
+  pool_members?: string[];
+  pool_strategy?: "round_robin" | "least_recently_used" | "score" | "";
 }
 
 export interface TaskTypesListMessage {

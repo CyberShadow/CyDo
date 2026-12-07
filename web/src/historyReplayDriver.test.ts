@@ -32,6 +32,7 @@ const BASE_ENTRY: TaskSnapshotEntry = {
   browse_only: false,
   alive: false,
   resumable: true,
+  agent_bound: true,
   isProcessing: false,
   canKill: false,
   needsAttention: false,

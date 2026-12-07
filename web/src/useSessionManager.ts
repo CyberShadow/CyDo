@@ -417,9 +417,9 @@ export interface TaskManager {
   workspaces: WorkspaceInfo[];
   entryPoints: EntryPointInfo[];
   typeInfo: TypeInfo[];
-  taskAllowedAgents: (
+  taskTypeInfo: (
     task: Pick<TaskState, "workspace" | "projectPath" | "taskType">,
-  ) => readonly string[] | undefined;
+  ) => TypeInfo | undefined;
   agents: readonly AgentInfo[];
   defaultTaskType: string;
   activeWorkspace: string | null;
@@ -602,6 +602,7 @@ export function taskObservationFromEntry(
   if (entry.status !== undefined) observation.status = entry.status;
   if (entry.overrides !== undefined) observation.overrides = entry.overrides;
   observation.alive = entry.alive;
+  observation.agentBound = entry.agent_bound;
   observation.isProcessing = entry.isProcessing;
   observation.hasMessages = hasKnownMessages;
   return observation;
@@ -2580,6 +2581,7 @@ export function useTaskManager(
               typeof entry.alive !== "boolean" ||
               typeof entry.resumable !== "boolean" ||
               typeof entry.browse_only !== "boolean" ||
+              typeof entry.agent_bound !== "boolean" ||
               typeof entry.isProcessing !== "boolean"
             )
               throw new Error("Invalid tasks list entry");
@@ -4125,7 +4127,14 @@ export function useTaskManager(
 
   const onExistingAgentChange = useCallback(
     (tid: number, agentName: string) => {
-      const settings = taskSettingsRef.current.get(tid)!;
+      const task = findByTid(tid)!;
+      const settings = taskSettingsRef.current.get(tid) ?? {
+        edit: existingTaskSettings(
+          task.overrides ?? {},
+          task.agentName ?? "",
+          task.taskType ?? "",
+        ),
+      };
       const { state, write } = changeAgent(
         settings.edit,
         agentName,
@@ -4303,14 +4312,14 @@ export function useTaskManager(
   );
 
   const policyAgents = draftMetadata.agents;
-  const taskAllowedAgents = useCallback<TaskManager["taskAllowedAgents"]>(
+  const taskTypeInfo = useCallback<TaskManager["taskTypeInfo"]>(
     (task) => {
       const types = projectTypeInfo.get(
         createProjectKey(task.workspace ?? "", task.projectPath ?? ""),
       );
       if (!agentPickerReady(types !== undefined, policyAgents))
         return undefined;
-      return types?.find(({ name }) => name === task.taskType)?.allowed_agents;
+      return types?.find(({ name }) => name === task.taskType);
     },
     [projectTypeInfo, policyAgents],
   );
@@ -4534,7 +4543,7 @@ export function useTaskManager(
     workspaces,
     entryPoints: resolvedEntryPoints,
     typeInfo: resolvedTypeInfo,
-    taskAllowedAgents,
+    taskTypeInfo,
     agents: policyAgents ?? emptyAgents,
     defaultTaskType: draftMetadata.entryPoint ?? "",
     activeWorkspace,

@@ -35,6 +35,7 @@ interface Props {
   onSetTitle?: (title: string, onResult: (success: boolean) => void) => void;
   agentName?: string;
   agentDisplayName?: string;
+  agentPool?: boolean;
   agentDriver?: string;
   trackedFileCount?: number;
   onToggleFiles?: () => void;
@@ -91,6 +92,7 @@ export const SystemBanner = memo(function SystemBanner({
   onSetTitle,
   agentName,
   agentDisplayName,
+  agentPool,
   agentDriver,
   trackedFileCount = 0,
   onToggleFiles,
@@ -126,6 +128,9 @@ export const SystemBanner = memo(function SystemBanner({
   const attention = useTaskIndex("attention");
   const globalAttention = computeGlobalAttention(attention.values());
   if (onToggleSidebar && globalAttention) ensureIconStyles();
+  const poolName = agentPool ? agentDisplayName || agentName : undefined;
+  const poolMarker = "(pool, assigned at first message)";
+  const poolAgentLabel = poolName ? `${poolName} ${poolMarker}` : undefined;
   const panelVisible = isActive && panel?.open;
   const panelToggleLabel = modified
     ? "Task details — custom settings"
@@ -258,11 +263,23 @@ export const SystemBanner = memo(function SystemBanner({
       )}
       {agentName && (
         <span
-          class="task-bar-agent banner-agent"
+          class={`task-bar-agent banner-agent${poolName ? " task-bar-agent-pool" : ""}`}
           data-driver={agentDriver}
-          title={connectionLabel ?? agentDisplayName}
+          title={poolAgentLabel ?? connectionLabel ?? agentDisplayName}
         >
-          {agentName}
+          {poolName ? (
+            <span class="task-bar-pool-content">
+              <span class="task-bar-agent-name">{poolName}</span>{" "}
+              <span class="task-bar-pool-marker">
+                <span class="task-bar-pool-marker-full">{poolMarker}</span>
+                <span class="task-bar-pool-marker-compact">
+                  Pool · 1st message
+                </span>
+              </span>
+            </span>
+          ) : (
+            agentName
+          )}
         </span>
       )}
       {sessionInfo?.model && (
@@ -418,6 +435,7 @@ export const SystemBanner = memo(function SystemBanner({
           }
           agentName={agentName}
           agentDisplayName={agentDisplayName}
+          poolAgentLabel={poolAgentLabel}
           sessionInfo={sessionInfo}
           taskType={taskType}
           entryPoint={entryPoint}

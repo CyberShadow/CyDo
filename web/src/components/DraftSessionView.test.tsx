@@ -4,6 +4,7 @@ import { OverlayProvider } from "../overlay";
  * @vitest-environment-options { "pretendToBeVisual": true }
  */
 import type { ConnectionStatus } from "../connection";
+import type { AgentInfo } from "../protocol";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { actStep, ownedRoots } from "../test-support/preactAct";
 import { withTaskLinks } from "../test-support/taskLinks";
@@ -151,6 +152,10 @@ describe("DraftSessionView draft availability", () => {
     onSetArchived?: () => void,
     taskDriver?: "codex",
     savedTypeAllowedAgents?: readonly string[],
+    retained?: string,
+    firstSubmissionAccepted = false,
+    savedAgentName = retained,
+    catalog: readonly AgentInfo[] = agents,
   ) => {
     roots.render(
       withTaskLinks(
@@ -162,12 +167,15 @@ describe("DraftSessionView draft availability", () => {
             draftView={draftView}
             taskDriver={taskDriver}
             savedTypeAllowedAgents={savedTypeAllowedAgents}
+            firstSubmissionAccepted={firstSubmissionAccepted}
+            savedAgentName={savedAgentName}
+            savedTypeRetainedAgents={retained ? [retained] : undefined}
             imageStore={imageStore}
             createdByTid={createdByTid}
             onSetArchived={onSetArchived}
             {...connection}
             entryPoints={entryPoints}
-            agents={agents}
+            agents={catalog}
             theme="dark"
             onToggleTheme={() => {}}
             onToggleSidebar={() => {}}
@@ -662,6 +670,58 @@ describe("DraftSessionView draft availability", () => {
     },
   );
 
+  it("keeps the saved pool label when policy excludes it from a pending draft", () => {
+    const settings = settingsDraft();
+    const poolName = "review-rotation";
+    mount(
+      {
+        ...settings,
+        agent: poolName,
+        serverSettings: { ...settings.serverSettings, agent: poolName },
+        submitReady: false,
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "codex",
+      ["codex"],
+      undefined,
+      false,
+      poolName,
+      [
+        ...agents,
+        {
+          name: poolName,
+          driver: "codex",
+          display_name: "Shared Codex",
+          pool_members: ["codex", "codex-alternate"],
+          pool_strategy: "round_robin",
+        },
+      ],
+    );
+
+    const { agentPicker } = controls();
+    expect(agentPicker).toMatchObject({ disabled: false, value: poolName });
+    expect(
+      Array.from(agentPicker!.options, ({ value, disabled, textContent }) => ({
+        value,
+        disabled,
+        textContent,
+      })),
+    ).toEqual([
+      {
+        value: poolName,
+        disabled: true,
+        textContent: "Shared Codex — pool of 2 (not allowed)",
+      },
+      { value: "codex", disabled: false, textContent: "codex" },
+    ]);
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      "Agent 'review-rotation' is not allowed for this task.",
+    );
+  });
+
   it("uses the saved task type policy after a recovered stopped draft is retargeted", () => {
     const draft: DraftViewSnapshot = {
       ...settingsDraft(),
@@ -684,6 +744,92 @@ describe("DraftSessionView draft availability", () => {
     ]);
     expect(agentPicker).toMatchObject({ disabled: false, value: "codex" });
   });
+
+  it("shows a saved retained member without offering it as a new choice", () => {
+    mount(
+      { ...settingsDraft(), usesStoppedSelection: true },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "codex",
+      ["rotation"],
+      "codex",
+      true,
+    );
+    const { agentPicker } = controls();
+    expect(
+      [...agentPicker!.options].map(({ value, textContent, disabled }) => ({
+        value,
+        textContent,
+        disabled,
+      })),
+    ).toEqual([{ value: "codex", textContent: "codex", disabled: true }]);
+    expect(container.textContent).not.toContain("not allowed");
+  });
+
+  it("marks the saved member disallowed after an unaccepted first launch fails", () => {
+    mount(
+      { ...settingsDraft(), usesStoppedSelection: true },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      "codex",
+      ["rotation"],
+      "codex",
+    );
+    expect(controls().agentPicker?.selectedOptions[0]?.textContent).toBe(
+      "codex (not allowed)",
+    );
+    expect(container.textContent).toContain(
+      "Agent 'codex' is not allowed for this task.",
+    );
+  });
+
+  it.each([false, true])(
+    "can pick a different driver in the composer after a saved pool is removed (accepted: %s)",
+    async (firstSubmissionAccepted) => {
+      const settings = settingsDraft();
+      const savedAgentName = "removed-pool";
+      const draft = {
+        ...settings,
+        agent: savedAgentName,
+        serverSettings: { ...settings.serverSettings, agent: savedAgentName },
+        usesStoppedSelection: true,
+      };
+      const mountRecovered = (view: DraftViewSnapshot) => {
+        mount(
+          view,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          "codex",
+          ["codex", "claude"],
+          undefined,
+          firstSubmissionAccepted,
+          savedAgentName,
+        );
+      };
+      mountRecovered(draft);
+      const picker = controls().agentPicker!;
+      await act(() => {
+        picker.value = "claude";
+        picker.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(draft.onAgentChange).toHaveBeenCalledExactlyOnceWith("claude");
+
+      mountRecovered({ ...draft, agent: "claude", selectionLocked: true });
+      const selected = controls().agentPicker?.selectedOptions[0];
+      expect(selected).toMatchObject({
+        value: "claude",
+        textContent: "claude",
+        disabled: false,
+      });
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+    },
+  );
 
   it.each([
     { field: "agent", message: "The agent change was refused" },

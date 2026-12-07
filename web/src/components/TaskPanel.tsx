@@ -39,6 +39,7 @@ interface Props {
   onSetTitle?: (title: string) => void;
   agentName?: string;
   agentDisplayName?: string;
+  poolAgentLabel?: string;
   taskType?: string;
   entryPoint?: string;
   sessionInfo?: SessionInfo | null;
@@ -65,6 +66,7 @@ export function TaskPanel({
   onSetTitle,
   agentName,
   agentDisplayName,
+  poolAgentLabel,
   taskType,
   entryPoint,
   sessionInfo,
@@ -169,12 +171,13 @@ export function TaskPanel({
       <section class="task-panel-section">
         <h3>Info</h3>
         <dl class="task-panel-info">
-          {agentName && !showAgentPicker && (
+          {agentName && (poolAgentLabel || !showAgentPicker) && (
             <div class="task-panel-row">
               <dt>Agent</dt>
               <dd>
-                {agentName}
-                {agentDisplayName &&
+                {poolAgentLabel ?? agentName}
+                {!poolAgentLabel &&
+                  agentDisplayName &&
                   agentDisplayName.toLowerCase() !== agentName.toLowerCase() &&
                   ` (${agentDisplayName})`}
                 {settingsUnavailable && (

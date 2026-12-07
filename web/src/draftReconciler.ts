@@ -122,6 +122,7 @@ interface SelectionWrite {
   id: string;
   entryPoint: string;
   change: SelectionChange;
+  selectsPool: boolean;
   confirmed?: true;
 }
 
@@ -180,6 +181,7 @@ export interface TaskObservation {
   tid: number;
   status?: TaskStatus;
   alive?: boolean;
+  agentBound?: boolean;
   isProcessing?: boolean;
   hasMessages?: boolean;
   text?: string;
@@ -1456,6 +1458,15 @@ function taskObserved(
       ? undefined
       : current.overrideEdit;
 
+  let selectionWrite = current.selectionWrite;
+  if (
+    selectionWrite &&
+    !selectionWrite.confirmed &&
+    selectionWrite.change.field !== "overrides" &&
+    selectionMatchesObservation(selectionWrite.change, observed)
+  )
+    selectionWrite = { ...selectionWrite, confirmed: true };
+
   if (current.desired.kind === "submitting") {
     const { sync } = mergeObservedForm(
       current.desired,
@@ -1472,6 +1483,7 @@ function taskObserved(
               observed,
               overrideEdit,
               sync,
+              selectionWrite,
             })
           : state,
       effects: [],
@@ -1531,14 +1543,6 @@ function taskObserved(
     current.observed,
     observation,
   );
-  let selectionWrite = current.selectionWrite;
-  if (
-    selectionWrite &&
-    !selectionWrite.confirmed &&
-    selectionWrite.change.field !== "overrides" &&
-    selectionMatchesObservation(selectionWrite.change, observed)
-  )
-    selectionWrite = { ...selectionWrite, confirmed: true };
   if (
     (selectionWrite?.change.field !== "entryPoint" ||
       selectionWrite.confirmed) &&
@@ -1707,6 +1711,12 @@ function startSelectionWrite(
         id,
         entryPoint: resolvedEntryPoint(current.desired.entryPoint),
         change,
+        selectsPool:
+          field === "agent" &&
+          Boolean(
+            state.metadata.agents?.find(({ name }) => name === change.agent)
+              ?.pool_members?.length,
+          ),
       },
       overrideEdit:
         field === "overrides"
@@ -1833,8 +1843,10 @@ function selectionResult(
     return { state: replaceEditor(state, editorId, next), effects: [] };
 
   if (error === undefined) {
+    // A member can supersede the pool snapshot before the receipt arrives.
     if (
       !write.confirmed &&
+      !write.selectsPool &&
       !selectionMatchesObservation(write.change, current.observed)
     )
       throw new Error(

@@ -1,4 +1,4 @@
-import { AgentPicker } from "./AgentPicker";
+import { AgentPicker, type SavedAgentSelection } from "./AgentPicker";
 import { TaskOrigin } from "./TaskOrigin";
 import { hasDraftTitle, type TaskSettingsError } from "../draftReconciler";
 import { useId, useLayoutEffect, useRef, useState } from "preact/hooks";
@@ -27,7 +27,7 @@ interface TaskSettingsFields {
     agents: readonly AgentInfo[];
     selected: string;
     disabled?: boolean;
-    unlistedSelection?: string;
+    savedSelection?: SavedAgentSelection;
     onChange: (name: string) => void;
   };
   title?: string;

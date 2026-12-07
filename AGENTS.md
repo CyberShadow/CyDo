@@ -265,8 +265,8 @@ with the session-start preface in a system-styled user row. `:visible` means
 "present in the snapshot". The adapter throws if a `:visible` step
 matches more than one element, or matches inside a subtree hidden by
 `hidden`, inline `display:none`/`visibility:hidden`, a closed `<details>`
-or a desktop-hidden stylesheet rule. A two-compound descendant or child
-selector checks its matched ancestor.
+or a desktop-hidden stylesheet rule outside container queries. A
+two-compound descendant or child selector checks its matched ancestor.
 Other non-subject `:visible` compounds fail explicitly. Native pseudos
 require parity coverage and an allowlist entry. Each V1 ledger ID
 authorizes one source-mapped call site and one visible step. The

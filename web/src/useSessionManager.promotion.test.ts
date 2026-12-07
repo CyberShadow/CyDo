@@ -166,6 +166,7 @@ describe("task promotion", () => {
     tid: 42,
     child_count: 0,
     browse_only: false,
+    agent_bound: true,
     alive: false,
     resumable: true,
     isProcessing: false,

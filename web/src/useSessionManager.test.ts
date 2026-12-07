@@ -19,6 +19,7 @@ describe("taskStateFromEntry draft merge", () => {
     browse_only: false,
     alive: false,
     resumable: false,
+    agent_bound: false,
     isProcessing: false,
     ...(draft === undefined ? {} : { draft }),
   });
@@ -51,6 +52,7 @@ describe("taskStateFromEntry usage profile", () => {
     browse_only: false,
     alive: false,
     resumable: false,
+    agent_bound: false,
     isProcessing: false,
   };
 
@@ -101,6 +103,7 @@ describe("task observation adapter", () => {
       browse_only: false,
       alive: false,
       resumable: false,
+      agent_bound: false,
       isProcessing: false,
       ...fields,
     }) as TaskSnapshotEntry;
@@ -108,6 +111,7 @@ describe("task observation adapter", () => {
   const idleFacts = {
     tid: 11,
     alive: false,
+    agentBound: false,
     isProcessing: false,
     hasMessages: false,
   };
@@ -161,6 +165,7 @@ describe("task observation activity facts", () => {
           browse_only: false,
           alive: true,
           resumable: false,
+          agent_bound: true,
           isProcessing: false,
           status: "failed",
         },
@@ -169,6 +174,7 @@ describe("task observation activity facts", () => {
     ).toEqual({
       tid: 11,
       alive: true,
+      agentBound: true,
       isProcessing: false,
       status: "failed",
       hasMessages: true,
@@ -245,6 +251,7 @@ describe("taskStateFromEntry creator", () => {
     tid: 11,
     alive: false,
     resumable: false,
+    agent_bound: false,
     isProcessing: false,
     child_count: 0,
     browse_only: false,

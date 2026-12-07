@@ -28,6 +28,7 @@ function task(
     tid,
     alive: false,
     resumable: true,
+    agent_bound: true,
     isProcessing: false,
     child_count,
     browse_only: false,

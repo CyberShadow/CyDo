@@ -1,5 +1,46 @@
 import type { AgentInfo } from "../useSessionManager";
 
+export function canReplaceUnavailableAgent(
+  agent: AgentInfo | undefined,
+  agentBound: boolean,
+) {
+  return agent === undefined && !agentBound;
+}
+
+export function taskAgentChoices(
+  agents: readonly AgentInfo[],
+  driver: string | undefined,
+  agentBound: boolean,
+  allowAnyDriver = false,
+) {
+  return agents.filter(
+    (agent) =>
+      (allowAnyDriver || agent.driver === driver) &&
+      !(agentBound && agent.pool_members?.length),
+  );
+}
+
+export interface SavedAgentSelection {
+  name: string;
+  agent?: AgentInfo;
+  notAllowed?: boolean;
+}
+
+function agentOptionLabel(agent: AgentInfo, showConfiguredName: boolean) {
+  const name =
+    showConfiguredName &&
+    agent.display_name &&
+    agent.display_name !== agent.name
+      ? `${agent.display_name} (${agent.name})`
+      : agent.display_name || agent.name;
+  const poolSize = agent.pool_members?.length;
+  return (
+    name +
+    (poolSize ? ` — pool of ${poolSize}` : "") +
+    (agent.is_available === false ? " (not installed)" : "")
+  );
+}
+
 interface Props {
   agents: readonly AgentInfo[];
   selected: string;
@@ -10,6 +51,7 @@ interface Props {
   describedBy?: string;
   showConfiguredName?: boolean;
   unlistedSelection?: string;
+  savedSelection?: SavedAgentSelection;
 }
 
 export function AgentPicker({
@@ -22,33 +64,81 @@ export function AgentPicker({
   describedBy,
   showConfiguredName = false,
   unlistedSelection,
+  savedSelection,
 }: Props) {
-  if (agents.length === 0 && unlistedSelection === undefined) return null;
+  const hasOption = (name: string) =>
+    agents.some((agent) => agent.name === name);
+  const selectedIsListed = hasOption(selected);
+  const placeholder =
+    savedSelection && !hasOption(savedSelection.name)
+      ? {
+          value: savedSelection.name,
+          label:
+            (savedSelection.agent
+              ? agentOptionLabel(savedSelection.agent, showConfiguredName)
+              : savedSelection.name) +
+            (savedSelection.notAllowed ? " (not allowed)" : ""),
+        }
+      : undefined;
+  const unlistedLabel =
+    !selectedIsListed && (!savedSelection || !selected)
+      ? unlistedSelection
+      : undefined;
+  if (agents.length === 0 && !placeholder && unlistedLabel === undefined)
+    return null;
+  const value =
+    selectedIsListed || unlistedLabel !== undefined
+      ? selected
+      : (savedSelection?.name ?? selected);
+  const selectedPool = agents.find(
+    (agent) => agent.name === value && agent.pool_members?.length,
+  );
   return (
-    <select
-      class={className}
-      id={id}
-      aria-describedby={describedBy}
-      value={selected}
-      disabled={disabled}
-      onChange={(e) => {
-        if (disabled) return;
-        onChange((e.target as HTMLSelectElement).value);
-      }}
-    >
-      {unlistedSelection !== undefined && (
-        <option value={selected} disabled>
-          {unlistedSelection}
-        </option>
+    <>
+      <select
+        class={className}
+        id={id}
+        aria-describedby={describedBy}
+        title={
+          selectedPool && agentOptionLabel(selectedPool, showConfiguredName)
+        }
+        value={value}
+        disabled={disabled}
+        onChange={(e) => {
+          if (disabled) return;
+          onChange((e.target as HTMLSelectElement).value);
+        }}
+      >
+        {unlistedLabel !== undefined && (
+          <option value={selected} disabled>
+            {unlistedLabel}
+          </option>
+        )}
+        {placeholder && (
+          <option value={placeholder.value} disabled>
+            {placeholder.label}
+          </option>
+        )}
+        {agents.map((agent) => {
+          const label = agentOptionLabel(agent, showConfiguredName);
+          return (
+            <option
+              key={agent.name}
+              value={agent.name}
+              disabled={agent.is_available === false}
+              title={agent.pool_members?.length ? label : undefined}
+            >
+              {label}
+            </option>
+          );
+        })}
+      </select>
+      {selectedPool && (
+        <span class="task-settings-note agent-picker-pool-status">
+          Pool of {selectedPool.pool_members?.length} · assigned at first
+          message
+        </span>
       )}
-      {agents.map((a) => (
-        <option key={a.name} value={a.name} disabled={a.is_available === false}>
-          {showConfiguredName && a.display_name && a.display_name !== a.name
-            ? `${a.display_name} (${a.name})`
-            : a.display_name || a.name}
-          {a.is_available === false ? " (not installed)" : ""}
-        </option>
-      ))}
-    </select>
+    </>
   );
 }

@@ -44,6 +44,7 @@ const entry: TaskListEntry = {
   tid,
   alive: true,
   resumable: true,
+  agent_bound: true,
   isProcessing: false,
   child_count: 2,
   browse_only: false,
@@ -71,6 +72,7 @@ it("initializes task state from a snapshot entry", () => {
   expect(taskStateFromEntry(entry, undefined, undefined)).toMatchObject({
     tid,
     title: entry.title,
+    agentBound: true,
     alive: true,
     resumable: true,
     childCount: 2,

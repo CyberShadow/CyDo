@@ -32,6 +32,7 @@ import {
   settleAgent,
   settleTaskType,
 } from "../existingTaskSettings";
+import type { AgentInfo } from "../protocol";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 import { replayInitialState, replayStream } from "../testing/replayStreams";
 
@@ -351,6 +352,66 @@ it("disables approving a retry in a live browse-only task", () => {
   const button = root.querySelector<HTMLButtonElement>(".approve-retry-btn");
   expect(button?.disabled).toBe(true);
   expect(button?.title).toBe(BROWSE_ONLY_REASON);
+});
+
+it("shows the pool assignment label until the task has a concrete agent", () => {
+  const root = roots.create();
+  const member = { name: "member", driver: "claude", display_name: "Work" };
+  const pool: AgentInfo = {
+    name: "rotation",
+    driver: "claude",
+    display_name: "Rotation",
+    pool_members: ["member", "personal"],
+    pool_strategy: "round_robin",
+  };
+  const display = (agent: AgentInfo, task: Partial<TaskState> = {}) => {
+    roots.render(
+      session(
+        { agentName: agent.name, driver: agent.driver, ...task },
+        false,
+        undefined,
+        undefined,
+        undefined,
+        {
+          initiallyOpenSettings: true,
+          settingsAgent: agent,
+          agentDisplayName: agent.display_name,
+        },
+      ),
+      root,
+    );
+  };
+  const chip = () => root.querySelector(".task-bar-agent");
+  const infoAgent = () =>
+    [...root.querySelectorAll(".task-panel-info dt")].find(
+      (label) => label.textContent === "Agent",
+    )?.nextElementSibling?.textContent;
+
+  display(pool);
+  const label = "Rotation (pool, assigned at first message)";
+  expect(chip()?.getAttribute("title")).toBe(label);
+  expect(chip()?.querySelector(".task-bar-agent-name")?.textContent).toBe(
+    "Rotation",
+  );
+  expect(chip()?.querySelector(".task-bar-pool-marker-full")?.textContent).toBe(
+    "(pool, assigned at first message)",
+  );
+  expect(
+    chip()?.querySelector(".task-bar-pool-marker-compact")?.textContent,
+  ).toBe("Pool · 1st message");
+  expect(chip()?.getAttribute("data-driver")).toBe("claude");
+  expect(infoAgent()).toBe(label);
+
+  display(pool, { agentBound: true, driver: "codex" });
+  expect(chip()?.textContent).toBe("rotation");
+  expect(chip()?.hasAttribute("data-driver")).toBe(false);
+  expect(chip()?.querySelector(".task-bar-pool-marker")).toBeNull();
+  expect(infoAgent()).toBe("rotation");
+
+  display(member);
+  expect(chip()?.textContent).toBe("member");
+  expect(chip()?.querySelector(".task-bar-pool-marker")).toBeNull();
+  expect(infoAgent()).toBe("member (Work)");
 });
 
 it("ignores an acknowledged recovery when AskUser releases the composer", async () => {
@@ -1335,10 +1396,18 @@ describe("existing task details", () => {
       alive: boolean,
       settingsAllowedAgents?: string[],
       rosterReady = true,
+      settingsRetainedAgents?: string[],
     ) => {
       roots.render(
         session(
-          { status: "completed", agentName: "claude", driver: "claude", alive },
+          {
+            status: "completed",
+            agentName: "claude",
+            driver: "claude",
+            alive,
+            agentBound: true,
+            firstSubmissionAccepted: true,
+          },
           false,
           undefined,
           undefined,
@@ -1349,6 +1418,7 @@ describe("existing task details", () => {
               ? [settingsAgent, peer, otherDriver]
               : undefined,
             settingsAllowedAgents,
+            settingsRetainedAgents,
             settings,
             requestTaskSettings: vi.fn(),
             onExistingOverridesChange: vi.fn(),
@@ -1390,6 +1460,22 @@ describe("existing task details", () => {
     expect(picker()!.disabled).toBe(false);
     expect(infoAgent()).toBeUndefined();
 
+    render(false, ["work"], true, ["claude"]);
+    expect(
+      [...picker()!.options].map(({ value, textContent, disabled }) => ({
+        value,
+        textContent,
+        disabled,
+      })),
+    ).toEqual([
+      { value: "claude", textContent: "claude", disabled: true },
+      {
+        value: "work",
+        textContent: "Claude Code (work) (not installed)",
+        disabled: true,
+      },
+    ]);
+
     render(true, ["claude", "work", "codex"]);
     expect(picker()!.disabled).toBe(true);
     expect(
@@ -1405,6 +1491,171 @@ describe("existing task details", () => {
     expect(picker()!.disabled).toBe(true);
     expect(infoAgent()).toBeUndefined();
   });
+
+  it.each([
+    { cached: false, allowed: true, retained: false, suffix: "" },
+    { cached: true, allowed: true, retained: false, suffix: "" },
+    { cached: true, allowed: false, retained: true, suffix: "" },
+    { cached: true, allowed: false, retained: false, suffix: " (not allowed)" },
+  ])(
+    "preserves a bound agent name reused for a pool (cached: $cached, allowed: $allowed, retained: $retained)",
+    async ({ cached, allowed, retained, suffix }) => {
+      const root = roots.create();
+      const pool = {
+        name: "review",
+        driver: "claude",
+        display_name: "Review team",
+        pool_members: ["claude", "work"],
+      };
+      const replacement = { name: "work", driver: "claude" };
+      const onExistingAgentChange = vi.fn();
+      roots.render(
+        session(
+          {
+            status: "completed",
+            agentName: pool.name,
+            driver: "claude",
+            agentBound: true,
+            firstSubmissionAccepted: true,
+          },
+          false,
+          undefined,
+          undefined,
+          undefined,
+          {
+            initiallyOpenSettings: true,
+            settingsAgent: pool,
+            settingsAgents: [pool, replacement],
+            settingsAllowedAgents: allowed
+              ? [pool.name, replacement.name]
+              : [replacement.name],
+            settingsRetainedAgents: retained ? [pool.name] : [],
+            requestTaskSettings: vi.fn(),
+            onExistingAgentChange,
+            onExistingOverridesChange: vi.fn(),
+            ...(cached && {
+              settings: {
+                defaults: { ...settings.defaults, agentName: pool.name },
+                edit: existingTaskSettings({}, pool.name, ""),
+              },
+            }),
+          },
+        ),
+        root,
+      );
+
+      const picker = root.querySelector<HTMLSelectElement>(
+        ".task-settings-field select",
+      );
+      expect(picker).toMatchObject({ value: pool.name, disabled: false });
+      const label = cached ? "Review team (review)" : "Review team";
+      expect(
+        [...picker!.options].map(({ value, textContent, disabled }) => ({
+          value,
+          textContent,
+          disabled,
+        })),
+      ).toEqual([
+        {
+          value: pool.name,
+          textContent: `${label} — pool of 2${suffix}`,
+          disabled: true,
+        },
+        {
+          value: replacement.name,
+          textContent: replacement.name,
+          disabled: false,
+        },
+      ]);
+      await act(() => {
+        picker!.value = replacement.name;
+        picker!.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(onExistingAgentChange).toHaveBeenCalledExactlyOnceWith(
+        7,
+        replacement.name,
+      );
+    },
+  );
+
+  it.each([false, true])(
+    "restores a removed unbound pool after its replacement is refused (accepted: %s)",
+    async (firstSubmissionAccepted) => {
+      const root = roots.create();
+      const removedPool = "removed-pool";
+      const replacement = { name: "replacement", driver: "codex" };
+      const writeId = "agent-write";
+      const requestTaskSettings = vi.fn();
+      let edit = existingTaskSettings({}, removedPool, "");
+      const onExistingAgentChange = vi.fn((_tid: number, name: string) => {
+        edit = changeAgent(edit, name, writeId).state;
+        render();
+      });
+      const render = () => {
+        roots.render(
+          session(
+            {
+              status: "failed",
+              agentName: removedPool,
+              firstSubmissionAccepted,
+            },
+            false,
+            undefined,
+            undefined,
+            undefined,
+            {
+              initiallyOpenSettings: true,
+              requestTaskSettings,
+              settingsAgents: [replacement],
+              settingsAllowedAgents: [replacement.name],
+              onExistingAgentChange,
+              settings: { edit },
+            },
+          ),
+          root,
+        );
+      };
+      render();
+      const picker = root.querySelector<HTMLSelectElement>(
+        ".task-settings-field select",
+      )!;
+      const expectSavedOption = () => {
+        const savedOptions = [...picker.options].filter(
+          ({ value }) => value === removedPool,
+        );
+        expect(savedOptions).toHaveLength(1);
+        expect(savedOptions[0]).toMatchObject({
+          disabled: true,
+          textContent: removedPool,
+        });
+      };
+      expect(picker).toMatchObject({ value: removedPool, disabled: false });
+      expectSavedOption();
+      await act(() => {
+        picker.value = replacement.name;
+        picker.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(onExistingAgentChange).toHaveBeenCalledExactlyOnceWith(
+        7,
+        replacement.name,
+      );
+      expect(picker).toMatchObject({ value: replacement.name, disabled: true });
+
+      expect(
+        [...picker.options].filter(({ value }) => value === replacement.name),
+      ).toHaveLength(1);
+      expectSavedOption();
+
+      const error = "Replacement agent refused";
+      edit = settleAgent(edit, writeId, error);
+      render();
+      expect(picker).toMatchObject({ value: removedPool, disabled: false });
+      expectSavedOption();
+      expect(
+        root.querySelector(".task-settings-error[role=alert]")?.textContent,
+      ).toBe(`Change rejected. ${error} Previous value restored.`);
+    },
+  );
 
   it.each(["accepted", "rejected", "switched back"] as const)(
     "locks overrides while the optimistic agent change is pending, then %s",

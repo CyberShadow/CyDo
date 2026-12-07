@@ -69,6 +69,7 @@ describe("TaskModel", () => {
         browse_only: false,
         alive: false,
         resumable: true,
+        agent_bound: true,
         isProcessing: false,
         driver: "claude",
         title: "Child task",
@@ -246,6 +247,7 @@ it("loads a task list and merges a later snapshot into the same task", () => {
     browse_only: false,
     alive: false,
     resumable: true,
+    agent_bound: true,
     isProcessing: false,
   };
   model.applyControl({ type: "tasks_list", complete: true, tasks: [entry] });
@@ -476,6 +478,7 @@ it("loads draft image metadata from the headless task list", () => {
         alive: false,
         resumable: false,
         browse_only: false,
+        agent_bound: false,
         isProcessing: false,
         child_count: 0,
         draft_images: { images, seq: 1 },

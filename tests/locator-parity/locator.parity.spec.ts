@@ -136,6 +136,8 @@ test("desktop stylesheet hiding rules match the adapter", async ({ page }) => {
             : [];
         if (rule instanceof CSSStyleRule)
           return rule.style[property] === value ? [rule.selectorText] : [];
+        // Container conditions depend on layout the adapter can't evaluate.
+        if (rule instanceof CSSContainerRule) return [];
         if (rule instanceof CSSGroupingRule)
           return hiddenSelectors(rule.cssRules, property, value);
         return [];

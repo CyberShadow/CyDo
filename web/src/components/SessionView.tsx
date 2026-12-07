@@ -63,7 +63,11 @@ import { MessageList } from "./MessageList";
 import { InputBox } from "./InputBox";
 import type { ControlledImageStore } from "../controlledImageStore";
 import { SessionConfig } from "./SessionConfig";
-import { AgentPicker } from "./AgentPicker";
+import {
+  AgentPicker,
+  canReplaceUnavailableAgent,
+  taskAgentChoices,
+} from "./AgentPicker";
 import { AskUserForm } from "./AskUserForm";
 import { PermissionPromptForm } from "./PermissionPromptForm";
 import {
@@ -148,6 +152,7 @@ interface SessionViewProps {
   settingsAgents?: readonly AgentInfo[];
   onExistingTaskTypeChange?: (tid: number, taskType: string) => void;
   settingsAllowedAgents?: readonly string[];
+  settingsRetainedAgents?: readonly string[];
   onExistingAgentChange?: (tid: number, agentName: string) => void;
   settings?: TaskPanelSettings;
   settingsPrompts?: TaskPromptsMessage;
@@ -162,6 +167,7 @@ interface SessionViewProps {
   onEditMessage?: (tid: number, uuid: string, content: string) => void;
   onSuggestionFeedback?: (tid: number, traceId: string, note: string) => void;
   onEditRawEvent?: (tid: number, seq: number, content: string) => void;
+  initiallyOpenSettings?: boolean;
   agentDisplayName?: string;
   subtaskEnd?: SubtaskEnd;
   createdByTid?: number;
@@ -248,6 +254,7 @@ function SessionViewInner({
   settingsAgent,
   settingsAgents,
   settingsAllowedAgents,
+  settingsRetainedAgents,
   onExistingAgentChange,
   onExistingTaskTypeChange,
   settings,
@@ -260,6 +267,7 @@ function SessionViewInner({
   onSuggestionFeedback,
   onEditRawEvent,
   agentDisplayName,
+  initiallyOpenSettings = false,
   exportMode,
   subtaskEnd,
   createdByTid,
@@ -291,7 +299,7 @@ function SessionViewInner({
   );
 
   const canMutateHistory = task.status !== "importable";
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(initiallyOpenSettings);
   const orphan =
     canMutateHistory && requestTaskSettings !== undefined && !settingsAgent;
   useEffect(() => {
@@ -467,27 +475,69 @@ function SessionViewInner({
     [tid, baseDir, openLinkedFile],
   );
 
+  const agentBound = task.agentBound;
+  const agentIsPool = Boolean(settingsAgent?.pool_members?.length);
+  const boundPoolName = agentIsPool && agentBound;
+  const recoverAgent = canReplaceUnavailableAgent(settingsAgent, agentBound);
   const agentPolicyReady = agentPickerReady(
     settingsAllowedAgents !== undefined,
     settingsAgents ?? null,
   );
   const sameDriverAgents = useMemo(
     () =>
-      settingsAgents?.filter(
-        (agent) =>
-          agent.driver === task.driver &&
-          settingsAllowedAgents?.includes(agent.name),
-      ) ?? [],
-    [settingsAgents, task.driver, settingsAllowedAgents],
+      taskAgentChoices(
+        settingsAgents ?? [],
+        task.driver,
+        agentBound,
+        recoverAgent,
+      ).filter(({ name }) => settingsAllowedAgents?.includes(name)),
+    [
+      settingsAgents,
+      task.driver,
+      agentBound,
+      recoverAgent,
+      settingsAllowedAgents,
+    ],
   );
-  const showAgentPicker = onExistingAgentChange !== undefined;
+  const showAgentPicker =
+    onExistingAgentChange !== undefined &&
+    (!boundPoolName || Boolean(task.driver));
   const showSettings =
     canMutateHistory && settingsAgent && settings && onExistingOverridesChange;
 
   const savedAgent = task.agentName ?? task.sessionInfo?.agent_name;
-  const loadingAgentPicker = useMemo(
+  const savedSelection = useMemo(
     () =>
-      canMutateHistory && showAgentPicker && !agentPolicyReady && savedAgent ? (
+      savedAgent
+        ? {
+            name: savedAgent,
+            agent: settingsAgent,
+            notAllowed:
+              agentPolicyReady &&
+              settingsAgent !== undefined &&
+              !settingsAllowedAgents?.includes(savedAgent) &&
+              !(
+                task.firstSubmissionAccepted &&
+                settingsRetainedAgents?.includes(savedAgent)
+              ),
+          }
+        : undefined,
+    [
+      savedAgent,
+      settingsAgent,
+      agentPolicyReady,
+      settingsAllowedAgents,
+      task.firstSubmissionAccepted,
+      settingsRetainedAgents,
+    ],
+  );
+  const fallbackAgentPicker = useMemo(
+    () =>
+      canMutateHistory &&
+      showAgentPicker &&
+      !showSettings &&
+      (!agentPolicyReady || recoverAgent || task.driver) &&
+      savedSelection ? (
         <section
           class="task-settings-form"
           role="group"
@@ -496,17 +546,45 @@ function SessionViewInner({
           <label class="task-panel-row task-settings-field">
             <span class="task-settings-label">Agent</span>
             <AgentPicker
-              agents={[]}
-              selected={savedAgent}
-              unlistedSelection={savedAgent}
-              disabled
+              agents={agentPolicyReady ? sameDriverAgents : []}
+              selected={settings?.edit.desiredAgent ?? savedSelection.name}
+              savedSelection={savedSelection}
+              disabled={
+                !agentPolicyReady ||
+                task.alive ||
+                sameDriverAgents.length === 0 ||
+                Boolean(settings?.edit.agent.pending.length)
+              }
               className="text-input"
-              onChange={() => {}}
+              onChange={(name) => {
+                onExistingAgentChange(tid, name);
+              }}
             />
           </label>
+          {settings?.edit.error && (
+            <p class="task-settings-error" role="alert">
+              <strong>Change rejected. </strong>
+              {settings.edit.error.message}
+              <br />
+              {" Previous value restored."}
+            </p>
+          )}
         </section>
       ) : undefined,
-    [canMutateHistory, showAgentPicker, agentPolicyReady, savedAgent],
+    [
+      canMutateHistory,
+      showAgentPicker,
+      agentPolicyReady,
+      recoverAgent,
+      showSettings,
+      task.driver,
+      savedSelection,
+      sameDriverAgents,
+      settings,
+      task.alive,
+      onExistingAgentChange,
+      tid,
+    ],
   );
 
   const agentWritePending = (settings?.edit.agent.pending.length ?? 0) > 0;
@@ -578,11 +656,11 @@ function SessionViewInner({
             open: settingsOpen,
             onOpenChange: setSettingsOpen,
             settingsUnavailable:
-              orphan && !loadingAgentPicker
+              orphan && !fallbackAgentPicker
                 ? "Task settings are unavailable because this agent is no longer configured."
                 : undefined,
             showAgentPicker: Boolean(
-              (showSettings && showAgentPicker) || loadingAgentPicker,
+              (showSettings && showAgentPicker) || fallbackAgentPicker,
             ),
             showTypePicker: Boolean(showSettings && typePicker),
             settings: showSettings ? (
@@ -617,13 +695,7 @@ function SessionViewInner({
                           (sameDriverAgents.length === 1 &&
                             sameDriverAgents[0]?.name ===
                               settings.edit.desiredAgent),
-                        unlistedSelection: !agentPolicyReady
-                          ? settings.edit.desiredAgent
-                          : settingsAllowedAgents?.includes(
-                                settings.edit.desiredAgent,
-                              )
-                            ? undefined
-                            : `${settings.edit.desiredAgent} (not allowed)`,
+                        savedSelection,
                         onChange: (agentName) => {
                           onExistingAgentChange(tid, agentName);
                         },
@@ -644,7 +716,7 @@ function SessionViewInner({
                 }}
               />
             ) : (
-              loadingAgentPicker
+              fallbackAgentPicker
             ),
           },
     [
@@ -653,10 +725,10 @@ function SessionViewInner({
       orphan,
       showSettings,
       showAgentPicker,
-      loadingAgentPicker,
+      fallbackAgentPicker,
       agentPolicyReady,
       sameDriverAgents,
-      settingsAllowedAgents,
+      savedSelection,
       task.alive,
       task.isProcessing,
       settings,
@@ -689,8 +761,13 @@ function SessionViewInner({
           task.sessionInfo?.agent_name ||
           task.sessionInfo?.agent
         }
-        agentDisplayName={agentDisplayName ?? task.sessionInfo?.agent}
-        agentDriver={task.driver}
+        agentDisplayName={
+          boundPoolName
+            ? undefined
+            : (agentDisplayName ?? task.sessionInfo?.agent)
+        }
+        agentPool={agentIsPool && !agentBound}
+        agentDriver={boundPoolName ? undefined : task.driver}
         sessionInfo={task.sessionInfo}
         entryPoint={task.entryPoint}
         createdAt={task.createdAt}
@@ -1454,6 +1531,10 @@ interface DraftSessionViewProps {
   draftView: DraftView;
   unresolvedProjectMessage?: string;
   taskDriver?: TaskState["driver"];
+  agentBound?: boolean;
+  firstSubmissionAccepted?: boolean;
+  savedAgentName?: string;
+  savedTypeRetainedAgents?: readonly string[];
   savedTypeAllowedAgents?: readonly string[];
   connectionStatus: ConnectionStatus;
   tasksLoading: boolean;
@@ -1479,6 +1560,10 @@ export function DraftSessionView({
   draftView,
   unresolvedProjectMessage,
   taskDriver,
+  agentBound = false,
+  firstSubmissionAccepted = false,
+  savedAgentName,
+  savedTypeRetainedAgents,
   savedTypeAllowedAgents,
   connectionStatus,
   tasksLoading,
@@ -1583,6 +1668,9 @@ export function DraftSessionView({
 
   const agentName = draftView.agent;
   const agent = agents.find((entry) => entry.name === agentName);
+  const savedAgent = agents.find(({ name }) => name === savedAgentName);
+  const agentIsPool = Boolean(agent?.pool_members?.length);
+  const boundPoolName = agentIsPool && agentBound;
   const entryPoint = entryPoints.find(
     ({ name }) => name === draftView.entryPoint,
   );
@@ -1591,12 +1679,33 @@ export function DraftSessionView({
       ? savedTypeAllowedAgents
       : entryPoint?.allowed_agents;
   const availableAgents = policyReady
-    ? agents.filter(
-        ({ name, driver }) =>
-          (!draftView.usesStoppedSelection || driver === taskDriver) &&
-          allowedAgents?.includes(name),
-      )
+    ? (draftView.usesStoppedSelection || agentBound
+        ? taskAgentChoices(
+            agents,
+            taskDriver,
+            agentBound,
+            savedAgentName !== undefined &&
+              canReplaceUnavailableAgent(savedAgent, agentBound),
+          )
+        : agents
+      ).filter(({ name }) => allowedAgents?.includes(name))
     : [];
+  const savedAgentRetained =
+    firstSubmissionAccepted &&
+    savedAgentName !== undefined &&
+    savedTypeRetainedAgents?.includes(savedAgentName);
+  const retainsSavedAgent = agentName === savedAgentName && savedAgentRetained;
+  const savedSelection =
+    draftView.remoteTid !== null && savedAgentName
+      ? {
+          name: savedAgentName,
+          agent: savedAgent,
+          notAllowed:
+            policyReady &&
+            !allowedAgents?.includes(savedAgentName) &&
+            !savedAgentRetained,
+        }
+      : undefined;
   const needsSavedAgent =
     draftView.remoteTid !== null && !agentName && !draftView.agentResolving;
   const agentPickerLabel = !policyReady
@@ -1606,14 +1715,18 @@ export function DraftSessionView({
       : needsSavedAgent
         ? "Choose an agent"
         : agentName && !availableAgents.some(({ name }) => name === agentName)
-          ? `${agentName} (not allowed)`
+          ? retainsSavedAgent
+            ? agentName
+            : `${agentName} (not allowed)`
           : !agentName && entryPoint?.agent_error
             ? "No default agent"
             : undefined;
   const agentError =
     policyReady && !draftView.agentResolving
       ? agentName
-        ? allowedAgents && !allowedAgents.includes(agentName)
+        ? allowedAgents &&
+          !allowedAgents.includes(agentName) &&
+          !retainsSavedAgent
           ? `Agent '${agentName}' is not allowed for ${
               draftView.remoteTid !== null ? "this task" : entryPoint?.name
             }.`
@@ -1744,8 +1857,11 @@ export function DraftSessionView({
         }
         panel={bannerPanel}
         agentName={agentName}
-        agentDisplayName={agent?.display_name ?? agent?.driver}
-        agentDriver={agent?.driver}
+        agentDisplayName={
+          boundPoolName ? undefined : (agent?.display_name ?? agent?.driver)
+        }
+        agentPool={agentIsPool && !agentBound}
+        agentDriver={boundPoolName ? undefined : agent?.driver}
         archived={archived}
         archiving={archiving}
         onSetArchived={onSetArchived}
@@ -1787,6 +1903,7 @@ export function DraftSessionView({
                 availableAgents[0]?.name === agentName)
             }
             unlistedSelection={agentPickerLabel}
+            savedSelection={savedSelection}
           />
           {agentWriteError && (
             <p class="task-settings-error" role="alert">
