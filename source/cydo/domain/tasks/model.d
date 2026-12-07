@@ -672,7 +672,7 @@ final class TaskProcessQueue
 		Promise!void delegate() granted;
 		Promise!void result;
 		size_t ticket;
-		bool refusedOnShutdown;
+		bool refusedOnShutdown, sessionBound;
 		void delegate(Exception) onRejected;
 
 		void reject(Exception error)
@@ -702,11 +702,12 @@ final class TaskProcessQueue
 	/// Hold the lock while binding the session and issuing the write, then
 	/// release it before waiting for the returned promise to settle.
 	Promise!void requestAlive(Promise!void delegate() granted,
-		void delegate(Exception) onRejected = null)
+		void delegate(Exception) onRejected = null, bool sessionBound = false)
 	{
 		auto wake = new Wake;
 		wake.result = new Promise!void;
 		wake.onRejected = onRejected;
+		wake.sessionBound = sessionBound;
 		if (closed_)
 			wake.reject(new TaskWakeFailed(new Exception("Shutting down")));
 		else
@@ -775,8 +776,19 @@ final class TaskProcessQueue
 	{
 		assert(!deadPending);
 		requestDead(null, false, DeadIntent.init, incarnation).ignoreResult();
-		foreach (wake; wakes_)
-			enqueueWake(wake);
+		auto pending = wakes_;
+		wakes_ = null;
+		foreach (wake; pending)
+			if (wake.sessionBound)
+			{
+				++wake.ticket;
+				wake.reject(new SessionSubmissionCancelled("session transport lost"));
+			}
+			else
+			{
+				wakes_ ~= wake;
+				enqueueWake(wake);
+			}
 	}
 
 	/// Upgrade the existing barrier without superseding wakes queued behind it.
@@ -1200,7 +1212,7 @@ struct BrowserSubmissionRejection
 enum TurnPurpose
 {
 	aside,    // reminders and incoming questions: the report stays
-	gate,     // yield-gate retry, restart nudge after the yield: appends a note
+	gate,     // yield-gate retry, restart nudge after the yield, or End gate: appends a note
 	mainWork, // the task's own work: replaces the report
 }
 
@@ -1231,6 +1243,7 @@ struct TurnLedger
 	private TurnPurpose turnPurpose_;
 	private bool yielded_;
 	private bool endRequested_;
+	private TurnClaim endGateClaim_;
 	// Owed idle effects are replaced by the next result or dropped on detach.
 	private Nullable!TurnResult owed_;
 	private bool[string] remindedBackgroundWork_;
@@ -1255,11 +1268,12 @@ struct TurnLedger
 		endRequested_ = true;
 	}
 
-	TurnClaim claim(TurnPurpose purpose)
+	TurnClaim claim(TurnPurpose purpose, bool endGate = false)
 	{
 		++pending_;
 		auto claim = new TurnClaim;
 		claim.purpose_ = purpose;
+		if (endGate) endGateClaim_ = claim;
 		return claim;
 	}
 
@@ -1276,6 +1290,7 @@ struct TurnLedger
 	{
 		assert(!claim.settled_ && pending_ > 0);
 		claim.settled_ = true;
+		if (claim is endGateClaim_) endGateClaim_ = null;
 		--pending_;
 		return quiescent;
 	}
@@ -1292,7 +1307,8 @@ struct TurnLedger
 	TurnPurpose turnResult(TurnResult result)
 	{
 		auto purpose = turnOpen_ ? turnPurpose_ : TurnPurpose.mainWork;
-		assert(purpose != TurnPurpose.gate || yielded_, "A gate turn belongs to a yielded assignment");
+		assert(purpose != TurnPurpose.gate || yielded_ || endRequested_,
+			"A gate turn belongs to a yielded assignment or a held End");
 		turnOpen_ = false;
 		owed_ = result;
 		return purpose;
@@ -1319,6 +1335,7 @@ struct TurnLedger
 
 	bool detach()
 	{
+		if (endGateClaim_ !is null) release(endGateClaim_);
 		bool wasOpen = turnOpen_;
 		turnOpen_ = false;
 		owed_.nullify();
@@ -1379,6 +1396,16 @@ unittest
 	assert(ledger.busy);
 	ledger.accept(aside);
 	assert(ledger.turnResult(TurnResult.init) == TurnPurpose.aside);
+}
+
+@("A gate result can settle a held End without a yielded assignment")
+unittest
+{
+	TurnLedger ledger;
+	ledger.requestEnd();
+	ledger.accept(ledger.claim(TurnPurpose.gate));
+	assert(ledger.turnResult(TurnResult.init) == TurnPurpose.gate);
+	assert(ledger.endRequested && ledger.quiescent);
 }
 
 @("A gate result requires a yielded assignment")

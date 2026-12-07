@@ -182,6 +182,14 @@ unittest
 	assertPermissionPromptTeardown(gitEnv, PermissionTeardown.missingTask);
 }
 
+version (unittest) private enum HeldEndProbe
+{
+	none, clean, branch, outputsThenDisk, disk, endNowScan, endNowPending, endNowAccepted,
+	userDuringScan, userDuringGate, noReset, reset, shutdownBefore, shutdownScan, failedTurn,
+	scanFailure, consumer, undoBlocks, undoUnverified, branchProbeThrows, scanSetupThrows,
+	sharedTmpOverlap, failedOwnTurn,
+}
+
 version (unittest) private void assertYieldGateRunnerCase(scope ref const(ScopedEnv) gitEnv,
 	string caseName, bool outputsPresent, bool consumerWaiting, bool failedTurn,
 	int exitCode, bool continuation, bool onYield, bool secondExit,
@@ -193,7 +201,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 	bool unansweredFollowUp = false, bool branchOff = false,
 	bool isolateFilesystem = false, bool repeatReminderTurn = false, bool userEnd = false,
 	TaskStatus statusAtEnd = TaskStatus.active, bool overlappingSubtask = false,
-	bool failDiskSetup = false, bool failBranchProbe = false)
+	bool failDiskSetup = false, bool failBranchProbe = false, HeldEndProbe endProbe = HeldEndProbe.none)
 {
 	import ae.net.asockets : onNextTick, socketManager;
 	import std.algorithm.searching : canFind;
@@ -267,7 +275,10 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			}
 			auto agent = new YieldGateTestAgent;
 			bool keptQuestions;
-			int checks, scans, retries, diskRetries, deliveries, failedDeliveries,
+			bool shuttingDown;
+			TurnClaim gateClaim;
+			string[] diagnostics;
+			int checks, scans, retries, diskRetries, deliveries, failedDeliveries, completedLiveTurns,
 				continuations,
 				onYieldContinuations;
 			auto pendingScan = deferredScan ? new Promise!DiskEvaluation : null;
@@ -276,7 +287,6 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			bool diskSetupFailureArmed;
 			string exitingSharedTmpPath;
 			SharedTmpRuns.Run exitedRun;
-			string[] diagnostics;
 			DiskEvaluation diskEvaluation;
 			diskEvaluation.usage.totalBytes = highDisk ? 10_485_760 : 0;
 			auto sharedTmp = buildPath(fixture.root, "shared-tmp");
@@ -427,6 +437,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 						assert(finding.vars["total_bytes"] == "10485760");
 						if (overlappingSubtask)
 							assert(finding.vars["shared_tmp_attribution"] == "own_and_subtasks");
+						if (endProbe == HeldEndProbe.sharedTmpOverlap)
+							assert(finding.vars["shared_tmp_attribution"] == "shared");
 						auto templatePath = buildPath(repositoryTestPath("defs"),
 							"gates", "disk_cleanup.md");
 						auto body = substituteVars(readText(templatePath), finding.vars);
@@ -438,6 +450,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					}
 					retryGates ~= finding.gate;
 					retries++;
+					if (endProbe != HeldEndProbe.none && !consumerWaiting)
+						gateClaim = runner.claimTurn(tid, TurnPurpose.gate);
 					if (retryFails && finding.gate == YieldGate.outputs)
 						throw new Exception("simulated retry submission failure");
 					if (diskRetryFails && finding.gate == YieldGate.diskCleanup)
@@ -452,12 +466,13 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				ensureHistoryLoadedForExit: (int tid) => Nullable!TaskHistoryResolution.init,
 				finalReconcileJsonlIfPresent: (int tid, Nullable!TaskHistoryResolution r) {},
 				stopJsonlWatch: (int tid) {},
-				shuttingDown: () => false,
+				shuttingDown: () => shuttingDown,
+				onTaskTurnCompletedAlive: (int tid) { completedLiveTurns++; },
 				taskTypeCatalog: catalog,
 			));
 
 			tasks[1].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1));
-			if (heldEventAtIdle || unansweredFollowUp)
+			if (heldEventAtIdle || unansweredFollowUp || endProbe == HeldEndProbe.consumer)
 			{
 				assert(persistence.createTask("local", fixture.linkedCheckout) == 2);
 				persistence.setParentTid(1, 2);
@@ -638,6 +653,311 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				launchSandbox.taskTmpHostPath(sharedTmp, 1), sharedTmpDir: sharedTmp,
 				sharedBaseline: runner.sharedTmpBaseline(1)));
 			assert(usage.sharedTemporaryBytes == 5);
+			void startOverlappingSession(bool subtask)
+			{
+				assert(persistence.createTask("local", fixture.linkedCheckout) == 2);
+				tasks[2] = TaskData(2, "local", fixture.linkedCheckout);
+				tasks[2].taskType = "runner";
+				tasks[2].agentName = "claude";
+				tasks[2].status = TaskStatus.active;
+				if (subtask)
+				{
+					tasks[2].parentTid = 1;
+					tasks[2].relationType = "subtask";
+				}
+				auto parentSession = agent.session;
+				runner.spawnTaskSession(2);
+				agent.session = parentSession;
+			}
+			if (endProbe != HeldEndProbe.none)
+			{
+				auto task = &tasks[1];
+				auto session = agent.session;
+				enum prior = "done";
+				enum note = "\n\nNote added after a pre-yield check: ";
+				void expect(int expectedChecks, int expectedScans, YieldGate[] gates,
+					uint bits, string report = prior)
+				{
+					assert(checks == expectedChecks);
+					assert(scans == expectedScans);
+					assert(retries == gates.length && retryGates == gates);
+					int expectedDiskRetries;
+					foreach (gate; gates)
+						expectedDiskRetries += gate == YieldGate.diskCleanup;
+					assert(diskRetries == expectedDiskRetries);
+					assert(task.naggedYieldGates.bits == bits);
+					assert(persistence.loadTasks()[0].naggedYieldGates.bits == bits);
+					assert(task.resultText == report, task.resultText);
+				}
+				void held()
+				{
+					assert(task.turns.endRequested);
+					assert(!task.processQueue.deadPending && !session.stdinClosed);
+					assert(1 !in runner.pendingDiskExits_);
+				}
+				void closed(EndMode mode = EndMode.finishTurn, bool userEnd = true)
+				{
+					assert(task.processQueue.deadPending);
+					auto intent = task.processQueue.deadIntentFor(task.sessionIncarnation);
+					assert(intent.mode == mode && intent.userEnd == userEnd);
+					drainNextTicks();
+					assert(session.endModes == [mode] && session.stdinClosed);
+					assert(1 !in runner.pendingDiskExits_);
+				}
+				void acceptGate()
+				{
+					task.turns.accept(gateClaim);
+					runner.settleClaim(1, gateClaim, SubmissionOutcome());
+				}
+				void gateResult(string report)
+				{
+					acceptGate();
+					session.result(false, report);
+					drainNextTicks();
+				}
+				void acceptUser(TurnClaim claim)
+				{
+					// Model the accepted-user mutation performed by App.sendTaskMessage.
+					task.naggedYieldGates = typeof(task.naggedYieldGates).init;
+					persistence.setYieldGatesNagged(1, task.naggedYieldGates);
+					task.turns.accept(claim);
+					runner.settleClaim(1, claim, SubmissionOutcome());
+				}
+
+				if (endProbe == HeldEndProbe.failedOwnTurn)
+				{
+					task.status = TaskStatus.failed;
+					assert(!task.ending && !task.processQueue.deadPending && !session.stdinClosed);
+					session.outputCallback(TranslatedEvent(`{"type":"turn/working"}`, null));
+					session.result(false, "late");
+					drainNextTicks();
+					assert(completedLiveTurns == 1);
+					assert(task.resultText == "late");
+					return;
+				}
+
+				if (consumerWaiting)
+					task.turns.observeTurn();
+				else
+					session.result(failedTurn);
+				if (endProbe == HeldEndProbe.undoBlocks || endProbe == HeldEndProbe.undoUnverified)
+					task.beginConfirmedNativeUndo();
+				if (endProbe == HeldEndProbe.undoUnverified)
+					task.markNativeUndoUnverified();
+				diskSetupFailureArmed = endProbe == HeldEndProbe.scanSetupThrows;
+				shuttingDown = endProbe == HeldEndProbe.shutdownBefore;
+				runner.requestTaskEnd(1);
+
+				final switch (endProbe)
+				{
+				case HeldEndProbe.none:
+				case HeldEndProbe.failedOwnTurn:
+					assert(0);
+				case HeldEndProbe.undoBlocks:
+				case HeldEndProbe.undoUnverified:
+					expect(0, 0, [], 0);
+					assert(task.status != TaskStatus.failed && diagnostics.length == 0);
+					closed();
+					break;
+				case HeldEndProbe.branchProbeThrows:
+					assert(task.status == TaskStatus.failed && task.error.canFind("rev-parse"));
+					assert(diagnostics == ["Pre-yield check failed"]);
+					assert(scans == 0 && retries == 0 && 1 !in runner.endGateScans_);
+					closed();
+					break;
+				case HeldEndProbe.scanSetupThrows:
+					expect(1, 0, [], 0, diskSetupError);
+					assert(task.status == TaskStatus.failed && task.error == diskSetupError);
+					assert(diagnostics == ["Disk usage evaluation failed"]);
+					assert(1 !in runner.endGateScans_);
+					closed();
+					break;
+				case HeldEndProbe.sharedTmpOverlap:
+					held();
+					assert(1 in runner.endGateScans_);
+					auto path = task.launch.sandbox.sharedTmpPath;
+					auto endRun = runner.sharedTmpRuns_.trackedRunForTest(path, 1);
+					assert(endRun !is null);
+					startOverlappingSession(false);
+					scope (exit) runner.cleanupTaskLaunch(&tasks[2]);
+					assert(runner.sharedTmpRuns_.trackedRunForTest(path, 2) !is null);
+					diskEvaluation.usage.sharedTemporaryBytes = 10_485_760;
+					pendingScan.fulfill(diskEvaluation);
+					drainNextTicks();
+					expect(1, 1, [YieldGate.diskCleanup], 2);
+					assert(1 !in runner.endGateScans_);
+					assert(runner.sharedTmpRuns_.trackedRunForTest(path, 1) is endRun);
+					break;
+				case HeldEndProbe.clean:
+					held();
+					drainNextTicks();
+					expect(1, 1, [], 0);
+					closed();
+					break;
+				case HeldEndProbe.branch:
+					held();
+					expect(1, 0, [YieldGate.worktreeBranch], 4);
+					gateResult("branch restored");
+					expect(2, 1, [YieldGate.worktreeBranch], 4, prior ~ note ~ "branch restored");
+					closed();
+					break;
+				case HeldEndProbe.outputsThenDisk:
+					held();
+					expect(1, 0, [YieldGate.outputs], 1);
+					gateResult("report saved");
+					held();
+					expect(1, 1, [YieldGate.outputs, YieldGate.diskCleanup], 3,
+						prior ~ note ~ "report saved");
+					gateResult("disk cleaned");
+					expect(1, 1, [YieldGate.outputs, YieldGate.diskCleanup], 3,
+						prior ~ note ~ "report saved" ~ note ~ "disk cleaned");
+					closed();
+					break;
+				case HeldEndProbe.disk:
+					drainNextTicks();
+					held();
+					expect(1, 1, [YieldGate.diskCleanup], 2);
+					gateResult("disk cleaned");
+					expect(2, 1, [YieldGate.diskCleanup], 2, prior ~ note ~ "disk cleaned");
+					closed();
+					break;
+				case HeldEndProbe.endNowScan:
+					held();
+					expect(1, 1, [], 0);
+					runner.requestTaskEnd(1);
+					assert(1 in runner.endGateScans_);
+					closed();
+					pendingScan.fulfill(diskEvaluation);
+					drainNextTicks();
+					expect(1, 1, [], 0);
+					closed();
+					assert(1 !in runner.endGateScans_);
+					break;
+				case HeldEndProbe.endNowPending:
+					held();
+					runner.requestTaskEnd(1);
+					runner.settleClaim(1, gateClaim,
+						SubmissionOutcome(new SessionSubmissionCancelled("session ending")));
+					closed();
+					expect(1, 0, [YieldGate.worktreeBranch], 4);
+					assert(diagnostics.length == 0 && task.status != TaskStatus.failed);
+					break;
+				case HeldEndProbe.endNowAccepted:
+					held();
+					acceptGate();
+					runner.requestTaskEnd(1);
+					closed();
+					session.result(false, "branch restored");
+					expect(1, 0, [YieldGate.worktreeBranch], 4, prior ~ note ~ "branch restored");
+					closed();
+					break;
+				case HeldEndProbe.userDuringScan:
+					held();
+					acceptUser(runner.claimTurn(1, TurnPurpose.mainWork));
+					session.outputCallback(TranslatedEvent(`{"type":"turn/working"}`, null));
+					pendingScan.fulfill(diskEvaluation);
+					drainNextTicks();
+					held();
+					expect(1, 1, [], 0);
+					pendingScan = new Promise!DiskEvaluation;
+					session.result(false, "follow-up");
+					held();
+					expect(2, 2, [], 0, "follow-up");
+					pendingScan.fulfill(DiskEvaluation.init);
+					drainNextTicks();
+					expect(2, 2, [], 0, "follow-up");
+					closed();
+					break;
+				case HeldEndProbe.userDuringGate:
+					expect(1, 0, [YieldGate.worktreeBranch], 4);
+					acceptGate();
+					auto userClaim = runner.claimTurn(1, TurnPurpose.mainWork);
+					session.result(false, "first gate");
+					held();
+					expect(1, 0, [YieldGate.worktreeBranch], 4, prior ~ note ~ "first gate");
+					acceptUser(userClaim);
+					session.result(false, "follow-up");
+					held();
+					expect(2, 0, [YieldGate.worktreeBranch, YieldGate.worktreeBranch], 4, "follow-up");
+					gateResult("second gate");
+					expect(3, 1, [YieldGate.worktreeBranch, YieldGate.worktreeBranch], 4,
+						"follow-up" ~ note ~ "second gate");
+					closed();
+					break;
+				case HeldEndProbe.noReset:
+				case HeldEndProbe.reset:
+					gateResult("branch restored");
+					expect(2, 1, [YieldGate.worktreeBranch], 4, prior ~ note ~ "branch restored");
+					closed();
+					session.exit(0);
+					drainNextTicks();
+					assert(persistence.loadTasks()[0].naggedYieldGates.bits == 4);
+					task.status = TaskStatus.active;
+					runner.resumeTask(1).ignoreResult();
+					drainNextTicks();
+					assert(agent.session !is session);
+					session = agent.session;
+					if (endProbe == HeldEndProbe.reset)
+					{
+						acceptUser(runner.claimTurn(1, TurnPurpose.mainWork));
+						assert(persistence.loadTasks()[0].naggedYieldGates.bits == 0);
+					}
+					session.result();
+					runner.requestTaskEnd(1);
+					if (endProbe == HeldEndProbe.reset)
+					{
+						held();
+						expect(3, 1, [YieldGate.worktreeBranch, YieldGate.worktreeBranch], 4);
+						gateResult("branch restored again");
+						expect(4, 2, [YieldGate.worktreeBranch, YieldGate.worktreeBranch], 4,
+							prior ~ note ~ "branch restored again");
+					}
+					else
+					{
+						drainNextTicks();
+						expect(3, 2, [YieldGate.worktreeBranch], 4);
+					}
+					closed();
+					break;
+				case HeldEndProbe.shutdownBefore:
+				case HeldEndProbe.failedTurn:
+					expect(0, 0, [], 0);
+					closed();
+					break;
+				case HeldEndProbe.shutdownScan:
+					held();
+					shuttingDown = true;
+					pendingScan.fulfill(diskEvaluation);
+					drainNextTicks();
+					held();
+					expect(1, 1, [], 0);
+					assert(1 !in runner.endGateScans_);
+					runner.requestDead(1, null, EndMode.cancelTurn).ignoreResult();
+					closed(EndMode.cancelTurn, false);
+					break;
+				case HeldEndProbe.scanFailure:
+					held();
+					pendingScan.reject(new Exception("simulated disk scan failure"));
+					drainNextTicks();
+					expect(1, 1, [], 0, "simulated disk scan failure");
+					assert(task.status == TaskStatus.failed);
+					assert(diagnostics == ["Disk usage evaluation failed"]);
+					closed();
+					break;
+				case HeldEndProbe.consumer:
+					held();
+					session.result();
+					expect(0, 0, [], 0);
+					closed();
+					session.exit(0);
+					drainNextTicks();
+					expect(1, 1, [], 0);
+					assert(deliveries == 1 && failedDeliveries == 0);
+					break;
+				}
+				return;
+			}
+
 			if (heldEventAtIdle)
 			{
 				enum answer = "I verified the report format.";
@@ -715,24 +1035,11 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				assert(deliveries == 0 && failedDeliveries == 0);
 				return;
 			}
-			void startOverlappingSubtask()
-			{
-				assert(persistence.createTask("local", fixture.linkedCheckout) == 2);
-				tasks[2] = TaskData(2, "local", fixture.linkedCheckout);
-				tasks[2].taskType = "runner";
-				tasks[2].agentName = "claude";
-				tasks[2].status = TaskStatus.active;
-				tasks[2].parentTid = 1;
-				tasks[2].relationType = "subtask";
-				auto parentSession = agent.session;
-				runner.spawnTaskSession(2);
-				agent.session = parentSession;
-			}
 			if (overlappingSubtask)
 			{
 				diskEvaluation.usage.sharedTemporaryBytes = 10_485_760;
 				if (!deferredScan)
-					startOverlappingSubtask();
+					startOverlappingSession(true);
 			}
 			scope (exit) if (overlappingSubtask && 2 in tasks)
 				runner.cleanupTaskLaunch(&tasks[2]);
@@ -815,7 +1122,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			{
 				assert(deliveries == 0 && diskRetries == 0);
 				if (overlappingSubtask)
-					startOverlappingSubtask();
+					startOverlappingSession(true);
 				assert(diskEvaluation.usage.totalBytes >= 10_485_760
 					|| staleMode.length == 0);
 				if (staleMode == "relaunch")
@@ -1027,6 +1334,142 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			if (!consumerWaiting)
 				assert(checks == 0);
 		});
+}
+
+@("Held End E1 passes the End gates")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "clean", true, false, false, 0,
+		false, false, false, endProbe: HeldEndProbe.clean);
+}
+
+@("Held End E2 retries a worktree gate before closing")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "branch", true, false, false, 0,
+		false, false, false, branchOff: true, endProbe: HeldEndProbe.branch);
+}
+
+@("Held End E2 retries outputs before the disk gate")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "outputsThenDisk", false, false, false, 0,
+		false, false, false, highDisk: true, endProbe: HeldEndProbe.outputsThenDisk);
+}
+
+@("Held End E3 retries disk cleanup only once")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "disk", true, false, false, 0,
+		false, false, false, highDisk: true, endProbe: HeldEndProbe.disk);
+}
+
+@("End now during a scan closes once")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "endNowScan", true, false, false, 0,
+		false, false, false, deferredScan: true, endProbe: HeldEndProbe.endNowScan);
+}
+
+@("Held End E4 ignores a high disk scan after End now")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "endNowScan-high", true, false, false, 0,
+		false, false, false, deferredScan: true, highDisk: true, endProbe: HeldEndProbe.endNowScan);
+}
+
+@("Held End E5 cancels the pending gate claim on End now")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "endNowPending", true, false, false, 0,
+		false, false, false, branchOff: true, endProbe: HeldEndProbe.endNowPending);
+}
+
+@("Held End E5 retains an accepted gate result after End now")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "endNowAccepted", true, false, false, 0,
+		false, false, false, branchOff: true, endProbe: HeldEndProbe.endNowAccepted);
+}
+
+@("Held End E6 ignores a disk scan overtaken by a user turn")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "userDuringScan", true, false, false, 0,
+		false, false, false, deferredScan: true, highDisk: true, endProbe: HeldEndProbe.userDuringScan);
+}
+
+@("Held End E7 retries the gate after an accepted user turn")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "userDuringGate", true, false, false, 0,
+		false, false, false, branchOff: true, endProbe: HeldEndProbe.userDuringGate);
+}
+
+@("Held End E8 keeps a prior nag on reopening")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "noReset", true, false, false, 0,
+		false, false, false, branchOff: true, endProbe: HeldEndProbe.noReset);
+}
+
+@("Held End E8 allows another nag after a user message")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "reset", true, false, false, 0,
+		false, false, false, branchOff: true, endProbe: HeldEndProbe.reset);
+}
+
+@("Held End E9 skips End gates during shutdown")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "shutdownBefore", true, false, false, 0,
+		false, false, false, highDisk: true, endProbe: HeldEndProbe.shutdownBefore);
+}
+
+@("Held End E9 discards a pending scan during shutdown")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "shutdownScan", true, false, false, 0,
+		false, false, false, deferredScan: true, highDisk: true, endProbe: HeldEndProbe.shutdownScan);
+}
+
+@("Held End E10 skips End gates after a failed turn")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "failedTurn", true, false, true, 0,
+		false, false, false, branchOff: true, endProbe: HeldEndProbe.failedTurn);
+}
+
+@("Held End E11 fails and closes after a rejected scan")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "scanFailure", true, false, false, 0,
+		false, false, false, deferredScan: true, rejectScan: true, endProbe: HeldEndProbe.scanFailure);
+}
+
+@("Held End E12 checks a consumer-waiting child only after exit")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "consumer", true, true, false, 0,
+		false, false, false, endProbe: HeldEndProbe.consumer);
 }
 
 unittest
@@ -1407,4 +1850,52 @@ unittest
 	auto gitEnv = testGitEnvironment();
 	assertYieldGateRunnerCase(gitEnv, "exit-branch-probe-throws", true, true, false, 0,
 		false, false, false, failBranchProbe: true);
+}
+
+@("End skips pre-yield checks during native undo")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "undoBlocks", true, false, false, 0,
+		false, false, false, endProbe: HeldEndProbe.undoBlocks);
+}
+
+@("End skips pre-yield checks after an unverified native undo")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "undoUnverified", true, false, false, 0,
+		false, false, false, endProbe: HeldEndProbe.undoUnverified);
+}
+
+@("End closes the session when the branch probe throws")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "branchProbeThrows", true, false, false, 0,
+		false, false, false, failBranchProbe: true, endProbe: HeldEndProbe.branchProbeThrows);
+}
+
+@("End closes the session when disk scan setup throws")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "scanSetupThrows", true, false, false, 0,
+		false, false, false, highDisk: true, failDiskSetup: true, endProbe: HeldEndProbe.scanSetupThrows);
+}
+
+@("End scan attributes overlap with an unrelated session to shared temporary storage")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "sharedTmpOverlap", true, false, false, 0,
+		false, false, false, highDisk: true, deferredScan: true, endProbe: HeldEndProbe.sharedTmpOverlap);
+}
+
+@("a failed task's own turn still settles")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "failedOwnTurn", true, false, false, 0,
+		false, false, false, endProbe: HeldEndProbe.failedOwnTurn);
 }

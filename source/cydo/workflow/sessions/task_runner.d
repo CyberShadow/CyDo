@@ -536,6 +536,7 @@ class TaskSessionRunner
 	package(cydo) CodexForkSourceOperation[int] forkSourceOperations_;
 	private ulong nextDiskGateToken_;
 	package(cydo) PendingDiskExit[int] pendingDiskExits_;
+	package(cydo) ulong[int] endGateScans_;
 
 	void discardPendingExit(int tid)
 	{
@@ -645,6 +646,30 @@ class TaskSessionRunner
 	{
 		host_.markYieldGateNagged(tid, finding.gate);
 		host_.requestYieldGateRetry(tid, finding);
+	}
+
+	private void runEndGates(int tid)
+	{
+		auto task = requireTask(tid, "End gates require a live task");
+		if (task.lastTurnFailed || task.nativeUndoBlocksDelivery)
+			return endTask(tid);
+		auto session = sessionForTask(tid);
+		ulong token;
+		runYieldGates(task, task.launch.sandbox.isolate_filesystem, {
+			endGateScans_[tid] = token = ++nextDiskGateToken_;
+		}, () {
+			if (endGateScans_.get(tid, 0) != token)
+				return Nullable!SharedTmpExclusivity.init;
+			endGateScans_.remove(tid);
+			if (sessionForTask(tid) is session && !sessionEnding(tid)
+				&& !host_.shuttingDown() && task.turns.endRequested && task.turns.quiescent)
+				return Nullable!SharedTmpExclusivity(sharedTmpRuns_.exclusivity(task.launch.sandbox.sharedTmpPath, tid));
+			tracef("Discarding stale disk evaluation for tid=%d token=%s", tid, token);
+			return Nullable!SharedTmpExclusivity.init;
+		}, () => endTask(tid), (Exception e, string subject) {
+			failDiskGateEvaluation(tid, e, subject);
+			endTask(tid);
+		});
 	}
 
 	private void runYieldGates(TaskData* task, bool isolateFilesystem,
@@ -765,7 +790,7 @@ class TaskSessionRunner
 	}
 
 	Promise!void wakeSession(int tid, TaskWakeWrite write,
-		void delegate(Exception) onRejected = null)
+		void delegate(Exception) onRejected = null, AgentSession owner = null)
 	{
 		auto task = host_.getTask(tid);
 		if (task is null)
@@ -784,10 +809,12 @@ class TaskSessionRunner
 				throw new TaskWakeFailed(new Exception("Task not found"));
 			auto session = sessionForTask(tid);
 			assert(session !is null);
+			if (owner !is null && !canWrite(tid, owner))
+				throw new SessionSubmissionCancelled("End gate lost its session");
 			return write(session);
 		}
 
-		return queue.requestAlive(&grant, onRejected);
+		return queue.requestAlive(&grant, onRejected, owner !is null);
 	}
 
 	private void codexOwnerKilled(int tid, AgentSession session)
@@ -1660,6 +1687,8 @@ public:
 			auto purpose = current.turns.turnResult(TurnResult(failureReason, failedYield, batchWaiting));
 			if (wasBusy && current.turns.quiescent)
 				host_.publishTaskSnapshot(tid);
+			if (current.status == TaskStatus.failed && sessionEnding(tid))
+				return;
 			if (failedYield)
 			{
 				// Terminal cleanup fails unpresented Asks with the child-ended notice.
@@ -2264,11 +2293,11 @@ public:
 			}).except(&failFast).ignoreResult();
 	}
 
-	TurnClaim claimTurn(int tid, TurnPurpose purpose)
+	TurnClaim claimTurn(int tid, TurnPurpose purpose, bool endGate = false)
 	{
 		auto task = requireTask(tid, "Turn claim requires a live task");
 		bool wasIdle = task.turns.quiescent;
-		auto claim = task.turns.claim(purpose);
+		auto claim = task.turns.claim(purpose, endGate);
 		if (wasIdle)
 			host_.publishTaskSnapshot(tid);
 		return claim;
@@ -2373,8 +2402,7 @@ public:
 			closeSettledSession();
 		}
 		else if (current.turns.endRequested)
-			// Unit D inserts the pre-yield gates for tasks that do not end on yield here.
-			endTask(tid);
+			runEndGates(tid);
 		else if (!owed.isNull)
 		{
 			host_.onTaskTurnCompletedAlive(tid);

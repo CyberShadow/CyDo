@@ -62,6 +62,11 @@ struct SharedTmpRuns
 		run.exited = true;
 	}
 
+	SharedTmpExclusivity exclusivity(string path, int tid)
+	{
+		return runs_[path][tid].exclusivity;
+	}
+
 	version (unittest) package(cydo) Run trackedRunForTest(string path, int tid)
 	{
 		return runs_.get(path, null).get(tid, null);

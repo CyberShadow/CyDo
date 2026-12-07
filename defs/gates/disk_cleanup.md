@@ -52,7 +52,7 @@ Apparent size overstates physical use of sparse files.
 Please remove files that are neither deliverables nor needed for further work
 toward the end goal. Retain required outputs, shared inputs, and needed build
 outputs. Crossing the threshold requests your judgment; it does not demand
-deletion. This disk request is sent once per task and will not be repeated.
+deletion.
 Other independent requirements, such as missing outputs, still apply.
 {%- if nix_closures %}
 

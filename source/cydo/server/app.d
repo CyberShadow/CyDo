@@ -77,7 +77,7 @@ import cydo.workflow.tools.backend : taskTypeChangeResetReasons, UserTaskSpec, W
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
 import cydo.domain.task_types.catalog : TaskTypeCatalog;
-import cydo.domain.tasks.yield_gate : YieldGate;
+import cydo.domain.tasks.yield_gate : NaggedYieldGates, YieldGate;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding, failureNote, evaluateWorktreeBranchGate;
 import cydo.workflow.sessions.task_runner : HistoryOwner, MemoryKillNotice, maxMemoryKillResumes, TaskSessionLaunch, TaskSessionRunner,
 	TaskSessionRunnerHost, resolveCheckedTaskSandboxPolicy, resolveTaskSandboxPolicy, validateTaskReadOnly;
@@ -3864,7 +3864,14 @@ class App
 			}
 
 			if (source == MessageSource.user)
+			{
 				accepted.memoryKillResumes = 0;
+				if (accepted.naggedYieldGates.bits != 0)
+				{
+					persistence.setYieldGatesNagged(tid, NaggedYieldGates.init);
+					accepted.naggedYieldGates = NaggedYieldGates.init;
+				}
+			}
 			if (acceptedSubmissionMutation !is null)
 				acceptedSubmissionMutation(accepted);
 			accepted.turns.accept(claim);
@@ -5031,9 +5038,10 @@ class App
 		auto vars = finding.vars;
 		if (finding.gate == YieldGate.outputs)
 			vars["missing_outputs"] = finding.detail;
-		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.gate);
+		auto owner = tasks[tid].turns.endRequested ? sessionForTask(tid) : null;
+		auto claim = taskSessionRunner.claimTurn(tid, TurnPurpose.gate, owner !is null);
 		submitThroughWake((int wakeTid, TaskWakeWrite write) =>
-			taskSessionRunner.wakeSession(wakeTid, write),
+			taskSessionRunner.wakeSession(wakeTid, write, owner: owner),
 			tid, (AgentSession target) {
 			string body;
 			try
@@ -5046,18 +5054,24 @@ class App
 			return sendTaskMessage(tid, target, claim, [ContentBlock("text", msg)], null,
 				outputsMeta);
 		}).then((SubmissionOutcome outcome) {
-			scope(success) taskSessionRunner.settleClaim(tid, claim, outcome);
+			scope(success)
+				if (owner is null || sessionForTask(tid) is owner)
+					taskSessionRunner.settleClaim(tid, claim, outcome);
 			auto e = outcome.rejection;
-			if (e is null)
+			bool canCloseOwner = owner !is null && !shuttingDown && taskSessionRunner.canWrite(tid, owner);
+			scope(success)
+				if (canCloseOwner && e !is null)
+					taskSessionRunner.endTask(tid);
+			if (e is null || outcome.cancelled || (owner !is null
+				&& (!canCloseOwner || submissionRejectionKind(e) != BrowserSubmissionRejectionKind.delivery_failed)))
 				return;
-			auto failed = tid in tasks;
-			assert(failed !is null,
-				"Missing-output retry task disappeared during submission");
-			if (outcome.cancelled || failed.status == TaskStatus.failed)
+			auto failed = enforce(tid in tasks, "Gate retry task disappeared during submission");
+			if (failed.status == TaskStatus.failed)
 				return;
-			assert(failed.status == TaskStatus.active,
-				"Missing-output retry failed outside an active task");
-			assert(failed.turns.yielded && workflowTools.hasLiveBatchOwner(tid));
+			assert(failed.status == TaskStatus.active || failed.status == TaskStatus.alive
+				|| failed.status == TaskStatus.waiting);
+			assert((failed.turns.yielded && workflowTools.hasLiveBatchOwner(tid))
+				|| owner !is null);
 			failed.error = failureNote(e.msg, failureDiagnostic);
 			taskSessionRunner.settleFailedOutcome(tid, e.msg, failureDiagnostic);
 			historyPipeline.appendTaskDiagnostic(tid, failureDiagnostic, failed.error);
@@ -6963,6 +6977,7 @@ version (unittest) private final class PreparedSubmissionExitRunner : TaskSessio
 		TaskSessionLaunch launch;
 		launch.processLaunch.sandbox.sharedTmpPath = sharedTmpPath_;
 		launch.processLaunch.nativeHistoryProfile = NativeHistoryProfile(taskAgent.driver, sharedTmpPath_);
+		host_.getTask(tid).launch = launch.processLaunch;
 		return launch;
 	}
 }
@@ -7454,6 +7469,7 @@ version (unittest) private final class GatedSubmissionFixture
 				auto task = lookupTid in app.tasks;
 				return task is null ? null : task;
 			},
+			snapshotTaskIds: () => app.tasks.keys,
 			suggestionsEnabled: () => app.config.suggestions,
 			hasSubscribers: (int tid) { ++suggestionChecks; return false; },
 			readPromptFile: (int lookupTid, string relativePath,
@@ -11718,6 +11734,39 @@ unittest
 		testSubmissionThroughExit("purpose: " ~ sender);
 }
 
+@("held End gate refused by native undo")
+unittest { testSubmissionThroughExit("held End gate refused by native undo"); }
+
+@("held End gate history cancellation closes the writable owner without rechecking")
+unittest { testSubmissionThroughExit("held End gate history cancelled after send"); }
+
+@("held End gate native undo refusal closes even after undo becomes idle")
+unittest { testSubmissionThroughExit("held End gate refused before undo becomes idle"); }
+
+@("held End during native undo")
+unittest { testSubmissionThroughExit("held End gate during native undo"); }
+
+@("held End gate retry refused")
+unittest { testSubmissionThroughExit("held End gate retry refused"); }
+
+@("shutdown cancels a queued End gate without failing the task")
+unittest { testSubmissionThroughExit("held End gate queued at shutdown"); }
+
+@("End now cancels an End gate before its queued wake grant")
+unittest { testSubmissionThroughExit("held End gate cancelled by End now"); }
+
+@("a refused End gate closes despite an accepted browser follow-up")
+unittest { testSubmissionThroughExit("held End gate refusal with follow-up"); }
+
+@("transport loss cancels a queued End gate and preserves the browser wake")
+unittest { testSubmissionThroughExit("held End gate queued at transport loss"); }
+
+@("a late End gate receipt leaves the replacement session alone")
+unittest { testSubmissionThroughExit("held End gate late receipt after transport loss"); }
+
+@("held End gate turn")
+unittest { testSubmissionThroughExit("held End gate turn"); }
+
 @("held End during turn")
 unittest { testSubmissionThroughExit("held End during turn"); }
 
@@ -11786,6 +11835,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 {
 	import std.algorithm : canFind, endsWith, find, startsWith;
 	import cydo.protocol : AnswerResult;
+	import cydo.workflow.sessions.disk_usage : DiskEvaluation;
 	import cydo.domain.tasks.model : PendingContinuation;
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 
@@ -11820,6 +11870,11 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	bool senderPurpose = scenario.startsWith("purpose: ");
 	bool gatePurpose = scenario == "purpose: gate retry";
 	bool heldEnd = scenario.startsWith("held End");
+	bool heldEndGate = scenario.startsWith("held End gate");
+	bool historyCancelledGate = scenario == "held End gate history cancelled after send";
+	bool undoIdleAfterRefusal = scenario == "held End gate refused before undo becomes idle";
+	bool mootGateRefusal = historyCancelledGate || undoIdleAfterRefusal;
+	bool missingOutputs = !heldEnd || heldEndGate;
 	bool answerReminder = scenario.canFind("answer reminder");
 	bool emptyMailboxAtGrant = scenario == "empty mailbox at grant";
 	bool questionAutoEnd = consumerAutoEnd || scenario == "question during auto-end"
@@ -11884,6 +11939,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		workspaces: () => fixture.app.config.workspaces,
 		taskDirTemplate: () => fixture.app.taskDirTemplate,
 	));
+	int branchProbes, diskScans;
 	int terminalWakes, yieldWakes, restartNudges;
 	int completedTurns;
 	bool historyReset;
@@ -12019,8 +12075,21 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		hasLiveBatchOwner: (int tid) => (gatePurpose && fixture.app.workflowTools.hasLiveBatchOwner(tid))
 			|| scenario == "yield retry wake" || consumerAutoEnd || answerReminder
 			|| emptyMailboxAtGrant || awaitedDeliveryRefusal,
-		checkOutputGate: (int tid) => YieldGateFinding(YieldGate.outputs, "missing output"),
-		checkWorktreeBranchGate: (int tid) => YieldGateFinding(YieldGate.worktreeBranch),
+		checkOutputGate: (int tid) =>
+			YieldGateFinding(YieldGate.outputs, missingOutputs ? "missing output" : null),
+		currentConfig: () => &fixture.app.config,
+		taskDir: (const TaskData* task) => fixture.app.taskPathResolver.taskDir(task),
+		resolveSharedTmpPath: (int tid) => buildPath(root, "shared-tmp"),
+		evaluateDiskUsage: (int tid) {
+			++diskScans;
+			return mootGateRefusal
+				? reject!DiskEvaluation(new Exception("Unexpected disk scan after moot End gate refusal"))
+				: resolve(DiskEvaluation.init);
+		},
+		checkWorktreeBranchGate: (int tid) {
+			++branchProbes;
+			return fixture.app.checkWorktreeBranchGate(tid);
+		},
 		markYieldGateNagged: &fixture.app.markYieldGateNagged,
 		requestYieldGateRetry: (int tid, YieldGateFinding finding) {
 			++yieldWakes;
@@ -12273,7 +12342,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		drainNextTicks();
 		if (heldEnd)
 		{
-			import std.algorithm : all, filter, map;
+			import std.algorithm : all, any, filter, map;
 			import std.array : array;
 
 			auto app = fixture.app;
@@ -12313,6 +12382,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			}
 			void assertClose(EndMode mode = EndMode.finishTurn)
 			{
+				drainNextTicks();
 				assert(task.processQueue.deadPending);
 				auto intent = task.processQueue.deadIntentFor(task.sessionIncarnation);
 				assert(intent.userEnd && intent.mode == mode);
@@ -12328,6 +12398,224 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 
 			switch (scenario)
 			{
+			case "held End gate history cancelled after send", "held End gate refused before undo becomes idle":
+				result();
+				end();
+				assertHeld();
+				assert(yieldWakes == 1 && branchProbes == 0 && diskScans == 0);
+				assert(task.naggedYieldGates.contains(YieldGate.outputs)
+					&& !task.naggedYieldGates.contains(YieldGate.worktreeBranch)
+					&& !task.naggedYieldGates.contains(YieldGate.diskCleanup));
+				auto historyLength = task.history.length;
+				auto lastEvent = task.history.lastEventContents().idup;
+				if (historyCancelledGate)
+				{
+					drainNextTicks();
+					assertHeld();
+					assert(old.sendCalls == 2 && runner.canWrite(createdTid, old));
+					old.gates[1].reject(new SubmissionHistoryCancelled("Message submission invalidated"));
+				}
+				else
+				{
+					assert(task.processQueue.alivePending && old.sendCalls == 1);
+					task.beginConfirmedNativeUndo();
+					while (task.processQueue.alivePending)
+						drainSubmissionTick();
+					assertHeld();
+					assert(task.turns.busy && old.sendCalls == 1 && runner.canWrite(createdTid, old));
+					task.clearNativeUndoRefusalBeforeDispatch();
+				}
+				assertClose();
+				assert(branchProbes == 0 && diskScans == 0,
+					"Moot End gate refusal must close without rechecking branch or disk usage");
+				assert(yieldWakes == 1 && old.sendCalls == (historyCancelledGate ? 2 : 1));
+				assert(task.status != TaskStatus.failed && task.error.length == 0);
+				assert(launchDiagnostics.length == 0 && task.history.length == historyLength
+					&& task.history.lastEventContents() == lastEvent);
+				old.deliverServerExit(0);
+				drainNextTicks();
+				assert(old.closes == 1 && task.status != TaskStatus.failed && task.error.length == 0);
+				assert(launchDiagnostics.length == 0);
+				break;
+			case "held End gate refused by native undo":
+				result();
+				end();
+				assertHeld();
+				assert(yieldWakes == 1 && old.sendCalls == 1);
+				task.beginConfirmedNativeUndo();
+				drainNextTicks();
+				assert(old.sendCalls == 1 && task.status != TaskStatus.failed && task.error.length == 0);
+				assert(!task.history.lastEventContents().canFind("Failed to request missing outputs"));
+				assertClose();
+				break;
+			case "held End gate during native undo":
+				result();
+				task.beginConfirmedNativeUndo();
+				end();
+				assert(yieldWakes == 0 && old.sendCalls == 1 && task.status != TaskStatus.failed);
+				assertClose();
+				break;
+			case "held End gate retry refused":
+				result();
+				end();
+				drainNextTicks();
+				assertHeld();
+				assert(old.sendCalls == 2 && yieldWakes == 1);
+				old.reject(1, "gate send refused");
+				drainNextTicks();
+				assert(task.status == TaskStatus.failed);
+				assert(task.error.canFind("gate send refused"));
+				assert(task.history.lastEventContents().canFind("Failed to request missing outputs"));
+				assertClose();
+				assert(yieldWakes == 1);
+				break;
+			case "held End gate queued at shutdown":
+				result();
+				end();
+				assertHeld();
+				assert(task.processQueue.alivePending && yieldWakes == 1 && old.sendCalls == 1);
+				auto historyBeforeShutdown = task.history.lastEventContents().idup;
+				import cydo.agent.process : withAgentProcessRegistryForTest;
+				withAgentProcessRegistryForTest({
+					shuttingDown = true;
+					app.shutdown();
+					fixtureSocketClosed = true;
+					drainNextTicks();
+				});
+				assert(!task.processQueue.alivePending && old.sendCalls == 1);
+				assert(old.closes == 1 && old.endMode == EndMode.terminate);
+				assert(task.status != TaskStatus.failed && task.error.length == 0,
+					"Shutdown must not fail the task for a gate that never reached the agent");
+				assert(task.history.lastEventContents() == historyBeforeShutdown,
+					"Shutdown must not append a gate diagnostic");
+				assert(app.persistence.loadTasks().count!(row =>
+					row.tid == createdTid && row.status != TaskStatus.failed) == 1);
+				old.deliverServerExit(0);
+				drainNextTicks();
+				break;
+			case "held End gate cancelled by End now":
+				result();
+				end();
+				assertHeld();
+				assert(task.turns.busy && task.processQueue.alivePending);
+				assert(old.sendCalls == 1 && yieldWakes == 1);
+				auto historyBeforeCancel = task.history.lastEventContents().idup;
+				end();
+				assertClose();
+				assert(task.turns.quiescent && !task.processQueue.alivePending);
+				assert(old.sendCalls == 1 && yieldWakes == 1);
+				assert(task.history.lastEventContents() == historyBeforeCancel);
+				old.deliverServerExit(0);
+				drainNextTicks();
+				assert(old.sendCalls == 1 && old.closes == 1);
+				assert(task.status != TaskStatus.failed && task.error.length == 0);
+				assert(launchDiagnostics.length == 0);
+				assert(app.persistence.loadTasks().count!(row =>
+					row.tid == createdTid && row.status != TaskStatus.failed
+					&& row.naggedYieldGates.contains(YieldGate.outputs)) == 1);
+				break;
+			case "held End gate refusal with follow-up":
+				result();
+				end();
+				drainNextTicks();
+				assertHeld();
+				assert(old.sendCalls == 2 && yieldWakes == 1);
+				enum nonce = "00000000-0000-4000-8000-000000000278";
+				app.handleUserMessage(fixture.socket, testBrowserSubmission(createdTid, "follow-up", nonce));
+				drainNextTicks();
+				assert(old.sendCalls == 3 && old.correlations[2] == nonce);
+				accept(2);
+				assert(nonce in task.recentNonces && task.processing);
+				old.reject(1, "gate send refused");
+				drainNextTicks();
+				assert(task.status == TaskStatus.failed && task.error.canFind("gate send refused"));
+				assert(task.history.lastEventContents().canFind("Failed to request missing outputs"));
+				assert(task.processQueue.deadPending, "Gate refusal must close during the follow-up turn");
+				assertClose();
+				void assertGateFailure()
+				{
+					assert(task.status == TaskStatus.failed && task.resultText == "gate send refused");
+					assert(app.persistence.loadTasks().count!(row =>
+						row.tid == createdTid && row.status == TaskStatus.failed
+						&& row.resultText == "gate send refused") == 1);
+				}
+				assertGateFailure();
+				result();
+				assertGateFailure();
+				assert(old.sendCalls == 3 && yieldWakes == 1);
+				old.deliverServerExit(0);
+				drainNextTicks();
+				assertGateFailure();
+				break;
+			case "held End gate queued at transport loss", "held End gate late receipt after transport loss":
+				bool lateReceipt = scenario == "held End gate late receipt after transport loss";
+				result();
+				end();
+				if (lateReceipt)
+					drainNextTicks();
+				assertHeld();
+				assert(yieldWakes == 1 && task.processQueue.alivePending == !lateReceipt);
+				assert(old.sendCalls == (lateReceipt ? 2 : 1));
+				enum nonce = "00000000-0000-4000-8000-000000000279";
+				app.handleUserMessage(fixture.socket, testBrowserSubmission(createdTid, "resume after loss", nonce));
+				old.alive_ = false;
+				old.beginEnding(EndingCause.lost);
+				assert(task.processQueue.deadPending);
+				old.deliverServerExit(0);
+				drainNextTicks();
+				auto replacement = latestSession;
+				assert(replacement !is old && replacement.sendCalls == 1,
+					"Only the browser wake may send to the replacement");
+				assert(replacement.correlations[0] == nonce);
+				assert(replacement.contents[0][0].text == "resume after loss");
+				if (lateReceipt)
+					accept(1);
+				replacement.accept(0, AgentSubmissionReceipt.appServerAccepted);
+				drainNextTicks();
+				assert(nonce in task.recentNonces);
+				replacement.outputHandler_(TranslatedEvent(
+					`{"type":"turn/result","subtype":"success","result":"resumed result"}`, null));
+				drainNextTicks();
+				assert(task.turns.quiescent && !task.turns.endRequested && !task.processQueue.deadPending,
+					"The detached End gate must not keep the replacement busy");
+				assert(task.resultText == "resumed result" && task.error.length == 0);
+				assert(replacement.closes == 0 && replacement.sendCalls == 1 && yieldWakes == 1);
+				assert(submissionRejectionCount(fixture.socket.sent) == 0);
+				break;
+			case "held End gate turn":
+				result();
+				fixture.socket.sent = null;
+				end();
+				drainNextTicks();
+				assertHeld();
+				assert(task.processing && old.sendCalls == 2 && yieldWakes == 1);
+				assert(fixture.socket.sent.any!(frame =>
+					jsonParse!TestPublicationProbe(frame).type == "task_updated"
+					&& jsonParse!TaskUpdatedMessage(frame).task.isProcessing
+					&& jsonParse!TaskUpdatedMessage(frame).task.end_requested));
+				assert(old.contents[1][0].text == wrapKnownSystemMessage("SYSTEM",
+					KnownSystemMessageKind.missingRequiredOutputs, "missing output\n"));
+				accept(1);
+				assertHeld();
+				enum nonce = "00000000-0000-4000-8000-000000000277";
+				app.handleUserMessage(fixture.socket,
+					testBrowserSubmission(createdTid, "follow-up during gate", nonce));
+				drainNextTicks();
+				assert(old.sendCalls == 3 && task.naggedYieldGates.contains(YieldGate.outputs));
+				result();
+				assertHeld();
+				accept(2);
+				assertHeld();
+				assert(task.naggedYieldGates.bits == 0);
+				assert(app.persistence.loadTasks().count!(row =>
+					row.tid == createdTid && row.naggedYieldGates.bits == 0) == 1);
+				result();
+				assertHeld();
+				assert(old.sendCalls == 4 && yieldWakes == 2);
+				accept(3);
+				result();
+				assertClose();
+				break;
 			case "held End idle":
 				result();
 				fixture.socket.sent = null;
@@ -15148,7 +15436,7 @@ unittest
 	auto nonIsolatedBody = app.readPromptFile("gates/disk_cleanup.md", project, nonIsolatedVars);
 	assert(nonIsolatedBody.canFind("100 /nix/store/example /host-tmp/nested/result, /task/result"));
 	assert(bundledBody.canFind("Retain required outputs, shared inputs, and needed build"));
-	assert(bundledBody.canFind("sent once per task and will not be repeated"));
+	assert(!bundledBody.canFind("will not be repeated"));
 	assert(bundledBody.canFind("Other independent requirements"));
 	assert(bundledBody.canFind("does not guarantee reclamation"));
 	auto userTemplate = buildPath(configDir, "defs", "gates", "disk_cleanup.md");
