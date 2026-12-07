@@ -10,8 +10,6 @@ import tree = cydo.agent.drivers.pi.tree;
 import translate = cydo.agent.drivers.pi.translate;
 import cydo.agent.process : AgentProcess, FramingMode, SandboxInitLaunch;
 import cydo.agent.session : AgentSession;
-import cydo.domain.tasks.model : ResourceDiscovery;
-import cydo.workflow.history.native_history : HistoryAccess;
 import cydo.protocol : TaskCapabilities, TaskResourceKind, translatedEventAs;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_renderer : effectiveEnvValue, executableMountPaths, resolveExecutablePath;
@@ -96,7 +94,6 @@ final class PiAgent : Agent
 			configure: true, respond: true, manage: true, ask_target: true,
 		);
 	}
-	@property bool supportsFileRevert() { return false; }
 	@property bool supportsLiveModelChange() { return true; }
 	@property bool supportsDeveloperPrompt() { return true; }
 	@property bool supportsJsonlMessageEditing() const { return false; }

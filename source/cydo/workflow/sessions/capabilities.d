@@ -1,4 +1,4 @@
-module cydo.workflow.tasks.capabilities;
+module cydo.workflow.sessions.capabilities;
 
 import cydo.agent.contract : Agent, ResourceLiveState;
 import cydo.domain.tasks.model : TaskData, TaskStatus;

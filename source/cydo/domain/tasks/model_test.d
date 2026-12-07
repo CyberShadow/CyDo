@@ -2,8 +2,7 @@ module cydo.domain.tasks.model_test;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, testGitEnvironment, TestDir;
 
-import cydo.domain.tasks.model : ProjectRepoResolution, resolveProjectRepo,
-	resolveProjectRepoPath;
+import cydo.domain.tasks.model : ProjectRepoResolution, resolveProjectRepo, resolveProjectRepoPath;
 
 unittest
 {

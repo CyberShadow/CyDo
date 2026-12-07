@@ -28,8 +28,7 @@ import cydo.agent.drivers.agy_lifecycle;
 import cydo.agent.contract : Agent, HistoryTarget, ResourceLiveState, DiscoveredSession, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy,
 	DriverServedHistoryAgent, HistoryReplay, InterruptedToolCallRepair, NativeSessionMetadataAgent,
 	PersistedHistoryBoundary, RewindResult, SessionConfig, SessionMeta, UncorrelatedMcpAgent;
-import cydo.domain.tasks.model : ResourceDiscovery;
-import cydo.workflow.history.native_history : HistoryAccess;
+import cydo.agent.contract : HistoryAccess, ResourceDiscovery;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode, ReadinessQueue, SandboxInitLaunch;
 import cydo.agent.session : ResourceSessionCallbacks, AgentSession, AgentSubmissionReceipt, BackgroundWork,
 	betweenTurnsRejection, DeferredProcessSession, DeferredToolCallsSession, EndingCause, EndMode, MessageSource, ModelChange,

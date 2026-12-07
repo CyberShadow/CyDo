@@ -1,16 +1,20 @@
 module cydo.agent.contract;
 
+import std.exception : enforce;
+import std.file : exists, isFile;
+import std.path : isAbsolute;
+import std.stdio : File;
 import std.typecons : Nullable;
 
-import ae.utils.json : JSONOptional;
+import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse;
 import ae.utils.time.types : AbsTime;
 import ae.utils.promise : Promise;
 
 import cydo.protocol : TaskCapabilities, TaskResourceKind, TranslatedEvent;
 import cydo.domain.policy.permissions : PermissionSettings;
 import cydo.agent.session : AgentSession;
-import cydo.domain.tasks.model : ResourceDiscovery;
-import cydo.workflow.history.native_history : HistoryAccess;
+
+
 import cydo.runtime.config : AgentDriver, ModelSpec;
 import cydo.runtime.launch.sandbox_paths : SandboxPaths;
 import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
@@ -452,4 +456,413 @@ interface DriverServedHistoryAgent : Agent
 		const ref NativeHistoryProfile profile, AgentSession delegate() currentOwner,
 		const(bool[string]) delegate() liveTurnIds,
 		DriverHistoryLaunch delegate() obtainLaunch, HistoryTarget target = HistoryTarget.init);
+}
+
+struct TaskResource
+{
+	TaskResourceKind kind;
+	string id;
+
+	bool isVirtual() const pure
+	{
+		return kind != TaskResourceKind.whole_session;
+	}
+}
+
+enum ResourceRunState
+{
+	unknown,
+	running,
+	finished,
+	failed,
+	missing,
+}
+
+struct ResourceDiscovery
+{
+	TaskResource resource;
+	string parentId;
+	string title;
+	ResourceRunState runState;
+	Nullable!bool directInput;
+	string toolUseId;
+	string runId;
+	string discoverySource;
+	Nullable!ulong historyByteLimit;
+}
+
+enum TaskHistoryResolutionKind
+{
+	noSession,
+	access,
+	orphanAgent,
+	unavailable,
+	missingResource,
+}
+
+struct HistoryAccess
+{
+	Agent agent;
+	NativeHistoryProfile profile;
+	string sessionId;
+	HistoryTarget target;
+	Nullable!ulong byteLimit;
+	private string path_;
+	private DriverServedHistoryAgent historyDriver_;
+	Nullable!string previewWorkspace;
+
+	this(Agent agent, NativeHistoryProfile profile, string sessionId, string path,
+		HistoryTarget target = HistoryTarget.init)
+	{
+		this.agent = agent;
+		this.profile = profile;
+		this.sessionId = sessionId;
+		this.target = target;
+		assert(driverServingHistory(agent) is null,
+			"A driver-served transcript cannot use file history access");
+		path_ = path;
+	}
+
+	static DriverServedHistoryAgent driverServingHistory(Agent agent)
+	{
+		return cast(DriverServedHistoryAgent) agent;
+	}
+
+	static HistoryAccess driverServed(DriverServedHistoryAgent driver,
+		NativeHistoryProfile profile, string sessionId, HistoryTarget target = HistoryTarget.init)
+	{
+		assert(driver !is null);
+		HistoryAccess access;
+		access.agent = driver;
+		access.profile = profile;
+		access.sessionId = sessionId;
+		access.target = target;
+		access.historyDriver_ = driver;
+		return access;
+	}
+
+	@property bool isDriverServed() const { return historyDriver_ !is null; }
+
+	@property DriverServedHistoryAgent historyDriver()
+	{
+		assert(isDriverServed);
+		return historyDriver_;
+	}
+
+	@property string path() const
+	{
+		assert(!isDriverServed, "Driver-served history has no file path");
+		return path_;
+	}
+}
+
+enum UnavailableHistoryKind
+{
+	context,
+	profilePath,
+	driverRead,
+}
+
+struct UnavailableHistory
+{
+	UnavailableHistoryKind kind;
+	string agentName;
+	string sessionId;
+	string detail;
+	NativeHistoryRule rule;
+	NativeHistoryProfile profile;
+}
+
+struct TaskHistoryResolution
+{
+	// The mapped owner distinguishes live access from the same configured path.
+	import cydo.agent.session : AgentSession;
+	AgentSession resourceOwnerSession;
+	Agent resourceOwnerAgent;
+	ulong resourceOwnerHistoryGeneration;
+	NativeHistoryProfile missingResourceProfile;
+	string missingResourceSessionId;
+
+	bool matchesResourceHistory(const ref TaskHistoryResolution other) const
+	{
+		if (kind_ != other.kind_ || resourceOwnerSession !is other.resourceOwnerSession
+			|| resourceOwnerAgent !is other.resourceOwnerAgent
+			|| resourceOwnerHistoryGeneration != other.resourceOwnerHistoryGeneration)
+			return false;
+		final switch (kind_)
+		{
+		case TaskHistoryResolutionKind.access:
+			return access_.agent is other.access_.agent && access_.profile.sameHistory(other.access_.profile)
+				&& access_.sessionId == other.access_.sessionId && access_.target == other.access_.target
+				&& access_.path_ == other.access_.path_ && access_.byteLimit == other.access_.byteLimit;
+		case TaskHistoryResolutionKind.unavailable:
+			return unavailable_ == other.unavailable_;
+		case TaskHistoryResolutionKind.noSession:
+			return true;
+		case TaskHistoryResolutionKind.missingResource:
+			return missingResourceProfile.sameHistory(other.missingResourceProfile)
+				&& missingResourceSessionId == other.missingResourceSessionId;
+		case TaskHistoryResolutionKind.orphanAgent:
+			assert(0, "A resource with an orphaned owner resolves as missing");
+		}
+	}
+
+private:
+	TaskHistoryResolutionKind kind_;
+	HistoryAccess access_;
+	UnavailableHistory unavailable_;
+	string orphanAgentName_;
+	string orphanSessionId_;
+
+public:
+	@property TaskHistoryResolutionKind kind() const { return kind_; }
+
+	static TaskHistoryResolution noSession()
+	{
+		TaskHistoryResolution result;
+		result.kind_ = TaskHistoryResolutionKind.noSession;
+		return result;
+	}
+
+	static TaskHistoryResolution missingResource(
+		NativeHistoryProfile profile = NativeHistoryProfile.init, string sessionId = null)
+	{
+		TaskHistoryResolution result;
+		result.kind_ = TaskHistoryResolutionKind.missingResource;
+		result.missingResourceProfile = profile;
+		result.missingResourceSessionId = sessionId;
+		return result;
+	}
+
+	void markResourceMissing()
+	{
+		assert(kind_ == TaskHistoryResolutionKind.access && !access_.target.isSession);
+		missingResourceProfile = access_.profile;
+		missingResourceSessionId = access_.sessionId;
+		access_ = HistoryAccess.init;
+		kind_ = TaskHistoryResolutionKind.missingResource;
+	}
+
+	static TaskHistoryResolution access(HistoryAccess value)
+	{
+		validateHistoryAccess(value);
+		TaskHistoryResolution result;
+		result.kind_ = TaskHistoryResolutionKind.access;
+		result.access_ = value;
+		return result;
+	}
+
+	static TaskHistoryResolution orphanAgent(string agentName, string sessionId)
+	{
+		enforce(agentName.length > 0,
+			"Orphaned history resolution requires an agent name");
+		enforce(sessionId.length > 0,
+			"Orphaned history resolution requires a session ID");
+		TaskHistoryResolution result;
+		result.kind_ = TaskHistoryResolutionKind.orphanAgent;
+		result.orphanAgentName_ = agentName;
+		result.orphanSessionId_ = sessionId;
+		return result;
+	}
+
+	static TaskHistoryResolution unavailableResourceLookup(string detail)
+	{
+		TaskHistoryResolution result;
+		result.kind_ = TaskHistoryResolutionKind.unavailable;
+		result.unavailable_ = UnavailableHistory(UnavailableHistoryKind.context, null, null,
+			"Resource history lookup failed: " ~ detail);
+		return result;
+	}
+
+	static TaskHistoryResolution unavailable(UnavailableHistory value)
+	{
+		enforce(value.agentName.length > 0,
+			"Unavailable history resolution requires an agent name");
+		enforce(value.sessionId.length > 0,
+			"Unavailable history resolution requires a session ID");
+		enforce(value.detail.length > 0,
+			"Unavailable history resolution requires diagnostic detail");
+		if (value.kind == UnavailableHistoryKind.profilePath)
+		{
+			enforce(value.rule.profileEnvName.length > 0,
+				"Profile-path history resolution requires a profile rule");
+			enforce(value.profile.root.length > 0 && isAbsolute(value.profile.root),
+				"Profile-path history resolution requires an absolute profile root");
+			enforce(value.rule.driver == value.profile.driver,
+				"Profile-path history rule and profile drivers must match");
+		}
+		TaskHistoryResolution result;
+		result.kind_ = TaskHistoryResolutionKind.unavailable;
+		result.unavailable_ = value;
+		return result;
+	}
+
+	HistoryAccess requireAccess() const
+	{
+		enforce(kind_ == TaskHistoryResolutionKind.access,
+			"History resolution does not contain readable history access");
+		return cast(HistoryAccess) access_;
+	}
+
+	UnavailableHistory requireUnavailable() const
+	{
+		enforce(kind_ == TaskHistoryResolutionKind.unavailable,
+			"History resolution does not contain unavailable-history detail");
+		return cast(UnavailableHistory) unavailable_;
+	}
+
+	string requireOrphanAgentName() const
+	{
+		enforce(kind_ == TaskHistoryResolutionKind.orphanAgent,
+			"History resolution does not contain an orphaned agent");
+		return orphanAgentName_;
+	}
+
+	string requireOrphanSessionId() const
+	{
+		enforce(kind_ == TaskHistoryResolutionKind.orphanAgent,
+			"History resolution does not contain an orphaned session ID");
+		return orphanSessionId_;
+	}
+}
+
+struct LiveHistoryContext
+{
+	Agent agent;
+	NativeHistoryProfile profile;
+	string sessionId;
+	bool resuming;
+}
+
+enum LiveHistoryWatchResolutionKind
+{
+	noLiveBinding,
+	awaitingPath,
+	target,
+}
+
+struct LiveHistoryWatchTarget
+{
+	LiveHistoryContext context;
+	string path;
+
+	package(cydo) bool matchesExactly(
+		scope const LiveHistoryWatchTarget other) const
+	{
+		return context.agent is other.context.agent
+			&& context.profile.sameHistory(other.context.profile)
+			&& context.sessionId == other.context.sessionId
+			&& path == other.path;
+	}
+}
+
+struct LiveHistoryWatchResolution
+{
+private:
+	LiveHistoryWatchResolutionKind kind_;
+	LiveHistoryContext context_;
+	LiveHistoryWatchTarget target_;
+
+public:
+	@property LiveHistoryWatchResolutionKind kind() const { return kind_; }
+
+	static LiveHistoryWatchResolution noLiveBinding()
+	{
+		LiveHistoryWatchResolution result;
+		result.kind_ = LiveHistoryWatchResolutionKind.noLiveBinding;
+		return result;
+	}
+
+	static LiveHistoryWatchResolution awaitingPath(LiveHistoryContext context)
+	{
+		validateLiveHistoryContext(context);
+		LiveHistoryWatchResolution result;
+		result.kind_ = LiveHistoryWatchResolutionKind.awaitingPath;
+		result.context_ = context;
+		return result;
+	}
+
+	static LiveHistoryWatchResolution target(LiveHistoryWatchTarget value)
+	{
+		validateLiveHistoryContext(value.context);
+		enforce(value.path.length > 0 && isAbsolute(value.path),
+			"Live history watch target must be an absolute path");
+		LiveHistoryWatchResolution result;
+		result.kind_ = LiveHistoryWatchResolutionKind.target;
+		result.context_ = value.context;
+		result.target_ = value;
+		return result;
+	}
+
+	LiveHistoryContext requireContext() const
+	{
+		enforce(kind_ == LiveHistoryWatchResolutionKind.awaitingPath
+			|| kind_ == LiveHistoryWatchResolutionKind.target,
+			"Live history watch resolution does not contain a context");
+		return cast(LiveHistoryContext) context_;
+	}
+
+	LiveHistoryWatchTarget requireTarget() const
+	{
+		enforce(kind_ == LiveHistoryWatchResolutionKind.target,
+			"Live history watch resolution does not contain a target");
+		return cast(LiveHistoryWatchTarget) target_;
+	}
+}
+
+private void validateLiveHistoryContext(ref LiveHistoryContext value)
+{
+	enforce(value.agent !is null,
+		"Live history context requires an Agent");
+	enforce(value.profile.driver == value.agent.driver,
+		"Live history context Agent and profile drivers must match");
+	enforce(value.profile.root.length > 0 && isAbsolute(value.profile.root),
+		"Live history context requires an absolute profile root");
+	enforce(value.sessionId.length > 0,
+		"Live history context requires a session ID");
+}
+
+private bool isReadableRegularFile(string path)
+{
+	if (!exists(path) || !isFile(path))
+		return false;
+	try
+	{
+		auto file = File(path, "r");
+		return true;
+	}
+	catch (Exception)
+		return false;
+}
+
+private void validateHistoryAccess(ref HistoryAccess value)
+{
+	auto context = LiveHistoryContext(value.agent, value.profile, value.sessionId);
+	validateLiveHistoryContext(context);
+	if (value.isDriverServed)
+		return;
+	enforce(value.path.length > 0 && isAbsolute(value.path),
+		"History access requires an absolute path");
+	if (value.target.isSession)
+		enforce(isReadableRegularFile(value.path),
+			"History access requires an existing readable regular file");
+}
+
+@JSONPartial struct RawHistorySource
+{
+	@JSONOptional JSONFragment cydo_primary;
+	@JSONOptional JSONFragment[] cydo_attached;
+
+	static string primary(string raw)
+	{
+		if (!raw.length)
+			return raw;
+		try
+		{
+			auto source = jsonParse!RawHistorySource(raw);
+			return source.cydo_primary.json.length ? source.cydo_primary.json : raw;
+		}
+		catch (Exception)
+			return raw;
+	}
 }

@@ -190,11 +190,12 @@ struct ModelChange
 	Nullable!string effort;
 }
 
-import cydo.domain.tasks.model : NativeRunHost, ResourceDiscovery, TaskResource;
+import cydo.agent.contract : ResourceDiscovery, TaskResource;
 
 mixin template ResourceSessionCallbacks()
 {
-	import cydo.domain.tasks.model : NativeRunHost, ResourceDiscovery, TaskResource;
+	import cydo.agent.contract : ResourceDiscovery, TaskResource;
+	import cydo.agent.session : NativeRunHost;
 	private bool delegate(ref ResourceDiscovery) resourceDiscovered;
 	private void delegate(TaskResource, string[]) resourceRows;
 
@@ -365,4 +366,25 @@ interface PermissionPromptSession
 		Promise!string delegate(PermissionPrompt, PermissionEscalation) dg);
 	@property void onToolPermissionRequestWithdrawn(void delegate(string toolUseId) dg);
 	@property void onPreToolUse(ToolCallRuling delegate(ToolPermissionRequest) dg);
+}
+
+enum NativeRunOutcome { none, completed, failed }
+
+struct NativeRunView
+{
+	bool running;
+	NativeRunOutcome outcome;
+	bool hostGone;
+}
+
+interface NativeRunWatch
+{
+	void cancel();
+}
+
+interface NativeRunHost
+{
+	/// Push the current view synchronously, then changes and confirmed host exit.
+	NativeRunWatch watch(string threadId, void delegate(NativeRunView) push);
+	Promise!void interruptThread(string threadId);
 }

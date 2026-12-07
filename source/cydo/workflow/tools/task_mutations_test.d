@@ -25,7 +25,7 @@ import cydo.protocol : TaskReloadReason;
 import cydo.protocol : ContentBlock, TranslatedEvent;
 import cydo.domain.tasks.history_operations : NativeSessionState;
 import cydo.workflow.history.jsonl_store : HistoryForkDestination;
-import cydo.workflow.history.native_history : HistoryAccess, TaskHistoryResolution;
+import cydo.agent.contract : HistoryAccess, TaskHistoryResolution;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.workflow.tasks.mutations : MutationTestRunner, makeTestTaskMutationService, TaskMutationServiceHost;
 

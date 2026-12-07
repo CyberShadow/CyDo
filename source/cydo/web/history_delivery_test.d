@@ -17,11 +17,10 @@ import ae.utils.time.types : AbsTime;
 
 import cydo.agent.contract : Agent, DriverHistory, HistoryTarget;
 import cydo.domain.tasks.history_operations : HistoryOperations;
-import cydo.domain.tasks.model : ErrorMessage, HistoryOperationsMessage, TaskData, TaskHistoryEndMessage,
-	TaskHistoryStartMessage, Watermark, parseRawTaskEnvelope;
+import cydo.domain.tasks.model : ErrorMessage, HistoryOperationsMessage, TaskData, TaskHistoryEndMessage, TaskHistoryStartMessage, Watermark, parseRawTaskEnvelope;
 import cydo.foundation.testing : TestDir, drainNextTicks;
 import cydo.protocol : TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent, historyFrame;
-import cydo.workflow.history.native_history : HistoryAccess, TaskHistoryResolution;
+import cydo.agent.contract : HistoryAccess, TaskHistoryResolution;
 import cydo.workflow.history.operations : HistoryBoundaryEvent;
 import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture, HistoryBroadcastPlan,
 	HistoryEventPipeline, HistoryEventPipelineHost, ResourceFeedPipelineFixture, StubWebSocketAdapter,
@@ -610,7 +609,7 @@ unittest
 unittest
 {
 	import ae.net.asockets : DisconnectType;
-	import cydo.domain.tasks.model : TaskResource;
+	import cydo.agent.contract : TaskResource;
 	import cydo.protocol : TaskResourceKind;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.web.client_hub : ClientHub;

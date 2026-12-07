@@ -740,8 +740,7 @@ static:
 		import cydo.runtime.launch.sandbox : prepareProcessLaunch;
 		import cydo.runtime.launch.types : AgentScopeHost, ProcessLaunch;
 		import cydo.runtime.config : memoryLimitingInUse;
-		import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
-			resolveNativeHistoryContext;
+		import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, resolveNativeHistoryContext;
 
 		initLogger();
 		auto configDir = resolveConfigDir();

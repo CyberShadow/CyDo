@@ -1,5 +1,7 @@
 module cydo.web.session_delivery_test;
 
+version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner;
+
 version (unittest) import cydo.agent.resolver : testTaskAgent;
 
 version (unittest):
@@ -17,12 +19,15 @@ import ae.utils.json : JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
+import cydo.agent.contract : ResourceLiveState, SessionConfig;
+import cydo.agent.drivers.codex : CodexAgent;
+import cydo.agent.resolver : testTaskAgent;
 import cydo.agent.process : ExecFailure;
 import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
-import cydo.protocol : TaskCapabilities, TaskReloadReason;
+import cydo.protocol : TaskCapabilities, TaskReloadReason, TaskResourceKind;
 import cydo.protocol : ContentBlock, ProcessExitEvent, TranslatedEvent, markdownLiteral, translatedEventAs;
 import cydo.runtime.config : AgentDriver, CydoConfig;
-import cydo.workflow.history.native_history : TaskHistoryResolution;
+import cydo.agent.contract : TaskHistoryResolution;
 import cydo.domain.tasks.model : PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TaskData, TaskStatus;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.workflow.sessions.yield_gates : YieldGateFinding;
@@ -1789,4 +1794,166 @@ unittest
 	exercise(new DeferredExitTestAgent);
 	exercise(new UnattachedExitTestCodexAgent);
 	exercise(new UnattachedExitTestCodexAgent, true);
+}
+
+version (unittest) private enum CodexChildTeardown { close, exit, displaced }
+
+version (unittest) private final class CodexRouteCapabilityProbe : CodexAgent
+{
+	override TaskCapabilities capabilities(TaskResourceKind kind, const ResourceLiveState state) pure
+	{
+		return TaskCapabilities(manage: kind == TaskResourceKind.codex_thread && state.routeAttached);
+	}
+}
+
+version (unittest) private void checkCodexChildRouteTeardown(CodexChildTeardown path)
+{
+	import std.algorithm : canFind, sort;
+	import cydo.agent.contract : ResourceDiscovery;
+	import cydo.agent.drivers.codex : CodexChildRouteFixture, CodexSession, makeUnattachedCodexSessionForTest;
+	import cydo.agent.drivers.codex.rpc : ThreadUnsubscribeParams;
+	import cydo.agent.session : NativeRunView;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.web.snapshots : buildTaskEntry;
+	import cydo.domain.tasks.model : TaskData, TaskStatus, Watermark;
+	import cydo.agent.contract : TaskResource;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+	import cydo.workflow.sessions.task_runner : TaskSessionRunner, TaskSessionRunnerHost;
+
+	auto f = new CodexChildRouteFixture("owner");
+	auto ownerTask = TaskData(f.ownerTid, "workspace", "/work");
+	ownerTask.status = TaskStatus.active;
+	auto child = TaskData(2, "workspace", "/work");
+	auto grandchild = TaskData(3, "workspace", "/work");
+	child.resource = TaskResource(TaskResourceKind.codex_thread, "child");
+	child.title = "Child";
+	child.status = TaskStatus.completed;
+	child.parentTid = ownerTask.tid;
+	grandchild.resource = TaskResource(TaskResourceKind.codex_thread, "grandchild");
+	grandchild.title = "Grandchild";
+	grandchild.parentTid = child.tid;
+	child.history.reset(Watermark.driverServed());
+	grandchild.history.reset(Watermark.driverServed());
+	TaskData*[int] tasks = [1: &ownerTask, 2: &child, 3: &grandchild];
+	int[] snapshots;
+	int releases;
+	auto agent = new CodexRouteCapabilityProbe;
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int tid) => tasks[tid],
+		publishTaskSnapshot: (int tid) { snapshots ~= tid; },
+	));
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => tasks[tid],
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
+		openToolCalls: (int tid) {},
+		startJsonlWatch: (int tid) {},
+		closeToolCalls: (int tid) {},
+		broadcastHistoryOperations: (int tid) {},
+		discoverResource: (int tid, ref ResourceDiscovery report) {
+			assert(tid == ownerTask.tid && report.resource == child.resource);
+			assert(report.runId is null);
+			return true;
+		},
+		releaseResourceRuns: (int tid) {
+			assert(tid == ownerTask.tid);
+			++releases;
+			pipeline.releaseResourceRun(child.tid);
+		},
+		codexRunResources: (int) => [child.tid, grandchild.tid],
+		applyNativeRun: (int tid, NativeRunView view) { tasks[tid].resourceNativeRun = view; },
+		shuttingDown: () => false,
+		appendResourceEvent: (int, TranslatedEvent) {},
+		publishTaskSnapshot: (int tid) { snapshots ~= tid; },
+	));
+	auto profile = NativeHistoryProfile(AgentDriver.codex, "/profile");
+	if (path == CodexChildTeardown.displaced)
+	{
+		ownerTask.agentSessionId = "owner";
+		runner.installResourceTestOwner(ownerTask.tid, f.owner, agent, profile);
+	}
+	else
+		runner.bindResourceTestOwner(ownerTask.tid, f.owner, agent, profile);
+	snapshots = null;
+
+	foreach (task; [&child, &grandchild])
+	{
+		assert(runner.attachResourceRoute(ownerTask.tid, task.tid));
+		assert(!runner.attachResourceRoute(ownerTask.tid, task.tid));
+		assert(f.server.hasThreadRouteForTest(task.resource.id));
+		assert(runner.admitTask(*task).capabilities.manage);
+	}
+	assert(snapshots == [child.tid, grandchild.tid]);
+	snapshots = null;
+	assert(f.connection.sentMessages.length == 0);
+
+	f.status("child", "active");
+	assert(buildTaskEntry(child, 0, false, false, child.projectPath, agent, "", false, 0, TaskCapabilities.init).status == "active");
+
+	CodexSession replacement;
+	final switch (path)
+	{
+		case CodexChildTeardown.close:
+			runner.resourceSessionForTask(child).end(EndMode.finishTurn);
+			assert(child.isRunning(false));
+			f.status("child", "idle");
+			f.owner.end(EndMode.finishTurn);
+			f.server.confirmedExit(0);
+			break;
+		case CodexChildTeardown.exit:
+			f.server.confirmedExit(1);
+			break;
+		case CodexChildTeardown.displaced:
+			void delegate(int) confirmedExit;
+			replacement = makeUnattachedCodexSessionForTest(ownerTask.tid, SessionConfig.init, confirmedExit);
+			runner.installResourceTestOwner(ownerTask.tid, replacement, agent, profile);
+			assert(runner.sessionForTask(ownerTask.tid) is replacement);
+			assert(!f.server.hasThreadRouteForTest("child") && !f.server.hasThreadRouteForTest("grandchild"));
+			assert(!child.isRunning(false));
+			f.status("child", "idle");
+			f.owner.end(EndMode.finishTurn);
+			f.server.confirmedExit(0);
+			break;
+	}
+	drainNextTicksAndDueTimers();
+	assert(f.server.dead);
+	auto entry = buildTaskEntry(child, 0, false, false, child.projectPath, agent, "", false, 0, TaskCapabilities.init);
+	assert(releases == 1 && entry.status == "completed" && !entry.isProcessing);
+	assert(runner.sessionForTask(ownerTask.tid) is replacement);
+	foreach (id; ["owner", "child", "grandchild"])
+		assert(!f.server.hasThreadRouteForTest(id));
+	foreach (task; [&child, &grandchild])
+		assert(!runner.admitTask(*task).capabilities.manage);
+	assert(snapshots.canFind(child.tid) && snapshots.canFind(grandchild.tid));
+	if (path == CodexChildTeardown.exit)
+		assert(f.connection.sentMessages.length == 0);
+	else
+	{
+		string[] released;
+		foreach (i; 0 .. 3)
+		{
+			auto request = f.connection.takeRequest("thread/unsubscribe");
+			released ~= jsonParse!ThreadUnsubscribeParams(toJson(request.params)).threadId;
+		}
+		assert(released.sort().release == ["child", "grandchild", "owner"]);
+		assert(f.connection.sentMessages.length == 0);
+	}
+}
+
+@("Closing an owner unsubscribes its child and grandchild before shutdown")
+unittest
+{
+	checkCodexChildRouteTeardown(CodexChildTeardown.close);
+}
+
+@("Owner server exit removes child routes and republishes their snapshots")
+unittest
+{
+	checkCodexChildRouteTeardown(CodexChildTeardown.exit);
+}
+
+@("Replacing the owner closes its previous child routes")
+unittest
+{
+	checkCodexChildRouteTeardown(CodexChildTeardown.displaced);
 }

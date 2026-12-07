@@ -63,11 +63,8 @@ import cydo.web.snapshots : buildAgentsList, buildNoticesList,
 import cydo.workflow.tools.live_calls : LiveToolCalls, LiveToolCallsHost;
 import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline,
 	HistoryEventPipelineHost, LocalUserProvenance;
-import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv,
-	HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind,
-	LiveHistoryWatchTarget, ResolvedNativeHistoryContext,
-	TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory,
-	UnavailableHistoryKind, resolveNativeHistoryContext, unavailableHistoryBody;
+import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, resolveNativeHistoryContext, unavailableHistoryBody;
+import cydo.agent.contract : HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.workflow.history.abbrev : MessageTextFields, messageText;
 import cydo.domain.tasks.history_operations : CompactOperation, CompactionMechanism, HistoryOperations, NativeSessionState;
 import cydo.workflow.history.operations : compactionMechanism, HistoryBoundaryEvent, selectHistoryOperations;
@@ -76,7 +73,7 @@ import cydo.workflow.system_message_normalizer : SystemMessageNormalizer,
 	SystemMessageNormalizerHost;
 import cydo.workflow.tasks.derived_text : DerivedTextJobs, DerivedTextJobsHost;
 version (unittest) import cydo.workflow.tasks.derived_text : makeTestDerivedTextJobs;
-import cydo.workflow.tasks.capabilities : taskCapabilities;
+import cydo.workflow.sessions.capabilities : taskCapabilities;
 import cydo.workflow.tasks.mutations : MutationReplySocket, TaskMutationService, TaskMutationServiceHost;
 version (unittest) import cydo.workflow.tasks.mutations : makeTestTaskMutationService;
 import cydo.workflow.tools.backend : taskTypeChangeResetReasons, UserTaskSpec, WorkflowToolsBackend, WorkflowToolsHost;
@@ -138,7 +135,8 @@ import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	tryKnownSystemMessageMatch, KnownSystemMessageMatch;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.agent.queue_operation : isQueueOperationType;
-import cydo.domain.tasks.model : NativeRunOutcome, NativeRunView;
+import cydo.agent.session : NativeRunOutcome, NativeRunView;
+import cydo.agent.contract : ResourceDiscovery, TaskResource, ResourceRunState, RawHistorySource;
 import cydo.domain.tasks.model;
 import cydo.domain.tasks.lifecycle : TaskLifecycle, TaskNotificationChange, TaskTypeChange;
 import cydo.foundation.text.title : truncateTitle;
@@ -9365,7 +9363,7 @@ version (unittest) private final class GatedSubmissionFixture
 	TestDir attachClaudeMirror(int tid, string path = null, bool resuming = false)
 	{
 		import cydo.runtime.launch.types : NativeHistoryProfile;
-		import cydo.workflow.history.native_history : LiveHistoryContext;
+		import cydo.agent.contract : LiveHistoryContext;
 
 		auto agent = app.agentsByName["claude"];
 		auto scratch = TestDir("a");
@@ -26874,7 +26872,7 @@ unittest
 	import cydo.agent.drivers.claude_branches : claudeRewindMarkers;
 	import std.algorithm : canFind;
 	import std.uuid : randomUUID;
-	import cydo.domain.tasks.model : RawHistorySource;
+	import cydo.agent.contract : RawHistorySource;
 
 	enum capture = import("claude-virtual/rewind-repeat.jsonl");
 	auto scratch = TestDir("a");

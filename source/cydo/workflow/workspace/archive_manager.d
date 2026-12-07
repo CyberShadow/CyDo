@@ -372,7 +372,7 @@ private:
 		});
 	}
 
-	bool isEffectivelyArchivedByAncestor(const ArchiveTaskSnapshot[int] tasks, int tid)
+	package(cydo) bool isEffectivelyArchivedByAncestor(const ArchiveTaskSnapshot[int] tasks, int tid)
 	{
 		int current = tid;
 		for (;;)
@@ -775,7 +775,7 @@ unittest
 }
 
 version (unittest)
-private class ArchiveQueueFixture
+package(cydo) class ArchiveQueueFixture
 {
 	import std.typecons : Tuple, tuple;
 
@@ -1235,133 +1235,6 @@ unittest // A second archive request in the same tick is rejected on an initiall
 	assert(fixture.plans == [tuple(root, ArchiveState.Archived)]);
 	assert(fixture.writes == [tuple(root, true)]);
 	assert(fixture.tasks[root].archived && !fixture.tasks[root].archiving);
-}
-
-@("Worktree archive ancestry is transparent through virtual task rows")
-unittest
-{
-	import std.algorithm.iteration : map;
-	import std.algorithm.searching : canFind;
-	import std.algorithm.sorting : sort;
-	import std.array : array, join;
-	import std.typecons : tuple;
-	import cydo.domain.tasks.model : TaskListEntry;
-	import cydo.protocol : TaskResourceKind;
-	import cydo.web.snapshots : partitionTaskListEntries;
-
-	enum owner = 1;
-	enum preUndo = 2;
-	enum codexChild = 3;
-	enum preUndoFork = 4;
-	enum codexChildFork = 5;
-	enum forkDescendant = 6;
-
-	auto gitEnv = testGitEnvironment();
-	auto scratch = TestDir("am");
-	auto fixture = new ArchiveQueueFixture(gitEnv, scratch.path);
-	fixture.addTask(owner);
-	fixture.addTask(preUndo, owner, true);
-	fixture.addTask(codexChild, owner, true);
-	fixture.addTask(preUndoFork, preUndo);
-	fixture.addTask(codexChildFork, codexChild);
-	fixture.addTask(forkDescendant, codexChildFork);
-
-	string[] mismatches;
-	void transition(int tid, bool archived, int[] expectedOps)
-	{
-		auto previousCount = fixture.plans.length;
-		fixture.request(tid, archived);
-		socketManager.loop();
-		assert(fixture.errors.length == 0);
-		assert(fixture.plans.length == previousCount + 1);
-		assert(fixture.tasks[tid].archived == archived && !fixture.tasks[tid].archiving);
-		assert(fixture.writes[$ - 1] == tuple(tid, archived));
-
-		auto plan = fixture.lastPlan;
-		assert(plan.goal == (archived ? ArchiveState.Archived : ArchiveState.Unarchived));
-		auto actualOps = plan.ops.map!(op => op.tid).array;
-		actualOps.sort();
-		if (actualOps != expectedOps)
-			mismatches ~= format!"task %d, archived=%s, owner archived=%s, virtual parents archived=[%s, %s]: expected ops %s, got %s"(
-				tid, archived, fixture.tasks[owner].archived, fixture.tasks[preUndo].archived, fixture.tasks[codexChild].archived,
-				expectedOps, actualOps);
-		if (fixture.tasks[tid].virtualResource)
-			assert(plan.cleanupTmpPath.length == 0);
-		foreach (id, taskDir; fixture.taskDirs)
-		{
-			auto task = fixture.tasks[id];
-			const archived = taskArchiveState(task.archived, task.virtualResource,
-				fixture.manager.isEffectivelyArchivedByAncestor(fixture.tasks, id)).effective;
-			assert(hasArchiveRef(fixture.repoDir, id) == archived, format!"archive ref for %d"(id));
-			assert(exists(worktreePathForTaskDir(taskDir)) != archived, format!"worktree for %d"(id));
-		}
-		TaskListEntry[] entries;
-		foreach (id, task; fixture.tasks)
-		{
-			auto entry = TaskListEntry(tid: id, parent_tid: task.parentTid, archived: task.archived);
-			if (id == preUndo)
-				entry.resource_kind = cast(string) TaskResourceKind.claude_pre_undo;
-			if (id == codexChild)
-				entry.resource_kind = cast(string) TaskResourceKind.codex_thread;
-			entries ~= entry;
-		}
-		foreach (bucket, listed; partitionTaskListEntries(entries))
-			foreach (entry; listed)
-				if (!fixture.tasks[entry.tid].virtualResource && (bucket == 3) != hasArchiveRef(fixture.repoDir, entry.tid))
-					mismatches ~= format!"snapshot and worktree archive state differ for task %d after transitioning task %d to archived=%s"(
-						entry.tid, tid, archived);
-	}
-
-	auto ownerOps = [owner, preUndoFork, codexChildFork, forkDescendant];
-	transition(owner, true, ownerOps);
-	foreach (forkTid; [preUndoFork, codexChildFork])
-	{
-		assert(fixture.manager.isEffectivelyArchivedByAncestor(fixture.tasks, forkTid));
-		transition(forkTid, true, []);
-		transition(forkTid, false, []);
-	}
-	transition(owner, false, ownerOps);
-
-	foreach (virtualTid, forkTid; [preUndo: preUndoFork, codexChild: codexChildFork])
-	{
-		fixture.tasks[forkTid].running = true;
-		fixture.pendingBatchParents[forkTid] = owner;
-		fixture.pendingResultLookups = null;
-		transition(virtualTid, true, []);
-		assert(!fixture.pendingResultLookups.canFind(forkTid));
-		assert(!fixture.tasks[forkTid].archived);
-
-		auto previousCount = fixture.plans.length;
-		fixture.request(owner, true);
-		socketManager.loop();
-		assert(fixture.errors == [tuple(owner, format!"Cannot archive: task %d is still running"(forkTid))]);
-		fixture.errors = null;
-
-		fixture.tasks[forkTid].running = false;
-		fixture.request(owner, true);
-		socketManager.loop();
-		assert(fixture.errors == [
-			tuple(owner, format!"Task %d cannot be archived yet: its parent task %d has not received its result."(
-				forkTid, owner)),
-		]);
-		assert(fixture.plans.length == previousCount);
-		assert(!fixture.tasks[owner].archived && !fixture.tasks[owner].archiving);
-		fixture.errors = null;
-		fixture.pendingBatchParents.remove(forkTid);
-	}
-	foreach (forkTid; [preUndoFork, codexChildFork, forkDescendant])
-		assert(!fixture.manager.isEffectivelyArchivedByAncestor(fixture.tasks, forkTid));
-	transition(preUndoFork, true, [preUndoFork]);
-	transition(preUndoFork, false, [preUndoFork]);
-	transition(codexChildFork, true, [codexChildFork, forkDescendant]);
-	transition(codexChildFork, false, [codexChildFork, forkDescendant]);
-	transition(owner, true, ownerOps);
-	transition(owner, false, ownerOps);
-
-	transition(preUndo, false, []);
-	transition(codexChild, false, []);
-
-	assert(mismatches.length == 0, mismatches.join("\n"));
 }
 
 @("An archived ancestor suppresses filesystem changes during a queued child archive")

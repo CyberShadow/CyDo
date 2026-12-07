@@ -19,7 +19,7 @@ import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, TaskEventEnvelope, 
 import cydo.protocol.context_order : ContextOrder;
 import cydo.agent.contract : InterruptedToolCallRepair;
 import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence, createForkTask, noSourceLine;
-import cydo.workflow.history.native_history : HistoryAccess;
+import cydo.agent.contract : HistoryAccess;
 import cydo.runtime.config : AgentDriver;
 
 struct HistorySnapshotBoundary
@@ -1123,7 +1123,7 @@ unittest
 	import std.uuid : randomUUID;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.agent.drivers.claude_branches : claudeRewindMarkers;
-	import cydo.domain.tasks.model : TaskResource;
+	import cydo.agent.contract : TaskResource;
 	import cydo.protocol : TaskResourceKind;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.agent.contract : HistoryTarget;

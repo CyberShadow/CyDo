@@ -16,7 +16,7 @@ import cydo.agent.drivers.codex.rpc : ThreadItemEntry, ThreadItemsListParams,
 	ThreadItemsListResult, ThreadListParams, ThreadListResult, ThreadMetadata, ThreadMetadataResult, ThreadReadParams,
 	ThreadTurnsListParams, ThreadTurnsListResult, Turn;
 import cydo.agent.drivers.codex.thread_items : attachUserBoundary, codexChildTitle, translateThreadHistory;
-import cydo.domain.tasks.model : ResourceDiscovery, ResourceRunState, TaskResource;
+import cydo.agent.contract : ResourceDiscovery, ResourceRunState, TaskResource;
 import cydo.foundation.system.framing : isSystemFramed;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ItemStartedEvent,
 	TaskResourceKind, TranslatedEvent, TurnStopEvent, translatedEventAs;
@@ -814,7 +814,7 @@ unittest
 {
 	import ae.utils.json : JSONFragment, JSONPartial;
 	import cydo.agent.drivers.codex.thread_items_fixtures : coldDescendantsCapture;
-	import cydo.domain.tasks.model : ResourceDiscovery, ResourceRunState;
+	import cydo.agent.contract : ResourceDiscovery, ResourceRunState;
 	import cydo.foundation.text.jsonl : jsonlRows;
 	import std.algorithm : map;
 	import std.array : array;
@@ -863,7 +863,7 @@ unittest
 @("Cold Codex discoveries ignore native status and preserve direct input and titles")
 unittest
 {
-	import cydo.domain.tasks.model : ResourceDiscovery, ResourceRunState;
+	import cydo.agent.contract : ResourceDiscovery, ResourceRunState;
 
 	auto thread = toJson(ThreadMetadataResult(ThreadMetadata("root", "paginated", null,
 		"/work", "0.171.0", null, "openai", "")));

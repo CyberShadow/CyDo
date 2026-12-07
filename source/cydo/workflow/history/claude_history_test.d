@@ -50,8 +50,7 @@ unittest
 	import cydo.protocol : HistoryBoundary, HistoryBoundaryKind;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.history.jsonl_tracker : JsonlTracker;
-	import cydo.workflow.history.native_history : LiveHistoryContext, LiveHistoryWatchTarget,
-		LiveHistoryWatchResolution;
+	import cydo.agent.contract : LiveHistoryContext, LiveHistoryWatchTarget, LiveHistoryWatchResolution;
 
 	enum tid = 1;
 	enum seq = 7;
@@ -122,4 +121,104 @@ unittest
 		assert(result.outcomes[1].kind == ClaudeQueueOutcomeKind.turnStart);
 		assert(result.outcomes[2].kind == ClaudeQueueOutcomeKind.turnStart);
 	}
+}
+
+@("Claude transcript capture drains respect the live run tail")
+unittest
+{
+	import cydo.domain.tasks.model : ResourceRunTail;
+	import std.json : parseJSON;
+	import ae.utils.json : toJson;
+	import cydo.agent.contract : HistoryReplay, HistoryTarget, ResourceDiscovery, TaskResource;
+	import cydo.protocol : TaskResourceKind;
+	import cydo.foundation.text.jsonl : jsonlRows;
+
+	struct CaptureResource
+	{
+		string id;
+		string disk;
+		size_t flushes;
+	}
+
+	void check(string capture, string owner, CaptureResource[] resources)
+	{
+		struct Replay
+		{
+			ResourceRunTail tail;
+			HistoryReplay history;
+			TranslatedEvent[] events;
+			size_t flushed;
+		}
+		Replay[string] replays;
+		auto agent = new ClaudeCodeAgent;
+		foreach (resource; resources)
+			replays[resource.id] = Replay(history: agent.createHistoryReplay(
+				HistoryTarget(TaskResourceKind.claude_subagent, resource.id)));
+
+		auto session = new ClaudeCodeSession("true", owner);
+		scope (exit) killAndAwaitExit(session);
+		size_t observations;
+		session.onResourceDiscovered = (ref ResourceDiscovery discovery) {
+			if (!discovery.toolUseId.length)
+				return false;
+			auto replay = discovery.resource.id in replays;
+			assert(replay !is null);
+			replay.tail.observe(discovery.runId, discovery.runState);
+			observations++;
+			return true;
+		};
+		session.onResourceRows = (TaskResource source, string[] rows) {
+			auto replay = source.id in replays;
+			assert(replay !is null && replay.tail.holds);
+			foreach (row; rows)
+				replay.events ~= replay.history.translateHistoryLine(row, 0);
+		};
+		session.onOutput = (TranslatedEvent event) {
+			if (agent.isTurnResult(event.translated))
+				foreach (ref replay; replays)
+					if (replay.tail.deliver())
+					{
+						replay.events ~= replay.history.flushHistoryReplay();
+						replay.flushed++;
+					}
+		};
+		foreach (line; capture.jsonlRows)
+			session.translateLiveLine(line);
+		foreach (resource; resources)
+		{
+			auto disk = agent.createHistoryReplay(HistoryTarget(TaskResourceKind.claude_subagent, resource.id));
+			TranslatedEvent[] expected;
+			foreach (line; resource.disk.jsonlRows)
+				expected ~= disk.translateHistoryLine(line, 0);
+			expected ~= disk.finishHistoryReplay();
+			auto actual = &replays[resource.id];
+			assert(actual.flushed == resource.flushes, resource.id);
+			assert(!actual.tail.holds);
+			assert(expected.length == actual.events.length, resource.id);
+			foreach (i, ref event; actual.events)
+			{
+				assert(parseJSON(event.translated) == parseJSON(expected[i].translated), resource.id);
+				assert(event.ts == expected[i].ts, resource.id);
+			}
+		}
+
+		auto id = resources[0].id;
+		session.translateLiveLine(`{"type":"system","subtype":"task_started","task_type":"local_agent",`
+			~ `"task_id":` ~ toJson(id) ~ `,"description":"Revived","run_id":"next"}`);
+		auto before = observations;
+		session.translateLiveLine(`{"type":"system","subtype":"task_notification","status":"completed",`
+			~ `"task_id":` ~ toJson(id) ~ `,"run_id":"previous"}`);
+		assert(observations == before, "Stale notifications must never reach the run tail");
+		assert(!replays[id].tail.deliver());
+	}
+
+	check(import("claude-virtual/steered-frames.jsonl"), "93faf324-bb26-4089-b33b-d01f78ee0e00",
+		[CaptureResource("a568ac5be151401a4", import("claude-virtual/steered.jsonl"), 1)]);
+	check(import("claude-virtual/revived-live-routing.jsonl"), "bf744ec4-a162-47c2-9674-9af17b75f05e",
+		[CaptureResource("aed2b82bd39699839", import("claude-virtual/revived.jsonl"), 2)]);
+	check(import("claude-virtual/nested-live-routing.jsonl"), "baa8b8e5-bc3f-4477-8518-7250fc10c10f", [
+		CaptureResource("afaa7ab59854c8f71", import("claude-virtual/bash.jsonl"), 1),
+		CaptureResource("aa16c6e389830d865", import("claude-virtual/nested-parent.jsonl"), 1),
+		CaptureResource("af7d5bd0d343db74f", import("claude-virtual/nested-child.jsonl"), 1),
+	]);
 }

@@ -1140,8 +1140,12 @@ const TranscriptHost = memo(function TranscriptHost({
       onApproveRetry={
         task.alive && task.canApproveRetry ? onApproveRetry : undefined
       }
-      onEditMessage={task.canEditMessage && !task.alive ? onEditMessage : undefined}
-      onEditRawEvent={task.canEditRawEvent && !task.alive ? onEditRawEvent : undefined}
+      onEditMessage={
+        task.canEditMessage && !task.alive ? onEditMessage : undefined
+      }
+      onEditRawEvent={
+        task.canEditRawEvent && !task.alive ? onEditRawEvent : undefined
+      }
       onViewFile={openFileViewer}
       itemEnrichments={task.itemEnrichments}
       subtaskEnd={subtaskEnd}

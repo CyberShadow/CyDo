@@ -36,7 +36,6 @@ import cydo.domain.storage.persistence : Durability, PersistedBatch, QuestionRec
 import cydo.agent.session : AgentSession, SessionSubmissionCancelled, TaskWakeFailed;
 import cydo.domain.tasks.model;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange, TaskTypeChange;
-import cydo.workflow.tasks.capabilities : taskCapabilities;
 import cydo.foundation.platform.path : canonicalProjectPath;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind,
 	followUpFromParentSubject, handoffSubject, modeSwitchSubject,

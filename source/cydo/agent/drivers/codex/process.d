@@ -26,7 +26,7 @@ import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, ProcessEnd
 	SandboxInitLaunch, scheduleOwnerExit;
 import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TranslatedEvent,
 	makeUnrecognizedEvent, markdownLiteral;
-import cydo.domain.tasks.model : NativeRunHost, NativeRunOutcome, NativeRunView, NativeRunWatch;
+import cydo.agent.session : NativeRunHost, NativeRunOutcome, NativeRunView, NativeRunWatch;
 
 // ---------------------------------------------------------------------------
 // AppServerProcess — manages a `codex app-server` process via JSON-RPC 2.0.
@@ -898,7 +898,7 @@ class AppServerProcess : NativeRunHost
 			shutdown();
 	}
 
-	version (unittest) package bool hasThreadRouteForTest(string threadId)
+	version (unittest) package(cydo) bool hasThreadRouteForTest(string threadId)
 	{
 		return (threadId in sessions) !is null;
 	}

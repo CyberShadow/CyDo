@@ -7,7 +7,7 @@ import cydo.domain.tasks.history_operations : CompactOperation, CompactionMechan
 	HistoryOperationMechanism, HistoryOperations, NativeSessionState;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind;
 import cydo.runtime.config : AgentDriver;
-import cydo.workflow.history.native_history : HistoryAccess;
+import cydo.agent.contract : HistoryAccess;
 
 CompactionMechanism compactionMechanism(AgentDriver driver)
 {
@@ -321,6 +321,8 @@ unittest
 unittest
 {
 	import cydo.agent.drivers.pi : PiAgent;
+	import cydo.agent.contract : ResourceLiveState;
+	import cydo.protocol : TaskResourceKind;
 	import std.traits : EnumMembers;
 
 	foreach (state; [EnumMembers!NativeSessionState])
@@ -329,7 +331,7 @@ unittest
 	auto pi = new PiAgent;
 	assert(!supportsMessageEditing(pi));
 	assert(!supportsRawEventEditing(pi));
-	assert(!pi.supportsFileRevert);
+	assert(!pi.capabilities(TaskResourceKind.whole_session, ResourceLiveState.init).file_revert);
 	assert(!hasPersistedBoundaryOperations(AgentDriver.pi));
 }
 

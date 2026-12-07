@@ -21,7 +21,7 @@ import ae.utils.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJso
 import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.contract : HistoryTarget, Agent, DriverHistory, DriverHistoryLaunch, DriverHistoryLockPolicy, SessionConfig;
-import cydo.workflow.tasks.capabilities : taskCapabilities;
+import cydo.workflow.sessions.capabilities : taskCapabilities;
 import cydo.protocol : TaskCapabilities, TaskResourceKind;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
@@ -44,16 +44,13 @@ import cydo.runtime.launch.sandbox_materialization : taskTmpAgentPath, taskTmpHo
 import cydo.runtime.launch.types : RuntimeDirBase, AgentSandboxConfig, AgentScopeHost, NativeHistoryProfile,
 	MemoryKill, MemoryKiller, NativeHistoryRule, ProcessLaunch, TaskIsolationOverrides;
 import launchSandbox = cydo.runtime.launch.sandbox;
-import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv,
-	HistoryAccess, LiveHistoryContext, LiveHistoryWatchResolution,
-	LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget,
-	ResolvedNativeHistoryContext, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory,
-	UnavailableHistoryKind, resolveNativeHistoryContext;
+import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, PreparedNativeHistoryEnv, ResolvedNativeHistoryContext, resolveNativeHistoryContext;
+import cydo.agent.contract : HistoryAccess, LiveHistoryContext, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.agent.drivers.claude : ClaudeCodeSession;
 import cydo.agent.drivers.codex : CodexAgent, CodexForkSourceOwner, CodexSession;
-import cydo.domain.tasks.model : NativeRunHost, NativeRunView, NativeRunWatch, NativeUndoState, PendingContinuation, ProcessState, ResourceDiscovery,
-	TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake,
-	TaskData, TaskResource, TaskStatus, ownerTid, resourceIdentity;
+import cydo.domain.tasks.model : NativeUndoState, PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TurnResult, submitThroughWake, TaskData, TaskStatus, ownerTid, resourceIdentity;
+import cydo.agent.contract : ResourceDiscovery, TaskResource;
+import cydo.agent.session : NativeRunHost, NativeRunView, NativeRunWatch;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionEscalation, PermissionPrompt,
 	PermissionSettings, ToolCallRuling;
@@ -1737,7 +1734,7 @@ class TaskSessionRunner
 
 		auto owner = ownerTid(*td, host_.getTask);
 		auto ownerAgent = taskAgent(owner);
-		import cydo.domain.tasks.model : ResourceRunState;
+		import cydo.agent.contract : ResourceRunState;
 
 		TaskHistoryResolution resolution;
 		try
@@ -6324,7 +6321,7 @@ unittest
 
 unittest
 {
-	import cydo.workflow.tasks.capabilities : taskCapabilities;
+	import cydo.workflow.sessions.capabilities : taskCapabilities;
 
 	auto task = TaskData(1, "local", "/tmp");
 	auto claude = new ClaudeCodeAgent;
@@ -7623,7 +7620,7 @@ unittest
 {
 	import std.file : mkdirRecurse, remove, rmdir, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
-	import cydo.domain.tasks.model : TaskResource;
+	import cydo.agent.contract : TaskResource;
 	import cydo.protocol : TaskResourceKind;
 
 	auto scratch = TestDir("a");
@@ -8707,4 +8704,260 @@ unittest
 			assert(selected.name.state == TaskAgentState.unallocatedPool);
 			assert(selected.name.require() == "claude");
 		});
+}
+
+version (unittest) private enum ChildHistoryServer { registered, liveOwner, pooled }
+
+version (unittest) private void readChildHistoryUsing(ChildHistoryServer source)
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.domain.tasks.model : TaskData, Watermark;
+	import cydo.agent.contract : TaskResource;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : TurnStopEvent;
+	import ae.utils.jsonrpc : JsonRpcResponse;
+	import cydo.agent.contract : DriverHistory, DriverHistoryLaunch, HistoryTarget;
+	import cydo.agent.drivers.codex : RouteOwnerKind, SO, TestCodexConnection, startCodexResourceTurnForTest;
+	import cydo.agent.drivers.codex.rpc : SessionThreadStartResult;
+
+	enum ownerId = "owner";
+	enum childId = "child";
+	enum ownerTid = 1;
+	enum childTid = 2;
+	auto agent = new CodexAgent;
+	agent.setSystemKeyword("SYSTEM");
+	auto profile = NativeHistoryProfile(AgentDriver.codex, "/profile");
+	auto ownerConnection = new TestCodexConnection;
+	auto ownerServer = makeTestAppServerProcess(ownerConnection);
+	auto ownerTask = TaskData(ownerTid, "workspace", "/work");
+	ownerTask.history.reset(Watermark.driverServed());
+	auto owner = agent.makeSession(ownerServer, ownerTid, SessionConfig.init, RouteOwnerKind.task);
+	owner.onLiveTurn = &ownerTask.history.noteLiveNativeTurn;
+	SessionThreadStartResult opened;
+	opened.thread.id = ownerId;
+	opened.model = "model";
+	owner.onThreadStarted(opened, ownerId, "/work", "");
+	startCodexResourceTurnForTest(owner, "historical");
+
+	auto readerConnection = ownerConnection;
+	auto child = TaskData(childTid, "workspace", "/work");
+	child.resource = TaskResource(TaskResourceKind.codex_thread, childId);
+	child.parentTid = ownerTid;
+	child.history.reset(Watermark.driverServed());
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => tid == childTid ? &child : &ownerTask,
+		codexRunResources: (int) => [child.tid],
+		applyNativeRun: (int, NativeRunView view) { child.resourceNativeRun = view; },
+		shuttingDown: () => false,
+		appendResourceEvent: (int, TranslatedEvent) {},
+		publishTaskSnapshot: (int) {},
+	));
+	runner.bindResourceTestOwner(ownerTid, owner, agent, profile);
+
+	auto target = HistoryTarget(TaskResourceKind.codex_thread, childId);
+	Promise!DriverHistory read;
+	int launches;
+	final switch (source)
+	{
+		case ChildHistoryServer.registered:
+			readerConnection = new TestCodexConnection;
+			auto childServer = makeTestAppServerProcess(readerConnection);
+			auto route = agent.makeSession(childServer, childTid, SessionConfig.init, RouteOwnerKind.task);
+			opened.thread.id = childId;
+			route.onThreadStarted(opened, childId, "/work", "");
+			runner.registerResourceSession(ownerTid, childTid, route);
+			startCodexResourceTurnForTest(route, "latest");
+			goto case ChildHistoryServer.liveOwner;
+		case ChildHistoryServer.liveOwner:
+			read = runner.loadDriverHistory(childTid, HistoryAccess.driverServed(agent, profile, ownerId, target));
+			break;
+		case ChildHistoryServer.pooled:
+			readerConnection = new TestCodexConnection;
+			auto pooled = makeTestAppServerProcess(readerConnection);
+			ProcessLaunch launch;
+			launch.nativeHistoryProfile = profile;
+			launch.executablePath = "/bin/codex";
+			SessionConfig config;
+			config.workspace = "workspace";
+			__traits(getMember, agent, "serverPool")[agent.serverPoolKeyForTest(config.workspace, launch)] = pooled;
+			read = agent.loadHistory(ownerId, profile, () => null,
+				() => cast(const(bool[string])) null, () {
+				launches++;
+				return DriverHistoryLaunch(1, DriverHistoryLockPolicy.wait, launch, config);
+			}, target);
+			break;
+	}
+	assert(launches == (source == ChildHistoryServer.pooled ? 1 : 0));
+
+	string[] stops;
+	bool settled;
+	read.then((DriverHistory history) {
+		@JSONPartial static struct EventType { string type; }
+		assert(history.resources.length == 0);
+		foreach (event; history.events)
+			if (jsonParse!EventType(event.translated).type == "turn/stop")
+				stops ~= jsonParse!TurnStopEvent(event.translated).history_boundary.anchor;
+		settled = true;
+	}, (Exception error) { assert(false, error.msg); }).ignoreResult();
+
+	void respond(string method, string result)
+	{
+		auto request = readerConnection.takeRequest(method);
+		@JSONPartial static struct ThreadQuery { string threadId; }
+		assert(jsonParse!ThreadQuery(toJson(request.params)).threadId == childId);
+		JsonRpcResponse response;
+		response.result = jsonParse!SO(result);
+		readerConnection.respond(request, response);
+		drainNextTicks();
+	}
+
+	respond("thread/read", `{"thread":{"id":"child","historyMode":"paginated","cwd":"/work",`
+		~ `"cliVersion":"0.171.0","modelProvider":"openai","preview":""}}`);
+	respond("thread/turns/list", `{"data":[{"id":"historical","status":"completed"},`
+		~ `{"id":"latest","status":"completed"}],"nextCursor":null}`);
+	respond("thread/items/list", `{"data":[{"turnId":"historical",`
+		~ `"item":{"type":"agentMessage","id":"first","text":"Earlier reply"}},`
+		~ `{"turnId":"latest","item":{"type":"agentMessage","id":"second","text":"Later reply"}}],`
+		~ `"nextCursor":null}`);
+	assert(settled && readerConnection.sentMessages.length == 0 && ownerConnection.sentMessages.length == 0);
+	assert(stops == (source == ChildHistoryServer.registered ? ["through:historical"] : ["through:historical", "through:latest"]));
+}
+
+@("Child history prefers the registered route server and excludes its own live turns")
+unittest
+{
+	readChildHistoryUsing(ChildHistoryServer.registered);
+}
+
+@("Child history on the live owner server keeps the child's durable turns")
+unittest
+{
+	readChildHistoryUsing(ChildHistoryServer.liveOwner);
+}
+
+@("Cold child history takes one launch and reads on the owner's pooled server")
+unittest
+{
+	readChildHistoryUsing(ChildHistoryServer.pooled);
+}
+
+@("A routed method-not-found read installs a stable empty prefix before live turns")
+unittest
+{
+	import ae.net.http.websocket : WebSocketAdapter;
+	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcResponse;
+	import cydo.agent.contract : DriverHistory, HistoryTarget, RawHistorySource;
+	import cydo.agent.drivers.codex : CodexChildRouteFixture, SO;
+	import cydo.agent.drivers.codex.rpc : Turn, TurnCompletedParams, TurnRef, TurnStartedParams;
+	import cydo.domain.tasks.model : TaskData;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.agent.contract : TaskHistoryResolution;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
+
+	auto f = new CodexChildRouteFixture("owner");
+	auto ownerTask = TaskData(f.ownerTid, "workspace", "/work");
+	enum tid = 2;
+	auto task = TaskData(tid, "workspace", "/work");
+	task.resource = TaskResource(TaskResourceKind.codex_thread, "child");
+	task.title = "Child";
+	task.parentTid = ownerTask.tid;
+	auto profile = NativeHistoryProfile(AgentDriver.codex, "/profile");
+	auto target = HistoryTarget(task.resource.kind, task.resource.id);
+	TaskData* lookup(int id)
+	{
+		assert(id == tid || id == ownerTask.tid);
+		return id == tid ? &task : &ownerTask;
+	}
+
+	TaskSessionRunner runner;
+	int reads, opens;
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		subscribers: (int) => cast(WebSocketAdapter[]) null,
+		getTask: &lookup,
+		resolveTaskHistory: (int id) => TaskHistoryResolution.access(
+			HistoryAccess.driverServed(f.agent, profile, "owner", target)),
+		loadDriverHistory: (int id, HistoryAccess access) {
+			++reads;
+			return runner.loadDriverHistory(id, access);
+		},
+		resourceFeedActivity: (int) {},
+		publishTaskSnapshot: (int) {},
+		sendToSubscribed: (int, Data) {},
+	));
+	runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: &lookup,
+		shuttingDown: () => false,
+		publishTaskSnapshot: (int) {},
+		appendResourceEvent: &pipeline.appendLive,
+		discoverResource: (int owner, ref ResourceDiscovery report) {
+			assert(owner == ownerTask.tid && report.resource == task.resource);
+			assert(report.runId is null);
+			return true;
+		},
+	));
+	runner.bindResourceTestOwner(ownerTask.tid, f.owner, f.agent, profile);
+	assert(runner.attachResourceRoute(ownerTask.tid, tid));
+	pipeline.resourceRouteAttached(tid);
+	pipeline.whenHistoryLoaded(tid, () { ++opens; });
+
+	JsonRpcResponse response;
+	response.result = jsonParse!SO(
+		`{"thread":{"id":"child","historyMode":"paginated","cwd":"/work","cliVersion":"0.171.0","modelProvider":"openai","preview":""}}`);
+	f.connection.respond(f.connection.takeRequest("thread/read"), response);
+	drainNextTicks();
+	response = JsonRpcResponse.init;
+	response.error = JsonRpcError.fromCode(JsonRpcErrorCode.methodNotFound, "index not ready");
+	f.connection.respond(f.connection.takeRequest("thread/turns/list"), response);
+	drainNextTicks();
+	assert(reads == 1 && opens == 1 && f.connection.sentMessages.length == 0);
+	assert(task.history.isLoaded && !task.history.needsResourceRecheck && task.history.length == 0);
+
+	f.router.turnStarted(TurnStartedParams("child", TurnRef("next"))).ignoreResult();
+	f.connection.receiveNotification(`{"method":"thread/status/changed","params":{"threadId":"child","status":{"type":"idle"}}}`);
+	f.router.turnCompleted(TurnCompletedParams("child", Turn("next", "completed"))).ignoreResult();
+	pipeline.whenHistoryLoaded(tid, () { ++opens; });
+	drainNextTicks();
+	assert(reads == 1 && opens == 2 && f.connection.sentMessages.length == 0);
+	assert(task.history.isLoaded && !task.history.needsResourceRecheck && task.history.length == 1);
+	auto raw = jsonParse!RawHistorySource(task.history.rawAt(0));
+	@JSONPartial static struct NativeCompletion { string method; TurnCompletedParams params; }
+	auto completed = jsonParse!NativeCompletion(raw.cydo_primary.json);
+	assert(completed.method == "turn/completed" && completed.params.turn.id == "next");
+}
+
+@("A retiring Codex owner cannot attach new resource routes")
+unittest
+{
+	import std.exception : assertThrown;
+	import core.exception : AssertError;
+	import cydo.agent.drivers.codex : CodexChildRouteFixture;
+	import cydo.domain.tasks.model : TaskData;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	auto f = new CodexChildRouteFixture("owner");
+	auto owner = TaskData(f.ownerTid, "workspace", "/work");
+	auto child = TaskData(2, "workspace", "/work");
+	child.resource = TaskResource(TaskResourceKind.codex_thread, "child");
+	child.title = "Child";
+	child.parentTid = owner.tid;
+	int[] snapshots;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => tid == owner.tid ? &owner : &child,
+		codexRunResources: (int) => cast(int[]) null,
+		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, null),
+		closeToolCalls: (int) {},
+		broadcastHistoryOperations: (int) {},
+		publishTaskSnapshot: (int tid) { snapshots ~= tid; },
+		shuttingDown: () => false,
+	));
+	runner.bindResourceTestOwner(owner.tid, f.owner, f.agent,
+		NativeHistoryProfile(AgentDriver.codex, "/profile"));
+	f.server.confirmedExit(1);
+	assert(runner.sessionForTask(owner.tid) is f.owner);
+	assert(!runner.attachResourceRoute(owner.tid, child.tid));
+	assert(!f.server.hasThreadRouteForTest("child") && snapshots.length == 0);
+	assertThrown!AssertError(f.owner.attachResource(ResourceDiscovery(child.resource, title: child.title)));
+	drainNextTicksAndDueTimers();
+	assert(runner.sessionForTask(owner.tid) is null && !f.server.hasThreadRouteForTest("owner"));
+	assert(!f.server.hasThreadRouteForTest("child"));
 }

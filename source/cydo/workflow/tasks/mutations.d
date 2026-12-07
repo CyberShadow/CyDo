@@ -31,10 +31,7 @@ import cydo.agent.drivers.codex : CodexAgent, CodexSession, ThreadForkOutcome;
 import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionEnding, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.storage.persistence : Durability, Persistence, createForkTask, logDraftWrite;
 import cydo.domain.task_types.definition : TaskTypeDef;
-import cydo.domain.tasks.model : HistoryStore, NativeUndoState, ErrorMessage,
-	TaskEnvelope, parseTaskEnvelope, ProcessState, TaskCreatedMessage, TaskData, TaskProcessQueue,
-	TaskStatus, TaskWakeWrite, UndoPreviewMessage,
-	UndoResultMessage, Watermark, WsMessage, ownerTid, watermarkFromPath;
+import cydo.domain.tasks.model : HistoryStore, NativeUndoState, ErrorMessage, TaskEnvelope, parseTaskEnvelope, ProcessState, TaskCreatedMessage, TaskData, TaskProcessQueue, TaskStatus, TaskWakeWrite, UndoPreviewMessage, UndoResultMessage, Watermark, WsMessage, ownerTid, watermarkFromPath;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.protocol : TaskReloadReason;
 import cydo.protocol : HistoryBoundary, HistoryBoundaryKind, ContentBlock, extractContentText, TranslatedEvent;
@@ -46,15 +43,14 @@ import cydo.workflow.history.operations : HistoryBoundaryEvent, allowsFileRevert
 import cydo.workflow.history.jsonl_store : countedHistoryRowsAfter, historyRowAt,
 	AmbiguousClaudePromptUuid, editClaudeJsonlMessage, editJsonlMessage, forkTask, HistoryForkDestination, HistorySnapshot, HistorySnapshotBoundary, spliceJsonlByLine,
 	truncateJsonl;
-import cydo.workflow.history.native_history : HistoryAccess,
-	TaskHistoryResolution, TaskHistoryResolutionKind;
+import cydo.agent.contract : HistoryAccess, TaskHistoryResolution, TaskHistoryResolutionKind;
 import cydo.workflow.sessions.task_runner : CodexForkSourceOperation, HistoryOwner,
 	HistoryOperationLaunchContext, HistorySourceLaunch, CodexHistorySource, TaskAction, TaskRefusal, TaskActionDecision, TaskSessionLaunch, undoRequiresHistoryChild;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.runtime.launch.sandbox : cleanup;
 import cydo.runtime.config : AgentDriver;
 
-import cydo.workflow.tasks.capabilities : taskCapabilities;
+import cydo.workflow.sessions.capabilities : taskCapabilities;
 
 package(cydo):
 
@@ -1624,7 +1620,7 @@ private:
 	static string[] compactEditableRawEvent(string proposed, string original)
 	{
 		import cydo.agent.drivers.claude_branches : claudeRewindMarkers;
-		import cydo.domain.tasks.model : RawHistorySource;
+		import cydo.agent.contract : RawHistorySource;
 
 		auto rows = compactRawEventObjectSequence(proposed);
 		if (!original.length)
@@ -2296,7 +2292,7 @@ unittest
 {
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.workflow.history.native_history : UnavailableHistory, UnavailableHistoryKind;
+	import cydo.agent.contract : UnavailableHistory, UnavailableHistoryKind;
 	import cydo.agent.contract : ResourceLiveState;
 	import cydo.protocol : TaskCapabilities, TaskResourceKind;
 	import std.file : remove, tempDir, write;

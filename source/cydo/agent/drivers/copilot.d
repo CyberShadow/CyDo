@@ -31,8 +31,8 @@ import cydo.agent.sdk : SdkProcess, SdkSessionHandler,
 	SdkEvent, EmptyResult;
 version (unittest) import cydo.agent.sdk : makeTestSdkProcess;
 import cydo.foundation.system.framing : isSystemFramed;
-import cydo.domain.tasks.model : ResourceDiscovery;
-import cydo.workflow.history.native_history : HistoryAccess;
+import cydo.agent.contract : ResourceDiscovery;
+import cydo.agent.contract : HistoryAccess;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
 	RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;

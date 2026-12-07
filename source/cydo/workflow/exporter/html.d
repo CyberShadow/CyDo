@@ -18,8 +18,8 @@ import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.tasks.model : TaskData, TypeInfoEntry, parseRawTaskEnvelope, stdTimeToUnixMillis;
 import cydo.foundation.text.jsonl : readCompleteJsonl;
 import cydo.workflow.history.jsonl_store : loadTaskHistoryContent;
-import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
-	HistoryAccess, ResolvedNativeHistoryContext, resolveNativeHistoryContext;
+import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext, resolveNativeHistoryContext;
+import cydo.agent.contract : HistoryAccess;
 import cydo.workflow.workspace.task_path_resolver : TaskPathResolver;
 
 /// The events of a task whose agent serves its history itself. The export

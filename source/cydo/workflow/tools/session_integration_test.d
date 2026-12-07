@@ -26,7 +26,7 @@ import cydo.runtime.config : AgentDriver, CydoConfig, UnsandboxedCommandExecutio
 import cydo.runtime.launch.sandbox_materialization : taskTmpHostPath;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost;
 import launchSandbox = cydo.runtime.launch.sandbox;
-import cydo.workflow.history.native_history : TaskHistoryResolution;
+import cydo.agent.contract : TaskHistoryResolution;
 import cydo.domain.tasks.model : PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TaskData, TaskStatus;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.domain.policy.permissions : PermissionSettings;

@@ -20,8 +20,8 @@ import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONPartial, jsonPa
 import ae.utils.promise : Promise, PromiseQueue, reject, resolve;
 import ae.utils.statequeue : LockingStateQueue;
 
-import cydo.agent.contract : FileRevertPreview, HistoryReplay;
-import cydo.agent.session : BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
+import cydo.agent.contract : FileRevertPreview, HistoryReplay, TaskResource, ResourceDiscovery, ResourceRunState;
+import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.protocol : AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
@@ -415,7 +415,7 @@ unittest
 
 struct HistoryStore
 {
-	import cydo.workflow.history.native_history : TaskHistoryResolution, TaskHistoryResolutionKind;
+	import cydo.agent.contract : TaskHistoryResolution, TaskHistoryResolutionKind;
 	private ulong generation_;
 	package(cydo) ContextOrder contextOrder;
 	@property ulong generation() const { return generation_; }
@@ -3587,7 +3587,7 @@ unittest
 unittest
 {
     import cydo.protocol : TranslatedEvent;
-    import cydo.workflow.history.native_history : TaskHistoryResolution;
+    import cydo.agent.contract : TaskHistoryResolution;
 
     HistoryStore store;
     auto resolution = TaskHistoryResolution.unavailableResourceLookup("test resource");
@@ -3617,7 +3617,7 @@ unittest
 @("Loaded resource history replays the installed prefix and appended live frames")
 unittest
 {
-    import cydo.workflow.history.native_history : TaskHistoryResolution;
+    import cydo.agent.contract : TaskHistoryResolution;
 
     foreach (recheck; [false, true])
     {

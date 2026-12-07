@@ -26,8 +26,7 @@ import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig;
 import cydo.domain.storage.persistence : Durability, Persistence;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
 import cydo.workflow.discovery.scanner : discoveryProjectName;
-import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
-	ResolvedNativeHistoryContext;
+import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, ResolvedSandbox;
 import cydo.runtime.launch.sandbox : buildCommandPrefix, cleanup, cydoBinaryPath, prepareProcessLaunch,
 	resolveSandboxForDiscovery;

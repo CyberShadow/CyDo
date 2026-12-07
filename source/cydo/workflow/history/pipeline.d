@@ -36,12 +36,11 @@ import cydo.runtime.config : AgentDriver;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.domain.storage.persistence : LoadedHistory;
 import cydo.agent.queue_operation : QueueOperationProbe, parseQueueOperation;
-import cydo.domain.tasks.model : ErrorMessage, PendingSubmission, HistoryReplayDelivery, HistoryStore, ResourceHistoryReplay, ResourceRunTail, RawHistorySource, ResourceDiscovery, ResourceRunState, TaskData, TaskStatus, TaskHistoryEndMessage,
-	TaskHistoryStartMessage, HistoryOperationsMessage, Watermark, buildSyntheticUserEvent,
-	TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, ownerTid, watermarkFromPath;
-import cydo.workflow.history.native_history : HistoryAccess,
-	TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory,
-	UnavailableHistoryKind, unavailableHistoryBody;
+import cydo.domain.tasks.model : ErrorMessage, PendingSubmission, HistoryReplayDelivery, HistoryStore, ResourceHistoryReplay, ResourceRunTail, TaskData, TaskStatus, TaskHistoryEndMessage, TaskHistoryStartMessage, HistoryOperationsMessage, Watermark, buildSyntheticUserEvent, TaskEnvelope, RawTaskEnvelope, parseRawTaskEnvelope, parseTaskEnvelope, ownerTid, watermarkFromPath;
+import cydo.agent.contract : RawHistorySource;
+import cydo.agent.contract : ResourceDiscovery, ResourceRunState;
+import cydo.workflow.history.native_history : unavailableHistoryBody;
+import cydo.agent.contract : HistoryAccess, TaskHistoryResolution, TaskHistoryResolutionKind, UnavailableHistory, UnavailableHistoryKind;
 import cydo.foundation.text.jsonl : completeJsonlPrefix;
 import cydo.workflow.history.jsonl_store : HistorySnapshot, HistorySnapshotBoundary, loadTaskHistoryContent;
 import cydo.domain.tasks.history_operations : HistoryOperations;
@@ -3468,7 +3467,7 @@ version (unittest) package(cydo) final class DriverHistoryPipelineFixture
 		task.agentSessionId = sessionId;
 		if (resource)
 		{
-			import cydo.domain.tasks.model : TaskResource;
+			import cydo.agent.contract : TaskResource;
 			import cydo.protocol : TaskResourceKind;
 			task.agentSessionId = null;
 			task.resource = TaskResource(TaskResourceKind.codex_thread, "child");
@@ -4636,8 +4635,7 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.history.jsonl_tracker : JsonlTracker;
-	import cydo.workflow.history.native_history : LiveHistoryContext, LiveHistoryWatchResolution,
-		LiveHistoryWatchTarget;
+	import cydo.agent.contract : LiveHistoryContext, LiveHistoryWatchResolution, LiveHistoryWatchTarget;
 
 	enum tid = 1;
 	enum sessionId = "markerless-sibling-branches";
@@ -4734,8 +4732,7 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.history.jsonl_tracker : JsonlTracker;
-	import cydo.workflow.history.native_history : LiveHistoryContext, LiveHistoryWatchResolution,
-		LiveHistoryWatchTarget;
+	import cydo.agent.contract : LiveHistoryContext, LiveHistoryWatchResolution, LiveHistoryWatchTarget;
 
 	enum tid = 1;
 	enum sessionId = "straddles-watermark";
@@ -5411,7 +5408,7 @@ version (unittest)
 @("Virtual file history excludes a row cut by its byte limit")
 unittest
 {
-	import cydo.domain.tasks.model : TaskResource;
+	import cydo.agent.contract : TaskResource;
 	import cydo.protocol : TaskResourceKind;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import std.file : write;
@@ -5565,7 +5562,7 @@ version (unittest) package(cydo) final class ResourceFeedPipelineFixture
 	this(string path)
 	{
 		import std.path : dirName;
-		import cydo.domain.tasks.model : TaskResource;
+		import cydo.agent.contract : TaskResource;
 		import cydo.runtime.launch.types : NativeHistoryProfile;
 
 		task = TaskData(tid, "local", dirName(path));

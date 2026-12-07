@@ -33,10 +33,7 @@ import cydo.runtime.config : AgentDriver;
 import cydo.foundation.platform.inotify : RefCountedINotify;
 import cydo.domain.tasks.model : SubmissionTailState, TaskData, Watermark;
 import cydo.foundation.text.jsonl : completeJsonlPrefix, jsonlRows, readCompleteJsonl;
-import cydo.workflow.history.native_history : LiveHistoryContext,
-	HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget,
-	TaskHistoryResolution,
-	TaskHistoryResolutionKind;
+import cydo.agent.contract : LiveHistoryContext, HistoryAccess, LiveHistoryWatchResolution, LiveHistoryWatchResolutionKind, LiveHistoryWatchTarget, TaskHistoryResolution, TaskHistoryResolutionKind;
 import cydo.workflow.history.operations : hasPersistedBoundaryOperations;
 
 version (unittest) package(cydo) size_t claudePromptVerdictReads;
@@ -1966,7 +1963,7 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import std.file : getSize, remove, write;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.workflow.history.native_history : HistoryAccess;
+	import cydo.agent.contract : HistoryAccess;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 
 	auto scratch = TestDir("jt");
@@ -2046,7 +2043,7 @@ unittest
 	import std.conv : to;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.workflow.history.native_history : HistoryAccess;
+	import cydo.agent.contract : HistoryAccess;
 
 	auto scratch = TestDir("jt");
 	auto path = buildPath(scratch.path, "cydo-jsonl-tracker-final-flush.jsonl");
@@ -2121,7 +2118,7 @@ unittest
 unittest
 {
 	import cydo.domain.storage.persistence : LoadedHistory;
-	import cydo.workflow.history.native_history : UnavailableHistory, UnavailableHistoryKind;
+	import cydo.agent.contract : UnavailableHistory, UnavailableHistoryKind;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 
 	TaskData task = TaskData(1, "", "");
@@ -2169,7 +2166,7 @@ unittest
 // those callers.
 unittest
 {
-	import cydo.workflow.history.native_history : UnavailableHistory, UnavailableHistoryKind;
+	import cydo.agent.contract : UnavailableHistory, UnavailableHistoryKind;
 	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 
 	TaskData task = TaskData(1, "", "");
@@ -2206,7 +2203,7 @@ unittest
 unittest
 {
 	import cydo.domain.storage.persistence : LoadedHistory;
-	import cydo.workflow.history.native_history : UnavailableHistory, UnavailableHistoryKind;
+	import cydo.agent.contract : UnavailableHistory, UnavailableHistoryKind;
 
 	TaskData task = TaskData(1, "", "");
 	task.history.reset(Watermark.unreadable());
@@ -3487,7 +3484,7 @@ unittest
 {
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.workflow.history.native_history : HistoryAccess;
+	import cydo.agent.contract : HistoryAccess;
 	import std.array : join;
 	import std.file : remove, write;
 
@@ -3722,7 +3719,7 @@ unittest
 {
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.workflow.history.native_history : HistoryAccess;
+	import cydo.agent.contract : HistoryAccess;
 	import std.file : remove, write;
 
 	auto scratch = TestDir("jt");
@@ -3912,7 +3909,7 @@ unittest
 	import std.file : remove, write;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
-	import cydo.workflow.history.native_history : HistoryAccess;
+	import cydo.agent.contract : HistoryAccess;
 
 	auto scratch = TestDir("jt");
 	auto path = buildPath(scratch.path, "history.jsonl");
