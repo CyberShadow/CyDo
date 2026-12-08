@@ -1326,11 +1326,13 @@ const ComposerArea = memo(function ComposerArea({
         </button>
         {!task.importWorkspaces?.length ? (
           <span>
-            {task.importUnavailableReason === "uncovered"
-              ? BROWSE_ONLY_REASON
-              : task.importUnavailableReason === "profile-mismatch-only"
-                ? "No configured workspace can import this session: the workspaces covering this project use a different agent history profile."
-                : "No configured workspace can import this session."}
+            {task.importUnavailableReason === "owned"
+              ? "This conversation is already open in another task."
+              : task.importUnavailableReason === "uncovered"
+                ? BROWSE_ONLY_REASON
+                : task.importUnavailableReason === "profile-mismatch-only"
+                  ? "No configured workspace can import this session: the workspaces covering this project use a different agent history profile."
+                  : "No configured workspace can import this session."}
           </span>
         ) : (
           !importAllowed && (

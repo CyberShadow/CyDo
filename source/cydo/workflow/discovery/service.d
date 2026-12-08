@@ -13,6 +13,7 @@ import std.logger : tracef, warningf;
 import std.path : buildPath, isAbsolute;
 import cydo.foundation.process : executeDetached;
 import std.stdio : File;
+import std.typecons : Nullable;
 
 import ae.net.asockets : onNextTick, socketManager;
 import ae.utils.promise : all, Promise, resolve;
@@ -26,7 +27,7 @@ import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalP
 import cydo.workflow.discovery.scanner : discoveryProjectName;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 	ResolvedNativeHistoryContext;
-import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, ResolvedSandbox, TaskIsolationOverrides;
+import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, ResolvedSandbox;
 import cydo.runtime.launch.sandbox : buildCommandPrefix, cleanup, cydoBinaryPath,
 	resolveSandboxForDiscovery;
 import cydo.protocol : ProjectInfo, WorkspaceDiscoveryState, WorkspaceInfo;
@@ -38,12 +39,7 @@ struct DiscoveryTaskSnapshot
 {
 	int tid;
 	int parentTid;
-	string status;
-	string agentSessionId;
-	string agentName;
-	string workspace;
 	string projectPath;
-	TaskIsolationOverrides isolation;
 }
 
 struct NativeSessionKey
@@ -51,6 +47,14 @@ struct NativeSessionKey
 	AgentDriver driver;
 	string profileRoot;
 	string sessionId;
+}
+
+alias NativeSessionOwners = int[NativeSessionKey];
+
+struct NativeSessionCandidates
+{
+	bool[AgentDriver] drivers;
+	bool[AgentDriver][string] sessions;
 }
 
 struct ImportableScanRecord
@@ -77,6 +81,7 @@ struct DiscoveryServiceHost
 {
 	RuntimeDirBase runtimeBase;
 	DiscoveryTaskSnapshot[int] delegate() snapshotTasks;
+	NativeSessionOwners delegate(const ref NativeSessionCandidates) snapshotNativeSessionOwners;
 	ConfiguredNativeHistoryContext[] delegate() snapshotNativeHistoryContexts;
 	Agent delegate(string agentName) tryConfiguredAgent;
 	ResolvedNativeHistoryContext delegate(Agent agent,
@@ -373,7 +378,10 @@ class DiscoveryService
 		enumerationInFlight_ = true;
 		updateScanStatus();
 		auto groups = buildDiscoveryGroups();
-		auto knownSessionKeys = knownNativeSessionKeys(host_.snapshotTasks());
+		NativeSessionCandidates candidates;
+		foreach (ref group; groups)
+			candidates.drivers[group.agent.driver] = true;
+		auto knownSessionKeys = knownNativeSessionKeys(host_.snapshotNativeSessionOwners(candidates));
 
 		Persistence.CacheRow[string] cacheMap;
 		foreach (row; host_.loadSessionMetaCache())
@@ -428,7 +436,13 @@ class DiscoveryService
 							row.sessionId);
 				}
 
-				auto currentKnownSessions = knownNativeSessionKeys(host_.snapshotTasks());
+				NativeSessionCandidates candidates;
+				foreach (ref result; results)
+				{
+					auto key = result.scanRecord.key;
+					candidates.sessions[key.sessionId][key.driver] = true;
+				}
+				auto currentKnownSessions = knownNativeSessionKeys(host_.snapshotNativeSessionOwners(candidates));
 				ImportableTaskSpec[] desired;
 				foreach (ref r; results)
 				{
@@ -663,29 +677,11 @@ private:
 		return false;
 	}
 
-	bool[string] knownNativeSessionKeys(DiscoveryTaskSnapshot[int] tasks)
+	static bool[string] knownNativeSessionKeys(NativeSessionOwners owners)
 	{
 		bool[string] known;
-		foreach (ref td; tasks)
-		{
-			if (td.status == "importable" || td.agentSessionId.length == 0)
-				continue;
-			auto agent = host_.tryConfiguredAgent(td.agentName);
-			if (agent is null)
-				continue;
-			try
-			{
-				auto context = ConfiguredNativeHistoryContext(td.agentName, td.workspace,
-					td.projectPath, false, td.isolation);
-				auto resolved = host_.resolveCurrentNativeHistoryContext(agent, context);
-				auto key = NativeSessionKey(resolved.profile.driver,
-					resolved.profile.root, td.agentSessionId);
-				known[sessionKey(key)] = true;
-			}
-			catch (Exception)
-			{
-			}
-		}
+		foreach (key, tid; owners)
+			known[sessionKey(key)] = true;
 		return known;
 	}
 
@@ -871,6 +867,7 @@ version (unittest)
 				};
 			service = new DiscoveryService(DiscoveryServiceHost(
 				snapshotTasks: () => tasks,
+				snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
 				snapshotNativeHistoryContexts: () => (ConfiguredNativeHistoryContext[]).init,
 				loadSessionMetaCache: () => (Persistence.CacheRow[]).init,
 				withMutationTransaction: (scope void delegate() work) { work(); },
@@ -904,7 +901,7 @@ unittest
 	auto path1 = buildPath(ws1, "project");
 	auto path2 = buildPath(ws2, "another");
 	auto test = new WorkspaceDiscoveryTest;
-	test.tasks[1] = DiscoveryTaskSnapshot(1, 0, "", "", "", "one", path1);
+	test.tasks[1] = DiscoveryTaskSnapshot(1, 0, path1);
 	test.service.refresh(testDiscoveryConfig([
 		WorkspaceConfig(name: "one", root: ws1),
 		WorkspaceConfig(name: "two", root: ws2),
@@ -954,7 +951,7 @@ unittest
 	mkdirRecurse(buildPath(root, ".git"));
 	auto workspace = WorkspaceConfig(name: "local", root: root);
 	auto test = new WorkspaceDiscoveryTest;
-	test.tasks[1] = DiscoveryTaskSnapshot(1, 0, "", "", "", workspace.name, root);
+	test.tasks[1] = DiscoveryTaskSnapshot(1, 0, root);
 	test.service.discoverWorkspaces(testDiscoveryConfig([workspace]));
 
 	auto discovered = discoverProjects(root, workspace.name, workspace.exclude,
@@ -983,7 +980,7 @@ unittest
 	auto omitted = WorkspaceConfig(name: "omitted", root: buildPath(scratch.path, "omitted"));
 	auto orphan = buildPath(scratch.path, "orphan");
 	auto test = new WorkspaceDiscoveryTest;
-	test.tasks[1] = DiscoveryTaskSnapshot(1, 0, "", "", "", "", orphan);
+	test.tasks[1] = DiscoveryTaskSnapshot(1, 0, orphan);
 	test.service.discoverWorkspaces(testDiscoveryConfig([one, two, omitted]));
 	assert(test.service.workspacesInfo.length == 4);
 	auto synthetic = test.service.workspacesInfo[3];
@@ -1267,6 +1264,7 @@ SH");
 	DiscoveryTaskSnapshot[int] tasks;
 	auto service = new DiscoveryService(DiscoveryServiceHost(
 		snapshotTasks: () => tasks,
+		snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
 		broadcastWorkspaces: (WorkspaceInfo[]) {},
 		broadcastScanStatus: (bool) {},
 		workspacesDiscovered: () {},
@@ -1371,8 +1369,8 @@ unittest
 	auto scratch = TestDir("ds");
 	auto other = buildPath(scratch.path, "other");
 	auto worktree = buildPath(scratch.path, "worktree");
-	test.tasks[1] = DiscoveryTaskSnapshot(1, 0, "", "", "", "", other);
-	test.tasks[2] = DiscoveryTaskSnapshot(2, 1, "", "", "", "", worktree);
+	test.tasks[1] = DiscoveryTaskSnapshot(1, 0, other);
+	test.tasks[2] = DiscoveryTaskSnapshot(2, 1, worktree);
 
 	test.service.discoverWorkspaces(CydoConfig.init);
 	test.discoveries[0].fulfill(null);
@@ -1384,82 +1382,82 @@ unittest
 	]);
 }
 
+@("Discovery excludes native sessions owned at scan start or reconciliation")
 unittest
 {
 	import std.exception : assertNotThrown;
 	import ae.net.asockets : socketManager;
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 
-	int createCount;
-	int upsertCount;
-	bool[] scanTransitions;
-	int snapshotCount;
+	foreach (ownedAtStart; [true, false])
+	{
+		int createCount;
+		int upsertCount;
+		bool[] scanTransitions;
+		int snapshotCount;
 
-	DiscoveryTaskSnapshot[int] knownTasks;
-	CydoConfig config;
-	AgentConfig workClaude;
-	workClaude.driver = typeof(workClaude.driver)(AgentDriver.claude, true);
-	config.agents["work-claude"] = workClaude;
-	Agent agent = new ClaudeCodeAgent();
-	auto sessionScratch = TestDir("ds");
-	auto sessionRoot = sessionScratch.path;
-	auto service = new DiscoveryService(
-		DiscoveryServiceHost(
-			snapshotTasks: () {
-				snapshotCount++;
-				if (snapshotCount == 1)
-				{
-					DiscoveryTaskSnapshot[int] emptyTasks;
-					return emptyTasks;
-				}
-				return knownTasks;
+		NativeSessionOwners owners;
+		CydoConfig config;
+		AgentConfig workClaude;
+		workClaude.driver = typeof(workClaude.driver)(AgentDriver.claude, true);
+		config.agents["work-claude"] = workClaude;
+		Agent agent = new ClaudeCodeAgent();
+		auto sessionScratch = TestDir("ds");
+		auto scanned = testScannedSession(sessionScratch.path, agent, "work-claude",
+			"session-1", 1, "Imported", "");
+		auto key = scanned.scanRecord.key;
+		auto service = new DiscoveryService(
+			DiscoveryServiceHost(
+				snapshotNativeSessionOwners: (const ref NativeSessionCandidates) {
+					snapshotCount++;
+					return !ownedAtStart && snapshotCount == 1 ? NativeSessionOwners.init : owners;
+				},
+				snapshotTasks: () => (DiscoveryTaskSnapshot[int]).init,
+				snapshotNativeHistoryContexts: () => ConfiguredNativeHistoryContext[].init,
+				tryConfiguredAgent: (string agentName) => agentName == "work-claude"
+					? agent : null,
+				resolveCurrentNativeHistoryContext: (Agent actual,
+					const ref ConfiguredNativeHistoryContext context) =>
+					testResolvedNativeHistoryContext(actual, context),
+				loadSessionMetaCache: () => Persistence.CacheRow[].init,
+				withMutationTransaction: (scope void delegate() work) => work(),
+				reconcileImportableTasks: (ulong scanGeneration,
+					ImportableTaskSpec[] desired) {
+					createCount += desired.length;
+					return ImportableReconciliationCommit.init;
+				},
+				broadcastWorkspaces: (WorkspaceInfo[] workspaces) {},
+				broadcastScanStatus: (bool active) {
+					scanTransitions ~= active;
+				},
+				deleteSessionMetaCacheEntry: (string driverName, string profileRoot,
+					string sessionId) {},
+				deleteSessionMetaCacheGroup: (string driverName, string profileRoot) {},
+				upsertSessionMetaCache: (string driverName, string profileRoot,
+					string sessionId, long mtime, string projectPath, string title,
+					bool hasMessages) {
+					upsertCount++;
+				},
+			),
+			(DiscoveryScanInput input) {
+				assert(((DiscoveryService.sessionKey(key) in input.knownSessionKeys) !is null)
+					== ownedAtStart);
+				return resolve(testScanOutput([scanned]));
 			},
-			snapshotNativeHistoryContexts: () => ConfiguredNativeHistoryContext[].init,
-			tryConfiguredAgent: (string agentName) => agentName == "work-claude"
-				? agent : null,
-			resolveCurrentNativeHistoryContext: (Agent actual,
-				const ref ConfiguredNativeHistoryContext context) =>
-				testResolvedNativeHistoryContext(actual, context),
-			loadSessionMetaCache: () => Persistence.CacheRow[].init,
-			withMutationTransaction: (scope void delegate() work) => work(),
-			reconcileImportableTasks: (ulong scanGeneration,
-				ImportableTaskSpec[] desired) {
-				createCount += desired.length;
-				return ImportableReconciliationCommit.init;
-			},
-			broadcastWorkspaces: (WorkspaceInfo[] workspaces) {},
-			broadcastScanStatus: (bool active) {
-				scanTransitions ~= active;
-			},
-			deleteSessionMetaCacheEntry: (string driverName, string profileRoot,
-				string sessionId) {},
-			deleteSessionMetaCacheGroup: (string driverName, string profileRoot) {},
-			upsertSessionMetaCache: (string driverName, string profileRoot,
-				string sessionId, long mtime, string projectPath, string title,
-				bool hasMessages) {
-				upsertCount++;
-			},
-		),
-		(DiscoveryScanInput input) {
-			ScannedSessionRecord[] results = [
-				testScannedSession(sessionRoot, agent, "work-claude", "session-1", 1, "Imported", ""),
-			];
-			return resolve(testScanOutput(results));
-		},
-	);
+		);
 
-	knownTasks[1] = DiscoveryTaskSnapshot(1, 0, "completed", "session-1",
-		"work-claude", "", "");
+		owners[key] = 1;
 
-	service.enumerateSessions();
-	socketManager.loop().assertNotThrown;
+		service.enumerateSessions();
+		socketManager.loop().assertNotThrown;
 
-	assert(createCount == 0,
-		"enumerateSessions must treat custom agent definition keys as the persisted task identity");
-	assert(upsertCount == 0,
-		"enumerateSessions must not upsert cache rows for sessions already owned by a task");
-	assert(snapshotCount >= 2, "enumerateSessions must snapshot tasks again after scan");
-	assert(scanTransitions == [true, false]);
+		assert(createCount == 0,
+			"enumerateSessions must exclude sessions already owned by a task");
+		assert(upsertCount == 0,
+			"enumerateSessions must not upsert cache rows for sessions already owned by a task");
+		assert(snapshotCount >= 2, "enumerateSessions must snapshot tasks again after scan");
+		assert(scanTransitions == [true, false]);
+	}
 }
 
 unittest
@@ -1489,6 +1487,7 @@ unittest
 	auto service = new DiscoveryService(
 		DiscoveryServiceHost(
 			snapshotTasks: () => tasks,
+			snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
 			snapshotNativeHistoryContexts: () => ConfiguredNativeHistoryContext[].init,
 			tryConfiguredAgent: (string agentName) => agentName == "claude" ? agent : null,
 			resolveCurrentNativeHistoryContext: (Agent actual,
@@ -1544,8 +1543,8 @@ unittest
 	symlink(project, projectLink);
 
 	DiscoveryTaskSnapshot[int] tasks;
-	tasks[1] = DiscoveryTaskSnapshot(1, 0, "", "", "", "", project);
-	tasks[2] = DiscoveryTaskSnapshot(2, 0, "", "", "", "", projectLink);
+	tasks[1] = DiscoveryTaskSnapshot(1, 0, project);
+	tasks[2] = DiscoveryTaskSnapshot(2, 0, projectLink);
 	auto test = new WorkspaceDiscoveryTest;
 	test.tasks = tasks;
 	test.service.discoverWorkspaces(CydoConfig.init);
@@ -1566,7 +1565,7 @@ unittest
 
 	int createCount;
 
-	DiscoveryTaskSnapshot[int] knownTasks;
+	NativeSessionOwners owners;
 	CydoConfig config;
 	AgentConfig claude;
 	claude.driver = typeof(claude.driver)(AgentDriver.claude, true);
@@ -1577,7 +1576,8 @@ unittest
 	auto sessionRoot = sessionScratch.path;
 	auto service = new DiscoveryService(
 		DiscoveryServiceHost(
-			snapshotTasks: () => knownTasks,
+			snapshotTasks: () => (DiscoveryTaskSnapshot[int]).init,
+			snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => owners,
 			snapshotNativeHistoryContexts: () => ConfiguredNativeHistoryContext[].init,
 			tryConfiguredAgent: (string agentName) =>
 				agentName == "claude" || agentName == "work-claude" ? agent : null,
@@ -1607,8 +1607,7 @@ unittest
 		},
 	);
 
-	knownTasks[1] = DiscoveryTaskSnapshot(1, 0, "completed", "session-1",
-		"work-claude", "", "");
+	owners[NativeSessionKey(agent.driver, sessionRoot ~ "-managed", "session-1")] = 1;
 
 	service.enumerateSessions();
 	socketManager.loop().assertNotThrown;
@@ -1727,6 +1726,7 @@ unittest
 	Persistence.CacheRow[] cache;
 	auto service = new DiscoveryService(DiscoveryServiceHost(
 		snapshotTasks: () => tasks,
+		snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
 		snapshotNativeHistoryContexts: () => [context],
 		tryConfiguredAgent: (string name) => name == "codex" ? agent : null,
 		resolveCurrentNativeHistoryContext: (Agent actual,
@@ -1807,6 +1807,7 @@ unittest
 	int upsertCount;
 	auto service = new DiscoveryService(DiscoveryServiceHost(
 		snapshotTasks: () => tasks,
+		snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
 		snapshotNativeHistoryContexts: () => [context],
 		tryConfiguredAgent: (string name) => name == "claude" ? agent : null,
 		resolveCurrentNativeHistoryContext: (Agent actual,
@@ -1846,6 +1847,7 @@ unittest
 	auto context = ConfiguredNativeHistoryContext("claude", "", "", false);
 	auto service = new DiscoveryService(
 		DiscoveryServiceHost(
+			snapshotNativeSessionOwners: (const ref NativeSessionCandidates) => NativeSessionOwners.init,
 			snapshotTasks: () {
 				DiscoveryTaskSnapshot[int] snapshot;
 				return snapshot;
@@ -1888,46 +1890,11 @@ unittest
 		"a failed profile group must preserve its root-qualified cache entries");
 }
 
-unittest // Managed history in an inherited profile must not be offered again.
+@("Discovery preserves the profile-qualified key of managed history")
+unittest
 {
-	import configy.attributes : SetInfo;
-	import cydo.agent.drivers.claude : ClaudeCodeAgent;
-	import cydo.protocol : TaskOverrides;
-	import cydo.runtime.launch.types : AgentScopeHost;
-	import std.typecons : Nullable;
-	import cydo.workflow.history.native_history : resolveNativeHistoryContext;
-	import std.process : environment;
-
-	import cydo.foundation.testing : ScopedEnv, TestDir;
-
-	enum profileRoot = "/tmp/cydo-discovery-inherited-profile";
-	auto runtime = TestDir("rt");
-	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
-
-	auto profileEnv = ScopedEnv([
-		"CLAUDE_CONFIG_DIR": profileRoot, "HOME": null,
-		"XDG_CONFIG_HOME": null, "GIT_CONFIG_GLOBAL": null,
-	]);
-
-	CydoConfig config;
-	config.agents["claude"] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.claude));
-	config.sandbox.env["HOME"] = "/tmp/cydo-discovery-home";
-	config.sandbox.isolate_environment = SetInfo!bool(true);
-	auto agent = new ClaudeCodeAgent;
-	auto service = new DiscoveryService(DiscoveryServiceHost(
-		tryConfiguredAgent: (string name) => agent,
-		resolveCurrentNativeHistoryContext: (Agent actual,
-			const ref ConfiguredNativeHistoryContext context) =>
-			resolveNativeHistoryContext(config, actual, context, Nullable!AgentScopeHost.init, runtimeBase),
-	));
-
-	TaskOverrides overrides;
-	overrides.isolate_environment = false;
-	DiscoveryTaskSnapshot[int] tasks;
-	tasks[1] = DiscoveryTaskSnapshot(1, 0, "completed", "managed-session", "claude", "",
-		"/tmp/project", TaskIsolationOverrides(overrides));
-	auto key = NativeSessionKey(AgentDriver.claude, profileRoot, "managed-session");
-	auto known = service.knownNativeSessionKeys(tasks);
+	auto key = NativeSessionKey(AgentDriver.claude, "/tmp/cydo-discovery-inherited-profile", "managed-session");
+	auto known = DiscoveryService.knownNativeSessionKeys([key: 1]);
 	assert(known.length == 1 && DiscoveryService.sessionKey(key) in known);
 }
 
@@ -1939,7 +1906,7 @@ unittest
 	auto scratch = TestDir("ds");
 	auto project = canonicalProjectPath(scratch.path);
 	DiscoveryTaskSnapshot[int] tasks;
-	tasks[1] = DiscoveryTaskSnapshot(1, 0, "", "", "", "", project);
+	tasks[1] = DiscoveryTaskSnapshot(1, 0, project);
 	CydoConfig config;
 	config.workspaces = [WorkspaceConfig(name: "root", root: "/")];
 	auto service = new DiscoveryService(DiscoveryServiceHost.init);

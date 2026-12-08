@@ -3806,6 +3806,8 @@ version (unittest) WorkflowToolsBackend makeTestWorkflowToolsBackend(WorkflowToo
 		host.unresolvedProjectRefusal = (string projectPath) => null;
 	if (host.findExistingSingleton is null)
 		host.findExistingSingleton = (int callerTid, string name) => 0;
+	if (host.outputPath is null)
+		host.outputPath = (const TaskData*) => null;
 	if (host.claimTurn is null)
 		host.claimTurn = (int tid, TurnPurpose purpose) => host.getTask(tid).turns.claim(purpose);
 	auto backend = new WorkflowToolsBackend(host);
@@ -4585,30 +4587,81 @@ unittest
 
 	auto gitEnv = testGitEnvironment();
 
-	// A persisted preparation failure can be rebuilt without its paths.
+	// Rebuild preparation failures and record early runtime failures from their actual artifacts.
+	foreach (artifacts; ["none", "worktree", "worktree and output", "output directory", "detached", "other branch", "commits"])
 	{
+		import std.file : mkdirRecurse, write;
+		import std.path : buildPath;
+
 		auto batchScratch = TestDir("bi");
 		auto f = new BatchInvariantFixture(batchScratch.path);
 		f.tasks[1].status = TaskStatus.waiting;
-		f.tasks[2].status = TaskStatus.failed;
-		f.tasks[2].resultText = "unresolvable launch path";
-		f.tasks[2].worktreeTid = 2;
+		auto child = &f.tasks[2];
+		const materialized = artifacts != "none";
+		const hasOutput = artifacts == "worktree and output";
+		string commit;
+		child.worktreeTid = 2;
+		auto worktree = buildPath(batchScratch.path, "worktree");
+		auto output = buildPath(batchScratch.path, "output.md");
+		child.resultNote = "Read the output file for findings.";
+		child.resultText = materialized ? "Process exited unexpectedly" : "unresolvable launch path";
+		if (materialized)
+		{
+			mkdirRecurse(child.projectPath);
+			initTestRepo(gitEnv, child.projectPath);
+			checkedTestGit(["-C", child.projectPath, "commit", "--allow-empty", "-qm", "base"]);
+			checkedTestGit(["-C", child.projectPath, "worktree", "add", "-b", "cydo/2", worktree]);
+			if (hasOutput)
+				write(output, "Findings written before the first prompt was saved.\n");
+			if (artifacts == "output directory")
+				mkdirRecurse(output);
+			if (artifacts == "detached")
+				checkedTestGit(["-C", worktree, "switch", "--detach"]);
+			if (artifacts == "other branch")
+				checkedTestGit(["-C", worktree, "switch", "-c", "another-branch"]);
+			if (artifacts == "commits")
+			{
+				child.taskStartHead = checkedTestGit(["-C", worktree, "rev-parse", "HEAD"]).strip;
+				checkedTestGit(["-C", worktree, "commit", "--allow-empty", "-qm", "partial work"]);
+				commit = checkedTestGit(["-C", worktree, "rev-parse", "HEAD"]).strip;
+			}
+		}
+		else
+			child.status = TaskStatus.failed;
+
 		f.persistence.addTaskDep(1, 2, 2, 0);
 		auto b = f.makeBackend();
 		b.subtaskResultDelivery_ = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
 			getTask: b.host_.getTask,
-			outputPath: delegate string(const TaskData* task) { assert(0, "Failed launch needs no output path"); },
-			worktreePath: delegate string(const TaskData* task) { assert(0, "Failed launch needs no worktree path"); },
+			outputPath: (const TaskData* task) => output,
+			worktreePath: (const TaskData* task) => worktree,
+			taskProducesCommitOutput: (string project, string taskType) => true,
 		));
 		b.rebuildWaits();
+		if (materialized)
+		{
+			assert(child.agentSessionId.length == 0);
+			child.status = TaskStatus.failed;
+			assert(b.recordChildTerminal(2));
+		}
 		McpResult result;
 		b.awaitEvent(1, new RecordingEnricher).then((McpResult r) { result = r; }).ignoreResult();
 		drainNextTicks();
 		assert(result.isError);
 		auto json = result.text.jsonParse!BatchResultEnvelope.tasks[0].json;
 		auto slot = json.jsonParse!TaskResult;
-		assert(slot.tid == 2 && slot.error == "unresolvable launch path");
-		assert(slot.worktree.length == 0 && slot.output_file.length == 0);
+		assert(slot.tid == 2 && slot.status == "error" && slot.error == child.resultText);
+		assert(slot.summary == child.resultText);
+		assert(slot.worktree == (materialized ? worktree : null));
+		assert(slot.output_file == (hasOutput ? output : null));
+		assert(slot.commits == (commit.length > 0 ? [commit] : null));
+		const worktreeNote = artifacts == "detached" || artifacts == "other branch"
+			? "The worktree is included." : "The worktree is included, on branch `cydo/2`.";
+		string note = hasOutput ? "Read the output file. " ~ worktreeNote
+			: materialized ? worktreeNote : null;
+		if (commit.length > 0)
+			note ~= " To cherry-pick the commits: git cherry-pick " ~ commit ~ ".";
+		assert(slot.note == note);
 		assert(f.persistence.loadTaskDeps()[0].results[0] == json);
 	}
 
@@ -6932,6 +6985,7 @@ unittest
 
 unittest
 {
+	import cydo.foundation.text.template_functions : PromptConfigException;
 	import cydo.mcp.tools : CydoToolsImpl, TaskSpec;
 
 	auto gitEnv = testGitEnvironment();
@@ -6964,7 +7018,7 @@ unittest
 				getTask: b.host_.getTask,
 				outputPath: b.host_.outputPath = (const TaskData* task) {
 					if (task.tid == 4)
-						throw new Exception("second child output path unavailable");
+						throw new PromptConfigException("second child output path unavailable");
 					return "";
 				},
 				taskProducesCommitOutput: b.host_.taskProducesCommitOutput,

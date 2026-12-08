@@ -287,6 +287,7 @@ export interface TaskCreatedMessage {
 export type ImportUnavailableReason =
   | "uncovered"
   | "profile-mismatch-only"
+  | "owned"
   | "other";
 
 export interface TaskListEntry {

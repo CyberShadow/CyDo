@@ -59,7 +59,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	private string leaf;
 	private string compactionsThrough;
 	private Promise!void historyCheck;
-	private void delegate(string) nativeStarted, stderrHandler;
+	private void delegate(string) nativeStarted, nativePersisted, stderrHandler;
 	private void delegate(string, string) registerPath;
 	private string journalId, unregisteredJournalPath;
 	private bool journalRegistrationPending, journalRegistered;
@@ -282,9 +282,12 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	private void registerJournal(string id, string path)
 	{
 		registerPath(id, path);
+		journalId = id;
 		journalRegistered = true;
 		if (nativeStarted)
 			nativeStarted(id);
+		if (nativePersisted)
+			nativePersisted(id);
 	}
 
 	private void confirmFirstJournal()
@@ -1159,7 +1162,12 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	@property const(BackgroundWork)[] backgroundWork() { return []; }
 	@property string startupFailure() { return startupError; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
-	@property bool nativeSessionResumable() { return journalRegistered; }
+	@property void onNativeSessionPersisted(void delegate(string) callback)
+	{
+		nativePersisted = callback;
+		if (journalRegistered && callback)
+			callback(journalId);
+	}
 	@property Nullable!MemoryKill memoryKill() { return connection.memoryKill(); }
 	@property Nullable!ExecFailure execFailure() { return connection.execFailure(); }
 	@property void onNativeSessionStarted(void delegate(string) callback) { nativeStarted = callback; }
@@ -1846,6 +1854,7 @@ version (unittest)
 		{
 			auto test = new FakePi(SessionConfig.init, buildPath(scratch.path, "new.jsonl"));
 			string nativeId;
+			test.session.onNativeSessionPersisted = (id) { assert(false, "No journal was created"); };
 			bool initializedWhileOpen;
 			test.session.onNativeSessionStarted = (id) { nativeId = id; };
 			test.session.onOutput = (event) {
@@ -1880,7 +1889,8 @@ version (unittest)
 		{
 			auto journal = buildPath(scratch.path, scenario ~ ".jsonl");
 			auto test = new FakePi(SessionConfig.init, journal);
-			string registered;
+			string registered, persisted;
+			test.session.onNativeSessionPersisted = (id) { persisted = id; };
 			test.session.onNativeSessionStarted = (id) { registered = id; };
 			test.finishStartup();
 			test.start("first prompt");
@@ -1897,6 +1907,7 @@ version (unittest)
 					write(journal, "first entry");
 				test.exit(137);
 				assert(registered == (scenario == "exit-with-journal" ? "session" : ""));
+				assert(persisted == registered);
 			}
 		}
 	}

@@ -107,6 +107,7 @@ struct JsonlTracker
 	/// Consume rows already translated by the Claude feed's context chain.
 	void delegate(int tid, string row, TranslatedEvent[] events) onClaudeTranscriptRow;
 	void delegate(int tid) onUndoHistoryAppended;
+	void delegate(int tid, string sessionId) onPersistedHistoryPrompt;
 	bool delegate(int tid, string row, int physicalLine, bool identityOnly, string promptUuid) admitClaudeQueueRow;
 
 	private alias ClassifiedRow = ClaudeCodeAgent.ClassifiedRow;
@@ -1390,7 +1391,11 @@ struct JsonlTracker
 		import std.algorithm : any;
 		import std.array : join;
 
-		auto agent = requireLiveContext(tid).agent;
+		auto context = requireLiveContext(tid);
+		auto agent = context.agent;
+		if (onPersistedHistoryPrompt !is null && getTask(tid).agentSessionId.length == 0
+			&& rows.any!(row => agent.isHistoryPrompt(row)))
+			onPersistedHistoryPrompt(tid, context.sessionId);
 		auto state = &boundaryState[tid];
 		foreach (boundary; agent.extractPersistedHistoryBoundaries(rows.join("\n") ~ "\n", firstLine - 1))
 		{

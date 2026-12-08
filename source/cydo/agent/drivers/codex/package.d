@@ -1366,6 +1366,7 @@ unittest
 		&& order[1] == "route"
 		&& order[2] == "output",
 		"Codex must register its route before publishing route readiness");
+	session.onNativeSessionPersisted = (id) { assert(false, "thread/start does not persist the thread"); };
 
 	auto lateConnection = new TestCodexConnection;
 	auto lateServer = makeTestAppServerProcess(lateConnection);
@@ -1383,6 +1384,9 @@ unittest
 	assert(resumeEvents == ["session/init", "session/metadata"]);
 	string delivered;
 	lateSession.onNativeSessionStarted = (string sessionId) { delivered = sessionId; };
+	assert(delivered == "codex-late-id");
+	delivered = null;
+	lateSession.onNativeSessionPersisted = (id) { delivered = id; };
 	assert(delivered == "codex-late-id");
 }
 
@@ -1632,6 +1636,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 	private string threadId;
 	private string nativeSessionId_;
 	private void delegate(string sessionId) nativeSessionStartedHandler_;
+	private void delegate(string sessionId) nativeSessionPersistedHandler_;
+	private bool nativeSessionPersisted_;
 	private bool routeReady_;
 	private Promise!void routeReadiness_;
 	private void delegate() routeReadyHandler_;
@@ -1946,6 +1952,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		updateThreadIdle(() {
 			threadId = sessionId = loadedThreadId;
 			notifyNativeSessionStarted(threadId);
+			if (resumeId.length > 0)
+				notifyNativeSessionPersisted();
 			notifyRouteReady();
 		});
 
@@ -2894,7 +2902,21 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 	}
 
 	@property Nullable!ExecFailure execFailure() { return execFailure_; }
-	@property bool nativeSessionResumable() { return nativeSessionId_.length > 0; }
+	@property void onNativeSessionPersisted(void delegate(string sessionId) callback)
+	{
+		nativeSessionPersistedHandler_ = callback;
+		if (nativeSessionPersisted_ && callback)
+			callback(nativeSessionId_);
+	}
+
+	private void notifyNativeSessionPersisted()
+	{
+		if (nativeSessionPersisted_)
+			return;
+		nativeSessionPersisted_ = true;
+		if (nativeSessionPersistedHandler_)
+			nativeSessionPersistedHandler_(nativeSessionId_);
+	}
 	@property Nullable!MemoryKill memoryKill() { return memoryKill_; }
 
 	@property string startupFailure()
@@ -2967,6 +2989,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 				"Codex native user echo text does not match expected submission");
 			removeExpectedEchoMessage(submission);
 			matchedUserEchoIds_[item.id] = true;
+			notifyNativeSessionPersisted();
 			if (submission.cancelled)
 				return;
 			ev.correlation_id = submission.correlationId;
@@ -3612,6 +3635,10 @@ unittest
 	TranslatedEvent[] emitted;
 	void sink(TranslatedEvent ev) { emitted ~= ev; }
 	session.onOutput(&sink);
+	session.notifyNativeSessionStarted("bootstrap-thread");
+	string[] persisted;
+	session.onNativeSessionPersisted = (id) { persisted ~= id; };
+	assert(persisted.length == 0);
 	bool[string] reportedTurns;
 	session.onLiveTurn = (string id) { reportedTurns[id] = true; };
 	auto bootstrapSubmission = new CodexSession.PendingMessage(
@@ -3628,7 +3655,7 @@ unittest
 		`{"params":{"turnId":"turn-1","item":{"id":"bootstrap","type":"userMessage","content":[{"type":"text","text":"ignored"}]}}}`);
 	session.handleItemStarted(bootstrap.params, "bootstrap");
 	drainNextTicks();
-	assert(emitted.length == 1 && emitted[0].isContextBootstrap);
+	assert(emitted.length == 1 && emitted[0].isContextBootstrap && persisted == ["bootstrap-thread"]);
 	auto ordinary = jsonParse!StartedNotification(
 		`{"params":{"turnId":"turn-1","item":{"id":"ordinary","type":"userMessage","clientId":"ordinary-nonce","content":[{"type":"text","text":"ordinary"}]}}}`);
 	session.handleItemStarted(ordinary.params, "ordinary");
@@ -3636,7 +3663,7 @@ unittest
 	auto ordinaryEvent = jsonParse!ItemStartedEvent(emitted[1].translated);
 	assert(emitted.length == 2 && !emitted[1].isContextBootstrap
 		&& ordinaryEvent.correlation_id == "ordinary-nonce"
-		&& session.expectedEchoMessages_.length == 0);
+		&& session.expectedEchoMessages_.length == 0 && persisted == ["bootstrap-thread"]);
 
 	// Neither the context opener nor a message steered into its turn anchors undo.
 	assert(jsonParse!ItemStartedEvent(emitted[0].translated).history_boundary
@@ -8310,7 +8337,7 @@ SH", "test-codex", release]));
 	session.onExit = (int status) {
 		guard.cancel();
 		exits ~= status;
-		assert(session.startupFailure.length > 0 && !session.nativeSessionResumable);
+		assert(session.startupFailure.length > 0);
 		assert(session.execFailure.isNull);
 		assert(session.memoryKill.get == MemoryKill(MemoryKiller.kernelTaskLimit, 1));
 	};
@@ -8418,7 +8445,8 @@ SH");
 	assert(errors.length == 1 && errors[0].startsWith("codex app-server exited with status 137"));
 	assert(task.startupFailure.length == 0 && task.execFailure.isNull);
 	assert(task.memoryKill.get == MemoryKill(MemoryKiller.kernelTaskLimit, 1));
-	assert(nativeId == "task-thread" && task.nativeSessionResumable);
+	assert(nativeId == "task-thread");
+	task.onNativeSessionPersisted = (id) { assert(false, "The task never submitted a turn"); };
 	assert(agent.serverPool.length == 0);
 }
 

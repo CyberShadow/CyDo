@@ -50,7 +50,8 @@ import cydo.web.client_hub : ClientHub;
 import cydo.runtime.launch.control_directory : controlDirectory, prepareControlDirectory;
 import cydo.web.control : ControlServer;
 import cydo.runtime.config.watcher : ConfigWatcher, ConfigWatcherHost;
-import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost,
+import cydo.workflow.discovery.service : DiscoveryService, DiscoveryServiceHost, NativeSessionKey,
+	NativeSessionCandidates, NativeSessionOwners,
 	DiscoveryTaskSnapshot, ImportableReconciliationCommit, ImportableScanRecord,
 	ImportableTaskSpec;
 import cydo.web.request_policy : isLoopbackListenAddress;
@@ -604,6 +605,7 @@ class App
 		discoveryService = new DiscoveryService(DiscoveryServiceHost(
 			runtimeBase: runtimeBase,
 			snapshotTasks: &snapshotDiscoveryTasks,
+			snapshotNativeSessionOwners: &snapshotNativeSessionOwners,
 			snapshotNativeHistoryContexts: &snapshotNativeHistoryContexts,
 			tryConfiguredAgent: &tryCreateConfiguredAppAgent,
 			resolveCurrentNativeHistoryContext: (Agent configured,
@@ -946,6 +948,7 @@ class App
 			setAgentSessionId: (int tid, string agentSessionId) {
 				persistence.setAgentSessionId(tid, agentSessionId);
 			},
+			nativeSessionOwnershipChanged: &publishImportOwnershipChange,
 			broadcastTask: (int tid, TranslatedEvent ev) {
 				historyPipeline.broadcastTask(tid, ev);
 			},
@@ -1025,6 +1028,8 @@ class App
 			putTask: (int tid, TaskData td) {
 				configureHistoryDriver(td);
 				tasks[tid] = move(td);
+				if (tasks[tid].agentSessionId.length > 0)
+					publishImportOwnershipChange(tasks[tid].agentSessionId);
 			},
 			historySourceAgent: (const TaskData* task) => taskAgent(task, true),
 			appendTaskDiagnostic: &historyPipeline.appendTaskDiagnostic,
@@ -1047,6 +1052,7 @@ class App
 			deleteTask: &deleteWorkflowTask,
 			setAgentSessionId: (int tid, string agentSessionId) {
 				persistence.setAgentSessionId(tid, agentSessionId);
+				publishImportOwnershipChange(agentSessionId);
 			},
 			setRelationType: (int tid, string relationType) {
 				persistence.setRelationType(tid, relationType);
@@ -1103,14 +1109,7 @@ class App
 			broadcastTaskUpdate: &broadcastTaskUpdate,
 			broadcastFocusHint: &broadcastFocusHint,
 		));
-		jsonlTracker.getTask = (int tid) => tid in tasks ? &tasks[tid] : null;
-		jsonlTracker.resolveTaskHistory = &resolveTaskHistory;
-		jsonlTracker.resolveLiveHistoryWatch = &resolveLiveHistoryWatch;
-		jsonlTracker.historyGeneration = (int tid) {
-			auto td = tid in tasks;
-			assert(td !is null, "history generation requested for missing task");
-			return td.history.generation;
-		};
+		bindJsonlTrackerToTasks();
 		jsonlTracker.sendToSubscribed = (int tid, string msg) =>
 			clientHub.sendToSubscribed(tid, Data(msg.representation));
 		jsonlTracker.onHistoryError = (int tid, string body) {
@@ -1227,11 +1226,12 @@ class App
 						c.conn.disconnect("shutting down");
 			}
 		}
-		jsonlTracker.stopAllWatches();
 		if (configWatcher !is null)
 			configWatcher.stop();
 
-		closeAgentProcesses().then(&finishShutdown).ignoreResult();
+		closeAgentProcesses()
+			.then(&taskSessionRunner.whenSessionOwnersDrained)
+			.then(&finishShutdown).except(&failFast).ignoreResult();
 		shutdownLogTimer = setInterval(&logWaitingForAgents, 10.seconds);
 		shutdownLogTimer.daemon = true;
 	}
@@ -1261,6 +1261,7 @@ class App
 
 	private void finishShutdown()
 	{
+		jsonlTracker.stopAllWatches();
 		shutdownLogTimer.cancel();
 		liveToolCalls.closeAll();
 		workflowTools.killActiveTerminals();
@@ -1381,7 +1382,7 @@ class App
 			// Snapshot the JSONL byte size as the deferred-load watermark so that
 			// live events arriving during resume are buffered rather than blocked
 			// on a synchronous JSONL parse. Watermark.none() only for tasks with
-			// no agent session at all; tasks with an agentSessionId stay deferred
+			// no saved conversation; tasks with an agentSessionId stay deferred
 			// so that ensureHistoryLoaded can run the full load path (including
 			// orphan error synthesis for unconfigured agent types).
 			{
@@ -1557,7 +1558,9 @@ class App
 		auto task = tid in tasks;
 		if (task !is null && task.status == TaskStatus.importable)
 		{
-			if (!task.history.isLoaded)
+			if (importOfferOwner(*task))
+				ready(RawSourceLookupResult(RawSourceLookupStatus.importOfferOwned, null));
+			else if (!task.history.isLoaded)
 				ready(RawSourceLookupResult(RawSourceLookupStatus.historyNotLoaded, null));
 			else if (seq >= task.history.length)
 				ready(RawSourceLookupResult(RawSourceLookupStatus.seqOutOfRange, null));
@@ -2027,7 +2030,7 @@ class App
 	private bool isUnstartedDraft(TaskData* task)
 	{
 		return task !is null && !task.firstSubmissionAccepted && task.status == TaskStatus.pending
-			&& task.agentSessionId.length == 0 && !taskAlive(task.tid);
+			&& !task.agentBound && !taskAlive(task.tid);
 	}
 
 	private struct DraftSelectionResult
@@ -2762,17 +2765,20 @@ class App
 		string importUnavailableReason;
 	}
 
-	private TaskLaunchAvailability taskLaunchAvailability(ref const TaskData td, bool logRefusals = false)
+	private TaskLaunchAvailability taskLaunchAvailability(ref const TaskData td, bool logRefusals = false,
+		scope const(NativeSessionOwners)* owners = null)
 	{
 		if (td.status != TaskStatus.importable)
 			return TaskLaunchAvailability(taskLaunchRefusal(td) !is null);
+		if (importOfferOwner(td, owners))
+			return TaskLaunchAvailability(false, Nullable!(string[])(null), "owned");
 		string[] destinations;
 		bool covered;
 		bool onlyProfileMismatches = true;
 		foreach (ref workspace; config.workspaces)
 		{
 			ImportPreparation prepared;
-			if (auto refusal = importWorkspaceRefusal(td, workspace.name, prepared))
+			if (auto refusal = importWorkspaceRefusal(td, workspace.name, 0, prepared))
 			{
 				if (logRefusals)
 					tracef("Import offer %d is ineligible for workspace '%s': %s", td.tid, workspace.name, refusal);
@@ -3181,7 +3187,6 @@ class App
 
 	private void handleRequestHistory(WebSocketAdapter ws, RequestHistory json)
 	{
-		import ae.net.asockets : ConnectionState;
 		if (json.max_events < 0 || json.start_before < 0)
 		{
 			historyPipeline.rejectHistoryRequest(ws, json.tid,
@@ -3192,14 +3197,10 @@ class App
 
 		historyPipeline.handleRequestHistory(ws, json.tid, cast(size_t) json.max_events, cast(size_t) json.start_before,
 			(ref TaskData td) {
-			try
+			if (td.history.isDriverServed)
 				return Nullable!HistoryAccess(resolveImportPreview(td, json.workspace));
-			catch (Exception e)
-			{
-				if (ws.state == ConnectionState.connected)
-					ws.send(Data(toJson(ErrorMessage("error", e.msg, json.tid, "request_history")).representation));
-				return Nullable!HistoryAccess.init;
-			}
+			requireUnownedImportPreview(td);
+			return Nullable!HistoryAccess.init;
 		});
 	}
 
@@ -4251,9 +4252,7 @@ class App
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
 			return;
-		auto td = &tasks[tid];
-		// Only allow deletion of empty pending tasks (no agent has run)
-		if (td.agentSessionId.length > 0 || taskAlive(tid) || td.status != "pending")
+		if (!isUnstartedDraft(&tasks[tid]))
 			return;
 		deleteWorkflowTask(tid);
 		// Broadcast deletion to all clients
@@ -4269,11 +4268,15 @@ class App
 		acceptanceClearedDrafts.remove(tid);
 		taskSessionRunner.discardPendingExit(tid);
 		if (auto task = tid in tasks)
+		{
+			const sessionId = taskSessionRunner.nativeSessionIdForOwnership(*task);
 			if (auto queue = task.processQueue)
 				queue.markTaskDeleted();
-		if (tid in tasks)
 			clientHub.forgetTask(tid);
-		tasks.remove(tid);
+			tasks.remove(tid);
+			if (sessionId.length > 0)
+				publishImportOwnershipChange(sessionId);
+		}
 		workflowTools.removeDeletedBatchChild(tid);
 	}
 
@@ -4404,9 +4407,7 @@ class App
 		if (claude)
 		{
 			nativeSubmissionUuid = browserOriginated ? nonce : randomUUID().toString();
-			ClaudeCodeAgent.HistoryPromptUuids uuids;
-			if (td.agentSessionId.length)
-				uuids = jsonlTracker.persistedClaudeUserUuids(tid);
+			auto uuids = jsonlTracker.persistedClaudeUserUuids(tid);
 			// A remapped send's correlation is scoped to this process. Claude
 			// persists the native UUID alone, so a restart before ack loses it.
 			while (uuids.containsUser(nativeSubmissionUuid) || td.nativeSubmission(nativeSubmissionUuid).found)
@@ -4777,21 +4778,72 @@ class App
 		ws.send(Data(toJson(ErrorMessage("error", message, tid)).representation));
 	}
 
+	private Nullable!NativeSessionKey ownedNativeSessionKey(ref const TaskData td,
+		scope bool delegate(AgentDriver) matchesDriver = null)
+	{
+		if (td.status == TaskStatus.importable)
+			return Nullable!NativeSessionKey.init;
+		auto owned = taskSessionRunner.ownedNativeSession(td.tid, matchesDriver);
+		if (owned.isNull)
+			return Nullable!NativeSessionKey.init;
+		auto session = owned.get;
+		return Nullable!NativeSessionKey(NativeSessionKey(session.profile.driver,
+			session.profile.root, session.sessionId));
+	}
+
 	private DiscoveryTaskSnapshot[int] snapshotDiscoveryTasks()
 	{
 		DiscoveryTaskSnapshot[int] snapshot;
 		foreach (tid, ref td; tasks)
-			snapshot[tid] = DiscoveryTaskSnapshot(
-				tid,
-				td.parentTid,
-				td.status,
-				td.agentSessionId,
-				td.agentName,
-				td.workspace,
-				td.projectPath,
-				TaskIsolationOverrides(td.overrides),
-			);
+			snapshot[tid] = DiscoveryTaskSnapshot(tid, td.parentTid, td.projectPath);
 		return snapshot;
+	}
+
+	private int nativeSessionOwner(const ref NativeSessionKey key)
+	{
+		const driver = key.driver;
+		foreach (tid, ref td; tasks)
+		{
+			if (td.status == TaskStatus.importable
+				|| taskSessionRunner.nativeSessionIdForOwnership(td) != key.sessionId)
+				continue;
+			auto owned = ownedNativeSessionKey(td, candidate => candidate == driver);
+			if (!owned.isNull && owned.get == key)
+				return tid;
+		}
+		return 0;
+	}
+
+	/// Batch availability resolves only candidate owners, once per task.
+	private NativeSessionOwners snapshotImportOfferOwners()
+	{
+		NativeSessionCandidates candidates;
+		foreach (ref record; importableScanRecords_)
+			candidates.sessions[record.key.sessionId][record.key.driver] = true;
+		return snapshotNativeSessionOwners(candidates);
+	}
+
+	private NativeSessionOwners snapshotNativeSessionOwners(const ref NativeSessionCandidates candidates)
+	{
+		NativeSessionOwners owners;
+		if (candidates.sessions.length == 0 && candidates.drivers.length == 0)
+			return owners;
+		foreach (tid, ref td; tasks)
+		{
+			if (td.status == TaskStatus.importable)
+				continue;
+			auto id = taskSessionRunner.nativeSessionIdForOwnership(td);
+			if (id.length == 0)
+				continue;
+			auto drivers = candidates.drivers.length > 0
+				? &candidates.drivers : id in candidates.sessions;
+			if (drivers is null)
+				continue;
+			auto owned = ownedNativeSessionKey(td, driver => (driver in *drivers) !is null);
+			if (!owned.isNull && owned.get !in owners)
+				owners[owned.get] = tid;
+		}
+		return owners;
 	}
 
 	private ConfiguredNativeHistoryContext[] snapshotNativeHistoryContexts()
@@ -4965,6 +5017,7 @@ class App
 			}
 			foreach (tid; removed)
 				publishTaskDeletion(tid);
+			auto owners = snapshotImportOfferOwners();
 			foreach (tid; created)
 			{
 				auto td = tid in tasks;
@@ -4973,11 +5026,14 @@ class App
 				logDraftWrite(tid, TaskStatus.importable, "importable-create", "", "");
 				clientHub.broadcast(toJson(TaskCreatedMessage("task_created", tid, "",
 					(*td).projectPath, 0, "")));
-				broadcastTaskUpdate(tid);
+				sendTaskUpdate(*td, taskLaunchAvailability(*td, false, &owners));
 			}
 			foreach (ref entry; kept)
 				if (entry.metadataChanged)
-					broadcastTaskUpdate(entry.tid);
+				{
+					auto td = &tasks[entry.tid];
+					sendTaskUpdate(*td, taskLaunchAvailability(*td, false, &owners));
+				}
 		};
 	}
 
@@ -4986,9 +5042,10 @@ class App
 		clientHub.broadcast(buildWorkspacesList(workspaces));
 		// Diagnose eligibility on discovery publications, without repeating the
 		// reasons on every task snapshot or client connection.
+		auto owners = snapshotImportOfferOwners();
 		foreach (ref task; tasks)
 			if (task.status == TaskStatus.importable)
-				publishAvailabilityChange(task, taskLaunchAvailability(task, true));
+				publishAvailabilityChange(task, taskLaunchAvailability(task, true, &owners));
 	}
 
 	private void broadcastDiscoveryScanStatus(bool active)
@@ -5048,14 +5105,24 @@ class App
 		return resolution;
 	}
 
+	private void requireUnownedImportPreview(ref TaskData task)
+	{
+		if (auto owner = importOfferOwner(task))
+		{
+			publishAvailabilityChange(task, TaskLaunchAvailability(false, Nullable!(string[])(null), "owned"));
+			throw new Exception(format!"This conversation is already open in task %d"(owner));
+		}
+	}
+
 	private HistoryAccess resolveImportPreview(ref TaskData task, string workspace)
 	{
 		import std.algorithm : canFind;
 
+		requireUnownedImportPreview(task);
 		if (workspace.length > 0)
 		{
 			ImportPreparation prepared;
-			if (auto refusal = importWorkspaceRefusal(task, workspace, prepared, true))
+			if (auto refusal = importWorkspaceRefusal(task, workspace, 0, prepared, true))
 			{
 				publishAvailabilityChange(task, taskLaunchAvailability(task));
 				throw new Exception(refusal);
@@ -5130,6 +5197,19 @@ class App
 		return TaskHistoryResolution.unavailable(UnavailableHistory(
 			UnavailableHistoryKind.context, record.agentName, record.key.sessionId,
 			failure, NativeHistoryRule.init, NativeHistoryProfile.init));
+	}
+
+	private void bindJsonlTrackerToTasks()
+	{
+		jsonlTracker.getTask = (int tid) => tid in tasks ? &tasks[tid] : null;
+		jsonlTracker.resolveTaskHistory = &resolveTaskHistory;
+		jsonlTracker.resolveLiveHistoryWatch = &resolveLiveHistoryWatch;
+		jsonlTracker.onPersistedHistoryPrompt = &taskSessionRunner.confirmNativeSessionFromHistory;
+		jsonlTracker.historyGeneration = (int tid) {
+			auto td = tid in tasks;
+			assert(td !is null, "history generation requested for missing task");
+			return td.history.generation;
+		};
 	}
 
 	private LiveHistoryWatchResolution resolveLiveHistoryWatch(int tid)
@@ -5326,7 +5406,7 @@ class App
 	private void materializePendingTask(int tid)
 	{
 		auto td = &tasks[tid];
-		if (taskAlive(tid) || td.firstSubmissionAccepted || td.agentSessionId.length > 0
+		if (taskAlive(tid) || td.firstSubmissionAccepted || td.agentBound
 			|| (td.status != TaskStatus.pending && td.status != TaskStatus.failed))
 			return;
 
@@ -6126,10 +6206,19 @@ class App
 		bool profileMismatchOnly;
 	}
 
+	private int importOfferOwner(ref const TaskData task, scope const(NativeSessionOwners)* owners = null)
+	{
+		auto record = task.tid in importableScanRecords_;
+		if (record is null || record.scanGeneration != importableScanGeneration_
+			|| record.key.sessionId != task.agentSessionId)
+			return 0;
+		return owners is null ? nativeSessionOwner(record.key) : (*owners).get(record.key, 0);
+	}
+
 	/// The advertised destinations cover read-only checks. Registration and persistence
 	/// happen only when committing a promotion.
 	private string importWorkspaceRefusal(ref const TaskData task, string workspace,
-		out ImportPreparation prepared, bool preview = false)
+		int owner, out ImportPreparation prepared, bool preview = false)
 	{
 		enum missingCheckout = "The selected workspace does not contain the import preview checkout";
 		if (auto refusal = taskCreationRefusal(workspace, task.projectPath))
@@ -6140,6 +6229,8 @@ class App
 			return "This importable session offer is no longer current";
 		if (task.agentSessionId != record.key.sessionId)
 			return "This importable session offer no longer matches its session ID";
+		if (owner)
+			return format!"This conversation is already open in task %d"(owner);
 		if (!workspaceHasProjectPath(workspace, task.projectPath))
 			return preview ? missingCheckout
 				: "Select a configured workspace containing this project before importing";
@@ -6206,7 +6297,7 @@ class App
 		if (td.status != "importable")
 			return;
 		ImportPreparation prepared;
-		if (auto refusal = importWorkspaceRefusal(*td, json.workspace, prepared))
+		if (auto refusal = importWorkspaceRefusal(*td, json.workspace, importOfferOwner(*td), prepared))
 		{
 			rejectPromotion(refusal);
 			publishAvailabilityChange(*td, taskLaunchAvailability(*td));
@@ -6345,22 +6436,24 @@ class App
 	private PublishedTaskConfig[int] capturePublishedTaskConfig()
 	{
 		PublishedTaskConfig[int] snapshot;
+		auto owners = snapshotImportOfferOwners();
 		foreach (tid, ref task; tasks)
 			if (task.status != TaskStatus.importable || tid in publishedImportAvailability_)
-				snapshot[tid] = PublishedTaskConfig(taskLaunchAvailability(task),
+				snapshot[tid] = PublishedTaskConfig(taskLaunchAvailability(task, false, &owners),
 					taskSessionRunner.usageModelForTask(tid));
 		return snapshot;
 	}
 
 	private void publishTaskConfigChanges(PublishedTaskConfig[int] before, string[int] previousWorktreeCwds = null)
 	{
+		auto owners = snapshotImportOfferOwners();
 		foreach (tid, ref task; tasks)
 		{
 			auto previous = tid in before;
 			auto previousCwd = tid in previousWorktreeCwds;
 			if (previous is null && previousCwd is null)
 				continue;
-			auto availability = taskLaunchAvailability(task);
+			auto availability = taskLaunchAvailability(task, false, &owners);
 			auto cwd = previousCwd is null ? null : taskPathResolver.tryEffectiveCwd(&task);
 			bool usageModelChanged = previous !is null && previous.usageModel != taskSessionRunner.usageModelForTask(tid);
 			if (usageModelChanged || (previousCwd !is null && cwd != *previousCwd))
@@ -6690,6 +6783,7 @@ class App
 	{
 		auto scopes = captureTaskListScopes();
 		auto childCounts = countTaskListChildren(scopes);
+		auto owners = snapshotImportOfferOwners();
 		TaskListEntry[] entries;
 		foreach (taskScope; scopes)
 		{
@@ -6699,7 +6793,7 @@ class App
 			string killScope;
 			auto canKill = taskSessionRunner.taskCanKill(taskScope.tid, killScope);
 			auto driver = driverForTask(taskScope.tid);
-			auto availability = taskLaunchAvailability(*td);
+			auto availability = taskLaunchAvailability(*td, false, &owners);
 			if (td.status == TaskStatus.importable)
 			{
 				// Send any change to existing clients; the connecting client receives
@@ -6723,6 +6817,26 @@ class App
 		auto td = tid in tasks;
 		assert(td !is null, "Task update requested for missing task");
 		sendTaskUpdate(*td, taskLaunchAvailability(*td));
+	}
+
+	private void publishImportOwnershipChange(string sessionId)
+	{
+		if (shuttingDown)
+			return;
+		NativeSessionCandidates candidates;
+		int[] affected;
+		foreach (tid, ref record; importableScanRecords_)
+			if (record.key.sessionId == sessionId && tid in publishedImportAvailability_)
+			{
+				candidates.sessions[sessionId][record.key.driver] = true;
+				affected ~= tid;
+			}
+		auto owners = snapshotNativeSessionOwners(candidates);
+		foreach (tid; affected)
+		{
+			auto td = &tasks[tid];
+			publishAvailabilityChange(*td, taskLaunchAvailability(*td, false, &owners));
+		}
 	}
 
 	private void publishAvailabilityChange(ref TaskData task, TaskLaunchAvailability availability,
@@ -7335,6 +7449,93 @@ unittest
 	});
 }
 
+@("Shutdown reconciles unread Copilot history after deferred SDK exit")
+unittest
+{
+	import cydo.agent.drivers.copilot : CopilotAgent, CopilotSession;
+	import cydo.agent.process : SandboxInitLaunch, liveAgentProcesses;
+	import cydo.agent.sdk : SdkProcess;
+	import cydo.foundation.testing : HangGuard;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+	import std.file : mkdirRecurse, write;
+	import std.path : dirName;
+
+	withShutdownTestApp((App app) {
+		auto scratch = TestDir("copilot-shutdown-history");
+		app.persistence = Persistence(":memory:", Durability.fast);
+		auto tid = app.persistence.createTask();
+		app.tasks[tid] = TaskData(tid, "local", scratch.path);
+		app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
+			getTask: (int id) => id in app.tasks,
+			snapshotTaskIds: () => app.tasks.keys,
+		));
+		auto task = tid in app.tasks;
+		task.agentName = "copilot";
+		task.status = TaskStatus.active;
+		task.history.reset(Watermark.none());
+
+		auto agent = new CopilotAgent;
+		agent.setSystemKeyword("SYSTEM");
+		auto profile = NativeHistoryProfile(AgentDriver.copilot, scratch.path);
+		enum nativeId = "live-copilot-session";
+		auto path = agent.historyPath(nativeId, profile);
+		TaskSessionRunnerHost host = TaskSessionRunnerHost(
+			getTask: (int id) => id in app.tasks,
+			setAgentSessionId: &app.persistence.setAgentSessionId);
+		configureControllableSessionHost(host, agent);
+		host.shuttingDown = () => app.shuttingDown;
+		host.startJsonlWatch = &app.jsonlTracker.startJsonlWatch;
+		host.finalReconcileJsonlIfPresent = &app.jsonlTracker.finalReconcileJsonlIfPresent;
+		host.stopJsonlWatch = &app.jsonlTracker.stopJsonlWatch;
+		auto runner = new TaskSessionRunner(host);
+		app.taskSessionRunner = runner;
+		app.bindJsonlTrackerToTasks();
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+
+		auto mcp = cast(ShutdownTestMcpServer) app.transport.mcpServer;
+		bool wroteUnreadPrompt, reconciledBeforeMcpClose;
+
+		auto sdk = new SdkProcess(SandboxInitLaunch([], ["sh", "-c", q"SCRIPT
+trap 'exit 0' TERM
+IFS= read -r ping || exit 1
+payload='{"jsonrpc":"2.0","id":1,"result":{"message":"ready","timestamp":0,"protocolVersion":2}}'
+printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
+while IFS= read -r line; do :; done
+SCRIPT"]), null, null, "copilot-shutdown", {
+			assert(liveAgentProcesses().length == 0 && runner.sessionForTask(tid) !is null);
+			assert(task.agentSessionId.length == 0);
+			mkdirRecurse(dirName(path));
+			write(path, `{"type":"user.message","id":"first","data":{"content":"unread prompt"}}` ~ "\n");
+			wroteUnreadPrompt = true;
+		});
+		auto session = new CopilotSession(sdk, tid, nativeId, "model", scratch.path);
+		sdk.registerSession(nativeId, session);
+		runner.installControllableSession(tid, session, agent, profile, "");
+		auto controlListener = __traits(getMember, app.controlServer, "server");
+		auto guard = HangGuard("Copilot shutdown history drain", {
+			controlListener.close();
+			sdk.kill();
+		});
+		scope (exit) guard.cancel();
+		mcp.onClose = {
+			assert(liveAgentProcesses().length == 0);
+			reconciledBeforeMcpClose = runner.sessionForTask(tid) is null
+				&& task.agentSessionId == nativeId;
+			guard.cancel();
+		};
+		sdk.onReady(&app.shutdown, (Exception e) { assert(guard.fired(), e.msg); });
+		socketManager.loop();
+		guard.assertNotFired();
+
+		assert(wroteUnreadPrompt);
+		assert(task.agentSessionId == nativeId, "Shutdown lost the unread Copilot prompt");
+		assert(app.persistence.loadTasks()[0].agentSessionId == nativeId);
+		assert(task.status == TaskStatus.active);
+		assert(reconciledBeforeMcpClose && mcp.closes == 1);
+	});
+}
+
 @("Shutdown rejects queued browser submissions before disconnecting their sender")
 unittest
 {
@@ -7775,8 +7976,9 @@ version (unittest) private class GatedSubmissionSession : AgentSession, AbortedT
 	@property string startupFailure() { return startupFailure_; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	Nullable!ExecFailure execFailureForTest;
-	bool nativeSessionResumableAtExit;
-	@property bool nativeSessionResumable() { return nativeSessionResumableAtExit; }
+	private void delegate(string) nativeSessionPersistedHandler_;
+	@property void onNativeSessionPersisted(void delegate(string) callback) { nativeSessionPersistedHandler_ = callback; }
+	void emitNativeSessionPersisted(string id) { nativeSessionPersistedHandler_(id); }
 	@property Nullable!MemoryKill memoryKill() { return Nullable!MemoryKill.init; }
 	@property Nullable!ExecFailure execFailure() { return execFailureForTest; }
 	void delegate(string) stderrHandler;
@@ -7825,6 +8027,12 @@ version (unittest) private final class GatedSubmissionRunner : TaskSessionRunner
 			host.pump = (int tid) => false;
 		if (host.publishTaskSnapshot is null)
 			host.publishTaskSnapshot = (int tid) {};
+		if (host.taskAgent is null)
+			host.taskAgent = &app.taskAgent;
+		if (host.currentConfig is null)
+			host.currentConfig = () => &app.config;
+		if (host.currentAgentScopeHost is null)
+			host.currentAgentScopeHost = () => app.agentScopeHost_;
 		super(host);
 		session_ = session;
 		deferSessionUntilAlive_ = deferSessionUntilAlive;
@@ -8167,6 +8375,7 @@ unittest
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, defs, definitions, (string name) => [name]);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
 		snapshotTasks: &app.snapshotDiscoveryTasks,
+		snapshotNativeSessionOwners: &app.snapshotNativeSessionOwners,
 		broadcastWorkspaces: (WorkspaceInfo[]) {},
 		broadcastScanStatus: (bool) {},
 		workspacesDiscovered: () {},
@@ -17784,6 +17993,7 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 	app.configWatcher = new ConfigWatcher(app.configDir, ConfigWatcherHost.init);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
 		snapshotTasks: &app.snapshotDiscoveryTasks,
+		snapshotNativeSessionOwners: &app.snapshotNativeSessionOwners,
 		broadcastScanStatus: (bool active) {},
 		broadcastWorkspaces: (WorkspaceInfo[] workspaces) {},
 		workspacesDiscovered: () {},
@@ -17974,6 +18184,7 @@ version (unittest) private App setupProjectConfigReloadTest(string configDir, st
 	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
 		snapshotTasks: &app.snapshotDiscoveryTasks,
+		snapshotNativeSessionOwners: &app.snapshotNativeSessionOwners,
 		broadcastWorkspaces: &app.broadcastDiscoveryWorkspaces,
 		broadcastScanStatus: &app.broadcastDiscoveryScanStatus,
 		workspacesDiscovered: &app.broadcastTaskTypeLists,
@@ -19894,7 +20105,6 @@ version (unittest) private final class CodexOfferFixture
 	this(string root, string dbPath = ":memory:", bool restart = false)
 	{
 		import cydo.agent.contract : DiscoveredSession;
-		import cydo.workflow.discovery.service : NativeSessionKey;
 
 		base = new GatedSubmissionFixture(restart ? ":memory:" : dbPath, root);
 		app = base.app;
@@ -20033,6 +20243,163 @@ version (unittest) private final class CodexOfferFixture
 			}
 		}
 		assert(actual == expected, format!"Expected task frames %s, got %s"(expected, actual));
+	}
+}
+
+@("An import offer cannot be promoted while another task owns its live or saved session")
+unittest
+{
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+
+	foreach (live; [true, false])
+	{
+		auto scratch = TestDir("owned-import-offer");
+		auto fixture = new CodexOfferFixture(scratch.path);
+		auto app = fixture.app;
+		auto socket = fixture.base.socket;
+		scope (exit) socket.disconnect("test complete", DisconnectType.requested);
+		auto task = &app.tasks[fixture.base.tid];
+		task.agentName = "test";
+		task.projectPath = app.tasks[fixture.tid].projectPath;
+		task.history.reset(Watermark.none());
+		auto key = fixture.specFor(1).scanRecord.key;
+		NativeSessionCandidates candidates;
+		candidates.sessions[key.sessionId][key.driver] = true;
+		assert(app.snapshotNativeSessionOwners(candidates).length == 0);
+		assert(app.resolveImportPreview(app.tasks[fixture.tid], "").sessionId == fixture.sessionId);
+
+		bool shuttingDown;
+		if (live)
+		{
+			auto agent = app.taskAgent(task).require();
+			auto profile = NativeHistoryProfile(AgentDriver.codex, fixture.profileRoot);
+			TaskSessionRunnerHost host = TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks);
+			configureControllableSessionHost(host, agent);
+			host.shuttingDown = () => shuttingDown;
+			auto runner = new TaskSessionRunner(host);
+			app.taskSessionRunner = runner;
+			task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid), ProcessState.Alive);
+			runner.installControllableSession(task.tid, fixture.base.session, agent, profile, "");
+			fixture.base.session.emitNativeSessionStarted(fixture.sessionId);
+			assert(task.agentSessionId.length == 0);
+		}
+		else
+			task.agentSessionId = fixture.sessionId;
+
+		auto snapshot = app.snapshotNativeSessionOwners(candidates);
+		assert(snapshot.length == 1 && snapshot[key] == task.tid);
+
+		auto refusal = format!"This conversation is already open in task %d"(task.tid);
+		socket.sent = null;
+		app.handlePromoteTaskMsg(socket, WsMessage(type: "promote_task", tid: fixture.tid, workspace: "local"));
+		assert(jsonParse!ErrorMessage(socket.sent[0]).message
+			== refusal);
+		assert(app.tasks[fixture.tid].status == TaskStatus.importable);
+		auto stored = app.persistence.loadImportableIdentities();
+		assert(stored.length == 1 && stored[0].tid == fixture.tid);
+		auto entry = jsonParse!TaskUpdatedMessage(socket.sent[$ - 1]).task;
+		assert(entry.tid == fixture.tid && entry.import_workspaces.get.length == 0
+			&& entry.import_unavailable_reason == "owned");
+
+		foreach (workspace; ["", "local"])
+		{
+			socket.sent = null;
+			fixture.requestHistory(workspace);
+			assert(socket.sent.length == 1 && fixture.driverReads == 0);
+			auto error = jsonParse!ErrorMessage(socket.sent[0]);
+			assert(error.message == refusal && error.operation == "request_history");
+		}
+
+		// File-backed offers also refuse replay when the history is already loaded.
+		app.tasks[fixture.tid].history.reset(Watermark.none());
+		socket.sent = null;
+		fixture.requestHistory("");
+		assert(socket.sent.length == 1 && jsonParse!ErrorMessage(socket.sent[0]).message == refusal);
+		bool rawRefused;
+		app.lookupRawSource(fixture.tid, 0, (RawSourceLookupResult result) {
+			assert(result.status == RawSourceLookupStatus.importOfferOwned);
+			rawRefused = true;
+		});
+		assert(rawRefused);
+
+		if (live)
+		{
+			shuttingDown = true;
+			fixture.base.session.exitsOnClose = true;
+			app.taskSessionRunner.shutdownSessions();
+			drainNextTicks();
+			assert(app.taskSessionRunner.sessionForTask(task.tid) is null);
+			assert(app.snapshotNativeSessionOwners(candidates).length == 0);
+		}
+	}
+}
+
+@("Live native ownership updates an existing import offer through bind, save and exit")
+unittest
+{
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+
+	foreach (persisted; [false, true])
+	{
+		auto scratch = TestDir("import-ownership-publication");
+		auto fixture = new CodexOfferFixture(scratch.path);
+		auto app = fixture.app;
+		auto socket = fixture.base.socket;
+		scope (exit) socket.disconnect("test complete", DisconnectType.requested);
+		auto task = &app.tasks[fixture.base.tid];
+		task.agentName = "test";
+		auto agent = app.taskAgent(task).require();
+		auto host = app.taskSessionRunner.host_;
+		configureControllableSessionHost(host, agent);
+		host.setAgentSessionId = &app.persistence.setAgentSessionId;
+		host.nativeSessionOwnershipChanged = &app.publishImportOwnershipChange;
+		host.hasPendingChildQuestion = (int) => false;
+		host.transitionTaskFrom = &app.transitionTask;
+		host.recordChildTerminal = (int) => false;
+		host.appendTaskDiagnostic = (int tid, string subject, string body) {};
+		auto runner = new TaskSessionRunner(host);
+		app.taskSessionRunner = runner;
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(task.tid), ProcessState.Alive);
+		auto session = fixture.base.session;
+		runner.installControllableSession(task.tid, session, agent,
+			NativeHistoryProfile(AgentDriver.codex, fixture.profileRoot), "");
+
+		assert(app.publishedImportAvailability_[fixture.tid].importDestinations.get == ["local"]);
+		session.emitNativeSessionStarted(fixture.sessionId);
+		assert(task.agentSessionId.length == 0);
+		fixture.assertTaskFrames([CodexOfferFixture.TaskFrame("task_updated", fixture.tid)]);
+		auto bound = jsonParse!TaskUpdatedMessage(socket.sent[0]).task;
+		assert(bound.import_workspaces.get.length == 0 && bound.import_unavailable_reason == "owned");
+
+		socket.sent = null;
+		if (persisted)
+		{
+			session.emitNativeSessionPersisted(fixture.sessionId);
+			assert(task.agentSessionId == fixture.sessionId);
+			assert(socket.sent.length == 0);
+		}
+
+		bool exitSettled;
+		task.killPromise = new Promise!ProcessState;
+		task.killPromise.then((ProcessState state) {
+			assert(state == ProcessState.Dead);
+			exitSettled = true;
+		}).ignoreResult();
+		session.deliverServerExit(1);
+		drainNextTicks();
+		assert(exitSettled);
+		assert(runner.sessionForTask(task.tid) is null);
+		auto availability = app.publishedImportAvailability_[fixture.tid];
+		if (persisted)
+			assert(availability.importUnavailableReason == "owned");
+		else
+		{
+			auto released = jsonParse!TaskUpdatedMessage(socket.sent[0]).task;
+			assert(released.tid == fixture.tid && released.import_workspaces.get == ["local"]);
+			assert(released.import_unavailable_reason.length == 0);
+		}
 	}
 }
 
@@ -20810,6 +21177,7 @@ unittest
 		ConfiguredNativeHistoryContext("test", "retained", "", false);
 	app.discoveryService = new DiscoveryService(DiscoveryServiceHost(
 		snapshotTasks: &app.snapshotDiscoveryTasks,
+		snapshotNativeSessionOwners: &app.snapshotNativeSessionOwners,
 		broadcastScanStatus: (bool) {},
 		broadcastWorkspaces: &app.broadcastDiscoveryWorkspaces,
 		workspacesDiscovered: () {},
@@ -23792,6 +24160,73 @@ unittest
 		assert(pi.length > 0);
 		assert(pi[0].driver == "pi" && !pi[0].is_available);
 		assert(app.config.default_agent == "claude");
+	}
+}
+
+@("Copilot prompts save the live task's native ID through the history watch")
+unittest
+{
+	import cydo.agent.drivers.copilot : CopilotAgent;
+	import cydo.runtime.launch.types : NativeHistoryProfile;
+	import cydo.workflow.sessions.task_runner : configureControllableSessionHost;
+	import std.algorithm : find;
+	import std.file : mkdirRecurse, write;
+	import std.range : empty, front;
+	import std.path : dirName;
+
+	foreach (scenario; ["plain", "framed"])
+	{
+		auto scratch = TestDir("copilot-persisted-prompt");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = tid in app.tasks;
+		task.agentName = "copilot";
+		task.history.reset(Watermark.none());
+		auto agent = new CopilotAgent;
+		agent.setSystemKeyword("SYSTEM");
+		auto profile = NativeHistoryProfile(AgentDriver.copilot, scratch.path);
+		enum nativeId = "live-copilot-session";
+		auto path = agent.historyPath(nativeId, profile);
+		mkdirRecurse(dirName(path));
+		write(path, "");
+		string[] persistedIds;
+		TaskSessionRunnerHost host = TaskSessionRunnerHost(
+			getTask: (int id) => id in app.tasks,
+			setAgentSessionId: (int id, string sessionId) {
+				assert(id == tid);
+				app.persistence.setAgentSessionId(id, sessionId);
+				persistedIds ~= sessionId;
+			});
+		configureControllableSessionHost(host, agent);
+		host.startJsonlWatch = &app.jsonlTracker.startJsonlWatch;
+		auto runner = new TaskSessionRunner(host);
+		app.taskSessionRunner = runner;
+		app.bindJsonlTrackerToTasks();
+		scope (exit) app.jsonlTracker.stopAllWatches();
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Alive);
+		runner.installControllableSession(tid, fixture.session, agent, profile, "");
+		fixture.session.emitNativeSessionStarted(nativeId);
+
+		runner.confirmNativeSessionFromHistory(tid, "unrelated-session");
+		File(path, "a").write(`{"type":"session.info","id":"info"}` ~ "\n");
+		app.jsonlTracker.processNewJsonlContent(tid, path);
+		assert(task.agentSessionId.length == 0 && persistedIds.length == 0);
+
+		auto content = scenario == "plain" ? "hello" : "[SYSTEM: Task prompt]\nhello";
+		File(path, "a").write(`{"type":"user.message","id":"first","data":{"content":`
+			~ toJson(content) ~ "}}\n");
+		app.jsonlTracker.processNewJsonlContent(tid, path);
+		assert(task.agentSessionId == nativeId && persistedIds == [nativeId]);
+		auto rows = app.persistence.loadTasks().find!(row => row.tid == tid);
+		assert(!rows.empty && rows.front.agentSessionId == nativeId);
+
+		File(path, "a").write(`{"type":"user.message","id":"second","data":{"content":"again"}}` ~ "\n");
+		app.jsonlTracker.processNewJsonlContent(tid, path);
+		runner.confirmNativeSessionFromHistory(tid, nativeId);
+		runner.confirmNativeSessionFromHistory(tid, "unrelated-session");
+		assert(task.agentSessionId == nativeId && persistedIds == [nativeId]);
 	}
 }
 

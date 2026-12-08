@@ -60,7 +60,8 @@ enum LocalUserProvenance { ordinary, registeredLocal }
 
 alias HistoryLoaded = void delegate();
 
-// An empty result means the resolver has rejected this individual request.
+// An admitted file preview uses the normal file load and needs no driver access.
+// The resolver throws to reject an individual request.
 alias ResolveHistoryPreview = Nullable!HistoryAccess delegate(ref TaskData);
 
 struct HistoryEventPipelineHost
@@ -369,18 +370,12 @@ class HistoryEventPipeline
 				{
 					if (td.history.isLoading)
 						break;
-					if (td.status == TaskStatus.importable && td.history.isDriverServed)
+					if (td.status == TaskStatus.importable)
 					{
-						assert(next.resolvePreview !is null,
+						if (next.resolvePreview !is null)
+							preview = next.resolvePreview(*td);
+						assert(!td.history.isDriverServed || !preview.isNull,
 							"Importable driver history requires a validated preview request");
-						preview = next.resolvePreview(*td);
-						if (preview.isNull)
-						{
-							if (next.reply.requester.state == ConnectionState.connected)
-								publishAfterHistoryError(tid, next.reply);
-							queue.pending = queue.pending[1 .. $];
-							continue;
-						}
 					}
 				}
 				if (next.requiresLoad && td !is null && !td.history.isLoaded)

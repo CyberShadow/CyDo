@@ -1994,6 +1994,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 	private string resumeSessionId_;
 	private string preInitMirrorSessionId_;
 	private void delegate(string sessionId) nativeSessionStartedHandler_;
+	private void delegate(string sessionId) nativeSessionPersistedHandler_;
+	private bool nativeSessionPersisted_;
 	private void delegate(string sessionId, string cwd) historyPathRegistrar_;
 	private void delegate(TranslatedEvent) outputHandler;
 	private void delegate(string line) stderrHandler;
@@ -2572,7 +2574,21 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 	@property string startupFailure() { return startupFailure_; }
 	@property TranslatedEvent startupFailureReport() { return startupFailureResult_; }
 	@property Nullable!ExecFailure execFailure() { return process.execFailure; }
-	@property bool nativeSessionResumable() { return nativeSessionId_.length > 0; }
+	@property void onNativeSessionPersisted(void delegate(string sessionId) callback)
+	{
+		nativeSessionPersistedHandler_ = callback;
+		if (nativeSessionPersisted_ && callback)
+			callback(nativeSessionId_);
+	}
+
+	private void notifyNativeSessionPersisted()
+	{
+		if (nativeSessionPersisted_)
+			return;
+		nativeSessionPersisted_ = true;
+		if (nativeSessionPersistedHandler_)
+			nativeSessionPersistedHandler_(nativeSessionId_);
+	}
 	@property Nullable!MemoryKill memoryKill() { return process.memoryKill; }
 
 	@property void onStderr(void delegate(string line) dg)
@@ -3356,6 +3372,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 				return;
 			}
 			notifyNativeSessionStarted(init.session_id, init.cwd);
+			if (resumeSessionId_ !is null)
+				notifyNativeSessionPersisted();
 			settleStartupEnding();
 			resolveRewindSupport(init.claude_code_version);
 			emitEvent(TranslatedEvent(translateSessionInit(rawLine, agentName_), rawLine));
@@ -3606,12 +3624,14 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 		// ordinary frame validation before delivering it.
 		void deliverMirrorRows(string[] batch)
 		{
+			bool hasUserRow;
 			foreach (i, raw; batch)
 			{
 				ClaudeRewindRow marker;
 				try
 				{
 					auto type = validateRow(raw);
+					hasUserRow |= type == "user";
 					if (rewind_.promise !is null && type == "last-prompt")
 						marker = jsonParse!ClaudeRewindRow(raw);
 				}
@@ -3636,6 +3656,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 				try
 				{
 					enforce(transcriptRowsHandler_ !is null, "Claude main transcript mirror requires a row handler");
+					if (hasUserRow)
+						notifyNativeSessionPersisted();
 					if (i > 0)
 						transcriptRowsHandler_(batch[0 .. i]);
 					rewind_.atMarker(raw);
@@ -3658,6 +3680,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 				return;
 			}
 			enforce(transcriptRowsHandler_ !is null, "Claude main transcript mirror requires a row handler");
+			if (hasUserRow)
+				notifyNativeSessionPersisted();
 			transcriptRowsHandler_(batch);
 		}
 
@@ -4326,15 +4350,31 @@ unittest
 	session.translateLiveLine(
 		`{"type":"system","subtype":"init","session_id":"mirror-session","claude_code_version":"fixture"}`);
 
-	const(string)[] received;
-	session.onTranscriptRows = (const(string)[] rows) { received ~= rows; };
+	string[] persisted;
+	session.onNativeSessionPersisted = (id) { persisted ~= id; };
+	assert(persisted.length == 0);
+
 	enum first = `{"type":"user","uuid":"user-row"}`;
 	enum second = `{"type":"queue-operation","content":"<literal>\u003c" }`;
 	enum third = `{"type":"attachment","uuid":"attachment-row","rendered":"<system-reminder>"}`;
+	enum bookkeeping = `{"type":"last-prompt"}`;
+	const(string)[] received;
+	session.onTranscriptRows = (const(string)[] rows) {
+		assert(persisted.length == (rows[0] == first ? 1 : 0));
+		received ~= rows;
+	};
+	session.translateLiveLine(
+		`{"type":"transcript_mirror","filePath":"/project/mirror-session.jsonl","entries":[`
+		~ second ~ "," ~ bookkeeping ~ "]}");
+	assert(persisted.length == 0);
 	session.translateLiveLine(
 		`{"type":"transcript_mirror","filePath":"/project/mirror-session.jsonl","entries":[`
 		~ first ~ "," ~ second ~ "," ~ third ~ "]}");
-	assert(received == [first, second, third]);
+	session.translateLiveLine(
+		`{"type":"transcript_mirror","filePath":"/project/mirror-session.jsonl","entries":[`
+		~ first ~ "]}");
+	assert(received == [second, bookkeeping, first, second, third, first]);
+	assert(persisted == ["mirror-session"]);
 }
 
 // Subagent transcripts and metadata are silently dropped.
@@ -4345,12 +4385,13 @@ unittest
 	scope(exit) killAndAwaitExit(session);
 	session.translateLiveLine(
 		`{"type":"system","subtype":"init","session_id":"mirror-session","claude_code_version":"fixture"}`);
+	session.onNativeSessionPersisted = (id) { assert(false, "Subagent rows cannot confirm persistence"); };
 	size_t deliveries;
 	session.onTranscriptRows = (const(string)[] rows) { ++deliveries; };
 
 	session.translateLiveLine(
 		`{"type":"transcript_mirror","filePath":"/project/mirror-session/subagents/agent-x.jsonl",`
-		~ `"entries":[{"type":"assistant","uuid":"subagent-row"},{"type":"agent_metadata"}]}`);
+		~ `"entries":[{"type":"user","uuid":"subagent-row"},{"type":"agent_metadata"}]}`);
 	assert(deliveries == 0);
 	session.translateLiveLine(
 		`{"type":"transcript_mirror","filePath":"/project/mirror-session/subagents/agent-x.meta.json",`
@@ -4367,6 +4408,8 @@ unittest
 	const(string)[] received;
 	session.onTranscriptRows = (const(string)[] rows) { received ~= rows; };
 
+	string[] persisted;
+	session.onNativeSessionPersisted = (id) { persisted ~= id; };
 	enum frame = `{"type":"transcript_mirror","filePath":"/p/resumed-id.jsonl","entries":[`;
 	enum mode = `{"type":"mode","mode":"normal","sessionId":"resumed-id"}`;
 	enum enqueue = `{"type":"queue-operation","operation":"enqueue","sessionId":"resumed-id","content":"hello"}`;
@@ -4377,13 +4420,14 @@ unittest
 	session.translateLiveLine(
 		`{"type":"transcript_mirror","filePath":"/p/resumed-id/subagents/agent-x.jsonl",`
 		~ `"entries":[{"type":"agent_metadata"}]}`);
-	assert(received == [mode, enqueue, dequeue, tools]);
+	assert(received == [mode, enqueue, dequeue, tools] && persisted.length == 0);
 
 	session.translateLiveLine(
 		`{"type":"system","subtype":"init","session_id":"resumed-id","claude_code_version":"fixture"}`);
+	assert(persisted == ["resumed-id"]);
 	enum user = `{"type":"user","uuid":"prompt"}`;
 	session.translateLiveLine(frame ~ user ~ "]}");
-	assert(received == [mode, enqueue, dequeue, tools, user]);
+	assert(received == [mode, enqueue, dequeue, tools, user] && persisted == ["resumed-id"]);
 }
 
 @("Claude resume rejects pre-init conversation rows, foreign paths and a mismatched init")

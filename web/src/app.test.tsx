@@ -2486,6 +2486,7 @@ describe("project routes", () => {
         "profile-mismatch-only",
         "No configured workspace can import this session: the workspaces covering this project use a different agent history profile.",
       ],
+      ["owned", "This conversation is already open in another task."],
       ["other", "No configured workspace can import this session."],
     ] as const)(
       "explains why a covered session cannot be imported for %s",

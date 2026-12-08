@@ -90,8 +90,7 @@ unittest
 		@property void onOutput(void delegate(TranslatedEvent)) {}
 		@property string startupFailure() { return null; }
 		@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
-		bool nativeSessionResumableAtExit;
-		@property bool nativeSessionResumable() { return nativeSessionResumableAtExit; }
+		@property void onNativeSessionPersisted(void delegate(string)) {}
 		@property Nullable!MemoryKill memoryKill() { return Nullable!MemoryKill.init; }
 		@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }
 		@property void onStderr(void delegate(string)) {}

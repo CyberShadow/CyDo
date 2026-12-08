@@ -266,8 +266,9 @@ interface AgentSession
 
 	/// Exec failure, available when the session exits.
 	@property Nullable!ExecFailure execFailure();
-	/// True once the agent has confirmed the native session, including after process exit.
-	@property bool nativeSessionResumable();
+	/// Called once the native store holds the announced conversation.
+	/// Fires at session start on resume. Late registration replays it.
+	@property void onNativeSessionPersisted(void delegate(string sessionId) callback);
 	@property Nullable!MemoryKill memoryKill();
 
 	/// Callback: called when the agent process exits.

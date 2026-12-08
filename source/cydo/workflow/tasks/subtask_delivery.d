@@ -6,6 +6,7 @@ import std.array : join;
 import std.conv : to;
 import std.exception : enforce;
 import std.file : exists;
+import std.path : buildPath;
 import std.logger : warningf;
 import cydo.foundation.process : executeDetached;
 import std.range : retro;
@@ -17,6 +18,7 @@ import cydo.agent.session : AgentSession, EndMode, SessionSubmissionCancelled, S
 import cydo.domain.tasks.model : TaskData, TaskStatus, TurnClaim, TurnPurpose;
 import cydo.domain.tasks.lifecycle : TaskNotificationChange;
 import cydo.foundation.system.known_messages : KnownSystemMessageKind;
+import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.mcp.payloads : TaskResult;
 import cydo.workflow.workspace.worktree : worktreeBranchName, worktreeBranchTip;
 
@@ -40,6 +42,42 @@ version (unittest) TaskResult[] parseRecoveredBatchResults(string message)
 	auto closing = opening[2].findSplit("\n</task_results>");
 	assert(closing[1].length > 0, message);
 	return closing[0].jsonParse!(TaskResult[]);
+}
+
+private string[] parseFailedChildCommitList(string output)
+{
+	import std.algorithm : all, splitter;
+	import std.string : representation;
+
+	if (output.length == 0)
+		return null;
+	if (output[$ - 1] == '\n')
+		output = output[0 .. $ - 1];
+
+	string[] commits;
+	foreach (id; output.representation.splitter(cast(ubyte) '\n'))
+	{
+		if ((id.length != 40 && id.length != 64)
+			|| !id.all!(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')))
+			return null;
+		commits ~= cast(string) id;
+	}
+	return commits;
+}
+
+@("Failed child commit lists reject all output if any line is not a full object ID")
+unittest
+{
+	auto sha1 = "9a7a5a3a190b8b6b4b2b0c9c7c5c3c1c90d8d6d4";
+	auto sha256 = sha1 ~ "1e2e3e4e5e6e7e8e9e0ef0f1";
+	assert(parseFailedChildCommitList(sha1 ~ "\n" ~ sha256 ~ "\n") == [sha1, sha256]);
+	assert(parseFailedChildCommitList(sha1 ~ "\nUnexpected signature text\n" ~ sha256 ~ "\n") is null);
+	foreach (id; [sha1, sha256])
+	{
+		auto malformed = "\xFF" ~ id[1 .. $];
+		assert(malformed.length == id.length);
+		assert(parseFailedChildCommitList(sha1 ~ "\n" ~ malformed ~ "\n") is null);
+	}
 }
 
 struct SubtaskResultDeliveryHost
@@ -133,20 +171,15 @@ public:
 	}
 
 private:
-	// A failed child can only have produced artifacts after native session
-	// initialization. A process that exits before init has no session ID.
-	bool hasArtifactPaths(const TaskData* task)
-	{
-		return task.status != TaskStatus.failed || task.agentSessionId.length > 0;
-	}
-
 	TaskResult buildTaskResult(int tid)
 	{
 		auto td = requireTask(tid, "Task must exist when building sub-task result");
-		if (!hasArtifactPaths(td))
-			return TaskResult(tid: tid, summary: td.resultText, error: td.resultText,
-				status: "error");
+		return td.status == TaskStatus.failed ? buildFailedTaskResult(td) : buildSuccessfulTaskResult(td);
+	}
 
+	TaskResult buildSuccessfulTaskResult(const TaskData* td)
+	{
+		auto tid = td.tid;
 		auto tdOut = host_.outputPath(td);
 		bool hasOutput = tdOut.length > 0 && exists(tdOut);
 		bool hasWorktree = td.hasWorktree;
@@ -168,7 +201,6 @@ private:
 				}
 			}
 		}
-		bool isFailed = td.status == "failed";
 		auto summary = td.resultText;
 		auto talkNote = " Use mcp__cydo__Ask(question, " ~ to!string(tid) ~ ") to ask follow-up questions.";
 		string note;
@@ -188,8 +220,7 @@ private:
 			output_file: hasOutput ? tdOut : null,
 			worktree: worktree,
 			note: note.length > 0 ? note : td.resultNote,
-			error: isFailed ? summary : null,
-			status: isFailed ? "error" : "success",
+			status: "success",
 		);
 		result.tid = tid;
 
@@ -203,14 +234,7 @@ private:
 			}
 			else
 			{
-				auto logResult = executeDetached(["git", "-C", worktree,
-					"log", "--format=%H", td.taskStartHead ~ "..HEAD"]);
-				assert(logResult.status == 0,
-					"Failed to collect commits for task " ~ to!string(tid)
-					~ " (git status " ~ to!string(logResult.status) ~ "): "
-					~ logResult.output.strip);
-				if (logResult.output.strip.length > 0)
-					result.commits = logResult.output.strip.splitLines;
+				result.commits = commitsSinceStart(td, worktree);
 				if (result.commits.length > 0)
 					note = (branch is null ? "Cherry-pick commits from the worktree: git cherry-pick "
 						: "The commits are on branch `" ~ branch ~ "` in the worktree. To cherry-pick them: git cherry-pick ")
@@ -220,6 +244,76 @@ private:
 		}
 
 		return result;
+	}
+
+	TaskResult buildFailedTaskResult(const TaskData* td)
+	{
+		import core.sys.posix.sys.stat : S_ISDIR, S_ISREG, stat, stat_t;
+		import std.process : Config;
+		import std.string : toStringz;
+
+		string artifactPath(string delegate(const TaskData*) resolvePath)
+		{
+			try
+				return resolvePath(td);
+			catch (PromptConfigException)
+			{
+				// An unresolvable path for an already-failed child must not abort the batch.
+				return null;
+			}
+		}
+
+		auto result = TaskResult(tid: td.tid, summary: td.resultText,
+			error: td.resultText, status: "error");
+		auto output = artifactPath(host_.outputPath);
+		stat_t metadata;
+		if (output.length > 0 && stat(output.toStringz, &metadata) == 0 && S_ISREG(metadata.st_mode))
+		{
+			result.output_file = output;
+			result.note = "Read the output file.";
+		}
+
+		auto worktree = td.hasWorktree ? artifactPath(host_.worktreePath) : null;
+		if (worktree.length == 0)
+			return result;
+		auto gitPath = buildPath(worktree, ".git");
+		if (stat(gitPath.toStringz, &metadata) != 0
+			|| !(S_ISDIR(metadata.st_mode) || S_ISREG(metadata.st_mode)))
+			return result;
+
+		result.worktree = worktree;
+		if (result.note.length > 0)
+			result.note ~= " ";
+		result.note ~= "The worktree is included";
+		auto branch = worktreeBranchName(td.worktreeTid);
+		// The failed child may have left a partial or modified checkout; Git metadata is optional.
+		auto gitArgs = ["git", "-C", worktree, "--git-dir", gitPath];
+		auto head = executeDetached(gitArgs ~ ["symbolic-ref", "--quiet", "HEAD"],
+			config: Config.stderrPassThrough);
+		result.note ~= head.status == 0 && head.output == "refs/heads/" ~ branch ~ "\n"
+			? ", on branch `" ~ branch ~ "`." : ".";
+
+		if (td.taskStartHead.length > 0 && host_.taskProducesCommitOutput(td.projectPath, td.taskType))
+		{
+			auto log = executeDetached(gitArgs ~ ["log", "--format=%H", td.taskStartHead ~ "..HEAD"],
+				config: Config.stderrPassThrough);
+			if (log.status == 0)
+				result.commits = parseFailedChildCommitList(log.output);
+			if (result.commits.length > 0)
+				result.note ~= " To cherry-pick the commits: git cherry-pick " ~ result.commits.retro.join(" ") ~ ".";
+		}
+		return result;
+	}
+
+	private static string[] commitsSinceStart(const TaskData* td, string worktree)
+	{
+		auto logResult = executeDetached(["git", "-C", worktree,
+			"log", "--format=%H", td.taskStartHead ~ "..HEAD"]);
+		assert(logResult.status == 0,
+			"Failed to collect commits for task " ~ td.tid.to!string
+			~ " (git status " ~ logResult.status.to!string ~ "): " ~ logResult.output.strip);
+		auto commits = logResult.output.strip;
+		return commits.length > 0 ? commits.splitLines : null;
 	}
 
 	void handleRecoveryDeliveryFailure(int parentTid, Exception error,
@@ -252,6 +346,7 @@ private:
 
 unittest
 {
+	import std.algorithm : canFind;
 	import std.file : exists, mkdirRecurse, remove, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 	import std.process : execute;
@@ -320,6 +415,15 @@ unittest
 	assert(result.commits == [detachedCommit, secondCommit, firstCommit]);
 	assert(result.note == "Cherry-pick commits from the worktree: "
 		~ cherryPick ~ " " ~ detachedCommit ~ talkNote);
+
+	checkedTestGit(["-C", repo, "update-ref", "refs/heads/HEAD", detachedCommit]);
+	auto warnedLog = executeDetached(["git", "-C", repo, "log", "--format=%H", taskStartHead ~ "..HEAD"]);
+	assert(warnedLog.status == 0 && warnedLog.output.canFind("refname 'HEAD' is ambiguous"));
+	tasks[2].status = TaskStatus.failed;
+	result = delivery.buildTaskResult(2);
+	assert(result.commits == [detachedCommit, secondCommit, firstCommit]);
+	assert(result.note == "The worktree is included. To cherry-pick the commits: "
+		~ cherryPick ~ " " ~ detachedCommit ~ ".");
 }
 
 unittest
@@ -378,8 +482,7 @@ unittest
 	tasks[2].taskType = "implementation";
 	tasks[2].worktreeTid = 2;
 	tasks[2].resultText = "legacy summary";
-	tasks[2].status = TaskStatus.failed;
-	tasks[2].agentSessionId = "initialized-session";
+	tasks[2].status = TaskStatus.completed;
 
 	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
 		getTask: (int tid) {
@@ -398,6 +501,126 @@ unittest
 	assert(result.summary == "legacy summary");
 	assert(result.output_file == output);
 	assert(result.worktree == repo);
+
+	tasks[2].status = TaskStatus.failed;
+	result = delivery.buildTaskResult(2);
+	assert(result.commits.length == 0);
+	assert(result.note == "Read the output file. The worktree is included.");
+}
+
+@("Failed results follow artifact symlinks and omit dangling links")
+unittest
+{
+	import std.file : remove, symlink, write;
+
+	auto scratch = TestDir("failed-result-links");
+	auto output = buildPath(scratch.path, "output.md");
+	auto target = buildPath(scratch.path, "target.md");
+	symlink(target, output);
+	symlink(buildPath(scratch.path, "missing-git"), buildPath(scratch.path, ".git"));
+
+	auto task = TaskData(2, "local", scratch.path);
+	task.status = TaskStatus.failed;
+	task.worktreeTid = 2;
+	task.resultText = "Failed";
+	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		getTask: (int tid) => &task,
+		outputPath: (const TaskData*) => output,
+		worktreePath: (const TaskData*) => scratch.path,
+	));
+	auto expected = TaskResult(tid: 2, summary: "Failed", error: "Failed", status: "error");
+	assert(delivery.taskResult(2) == expected);
+
+	write(target, "partial output");
+	expected.output_file = output;
+	expected.note = "Read the output file.";
+	assert(delivery.taskResult(2) == expected);
+
+	remove(output);
+	symlink(scratch.path, output);
+	expected.output_file = null;
+	expected.note = null;
+	assert(delivery.taskResult(2) == expected);
+
+	auto gitPath = buildPath(scratch.path, ".git");
+	auto linkedRepo = TestDir("failed-result-linked-repo");
+	auto gitEnv = testGitEnvironment();
+	initTestRepo(gitEnv, linkedRepo.path);
+	checkedTestGit(["-C", linkedRepo.path, "switch", "-c", "cydo/2"]);
+	remove(gitPath);
+	symlink(buildPath(linkedRepo.path, ".git"), gitPath);
+	expected.worktree = scratch.path;
+	expected.note = "The worktree is included, on branch `cydo/2`.";
+	assert(delivery.taskResult(2) == expected);
+}
+
+@("Failed results survive malformed Git metadata and an unborn HEAD")
+unittest
+{
+	import std.file : remove, write;
+
+	auto scratch = TestDir("failed-result-git");
+	auto gitPath = buildPath(scratch.path, ".git");
+	auto output = buildPath(scratch.path, "output.md");
+	write(gitPath, "invalid gitfile");
+	write(output, "partial output");
+
+	auto task = TaskData(2, "local", scratch.path);
+	task.status = TaskStatus.failed;
+	task.worktreeTid = 2;
+	task.resultText = "Failed";
+	auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+		getTask: (int tid) => &task,
+		outputPath: (const TaskData*) => output,
+		worktreePath: (const TaskData*) => scratch.path,
+		taskProducesCommitOutput: (string projectPath, string taskType) => true,
+	));
+	auto expected = TaskResult(tid: 2, summary: "Failed", error: "Failed", status: "error",
+		output_file: output, worktree: scratch.path, note: "Read the output file. The worktree is included.");
+	assert(delivery.taskResult(2) == expected);
+
+	remove(gitPath);
+	auto gitEnv = testGitEnvironment();
+	initTestRepo(gitEnv, scratch.path);
+	checkedTestGit(["-C", scratch.path, "commit", "--allow-empty", "-qm", "base"]);
+	task.taskStartHead = checkedTestGit(["-C", scratch.path, "rev-parse", "HEAD"]).strip;
+	checkedTestGit(["-C", scratch.path, "switch", "--orphan", "cydo/2"]);
+	expected.note = "Read the output file. The worktree is included, on branch `cydo/2`.";
+	assert(delivery.taskResult(2) == expected);
+}
+
+@("Successful results retain assigned checkout paths and legacy guidance")
+unittest
+{
+	import std.path : buildPath;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("absent-checkout-result");
+	auto repo = scratch.path;
+	initTestRepo(gitEnv, repo);
+	checkedTestGit(["-C", repo, "commit", "--allow-empty", "-qm", "base"]);
+	checkedTestGit(["-C", repo, "branch", "cydo/2"]);
+	auto worktree = buildPath(repo, "absent-checkout");
+	auto task = TaskData(2, "local", repo);
+	task.status = TaskStatus.completed;
+	task.worktreeTid = 2;
+	task.resultText = "Finished";
+	auto talkNote = " Use mcp__cydo__Ask(question, 2) to ask follow-up questions.";
+	foreach (commitOutput; [false, true])
+	{
+		auto delivery = new SubtaskResultDelivery(SubtaskResultDeliveryHost(
+			getTask: (int tid) => &task,
+			outputPath: (const TaskData*) => cast(string) null,
+			worktreePath: (const TaskData*) => worktree,
+			taskProducesCommitOutput: (string projectPath, string taskType) => commitOutput,
+		));
+		auto note = commitOutput
+			? "The commit list is unavailable for this pre-upgrade task. Check git log in the worktree."
+			: "The worktree contains the implementation, on branch `cydo/2`.";
+		assert(delivery.taskResult(2) == TaskResult(tid: 2, summary: "Finished",
+			worktree: worktree, note: note ~ talkNote, status: "success",
+			commits: commitOutput ? ["(not available - check git log)"] : null));
+	}
 }
 
 @("restart nudge skips the write when its target closes before the next tick")

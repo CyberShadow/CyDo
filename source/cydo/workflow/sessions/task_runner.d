@@ -309,6 +309,12 @@ unittest
 
 enum HistoryOwner { none, unbound, bound }
 
+struct OwnedNativeSession
+{
+	NativeHistoryProfile profile;
+	string sessionId;
+}
+
 struct TaskSessionLaunch
 {
 	ProcessLaunch processLaunch;
@@ -377,6 +383,7 @@ struct TaskSessionRunnerHost
 	TaskAgent delegate(const TaskData*) taskAgent;
 	void delegate(int tid) allocatePoolMember;
 	void delegate(int tid, string agentSessionId) setAgentSessionId;
+	void delegate(string sessionId) nativeSessionOwnershipChanged;
 	void delegate(int tid, TranslatedEvent ev) broadcastTask;
 	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
 	void delegate(int tid) publishTaskSnapshot;
@@ -556,6 +563,7 @@ class TaskSessionRunner
 	private ulong nextIncarnation_;
 	private LiveHistoryBinding[int] liveHistoryBindings_;
 	package(cydo) CodexForkSourceOperation[int] forkSourceOperations_;
+	private Promise!void sessionDrain_;
 	private ulong nextDiskGateToken_;
 	package(cydo) PendingDiskExit[int] pendingDiskExits_;
 	private struct EndScan { ulong token; void delegate(SharedTmpExclusivity) finish; }
@@ -982,6 +990,7 @@ class TaskSessionRunner
 	private void removeSession(int tid)
 	{
 		auto session = sessionForTask(tid);
+		removeLiveHistoryBinding(tid);
 		sessions_.remove(tid);
 		liveUsageBindings_.remove(tid);
 		host_.closeToolCalls(tid);
@@ -990,6 +999,7 @@ class TaskSessionRunner
 		if (!host_.shuttingDown() && host_.getTask(tid) !is null
 			&& (cast(CodexSession) session !is null || cast(ClaudeCodeSession) session !is null))
 			host_.broadcastHistoryOperations(tid);
+		completeSessionDrain();
 	}
 
 	bool forkSourceOperationInProgress(int tid)
@@ -1034,6 +1044,7 @@ class TaskSessionRunner
 				{
 					forkSourceOperations_.remove(tid);
 					host_.broadcastHistoryOperations(tid);
+					completeSessionDrain();
 				}
 			});
 			host_.broadcastHistoryOperations(tid);
@@ -1069,7 +1080,16 @@ class TaskSessionRunner
 		return (tid in pendingDiskExits_) !is null;
 	}
 
-	TaskHistoryResolution resolveTaskHistory(int tid)
+	private struct NativeSessionLocation
+	{
+		Agent agent;
+		OwnedNativeSession ownership;
+		NativeHistoryRule rule;
+		string agentName;
+	}
+
+	private Nullable!NativeSessionLocation locateNativeSession(int tid, out TaskHistoryResolution unresolved,
+		scope bool delegate(AgentDriver) matchesDriver = null)
 	{
 		auto td = requireTask(tid,
 			"Task history resolution requires an existing task");
@@ -1078,16 +1098,24 @@ class TaskSessionRunner
 			auto owner = tid in sessions_;
 			enforce(owner !is null && *owner is (*binding).owner,
 				"Live history binding does not match the mapped session owner");
-			return resolveHistoryAccess((*binding).agent, (*binding).profile,
-				(*binding).sessionId, td.agentName,
-				(*binding).agent.nativeHistoryRule);
+			if (matchesDriver !is null && !matchesDriver(binding.profile.driver))
+				return Nullable!NativeSessionLocation.init;
+			return Nullable!NativeSessionLocation(NativeSessionLocation(binding.agent,
+				OwnedNativeSession(binding.profile, binding.sessionId),
+				binding.agent.nativeHistoryRule, td.agentName));
 		}
 
 		if (td.agentSessionId.length == 0)
-			return TaskHistoryResolution.noSession();
+			return Nullable!NativeSessionLocation.init;
 		auto agent = host_.taskAgent(td).agent;
 		if (agent is null)
-			return TaskHistoryResolution.orphanAgent(td.agentName, td.agentSessionId);
+		{
+			unresolved = TaskHistoryResolution.orphanAgent(td.agentName, td.agentSessionId);
+			return Nullable!NativeSessionLocation.init;
+		}
+
+		if (matchesDriver !is null && !matchesDriver(agent.driver))
+			return Nullable!NativeSessionLocation.init;
 
 		ResolvedNativeHistoryContext resolved;
 		try
@@ -1097,12 +1125,42 @@ class TaskSessionRunner
 		}
 		catch (Exception e)
 		{
-			return TaskHistoryResolution.unavailable(UnavailableHistory(
+			unresolved = TaskHistoryResolution.unavailable(UnavailableHistory(
 				UnavailableHistoryKind.context, td.agentName, td.agentSessionId,
 				e.msg, NativeHistoryRule.init, NativeHistoryProfile.init));
+			return Nullable!NativeSessionLocation.init;
 		}
-		return resolveHistoryAccess(resolved.agent, resolved.profile,
-			td.agentSessionId, td.agentName, resolved.rule);
+		return Nullable!NativeSessionLocation(NativeSessionLocation(resolved.agent,
+			OwnedNativeSession(resolved.profile, td.agentSessionId), resolved.rule, td.agentName));
+	}
+
+	/// The identity used for ownership, before resolving a saved session's profile.
+	string nativeSessionIdForOwnership(ref const TaskData td)
+	{
+		if (auto binding = td.tid in liveHistoryBindings_)
+			return binding.sessionId;
+		return td.agentSessionId;
+	}
+
+	/// The live binding or the saved session resolved as for resume, independent of file existence.
+	/// Null when the task has no matching session or its saved context cannot be resolved.
+	Nullable!OwnedNativeSession ownedNativeSession(int tid, scope bool delegate(AgentDriver) matchesDriver = null)
+	{
+		TaskHistoryResolution unresolved;
+		auto location = locateNativeSession(tid, unresolved, matchesDriver);
+		return location.isNull ? Nullable!OwnedNativeSession.init
+			: Nullable!OwnedNativeSession(location.get.ownership);
+	}
+
+	TaskHistoryResolution resolveTaskHistory(int tid)
+	{
+		TaskHistoryResolution unresolved;
+		auto location = locateNativeSession(tid, unresolved);
+		if (location.isNull)
+			return unresolved;
+		auto found = location.get;
+		return resolveHistoryAccess(found.agent, found.ownership.profile,
+			found.ownership.sessionId, found.agentName, found.rule);
 	}
 
 	LiveHistoryWatchResolution resolveLiveHistoryWatch(int tid)
@@ -1208,6 +1266,26 @@ public:
 		}
 		history.then((DriverHistory) { release(); }, (Exception) { release(); }).ignoreResult();
 		return history;
+	}
+
+	/// Session exits can be deferred beyond the process registry drain.
+	Promise!void whenSessionOwnersDrained()
+	{
+		if (sessions_.length == 0 && forkSourceOperations_.length == 0)
+			return resolve();
+		if (sessionDrain_ is null)
+			sessionDrain_ = new Promise!void;
+		return sessionDrain_;
+	}
+
+	private void completeSessionDrain()
+	{
+		if (sessionDrain_ !is null && sessions_.length == 0 && forkSourceOperations_.length == 0)
+		{
+			auto drained = sessionDrain_;
+			sessionDrain_ = null;
+			drained.fulfill();
+		}
 	}
 
 	void shutdownSessions()
@@ -1659,6 +1737,43 @@ public:
 		installTaskSession(tid, StartedTaskSession(session, agent, launch, resumeId, sharedTmpRun: sharedTmpRun));
 	}
 
+	private void publishNativeSessionOwnershipChange(string sessionId)
+	{
+		if (host_.nativeSessionOwnershipChanged !is null && !host_.shuttingDown())
+			host_.nativeSessionOwnershipChanged(sessionId);
+	}
+
+	private void removeLiveHistoryBinding(int tid)
+	{
+		if (auto binding = tid in liveHistoryBindings_)
+		{
+			auto sessionId = binding.sessionId;
+			liveHistoryBindings_.remove(tid);
+			publishNativeSessionOwnershipChange(sessionId);
+		}
+	}
+
+	private void recordConfirmedNativeSession(int tid, TaskData* current, string sessionId)
+	{
+		if (current.agentSessionId.length > 0)
+			enforce(current.agentSessionId == sessionId,
+				"Resumed native session ID does not match the persisted task ID");
+		else
+		{
+			current.agentSessionId = sessionId;
+			host_.setAgentSessionId(tid, sessionId);
+			publishNativeSessionOwnershipChange(sessionId);
+		}
+	}
+
+	package(cydo) void confirmNativeSessionFromHistory(int tid, string sessionId)
+	{
+		auto binding = tid in liveHistoryBindings_;
+		if (binding is null || binding.sessionId != sessionId)
+			return;
+		recordConfirmedNativeSession(tid, requireTask(tid, "Native history task must exist"), sessionId);
+	}
+
 	private void installTaskSession(int tid, StartedTaskSession started)
 	{
 		auto td = requireTask(tid, "Task must exist before installing session");
@@ -1670,7 +1785,7 @@ public:
 		{
 			auto previous = tid in sessions_;
 			if (previous is null || (*binding).owner is *previous)
-				liveHistoryBindings_.remove(tid);
+				removeLiveHistoryBinding(tid);
 		}
 		sessions_[tid] = session;
 		liveUsageBindings_.remove(tid);
@@ -1679,17 +1794,6 @@ public:
 		sharedTmpBaselines_[tid] = started.sharedBaseline;
 		const incarnation = td.sessionIncarnation = ++nextIncarnation_;
 		host_.openToolCalls(tid);
-		void recordConfirmedNativeSession(TaskData* current, string sessionId)
-		{
-			if (current.agentSessionId.length > 0)
-				enforce(current.agentSessionId == sessionId,
-					"Resumed native session ID does not match the persisted task ID");
-			else
-			{
-				current.agentSessionId = sessionId;
-				host_.setAgentSessionId(tid, sessionId);
-			}
-		}
 
 		session.onNativeSessionStarted = (string sessionId) {
 			enforce(sessionId.length > 0,
@@ -1701,13 +1805,15 @@ public:
 			enforce(mapped !is null && *mapped is session,
 				"Native session lifecycle callback does not own the mapped session");
 			const wasBound = current.agentBound;
-			if (session.nativeSessionResumable || current.agentSessionId.length > 0)
-				recordConfirmedNativeSession(current, sessionId);
+			if (current.agentSessionId.length > 0)
+				enforce(current.agentSessionId == sessionId,
+					"Resumed native session ID does not match the persisted task ID");
 			enforce(launch.processLaunch.nativeHistoryProfile.driver == taskAgent.driver,
 				"Native session launch profile does not match the launch Agent");
 			liveHistoryBindings_[tid] = LiveHistoryBinding(session, taskAgent,
 				launch.processLaunch.nativeHistoryProfile, sessionId, resumeSessionId.length > 0,
 				launch.sessionConfig.agentName, launch.allowPrivilegedTaskOverrides);
+			publishNativeSessionOwnershipChange(sessionId);
 			if (taskAgent.driver == AgentDriver.claude || taskAgent.driver == AgentDriver.codex)
 				publishMappedSessionHistoryOperations(tid, session);
 			if (!host_.shuttingDown())
@@ -1716,6 +1822,16 @@ public:
 					host_.publishTaskSnapshot(tid);
 				host_.startJsonlWatch(tid);
 			}
+		};
+
+		session.onNativeSessionPersisted = (string sessionId) {
+			auto current = host_.getTask(tid);
+			if (current is null)
+				return;
+			auto mapped = tid in sessions_;
+			enforce(mapped !is null && *mapped is session,
+				"Native session persistence callback does not own the mapped session");
+			recordConfirmedNativeSession(tid, current, sessionId);
 		};
 
 		if (auto codex = cast(CodexSession) session)
@@ -1736,13 +1852,6 @@ public:
 			auto stored = tid in sessions_;
 			if (stored is null || *stored !is session)
 				return;
-			// Copilot binds live history to its client-generated ID before it
-			// confirms that the native session exists.
-			if (session.nativeSessionResumable)
-				if (auto task = host_.getTask(tid))
-					if (task.agentSessionId.length == 0)
-						if (auto binding = tid in liveHistoryBindings_)
-							recordConfirmedNativeSession(task, binding.sessionId);
 			if (host_.shuttingDown())
 				return;
 			if (host_.observeUsageEvent !is null)
@@ -1768,7 +1877,6 @@ public:
 			if (current is null)
 			{
 				host_.stopJsonlWatch(tid);
-				liveHistoryBindings_.remove(tid);
 				endSessionToolCalls(tid, session);
 				removeSession(tid);
 				return;
@@ -1786,7 +1894,6 @@ public:
 			if (current is null)
 			{
 				host_.stopJsonlWatch(tid);
-				liveHistoryBindings_.remove(tid);
 				endSessionToolCalls(tid, session);
 				removeSession(tid);
 				return;
@@ -1805,7 +1912,6 @@ public:
 			if (current is null)
 			{
 				host_.stopJsonlWatch(tid);
-				liveHistoryBindings_.remove(tid);
 				endSessionToolCalls(tid, session);
 				removeSession(tid);
 				return;
@@ -2023,11 +2129,25 @@ public:
 				current.compactionReminderInFlight = false;
 				current.ending = false;
 			}
+			void reconcileExitHistory()
+			{
+				if (HistoryAccess.driverServingHistory(taskAgent) !is null)
+					return;
+				scope(failure)
+				{
+					host_.stopJsonlWatch(tid);
+					removeSession(tid);
+				}
+				auto historyResolution = host_.ensureHistoryLoadedForExit(tid);
+				host_.finalReconcileJsonlIfPresent(tid, historyResolution);
+			}
+
 			bool shuttingDown = host_.shuttingDown();
 			if (shuttingDown || current is null)
 			{
+				if (current !is null)
+					reconcileExitHistory();
 				host_.stopJsonlWatch(tid);
-				liveHistoryBindings_.remove(tid);
 				removeSession(tid);
 				if (current !is null)
 				{
@@ -2068,7 +2188,6 @@ public:
 			if (current is null)
 			{
 				host_.stopJsonlWatch(tid);
-				liveHistoryBindings_.remove(tid);
 				removeSession(tid);
 				return;
 			}
@@ -2076,20 +2195,9 @@ public:
 			if (exitCode != 0 && current.status != TaskStatus.completed
 				&& current.status != TaskStatus.failed)
 				current.error = lastStderr;
-			if (HistoryAccess.driverServingHistory(taskAgent) is null)
-			{
-				scope(failure)
-				{
-					host_.stopJsonlWatch(tid);
-					liveHistoryBindings_.remove(tid);
-					removeSession(tid);
-				}
-				auto historyResolution = host_.ensureHistoryLoadedForExit(tid);
-				host_.finalReconcileJsonlIfPresent(tid, historyResolution);
-			}
+			reconcileExitHistory();
 			host_.stopJsonlWatch(tid);
 			repairInterruptedContinuationOnExit(tid, current, cleanExit);
-			liveHistoryBindings_.remove(tid);
 			removeSession(tid);
 			current = host_.getTask(tid);
 			if (current is null)
@@ -2097,7 +2205,6 @@ public:
 			auto memoryKill = session.memoryKill;
 			bool memoryInterrupted = !explicitExit && !memoryKill.isNull
 				&& current.agentSessionId.length > 0
-				&& (current.agentSessionId == resumeSessionId || session.nativeSessionResumable)
 				&& (current.status == TaskStatus.active || current.status == TaskStatus.waiting
 					|| current.status == TaskStatus.alive);
 			// A handshake interrupted by an attributed kill can report a
@@ -5339,8 +5446,7 @@ version (unittest) class YieldGateTestSession : AgentSession
 	@property string startupFailure() { return null; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	Nullable!MemoryKill memoryKillAtExit;
-	bool nativeSessionResumableAtExit;
-	@property bool nativeSessionResumable() { return nativeSessionResumableAtExit; }
+	@property void onNativeSessionPersisted(void delegate(string) callback) {}
 	@property Nullable!MemoryKill memoryKill() { return memoryKillAtExit; }
 	@property Nullable!ExecFailure execFailure() { return Nullable!ExecFailure.init; }
 	void delegate(string) stderr;
@@ -5783,8 +5889,9 @@ version (unittest) package(cydo) final class DeferredExitTestSession : AgentSess
 	@property string startupFailure() { return failureAtExit; }
 	@property TranslatedEvent startupFailureReport() { return reportAtExit; }
 	Nullable!MemoryKill memoryKillAtExit;
-	bool nativeSessionResumableAtExit;
-	@property bool nativeSessionResumable() { return nativeSessionResumableAtExit; }
+	private void delegate(string) nativeSessionPersisted;
+	@property void onNativeSessionPersisted(void delegate(string) callback) { nativeSessionPersisted = callback; }
+	void emitNativeSessionPersisted(string id) { nativeSessionPersisted(id); }
 	@property Nullable!MemoryKill memoryKill() { return memoryKillAtExit; }
 	@property Nullable!ExecFailure execFailure() { return execFailureAtExit; }
 	@property void onStderr(void delegate(string) callback) {}
@@ -7017,12 +7124,11 @@ version (unittest) package(cydo) final class MemoryExitFixture
 
 	@property TaskData* task() { return 1 in tasks; }
 
-	void exit(bool attributed = true, int tid = 1, bool nativeSessionConfirmed = true)
+	void exit(bool attributed = true, int tid = 1)
 	{
 		auto task = &tasks[tid];
 		auto session = cast(DeferredExitTestSession) runner.sessionForTask(tid);
 		assert(session !is null);
-		session.nativeSessionResumableAtExit = nativeSessionConfirmed;
 		if (attributed)
 		{
 			AgentMemoryScope memoryScope;
@@ -7051,11 +7157,68 @@ unittest
 	assert(fixture.runner.historyOwner(1) == HistoryOwner.bound);
 	assert(fixture.runner.resolveTaskHistory(1).requireUnavailable().sessionId == nativeId);
 
-	session.nativeSessionResumableAtExit = true;
-	session.emit(TranslatedEvent(`{"type":"session/init"}`, null));
+	session.emitNativeSessionPersisted(nativeId);
 	assert(fixture.task.agentSessionId == nativeId && persisted == [nativeId]);
 	session.emit(TranslatedEvent(`{"type":"session/init"}`, null));
 	assert(persisted == [nativeId]);
+}
+
+@("Native ownership follows the live binding until exit and the saved ID thereafter")
+unittest
+{
+	auto scratch = TestDir("native-ownership");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "");
+	auto runner = fixture.runner;
+	auto task = fixture.task;
+	runner.host_.startJsonlWatch = (int tid) {};
+	runner.host_.setAgentSessionId = (int tid, string id) {};
+	assert(runner.ownedNativeSession(1).isNull);
+	assert(runner.resolveTaskHistory(1).kind == TaskHistoryResolutionKind.noSession);
+
+	enum firstId = "unsaved-native-id";
+	fixture.agent.sessions[0].nativeSessionStarted(firstId);
+	assert(task.agentSessionId.length == 0);
+	auto live = runner.ownedNativeSession(1);
+	assert(!live.isNull && live.get == OwnedNativeSession(task.launch.nativeHistoryProfile, firstId));
+	auto missing = runner.resolveTaskHistory(1).requireUnavailable();
+	assert(missing.kind == UnavailableHistoryKind.profilePath && missing.sessionId == firstId);
+	fixture.exit(false);
+	assert(runner.ownedNativeSession(1).isNull);
+	assert(runner.resolveTaskHistory(1).kind == TaskHistoryResolutionKind.noSession);
+
+	runner.resumeTask(1).ignoreResult();
+	drainNextTicks();
+	enum secondId = "saved-native-id";
+	auto session = fixture.agent.sessions[1];
+	session.nativeSessionStarted(secondId);
+	session.emitNativeSessionPersisted(secondId);
+	fixture.exit(false);
+	auto saved = runner.ownedNativeSession(1);
+	missing = runner.resolveTaskHistory(1).requireUnavailable();
+	assert(!saved.isNull && saved.get == OwnedNativeSession(missing.profile, secondId));
+	assert(missing.kind == UnavailableHistoryKind.profilePath && missing.sessionId == secondId);
+}
+
+@("Memory recovery resumes a fresh launch only after native persistence")
+unittest
+{
+	foreach (confirmed; [false, true])
+	{
+		auto scratch = TestDir("fresh-memory-exit");
+		auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "");
+		fixture.runner.host_.startJsonlWatch = (int tid) {};
+		fixture.runner.host_.setAgentSessionId = (int tid, string id) {};
+		auto original = fixture.agent.sessions[0];
+		enum nativeId = "fresh-session";
+		original.nativeSessionStarted(nativeId);
+		if (confirmed)
+			original.emitNativeSessionPersisted(nativeId);
+
+		fixture.exit();
+		assert(fixture.agent.sessions.length == (confirmed ? 2 : 1));
+		assert(fixture.nudges.length == (confirmed ? 1 : 0));
+		assert(fixture.agent.resumeId == (confirmed ? nativeId : ""));
+	}
 }
 
 @("A memory-killed user-reopened subtask resumes and stays open")
@@ -7122,7 +7285,7 @@ unittest
 	foreach (attempt; 2 .. 4)
 	{
 		fixture.agent.sessions[$ - 1].failureAtExit = "Resume handshake disconnected";
-		fixture.exit(nativeSessionConfirmed: false);
+		fixture.exit();
 		assert(fixture.task.status == TaskStatus.alive && fixture.task.memoryKillResumes == attempt);
 		assert(fixture.agent.sessions.length == attempt + 1 && fixture.nudges.length == 0);
 		assert(fixture.agent.resumeId == fixture.task.agentSessionId);
@@ -7131,7 +7294,7 @@ unittest
 	}
 
 	fixture.agent.sessions[$ - 1].failureAtExit = "Resume handshake disconnected";
-	fixture.exit(nativeSessionConfirmed: false);
+	fixture.exit();
 	assert(fixture.task.status == TaskStatus.failed && fixture.task.memoryKillResumes == 3);
 	assert(fixture.agent.sessions.length == 4 && fixture.nudges.length == 0);
 	assert(fixture.task.error.canFind("kernel OOM killer") && fixture.task.error.canFind("automatic resume limit of 3 reached"));
@@ -7173,7 +7336,7 @@ unittest
 			fixture.shuttingDown = mode == "shutdown";
 			if (mode == "startup")
 				fixture.agent.sessions[0].failureAtExit = "Agent could not start";
-			fixture.exit(fixture is attributed, nativeSessionConfirmed: mode != "startup");
+			fixture.exit(fixture is attributed);
 			assert(fixture.agent.sessions.length == 1 && fixture.nudges.length == 0, mode);
 			assert(fixture.task.memoryKillResumes == 0, mode);
 		}
@@ -7204,11 +7367,17 @@ unittest
 	{
 		auto scratch = TestDir("memory-exit");
 		auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "");
-		fixture.task.agentSessionId = nativeId;
-		fixture.exit(nativeSessionConfirmed: nativeId.length == 0);
+		fixture.runner.host_.startJsonlWatch = (int tid) {};
+		if (nativeId.length)
+			fixture.agent.sessions[0].nativeSessionStarted(nativeId);
+		fixture.exit();
+		assert(fixture.task.agentSessionId.length == 0);
 		assert(fixture.task.status == TaskStatus.failed && fixture.task.memoryKillResumes == 0);
 		assert(fixture.agent.sessions.length == 1 && fixture.nudges.length == 0);
 		assert(fixture.terminalResults == ["Process exited unexpectedly"]);
+		fixture.runner.resumeTask(1).ignoreResult();
+		drainNextTicks();
+		assert(fixture.agent.sessions.length == 2 && fixture.agent.resumeId.length == 0);
 	}
 }
 

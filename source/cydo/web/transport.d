@@ -76,6 +76,7 @@ enum RawSourceLookupStatus
 	taskNotFound,
 	seqOutOfRange,
 	historyNotLoaded,
+	importOfferOwned,
 }
 
 struct RawSourceLookupResult
@@ -555,6 +556,10 @@ class TransportAdapter
 				case RawSourceLookupStatus.historyNotLoaded:
 					response.setStatus(HttpStatusCode.Conflict);
 					conn.sendResponse(response.serveData("History is not loaded. Preview the session first."));
+					return;
+				case RawSourceLookupStatus.importOfferOwned:
+					response.setStatus(HttpStatusCode.Conflict);
+					conn.sendResponse(response.serveData("This conversation is already open in another task."));
 					return;
 				case RawSourceLookupStatus.ok:
 					break;

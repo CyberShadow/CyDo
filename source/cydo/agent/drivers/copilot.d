@@ -1254,7 +1254,7 @@ private CopilotSession attachSession(SdkProcess server, int tid,
 					}
 					// Confirmed exit will settle the registered session.
 					if (!session.inputClosed)
-						session.onSessionStarted(model, workDir);
+						session.onSessionStarted(model, workDir, true);
 				});
 			}
 			return server.sendRequest("session.create",
@@ -1334,6 +1334,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	private string agentName_;
 	private string copilotVersion_;
 	private void delegate(string sessionId) nativeSessionStartedHandler_;
+	private void delegate(string sessionId) nativeSessionPersistedHandler_;
+	private bool nativeSessionPersisted_;
 	private bool nativeSessionStartedNotified_;
 
 	// Each message owns its settlement while it waits for readiness, a turn,
@@ -1396,7 +1398,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	}
 
 	/// Called when session.create or session.resume response arrives.
-	package void onSessionStarted(string m, string wd)
+	package void onSessionStarted(string m, string wd, bool resumed = false)
 	{
 		this.model = m;
 		this.workDir = wd;
@@ -1407,6 +1409,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 		// Emit synthetic session/init.
 		notifyNativeSessionStarted();
+		if (resumed)
+			notifyNativeSessionPersisted();
 		SessionInitEvent initEv;
 		initEv.session_id      = sessionId;
 		initEv.model           = model;
@@ -1704,7 +1708,21 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	@property string startupFailure() { return startupFailure_; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	@property Nullable!ExecFailure execFailure() { return execFailure_; }
-	@property bool nativeSessionResumable() { return sessionReady_; }
+	@property void onNativeSessionPersisted(void delegate(string sessionId) callback)
+	{
+		nativeSessionPersistedHandler_ = callback;
+		if (nativeSessionPersisted_ && callback)
+			callback(sessionId);
+	}
+
+	private void notifyNativeSessionPersisted()
+	{
+		if (nativeSessionPersisted_)
+			return;
+		nativeSessionPersisted_ = true;
+		if (nativeSessionPersistedHandler_)
+			nativeSessionPersistedHandler_(sessionId);
+	}
 	@property Nullable!MemoryKill memoryKill() { return memoryKill_; }
 	@property void onStderr(void delegate(string line) dg) { stderrHandler_ = dg; }
 	@property void onExit(void delegate(int status) dg) { exitHandler_ = dg; }
@@ -4699,18 +4717,21 @@ unittest
 	session.onNativeSessionStarted = (string sessionId) {
 		order ~= "native:" ~ sessionId;
 	};
-	assert(order == ["native:client-generated-id"] && !session.nativeSessionResumable);
+	session.onNativeSessionPersisted = (id) { order ~= "persisted:" ~ id; };
+	assert(order == ["native:client-generated-id"]);
 
 	session.onSessionStarted("test-model", "/test/workdir");
-	assert(session.nativeSessionResumable);
 	assert(order == ["native:client-generated-id", "output"],
 		"Copilot must publish its native ID once before synthetic session/init");
 
 	auto lateSession = new CopilotSession(null, 2, "late-id", "test-model",
 		"/test/workdir");
-	lateSession.onSessionStarted("test-model", "/test/workdir");
+	lateSession.onSessionStarted("test-model", "/test/workdir", true);
 	string delivered;
 	lateSession.onNativeSessionStarted = (string sessionId) { delivered = sessionId; };
+	assert(delivered == "late-id");
+	delivered = null;
+	lateSession.onNativeSessionPersisted = (id) { delivered = id; };
 	assert(delivered == "late-id");
 }
 
@@ -5905,7 +5926,7 @@ SH", "test-copilot", release, phase]), null, null, "copilot");
 		session.onExit = (int status) {
 			guard.cancel();
 			exits ~= status;
-			assert(session.startupFailure.length > 0 && !session.nativeSessionResumable);
+			assert(session.startupFailure.length > 0);
 			assert(session.execFailure.isNull);
 			assert(session.memoryKill.get == MemoryKill(MemoryKiller.kernelTaskLimit, 1));
 		};

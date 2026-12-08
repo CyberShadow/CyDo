@@ -475,7 +475,8 @@ SH", "pi-launch", argvFile, state]);
 		assert(extension.length > 0 && exists(extension));
 		auto guard = HangGuard("Pi exact journal resume", () { session.kill(); });
 		int exitStatus = -1;
-		string initialized, registered;
+		string initialized, registered, persisted;
+		session.onNativeSessionPersisted = (id) { persisted = id; };
 		session.onNativeSessionStarted = (id) { registered = id; };
 		session.onOutput = (event) {
 			if (jsonParse!EventType(event.translated).type == "session/init")
@@ -492,7 +493,7 @@ SH", "pi-launch", argvFile, state]);
 		assert(args[5 .. 9] == ["--session-dir", restored, "--session", journal]);
 		auto flag = args.countUntil("-e");
 		assert(flag >= 0 && args[flag + 1] == extension);
-		assert(exitStatus == 0);
+		assert(exitStatus == 0 && persisted == registered);
 		if (mismatch.length)
 		{
 			assert(!initialized.length && !registered.length);
