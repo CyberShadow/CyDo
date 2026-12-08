@@ -99,7 +99,7 @@ describe("taskView", () => {
       },
     };
     task.historyLoaded = true;
-    task.blocks.set(block.itemId, block);
+    task.blocks = new Map([[block.itemId, block]]);
     task.messages = [
       { type: "assistant", id: "outer", content: [], blockIds: [block.itemId] },
       {

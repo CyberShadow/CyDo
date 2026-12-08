@@ -1275,6 +1275,7 @@ it("snapshots the suffix from the undo boundary", () => {
     historyLoaded: true,
     driver: "claude",
     messages,
+    replacementEvents: new Map(),
   };
   task.replacementEvents.set(
     2,
@@ -1455,7 +1456,7 @@ it("restores only the submitted Claude prompt from an anchored undo suffix", () 
       reduceMessage(state, event, seq, undefined, { base: null }),
     task,
   );
-  live.replacementEvents.set(0, submitted);
+  live.replacementEvents = new Map(live.replacementEvents).set(0, submitted);
 
   const reloading = resetTaskForReload(
     live,
@@ -1534,6 +1535,7 @@ it("restores a legacy Claude undo suffix without matching replay identities", ()
     ],
     recoveredDrafts: [{ seq: 1, text: "existing" }],
     recoveredDraftSeq: 1,
+    replacementEvents: new Map(),
   };
   task.replacementEvents.set(
     2,

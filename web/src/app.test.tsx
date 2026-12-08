@@ -753,6 +753,7 @@ describe("permission prompt responses", () => {
         },
       };
       if (hasBlock) {
+        task.blocks = new Map();
         task.blocks.set(toolUseId, {
           itemId: toolUseId,
           type: "tool_use",

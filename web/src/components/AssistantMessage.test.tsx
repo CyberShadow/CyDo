@@ -667,7 +667,7 @@ describe("backgrounding a foreground tool call", () => {
       nativeTask: undefined,
     };
     const task = makeTaskState(1);
-    task.blocks.set(bash.itemId, bash);
+    task.blocks = new Map([[bash.itemId, bash]]);
     const root = document.createElement("div");
     root.innerHTML = renderToString(
       withTaskLinks(

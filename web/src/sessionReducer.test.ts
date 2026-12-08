@@ -45,6 +45,33 @@ function makeState() {
   };
 }
 
+it("copies shared transcript collections when a fresh task starts an item", () => {
+  const initial = makeTaskState(1);
+  const untouched = makeTaskState(2);
+  expect(initial.messages).toBe(untouched.messages);
+  expect(initial.blocks).toBe(untouched.blocks);
+
+  const stamp = fixtureEventStream("claude");
+  const next = reduceMessage(
+    initial,
+    ...stamp({
+      type: "item/started",
+      item_id: "first-item",
+      item_type: "text",
+      text: "First response",
+    }),
+  );
+
+  expect(next.messages).not.toBe(initial.messages);
+  expect(next.blocks).not.toBe(initial.blocks);
+  expect(next.messages).toHaveLength(1);
+  expect(next.blocks.get(next.messages[0]!.blockIds![0]!)).toMatchObject({
+    text: "First response",
+  });
+  expect(untouched.messages).toHaveLength(0);
+  expect(untouched.blocks.size).toBe(0);
+});
+
 describe("session/status reducer", () => {
   it("stores configured agent name separately from runtime driver on session/init", () => {
     const next = reduceMessage(makeState(), {

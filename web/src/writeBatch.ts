@@ -1,3 +1,9 @@
+export const sharedEmptyMap = new Map<never, never>();
+export const sharedEmptyArray: never[] = [];
+Object.freeze(sharedEmptyArray);
+
+const sharedContainers = new Set<object>([sharedEmptyMap, sharedEmptyArray]);
+
 export class WriteBatch {
   private readonly owned = new WeakSet();
   private closed = false;
@@ -32,6 +38,8 @@ export class WriteBatch {
 
   adopt<T extends object>(fresh: T): T {
     this.assertOpen();
+    if (sharedContainers.has(fresh))
+      throw new Error("Cannot adopt a shared empty container");
     this.owned.add(fresh);
     return fresh;
   }

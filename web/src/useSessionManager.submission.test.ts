@@ -11064,7 +11064,6 @@ describe("submission acknowledgement routing", () => {
 
     expect(manager!.store.getTask(task.uuid)).toBeDefined();
     await act(() => {
-      testState.uuid = "replacement-uuid";
       connection.onControlMessage?.(
         taskCreatedMessage({
           agent_name: "agent",
@@ -11079,7 +11078,8 @@ describe("submission acknowledgement routing", () => {
       expect(manager!.ordinaryDraftStore.read(task.uuid)).toBeUndefined();
     });
     const replaced = manager!.getByTid(42)!;
-    expect(replaced.uuid).toBe("replacement-uuid");
+    expect(replaced.uuid).toMatch(/^t:\d+$/);
+    expect(replaced.uuid).not.toBe(task.uuid);
     expect(manager!.store.getTask(replaced.uuid)).toBeDefined();
     expect(manager!.store.getTask(task.uuid)).toBeUndefined();
 

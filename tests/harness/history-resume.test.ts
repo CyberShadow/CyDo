@@ -104,7 +104,6 @@ function projection(task: TaskState) {
 function markup(client: HarnessClient, tid: number) {
   return taskView(client, tid)
     .render()
-    .replaceAll(client.tasks.get(tid)!.uuid, "task")
     .replace(/\bid="msg-[^"]+"/g, 'id="msg"');
 }
 

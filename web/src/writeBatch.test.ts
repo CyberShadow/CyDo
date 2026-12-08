@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { deepFreeze } from "./testing/deepFreeze";
-import { WriteBatch } from "./writeBatch";
+import { sharedEmptyArray, sharedEmptyMap, WriteBatch } from "./writeBatch";
 
 describe("WriteBatch", () => {
   it("copies a foreign map and reuses the copy for subsequent writes", () => {
@@ -59,6 +59,15 @@ describe("WriteBatch", () => {
     expect(batch.array(array)).toBe(array);
     expect(batch.object(object)).toBe(object);
     expect(batch.copiedEntries).toBe(0);
+  });
+
+  it.each([
+    ["map", sharedEmptyMap],
+    ["array", sharedEmptyArray],
+  ] as const)("rejects adopting the shared empty %s", (_, shared) => {
+    expect(() => new WriteBatch().adopt(shared)).toThrow(
+      "Cannot adopt a shared empty container",
+    );
   });
 
   it("sums map size, array length, and own enumerable object keys", () => {

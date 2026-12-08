@@ -1256,6 +1256,7 @@ describe("SessionView linked files", () => {
     task.messages = [
       { id: "reply", type: "assistant", content: [], blockIds: ["text"] },
     ];
+    task.blocks = new Map();
     task.blocks.set("text", {
       itemId: "text",
       type: "text",
@@ -1447,6 +1448,7 @@ describe("SessionView linked files", () => {
   it("keeps a linked selection open when replay clears its tracked entry", async () => {
     const root = roots.create();
     const task = linkedSession();
+    task.trackedFiles = new Map();
     task.trackedFiles.set(report, {
       path: report,
       edits: [

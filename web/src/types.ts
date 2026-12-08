@@ -33,6 +33,7 @@ import type {
 } from "./protocol";
 import type { CarrierWait } from "./generated/protocol";
 import type { PatchHunk } from "./lib/patches";
+import { sharedEmptyArray, sharedEmptyMap } from "./writeBatch";
 
 export type { HistoryBoundary } from "./protocol";
 
@@ -547,6 +548,8 @@ export interface TaskState {
   itemEnrichments: Map<string, ItemEnrichment>;
 }
 
+let nextTaskKey = 0;
+
 export function makeTaskState(
   tid: number | null = null,
   alive: boolean = false,
@@ -574,17 +577,17 @@ export function makeTaskState(
   driver?: string,
 ): TaskState {
   return {
-    uuid: crypto.randomUUID(),
+    uuid: `t:${++nextTaskKey}`,
     inputState: "stopped",
-    serverDraftImages: { images: [], seq: 0 },
-    recoveredDrafts: [],
+    serverDraftImages: { images: sharedEmptyArray, seq: 0 },
+    recoveredDrafts: sharedEmptyArray,
     recoveredDraftSeq: 0,
     tid,
     status,
-    messages: [],
+    messages: sharedEmptyArray,
     streamingMessageCount: 0,
     lastStderrRowId: undefined,
-    replacementEvents: new Map(),
+    replacementEvents: sharedEmptyMap,
     sessionInfo: null,
     sessionStatus: null,
     compactOutputChars: null,
@@ -605,10 +608,10 @@ export function makeTaskState(
     msgIdCounter: 0,
     messageIdEpoch: 0,
     historyWindowStart: 0,
-    outlinePrefix: [],
+    outlinePrefix: sharedEmptyArray,
     historyLength: 0,
     historyUserBeforeWindow: false,
-    historyRequests: [],
+    historyRequests: sharedEmptyArray,
     historyReplyStarted: false,
     title,
     historyLoaded,
@@ -628,10 +631,10 @@ export function makeTaskState(
     archiving: archiving || false,
     createdAt: createdAt || undefined,
     lastActive: lastActive || undefined,
-    trackedFiles: new Map(),
-    trackedEditPathsByToolUseId: new Map(),
-    blocks: new Map(),
-    itemIdMap: new Map(),
-    itemEnrichments: new Map(),
+    trackedFiles: sharedEmptyMap,
+    trackedEditPathsByToolUseId: sharedEmptyMap,
+    blocks: sharedEmptyMap,
+    itemIdMap: sharedEmptyMap,
+    itemEnrichments: sharedEmptyMap,
   };
 }
