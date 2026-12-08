@@ -1,0 +1,823 @@
+/** Measure an instrumented CyDo backend with an isolated, fresh Chromium context. */
+import assert from "node:assert/strict";
+import { EventEmitter, once } from "node:events";
+import http from "node:http";
+import net from "node:net";
+import { open } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { constants, createDeflateRaw, createInflateRaw } from "node:zlib";
+
+export async function launchChromium() {
+  const { chromium } = await import(
+    pathToFileURL(join(process.env.CYDO_PLAYWRIGHT_CORE, "index.mjs"))
+  );
+  return chromium.launch({
+    executablePath: process.env.BENCH_CHROMIUM || undefined,
+    args: [
+      "--disable-background-networking",
+      "--no-proxy-server",
+      "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+    ],
+  });
+}
+
+function networkOption(name, unit) {
+  const value = process.env[name];
+  if (value === undefined) return 0;
+  const match = value.match(new RegExp(String.raw`^(\d+(?:\.\d+)?)${unit}$`));
+  const amount = match?.[0] === value ? Number(match[1]) : NaN;
+  assert(Number.isFinite(amount) && amount > 0, `expected ${name} in ${unit}`);
+  return amount;
+}
+
+function forward(input, output, rate, latency, record, prefix) {
+  if (!rate && !latency) {
+    if (prefix) output.write(prefix);
+    if (record) input.on("data", record);
+    input.pipe(output);
+    return;
+  }
+
+  const inFlight = [];
+  let serializedAt = performance.now();
+  let timer;
+  let ended = false;
+  let blocked = false;
+  const serializationLookaheadMs = 16;
+
+  function pump() {
+    clearTimeout(timer);
+    if (output.destroyed) return;
+    while (
+      !blocked &&
+      inFlight.length &&
+      inFlight[0].deliverAt <= performance.now()
+    ) {
+      const { bytes } = inFlight.shift();
+      record?.(bytes);
+      blocked = !output.write(bytes);
+    }
+    const now = performance.now();
+    // Bound the bytes waiting to serialize. Bytes already on the link remain
+    // in flight for the entire one-way delay, independent of this limit.
+    const resumeAt = serializedAt - serializationLookaheadMs;
+    if (blocked) input.pause();
+    else if (!ended && resumeAt <= now) input.resume();
+
+    if (ended && !inFlight.length) {
+      output.end();
+      return;
+    }
+    if (!blocked) {
+      const deliverAt = inFlight[0]?.deliverAt ?? Infinity;
+      const next = Math.min(
+        deliverAt,
+        !ended && resumeAt > now ? resumeAt : Infinity,
+      );
+      if (Number.isFinite(next))
+        timer = setTimeout(pump, Math.max(0, next - now));
+    }
+  }
+
+  function enqueue(bytes) {
+    const now = performance.now();
+    serializedAt =
+      Math.max(now, serializedAt) + (rate ? bytes.length / rate : 0);
+    inFlight.push({ bytes, deliverAt: serializedAt + latency });
+    if (rate || blocked) input.pause();
+    pump();
+  }
+
+  output.on("drain", () => {
+    blocked = false;
+    pump();
+  });
+  output.once("close", () => {
+    clearTimeout(timer);
+    input.off("data", enqueue);
+  });
+  input.once("end", () => {
+    ended = true;
+    pump();
+  });
+  if (prefix) enqueue(Buffer.from(prefix));
+  input.on("data", enqueue);
+}
+
+export function networkOptions() {
+  const rate = networkOption("BENCH_BANDWIDTH", "mbit") * 125;
+  assert(Number.isFinite(rate), "expected a finite BENCH_BANDWIDTH in mbit");
+  const latency = networkOption("BENCH_RTT", "ms") / 2;
+  return { rate, latency };
+}
+
+export async function makeProxy(
+  upstream,
+  captures,
+  { rate, latency } = networkOptions(),
+) {
+  const proxy = http.createServer((request, response) => {
+    const forwarded = http.request(
+      upstream,
+      {
+        path: request.url,
+        method: request.method,
+        headers: request.headers,
+      },
+      (reply) => {
+        response.writeHead(reply.statusCode, reply.headers);
+        reply.pipe(response);
+      },
+    );
+    forwarded.on("error", () => response.destroy());
+    request.pipe(forwarded);
+  });
+  proxy.on("upgrade", (request, browser, head) => {
+    const server = net.connect(Number(upstream.port), upstream.hostname);
+    const chunks = [];
+    const url = new URL(request.url, upstream);
+    const kind = url.searchParams.has("build_id") ? "main" : "notifications";
+    captures?.connections.push({
+      kind,
+      chunks,
+      offeredExtensions: request.headers["sec-websocket-extensions"] ?? "",
+    });
+    captures?.events.emit("progress");
+    let offset = 0;
+    const record =
+      captures &&
+      ((bytes) => {
+        offset += bytes.length;
+        chunks.push({
+          bytes,
+          offset,
+          time: performance.timeOrigin + performance.now(),
+        });
+        captures.events.emit("progress");
+      });
+    const headers = request.rawHeaders;
+    let handshake = `${request.method} ${request.url} HTTP/${request.httpVersion}\r\n`;
+    for (let i = 0; i < headers.length; i += 2)
+      handshake += `${headers[i]}: ${headers[i + 1]}\r\n`;
+    if (head.length) browser.unshift(head);
+    forward(browser, server, rate, latency, undefined, handshake + "\r\n");
+    forward(server, browser, rate, latency, record);
+    browser.on("close", () => server.destroy());
+    server.on("close", () => {
+      if (!server.readableEnded) browser.destroy();
+    });
+    browser.on("error", () => server.destroy());
+    server.on("error", () => browser.destroy());
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  return proxy;
+}
+
+function syncFlush(stream) {
+  return new Promise((resolve, reject) => {
+    stream.once("error", reject);
+    stream.flush(constants.Z_SYNC_FLUSH, () => {
+      stream.removeListener("error", reject);
+      resolve();
+    });
+  });
+}
+
+async function unpack({ chunks, kind }, estimateDeflate, events, signal) {
+  const label =
+    kind === "notifications" ? "notification worker" : "application";
+  async function waitForProgress() {
+    try {
+      await once(events, "progress", { signal });
+    } catch (error) {
+      throw new Error(
+        `Incomplete ${label} WebSocket capture: missing final tasks_list packet`,
+        { cause: error },
+      );
+    }
+  }
+
+  let bytes = Buffer.alloc(0);
+  let copied = 0;
+  let cursor = 0;
+  let complete = false;
+  async function ensure(end) {
+    if (end <= bytes.length) return true;
+    while ((chunks.at(-1)?.offset ?? 0) < end) {
+      if (complete) return false;
+      await waitForProgress();
+    }
+    bytes = Buffer.concat([
+      bytes,
+      ...chunks.slice(copied).map((chunk) => chunk.bytes),
+    ]);
+    copied = chunks.length;
+    return true;
+  }
+
+  while (cursor === 0) {
+    await ensure(bytes.length + 1);
+    cursor = bytes.indexOf("\r\n\r\n") + 4;
+    if (cursor === 3) cursor = 0;
+  }
+  assert(bytes.subarray(0, 12).toString().startsWith("HTTP/1.1 101"));
+  const headers = bytes.subarray(0, cursor).toString();
+  const extensions =
+    headers.match(/^sec-websocket-extensions: *(.*)\r?$/im)?.[1]?.trim() ?? "";
+  const inflater = createInflateRaw();
+  // Model ae's default level, 15-bit window and context takeover using the
+  // exact captured JSON bytes. Work happens after browser timing and heap reads.
+  const estimator = estimateDeflate ? createDeflateRaw() : null;
+  let estimatedPayloadBytes = 0;
+  estimator?.on("data", (chunk) => {
+    estimatedPayloadBytes += chunk.length;
+  });
+  let inflated = [];
+  inflater.on("data", (chunk) => inflated.push(chunk));
+  const messages = [];
+  let parts = [];
+  let compressed,
+    start,
+    chunkIndex = 0;
+  try {
+    while (await ensure(cursor + 2)) {
+      const flags = bytes[cursor];
+      const opcode = flags & 15;
+      assert(!(bytes[cursor + 1] & 128), "server frames must be unmasked");
+      const shortLength = bytes[cursor + 1];
+      const headerSize = shortLength === 126 ? 4 : shortLength === 127 ? 10 : 2;
+      if (!(await ensure(cursor + headerSize))) break;
+      const length =
+        headerSize === 2
+          ? shortLength
+          : headerSize === 4
+            ? bytes.readUInt16BE(cursor + 2)
+            : Number(bytes.readBigUInt64BE(cursor + 2));
+      const end = cursor + headerSize + length;
+      if (!(await ensure(end))) break;
+      if (opcode < 8) {
+        if (opcode !== 0) {
+          compressed = Boolean(flags & 64);
+          start = cursor;
+        }
+        parts.push({
+          payload: bytes.subarray(cursor + headerSize, end),
+          headerSize,
+        });
+        if (flags & 128) {
+          let payload = Buffer.concat(parts.map((part) => part.payload));
+          if (compressed) {
+            assert(extensions.includes("permessage-deflate"));
+            if (extensions.includes("server_no_context_takeover"))
+              inflater.reset();
+            inflated = [];
+            inflater.write(payload);
+            inflater.write(Buffer.from([0, 0, 255, 255]));
+            await syncFlush(inflater);
+            payload = Buffer.concat(inflated);
+          }
+          while (chunks[chunkIndex].offset < start + 1) chunkIndex++;
+          const first = chunks[chunkIndex].time;
+          while (chunks[chunkIndex].offset < end) chunkIndex++;
+          let estimatedDeflateWireBytes;
+          if (estimator) {
+            estimatedPayloadBytes = 0;
+            estimator.write(payload);
+            await syncFlush(estimator);
+            const size = estimatedPayloadBytes - 4; // Strip the sync flush trailer.
+            estimatedDeflateWireBytes =
+              size + (size < 126 ? 2 : size < 65_536 ? 4 : 10);
+          }
+          const message = JSON.parse(payload.toString());
+          if (message.type === "tasks_list" && message.complete === true)
+            complete = true;
+          messages.push({
+            message,
+            compressed,
+            rawBytes: payload.length,
+            estimatedDeflateWireBytes,
+            wireBytes: parts.reduce(
+              (sum, part) => sum + part.headerSize + part.payload.length,
+              0,
+            ),
+            first,
+            last: chunks[chunkIndex].time,
+          });
+          parts = [];
+        }
+      }
+      cursor = end;
+    }
+  } finally {
+    inflater.destroy();
+    estimator?.destroy();
+  }
+  return { extensions, messages };
+}
+
+const phases = ["decode", "parse", "ingest"];
+
+export function validateTaskListTimings(packetCount, completeMarks, spans) {
+  assert(
+    Number.isSafeInteger(packetCount) && packetCount > 0,
+    "invalid tasks_list packet count",
+  );
+  const starts = { decode: [], parse: [], ingest: [] };
+  const totals = { decode: 0, parse: 0, ingest: 0 };
+  assert(Array.isArray(spans), "invalid tasks_list spans");
+  let previous = 0;
+  for (const span of spans) {
+    assert(Array.isArray(span) && span.length === 3, "invalid tasks_list span");
+    const [phase, start, duration] = span;
+    assert(
+      typeof phase === "string" && Object.hasOwn(starts, phase),
+      "unknown tasks_list phase",
+    );
+    assert(
+      Number.isFinite(start) &&
+        start >= 0 &&
+        Number.isFinite(duration) &&
+        duration >= 0 &&
+        Number.isFinite(start + duration),
+      `invalid tasks_list ${phase} timing`,
+    );
+    assert(start >= previous, "tasks_list spans must be sorted by start time");
+    starts[phase].push(start);
+    totals[phase] += duration;
+    previous = start;
+  }
+  for (const phase of phases) {
+    assert(
+      Number.isFinite(totals[phase]),
+      `invalid total tasks_list ${phase} duration`,
+    );
+    assert.equal(
+      starts[phase].length,
+      packetCount,
+      `expected one tasks_list ${phase} measure per packet`,
+    );
+  }
+  for (let index = 0; index < packetCount; index++) {
+    assert(
+      starts.decode[index] <= starts.parse[index] &&
+        starts.parse[index] <= starts.ingest[index],
+      `tasks_list packet ${index} must decode, parse, then ingest`,
+    );
+  }
+  assert(
+    Array.isArray(completeMarks) &&
+      completeMarks.length === 1 &&
+      Number.isFinite(completeMarks[0]) &&
+      completeMarks[0] >= starts.ingest.at(-1),
+    "expected one tasks_list completion mark at or after the last ingest start",
+  );
+}
+
+export function validateHeap(heap) {
+  for (const field of ["usedSize", "totalSize", "backingStorageSize"]) {
+    assert(
+      Number.isSafeInteger(heap[field]) && heap[field] >= 0,
+      `missing or invalid heap ${field}`,
+    );
+  }
+}
+
+function validateServerPackets(runLog, wireByConnection) {
+  const pattern =
+    /draft-connection event=open conn=\d+ build=(\S+)|task-list-bootstrap packet=(\d+) rows=(\d+) build_us=(\d+) json_us=(\d+) bytes=(\d+)/g;
+  const seen = new Set();
+  const serverPackets = [];
+  let kind;
+  let index = 0;
+  function verifySocket() {
+    assert.equal(
+      index,
+      wireByConnection[kind].buckets.length,
+      `missing ${kind} server packet log`,
+    );
+  }
+
+  for (const [, build, packet, rows, buildUs, jsonUs, bytes] of runLog.matchAll(
+    pattern,
+  )) {
+    if (build !== undefined) {
+      if (kind) verifySocket();
+      kind = build === "-" ? "notifications" : "main";
+      assert(!seen.has(kind), `duplicate ${kind} server connection log`);
+      seen.add(kind);
+      index = 0;
+      continue;
+    }
+    assert(kind, "server packet logged without a connection");
+    const entry = {
+      packet: Number(packet),
+      rows: Number(rows),
+      buildUs: Number(buildUs),
+      jsonUs: Number(jsonUs),
+      bytes: Number(bytes),
+    };
+    const bucket = wireByConnection[kind].buckets[index];
+    assert(
+      bucket &&
+        entry.packet === index &&
+        entry.rows === bucket.count &&
+        entry.bytes === bucket.rawBytes &&
+        Number.isSafeInteger(entry.buildUs) &&
+        Number.isSafeInteger(entry.jsonUs),
+      `mismatched ${kind} server packet log at index ${index}`,
+    );
+    serverPackets.push(entry);
+    index++;
+  }
+  assert.equal(
+    seen.size,
+    2,
+    "missing app or notification worker server connection log",
+  );
+  verifySocket();
+  return serverPackets;
+}
+
+function summarizeWire(capture, origin, estimateDeflate) {
+  const types = Object.create(null);
+  const buckets = [];
+  const fields = Object.create(null);
+  let entries = 0;
+  for (const {
+    message,
+    compressed,
+    rawBytes,
+    wireBytes,
+    estimatedDeflateWireBytes,
+    first,
+    last,
+  } of capture.messages) {
+    const type = message.type ?? (message.event ? "agent_event" : "(untyped)");
+    const aggregate = (types[type] ??= {
+      messages: 0,
+      rawBytes: 0,
+      wireBytes: 0,
+    });
+    aggregate.messages++;
+    aggregate.rawBytes += rawBytes;
+    aggregate.wireBytes += wireBytes;
+    if (estimatedDeflateWireBytes !== undefined)
+      aggregate.estimatedDeflateWireBytes =
+        (aggregate.estimatedDeflateWireBytes ?? 0) + estimatedDeflateWireBytes;
+    if (type !== "tasks_list") continue;
+    assert(
+      typeof message.complete === "boolean" &&
+        Array.isArray(message.tasks) &&
+        Number.isSafeInteger(rawBytes) &&
+        rawBytes > 0 &&
+        Number.isSafeInteger(wireBytes) &&
+        wireBytes > 0 &&
+        Number.isFinite(first) &&
+        Number.isFinite(last) &&
+        last >= first &&
+        (!estimateDeflate ||
+          (Number.isSafeInteger(estimatedDeflateWireBytes) &&
+            estimatedDeflateWireBytes > 0)),
+      "missing or invalid tasks_list packet measurements",
+    );
+    buckets.push({
+      count: message.tasks.length,
+      complete: message.complete,
+      compressed,
+      rawBytes,
+      wireBytes,
+      estimatedDeflateWireBytes,
+      firstMs: first - origin,
+      lastMs: last - origin,
+      transferMs: last - first,
+    });
+    entries += message.tasks.length;
+    for (const task of message.tasks) {
+      fields["(entry punctuation)"] =
+        (fields["(entry punctuation)"] ?? 0) +
+        2 +
+        Math.max(0, Object.keys(task).length - 1);
+      for (const [field, value] of Object.entries(task)) {
+        const totals = (fields[field] ??= { bytes: 0, emptyValueBytes: 0 });
+        const valueBytes = Buffer.byteLength(JSON.stringify(value));
+        totals.bytes +=
+          Buffer.byteLength(JSON.stringify(field)) + 1 + valueBytes;
+        if (value === null || typeof value === "boolean" || value === "")
+          totals.emptyValueBytes += valueBytes;
+      }
+    }
+  }
+  const compactEntryBytes = Object.values(fields).reduce(
+    (sum, value) => sum + (value.bytes ?? value),
+    0,
+  );
+  assert(
+    buckets.length &&
+      buckets.every(
+        ({ complete }, index) => complete === (index === buckets.length - 1),
+      ),
+    "expected exactly one final tasks_list packet",
+  );
+  return {
+    extensions: capture.extensions,
+    types,
+    buckets,
+    entries,
+    compactEntryBytes,
+    fields,
+  };
+}
+
+function observeDom({ sessionSelector }) {
+  const points = {};
+  window.cydoBenchDom = points;
+  const selectors = {
+    sidebar: ".sidebar",
+    firstTaskRow: ".sidebar-item[data-tid]",
+    session: sessionSelector,
+  };
+  const observer = new MutationObserver(() => {
+    for (const [key, selector] of Object.entries(selectors)) {
+      if (key in points) continue;
+      const match = document.querySelector(selector);
+      if (!match) continue;
+      points[key] = { domMs: performance.now() };
+      // The next callback after one rendering opportunity is a paint proxy.
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          points[key].afterFrameMs = performance.now();
+        }),
+      );
+    }
+    if (Object.keys(points).length === Object.keys(selectors).length)
+      observer.disconnect();
+  });
+  observer.observe(document, { childList: true, subtree: true });
+}
+
+function summarizeTrace(events, processed) {
+  const marks = events.filter(
+    (event) => event.name === "cydo:tasks-list:complete",
+  );
+  assert(marks.length === 1, "expected one trace completion mark");
+  const { pid, tid, ts } = marks[0];
+  assert(Number.isFinite(ts), "missing trace completion timestamp");
+  const start = ts - processed * 1000;
+  const settled = events.find((event) => event.name === "cydo-bench:settled");
+  assert(Number.isFinite(settled?.ts), "missing trace settlement timestamp");
+  const renderer = events.filter(
+    (event) =>
+      event.pid === pid &&
+      event.tid === tid &&
+      event.ph === "X" &&
+      event.ts < settled.ts &&
+      event.ts + event.dur > start,
+  );
+  const total = (names, end) =>
+    renderer
+      .filter((event) => names.includes(event.name) && event.ts < end)
+      .reduce(
+        (sum, event) =>
+          sum +
+          (Math.min(event.ts + event.dur, end) - Math.max(event.ts, start)) /
+            1000,
+        0,
+      );
+  const names = new Set(renderer.map((event) => event.name));
+  const scheduler = [
+    "RunTask",
+    "ThreadControllerImpl::RunTask",
+    "ThreadPool_RunTask",
+  ].find((name) => names.has(name));
+  assert(
+    scheduler,
+    `missing renderer scheduler events: ${Array.from(names).join(", ")}`,
+  );
+  assert(names.has("Paint"), "missing renderer paint events");
+  assert(
+    names.has("UpdateLayoutTree") || names.has("Layout"),
+    "missing renderer layout events",
+  );
+  const tasks = renderer.filter((event) => event.name === scheduler);
+  return {
+    mainThreadBusyThroughProcessedMs: total([scheduler], ts),
+    mainThreadBusyThroughSettleMs: total([scheduler], settled.ts),
+    mainThreadBusyAfterProcessedMs:
+      total([scheduler], settled.ts) - total([scheduler], ts),
+    rendererStyleLayoutThroughSettleMs: total(
+      ["UpdateLayoutTree", "Layout"],
+      settled.ts,
+    ),
+    rendererPaintThroughSettleMs: total(["Paint"], settled.ts),
+    longMainThreadTasksThroughProcessed: tasks.filter(
+      (event) => event.ts < ts && event.dur >= 50_000,
+    ).length,
+  };
+}
+
+async function main() {
+  const [target, route, iterations = "5"] = process.argv.slice(2);
+  assert(
+    target && route?.startsWith("/"),
+    "usage: task-list.mjs http://127.0.0.1:PORT /task/TID [runs]",
+  );
+  const upstream = new URL(target);
+  assert(
+    upstream.protocol === "http:" &&
+      upstream.hostname === "127.0.0.1" &&
+      upstream.port,
+  );
+  assert(Number.isSafeInteger(Number(iterations)) && Number(iterations) > 0);
+  const { BENCH_SERVER_LOG: serverLog } = process.env;
+  assert(serverLog, "Set BENCH_SERVER_LOG to the isolated server log path");
+  const sessionSelector =
+    process.env.BENCH_SESSION_SELECTOR ??
+    ".session-body:not(:has(.session-loading))";
+  const captures = { connections: [], events: new EventEmitter() };
+  const proxy = await makeProxy(upstream, captures);
+  const url = `http://127.0.0.1:${proxy.address().port}${route}`;
+  const browser = await launchChromium();
+  const log = await open(serverLog);
+  const lines = [];
+  try {
+    for (let run = 1; run <= Number(iterations); run++) {
+      captures.connections.length = 0;
+      const { size: logStart } = await log.stat();
+      const context = await browser.newContext({
+        viewport: { width: 1440, height: 900 },
+        serviceWorkers: "block",
+      });
+      await context.addInitScript(observeDom, { sessionSelector });
+      const page = await context.newPage();
+      const cdp = await context.newCDPSession(page);
+      const events = [];
+      cdp.on("Tracing.dataCollected", ({ value }) => events.push(...value));
+      await cdp.send("Tracing.start", {
+        categories:
+          "devtools.timeline,disabled-by-default-devtools.timeline,toplevel,blink.user_timing",
+      });
+      await page.goto(url, { waitUntil: "commit", timeout: 90_000 });
+      await page.waitForFunction(
+        () => performance.getEntriesByName("cydo:tasks-list:complete").length,
+        null,
+        { timeout: 90_000 },
+      );
+      await page.waitForFunction(
+        () =>
+          ["sidebar", "firstTaskRow", "session"].every(
+            (key) => window.cydoBenchDom[key]?.afterFrameMs !== undefined,
+          ),
+        null,
+        { timeout: 10_000 },
+      );
+      await page.evaluate(
+        () =>
+          new Promise((resolve) =>
+            requestAnimationFrame(() => {
+              requestAnimationFrame(() => {
+                performance.mark("cydo-bench:settled");
+                resolve();
+              });
+            }),
+          ),
+      );
+      const { completeMarks, settledMarks, ...browserMetrics } =
+        await page.evaluate(() => ({
+          origin: performance.timeOrigin,
+          path: location.pathname,
+          dom: window.cydoBenchDom,
+          sidebarRows: document.querySelectorAll(".sidebar-item[data-tid]")
+            .length,
+          measures: performance
+            .getEntriesByType("measure")
+            .filter(({ name }) => name.startsWith("cydo:tasks-list:"))
+            .map(({ name, startTime, duration }) => ({
+              name,
+              startTime,
+              duration,
+            })),
+          completeMarks: performance
+            .getEntriesByName("cydo:tasks-list:complete", "mark")
+            .map(({ startTime }) => startTime),
+          settledMarks: performance
+            .getEntriesByName("cydo-bench:settled", "mark")
+            .map(({ startTime }) => startTime),
+        }));
+      const heap = await cdp.send("Runtime.getHeapUsage");
+      const ended = once(cdp, "Tracing.tracingComplete");
+      await cdp.send("Tracing.end");
+      await ended;
+      const signal = AbortSignal.timeout(90_000);
+      while (
+        !captures.connections.some(({ kind }) => kind === "notifications")
+      ) {
+        try {
+          await once(captures.events, "progress", { signal });
+        } catch (error) {
+          throw new Error("Missing notification worker WebSocket capture", {
+            cause: error,
+          });
+        }
+      }
+      const main = captures.connections.find(({ kind }) => kind === "main");
+      assert(main, "Missing application WebSocket capture (build_id query)");
+      const notifications = captures.connections.find(
+        ({ kind }) => kind === "notifications",
+      );
+      const wireByConnection = Object.fromEntries(
+        await Promise.all(
+          [main, notifications].map(async (capture) => [
+            capture.kind,
+            {
+              offeredExtensions: capture.offeredExtensions,
+              ...summarizeWire(
+                await unpack(capture, run === 1, captures.events, signal),
+                browserMetrics.origin,
+                run === 1,
+              ),
+            },
+          ]),
+        ),
+      );
+      assert.equal(
+        captures.connections.length,
+        2,
+        "Unexpected WebSocket reconnect",
+      );
+      await context.close();
+      const { size: logEnd } = await log.stat();
+      const logBytes = Buffer.alloc(logEnd - logStart);
+      const { bytesRead } = await log.read(
+        logBytes,
+        0,
+        logBytes.length,
+        logStart,
+      );
+      const runLog = logBytes.toString("utf8", 0, bytesRead);
+      const serverPackets = validateServerPackets(runLog, wireByConnection);
+      validateTaskListTimings(
+        wireByConnection.main.buckets.length,
+        completeMarks,
+        browserMetrics.measures.map(({ name, startTime, duration }) => [
+          name.slice("cydo:tasks-list:".length),
+          startTime,
+          duration,
+        ]),
+      );
+      const [processedMs] = completeMarks;
+      const [settledMs] = settledMarks;
+      assert(
+        settledMarks.length === 1 &&
+          Number.isFinite(settledMs) &&
+          settledMs >= processedMs,
+        "missing or invalid settlement mark",
+      );
+      assert(
+        Number.isFinite(browserMetrics.origin) &&
+          browserMetrics.path &&
+          Number.isSafeInteger(browserMetrics.sidebarRows) &&
+          browserMetrics.sidebarRows > 0,
+        "missing navigation or sidebar measurement",
+      );
+      for (const key of ["sidebar", "firstTaskRow", "session"]) {
+        const point = browserMetrics.dom[key];
+        assert(
+          point &&
+            Number.isFinite(point.domMs) &&
+            Number.isFinite(point.afterFrameMs) &&
+            point.domMs >= 0 &&
+            point.afterFrameMs >= point.domMs,
+          `missing or invalid ${key} DOM/paint proxy`,
+        );
+      }
+      validateHeap(heap);
+      const trace = summarizeTrace(events, processedMs);
+      lines.push(
+        JSON.stringify({
+          serverPackets,
+          run,
+          browser: browser.version(),
+          ...browserMetrics,
+          processedMs,
+          settledMs,
+          heap,
+          wireByConnection,
+          trace,
+        }),
+      );
+    }
+    process.stdout.write(lines.join("\n") + "\n");
+  } finally {
+    await log.close();
+    await browser.close();
+    proxy.close();
+  }
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+)
+  await main();

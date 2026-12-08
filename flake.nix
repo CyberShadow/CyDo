@@ -2551,6 +2551,7 @@
 
             CYDO_PLAYWRIGHT_CORE = playwrightCore pkgs;
             CYDO_TEST_PYTHON = "${testPython pkgs}/bin/python3";
+            PLAYWRIGHT_BROWSERS_PATH = pkgs.playwright-driver.browsers;
             FONTCONFIG_FILE = browserFontConfig pkgs;
             buildInputs = with pkgs; [
               git

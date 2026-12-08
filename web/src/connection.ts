@@ -179,13 +179,24 @@ export class Connection {
       let text = "";
       const frameState = { armedGate: false };
       try {
+        const decodeStart = performance.now();
         text = typeof data === "string" ? data : new TextDecoder().decode(data);
+        const parseStart = performance.now();
         const raw = JSON.parse(text) as Record<string, unknown>;
+        const parseEnd = performance.now();
         dispatchServerFrame(
           raw,
           {
             onControlMessage: (message) => {
               if (message.type === "tasks_list") {
+                performance.measure("cydo:tasks-list:decode", {
+                  start: decodeStart,
+                  end: parseStart,
+                });
+                performance.measure("cydo:tasks-list:parse", {
+                  start: parseStart,
+                  end: parseEnd,
+                });
                 if (!firstTaskListSeen) {
                   firstTaskListSeen = true;
                   if (!document.hidden) {

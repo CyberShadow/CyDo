@@ -212,15 +212,6 @@ TaskListBuckets partitionTaskListEntries(TaskListEntry[] entries)
 	return buckets;
 }
 
-string[4] buildTasksListPackets(TaskListEntry[] entries)
-{
-	auto buckets = partitionTaskListEntries(entries);
-	string[4] packets;
-	foreach (index, bucket; buckets)
-		packets[index] = buildTasksList(bucket, index + 1 == packets.length);
-	return packets;
-}
-
 string buildWorkspacesList(WorkspaceInfo[] workspacesInfo)
 {
 	return toJson(WorkspacesListMessage("workspaces_list", workspacesInfo));
@@ -593,12 +584,14 @@ unittest
 	foreach (index; 0 .. buckets.length)
 		assert(bucketTids(reorderedBuckets[index]) == bucketTids(buckets[index]));
 
-	auto packets = buildTasksListPackets([]);
-	assert(packets.length == 4);
-	assert(packets[0].canFind(`"complete":false`));
-	assert(packets[1].canFind(`"complete":false`));
-	assert(packets[2].canFind(`"complete":false`));
-	assert(packets[3].canFind(`"complete":true`));
+	auto emptyBuckets = partitionTaskListEntries([]);
+	assert(emptyBuckets.length == 4);
+	foreach (index, bucket; emptyBuckets)
+	{
+		assert(bucket.length == 0);
+		auto complete = index + 1 == emptyBuckets.length;
+		assert(buildTasksList(bucket, complete).canFind(complete ? `"complete":true` : `"complete":false`));
+	}
 
 	assertThrown!Exception(partitionTaskListEntries([entry(0)]));
 	assertThrown!Exception(partitionTaskListEntries([entry(1), entry(1)]));

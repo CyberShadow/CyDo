@@ -2721,6 +2721,7 @@ export function useTaskManager(
           break;
         }
         case "tasks_list": {
+          const ingestStart = performance.now();
           const epoch = openConnectionEpochRef.current;
           if (!isCurrentOpenEpoch(epoch))
             throw new Error("Tasks list arrived outside an open connection");
@@ -2786,6 +2787,8 @@ export function useTaskManager(
           } else {
             tasksListPhaseRef.current = "receiving";
           }
+          performance.measure("cydo:tasks-list:ingest", { start: ingestStart });
+          if (msg.complete) performance.mark("cydo:tasks-list:complete");
           break;
         }
         case "task_settings": {

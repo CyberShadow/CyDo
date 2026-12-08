@@ -1,0 +1,155 @@
+# Initial task-list benchmark
+
+Run from the root of a disposable worktree on Linux. Build the production
+frontend and the release-checked backend.
+
+```sh
+nix develop -ic bash -c 'dub build --build=release-checked && npm --prefix web ci && npm --prefix web run build'
+```
+
+Create private fixtures with host `python3`. The helper uses a SQLite read-only connection and the
+SQLite backup API to include committed data in the WAL. It clears statuses that
+trigger startup agent resume on the private copy. Always leave the source DB
+read-only and give the fixture server only a private copy. Set `PROJECT` to an existing project path
+represented in the snapshot and `WORKSPACE` to its saved workspace key.
+
+```sh
+umask 077
+DB="$HOME/.local/share/cydo/cydo.db"
+PROJECT="$HOME/work/cydo"
+WORKSPACE=cydo
+mkdir -p tmp/bench/{real,large}/{data,config}/cydo
+python3 scripts/benchmarks/task-list-fixture.py "$DB" tmp/bench/real/data/cydo/cydo.db
+python3 scripts/benchmarks/task-list-fixture.py tmp/bench/real/data/cydo/cydo.db \
+  tmp/bench/large/data/cydo/cydo.db --tasks 60000
+cat > tmp/bench/real/config/cydo/config.yaml <<EOF
+workspaces:
+  ${WORKSPACE}:
+    root: "${PROJECT}"
+    sandbox:
+      isolate_filesystem: false
+      isolate_processes: false
+      isolate_environment: false
+agents:
+  claude:
+    usage_polling_period: never
+  claude-auto:
+    driver: claude
+    usage_polling_period: never
+  codex: {}
+default_agent: codex
+EOF
+cp tmp/bench/real/config/cydo/config.yaml tmp/bench/large/config/cydo/config.yaml
+```
+
+If the snapshot has tasks in other workspaces that CyDo needs to resolve at
+startup, include those workspace keys and their roots in the private config
+for both fixtures.
+
+Start the server in a dedicated terminal. The harness binds the fixture at a
+short path inside bubblewrap, keeps the host filesystem read-only, and supplies
+only Git and env on the server's executable search path. Stop the instance with Ctrl-C.
+Use only a private fixture directory since it becomes writable in the sandbox.
+The isolated agent profile means discovery will remove saved import offers
+whose histories are absent. The scaling helper excludes those rows before
+duplicating metadata. Start measurements after discovery has settled.
+
+```sh
+nix develop -ic scripts/benchmarks/task-list-server.sh tmp/bench/real 13940 \
+  > tmp/bench/real/server.log 2>&1
+```
+
+Open a known task TID from the fixture with an appropriate DOM selector.
+The dev shell supplies the pinned Playwright Chromium. Set `BENCH_CHROMIUM`
+through `nix develop -ic env` to override its executable. The example measures
+the rendered draft of task 64166. The default selector measures a session body
+once its loading element disappears. Adjust it to require a transcript row
+when testing history with a suitable fixture.
+
+```sh
+selector='body:has(.sidebar-item.active[data-tid="64166"]) .welcome-prompt > .session-empty-inner'
+server_log=tmp/bench/real/server.log
+nix develop -ic env BENCH_SESSION_SELECTOR="$selector" BENCH_SERVER_LOG="$server_log" \
+  node scripts/benchmarks/task-list.mjs \
+  http://127.0.0.1:13940 /task/64166 5 > tmp/bench/real/loopback.jsonl
+nix develop -ic env BENCH_SESSION_SELECTOR="$selector" BENCH_SERVER_LOG="$server_log" \
+  BENCH_BANDWIDTH=50mbit BENCH_RTT=20ms node scripts/benchmarks/task-list.mjs \
+  http://127.0.0.1:13940 /task/64166 5 > tmp/bench/real/throttled.jsonl
+```
+
+Stop the server and repeat with the `large` fixture and fresh output files.
+Run only one benchmark client against the isolated server at a time so the
+runner can match the new `task-list-bootstrap` log entries to that navigation.
+
+Both benchmark runners accept `BENCH_BANDWIDTH` in decimal `mbit` and
+`BENCH_RTT` in `ms`. The proxy limits each WebSocket direction independently
+and adds half the round-trip time to each chunk after serialization. HTTP
+assets use loopback without shaping. Compare the app socket's first-to-final task-list time to its total
+list wire bytes divided by the configured rate (6,250 bytes/ms at 50 mbit/s).
+Scheduling gaps, non-list messages and backpressure can increase that time.
+The runner requires a complete task list from both WebSocket connections.
+
+## Real server metrics
+
+Each JSON line corresponds to a fresh browser context with a 1440 × 900 viewport.
+The runner prints the lines only after all runs succeed.
+
+- `wireByConnection` describes app and notification worker traffic separately.
+  The list bucket timestamps are relative to navigation and measured when the
+  proxy forwards bytes. Wire counts include downstream WebSocket frame headers
+  and exclude the handshake and TCP/TLS overhead. The first run also estimates
+  compressed sizes with default zlib level, a 15-bit window and context
+  takeover. The estimate runs after measurement and excludes compression CPU.
+- `dom` records DOM insertion and a two-animation-frame paint proxy for the
+  sidebar shell, first task row and selected session.
+- `measures` records binary-to-text decode, JSON parse and synchronous packet
+  ingest per packet. Ingest may batch several packets after their decode and
+  parse pairs. The i-th measure of each phase belongs to packet i.
+  `processedMs` is the final completion mark relative to
+  navigation. Renderer trace totals include nested work. Heap reports CDP's V8
+  used, total and backing storage sizes without forced GC.
+- `serverPackets` reports zero-based packet index, rows, payload bytes and
+  serialization time in microseconds. The current server builds and partitions
+  all rows together before serializing any packet, so packet 0 carries the
+  shared build time and the other packets have zero in that field.
+- Field sizes use compact JSON re-encoding and include property names and
+  colons. The difference from payload size includes the envelope, inter-entry
+  commas and serializer differences.
+
+## Synthetic catalog
+
+Use the same normal frontend build. The loopback Vite preview supplies the
+bundle and a synthetic WebSocket peer sends the handshake, workspace list and
+four binary snapshot packets totaling 60,000 entries. The browser runs the
+real connection, buffering, task manager, store and UI. The fixture contains
+no database, agent, history or notification workload.
+
+```sh
+nix develop -ic node scripts/benchmarks/catalog.mjs tmp/bench/catalog-loopback 5
+nix develop -ic env BENCH_BANDWIDTH=50mbit BENCH_RTT=20ms \
+  node scripts/benchmarks/catalog.mjs tmp/bench/catalog-throttled 5
+nix develop -ic node scripts/benchmarks/catalog-stats.mjs tmp/bench/catalog-loopback
+```
+
+The catalog output path must be new. After every trial and the profile
+validate, the runner publishes the directory atomically. It contains
+`run.json` with run metadata, timings, the heap measurement and symbols from
+the served bundle, and `profile.cpuprofile` for DevTools. Statistics require
+that complete pair, verify the profile’s SHA-256 against the manifest, and
+exclude the profile trial from medians. Timed spans
+cover decode, parse and ingest and exclude network waits, frame scheduling and
+render work after publication. Use `BENCH_ROUTE=/` to benchmark the welcome
+page and `BENCH_SEARCH=1` to open Search before sending the packets. Pass
+these options through `nix develop -ic env` as shown above. A run count of
+zero collects the profile trial and leaves the timed trial list empty.
+
+## Before and after each change
+
+Record medians of five cold contexts for each fixture in both network modes.
+Keep the saved DB snapshot, selected task, viewport, build type, browser
+version, hardware and throttle settings fixed. Recreate private server copies
+from that snapshot if a run can mutate fixture state. Save the raw JSON and
+record first list byte, first-row and selected-session paint proxies, summed
+decode/parse/ingest, final completion, per-packet server build and JSON times
+and bytes, and worker wire bytes. For the synthetic fixture record parse and
+ingest medians.

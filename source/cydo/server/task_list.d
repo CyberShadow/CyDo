@@ -1,5 +1,7 @@
 module cydo.server.task_list;
 
+import std.logger : infof;
+import core.time : MonoTime;
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import cydo.foundation.json : toJson;
@@ -12,7 +14,7 @@ import cydo.agent.contract : Agent;
 import cydo.domain.tasks.model : TaskData;
 import cydo.protocol : ImportUnavailableReason, TaskCapabilities, TaskCreatedMessage, TaskDeletedMessage,
 	TaskListEntry, TaskStatus, TaskUpdatedMessage;
-import cydo.web.snapshots : buildTaskEntry, buildTasksListPackets;
+import cydo.web.snapshots : buildTaskEntry, buildTasksList, partitionTaskListEntries;
 import cydo.workflow.discovery.service : NativeSessionOwners;
 
 package(cydo):
@@ -126,6 +128,7 @@ final class TaskList
 
 	string[4] buildCurrentTasksListPackets(WebSocketAdapter connectingSocket)
 	{
+		auto buildStart = MonoTime.currTime;
 		auto scopes = captureTaskListScopes();
 		auto childCounts = countTaskListChildren(scopes);
 		auto owners = host.snapshotImportOfferOwners();
@@ -159,7 +162,21 @@ final class TaskList
 				session is null ? Nullable!InputState.init : Nullable!InputState(session.inputState),
 				session !is null && td.sessionEndPending);
 		}
-		return buildTasksListPackets(entries);
+		auto buckets = partitionTaskListEntries(entries);
+		auto buildUs = (MonoTime.currTime - buildStart).total!"usecs";
+		string[4] packets;
+		long[4] jsonUs;
+		foreach (index, bucket; buckets)
+		{
+			auto jsonStart = MonoTime.currTime;
+			packets[index] = buildTasksList(bucket, index + 1 == packets.length);
+			jsonUs[index] = (MonoTime.currTime - jsonStart).total!"usecs";
+		}
+		// All rows and buckets are built before any packet is serialized.
+		foreach (index, packet; packets)
+			infof("task-list-bootstrap packet=%d rows=%d build_us=%d json_us=%d bytes=%d",
+				index, buckets[index].length, index == 0 ? buildUs : 0, jsonUs[index], packet.length);
+		return packets;
 	}
 
 	string encodeTaskCreated(TaskCreatedMessage message)
