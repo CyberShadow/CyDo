@@ -19,7 +19,7 @@ const context = {
 };
 const fetchMock = vi.fn<typeof fetch>();
 const hash = "9c1cb40d" + "a".repeat(32);
-const endpoint = "/api/git-commit-subjects?tid=7";
+const endpoint = "/_/api/git-commit-subjects?tid=7";
 let observed: ReturnType<typeof stubIntersectionObserver>;
 
 beforeEach(() => {
@@ -422,7 +422,7 @@ it("resolves and expands commit and directory links in a raw HTML paragraph", as
         ?.textContent.includes("readme.md") === true,
   });
   expect(fetchMock).toHaveBeenLastCalledWith(
-    "/api/live-file?tid=7&path=%2Fw%2Fdocs",
+    "/_/api/live-file?tid=7&path=%2Fw%2Fdocs",
     expect.anything(),
   );
 });

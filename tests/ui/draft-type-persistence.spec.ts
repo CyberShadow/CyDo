@@ -62,7 +62,7 @@ function installOutboundRecorder(page: Page): OutboundRecorder {
   // This only observes the application's existing WebSocket; it never proxies
   // or otherwise changes the traffic being exercised by the test.
   page.on("websocket", (socket) => {
-    if (new URL(socket.url()).pathname !== "/ws") return;
+    if (new URL(socket.url()).pathname !== "/_/ws") return;
 
     socket.on("framesent", (event) => {
       const frame = parseControlFrame(event.payload.toString());

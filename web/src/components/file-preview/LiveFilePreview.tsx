@@ -1,3 +1,4 @@
+import { serverEndpoints } from "../../serverEndpoints";
 import type { DirectoryListing as DirectoryListingData } from "../../generated/protocol";
 import {
   isContentDocumentPath,
@@ -17,11 +18,11 @@ type LiveFileValue =
   | { kind: "text"; text: string };
 
 export function liveFileUrl(tid: number, path: string): string {
-  return `/api/live-file?tid=${tid}&path=${encodeURIComponent(path)}`;
+  return `${serverEndpoints.liveFile}?tid=${tid}&path=${encodeURIComponent(path)}`;
 }
 
 export function previewUrl(tid: number, path: string): string {
-  return `/preview?tid=${tid}&path=${encodeURIComponent(path)}`;
+  return `${serverEndpoints.preview}?tid=${tid}&path=${encodeURIComponent(path)}`;
 }
 
 export function fileTabUrl(tid: number, path: string): string {

@@ -88,7 +88,7 @@ async function runSessionCycle(
 
 harnessTest(
   "agent session teardown does not leak file descriptors",
-  { backendReadiness: { path: "/ws", connection: "close" } },
+  { backendReadiness: { path: "/_/ws", connection: "close" } },
   async ({ client, backend, agentType }) => {
     await waitForFdStabilization(backend.pid);
 
@@ -119,7 +119,7 @@ harnessTest(
 
 harnessTest(
   "FD count stays stable across multiple session cycles",
-  { backendReadiness: { path: "/ws", connection: "close" } },
+  { backendReadiness: { path: "/_/ws", connection: "close" } },
   async ({ client, backend, agentType }) => {
     await waitForFdStabilization(backend.pid);
 

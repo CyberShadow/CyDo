@@ -1,3 +1,4 @@
+import { serverEndpoints } from "../serverEndpoints";
 import type {
   GitCommitReference,
   GitCommitSubjects,
@@ -156,13 +157,16 @@ export class GitSubjectBatch {
     );
     let states: GitSubjectState[];
     try {
-      const response = await fetch(`/api/git-commit-subjects?tid=${this.tid}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ references }),
-        cache: "no-store",
-        signal,
-      });
+      const response = await fetch(
+        `${serverEndpoints.gitCommitSubjects}?tid=${this.tid}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ references }),
+          cache: "no-store",
+          signal,
+        },
+      );
       if (!response.ok) throw new Error(await response.text());
       const { results } = (await response.json()) as GitCommitSubjects;
       if (results.length !== references.length)

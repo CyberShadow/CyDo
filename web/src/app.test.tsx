@@ -2269,7 +2269,7 @@ it("shows the CyDo logo, session-ended heading, and login link when signed out",
   const login = root.querySelector(".signed-out-screen a");
   expect(login?.textContent).toBe("Log in");
   expect(login?.getAttribute("href")).toBe(
-    `/auth/login?next=${encodeURIComponent(location.pathname + location.search)}`,
+    `/_/auth/login?next=${encodeURIComponent(location.pathname + location.search)}`,
   );
 });
 

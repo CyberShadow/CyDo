@@ -1,3 +1,4 @@
+import { serverEndpoints } from "./serverEndpoints";
 import { ordinaryDraftIndicatorPresent } from "./taskProjections";
 import type { TaskTypeChangeChoice } from "./protocol";
 import type { WorkspaceInfo } from "./generated/protocol";
@@ -873,9 +874,9 @@ function getActiveTaskId(): string | null {
 
 function readLocalBuildId(): string {
   const script = document.querySelector<HTMLScriptElement>(
-    'script[type="module"][src*="/assets/index-"]',
+    `script[type="module"][src*="${serverEndpoints.assets}/index-"]`,
   );
-  const match = script?.src.match(/\/assets\/index-([^.]+)\.js/);
+  const match = script?.src.match(/\/index-([^.]+)\.js/);
   return match?.[1] ?? "";
 }
 

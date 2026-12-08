@@ -142,7 +142,7 @@ it.each([
       <Markdown text={`[Guide](${url})`} />,
     );
     const link = root.querySelector(".local-file-link-label");
-    const expected = `/api/live-file?tid=7&path=${encodeURIComponent(`/workspace/${file}`)}`;
+    const expected = `/_/api/live-file?tid=7&path=${encodeURIComponent(`/workspace/${file}`)}`;
     expect(link?.getAttribute("href")).toBe(expected);
 
     const quoted = root

@@ -82,7 +82,7 @@ test(
     let titleWrites = 0;
     let titleWriteId: string | undefined;
     let release: (() => void) | undefined;
-    await page.routeWebSocket((url) => url.pathname === "/ws", (browserSocket) => {
+    await page.routeWebSocket((url) => url.pathname === "/_/ws", (browserSocket) => {
       const serverSocket = browserSocket.connectToServer();
       browserSocket.onMessage((frame) => {
         const message = JSON.parse(frame.toString());

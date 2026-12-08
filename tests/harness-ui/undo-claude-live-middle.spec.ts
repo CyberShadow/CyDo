@@ -416,7 +416,7 @@ test(
   async ({ page, agentType }) => {
     const backups: number[] = [];
     page.on("websocket", (socket) => {
-      if (new URL(socket.url()).pathname !== "/ws") return;
+      if (new URL(socket.url()).pathname !== "/_/ws") return;
       socket.on("framereceived", ({ payload }) => {
         const frame = JSON.parse(payload.toString());
         if (

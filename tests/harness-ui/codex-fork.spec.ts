@@ -905,7 +905,7 @@ codexProfileTest(
 
     const profileNames: string[] = [];
     page.on("websocket", (socket) => {
-      if (new URL(socket.url()).pathname !== "/ws") return;
+      if (new URL(socket.url()).pathname !== "/_/ws") return;
       socket.on("framereceived", ({ payload }) => {
         const { type, agents } = JSON.parse(payload.toString()) as {
           type: string;

@@ -78,7 +78,7 @@ test(
     let writeId: string | undefined;
     let writeResult: { error?: string } | undefined;
     page.on("websocket", (socket) => {
-      if (new URL(socket.url()).pathname !== "/ws") return;
+      if (new URL(socket.url()).pathname !== "/_/ws") return;
       socket.on("framesent", ({ payload }) => {
         const frame = JSON.parse(payload.toString());
         if (frame.type === "set_agent_name") writeId = frame.correlation_id;

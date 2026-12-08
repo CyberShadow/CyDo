@@ -129,7 +129,7 @@ const test = base.extend<WorkerFixtures>({
 });
 
 test("title generation one-shot receives sandbox env", async ({ backend }) => {
-  const ws = new WebSocket(`${backend.baseURL.replace("http", "ws")}/ws`);
+  const ws = new WebSocket(`${backend.baseURL.replace("http", "ws")}/_/ws`);
   await waitForOpen(ws);
 
   const createdPromise = waitForMessage(

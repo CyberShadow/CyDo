@@ -142,7 +142,7 @@ passwordTest(
     await page.emulateMedia({ colorScheme: "dark" });
     await page.goto(target);
     await expect(page).toHaveURL(
-      baseURL + "/auth/login?next=" + encodeURIComponent(target),
+      baseURL + "/_/auth/login?next=" + encodeURIComponent(target),
     );
 
     await expectLoginPwaAssets(page);
@@ -186,9 +186,9 @@ passwordWebSocketTest(
   "a visitor without a session cannot open a WebSocket",
   async ({ page, request }) => {
     await page.goto("/");
-    await expect(page).toHaveURL(/\/auth\/login\?/);
-    expect(await canOpenWebSocket(page, "/ws")).toBe(false);
-    expect((await request.get("/auth/status")).status()).toBe(401);
+    await expect(page).toHaveURL(/\/_\/auth\/login\?/);
+    expect(await canOpenWebSocket(page, "/_/ws")).toBe(false);
+    expect((await request.get("/_/auth/status")).status()).toBe(401);
   },
 );
 
@@ -199,7 +199,7 @@ passwordTest(
     await submitPassword(page);
     await expect(newTask(page)).toBeVisible();
 
-    const socketURL = new URL("/ws", baseURL);
+    const socketURL = new URL("/_/ws", baseURL);
     socketURL.protocol = "ws:";
     expect(await canOpenWebSocket(page, socketURL.href)).toBe(true);
 
@@ -227,7 +227,7 @@ passwordTest(
 
     const responsePromise = page.waitForResponse(
       (response) =>
-        new URL(response.url()).pathname === "/auth/login" &&
+        new URL(response.url()).pathname === "/_/auth/login" &&
         response.request().method() === "POST",
     );
     await submitPassword(page);
@@ -242,12 +242,12 @@ lockedTest(
   "locked startup allows launcher login and enables password login after passwd",
   async ({ page, context, request, baseURL, backend }) => {
     await page.goto("/");
-    await expect(page).toHaveURL(/\/auth\/login\?/);
+    await expect(page).toHaveURL(/\/_\/auth\/login\?/);
     await expect(page.getByText(/No password is set/)).toBeVisible();
     await expectLoginPwaAssets(page);
     await expect(page.locator('input[type="password"]')).toHaveCount(0);
 
-    const response = await request.post("/auth/login", {
+    const response = await request.post("/_/auth/login", {
       headers: { Origin: baseURL! },
       form: { password: "x" },
     });
@@ -293,7 +293,7 @@ disabledTest(
     await expect(page).toHaveURL(baseURL + projectPath);
     await expect(newTask(page)).toBeVisible();
     expect(await sessionCookies(context)).toEqual([]);
-    expect((await request.get("/auth/status")).status()).toBe(204);
+    expect((await request.get("/_/auth/status")).status()).toBe(204);
   },
 );
 
@@ -308,14 +308,14 @@ passwordTest(
 
     await accountTrigger(page).click();
     await page.getByRole("button", { name: "Log out", exact: true }).click();
-    await expect(page).toHaveURL(baseURL + "/auth/login");
+    await expect(page).toHaveURL(baseURL + "/_/auth/login");
     expect(await sessionCookies(context)).toEqual([]);
 
     await page.goto("/");
-    await expect(page).toHaveURL(baseURL + "/auth/login?next=%2F");
+    await expect(page).toHaveURL(baseURL + "/_/auth/login?next=%2F");
     await context.addCookies(cookies);
     await page.goto("/");
-    await expect(page).toHaveURL(baseURL + "/auth/login?next=%2F");
+    await expect(page).toHaveURL(baseURL + "/_/auth/login?next=%2F");
   },
 );
 
@@ -338,7 +338,7 @@ passwordTest(
       await page
         .getByRole("button", { name: "Log out everywhere", exact: true })
         .click();
-      await expect(page).toHaveURL(baseURL + "/auth/login");
+      await expect(page).toHaveURL(baseURL + "/_/auth/login");
       await expect(
         otherPage.getByRole("heading", {
           name: "Your session has ended.",
@@ -349,7 +349,7 @@ passwordTest(
         name: "Log in",
         exact: true,
       });
-      const loginPath = "/auth/login?next=" + encodeURIComponent(otherPath);
+      const loginPath = "/_/auth/login?next=" + encodeURIComponent(otherPath);
       await expect(login).toHaveAttribute("href", loginPath);
       const [loginTab] = await Promise.all([
         otherContext.waitForEvent("page"),
@@ -390,7 +390,7 @@ passwordTest(
     const login = page.getByRole("link", { name: "Log in", exact: true });
     await expect(login).toHaveAttribute(
       "href",
-      "/auth/login?next=" + encodeURIComponent(projectPath),
+      "/_/auth/login?next=" + encodeURIComponent(projectPath),
     );
     await login.click();
     await submitPassword(page);
@@ -418,7 +418,7 @@ passwordTest(
 
     await context.clearCookies();
     await page.goto(url);
-    await expect(page).toHaveURL(baseURL + "/auth/login");
+    await expect(page).toHaveURL(baseURL + "/_/auth/login");
     await expect(page.getByLabel("Password")).toBeVisible();
     expect(await sessionCookies(context)).toEqual([]);
   },

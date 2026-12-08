@@ -1,3 +1,4 @@
+import { serverEndpoints } from "../../serverEndpoints";
 import { useState } from "preact/hooks";
 import type {
   GitChangedFile,
@@ -30,7 +31,7 @@ const changeLetters: Record<
 
 function gitCommitUrl(tid: number, hash: string, repositories: string[]) {
   return (
-    `/api/git-commit?tid=${tid}&hash=${hash}` +
+    `${serverEndpoints.gitCommit}?tid=${tid}&hash=${hash}` +
     repositories
       .map((repository) => `&repository=${encodeURIComponent(repository)}`)
       .join("")

@@ -1,3 +1,4 @@
+import { serverEndpoints } from "../serverEndpoints";
 import { Modal } from "../overlay";
 import { useEffect, useState } from "preact/hooks";
 
@@ -50,7 +51,7 @@ export function AuthSessions({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     const controller = new AbortController();
-    fetch("/auth/sessions", { signal: controller.signal })
+    fetch(serverEndpoints.authSessions, { signal: controller.signal })
       .then((response) => {
         if (!response.ok) throw new Error();
         return response.json() as Promise<AuthSession[]>;
@@ -68,7 +69,7 @@ export function AuthSessions({ onClose }: { onClose: () => void }) {
     setRevoking(id);
     setError("");
     try {
-      const response = await fetch("/auth/sessions/revoke", {
+      const response = await fetch(serverEndpoints.authSessionRevoke, {
         method: "POST",
         body: new URLSearchParams({ id }),
       });

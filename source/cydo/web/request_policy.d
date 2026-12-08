@@ -233,7 +233,7 @@ unittest
 // With auth enabled, the WebSocket Origin rule checks the header if present.
 unittest
 {
-	assert(checkRequestPolicy(["cydo.example"], [], OriginRule.matchIfPresent, true, "/ws", "GET").isNull);
+	assert(checkRequestPolicy(["cydo.example"], [], OriginRule.matchIfPresent, true, "/_/ws", "GET").isNull);
 	assert(checkRequestPolicy(["cydo.example"], ["https://evil.example"], OriginRule.none, true, "/", "GET").isNull);
 
 	struct TestCase
@@ -249,7 +249,7 @@ unittest
 		TestCase("cydo.example:80", "http://cydo.example"),
 		TestCase("[::1]:3940", "http://[::1]:3940"),
 	])
-		assert(checkRequestPolicy([test.host], [test.origin], OriginRule.matchIfPresent, true, "/ws", "GET").isNull,
+		assert(checkRequestPolicy([test.host], [test.origin], OriginRule.matchIfPresent, true, "/_/ws", "GET").isNull,
 			format!"Rejected Host %s with Origin %s"(test.host, test.origin));
 }
 
@@ -275,7 +275,7 @@ unittest
 		TestCase(["cydo.example", "cydo.example"], ["https://cydo.example"]),
 	])
 	{
-		auto rejection = checkRequestPolicy(test.hosts, test.origins, OriginRule.matchIfPresent, true, "/ws", "GET");
+		auto rejection = checkRequestPolicy(test.hosts, test.origins, OriginRule.matchIfPresent, true, "/_/ws", "GET");
 		assert(!rejection.isNull, format!"Accepted Host %s with Origin %s"(test.hosts, test.origins));
 		assert(rejection.get.status == HttpStatusCode.Forbidden);
 		assert(rejection.get.responseText == originMismatchText);
@@ -337,7 +337,7 @@ unittest
 		"[::1]", "[::1]:3940", "LOCALHOST:3940"])
 	{
 		assert(checkRequestPolicy([host], [], OriginRule.none, false, "/", "GET").isNull, host);
-		assert(checkRequestPolicy([host], [], OriginRule.matchIfPresent, false, "/ws", "GET").isNull, host);
+		assert(checkRequestPolicy([host], [], OriginRule.matchIfPresent, false, "/_/ws", "GET").isNull, host);
 	}
 }
 
@@ -350,9 +350,9 @@ unittest
 		["localhost.evil.example"], ["127.0.0.2"], ["0.0.0.0"], ["[::ffff:127.0.0.1]"],
 		["[0:0:0:0:0:0:0:1]"], ["localhost."], ["192.168.1.5:3940"], ["localhost:"]])
 	{
-		foreach (resource; ["/", "/manifest.json", "/ws"])
+		foreach (resource; ["/", "/manifest.json", "/_/ws"])
 		{
-			auto rule = resource == "/ws" ? OriginRule.matchIfPresent : OriginRule.none;
+			auto rule = resource == "/_/ws" ? OriginRule.matchIfPresent : OriginRule.none;
 			auto rejection = checkRequestPolicy(hosts, [], rule, false, resource, "GET");
 			assert(!rejection.isNull, format!"Accepted Host %s for %s"(hosts, resource));
 			assert(rejection.get.status == HttpStatusCode.Forbidden);
@@ -368,7 +368,7 @@ unittest
 // The Host rejection takes precedence over an Origin mismatch.
 unittest
 {
-	auto rejection = checkRequestPolicy(["evil.example"], ["http://localhost"], OriginRule.matchIfPresent, false, "/ws", "GET");
+	auto rejection = checkRequestPolicy(["evil.example"], ["http://localhost"], OriginRule.matchIfPresent, false, "/_/ws", "GET");
 	assert(!rejection.isNull);
 	assert(rejection.get.status == HttpStatusCode.Forbidden);
 	assert(rejection.get.responseText == noAuthHostText);

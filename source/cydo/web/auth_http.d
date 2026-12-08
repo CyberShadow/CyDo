@@ -17,6 +17,8 @@ import cydo.auth.credential : PasswordCredential, verifyPassword;
 import cydo.auth.rate_limit : LoginRateLimiter;
 import cydo.auth.sessions : AuthMethod, SessionStore;
 import cydo.domain.storage.persistence : Persistence;
+import cydo.protocol : serverPathPrefix;
+import cydo.web.endpoints : Endpoint, EndpointKind;
 import cydo.web.request_policy : parseOrigin;
 
 package(cydo):
@@ -29,7 +31,7 @@ string sanitizeNext(string next)
 	import std.algorithm : canFind;
 	import std.string : startsWith;
 
-	if (!next.startsWith("/") || next.startsWith("//", "/auth/") || next.canFind('\\'))
+	if (!next.startsWith("/") || next.startsWith("//", serverPathPrefix ~ "/auth/") || next.canFind('\\'))
 		return "/";
 	foreach (char c; next)
 		if (c < 0x20 || c == 0x7f)
@@ -227,16 +229,16 @@ final class AuthGate
 		auto response = new HttpResponseEx;
 		response.headers["Cache-Control"] = "no-store";
 		if (navigation)
-			return response.redirect("/auth/login?next=" ~ encodeUrlParameter(request.resource));
+			return response.redirect(serverPathPrefix ~ "/auth/login?next=" ~ encodeUrlParameter(request.resource));
 		response.setStatus(HttpStatusCode.Unauthorized);
 		return response;
 	}
 
-	bool handleRequest(HttpRequest request, HttpServerConnection conn, bool tls)
+	void handleRequest(Endpoint endpoint, HttpRequest request, HttpServerConnection conn, bool tls)
 	{
-		switch (request.method ~ " " ~ request.path)
+		switch (endpoint.kind)
 		{
-			case "GET /auth/login":
+			case EndpointKind.loginPage:
 				if (!enabled)
 					conn.sendResponse((new HttpResponseEx).redirect("/"));
 				else
@@ -250,41 +252,41 @@ final class AuthGate
 					}
 					auto response = (new HttpResponseEx).redirect(next);
 					response.headers["Cache-Control"] = "no-store";
-					conn.sendResponse(authenticate(request, response, true).isNull
+					conn.sendResponse(authenticate(request, response, endpoint.navigation).isNull
 						? loginPage(next, HttpStatusCode.OK) : response);
 				}
-				return true;
-			case "GET /auth/link":
+				return;
+			case EndpointKind.loginLink:
 				conn.sendResponse(redeemLink(request, conn, tls));
-				return true;
-			case "POST /auth/login":
+				return;
+			case EndpointKind.login:
 				login(request, conn);
-				return true;
-			case "GET /auth/status":
+				return;
+			case EndpointKind.authStatus:
 				auto response = new HttpResponseEx;
 				response.headers["Cache-Control"] = "no-store";
 				response.setStatus(!enabled || !authenticate(request, response, true).isNull
 					? HttpStatusCode.NoContent : HttpStatusCode.Unauthorized);
 				conn.sendResponse(response);
-				return true;
-			case "GET /auth/sessions":
-			case "POST /auth/sessions/revoke":
+				return;
+			case EndpointKind.authSessions:
+			case EndpointKind.revokeSession:
 				handleSessions(request, conn);
-				return true;
-			case "POST /auth/logout":
-			case "POST /auth/logout-all":
+				return;
+			case EndpointKind.logout:
+			case EndpointKind.logoutAll:
 			{
 				auto carried = enabled ? readCookies(request) : CarriedCookies.init;
 				if (enabled && authenticate(carried).isNull)
 				{
 					conn.sendResponse(reject(request, false));
-					return true;
+					return;
 				}
-				auto response = (new HttpResponseEx).redirect("/auth/login");
+				auto response = (new HttpResponseEx).redirect(serverPathPrefix ~ "/auth/login");
 				response.headers["Cache-Control"] = "no-store";
 				if (enabled)
 				{
-					if (request.path == "/auth/logout-all")
+					if (endpoint.kind == EndpointKind.logoutAll)
 						disconnect(sessions.revokeAll());
 					else
 						revokeCarried(carried);
@@ -293,10 +295,10 @@ final class AuthGate
 							response.headers.add("Set-Cookie", cookie(secure != 0, "", Nullable!long(0)));
 				}
 				conn.sendResponse(response);
-				return true;
+				return;
 			}
 			default:
-				return false;
+				assert(0, "Expected an auth endpoint");
 		}
 	}
 
@@ -350,7 +352,7 @@ final class AuthGate
 			}
 		}
 
-		auto response = (new HttpResponseEx).redirect("/auth/login");
+		auto response = (new HttpResponseEx).redirect(serverPathPrefix ~ "/auth/login");
 		response.headers["Referrer-Policy"] = "no-referrer";
 		response.headers["Cache-Control"] = "no-store";
 		return response;
@@ -438,7 +440,7 @@ final class AuthGate
 		import std.format : format;
 		import ae.utils.xml : encodeEntities;
 
-		enum form = `<form action="/auth/login" method="post">
+		enum form = `<form action="` ~ serverPathPrefix ~ `/auth/login" method="post">
 <input type="hidden" name="username" value="cydo" autocomplete="username">
 <input type="hidden" name="next" value="%s">
 <label for="password">Password</label>

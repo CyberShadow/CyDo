@@ -1,3 +1,4 @@
+import { serverEndpoints } from "../serverEndpoints";
 import { dispatchServerFrame, ServerFrameGate } from "../frameDispatch";
 import type {
   AgnosticEvent,
@@ -79,7 +80,7 @@ export class HarnessClient {
   }
 
   private connect() {
-    const socket = new WebSocket("ws://127.0.0.1:3940/ws");
+    const socket = new WebSocket(`ws://127.0.0.1:3940${serverEndpoints.ws}`);
     this.socket = socket;
     const protocolGate = new ServerFrameGate(() => {
       this.failure = new Error("Server protocol fingerprint mismatch");
@@ -492,7 +493,7 @@ export class HarnessClient {
     mediaType: string,
     bytes: Uint8Array<ArrayBuffer>,
   ): Promise<DraftImageUploadResponse> {
-    const url = new URL("/api/draft-image", "http://127.0.0.1:3940");
+    const url = new URL(serverEndpoints.draftImage, "http://127.0.0.1:3940");
     url.search = new URLSearchParams({ tid: String(tid), id, name }).toString();
     const response = await fetch(url, {
       method: "POST",

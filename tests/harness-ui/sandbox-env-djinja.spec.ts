@@ -131,7 +131,7 @@ const test = base.extend<WorkerFixtures>({
 test("agents[*].sandbox.env values render Djinja env templates", { tag: "@claude-only" }, async ({
   backend,
 }) => {
-  const ws = new WebSocket(`${backend.baseURL.replace("http", "ws")}/ws`);
+  const ws = new WebSocket(`${backend.baseURL.replace("http", "ws")}/_/ws`);
   await waitForOpen(ws);
 
   const createdPromise = waitForMessage(

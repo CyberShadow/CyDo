@@ -1,3 +1,4 @@
+import { serverEndpoints, serverPrefix } from "./src/serverEndpoints";
 import { defineConfig } from "vite";
 import preact from "@preact/preset-vite";
 import type { ServerOptions } from "https";
@@ -6,6 +7,8 @@ import { readFileSync, existsSync } from "fs";
 const tlsCert = process.env.CYDO_TLS_CERT;
 const tlsKey = process.env.CYDO_TLS_KEY;
 const backendPort = process.env.CYDO_LISTEN_PORT ?? "3940";
+
+const assetsDir = serverEndpoints.assets.slice(1);
 
 const backendProto = tlsCert && tlsKey ? "https" : "http";
 const backendProxy = {
@@ -35,10 +38,7 @@ export default defineConfig({
   server: {
     https,
     proxy: {
-      "/ws": { ...backendProxy, ws: true },
-      "/api": backendProxy,
-      "/auth": backendProxy,
-      "/preview": backendProxy,
+      [`^${serverPrefix}(?:/|\\?|$)`]: { ...backendProxy, ws: true },
       "^/": {
         ...backendProxy,
         bypass(request) {
@@ -58,6 +58,7 @@ export default defineConfig({
   },
   build: {
     outDir: "dist",
+    assetsDir,
     sourcemap: true,
     rollupOptions: {
       input: ["index.html", "src/login.css"],
@@ -65,7 +66,7 @@ export default defineConfig({
         assetFileNames: (asset) =>
           asset.names.includes("login.css")
             ? "login.css"
-            : "assets/[name]-[hash][extname]",
+            : `${assetsDir}/[name]-[hash][extname]`,
       },
     },
   },

@@ -25,6 +25,7 @@ import ae.utils.array : asBytes;
 import ae.utils.json : jsonParse, toJson;
 
 import cydo.auth.credential : loadCredential;
+import cydo.protocol : serverPathPrefix;
 import cydo.runtime.launch.control_directory : ControlError, checkDirectories, controlDirectory;
 import cydo.web.auth_http : AuthGate, sanitizeNext;
 
@@ -86,7 +87,7 @@ final class ControlServer
 						break;
 					}
 					response.serveJson(LoginLinkReply(base ~ (auth.enabled
-						? "/auth/link?token=" ~ auth.issueLink(next) : next)));
+						? serverPathPrefix ~ "/auth/link?token=" ~ auth.issueLink(next) : next)));
 					break;
 				case "POST /control/reload-credentials":
 					try

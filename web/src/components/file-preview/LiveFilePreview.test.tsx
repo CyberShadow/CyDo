@@ -129,12 +129,12 @@ describe("LiveFilePreview", () => {
       ready: () => previewFrame() !== null,
     });
     expect(previewFrame()?.getAttribute("src")).toBe(
-      "/preview?tid=7&path=%2Fx%2Fgallery.html",
+      "/_/preview?tid=7&path=%2Fx%2Fgallery.html",
     );
     expect(previewFrame()?.hasAttribute("sandbox")).toBe(false);
     expect(fetchMock).toHaveBeenCalledOnce();
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      "/api/live-file?tid=7&path=%2Fx%2Fgallery.html",
+      "/_/api/live-file?tid=7&path=%2Fx%2Fgallery.html",
     );
 
     await act(() => {
@@ -167,7 +167,9 @@ describe("LiveFilePreview", () => {
     const image = root.querySelector("a img");
     const link = image?.closest("a");
     expect(image?.getAttribute("src")).toMatch(/^data:image\/svg\+xml,/);
-    expect(link?.getAttribute("href")).toBe("/preview?tid=7&path=%2Fx%2Fd.svg");
+    expect(link?.getAttribute("href")).toBe(
+      "/_/preview?tid=7&path=%2Fx%2Fd.svg",
+    );
     expect(link?.target).toBe("_blank");
     expect(link?.rel).toBe("noopener noreferrer");
   });
@@ -261,7 +263,7 @@ describe("LiveFilePreview", () => {
     await reportIntersection();
 
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      "/api/live-file?tid=7&path=%2Fx%2Fa%20%26%20b.txt",
+      "/_/api/live-file?tid=7&path=%2Fx%2Fa%20%26%20b.txt",
     );
   });
 

@@ -23,7 +23,7 @@ test.describe("image paste", () => {
       await pasteImage(page, TINY_PNG_BASE64);
 
       const preview = page.locator(".input-box:visible .image-preview img");
-      await expect(preview).toHaveAttribute("src", /^\/api\/draft-image\?/);
+      await expect(preview).toHaveAttribute("src", /^\/_\/api\/draft-image\?/);
       await sendMessage(page, "describe this image");
 
       await expect(

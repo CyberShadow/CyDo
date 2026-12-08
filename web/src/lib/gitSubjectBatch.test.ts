@@ -9,7 +9,7 @@ const first = { hash: "abcd", repositories: ["/w"] };
 const second = { hash: "beef", repositories: ["/w"] };
 const third = { hash: "cafe", repositories: ["/w"] };
 const fetchMock = vi.fn<typeof fetch>();
-const endpoint = "/api/git-commit-subjects?tid=7";
+const endpoint = "/_/api/git-commit-subjects?tid=7";
 
 let observed: ReturnType<typeof stubIntersectionObserver>;
 let batch: GitSubjectBatch;

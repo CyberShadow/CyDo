@@ -21,7 +21,7 @@ import cydo.protocol : DraftImageList, EntryPointEntry, TaskSettingsDefaults, Ty
 import cydo.runtime.config : CydoConfig, UiConfig;
 import cydo.agent.resolver : TaskAgentCheck, TaskAgentPolicy, resolveTaskAgentPolicy;
 import cydo.protocol.typescript : protocolFingerprint;
-import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, ServerPerformanceUi, ServerRenderedTasksUi, ServerStatusMessage, ServerUi, ServerUsageUi;
+import cydo.protocol : HeicConversionStatus, ServerSidebarUi, ServerHistoryUi, ServerPerformanceUi, ServerRenderedTasksUi, ServerStatusMessage, ServerUi, ServerUsageUi, serverPathPrefix;
 
 TaskListEntry buildTaskEntry(ref TaskData td, size_t childCount, bool alive,
 	bool canKill, string effectiveCwd, string driver, string usageProfile, bool nonOfferBrowseOnly, long draftImagesSeq,
@@ -251,7 +251,7 @@ string readBuildId(string webDistDir)
 	if (!exists(indexHtml))
 		return "";
 	auto content = readText(indexHtml);
-	auto m = matchFirst(content, regex(`/assets/index-([A-Za-z0-9_-]+)\.js`));
+	auto m = matchFirst(content, regex(serverPathPrefix ~ `/assets/index-([A-Za-z0-9_-]+)\.js`));
 	if (m.empty)
 	{
 		warningf("Could not extract build id from %s", indexHtml);
@@ -329,7 +329,7 @@ unittest
 	assert(status.heic_conversion == HeicConversionStatus(false, "not configured"));
 	assert(status.custom_css is null);
 
-	write(dist ~ "index.html", `<script src="/assets/index-fixture.js"></script>`);
+	write(dist ~ "index.html", `<script src="/_/assets/index-fixture.js"></script>`);
 	UiConfig ui;
 	auto renderedTasks = &ui.performance.rendered_tasks;
 	renderedTasks.target = 1;

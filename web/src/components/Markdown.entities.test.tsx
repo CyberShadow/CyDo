@@ -230,6 +230,6 @@ it("round trips a nonbreaking space in a reference annotation", async () => {
   expect(link?.textContent).toBe("left\u00a0right");
   expect(link?.title).toBe("left\u00a0right");
   expect(link?.getAttribute("href")).toBe(
-    "/api/live-file?tid=7&path=%2Fworkspace%2Fa%C2%A0b.md",
+    "/_/api/live-file?tid=7&path=%2Fworkspace%2Fa%C2%A0b.md",
   );
 });

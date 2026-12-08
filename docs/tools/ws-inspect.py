@@ -99,10 +99,10 @@ def _expect_status(response, expected, operation):
 
 def _revoke(base, cookie):
     headers = {"Cookie": cookie, "Origin": base}
-    response = _http(base, "POST", "/auth/logout", headers)
+    response = _http(base, "POST", "/_/auth/logout", headers)
     if response.status not in (303, 401):
         raise ValueError(f"Logout: expected HTTP 303 or 401, got {response.status}")
-    _expect_status(_http(base, "GET", "/auth/status", headers), 401, "Revocation check")
+    _expect_status(_http(base, "GET", "/_/auth/status", headers), 401, "Revocation check")
 
 
 def _login_link():
@@ -148,7 +148,7 @@ def login(directory, tid):
             for sig in (signal.SIGINT, signal.SIGTERM):
                 previous_handlers[sig] = signal.signal(sig, signal.default_int_handler)
             parts = urlsplit(_login_link())
-            if parts.path != "/auth/link" or not parts.query.startswith("token="):
+            if parts.path != "/_/auth/link" or not parts.query.startswith("token="):
                 raise ValueError("The login link has no token. CyDo authentication is disabled.")
             base = urlunsplit((parts.scheme, parts.netloc, "", "", ""))
             (directory / "cydo-url").write_text(base + "\n")
@@ -167,7 +167,7 @@ def login(directory, tid):
         _expect_status(response, 303, "Redeem login link")
         if not cookie:
             raise ValueError("Redeeming the login link did not return a session cookie.")
-        _expect_status(_http(base, "GET", "/auth/status", {"Cookie": cookie}), 204, "Session check")
+        _expect_status(_http(base, "GET", "/_/auth/status", {"Cookie": cookie}), 204, "Session check")
     except BaseException as exc:
         if cookie:
             try:
@@ -208,7 +208,7 @@ def _connect(directory):
     base = _base(directory)
     parts = urlsplit(base)
     secure = parts.scheme == "https"
-    url = urlunsplit(("wss" if secure else "ws", parts.netloc, "/ws", "", ""))
+    url = urlunsplit(("wss" if secure else "ws", parts.netloc, "/_/ws", "", ""))
     return websockets.connect(
         url, ssl=_tls_context() if secure else None, origin=base,
         additional_headers={"Cookie": _cookie(_load_jar(directory))}, max_size=None,

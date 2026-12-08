@@ -8,7 +8,7 @@ test.beforeAll(async ({ browser, baseURL }) => {
   const context = await browser.newContext({ baseURL });
   try {
     const page = await context.newPage();
-    await page.goto('/auth/login');
+    await page.goto('/_/auth/login');
     await page.getByLabel('Password').fill('screenshot');
     await page.getByRole('button', { name: 'Log in' }).click();
     await page.waitForURL('/');

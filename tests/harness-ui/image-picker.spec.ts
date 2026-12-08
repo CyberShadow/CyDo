@@ -37,7 +37,7 @@ test(
       .filter({ hasText: prompt });
     const image = message.locator(".user-image");
 
-    await expect(preview).toHaveAttribute("src", /^\/api\/draft-image\?/);
+    await expect(preview).toHaveAttribute("src", /^\/_\/api\/draft-image\?/);
     await page.locator(".input-textarea:visible").first().fill(prompt);
     await page.locator(".btn-send:visible").first().click();
 

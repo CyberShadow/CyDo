@@ -57,7 +57,7 @@ function upload(client: HarnessClient, tid: number, image: typeof first) {
 }
 
 function getImage(tid: number, id: string) {
-  const url = new URL("/api/draft-image", "http://127.0.0.1:3940");
+  const url = new URL("/_/api/draft-image", "http://127.0.0.1:3940");
   url.search = new URLSearchParams({ tid: String(tid), id }).toString();
   return fetch(url);
 }

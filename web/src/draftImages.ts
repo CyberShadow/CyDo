@@ -1,3 +1,4 @@
+import { serverEndpoints } from "./serverEndpoints";
 import type { DraftImageUploadResponse } from "./protocol";
 
 export interface PendingImage {
@@ -9,7 +10,7 @@ export interface PendingImage {
 }
 
 export function draftImageUrl(tid: number, id: string): string {
-  return `/api/draft-image?${new URLSearchParams({ tid: String(tid), id })}`;
+  return `${serverEndpoints.draftImage}?${new URLSearchParams({ tid: String(tid), id })}`;
 }
 
 export class DraftImageUploadRefused extends Error {}

@@ -13,7 +13,7 @@ import {
 function observeUndo(page: Page) {
   const events = { socketClosed: false, undoResults: 0, backups: [] as number[] };
   page.on("websocket", (socket) => {
-    if (new URL(socket.url()).pathname !== "/ws") return;
+    if (new URL(socket.url()).pathname !== "/_/ws") return;
     socket.on("close", () => {
       events.socketClosed = true;
     });

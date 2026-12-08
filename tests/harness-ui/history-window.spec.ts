@@ -91,7 +91,7 @@ test(
   async ({ page, agentType }) => {
     let closeSocket: (() => Promise<void>) | undefined;
     let connections = 0;
-    await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
+    await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
       socket.connectToServer();
       connections++;
       closeSocket = () => socket.close();

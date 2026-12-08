@@ -384,7 +384,7 @@ it("keeps an upload pending across composer remount until the image is published
   mount("ordinary", { onSend, serverDraftImages: upload.list });
   expect(previews()).toHaveLength(1);
   expect(previews()[0]?.getAttribute("src")).toBe(
-    `/api/draft-image?tid=${tid}&id=${upload.stored.id}`,
+    `/_/api/draft-image?tid=${tid}&id=${upload.stored.id}`,
   );
   expect(sendButton().disabled).toBe(false);
   await act(() => {
@@ -604,8 +604,8 @@ it("hides only the persisted images referenced by unsettled sends for this task"
   });
   const sources = () =>
     Array.from(previews(), (image) => image.getAttribute("src"));
-  const firstUrl = `/api/draft-image?tid=${tid}&id=${draftImage.id}`;
-  const peerUrl = `/api/draft-image?tid=${tid}&id=${peerImage.id}`;
+  const firstUrl = `/_/api/draft-image?tid=${tid}&id=${draftImage.id}`;
+  const peerUrl = `/_/api/draft-image?tid=${tid}&id=${peerImage.id}`;
   const entry = {
     tid,
     nonce: "photo-send",

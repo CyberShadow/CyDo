@@ -177,7 +177,7 @@ describe("Connection client behavior", () => {
     conn.connect();
 
     const url = new URL(MockWebSocket.instances[0]!.url);
-    expect(url.pathname).toBe("/ws");
+    expect(url.pathname).toBe("/_/ws");
     expect(url.searchParams.get("build_id")).toBe("build+branch & revision");
     conn.disconnect();
   });
@@ -310,7 +310,7 @@ describe("Connection client behavior", () => {
     conn.connect();
     await MockWebSocket.instances[0]!.emitClose();
 
-    expect(probe).toHaveBeenCalledExactlyOnceWith("/auth/status", {
+    expect(probe).toHaveBeenCalledExactlyOnceWith("/_/auth/status", {
       cache: "no-store",
     });
     expect(onSessionEnded).toHaveBeenCalledOnce();
@@ -331,7 +331,7 @@ describe("Connection client behavior", () => {
 
     conn.connect();
     await MockWebSocket.instances[0]!.emitClose();
-    expect(fetchProbe).toHaveBeenCalledExactlyOnceWith("/auth/status", {
+    expect(fetchProbe).toHaveBeenCalledExactlyOnceWith("/_/auth/status", {
       cache: "no-store",
     });
     expect(MockWebSocket.instances).toHaveLength(1);

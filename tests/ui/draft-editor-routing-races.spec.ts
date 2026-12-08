@@ -103,7 +103,7 @@ function installPassiveRecorder(page: Page): PassiveRecorder {
   const createdTasks: TaskCreated[] = [];
 
   page.on("websocket", (socket) => {
-    if (new URL(socket.url()).pathname !== "/ws") return;
+    if (new URL(socket.url()).pathname !== "/_/ws") return;
     socket.on("framesent", (event) => {
       const frame = parseControlFrame(event.payload.toString());
       if (frame?.type) outbound.push(frame);
@@ -209,7 +209,7 @@ async function installInitialSnapshotHold(
     throw new Error("WebSocket route was not installed");
   };
 
-  await page.routeWebSocket((url) => url.pathname === "/ws", (browserSocket) => {
+  await page.routeWebSocket((url) => url.pathname === "/_/ws", (browserSocket) => {
     socketConnections++;
     const serverSocket = browserSocket.connectToServer();
 

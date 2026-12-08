@@ -125,7 +125,7 @@ test("request_history replays before later live task updates on the same socket"
   await expect.poll(() => tid ?? -1).toBeGreaterThan(0);
   const taskId = tid!;
 
-  const observer = new WebSocket(`${backend.baseURL.replace(/^http/, "ws")}/ws`);
+  const observer = new WebSocket(`${backend.baseURL.replace(/^http/, "ws")}/_/ws`);
   await waitForOpen(observer);
 
   const frames: any[] = [];

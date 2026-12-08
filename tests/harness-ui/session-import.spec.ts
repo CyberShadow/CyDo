@@ -505,7 +505,7 @@ test(
 
           const rejection = await page.evaluate(async () => {
             const tid = Number(location.pathname.split("/").at(-1));
-            const ws = new WebSocket(new URL("/ws", location.href.replace(/^http/, "ws")));
+            const ws = new WebSocket(new URL("/_/ws", location.href.replace(/^http/, "ws")));
             ws.binaryType = "arraybuffer";
             try {
               return await new Promise<string>((resolve, reject) => {

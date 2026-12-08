@@ -283,12 +283,15 @@ enum WorkspaceRouteSegment : string
 {
 	empty = "",
 	syntheticWorkspace = "-",
+	server = "_",
 	task = "task",
 	archive = "archive",
 	importSessions = "import",
 	currentDirectory = ".",
 	parentDirectory = "..",
 }
+
+enum serverPathPrefix = "/" ~ WorkspaceRouteSegment.server;
 
 enum PlanUsageStatus : string { allowed = "allowed", warning = "warning", rejected = "rejected" }
 enum PlanWindowScope : string { account = "account", model = "model" }

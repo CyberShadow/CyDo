@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { serverEndpoints } from "../serverEndpoints";
 import { render } from "preact";
 import { useState } from "preact/hooks";
 import { act } from "preact/test-utils";
@@ -158,7 +159,7 @@ describe("FileViewer Live view", () => {
   it.each([
     {
       agentCwd: "/agent",
-      expectedHref: "/api/live-file?tid=7&path=%2Fagent%2Fdocs%2Fnotes.txt",
+      expectedHref: `${serverEndpoints.liveFile}?tid=7&path=%2Fagent%2Fdocs%2Fnotes.txt`,
     },
     { agentCwd: undefined, expectedHref: undefined },
   ])(
@@ -208,7 +209,10 @@ describe("FileViewer Live view", () => {
       const outer = heldResponse(new Response(content));
       const cycle = heldResponse(new Response("![back](live.md)"));
       fetchPreview.mockImplementation((url) => {
-        if (url === "/api/live-file?tid=7&path=%2Fworkspace%2Fcycle.md") {
+        if (
+          url ===
+          `${serverEndpoints.liveFile}?tid=7&path=%2Fworkspace%2Fcycle.md`
+        ) {
           return cycle.pending;
         }
         return outer.pending;
@@ -245,9 +249,9 @@ describe("FileViewer Live view", () => {
       ).toHaveLength(1);
       expect(fetchPreview.mock.calls.map(([url]) => url)).toEqual([
         ...(initialMode === "live"
-          ? ["/api/live-file?tid=7&path=%2Fworkspace%2Flive.md"]
+          ? [`${serverEndpoints.liveFile}?tid=7&path=%2Fworkspace%2Flive.md`]
           : []),
-        "/api/live-file?tid=7&path=%2Fworkspace%2Fcycle.md",
+        `${serverEndpoints.liveFile}?tid=7&path=%2Fworkspace%2Fcycle.md`,
       ]);
       await joinSourceHighlight(
         root.querySelector("figure.local-file-expansion")!,
@@ -322,7 +326,7 @@ describe("FileViewer Live view", () => {
     ).toBe("false");
     expect(root.querySelector(".content-viewer-body figure")).toBeNull();
     expect(fetchPreview.mock.calls.map(([url]) => url)).toEqual([
-      "/api/live-file?tid=7&path=%2Fworkspace%2Fother.md",
+      `${serverEndpoints.liveFile}?tid=7&path=%2Fworkspace%2Fother.md`,
     ]);
   });
 
@@ -349,7 +353,7 @@ describe("FileViewer Live view", () => {
       "Live preview",
     );
     expect(fetchPreview).toHaveBeenCalledExactlyOnceWith(
-      "/api/live-file?tid=7&path=%2Fworkspace%2Flive.md",
+      `${serverEndpoints.liveFile}?tid=7&path=%2Fworkspace%2Flive.md`,
       expect.objectContaining({ cache: "no-store" }),
     );
     await joinSourceHighlight(root);
@@ -441,7 +445,7 @@ describe("FileViewer Live view", () => {
       ).toBe("false");
       expect(root.querySelector(".content-viewer-body figure")).toBeNull();
       expect(fetchPreview.mock.calls.map(([url]) => url)).toEqual([
-        "/api/live-file?tid=7&path=%2Fworkspace%2Fother.md",
+        `${serverEndpoints.liveFile}?tid=7&path=%2Fworkspace%2Fother.md`,
       ]);
     },
   );
@@ -506,7 +510,7 @@ describe("FileViewer Live view", () => {
       });
 
       expect(fetchPreview).toHaveBeenCalledExactlyOnceWith(
-        "/api/live-file?tid=7&path=%2Fworkspace%2Flive.md",
+        `${serverEndpoints.liveFile}?tid=7&path=%2Fworkspace%2Flive.md`,
         expect.objectContaining({ cache: "no-store" }),
       );
       await live.deliver();

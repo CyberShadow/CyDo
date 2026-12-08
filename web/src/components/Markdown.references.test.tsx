@@ -40,7 +40,7 @@ it("resolves a reference link relative to the document with a case-insensitive l
   expect(link?.textContent).toBe("Guide");
   expect(link?.title).toBe("Guide title");
   expect(link?.getAttribute("href")).toBe(
-    "/api/live-file?tid=7&path=%2Fworkspace%2Fdocs%2Fguide.md",
+    "/_/api/live-file?tid=7&path=%2Fworkspace%2Fdocs%2Fguide.md",
   );
 });
 
@@ -93,7 +93,7 @@ it.each([
   "round trips a definition destination %s through quoted Markdown",
   async (url, file) => {
     const markdown = await renderMarkdown(`[Guide][doc]\n\n[doc]: ${url}`);
-    const expected = `/api/live-file?tid=7&path=${encodeURIComponent(`/workspace/docs/${file}`)}`;
+    const expected = `/_/api/live-file?tid=7&path=${encodeURIComponent(`/workspace/docs/${file}`)}`;
     expect(markdown.querySelector("a")?.getAttribute("href")).toBe(expected);
 
     const quoted = markdown
@@ -112,7 +112,7 @@ it("keeps the partial angle definition on the local-file path (A1)", async () =>
   const link = markdown.querySelector("a");
   expect(link?.textContent).toBe("Guide");
   expect(link?.getAttribute("href")).toBe(
-    "/api/live-file?tid=7&path=%2Fworkspace%2Fdocs%2F%3C.%2Fuser",
+    "/_/api/live-file?tid=7&path=%2Fworkspace%2Fdocs%2F%3C.%2Fuser",
   );
 });
 

@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { serverEndpoints } from "../serverEndpoints";
 import { act } from "preact/test-utils";
 import {
   extractFragment,
@@ -169,7 +170,7 @@ it("uses the child directory and tid for file and bare commit links in a Task re
   const file = result.querySelector<HTMLAnchorElement>(".markdown a");
   expect(file?.textContent).toBe("Report");
   expect(file?.getAttribute("href")).toBe(
-    "/api/live-file?tid=8&path=%2Fchild%2Fworktree%2Fdocs%2Freport.md",
+    `${serverEndpoints.liveFile}?tid=8&path=%2Fchild%2Fworktree%2Fdocs%2Freport.md`,
   );
   expect(result.querySelector('button[aria-label^="Open "]')).toBeNull();
 
@@ -181,7 +182,7 @@ it("uses the child directory and tid for file and bare commit links in a Task re
       .click();
   });
   expect(fetchMock.mock.calls.map(([url]) => url)).toContain(
-    "/api/git-commit?tid=8&hash=9c1cb40d&repository=%2Fchild%2Fworktree",
+    `${serverEndpoints.gitCommit}?tid=8&hash=9c1cb40d&repository=%2Fchild%2Fworktree`,
   );
 });
 
@@ -304,7 +305,7 @@ it("resolves a Markdown Read link against the read file's directory", async () =
   const link = result.querySelector(".markdown a");
   expect(link?.textContent).toBe("Notes");
   expect(link?.getAttribute("href")).toBe(
-    "/api/live-file?tid=7&path=%2Fagent%2Fdocs%2Fnotes.txt",
+    `${serverEndpoints.liveFile}?tid=7&path=%2Fagent%2Fdocs%2Fnotes.txt`,
   );
   await joinSourceHighlight(result);
 });
@@ -363,7 +364,7 @@ it("renders an added Markdown patch's soft wrap without a line break", async () 
 it.each([
   {
     agentCwd: "/agent",
-    expectedHref: "/api/live-file?tid=7&path=%2Fagent%2Fdocs%2Fnotes.txt",
+    expectedHref: `${serverEndpoints.liveFile}?tid=7&path=%2Fagent%2Fdocs%2Fnotes.txt`,
   },
   { agentCwd: undefined, expectedHref: undefined },
 ])(
@@ -443,7 +444,7 @@ it("preserves table, hard break and loose list source in a full Markdown Read qu
     );
   });
   expect(replay.querySelector("blockquote table a")?.getAttribute("href")).toBe(
-    "/api/live-file?tid=7&path=%2Fworkspace%2Fsetup.md",
+    `${serverEndpoints.liveFile}?tid=7&path=%2Fworkspace%2Fsetup.md`,
   );
   expect(replay.querySelectorAll("blockquote > p > br")).toHaveLength(1);
   expect(

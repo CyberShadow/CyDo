@@ -1,3 +1,4 @@
+import { serverEndpoints } from "../serverEndpoints";
 import { useOverlay } from "../overlay";
 import {
   useCallback,
@@ -102,12 +103,12 @@ function AccountMenuPanel({
   const overlayRef = useOverlay();
   return (
     <div class="account-menu-panel" id={id} ref={overlayRef}>
-      <form method="post" action="/auth/logout">
+      <form method="post" action={serverEndpoints.authLogout}>
         <button class="btn account-menu-item" type="submit">
           Log out
         </button>
       </form>
-      <form method="post" action="/auth/logout-all">
+      <form method="post" action={serverEndpoints.authLogoutAll}>
         <button class="btn account-menu-item" type="submit">
           Log out everywhere
         </button>

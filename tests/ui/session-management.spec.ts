@@ -54,7 +54,7 @@ test("build artifact sanity: hashed asset references", async ({
   const response = await page.goto("/");
   const html = await response!.text();
 
-  expect(html).toMatch(/\/assets\/index-[A-Za-z0-9_-]+\.js/);
-  expect(html).toMatch(/\/assets\/index-[A-Za-z0-9_-]+\.css/);
+  expect(html).toMatch(/\/_\/assets\/index-[A-Za-z0-9_-]+\.js/);
+  expect(html).toMatch(/\/_\/assets\/index-[A-Za-z0-9_-]+\.css/);
   expect(html).not.toContain("/src/main.tsx");
 });

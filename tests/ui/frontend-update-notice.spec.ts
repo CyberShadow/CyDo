@@ -17,12 +17,12 @@ test("frontend update notice appears on build hash mismatch", async ({
     if (url.pathname === "/") {
       const response = await route.fetch();
       let html = await response.text();
-      const m = html.match(/\/assets\/index-([^.]+)\.js/);
+      const m = html.match(/\/_\/assets\/index-([^.]+)\.js/);
       if (m) {
         realHash = m[1];
         html = html.replace(
-          /\/assets\/index-[^.]+\.js/,
-          `/assets/index-${fakeHash}.js`,
+          /\/_\/assets\/index-[^.]+\.js/,
+          `/_/assets/index-${fakeHash}.js`,
         );
       }
       await route.fulfill({
@@ -33,7 +33,7 @@ test("frontend update notice appears on build hash mismatch", async ({
     }
     if (
       realHash !== null &&
-      url.pathname.startsWith(`/assets/index-${fakeHash}.js`)
+      url.pathname.startsWith(`/_/assets/index-${fakeHash}.js`)
     ) {
       const newUrl = route
         .request()

@@ -75,13 +75,13 @@ def run(args):
         cookies.load(ignore_discard=True)
     session = next((cookie for cookie in cookies if cookie.name.startswith("cydo-session-")), None)
     if session is None:
-        login = Request(origin + "/auth/login",
+        login = Request(origin + "/_/auth/login",
                         data=urlencode({"password": args.password}).encode(),
                         headers={"Origin": origin})
         with build_opener(HTTPCookieProcessor(cookies)).open(login, timeout=HANG_TIMEOUT):
             session = next(cookie for cookie in cookies if cookie.name.startswith("cydo-session-"))
         cookies.save(ignore_discard=True)
-    with connect("ws://localhost:3940/ws", origin=origin, open_timeout=HANG_TIMEOUT,
+    with connect("ws://localhost:3940/_/ws", origin=origin, open_timeout=HANG_TIMEOUT,
                  additional_headers={"Cookie": f"{session.name}={session.value}"}) as ws:
         wait_for(ws, "tasks_list", complete=True)
         creating = args.command == "create-and-send"

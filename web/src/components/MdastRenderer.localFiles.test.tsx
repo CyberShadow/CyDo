@@ -146,7 +146,7 @@ describe("Markdown directory links", () => {
   it("normalizes the trailing slash and fetches only the directory while its rows are collapsed", async () => {
     const { directory } = await expandDirectory();
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      "/api/live-file?tid=7&path=%2Fx%2Fd",
+      "/_/api/live-file?tid=7&path=%2Fx%2Fd",
     ]);
     expect(
       controls(directory).map((toggle) => toggle.getAttribute("aria-expanded")),
@@ -211,10 +211,10 @@ describe("Markdown directory links", () => {
         filePanel.textContent.includes("Contents of the nested file"),
     });
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      "/api/live-file?tid=7&path=%2Fx%2Fd",
-      "/api/live-file?tid=7&path=%2Fx%2Fd%2Fzebra",
-      "/api/live-file?tid=7&path=%2Fx%2Fd%2Fzebra%2Finner",
-      "/api/live-file?tid=7&path=%2Fx%2Fd%2Fzebra%2Finner%2Fnested.txt",
+      "/_/api/live-file?tid=7&path=%2Fx%2Fd",
+      "/_/api/live-file?tid=7&path=%2Fx%2Fd%2Fzebra",
+      "/_/api/live-file?tid=7&path=%2Fx%2Fd%2Fzebra%2Finner",
+      "/_/api/live-file?tid=7&path=%2Fx%2Fd%2Fzebra%2Finner%2Fnested.txt",
     ]);
   });
 
@@ -256,8 +256,8 @@ describe("Markdown directory links", () => {
     ]);
     expect(preview?.textContent).toContain("Contents of the hidden file");
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      "/api/live-file?tid=7&path=%2Fx%2Fd",
-      "/api/live-file?tid=7&path=%2Fx%2Fd%2F.hidden.txt",
+      "/_/api/live-file?tid=7&path=%2Fx%2Fd",
+      "/_/api/live-file?tid=7&path=%2Fx%2Fd%2F.hidden.txt",
     ]);
   });
 
@@ -348,7 +348,7 @@ describe("Markdown local file layout", () => {
     expect(embed.getAttribute("aria-expanded")).toBe("true");
     expect(caption(paragraph.nextElementSibling!)).toBe("/x/embed.txt");
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      "/api/live-file?tid=7&path=%2Fx%2Fembed.txt",
+      "/_/api/live-file?tid=7&path=%2Fx%2Fembed.txt",
     ]);
 
     await click(link);
@@ -366,7 +366,7 @@ describe("Markdown local file layout", () => {
 
     expect(label?.textContent).toBe("Report");
     expect(label?.getAttribute("href")).toBe(
-      "/api/live-file?tid=7&path=%2Fw%2Fdocs%2Fmy%20report.txt",
+      "/_/api/live-file?tid=7&path=%2Fw%2Fdocs%2Fmy%20report.txt",
     );
     expect(label?.target).toBe("_blank");
     expect(label?.relList.contains("noopener")).toBe(true);
@@ -374,9 +374,9 @@ describe("Markdown local file layout", () => {
   });
 
   it.each([
-    ["[r](docs/r.html)", "/preview?tid=7&path=%2Fw%2Fdocs%2Fr.html"],
-    ["[d](d.svg)", "/preview?tid=7&path=%2Fw%2Fd.svg"],
-    ["[p](p.png)", "/api/live-file?tid=7&path=%2Fw%2Fp.png"],
+    ["[r](docs/r.html)", "/_/preview?tid=7&path=%2Fw%2Fdocs%2Fr.html"],
+    ["[d](d.svg)", "/_/preview?tid=7&path=%2Fw%2Fd.svg"],
+    ["[p](p.png)", "/_/api/live-file?tid=7&path=%2Fw%2Fp.png"],
   ])("gives %s the expected new-tab destination", async (text, href) => {
     const root = await mount(text);
     const label = root.querySelector<HTMLAnchorElement>("p a");
@@ -449,7 +449,7 @@ describe("Markdown local file layout", () => {
 
     const link = root.querySelector("figure img")!.closest("a");
     expect(link?.getAttribute("href")).toBe(
-      "/api/live-file?tid=7&path=%2Fw%2Fshot.png",
+      "/_/api/live-file?tid=7&path=%2Fw%2Fshot.png",
     );
     expect(link?.target).toBe("_blank");
     expect(link?.relList.contains("noopener")).toBe(true);
@@ -552,7 +552,7 @@ describe("Markdown local file layout", () => {
     expect(captions(root)).toContain("/w/nested.txt");
     expect(
       fetchMock.mock.calls.filter(
-        ([url]) => url === "/api/live-file?tid=7&path=%2Fw%2Fouter.md",
+        ([url]) => url === "/_/api/live-file?tid=7&path=%2Fw%2Fouter.md",
       ),
     ).toHaveLength(1);
     await joinSourceHighlight(root);
@@ -647,7 +647,7 @@ describe("Markdown local file layout", () => {
     const root = await mount(first);
     await click(controls(root)[0]!);
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      "/api/live-file?tid=7&path=%2Fw%2Frel.png",
+      "/_/api/live-file?tid=7&path=%2Fw%2Frel.png",
     ]);
 
     await act(() => {
@@ -675,7 +675,7 @@ describe("Markdown local file layout", () => {
     expect(root.querySelector("a button")).toBeNull();
     expect(captions(root)).toEqual([]);
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      "/api/live-file?tid=7&path=%2Fw%2Fshot.png",
+      "/_/api/live-file?tid=7&path=%2Fw%2Fshot.png",
     ]);
   });
 
@@ -695,7 +695,7 @@ describe("Markdown local file layout", () => {
     ).toEqual(["Expand /work/b"]);
     expect(captions(root)).toEqual([]);
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      "/api/live-file?tid=7&path=%2Fwork%2Fa",
+      "/_/api/live-file?tid=7&path=%2Fwork%2Fa",
     ]);
   });
 
@@ -843,7 +843,7 @@ describe("Markdown file previews", () => {
     expect(controls(root)[0]?.getAttribute("aria-expanded")).toBe("false");
     expect(captions(root)).toEqual([]);
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      "/api/live-file?tid=7&path=%2Fw%2Fother.md",
+      "/_/api/live-file?tid=7&path=%2Fw%2Fother.md",
     ]);
     await joinSourceHighlight(root);
   });
@@ -866,7 +866,7 @@ describe("Markdown file previews", () => {
     expect(fetchMock).not.toHaveBeenCalled();
     await click(controls(root)[0]!);
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
-      "/api/live-file?tid=7&path=%2Fw%2Fdocs%2Fimg%2Fp.png",
+      "/_/api/live-file?tid=7&path=%2Fw%2Fdocs%2Fimg%2Fp.png",
     ]);
     await joinSourceHighlight(root);
   });
@@ -879,7 +879,7 @@ describe("Markdown file previews", () => {
       .mockReturnValueOnce(second.pending);
     const root = await mount("![first](/w/docs/a.md)");
     await first.deliver();
-    const request = "/api/live-file?tid=7&path=%2Fw%2Fdocs%2Fa.md";
+    const request = "/_/api/live-file?tid=7&path=%2Fw%2Fdocs%2Fa.md";
     await actPoll({
       description: "the self-embedded file's expansion control",
       ready: () => controls(root).length >= 2,

@@ -118,7 +118,6 @@ function startWorker() {
     timers.push({ callback, delay });
     return timers.length;
   };
-  const workerUrl = "ws://notifications.test/ws";
   // eslint-disable-next-line @typescript-eslint/no-implied-eval -- execute the generated worker source with injected test doubles
   const evaluate = new Function(
     "self",
@@ -126,7 +125,7 @@ function startWorker() {
     "Notification",
     "TextDecoder",
     "setTimeout",
-    makeWorkerCode(workerUrl, "http://notifications.test/icon-192.png"),
+    makeWorkerCode("http://notifications.test"),
   ) as (
     self: WorkerScope,
     WebSocket: typeof MockWebSocket,
@@ -165,7 +164,7 @@ describe("notification SharedWorker baseline", () => {
     const worker = startWorker();
     const socket = worker.socket(0);
 
-    expect(socket.url).toBe("ws://notifications.test/ws");
+    expect(socket.url).toBe("ws://notifications.test/_/ws");
     expect(socket.binaryType).toBe("arraybuffer");
     socket.open();
 

@@ -1,3 +1,4 @@
+import { serverEndpoints } from "./serverEndpoints";
 import type {
   RemoveDraftImagesRequest,
   RequestHistory,
@@ -99,7 +100,9 @@ export class Connection {
     const buildQuery = this.frontendBuildId
       ? `?build_id=${encodeURIComponent(this.frontendBuildId)}`
       : "";
-    const ws = new WebSocket(`${proto}//${location.host}/ws${buildQuery}`);
+    const ws = new WebSocket(
+      `${proto}//${location.host}${serverEndpoints.ws}${buildQuery}`,
+    );
     this.ws = ws;
     this.status = "connecting";
     ws.binaryType = "arraybuffer";
@@ -227,7 +230,9 @@ export class Connection {
         this.status = "disconnected";
         this.onStatusChange?.(this.status);
       }
-      const status = await fetch("/auth/status", { cache: "no-store" })
+      const status = await fetch(serverEndpoints.authStatus, {
+        cache: "no-store",
+      })
         .then((response) => response.status)
         .catch(() => null);
       if (!isCurrent()) return;

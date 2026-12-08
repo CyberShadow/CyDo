@@ -134,7 +134,7 @@ test(
 
     let saved = false;
     page.on("websocket", (socket) => {
-      if (new URL(socket.url()).pathname !== "/ws") return;
+      if (new URL(socket.url()).pathname !== "/_/ws") return;
       socket.on("framereceived", ({ payload }) => {
         const frame = JSON.parse(payload.toString());
         if (
@@ -215,7 +215,7 @@ restrictedTest(
   async ({ page, agentType }) => {
     const writes: unknown[] = [];
     page.on("websocket", (socket) => {
-      if (new URL(socket.url()).pathname !== "/ws") return;
+      if (new URL(socket.url()).pathname !== "/_/ws") return;
       socket.on("framesent", ({ payload }) => {
         const frame = JSON.parse(payload.toString());
         if (frame.type === "set_task_overrides") writes.push(frame.overrides);
@@ -291,7 +291,7 @@ restrictedTest(
   { tag: "@claude-only" },
   async ({ page }) => {
     let release: (() => void) | undefined;
-    await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
+    await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
       const server = socket.connectToServer();
       socket.onMessage((frame) => {
         const message = JSON.parse(frame.toString());
@@ -356,7 +356,7 @@ restrictedTest(
     let releasePicker: (() => void) | undefined;
     let peerObserved = false;
     const replacements: Record<string, unknown>[] = [];
-    await page.routeWebSocket((url) => url.pathname === "/ws", (browserSocket) => {
+    await page.routeWebSocket((url) => url.pathname === "/_/ws", (browserSocket) => {
       const serverSocket = browserSocket.connectToServer();
       browserSocket.onMessage((frame) => {
         const message = JSON.parse(frame.toString());
@@ -433,7 +433,7 @@ test("blocked Send reopens settings and reveals the rejected title", async ({
 }) => {
   let writes = 0;
   let submissions = 0;
-  await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
+  await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((raw) => {
       const message = JSON.parse(raw.toString());
@@ -585,7 +585,7 @@ test("a U+FEFF-only title survives draft reload", async ({ page }) => {
   const title = "\ufeff";
   let persisted = false;
   let cleared = false;
-  await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
+  await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
     const server = socket.connectToServer();
     server.onMessage((raw) => {
       const frame = JSON.parse(raw.toString());
@@ -654,7 +654,7 @@ test("Send retains the text chosen before a delayed title receipt", async ({
   let observedPeer = false;
   const original = "The message I clicked Send on";
   const peerText = "Peer text typed after Send";
-  await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
+  await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((raw) => {
       const frame = JSON.parse(raw.toString());
@@ -709,7 +709,7 @@ test("a rejected pre-dispatch title keeps the text chosen at Send", async ({
   const outgoingMessages: unknown[] = [];
   const original = "My original draft to retain if Send fails";
   const peerText = "Peer text arriving during the settings wait";
-  await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
+  await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((raw) => {
       const frame = JSON.parse(raw.toString());
@@ -777,7 +777,7 @@ test(
     let titleWriteId: string | undefined;
     let release: (() => void) | undefined;
     let sent = 0;
-    await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
+    await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
       const server = socket.connectToServer();
       socket.onMessage((raw) => {
         const msg = JSON.parse(raw.toString());
@@ -829,7 +829,7 @@ test("settings stay locked during an attached Send", async ({ page }) => {
   let submitted: unknown;
   let titleId: string | undefined;
   let release: (() => void) | undefined;
-  await page.routeWebSocket((url) => url.pathname === "/ws", (socket) => {
+  await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
     const server = socket.connectToServer();
     socket.onMessage((raw) => {
       const frame = JSON.parse(raw.toString());
@@ -874,7 +874,7 @@ test("settings stay locked during an attached Send", async ({ page }) => {
   });
   const preview = page.locator(".image-preview img");
   await expect(preview).toBeVisible();
-  await expect(preview).toHaveAttribute("src", /^\/api\/draft-image\?/);
+  await expect(preview).toHaveAttribute("src", /^\/_\/api\/draft-image\?/);
   const imageId = new URL((await preview.getAttribute("src"))!, page.url())
     .searchParams.get("id");
   expect(imageId).toBeTruthy();

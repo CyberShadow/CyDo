@@ -96,7 +96,7 @@ function installPassiveObserver(page: Page): PageObserver {
   let sequence = 0;
 
   page.on("websocket", (socket) => {
-    if (new URL(socket.url()).pathname !== "/ws") return;
+    if (new URL(socket.url()).pathname !== "/_/ws") return;
     socket.on("framesent", (event) => {
       const frame = parseControlFrame(event.payload.toString());
       if (frame?.type) outbound.push({ sequence: ++sequence, frame });
@@ -139,7 +139,7 @@ async function installOutboundHoldingObserver(
     throw new Error("WebSocket route was not installed");
   };
 
-  await page.routeWebSocket((url) => url.pathname === "/ws", (browserSocket) => {
+  await page.routeWebSocket((url) => url.pathname === "/_/ws", (browserSocket) => {
     const serverSocket = browserSocket.connectToServer();
 
     const forwardBrowserFrame = (entry: {
@@ -728,7 +728,7 @@ test("an agent change after a held entry receipt preserves a peer entry", async 
   let entryCorrelation: string | undefined;
   let releaseReceipt: (() => void) | undefined;
   const writes: ControlFrame[] = [];
-  await page.routeWebSocket((url) => url.pathname === "/ws", (browserSocket) => {
+  await page.routeWebSocket((url) => url.pathname === "/_/ws", (browserSocket) => {
     const serverSocket = browserSocket.connectToServer();
     browserSocket.onMessage((message) => {
       const frame = parseControlFrame(message);

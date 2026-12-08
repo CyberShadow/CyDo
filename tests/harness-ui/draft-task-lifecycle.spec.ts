@@ -41,7 +41,7 @@ test("fast type and send before task_created", async ({ page, agentType }) => {
     content?: ContentBlock[];
   }> = [];
   page.on("websocket", (socket) => {
-    if (new URL(socket.url()).pathname === "/ws") {
+    if (new URL(socket.url()).pathname === "/_/ws") {
       socket.on("framesent", ({ payload }) =>
         sends.push(JSON.parse(payload.toString())),
       );

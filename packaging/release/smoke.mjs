@@ -180,7 +180,7 @@ await withServer(async (child, url, index) => {
   assert.deepEqual(index, await readFile(join(dist, "index.html")));
   const [, asset] = index
     .toString()
-    .match(/<script[^>]+src="(\/assets\/[^"]+\.js)"/);
+    .match(/<script[^>]+src="(\/_\/assets\/[^"]+\.js)"/);
   const response = await fetch(url + asset, {
     signal: AbortSignal.timeout(5_000),
   });

@@ -2219,7 +2219,7 @@ describe("task event batches", () => {
       expect(currentTask().serverDraftImages).toEqual(draftImages);
       expect(
         composerRoot.querySelector(".image-previews img")?.getAttribute("src"),
-      ).toBe(`/api/draft-image?tid=${tid}&id=${image.id}`);
+      ).toBe(`/_/api/draft-image?tid=${tid}&id=${image.id}`);
       expect(queued).toEqual([]);
       expect(currentTask().recoveredDrafts).toEqual([]);
       expect(currentTask().recoveredDraftSeq).toBe(0);

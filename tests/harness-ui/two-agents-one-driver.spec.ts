@@ -138,7 +138,7 @@ const test = base.extend<WorkerFixtures>({
 test("two agents sharing a driver get separate sandbox envs", { tag: "@claude-only" }, async ({
   backend,
 }) => {
-  const ws = new WebSocket(`${backend.baseURL.replace("http", "ws")}/ws`);
+  const ws = new WebSocket(`${backend.baseURL.replace("http", "ws")}/_/ws`);
   await waitForOpen(ws);
 
   async function createTask(agentName: string): Promise<number> {

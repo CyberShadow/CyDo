@@ -257,7 +257,7 @@ test("shows loading instead of entries during replacement replay", async ({
   let release: (() => void) | undefined;
   let heldEnd = false;
   await page.routeWebSocket(
-    (url) => url.pathname === "/ws",
+    (url) => url.pathname === "/_/ws",
     (client) => {
       const server = client.connectToServer();
       const held: Parameters<typeof client.send>[0][] = [];

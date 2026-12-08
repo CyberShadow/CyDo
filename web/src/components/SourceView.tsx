@@ -1,4 +1,5 @@
 import { usePaneHold } from "../mountedPanes";
+import { serverEndpoints } from "../serverEndpoints";
 import { createContext } from "preact";
 import {
   useState,
@@ -182,7 +183,7 @@ function EventItem({
     if (rawData !== undefined) return;
     setLoading(true);
     setRawError(null);
-    fetch(`/api/raw-source?tid=${tid}&seq=${seq}`)
+    fetch(`${serverEndpoints.rawSource}?tid=${tid}&seq=${seq}`)
       .then((r) => {
         if (!r.ok) {
           throw new Error(`HTTP ${r.status}`);

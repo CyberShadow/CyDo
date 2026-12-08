@@ -34,6 +34,7 @@ import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, validateGitR
 	buildSubjectsCommand, maxGitSubjectsBodyBytes;
 import cydo.web.auth_http : AuthGate;
 import cydo.web.content;
+import cydo.web.endpoints : EndpointKind, classifyEndpoint, pwaPublicFiles, webSocketResource;
 import cydo.web.request_policy : Authority, OriginRule, checkRequestPolicy, parseHostHeader;
 
 version (unittest) import cydo.auth.credential : PasswordCredential;
@@ -54,7 +55,6 @@ version (unittest) import ae.utils.array : asBytes;
 
 package(cydo):
 
-private enum webSocketResource = "/ws";
 // Keep idle connections open through intermediaries.
 private enum webSocketPingInterval = 1.minutes;
 // Match the project hang budget so event-loop stalls do not drop live clients.
@@ -164,16 +164,6 @@ private final class McpHttpServer : HttpServer
 
 class TransportAdapter
 {
-	private static immutable pwaPublicFiles = [
-		"manifest.json",
-		"icon-192.png",
-		"icon-512.png",
-		"apple-touch-icon.png",
-		"favicon.svg",
-		"logo-banner.svg",
-		"login.css",
-	];
-
 	private HttpServer server_;
 	private HttpServer mcpServer_;
 	private string mcpSocketPath_;
@@ -306,8 +296,8 @@ class TransportAdapter
 			return;
 		}
 
-		const preview = request.path == "/preview";
-		if (preview && (host.isNull || !validPreviewHost(host.get.host)))
+		const endpoint = classifyEndpoint(request.path, request.method);
+		if (endpoint.kind == EndpointKind.preview && (host.isNull || !validPreviewHost(host.get.host)))
 		{
 			auto response = new HttpResponseEx();
 			response.setStatus(HttpStatusCode.BadRequest);
@@ -316,7 +306,7 @@ class TransportAdapter
 		}
 
 		auto originRule = OriginRule.none;
-		if (request.method == "GET" && request.path == webSocketResource)
+		if (request.method == "GET" && endpoint.kind == EndpointKind.webSocket)
 			originRule = OriginRule.matchIfPresent;
 		else if (request.method != "GET" && request.method != "HEAD")
 			originRule = OriginRule.required;
@@ -343,43 +333,35 @@ class TransportAdapter
 			return;
 		}
 
-		foreach (pub; pwaPublicFiles)
-		{
-			if ((request.method == "GET" || request.method == "HEAD") && resource == pub)
+		with (EndpointKind)
+			switch (endpoint.kind)
 			{
-				auto response = new HttpResponseEx();
-				if (isStaticFile(pub))
-				{
-					response.serveFile(pub, webDistDir_);
-					if (pub == "manifest.json")
-						response.headers["Content-Type"] = "application/manifest+json";
-				}
-				else
-					response.setStatus(HttpStatusCode.NotFound);
-				conn.sendResponse(response);
-				return;
+				case publicFile:
+					auto response = new HttpResponseEx();
+					if (isStaticFile(resource))
+					{
+						response.serveFile(resource, webDistDir_);
+						if (resource == "manifest.json")
+							response.headers["Content-Type"] = "application/manifest+json";
+					}
+					else
+						response.setStatus(HttpStatusCode.NotFound);
+					conn.sendResponse(response);
+					return;
+				case loginPage, login, loginLink, authStatus, authSessions, revokeSession, logout, logoutAll:
+					auth_.handleRequest(endpoint, request, conn, tls_);
+					return;
+				default:
+					break;
 			}
-		}
 
-		if (auth_.handleRequest(request, conn, tls_))
-			return;
-
-		const webSocket = request.path == webSocketResource;
-		const rawSource = request.path == "/api/raw-source";
-		const liveFile = request.path == "/api/live-file";
-		const gitCommit = request.path == "/api/git-commit";
-		const gitCommitFile = request.path == "/api/git-commit-file";
-		const gitSubjects = request.path == "/api/git-commit-subjects";
-		const draftImage = request.path == "/api/draft-image";
-		const staticFile = !draftImage && !webSocket && !rawSource && !liveFile && !gitCommit && !gitCommitFile
-			&& !gitSubjects && !preview && isStaticFile(resource);
-		auto response = webSocket ? null : new HttpResponseEx();
+		const servesFiles = endpoint.kind == EndpointKind.site || endpoint.kind == EndpointKind.asset;
+		const staticFile = servesFiles && isStaticFile(resource);
+		auto response = endpoint.kind == EndpointKind.webSocket ? null : new HttpResponseEx();
 		Nullable!string session;
 		if (auth_.enabled)
 		{
-			auto navigation = request.method == "GET" && !webSocket
-				&& !request.path.startsWith("/assets/", "/api/", "/auth/")
-				&& (resource == "index.html" || !staticFile);
+			const navigation = endpoint.navigation && (resource == "index.html" || !staticFile);
 			session = auth_.authenticate(request, response, navigation);
 			if (session.isNull)
 			{
@@ -390,51 +372,39 @@ class TransportAdapter
 				response.headers["Cache-Control"] = "no-store";
 		}
 
-		if (webSocket)
-		{
-			handleWebSocket(request, conn, session);
-			return;
-		}
-
-		if (rawSource)
-		{
-			handleRawSourceRequest(request, conn, response);
-			return;
-		}
-
-		if (liveFile)
-		{
-			handleLiveFileRequest(request, conn, response);
-			return;
-		}
-
-		if (gitCommit || gitCommitFile)
-		{
-			handleGitRequest(request, conn, response, gitCommit);
-			return;
-		}
-
-		if (draftImage)
-		{
-			handleDraftImageRequest(request, conn, response);
-			return;
-		}
-
-		if (gitSubjects)
-		{
-			handleGitSubjectsRequest(request, conn, response);
-			return;
-		}
-
-		if (preview)
-		{
-			handlePreviewRequest(request, conn, response, host.get, session);
-			return;
-		}
+		with (EndpointKind)
+			final switch (endpoint.kind)
+			{
+				case webSocket:
+					handleWebSocket(request, conn, session);
+					return;
+				case rawSource:
+					handleRawSourceRequest(request, conn, response);
+					return;
+				case liveFile:
+					handleLiveFileRequest(request, conn, response);
+					return;
+				case gitCommit, gitCommitFile:
+					handleGitRequest(request, conn, response, endpoint.kind == gitCommit);
+					return;
+				case draftImage:
+					handleDraftImageRequest(request, conn, response);
+					return;
+				case gitSubjects:
+					handleGitSubjectsRequest(request, conn, response);
+					return;
+				case preview:
+					handlePreviewRequest(request, conn, response, host.get, session);
+					return;
+				case site, asset, reserved:
+					break;
+				case publicFile, loginPage, login, loginLink, authStatus, authSessions, revokeSession, logout, logoutAll:
+					assert(0, "Endpoint already handled");
+			}
 
 		if (staticFile)
 			response.serveFile(resource, webDistDir_);
-		else if (resource != "index.html" && isStaticFile("index.html"))
+		else if (endpoint.kind == EndpointKind.site && resource != "index.html" && isStaticFile("index.html"))
 			response.serveFile("index.html", webDistDir_);
 		else
 			response.setStatus(HttpStatusCode.NotFound);
@@ -656,7 +626,7 @@ class TransportAdapter
 
 		auto site = singleHeader(request, "Sec-Fetch-Site");
 		auto dest = singleHeader(request, "Sec-Fetch-Dest");
-		if (request.method != "GET" || (site != "same-origin" && site != "none")
+		if ((site != "same-origin" && site != "none")
 			|| (dest != "iframe" && dest != "document"))
 		{
 			response.setStatus(HttpStatusCode.Forbidden);
@@ -730,14 +700,6 @@ class TransportAdapter
 	private void handleGitRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response,
 		bool commitRoute)
 	{
-		if (request.method != "GET" && request.method != "HEAD")
-		{
-			response.headers["Allow"] = "GET, HEAD";
-			response.setStatus(HttpStatusCode.MethodNotAllowed);
-			conn.sendResponse(response);
-			return;
-		}
-
 		int tid;
 		GitCommitQuery commit;
 		GitCommitFileQuery file;
@@ -786,14 +748,6 @@ class TransportAdapter
 
 	private void handleGitSubjectsRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response)
 	{
-		if (request.method != "POST")
-		{
-			response.headers["Allow"] = "POST";
-			response.setStatus(HttpStatusCode.MethodNotAllowed);
-			conn.sendResponse(response);
-			return;
-		}
-
 		import std.exception : enforce;
 		int tid;
 		GitCommitSubjectsRequest query;
@@ -817,14 +771,6 @@ class TransportAdapter
 
 	private void handleDraftImageRequest(HttpRequest request, HttpServerConnection conn, HttpResponseEx response)
 	{
-		if (request.method != "GET" && request.method != "POST")
-		{
-			response.headers["Allow"] = "GET, POST";
-			response.setStatus(HttpStatusCode.MethodNotAllowed);
-			conn.sendResponse(response);
-			return;
-		}
-
 		auto params = request.urlParameters;
 		int tid;
 		try
@@ -1444,7 +1390,7 @@ version (unittest) private void assertDeferredRawSourceReplyOwnsItsRequest()
 				ready(RawSourceLookupResult(RawSourceLookupStatus.taskNotFound, null));
 				return;
 			}
-			client.send(Data(("HEAD /api/raw-source?tid=2&seq=0 HTTP/1.1\r\n"
+			client.send(Data(("HEAD /_/api/raw-source?tid=2&seq=0 HTTP/1.1\r\n"
 				~ "Host: localhost\r\nConnection: close\r\n\r\n").asBytes));
 			setTimeout({
 				assert(lookups == [1], "second request handled while the first was unanswered");
@@ -1465,7 +1411,7 @@ version (unittest) private void assertDeferredRawSourceReplyOwnsItsRequest()
 
 	string received;
 	client.handleConnect = {
-		client.send(Data(("GET /api/raw-source?tid=1&seq=0 HTTP/1.1\r\n"
+		client.send(Data(("GET /_/api/raw-source?tid=1&seq=0 HTTP/1.1\r\n"
 			~ "Host: localhost\r\n\r\n").asBytes));
 	};
 	client.handleReadData = (Data data) { received ~= cast(string) data.toGC(); };
@@ -1509,7 +1455,7 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	string extraCookieField = null, bool tls = false, string* acceptedBuildId = null, GitRoutes git = GitRoutes.init,
 	string contentType = "application/x-www-form-urlencoded", string fixtureParent = null)
 {
-	import std.file : mkdir, rmdirRecurse, write;
+	import std.file : mkdir, mkdirRecurse, rmdirRecurse, write;
 	import cydo.foundation.testing : TestDir;
 
 	TestDir fixture;
@@ -1522,9 +1468,9 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	mkdir(webDistDir);
 	scope (exit) rmdirRecurse(webDistDir);
 	write(buildPath(webDistDir, "index.html"), "<html>CyDo</html>");
-	mkdir(buildPath(webDistDir, "assets"));
-	write(buildPath(webDistDir, "assets", "app.js"), "export {};");
-	foreach (pub; TransportAdapter.pwaPublicFiles)
+	mkdirRecurse(buildPath(webDistDir, "_", "assets"));
+	write(buildPath(webDistDir, "_", "assets", "app.js"), "export {};");
+	foreach (pub; pwaPublicFiles)
 		write(buildPath(webDistDir, pub), pub == "manifest.json" ? `{"name":"CyDo"}` : "asset");
 
 	auto persistence = Persistence(":memory:", Durability.fast);
@@ -1622,7 +1568,7 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 				return;
 			}
 			auto logout = new HttpRequest();
-			logout.resource = "/auth/logout-all";
+			logout.resource = "/_/auth/logout-all";
 			logout.method = "POST";
 			logout.headers["Host"] = host;
 			logout.headers["Origin"] = origin;
@@ -1698,7 +1644,7 @@ unittest
 {
 	auto response = requestOverUnixSocket(true, "/", "cydo.example");
 	assert(response.status == HttpStatusCode.SeeOther, response.status.to!string);
-	assert(response.headers.get("Location", "") == "/auth/login?next=%2F");
+	assert(response.headers.get("Location", "") == "/_/auth/login?next=%2F");
 }
 
 // A POST without Origin is rejected before session authentication.
@@ -1782,7 +1728,7 @@ unittest // The live-file route serves status, headers and bytes over HTTP.
 	void request(string query, string method, bool close)
 	{
 		auto headers = "Host: localhost\r\n" ~ (close ? "Connection: close\r\n" : "");
-		client.send(Data((method ~ " /api/live-file?" ~ query ~ " HTTP/1.1\r\n"
+		client.send(Data((method ~ " /_/api/live-file?" ~ query ~ " HTTP/1.1\r\n"
 			~ headers ~ "\r\n").asBytes));
 	}
 
@@ -1865,8 +1811,8 @@ unittest // The live-file route serves status, headers and bytes over HTTP.
 
 unittest // Git routes validate query parameters before dispatching and preserve lookup results.
 {
-	enum commit = "/api/git-commit?";
-	enum file = "/api/git-commit-file?";
+	enum commit = "/_/api/git-commit?";
+	enum file = "/_/api/git-commit-file?";
 	enum sha1 = "0123456789abcdef0123456789abcdef01234567";
 	enum sha256 = sha1 ~ "0123456789abcdef01234567";
 	enum repositories = "&repository=/second&repository=/first";
@@ -1964,7 +1910,7 @@ unittest // Subject POSTs enforce Origin and body validation before dispatch.
 	import cydo.protocol : GitCommitReference;
 	import cydo.web.request_policy : unsafeOriginText;
 
-	enum route = "/api/git-commit-subjects";
+	enum route = "/_/api/git-commit-subjects";
 	enum resource = route ~ "?tid=17";
 	enum origin = "http://localhost";
 	enum payload = `{"results":[{"status":"not_found"},{"status":"not_found"}]}`;
@@ -1981,8 +1927,7 @@ unittest // Subject POSTs enforce Origin and body validation before dispatch.
 	});
 
 	auto get = requestOverUnixSocket(false, resource, "localhost", git: routes);
-	assert(get.status == HttpStatusCode.MethodNotAllowed);
-	assert(get.headers.get("Allow", "") == "POST");
+	assert(get.status == HttpStatusCode.NotFound);
 	foreach (unsafe; [null, "http://other.example"])
 	{
 		auto rejected = requestOverUnixSocket(false, resource, "localhost", unsafe,
@@ -2003,7 +1948,7 @@ unittest // Subject POSTs enforce Origin and body validation before dispatch.
 	assert(calls == 0);
 
 	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
-	auto login = auth.post("/auth/login", "password=correct");
+	auto login = auth.post("/_/auth/login", "password=correct");
 	auto cookie = sessionCookie(login);
 	auto unauthenticated = requestOverUnixSocket(true, resource, auth.host, auth.origin,
 		"POST", auth.gate, body: body, git: routes, contentType: "application/json");
@@ -2022,7 +1967,7 @@ unittest // Login redirects are restricted to safe local paths.
 {
 	import cydo.web.auth_http : sanitizeNext;
 
-	foreach (next; ["", "//evil.com", "/\\evil", "https://evil", "/auth/logout",
+	foreach (next; ["", "//evil.com", "/\\evil", "https://evil", "/_/auth/logout",
 		"/\t/evil.com", "/line\rbreak", "/line\nbreak", "/delete\x7f"])
 		assert(sanitizeNext(next) == "/", next);
 	assert(sanitizeNext("/ws/proj:sub?x=1") == "/ws/proj:sub?x=1");
@@ -2107,7 +2052,7 @@ unittest // Even the WebSocket path requires a matching Origin on unsafe methods
 
 	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => false);
 	foreach (enabled; [true, false])
-		foreach (path; ["/ws", "/ws?x"])
+		foreach (path; ["/_/ws", "/_/ws?x"])
 			foreach (origin; [null, "https://other.example"])
 			{
 				auto response = requestOverUnixSocket(enabled, path, auth.host, origin, "POST",
@@ -2122,10 +2067,44 @@ unittest // Protected routes reject unauthenticated subresource and upgrade requ
 	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => false);
 	auto home = auth.get("/");
 	assert(home.status == HttpStatusCode.SeeOther);
-	assert(home.headers.get("Location", "") == "/auth/login?next=%2F");
-	foreach (resource; ["/assets/x.js", "/api/raw-source?tid=1&seq=1", "/api/live-file?tid=1&path=/file",
-		"/api/git-commit", "/api/git-commit-file", "/api/git-commit-subjects", "/ws"])
+	assert(home.headers.get("Location", "") == "/_/auth/login?next=%2F");
+	foreach (resource; ["/_/assets/x.js", "/_/api/raw-source?tid=1&seq=1", "/_/api/live-file?tid=1&path=/file",
+		"/_/api/git-commit", "/_/api/git-commit-file", "/_/api/git-commit-subjects", "/_/ws"])
 		assert(auth.get(resource).status == HttpStatusCode.Unauthorized, resource);
+}
+
+unittest // Reserved routes never serve the SPA shell.
+{
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
+	auto cookie = sessionCookie(auth.post("/_/auth/login", "password=correct"));
+	foreach (method, resources; [
+		"GET": ["/_", "/_/", "/_/no-such-route", "/_/api/not-real", "/_/auth/not-real",
+			"/_/preview/", "/_/ws/", "/_/auth/logout", "/_/assets/missing.js"],
+		"HEAD": ["/_/auth/login", "/_/assets/missing.js"],
+		"POST": ["/_/auth/status", "/_/assets/app.js"],
+	])
+		foreach (resource; resources)
+		{
+			assert(requestOverUnixSocket(true, resource, auth.host, auth.origin, method, auth.gate)
+				.status == HttpStatusCode.Unauthorized, resource);
+			assert(requestOverUnixSocket(true, resource, auth.host, auth.origin, method, auth.gate, cookie)
+				.status == HttpStatusCode.NotFound, resource);
+			assert(requestOverUnixSocket(false, resource, auth.host, auth.origin, method)
+				.status == HttpStatusCode.NotFound, resource);
+		}
+}
+
+unittest // Project routes using former server prefixes redirect to login when signed out.
+{
+	import ae.net.http.common : encodeUrlParameter;
+
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => false);
+	foreach (path; ["/auth/project", "/api/project", "/assets/project"])
+	{
+		auto redirect = auth.get(path);
+		assert(redirect.status == HttpStatusCode.SeeOther, path);
+		assert(redirect.headers.get("Location", "") == "/_/auth/login?next=" ~ encodeUrlParameter(path), path);
+	}
 }
 
 unittest // Overlong project routes still navigate to login or the SPA.
@@ -2137,9 +2116,9 @@ unittest // Overlong project routes still navigate to login or the SPA.
 	auto path = "/" ~ "x".replicate(NAME_MAX + 1);
 	auto redirect = auth.get(path);
 	assert(redirect.status == HttpStatusCode.SeeOther);
-	assert(redirect.headers.get("Location", "") == "/auth/login?next=" ~ encodeUrlParameter(path));
+	assert(redirect.headers.get("Location", "") == "/_/auth/login?next=" ~ encodeUrlParameter(path));
 
-	auto cookie = sessionCookie(auth.post("/auth/login", "password=correct"));
+	auto cookie = sessionCookie(auth.post("/_/auth/login", "password=correct"));
 	auto index = auth.get(path, cookie);
 	assert(index.status == HttpStatusCode.OK);
 	assert(responseBody(index) == "<html>CyDo</html>");
@@ -2150,11 +2129,11 @@ unittest // Public PWA and login assets are available without a session, even wh
 	foreach (credential; [testPassword(), Nullable!PasswordCredential.init])
 	{
 		auto auth = new AuthHttpFixture(credential, (password, saved) => false);
-		foreach (pub; TransportAdapter.pwaPublicFiles)
+		foreach (pub; pwaPublicFiles)
 			assert(auth.get("/" ~ pub).status == HttpStatusCode.OK, pub);
 		assert(auth.get("/login.css").status == HttpStatusCode.OK);
 		assert(auth.get("/logo-banner.svg").status == HttpStatusCode.OK);
-		assert(auth.get("/assets/app.js").status == HttpStatusCode.Unauthorized);
+		assert(auth.get("/_/assets/app.js").status == HttpStatusCode.Unauthorized);
 	}
 }
 
@@ -2169,7 +2148,7 @@ unittest // Every icon in the shipped manifest is accessible before login.
 	foreach (icon; parseJSON(readText(path))["icons"].array)
 	{
 		auto src = icon["src"].str;
-		assert(src.startsWith("/") && TransportAdapter.pwaPublicFiles.canFind(src[1 .. $]), src);
+		assert(src.startsWith("/") && pwaPublicFiles.canFind(src[1 .. $]), src);
 	}
 }
 
@@ -2179,14 +2158,14 @@ unittest // Login requires Origin and gives an error without a cookie on bad cre
 	import cydo.web.request_policy : unsafeOriginText;
 
 	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => password == "correct");
-	auto noOrigin = requestOverUnixSocket(true, "/auth/login", auth.host, null, "POST", auth.gate,
+	auto noOrigin = requestOverUnixSocket(true, "/_/auth/login", auth.host, null, "POST", auth.gate,
 		null, "password=correct");
 	assert(noOrigin.status == HttpStatusCode.Forbidden);
 	assert(responseBody(noOrigin) == unsafeOriginText);
 
-	auto form = auth.get("/auth/login");
+	auto form = auth.get("/_/auth/login");
 	assert(form.headers.get("Referrer-Policy", "") == "same-origin");
-	auto wrong = auth.post("/auth/login", "password=wrong");
+	auto wrong = auth.post("/_/auth/login", "password=wrong");
 	assert(wrong.status == HttpStatusCode.Unauthorized);
 	assert(wrong.headers.getAll("Set-Cookie").length == 0);
 	assert(responseBody(wrong).canFind("Incorrect password.") && responseBody(wrong).canFind("<form"));
@@ -2197,24 +2176,24 @@ unittest // Direct HTTP and HTTPS proxy origins issue distinct cookies, both acc
 	import std.string : indexOf;
 
 	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => password == "correct");
-	string httpLogin() { return sessionCookie(auth.post("/auth/login", "password=correct")); }
+	string httpLogin() { return sessionCookie(auth.post("/_/auth/login", "password=correct")); }
 	auto plain = httpLogin();
 	assert(auth.get("/", plain).status == HttpStatusCode.OK);
 
-	auto secure = sessionCookie(requestOverUnixSocket(true, "/auth/login", "cydo.example",
+	auto secure = sessionCookie(requestOverUnixSocket(true, "/_/auth/login", "cydo.example",
 		"https://cydo.example", "POST", auth.gate, null, "password=correct"), true);
 	assert(requestOverUnixSocket(true, "/", "cydo.example", null, "GET", auth.gate, secure)
 		.status == HttpStatusCode.OK);
 
-	auto logout = auth.post("/auth/logout", null, plain);
+	auto logout = auth.post("/_/auth/logout", null, plain);
 	assert(logout.status == HttpStatusCode.SeeOther);
 	assert(logout.headers.getAll("Set-Cookie") == [
 		plain[0 .. plain.indexOf('=')] ~ "=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"]);
-	assert(auth.get("/auth/status", plain).status == HttpStatusCode.Unauthorized);
+	assert(auth.get("/_/auth/status", plain).status == HttpStatusCode.Unauthorized);
 	assert(auth.get("/", plain ~ "; " ~ secure).status == HttpStatusCode.OK);
 
 	plain = httpLogin();
-	logout = auth.post("/auth/logout", null, plain ~ "; " ~ secure);
+	logout = auth.post("/_/auth/logout", null, plain ~ "; " ~ secure);
 	assert(logout.status == HttpStatusCode.SeeOther);
 	auto expired = logout.headers.getAll("Set-Cookie");
 	assert(expired.length == 2);
@@ -2222,23 +2201,23 @@ unittest // Direct HTTP and HTTPS proxy origins issue distinct cookies, both acc
 	assert(expired.canFind(plain[0 .. plain.indexOf('=')] ~ "=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"));
 	assert(expired.canFind(secure[0 .. secure.indexOf('=')] ~ "=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0; Secure"));
 	foreach (cookie; [plain, secure])
-		assert(auth.get("/auth/status", cookie).status == HttpStatusCode.Unauthorized);
+		assert(auth.get("/_/auth/status", cookie).status == HttpStatusCode.Unauthorized);
 }
 
 unittest // Authentication checks both Cookie fields and duplicate names.
 {
 	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
-	auto plain = sessionCookie(auth.post("/auth/login", "password=correct"));
-	auto live = sessionCookie(auth.post("/auth/login", "password=correct"));
-	auto secure = sessionCookie(requestOverUnixSocket(true, "/auth/login", auth.host,
+	auto plain = sessionCookie(auth.post("/_/auth/login", "password=correct"));
+	auto live = sessionCookie(auth.post("/_/auth/login", "password=correct"));
+	auto secure = sessionCookie(requestOverUnixSocket(true, "/_/auth/login", auth.host,
 		"https://" ~ auth.host, "POST", auth.gate, null, "password=correct"), true);
 
-	assert(auth.post("/auth/logout", null, plain).status == HttpStatusCode.SeeOther);
-	assert(auth.get("/auth/status", plain, secure).status == HttpStatusCode.NoContent,
+	assert(auth.post("/_/auth/logout", null, plain).status == HttpStatusCode.SeeOther);
+	assert(auth.get("/_/auth/status", plain, secure).status == HttpStatusCode.NoContent,
 		"a valid session in a second Cookie field must authenticate");
-	assert(auth.get("/auth/status", live ~ "; " ~ plain).status == HttpStatusCode.NoContent,
+	assert(auth.get("/_/auth/status", live ~ "; " ~ plain).status == HttpStatusCode.NoContent,
 		"a stale duplicate must not hide a valid session");
-	assert(auth.get("/auth/status", plain ~ "; " ~ live).status == HttpStatusCode.NoContent,
+	assert(auth.get("/_/auth/status", plain ~ "; " ~ live).status == HttpStatusCode.NoContent,
 		"a stale first token must not hide a later valid session");
 }
 
@@ -2247,26 +2226,26 @@ static foreach (logout; [true, false])
 	unittest // Logout and login rotation revoke every carried token.
 	{
 		auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
-		auto first = sessionCookie(auth.post("/auth/login", "password=correct"));
-		auto second = sessionCookie(auth.post("/auth/login", "password=correct"));
-		auto secure = sessionCookie(requestOverUnixSocket(true, "/auth/login", auth.host,
+		auto first = sessionCookie(auth.post("/_/auth/login", "password=correct"));
+		auto second = sessionCookie(auth.post("/_/auth/login", "password=correct"));
+		auto secure = sessionCookie(requestOverUnixSocket(true, "/_/auth/login", auth.host,
 			"https://" ~ auth.host, "POST", auth.gate, null, "password=correct"), true);
 
 		auto duplicates = first ~ "; " ~ second;
 		static if (logout)
 		{
-			auto response = auth.post("/auth/logout", null, duplicates, secure);
+			auto response = auth.post("/_/auth/logout", null, duplicates, secure);
 			assert(response.status == HttpStatusCode.SeeOther);
 			assert(response.headers.getAll("Set-Cookie").length == 2,
 				"logout must expire each carried name once");
 		}
 		else
 		{
-			auto replacement = sessionCookie(auth.post("/auth/login", "password=correct", duplicates, secure));
-			assert(auth.get("/auth/status", replacement).status == HttpStatusCode.NoContent);
+			auto replacement = sessionCookie(auth.post("/_/auth/login", "password=correct", duplicates, secure));
+			assert(auth.get("/_/auth/status", replacement).status == HttpStatusCode.NoContent);
 		}
 		foreach (token; [first, second, secure])
-			assert(auth.get("/auth/status", token).status == HttpStatusCode.Unauthorized,
+			assert(auth.get("/_/auth/status", token).status == HttpStatusCode.Unauthorized,
 				logout ? "logout must revoke every token" : "rotation must revoke every token");
 	}
 }
@@ -2280,7 +2259,7 @@ unittest // Locked submissions neither invoke verification nor use the peer's lo
 		verifications++;
 		return password == "correct";
 	});
-	auto locked = auth.get("/auth/login");
+	auto locked = auth.get("/_/auth/login");
 	assert(locked.status == HttpStatusCode.OK);
 	auto body = responseBody(locked);
 	assert(body.canFind(`<code class="inline-code">cydo passwd</code>`));
@@ -2291,15 +2270,15 @@ unittest // Locked submissions neither invoke verification nor use the peer's lo
 
 	foreach (attempt; 0 .. 20)
 	{
-		auto result = auth.post("/auth/login", "password=correct");
+		auto result = auth.post("/_/auth/login", "password=correct");
 		assert(result.status == HttpStatusCode.Forbidden);
 		assert(responseBody(result) == body);
 	}
 	assert(verifications == 0);
 
 	auth.gate.setCredential(testPassword());
-	assert(responseBody(auth.get("/auth/login")).canFind("<form"));
-	sessionCookie(auth.post("/auth/login", "password=correct"));
+	assert(responseBody(auth.get("/_/auth/login")).canFind("<form"));
+	sessionCookie(auth.post("/_/auth/login", "password=correct"));
 	assert(verifications == 1);
 }
 
@@ -2317,7 +2296,7 @@ unittest // A verifier already running at a credential swap cannot create a sess
 	});
 	gate = auth.gate;
 
-	auto result = auth.post("/auth/login", "password=correct");
+	auto result = auth.post("/_/auth/login", "password=correct");
 	assert(result.status == HttpStatusCode.Unauthorized);
 	assert(result.headers.getAll("Set-Cookie").length == 0);
 	assert(responseBody(result).canFind("password was changed"));
@@ -2331,10 +2310,10 @@ unittest // The eleventh attempt from the same peer is rejected before verificat
 		return false;
 	});
 	foreach (attempt; 0 .. 10)
-		assert(auth.post("/auth/login", "password=wrong").status == HttpStatusCode.Unauthorized);
+		assert(auth.post("/_/auth/login", "password=wrong").status == HttpStatusCode.Unauthorized);
 	assert(verifications == 10);
 
-	auto limited = auth.post("/auth/login", "password=wrong");
+	auto limited = auth.post("/_/auth/login", "password=wrong");
 	assert(limited.status == HttpStatusCode.TooManyRequests);
 	assert(limited.headers.get("Retry-After", "").to!int > 0);
 	assert(verifications == 10);
@@ -2343,9 +2322,9 @@ unittest // The eleventh attempt from the same peer is rejected before verificat
 unittest // Log out everywhere disconnects a WebSocket authenticated with a different session.
 {
 	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
-	auto cookie = sessionCookie(auth.post("/auth/login", "password=correct"));
-	auto logoutCookie = sessionCookie(auth.post("/auth/login", "password=correct"));
-	auto response = requestOverUnixSocket(true, "/ws", auth.host, auth.origin, "GET",
+	auto cookie = sessionCookie(auth.post("/_/auth/login", "password=correct"));
+	auto logoutCookie = sessionCookie(auth.post("/_/auth/login", "password=correct"));
+	auto response = requestOverUnixSocket(true, "/_/ws", auth.host, auth.origin, "GET",
 		auth.gate, cookie, null, logoutCookie);
 	assert(response.status == HttpStatusCode.SwitchingProtocols);
 }
@@ -2355,9 +2334,9 @@ unittest // Only a persistent cookie is refreshed when an ordinary HTTP request 
 	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
 	foreach (persistent; [false, true])
 	{
-		auto cookie = sessionCookie(auth.post("/auth/login",
+		auto cookie = sessionCookie(auth.post("/_/auth/login",
 			persistent ? "password=correct&persistent=on" : "password=correct"), false, persistent);
-		enum resource = "/assets/missing.js";
+		enum resource = "/_/assets/missing.js";
 		assert(auth.get(resource, cookie).headers.getAll("Set-Cookie").length == 0);
 
 		auth.persistence.db.db.exec("UPDATE auth_sessions SET last_seen_at = last_seen_at - 7200;");
@@ -2375,7 +2354,7 @@ version (unittest) private void assertAuthenticatedCachePolicy(
 	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
 	foreach (persistent; [false, true])
 	{
-		auto cookie = sessionCookie(auth.post("/auth/login",
+		auto cookie = sessionCookie(auth.post("/_/auth/login",
 			persistent ? "password=correct&persistent=on" : "password=correct"), false, persistent);
 		auto response = auth.get(resource, cookie);
 		assert(response.status == status, resource);
@@ -2397,54 +2376,54 @@ unittest // SPA fallback must not be cached.
 
 unittest // Protected static assets must not be cached.
 {
-	assertAuthenticatedCachePolicy("/assets/app.js", HttpStatusCode.OK, "export {};");
+	assertAuthenticatedCachePolicy("/_/assets/app.js", HttpStatusCode.OK, "export {};");
 }
 
 unittest // Raw source must not be cached.
 {
-	assertAuthenticatedCachePolicy("/api/raw-source?tid=17&seq=0", HttpStatusCode.OK, `{"event":true}`);
+	assertAuthenticatedCachePolicy("/_/api/raw-source?tid=17&seq=0", HttpStatusCode.OK, `{"event":true}`);
 }
 
 unittest // Live-file lookup failures must not be cached.
 {
-	assertAuthenticatedCachePolicy("/api/live-file?tid=17&path=/missing", HttpStatusCode.NotFound, "Task not found");
+	assertAuthenticatedCachePolicy("/_/api/live-file?tid=17&path=/missing", HttpStatusCode.NotFound, "Task not found");
 }
 
 unittest // Authenticated Git route validation failures must not be cached.
 {
-	assertAuthenticatedCachePolicy("/api/git-commit?tid=17&hash=xyz", HttpStatusCode.BadRequest);
-	assertAuthenticatedCachePolicy("/api/git-commit-file?tid=17&repository=/repo&commit=abcd&path=file",
+	assertAuthenticatedCachePolicy("/_/api/git-commit?tid=17&hash=xyz", HttpStatusCode.BadRequest);
+	assertAuthenticatedCachePolicy("/_/api/git-commit-file?tid=17&repository=/repo&commit=abcd&path=file",
 		HttpStatusCode.BadRequest);
-	assertAuthenticatedCachePolicy("/api/git-commit-subjects?tid=17", HttpStatusCode.MethodNotAllowed);
+	assertAuthenticatedCachePolicy("/_/api/git-commit-subjects?tid=17", HttpStatusCode.NotFound);
 }
 
 unittest // Authenticated status must not be cached.
 {
-	assertAuthenticatedCachePolicy("/auth/status", HttpStatusCode.NoContent, null, true);
+	assertAuthenticatedCachePolicy("/_/auth/status", HttpStatusCode.NoContent, null, true);
 }
 
 unittest // The login page's authenticated redirect must not be cached.
 {
-	assertAuthenticatedCachePolicy("/auth/login?next=/projects/example", HttpStatusCode.SeeOther,
+	assertAuthenticatedCachePolicy("/_/auth/login?next=/projects/example", HttpStatusCode.SeeOther,
 		null, true, "/projects/example");
 }
 
 unittest // Authenticated WebSocket handshake errors must not be cached.
 {
-	assertAuthenticatedCachePolicy("/ws?without-upgrade", HttpStatusCode.BadRequest);
+	assertAuthenticatedCachePolicy("/_/ws?without-upgrade", HttpStatusCode.BadRequest);
 }
 
 unittest // A rejected WebSocket handshake leaves renewal to the next HTTP request.
 {
 	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
-	auto cookie = sessionCookie(auth.post("/auth/login", "password=correct&persistent=on"), false, true);
+	auto cookie = sessionCookie(auth.post("/_/auth/login", "password=correct&persistent=on"), false, true);
 	auth.persistence.db.db.exec("UPDATE auth_sessions SET last_seen_at = last_seen_at - 7200;");
 
-	auto rejected = auth.get("/ws?without-upgrade", cookie);
+	auto rejected = auth.get("/_/ws?without-upgrade", cookie);
 	assert(rejected.status == HttpStatusCode.BadRequest);
 	assert(rejected.headers.getAll("Set-Cookie").length == 0);
 
-	auto response = auth.get("/assets/missing.js", cookie);
+	auto response = auth.get("/_/assets/missing.js", cookie);
 	assert(response.headers.getAll("Set-Cookie") ==
 		[cookie ~ "; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800"]);
 }
@@ -2452,13 +2431,13 @@ unittest // A rejected WebSocket handshake leaves renewal to the next HTTP reque
 unittest // Navigation and status can refresh the persistent cookie after a WebSocket touch.
 {
 	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
-	auto cookie = sessionCookie(auth.post("/auth/login", "password=correct&persistent=on"), false, true);
-	foreach (resource; ["/auth/status", "/"])
+	auto cookie = sessionCookie(auth.post("/_/auth/login", "password=correct&persistent=on"), false, true);
+	foreach (resource; ["/_/auth/status", "/"])
 	{
 		auth.persistence.db.db.exec("UPDATE auth_sessions SET last_seen_at = last_seen_at - 7200;");
-		auto upgrade = requestOverUnixSocket(true, "/ws", auth.host, auth.origin, "GET", auth.gate, cookie);
+		auto upgrade = requestOverUnixSocket(true, "/_/ws", auth.host, auth.origin, "GET", auth.gate, cookie);
 		assert(upgrade.status == HttpStatusCode.SwitchingProtocols);
-		assert(auth.get("/assets/missing.js", cookie).headers.getAll("Set-Cookie").length == 0);
+		assert(auth.get("/_/assets/missing.js", cookie).headers.getAll("Set-Cookie").length == 0);
 		auto response = auth.get(resource, cookie);
 		assert(response.status == (resource == "/" ? HttpStatusCode.OK : HttpStatusCode.NoContent));
 		assert(response.headers.getAll("Set-Cookie") ==
@@ -2476,32 +2455,32 @@ unittest // Launcher links start sessions while locked, expire, and are consumed
 
 	auto expired = gate.issueLink("/");
 	now += 60.seconds;
-	auto rejected = requestOverUnixSocket(true, "/auth/link?token=" ~ expired, "localhost",
+	auto rejected = requestOverUnixSocket(true, "/_/auth/link?token=" ~ expired, "localhost",
 		null, "GET", gate);
 	assert(rejected.status == HttpStatusCode.SeeOther);
-	assert(rejected.headers.get("Location", "") == "/auth/login");
+	assert(rejected.headers.get("Location", "") == "/_/auth/login");
 
 	string previousCookie;
 	foreach (tls; [false, true])
 	{
 		enum next = "/local/project?from=launcher";
 		auto token = gate.issueLink(next);
-		auto resource = "/auth/link?token=" ~ token;
+		auto resource = "/_/auth/link?token=" ~ token;
 		auto redeemed = requestOverUnixSocket(true, resource, "localhost", null, "GET",
 			gate, previousCookie, null, null, null, tls);
 		assert(redeemed.headers.get("Location", "") == next);
 		assert(redeemed.headers.get("Referrer-Policy", "") == "no-referrer");
 		assert(redeemed.headers.get("Cache-Control", "") == "no-store");
 		auto cookie = sessionCookie(redeemed, tls, true);
-		assert(requestOverUnixSocket(true, "/auth/status", "localhost", null, "GET", gate, cookie)
+		assert(requestOverUnixSocket(true, "/_/auth/status", "localhost", null, "GET", gate, cookie)
 			.status == HttpStatusCode.NoContent);
 		if (previousCookie.length)
-			assert(requestOverUnixSocket(true, "/auth/status", "localhost", null, "GET", gate, previousCookie)
+			assert(requestOverUnixSocket(true, "/_/auth/status", "localhost", null, "GET", gate, previousCookie)
 				.status == HttpStatusCode.Unauthorized);
 		previousCookie = cookie;
 		auto replayed = requestOverUnixSocket(true, resource, "localhost", null, "GET", gate);
 		assert(replayed.status == HttpStatusCode.SeeOther);
-		assert(replayed.headers.get("Location", "") == "/auth/login");
+		assert(replayed.headers.get("Location", "") == "/_/auth/login");
 		assert(replayed.headers.getAll("Set-Cookie").length == 0);
 	}
 }
@@ -2514,12 +2493,12 @@ unittest // The sessions endpoints require authentication and can revoke only an
 	import cydo.auth : tokenHash;
 
 	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
-	assert(auth.get("/auth/sessions").status == HttpStatusCode.Unauthorized);
-	assert(auth.post("/auth/sessions/revoke", "id=unknown").status == HttpStatusCode.Unauthorized);
+	assert(auth.get("/_/auth/sessions").status == HttpStatusCode.Unauthorized);
+	assert(auth.post("/_/auth/sessions/revoke", "id=unknown").status == HttpStatusCode.Unauthorized);
 
-	auto current = sessionCookie(auth.post("/auth/login", "password=correct"));
-	auto other = sessionCookie(auth.post("/auth/login", "password=correct&persistent=on"), false, true);
-	auto response = auth.get("/auth/sessions", current);
+	auto current = sessionCookie(auth.post("/_/auth/login", "password=correct"));
+	auto other = sessionCookie(auth.post("/_/auth/login", "password=correct&persistent=on"), false, true);
+	auto response = auth.get("/_/auth/sessions", current);
 	assert(response.status == HttpStatusCode.OK);
 	auto body = responseBody(response);
 	foreach (cookie; [current, other])
@@ -2533,12 +2512,12 @@ unittest // The sessions endpoints require authentication and can revoke only an
 	assert(sessions[1]["current"].integer == 0 && sessions[1]["persistent"].integer == 1);
 	auto currentId = "id=" ~ sessions[0]["id"].str;
 	auto otherId = "id=" ~ sessions[1]["id"].str;
-	assert(auth.post("/auth/sessions/revoke", currentId, current).status == HttpStatusCode.NotFound);
-	assert(auth.get("/auth/status", current).status == HttpStatusCode.NoContent);
-	assert(auth.post("/auth/sessions/revoke", otherId, current).status == HttpStatusCode.NoContent);
-	assert(auth.get("/auth/status", other).status == HttpStatusCode.Unauthorized);
-	assert(auth.get("/auth/status", current).status == HttpStatusCode.NoContent);
-	assert(parseJSON(responseBody(auth.get("/auth/sessions", current))).array == sessions[0 .. 1]);
+	assert(auth.post("/_/auth/sessions/revoke", currentId, current).status == HttpStatusCode.NotFound);
+	assert(auth.get("/_/auth/status", current).status == HttpStatusCode.NoContent);
+	assert(auth.post("/_/auth/sessions/revoke", otherId, current).status == HttpStatusCode.NoContent);
+	assert(auth.get("/_/auth/status", other).status == HttpStatusCode.Unauthorized);
+	assert(auth.get("/_/auth/status", current).status == HttpStatusCode.NoContent);
+	assert(parseJSON(responseBody(auth.get("/_/auth/sessions", current))).array == sessions[0 .. 1]);
 }
 
 unittest // The content host routes only scoped files and never enters the app router.
@@ -2548,7 +2527,7 @@ unittest // The content host routes only scoped files and never enters the app r
 
 	enum mainHost = "localhost:3940";
 	enum contentHost = "cydo-content.localhost:3940";
-	enum preview = "/preview?tid=7&path=/w/a%20b/index.html";
+	enum preview = "/_/preview?tid=7&path=/w/a%20b/index.html";
 	enum wrapperCsp = "default-src 'none'; style-src 'unsafe-inline'; frame-src cydo-content.localhost:3940; "
 		~ "base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 	enum contentCsp = "sandbox; default-src 'none'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
@@ -2562,7 +2541,7 @@ unittest // The content host routes only scoped files and never enters the app r
 	{
 		auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
 		auto gate = authEnabled ? auth.gate : new AuthGate(false, null, Nullable!PasswordCredential.init);
-		auto cookie = authEnabled ? sessionCookie(auth.post("/auth/login", "password=correct")) : null;
+		auto cookie = authEnabled ? sessionCookie(auth.post("/_/auth/login", "password=correct")) : null;
 		auto start = MonoTime.currTime;
 		auto now = start;
 		bool archived;
@@ -2661,7 +2640,7 @@ unittest // The content host routes only scoped files and never enters the app r
 		{
 			auto redirect = exchange(preview, mainHost, "GET", navigation);
 			assert(redirect.status == HttpStatusCode.SeeOther);
-			assert(redirect.headers.get("Location", "").startsWith("/auth/login?next=%2Fpreview%3F"));
+			assert(redirect.headers.get("Location", "").startsWith("/_/auth/login?next=%2F_%2Fpreview%3F"));
 			// The HTTP client derives its port after the final colon.
 			foreach (badHost; ["a;script-src *", "a b", "a\"b", null, "[bad]", "a.\xFFexample", "[::1\0junk]:3940"])
 				assert(wrapper(preview, badHost).status == HttpStatusCode.BadRequest, badHost);
@@ -2673,7 +2652,7 @@ unittest // The content host routes only scoped files and never enters the app r
 				auto disabled = wrapper(preview, host);
 				auto disabledBody = responseBody(disabled);
 				assert(disabled.status == HttpStatusCode.OK);
-				assert(disabledBody.canFind("CYDO_CONTENT_HOST") && disabledBody.canFind("/api/live-file?"));
+				assert(disabledBody.canFind("CYDO_CONTENT_HOST") && disabledBody.canFind("/_/api/live-file?"));
 				assert(!disabledBody.canFind("<iframe"));
 				assert(!disabled.headers.get("Content-Security-Policy", "").canFind("frame-src"));
 			}
@@ -2682,8 +2661,8 @@ unittest // The content host routes only scoped files and never enters the app r
 		assert(exchange(preview, mainHost, "GET", ["Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": "iframe"], true)
 			.status == HttpStatusCode.Forbidden);
 		foreach (path; ["relative.html", "/w/../a.html", "/w/a.html/", "/w/a.txt", "/w//a.html", "/w/a%00.html"])
-			assert(wrapper("/preview?tid=7&path=" ~ path).status == HttpStatusCode.BadRequest, path);
-		auto unavailable = responseBody(wrapper("/preview?tid=8&path=/w/a.html"));
+			assert(wrapper("/_/preview?tid=7&path=" ~ path).status == HttpStatusCode.BadRequest, path);
+		auto unavailable = responseBody(wrapper("/_/preview?tid=8&path=/w/a.html"));
 		assert(unavailable.canFind("Unavailable: Task not found") && !unavailable.canFind("<iframe"));
 
 		auto page = wrapper(preview, "LOCALHOST:3940");
@@ -2695,16 +2674,16 @@ unittest // The content host routes only scoped files and never enters the app r
 		assert(html.canFind("sandbox=\"\" referrerpolicy=\"no-referrer\" title=\"/w/a b/index.html\""), html);
 		auto token = documentToken(html);
 		assert(responseBody(wrapper(preview)) == html);
-		auto escaped = responseBody(wrapper("/preview?tid=7&path=/w/a%20b/%3C%22%26%27.html"));
+		auto escaped = responseBody(wrapper("/_/preview?tid=7&path=/w/a%20b/%3C%22%26%27.html"));
 		assert(escaped.canFind("<title>&lt;&quot;&amp;&apos;.html · CyDo</title>"), escaped);
 		assert(escaped.canFind("title=\"/w/a b/&lt;&quot;&amp;&apos;.html\""), escaped);
 
 		auto prefix = "/" ~ token ~ "/";
 		auto file = prefix ~ "index.html";
-		foreach (resource; ["/", "/index.html", "/ws", "/api/live-file?tid=1&path=/x",
-			"/auth/login", "/manifest.json", "/assets/x.js"])
+		foreach (resource; ["/", "/index.html", "/_/ws", "/_/api/live-file?tid=1&path=/x",
+			"/_/auth/login", "/manifest.json", "/_/assets/x.js"])
 			assertNotFound(content(resource));
-		assertNotFound(exchange("/ws", contentHost, "GET", [
+		assertNotFound(exchange("/_/ws", contentHost, "GET", [
 			"Upgrade": "websocket", "Connection": "Upgrade",
 			"Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version": "13",
 		]));
@@ -2760,7 +2739,7 @@ unittest // The content host routes only scoped files and never enters the app r
 		{
 			auto renewedFile = "/" ~ documentToken(responseBody(wrapper(preview))) ~ "/index.html";
 			assert(renewedFile != file && content(renewedFile, "iframe").status == HttpStatusCode.OK);
-			auto logout = exchange("/auth/logout", mainHost, "POST", ["Origin": "http://" ~ mainHost], true);
+			auto logout = exchange("/_/auth/logout", mainHost, "POST", ["Origin": "http://" ~ mainHost], true);
 			assert(logout.status == HttpStatusCode.SeeOther);
 			auto previousLookups = lookups.length;
 			assertNotFound(content(renewedFile, "iframe"));

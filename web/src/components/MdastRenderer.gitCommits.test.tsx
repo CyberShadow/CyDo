@@ -230,7 +230,7 @@ it.each([
     await intersect();
     await waitForText(root, "Fix it");
     expect(requests()).toEqual([
-      `/api/git-commit?tid=7&hash=9c1cb40d&repository=${repository}`,
+      `/_/api/git-commit?tid=7&hash=9c1cb40d&repository=${repository}`,
     ]);
     expect(figure(root)?.querySelector("figcaption")?.textContent.trim()).toBe(
       showPath ? "commit 9c1cb40 · /r" : "commit 9c1cb40",
@@ -444,7 +444,7 @@ it("shows both merge parents and opens a nested card against the resolved reposi
     "commit defaced",
   );
   expect(requests().at(-1)).toBe(
-    `/api/git-commit?tid=7&hash=${parent}&repository=%2Fr`,
+    `/_/api/git-commit?tid=7&hash=${parent}&repository=%2Fr`,
   );
 });
 
@@ -467,7 +467,7 @@ it("turns only resolved message hashes into expandable chips", async () => {
   await intersect();
   await waitForText(figure(figure(root)!)!, "Referenced commit");
   expect(requests().at(-1)).toBe(
-    `/api/git-commit?tid=7&hash=${referencedHash}&repository=%2Fr`,
+    `/_/api/git-commit?tid=7&hash=${referencedHash}&repository=%2Fr`,
   );
 });
 
@@ -496,7 +496,7 @@ it.each([
           null,
     });
     expect(requests().slice(1)).toEqual([
-      `/api/git-commit-file?tid=7&repository=%2Fr&commit=${hash}&path=src%2Fa%20b.ts&old_mode=100644&new_mode=100644&old_oid=${file.old_oid}&new_oid=${file.new_oid}${oldPath}`,
+      `/_/api/git-commit-file?tid=7&repository=%2Fr&commit=${hash}&path=src%2Fa%20b.ts&old_mode=100644&new_mode=100644&old_oid=${file.old_oid}&new_oid=${file.new_oid}${oldPath}`,
     ]);
     expect(files.querySelector(".diff-view .diff-removed")?.textContent).toBe(
       "7- before",

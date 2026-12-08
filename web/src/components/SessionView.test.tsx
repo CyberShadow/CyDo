@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { serverEndpoints } from "../serverEndpoints";
 import { createDraftImageUploads } from "../draftImageUploads";
 import { BROWSE_ONLY_REASON } from "../browseOnly";
 import { OverlayProvider } from "../overlay";
@@ -753,7 +754,7 @@ describe("SessionView linked files", () => {
       root
         .querySelector(".assistant-message .markdown a")
         ?.getAttribute("href"),
-    ).toBe("/api/live-file?tid=7&path=%2Fw%2Fdocs%2Freport.md");
+    ).toBe(`${serverEndpoints.liveFile}?tid=7&path=%2Fw%2Fdocs%2Freport.md`);
   });
 
   it("opens a link in Live and keeps its tree entry when reopened via another link", async () => {

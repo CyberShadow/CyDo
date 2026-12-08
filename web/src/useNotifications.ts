@@ -1,3 +1,4 @@
+import { serverEndpoints } from "./serverEndpoints";
 // Browser notification support and sidebar attention tracking.
 //
 // Attention state is owned by the backend (needsAttention field on tasks).
@@ -20,9 +21,12 @@ import { parseTaskId } from "./routing";
 // receives them (e.g. a desktop notification daemon or a monitor of it): the
 // title and body are only the task's. It is absolute, as a worker made from a
 // blob: URL has no base to resolve a relative one against.
-export function makeWorkerCode(wsUrl: string, iconUrl: string) {
+export function makeWorkerCode(origin: string) {
+  const wsUrl = new URL(serverEndpoints.ws, origin);
+  wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
+  const iconUrl = new URL("/icon-192.png", origin).href;
   return `
-var WS_URL = "${wsUrl}";
+var WS_URL = ${JSON.stringify(wsUrl.href)};
 var ICON_URL = ${JSON.stringify(iconUrl)};
 var state = new Map();
 var notifications = new Map();
@@ -107,10 +111,7 @@ let worker: SharedWorker | null = null;
 function startWorker() {
   if (worker) return;
   try {
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${proto}//${location.host}/ws`;
-    const iconUrl = `${location.origin}/icon-192.png`;
-    const blob = new Blob([makeWorkerCode(wsUrl, iconUrl)], {
+    const blob = new Blob([makeWorkerCode(location.origin)], {
       type: "application/javascript",
     });
     const url = URL.createObjectURL(blob);

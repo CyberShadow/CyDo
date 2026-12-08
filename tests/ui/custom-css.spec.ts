@@ -1,3 +1,4 @@
+import { serverEndpoints } from "../../web/src/serverEndpoints";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -60,7 +61,7 @@ test(
     const originalConfig = readFileSync(configPath, "utf8");
     let serverUi: unknown;
     page.on("websocket", (socket) => {
-      if (new URL(socket.url()).pathname !== "/ws") return;
+      if (new URL(socket.url()).pathname !== serverEndpoints.ws) return;
       socket.on("framereceived", ({ payload }) => {
         const frame = JSON.parse(payload.toString());
         if (frame.type === "server_status") serverUi = frame.ui;

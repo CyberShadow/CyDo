@@ -4867,7 +4867,7 @@ describe("submission acknowledgement routing", () => {
       );
       expect(
         root.querySelector(".image-preview img")?.getAttribute("src"),
-      ).toBe("/api/draft-image?tid=71&id=image");
+      ).toBe("/_/api/draft-image?tid=71&id=image");
       expect(connection.deleteTask).not.toHaveBeenCalled();
     });
 
@@ -5101,7 +5101,7 @@ describe("submission acknowledgement routing", () => {
     await renderManager();
     expect(manager!.draftView).toMatchObject({ remoteTid: 71, text: "" });
     expect(root.querySelector(".image-preview img")?.getAttribute("src")).toBe(
-      "/api/draft-image?tid=71&id=image",
+      "/_/api/draft-image?tid=71&id=image",
     );
     expect(root.querySelector<HTMLButtonElement>(".btn-send")?.disabled).toBe(
       false,
@@ -5156,7 +5156,7 @@ describe("submission acknowledgement routing", () => {
       Array.from(root.querySelectorAll(".image-preview img"), (image) =>
         image.getAttribute("src"),
       );
-    const urls = photos.map(({ id }) => `/api/draft-image?tid=71&id=${id}`);
+    const urls = photos.map(({ id }) => `/_/api/draft-image?tid=71&id=${id}`);
     expect(previewUrls()).toEqual(urls);
 
     await act(() => {
@@ -5681,7 +5681,7 @@ describe("submission acknowledgement routing", () => {
       await renderManager();
       expect(
         root.querySelector(".image-preview img")?.getAttribute("src"),
-      ).toBe(`/api/draft-image?tid=${tid}&id=${storedDraftImage.id}`);
+      ).toBe(`/_/api/draft-image?tid=${tid}&id=${storedDraftImage.id}`);
       expect(connection.removeDraftImages).not.toHaveBeenCalled();
       connection.saveDraft.mockClear();
       testState.navigate.mockClear();
@@ -6549,7 +6549,7 @@ describe("submission acknowledgement routing", () => {
           image.getAttribute("src"),
         );
       const urls = images.map(
-        ({ id }) => `/api/draft-image?tid=${tid}&id=${id}`,
+        ({ id }) => `/_/api/draft-image?tid=${tid}&id=${id}`,
       );
       renderOrdinaryComposer = (published) =>
         h(InputBox, {
@@ -8738,7 +8738,7 @@ describe("submission acknowledgement routing", () => {
       testState.autoConnect = false;
       script = document.createElement("script");
       script.type = "module";
-      script.src = `/assets/index-${localBuild}.js`;
+      script.src = `/_/assets/index-${localBuild}.js`;
       document.head.append(script);
       reload.mockReset();
       sessionStorage.removeItem(reloadKey);

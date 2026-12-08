@@ -220,7 +220,7 @@ binary.
 **Reproduce behaviour, don't simulate it.** Make the real backend and agent
 produce the situation under test. Do not fabricate frames, events, or files and
 inject them into the WebSocket, page, or reducer. Browserless `harness` and `backend`
-tests use a client that plays the browser's role over `/ws` against the real
+tests use a client that plays the browser's role over `/_/ws` against the real
 backend and agent. Planned recorded fixtures for
 Vitest will come from recorder harness tests and be checked by
 `recorded-fixtures-fresh`. Never hand-write or hand-edit those fixtures.

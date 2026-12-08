@@ -815,7 +815,7 @@ EOF
               CYDO_LISTEN_PORT=3950 "$cydo/bin/cydo" &
               CYDO_PID=$!
               for i in $(seq 1 30); do
-                if curl -sf http://127.0.0.1:3950/auth/login >/dev/null 2>&1; then break; fi
+                if curl -sf http://127.0.0.1:3950/_/auth/login >/dev/null 2>&1; then break; fi
                 sleep 1
               done
               kill $CYDO_PID
@@ -829,7 +829,7 @@ EOF
               CYDO_LISTEN_PORT=3950 "$cydo/bin/cydo" &
               CYDO_PID=$!
               for i in $(seq 1 30); do
-                if curl -sf http://127.0.0.1:3950/auth/login >/dev/null 2>&1; then break; fi
+                if curl -sf http://127.0.0.1:3950/_/auth/login >/dev/null 2>&1; then break; fi
                 sleep 1
               done
               # Give time for alive/waiting/active tasks to resume
@@ -837,7 +837,7 @@ EOF
 
               curl -fsS -c /tmp/cydo-screenshot-cookies \
                 -H 'Origin: http://127.0.0.1:3950' --data 'password=screenshot' \
-                http://127.0.0.1:3950/auth/login
+                http://127.0.0.1:3950/_/auth/login
               CYDO_SCREENSHOT_COOKIE=$(awk '$6 ~ /^cydo-session-/ { print $6 "=" $7 }' /tmp/cydo-screenshot-cookies)
               test -n "$CYDO_SCREENSHOT_COOKIE"
 
@@ -847,7 +847,7 @@ EOF
               for tid in 1658 1676 1677 1700; do
                 nonce=$(${pkgs.util-linux}/bin/uuidgen --random)
                 printf '{"type":"message","tid":%s,"correlation_id":"%s","content":[{"type":"text","text":"stall session"}]}\n' "$tid" "$nonce"
-              done | ${pkgs.websocat}/bin/websocat -n -H "Cookie: $CYDO_SCREENSHOT_COOKIE" ws://127.0.0.1:3950/ws &
+              done | ${pkgs.websocat}/bin/websocat -n -H "Cookie: $CYDO_SCREENSHOT_COOKIE" ws://127.0.0.1:3950/_/ws &
               WSCAT_PID=$!
               # Wait for the stall to take effect (API calls reach mock, isProcessing=true)
               sleep 3
@@ -1033,6 +1033,7 @@ EOF
             root = ./web;
             fileset = lib.fileset.unions [
               ./web/src/toolResultFields.ts
+              ./web/src/serverEndpoints.ts
               ./web/src/test-support/hangTimeout.ts
               ./web/src/toolIdentity.ts
             ];
@@ -1061,7 +1062,7 @@ EOF
               };
               node = {
                 inputs = [];
-                command = "env CYDO_SHELL_PARSER_ASSETS=${self.packages.${system}.frontend}/dist/assets node --enable-source-maps ${lib.escapeShellArgs [ "${harnessBundle}/${lib.removeSuffix ".test.ts" specFile}.mjs" (builtins.baseNameOf stem) title ]}";
+                command = "env CYDO_SHELL_PARSER_ASSETS=${self.packages.${system}.frontend}/dist/_/assets node --enable-source-maps ${lib.escapeShellArgs [ "${harnessBundle}/${lib.removeSuffix ".test.ts" specFile}.mjs" (builtins.baseNameOf stem) title ]}";
               };
             }.${runner};
           in pkgs.stdenv.mkDerivation ({

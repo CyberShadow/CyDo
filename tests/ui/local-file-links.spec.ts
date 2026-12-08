@@ -1,3 +1,4 @@
+import { serverEndpoints } from "../../web/src/serverEndpoints";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { FrameLocator, Request } from "@playwright/test";
@@ -179,7 +180,7 @@ galleryTest(
       <script>document.body.dataset.scriptRan = "yes";</script>`,
     );
 
-    await page.goto("/auth/login");
+    await page.goto("/_/auth/login");
     await page.getByLabel("Password").fill(galleryPassword);
     await page.getByRole("button", { name: "Log in" }).click();
     await expect(page).toHaveURL(backend.baseURL + "/");
@@ -266,7 +267,7 @@ galleryTest(
       exact: true,
     });
     const previewHref = (await label.getAttribute("href"))!;
-    expect(previewHref).toMatch(/^\/preview\?tid=\d+&path=/);
+    expect(previewHref).toMatch(/^\/_\/preview\?tid=\d+&path=/);
     await expect(listedFile).toHaveAttribute("href", previewHref);
 
     const [tab] = await Promise.all([
@@ -329,7 +330,7 @@ galleryTest(
       context.waitForEvent("page"),
       label.click({ button: "middle" }),
     ]);
-    await expect(directTab).toHaveURL(/\/preview\?tid=\d+&path=/);
+    await expect(directTab).toHaveURL(/\/_\/preview\?tid=\d+&path=/);
     await directTab.close();
   },
 );
@@ -375,7 +376,8 @@ test("A parent expands a relative file link in a child worktree report", async (
   const previewRequest = page.waitForRequest((request) => {
     const url = new URL(request.url());
     return (
-      url.pathname === "/api/live-file" && url.searchParams.get("path") === path
+      url.pathname === serverEndpoints.liveFile &&
+      url.searchParams.get("path") === path
     );
   });
   await report

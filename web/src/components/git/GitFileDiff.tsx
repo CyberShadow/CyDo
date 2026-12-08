@@ -1,3 +1,4 @@
+import { serverEndpoints } from "../../serverEndpoints";
 import type {
   GitChangedFile,
   GitDiffHunk,
@@ -48,7 +49,7 @@ export function GitFileDiff({
 }) {
   const { tid } = useLocalFileAccess()!;
   const url =
-    `/api/git-commit-file?tid=${tid}&repository=${encodeURIComponent(repository)}&commit=${commit}` +
+    `${serverEndpoints.gitCommitFile}?tid=${tid}&repository=${encodeURIComponent(repository)}&commit=${commit}` +
     `&path=${encodeURIComponent(file.path)}&old_mode=${file.old_mode}&new_mode=${file.new_mode}` +
     `&old_oid=${file.old_oid}&new_oid=${file.new_oid}` +
     (file.old_path === undefined

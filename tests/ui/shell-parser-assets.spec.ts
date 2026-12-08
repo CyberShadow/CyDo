@@ -59,7 +59,7 @@ test(
       const parsedUrl = new URL(observed.url);
       expect(parsedUrl.origin).toBe(new URL(page.url()).origin);
       expect(parsedUrl.pathname).toMatch(
-        /^\/assets\/(?:web-tree-sitter|tree-sitter-bash)-[A-Za-z0-9_-]+\.wasm$/,
+        /^\/_\/assets\/(?:web-tree-sitter|tree-sitter-bash)-[A-Za-z0-9_-]+\.wasm$/,
       );
 
       const artifact = [...expectedFiles].find(([name]) =>

@@ -1,3 +1,4 @@
+import { serverEndpoints } from "./serverEndpoints";
 import { createDraftImageUploads } from "./draftImageUploads";
 import { uploadDraftImage } from "./draftImages";
 import type { ComponentChildren, ComponentProps } from "preact";
@@ -453,7 +454,7 @@ function AppContent() {
           <h1>Your session has ended.</h1>
           <a
             class="btn"
-            href={`/auth/login?next=${encodeURIComponent(location.pathname + location.search)}`}
+            href={`${serverEndpoints.authLogin}?next=${encodeURIComponent(location.pathname + location.search)}`}
             onClick={(event) => {
               // Let the browser reach the server-rendered login page.
               if (isPlainLeftClick(event)) event.stopPropagation();

@@ -12,7 +12,7 @@ type AgentRestriction = [AgentType, ...AgentType[]];
 type Options = {
   backendEnv?: Record<string, string>;
   cydoConfig?: string | ((agentType: AgentType) => string);
-  backendReadiness?: { path: "/ws"; connection: "close" };
+  backendReadiness?: { path: "/_/ws"; connection: "close" };
   allowUnknownAgentData?: boolean;
 } & (
   | { only?: never; except?: never; because?: never }

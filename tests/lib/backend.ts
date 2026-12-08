@@ -155,7 +155,7 @@ export async function withBackend<T>(
     cydoConfig?: string;
     logPath?: string;
     budget?: AbortSignal;
-    readinessRequest?: { path: "/ws"; connection: "close" };
+    readinessRequest?: { path: "/_/ws"; connection: "close" };
   } = {},
 ): Promise<T> {
   const workDir = "/tmp/cydo-backend";
@@ -243,7 +243,7 @@ export async function withBackendProcess<T>(
   }: {
     baseURL?: string;
     budget?: AbortSignal;
-    readinessRequest?: { path: "/ws"; connection: "close" };
+    readinessRequest?: { path: "/_/ws"; connection: "close" };
     requireCleanExit?: boolean;
     onSpawn?: (proc: ChildProcess) => void;
     shutdownHangTimeout?: number;

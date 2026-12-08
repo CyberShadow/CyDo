@@ -48,10 +48,10 @@ For a client without the script, the HTTP sequence is:
 
 ```text
 POST /control/login-link   {"next":"/"}  -> 2xx, JSON with url
-GET  /auth/link?token=…    User-Agent: cydo-operator task <tid> -> 303, Set-Cookie
-GET  /auth/status          Cookie: <session cookie> -> 204
-POST /auth/logout          Cookie: <session cookie>, Origin: <base URL> -> 303 or 401 if already invalid
-GET  /auth/status          Same Cookie: <session cookie> -> 401
+GET  /_/auth/link?token=…    User-Agent: cydo-operator task <tid> -> 303, Set-Cookie
+GET  /_/auth/status          Cookie: <session cookie> -> 204
+POST /_/auth/logout          Cookie: <session cookie>, Origin: <base URL> -> 303 or 401 if already invalid
+GET  /_/auth/status          Same Cookie: <session cookie> -> 401
 ```
 
 Send the first request with JSON content type over the Unix socket at
@@ -63,11 +63,11 @@ Logout requires a matching Origin. Omitting it produces HTTP 403 and
 leaves the session active. Delete the local cookie after verifying revocation.
 
 When authentication is disabled, the login link has no token and the
-client can connect to `/ws` without a cookie.
+client can connect to `/_/ws` without a cookie.
 
 ## WebSocket connection
 
-Connect to `/ws` using `wss://` when TLS is enabled. Origin is optional
+Connect to `/_/ws` using `wss://` when TLS is enabled. Origin is optional
 for WebSocket connections. If sent, its hostname and effective port
 must match Host. The tool skips TLS
 certificate verification for deployments whose certificate names the public

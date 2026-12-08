@@ -28,7 +28,7 @@ test(
     });
 
     const preview = page.locator(".input-box:visible .image-preview img");
-    await expect(preview).toHaveAttribute("src", /^\/api\/draft-image\?/);
+    await expect(preview).toHaveAttribute("src", /^\/_\/api\/draft-image\?/);
     const uploaded = await page.request.get(
       (await preview.getAttribute("src"))!,
     );

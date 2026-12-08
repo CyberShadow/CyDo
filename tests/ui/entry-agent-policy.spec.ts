@@ -25,7 +25,7 @@ test("new task shows the entry type default and disables a single allowed choice
 }) => {
   let releaseSelection: (() => void) | undefined;
   await page.routeWebSocket(
-    (url) => url.pathname === "/ws",
+    (url) => url.pathname === "/_/ws",
     (socket) => {
       const server = socket.connectToServer();
       socket.onMessage((frame) => {

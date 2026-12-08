@@ -14,6 +14,7 @@ import ae.net.http.common : decodeUrlParameter, encodeUrlParameter;
 import ae.net.ietf.url : encodeUrlPart;
 import ae.utils.xml : encodeEntities;
 import cydo.auth : randomToken, tokenHash;
+import cydo.protocol : serverPathPrefix;
 import cydo.web.request_policy : Authority;
 
 package(cydo):
@@ -265,7 +266,7 @@ private string renderSourceLink(int tid, string path, string message)
 {
 	return "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>"
 		~ encodeEntities(path.baseName) ~ " · CyDo</title></head><body><p>" ~ message
-		~ "</p><a href=\"/api/live-file?tid=" ~ tid.to!string ~ "&amp;path=" ~ encodeUrlParameter(path)
+		~ "</p><a href=\"" ~ serverPathPrefix ~ "/api/live-file?tid=" ~ tid.to!string ~ "&amp;path=" ~ encodeUrlParameter(path)
 		~ "\">View source</a></body></html>";
 }
 

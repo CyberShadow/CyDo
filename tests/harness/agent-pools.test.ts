@@ -390,13 +390,13 @@ harnessTest(
     const hash = git("rev-parse", "HEAD");
     const tid = await draft(client, "rr");
     const file = await fetch(
-      `${backend.baseURL}/api/live-file?` +
+      `${backend.baseURL}/_/api/live-file?` +
         new URLSearchParams({ tid: String(tid), path }),
     );
     assert.equal(file.status, 200);
     assert.equal(await file.text(), text);
     const commit = await fetch(
-      `${backend.baseURL}/api/git-commit?` +
+      `${backend.baseURL}/_/api/git-commit?` +
         new URLSearchParams({
           tid: String(tid),
           hash,

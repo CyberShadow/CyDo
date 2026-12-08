@@ -789,7 +789,7 @@ version (unittest)
 
 		withConfigFileFixture((string configDir, string path)
 		{
-			foreach (name; ["", "-", "task", "archive", "import", ".", ".."])
+			foreach (name; ["", "-", "task", "archive", "import", ".", "..", "_"])
 			{
 				write(path, "workspaces: {'" ~ name ~ "': {root: '" ~ configDir ~ "'}}\n");
 				auto error = collectException!ConfigFileException(loadConfig(configDir));

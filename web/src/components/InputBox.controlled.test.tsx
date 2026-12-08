@@ -307,7 +307,7 @@ describe("controlled InputBox", () => {
     mount("  send this  ", 0, attachments);
     expect(
       container.querySelector(".image-preview img")?.getAttribute("src"),
-    ).toBe("/api/draft-image?tid=71&id=stored");
+    ).toBe("/_/api/draft-image?tid=71&id=stored");
 
     await updateInput(() => {
       send().click();
