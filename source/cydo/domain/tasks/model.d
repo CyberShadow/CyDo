@@ -283,6 +283,7 @@ private:
     size_t[] bufferedReceiptIndices_;
     string[] pendingRaw_;
     bool[string] liveNativeTurnIds_;
+    string[] nativeTurnIds_;
     enum State : ubyte { uninitialized, loaded, deferred, loading }
     State     state_ = State.uninitialized;
     Watermark watermark_;
@@ -326,7 +327,17 @@ public:
     void noteLiveNativeTurn(string id)
     {
         assertInitialized();
-        liveNativeTurnIds_[id] = true;
+        if (id !in liveNativeTurnIds_)
+        {
+            liveNativeTurnIds_[id] = true;
+            nativeTurnIds_ ~= id;
+        }
+    }
+
+    const(string)[] nativeTurnIds() const
+    {
+        assert(isLoaded);
+        return nativeTurnIds_;
     }
 
     const(bool[string]) liveNativeTurnIds() const
@@ -508,6 +519,7 @@ public:
         pendingEvents_ = DataVec();
         pendingRaw_ = null;
         liveNativeTurnIds_ = null;
+        nativeTurnIds_ = null;
         historyMode_ = 0;
         watermark_ = wm;
         state_ = wm.isDeferred ? State.deferred : State.loaded;
@@ -556,11 +568,12 @@ public:
     }
 
     void completeDriverLoad(ulong generation, LoadedHistory loaded, ubyte mode,
-        scope bool delegate(const(char)[] envelope) skipPending = null)
+        scope bool delegate(const(char)[] envelope) skipPending = null, string[] replayNativeTurns = null)
     {
         assert(generation == generation_, "Driver load completed for a reset store");
         assert(state_ == State.loading && isDriverServed);
         historyMode_ = mode;
+        nativeTurnIds_ = replayNativeTurns ~ nativeTurnIds_;
         install(loaded, skipPending);
     }
 

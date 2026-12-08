@@ -454,7 +454,7 @@ class HistoryEventPipeline
 			td.history.completeDriverLoad(load.generation, move(loaded), value.mode,
 				prefixHasInit
 					? delegate bool(const(char)[] envelope) { return envelopeHasSessionInit(envelope); }
-					: null);
+					: null, value.nativeTurnIds);
 			try
 			{
 				queue.completingDriverLoad = true;

@@ -88,9 +88,15 @@ Promise!DriverHistory readThreadHistory(CodexRequest request, string threadId, s
 				items ~= page.data;
 				if (page.nextCursor.length > 0)
 					return readItems(page.nextCursor);
-				translateWhenReady(() => DriverHistory(
-					translateThreadHistory(thread, turns, items, systemKeyword, liveTurnIds()),
-					CodexHistoryMode.paginated));
+				translateWhenReady(() {
+					auto live = liveTurnIds();
+					string[] nativeTurns;
+					foreach (ref turn; turns)
+						if (turn.id !in live)
+							nativeTurns ~= turn.id;
+					return DriverHistory(translateThreadHistory(thread, turns, items, systemKeyword, live),
+						CodexHistoryMode.paginated, nativeTurns);
+				});
 			});
 	}
 

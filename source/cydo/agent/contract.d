@@ -385,6 +385,8 @@ struct DriverHistory
 	/// Boundaries are embedded in the translated event JSON.
 	TranslatedEvent[] events;
 	ubyte mode;
+	/// Native replay turns, including those without a visible history boundary.
+	string[] nativeTurnIds;
 }
 
 interface DriverServedHistoryAgent : Agent

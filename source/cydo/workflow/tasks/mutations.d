@@ -1106,21 +1106,20 @@ private:
 	private static string codexUndoScope(ref HistoryStore history, size_t matchedSeq,
 		CodexSession live, out int count, out bool bound)
 	{
-		import std.algorithm : canFind;
+		import std.algorithm : canFind, find;
 
 		auto turns = codexNativeTurnsFrom(history, matchedSeq);
+		assert(turns.length > 0, "Codex Undo must address a native turn");
 		string openTurn;
 		bound = live is null || live.openNativeTurn(openTurn);
 		if (openTurn.length > 0 && !turns.canFind(openTurn))
 			turns ~= openTurn;
-		// Once a turn ends, its boundary requires a user opener or an output
-		// item other than context compaction. System-framed prompts do not
-		// supply a user opener. Without one, item-less and compaction-only
-		// turns can be removed by thread/revert without being counted, even
-		// if the turn completed successfully, as with standalone compaction.
-		// Confirmation still refuses a scope that differs from the current one.
 		count = cast(int) turns.length;
-		return undoScope(count, turns);
+
+		// Native rollback removes the whole suffix, including turns that
+		// never acquired a countable boundary.
+		auto suffix = history.nativeTurnIds.find(turns[0]);
+		return undoScope(count, suffix.length > 0 ? suffix : turns);
 	}
 
 	/// Fork a Codex thread at the boundary the client names, which must be
@@ -2491,7 +2490,8 @@ unittest
 
 	HistoryStore history;
 	history.reset(Watermark.driverServed());
-	history.completeDriverLoad(history.beginDriverLoad(), move(loaded), CodexHistoryMode.paginated);
+	history.completeDriverLoad(history.beginDriverLoad(), move(loaded), CodexHistoryMode.paginated,
+		null, ["earlier", "t1", "compact"]);
 
 	HistoryBoundary boundary;
 	bool opensConversation;
@@ -2502,6 +2502,17 @@ unittest
 	assert(opensConversation);
 	assert(matchedSeq == 1);
 	assert(TaskMutationService.codexNativeTurnsFrom(history, 0) == ["t1"]);
+
+	int count;
+	bool bound;
+	auto scopeBeforeFailure = TaskMutationService.codexUndoScope(history, matchedSeq, null, count, bound);
+	assert(bound && count == 1);
+	assert(scopeBeforeFailure == TaskMutationService.undoScope(1, ["t1", "compact"]));
+	history.noteLiveNativeTurn("failed");
+	history.noteLiveNativeTurn("failed");
+	auto scopeAfterFailure = TaskMutationService.codexUndoScope(history, matchedSeq, null, count, bound);
+	assert(bound && count == 1);
+	assert(scopeAfterFailure == TaskMutationService.undoScope(1, ["t1", "compact", "failed"]));
 }
 
 // Codex fork and undo address the boundaries of the task's loaded history.
