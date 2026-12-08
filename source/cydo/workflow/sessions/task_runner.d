@@ -2262,6 +2262,26 @@ public:
 				return;
 			}
 
+			scope (success)
+			{
+				auto stopped = host_.getTask(tid);
+				if (stopped !is null && resumeSessionId.length == 0 && stopped.agentSessionId.length == 0
+					&& stopped.firstSubmissionAccepted && !stopped.processQueue.taskDeleted)
+				{
+					string body = "The agent stopped before it saved this conversation. ";
+					if (stopped.relationType == "subtask" || stopped.relationType == "continuation")
+					{
+						body ~= "The task prompt from task " ~ stopped.parentTid.to!string ~ " was not delivered";
+						body ~= stopped.error.length > 0 ? "."
+							: "; a message you send starts a new conversation without it.";
+					}
+					else
+						body ~= stopped.error.length > 0 ? "The earlier prompt was not delivered."
+							: "Your next message starts a new conversation without the earlier prompt.";
+					host_.appendTaskDiagnostic(tid, "Conversation not saved", body);
+				}
+			}
+
 			if (current.undoStopInProgress)
 			{
 				current.undoStopInProgress = false;
@@ -5894,7 +5914,8 @@ version (unittest) package(cydo) final class DeferredExitTestSession : AgentSess
 	void emitNativeSessionPersisted(string id) { nativeSessionPersisted(id); }
 	@property Nullable!MemoryKill memoryKill() { return memoryKillAtExit; }
 	@property Nullable!ExecFailure execFailure() { return execFailureAtExit; }
-	@property void onStderr(void delegate(string) callback) {}
+	void delegate(string) emitStderr;
+	@property void onStderr(void delegate(string) callback) { emitStderr = callback; }
 	@property void onExit(void delegate(int) callback) { exitCallback = callback; }
 	@property void onToolCallsAbandoned(void delegate() callback) {}
 	@property bool toolCallsSurviveStdinClose() { return false; }
@@ -7218,6 +7239,63 @@ unittest
 		assert(fixture.agent.sessions.length == (confirmed ? 2 : 1));
 		assert(fixture.nudges.length == (confirmed ? 1 : 0));
 		assert(fixture.agent.resumeId == (confirmed ? nativeId : ""));
+	}
+}
+
+@("Exit notices identify the prompt that an unsaved conversation lost")
+unittest
+{
+	foreach (relation; ["", "subtask", "continuation"])
+		foreach (exitKind; ["kill", "kill with stderr", "crash", "memory kill"])
+		{
+			auto scratch = TestDir("unsaved-conversation");
+			auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active, "");
+			fixture.task.relationType = relation;
+			fixture.task.parentTid = 42;
+			fixture.task.firstSubmissionAccepted = true;
+			if (exitKind == "kill" || exitKind == "kill with stderr")
+			{
+				fixture.task.sessionKilled = true;
+				fixture.task.wasKilledByUser = true;
+			}
+			if (exitKind == "kill with stderr")
+				fixture.agent.sessions[0].emitStderr("Captured stderr");
+			fixture.exit(exitKind == "memory kill");
+
+			enum prefix = "Conversation not saved\nThe agent stopped before it saved this conversation. ";
+			const hasError = exitKind != "kill";
+			assert((fixture.task.error.length > 0) == hasError);
+			string expected = relation.length == 0
+				? (hasError ? "The earlier prompt was not delivered."
+					: "Your next message starts a new conversation without the earlier prompt.")
+				: (hasError ? "The task prompt from task 42 was not delivered."
+					: "The task prompt from task 42 was not delivered; a message you send starts a new conversation without it.");
+			assert(fixture.diagnostics == [prefix ~ expected]);
+		}
+}
+
+@("Exit notices skip saved conversations and startup refusals")
+unittest
+{
+	foreach (scenario; ["persisted", "resumed", "startup"])
+	{
+		auto scratch = TestDir("saved-conversation");
+		auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active,
+			scenario == "resumed" ? "existing-session" : "");
+		fixture.task.firstSubmissionAccepted = true;
+		auto session = fixture.agent.sessions[0];
+		if (scenario == "persisted")
+		{
+			fixture.runner.host_.startJsonlWatch = (int tid) {};
+			fixture.runner.host_.setAgentSessionId = (int tid, string id) {};
+			session.nativeSessionStarted("new-session");
+			session.emitNativeSessionPersisted("new-session");
+		}
+		if (scenario == "startup")
+			session.failureAtExit = "CLI refused to start";
+		fixture.exit(false);
+		assert(fixture.diagnostics == (scenario == "startup"
+			? ["Agent startup failed\nCLI refused to start"] : []));
 	}
 }
 

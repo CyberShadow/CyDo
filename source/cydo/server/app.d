@@ -14275,6 +14275,8 @@ version (unittest) private void testSubmissionThroughExit(string scenario, bool 
 	assert(latestSession !is null && latestSession.gates.length == 1
 		&& task.status == TaskStatus.active);
 
+	enum unsavedExitErrorNotice =
+		"The agent stopped before it saved this conversation. The earlier prompt was not delivered.";
 	if (scenario == "kill during reap drain" || scenario == "kill during failed startup drain")
 	{
 		auto exiting = latestSession;
@@ -14301,7 +14303,8 @@ version (unittest) private void testSubmissionThroughExit(string scenario, bool 
 			assert(launchDiagnostics == ["Failed to resume session"]
 				&& launchDiagnosticBody.canFind("CYDO_CODEX_BIN"));
 		else
-			assert(launchDiagnostics.length == 0 && task.error == "Process exited unexpectedly");
+			assert(launchDiagnostics == ["Conversation not saved"] && task.error == "Process exited unexpectedly"
+				&& launchDiagnosticBody == unsavedExitErrorNotice);
 		return;
 	}
 
@@ -14316,7 +14319,8 @@ version (unittest) private void testSubmissionThroughExit(string scenario, bool 
 			exiting.stderrHandler(stderr);
 		exiting.deliverServerExit(scenario == "ordinary status 1" ? 1 : 143);
 		drainNextTicks();
-		assert(launchDiagnostics.length == 0 && task.history.lineage == originalLineage);
+		assert(launchDiagnostics == ["Conversation not saved"] && task.history.lineage == originalLineage
+			&& launchDiagnosticBody == unsavedExitErrorNotice);
 		assert(task.error == (stderr.length ? stderr : "Process exited unexpectedly"));
 		return;
 	}
@@ -14360,6 +14364,8 @@ version (unittest) private void testSubmissionThroughExit(string scenario, bool 
 			}
 			void result()
 			{
+				old.emitNativeSessionStarted("held-end-session");
+				old.emitNativeSessionPersisted("held-end-session");
 				old.outputHandler_(TranslatedEvent(
 					`{"type":"turn/result","subtype":"success","result":"finished"}`, null));
 				drainNextTicks();
@@ -22751,6 +22757,7 @@ version (unittest) private void assertRejectedYieldGateReminder(RejectedYieldRet
 	}
 	if (liveSession)
 	{
+		task.agentSessionId = "yielded-session";
 		configureControllableSessionHost(host, agent);
 		app.taskSessionRunner = new FollowUpExitRunner(root, host);
 		app.taskSessionRunner.spawnTaskSession(child);
