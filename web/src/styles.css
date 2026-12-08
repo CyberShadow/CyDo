@@ -1798,10 +1798,8 @@ button.task-bar-title {
 
 .tool-subtitle-path,
 .tool-subtitle-path *,
-.markdown .local-file-link-label,
-.markdown .local-file-link-label *,
-.local-file-link.local-file-link-inert,
-.local-file-link.local-file-link-inert *,
+.markdown .local-file-link-label code,
+.local-file-link.local-file-link-inert code,
 .local-file-expansion-caption,
 .expandable-row-label,
 .expandable-row-label :where(:not(.tool-subtitle-tag, .btn-copy, .btn-copy *)),
@@ -2218,7 +2216,6 @@ button.task-bar-title {
   code {
   padding: 0;
   background: none;
-  font: inherit;
 }
 
 .markdown .git-commit-hash,
@@ -5265,6 +5262,7 @@ a.task-link:hover,
 
 .file-reference-chip > .local-file-link-label {
   min-width: 0;
+  color: var(--text);
   overflow: hidden;
   text-overflow: ellipsis;
 }

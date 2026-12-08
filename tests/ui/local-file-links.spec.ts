@@ -40,16 +40,23 @@ test(
     await expect(image).toHaveJSProperty("naturalWidth", 1);
 
     const richLabel = reply.getByRole("link", { name: "File label bold" });
-    const pathStyle = await richLabel.evaluate((label) => {
-      const style = getComputedStyle(label);
+    const styleOf = (element: Element) => {
+      const style = getComputedStyle(element);
       return { color: style.color, family: style.fontFamily };
-    });
-    for (const tag of ["code", "em", "strong"]) {
+    };
+    const pathStyle = await shotPanel.locator("figcaption").evaluate(styleOf);
+    const labelStyle = await richLabel.evaluate(styleOf);
+    expect(labelStyle.family).not.toBe(pathStyle.family);
+    const code = richLabel.locator("code");
+    await expect(code).toHaveCSS("font-size", "13px");
+    await expect(code).toHaveCSS("font-weight", "400");
+    await expect(code).toHaveCSS("font-family", pathStyle.family);
+    await expect(code).toHaveCSS("color", pathStyle.color);
+    for (const tag of ["em", "strong"]) {
       const text = richLabel.locator(tag);
       await expect(text).toHaveCSS("font-size", "13px");
-      await expect(text).toHaveCSS("font-weight", "400");
-      await expect(text).toHaveCSS("font-family", pathStyle.family);
-      await expect(text).toHaveCSS("color", pathStyle.color);
+      await expect(text).toHaveCSS("font-family", labelStyle.family);
+      await expect(text).toHaveCSS("color", labelStyle.color);
     }
 
     const notes = reply.getByRole("listitem").filter({

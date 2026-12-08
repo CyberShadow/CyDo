@@ -302,6 +302,13 @@ describe("Markdown local file layout", () => {
     expect(actions.lastElementChild).toBe(toggle);
   });
 
+  it("renders code spans in an embed's alt text as code", async () => {
+    const root = await mount("![the `plot.png` chart](/w/plot.png)");
+    const label = root.querySelector("a.local-file-link-label")!;
+    expect(label.textContent).toBe("the plot.png chart");
+    expect(label.querySelector("code")?.textContent).toBe("plot.png");
+  });
+
   it("places local embed controls after an enclosing web link", async () => {
     const root = await mount(
       "[**![shot](/w/shot.png)**](https://example.org/).",

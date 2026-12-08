@@ -1001,6 +1001,13 @@ function linkLabelText(node: RootContent | PhrasingContent): string {
   return isParent(node) ? node.children.map(linkLabelText).join("") : "";
 }
 
+// Incremark keeps an image's alt text as written, including code spans.
+function imageAltLabel(alt: string) {
+  return alt
+    .split(/`([^`]+)`/)
+    .map((part, index) => (index % 2 ? <code key={index}>{part}</code> : part));
+}
+
 function InlineLink({ node }: { node: FileLinkNode }) {
   const source = useContext(FlowMetadataContext).markdown.get(node);
   const markdown = useAnnotation(source);
@@ -1055,7 +1062,7 @@ function InlineLink({ node }: { node: FileLinkNode }) {
     node.type === "link" ? (
       <InlineChildren nodes={node.children} />
     ) : (
-      (node.alt ?? "")
+      imageAltLabel(node.alt ?? "")
     );
   if (link.kind === "web") {
     const { url } = link;
