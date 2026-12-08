@@ -1424,6 +1424,8 @@ class ClaudeCodeAgent : Agent
 			"--max-turns", "1",
 			"--tools", "",
 			"--no-session-persistence",
+			"--system-prompt", "Follow the instructions in the user message.",
+			"--disallowedTools", "mcp__*",
 		];
 		// an empty alias means no explicit model; omit the flag so claude
 		// uses its own configured default
@@ -1444,8 +1446,25 @@ class ClaudeCodeAgent : Agent
 
 		ProcessLaunch launch; // .init: no cmdPrefix
 
+		auto args = buildOneShotArgs("claude", "hi", "", "", launch);
+		assert(args[0] == "claude");
+
+		string valueFor(string flag)
+		{
+			auto index = args.countUntil(flag);
+			assert(index >= 0, flag);
+			return args[index + 1];
+		}
+
+		assert(valueFor("--system-prompt") == "Follow the instructions in the user message.");
+		assert(valueFor("--tools") == "");
+		assert(valueFor("--disallowedTools") == "mcp__*");
+		assert(!args.canFind("--strict-mcp-config"));
+		assert(!args.canFind("--setting-sources"));
+		assert(!args.canFind("--settings"));
+
 		// an empty alias omits --model entirely
-		assert(!buildOneShotArgs("claude", "hi", "", "", launch).canFind("--model"));
+		assert(!args.canFind("--model"));
 
 		// a resolved model is passed through as `--model <x>`
 		auto withModel = buildOneShotArgs("claude", "hi", "opus", "", launch);
@@ -1459,13 +1478,65 @@ class ClaudeCodeAgent : Agent
 		auto withEffort = buildOneShotArgs("claude", "hi", "opus", "xhigh", launch);
 		auto j = withEffort.countUntil("--effort");
 		assert(j >= 0 && withEffort[j + 1] == "xhigh");
+
+		launch.cmdPrefix = ["sandbox", "--"];
+		assert(buildOneShotArgs("claude", "hi", "", "", launch) == ["sandbox", "--"] ~ args);
+	}
+
+	private static string[string] prepareOneShotEnvironment(ref ProcessLaunch launch,
+		ref ResolvedSandbox oneShotSandbox)
+	{
+		import std.process : environment;
+
+		string[string] oneShotEnv = [
+			"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+			"CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1",
+		];
+		if (launch.cmdPrefix is null)
+		{
+			oneShotEnv["PATH"] = environment.get("PATH", "");
+			oneShotEnv["HOME"] = environment.get("HOME", "");
+			return oneShotEnv;
+		}
+
+		oneShotSandbox = launch.sandbox;
+		oneShotSandbox.env = launch.sandbox.env.dup;
+		oneShotSandbox.tempFiles = null;
+		foreach (key, value; oneShotEnv)
+			oneShotSandbox.env[key] = value;
+		launch.cmdPrefix = buildCommandPrefix(oneShotSandbox, launch.workDir);
+		return null;
+	}
+
+	unittest
+	{
+		import std.algorithm : canFind;
+
+		ProcessLaunch direct;
+		ResolvedSandbox directSandbox;
+		auto env = prepareOneShotEnvironment(direct, directSandbox);
+		assert(env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1");
+		assert(env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1");
+		assert("HOME" in env && "PATH" in env);
+		assert(direct.cmdPrefix is null);
+
+		ProcessLaunch cached;
+		cached.sandbox.env["PATH"] = "/agent-bin-only";
+		cached.cmdPrefix = buildCommandPrefix(cached.sandbox, "");
+		auto oneShot = cached;
+		ResolvedSandbox oneShotSandbox;
+		assert(prepareOneShotEnvironment(oneShot, oneShotSandbox) is null);
+		assert(oneShot.cmdPrefix.canFind("PATH=/agent-bin-only"));
+		assert(oneShot.cmdPrefix.canFind("CLAUDE_CODE_DISABLE_CLAUDE_MDS=1"));
+		assert(oneShot.cmdPrefix.canFind("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"));
+		assert(cached.sandbox.env == ["PATH": "/agent-bin-only"]);
+		assert(!cached.cmdPrefix.canFind("CLAUDE_CODE_DISABLE_CLAUDE_MDS=1"));
+		assert(!cached.cmdPrefix.canFind("CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"));
 	}
 
 	Promise!string completeOneShot(string prompt, string modelClass,
 		ProcessLaunch launch, string workspace)
 	{
-		import std.path : buildPath;
-		import std.process : environment;
 		import std.string : strip;
 		import ae.utils.promise : Promise;
 
@@ -1474,22 +1545,19 @@ class ClaudeCodeAgent : Agent
 			? launch.executablePath
 			: executableName(launch.sandbox.env);
 
-		string[string] env = [
-			"PATH": environment.get("PATH", ""),
-			"HOME": environment.get("HOME", ""),
-		];
-
+		ResolvedSandbox oneShotSandbox;
 		auto spec = resolveModelSpec(modelClass);
-		auto args = buildOneShotArgs(claudeBin, prompt, spec.model, spec.effort, launch);
-
-		auto procEnv = launch.cmdPrefix is null ? env : null;
-
 		AgentProcess proc;
 		try
+		{
+			auto procEnv = prepareOneShotEnvironment(launch, oneShotSandbox);
+			auto args = buildOneShotArgs(claudeBin, prompt, spec.model, spec.effort, launch);
 			proc = new AgentProcess(args, procEnv, noStdin: true,
 				mode: FramingMode.raw, logName: "claude-oneshot");
+		}
 		catch (Exception e)
 		{
+			cleanup(oneShotSandbox);
 			errorf("completeOneShot: failed to spawn claude: %s", e.msg);
 			promise.reject(new Exception("failed to spawn claude: " ~ e.msg));
 			return promise;
@@ -1507,6 +1575,7 @@ class ClaudeCodeAgent : Agent
 		};
 
 		proc.onExit = (int status) {
+			cleanup(oneShotSandbox);
 			tracef("claude oneshot exit: status=%d stdout=%d bytes stderr=%d bytes",
 				status, responseText.length, stderrText.length);
 			if (status != 0)
