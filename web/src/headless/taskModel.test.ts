@@ -741,7 +741,6 @@ it("bounds receipt copies in headless live delivery and history replay", () => {
     }).toThrow(/duplicate user receipt/i);
   }
 });
-
 // TaskModel applies frames synchronously with no rAF buffer, so the browser's
 // before-rAF and after-rAF disconnect orderings collapse into one.
 describe("TaskModel stashed history for an adopted task", () => {
@@ -798,5 +797,130 @@ describe("TaskModel stashed history for an adopted task", () => {
     expect(restashed?.history.historyCheckpoint).toEqual(
       original.history.historyCheckpoint,
     );
+  });
+});
+
+describe("TaskModel stashed history during deferred task-list bootstrap", () => {
+  function stashTask(tid: number) {
+    const model = new TaskModel();
+    model.applyControl({
+      type: "tasks_list",
+      complete: true,
+      tasks: [taskListEntry({ tid, title: "Before reconnect" })],
+    });
+    model.requestHistory(tid, "replace");
+    model.applyControl({
+      type: "task_history_start",
+      outline: [],
+      tid,
+      total: 1,
+      window_start: 0,
+      history_length: 1,
+      user_before_window: false,
+      epoch: "test-epoch",
+      generation: 1,
+    });
+    model.applyEvent(tid, userMessage("Saved prompt"), 0, undefined, {
+      base: null,
+    });
+    model.applyControl({ type: "task_history_end", tid });
+    const uuid = model.tasks.get(tid)!.uuid;
+    return { uuid, stashed: model.stashHistory() };
+  }
+
+  it("consumes the stash once when task_updated precedes the task's list row", () => {
+    const { uuid, stashed } = stashTask(2);
+    const reconnected = new TaskModel(stashed);
+    reconnected.applyControl({
+      type: "tasks_list",
+      complete: false,
+      tasks: [taskListEntry({ tid: 1, title: "Root" })],
+    });
+
+    reconnected.applyControl({
+      type: "task_updated",
+      task: taskListEntry({ tid: 2, title: "Live update" }),
+    });
+    expect(reconnected.tasks.get(2)?.uuid).toBe(uuid);
+    expect(reconnected.tasks.get(2)?.resume?.phase).toBe("awaiting");
+    expect(reconnected.tasks.get(2)?.title).toBe("Live update");
+
+    reconnected.requestHistory(2, "resume");
+    expect(reconnected.tasks.get(2)?.historyRequests).toEqual(["resume"]);
+
+    reconnected.applyControl({
+      type: "tasks_list",
+      complete: true,
+      tasks: [taskListEntry({ tid: 2, title: "Catalog row" })],
+    });
+    expect(reconnected.tasks.get(2)?.uuid).toBe(uuid);
+    expect(reconnected.tasks.get(2)?.resume?.phase).toBe("awaiting");
+    expect(reconnected.tasks.get(2)?.title).toBe("Catalog row");
+    expect(reconnected.tasks.get(2)?.historyRequests).toEqual(["resume"]);
+  });
+
+  it("drops the stash when task_deleted precedes the task's list row", () => {
+    const { uuid, stashed } = stashTask(2);
+    const reconnected = new TaskModel(stashed);
+    reconnected.applyControl({
+      type: "tasks_list",
+      complete: false,
+      tasks: [taskListEntry({ tid: 1, title: "Root" })],
+    });
+
+    reconnected.applyControl({ type: "task_deleted", tid: 2 });
+    reconnected.applyControl({
+      type: "tasks_list",
+      complete: true,
+      tasks: [taskListEntry({ tid: 2, title: "Fresh row" })],
+    });
+    expect(reconnected.tasks.get(2)?.uuid).not.toBe(uuid);
+    expect(reconnected.tasks.get(2)?.resume).toBeUndefined();
+  });
+
+  it("drops the stash when task_reload precedes the task's list row", () => {
+    const { uuid, stashed } = stashTask(2);
+    const reconnected = new TaskModel(stashed);
+    reconnected.applyControl({
+      type: "tasks_list",
+      complete: false,
+      tasks: [taskListEntry({ tid: 1, title: "Root" })],
+    });
+
+    reconnected.applyControl({ type: "task_reload", tid: 2, reason: "exit" });
+    reconnected.applyControl({
+      type: "tasks_list",
+      complete: true,
+      tasks: [taskListEntry({ tid: 2, title: "Reloaded row" })],
+    });
+    expect(reconnected.tasks.get(2)?.uuid).not.toBe(uuid);
+    expect(reconnected.tasks.get(2)?.resume).toBeUndefined();
+  });
+
+  it("gives a fresh uuid after task_updated adoption is followed by task_reload and reconnect", () => {
+    const { uuid, stashed } = stashTask(2);
+    const reconnected = new TaskModel(stashed);
+    reconnected.applyControl({
+      type: "tasks_list",
+      complete: false,
+      tasks: [taskListEntry({ tid: 1, title: "Root" })],
+    });
+
+    reconnected.applyControl({
+      type: "task_updated",
+      task: taskListEntry({ tid: 2, title: "Live update" }),
+    });
+    expect(reconnected.tasks.get(2)?.uuid).toBe(uuid);
+    reconnected.applyControl({ type: "task_reload", tid: 2, reason: "exit" });
+    expect(reconnected.stashHistory().has(2)).toBe(false);
+
+    const nextConnection = new TaskModel(reconnected.stashHistory());
+    nextConnection.applyControl({
+      type: "tasks_list",
+      complete: true,
+      tasks: [taskListEntry({ tid: 2, title: "Fresh row" })],
+    });
+    expect(nextConnection.tasks.get(2)?.uuid).not.toBe(uuid);
+    expect(nextConnection.tasks.get(2)?.resume).toBeUndefined();
   });
 });

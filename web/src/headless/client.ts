@@ -35,6 +35,9 @@ export class WaitTimeoutError extends Error {
   }
 }
 
+interface ConnectOptions {
+  focus?: number;
+}
 export class HarnessClient {
   private model = new TaskModel();
   private readonly priorDiagnostics = new Set<string>();
@@ -85,8 +88,8 @@ export class HarnessClient {
   private socket: WebSocket | undefined;
   private protocolGate?: ServerFrameGate;
 
-  constructor() {
-    this.connect();
+  constructor(options: ConnectOptions = {}) {
+    this.connect(options);
   }
 
   private createHistoryRequests() {
@@ -107,8 +110,10 @@ export class HarnessClient {
     });
   }
 
-  private connect() {
-    const socket = new WebSocket(`ws://127.0.0.1:3940${serverEndpoints.ws}`);
+  private connect({ focus }: ConnectOptions) {
+    const url = new URL(`ws://127.0.0.1:3940${serverEndpoints.ws}`);
+    if (focus !== undefined) url.searchParams.set("focus", String(focus));
+    const socket = new WebSocket(url.href);
     this.socket = socket;
     const protocolGate = new ServerFrameGate(() => {
       this.failure = new Error("Server protocol fingerprint mismatch");
@@ -221,9 +226,7 @@ export class HarnessClient {
     this.model.applyControl(msg);
     switch (msg.type) {
       case "tasks_list":
-        for (const entry of msg.tasks)
-          if (this.tasks.get(entry.tid)?.resume?.phase === "awaiting")
-            this.historyRequests.subscribe(entry.tid);
+        for (const entry of msg.tasks) this.observeTaskSnapshot(entry.tid);
         this.ready ||= msg.complete;
         break;
       case "task_created": {
@@ -244,6 +247,7 @@ export class HarnessClient {
         break;
       }
       case "task_updated":
+        this.observeTaskSnapshot(msg.task.tid);
         if (normalizeParentTid(msg.task.parent_tid) !== undefined)
           this.historyRequests.subscribe(msg.task.tid);
         break;
@@ -257,6 +261,11 @@ export class HarnessClient {
         else this.historyRequests.reloadSubscribed(msg.tid);
         break;
     }
+  }
+
+  private observeTaskSnapshot(tid: number) {
+    if (this.tasks.get(tid)?.resume?.phase === "awaiting")
+      this.historyRequests.subscribe(tid);
   }
 
   holdHistoryReloads(tid: number): () => void {
@@ -751,9 +760,9 @@ export class HarnessClient {
     this.close();
   }
 
-  async reconnect() {
+  async reconnect(options: ConnectOptions = {}) {
     if (this.socket) throw new Error("WebSocket is already connected");
-    this.connect();
+    this.connect(options);
     await this.waitForTaskList();
   }
 

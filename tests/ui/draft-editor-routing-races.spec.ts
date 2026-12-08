@@ -55,7 +55,8 @@ interface InitialSnapshotHold {
   targetSnapshotHeld(): boolean;
   targetSnapshotDelivered(): boolean;
   earlyTaskEntry(tid: number): TaskListEntry | null;
-  heldTargetTaskEntry(): TaskListEntry | null;
+  earlyListPackets(): number;
+  heldTaskEntry(tid: number): TaskListEntry | null;
   heldTargetPacketComplete(): boolean | null;
   terminalPacketDelivered(): boolean;
   targetFrameOrder(): number | null;
@@ -198,7 +199,7 @@ async function installInitialSnapshotHold(
   let state: SnapshotReleaseState = "waiting";
   let deliveredTargetSnapshot = false;
   let deliveredTerminalPacket = false;
-  let heldTargetEntry: TaskListEntry | null = null;
+  let earlyListPackets = 0;
   let heldTargetPacketComplete: boolean | null = null;
   let heldTargetFrameOrder: number | null = null;
   let replaying = false;
@@ -220,6 +221,7 @@ async function installInitialSnapshotHold(
       if (taskEntry(serverFrame.frame, targetTid))
         deliveredTargetSnapshot = true;
       if (state === "waiting" && list) {
+        ++earlyListPackets;
         for (const entry of list.tasks) earlyTaskEntries.set(entry.tid, entry);
       }
       if (replaying) releasedFrameOrder.push(serverFrame.order);
@@ -244,7 +246,6 @@ async function installInitialSnapshotHold(
       const targetEntry = taskEntry(serverFrame.frame, targetTid);
       if (targetEntry) {
         state = "holding";
-        heldTargetEntry = targetEntry;
         heldTargetPacketComplete = tasksListFrame(serverFrame.frame)!.complete;
         heldTargetFrameOrder = serverFrame.order;
         heldServerFrames.push(serverFrame);
@@ -284,7 +285,8 @@ async function installInitialSnapshotHold(
     targetSnapshotHeld: () => state === "holding",
     targetSnapshotDelivered: () => deliveredTargetSnapshot,
     earlyTaskEntry: (tid) => earlyTaskEntries.get(tid) ?? null,
-    heldTargetTaskEntry: () => heldTargetEntry,
+    earlyListPackets: () => earlyListPackets,
+    heldTaskEntry: (tid) => taskEntry(heldServerFrames[0]?.frame ?? null, tid),
     heldTargetPacketComplete: () => heldTargetPacketComplete,
     terminalPacketDelivered: () => deliveredTerminalPacket,
     targetFrameOrder: () => heldTargetFrameOrder,
@@ -310,7 +312,9 @@ test("direct task route opens its own editor after the initial snapshot", async 
   await seedPage.goto(baseURL!);
   await enterSession(seedPage);
   const persistedAgent = await seedPage
-    .locator('.agent-picker:visible option:not(:checked):not(:disabled):not([value=""])')
+    .locator(
+      '.agent-picker:visible option:not(:checked):not(:disabled):not([value=""])',
+    )
     .first()
     .evaluate((option: HTMLOptionElement) => option.value);
   expect(persistedAgent).toBeTruthy();
@@ -521,8 +525,7 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
         if (node.textContent?.includes(notFoundText)) state.sawNotFound = true;
         if (!(node instanceof Element)) return;
         state.loadingItems += direction * count(node, ".sidebar-loading-item");
-        state.connectedStatuses +=
-          direction * count(node, connectedBar);
+        state.connectedStatuses += direction * count(node, connectedBar);
       };
       const observer = new MutationObserver((records) => {
         for (const record of records) {
@@ -562,6 +565,16 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
     else beginObservation();
   }, `Task ${childTid} not found`);
 
+  // Keep the child in its normal bucket for the late-row scenario.
+  await page.addInitScript(() => {
+    window.WebSocket = class extends window.WebSocket {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        const target = new URL(url, location.href);
+        if (target.pathname === "/_/ws") target.searchParams.delete("focus");
+        super(target, protocols);
+      }
+    };
+  });
   const proxy = await installInitialSnapshotHold(page, childTid);
   await page.goto(childURL);
   await expect.poll(() => proxy.targetSnapshotHeld()).toBe(true);
@@ -573,7 +586,7 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
     child_count: 1,
     archived: false,
   });
-  expect(proxy.heldTargetTaskEntry()).toMatchObject({
+  expect(proxy.heldTaskEntry(childTid)).toMatchObject({
     tid: childTid,
     parent_tid: parentTid,
     archived: true,
@@ -607,7 +620,9 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
   await parentRow.click();
   await expect(page).toHaveURL(parentURL);
   expect(proxy.connectionCount()).toBe(initialSocketCount);
-  const loadingBanner = page.locator('.task-bar[data-connection="loading"]:visible');
+  const loadingBanner = page.locator(
+    '.task-bar[data-connection="loading"]:visible',
+  );
   await expect(loadingBanner).toHaveCount(1);
   await expect(loadingBanner.locator(".task-bar-agent")).toHaveAttribute(
     "title",
@@ -654,7 +669,9 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
   });
   await expect(parentPlaceholder).toHaveCount(0);
   await expect(page.locator(".sidebar-loading-item")).toHaveCount(0);
-  const connectedBanner = page.locator('.task-bar[data-connection="connected"]:visible');
+  const connectedBanner = page.locator(
+    '.task-bar[data-connection="connected"]:visible',
+  );
   await expect(connectedBanner).toHaveCount(1);
   await expect(taskLoading).toHaveCount(0);
   await expect(
@@ -682,4 +699,46 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
     };
     observerWindow.__cydoHeldBootstrapObserver?.observer?.disconnect();
   });
+
+  const focusedContext = await browser.newContext({ baseURL });
+  try {
+    const focusedPage = await focusedContext.newPage();
+    const focusedProxy = await installInitialSnapshotHold(
+      focusedPage,
+      childTid,
+    );
+    await focusedPage.goto(childURL);
+    await expect.poll(() => focusedProxy.targetSnapshotHeld()).toBe(true);
+    expect(focusedProxy.earlyListPackets()).toBe(0);
+    expect(focusedProxy.heldTargetPacketComplete()).toBe(false);
+    expect(focusedProxy.heldTaskEntry(parentTid)).toMatchObject({
+      tid: parentTid,
+      child_count: 1,
+      archived: false,
+    });
+    expect(focusedProxy.heldTaskEntry(childTid)).toMatchObject({
+      tid: childTid,
+      parent_tid: parentTid,
+      archived: true,
+    });
+    expect(focusedProxy.terminalPacketDelivered()).toBe(false);
+
+    focusedProxy.release();
+    await expect.poll(() => focusedProxy.terminalPacketDelivered()).toBe(true);
+    await expect(focusedPage).toHaveURL(childURL);
+    await expect(
+      focusedPage.locator(`.sidebar-item[data-tid="${parentTid}"]`),
+    ).toBeVisible();
+    await expect(
+      focusedPage.locator(`.sidebar-item[data-tid="${childTid}"].active`),
+    ).toBeVisible();
+    await expect(focusedPage.locator(".sidebar-loading-item")).toHaveCount(0);
+    await expect(assistantText(focusedPage, childMarker).last()).toBeVisible({
+      timeout: responseTimeout(agentType),
+    });
+    expect(focusedProxy.createRequests).toEqual([]);
+    expect(focusedProxy.deleteRequests).toEqual([]);
+  } finally {
+    await focusedContext.close();
+  }
 });

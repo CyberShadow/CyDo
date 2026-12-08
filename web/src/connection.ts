@@ -1,4 +1,5 @@
 import type { SuggestionOutcome } from "./ordinaryDraftStore";
+import { parseTaskId, readBrowserRoute } from "./routing";
 import { serverEndpoints } from "./serverEndpoints";
 import type {
   RemoveDraftImagesRequest,
@@ -93,12 +94,13 @@ export class Connection {
     const generation = ++this.socketGeneration;
 
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const buildQuery = this.frontendBuildId
-      ? `?build_id=${encodeURIComponent(this.frontendBuildId)}`
-      : "";
-    const ws = new WebSocket(
-      `${proto}//${location.host}${serverEndpoints.ws}${buildQuery}`,
-    );
+    const url = new URL(`${proto}//${location.host}${serverEndpoints.ws}`);
+    if (this.frontendBuildId)
+      url.searchParams.set("build_id", this.frontendBuildId);
+    const focus = parseTaskId(readBrowserRoute().tid);
+    if (focus !== null && focus > 0 && focus <= 2_147_483_647)
+      url.searchParams.set("focus", String(focus));
+    const ws = new WebSocket(url.href);
     this.ws = ws;
     this.status = "connecting";
     ws.binaryType = "arraybuffer";

@@ -144,6 +144,10 @@ export function canonicalTaskRedirect(args: {
   return taskPath(taskWorkspace, taskProject, tid);
 }
 
+export function readBrowserRoute(): ReturnType<typeof parseRoute> {
+  return parseRoute(location.pathname);
+}
+
 /** Convert a canonical numeric task ID to its TID. */
 export function parseTaskId(id: string | null): number | null {
   if (id === null) return null;

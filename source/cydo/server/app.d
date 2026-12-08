@@ -1139,6 +1139,7 @@ class App
 		infof("shutdown() called, cleaning up resources");
 		shuttingDown = true;
 		idleHistoryRelease.close();
+		taskList.cancelBootstraps();
 		discoveryService.close();
 		derivedTextJobs.close();
 		foreach (ref task; tasks)
@@ -1225,7 +1226,7 @@ class App
 	}
 
 	package(cydo.server) void onWebSocketAccepted(WebSocketAdapter ws, string frontendBuildId = "",
-		WebSocketFeed feed = WebSocketFeed.app)
+		WebSocketFeed feed = WebSocketFeed.app, int focusTid = 0)
 	{
 		if (feed == WebSocketFeed.attention)
 			return taskList.openAttentionFeed(clientHub, ws);
@@ -1237,9 +1238,7 @@ class App
 		ws.send(Data(buildWorkspacesList(discoveryService.workspacesInfo).representation));
 		taskTypeSubscriptions.serve(ws, "", "");
 		ws.send(Data(buildAgentsList(runtimeState.snapshotAgentEntries(), config.default_agent).representation));
-		auto taskListPackets = taskList.buildCurrentTasksListPackets(ws);
-		foreach (packet; taskListPackets)
-			ws.send(Data(packet.representation));
+		taskList.startBootstrap(ws, focusTid, clientHub);
 		ws.send(Data(notices.listMessage().representation));
 		if (discoveryService.scanInProgress)
 			ws.send(Data(toJson(ScanStatusMessage("scan_status", true)).representation));
@@ -1250,6 +1249,7 @@ class App
 	package(cydo.server) void onWebSocketDisconnected(WebSocketAdapter ws, string reason, DisconnectType type)
 	{
 		draftSync.connectionClosed(ws, reason, type);
+		taskList.cancelBootstrap(ws);
 		clientHub.removeAttention(ws);
 		clientHub.remove(ws);
 		taskTypeSubscriptions.connectionClosed(ws);

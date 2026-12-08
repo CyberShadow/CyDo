@@ -129,12 +129,17 @@ describe("outbox task reload", () => {
     entries.set(storageKey, JSON.stringify([imageSend]));
 
     expect(outbox.byTid(1)).toEqual([imageSend]);
+    expect(outbox.hasTask(1)).toBe(true);
+    expect(outbox.hasTask(41)).toBe(false);
     expect(outbox.hiddenDraftImageIds(1)).toEqual(new Set(["image-1"]));
     expect(setItem).not.toHaveBeenCalled();
 
     outbox.acceptSend(1, imageSend.nonce);
     expect(JSON.parse(entries.get(storageKey)!)).toEqual([]);
     expect(JSON.parse(entries.get(ledgerKey)!)).toEqual({ 1: ["image-1"] });
+    expect(outbox.hasTask(1)).toBe(true);
+    outbox.removeForTask(1);
+    expect(outbox.hasTask(1)).toBe(false);
   });
 
   it("writes the legacy array for an explicit removal even when there is no entry", () => {

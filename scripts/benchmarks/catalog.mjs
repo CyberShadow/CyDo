@@ -2,6 +2,7 @@ import { EventEmitter, once } from "node:events";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { setImmediate } from "node:timers/promises";
 
 import { preview } from "../../web/node_modules/vite/dist/node/index.js";
 import { WebSocketServer } from "../../web/node_modules/ws/wrapper.mjs";
@@ -144,13 +145,38 @@ for (const row of buckets.flat())
   if (row.parent_tid) buckets[0][row.parent_tid - 1].child_count++;
 for (const bucket of buckets)
   bucket.sort((a, b) => a.parent_tid - b.parent_tid || a.tid - b.tid);
-const packets = buckets.map((bucket, index) =>
-  JSON.stringify({
-    type: "tasks_list",
-    complete: index === buckets.length - 1,
-    tasks: bucket,
-  }),
-);
+const rowsByTid = new Map(buckets.flat().map((row) => [row.tid, row]));
+function* packets(focus) {
+  const closure = new Set();
+  if (rowsByTid.has(focus)) {
+    for (
+      let row = rowsByTid.get(focus);
+      row;
+      row = rowsByTid.get(row.parent_tid)
+    )
+      closure.add(row.tid);
+    for (const row of rowsByTid.values())
+      if (row.parent_tid === focus) closure.add(row.tid);
+  }
+  for (const [index, bucket] of buckets.entries()) {
+    const tasks =
+      index === 0
+        ? bucket.concat(
+            [...closure]
+              .map((tid) => rowsByTid.get(tid))
+              .filter((row) => !bucket.includes(row)),
+          )
+        : bucket.filter(({ tid }) => !closure.has(tid));
+    yield {
+      count: tasks.length,
+      payload: JSON.stringify({
+        type: "tasks_list",
+        complete: index === buckets.length - 1,
+        tasks,
+      }),
+    };
+  }
+}
 const hello = JSON.stringify({
   type: "server_status",
   protocol_fingerprint: fingerprint,
@@ -191,13 +217,14 @@ const wss = new WebSocketServer({ server: server.httpServer, path: "/_/ws" });
 const connections = new EventEmitter();
 wss.on("connection", (socket, request) => {
   socket.on("error", (error) => console.error(error));
-  if (new URL(request.url, upstream).searchParams.get("feed") === "attention") {
+  const query = new URL(request.url, upstream).searchParams;
+  if (query.get("feed") === "attention") {
     socket.send(JSON.stringify({ type: "attention_snapshot", tids: [] }));
     return;
   }
   socket.send(hello);
   socket.send(workspaces);
-  connections.emit("app", socket);
+  connections.emit("app", socket, Number(query.get("focus")));
 });
 const browser = await launchChromium();
 
@@ -220,7 +247,7 @@ async function sample(profile = false) {
         cause: error,
       });
     });
-    const [[socket]] = await Promise.all([
+    const [[socket, focus]] = await Promise.all([
       admitted,
       page.goto(proxyOrigin + route),
     ]);
@@ -242,7 +269,13 @@ async function sample(profile = false) {
       await cdp.send("Profiler.setSamplingInterval", { interval: 250 });
       await cdp.send("Profiler.start");
     }
-    for (const packet of packets) socket.send(packet, { binary: true });
+    const packetSizes = { counts: [], bytes: [] };
+    for (const { count, payload } of packets(focus)) {
+      packetSizes.counts.push(count);
+      packetSizes.bytes.push(Buffer.byteLength(payload));
+      socket.send(payload, { binary: true });
+      await setImmediate();
+    }
     try {
       await page.waitForFunction(
         () =>
@@ -275,7 +308,7 @@ async function sample(profile = false) {
         welcomeMounted: !!document.querySelector(".welcome-page"),
       };
     });
-    validateCatalogTrial(result, packets.length, route);
+    validateCatalogTrial(result, packetSizes.counts.length, route);
     assert(!errors.length, JSON.stringify(errors));
 
     if (!profile) return result;
@@ -284,7 +317,7 @@ async function sample(profile = false) {
     result.navigationStart = navigationStart;
     await cdp.send("HeapProfiler.collectGarbage");
     result.retainedHeap = await cdp.send("Runtime.getHeapUsage");
-    return { trial: result, profileData };
+    return { trial: result, profileData, packetSizes };
   } finally {
     await context.close();
   }
@@ -293,7 +326,7 @@ async function sample(profile = false) {
 try {
   const trials = [];
   for (let round = 0; round < runs; round++) trials.push(await sample());
-  const { trial, profileData } = await sample(true);
+  const { trial, profileData, packetSizes } = await sample(true);
   trial.symbols = await symbolize(profileData, proxyOrigin);
   await writeCatalogRun(
     output,
@@ -303,10 +336,7 @@ try {
       search: search === "1",
       network,
       runs,
-      packets: {
-        counts: buckets.map((bucket) => bucket.length),
-        bytes: packets.map((value) => Buffer.byteLength(value)),
-      },
+      packets: packetSizes,
       trials,
       profile: trial,
     },

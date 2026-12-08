@@ -15,10 +15,10 @@ struct WireSemantics
 	string text;
 }
 
-enum protocolHandshakeRule = "WebSocket upgrade accepts an optional single feed=attention query parameter; malformed, unknown, or duplicate feed values are rejected with HTTP 400. Application sockets receive server_status first. Application clients using the frame gate open it only if protocol_fingerprint matches their own; on mismatch they block frame processing. Attention sockets start with attention_snapshot and disconnect on any inbound data. The browser app uses the server's build_id, when available, to decide whether to reload.";
+enum protocolHandshakeRule = "WebSocket upgrade accepts an optional single feed=attention query parameter and an optional single positive integer focus query parameter; malformed, unknown, or duplicate values are rejected with HTTP 400. Application sockets receive server_status first. Application clients using the frame gate open it only if protocol_fingerprint matches their own; on mismatch they block frame processing. Attention sockets start with attention_snapshot and disconnect on any inbound data. The browser app uses the server's build_id, when available, to decide whether to reload.";
 
 @WireSemantics(protocolHandshakeRule)
-@WireSemantics("Initial frames after server_status arrive in order: workspaces_list, unscoped task_types_list, agents_list, four tasks_list packets, notices_list, scan_status if a scan is running, and agent_usage snapshots. Broadcasts can interleave with these initial snapshots.")
+@WireSemantics("On the application feed, server_status is followed by workspaces_list, unscoped task_types_list, agents_list, and the first tasks_list packet. The server then sends notices_list, scan_status if a scan is running, and agent_usage snapshots, before the deferred tasks_list packets. Broadcasts can interleave with these initial snapshots, and task_updated can introduce a tid before its catalog row arrives.")
 @WireSemantics("A frame without type is a task envelope carrying event or unconfirmedUserEvent, with seq when sequenced.")
 @WireSemantics("Browser requests are WsMessage objects whose type is a WsRequestType. Unknown request types have no handler. A request targeting an importable task can receive an import-first error.")
 struct ProtocolRules {}
@@ -2014,7 +2014,7 @@ struct TaskAttentionMessage
 	string notificationBody;
 }
 
-@WireSemantics(`The four packets contain unarchived non-importable top-level tasks, unarchived descendants of alive roots from the first packet, remaining unarchived tasks, and effectively archived tasks. Only the last packet has complete=true. Each tid appears once.`)
+@WireSemantics(`The first packet contains unarchived non-importable roots plus the focus task's closure (the focused task, its ancestor chain, and its direct children) when focus names an existing task. Subsequent packets include remaining unarchived descendants of alive roots, other unarchived tasks, then all remaining tasks. Only the last packet has complete=true. Each tid appears once.`)
 struct TasksListMessage
 {
 	string type = "tasks_list";
@@ -2022,6 +2022,7 @@ struct TasksListMessage
 	TaskListEntry[] tasks;
 }
 
+@WireSemantics("Full task snapshot upsert. During initial catalog delivery, task_updated can introduce a tid before its tasks_list row arrives; the later row carries the same or newer state.")
 struct TaskUpdatedMessage
 {
 	string type = "task_updated";

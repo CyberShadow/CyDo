@@ -59,7 +59,9 @@ nix develop -ic scripts/benchmarks/task-list-server.sh tmp/bench/real 13940 \
   > tmp/bench/real/server.log 2>&1
 ```
 
-Open a known task TID from the fixture with an appropriate DOM selector.
+Open a known deep task TID from the fixture with an appropriate DOM selector.
+The application passes the route TID as the WebSocket focus. The runner
+records it and verifies that the first packet includes the task when supplied.
 The dev shell supplies the pinned Playwright Chromium. Set `BENCH_CHROMIUM`
 through `nix develop -ic env` to override its executable. The example measures
 the rendered draft of task 64166. The default selector measures a session body
@@ -111,9 +113,8 @@ The runner prints the lines only after all runs succeed.
   navigation. Renderer trace totals include nested work. Heap reports CDP's V8
   used, total and backing storage sizes without forced GC.
 - `serverPackets` reports zero-based packet index, rows, payload bytes and
-  serialization time in microseconds. The current server builds and partitions
-  all rows together before serializing any packet, so packet 0 carries the
-  shared build time and the other packets have zero in that field.
+  build and serialization times in microseconds. Each packet is planned and
+  built in its own event-loop turn.
 - Field sizes use compact JSON re-encoding and include property names and
   colons. The difference from payload size includes the envelope, inter-entry
   commas and serializer differences.
@@ -122,7 +123,9 @@ The runner prints the lines only after all runs succeed.
 
 Use the same normal frontend build. The loopback Vite preview supplies the
 bundle and a synthetic WebSocket peer sends the handshake, workspace list and
-four binary snapshot packets totaling 60,000 entries. The browser runs the
+four binary snapshot packets totaling 60,000 entries across event-loop turns.
+It honors the focus query by placing the task, ancestors and direct children
+in the first packet. The browser runs the
 real connection, buffering, task manager, store and UI. The fixture contains
 no database, agent, history or notification workload.
 

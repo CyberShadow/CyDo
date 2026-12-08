@@ -82,7 +82,11 @@ Offer the `permessage-deflate` extension to reduce initial download size.
 Decode JSON in binary frames as UTF-8 with replacement for invalid bytes.
 Allow messages without a size limit because the initial snapshot can
 span several megabytes. Wait for a `tasks_list` frame with `complete: true` before sending
-requests.
+requests. Connect with `/_/ws?focus=<tid>` to include a task, its ancestors and
+its direct children alongside the sidebar roots in the first list packet.
+The TID must be a positive integer. An unknown TID leaves the usual packet
+order in place. A live `task_updated` may precede the task's list row while
+the list is incomplete. Apply both as upserts in arrival order.
 
 The notification worker connects to `/_/ws?feed=attention` with the same session
 authentication and receives an `attention_snapshot` followed by `task_attention`

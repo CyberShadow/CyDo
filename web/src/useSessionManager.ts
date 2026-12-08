@@ -163,6 +163,7 @@ import {
   buildProjectHref,
   canonicalTaskRedirect,
   parseRoute,
+  readBrowserRoute,
   parseTaskId,
   type TaskHref,
   type TaskRouteFields,
@@ -918,17 +919,12 @@ function useTaskPublication() {
   return { store, ...operations };
 }
 
-function readBrowserRoute(): ReturnType<typeof parseRoute> {
-  return parseRoute(location.pathname);
-}
-
 function historyRequestWorkspace(
   task: TaskState | undefined,
   workspace: string | null,
 ): string {
   return task?.status === "importable" ? (workspace ?? "") : "";
 }
-
 function getActiveTaskId(): string | null {
   return readBrowserRoute().tid;
 }
@@ -2309,7 +2305,7 @@ export function useTaskManager(
   );
 
   const applyTaskSnapshotEntry = useCallback(
-    (entry: TaskSnapshotEntry, stash?: StashedHistory) => {
+    (entry: TaskSnapshotEntry) => {
       const existing = findByTid(entry.tid);
       const observation = taskObservationFromEntry(
         entry,
@@ -2325,6 +2321,11 @@ export function useTaskManager(
         if (!released) return null;
         effects.push(...released);
       }
+      const stash =
+        entry.status === "importable"
+          ? undefined
+          : stashedHistoryRef.current.get(entry.tid);
+      stashedHistoryRef.current.delete(entry.tid);
       const updated = taskStateFromEntry(
         entry,
         stash ? undefined : existing,
@@ -2383,17 +2384,19 @@ export function useTaskManager(
           }).effects,
         );
       }
+      const seeded = {
+        ...(stash ? seedRetainedTask(updated, stash) : updated),
+        ordinaryDraftPresent: ordinaryDraftStore.presence(updated.uuid),
+      };
       return {
-        updated: {
-          ...(stash ? seedRetainedTask(updated, stash) : updated),
-          ordinaryDraftPresent: ordinaryDraftStore.presence(updated.uuid),
-        },
+        updated: stash ? (ensureHistory(seeded, "") ?? seeded) : seeded,
         effects,
       };
     },
     [
       applyDraftEvent,
       bindTaskUuid,
+      ensureHistory,
       ordinaryDraftStore,
       releaseTombstonedActivity,
       invalidateTaskPrompts,
@@ -2470,6 +2473,9 @@ export function useTaskManager(
 
   const handleControlMessage = useCallback(
     (dirty: Set<string>, msg: Exclude<ControlMessage, DraftUpdatedMessage>) => {
+      const invalidatedTid = stashInvalidatedBy(msg);
+      if (invalidatedTid !== undefined)
+        stashedHistoryRef.current.delete(invalidatedTid);
       const controlledTid =
         msg.type === "task_updated"
           ? msg.task.tid
@@ -2764,17 +2770,9 @@ export function useTaskManager(
           const updates = new Map<string, TaskState>();
           const effects: DraftEffect[] = [];
           for (const entry of msg.tasks) {
-            const stash =
-              entry.status === "importable"
-                ? undefined
-                : stashedHistoryRef.current.get(entry.tid);
-            const result = applyTaskSnapshotEntry(entry, stash);
+            const result = applyTaskSnapshotEntry(entry);
             if (!result) continue;
-            stashedHistoryRef.current.delete(entry.tid);
-            const updated = stash
-              ? (ensureHistory(result.updated, "") ?? result.updated)
-              : result.updated;
-            updates.set(updated.uuid, updated);
+            updates.set(result.updated.uuid, result.updated);
             effects.push(...result.effects);
           }
           commitTasks(updates);
@@ -2965,7 +2963,8 @@ export function useTaskManager(
             fromTid === 0
               ? currentId === null || isNaN(currentTid)
               : currentId === String(fromTid);
-          if (matches && tidToUuid.has(toTid)) {
+          const knownSource = fromTid === 0 || tidToUuid.has(fromTid);
+          if (matches && knownSource && tidToUuid.has(toTid)) {
             focusHintTargetRef.current = String(toTid);
             navigate(taskRoute(String(toTid), findByTid));
           }
@@ -3023,9 +3022,10 @@ export function useTaskManager(
         case "title_update": {
           const { tid, title } = msg;
           const t = findByTid(tid);
-          if (!t) break;
-          const updated = applyTaskControl(t, msg);
-          commitTask(t.uuid, updated, "if-present");
+          if (t) {
+            const updated = applyTaskControl(t, msg);
+            commitTask(t.uuid, updated, "if-present");
+          }
           const owner = controlledOwnerByTidRef.current.get(tid);
           if (owner)
             executeDraftEffects(
@@ -3065,7 +3065,13 @@ export function useTaskManager(
             ? applyDraftEvent({ type: "task-deleted", editorId, tid })
             : null;
           draftImageUploads?.forgetTask(tid);
-          outbox.removeForTask(tid);
+          if (
+            tasksListPhaseRef.current !== "receiving" ||
+            task ||
+            editorId ||
+            outbox.hasTask(tid)
+          )
+            outbox.removeForTask(tid);
           if (taskSettingsRef.current.has(tid))
             updateTaskSettings(tid, undefined);
           removeTaskIdentity(tid);
@@ -3320,6 +3326,7 @@ export function useTaskManager(
           if ("tid" in msg && msg.tid !== undefined) historyTids.add(msg.tid);
           if (msg.type === "tasks_list")
             for (const entry of msg.tasks) historyTids.add(entry.tid);
+          else if (msg.type === "task_updated") historyTids.add(msg.task.tid);
         } else if (item.kind === "unconfirmed")
           handleUnconfirmedUserMessage(
             dirty,

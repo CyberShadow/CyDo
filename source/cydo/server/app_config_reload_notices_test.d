@@ -481,6 +481,8 @@ unittest
 	}
 
 	registerTestWebSocket(app, socket, "", true);
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	drainNextTicksAndDueTimers();
 	auto bootstrap = socket.sent.find!(frame => jsonParse!TestPublicationProbe(frame).type == "agents_list");
 	assert(!bootstrap.empty, "Bootstrap should send the agent catalog");
 	assertCatalog(bootstrap.front, "Before reload");

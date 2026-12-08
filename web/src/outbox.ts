@@ -207,6 +207,13 @@ export const outbox = {
     return storedEntries().filter((e) => e.tid === tid);
   },
 
+  hasTask(tid: number): boolean {
+    return (
+      storedEntries().some((entry) => entry.tid === tid) ||
+      readStorage<AcceptedImages>(ACCEPTED_IMAGES_KEY, {})[tid] !== undefined
+    );
+  },
+
   hiddenDraftImageIds(tid: number): ReadonlySet<string> {
     // Acceptance writes the ledger before removing the entry. Read entries
     // first so either the pending entry or the updated ledger hides each ID.

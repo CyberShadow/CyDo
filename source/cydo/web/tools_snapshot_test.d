@@ -178,9 +178,7 @@ unittest
 	import std.algorithm.sorting : sort;
 	import std.array : array, join;
 	import std.typecons : tuple;
-	import cydo.protocol : TaskListEntry;
-	import cydo.protocol : TaskResourceKind;
-	import cydo.web.snapshots : partitionTaskListEntries;
+	import cydo.web.snapshots : TaskListPlacement, planTaskListPackets;
 
 	enum owner = 1;
 	enum preUndo = 2;
@@ -228,21 +226,15 @@ unittest
 			assert(hasArchiveRef(fixture.repoDir, id) == archived, format!"archive ref for %d"(id));
 			assert(exists(worktreePathForTaskDir(taskDir)) != archived, format!"worktree for %d"(id));
 		}
-		TaskListEntry[] entries;
+		TaskListPlacement[] placements;
 		foreach (id, task; fixture.tasks)
-		{
-			auto entry = TaskListEntry(tid: id, parent_tid: task.parentTid, archived: task.archived);
-			if (id == preUndo)
-				entry.resource_kind = TaskResourceKind.claude_pre_undo;
-			if (id == codexChild)
-				entry.resource_kind = TaskResourceKind.codex_thread;
-			entries ~= entry;
-		}
-		foreach (bucket, listed; partitionTaskListEntries(entries))
-			foreach (entry; listed)
-				if (!fixture.tasks[entry.tid].virtualResource && (bucket == 3) != hasArchiveRef(fixture.repoDir, entry.tid))
+			placements ~= TaskListPlacement(tid: id, parent_tid: task.parentTid, archived: task.archived,
+				virtualResource: task.virtualResource);
+		foreach (bucket, listed; planTaskListPackets(placements))
+			foreach (listedTid; listed)
+				if (!fixture.tasks[listedTid].virtualResource && (bucket == 3) != hasArchiveRef(fixture.repoDir, listedTid))
 					mismatches ~= format!"snapshot and worktree archive state differ for task %d after transitioning task %d to archived=%s"(
-						entry.tid, tid, archived);
+						listedTid, tid, archived);
 	}
 
 	auto ownerOps = [owner, preUndoFork, codexChildFork, forkDescendant];

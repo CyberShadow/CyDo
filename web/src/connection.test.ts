@@ -153,7 +153,11 @@ describe("Connection client behavior", () => {
     visibilityListeners.clear();
     pageHidden = false;
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ status: 204 }));
-    vi.stubGlobal("location", { protocol: "http:", host: "localhost:3940" });
+    vi.stubGlobal("location", {
+      protocol: "http:",
+      host: "localhost:3940",
+      pathname: "/",
+    });
     vi.stubGlobal("WebSocket", MockWebSocket as unknown as typeof WebSocket);
     vi.stubGlobal("document", {
       get hidden() {

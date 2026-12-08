@@ -116,7 +116,7 @@ enum WebSocketFeed { app, attention }
 
 struct WebSocketCallbacks
 {
-	void delegate(WebSocketAdapter ws, string frontendBuildId, WebSocketFeed feed) onAccepted;
+	void delegate(WebSocketAdapter ws, string frontendBuildId, WebSocketFeed feed, int focusTid) onAccepted;
 	void delegate(WebSocketAdapter ws, string text) onMessage;
 	void delegate(WebSocketAdapter ws, string reason, DisconnectType type) onDisconnected;
 }
@@ -514,9 +514,11 @@ class TransportAdapter
 	private void handleWebSocket(HttpRequest request, HttpServerConnection conn, Nullable!string session)
 	{
 		import std.algorithm : all;
-		import std.ascii : isAlphaNum;
+		import std.ascii : isAlphaNum, isDigit;
+		import std.conv : to;
 
 		WebSocketFeed feed;
+		int focusTid;
 		string frontendBuildId;
 		WebSocketAdapter ws;
 		try
@@ -527,6 +529,14 @@ class TransportAdapter
 				if (value != "attention" || feed == WebSocketFeed.attention)
 					throw new Exception("Unknown WebSocket feed");
 				feed = WebSocketFeed.attention;
+			}
+			foreach (value; parameters.valuesOf("focus"))
+			{
+				if (focusTid || !value.length || !value.all!isDigit)
+					throw new Exception("Invalid WebSocket focus");
+				focusTid = to!int(value);
+				if (focusTid == 0)
+					throw new Exception("Invalid WebSocket focus");
 			}
 			auto buildId = parameters.get("build_id", "");
 			if (buildId.length <= 64 && buildId.representation.all!(c => isAlphaNum(c) || c == '_' || c == '-'))
@@ -547,7 +557,7 @@ class TransportAdapter
 		if (!session.isNull)
 			auth_.register(ws, session.get);
 		ws.sendBinary = true;
-		websocketCallbacks_.onAccepted(ws, frontendBuildId, feed);
+		websocketCallbacks_.onAccepted(ws, frontendBuildId, feed, focusTid);
 		if (feed == WebSocketFeed.attention)
 			ws.handleReadData = (Data data) {
 				ws.disconnect("Unexpected data on attention feed", DisconnectType.requested);
@@ -1573,12 +1583,12 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 	string contentType = "application/x-www-form-urlencoded", string fixtureParent = null,
 	bool webSocketUpgrade = false, string webSocketPayload = null,
 	PerMessageDeflate deflateMode = PerMessageDeflate.negotiate,
-	WebSocketTestObserver observer = WebSocketTestObserver.init)
+	WebSocketTestObserver observer = WebSocketTestObserver.init, int* acceptedFocusTid = null)
 {
 	import std.file : mkdir, mkdirRecurse, rmdirRecurse, write;
 	import cydo.foundation.testing : TestDir;
 
-	const upgrade = webSocketUpgrade || resource == webSocketResource || acceptedBuildId !is null;
+	const upgrade = webSocketUpgrade || resource == webSocketResource || acceptedBuildId !is null || acceptedFocusTid !is null;
 	assert(upgrade || (observer.onAccepted is null && observer.onDisconnected is null),
 		"A WebSocket observer requires an upgrade request");
 	assert(webSocketPayload is null || logoutAllCookie is null,
@@ -1609,7 +1619,7 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 	void delegate() finishLogout;
 	void delegate() finishDisconnect;
 	WebSocketCallbacks callbacks;
-	callbacks.onAccepted = (WebSocketAdapter ws, string frontendBuildId, WebSocketFeed feed) {
+	callbacks.onAccepted = (WebSocketAdapter ws, string frontendBuildId, WebSocketFeed feed, int focusTid) {
 		accepted++;
 		if (observer.onAccepted !is null)
 			observer.onAccepted(ws, frontendBuildId);
@@ -1617,6 +1627,8 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 			*acceptedBuildId = frontendBuildId;
 		if (webSocketPayload !is null)
 			ws.send(Data(webSocketPayload.representation));
+		if (acceptedFocusTid !is null)
+			*acceptedFocusTid = focusTid;
 	};
 	callbacks.onMessage = (WebSocketAdapter ws, string text) {
 		assert(false, "Unexpected client message in the WebSocket request fixture");
@@ -1835,6 +1847,26 @@ unittest
 	}
 }
 
+@("WebSocket focus must be a single positive task ID")
+unittest
+{
+	foreach (query; ["focus", "focus=", "focus=0", "focus=-1", "focus=%2B1",
+		"focus=1.5", "focus=1x", "focus=2147483648", "focus=%", "focus=1&%66ocus=1"])
+	{
+		int acceptedFocusTid = -1;
+		auto response = requestOverUnixSocket(false, webSocketResource ~ "?" ~ query,
+			"localhost:3940", "http://localhost:3940", acceptedFocusTid: &acceptedFocusTid);
+		assert(response.status == HttpStatusCode.BadRequest, query);
+		assert(acceptedFocusTid == -1, query);
+	}
+
+	int acceptedFocusTid = -1;
+	auto response = requestOverUnixSocket(false, webSocketResource ~ "?%66ocus=%39%39%39",
+		"localhost:3940", "http://localhost:3940", acceptedFocusTid: &acceptedFocusTid);
+	assert(response.status == HttpStatusCode.SwitchingProtocols);
+	assert(acceptedFocusTid == 999);
+}
+
 @("Disconnect an attention WebSocket after receiving application data")
 unittest
 {
@@ -1849,7 +1881,7 @@ unittest
 		int accepted;
 		int disconnected;
 		WebSocketCallbacks callbacks;
-		callbacks.onAccepted = (WebSocketAdapter ws, string frontendBuildId, WebSocketFeed feed) {
+		callbacks.onAccepted = (WebSocketAdapter ws, string frontendBuildId, WebSocketFeed feed, int focusTid) {
 			assert(feed == WebSocketFeed.attention);
 			assert(frontendBuildId == "frontend-test");
 			accepted++;

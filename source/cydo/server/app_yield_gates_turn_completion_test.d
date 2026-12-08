@@ -2551,10 +2551,11 @@ unittest
 			app.tasks[tid] = move(restored);
 			app.taskResources.testIndex = null;
 			app.taskResources.initializeLoaded();
-			auto packets = app.taskList.buildCurrentTasksListPackets(fixture.socket);
+			import cydo.web.snapshots : buildTasksList;
+			auto packet = buildTasksList(app.taskList.buildCurrentTaskListRows(app.tasks.keys, fixture.socket), true);
 			assert(app.tasks[tid].resourceMissing);
-			assert(packets[].any!(packet => jsonParse!TasksListMessage(packet).tasks.any!(entry =>
-				entry.tid == tid && entry.resource_missing)));
+			assert(jsonParse!TasksListMessage(packet).tasks.any!(entry =>
+				entry.tid == tid && entry.resource_missing));
 		}
 		else if (scenario == "config reload")
 		{

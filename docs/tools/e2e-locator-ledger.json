@@ -77,22 +77,22 @@
   {
     "site": "ask-answer.spec.ts:332",
     "ruling": ".active",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:333",
     "ruling": ".active",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:337",
     "ruling": "nav",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:342",
     "ruling": "nav",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:347",
@@ -107,37 +107,37 @@
   {
     "site": "ask-answer.spec.ts:356",
     "ruling": "nav",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:358",
     "ruling": "nav",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:363",
     "ruling": "nav",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:367",
     "ruling": "nav",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:368",
     "ruling": ".active",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:374",
     "ruling": "nav",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:375",
     "ruling": "nav",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:706",
@@ -157,7 +157,7 @@
   {
     "site": "ask-answer.spec.ts:751",
     "ruling": ".active",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:757",
@@ -207,7 +207,7 @@
   {
     "site": "ask-answer.spec.ts:1120",
     "ruling": "nav",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:1130",
@@ -232,7 +232,7 @@
   {
     "site": "ask-answer.spec.ts:1160",
     "ruling": "nav",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:1162",
@@ -262,7 +262,7 @@
   {
     "site": "ask-answer.spec.ts:1209",
     "ruling": ".active",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:1331",
@@ -277,7 +277,7 @@
   {
     "site": "ask-answer.spec.ts:1346",
     "ruling": ".active",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:1372",
@@ -297,7 +297,7 @@
   {
     "site": "ask-answer.spec.ts:1401",
     "ruling": ".active",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:1434",
@@ -317,7 +317,7 @@
   {
     "site": "ask-answer.spec.ts:1462",
     "ruling": ".active",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "ask-answer.spec.ts:1476",
@@ -556,7 +556,7 @@
   {
     "site": "resume.spec.ts:235",
     "ruling": ".active",
-    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:475"
+    "coveredBy": "tests/ui/sidebar-activity-sort.spec.ts:55 and tests/ui/draft-editor-routing-races.spec.ts:479"
   },
   {
     "site": "resume.spec.ts:288",

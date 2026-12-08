@@ -141,6 +141,7 @@ export async function makeProxy(
       url.searchParams.get("feed") === "attention" ? "notifications" : "main";
     captures?.connections.push({
       kind,
+      focus: url.searchParams.get("focus"),
       chunks,
       offeredExtensions: request.headers["sec-websocket-extensions"] ?? "",
     });
@@ -432,7 +433,7 @@ function validateServerPackets(runLog, buckets) {
   return serverPackets;
 }
 
-function summarizeWire(capture, origin, estimateDeflate, kind) {
+function summarizeWire(capture, origin, estimateDeflate, kind, focus) {
   const types = Object.create(null);
   const buckets = [];
   const fields = Object.create(null);
@@ -527,6 +528,15 @@ function summarizeWire(capture, origin, estimateDeflate, kind) {
       rawBytes: snapshot.rawBytes,
       wireBytes: snapshot.wireBytes,
     };
+  }
+  if (focus !== null) {
+    const first = capture.messages.find(
+      ({ message }) => message.type === "tasks_list",
+    );
+    assert(
+      first?.message.tasks.some(({ tid }) => String(tid) === focus),
+      "focused task missing from the first catalog packet",
+    );
   }
   const compactEntryBytes = Object.values(fields).reduce(
     (sum, value) => sum + (value.bytes ?? value),
@@ -753,11 +763,13 @@ async function main() {
             capture.kind,
             {
               offeredExtensions: capture.offeredExtensions,
+              focus: capture.focus,
               ...summarizeWire(
                 await unpack(capture, run === 1, captures.events, signal),
                 browserMetrics.origin,
                 run === 1,
                 capture.kind,
+                capture.focus,
               ),
             },
           ]),

@@ -96,6 +96,7 @@ const testState = vi.hoisted(() => {
       removeForTask: vi.fn(),
       forgetAcceptedDraftImages: vi.fn(),
       byTid: vi.fn(),
+      hasTask: vi.fn(),
       byTidSnapshot: vi.fn(() => emptySnapshot),
       hiddenDraftImageIds: vi.fn(),
       subscribe: vi.fn((listener: () => void) => {
@@ -243,6 +244,9 @@ const testState = vi.hoisted(() => {
           (keepRecoveredDraft && entry.recoveredDraft !== undefined),
       );
     },
+  );
+  state.outbox.hasTask.mockImplementation((tid: number) =>
+    state.outboxEntries.some((entry) => entry.tid === tid),
   );
   state.outbox.byTid.mockImplementation((tid: number) =>
     state.outboxEntries.filter((entry) => entry.tid === tid),
@@ -1722,6 +1726,344 @@ describe("submission acknowledgement routing", () => {
     },
   );
 
+  it.each([false, true])(
+    "settles an abandoned create deletion while complete=%s",
+    async (complete) => {
+      const correlationId = await prepareCreatingDraft();
+      const connection = testState.connection!;
+      const receive = connection.onControlMessage!;
+      const creating = (await renderManager()).draftView;
+      if (creating?.kind !== "resolved") throw new Error("Missing draft");
+
+      await act(() => {
+        receive(tasksList([], complete));
+        creating.onTextChange("");
+      });
+      expect(manager!.tasksLoaded).toBe(complete);
+      await act(() => {
+        receive(
+          taskCreatedMessage({
+            tid: 71,
+            agent_name: "agent",
+            workspace: "source",
+            project_path: "/source-project",
+            correlation_id: correlationId,
+          }),
+        );
+        receive({ type: "focus_hint", from_tid: 0, to_tid: 71 });
+        receive({ type: "task_updated", task: persistedSnapshot(71, "") });
+      });
+
+      expect(connection.deleteTask.mock.calls).toEqual([[71]]);
+      expect(manager!.getByTid(71)).toBeUndefined();
+      await act(() => {
+        receive({ type: "task_deleted", tid: 71 });
+      });
+      expect(testState.outbox.removeForTask).toHaveBeenCalledWith(71);
+      expect(manager!.getByTid(71)).toBeUndefined();
+    },
+  );
+
+  it("cleans up an outbox-only task deleted before the catalog completes", async () => {
+    await renderManager();
+    const receive = testState.connection!.onControlMessage!;
+    await act(() => {
+      receive(tasksList([], false));
+    });
+    testState.outboxEntries = [
+      { tid: 71, nonce: "queued-send", content: [], createdAt: 0 },
+    ];
+    await act(() => {
+      receive({ type: "task_deleted", tid: 71 });
+    });
+    expect(manager!.tasksLoaded).toBe(false);
+    expect(manager!.getByTid(71)).toBeUndefined();
+    expect(testState.outboxEntries).toEqual([]);
+  });
+
+  it("uses the later list row after a live upsert for an unlisted task", async () => {
+    await renderManager();
+    const receive = testState.connection!.onControlMessage!;
+    await act(() => {
+      receive(tasksList([activeSnapshot(1)], false));
+      receive({
+        type: "task_updated",
+        task: {
+          ...activeSnapshot(2),
+          title: "Live title",
+          draft: "Live draft",
+        },
+      });
+    });
+    expect(manager!.getByTid(2)).toMatchObject({
+      title: "Live title",
+      serverDraft: "Live draft",
+    });
+
+    await act(() => {
+      receive(
+        tasksList([
+          { ...activeSnapshot(2), title: "List title", draft: "List draft" },
+        ]),
+      );
+    });
+    expect(manager!.getByTid(2)).toMatchObject({
+      title: "List title",
+      serverDraft: "List draft",
+    });
+    expect(manager!.tasksLoaded).toBe(true);
+  });
+
+  it.for<ControlMessage>([
+    { type: "title_update", tid: 2, title: "Early title" },
+    { type: "draft_updated", tid: 2, old_draft: "", new_draft: "Early draft" },
+    {
+      type: "draft_images_updated",
+      tid: 2,
+      draft_images: { seq: 1, images: [] },
+    },
+    { type: "task_deleted", tid: 2 },
+    { type: "task_reload", tid: 2, reason: "exit" },
+    { type: "focus_hint", from_tid: 0, to_tid: 2 },
+    {
+      type: "ask_user_draft_updated",
+      tid: 2,
+      tool_use_id: "ask",
+      old_draft: { answers: [], comment: "" },
+      new_draft: { answers: [], comment: "Early comment" },
+    },
+    {
+      type: "permission_draft_updated",
+      tid: 2,
+      tool_use_id: "permission",
+      old_draft: { reasonOpen: false, reason: "" },
+      new_draft: { reasonOpen: true, reason: "Early reason" },
+    },
+  ])(
+    "ignores $type for an unknown task while receiving the catalog",
+    async (frame) => {
+      await renderManager();
+      const connection = testState.connection!;
+      const receive = connection.onControlMessage!;
+      await act(() => {
+        receive(tasksList([activeSnapshot(1)], false));
+      });
+      const task = manager!.getByTid(1);
+      testState.outboxEntries = [
+        {
+          tid: 3,
+          nonce: "unrelated-outbox",
+          content: [{ type: "text", text: "Queued while offline" }],
+          createdAt: 0,
+        },
+      ];
+      testState.navigate.mockClear();
+      testState.addToast.mockClear();
+
+      await act(() => {
+        receive(frame);
+      });
+
+      expect(manager!.tasksLoaded).toBe(false);
+      expect(manager!.getByTid(2)).toBeUndefined();
+      expect(manager!.getByTid(1)).toEqual(task);
+      expect(manager!.serverError).toBeNull();
+      expect(testState.addToast).not.toHaveBeenCalled();
+      expect(testState.navigate).not.toHaveBeenCalled();
+      expect(connection.requestHistory).not.toHaveBeenCalled();
+      expect(testState.outbox.removeForTask).not.toHaveBeenCalled();
+      expect(testState.outboxEntries.map(({ nonce }) => nonce)).toEqual([
+        "unrelated-outbox",
+      ]);
+    },
+  );
+
+  it("retires a listed task deleted before the catalog completes", async () => {
+    await renderManager();
+    const connection = testState.connection!;
+    const receive = connection.onControlMessage!;
+    testState.outboxEntries = [
+      {
+        tid: 2,
+        nonce: "deleted-task-outbox",
+        content: [{ type: "text", text: "Must not replay" }],
+        createdAt: 0,
+      },
+    ];
+
+    await act(() => {
+      receive(tasksList([activeSnapshot(2)], false));
+    });
+    expect(manager!.getByTid(2)).toBeDefined();
+    expect(testState.outboxEntries).toHaveLength(1);
+    await act(() => {
+      receive({ type: "task_deleted", tid: 2 });
+    });
+    expect(manager!.getByTid(2)).toBeUndefined();
+    expect(manager!.tasksLoaded).toBe(false);
+    await act(() => {
+      receive(tasksList([]));
+    });
+
+    expect(manager!.getByTid(2)).toBeUndefined();
+    expect(manager!.tasksLoaded).toBe(true);
+    expect(testState.outboxEntries).toEqual([]);
+    expect(connection.sendMessage).not.toHaveBeenCalled();
+  });
+
+  async function seedStashedReconnect(tid: number) {
+    testState.hidden = false;
+    await renderManager();
+    const connection = testState.connection!;
+    const receive = connection.onControlMessage!;
+    await act(() => {
+      connection.onStatusChange?.("connected");
+      receive(serverStatus());
+      receive(tasksList([activeSnapshot(1), activeSnapshot(tid)]));
+    });
+    await flushAnimationFrames();
+    const beforeUuid = manager!.getByTid(tid)!.uuid;
+    await act(() => {
+      manager!.send(beforeUuid, "Seed history");
+    });
+    replyWithEmptyHistory(connection, tid);
+    await flushAnimationFrames();
+    const checkpoint = manager!.getByTid(tid)!.historyCheckpoint!;
+    testState.outboxEntries = [];
+
+    await act(() => {
+      connection.onStatusChange?.("disconnected");
+      connection.onStatusChange?.("connected");
+    });
+    connection.requestHistory.mockClear();
+    await act(() => {
+      receive(serverStatus());
+      receive(tasksList([activeSnapshot(1)], false));
+    });
+    await flushAnimationFrames();
+    return { connection, receive, beforeUuid, checkpoint };
+  }
+
+  it("consumes a stashed task once when task_updated precedes its list row", async () => {
+    const { connection, receive, beforeUuid } = await seedStashedReconnect(2);
+
+    await act(() => {
+      receive({
+        type: "task_updated",
+        task: { ...activeSnapshot(2), title: "Live title" },
+      });
+    });
+    await flushAnimationFrames();
+    expect(manager!.getByTid(2)?.uuid).toBe(beforeUuid);
+    expect(manager!.getByTid(2)?.resume?.phase).toBe("awaiting");
+    expect(manager!.getByTid(2)?.title).toBe("Live title");
+    expect(connection.requestHistory).toHaveBeenCalledTimes(1);
+    expect(connection.requestHistory.mock.calls[0]?.[0]).toBe(2);
+
+    await act(() => {
+      receive(tasksList([{ ...activeSnapshot(2), title: "List title" }]));
+    });
+    await flushAnimationFrames();
+    expect(manager!.getByTid(2)?.uuid).toBe(beforeUuid);
+    expect(manager!.getByTid(2)?.resume?.phase).toBe("awaiting");
+    expect(manager!.getByTid(2)?.title).toBe("List title");
+    expect(connection.requestHistory).toHaveBeenCalledTimes(1);
+    expect(
+      [...publishedTasks(manager!.store).values()].filter(
+        (task) => task.tid === 2,
+      ),
+    ).toHaveLength(1);
+  });
+
+  describe.each([false, true])(
+    "unlisted task reconnect stash across disconnect (flushBeforeClose = %s)",
+    (flushBeforeClose) => {
+      const partialRow = tasksList([activeSnapshot(2)], false);
+      const liveUpdate: ControlMessage = {
+        type: "task_updated",
+        task: activeSnapshot(2),
+      };
+      const reload: ControlMessage = {
+        type: "task_reload",
+        tid: 2,
+        reason: "exit",
+      };
+      const deleted: ControlMessage = { type: "task_deleted", tid: 2 };
+
+      async function receiveAndReconnect(
+        connection: NonNullable<typeof testState.connection>,
+        receive: (frame: ControlMessage) => void,
+        frames: ControlMessage[],
+      ) {
+        await act(() => {
+          for (const frame of frames) receive(frame);
+        });
+        if (flushBeforeClose) await flushAnimationFrames();
+
+        // The real Connection changes status before calling onStatusChange.
+        connection.requestHistory.mockReturnValue(false);
+        await act(() => connection.onStatusChange?.("disconnected"));
+        connection.requestHistory.mockReturnValue(true);
+        connection.requestHistory.mockClear();
+        await act(() => {
+          connection.onStatusChange?.("connected");
+          receive(serverStatus());
+          receive(tasksList([activeSnapshot(1), activeSnapshot(2)]));
+        });
+        await flushAnimationFrames();
+      }
+
+      it.each([
+        { label: "tasks_list row", frame: partialRow },
+        { label: "task_updated", frame: liveUpdate },
+      ])("preserves the stash adopted by $label", async ({ frame }) => {
+        const { connection, receive, beforeUuid, checkpoint } =
+          await seedStashedReconnect(2);
+
+        await receiveAndReconnect(connection, receive, [frame]);
+
+        expect(manager!.getByTid(2)?.uuid).toBe(beforeUuid);
+        expect(manager!.getByTid(2)?.resume?.phase).toBe("awaiting");
+        expect(connection.requestHistory.mock.calls).toEqual([
+          [2, "", expect.any(Number), 0, checkpoint],
+        ]);
+      });
+
+      it.each([
+        { label: "task_reload", frames: [reload] },
+        { label: "task_deleted", frames: [deleted] },
+        { label: "row then task_reload", frames: [partialRow, reload] },
+        { label: "task_reload then row", frames: [reload, partialRow] },
+      ])("drops the stash on $label", async ({ frames }) => {
+        const { connection, receive, beforeUuid } =
+          await seedStashedReconnect(2);
+
+        await receiveAndReconnect(connection, receive, frames);
+
+        expect(manager!.getByTid(2)?.uuid).not.toBe(beforeUuid);
+        expect(manager!.getByTid(2)?.resume).toBeUndefined();
+        expect(connection.requestHistory).not.toHaveBeenCalled();
+      });
+    },
+  );
+
+  it("ignores focus_hint from an unknown nonzero source matching the route while receiving", async () => {
+    testState.route.tid = "2";
+    await renderManager();
+    const receive = testState.connection!.onControlMessage!;
+    await act(() => {
+      receive(tasksList([activeSnapshot(1)], false));
+    });
+    testState.navigate.mockClear();
+
+    await act(() => {
+      receive({ type: "focus_hint", from_tid: 2, to_tid: 1 });
+    });
+
+    expect(manager!.tasksLoaded).toBe(false);
+    expect(testState.navigate).not.toHaveBeenCalled();
+  });
+
   it("defers outbox reconciliation until a terminal packet proves the task set", async () => {
     await renderManager();
     const connection = testState.connection!;
@@ -2961,6 +3303,9 @@ describe("submission acknowledgement routing", () => {
 
   it("consumes a tombstoned expected focus hint before later generic routing", async () => {
     await bootstrapProject();
+    await act(() => {
+      testState.connection!.onControlMessage?.(tasksList([], false));
+    });
     const initial = (await renderManager()).draftView;
     if (!initial || initial.kind !== "resolved") {
       throw new Error("Project root draft view did not resolve");

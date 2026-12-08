@@ -1,7 +1,5 @@
 module cydo.server.task_list;
 
-import std.logger : infof;
-import core.time : MonoTime;
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import cydo.foundation.json : toJson;
@@ -16,7 +14,8 @@ import cydo.protocol : ImportUnavailableReason, TaskCapabilities, TaskCreatedMes
 	TaskListEntry, TaskStatus, TaskUpdatedMessage;
 import cydo.server.attention_feed : openAttentionFeed;
 import cydo.web.client_hub : ClientHub;
-import cydo.web.snapshots : buildTaskEntry, buildTasksList, partitionTaskListEntries;
+import cydo.web.task_list_bootstrap : TaskListBootstrap;
+import cydo.web.snapshots : buildTaskEntry, buildTasksList, TaskListPlacement;
 import cydo.workflow.discovery.service : NativeSessionOwners;
 
 package(cydo):
@@ -43,11 +42,12 @@ size_t[int] countTaskListChildren(TaskListScope[] scopes)
 	size_t[int] childCounts;
 	foreach (index, taskScope; scopes)
 	{
-		enforce(taskScope.tid > 0, "Task list scope tid must be positive");
-		enforce((taskScope.tid in indexByTid) is null,
+		auto tid = taskScope.tid;
+		enforce(tid > 0, "Task list scope tid must be positive");
+		enforce((tid in indexByTid) is null,
 			"Task list scopes must not contain duplicate tids");
-		indexByTid[taskScope.tid] = index;
-		childCounts[taskScope.tid] = 0;
+		indexByTid[tid] = index;
+		childCounts[tid] = 0;
 	}
 
 	foreach (child; scopes)
@@ -95,6 +95,8 @@ final class TaskList
 	private TaskListHost host;
 	private TaskLaunchAvailability[int] published;
 	private bool[int]* collecting;
+	private TaskListBootstrap[WebSocketAdapter] bootstraps;
+	version (unittest) void delegate() onBuildTaskListRows;
 
 	this(TaskListHost host)
 	{
@@ -129,24 +131,61 @@ final class TaskList
 		return scopes;
 	}
 
-	string[4] buildCurrentTasksListPackets(WebSocketAdapter connectingSocket)
+	void startBootstrap(WebSocketAdapter ws, int focusTid, ClientHub hub)
 	{
-		auto buildStart = MonoTime.currTime;
-		auto scopes = captureTaskListScopes();
-		auto childCounts = countTaskListChildren(scopes);
+		auto bootstrap = new TaskListBootstrap(ws, focusTid, hub, &captureTaskListPlacements,
+			&buildCurrentTaskListRows, { bootstraps.remove(ws); });
+		bootstraps[ws] = bootstrap;
+		bootstrap.step();
+	}
+
+	void cancelBootstrap(WebSocketAdapter ws)
+	{
+		if (auto bootstrap = ws in bootstraps)
+		{
+			bootstrap.cancel();
+			bootstraps.remove(ws);
+		}
+	}
+
+	void cancelBootstraps()
+	{
+		foreach (bootstrap; bootstraps)
+			bootstrap.cancel();
+		bootstraps.clear();
+	}
+
+	private TaskListPlacement[] captureTaskListPlacements()
+	{
+		TaskListPlacement[] placements;
+		host.forEachTask((ref TaskData td) {
+			auto session = host.sessionForTask(td.tid);
+			placements ~= TaskListPlacement(td.tid, td.parentTid,
+				td.archiving ? td.archivingTo : td.archived, cast(string) td.status,
+				session !is null && session.alive, td.resource.isVirtual);
+		});
+		return placements;
+	}
+
+	TaskListEntry[] buildCurrentTaskListRows(int[] tids, WebSocketAdapter connectingSocket)
+	{
+		version (unittest)
+			if (onBuildTaskListRows)
+				onBuildTaskListRows();
+		auto childCounts = countTaskListChildren(captureTaskListScopes());
 		auto owners = host.snapshotImportOfferOwners();
 		TaskListEntry[] entries;
-		foreach (taskScope; scopes)
+		foreach (tid; tids)
 		{
-			auto td = host.getTask(taskScope.tid);
+			auto td = host.getTask(tid);
 			assert(td !is null, "Captured task disappeared while building task list");
-			auto session = host.sessionForTask(taskScope.tid);
+			auto session = host.sessionForTask(tid);
 			auto alive = session !is null && session.alive;
 			string killScope;
 			Agent agent;
 			Agent runtimeAgent;
 			auto caps = host.capabilities(*td, &agent, &runtimeAgent);
-			auto canKill = host.taskCanKill(taskScope.tid, killScope, caps.stop);
+			auto canKill = host.taskCanKill(tid, killScope, caps.stop);
 			auto availability = host.launchAvailability(*td, &owners);
 			if (td.status == TaskStatus.importable)
 			{
@@ -157,29 +196,15 @@ final class TaskList
 				else
 					published[td.tid] = availability;
 			}
-			entries ~= buildTaskEntry(*td, childCounts[taskScope.tid], alive, canKill,
+			entries ~= buildTaskEntry(*td, childCounts[tid], alive, canKill,
 				host.tryEffectiveCwd(td), agent,
-				host.usageAgent(taskScope.tid), availability.nonOfferBrowseOnly,
-				host.draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, host.usageModel(taskScope.tid),
+				host.usageAgent(tid), availability.nonOfferBrowseOnly,
+				host.draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, host.usageModel(tid),
 				host.pauseUnavailable(td),
 				session is null ? Nullable!InputState.init : Nullable!InputState(session.inputState),
 				session !is null && td.sessionEndPending);
 		}
-		auto buckets = partitionTaskListEntries(entries);
-		auto buildUs = (MonoTime.currTime - buildStart).total!"usecs";
-		string[4] packets;
-		long[4] jsonUs;
-		foreach (index, bucket; buckets)
-		{
-			auto jsonStart = MonoTime.currTime;
-			packets[index] = buildTasksList(bucket, index + 1 == packets.length);
-			jsonUs[index] = (MonoTime.currTime - jsonStart).total!"usecs";
-		}
-		// All rows and buckets are built before any packet is serialized.
-		foreach (index, packet; packets)
-			infof("task-list-bootstrap packet=%d rows=%d build_us=%d json_us=%d bytes=%d",
-				index, buckets[index].length, index == 0 ? buildUs : 0, jsonUs[index], packet.length);
-		return packets;
+		return entries;
 	}
 
 	void openAttentionFeed(ClientHub hub, WebSocketAdapter ws)
@@ -539,38 +564,33 @@ unittest
 	auto connectingSocket = new TestWebSocket;
 	scope (exit) connectingSocket.disconnectIfConnected();
 
-	void assertPackets(string[4] packets, string[long] expectedWorkspaces)
+	void assertRows(TaskListEntry[] rows, string[long] expectedWorkspaces)
 	{
-		foreach (index, packet; packets)
+		auto json = parseJSON(buildTasksList(rows, true));
+		foreach (task; json["tasks"].array)
 		{
-			auto json = parseJSON(packet);
-			assert(json["type"].str == "tasks_list");
-			assert(json["complete"].boolean == (index == packets.length - 1));
-			foreach (task; json["tasks"].array)
-			{
-				auto tid = task["tid"].integer;
-				assertImportWorkspace(task, expectedWorkspaces[tid]);
-				expectedWorkspaces.remove(tid);
-			}
+			auto tid = task["tid"].integer;
+			assertImportWorkspace(task, expectedWorkspaces[tid]);
+			expectedWorkspaces.remove(tid);
 		}
 		assert(expectedWorkspaces.length == 0);
 	}
 
-	assertPackets(list.buildCurrentTasksListPackets(connectingSocket),
+	assertRows(list.buildCurrentTaskListRows([7, 9], connectingSocket),
 		[7: "main", 9: "independent"]);
 	assert(*list.publishedAvailability(7) == fixture.availability[7]);
 	assert(*list.publishedAvailability(9) == fixture.availability[9]);
 	assert(fixture.frames.length == 0);
 
 	fixture.availability[7].importDestinations = ["other"];
-	assertPackets(list.buildCurrentTasksListPackets(connectingSocket),
+	assertRows(list.buildCurrentTaskListRows([7, 9], connectingSocket),
 		[7: "other", 9: "independent"]);
 	assert(fixture.frames.length == 1);
 	assertImportWorkspace(fixture.taskUpdate(0, 7, connectingSocket), "other");
 	assert(*list.publishedAvailability(7) == fixture.availability[7]);
 	assert(*list.publishedAvailability(9) == fixture.availability[9]);
 
-	assertPackets(list.buildCurrentTasksListPackets(connectingSocket),
+	assertRows(list.buildCurrentTaskListRows([7, 9], connectingSocket),
 		[7: "other", 9: "independent"]);
 	assert(fixture.frames.length == 1);
 

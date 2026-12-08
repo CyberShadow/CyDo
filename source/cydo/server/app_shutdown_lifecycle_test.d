@@ -1198,6 +1198,8 @@ unittest
 	import std.file : remove;
 	import std.logger : sharedLog;
 	import cydo.runtime.config : configPath;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.web.transport : WebSocketFeed;
 	import cydo.runtime.image.converter : UnavailableHeicConverter;
 	import cydo.workflow.discovery.service : WorkspaceDiscoveryJob, WorkspaceDiscoveryOutcome;
 
@@ -1283,10 +1285,14 @@ unittest
 
 	auto ws = new TestWebSocket;
 	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
-	registerTestWebSocket(app, ws, "", true);
+	ws.handleDisconnect = (reason, type) => app.onWebSocketDisconnected(ws, reason, type);
+	app.onWebSocketAccepted(ws, "", WebSocketFeed.app, 999);
+	assert(ws.sent.length == 6);
+	assert(jsonParse!FrameHeader(ws.sent[5]).type == "notices_list");
+	drainNextTicksAndDueTimers();
 	foreach (tid; [1, 2, 3, 4, 5, 6, 7])
-		assert(runner.sessionForTaskLookups[tid] == 3,
-			"Each snapshot task samples the binding for capabilities, session input and taskCanKill");
+		assert(runner.sessionForTaskLookups[tid] == 7,
+			"Each task samples liveness for four partition plans and builds its row once");
 	app.taskList.broadcastTaskUpdate(1);
 	app.taskList.broadcastTaskUpdate(4);
 	app.taskList.broadcastTaskUpdate(3);
@@ -1298,11 +1304,11 @@ unittest
 	assert(jsonParse!FrameHeader(ws.sent[3]).type == "agents_list");
 
 	int[] snapshotTids;
-	foreach (index; 4 .. 8)
+	foreach (index; [4, 6, 7, 8])
 	{
 		auto packet = jsonParse!TasksListMessage(ws.sent[index]);
 		assert(packet.type == "tasks_list");
-		assert(packet.complete == (index == 7));
+		assert(packet.complete == (index == 8));
 		foreach (entry; packet.tasks)
 		{
 			assert(!snapshotTids.canFind(entry.tid));
@@ -1316,13 +1322,12 @@ unittest
 	assert(earlyPacket.tasks.length == 2);
 	assert(earlyPacket.tasks[0].tid == 1);
 	assert(earlyPacket.tasks[0].childCount == 1,
-		"Raw-archived same-scope children count in the frozen early packet");
-	auto finalPacket = jsonParse!TasksListMessage(ws.sent[7]);
+		"Raw-archived same-scope children count in the early packet");
+	auto finalPacket = jsonParse!TasksListMessage(ws.sent[8]);
 	assert(finalPacket.tasks.length == 2);
 	assert(finalPacket.tasks[0].tid == 2 && finalPacket.tasks[0].archived);
 	assert(finalPacket.tasks[1].tid == 3 && !finalPacket.tasks[1].archived,
 		"Archived ancestry delivers descendants last without changing raw archive state");
-	assert(jsonParse!FrameHeader(ws.sent[8]).type == "notices_list");
 
 	auto update = jsonParse!TaskUpdatedMessage(ws.sent[9]);
 	assert(update.type == "task_updated" && update.task.tid == 1);
@@ -1376,11 +1381,9 @@ unittest
 			~ "/{{ tid }}{% endif %}");
 		reloadAndCheckCwd("main", alternateRoot, null, true);
 
-		auto packets = app.taskList.buildCurrentTasksListPackets(ws);
 		string[int] directories;
-		foreach (packet; packets)
-			foreach (entry; jsonParse!TasksListMessage(packet).tasks)
-				directories[entry.tid] = entry.effective_cwd;
+		foreach (entry; app.taskList.buildCurrentTaskListRows(app.tasks.keys, ws))
+			directories[entry.tid] = entry.effective_cwd;
 		assert(directories.length == app.tasks.length);
 		assert(3 in directories && directories[3] is null);
 		assert(directories[4] == expectedCwds[4]);
@@ -1520,4 +1523,176 @@ unittest
 	assert(app.clientHub.snapshotConnections().length == 0);
 	app.clientHub.sendTo(socket, Data("late delivery".representation));
 	assert(socket.sent.length == 0);
+}
+
+@("Focused catalog bootstrap reconciles interleaved live publications")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.runtime.image.converter : UnavailableHeicConverter;
+	import std.algorithm : map, sort;
+	import std.array : array;
+	import cydo.web.transport : WebSocketFeed;
+	import cydo.protocol : TaskDeletedMessage, TitleUpdateMessage;
+
+	@JSONPartial static struct FrameHeader { string type; }
+
+	foreach (mutationTurn; 1 .. 4)
+	{
+		auto scratch = TestDir("a");
+		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto app = fixture.app;
+		app.runtimeState.testHeicConverter = new UnavailableHeicConverter("not configured");
+		app.tasks[fixture.tid].agentName = "test";
+
+		void addTask(int tid, int parent = 0, bool archived = false)
+		{
+			app.tasks[tid] = TaskData(tid, "local", scratch.path);
+			app.tasks[tid].processQueue = new TaskProcessQueue(app.taskSessionRunner.makeProcessQueueSF(tid));
+			app.tasks[tid].parentTid = parent;
+			app.tasks[tid].archived = archived;
+			app.tasks[tid].title = format!"Task %d"(tid);
+		}
+		addTask(10, 0, true);
+		addTask(11, 10);
+		addTask(12, 11);
+		addTask(13, 12);
+		addTask(14, 13);
+		addTask(20, 0, true);
+		addTask(21, 20);
+		addTask(30);
+		addTask(31, 30, true);
+		addTask(40);
+
+		void deleteTask(int tid)
+		{
+			assert(app.tasks.remove(tid));
+			app.publishTaskDeletion(tid);
+		}
+
+		TestWebSocket peer;
+		TasksListMessage[] packets;
+		size_t drainedPackets;
+		size_t buildsStarted;
+		app.taskList.onBuildTaskListRows = {
+			assert(drainedPackets == buildsStarted,
+				"The queued drain must run before the next row build starts");
+			++buildsStarted;
+		};
+		peer = new TestWebSocket((string frame) {
+			if (jsonParse!FrameHeader(frame).type != "tasks_list")
+				return;
+			packets ~= jsonParse!TasksListMessage(frame);
+			// Model ae's queued socket drain on the event loop.
+			onNextTick(socketManager, {
+				++drainedPackets;
+				if (drainedPackets != mutationTurn)
+					return;
+				app.tasks[12].draft = "Listed task changed";
+				app.taskList.broadcastTaskUpdate(12);
+				app.tasks[21].draft = "Unlisted task changed";
+				app.taskList.broadcastTaskUpdate(21);
+				app.tasks[12].title = "Title changed after the upsert";
+				app.broadcastTitleUpdate(12, app.tasks[12].title);
+				deleteTask(40);
+				deleteTask(31);
+				addTask(22, 20);
+				app.taskList.broadcastTaskUpdate(22);
+				app.tasks[20].archived = false;
+				app.taskList.broadcastTaskUpdate(20);
+			});
+		});
+		peer.handleDisconnect = (string reason, DisconnectType type) {
+			app.onWebSocketDisconnected(peer, reason, type);
+		};
+		scope (exit) peer.disconnectIfConnected("test complete", DisconnectType.requested);
+
+		app.onWebSocketAccepted(peer, "frontend-test", WebSocketFeed.app, 12);
+		assert(packets.length == 1 && drainedPackets == 0);
+		assert(packets[0].tasks.map!(entry => entry.tid).array.sort().release
+			== [fixture.tid, 10, 11, 12, 13, 30, 40]);
+		drainNextTicks();
+		assert(drainedPackets == 1 && packets.length == 1,
+			"The early drain must finish before the first continuation turn");
+		drainNextTicksAndDueTimers();
+		assert(packets.length == 4 && drainedPackets == 4 && buildsStarted == 4);
+		app.taskList.onBuildTaskListRows = null;
+		foreach (index, packet; packets)
+			assert(packet.complete == (index == packets.length - 1));
+
+		TaskListEntry[int] catalog;
+		bool[int] listed;
+		foreach (frame; peer.sent)
+		{
+			switch (jsonParse!FrameHeader(frame).type)
+			{
+			case "tasks_list":
+				foreach (entry; jsonParse!TasksListMessage(frame).tasks)
+				{
+					assert(entry.tid !in listed, "A task was listed twice");
+					listed[entry.tid] = true;
+					catalog[entry.tid] = entry;
+				}
+				break;
+			case "task_updated":
+				auto entry = jsonParse!TaskUpdatedMessage(frame).task;
+				catalog[entry.tid] = entry;
+				break;
+			case "task_deleted":
+				catalog.remove(jsonParse!TaskDeletedMessage(frame).tid);
+				break;
+			case "title_update":
+				auto update = jsonParse!TitleUpdateMessage(frame);
+				assert(update.tid in catalog);
+				catalog[update.tid].title = update.title;
+				break;
+			default:
+				break;
+			}
+		}
+
+		assert(31 !in listed && 40 in listed);
+		assert(20 in listed && 21 in listed && 22 in listed);
+		auto currentRows = app.taskList.buildCurrentTaskListRows(app.tasks.keys, peer);
+		assert(catalog.length == currentRows.length);
+		foreach (entry; currentRows)
+		{
+			assert(entry.tid in catalog);
+			auto observed = catalog[entry.tid];
+			if (entry.tid == 30)
+				assert(observed.childCount == 1 && entry.childCount == 0);
+			// child_count is an early loading hint. Deleting an unlisted child
+			// need not refresh the already delivered parent's count.
+			observed.childCount = entry.childCount;
+			assert(toJson(observed) == toJson(entry), format!"Catalog differs for tid %d: %s vs %s"(entry.tid, toJson(observed), toJson(entry)));
+		}
+	}
+}
+
+@("Disconnecting after the early catalog packet stops the bootstrap")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.runtime.image.converter : UnavailableHeicConverter;
+
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	app.runtimeState.testHeicConverter = new UnavailableHeicConverter("not configured");
+	app.tasks[fixture.tid].agentName = "test";
+
+	auto peer = new TestWebSocket;
+	peer.handleDisconnect = (string reason, DisconnectType type) {
+		app.onWebSocketDisconnected(peer, reason, type);
+	};
+	app.onWebSocketAccepted(peer);
+	auto frameCount = peer.sent.length;
+	auto runner = cast(GatedSubmissionRunner) app.taskSessionRunner;
+	auto lookups = runner.sessionForTaskLookups.dup;
+	peer.disconnect("closed during bootstrap", DisconnectType.requested);
+	drainNextTicksAndDueTimers();
+	assert(peer.sent.length == frameCount);
+	assert(runner.sessionForTaskLookups == lookups);
 }

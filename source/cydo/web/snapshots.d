@@ -112,9 +112,19 @@ string buildTasksList(TaskListEntry[] entries, bool complete)
 	return toJson(TasksListMessage("tasks_list", complete, entries));
 }
 
-alias TaskListBuckets = TaskListEntry[][4];
+struct TaskListPlacement
+{
+	int tid;
+	int parent_tid;
+	bool archived;
+	string status;
+	bool alive;
+	bool virtualResource;
+}
 
-TaskListBuckets partitionTaskListEntries(TaskListEntry[] entries)
+alias TaskListBuckets = int[][4];
+
+TaskListBuckets planTaskListPackets(TaskListPlacement[] entries, int focusTid = 0)
 {
 	size_t[int] indexByTid;
 	int[][int] childrenByParent;
@@ -173,13 +183,23 @@ TaskListBuckets partitionTaskListEntries(TaskListEntry[] entries)
 	foreach (tid; tids)
 		validateAcyclic(tid);
 
+	bool[int] focusClosure;
+	if (focusTid in indexByTid)
+	{
+		for (auto tid = focusTid; tid in indexByTid; tid = entries[indexByTid[tid]].parent_tid)
+			focusClosure[tid] = true;
+		if (auto children = focusTid in childrenByParent)
+			foreach (tid; *children)
+				focusClosure[tid] = true;
+	}
+
 	TaskListBuckets buckets;
 	bool[int] emitted;
 	void emit(int tid, bool ancestorArchived, bool aliveStageOneRoot,
 		bool traversalRoot)
 	{
 		auto entry = entries[indexByTid[tid]];
-		auto archive = taskArchiveState(entry.archived, entry.resource_kind != TaskResourceKind.whole_session, ancestorArchived);
+		auto archive = taskArchiveState(entry.archived, entry.virtualResource, ancestorArchived);
 		auto stageOne = traversalRoot && entry.parent_tid <= 0
 			&& !archive.effective && entry.status != "importable";
 		size_t bucketIndex;
@@ -195,7 +215,7 @@ TaskListBuckets partitionTaskListEntries(TaskListEntry[] entries)
 		enforce((tid in emitted) is null,
 			"Task list planner emitted a task more than once");
 		emitted[tid] = true;
-		buckets[bucketIndex] ~= entry;
+		buckets[(tid in focusClosure) ? 0 : bucketIndex] ~= tid;
 
 		auto descendantAliveStageOneRoot = traversalRoot
 			? stageOne && entry.alive
@@ -540,13 +560,6 @@ unittest
 		return result;
 	}
 
-	int[] bucketTids(TaskListEntry[] bucket)
-	{
-		int[] result;
-		foreach (task; bucket)
-			result ~= task.tid;
-		return result;
-	}
 
 	auto exact = buildTasksList([entry(1, 0, false, false, TaskStatus.completed, 2)], true);
 	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"alive":false,"input_state":"stopped","resumable":false,"browse_only":false,"agent_bound":false,"isProcessing":false,"ending":false,"end_requested":false,"canKill":false,"killScope":null,"paused":false,"pause_unavailable":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"runtime_driver":null,"usage_agent":null,"archived":false,"archiving":false,"draft":null,"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"last_active":0,"overrides":{},"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"draft":false,"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,"ask_target":false,"file_revert":false,"background_tool_call":false},"resource_id":null,"resource_missing":false,"tool_use_id":null}]}`,
@@ -566,35 +579,36 @@ unittest
 		entry(2, 1, false, false, TaskStatus.completed, 1),
 		entry(1, 0, true, false, TaskStatus.completed, 2),
 	];
-	auto buckets = partitionTaskListEntries(entries);
-	assert(bucketTids(buckets[0]) == [1, 10]);
-	assert(bucketTids(buckets[1]) == [2, 3]);
-	assert(bucketTids(buckets[2]) == [11, 12, 13]);
-	assert(bucketTids(buckets[3]) == [4, 20, 21]);
-	assert(buckets[0][0].childCount == 2);
-	assert(buckets[3][0].archived);
-	assert(!buckets[3][2].archived,
-		"Effective archive state must not replace the raw archived field");
+	TaskListPlacement[] placements;
+	foreach (ref row; entries)
+		placements ~= TaskListPlacement(row.tid, row.parent_tid, row.archived, row.status, row.alive, row.resource_kind != TaskResourceKind.init);
+	auto buckets = planTaskListPackets(placements);
+	assert(buckets[0] == [1, 10]);
+	assert(buckets[1] == [2, 3]);
+	assert(buckets[2] == [11, 12, 13]);
+	assert(buckets[3] == [4, 20, 21]);
+	assert(planTaskListPackets(placements, 999) == buckets);
+	assert(planTaskListPackets(placements, 21)[0] == [1, 10, 20, 21]);
 
 	auto reordered = [
-		entries[9], entries[8], entries[7], entries[6], entries[5],
-		entries[4], entries[3], entries[2], entries[1], entries[0],
+		placements[9], placements[8], placements[7], placements[6], placements[5],
+		placements[4], placements[3], placements[2], placements[1], placements[0],
 	];
-	auto reorderedBuckets = partitionTaskListEntries(reordered);
+	auto reorderedBuckets = planTaskListPackets(reordered);
 	foreach (index; 0 .. buckets.length)
-		assert(bucketTids(reorderedBuckets[index]) == bucketTids(buckets[index]));
+		assert(reorderedBuckets[index] == buckets[index]);
 
-	auto emptyBuckets = partitionTaskListEntries([]);
+	auto emptyBuckets = planTaskListPackets([]);
 	assert(emptyBuckets.length == 4);
 	foreach (index, bucket; emptyBuckets)
 	{
 		assert(bucket.length == 0);
 		auto complete = index + 1 == emptyBuckets.length;
-		assert(buildTasksList(bucket, complete).canFind(complete ? `"complete":true` : `"complete":false`));
+		assert(buildTasksList([], complete).canFind(complete ? `"complete":true` : `"complete":false`));
 	}
 
-	assertThrown!Exception(partitionTaskListEntries([entry(0)]));
-	assertThrown!Exception(partitionTaskListEntries([entry(1), entry(1)]));
-	assertThrown!Exception(partitionTaskListEntries([entry(1, 1)]));
-	assertThrown!Exception(partitionTaskListEntries([entry(1, 2), entry(2, 1)]));
+	assertThrown!Exception(planTaskListPackets([TaskListPlacement(0)]));
+	assertThrown!Exception(planTaskListPackets([TaskListPlacement(1), TaskListPlacement(1)]));
+	assertThrown!Exception(planTaskListPackets([TaskListPlacement(1, 1)]));
+	assertThrown!Exception(planTaskListPackets([TaskListPlacement(1, 2), TaskListPlacement(2, 1)]));
 }
