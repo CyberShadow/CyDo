@@ -25,10 +25,10 @@ import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.contract : Agent, DriverHistory, PersistedHistoryBoundary, PersistedHistoryBoundaryKind;
 import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
 	classifyClaudeQueueRecords, replayHistoryRowEligible;
-import cydo.protocol : ContentBlock, ItemStartedEvent, TaskEventEnvelope,
+import cydo.protocol : Base, ContentBlock, ItemStartedEvent, TaskEventEnvelope,
 	TaskHistoryBoundaryReplacedEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
 	UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent, UserMessageOriginEvent, HistoryBoundary,
-	HistoryBoundaryKind, extractContentText, translatedEventAs;
+	HistoryBoundaryKind, extractContentText, historyFrame, sequencedUserReceipt, translatedEventAs;
 import cydo.runtime.config : AgentDriver;
 import cydo.protocol.context_order : ContextOrder;
 import cydo.domain.storage.persistence : LoadedHistory;
@@ -507,7 +507,7 @@ class HistoryEventPipeline
 		{
 			auto stored = task.history.replayFrameAt(seq);
 			auto view = readHistoryEnvelope(stored);
-			auto frame = indexedHistoryFrame(tid, seq, stored, false);
+			auto frame = indexedHistoryFrame(tid, seq, stored, false, task.history.baseAt(seq));
 			WebSocketAdapter origin;
 			if (view.isUnconfirmed)
 			{
@@ -912,6 +912,8 @@ class HistoryEventPipeline
 		scratch.agentSessionId = access.sessionId;
 		scratch.agentName = source.agentName;
 		scratch.worktreeTid = source.worktreeTid;
+		import std.conv : to;
+		scratch.history.configureDriver(to!string(access.agent.driver));
 		scratch.history.reset(Watermark.atBytes(result.content.length));
 
 		auto snapshotHost = host_;
@@ -1026,19 +1028,13 @@ class HistoryEventPipeline
 		ws.send(Data(toJson(ErrorMessage("error", message, tid, "request_history")).representation));
 	}
 
-	private Data indexedHistoryFrame(int tid, size_t seq, Data stored, bool replay)
+	private Data indexedHistoryFrame(int tid, size_t seq, Data stored, bool replay, Base base)
 	{
-		import std.conv : to;
-
 		auto view = readHistoryEnvelope(stored);
 		if (view.isUnconfirmed)
-		{
-			auto raw = cast(string) stored.toGC();
-			return Data((raw[0 .. $ - 1] ~ `,"seq":` ~ seq.to!string ~ "}").representation);
-		}
+			return Data(sequencedUserReceipt(cast(string) stored.toGC(), seq, base).representation);
 		auto event = replay ? host_.normalizeKnownSystemMessageMeta(view.event, tid) : view.event;
-		return Data(toJson(TaskEventSeqEnvelope(tid, cast(int) seq, view.ts,
-			JSONFragment(event))).representation);
+		return Data(toJson(historyFrame(tid, seq, view.ts, JSONFragment(event), base)).representation);
 	}
 
 	private void sendHistory(HistoryReply reply, int tid, size_t maxEvents,
@@ -1077,7 +1073,7 @@ class HistoryEventPipeline
 		size_t bytesSent;
 		void sendFrame(size_t i)
 		{
-			auto outgoing = indexedHistoryFrame(tid, i, td.history.replayFrameAt(i), true);
+			auto outgoing = indexedHistoryFrame(tid, i, td.history.replayFrameAt(i), true, td.history.baseAt(i));
 			replay ~= outgoing;
 			bytesSent += outgoing.length;
 		}
@@ -1156,7 +1152,7 @@ class HistoryEventPipeline
 		}
 		else
 		{
-			auto frame = indexedHistoryFrame(tid, seq, data, false);
+			auto frame = indexedHistoryFrame(tid, seq, data, false, td.history.baseAt(seq));
 			if (origin !is null)
 				host_.sendBrowserSubmissionReceipt(origin, tid, frame, true);
 			else
@@ -1237,12 +1233,15 @@ class HistoryEventPipeline
 		auto merged = event.type == "item/delta"
 			&& mergeStreamingDelta(*td, event.item_id, event.delta_type, event.content);
 		auto generation = td.history.generation;
+		Base base;
 		auto seq = merged
 			? (td.history.isLoaded ? td.history.length - 1 : cast(size_t) -1)
-			: td.history.appendLive(historyData, ev.raw);
+			: td.history.appendLive(historyData, ev.raw, base);
 
 		if (seq != cast(size_t) -1)
 		{
+			if (merged)
+				base = td.history.baseAt(seq);
 			if (event.type == "agent/context")
 				td.history.contextOrder.notePublished(event.uuid);
 			if (!merged)
@@ -1250,8 +1249,7 @@ class HistoryEventPipeline
 			auto queue = tid in historyQueues_;
 			if (queue is null || !(*queue).completingDriverLoad)
 				host_.sendToSubscribed(tid, Data(
-					toJson(TaskEventSeqEnvelope(tid, cast(int) seq, ev.ts.stdTime,
-						JSONFragment(ev.translated))).representation));
+					toJson(historyFrame(tid, seq, ev.ts.stdTime, JSONFragment(ev.translated), base)).representation));
 			if (!merged && host_.noteLiveBoundaryCandidate !is null)
 				host_.noteLiveBoundaryCandidate(tid, seq, ev.translated, ev.raw, ev.sourceLine,
 					localUserProvenance);
@@ -3621,6 +3619,7 @@ unittest
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
 	import cydo.agent.drivers.claude_queue : claudeTwoSendMergeFixture;
 	import cydo.foundation.text.jsonl : jsonlRows;
+	import cydo.protocol : Base;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 
 	enum tid = 1;
@@ -3667,6 +3666,7 @@ unittest
 	UserMessageConsumedEvent[] confirmations;
 	UserMessageMergedEvent[] merges;
 	size_t canonicalIndex;
+	size_t[string] queueIndices;
 	foreach (i, ref event; task.history)
 	{
 		auto json = parseRawTaskEnvelope(cast(string) event.toGC()).event;
@@ -3677,18 +3677,22 @@ unittest
 			if (extractContentText(user.content) == "[Request interrupted by user for tool use]")
 				continue;
 			users ~= user;
+			if (user.pending) queueIndices[user.uuid] = i;
 			sequence ~= "user";
 			if (user.uuid == canonicalUuid)
 				canonicalIndex = i;
 		}
 		else if (probe.type == "user_message/consumed")
 		{
-			confirmations ~= jsonParse!UserMessageConsumedEvent(json);
+			auto consumed = jsonParse!UserMessageConsumedEvent(json);
+			assert(task.history.baseAt(i) == Base(cast(int) queueIndices[consumed.uuid]));
+			confirmations ~= consumed;
 			sequence ~= "consumed";
 		}
 		else if (probe.type == "user_message/merged")
 		{
 			assert(i == canonicalIndex + 1);
+			assert(task.history.baseAt(i) == Base(cast(int) canonicalIndex));
 			merges ~= jsonParse!UserMessageMergedEvent(json);
 			sequence ~= "merged";
 		}
@@ -3711,6 +3715,15 @@ unittest
 	}
 	string[] targets = [confirmations[0].uuid, confirmations[1].uuid];
 	assert(sort(targets).release == ["enqueue-1", "enqueue-2"]);
+
+	// The replay confirmations retire synthetic enqueue rows before the merge.
+	foreach (target; targets)
+	{
+		auto consumed = UserMessageConsumedEvent(uuid: target, consumed_as: "removed");
+		auto envelope = TaskEventEnvelope(tid, 0, JSONFragment(toJson(consumed)));
+		auto seq = task.history.appendLive(Data(toJson(envelope).representation), null);
+		assert(task.history.baseAt(seq) == Base(Base.missing));
+	}
 
 	foreach (marker; ["[Request interrupted by user]", "[Request interrupted by user for tool use]"])
 	{

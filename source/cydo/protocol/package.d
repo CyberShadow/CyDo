@@ -277,7 +277,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 39;
+enum protocolRevision = 40;
 
 enum WorkspaceRouteSegment : string
 {
@@ -1464,13 +1464,81 @@ struct TaskEventEnvelope
 	JSONFragment event;
 }
 
-/// Envelope wrapping a translated event with task ID and sequence number.
+struct Base
+{
+    enum int absent = -2, missing = -1;
+    int primary = absent;
+    int anchor = absent;
+    int launcher = absent;
+    int merge = absent;
+
+    static JSONFragment wire(int seq)
+    {
+        import std.conv : to;
+
+        if (seq == absent) return JSONFragment.init;
+        if (seq == missing) return JSONFragment("null");
+        return JSONFragment(seq.to!string);
+    }
+}
+
+/// A history reference names the current origin of its target entity in this
+/// generation. User rows are tracked by entity id and re-originated by echoes.
+/// Item and run origins are immutable for the entity's lifetime. Unused
+/// reference fields are absent. Null is reserved for the cases below.
+///
+/// Event and field                     Target                                      Null
+/// item delta/completed/result/denied/abandoned: base  block with item_id            no
+/// item permission: base               block with item_id                          before start
+/// cydo/item_enriched: base              tool block with item_id                     no
+/// task/started: base                  tool block with tool_use_id                 standalone
+/// task/notification: launcher_base    tool block carrying task_id/run_id          no launcher
+/// task/notification: base             first standalone start for task_id/run_id   no standalone
+/// task/updated: base                  launcher, else standalone for task_id/run_id unknown run
+/// user echo: base                     user row in the same parent scope           new row
+/// late member echo: base              canonical echo for a merge member           no
+/// late member echo: merge_base        merge declaring the member                   no
+/// receipt with identity: base         root user row                               new row
+/// user_message/consumed: base         user row by uuid or correlation nonce       unknown row
+/// user_message/merged: base           root non-sidechain echo by its own uuid      no
+/// agent/context: base                 tool or message identified by owner         no
+/// agent/context: anchor_base          context message identified by setup_anchor  no
+///
+/// A block starts at its first item start in a row and ends at abandonment or
+/// a start with the same id in another row. Launcher ownership ends at
+/// abandonment or reassignment. A standalone run never ends.
+/// Receipts and pending/enqueue starts create user rows. Cancellation,
+/// replacement of an enqueue row at turn start, and merge-member removal end
+/// them. A member echo arriving after its merge names the canonical echo's
+/// current origin in base and the merge in merge_base. It creates no row.
+/// Context names a message's current origin or its notice origin. A turn
+/// stop names its assistant row without creating it.
 struct TaskEventSeqEnvelope
 {
 	int tid;
 	int seq;
 	long ts;           // AbsTime.stdTime; 0 = not available
 	JSONFragment event;
+	@JSONOptional JSONFragment base;
+	@JSONOptional JSONFragment anchor_base;
+	@JSONOptional JSONFragment launcher_base;
+	@JSONOptional JSONFragment merge_base;
+}
+
+TaskEventSeqEnvelope historyFrame(int tid, size_t seq, long ts, JSONFragment event, Base base)
+{
+	return TaskEventSeqEnvelope(tid, cast(int) seq, ts, event,
+		Base.wire(base.primary), Base.wire(base.anchor), Base.wire(base.launcher),
+		Base.wire(base.merge));
+}
+
+package(cydo) string sequencedUserReceipt(string stored, size_t seq, Base base)
+{
+	import std.conv : to;
+
+	auto reference = Base.wire(base.primary);
+	return stored[0 .. $ - 1] ~ `,"seq":` ~ seq.to!string
+		~ (reference.json.length ? `,"base":` ~ reference.json : "") ~ "}";
 }
 
 /// History-boundary enrichment of a canonical sequenced event after persistence correlation.

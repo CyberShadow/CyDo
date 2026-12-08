@@ -70,7 +70,8 @@ describe("useExportedTaskManager", () => {
       record,
     ];
     const expected = events.reduce(
-      (state, event, index) => reduceMessage(state, event, index, undefined),
+      (state, event, index) =>
+        reduceMessage(state, event, index + 100, undefined),
       makeTaskState(
         tid,
         false,
@@ -110,7 +111,7 @@ describe("useExportedTaskManager", () => {
       const actual = manager?.getByTid(tid);
       expect(actual?.messages[0]).toMatchObject({
         rawSource: [events[0], record],
-        seq: [0, 5],
+        seq: [100, 105],
       });
       expect(actual?.messages.at(-1)).toMatchObject({
         type: "compact_boundary",

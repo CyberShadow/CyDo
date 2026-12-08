@@ -12,7 +12,8 @@ import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch,
 import cydo.agent.resolver : tryCreateConfiguredAgent, resolveTaskAgentName;
 import cydo.runtime.config : AgentDriver, CydoConfig, memoryLimitingInUse;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, TaskIsolationOverrides;
-import cydo.protocol : TaskEventSeqEnvelope, TaskOverrides, TranslatedEvent;
+import cydo.protocol : TaskEventEnvelope, TaskOverrides, TranslatedEvent, historyFrame, sequencedUserReceipt;
+import cydo.protocol.references : ReferenceIndex;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.domain.tasks.model : TaskData, TypeInfoEntry, parseRawTaskEnvelope, stdTimeToUnixMillis;
 import cydo.foundation.text.jsonl : readCompleteJsonl;
@@ -52,9 +53,13 @@ private string[] driverServedEvents(DriverServedHistoryAgent driver,
 			~ ": session history is unavailable: " ~ failure.msg);
 
 	string[] events;
+	auto references = ReferenceIndex(to!string(driver.driver));
 	foreach (i, ref event; history.events)
-		events ~= toJson(TaskEventSeqEnvelope(t.tid, cast(int) i, event.ts.stdTime,
-			JSONFragment(event.translated)));
+	{
+		auto payload = JSONFragment(event.translated);
+		auto stored = toJson(TaskEventEnvelope(t.tid, event.ts.stdTime, payload));
+		events ~= toJson(historyFrame(t.tid, i, event.ts.stdTime, payload, references.commit(i, stored)));
+	}
 	return events;
 }
 
@@ -212,12 +217,9 @@ string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
 			}, replay.finishHistoryReplay);
 
 		string[] evList;
+		auto references = ReferenceIndex(to!string(agent.driver));
 		foreach (i, ref msg; loaded.history)
-		{
-			auto event = exportHistoryEvent(msg, t.tid, i);
-			if (event !is null)
-				evList ~= event;
-		}
+			evList ~= exportHistoryEvent(msg, t.tid, i, references);
 		eventsMap[format!"%d"(t.tid)] = evList;
 	}
 
@@ -238,15 +240,18 @@ string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
 		~ `,"typeInfo":` ~ toJson(typeInfo) ~ `}`;
 }
 
-private string exportHistoryEvent(ref const Data msg, int tid, size_t seq)
+private string exportHistoryEvent(ref const Data msg, int tid, size_t seq, ref ReferenceIndex references)
 {
 	import ae.utils.array : as;
 
 	string event;
 	msg.enter((scope const(ubyte)[] bytes) {
-		auto view = parseRawTaskEnvelope(bytes.as!(const(char)[]));
-		if (!view.isUnconfirmed)
-			event = toJson(TaskEventSeqEnvelope(tid, cast(int) seq, view.ts, JSONFragment(view.event)));
+		auto stored = bytes.as!(const(char)[]);
+		auto view = parseRawTaskEnvelope(stored);
+		auto base = references.commit(seq, stored);
+		event = view.isUnconfirmed
+			? sequencedUserReceipt(stored.idup, seq, base)
+			: toJson(historyFrame(tid, seq, view.ts, JSONFragment(view.event), base));
 	});
 	return event;
 }
@@ -333,14 +338,38 @@ unittest
 	import std.exception : assertThrown;
 
 	auto row = Data(`{"tid":1,"ts":0}`);
-	assertThrown!AssertError(exportHistoryEvent(row, 1, 0));
+	ReferenceIndex references;
+	assertThrown!AssertError(exportHistoryEvent(row, 1, 0, references));
 }
 
-@("Export omits unconfirmed user rows")
+@("Export keeps unconfirmed user rows at their stored sequence")
 unittest
 {
 	import ae.sys.data : Data;
 
 	auto row = Data(`{"tid":1,"unconfirmedUserEvent":{"type":"item/started","item_type":"user_message","pending":true}}`);
-	assert(exportHistoryEvent(row, 1, 0).length == 0);
+	ReferenceIndex references;
+	assert(exportHistoryEvent(row, 1, 3, references) ==
+		`{"tid":1,"unconfirmedUserEvent":{"type":"item/started","item_type":"user_message","pending":true},"seq":3}`);
+}
+
+@("JSONL export references match HistoryStore for the same entries")
+unittest
+{
+	import cydo.domain.tasks.model : HistoryStore, Watermark;
+	import cydo.protocol : Base, TaskEventSeqEnvelope;
+
+	auto receipt = Data(`{"tid":1,"unconfirmedUserEvent":{},"browser_nonce":"client"}`);
+	auto echo = Data(`{"tid":1,"ts":0,"event":{"type":"item/started","item_type":"user_message","uuid":"echo","browser_nonce":"client"}}`);
+	HistoryStore history;
+	history.reset(Watermark.none());
+	history.appendLive(receipt, null);
+	history.appendLive(echo, null);
+
+	ReferenceIndex references;
+	assert(exportHistoryEvent(receipt, 1, 0, references) == sequencedUserReceipt(
+		`{"tid":1,"unconfirmedUserEvent":{},"browser_nonce":"client"}`, 0, history.baseAt(0)));
+	auto frame = jsonParse!TaskEventSeqEnvelope(exportHistoryEvent(echo, 1, 1, references));
+	assert(frame.base.json == Base.wire(history.baseAt(1).primary).json);
+	assert(frame.base.json == "0");
 }

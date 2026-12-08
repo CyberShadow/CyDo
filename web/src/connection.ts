@@ -14,7 +14,11 @@ import type {
   PermissionPromptDraft,
   TaskOverrides,
 } from "./protocol";
-import { dispatchServerFrame, ServerFrameGate } from "./frameDispatch";
+import {
+  dispatchServerFrame,
+  ServerFrameGate,
+  type HistoryReferences,
+} from "./frameDispatch";
 
 // This module holds stateful class instances that can't be hot-replaced.
 // Force a full page reload when it changes.
@@ -53,7 +57,13 @@ export class Connection {
   private teardownRawFrameGate: (() => void) | null = null;
 
   onTaskMessage:
-    | ((tid: number, event: AgnosticEvent, seq?: number, ts?: number) => void)
+    | ((
+        tid: number,
+        event: AgnosticEvent,
+        seq?: number,
+        ts?: number,
+        refs?: HistoryReferences,
+      ) => void)
     | null = null;
   onHistoryBoundaryReplaced:
     | ((tid: number, event: AgnosticEvent, seq: number, ts?: number) => void)
@@ -67,6 +77,7 @@ export class Connection {
         agentAcked?: boolean,
         seq?: number,
         correlationId?: string,
+        base?: number | null,
       ) => void)
     | null = null;
   onControlMessage: ((msg: ControlMessage) => void) | null = null;

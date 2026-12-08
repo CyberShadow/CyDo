@@ -23,9 +23,10 @@ import ae.utils.statequeue : LockingStateQueue;
 import cydo.agent.contract : FileRevertPreview;
 import cydo.agent.session : BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
-import cydo.protocol : AskUserQuestionDraftAnswer, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
+import cydo.protocol : AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
+import cydo.protocol.references : ReferenceIndex;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.domain.storage.persistence : LoadedHistory, noSourceLine;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
@@ -279,6 +280,12 @@ private:
     DataVec  history_;
     string[] rawSource_;
     int[]    sourceLine_;
+    ReferenceIndex references_;
+    int[] base_;
+    int[size_t] anchorBases_;
+    int[size_t] launcherBases_;
+    int[size_t] mergeBases_;
+
     DataVec  pendingEvents_;
     size_t[] bufferedReceiptIndices_;
     string[] pendingRaw_;
@@ -293,6 +300,28 @@ private:
     {
         assert(state_ != State.uninitialized,
             "HistoryStore operation on uninitialized store: call reset() first");
+    }
+
+public:
+    Base baseAt(size_t seq) const
+    {
+        return Base(base_[seq], anchorBases_.get(seq, Base.absent),
+            launcherBases_.get(seq, Base.absent), mergeBases_.get(seq, Base.absent));
+    }
+
+private:
+    Base indexReference(ref const Data event)
+    {
+        Base base;
+        auto seq = history_.length;
+        event.enter((scope const(ubyte)[] bytes) {
+            base = references_.commit(seq, cast(const(char)[]) bytes);
+        });
+        base_ ~= base.primary;
+        if (base.anchor != Base.absent) anchorBases_[seq] = base.anchor;
+        if (base.launcher != Base.absent) launcherBases_[seq] = base.launcher;
+        if (base.merge != Base.absent) mergeBases_[seq] = base.merge;
+        return base;
     }
 
 public:
@@ -440,6 +469,12 @@ public:
     /// the only delivery path for persisted events.
     size_t appendLive(Data event, string raw, bool acceptedReceipt = false)
     {
+        Base base;
+        return appendLive(event, raw, base, acceptedReceipt);
+    }
+
+    size_t appendLive(Data event, string raw, out Base base, bool acceptedReceipt = false)
+    {
         assertInitialized();
         if (state_ != State.loaded)
         {
@@ -449,6 +484,7 @@ public:
             pendingRaw_ ~= raw;
             return cast(size_t) -1;
         }
+        base = indexReference(event);
         history_ ~= event;
         rawSource_ ~= raw;
         sourceLine_ ~= noSourceLine;
@@ -491,6 +527,11 @@ public:
 
     // -------- state transitions --------
 
+    package(cydo) void configureDriver(string driver)
+    {
+        references_.configureDriver(driver);
+    }
+
     /// Initialize or re-initialize the store from an on-disk JSONL state. Clears
     /// replayed history and supersedes pending events except accepted receipts.
     ///
@@ -516,6 +557,11 @@ public:
         history_ = DataVec();
         rawSource_ = null;
         sourceLine_ = null;
+        references_.reset();
+        base_ = null;
+        anchorBases_ = null;
+        launcherBases_ = null;
+        mergeBases_ = null;
         pendingEvents_ = DataVec();
         pendingRaw_ = null;
         liveNativeTurnIds_ = null;
@@ -583,6 +629,7 @@ private:
     {
         foreach (i, ref ev; loaded.history)
         {
+            indexReference(ev);
             history_ ~= ev;
             rawSource_ ~= (i < loaded.rawSource.length ? loaded.rawSource[i] : null);
             sourceLine_ ~= (i < loaded.sourceLine.length ? loaded.sourceLine[i] : noSourceLine);
@@ -594,6 +641,7 @@ private:
                 continue;
             if (nextReceipt < bufferedReceiptIndices_.length && bufferedReceiptIndices_[nextReceipt] == i)
                 bufferedReceiptIndices_[nextReceipt++] = history_.length;
+            indexReference(ev);
             history_ ~= ev;
             rawSource_ ~= (i < pendingRaw_.length ? pendingRaw_[i] : null);
             sourceLine_ ~= noSourceLine;
@@ -612,6 +660,7 @@ private:
                "history/rawSource length mismatch");
         assert(history_.length == sourceLine_.length,
                "history/sourceLine length mismatch");
+        assert(base_.length == history_.length, "history/base length mismatch");
         assert(pendingEvents_.length == pendingRaw_.length,
                "pending events/raw length mismatch");
         final switch (state_)
@@ -3199,4 +3248,85 @@ unittest
 	task.agentSessionId = null;
 	task.launch.nativeHistoryProfile.root = "/running-profile";
 	assert(task.agentBound);
+}
+
+@("History references survive installation, coalescing and replacement until reload")
+unittest
+{
+    import std.string : representation;
+
+    auto start = Data(`{"event":{"type":"item/started","item_type":"text","item_id":"item"}}`);
+    auto delta = Data(`{"event":{"type":"item/delta","item_id":"item","content":"a"}}`);
+    auto coalesced = Data(`{"event":{"type":"item/delta","item_id":"item","content":"ab"}}`);
+    HistoryStore live;
+    live.reset(Watermark.none());
+    live.appendLive(start, null);
+    Base base;
+    auto seq = live.appendLive(delta, null, base);
+    assert(seq == 1 && base == Base(0));
+
+    HistoryStore buffered;
+    buffered.reset(Watermark.atBytes(1));
+    buffered.appendLive(delta, null);
+    auto echo = Data(`{"event":{"type":"item/started","item_type":"user_message","uuid":"echo"}}`.representation);
+    auto receipt = Data(`{"unconfirmedUserEvent":{},"native_uuid":"echo"}`.representation);
+    buffered.appendLive(echo, null);
+    buffered.appendLive(receipt, null);
+    auto merge = Data(`{"event":{"type":"user_message/merged","uuid":"echo","merged_uuids":["member"]}}`.representation);
+    auto member = Data(`{"event":{"type":"item/started","item_type":"user_message","uuid":"member"}}`.representation);
+    buffered.appendLive(merge, null);
+    buffered.appendLive(member, null);
+    buffered.load((ulong) {
+        LoadedHistory prefix;
+        prefix.history ~= start;
+        return prefix;
+    });
+    live.replaceLastEvent(coalesced);
+    assert(live.baseAt(seq) == base);
+    live.replaceAt(seq, delta);
+    assert(live.baseAt(seq) == base);
+
+    live.appendLive(echo, null);
+    live.appendLive(receipt, null);
+    live.appendLive(merge, null);
+    live.appendLive(member, null);
+    foreach (i; 0 .. live.length)
+        assert(live.baseAt(i) == buffered.baseAt(i));
+    assert(live.baseAt(3) == Base(2));
+    assert(live.baseAt(5) == Base(2, Base.absent, Base.absent, 4));
+
+    live.reload(Watermark.none());
+    seq = live.appendLive(delta, null, base);
+    assert(seq == 0 && base == Base(Base.missing));
+}
+
+@("History reset and reload restore the configured driver before replaying events")
+unittest
+{
+    import std.string : representation;
+
+    auto receipt = Data(`{"unconfirmedUserEvent":{},"browser_nonce":"client"}`.representation);
+    auto echo = Data(`{"event":{"type":"item/started","item_type":"user_message","uuid":"client"}}`.representation);
+    auto init = Data(`{"event":{"type":"session/init","agent":"codex"}}`.representation);
+    HistoryStore history;
+    history.configureDriver("claude");
+    history.reset(Watermark.none());
+    history.appendLive(init, null);
+    history.appendLive(receipt, null);
+    history.appendLive(echo, null);
+    assert(history.baseAt(2) == Base(Base.missing));
+
+    history.reload(Watermark.none());
+    history.appendLive(receipt, null);
+    history.appendLive(echo, null);
+    assert(history.baseAt(1) == Base(0));
+
+    history.reset(Watermark.atBytes(1));
+    history.appendLive(echo, null);
+    history.load((ulong) {
+        LoadedHistory loaded;
+        loaded.history ~= receipt;
+        return loaded;
+    });
+    assert(history.baseAt(1) == Base(0));
 }

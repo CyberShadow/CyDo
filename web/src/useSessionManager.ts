@@ -6,6 +6,7 @@ import { useLayoutExternalStore } from "./useLayoutExternalStore";
 import { Channel, TaskStore, type TaskReader } from "./taskStore";
 import { workspaceAcceptsTasks } from "./browseOnly";
 import type { DraftImageUploads } from "./draftImageUploads";
+import type { HistoryReferences } from "./frameDispatch";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
   TaskOverrides,
@@ -2047,6 +2048,7 @@ export function useTaskManager(
       msg: AgnosticEvent,
       seq?: number,
       ts?: number,
+      refs?: HistoryReferences,
     ) => {
       if (tombstoneTidToEditorRef.current.has(tid)) return;
       const editorId = controlledOwnerByTidRef.current.get(tid)?.editorId;
@@ -2066,7 +2068,14 @@ export function useTaskManager(
         ...makeTaskState(tid, true),
         uuid,
       };
-      const updated = reduceTaskEventIn(batchFor(uuid), prev, msg, seq, ts);
+      const updated = reduceTaskEventIn(
+        batchFor(uuid),
+        prev,
+        msg,
+        seq,
+        ts,
+        refs,
+      );
       let recoveredDraft: string | undefined;
       if (
         msg.type === "user_message/consumed" &&
@@ -3080,6 +3089,7 @@ export function useTaskManager(
           msg: AgnosticEvent;
           seq?: number;
           ts?: number;
+          refs?: HistoryReferences;
         }
       | {
           kind: "historyBoundary";
@@ -3174,7 +3184,14 @@ export function useTaskManager(
             pendingHistoryBoundaries.delete(item.tid);
             continue;
           }
-          handleTaskMessage(dirty, item.tid, item.msg, item.seq, item.ts);
+          handleTaskMessage(
+            dirty,
+            item.tid,
+            item.msg,
+            item.seq,
+            item.ts,
+            item.refs,
+          );
           const pending = pendingHistoryBoundaries.get(item.tid);
           if (pending && item.seq !== undefined) {
             const matching = pending.filter(
@@ -3383,8 +3400,8 @@ export function useTaskManager(
       } else scheduleFlush();
     };
 
-    conn.onTaskMessage = (tid, msg, seq, ts) => {
-      enqueue({ kind: "task", tid, msg, seq, ts });
+    conn.onTaskMessage = (tid, msg, seq, ts, refs) => {
+      enqueue({ kind: "task", tid, msg, seq, ts, refs });
     };
     conn.onHistoryBoundaryReplaced = (tid, msg, seq) => {
       enqueue({ kind: "historyBoundary", tid, msg, seq });

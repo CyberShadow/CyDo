@@ -52,9 +52,27 @@ function isHistoryOperationsMessage(raw: Record<string, unknown>): boolean {
   });
 }
 
+export interface HistoryReferences {
+  base?: number | null;
+  anchorBase?: number | null;
+  launcherBase?: number | null;
+}
+
+function readBase(value: unknown): number | null | undefined {
+  if (value === undefined || value === null || typeof value === "number")
+    return value;
+  throw new Error("Invalid history base reference");
+}
+
 interface FrameHandlers {
   onTaskMessage:
-    | ((tid: number, event: AgnosticEvent, seq?: number, ts?: number) => void)
+    | ((
+        tid: number,
+        event: AgnosticEvent,
+        seq?: number,
+        ts?: number,
+        refs?: HistoryReferences,
+      ) => void)
     | null;
   onHistoryBoundaryReplaced:
     | ((tid: number, event: AgnosticEvent, seq: number, ts?: number) => void)
@@ -68,6 +86,7 @@ interface FrameHandlers {
         agentAcked?: boolean,
         seq?: number,
         correlationId?: string,
+        base?: number | null,
       ) => void)
     | null;
   onControlMessage: ((msg: ControlMessage) => void) | null;
@@ -110,9 +129,9 @@ export class ServerFrameGate {
 export function dispatchServerFrame(
   raw: Record<string, unknown>,
   handlers: FrameHandlers,
-  gate: ServerFrameGate,
+  gate?: ServerFrameGate,
 ) {
-  if (!gate.accept(raw)) return;
+  if (gate && !gate.accept(raw)) return;
   if (raw.type === "tasks_list") {
     if (typeof raw.complete !== "boolean" || !Array.isArray(raw.tasks))
       throw new Error("Invalid tasks list message");
@@ -180,21 +199,49 @@ export function dispatchServerFrame(
       }
       const browserNonce =
         typeof raw.browser_nonce === "string" ? raw.browser_nonce : undefined;
+      const nativeUuid =
+        typeof raw.native_uuid === "string" ? raw.native_uuid : undefined;
+      const base = readBase(raw.base);
+      if (browserNonce || nativeUuid) {
+        if (base === undefined)
+          throw new Error("Missing history base on unconfirmed user event");
+        if (
+          base !== null &&
+          (!Number.isSafeInteger(base) ||
+            base < 0 ||
+            !Number.isSafeInteger(raw.seq) ||
+            base >= raw.seq)
+        )
+          throw new Error("Invalid history base reference");
+      } else if (base !== undefined) {
+        throw new Error("Unexpected base on unconfirmed user event");
+      }
+      if (raw.anchor_base !== undefined || raw.launcher_base !== undefined)
+        throw new Error("Unexpected additional base on unconfirmed user event");
       handlers.onUnconfirmedUserMessage?.(
         raw.tid,
         raw.unconfirmedUserEvent as AgnosticEvent,
         browserNonce,
-        typeof raw.native_uuid === "string" ? raw.native_uuid : undefined,
+        nativeUuid,
         raw.agent_acked === true,
         raw.seq,
         typeof raw.correlation_id === "string" ? raw.correlation_id : undefined,
+        base,
       );
     } else if ("event" in raw) {
       const event = raw.event as AgnosticEvent;
       const seq = typeof raw.seq === "number" ? raw.seq : undefined;
       const ts =
         typeof raw.ts === "number" && raw.ts !== 0 ? raw.ts : undefined;
-      handlers.onTaskMessage?.(raw.tid, event, seq, ts);
+      const refs =
+        "base" in raw || "anchor_base" in raw || "launcher_base" in raw
+          ? {
+              base: readBase(raw.base),
+              anchorBase: readBase(raw.anchor_base),
+              launcherBase: readBase(raw.launcher_base),
+            }
+          : undefined;
+      handlers.onTaskMessage?.(raw.tid, event, seq, ts, refs);
     } else {
       handlers.reportClientError(
         `Invalid task envelope for task ${raw.tid}: missing event payload`,

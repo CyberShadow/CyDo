@@ -543,6 +543,7 @@ describe("Connection client behavior", () => {
         JSON.stringify({
           tid: 7,
           unconfirmedUserEvent: event,
+          base: null,
           seq: 0,
           correlation_id: correlationId,
           browser_nonce: browserNonce,
@@ -558,6 +559,7 @@ describe("Connection client behavior", () => {
         false,
         0,
         correlationId,
+        null,
       );
     },
   );

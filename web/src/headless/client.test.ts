@@ -190,6 +190,7 @@ it("records original and replacement events with their history sequence", () => 
   const ack = {
     tid: 7,
     unconfirmedUserEvent: event,
+    base: null,
     seq: 0,
     browser_nonce: "message-1",
     agent_acked: true,

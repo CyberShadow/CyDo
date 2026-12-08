@@ -3,6 +3,7 @@
 // Mutate only values owned by the current write batch, acquiring the parent
 // before replacing a child. Acquire ownership at the point of writing.
 
+import type { HistoryReferences } from "./frameDispatch";
 import type {
   TaskState as SessionState,
   DisplayMessage,
@@ -2091,7 +2092,9 @@ export function reduceMessageIn(
   msg: AgnosticEvent,
   seq?: number,
   ts?: number,
+  refs?: HistoryReferences,
 ): SessionState {
+  void refs;
   const next = reduceEvent(b, s, msg, seq, ts);
   if (
     msg.type === "process/stderr" ||
@@ -2190,6 +2193,7 @@ function reduceEvent(
     case "user_message/consumed":
       return reduceUserMessageConsumed(b, s, msg);
     case "user_message/origin":
+      // The server links this by UUID for abbreviation. The browser has no consumer.
       return s;
 
     case "item/delta":

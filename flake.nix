@@ -1871,6 +1871,7 @@ EOF
                 ./tests/data/claude-repeated-user-uuid.ldjson
                 ./web/public/manifest.json
                 ./web/src/components/TaskTypeIcon.tsx
+                ./web/src/testing/user-reference-streams.json
               ];
             };
             CYDO_SKIP_VERSION_GENERATION = "1";

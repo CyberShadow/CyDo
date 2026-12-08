@@ -6,7 +6,9 @@ import type { TaskManager, TypeInfo } from "./useSessionManager";
 import type { AgnosticEvent } from "./protocol";
 import { makeTaskState } from "./types";
 import type { TaskState, TaskStatus } from "./types";
+import { dispatchServerFrame } from "./frameDispatch";
 import { reduceMessageIn } from "./sessionReducer";
+import { reduceUnconfirmedUserMessage } from "./taskFrames";
 import { WriteBatch } from "./writeBatch";
 import { createOrdinaryDraftStore } from "./ordinaryDraftStore";
 
@@ -36,13 +38,22 @@ interface ExportTaskEntry {
   entry_point?: string;
 }
 
-// Events in the export JSON are wrapped in TaskEventSeqEnvelope: {tid, seq, ts, event}.
-interface ExportEventEnvelope {
-  tid: number;
-  seq: number;
-  ts: number;
-  event: AgnosticEvent;
-}
+type ExportEventEnvelope = { tid: number; seq: number } & (
+  | {
+      ts: number;
+      event: AgnosticEvent;
+      base?: number | null;
+      anchor_base?: number | null;
+      launcher_base?: number | null;
+    }
+  | {
+      unconfirmedUserEvent: AgnosticEvent;
+      browser_nonce?: string;
+      native_uuid?: string;
+      agent_acked?: boolean;
+      correlation_id?: string;
+    }
+);
 
 interface ExportData {
   tasks: ExportTaskEntry[];
@@ -111,8 +122,36 @@ function buildTasksFromExportData(data: ExportData): Map<string, TaskState> {
         : (entry.browse_only ?? false);
     const batch = new WriteBatch();
     const events = data.events?.[String(entry.tid)] ?? [];
-    for (let i = 0; i < events.length; i++) {
-      state = reduceMessageIn(batch, state, events[i]!.event, i, undefined);
+    for (const frame of events) {
+      dispatchServerFrame(frame, {
+        onTaskMessage: (_tid, event, seq, _ts, refs) => {
+          state = reduceMessageIn(batch, state, event, seq, undefined, refs);
+        },
+        onUnconfirmedUserMessage: (
+          _tid,
+          event,
+          nonce,
+          uuid,
+          acked,
+          seq,
+          correlation,
+        ) => {
+          state = reduceUnconfirmedUserMessage(
+            state,
+            event,
+            nonce,
+            uuid,
+            acked,
+            seq,
+            correlation,
+          );
+        },
+        onHistoryBoundaryReplaced: null,
+        onControlMessage: null,
+        reportClientError: (message) => {
+          throw new Error(message);
+        },
+      });
     }
     batch.close();
     taskMap.set(state.uuid, state);

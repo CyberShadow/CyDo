@@ -1,3 +1,4 @@
+import type { HistoryReferences } from "./frameDispatch";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
   AgnosticEvent,
@@ -432,9 +433,10 @@ export function reduceTaskEventIn(
   msg: AgnosticEvent,
   seq?: number,
   ts?: number,
+  refs?: HistoryReferences,
 ): TaskState {
   if (isLiveBeforeHistoryWindow(task, seq)) return task;
-  let updated = reduceMessageIn(batch, task, msg, seq, ts);
+  let updated = reduceMessageIn(batch, task, msg, seq, ts, refs);
   if (
     seq !== undefined &&
     (hasHistoryBoundary(msg) ||

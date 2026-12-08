@@ -17,7 +17,7 @@ import cydo.domain.tasks.history_operations : HistoryOperations;
 import cydo.domain.tasks.model : HistoryOperationsMessage, TaskData, TaskHistoryEndMessage,
 	TaskHistoryStartMessage, Watermark, parseRawTaskEnvelope;
 import cydo.foundation.testing : drainNextTicks;
-import cydo.protocol : TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent;
+import cydo.protocol : TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent, historyFrame;
 import cydo.workflow.history.native_history : HistoryAccess, TaskHistoryResolution;
 import cydo.workflow.history.operations : HistoryBoundaryEvent;
 import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture, HistoryBroadcastPlan,
@@ -54,7 +54,7 @@ unittest
 		long ts = 100 + seq;
 		auto stored = toJson(TaskEventEnvelope(tid, ts, JSONFragment(event)));
 		td.history.appendLive(Data(stored.representation), null);
-		frames ~= toJson(TaskEventSeqEnvelope(tid, cast(int) seq, ts, JSONFragment(event)));
+		frames ~= toJson(historyFrame(tid, seq, ts, JSONFragment(event), td.history.baseAt(seq)));
 	}
 	td.history.appendLive(Data(rawFrame.representation), null);
 	frames ~= `{"tid":74, "unconfirmedUserEvent":{"type":"item/started","item_type":"user_message"},"seq":8}`;

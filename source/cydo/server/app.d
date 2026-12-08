@@ -101,7 +101,7 @@ import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTyp
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskDiagnosticEvent,
-	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope,
+	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
 	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
@@ -1020,6 +1020,7 @@ class App
 			taskCreationRefusal: (const TaskData* task) => taskLaunchRefusal(*task),
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			putTask: (int tid, TaskData td) {
+				configureHistoryDriver(td);
 				tasks[tid] = move(td);
 			},
 			historySourceAgent: (const TaskData* task) => taskAgent(task, true),
@@ -1366,6 +1367,7 @@ class App
 				td.turns.yield();
 			td.needsAttention = row.needsAttention;
 			td.titleGenDone = row.title.length > 0;
+			configureHistoryDriver(td);
 			auto rowTid = row.tid;
 			tasks[rowTid] = move(td);
 			tasks[rowTid].processQueue = new TaskProcessQueue(
@@ -2009,7 +2011,10 @@ class App
 		task.agentName = agentName;
 		task.overrides = overrides;
 		if (agentChanged)
+		{
+			configureHistoryDriver(*task);
 			scheduleHistoryOperations(task.tid);
+		}
 		broadcastTaskUpdate(task.tid);
 	}
 
@@ -4858,6 +4863,7 @@ class App
 			td.title = spec.title;
 			td.createdAt = createdAt;
 			td.lastActive = spec.lastActive;
+			configureHistoryDriver(td);
 			td.history.reset(historyWatermark(access));
 			td.processQueue = new TaskProcessQueue(
 				makeProcessQueueSF(tid),
@@ -4897,6 +4903,7 @@ class App
 				auto td = &tasks[entry.tid];
 				td.projectPath = entry.spec.projectPath;
 				td.agentName = entry.spec.agentName;
+				configureHistoryDriver(*td);
 				td.title = entry.spec.title;
 				td.lastActive = entry.spec.lastActive;
 			}
@@ -4964,6 +4971,7 @@ class App
 		auto td = TaskData(tid, workspace, projectPath);
 		td.agentName = agentName;
 		td.entryPoint = entryPoint;
+		configureHistoryDriver(td);
 		td.history.reset(Watermark.none()); // New tasks have no JSONL to load
 		import std.datetime : Clock;
 		td.createdAt = Clock.currStdTime;
@@ -5209,6 +5217,7 @@ class App
 		}, nowUnix);
 		persistence.setAgentName(tid, member);
 		td.agentName = member;
+		configureHistoryDriver(*td);
 		touchAndPersistLastActive(tid);
 		broadcastTaskUpdate(tid);
 	}
@@ -6276,6 +6285,8 @@ class App
 			planned[name].setSystemKeyword(config.system_keyword);
 		}
 		agentsByName = planned;
+		foreach (ref task; tasks)
+			configureHistoryDriver(task);
 		setNotice("config", Nullable!Notice.init);
 		return true;
 	}
@@ -6558,6 +6569,14 @@ class App
 	private bool taskAlive(int tid)
 	{
 		return taskSessionRunner.taskAlive(tid);
+	}
+
+	private void configureHistoryDriver(ref TaskData task)
+	{
+		import std.conv : to;
+
+		auto configured = task.agentName in config.agents;
+		task.history.configureDriver(configured is null ? null : to!string(configured.driver.value));
 	}
 
 	/// Resolved runtime driver for a task's configured agent, or "" if orphaned.
@@ -7909,7 +7928,7 @@ unittest
 	{
 		auto stored = toJson(TaskEventEnvelope(tid, cast(long) seq, JSONFragment(event)));
 		task.history.appendLive(Data(stored.representation), null);
-		frames ~= toJson(TaskEventSeqEnvelope(tid, cast(int) seq, cast(long) seq, JSONFragment(event)));
+		frames ~= toJson(historyFrame(tid, seq, cast(long) seq, JSONFragment(event), task.history.baseAt(seq)));
 	}
 	auto agent = new DriverHistoryTestAgent;
 	auto access = HistoryAccess.driverServed(agent,
@@ -15533,6 +15552,29 @@ unittest
 	assertThrown!AssertError(fixture.app.planHistoryBroadcast(fixture.tid,
 		fixture.session.nativeUserEcho("second app-server prompt",
 			"second-app-server-nonce")));
+}
+
+@("An accepted Pi browser echo with no native UUID is stamped by correlation")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(buildPath(scratch.path, "pi-receipt.sqlite"), scratch.path);
+	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto task = &fixture.app.tasks[fixture.tid];
+	enum nonce = "00000000-0000-4000-8000-000000000033";
+	task.history.configureDriver("pi");
+	auto receiptSeq = task.history.length;
+	task.reserveAppServerAcceptedCorrelation(nonce, task.history.generation, true);
+	fixture.app.historyPipeline.appendUnconfirmedUserMessage(fixture.tid,
+		[ContentBlock("text", "Pi prompt")], [ContentBlock("text", "Pi prompt")],
+		null, nonce, null, nonce, true, fixture.socket);
+
+	fixture.app.historyPipeline.broadcastTask(fixture.tid,
+		fixture.session.nativeUserEcho("Pi prompt", nonce));
+	auto user = jsonParse!ItemStartedEvent(
+		parseRawTaskEnvelope(task.history.lastEventContents()).event);
+	assert(user.browser_nonce == nonce && user.correlation_id == nonce && !user.uuid.length);
+	assert(task.history.baseAt(task.history.length - 1).primary == receiptSeq);
 }
 
 unittest

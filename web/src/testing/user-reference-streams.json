@@ -1,0 +1,893 @@
+[
+  {
+    "name": "Claude receipt, replay echo and steering",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 1,
+        "unconfirmedUserEvent": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "receipt",
+          "pending": true
+        },
+        "browser_nonce": "M",
+        "native_uuid": "M",
+        "correlation_id": "M",
+        "base": null
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "M",
+          "uuid": "M",
+          "browser_nonce": "M",
+          "is_replay": true
+        },
+        "base": 1
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "user_message/consumed",
+          "uuid": "M",
+          "consumed_as": "steering",
+          "native_uuid": "M"
+        },
+        "base": 2
+      }
+    ],
+    "origins": [2]
+  },
+  {
+    "name": "Late member after a surviving distinct echo",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 1,
+        "unconfirmedUserEvent": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "receipt",
+          "pending": true
+        },
+        "browser_nonce": "n",
+        "native_uuid": "M",
+        "base": null
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "E",
+          "uuid": "E",
+          "browser_nonce": "n",
+          "is_replay": true
+        },
+        "base": 1
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "C",
+          "uuid": "C",
+          "is_replay": true
+        },
+        "base": null
+      },
+      {
+        "seq": 4,
+        "event": {
+          "type": "user_message/merged",
+          "uuid": "C",
+          "merged_uuids": ["M"]
+        },
+        "base": 3
+      },
+      {
+        "seq": 5,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "M",
+          "uuid": "M"
+        },
+        "base": 3,
+        "merge_base": 4
+      },
+      {
+        "seq": 6,
+        "event": {
+          "type": "user_message/consumed",
+          "uuid": "M",
+          "consumed_as": "removed"
+        },
+        "base": null
+      },
+      {
+        "seq": 7,
+        "event": {
+          "type": "user_message/consumed",
+          "uuid": "E",
+          "consumed_as": "removed"
+        },
+        "base": 2
+      }
+    ],
+    "origins": [2, 3]
+  },
+  {
+    "name": "Late member after a removed matching echo",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 1,
+        "unconfirmedUserEvent": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "receipt",
+          "pending": true
+        },
+        "browser_nonce": "M",
+        "native_uuid": "M",
+        "base": null
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "M",
+          "uuid": "M",
+          "browser_nonce": "M",
+          "is_replay": true
+        },
+        "base": 1
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "C",
+          "uuid": "C"
+        },
+        "base": null
+      },
+      {
+        "seq": 4,
+        "event": {
+          "type": "user_message/merged",
+          "uuid": "C",
+          "merged_uuids": ["M"]
+        },
+        "base": 3
+      },
+      {
+        "seq": 5,
+        "event": {
+          "type": "user_message/consumed",
+          "uuid": "M",
+          "consumed_as": "removed"
+        },
+        "base": null
+      },
+      {
+        "seq": 6,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "M",
+          "uuid": "M"
+        },
+        "base": 3,
+        "merge_base": 4
+      },
+      {
+        "seq": 7,
+        "event": {
+          "type": "user_message/consumed",
+          "uuid": "M",
+          "consumed_as": "removed"
+        },
+        "base": null
+      }
+    ],
+    "origins": [3]
+  },
+  {
+    "name": "Codex echo before receipt",
+    "driver": "codex",
+    "frames": [
+      {
+        "seq": 1,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "E",
+          "uuid": "E",
+          "correlation_id": "n"
+        },
+        "base": null
+      },
+      {
+        "seq": 2,
+        "unconfirmedUserEvent": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "receipt",
+          "pending": true
+        },
+        "browser_nonce": "n",
+        "correlation_id": "n",
+        "agent_acked": true,
+        "base": 1
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "user_message/consumed",
+          "uuid": "E",
+          "consumed_as": "steering"
+        },
+        "base": 1
+      }
+    ],
+    "origins": [1]
+  },
+  {
+    "name": "Queue steering then removal",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 1,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "enqueue-1",
+          "uuid": "enqueue-1",
+          "pending": true
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "user_message/consumed",
+          "uuid": "enqueue-1",
+          "consumed_as": "steering",
+          "native_uuid": "steered"
+        },
+        "base": 1
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "user_message/consumed",
+          "uuid": "enqueue-1",
+          "consumed_as": "removed"
+        },
+        "base": 1
+      }
+    ],
+    "origins": [1]
+  },
+  {
+    "name": "Queue opening with distinct native UUID",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 1,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "enqueue-1",
+          "uuid": "enqueue-1",
+          "pending": true
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "user_message/consumed",
+          "uuid": "enqueue-1",
+          "consumed_as": "turn_start",
+          "native_uuid": "next"
+        },
+        "base": 1
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "next",
+          "uuid": "next"
+        },
+        "base": null
+      }
+    ],
+    "origins": [3]
+  },
+  {
+    "name": "Agent-acknowledged receipt",
+    "driver": "codex",
+    "frames": [
+      {
+        "seq": 1,
+        "unconfirmedUserEvent": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "receipt",
+          "pending": true
+        },
+        "browser_nonce": "n",
+        "correlation_id": "n",
+        "agent_acked": true,
+        "base": null
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "E",
+          "uuid": "E",
+          "correlation_id": "n"
+        },
+        "base": 1
+      }
+    ],
+    "origins": [2]
+  },
+  {
+    "name": "Steering then merge uses the origin identity",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 1,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "E",
+          "uuid": "E",
+          "pending": true,
+          "native_submission_uuid": "M"
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "user_message/consumed",
+          "uuid": "E",
+          "consumed_as": "steering",
+          "native_uuid": "steered"
+        },
+        "base": 1
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "C",
+          "uuid": "C"
+        },
+        "base": null
+      },
+      {
+        "seq": 4,
+        "event": {
+          "type": "user_message/merged",
+          "uuid": "C",
+          "merged_uuids": ["steered"]
+        },
+        "base": 3
+      },
+      {
+        "seq": 5,
+        "event": {
+          "type": "user_message/consumed",
+          "uuid": "E",
+          "consumed_as": "removed"
+        },
+        "base": 1
+      },
+      {
+        "seq": 6,
+        "event": {
+          "type": "user_message/merged",
+          "uuid": "C",
+          "merged_uuids": ["M"]
+        },
+        "base": 3
+      },
+      {
+        "seq": 7,
+        "event": {
+          "type": "user_message/consumed",
+          "uuid": "E",
+          "consumed_as": "removed"
+        },
+        "base": null
+      }
+    ],
+    "origins": [3]
+  },
+  {
+    "name": "Claude echo correlation does not address a receipt",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 1,
+        "unconfirmedUserEvent": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "receipt",
+          "pending": true
+        },
+        "browser_nonce": "local",
+        "correlation_id": "shared",
+        "base": null
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "native-echo",
+          "uuid": "native-echo",
+          "correlation_id": "shared"
+        },
+        "base": null
+      }
+    ],
+    "origins": [1, 2]
+  },
+  {
+    "name": "Receipt correlation is neither a merge identity nor a consumption nonce",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 1,
+        "unconfirmedUserEvent": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "receipt",
+          "pending": true
+        },
+        "browser_nonce": "local",
+        "correlation_id": "shared",
+        "base": null
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "canonical",
+          "uuid": "canonical"
+        },
+        "base": null
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "user_message/merged",
+          "uuid": "canonical",
+          "merged_uuids": ["shared"]
+        },
+        "base": 2
+      },
+      {
+        "seq": 4,
+        "event": {
+          "type": "user_message/consumed",
+          "uuid": "shared",
+          "consumed_as": "removed",
+          "correlation_id": "shared"
+        },
+        "base": null
+      }
+    ],
+    "origins": [1, 2]
+  },
+  {
+    "name": "Scoped echo and earliest matching receipt",
+    "driver": "codex",
+    "frames": [
+      {
+        "seq": 0,
+        "event": {
+          "type": "item/started",
+          "item_type": "tool_use",
+          "item_id": "tool"
+        }
+      },
+      {
+        "seq": 1,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "child",
+          "uuid": "child",
+          "parent_tool_use_id": "tool",
+          "browser_nonce": "local",
+          "correlation_id": "shared"
+        },
+        "base": null
+      },
+      {
+        "seq": 2,
+        "unconfirmedUserEvent": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "receipt",
+          "pending": true
+        },
+        "browser_nonce": "local",
+        "correlation_id": "shared",
+        "base": null
+      },
+      {
+        "seq": 3,
+        "unconfirmedUserEvent": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "receipt",
+          "pending": true
+        },
+        "browser_nonce": "duplicate",
+        "correlation_id": "shared",
+        "base": 2
+      },
+      {
+        "seq": 4,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "root",
+          "uuid": "root",
+          "correlation_id": "shared"
+        },
+        "base": 2
+      }
+    ],
+    "origins": [4, 1]
+  },
+  {
+    "name": "Merge chooses canonical by own identity ahead of unrelated correlation",
+    "driver": "codex",
+    "frames": [
+      {
+        "seq": 1,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "other",
+          "uuid": "other",
+          "correlation_id": "canonical"
+        },
+        "base": null
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "canonical",
+          "uuid": "canonical"
+        },
+        "base": null
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "user_message/merged",
+          "uuid": "canonical",
+          "merged_uuids": ["other"]
+        },
+        "base": 2
+      }
+    ],
+    "origins": [2]
+  },
+  {
+    "name": "Late member names the re-originated canonical",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 0,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "uuid": "canonical"
+        },
+        "base": null
+      },
+      {
+        "seq": 1,
+        "event": {
+          "type": "user_message/merged",
+          "uuid": "canonical",
+          "merged_uuids": ["member"]
+        },
+        "base": 0
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "uuid": "replacement",
+          "native_submission_uuid": "canonical"
+        },
+        "base": 0
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "uuid": "member"
+        },
+        "base": 2,
+        "merge_base": 1
+      }
+    ],
+    "origins": [2]
+  },
+  {
+    "name": "Receipt alias cannot become the canonical echo",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 0,
+        "unconfirmedUserEvent": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "receipt",
+          "pending": true
+        },
+        "browser_nonce": "canonical",
+        "native_uuid": "other",
+        "base": null
+      },
+      {
+        "seq": 1,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "uuid": "canonical",
+          "native_uuid_ambiguous": true
+        },
+        "base": null
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "user_message/merged",
+          "uuid": "canonical",
+          "merged_uuids": ["member"]
+        },
+        "base": 1
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "uuid": "member"
+        },
+        "base": 1,
+        "merge_base": 2
+      }
+    ],
+    "origins": [0, 1]
+  },
+  {
+    "name": "Pending start cannot become the canonical echo",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 0,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "uuid": "canonical",
+          "pending": true
+        }
+      },
+      {
+        "seq": 1,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "uuid": "canonical"
+        },
+        "base": null
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "user_message/merged",
+          "uuid": "canonical",
+          "merged_uuids": ["canonical"]
+        },
+        "base": 1
+      }
+    ],
+    "origins": [1]
+  },
+  {
+    "name": "Merge with no confirmed echo",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 0,
+        "unconfirmedUserEvent": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "receipt",
+          "pending": true
+        },
+        "browser_nonce": "canonical",
+        "native_uuid": "other",
+        "base": null
+      },
+      {
+        "seq": 1,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "uuid": "canonical",
+          "pending": true
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "user_message/merged",
+          "uuid": "canonical",
+          "merged_uuids": ["member"]
+        },
+        "base": null
+      }
+    ],
+    "origins": []
+  },
+  {
+    "name": "A cut between canonical creation and merge keeps member identity",
+    "driver": "claude",
+    "allCuts": true,
+    "frames": [
+      {
+        "seq": 0,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "uuid": "canonical"
+        },
+        "base": null
+      },
+      {
+        "seq": 1,
+        "event": {
+          "type": "turn/stop"
+        }
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "user_message/merged",
+          "uuid": "canonical",
+          "merged_uuids": ["member"]
+        },
+        "base": 0
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "uuid": "replacement",
+          "native_submission_uuid": "canonical"
+        },
+        "base": 0
+      },
+      {
+        "seq": 4,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "uuid": "member"
+        },
+        "base": 3,
+        "merge_base": 2
+      }
+    ],
+    "origins": [3]
+  },
+  {
+    "name": "Nested and sidechain echoes do not become marked merge members",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 0,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "canonical",
+          "uuid": "canonical"
+        },
+        "base": null
+      },
+      {
+        "seq": 1,
+        "event": {
+          "type": "user_message/merged",
+          "uuid": "canonical",
+          "merged_uuids": ["member"]
+        },
+        "base": 0
+      },
+      {
+        "seq": 2,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "member",
+          "uuid": "member",
+          "parent_tool_use_id": "delegate"
+        },
+        "base": null
+      },
+      {
+        "seq": 3,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "member",
+          "uuid": "member",
+          "is_sidechain": true
+        },
+        "base": null
+      }
+    ],
+    "origins": [0, 2, 3]
+  },
+  {
+    "name": "A root receipt does not target a sidechain echo with the same native identity",
+    "driver": "claude",
+    "frames": [
+      {
+        "seq": 0,
+        "event": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "child",
+          "uuid": "child",
+          "is_sidechain": true
+        },
+        "base": null
+      },
+      {
+        "seq": 1,
+        "unconfirmedUserEvent": {
+          "type": "item/started",
+          "item_type": "user_message",
+          "item_id": "child",
+          "uuid": "child",
+          "pending": true
+        },
+        "native_uuid": "child",
+        "base": null
+      }
+    ],
+    "origins": [0, 1]
+  }
+]
