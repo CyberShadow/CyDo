@@ -1,4 +1,5 @@
 import {
+  currentTaskTid,
   enterSession,
   expect,
   sendMessage,
@@ -97,6 +98,11 @@ function sweep(config: Configuration) {
         await toggle.click();
         await expect(panel.getByTestId("banner-created-by")).toBeVisible();
         await expect(panel.locator("summary")).toBeVisible();
+        await expect(
+          panel
+            .getByRole("group", { name: "Task settings", exact: true })
+            .getByRole("combobox", { name: "Model", exact: true }),
+        ).toBeVisible();
       }
       if (state === "existing edit") {
         await panel.locator("summary").click();
@@ -141,6 +147,8 @@ function sweep(config: Configuration) {
           form.getByRole("button", { name: "Reset template", exact: true }),
         ).toBeVisible();
       }
+
+      if (state === "inherited") await expect(model).toBeEnabled();
 
       const stateWidths = [
         "creator draft",
@@ -533,3 +541,108 @@ stock("sweep task settings with stock model aliases", claudeOnly, sweep("stock")
 long("sweep task settings with long model aliases", claudeOnly, sweep("long"));
 // The fixture measures pathological Claude model aliases.
 pathological("sweep task settings with pathological model aliases", claudeOnly, sweep("pathological"));
+
+// Use the same Claude creator and child as the stock sweep.
+stock(
+  "align the existing child Agent row while task settings load",
+  claudeOnly,
+  async ({ page }) => {
+    const pendingSettings: (() => void)[] = [];
+    let heldTask: number | undefined;
+    await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
+      const server = socket.connectToServer();
+      server.onMessage((raw) => {
+        const frame = JSON.parse(raw.toString());
+        if (frame.type === "task_settings" && frame.tid === heldTask) {
+          pendingSettings.push(() => socket.send(raw));
+          return;
+        }
+        socket.send(raw);
+      });
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await enterSession(page);
+    await sendMessage(
+      page,
+      "call create task Layout probe|reply with layout-probe-ready",
+    );
+    await page.getByTestId("cydo-create-task-open").click();
+    heldTask = currentTaskTid(page);
+    await page.locator(".btn-send:visible").click();
+    await expect(page.getByTestId("assistant-text").last()).toContainText(
+      "layout-probe-ready",
+    );
+    await taskDetailsToggle(page).click();
+
+    const panel = page.getByRole("region", {
+      name: "Task details",
+      exact: true,
+    });
+    await expect(panel.getByTestId("banner-created-by")).toBeVisible();
+    await expect(panel.locator("summary")).toBeVisible();
+    await expect.poll(() => pendingSettings.length).toBeGreaterThan(0);
+    const loading = [];
+    for (const [width, height] of [
+      [390, 844],
+      [1440, 900],
+    ]) {
+      await page.setViewportSize({ width, height });
+      loading.push(
+        await panel.evaluate((panel) => {
+          const title = panel.querySelector(".task-panel-title")!;
+          const form = panel.querySelector(".task-settings-form")!;
+          const agent = form.querySelector("label.task-panel-row")!;
+          const left = (row: Element, index: number) =>
+            row.children[index].getBoundingClientRect().left;
+          const panelWidth = parseFloat(getComputedStyle(panel).width);
+          const rem = parseFloat(
+            getComputedStyle(document.documentElement).fontSize,
+          );
+          return {
+            label: agent.firstElementChild!.textContent,
+            coordinates: [
+              left(agent, 0) - left(title, 0),
+              left(agent, 1) - left(title, 1),
+            ],
+            borderTopWidth: getComputedStyle(form).borderTopWidth,
+            modelCount: panel.querySelectorAll('select[id$="-model_class"]')
+              .length,
+            panelWidth,
+            stacked: panelWidth < 48 * rem,
+            renderedStacked:
+              getComputedStyle(title).gridTemplateColumns.split(" ").length ===
+              1,
+          };
+        }),
+      );
+    }
+
+    heldTask = undefined;
+    for (const deliver of pendingSettings) deliver();
+    await expect(
+      panel.getByRole("combobox", { name: "Model", exact: true }),
+    ).toBeVisible();
+
+    expect(loading).toEqual([
+      {
+        label: "Agent",
+        coordinates: [0, 0],
+        borderTopWidth: "1px",
+        modelCount: 0,
+        panelWidth: 390,
+        stacked: true,
+        renderedStacked: true,
+      },
+      {
+        label: "Agent",
+        coordinates: [0, 0],
+        borderTopWidth: "1px",
+        modelCount: 0,
+        panelWidth: expect.any(Number),
+        stacked: false,
+        renderedStacked: false,
+      },
+    ]);
+  },
+);

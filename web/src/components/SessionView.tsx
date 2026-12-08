@@ -604,32 +604,34 @@ function SessionViewInner({
           role="group"
           aria-label="Task settings"
         >
-          <label class="task-panel-row task-settings-field">
-            <span class="task-settings-label">Agent</span>
-            <AgentPicker
-              agents={agentPolicyReady ? sameDriverAgents : []}
-              selected={settings?.edit.desiredAgent ?? savedSelection.name}
-              savedSelection={savedSelection}
-              disabled={
-                !agentPolicyReady ||
-                task.alive ||
-                sameDriverAgents.length === 0 ||
-                Boolean(settings?.edit.agent.pending.length)
-              }
-              className="text-input"
-              onChange={(name) => {
-                onExistingAgentChange(tid, name);
-              }}
-            />
-          </label>
-          {settings?.edit.error && (
-            <p class="task-settings-error" role="alert">
-              <strong>Change rejected. </strong>
-              {settings.edit.error.message}
-              <br />
-              {" Previous value restored."}
-            </p>
-          )}
+          <div class="task-panel-section">
+            <label class="task-panel-row task-settings-field">
+              <span class="task-settings-label">Agent</span>
+              <AgentPicker
+                agents={agentPolicyReady ? sameDriverAgents : []}
+                selected={settings?.edit.desiredAgent ?? savedSelection.name}
+                savedSelection={savedSelection}
+                disabled={
+                  !agentPolicyReady ||
+                  task.alive ||
+                  sameDriverAgents.length === 0 ||
+                  Boolean(settings?.edit.agent.pending.length)
+                }
+                className="text-input"
+                onChange={(name) => {
+                  onExistingAgentChange(tid, name);
+                }}
+              />
+            </label>
+            {settings?.edit.error && (
+              <p class="task-settings-error" role="alert">
+                <strong>Change rejected. </strong>
+                {settings.edit.error.message}
+                <br />
+                {" Previous value restored."}
+              </p>
+            )}
+          </div>
         </section>
       ) : undefined,
     [
