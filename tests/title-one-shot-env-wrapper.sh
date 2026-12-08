@@ -31,10 +31,6 @@ for arg in "$@"; do
 done
 
 if [ "$is_text_output" -eq 1 ]; then
-  if [ "$CLAUDE_CODE_DISABLE_CLAUDE_MDS" != 1 ] || [ "$CLAUDE_CODE_DISABLE_AUTO_MEMORY" != 1 ]; then
-    echo "Claude instruction and memory settings missing from one-shot environment" >&2
-    exit 1
-  fi
   case "$prompt" in
     *"Generate a concise title"*)
       if [ -n "$CYDO_TEST_TITLE" ]; then
@@ -45,8 +41,6 @@ if [ "$is_text_output" -eq 1 ]; then
       exit 1
       ;;
   esac
-elif [ -n "$CLAUDE_CODE_DISABLE_CLAUDE_MDS$CLAUDE_CODE_DISABLE_AUTO_MEMORY" ]; then
-  echo "Claude one-shot settings leaked into the interactive environment" >&2
-  exit 1
 fi
+
 exec "$CYDO_REAL_CLAUDE_BIN" "$@"

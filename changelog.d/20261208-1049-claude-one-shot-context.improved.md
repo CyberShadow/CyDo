@@ -1,3 +1,3 @@
 Claude suggestions and task titles use less context
 
-CyDo sends a shorter context to Claude Code when generating input suggestions and task titles. These requests skip instruction files and auto memory and disable tools, reducing token use and the time spent waiting for a result.
+CyDo uses Claude Code safe mode and a short system prompt when generating input suggestions and task titles. These requests skip tools, MCP server instructions, custom output styles, instruction files, and auto memory while retaining authentication from Claude Code settings.
