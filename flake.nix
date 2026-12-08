@@ -112,6 +112,7 @@
       });
 
       playwrightCore = pkgs: "${playwrightForE2e pkgs}/lib/node_modules/playwright-core";
+      testPython = pkgs: pkgs.python314;
 
       # Keys and dependency paths are relative to tests/.
       e2eSpecInputs = {
@@ -2063,8 +2064,8 @@ EOF
             nodejs = pkgs.nodejs_22;
             npmDepsHash = "sha256-scMUX3qqKPDmU1W2M0Ykgz7mnsFtxgb0JgfCDN0aZ8w=";
 
-            nativeBuildInputs = [ pkgs.python314 ];
-            CYDO_TEST_PYTHON = "${pkgs.python314}/bin/python3";
+            nativeBuildInputs = [ (testPython pkgs) ];
+            CYDO_TEST_PYTHON = "${testPython pkgs}/bin/python3";
 
             buildPhase = ''
               runHook preBuild
@@ -2132,6 +2133,7 @@ EOF
             '';
 
             CYDO_PLAYWRIGHT_CORE = playwrightCore pkgs;
+            CYDO_TEST_PYTHON = "${testPython pkgs}/bin/python3";
             FONTCONFIG_FILE = browserFontConfig pkgs;
             buildInputs = with pkgs; [
               git
