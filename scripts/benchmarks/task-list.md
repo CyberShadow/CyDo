@@ -87,7 +87,9 @@ and adds half the round-trip time to each chunk after serialization. HTTP
 assets use loopback without shaping. Compare the app socket's first-to-final task-list time to its total
 list wire bytes divided by the configured rate (6,250 bytes/ms at 50 mbit/s).
 Scheduling gaps, non-list messages and backpressure can increase that time.
-The runner requires a complete task list from both WebSocket connections.
+The runner requires a complete task list on the app connection, and an initial
+attention snapshot followed only by optional task_attention updates on the
+notification worker connection.
 
 ## Real server metrics
 

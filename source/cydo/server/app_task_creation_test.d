@@ -194,11 +194,11 @@ unittest
 				app.clientHub.add(ws);
 			},
 			onDisconnected: (WebSocketAdapter ws, string reason, DisconnectType type) {
-				assert(app.clientHub.snapshotClients().canFind(ws));
+				assert(app.clientHub.snapshotConnections().canFind(ws));
 				app.clientHub.remove(ws);
 				onNextTick(socketManager, {
 					assert(ws.state != ConnectionState.connected);
-					assert(!app.clientHub.snapshotClients().canFind(ws));
+					assert(!app.clientHub.snapshotConnections().canFind(ws));
 					app.sendAsyncArchiveError(ws, tid, "Archive failed");
 					completed = true;
 				});

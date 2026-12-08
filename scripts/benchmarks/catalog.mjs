@@ -191,10 +191,13 @@ const wss = new WebSocketServer({ server: server.httpServer, path: "/_/ws" });
 const connections = new EventEmitter();
 wss.on("connection", (socket, request) => {
   socket.on("error", (error) => console.error(error));
+  if (new URL(request.url, upstream).searchParams.get("feed") === "attention") {
+    socket.send(JSON.stringify({ type: "attention_snapshot", tids: [] }));
+    return;
+  }
   socket.send(hello);
   socket.send(workspaces);
-  if (new URL(request.url, upstream).searchParams.has("build_id"))
-    connections.emit("app", socket);
+  connections.emit("app", socket);
 });
 const browser = await launchChromium();
 

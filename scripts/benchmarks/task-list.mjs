@@ -137,7 +137,8 @@ export async function makeProxy(
     const server = net.connect(Number(upstream.port), upstream.hostname);
     const chunks = [];
     const url = new URL(request.url, upstream);
-    const kind = url.searchParams.has("build_id") ? "main" : "notifications";
+    const kind =
+      url.searchParams.get("feed") === "attention" ? "notifications" : "main";
     captures?.connections.push({
       kind,
       chunks,
@@ -186,14 +187,15 @@ function syncFlush(stream) {
 }
 
 async function unpack({ chunks, kind }, estimateDeflate, events, signal) {
-  const label =
-    kind === "notifications" ? "notification worker" : "application";
+  const attention = kind === "notifications";
+  const label = attention ? "notification worker" : "application";
+  const terminal = attention ? "attention_snapshot" : "final tasks_list packet";
   async function waitForProgress() {
     try {
       await once(events, "progress", { signal });
     } catch (error) {
       throw new Error(
-        `Incomplete ${label} WebSocket capture: missing final tasks_list packet`,
+        `Incomplete ${label} WebSocket capture: missing ${terminal}`,
         { cause: error },
       );
     }
@@ -291,7 +293,11 @@ async function unpack({ chunks, kind }, estimateDeflate, events, signal) {
               size + (size < 126 ? 2 : size < 65_536 ? 4 : 10);
           }
           const message = JSON.parse(payload.toString());
-          if (message.type === "tasks_list" && message.complete === true)
+          if (
+            attention
+              ? message.type === "attention_snapshot"
+              : message.type === "tasks_list" && message.complete === true
+          )
             complete = true;
           messages.push({
             message,
@@ -384,33 +390,20 @@ export function validateHeap(heap) {
   }
 }
 
-function validateServerPackets(runLog, wireByConnection) {
+function validateServerPackets(runLog, buckets) {
   const pattern =
     /draft-connection event=open conn=\d+ build=(\S+)|task-list-bootstrap packet=(\d+) rows=(\d+) build_us=(\d+) json_us=(\d+) bytes=(\d+)/g;
-  const seen = new Set();
   const serverPackets = [];
-  let kind;
-  let index = 0;
-  function verifySocket() {
-    assert.equal(
-      index,
-      wireByConnection[kind].buckets.length,
-      `missing ${kind} server packet log`,
-    );
-  }
-
+  let accepted = false;
   for (const [, build, packet, rows, buildUs, jsonUs, bytes] of runLog.matchAll(
     pattern,
   )) {
     if (build !== undefined) {
-      if (kind) verifySocket();
-      kind = build === "-" ? "notifications" : "main";
-      assert(!seen.has(kind), `duplicate ${kind} server connection log`);
-      seen.add(kind);
-      index = 0;
+      assert(!accepted && build !== "-", "unexpected server connection log");
+      accepted = true;
       continue;
     }
-    assert(kind, "server packet logged without a connection");
+    assert(accepted, "server packet logged without a connection");
     const entry = {
       packet: Number(packet),
       rows: Number(rows),
@@ -418,7 +411,8 @@ function validateServerPackets(runLog, wireByConnection) {
       jsonUs: Number(jsonUs),
       bytes: Number(bytes),
     };
-    const bucket = wireByConnection[kind].buckets[index];
+    const index = serverPackets.length;
+    const bucket = buckets[index];
     assert(
       bucket &&
         entry.packet === index &&
@@ -426,21 +420,19 @@ function validateServerPackets(runLog, wireByConnection) {
         entry.bytes === bucket.rawBytes &&
         Number.isSafeInteger(entry.buildUs) &&
         Number.isSafeInteger(entry.jsonUs),
-      `mismatched ${kind} server packet log at index ${index}`,
+      `mismatched application server packet log at index ${index}`,
     );
     serverPackets.push(entry);
-    index++;
   }
   assert.equal(
-    seen.size,
-    2,
-    "missing app or notification worker server connection log",
+    serverPackets.length,
+    buckets.length,
+    "missing server packet log",
   );
-  verifySocket();
   return serverPackets;
 }
 
-function summarizeWire(capture, origin, estimateDeflate) {
+function summarizeWire(capture, origin, estimateDeflate, kind) {
   const types = Object.create(null);
   const buckets = [];
   const fields = Object.create(null);
@@ -509,19 +501,48 @@ function summarizeWire(capture, origin, estimateDeflate) {
       }
     }
   }
+  let attentionSnapshot;
+  if (kind === "notifications") {
+    assert(capture.messages.length >= 1, "missing attention snapshot");
+    const [snapshot, ...updates] = capture.messages;
+    assert.equal(snapshot.message.type, "attention_snapshot");
+    assert(
+      Array.isArray(snapshot.message.tids),
+      "missing attention snapshot tids",
+    );
+    for (const { message } of updates) {
+      assert.equal(
+        message.type,
+        "task_attention",
+        `unexpected notification worker frame: ${message.type}`,
+      );
+      assert(
+        Number.isSafeInteger(message.tid) &&
+          typeof message.needsAttention === "boolean",
+        "invalid task_attention frame",
+      );
+    }
+    attentionSnapshot = {
+      tids: snapshot.message.tids.length,
+      rawBytes: snapshot.rawBytes,
+      wireBytes: snapshot.wireBytes,
+    };
+  }
   const compactEntryBytes = Object.values(fields).reduce(
     (sum, value) => sum + (value.bytes ?? value),
     0,
   );
   assert(
-    buckets.length &&
-      buckets.every(
-        ({ complete }, index) => complete === (index === buckets.length - 1),
-      ),
+    kind === "notifications" ||
+      (buckets.length &&
+        buckets.every(
+          ({ complete }, index) => complete === (index === buckets.length - 1),
+        )),
     "expected exactly one final tasks_list packet",
   );
   return {
     extensions: capture.extensions,
+    ...(attentionSnapshot ? { attentionSnapshot } : {}),
     types,
     buckets,
     entries,
@@ -736,6 +757,7 @@ async function main() {
                 await unpack(capture, run === 1, captures.events, signal),
                 browserMetrics.origin,
                 run === 1,
+                capture.kind,
               ),
             },
           ]),
@@ -756,7 +778,10 @@ async function main() {
         logStart,
       );
       const runLog = logBytes.toString("utf8", 0, bytesRead);
-      const serverPackets = validateServerPackets(runLog, wireByConnection);
+      const serverPackets = validateServerPackets(
+        runLog,
+        wireByConnection.main.buckets,
+      );
       validateTaskListTimings(
         wireByConnection.main.buckets.length,
         completeMarks,

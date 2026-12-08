@@ -15,7 +15,7 @@ struct WireSemantics
 	string text;
 }
 
-enum protocolHandshakeRule = "Every socket receives server_status first. Clients using the frame gate open it only if protocol_fingerprint matches their own; on mismatch they block frame processing. The browser app uses the server's build_id, when available, to decide whether to reload.";
+enum protocolHandshakeRule = "WebSocket upgrade accepts an optional single feed=attention query parameter; malformed, unknown, or duplicate feed values are rejected with HTTP 400. Application sockets receive server_status first. Application clients using the frame gate open it only if protocol_fingerprint matches their own; on mismatch they block frame processing. Attention sockets start with attention_snapshot and disconnect on any inbound data. The browser app uses the server's build_id, when available, to decide whether to reload.";
 
 @WireSemantics(protocolHandshakeRule)
 @WireSemantics("Initial frames after server_status arrive in order: workspaces_list, unscoped task_types_list, agents_list, four tasks_list packets, notices_list, scan_status if a scan is running, and agent_usage snapshots. Broadcasts can interleave with these initial snapshots.")
@@ -1996,6 +1996,22 @@ struct TaskCreatedMessage
 	string correlation_id;
 	@JSONOptional string agent_name;
 	TaskCapabilities capabilities;
+}
+
+@WireSemantics("The attention-only WebSocket feed (feed=attention) starts with this snapshot. Only task_attention updates follow, and any inbound data disconnects the socket.")
+struct AttentionSnapshotMessage
+{
+	string type = "attention_snapshot";
+	int[] tids;
+}
+
+struct TaskAttentionMessage
+{
+	string type = "task_attention";
+	int tid;
+	bool needsAttention;
+	string title;
+	string notificationBody;
 }
 
 @WireSemantics(`The four packets contain unarchived non-importable top-level tasks, unarchived descendants of alive roots from the first packet, remaining unarchived tasks, and effectively archived tasks. Only the last packet has complete=true. Each tid appears once.`)

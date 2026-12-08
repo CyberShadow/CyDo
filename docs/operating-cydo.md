@@ -84,6 +84,10 @@ Allow messages without a size limit because the initial snapshot can
 span several megabytes. Wait for a `tasks_list` frame with `complete: true` before sending
 requests.
 
+The notification worker connects to `/_/ws?feed=attention` with the same session
+authentication and receives an `attention_snapshot` followed by `task_attention`
+updates. Sending application data on this feed closes the connection.
+
 ## Protocol sources
 
 - Requests are defined by the senders in [connection.ts](../web/src/connection.ts),

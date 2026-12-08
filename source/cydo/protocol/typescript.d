@@ -304,7 +304,7 @@ alias HttpPayloads = AliasSeq!(DirectoryListing, GitCommitView, GitFileDiff,
 	GitCommitSubjectsRequest, GitCommitSubjects, DraftImageUploadResponse, SessionInfo, RawHistorySource);
 
 alias RootStructs = AliasSeq!(EventStructs, StopHookSummary, HookInfo, TaskEnvelopes,
-	ServerControlMessages, BrowserRequests, HttpPayloads, CarrierResult, FailedQuestionResult, AskUserQuestionAnswers, AskData, TaskPromptPreview.Variants);
+	ServerControlMessages, AttentionSnapshotMessage, TaskAttentionMessage, BrowserRequests, HttpPayloads, CarrierResult, FailedQuestionResult, AskUserQuestionAnswers, AskData, TaskPromptPreview.Variants);
 alias EmittedStructs = collectDependencies!RootStructs;
 
 private template isDependencyStruct(T)

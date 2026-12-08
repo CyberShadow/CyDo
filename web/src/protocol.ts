@@ -24,6 +24,8 @@ export type {
   SuggestionOutcomeAction,
   WsMessage,
   WsRequestType,
+  AttentionSnapshotMessage,
+  TaskAttentionMessage,
   AgentInfoEntry,
   AgentsListMessage,
   AskOption,

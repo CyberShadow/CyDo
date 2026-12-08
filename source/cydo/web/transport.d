@@ -112,9 +112,11 @@ struct SandboxReadResult
 	string reason;
 }
 
+enum WebSocketFeed { app, attention }
+
 struct WebSocketCallbacks
 {
-	void delegate(WebSocketAdapter ws, string frontendBuildId) onAccepted;
+	void delegate(WebSocketAdapter ws, string frontendBuildId, WebSocketFeed feed) onAccepted;
 	void delegate(WebSocketAdapter ws, string text) onMessage;
 	void delegate(WebSocketAdapter ws, string reason, DisconnectType type) onDisconnected;
 }
@@ -511,10 +513,27 @@ class TransportAdapter
 
 	private void handleWebSocket(HttpRequest request, HttpServerConnection conn, Nullable!string session)
 	{
+		import std.algorithm : all;
+		import std.ascii : isAlphaNum;
+
+		WebSocketFeed feed;
+		string frontendBuildId;
 		WebSocketAdapter ws;
 		try
+		{
+			auto parameters = request.urlParameters;
+			foreach (value; parameters.valuesOf("feed"))
+			{
+				if (value != "attention" || feed == WebSocketFeed.attention)
+					throw new Exception("Unknown WebSocket feed");
+				feed = WebSocketFeed.attention;
+			}
+			auto buildId = parameters.get("build_id", "");
+			if (buildId.length <= 64 && buildId.representation.all!(c => isAlphaNum(c) || c == '_' || c == '-'))
+				frontendBuildId = buildId;
 			ws = accept(request, conn, PerMessageDeflate.negotiate, webSocketCompressionLevel,
 				webSocketPingInterval, webSocketPongTimeout, webSocketMaxMessageSize);
+		}
 		catch (Exception e)
 		{
 			auto response = new HttpResponseEx();
@@ -528,21 +547,12 @@ class TransportAdapter
 		if (!session.isNull)
 			auth_.register(ws, session.get);
 		ws.sendBinary = true;
-		string frontendBuildId;
-		foreach (parameter; request.queryString.representation.splitter(cast(ubyte) '&'))
-		{
-			enum prefix = "build_id=";
-			if (!parameter.startsWith(prefix.representation))
-				continue;
-			auto value = parameter[prefix.length .. $];
-			import std.ascii : isAlphaNum;
-			import std.algorithm : all;
-			if (value.length <= 64 && value.all!(c => isAlphaNum(c) || c == '_' || c == '-'))
-				frontendBuildId = cast(string) value;
-			break;
-		}
-		websocketCallbacks_.onAccepted(ws, frontendBuildId);
-		ws.handleReadData = (Data data) {
+		websocketCallbacks_.onAccepted(ws, frontendBuildId, feed);
+		if (feed == WebSocketFeed.attention)
+			ws.handleReadData = (Data data) {
+				ws.disconnect("Unexpected data on attention feed", DisconnectType.requested);
+			};
+		else ws.handleReadData = (Data data) {
 			if (!session.isNull)
 				auth_.touch(ws);
 			auto text = cast(string) data.toGC();
@@ -1599,7 +1609,7 @@ version (unittest) package(cydo) HttpResponse requestOverUnixSocket(
 	void delegate() finishLogout;
 	void delegate() finishDisconnect;
 	WebSocketCallbacks callbacks;
-	callbacks.onAccepted = (WebSocketAdapter ws, string frontendBuildId) {
+	callbacks.onAccepted = (WebSocketAdapter ws, string frontendBuildId, WebSocketFeed feed) {
 		accepted++;
 		if (observer.onAccepted !is null)
 			observer.onAccepted(ws, frontendBuildId);
@@ -1794,14 +1804,102 @@ unittest
 @("Accept WebSocket upgrades with malformed or Vite-format build IDs")
 unittest
 {
-	foreach (rawId, expected; ["\xFF": null, "f2PFf_-j": "f2PFf_-j"])
+	foreach (query, expected; [
+		"build_id=\xFF": null,
+		"build_id=f2PFf_-j": "f2PFf_-j",
+		"%62uild_id=f2PFf%5F-j": "f2PFf_-j",
+	])
 	{
 		string acceptedBuildId = "callback not called";
-		auto response = requestOverUnixSocket(false, webSocketResource ~ "?build_id=" ~ rawId,
+		auto response = requestOverUnixSocket(false, webSocketResource ~ "?" ~ query,
 			"localhost:3940", "http://localhost:3940", "GET", null, null, null, null, null, false,
 			&acceptedBuildId);
 		assert(response.status == HttpStatusCode.SwitchingProtocols);
 		assert(acceptedBuildId == expected);
+	}
+}
+
+@("Reject empty or unknown WebSocket feed values after query decoding")
+unittest
+{
+	foreach (query; ["feed=", "feed", "feed=unknown", "%66eed=unknown", "feed=un%6Bnown",
+		"feed=attention&%66eed=unknown", "%66eed=unknown&feed=attention",
+		"feed=attention&%66eed=att%65ntion"])
+	{
+		string acceptedBuildId = "callback not called";
+		auto response = requestOverUnixSocket(false, webSocketResource ~ "?" ~ query ~ "&build_id=frontend-test",
+			"localhost:3940", "http://localhost:3940", "GET", null, null, null, null, null, false,
+			&acceptedBuildId);
+		assert(response.status == HttpStatusCode.BadRequest, query);
+		assert(acceptedBuildId == "callback not called", query);
+	}
+}
+
+@("Disconnect an attention WebSocket after receiving application data")
+unittest
+{
+	import ae.net.http.websocket : WebSocketClient;
+
+	foreach (query; ["feed=attention", "%66eed=attention", "feed=att%65ntion"])
+	{
+		auto scratch = TestDir("http");
+		auto socketPath = buildPath(scratch.path, "s");
+		auto connector = new UnixConnector(socketPath);
+		IConnection connection = connector.getConnection();
+		int accepted;
+		int disconnected;
+		WebSocketCallbacks callbacks;
+		callbacks.onAccepted = (WebSocketAdapter ws, string frontendBuildId, WebSocketFeed feed) {
+			assert(feed == WebSocketFeed.attention);
+			assert(frontendBuildId == "frontend-test");
+			accepted++;
+		};
+		callbacks.onMessage = (WebSocketAdapter ws, string message) {
+			assert(0, "Attention WebSocket data reached the application message handler");
+		};
+		callbacks.onDisconnected = (WebSocketAdapter ws, string reason, DisconnectType type) {
+			disconnected++;
+		};
+
+		auto adapter = new TransportAdapter("", callbacks, null, null, McpCallbacks.init,
+			new AuthGate(false, null, Nullable!PasswordCredential.init));
+		adapter.startHttpServer(null, null);
+		auto server = adapter.server;
+		server.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM,
+			cast(ProtocolType) 0, new UnixAddress(socketPath), socketPath)]);
+		auto guard = HangGuard("attention WebSocket disconnect after inbound data", {
+			abortTestConnection(connection);
+			adapter.stopAuthSweep();
+			server.close();
+		});
+		scope (exit) guard.cancel();
+
+		auto request = new HttpRequest();
+		request.method = "GET";
+		request.resource = webSocketResource ~ "?" ~ query ~ "&build_id=frontend-test";
+		request.headers["Host"] = "localhost:3940";
+		request.headers["Origin"] = "http://localhost:3940";
+		auto client = new WebSocketClient(Duration.zero, connector);
+		client.handleResponse = (HttpResponse response, string reason) {
+			assert(0, reason);
+		};
+		client.handleWebSocketConnect = (WebSocketAdapter ws, HttpResponse response) {
+			assert(response.status == HttpStatusCode.SwitchingProtocols);
+			connection = ws;
+			ws.handleDisconnect = (string reason, DisconnectType type) {
+				if (guard.fired)
+					return;
+				guard.cancel();
+				adapter.stopAuthSweep();
+				server.close();
+			};
+			ws.handleReadData = (Data data) { assert(0, "Attention feed sent application data"); };
+			ws.send(Data(`{"type":"ping"}`.representation));
+		};
+		client.upgradeRequest(request);
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(accepted == 1 && disconnected == 1);
 	}
 }
 

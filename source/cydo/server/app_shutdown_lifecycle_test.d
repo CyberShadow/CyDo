@@ -1506,7 +1506,7 @@ unittest
 	scope (exit)
 		socket.disconnectIfConnected();
 	registerTestWebSocket(app, socket);
-	assert(app.clientHub.snapshotClients() == [socket]);
+	assert(app.clientHub.snapshotConnections() == [socket]);
 
 	expireWebSocketDeadline(socket);
 	drainNextTicksAndDueTimers();
@@ -1517,7 +1517,7 @@ unittest
 	drainNextTicksAndDueTimers();
 	assert(socket.state == ConnectionState.disconnected);
 	assert(socket.disconnectReason == "Time-out");
-	assert(app.clientHub.snapshotClients().length == 0);
+	assert(app.clientHub.snapshotConnections().length == 0);
 	app.clientHub.sendTo(socket, Data("late delivery".representation));
 	assert(socket.sent.length == 0);
 }

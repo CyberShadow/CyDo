@@ -14,6 +14,8 @@ import cydo.agent.contract : Agent;
 import cydo.domain.tasks.model : TaskData;
 import cydo.protocol : ImportUnavailableReason, TaskCapabilities, TaskCreatedMessage, TaskDeletedMessage,
 	TaskListEntry, TaskStatus, TaskUpdatedMessage;
+import cydo.server.attention_feed : openAttentionFeed;
+import cydo.web.client_hub : ClientHub;
 import cydo.web.snapshots : buildTaskEntry, buildTasksList, partitionTaskListEntries;
 import cydo.workflow.discovery.service : NativeSessionOwners;
 
@@ -75,6 +77,7 @@ struct TaskListHost
 	bool delegate(int tid, out string killScope, bool permitsStop) taskCanKill;
 	string delegate(const TaskData* td) pauseUnavailable;
 	void delegate(int tid) onTaskUpdatePublished;
+	void delegate(const TaskData* task) publishAttention;
 	string delegate(const TaskData* td) tryEffectiveCwd;
 	TaskCapabilities delegate(ref TaskData td, Agent* resolved, Agent* runtime) capabilities;
 	string delegate(int tid) usageAgent;
@@ -179,6 +182,11 @@ final class TaskList
 		return packets;
 	}
 
+	void openAttentionFeed(ClientHub hub, WebSocketAdapter ws)
+	{
+		.openAttentionFeed(hub, ws, host.forEachTask);
+	}
+
 	string encodeTaskCreated(TaskCreatedMessage message)
 	{
 		message.capabilities = host.capabilities(*host.getTask(message.tid), null, null);
@@ -244,6 +252,8 @@ final class TaskList
 		auto session = host.sessionForTask(tid);
 		if (excluded is null)
 			host.onTaskUpdatePublished(tid);
+		if (host.publishAttention)
+			host.publishAttention(&td);
 		host.broadcastExcept(excluded, Data(toJson(TaskUpdatedMessage("task_updated",
 			buildTaskEntry(td, (childCounts is null ? countTaskListChildrenOf(tid) : childCounts[tid]), session !is null && session.alive, canKill,
 				effectiveCwd, agent, host.usageAgent(tid), availability.nonOfferBrowseOnly,

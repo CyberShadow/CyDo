@@ -1,7 +1,6 @@
 import type {
-  TaskListEntry,
-  TasksListMessage,
-  TaskUpdatedMessage,
+  AttentionSnapshotMessage,
+  TaskAttentionMessage,
 } from "./protocol";
 import { serverEndpoints } from "./serverEndpoints";
 // Browser notification support and sidebar attention tracking.
@@ -10,7 +9,7 @@ import { serverEndpoints } from "./serverEndpoints";
 // The frontend derives the attention set from the attention index.
 //
 // A SharedWorker maintains its own WebSocket connection and watches for
-// needsAttention transitions in tasks_list to create browser Notifications
+// needsAttention transitions on the attention feed to create browser Notifications
 // reliably even when all tabs are backgrounded/frozen.
 
 import { useEffect, useRef } from "preact/hooks";
@@ -28,21 +27,22 @@ import { parseTaskId } from "./routing";
 // blob: URL has no base to resolve a relative one against.
 export function makeWorkerCode(origin: string) {
   const wsUrl = new URL(serverEndpoints.ws, origin);
+  wsUrl.searchParams.set("feed", "attention");
   wsUrl.protocol = wsUrl.protocol === "https:" ? "wss:" : "ws:";
   const iconUrl = new URL("/icon-192.png", origin).href;
-  const tid = "tid" satisfies keyof TaskListEntry;
-  const needsAttention = "needsAttention" satisfies keyof TaskListEntry;
-  const title = "title" satisfies keyof TaskListEntry;
-  const notificationBody = "notificationBody" satisfies keyof TaskListEntry;
-  const tasks = "tasks" satisfies keyof TasksListMessage;
-  const complete = "complete" satisfies keyof TasksListMessage;
-  const task = "task" satisfies keyof TaskUpdatedMessage;
-  const tasksList = "tasks_list" satisfies TasksListMessage["type"];
-  const taskUpdated = "task_updated" satisfies TaskUpdatedMessage["type"];
+  const snapshot =
+    "attention_snapshot" satisfies AttentionSnapshotMessage["type"];
+  const update = "task_attention" satisfies TaskAttentionMessage["type"];
+  const tids = "tids" satisfies keyof AttentionSnapshotMessage;
+  const tid = "tid" satisfies keyof TaskAttentionMessage;
+  const needsAttention = "needsAttention" satisfies keyof TaskAttentionMessage;
+  const title = "title" satisfies keyof TaskAttentionMessage;
+  const notificationBody =
+    "notificationBody" satisfies keyof TaskAttentionMessage;
   return `
 var WS_URL = ${JSON.stringify(wsUrl.href)};
 var ICON_URL = ${JSON.stringify(iconUrl)};
-var state = new Map();
+var attention = new Set();
 var notifications = new Map();
 var ports = [];
 var portFocus = [];
@@ -73,7 +73,7 @@ function connect() {
   ws.binaryType = "arraybuffer";
   ws.onopen = function() {
     initialized = false;
-    state.clear();
+    attention.clear();
     notifications.forEach(function(n) { try { n.close(); } catch(e) {} });
     notifications.clear();
   };
@@ -83,37 +83,35 @@ function connect() {
     try {
       var text = typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data);
       var raw = JSON.parse(text);
-      if (raw.type === "${tasksList}") handleTasksList(raw.${tasks} || [], raw.${complete} === true);
-      else if (raw.type === "${taskUpdated}" && raw.${task}) handleTasksList([raw.${task}], false);
+      if (raw.type === "${snapshot}") {
+        attention = new Set(raw.${tids});
+        initialized = true;
+      } else if (raw.type === "${update}" && initialized) {
+        handleTaskAttention(raw);
+      }
     } catch(e) {}
   };
 }
 
-function handleTasksList(entries, complete) {
-  for (var i = 0; i < entries.length; i++) {
-    var e = entries[i];
-    var prev = state.get(e.${tid});
-    var wasAttention = prev ? prev.needsAttention : false;
-    state.set(e.${tid}, { needsAttention: !!e.${needsAttention} });
+function handleTaskAttention(e) {
+  var wasAttention = attention.has(e.${tid});
+  if (e.${needsAttention}) attention.add(e.${tid});
+  else attention.delete(e.${tid});
 
-    if (!initialized) continue;
-
-    if (!wasAttention && e.${needsAttention}) {
-      if (!anyTabFocused() && typeof Notification !== "undefined") {
-        var title = e.${title} || ("Task " + e.${tid});
-        var body = e.${notificationBody} || "Awaiting input";
-        var n = new Notification(title, { body: body, tag: "cydo-" + e.${tid}, icon: ICON_URL });
-        notifications.set(e.${tid}, n);
-      }
-    } else if (wasAttention && !e.${needsAttention}) {
-      var existing = notifications.get(e.${tid});
-      if (existing) {
-        try { existing.close(); } catch(ex) {}
-        notifications.delete(e.${tid});
-      }
+  if (!wasAttention && e.${needsAttention}) {
+    if (!anyTabFocused() && typeof Notification !== "undefined") {
+      var title = e.${title} || ("Task " + e.${tid});
+      var body = e.${notificationBody} || "Awaiting input";
+      var n = new Notification(title, { body: body, tag: "cydo-" + e.${tid}, icon: ICON_URL });
+      notifications.set(e.${tid}, n);
+    }
+  } else if (wasAttention && !e.${needsAttention}) {
+    var existing = notifications.get(e.${tid});
+    if (existing) {
+      try { existing.close(); } catch(ex) {}
+      notifications.delete(e.${tid});
     }
   }
-  if (complete) initialized = true;
 }
 
 connect();

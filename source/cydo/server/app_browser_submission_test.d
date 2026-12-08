@@ -4265,7 +4265,6 @@ version (unittest) private void testQueuedCopilotSubmissionFailure(bool internal
 	assert(task.draft == prompt && app.persistence.loadTasks()[0].draft == prompt);
 	assert(task.turns.quiescent, "The task is still busy after both Copilot sends failed");
 }
-
 @("Task state includes cached status only while processing")
 unittest
 {
@@ -4307,4 +4306,60 @@ unittest
 	state = parseJSON(toJson(app.taskState(tid)));
 	assert(state["session_status"].isNull && state["session_status_ts"].isNull);
 	assert(state["permission_mode"].str == "acceptEdits");
+}
+
+@("Attention WebSocket sends only its snapshot and task attention updates")
+unittest
+{
+	import cydo.protocol : AttentionSnapshotMessage, TaskAttentionMessage;
+	import cydo.protocol : TaskHistoryEndMessage, TitleUpdateMessage;
+	import cydo.web.transport : WebSocketFeed;
+
+	auto projectScratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	app.tasks[tid].needsAttention = true;
+	app.tasks[tid + 1] = TaskData(tid + 1, "local", projectScratch.path);
+	app.tasks[tid + 2] = TaskData(tid + 2, "local", projectScratch.path);
+	app.tasks[tid + 2].needsAttention = true;
+
+	auto peer = new TestWebSocket;
+	peer.handleDisconnect = (string reason, DisconnectType type) {
+		app.onWebSocketDisconnected(peer, reason, type);
+	};
+	app.onWebSocketAccepted(peer, "frontend-test", WebSocketFeed.attention);
+
+	assert(peer.sent.length == 1);
+	auto snapshot = jsonParse!AttentionSnapshotMessage(peer.sent[0]);
+	assert(snapshot.type == "attention_snapshot");
+	assert(snapshot.tids.dup.sort().release == [tid, tid + 2]);
+
+	auto normalFrameCount = fixture.socket.sent.length;
+	app.broadcastTitleUpdate(tid, "Updated title");
+	auto history = toJson(TaskHistoryEndMessage("task_history_end", tid));
+	app.clientHub.sendToSubscribed(tid, Data(history.representation));
+	assert(fixture.socket.sent.length == normalFrameCount + 2);
+	assert(jsonParse!TitleUpdateMessage(fixture.socket.sent[normalFrameCount]).type == "title_update");
+	assert(fixture.socket.sent[$ - 1] == history);
+	assert(peer.sent.length == 1);
+
+	app.tasks[tid].title = "Updated title";
+	app.tasks[tid].notificationBody = "Ready for review";
+	app.taskList.broadcastTaskUpdate(tid);
+	assert(peer.sent.length == 2);
+	auto update = jsonParse!TaskAttentionMessage(peer.sent[1]);
+	assert(update.type == "task_attention" && update.tid == tid && update.needsAttention);
+	assert(update.title == "Updated title" && update.notificationBody == "Ready for review");
+
+	app.tasks[tid].needsAttention = false;
+	app.taskList.broadcastTaskUpdate(tid);
+	assert(peer.sent.length == 3);
+	auto cleared = jsonParse!TaskAttentionMessage(peer.sent[2]);
+	assert(cleared.type == "task_attention" && cleared.tid == tid && !cleared.needsAttention);
+
+	peer.disconnect("test complete", DisconnectType.requested);
+	app.taskList.broadcastTaskUpdate(tid);
+	assert(peer.sent.length == 3);
 }

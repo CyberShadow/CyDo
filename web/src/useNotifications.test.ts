@@ -1,7 +1,4 @@
-import { taskListEntry } from "./testFixtures/controlMessages";
-import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
 import { describe, expect, it } from "vitest";
-import type { TaskListEntry } from "./protocol";
 import { makeWorkerCode } from "./useNotifications";
 
 type WorkerScope = {
@@ -19,27 +16,19 @@ type ScheduledTimer = {
   delay: number;
 };
 
-function task(
+function taskAttention(
   tid: number,
   needsAttention: boolean,
-  child_count: number,
   title = `Task ${tid}`,
   notificationBody = `Body ${tid}`,
-): TaskListEntry {
-  return taskListEntry({
-    capabilities: testTaskCapabilities,
+) {
+  return {
+    type: "task_attention",
     tid,
-    alive: false,
-    resumable: true,
-    input_state: "stopped" as const,
-    agent_bound: true,
-    isProcessing: false,
-    child_count,
-    browse_only: false,
     needsAttention,
     title,
     notificationBody,
-  });
+  };
 }
 
 function startWorker() {
@@ -163,158 +152,51 @@ function startWorker() {
   };
 }
 
-describe("notification SharedWorker baseline", () => {
-  it("suppresses every staged packet through its terminal merge before handling live transitions", () => {
+describe("notification SharedWorker attention feed", () => {
+  it("uses the attention endpoint and suppresses tasks already in the snapshot", () => {
     const worker = startWorker();
     const socket = worker.socket(0);
 
-    expect(socket.url).toBe("ws://notifications.test/_/ws");
+    expect(socket.url).toBe("ws://notifications.test/_/ws?feed=attention");
     expect(socket.binaryType).toBe("arraybuffer");
     socket.open();
 
-    socket.emitBinaryJson({
-      type: "tasks_list",
-      complete: false,
-      tasks: [task(101, true, 2, "Stage one", "Stage one body")],
-    });
+    socket.emitBinaryJson({ type: "attention_snapshot", tids: [1] });
     expect(worker.notifications).toHaveLength(0);
 
-    socket.emitJson({
-      type: "task_updated",
-      complete: true,
-      task: task(105, true, 0, "Early update", "Early update body"),
-    });
-    socket.emitJson({
-      type: "tasks_list",
-      complete: false,
-      tasks: [
-        task(102, true, 0, "Stage two", "Stage two body"),
-        task(105, true, 0, "Early update", "Early update body"),
-      ],
-    });
+    socket.emitJson(taskAttention(1, true));
     expect(worker.notifications).toHaveLength(0);
 
-    socket.emitJson({
-      type: "tasks_list",
-      complete: true,
-      tasks: [
-        task(103, false, 1, "Terminal parent", "Terminal parent body"),
-        task(104, true, 0, "Terminal child", "Terminal child body"),
-      ],
-    });
-    expect(worker.notifications).toHaveLength(0);
-
-    socket.emitJson({
-      type: "task_updated",
-      task: task(104, true, 0, "Terminal child", "Terminal child body"),
-    });
-    expect(worker.notifications).toHaveLength(0);
-
-    socket.emitJson({
-      type: "task_updated",
-      task: task(101, true, 2, "Stage one", "Stage one body"),
-    });
-    socket.emitJson({
-      type: "task_updated",
-      task: task(105, true, 0, "Early update", "Early update body"),
-    });
-    expect(worker.notifications).toHaveLength(0);
-
-    socket.emitJson({
-      type: "task_updated",
-      task: task(101, false, 2, "Needs response", "Please reply"),
-    });
-    socket.emitJson({
-      type: "task_updated",
-      task: task(101, true, 2, "Needs response", "Please reply"),
-    });
+    socket.emitJson(taskAttention(2, true, "Needs response", "Please reply"));
     expect(worker.notifications).toHaveLength(1);
     expect(worker.notifications[0]).toMatchObject({
       title: "Needs response",
       options: {
         body: "Please reply",
-        tag: "cydo-101",
+        tag: "cydo-2",
         icon: "http://notifications.test/icon-192.png",
       },
     });
 
-    socket.emitJson({
-      type: "task_updated",
-      task: task(101, true, 2, "Needs response", "Please reply"),
-    });
+    socket.emitJson(taskAttention(2, true));
     expect(worker.notifications).toHaveLength(1);
 
-    socket.emitJson({
-      type: "task_updated",
-      task: task(101, false, 2, "Needs response", "Please reply"),
-    });
+    socket.emitJson(taskAttention(2, false));
     expect(worker.notifications[0]!.closeCalls).toBe(1);
 
-    socket.emitJson({
-      type: "task_updated",
-      task: task(101, false, 2, "Needs response", "Please reply"),
-    });
+    socket.emitJson(taskAttention(2, false));
     expect(worker.notifications[0]!.closeCalls).toBe(1);
   });
 
-  it("treats an attention-needed one-packet terminal list as baseline data", () => {
+  it("handles live updates after an empty snapshot", () => {
     const worker = startWorker();
     const socket = worker.socket(0);
     socket.open();
 
-    socket.emitJson({
-      type: "tasks_list",
-      complete: true,
-      tasks: [task(201, true, 0, "One packet", "One packet body")],
-    });
+    socket.emitJson({ type: "attention_snapshot", tids: [] });
     expect(worker.notifications).toHaveLength(0);
 
-    socket.emitJson({
-      type: "task_updated",
-      task: task(201, false, 0, "One packet", "One packet body"),
-    });
-    socket.emitJson({
-      type: "task_updated",
-      task: task(201, true, 0, "One packet", "One packet body"),
-    });
-    expect(worker.notifications).toHaveLength(1);
-  });
-
-  it("requires literal true to finish an empty baseline", () => {
-    const worker = startWorker();
-    const socket = worker.socket(0);
-    socket.open();
-
-    socket.emitJson({ type: "tasks_list", tasks: [] });
-    socket.emitJson({
-      type: "task_updated",
-      task: task(202, true, 0, "Missing complete", "Missing body"),
-    });
-    expect(worker.notifications).toHaveLength(0);
-
-    socket.emitJson({ type: "tasks_list", complete: false, tasks: [] });
-    socket.emitJson({
-      type: "task_updated",
-      task: task(203, true, 0, "False complete", "False body"),
-    });
-    expect(worker.notifications).toHaveLength(0);
-
-    socket.emitJson({ type: "tasks_list", complete: 1, tasks: [] });
-    socket.emitJson({
-      type: "task_updated",
-      task: task(204, true, 0, "Malformed complete", "Malformed body"),
-    });
-    expect(worker.notifications).toHaveLength(0);
-
-    socket.emitJson({ type: "tasks_list", complete: true, tasks: [] });
-    socket.emitJson({
-      type: "task_updated",
-      task: task(202, false, 0, "Missing complete", "Missing body"),
-    });
-    socket.emitJson({
-      type: "task_updated",
-      task: task(202, true, 0, "Missing complete", "Missing body"),
-    });
+    socket.emitJson(taskAttention(1, true));
     expect(worker.notifications).toHaveLength(1);
   });
 
@@ -323,15 +205,8 @@ describe("notification SharedWorker baseline", () => {
     const firstSocket = worker.socket(0);
     firstSocket.open();
 
-    firstSocket.emitJson({
-      type: "tasks_list",
-      complete: true,
-      tasks: [task(301, false, 0, "Old task", "Old task body")],
-    });
-    firstSocket.emitJson({
-      type: "task_updated",
-      task: task(301, true, 0, "Old task", "Old task body"),
-    });
+    firstSocket.emitJson({ type: "attention_snapshot", tids: [] });
+    firstSocket.emitJson(taskAttention(301, true));
     expect(worker.notifications).toHaveLength(1);
     const oldNotification = worker.notifications[0]!;
 
@@ -345,28 +220,15 @@ describe("notification SharedWorker baseline", () => {
     secondSocket.open();
     expect(oldNotification.closeCalls).toBe(1);
 
-    secondSocket.emitJson({
-      type: "tasks_list",
-      complete: false,
-      tasks: [task(302, true, 0, "Fresh early", "Fresh early body")],
-    });
-    secondSocket.emitJson({ type: "tasks_list", complete: true, tasks: [] });
+    secondSocket.emitJson({ type: "attention_snapshot", tids: [302] });
+    secondSocket.emitJson(taskAttention(302, true));
     expect(worker.notifications).toHaveLength(1);
 
-    secondSocket.emitJson({
-      type: "task_updated",
-      task: task(301, true, 0, "New task", "New task body"),
-    });
+    secondSocket.emitJson(taskAttention(301, true));
     expect(worker.notifications).toHaveLength(2);
 
-    secondSocket.emitJson({
-      type: "task_updated",
-      task: task(302, false, 0, "Fresh early", "Fresh early body"),
-    });
-    secondSocket.emitJson({
-      type: "task_updated",
-      task: task(302, true, 0, "Fresh early", "Fresh early body"),
-    });
+    secondSocket.emitJson(taskAttention(302, false));
+    secondSocket.emitJson(taskAttention(302, true));
     expect(worker.notifications).toHaveLength(3);
   });
 
@@ -377,27 +239,14 @@ describe("notification SharedWorker baseline", () => {
     expect(port.starts).toBe(1);
     socket.open();
 
-    socket.emitJson({
-      type: "tasks_list",
-      complete: true,
-      tasks: [task(401, false, 0, "Focused task", "Focused task body")],
-    });
+    socket.emitJson({ type: "attention_snapshot", tids: [] });
     port.emit({ type: "tab-state", hasFocus: true });
-    socket.emitJson({
-      type: "task_updated",
-      task: task(401, true, 0, "Focused task", "Focused task body"),
-    });
+    socket.emitJson(taskAttention(401, true));
     expect(worker.notifications).toHaveLength(0);
 
     port.emit({ type: "tab-state", hasFocus: false });
-    socket.emitJson({
-      type: "task_updated",
-      task: task(401, false, 0, "Focused task", "Focused task body"),
-    });
-    socket.emitJson({
-      type: "task_updated",
-      task: task(401, true, 0, "Focused task", "Focused task body"),
-    });
+    socket.emitJson(taskAttention(401, false));
+    socket.emitJson(taskAttention(401, true));
     expect(worker.notifications).toHaveLength(1);
   });
 });

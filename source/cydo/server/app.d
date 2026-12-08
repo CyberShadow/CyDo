@@ -89,7 +89,7 @@ import cydo.workflow.sessions.task_runner : TaskAction, TaskRefusal, TaskActionD
 import cydo.web.transport : ContentFileReady, ContentFileResult, ContentRoutes, DraftImageUploadReady,
 	SandboxReadResult, SandboxReadStatus, SandboxReadReady, GitRoutes,
 	McpCallbacks, RawSourceLookupResult, RawSourceLookupStatus,
-	RawSourceReady, TransportAdapter, WebSocketCallbacks;
+	RawSourceReady, TransportAdapter, WebSocketCallbacks, WebSocketFeed;
 import cydo.workflow.git_view : GitCommitQuery, GitCommitFileQuery, readGitCommit, readGitCommitFile,
 	readGitCommitSubjects;
 import cydo.workflow.usage.service : PlanUsageService;
@@ -100,6 +100,7 @@ import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : TaskStateMessage, AskUserQuestionClearedMessage, PermissionPromptClearedMessage;
 import cydo.protocol : KillScope;
 import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, PermissionPromptMessage, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
+import cydo.server.attention_feed : publishTaskAttention;
 import cydo.protocol : ProjectInfo, TaskReloadReason, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock, DraftUpdatedMessage,
@@ -235,6 +236,7 @@ class App
 				taskSessionRunner.taskCanKill(tid, killScope, permitsStop),
 			pauseUnavailable: td => taskSessionRunner.pauseUnavailable(td, runtimeState.pauseUnavailableReason),
 			onTaskUpdatePublished: (int tid) { pendingPauseAvailability_.remove(tid); },
+			publishAttention: task => publishTaskAttention(clientHub, task),
 			tryEffectiveCwd: td => taskPathResolver.tryEffectiveCwd(td),
 			capabilities: &currentTaskCapabilities,
 			usageAgent: tid => taskSessionRunner.usageAgentForTask(tid),
@@ -1149,18 +1151,7 @@ class App
 				if (auto ca = cast(CodexAgent) a)
 					ca.shutdownAllServers(EndMode.terminate);
 		}
-		{
-			import ae.net.asockets : disconnectable;
-			auto clientsSnapshot = clientHub.snapshotClients();
-			foreach (ws; clientsSnapshot)
-			{
-				if (ws is null)
-					continue;
-				clientHub.remove(ws);
-				if (ws.state.disconnectable)
-					ws.disconnect("shutting down");
-			}
-		}
+		clientHub.disconnectAll();
 		auto server = transport is null ? null : transport.server;
 		if (server)
 		{
@@ -1233,8 +1224,12 @@ class App
 		infof("shutdown() complete");
 	}
 
-	package(cydo.server) void onWebSocketAccepted(WebSocketAdapter ws, string frontendBuildId = "")
+	package(cydo.server) void onWebSocketAccepted(WebSocketAdapter ws, string frontendBuildId = "",
+		WebSocketFeed feed = WebSocketFeed.app)
 	{
+		if (feed == WebSocketFeed.attention)
+			return taskList.openAttentionFeed(clientHub, ws);
+
 		draftSync.connectionOpened(ws, frontendBuildId);
 		auto usageSnapshots = planUsageService.snapshotMessages();
 		clientHub.add(ws);
@@ -1255,6 +1250,7 @@ class App
 	package(cydo.server) void onWebSocketDisconnected(WebSocketAdapter ws, string reason, DisconnectType type)
 	{
 		draftSync.connectionClosed(ws, reason, type);
+		clientHub.removeAttention(ws);
 		clientHub.remove(ws);
 		taskTypeSubscriptions.connectionClosed(ws);
 	}

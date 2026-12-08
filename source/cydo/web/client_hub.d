@@ -17,6 +17,7 @@ import cydo.protocol : HistoryOperations, HistoryOperationsMessage, TaskReloadMe
 class ClientHub
 {
 	private WebSocketAdapter[] clients;
+	private WebSocketAdapter[] attentionClients;
 	/// Each subscription records the last history operations sent to that client.
 	/// INVARIANT: task history is authoritative; live delivery is only an
 	/// optimization for clients that have caught up. History requests for a task
@@ -59,9 +60,44 @@ class ClientHub
 		clientSubscriptions.remove(ws);
 	}
 
-	WebSocketAdapter[] snapshotClients()
+	void addAttention(WebSocketAdapter ws)
 	{
-		return clients.dup;
+		attentionClients ~= ws;
+	}
+
+	void removeAttention(WebSocketAdapter ws)
+	{
+		import std.algorithm : countUntil;
+
+		auto index = attentionClients.countUntil!(c => c is ws);
+		if (index >= 0)
+			attentionClients = attentionClients.length > 1
+				? attentionClients[0 .. cast(size_t) index] ~ attentionClients[cast(size_t) index + 1 .. $]
+				: null;
+	}
+
+	void sendAttention(Data payload)
+	{
+		foreach (ws; attentionClients)
+			ws.send(payload);
+	}
+
+	WebSocketAdapter[] snapshotConnections()
+	{
+		return clients ~ attentionClients;
+	}
+
+	void disconnectAll()
+	{
+		import ae.net.asockets : disconnectable;
+		foreach (ws; snapshotConnections())
+		{
+			if (ws is null)
+				continue;
+			remove(ws);
+			if (ws.state.disconnectable)
+				ws.disconnect("shutting down");
+		}
 	}
 
 	void subscribe(WebSocketAdapter ws, int tid,
@@ -409,6 +445,6 @@ unittest
 
 	hub.broadcast(`{"type":"ping"}`);
 	assert(survivor.sent == [`{"type":"ping"}`]);
-	assert(hub.snapshotClients() == [survivor]);
+	assert(hub.snapshotConnections() == [survivor]);
 	assert(hub.clients.ptr !is before.ptr);
 }
