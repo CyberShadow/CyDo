@@ -534,7 +534,7 @@ function findPython() {
       .find(existsSync);
   if (!python)
     throw new Error(
-      "Python flow witnesses require CPython 3.14 or newer. Set CYDO_TEST_PYTHON or put python3 on PATH.",
+      "No Python found for Python flow witnesses. Set CYDO_TEST_PYTHON or put python3 on PATH.",
     );
   const check = spawnSync(
     python,
@@ -543,11 +543,12 @@ function findPython() {
       "-c",
       "import sys; assert sys.implementation.name == 'cpython' and sys.version_info >= (3, 14)",
     ],
-    { env: {}, timeout: hangTimeout },
+    { env: {}, encoding: "utf8", timeout: hangTimeout },
   );
   if (check.error || check.status !== 0)
     throw new Error(
-      `Python flow witnesses require CPython 3.14 or newer at ${python}`,
+      `Python flow witnesses require CPython 3.14 or newer at ${python} (status: ${check.status}, signal: ${check.signal}, error: ${check.error}, stderr: ${check.stderr})`,
+      { cause: check.error },
     );
   return python;
 }
