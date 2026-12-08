@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { computeStatusClass } from "../../web/src/taskStatus";
+import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { harnessTest } from "../lib/harness";
 import { queryLiveBackendDb } from "../lib/history";
@@ -38,7 +39,7 @@ harnessTest(
       `#!/bin/sh
 touch "${marker}"
 i=0
-while [ ! -f "${release}" ] && [ "$i" -lt 900 ]; do
+while [ ! -f "${release}" ] && [ "$i" -lt ${hangTimeout / 100} ]; do
   i=$((i+1))
   sleep 0.1
 done
@@ -66,11 +67,9 @@ test -f "${release}"
       const children = () => client.childTids(tid, "subtask");
       const results = () => client.systemMessages(tid, "Sub-task results");
 
-      const setupTimeout = 30_000;
       await client.waitFor(
         "Git checkout hook enters the gate",
         () => existsSync(marker),
-        setupTimeout,
       );
       assert.deepEqual(children(), []);
       assert.equal(status(), "active");
@@ -78,14 +77,14 @@ test -f "${release}"
       client.interrupt(tid);
       await client.waitForTurnIdle(
         tid,
-        setupTimeout,
+        hangTimeout,
         (task) => computeStatusClass(task) === "alive",
       );
 
       // Let the CLI finish acknowledging the interrupt before starting Bash.
       const primer = "replacement-primer";
       client.sendMessage(tid, primer);
-      await client.waitForTurnIdle(tid, setupTimeout, (task) => {
+      await client.waitForTurnIdle(tid, hangTimeout, (task) => {
         const primerIndex = task.messages.findIndex(
           (message) =>
             message.type === "user" &&
@@ -111,7 +110,6 @@ test -f "${release}"
               !block.result &&
               JSON.stringify(block.input)?.includes(command),
           ),
-        setupTimeout,
       );
       assert.equal(status(), "active");
       assert.deepEqual(children(), []);
@@ -120,7 +118,6 @@ test -f "${release}"
       const child = await client.waitForOne(
         "forked child appears",
         children,
-        setupTimeout,
       );
       assert.equal(status(), "active", "parent status when the child appears");
       const registered = await client.waitFor(
@@ -129,13 +126,12 @@ test -f "${release}"
           const rows = dependencies();
           return rows.length > 0 && rows;
         },
-        setupTimeout,
       );
       assert.deepEqual(registered, [{ child_tid: child }]);
       // The dependency can be read from SQLite before registration finishes
       // in the backend event loop. Wait for a request handled by that loop.
       const response = await fetch(backend.baseURL, {
-        signal: AbortSignal.timeout(setupTimeout),
+        signal: AbortSignal.timeout(hangTimeout),
       });
       assert.equal(response.status, 200);
       await response.body?.cancel();
@@ -149,7 +145,6 @@ test -f "${release}"
       const result = await client.waitForOne(
         "Sub-task results",
         results,
-        60_000,
       );
       const messages = client.tasks.get(tid)!.messages;
       const replacement = messages.findIndex((message) =>
@@ -172,7 +167,6 @@ test -f "${release}"
       await client.waitFor(
         "delivered batch dependency is removed",
         () => dependencies().length === 0,
-        setupTimeout,
       );
     } finally {
       writeFileSync(release, "");

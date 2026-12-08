@@ -554,7 +554,7 @@ unittest
 unittest
 {
 	import ae.utils.json : jsonParse;
-	import cydo.foundation.testing : externalTestsEnabled, TestDir;
+	import cydo.foundation.testing : externalTestsEnabled, hangTimeout, TestDir;
 	import std.conv : octal;
 	import std.file : setAttributes, write;
 	import std.process : execute;
@@ -583,7 +583,7 @@ unittest
 	auto config = BridgeConfig(peer, ["PROBE_LOG": log],
 		["late", "honoured", "ok", "bogus", "twice", "broken"], "cydo-correct-test");
 	write(extension, "const config = " ~ toJson(config) ~ ";\n" ~ import("cydo-extension.mjs"));
-	auto result = execute([node, probe, extension, log]);
+	auto result = execute([node, probe, extension, log, hangTimeout.total!"msecs".to!string]);
 	assert(result.status == 0, result.output);
 	static struct Result { string[] cases; }
 	assert(jsonParse!Result(result.output.strip).cases == ["B1", "B2", "B3", "B4", "B5", "B6"]);

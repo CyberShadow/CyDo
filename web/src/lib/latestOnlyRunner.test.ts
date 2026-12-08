@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { hangTimeout } from "../test-support/hangTimeout";
 import { LatestOnlyRunner } from "./latestOnlyRunner";
 
 beforeEach(() => vi.useFakeTimers());
@@ -124,7 +125,7 @@ it("releases the runner after a job rejects", () => {
         console.log(await completed);
       `,
     ],
-    { encoding: "utf8", timeout: 5000 },
+    { encoding: "utf8", timeout: hangTimeout },
   );
   expect(result.trim()).toBe("next job ran");
 });

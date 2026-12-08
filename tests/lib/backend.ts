@@ -107,13 +107,11 @@ async function killBackend(
         if (hardKill) kill(pgid);
       }
       kill(-pgid);
-      if (hardKill && await waitForExit(AbortSignal.timeout(escalationWait)))
+      if (hardKill && await waitForExit(AbortSignal.timeout(hangTimeout)))
         throw new Error(`Backend leader ${pgid} did not exit after SIGKILL`);
       const marker = trackedBackends.get(proc);
       if (marker !== undefined) {
-        // An expired graceful wait has already failed the test.
-        const cleanupDeadline =
-          performance.now() + (expired ? escalationWait : hangTimeout);
+        const cleanupDeadline = performance.now() + hangTimeout;
         // A child that forks during enumeration only appears in the next scan.
         let emptyScan = false;
         for (;;) {

@@ -31,6 +31,7 @@ export default defineConfig({
     actionTimeout: hangTimeout,
     navigationTimeout: hangTimeout,
     launchOptions: {
+      timeout: hangTimeout,
       executablePath:
         process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined,
     },

@@ -181,7 +181,7 @@ export function captureShellFixtures(suite: keyof typeof baseline) {
       const key = createHash("sha256").update(source).digest("hex");
       expect(digest.digest("hex"), JSON.stringify(source)).toBe(digests[key]);
     }
-  }, 120_000);
+  });
   return (source: string) => {
     sources.add(source);
   };

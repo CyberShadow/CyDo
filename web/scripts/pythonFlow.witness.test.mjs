@@ -315,7 +315,7 @@ bindingWitnessCases.push(
     'from pathlib import Path\nPath("claimed.md").touch()\n' +
       'class C:\n    try:\n        open("claimed.md").write_text("WITNESS")\n' +
       '    except AttributeError:\n        Path("actual.py").write_text("WITNESS")\n' +
-      'from pathlib import Path as open',
+      "from pathlib import Path as open",
   ),
 );
 
@@ -486,7 +486,8 @@ bindingWitnessCases.push({
           indent("pass\n".repeat(64) + "raise TypeError()"),
           "except TypeError:",
           indent(
-            "from os import path as p\n" + output('"inner.py"', '"INNER_WITNESS"'),
+            "from os import path as p\n" +
+              output('"inner.py"', '"INNER_WITNESS"'),
           ),
         ].join("\n"),
       ),
@@ -513,11 +514,15 @@ const builtinScript = [
 bindingWitnessCases.push(
   row(
     "read / later aliases do not replace the module builtin fallback",
-    "from pathlib import Path\n" + builtinScript + "\nfrom os.path import join as open",
+    "from pathlib import Path\n" +
+      builtinScript +
+      "\nfrom os.path import join as open",
   ),
   row(
     "read / later aliases do not replace the free function builtin fallback",
-    "from pathlib import Path\ndef save():\n" + indent(builtinScript) + "\nsave()\nfrom os.path import join as open",
+    "from pathlib import Path\ndef save():\n" +
+      indent(builtinScript) +
+      "\nsave()\nfrom os.path import join as open",
   ),
 );
 
@@ -621,5 +626,4 @@ it.each(bindingWitnessCases)(
       rmSync(cwd, { recursive: true, force: true });
     }
   },
-  30_000,
 );

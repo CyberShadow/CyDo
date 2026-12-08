@@ -596,7 +596,7 @@ it("analyzes a 3,000-call postfix spine without looking up AST parents", async (
       parent.mockRestore();
     }
   });
-}, 30_000);
+});
 
 const independentWrite = 'open("actual.py", "w").write("INDEPENDENT")';
 const innerWrite = 'open("inner.py", "w").write("INNER")';

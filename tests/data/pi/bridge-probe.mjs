@@ -56,7 +56,7 @@ if (process.argv[2] === "mcp-server") {
   const timeout = setTimeout(() => {
     console.error("Pi bridge probe timed out");
     process.exit(1);
-  }, 10000);
+  }, Number(process.argv[4]));
 
   async function bridge(observeChild = () => {}) {
     const registered = new Map();

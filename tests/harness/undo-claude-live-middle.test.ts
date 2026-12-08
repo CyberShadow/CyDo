@@ -441,7 +441,6 @@ harnessTest(
             frame.type === "history_operations" &&
             frame.undo_history_appended,
         ),
-      30_000,
     );
     const preview = await previewUndo(client, tid, anchor);
     const operations = client.tasks.get(tid)!.historyOperations;
@@ -451,12 +450,10 @@ harnessTest(
       await client.waitFor(
         "Claude Stop hook holds the turn result",
         () => existsSync(stopReached),
-        30_000,
       );
       await client.waitFor(
         "joined reply makes the Undo preview stale",
         () => client.tasks.get(tid)?.undoPending?.kind === "stale",
-        30_000,
       );
       const projects = join(profile, "projects");
       const lines = readdirSync(projects, { recursive: true, encoding: "utf8" })

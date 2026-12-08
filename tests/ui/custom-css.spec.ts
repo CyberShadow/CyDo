@@ -94,7 +94,7 @@ ui:
       idle_delay: {msecs: 75}
 `,
       );
-      await expect.poll(() => serverUi, { timeout: 10_000 }).toMatchObject({
+      await expect.poll(() => serverUi).toMatchObject({
         performance: {
           rendered_tasks: {
             target: 1,
@@ -103,7 +103,7 @@ ui:
           },
         },
       });
-      await expect(firstPane).toHaveCount(0, { timeout: 10_000 });
+      await expect(firstPane).toHaveCount(0);
       await expect(reply).toBeVisible();
       expect(await document.evaluate((html) => html.isConnected)).toBe(true);
     } finally {
