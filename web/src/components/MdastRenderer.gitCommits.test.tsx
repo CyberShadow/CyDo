@@ -165,6 +165,12 @@ function figure(root: ParentNode) {
   return root.querySelector("figure.local-file-expansion");
 }
 
+function captionHash(card: ParentNode) {
+  return card.querySelector(
+    ":scope > figcaption.local-file-expansion-caption > .tool-path-wrap > code.git-commit-hash",
+  );
+}
+
 function toggle(root: ParentNode) {
   return root.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
 }
@@ -232,8 +238,9 @@ it.each([
     expect(requests()).toEqual([
       `/_/api/git-commit?tid=7&hash=9c1cb40d&repository=${repository}`,
     ]);
-    expect(figure(root)?.querySelector("figcaption")?.textContent.trim()).toBe(
-      showPath ? "commit 9c1cb40 · /r" : "commit 9c1cb40",
+    const caption = figure(root)?.querySelector("figcaption");
+    expect(caption?.textContent.trim().replace(/\s+/g, " ")).toBe(
+      showPath ? `commit ${hash} · /r` : `commit ${hash}`,
     );
   },
 );
@@ -362,32 +369,37 @@ it.each([
         if (child === metadata) return ["metadata"];
         if (child.matches(".git-commit-subject")) return ["subject"];
         if (child.matches("figure.local-file-expansion")) {
-          return [child.querySelector("figcaption")?.textContent];
+          return [captionHash(child)?.textContent];
         }
         if (child.matches(".git-commit-message")) return ["message"];
         if (child.matches(".git-commit-files")) return ["files"];
         return [];
       }),
-    ).toEqual([
-      "subject",
-      "metadata",
-      ...shortHashes.map((hash) => `commit ${hash}`),
-      "message",
-      "files",
-    ]);
+    ).toEqual(["subject", "metadata", ...parents, "message", "files"]);
   },
 );
 
-it("shows an abbreviated hash and copies the full hash", async () => {
+it("shows and copies the full canonical hash in the caption", async () => {
   const writeText = vi.fn().mockResolvedValue(undefined);
   vi.stubGlobal("navigator", { clipboard: { writeText } });
   const root = await loadCommit();
-  const card = root.querySelector(".git-commit-card")!;
-  expect(card.querySelector(`code[title="${hash}"]`)?.textContent).toBe(
-    hash.slice(0, 7),
-  );
-  await click(card.querySelector<HTMLButtonElement>(".btn-copy")!);
+  const code = captionHash(figure(root)!);
+  expect(code?.textContent).toBe(hash);
+  const copy = code!.parentElement!.querySelector<HTMLButtonElement>(
+    'button[title="Copy to clipboard"]',
+  )!;
+  await click(copy);
   expect(writeText).toHaveBeenCalledExactlyOnceWith(hash);
+});
+
+it("keeps the parent chip in metadata without repeating the commit hash or copy button", async () => {
+  const root = await loadCommit({ ...commit, parents: [parent] });
+  const metadata = root.querySelector(".git-commit-metadata")!;
+  expect(metadata.textContent).not.toContain(hash.slice(0, 7));
+  expect(metadata.querySelector(".btn-copy")).toBeNull();
+  expect(metadata.querySelector(".git-commit-chip")?.textContent).toBe(
+    parent.slice(0, 7),
+  );
 });
 
 it("shows the author and distinct committer with compact dates", async () => {
@@ -440,9 +452,7 @@ it("shows both merge parents and opens a nested card against the resolved reposi
   await intersect();
   const nested = figure(card)!;
   await waitForText(nested, "Parent commit");
-  expect(nested.querySelector("figcaption")?.textContent).toBe(
-    "commit defaced",
-  );
+  expect(captionHash(nested)?.textContent).toBe(parent);
   expect(requests().at(-1)).toBe(
     `/_/api/git-commit?tid=7&hash=${parent}&repository=%2Fr`,
   );

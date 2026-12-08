@@ -38,9 +38,17 @@ test(
     await expect(card).toHaveCount(0);
     await chip.click();
     await expect(card.getByText("init", { exact: true })).toBeVisible();
-    const commitHash = card.locator(".git-commit-metadata .git-commit-hash").first();
-    await expect(commitHash).toHaveText(abbrev);
-    await expect(commitHash).toHaveAttribute("title", hash);
+    const caption = reply.locator(
+      ".git-commit-expansion > figcaption.local-file-expansion-caption",
+    );
+    const commitHash = caption.locator(".tool-path-wrap > code.git-commit-hash");
+    await expect(commitHash).toHaveText(hash);
+    await expect(
+      caption.locator('.tool-path-wrap > button[title="Copy to clipboard"]'),
+    ).toBeVisible();
+    const metadata = card.locator(".git-commit-metadata");
+    await expect(metadata).not.toContainText(abbrev);
+    await expect(metadata.locator(".btn-copy")).toHaveCount(0);
 
     const files = card.locator(".git-commit-files");
     const file = files.locator(".expandable-row").filter({

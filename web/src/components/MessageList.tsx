@@ -220,10 +220,12 @@ function ResultMessageView({ message }: { message: DisplayMessage }) {
           }}
         >
           <Markdown
+            class="result-config-link"
             text={`Config file: ${configFileLink(d.invalidConfigFile.path)}`}
           />
           {d.invalidConfigFile.backup_path && (
             <Markdown
+              class="result-config-link"
               text={`Backup: ${configFileLink(
                 d.invalidConfigFile.backup_path,
               )}`}

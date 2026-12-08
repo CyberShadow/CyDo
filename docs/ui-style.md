@@ -26,6 +26,9 @@ Read this before changing anything visible in the web UI.
 - Interactive elements show an accent border on hover and are dimmed when
   disabled, as `.btn` does.
 - Every change must look right in both the dark and the light theme.
+- Chips are sized for chat prose. A metadata or control line that embeds chips
+  uses the standard size and shows hierarchy through colour or weight, not a
+  smaller font size.
 
 ## Checking visual changes
 

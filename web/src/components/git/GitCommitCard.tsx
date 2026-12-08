@@ -57,15 +57,21 @@ export function GitCommitCard({
     parseCommit,
   );
   const view = state.kind === "ready" ? state.value : undefined;
+  const captionHash = view?.hash ?? hash;
   return (
     <figure class="local-file-expansion git-commit-expansion" data-markdown="">
       <figcaption class="local-file-expansion-caption">
-        commit{" "}
-        <code class="git-commit-hash">{(view?.hash ?? hash).slice(0, 7)}</code>
+        <span class="git-commit-caption-label">commit</span>{" "}
+        <span class="tool-path-wrap">
+          <code class="git-commit-hash">{captionHash}</code>
+          {view && <CopyButton text={view.hash} />}
+        </span>
         {showRepository && (
           <>
             {" "}
-            · <PathDisplay path={view?.repository ?? repositories[0]!} />
+            <span class="git-commit-caption-repository">
+              · <PathDisplay path={view?.repository ?? repositories[0]!} />
+            </span>
           </>
         )}
       </figcaption>
@@ -183,13 +189,6 @@ function CommitContent({ view }: { view: GitCommitView }) {
             · Committer: <Person person={committer} />
           </span>
         )}
-        <span>
-          ·{" "}
-          <code class="git-commit-hash" title={view.hash}>
-            {view.hash.slice(0, 7)}
-          </code>{" "}
-          <CopyButton text={view.hash} />
-        </span>
         {parents.length === 0 ? (
           <span>· Root commit</span>
         ) : (
@@ -227,7 +226,7 @@ function CommitContent({ view }: { view: GitCommitView }) {
         />
       ))}
       {parents.length > 1 && (
-        <div class="git-commit-metadata">
+        <div class="git-commit-first-parent">
           Changes against the first parent{" "}
           <code class="git-commit-hash">{parents[0]!.slice(0, 7)}</code>
         </div>

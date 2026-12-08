@@ -2470,7 +2470,11 @@ function CarrierWaitSection({
             </span>
           );
           return (
-            <div key={batch_id} data-testid="cydo-waiting-running">
+            <div
+              key={batch_id}
+              class="tool-waiting-row"
+              data-testid="cydo-waiting-running"
+            >
               Sub-tasks running:
               {running.map((tid, index) => {
                 const link = (
@@ -2499,7 +2503,11 @@ function CarrierWaitSection({
           );
         })}
         {questions.map(({ qid, target_tid }) => (
-          <div key={qid} data-testid="cydo-waiting-question">
+          <div
+            key={qid}
+            class="tool-waiting-row"
+            data-testid="cydo-waiting-question"
+          >
             <span class="tool-waiting-chip-group">
               <span>Answer to question {qid} from</span>
               <TaskLink

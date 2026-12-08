@@ -1856,8 +1856,9 @@ button.task-bar-title {
 .permission-prompt-form .tool-path-wrap:focus-within .btn-copy,
 .filechange-meta:hover .tool-path-wrap .btn-copy,
 .filechange-meta:focus-within .tool-path-wrap .btn-copy,
-.local-file-expansion-caption:hover .tool-path-wrap .btn-copy,
-.local-file-expansion-caption:focus-within .tool-path-wrap .btn-copy {
+.local-file-expansion-caption:is(:hover, :focus-within)
+  .tool-path-wrap
+  .btn-copy {
   opacity: 1;
 }
 
@@ -1915,9 +1916,14 @@ button.task-bar-title {
   overflow-y: auto;
 }
 
+.tool-result,
+.tool-result-blocks,
+.git-commit-message {
+  font-size: 12px;
+}
+
 .tool-result {
   padding: 8px 12px;
-  font-size: 12px;
   white-space: pre-wrap;
   word-break: break-word;
   background: var(--overlay-dark);
@@ -1962,7 +1968,6 @@ button.task-bar-title {
 
 .tool-result-blocks {
   padding: 8px 12px;
-  font-size: 12px;
   background: var(--overlay-dark);
   border-top: 1px solid var(--border);
   max-height: 400px;
@@ -2063,6 +2068,10 @@ button.task-bar-title {
 
 .tool-waiting .tool-result-container {
   font-size: 12px;
+}
+
+.tool-waiting-row {
+  font-size: var(--object-font-size);
 }
 
 .tool-waiting .task-link-chip {
@@ -2369,7 +2378,8 @@ button.task-bar-title {
 }
 
 @media (hover: none), (pointer: coarse) {
-  .expandable-row-label > .btn-copy {
+  .expandable-row-label > .btn-copy,
+  .local-file-expansion-caption .tool-path-wrap .btn-copy {
     opacity: 1;
   }
 }
@@ -3397,6 +3407,10 @@ dialog.modal::backdrop {
   margin-bottom: 8px;
 }
 
+.result-config-link {
+  font-size: var(--object-font-size);
+}
+
 .result-details {
   margin: 6px 0;
   font-size: 12px;
@@ -4166,6 +4180,10 @@ div.task-panel-title .task-panel-title-control {
 
 .task-panel-row > .task-link-chip {
   justify-self: start;
+}
+
+.task-panel-row:has(> .task-link-chip) {
+  font-size: var(--object-font-size);
 }
 
 .task-panel-mobile-action {
@@ -5281,7 +5299,33 @@ a.task-link:hover,
 }
 
 .git-commit-expansion > .local-file-expansion-caption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 4px;
   color: var(--text-dim);
+}
+
+.git-commit-caption-label {
+  white-space: nowrap;
+}
+
+.git-commit-expansion > .local-file-expansion-caption > .tool-path-wrap,
+.git-commit-caption-repository {
+  max-width: 100%;
+}
+
+.git-commit-caption-repository {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.git-commit-expansion > .local-file-expansion-caption .git-commit-hash {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .git-commit-expansion {
@@ -5395,22 +5439,21 @@ a.task-link:hover,
   overflow-wrap: anywhere;
 }
 
-.git-commit-metadata {
+.git-commit-metadata,
+.git-commit-first-parent {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   gap: 4px;
-  font-size: 12px;
   color: var(--text-dim);
 }
 
-.git-commit-metadata .btn-copy {
-  position: static;
-  opacity: 1;
-  display: inline-flex;
-  width: 18px;
-  height: 18px;
-  vertical-align: middle;
+.git-commit-metadata {
+  font-size: var(--object-font-size);
+}
+
+.git-commit-first-parent {
+  font-size: 12px;
 }
 
 .git-commit-message {
