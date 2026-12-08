@@ -1907,21 +1907,28 @@ describe("cydo:AskUserQuestion result rendering", () => {
     expect(selectedLabels(container)).toEqual(labels);
   });
 
-  it("renders multiline custom text as Markdown after a quote and period", () => {
-    const intro = 'Exclude the old "West". Then:';
+  it("renders structured custom text literally with its original whitespace", () => {
+    const customText = 'Exclude  "West".\n\n- **first**\n- second  ';
     const container = renderAnswers([
-      { ...regionAnswer, customText: `${intro}\n\n- first\n- second` },
+      { ...regionAnswer, selectedOptions: [], customText },
     ]);
 
-    expect(container.querySelector(".ask-answer")?.textContent).toContain(
-      intro,
+    const answer = container.querySelector(".ask-answer");
+    expect(answer?.textContent).toBe(`Answer: ${customText}`);
+    expect(answer?.querySelector("li, strong")).toBeNull();
+  });
+
+  it("renders legacy custom text literally with its original whitespace", () => {
+    const customText = 'Exclude  "West" for now.\n\n- **first**\n- second  ';
+    const container = document.createElement("div");
+    container.innerHTML = renderCydoAskUserQuestionResult(
+      [regions],
+      `User has answered your questions: "${regions.question}"="${customText}".`,
     );
-    expect(
-      Array.from(
-        container.querySelectorAll(".ask-answer li"),
-        (li) => li.textContent,
-      ),
-    ).toEqual(["first", "second"]);
+
+    const answer = container.querySelector(".ask-answer");
+    expect(answer?.textContent).toBe(`Answer: ${customText}`);
+    expect(answer?.querySelector("li, strong")).toBeNull();
   });
 
   it("renders selected labels literally in the answer row", () => {

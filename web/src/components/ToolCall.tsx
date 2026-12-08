@@ -842,7 +842,7 @@ function AskUserQuestionInput({
                 {options.some(({ label }) => label === joined) ? (
                   joined
                 ) : (
-                  <Markdown text={joined} />
+                  <div class="user-text">{joined}</div>
                 )}
               </div>
             )}
@@ -857,7 +857,7 @@ function AskUserQuestionInput({
                     </span>
                   ))}
                   {structured.customText && (
-                    <Markdown text={structured.customText} />
+                    <div class="user-text">{structured.customText}</div>
                   )}
                 </div>
               )}

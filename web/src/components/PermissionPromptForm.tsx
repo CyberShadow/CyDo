@@ -138,9 +138,11 @@ export function PermissionPromptForm({
           )
         )}
       </div>
-      <div class="permission-prompt-tool-details">{view.subtitle}</div>
-      <div class="permission-prompt-input">{view.body}</div>
-      {reason && <div class="permission-prompt-reason">{reason}</div>}
+      <div class="permission-prompt-content" data-quotable>
+        <div class="permission-prompt-tool-details">{view.subtitle}</div>
+        <div class="permission-prompt-input">{view.body}</div>
+        {reason && <div class="permission-prompt-reason">{reason}</div>}
+      </div>
       <div class="permission-prompt-actions">
         {draft.reasonOpen ? (
           <>

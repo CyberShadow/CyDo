@@ -5969,6 +5969,12 @@ a.task-link:hover,
   font-variant-numeric: tabular-nums;
 }
 
+.permission-prompt-content {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
 .permission-prompt-tool-details {
   display: flex;
   flex-wrap: wrap;
@@ -6001,7 +6007,7 @@ a.task-link:hover,
   border: 1px solid var(--border);
 }
 
-.permission-prompt-form > .permission-prompt-tool-details:empty,
+.permission-prompt-tool-details:empty,
 .permission-prompt-input > .tool-input-formatted:empty {
   display: none;
 }

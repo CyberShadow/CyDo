@@ -18,10 +18,8 @@ harnessTest(
     );
 
     const selectedOptions = ["East, Central", 'Quote "this". Done'];
-    const answerText = 'Exclude the old "West". Then: TAILMARKER';
-    client.answerAskUserQuestion(tid, [
-      { selectedOptions, customText: `${answerText}\n\n- first\n- second` },
-    ]);
+    const customText = 'Exclude the old "West". Then: TAILMARKER\n\n- first\n- second';
+    client.answerAskUserQuestion(tid, [{ selectedOptions, customText }]);
     await client.waitFor("AskUserQuestion result", () =>
       client
         .toolBlocks(tid, "cydo:AskUserQuestion")
@@ -34,14 +32,17 @@ harnessTest(
       for (const [selector, texts] of [
         [".ask-option-selected .ask-option-label", selectedOptions],
         [".ask-answer-option", selectedOptions],
-        [".ask-answer li", ["first", "second"]],
       ] as const) {
         const matches = view.locator(selector);
         await expect(matches).toHaveCount(texts.length);
         for (const [index, text] of texts.entries())
           await expect(matches.nth(index)).toHaveText(text);
       }
-      await expect(view.locator(".ask-answer")).toContainText(answerText);
+      await expect(view.locator(".ask-answer li")).toHaveCount(0);
+      assert.equal(
+        await view.locator(".ask-answer .user-text").textContent(),
+        customText,
+      );
     };
     await expectAnswers();
     await client.waitForTurnIdle(tid, 540_000);

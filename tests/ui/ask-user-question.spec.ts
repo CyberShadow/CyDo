@@ -1,3 +1,4 @@
+import type { Locator, Page } from "@playwright/test";
 import {
   test,
   expect,
@@ -17,7 +18,7 @@ test("ask_user_question clears on all connected clients when one answers", async
 
   // Wait for the AskUserForm to appear on page 1
   const form1 = page.locator(".ask-user-form");
-  await expect(form1).toBeVisible({ timeout: responseTimeout(agentType)});
+  await expect(form1).toBeVisible({ timeout: responseTimeout(agentType) });
 
   // Extract the task ID from the URL so page 2 can navigate to the same task
   const url = page.url();
@@ -85,12 +86,13 @@ test("sidebar shows asking status while AskUserQuestion is pending", async ({
   await expect(questionIcon).not.toBeVisible();
 });
 
-test("answered AskUserQuestion renders Markdown in the question and typed answer", async ({
+test("answered AskUserQuestion renders question Markdown and preserves the typed answer literally", async ({
   page,
   agentType,
 }) => {
   const question = "Which details should we include?\n\n- Scope\n- Timeline";
-  const answer = "Include both details.\n\n- Initial scope\n- Proposed timeline";
+  const answer =
+    "Include  both details.\n\n- **Initial scope**\n- Proposed timeline";
 
   await enterSession(page);
   await sendMessage(page, `call askuserquestion ${question}`);
@@ -98,7 +100,7 @@ test("answered AskUserQuestion renders Markdown in the question and typed answer
   const form = page.locator(".ask-user-form");
   await expect(form.locator(".ask-question-text li")).toHaveText(
     ["Scope", "Timeline"],
-    { timeout: responseTimeout(agentType) },
+    { timeout: responseTimeout(agentType) }
   );
 
   await form.getByRole("button", { name: "Other", exact: true }).click();
@@ -117,12 +119,125 @@ test("answered AskUserQuestion renders Markdown in the question and typed answer
   await expect(renderedAnswer).toBeVisible({
     timeout: responseTimeout(agentType),
   });
-  expect.soft(await renderedQuestion.locator("li").allTextContents(), "question list").toEqual([
+  await expect(renderedQuestion.locator("li")).toHaveText([
     "Scope",
     "Timeline",
   ]);
-  expect.soft(await renderedAnswer.locator("li").allTextContents(), "typed answer list").toEqual([
-    "Initial scope",
-    "Proposed timeline",
-  ]);
+  await expect(renderedAnswer.locator("li, strong")).toHaveCount(0);
+  const answerText = renderedAnswer.getByText(answer, { exact: true });
+  await expect(answerText).toBeVisible();
+  expect(await answerText.textContent()).toBe(answer);
+  await expect(answerText).toHaveCSS("white-space", "pre-wrap");
+});
+
+async function quoteWithKeyboard(page: Page, source: Locator) {
+  await source.evaluate((element) => {
+    // Selecting page text takes focus out of the open answer field.
+    (document.activeElement as HTMLElement).blur();
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+  await page.keyboard.press("r");
+}
+
+test("quote-reply from the message list inserts into and focuses Other", async ({
+  page,
+  agentType,
+}) => {
+  const reply = "The rollout is ready.";
+  await enterSession(page);
+  await sendMessage(page, `reply with "${reply}"`);
+
+  const source = page
+    .locator(".message-list .assistant-message")
+    .getByText(reply, { exact: true });
+  await expect(source).toBeVisible({ timeout: responseTimeout(agentType) });
+  await expect(page.locator(".btn-stop:visible")).toHaveCount(0, {
+    timeout: responseTimeout(agentType),
+  });
+  await sendMessage(page, "call askuserquestion Do you agree?");
+
+  const form = page.locator(".ask-user-form");
+  await expect(form).toBeVisible({ timeout: responseTimeout(agentType) });
+  await form.getByRole("button", { name: "Other", exact: true }).click();
+  const answer = form.getByPlaceholder("Type your answer...");
+
+  await quoteWithKeyboard(page, source);
+
+  await expect(answer).toHaveValue(`> ${reply}\n\n`);
+  await expect(answer).toBeFocused();
+});
+
+test("dragging across the pending question header and body copies and quotes both", async ({
+  page,
+  agentType,
+}) => {
+  const question = "Which details should we include?";
+  await enterSession(page);
+  await sendMessage(page, `call askuserquestion ${question}`);
+
+  const form = page.locator(".ask-user-form");
+  await expect(form).toBeVisible({ timeout: responseTimeout(agentType) });
+  await form.getByRole("button", { name: "Other", exact: true }).click();
+  const answer = form.getByPlaceholder("Type your answer...");
+
+  const header = (await form.getByText("Test", { exact: true }).boundingBox())!;
+  const body = await form
+    .getByText(question, { exact: true })
+    .evaluate((element) => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const { right, top, height } = range.getBoundingClientRect();
+      return { right, top, height };
+    });
+
+  await page.mouse.move(header.x + 1, header.y + header.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(body.right + 1, body.top + body.height / 2, {
+    steps: 10,
+  });
+  await page.mouse.up();
+
+  const selectedText = () =>
+    page.evaluate(() => window.getSelection()!.toString());
+  const selected = await selectedText();
+  expect(selected).toMatch(/test/i);
+  expect(selected).toContain(question);
+
+  await page.keyboard.press("c");
+  await expect(
+    page.getByText("Copied as Markdown", { exact: true })
+  ).toBeVisible();
+  expect(await selectedText()).toBe(selected);
+
+  await page.keyboard.press("r");
+  await expect(answer).toHaveValue(
+    /^> test\n(?:> \n)*> Which details should we include\?\n\n$/i
+  );
+  await expect(answer).toBeFocused();
+});
+
+test("quoting the pending question in source mode inserts Markdown into Other", async ({
+  page,
+  agentType,
+}) => {
+  const question = "Which __details__ should we include?";
+  await enterSession(page);
+  await sendMessage(page, `call askuserquestion ${question}`);
+
+  const form = page.locator(".ask-user-form");
+  await expect(form).toBeVisible({ timeout: responseTimeout(agentType) });
+  await form.getByTitle("Show source").click();
+  await form.getByRole("button", { name: "Other", exact: true }).click();
+  const answer = form.getByPlaceholder("Type your answer...");
+  const source = form.locator(".markdown-source code");
+  await expect(source).toHaveText(question);
+
+  await quoteWithKeyboard(page, source);
+
+  await expect(answer).toHaveValue(`> ${question}\n\n`);
+  await expect(answer).toBeFocused();
 });

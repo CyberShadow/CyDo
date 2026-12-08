@@ -1215,7 +1215,6 @@ const ComposerArea = memo(function ComposerArea({
       if (isOverlayOpen() || isInteractiveTarget(e.target)) return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-      // Quote-reply: press r with text selected inside the message list
       if (e.key === "r") {
         quoteSelection(e);
         if (e.defaultPrevented) return;
@@ -1987,17 +1986,23 @@ export function DraftSessionView({
   );
 }
 
+const quotableTextSelector = ".message-list, .file-viewer, [data-quotable]";
+
 function getMessageSelection(): Selection | undefined {
   const selection = window.getSelection();
   if (!selection) return;
-  const anchor =
-    selection.anchorNode instanceof Element
-      ? selection.anchorNode
-      : selection.anchorNode?.parentElement;
-  if (!anchor?.closest(".message-list, .file-viewer")) return;
+  let region: Element | undefined;
   for (let i = 0; i < selection.rangeCount; i++) {
-    if (!selection.getRangeAt(i).collapsed) return selection;
+    const range = selection.getRangeAt(i);
+    if (range.collapsed) continue;
+    const container = range.commonAncestorContainer;
+    const element =
+      container instanceof Element ? container : container.parentElement;
+    const rangeRegion = element?.closest(quotableTextSelector);
+    if (!rangeRegion || (region && rangeRegion !== region)) return;
+    region = rangeRegion;
   }
+  if (region) return selection;
 }
 
 function QuoteSelectionButton({
