@@ -264,6 +264,18 @@ struct Persistence
 				"name TEXT NOT NULL, media_type TEXT NOT NULL, data BLOB NOT NULL, UNIQUE (tid, id));" ~
 			"CREATE TRIGGER draft_images_task_delete AFTER DELETE ON tasks " ~
 				"BEGIN DELETE FROM draft_images WHERE tid = OLD.tid; END;",
+			// Migration 40: repair the task type default on databases created before it changed.
+			"PRAGMA writable_schema = ON;" ~
+			"UPDATE sqlite_master SET sql = replace(sql, " ~
+				"'task_type TEXT NOT NULL DEFAULT ''conversation''', 'task_type TEXT NOT NULL DEFAULT ''blank''') " ~
+				"WHERE type = 'table' AND name = 'tasks' " ~
+				"AND instr(sql, 'task_type TEXT NOT NULL DEFAULT ''conversation''') > 0;" ~
+			"PRAGMA writable_schema = OFF;" ~
+			// Advance the schema version for other connections, then reload it on this one.
+			"CREATE TABLE migration40_bump (x);" ~
+			"DROP TABLE migration40_bump;" ~
+			"PRAGMA writable_schema = RESET;" ~
+			"UPDATE tasks SET task_type = 'blank' WHERE status = 'importable';",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -934,7 +946,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 40);
+	assert(userVersion == 41);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -1036,7 +1048,7 @@ unittest
 			"('other', '/profiles/one', 'same-id', 2, '/recorded', 'Other session', 1);"
 		);
 		// Later migrations alter the tasks and task_deps tables.
-		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL, " ~
+		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT 'blank', " ~
 			"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '');");
 		legacy.db.exec("CREATE TABLE task_deps (parent_tid INTEGER, child_tid INTEGER);");
 		legacy.db.exec("PRAGMA user_version = 22;");
@@ -1046,7 +1058,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 40);
+	assert(userVersion == 41);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -1086,7 +1098,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 40);
+	assert(userVersion == 41);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 3, "/workspace", "Other session", true)]);
 }
@@ -1114,7 +1126,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 40);
+	assert(userVersion == 41);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("codex", "/profiles/one", "same-id", 3, "/workspace", "Codex title", true)]);
 }
@@ -1143,7 +1155,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 40);
+	assert(userVersion == 41);
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
 	assert(rows == [
@@ -1200,7 +1212,7 @@ unittest
 	{
 		auto legacy = Database(dbPath);
 		legacy.db.exec("CREATE TABLE tasks (" ~
-			"tid INTEGER PRIMARY KEY, status TEXT NOT NULL, parent_tid INTEGER, " ~
+			"tid INTEGER PRIMARY KEY, status TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT 'blank', parent_tid INTEGER, " ~
 			"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '');");
 		legacy.db.exec("INSERT INTO tasks (tid, status) VALUES " ~
 			"(1, 'completed'), (2, 'completed'), (3, 'completed'), (4, 'completed'), " ~
@@ -1254,7 +1266,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 40);
+	assert(userVersion == 41);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1389,7 +1401,7 @@ unittest
 		auto legacy = Database(path);
 		legacy.db.exec("CREATE TABLE task_deps (parent_tid INTEGER, child_tid INTEGER, batch_id INTEGER, ordinal INTEGER);");
 		legacy.db.exec("INSERT INTO task_deps VALUES (1, 2, 2, 0);");
-		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL, " ~
+		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT 'blank', " ~
 			"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '');");
 		legacy.db.exec(questionsSchema);
 		legacy.db.exec(sessionMetaCacheSchema);
@@ -1452,6 +1464,7 @@ unittest
 	auto tid = persistence.createTask();
 	auto row = persistence.loadTasks()[0];
 	assert(row.tid == tid);
+	assert(row.taskType == "blank");
 	assert(row.createdAt != 0 && row.lastActive == row.createdAt);
 }
 
@@ -1551,7 +1564,7 @@ unittest // Legacy auth sessions keep their cookies and receive distinct public 
 		{
 			auto legacy = Database(path);
 			legacy.db.exec("CREATE TABLE task_deps (parent_tid INTEGER, child_tid INTEGER);");
-			legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL, " ~
+			legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY, status TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT 'blank', " ~
 				"description TEXT NOT NULL DEFAULT '', agent_session_id TEXT, relation_type TEXT NOT NULL DEFAULT '');");
 			legacy.db.exec("CREATE TABLE auth_sessions ("
 				~ "token_hash TEXT PRIMARY KEY NOT NULL, credential_epoch TEXT NOT NULL, "
@@ -1665,7 +1678,7 @@ unittest
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
-		assert(userVersion == 40);
+		assert(userVersion == 41);
 
 		auto rows = upgraded.loadTasks();
 		assert(rows.length == 1);
@@ -1777,7 +1790,7 @@ unittest
 	int[] versions;
 	foreach (int value; migrated.db.stmt!"PRAGMA user_version".iterate())
 		versions ~= value;
-	assert(versions == [40]);
+	assert(versions == [41]);
 }
 
 @("Importable tasks round-trip their identity and metadata")
@@ -1795,6 +1808,7 @@ unittest
 	assert(row.tid == tid && row.status == "importable" && row.title == "Offer"
 		&& row.lastActive == 34 && row.createdAt == 12 && row.projectPath == "/project"
 		&& row.agentName == "test");
+	assert(row.taskType == "blank");
 }
 
 @("Importable session uniqueness includes the profile root")
@@ -1934,7 +1948,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 40);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 41);
 	auto tasks = migrated.loadTasks();
 	assert(tasks.length == 1 && tasks[0].tid == tid && tasks[0].title == "Existing task");
 	assert(migrated.loadDraftImageMetadata().length == 0);
@@ -1942,6 +1956,51 @@ unittest
 	auto image = DraftImage("draft", "draft.png", "image/png");
 	migrated.addDraftImage(tid, image.id, image.name, image.media_type, [1]);
 	assert(migrated.loadDraftImageMetadata() == [tid: [image]]);
+}
+
+@("Migration 40 repairs the legacy task type default and existing importable tasks")
+unittest
+{
+	import ae.sys.database : selectValue;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("db");
+	auto path = buildPath(scratch.path, "fixture.sqlite");
+	Persistence(path, Durability.fast);
+	{
+		auto fixture = Database(path);
+		fixture.db.exec("PRAGMA writable_schema = ON;" ~
+			"UPDATE sqlite_master SET sql = replace(sql, " ~
+			"'task_type TEXT NOT NULL DEFAULT ''blank''', 'task_type TEXT NOT NULL DEFAULT ''conversation''') " ~
+			"WHERE type = 'table' AND name = 'tasks';" ~
+			"PRAGMA writable_schema = OFF;" ~
+			"PRAGMA user_version = 40;");
+	}
+	// Reopen so SQLite reads the legacy default from the rewritten catalog.
+	int importableTid, conversationTid;
+	{
+		auto legacy = Database(path);
+		assert(legacy.stmt!"SELECT dflt_value FROM pragma_table_info('tasks') WHERE name = 'task_type'"
+			.iterate().selectValue!string == "'conversation'");
+		legacy.db.exec("INSERT INTO tasks (status, agent_session_id, native_driver, native_profile_root) " ~
+			"VALUES ('importable', 'offered-session', 'codex', '/profile');");
+		importableTid = cast(int) legacy.db.lastInsertRowID;
+		legacy.db.exec("INSERT INTO tasks (status, agent_session_id) VALUES ('completed', 'completed-session');");
+		conversationTid = cast(int) legacy.db.lastInsertRowID;
+	}
+	{
+		auto migrated = Persistence(path, Durability.fast);
+		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 41);
+		auto taskType = migrated.db.stmt!"SELECT task_type FROM tasks WHERE tid = ?";
+		assert(taskType.iterate(importableTid).selectValue!string == "blank");
+		assert(taskType.iterate(conversationTid).selectValue!string == "conversation");
+		auto newTid = migrated.createTask();
+		assert(taskType.iterate(newTid).selectValue!string == "blank");
+		assert(migrated.db.stmt!"PRAGMA integrity_check".iterate().selectValue!string == "ok");
+	}
+	auto reopened = Persistence(path, Durability.fast);
+	assert(reopened.db.stmt!"SELECT dflt_value FROM pragma_table_info('tasks') WHERE name = 'task_type'"
+		.iterate().selectValue!string == "'blank'");
 }
 
 @("Draft image sequence survives removal and reopening")
