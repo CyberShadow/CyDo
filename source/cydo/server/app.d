@@ -8649,7 +8649,7 @@ unittest
 {
 	import ae.utils.array : as;
 	import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcResponse;
-	import cydo.agent.drivers.codex : deliverCodexUserEchoForTest, RouteOwnerKind, SO, TestCodexConnection, ThreadStartResult;
+	import cydo.agent.drivers.codex : deliverCodexUserEchoForTest, RouteOwnerKind, SO, SessionThreadStartResult, TestCodexConnection;
 	import cydo.agent.drivers.codex.rpc : ThreadRevertParams;
 	import cydo.agent.drivers.codex.history : CodexHistoryMode;
 	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
@@ -8673,9 +8673,10 @@ unittest
 		auto connection = new TestCodexConnection;
 		auto server = makeTestAppServerProcess(connection);
 		auto session = agent.makeSession(server, tid, SessionConfig.init, RouteOwnerKind.task);
-		ThreadStartResult started;
+		SessionThreadStartResult started;
 		started.thread.id = task.agentSessionId;
-		session.onThreadStarted(started, null, "model", scratch.path, "");
+		started.model = "model";
+		session.onThreadStarted(started, null, scratch.path, "");
 		app.taskSessionRunner = new GatedSubmissionRunner(session, app);
 		auto access = HistoryAccess.driverServed(agent,
 			NativeHistoryProfile(agent.driver, scratch.path), task.agentSessionId);
@@ -24070,7 +24071,7 @@ unittest
 	task.agentName = "test";
 	task.taskType = "fallback-mode";
 	app.agentsByName["test"].setModelAliases(["with-effort": ModelSpec(ModelSpecFields("resolved", "high"))]);
-	assert(app.taskSessionRunner.resolveTaskModel(task).model == "codex-mini-latest");
+	assert(app.taskSessionRunner.resolveTaskModel(task).model is null);
 
 	void apply(string id, TaskOverrides overrides, ModelChange expected)
 	{
@@ -24080,6 +24081,8 @@ unittest
 		app.handleWsMessage(fixture.socket, toJson(request));
 		assert(session.requests.length == count + 1);
 		assert(session.requests[$ - 1] == expected);
+		if (!expected.model.isNull && expected.model.get is null)
+			assert(session.requests[$ - 1].model.get is null);
 		session.gate.fulfill();
 		drainNextTicks();
 		assert(app.persistence.loadTasks()[0].overrides == toJson(overrides));
@@ -24091,10 +24094,10 @@ unittest
 	auto low = TaskOverrides(effort: Nullable!string("low"));
 	auto explicitModel = TaskOverrides(model_class: Nullable!string("with-effort"), effort: low.effort);
 	apply("model-only-alias", highAlias, ModelChange(Nullable!string("resolved"), Nullable!string("high")));
-	apply("both-keys", low, ModelChange(Nullable!string("codex-mini-latest"), low.effort));
+	apply("both-keys", low, ModelChange(Nullable!string(cast(string) null), low.effort));
 	apply("model-only-with-effort", explicitModel, ModelChange(Nullable!string("resolved"), low.effort));
-	apply("reset-model", low, ModelChange(Nullable!string("codex-mini-latest"), low.effort));
-	apply("effort-only-with-fallback", empty, ModelChange(effort: Nullable!string("")));
+	apply("reset-model", low, ModelChange(Nullable!string(cast(string) null), low.effort));
+	apply("effort-only-with-default", empty, ModelChange(effort: Nullable!string("")));
 	auto count = session.requests.length;
 	auto identical = WsMessage(type: "set_task_overrides", tid: tid, correlation_id: "identical-live");
 	app.handleWsMessage(fixture.socket, toJson(identical));

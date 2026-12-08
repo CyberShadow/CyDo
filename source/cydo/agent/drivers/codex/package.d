@@ -161,11 +161,6 @@ private:
 
 package(cydo) enum RouteOwnerKind { task, forkOperation }
 
-private string effectiveCodexModel(string model)
-{
-	return model.length > 0 ? model : "codex-mini-latest";
-}
-
 class CodexAgent : DriverServedHistoryAgent
 {
 	private AppServerProcess[string] serverPool; // keyed by workspace+sandbox signature
@@ -253,6 +248,7 @@ class CodexAgent : DriverServedHistoryAgent
 	AgentSession createSession(int tid, string resumeSessionId, ProcessLaunch launch,
 		SessionConfig config = SessionConfig.init)
 	{
+		config.model = codexRequestModel(config.model);
 		auto workspace = poolWorkspace(config.workspace);
 		auto server = getOrCreateServer(serverPoolKey(workspace, launch), launch);
 		auto session = makeSession(server, tid, config, RouteOwnerKind.task);
@@ -271,6 +267,7 @@ class CodexAgent : DriverServedHistoryAgent
 			"Codex fork source owner requires a source thread ID");
 		enforce(launch.nativeHistoryProfile.driver == driver,
 			"Codex fork source owner requires a Codex launch profile");
+		config.model = codexRequestModel(config.model);
 		auto workspace = poolWorkspace(config.workspace);
 		auto server = getOrCreateServer(serverPoolKey(workspace, launch), launch);
 		auto routeTid = server.reserveOperationRouteTid();
@@ -315,8 +312,6 @@ class CodexAgent : DriverServedHistoryAgent
 	private void beginSession(AppServerProcess server, CodexSession session,
 		int mcpTid, string resumeSessionId, ProcessLaunch launch, SessionConfig config)
 	{
-
-		auto model = session.currentModel;
 		auto workDir = launch.workDir.length > 0
 			? launch.workDir
 			: (config.workDir.length > 0 ? config.workDir : ".");
@@ -332,7 +327,7 @@ class CodexAgent : DriverServedHistoryAgent
 			{
 				ThreadStartParams tsp;
 				tsp.cwd = workDir;
-				tsp.model = model;
+				tsp.model = config.model;
 				tsp.approvalPolicy = "never";
 				tsp.sandbox = "danger-full-access";
 				if (devInstructions.length > 0)
@@ -347,7 +342,7 @@ class CodexAgent : DriverServedHistoryAgent
 				ThreadResumeParams trp;
 				trp.threadId = resumeSessionId;
 				trp.excludeTurns = true;
-				trp.model = model;
+				trp.model = config.model;
 				trp.cwd = workDir;
 				trp.approvalPolicy = "never";
 				trp.sandbox = "danger-full-access";
@@ -462,7 +457,7 @@ class CodexAgent : DriverServedHistoryAgent
 			case HistoryBoundaryKind.provisional_user:
 				assert(false, "A provisional user message cannot anchor a Codex fork");
 			}
-			tfp.model = effectiveCodexModel(childConfig.model);
+			tfp.model = codexRequestModel(childConfig.model);
 			tfp.cwd = childLaunch.workDir.length > 0
 				? childLaunch.workDir
 				: (childConfig.workDir.length > 0 ? childConfig.workDir : ".");
@@ -697,18 +692,11 @@ class CodexAgent : DriverServedHistoryAgent
 			case "small":  return "gpt-5.6-luna";
 			case "medium": return "gpt-5.6-terra";
 			case "large":  return "gpt-5.6-sol";
-			default:       return modelClass; // open-ended labels pass through
+			default:       return modelClass.length ? modelClass : null;
 		}
 	}
 
 	ModelSpec resolveModelSpec(string modelClass)
-	{
-		auto spec = resolveConfiguredModelSpec(modelClass);
-		spec.model = effectiveCodexModel(spec.model);
-		return spec;
-	}
-
-	private ModelSpec resolveConfiguredModelSpec(string modelClass)
 	{
 		ModelSpec spec;
 		if (auto p = modelClass in modelAliasOverrides)
@@ -747,9 +735,9 @@ class CodexAgent : DriverServedHistoryAgent
 		assert(customClass.model == "opus");
 		assert(customClass.effort == "max");
 
-		// 18. An empty model class uses the same fallback as launch.
+		// 18. An empty model class lets Codex choose at launch.
 		agent.setModelAliases(null);
-		assert(agent.resolveModelSpec("").model == "codex-mini-latest");
+		assert(agent.resolveModelSpec("").model is null);
 	}
 
 	string historyPath(string sessionId, const ref NativeHistoryProfile profile) { assert(false); }
@@ -1216,7 +1204,7 @@ class CodexAgent : DriverServedHistoryAgent
 		if (profile.driver != driver || !isAbsolute(profile.root))
 			return reject!string(oneShotFailure("one-shot completion requires the task's Codex launch", ""));
 
-		auto spec = resolveConfiguredModelSpec(modelClass);
+		auto spec = resolveModelSpec(modelClass);
 		AppServerProcess server;
 		try
 			server = getOrCreateServer(serverPoolKey(poolWorkspace(workspace), launch), launch);
@@ -1365,9 +1353,10 @@ unittest
 		order ~= "native:" ~ sessionId;
 	};
 	session.onOutput = (TranslatedEvent event) { order ~= "output"; };
-	ThreadStartResult started;
+	SessionThreadStartResult started;
 	started.thread.id = "codex-native-id";
-	session.onThreadStarted(started, null, "test-model", "/test/workdir",
+	started.model = "test-model";
+	session.onThreadStarted(started, null, "/test/workdir",
 		`{"thread":{"id":"codex-native-id"}}`);
 	assert(order.length >= 3
 		&& order[0] == "native:codex-native-id"
@@ -1383,9 +1372,10 @@ unittest
 	lateSession.onOutput = (TranslatedEvent event) {
 		resumeEvents ~= jsonParse!EventType(event.translated).type;
 	};
-	ThreadStartResult lateStarted;
+	SessionThreadStartResult lateStarted;
 	lateStarted.thread.id = "codex-late-id";
-	lateSession.onThreadStarted(lateStarted, "codex-late-id", "test-model",
+	lateStarted.model = "test-model";
+	lateSession.onThreadStarted(lateStarted, "codex-late-id",
 		"/test/workdir", `{"thread":{"id":"codex-late-id"}}`);
 	assert(resumeEvents == ["session/init", "session/metadata"]);
 	string delivered;
@@ -1403,10 +1393,10 @@ unittest
 
 	JsonRpcResponse threadResponse(string threadId)
 	{
-		ThreadStartResult result;
-		result.thread.id = threadId;
 		JsonRpcResponse response;
-		response.result = SO.from(result);
+		response.result = jsonParse!SO(`{"thread":{"id":` ~ toJson(threadId)
+			~ `,"model":"gpt-6.2-sol","turns":[]},"model":"gpt-5.6-terra",`
+			~ `"modelProvider":"openai","cwd":"/test/source-workdir","reasoningEffort":"high"}`);
 		return response;
 	}
 
@@ -1456,17 +1446,19 @@ unittest
 	connection.respond(resumeRequest, threadResponse("source-thread"));
 	drainNextTicks();
 	assert(ownerReady && owner !is null && owner.alive);
+	assert(owner.currentModel == "gpt-5.6-terra");
 	assert(server.hasThreadRouteForTest("source-thread"));
 
 	ProcessLaunch childLaunch;
 	childLaunch.workDir = "/test/child-workdir";
 	childLaunch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex,
 		"/test/child-profile");
-	auto fresh = agent.createSession(71, null, sourceLaunch, sourceConfig);
+	auto fresh = cast(CodexSession) agent.createSession(71, null, sourceLaunch, sourceConfig);
 	auto freshRequest = connection.takeRequest("thread/start");
 	assert(comparableConfig(freshRequest, 71) == expectedConfig);
 	connection.respond(freshRequest, threadResponse("fresh-thread"));
 	drainNextTicks();
+	assert(fresh.currentModel == "gpt-5.6-terra");
 	fresh.end(EndMode.finishTurn);
 	JsonRpcResponse unsubscribed;
 	unsubscribed.result = SO.from(["status": "unsubscribed"]);
@@ -1669,6 +1661,9 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	/// A correction accepted before the thread was attached, and its promise.
 	private void delegate() pendingCorrection_;
 	private Promise!void pendingCorrectionPromise_;
+	private immutable bool launchedWithoutModel;
+	private string attachmentDefaultModel;
+	private string requestedModel;
 	private string currentModel;
 	private string currentEffort;
 	private string workDir;
@@ -1751,7 +1746,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		this.alive_ = true;
 		this.output_ = new SessionOutput;
 		this.agentName_ = config.agentName;
-		this.currentModel = effectiveCodexModel(config.model);
+		this.launchedWithoutModel = config.model is null;
 		this.currentEffort = config.effort;
 		this.systemKeyword_ = systemKeyword;
 	}
@@ -1795,6 +1790,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			&handleTurnCompleted,
 			&handleTurnStarted,
 			&handleTokenUsageUpdated,
+			&handleModelRerouted,
 			&onServerExit,
 			(string line) {
 				if (stderrHandler_)
@@ -1839,7 +1835,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 				return;
 			try
 			{
-				auto result = response.getResult!ThreadStartResult();
+				auto result = response.getResult!SessionThreadStartResult();
 				// A retiring owner will settle this tid route at confirmed exit.
 				if (server.dead)
 					return;
@@ -1850,7 +1846,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 				enforce(resumeId.length == 0 || result.thread.id == resumeId,
 					"thread/resume returned a different thread id");
 				if (!closing_)
-					onThreadStarted(result, resumeId, currentModel, workDir, response.result.toJson());
+					onThreadStarted(result, resumeId, workDir, response.result.toJson());
 			}
 			catch (Exception e)
 				return failed(e);
@@ -1860,10 +1856,15 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	}
 
 	/// Called when thread/start or thread/resume response arrives.
-	package(cydo) void onThreadStarted(ThreadStartResult result, string resumeId,
-		string model, string workDir, string rawResultJson)
+	package(cydo) void onThreadStarted(SessionThreadStartResult result, string resumeId,
+		string workDir, string rawResultJson)
 	{
-		this.currentModel = model;
+		enforce(result.model.length > 0, "Codex returned an empty thread model");
+		if (launchedWithoutModel)
+			attachmentDefaultModel = result.model;
+		if (requestedModel is null)
+			requestedModel = result.model;
+		currentModel = requestedModel;
 		this.workDir = workDir;
 
 		auto loadedThreadId = result.thread.id.length > 0 ? result.thread.id : resumeId;
@@ -1887,7 +1888,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		import cydo.protocol : SessionInitEvent, SessionMetadataEvent;
 		SessionInitEvent initEv;
 		initEv.session_id      = threadId;
-		initEv.model           = model;
+		initEv.model           = currentModel;
 		initEv.cwd             = workDir;
 		initEv.tools           = [];
 		initEv.agent_version   = "";
@@ -1899,9 +1900,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		// a resumed session bootstraps its own events if the history supplies none.
 		output_.publish(TranslatedEvent(toJson(initEv), rawResultJson.length > 0 ? rawResultJson : null));
 
-		SessionMetadataEvent metadataEv;
-		metadataEv.model = model;
-		output_.publish(TranslatedEvent(toJson(metadataEv), null));
+		output_.publish(TranslatedEvent(toJson(SessionMetadataEvent(model: currentModel)), null));
 
 		// Drain queued messages now that the thread is ready.
 		deliverPendingCorrection();
@@ -2293,6 +2292,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	private void acceptStart(PendingMessage submission, string turnId)
 	{
 		removeInFlightMessage(submission);
+		reportModel(requestedModel);
 		updateThreadIdle(() {
 			noteLiveTurn(turnId);
 			startInFlight_ = false;
@@ -2303,26 +2303,107 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 
 	Promise!void setModel(ModelChange change)
 	{
-		import cydo.protocol : SessionMetadataEvent;
-
 		if (inputClosed || !betweenTurns)
 			return reject!void(new Exception(betweenTurnsRejection));
 
-		assert(change.model.isNull || change.model.get.length > 0,
-			"The resolved Codex model is never empty");
 		auto effort = change.effort.get(currentEffort);
 		if (effort.length == 0 && currentEffort.length > 0)
 			return reject!void(new Exception("Effort can't be cleared on a running task. End the task to clear it."));
 
-		currentEffort = effort;
-		if (!change.model.isNull && change.model.get != currentModel)
+		void apply(string model)
 		{
-			currentModel = change.model.get;
-			SessionMetadataEvent metadata;
-			metadata.model = currentModel;
-			output_.publish(TranslatedEvent(toJson(metadata), null));
+			currentEffort = effort;
+			if (model is null)
+				return;
+			requestedModel = model;
+			// A pending attachment will publish the selection in session/init.
+			if (threadId.length > 0)
+				reportModel(requestedModel);
 		}
-		return resolve();
+
+		auto model = change.model.get(null);
+		if (change.model.isNull || model.length > 0)
+		{
+			apply(model);
+			return resolve();
+		}
+		if (threadId.length == 0)
+			return reject!void(new Exception("Wait for the Codex thread to attach before resetting its model."));
+		if (launchedWithoutModel)
+		{
+			apply(attachmentDefaultModel);
+			return resolve();
+		}
+		if (!threadRequestReady)
+			return reject!void(new Exception(betweenTurnsRejection));
+
+		auto reset = new Promise!void;
+		updateThreadIdle(() { threadRequest_ = reset; });
+		void finish(string selectedModel, Exception error)
+		{
+			if (threadRequest_ !is reset)
+				return;
+			clearThreadRequest();
+			if (error is null)
+			{
+				apply(selectedModel);
+				reset.fulfill();
+			}
+			else
+				reset.reject(error);
+			drainPendingMessages();
+		}
+		try
+			readDefaultModel(reset).then(
+				(string selected) { finish(selected, null); },
+				(Exception error) { finish(null, error); }).ignoreResult();
+		catch (Exception error)
+			finish(null, error);
+		return reset;
+	}
+
+	private Promise!string readDefaultModel(Promise!void reset)
+	{
+		static struct ConfigReadParams { string cwd; }
+		return sendCodexRequest("config/read", toJson(ConfigReadParams(workDir)))
+			.then((JsonRpcResponse response) {
+				enforce(threadRequest_ is reset, "Codex session closed during model reset");
+				auto model = response.getResult!ConfigReadResult().config.model;
+				if (!model.isNull)
+				{
+					enforce(model.get.length > 0, "Codex config returned an empty model");
+					return resolve(model.get);
+				}
+
+				return sendCodexRequest("model/list", "{}").then((JsonRpcResponse catalog) {
+					string defaultModel;
+					foreach (entry; catalog.getResult!ModelListResult().data)
+					{
+						if (!entry.isDefault)
+							continue;
+						enforce(defaultModel is null, "Codex reported more than one default model");
+						enforce(entry.model.length > 0, "Codex reported an empty default model");
+						defaultModel = entry.model;
+					}
+					enforce(defaultModel !is null, "Codex did not report a default model");
+					return defaultModel;
+				});
+			});
+	}
+
+	private void reportModel(string model, string rawNotification = null)
+	{
+		import cydo.protocol : SessionMetadataEvent;
+
+		if (model == currentModel)
+			return;
+		currentModel = model;
+		output_.publish(TranslatedEvent(toJson(SessionMetadataEvent(model: model)), rawNotification));
+	}
+
+	private void handleModelRerouted(ModelReroutedParams params, string rawNotification)
+	{
+		reportModel(params.toModel, rawNotification);
 	}
 
 	private void submitStart(PendingMessage submission)
@@ -2338,7 +2419,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 		{
 			TurnStartParams startParams;
 			startParams.threadId = threadId;
-			startParams.model = currentModel;
+			startParams.model = codexRequestModel(requestedModel);
 			startParams.effort = currentEffort;
 			startParams.clientUserMessageId = submission.wireId;
 			startParams.input = [TurnStartInput("text", submission.text)];
@@ -3007,9 +3088,10 @@ version (unittest) package(cydo) Session makeUnattachedCodexSessionForTest(Sessi
 
 version (unittest) package(cydo) void readyCodexSessionForTest(CodexSession session)
 {
-	ThreadStartResult started;
+	SessionThreadStartResult started;
 	started.thread.id = "test-thread";
-	session.onThreadStarted(started, null, "model", "/work", "");
+	started.model = "model";
+	session.onThreadStarted(started, null, "/work", "");
 }
 
 version (unittest) package(cydo) CodexSession makeCodexSubmissionSessionForTest(
@@ -3021,9 +3103,10 @@ version (unittest) package(cydo) CodexSession makeCodexSubmissionSessionForTest(
 	auto server = makeTestAppServerProcess(connection);
 	auto session = new CodexAgent().makeSession(server, tid, SessionConfig.init, RouteOwnerKind.task);
 	session.onLiveTurn = (string id) {};
-	ThreadStartResult started;
+	SessionThreadStartResult started;
 	started.thread.id = "submission-thread";
-	session.onThreadStarted(started, null, "model", "/work", "");
+	started.model = "model";
+	session.onThreadStarted(started, null, "/work", "");
 	replyThenExit = (int status) {
 		JsonRpcResponse response;
 		response.result = jsonParse!SO(`{"turn":{"id":"started"}}`);
@@ -3051,9 +3134,10 @@ version (unittest) package(cydo) CodexSession makeCodexCompactSessionForTest(int
 	auto server = makeTestAppServerProcess(connection);
 	auto session = new CodexAgent().makeSession(server, tid, SessionConfig.init, RouteOwnerKind.task);
 	session.onLiveTurn = (string) {};
-	ThreadStartResult started;
+	SessionThreadStartResult started;
 	started.thread.id = "01a24615-ad38-7930-940f-e99d1383f8da";
-	session.onThreadStarted(started, null, "model", "/work", "");
+	started.model = "model";
+	session.onThreadStarted(started, null, "/work", "");
 	receive = (string[] lines, bool acknowledge) {
 		auto request = connection.takeRequest("thread/compact/start");
 		if (acknowledge)
@@ -3741,7 +3825,7 @@ unittest
 	direct.sendMessage([ContentBlock("text", "direct message")], "uuid-direct").ignoreResult();
 	assert(direct.methods == ["turn/start"]);
 	assert(direct.sentParams[0]
-		== "{\"threadId\":\"thread-direct\",\"model\":\"codex-mini-latest\",\"clientUserMessageId\":\"uuid-direct\",\"input\":[{\"type\":\"text\",\"text\":\"direct message\"}],\"sandboxPolicy\":{\"type\":\"externalSandbox\",\"networkAccess\":\"enabled\"}}");
+		== "{\"threadId\":\"thread-direct\",\"clientUserMessageId\":\"uuid-direct\",\"input\":[{\"type\":\"text\",\"text\":\"direct message\"}],\"sandboxPolicy\":{\"type\":\"externalSandbox\",\"networkAccess\":\"enabled\"}}");
 
 	auto active = new RecordingCodexSession;
 	active.threadId = "thread-active";
@@ -3757,9 +3841,10 @@ unittest
 	queuedStartDrain.sendMessage([ContentBlock("text", "queued start")],
 		"uuid-queued-start-drain").ignoreResult();
 	assert(queuedStartDrain.methods.length == 0);
-	ThreadStartResult queuedStartResult;
+	SessionThreadStartResult queuedStartResult;
 	queuedStartResult.thread.id = "thread-queued-start";
-	queuedStartDrain.onThreadStarted(queuedStartResult, null, "model", "/workspace", "");
+	queuedStartResult.model = "model";
+	queuedStartDrain.onThreadStarted(queuedStartResult, null, "/workspace", "");
 	assert(queuedStartDrain.methods == ["turn/start"]);
 	assert(queuedStartDrain.sentParams[0]
 		== "{\"threadId\":\"thread-queued-start\",\"model\":\"model\",\"clientUserMessageId\":\"uuid-queued-start-drain\",\"input\":[{\"type\":\"text\",\"text\":\"queued start\"}],\"sandboxPolicy\":{\"type\":\"externalSandbox\",\"networkAccess\":\"enabled\"}}");
@@ -3785,7 +3870,7 @@ unittest
 		"bootstrap-ui-start", true).ignoreResult();
 	assert(bootstrapStartDrain.methods == ["turn/start"]);
 	assert(bootstrapStartDrain.sentParams[0]
-		== "{\"threadId\":\"thread-bootstrap-start\",\"model\":\"codex-mini-latest\",\"input\":[{\"type\":\"text\",\"text\":\"bootstrap context\"}],\"sandboxPolicy\":{\"type\":\"externalSandbox\",\"networkAccess\":\"enabled\"}}");
+		== "{\"threadId\":\"thread-bootstrap-start\",\"input\":[{\"type\":\"text\",\"text\":\"bootstrap context\"}],\"sandboxPolicy\":{\"type\":\"externalSandbox\",\"networkAccess\":\"enabled\"}}");
 	assert(bootstrapStartDrain.expectedEchoMessages_.length == 1
 		&& bootstrapStartDrain.expectedEchoMessages_[0].correlationId == "bootstrap-ui-start");
 
@@ -4066,18 +4151,21 @@ version (unittest) private final class TestCodexEchoOrder
 	string[] order;
 	string[] rejections;
 
-	this(string method = "turn/start", bool registerOutput = true, string model = "model")
+	this(string method = "turn/start", bool registerOutput = true, string model = "model",
+		bool launchWithoutModel = false)
 	{
 		connection = new TestCodexConnection;
 		server = makeTestAppServerProcess(connection);
 		auto agent = new CodexAgent;
 		agent.setSystemKeyword("SYSTEM");
-		session = agent.makeSession(server, 1, SessionConfig(model: model),
+		session = agent.makeSession(server, 1,
+			SessionConfig(model: launchWithoutModel ? null : model),
 			RouteOwnerKind.task);
 		session.onLiveTurn = (string id) {};
-		ThreadStartResult started;
+		SessionThreadStartResult started;
 		started.thread.id = "echo-order";
-		session.onThreadStarted(started, null, session.currentModel, "/work", "");
+		started.model = model;
+		session.onThreadStarted(started, null, "/work", "");
 		if (method == "turn/steer")
 		{
 			session.onOutput = (TranslatedEvent) {};
@@ -5005,9 +5093,10 @@ unittest
 		assert(session.pendingMessages_.length == 1);
 		assert(connection.sentMessages.length == 0);
 
-		ThreadStartResult ready;
+		SessionThreadStartResult ready;
 		ready.thread.id = "thread";
-		session.onThreadStarted(ready, null, "test-model", "/test/workdir",
+		ready.model = "test-model";
+		session.onThreadStarted(ready, null, "/test/workdir",
 			`{"thread":{"id":"thread"}}`);
 		auto firstRequest = connection.takeRequest!TurnStartParams(
 			"turn/start", "first");
@@ -5594,9 +5683,10 @@ unittest
 		auto session = new CodexAgent().makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
 		session.onLiveTurn = (string id) {};
 		session.onOutput = (TranslatedEvent event) {};
-		ThreadStartResult started;
+		SessionThreadStartResult started;
 		started.thread.id = "thread";
-		session.onThreadStarted(started, "thread", "model", "/work",
+		started.model = "model";
+		session.onThreadStarted(started, "thread", "/work",
 			`{"thread":{"id":"thread"}}`);
 		return session;
 	}
@@ -5622,9 +5712,10 @@ unittest
 	observe(session.correctAbortedToolCall("the call was accepted"));
 	session.sendMessage([ContentBlock("text", "continue")], "nonce").ignoreResult();
 	assert(connection.sentMessages.length == 0);
-	ThreadStartResult started;
+	SessionThreadStartResult started;
 	started.thread.id = "thread";
-	session.onThreadStarted(started, "thread", "model", "/work", `{"thread":{"id":"thread"}}`);
+	started.model = "model";
+	session.onThreadStarted(started, "thread", "/work", `{"thread":{"id":"thread"}}`);
 	auto inject = connection.takeRequest("thread/inject_items");
 	auto injected = jsonParse!ThreadInjectItemsParams(toJson(inject.params));
 	assert(injected.threadId == "thread" && injected.items.length == 1
@@ -5840,9 +5931,10 @@ unittest
 		auto session = (new CodexAgent).makeSession(server, 1, SessionConfig.init,
 			RouteOwnerKind.task);
 		session.onLiveTurn = (string id) {};
-		ThreadStartResult started;
+		SessionThreadStartResult started;
 		started.thread.id = "thread";
-		session.onThreadStarted(started, null, "model", "/work", "");
+		started.model = "model";
+		session.onThreadStarted(started, null, "/work", "");
 		int[] exits;
 		session.onExit = (int status) { exits ~= status; };
 		auto submitted = new TestSubmissionOutcome(
@@ -5879,9 +5971,10 @@ unittest
 	auto agent = new CodexAgent;
 	auto owner = agent.makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
 	owner.onOutput = (TranslatedEvent event) {};
-	ThreadStartResult started;
+	SessionThreadStartResult started;
 	started.thread.id = "source";
-	owner.onThreadStarted(started, "source", "model", "/work",
+	started.model = "model";
+	owner.onThreadStarted(started, "source", "/work",
 		`{"thread":{"id":"source"}}`);
 
 	ProcessLaunch launch;
@@ -6470,8 +6563,9 @@ unittest
 		JsonRpcResponse resp;
 		if (end == End.attachReply)
 		{
-			ThreadStartResult result;
+			SessionThreadStartResult result;
 			result.thread.id = threadId;
+			result.model = "test-model";
 			resp.result = SO.from(result);
 		}
 		else
@@ -6577,7 +6671,7 @@ unittest
 			session.sendMessage([ContentBlock("text", "queued")], "queued"));
 
 		JsonRpcResponse reply;
-		reply.result = jsonParse!SO(`{"thread":{"id":"thread"}}`);
+		reply.result = jsonParse!SO(`{"thread":{"id":"thread"},"model":"test-model"}`);
 		connection.respond(connection.takeRequest("thread/start"), reply);
 		connection.disconnect("after thread/start reply", DisconnectType.graceful);
 		if (!exitInSameTick)
@@ -6618,7 +6712,7 @@ unittest
 		(Exception e) { errors ~= e.msg; }).ignoreResult();
 
 	JsonRpcResponse reply;
-	reply.result = jsonParse!SO(`{"thread":{"id":"thread"}}`);
+	reply.result = jsonParse!SO(`{"thread":{"id":"thread"},"model":"test-model"}`);
 	connection.respond(connection.takeRequest("thread/resume"), reply);
 	connection.disconnect("after thread/resume reply", DisconnectType.graceful);
 	drainNextTicks();
@@ -6868,7 +6962,7 @@ unittest
 		}
 
 		JsonRpcResponse response;
-		response.result = jsonParse!SO(`{"thread":{"id":"thread"}}`);
+		response.result = jsonParse!SO(`{"thread":{"id":"thread"},"model":"test-model"}`);
 		connection.respond(request, response);
 		drainNextTicksAndDueTimers();
 		if (action == AfterClose.kill)
@@ -6953,9 +7047,10 @@ version (unittest) private void checkPooledCodexCloseOnHeldResult(string method,
 	auto operationTid = test.server.reserveOperationRouteTid();
 	auto operation = agent.makeSession(test.server, operationTid, SessionConfig.init,
 		RouteOwnerKind.forkOperation);
-	ThreadStartResult started;
+	SessionThreadStartResult started;
 	started.thread.id = "echo-order-operation";
-	operation.onThreadStarted(started, null, "model", "/work", "");
+	started.model = "model";
+	operation.onThreadStarted(started, null, "/work", "");
 	test.observeTurn(() { test.session.end(EndMode.finishTurn); });
 	test.echo();
 	test.submit("B");
@@ -7223,9 +7318,10 @@ unittest
 		agent.setSystemKeyword("SYSTEM");
 		auto session = agent.makeSession(owner, 1, SessionConfig.init, RouteOwnerKind.task);
 		session.onLiveTurn = (string id) {};
-		ThreadStartResult started;
+		SessionThreadStartResult started;
 		started.thread.id = "thread";
-		session.onThreadStarted(started, null, "model", "/work", "");
+		started.model = "model";
+		session.onThreadStarted(started, null, "/work", "");
 		int echoes;
 		session.onOutput = (TranslatedEvent event) {
 			if (jsonParse!EventType(event.translated).type == "item/started")
@@ -7283,9 +7379,10 @@ unittest
 	void registerRoute(int tid, RouteOwnerKind kind, size_t index, string threadId)
 	{
 		auto session = agent.makeSession(server, tid, SessionConfig.init, kind);
-		ThreadStartResult started;
+		SessionThreadStartResult started;
 		started.thread.id = threadId;
-		session.onThreadStarted(started, null, "model", "/work", "");
+		started.model = "model";
+		session.onThreadStarted(started, null, "/work", "");
 		session.onEnding = (EndingCause cause, string reason) { endings[index] ~= reason; };
 		session.onExit = (int status) { exits[index] ~= status; };
 		session.onSharedKill = { ++sharedKills; };
@@ -7585,9 +7682,10 @@ unittest
 	CodexSession attach(int tid, RouteOwnerKind kind, string id)
 	{
 		auto session = agent.makeSession(owner, tid, SessionConfig.init, kind);
-		ThreadStartResult started;
+		SessionThreadStartResult started;
 		started.thread.id = id;
-		session.onThreadStarted(started, null, "model", "/work", "");
+		started.model = "model";
+		session.onThreadStarted(started, null, "/work", "");
 		return session;
 	}
 
@@ -7677,9 +7775,7 @@ SCRIPT", "shutdown-codex", release, handshake.ackPath];
 @("Codex turn starts carry the selected model and omit unset effort")
 unittest
 {
-	import core.exception : AssertError;
 	import cydo.foundation.testing : drainNextTicks;
-	import std.exception : assertThrown;
 	import cydo.protocol : SessionMetadataEvent;
 	import std.algorithm : canFind;
 	import std.json : parseJSON;
@@ -7703,7 +7799,6 @@ unittest
 		.then(() { fulfilled = true; }).ignoreResult();
 	drainNextTicks();
 	assert(fulfilled && models.length == 0 && test.session.currentEffort == "");
-	assertThrown!AssertError(test.session.setModel(ModelChange(model: Nullable!string(""))));
 
 	fulfilled = false;
 	test.session.setModel(ModelChange(effort: Nullable!string("high")))
@@ -7735,14 +7830,14 @@ unittest
 	assert(params.model == "model-only" && params.effort == "low");
 }
 
-@("Codex effort-only switches retain the launch fallback")
+@("Codex effort-only switches retain the reported launch model")
 unittest
 {
 	import cydo.foundation.testing : drainNextTicks;
 
-	auto test = new TestCodexEchoOrder("turn/start", true, "");
+	auto test = new TestCodexEchoOrder("turn/start", true, "gpt-6.2-sol");
 	auto baseline = jsonParse!TurnStartParams(test.request.params.toJson());
-	assert(baseline.model == "codex-mini-latest");
+	assert(baseline.model == "gpt-6.2-sol");
 	test.echo();
 	test.respondThenComplete();
 	drainNextTicks();
@@ -7752,10 +7847,188 @@ unittest
 	test.session.setModel(next).then(() { accepted = true; }).ignoreResult();
 	drainNextTicks();
 	assert(accepted);
-	test.submit("fallback");
-	auto request = test.connection.takeRequest!TurnStartParams("turn/start", "fallback");
+	test.submit("next");
+	auto request = test.connection.takeRequest!TurnStartParams("turn/start", "next");
 	auto params = jsonParse!TurnStartParams(request.params.toJson());
 	assert(params.model == baseline.model && params.effort == "low");
+}
+
+@("Codex empty live model reset uses the attachment default, profile or catalog")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : SessionMetadataEvent, translatedEventHead;
+
+	void exercise(bool launchWithoutModel, string config, string catalog,
+		string expectedModel, string expectedError = null)
+	{
+		auto test = new TestCodexEchoOrder("turn/start", true, "gpt-6.2-sol", launchWithoutModel);
+		test.echo();
+		test.respondThenComplete();
+		drainNextTicks();
+
+		test.session.setModel(ModelChange(model: Nullable!string("gpt-5.6-luna"))).ignoreResult();
+		string[] models;
+		test.session.onOutput = (TranslatedEvent event) {
+			if (translatedEventHead(event.translated).type == "session/metadata")
+				models ~= jsonParse!SessionMetadataEvent(event.translated).model;
+		};
+
+		bool accepted;
+		string error;
+		test.session.setModel(ModelChange(model: Nullable!string("")))
+			.then(() { accepted = true; }, (Exception e) { error = e.msg; }).ignoreResult();
+		drainNextTicks();
+		if (launchWithoutModel)
+			assert(test.connection.sentMessages.length == 0);
+		else
+		{
+			assert(!accepted && error is null);
+			auto read = test.connection.takeRequest("config/read");
+			assert(read.params.toJson() == `{"cwd":"/work"}`);
+			test.submit("live reset");
+			assert(test.connection.sentMessages.length == 0);
+			JsonRpcResponse reply;
+			reply.result = jsonParse!SO(config);
+			test.connection.respond(read, reply);
+			drainNextTicks();
+			if (catalog !is null)
+			{
+				assert(!accepted && error is null);
+				auto list = test.connection.takeRequest("model/list");
+				reply.result = jsonParse!SO(catalog);
+				test.connection.respond(list, reply);
+				drainNextTicks();
+			}
+		}
+
+		assert(accepted == (expectedError is null) && error == expectedError, error);
+		assert(models == (accepted ? [expectedModel] : []));
+		if (launchWithoutModel)
+			test.submit("live reset");
+		auto request = test.connection.takeRequest!TurnStartParams("turn/start", "live reset");
+		assert(jsonParse!TurnStartParams(request.params.toJson()).model == expectedModel);
+	}
+
+	enum noConfig = `{"config":{"model":null}}`;
+	exercise(true, null, null, "gpt-6.2-sol");
+	exercise(false, `{"config":{"model":"gpt-5.6-terra"}}`, null, "gpt-5.6-terra");
+	exercise(false, noConfig, `{"data":[{"model":"gpt-6.2-sol","isDefault":true}]}`,
+		"gpt-6.2-sol");
+	exercise(false, noConfig, `{"data":[{"model":"gpt-6.2-sol","isDefault":false}]}`,
+		"gpt-5.6-luna", "Codex did not report a default model");
+	exercise(false, noConfig, `{"data":[{"model":"gpt-6.2-sol","isDefault":true},`
+		~ `{"model":"gpt-5.6-terra","isDefault":true}]}`,
+		"gpt-5.6-luna", "Codex reported more than one default model");
+}
+
+@("Codex preserves model changes accepted during thread attachment")
+unittest
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : SessionInitEvent, SessionMetadataEvent, translatedEventHead;
+
+	foreach (method; ["thread/start", "thread/resume"])
+	{
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection);
+		auto session = new CodexAgent().makeSession(server, 1, SessionConfig.init,
+			RouteOwnerKind.task);
+		string[] models;
+		session.onOutput = (TranslatedEvent event) {
+			switch (translatedEventHead(event.translated).type)
+			{
+				case "session/init":
+					models ~= jsonParse!SessionInitEvent(event.translated).model;
+					break;
+				case "session/metadata":
+					models ~= jsonParse!SessionMetadataEvent(event.translated).model;
+					break;
+				default:
+					break;
+			}
+		};
+
+		session.startThread(method, "{}", method == "thread/resume" ? "thread" : null, "/work");
+		auto attachment = connection.takeRequest(method);
+
+		string resetError;
+		session.setModel(ModelChange(model: Nullable!string("")))
+			.then(() { assert(false, "An unattached reset must reject"); },
+				(Exception error) { resetError = error.msg; }).ignoreResult();
+		drainNextTicks();
+		assert(resetError == "Wait for the Codex thread to attach before resetting its model.");
+		assert(connection.sentMessages.length == 0);
+
+		bool accepted;
+		session.setModel(ModelChange(model: Nullable!string("gpt-5.6-sol")))
+			.then(() { accepted = true; }).ignoreResult();
+		drainNextTicks();
+		assert(accepted && models.length == 0);
+
+		session.sendMessage([ContentBlock("text", "next")], "next").ignoreResult();
+		JsonRpcResponse reply;
+		reply.result = jsonParse!SO(`{"thread":{"id":"thread"},"model":"gpt-6.2-sol"}`);
+		connection.respond(attachment, reply);
+		drainNextTicks();
+		assert(models == ["gpt-5.6-sol", "gpt-5.6-sol"]);
+		auto next = connection.takeRequest!TurnStartParams("turn/start", "next");
+		assert(jsonParse!TurnStartParams(next.params.toJson()).model == "gpt-5.6-sol");
+	}
+}
+
+@("Codex reroute updates only the routed session")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+	import cydo.protocol : SessionMetadataEvent, TranslatedEventHead, TurnStopEvent;
+
+	auto test = new TestCodexEchoOrder;
+	string[] models;
+	string stopModel;
+	test.session.onOutput = (TranslatedEvent event) {
+		switch (jsonParse!TranslatedEventHead(event.translated).type)
+		{
+			case "session/metadata":
+				models ~= jsonParse!SessionMetadataEvent(event.translated).model;
+				break;
+			case "turn/stop":
+				stopModel = jsonParse!TurnStopEvent(event.translated).model;
+				break;
+			default:
+				break;
+		}
+	};
+	test.session.handleTurnStarted(TurnRef("turn"), null);
+	test.echo();
+	test.connection.respond(test.request, test.success());
+	drainNextTicks();
+
+	void reroute(string threadId)
+	{
+		auto params = ModelReroutedParams(threadId, "turn", "model",
+			"gpt-5.6-terra", "highRiskCyberActivity");
+		test.connection.receiveNotification(
+			`{"method":"model/rerouted","params":` ~ toJson(params) ~ "}");
+		drainNextTicks();
+	}
+
+	reroute("different-thread");
+	assert(test.session.currentModel == "model" && models.length == 0);
+	reroute("echo-order");
+	assert(test.session.currentModel == "gpt-5.6-terra" && models == ["gpt-5.6-terra"]);
+	test.tool();
+	test.complete();
+	drainNextTicks();
+	assert(stopModel == "gpt-5.6-terra");
+
+	test.submit("next");
+	auto next = test.connection.takeRequest!TurnStartParams("turn/start", "next");
+	assert(jsonParse!TurnStartParams(next.params.toJson()).model == "model");
+	test.connection.respond(next, test.success("next-turn"));
+	drainNextTicks();
+	assert(test.session.currentModel == "model" && models == ["gpt-5.6-terra", "model"]);
 }
 
 @("Codex rejects switching with queued, unaccepted, or running turns")
@@ -7835,7 +8108,7 @@ unittest
 		connection.respond(connection.takeRequest("initialize"), oneShotPoolResult("{}"));
 		drainNextTicks();
 		connection.respond(connection.takeRequest("thread/start"),
-			oneShotPoolResult(`{"thread":{"id":"task-thread"}}`));
+			oneShotPoolResult(`{"thread":{"id":"task-thread"},"model":"test-model"}`));
 		drainNextTicks();
 		assert(task.server.hasThreadRouteForTest("task-thread"));
 
@@ -8020,7 +8293,7 @@ private void testSharedCodexMemoryExit(bool oneShotFirst)
 				*'"method":"thread/start"'*'"ephemeral":true'*)
 					reply '{"thread":{"id":"one-shot-thread"}}' ;;
 				*'"method":"thread/start"'*)
-					reply '{"thread":{"id":"task-thread"}}' ;;
+					reply '{"thread":{"id":"task-thread"},"model":"test-model"}' ;;
 				*'"method":"turn/start"'*'"threadId":"one-shot-thread"'*)
 					reply '{"turn":{"id":"one-shot-turn"}}'
 					echo one-shot-in-flight >&2 ;;
@@ -8238,9 +8511,10 @@ unittest
 			events ~= event.translated;
 			order ~= jsonParse!EventType(event.translated).type;
 		};
-		ThreadStartResult threadStart;
+		SessionThreadStartResult threadStart;
 		threadStart.thread.id = thread;
-		session.onThreadStarted(threadStart, null, "codex-mini-latest", "/work", "");
+		threadStart.model = "codex-mini-latest";
+		session.onThreadStarted(threadStart, null, "/work", "");
 		bool[] availability;
 		session.onThreadIdleChanged = () { availability ~= session.threadIdle; };
 
@@ -8343,9 +8617,10 @@ unittest
 		auto server = makeTestAppServerProcess(connection);
 		auto session = new CodexAgent().makeSession(server, 1, SessionConfig.init, RouteOwnerKind.task);
 		session.onLiveTurn = (string) {};
-		ThreadStartResult threadStart;
+		SessionThreadStartResult threadStart;
 		threadStart.thread.id = "01a24615-ad38-7930-940f-e99d1383f8da";
-		session.onThreadStarted(threadStart, null, "model", "/work", "");
+		threadStart.model = "model";
+		session.onThreadStarted(threadStart, null, "/work", "");
 
 		string[] order, rejections;
 		bool[] availability;

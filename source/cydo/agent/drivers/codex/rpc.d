@@ -1,5 +1,6 @@
 module cydo.agent.drivers.codex.rpc;
 
+import std.exception : enforce;
 import std.typecons : Nullable;
 
 import ae.net.jsonrpc.binding : RPCFlatten;
@@ -15,6 +16,22 @@ package alias SO = SerializedObject!(immutable char);
 // ---------------------------------------------------------------------------
 
 // ---- Outgoing request params (CyDo → Codex) ----
+
+/// A null model delegates selection to Codex. An empty slug is invalid.
+package string codexRequestModel(string model)
+{
+	enforce(model is null || model.length > 0, "Codex request model must be null or nonempty");
+	return model;
+}
+
+unittest
+{
+	import std.exception : assertThrown;
+
+	assert(codexRequestModel(null) is null);
+	assert(codexRequestModel("gpt-6.2-sol") == "gpt-6.2-sol");
+	assertThrown!Exception(codexRequestModel(""));
+}
 
 @RPCFlatten @JSONPartial
 struct InitializeParams
@@ -35,11 +52,32 @@ struct LoginStartParams
 	string apiKey;
 }
 
+@JSONPartial
+struct ConfigReadResult
+{
+	@JSONPartial static struct Config
+	{
+		Nullable!string model;
+	}
+	Config config;
+}
+
+@JSONPartial
+struct ModelListResult
+{
+	@JSONPartial static struct Model
+	{
+		string model;
+		bool isDefault;
+	}
+	Model[] data;
+}
+
 @RPCFlatten @JSONPartial
 struct ThreadStartParams
 {
 	string cwd;
-	string model;
+	@JSONOptional string model;
 	string approvalPolicy;
 	string sandbox;
 	@JSONOptional string developerInstructions;
@@ -304,6 +342,16 @@ struct TurnCompletedParams
 }
 
 @RPCFlatten @JSONPartial
+struct ModelReroutedParams
+{
+	string threadId;
+	string turnId;
+	string fromModel;
+	string toModel;
+	string reason;
+}
+
+@RPCFlatten @JSONPartial
 struct TurnStartedParams
 {
 	string threadId;
@@ -392,6 +440,13 @@ struct ThreadStartResult
 		string id;
 	}
 	Thread thread;
+}
+
+@JSONPartial
+struct SessionThreadStartResult
+{
+	ThreadStartResult.Thread thread;
+	string model;
 }
 
 @JSONPartial

@@ -20,6 +20,7 @@ package struct CodexSessionRouteTarget
 	void delegate(TurnCompletedParams, string) handleTurnCompleted;
 	void delegate(TurnRef, string) handleTurnStarted;
 	void delegate(TokenUsageUpdatedParams, string) handleTokenUsageUpdated;
+	void delegate(ModelReroutedParams, string) handleModelRerouted;
 	void delegate(int) onServerExit;
 	void delegate(string) emitStderr;
 	void delegate(TranslatedEvent) emitTranslatedEvent;
@@ -94,6 +95,9 @@ package interface ICodexServer
 
 	@RPCName("thread/tokenUsage/updated")
 	Promise!void threadTokenUsageUpdated(TokenUsageUpdatedParams params);
+
+	@RPCName("model/rerouted")
+	Promise!void modelRerouted(ModelReroutedParams params);
 
 	@RPCName("account/rateLimits/updated")
 	Promise!void accountRateLimitsUpdated(IgnoredParams params);
@@ -425,6 +429,16 @@ package class CodexServerRouter : ICodexServer
 		auto raw = buildRawNotification("thread/tokenUsage/updated", toJson(params));
 		routeToSession(params.threadId,
 			(session) => session.handleTokenUsageUpdated(params, raw));
+		return resolve();
+	}
+
+	Promise!void modelRerouted(ModelReroutedParams params)
+	{
+		auto raw = buildRawNotification("model/rerouted", toJson(params));
+		routeToSession(params.threadId, (session) {
+			if (session.handleModelRerouted)
+				session.handleModelRerouted(params, raw);
+		});
 		return resolve();
 	}
 

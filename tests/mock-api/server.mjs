@@ -1201,6 +1201,13 @@ function handleResponses(req, res) {
       return;
     }
 
+    if (intentText === "codex-model-reroute-probe") {
+      res.setHeader("OpenAI-Model", "gpt-5.6-terra");
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      oaiStreamTextResponse(res, "codex-model-reroute-answer");
+      return;
+    }
+
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",

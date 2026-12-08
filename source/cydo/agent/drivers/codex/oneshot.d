@@ -18,6 +18,7 @@ import cydo.protocol : TranslatedEvent;
 package Promise!string runCodexOneShot(AppServerProcess server, string prompt,
 	string model, string effort, string cwd)
 {
+	model = codexRequestModel(model);
 	return (new CodexOneShotOperation(server)).start(prompt, model, effort, cwd);
 }
 
