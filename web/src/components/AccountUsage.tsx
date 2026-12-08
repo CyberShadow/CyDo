@@ -1,5 +1,6 @@
 import type {
-  AgentUsageWindowMessage,
+  AgentUsageMeasureMessage,
+  AgentUsageRowMessage,
   AgentUsageMessage,
   UiConfig,
 } from "../protocol";
@@ -28,18 +29,32 @@ function clamp01(value: number): number {
   return value;
 }
 
-export function usagePercent(utilization?: number): number | null {
-  if (!Number.isFinite(utilization)) return null;
-  let pct = utilization as number;
-  if (pct < 0) pct = 0;
-  if (pct > 100) pct = 100;
-  return pct;
+export function usagePercent(measure: AgentUsageMeasureMessage): number | null {
+  switch (measure.kind) {
+    // Keep the switch exhaustive when the protocol adds another measure kind.
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+    case "percent":
+      return measure.utilization ?? null;
+    default: {
+      const kind: never = measure.kind;
+      throw new Error(`Unknown usage measure kind: ${kind}`);
+    }
+  }
+}
+
+function displayedPercent(row: AgentUsageRowMessage, remaining: boolean) {
+  const percent = usagePercent(row.measure);
+  return percent !== null && remaining ? 100 - percent : percent;
+}
+
+function usageValueText(percent: number | null): string {
+  return percent === null ? "--" : `${percent.toFixed(0)}%`;
 }
 
 export function computeUsagePaceRatio(
   utilizationPercent: number,
   resetsAtSeconds: number | undefined,
-  windowSeconds: number,
+  windowSeconds: number | undefined,
   nowSeconds: number,
 ): number {
   const usageFraction = clamp01(utilizationPercent / 100);
@@ -54,7 +69,7 @@ export function computeUsagePaceRatio(
 export function usageFillColor(
   utilizationPercent: number,
   resetsAtSeconds: number | undefined,
-  windowSeconds: number,
+  windowSeconds: number | undefined,
   nowSeconds: number,
 ): string {
   const usageFraction = clamp01(utilizationPercent / 100);
@@ -78,7 +93,7 @@ export function percentUsageFillColor(utilizationPercent: number): string {
 }
 
 function usageTitle(
-  window: AgentUsageWindowMessage,
+  window: AgentUsageRowMessage,
   pct: number | null,
   remaining: boolean,
 ): string {
@@ -95,25 +110,36 @@ function usageTitle(
 
 export function AccountUsage({
   accountUsage,
+  usageModel,
   ui,
 }: {
   accountUsage?: AgentUsageMessage;
+  usageModel: string;
   ui?: UiConfig;
 }) {
   const remaining = ui?.usage?.remaining ?? false;
   const nowSeconds = Date.now() / 1000;
-  const windows = accountUsage?.windows ?? [];
-  const usageRows = [
-    ...windows
-      .filter((window) => window.scope === "account")
-      .sort((a, b) => a.length_seconds - b.length_seconds),
-    ...windows.filter((window) => window.scope === "model"),
-  ];
+  const visibleRows: AgentUsageRowMessage[] = [];
+  const hiddenRows: AgentUsageRowMessage[] = [];
+  for (const row of accountUsage?.rows ?? []) {
+    const visible =
+      row.models == null ||
+      (usageModel !== "" && row.models.includes(usageModel));
+    (visible ? visibleRows : hiddenRows).push(row);
+  }
+  const otherLimits = hiddenRows.length
+    ? `\nOther limits: ${hiddenRows
+        .map(
+          (row) =>
+            `${row.label} ${usageValueText(displayedPercent(row, remaining))}`,
+        )
+        .join(", ")}`
+    : "";
   const loginWarning = loginExpiryWarning(
     accountUsage?.credential_expires_at,
     Date.now(),
   );
-  const showAccountUsage = usageRows.length > 0;
+  const showAccountUsage = visibleRows.length > 0;
   if (!showAccountUsage && !loginWarning) return null;
   return (
     <div class="sidebar-account">
@@ -126,9 +152,9 @@ export function AccountUsage({
         </span>
       )}
       {showAccountUsage && (
-        <div class="account-usage" title="Account usage">
-          {usageRows.map((row) => {
-            const pct = usagePercent(row.utilization ?? undefined);
+        <div class="account-usage" title={`Account usage${otherLimits}`}>
+          {visibleRows.map((row) => {
+            const pct = usagePercent(row.measure);
             const color =
               pct === null
                 ? "var(--border)"
@@ -137,17 +163,15 @@ export function AccountUsage({
                   : usageFillColor(
                       pct,
                       row.resets_at ?? undefined,
-                      row.length_seconds,
+                      row.period_seconds ?? undefined,
                       nowSeconds,
                     );
-            const shownPct = pct !== null && remaining ? 100 - pct : pct;
-            const valueText =
-              shownPct === null ? "--" : `${shownPct.toFixed(0)}%`;
+            const shownPct = displayedPercent(row, remaining);
             return (
               <div
                 key={row.id}
                 class="account-usage-row"
-                title={usageTitle(row, shownPct, remaining)}
+                title={usageTitle(row, shownPct, remaining) + otherLimits}
               >
                 <span class="account-usage-label">{row.label}</span>
                 <span class="account-usage-bar">
@@ -159,7 +183,9 @@ export function AccountUsage({
                     }}
                   />
                 </span>
-                <span class="account-usage-value">{valueText}</span>
+                <span class="account-usage-value">
+                  {usageValueText(shownPct)}
+                </span>
               </div>
             );
           })}

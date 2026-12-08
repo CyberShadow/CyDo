@@ -487,13 +487,13 @@ function makeAgentUsage(profile: string, utilization: number, updatedAt = 1) {
     type: "agent_usage" as const,
     profile,
     updated_at: updatedAt,
-    windows: [
+    rows: [
       {
         id: "five_hour",
         label: "5h",
-        scope: "account" as const,
-        length_seconds: 18_000,
-        utilization,
+        period_seconds: 18_000,
+        observed_at: 1,
+        measure: { kind: "percent" as const, utilization },
       },
     ],
   };

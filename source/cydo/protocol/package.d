@@ -277,7 +277,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 40;
+enum protocolRevision = 42;
 
 enum WorkspaceRouteSegment : string
 {
@@ -294,17 +294,25 @@ enum WorkspaceRouteSegment : string
 enum serverPathPrefix = "/" ~ WorkspaceRouteSegment.server;
 
 enum PlanUsageStatus : string { allowed = "allowed", warning = "warning", rejected = "rejected" }
-enum PlanWindowScope : string { account = "account", model = "model" }
+enum PlanUsageMeasureKind : string { percent = "percent" }
 
-struct AgentUsageWindowMessage
+struct AgentUsageMeasureMessage
+{
+	PlanUsageMeasureKind kind;
+	@JSONOptional Nullable!double utilization;
+}
+
+struct AgentUsageRowMessage
 {
 	string id;
 	string label;
-	@JSONName("scope") PlanWindowScope scope_;
-	long length_seconds;
-	@JSONOptional Nullable!double utilization;
+	@JSONOptional Nullable!(immutable(string)[]) models;
+	AgentUsageMeasureMessage measure;
 	@JSONOptional Nullable!long resets_at;
+	@JSONOptional Nullable!long period_seconds;
 	@JSONOptional Nullable!PlanUsageStatus status;
+	/// Unix time of the newest observation of this row's utilization, reset or status.
+	long observed_at;
 }
 
 struct AgentUsageMessage
@@ -312,7 +320,7 @@ struct AgentUsageMessage
 	string type = "agent_usage";
 	string profile;
 	long updated_at;
-	AgentUsageWindowMessage[] windows;
+	AgentUsageRowMessage[] rows;
 	@JSONOptional string credential_expires_at;
 }
 

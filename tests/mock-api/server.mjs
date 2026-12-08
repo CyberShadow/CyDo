@@ -1734,6 +1734,20 @@ function handleMessages(req, res) {
       return;
     }
     const usageTestHeaders = usageTestHeadersForText(userText);
+    if (userText === "usage-model-overload-probe") {
+      log(`[usage-model-overload-probe] ${model}`);
+      if (model.startsWith("claude-opus")) {
+        res.writeHead(529, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          type: "error",
+          error: { type: "overloaded_error", message: "mock overloaded" },
+        }));
+      } else {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        streamTextResponse(res, "fallback-answer", model);
+      }
+      return;
+    }
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",

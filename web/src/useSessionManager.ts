@@ -83,6 +83,7 @@ import type { HistoryRequestKind, TaskState, UndoPending } from "./types";
 import { makeTaskState } from "./types";
 import { replaceHistoryBoundaryIn } from "./sessionReducer";
 import {
+  applyAgentUsage,
   applyTaskControl,
   hasHistoryBoundary,
   isReplaying,
@@ -3048,10 +3049,7 @@ export function useTaskManager(
           break;
         }
         case "agent_usage": {
-          setAgentUsage((prev) => ({
-            ...prev,
-            [msg.profile]: msg,
-          }));
+          setAgentUsage((prev) => applyAgentUsage(prev, msg));
           break;
         }
         case "error": {

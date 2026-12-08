@@ -383,6 +383,7 @@ export type RecoveredDraft = { readonly seq: number; readonly text: string };
 
 export interface TaskState {
   usageProfile?: string;
+  usageModel?: string;
   uuid: string;
   tid: number | null;
   status: TaskStatus;

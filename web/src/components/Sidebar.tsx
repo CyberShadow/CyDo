@@ -18,6 +18,7 @@ import { useTaskIndex, useTidProjection } from "../useTaskStore";
 import {
   attentionTids,
   sidebarRow,
+  taskUsageModel,
   taskUsageProfile,
   type AttentionKey,
 } from "../taskProjections";
@@ -395,9 +396,14 @@ function SidebarAccountUsage({
     parseTaskId(activeTaskId),
     taskUsageProfile,
   );
+  const usageModel = useTidProjection(
+    parseTaskId(activeTaskId),
+    taskUsageModel,
+  );
   return (
     <AccountUsage
       accountUsage={usageProfile ? agentUsage[usageProfile] : undefined}
+      usageModel={usageModel ?? ""}
       ui={ui}
     />
   );

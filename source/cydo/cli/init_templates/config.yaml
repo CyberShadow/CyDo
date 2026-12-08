@@ -706,34 +706,20 @@ workspaces: {}
 ##   chooses the highest finite number. Member order breaks ties. Every member
 ##   must support plan usage and have polling enabled.
 ##
-## For example, choose the most headroom across the five-hour and weekly windows.
-## When exhausted, prefer the member whose blocking windows reset soonest.
+## This example uses the lowest headroom across the limits that apply to the
+## task's model. When exhausted, it prefers the member whose blocking limits reset
+## soonest.
 ##
 ## ```yaml
 ## strategy: score
 ## score_formula: |-
-##   {%- set w5 = windows.five_hour -%}
-##   {%- set w7 = windows.seven_day -%}
-##   {%- set h5 = 0 if w5.status == 'rejected' else 100 - (w5.utilization | default(0)) -%}
-##   {%- set h7 = 0 if w7.status == 'rejected' else 100 - (w7.utilization | default(0)) -%}
-##   {%- set h = min(h5, h7) -%}
-##   {%- set r5 = (w5.resets_at | default(now + 604800)) if h5 <= 0 else now -%}
-##   {%- set r7 = (w7.resets_at | default(now + 604800)) if h7 <= 0 else now -%}
-##   {{ h if h > 0 else now - max(r5, r7) }}
-## ```
-##
-## This example also considers the tracked Opus weekly window when the task
-## would run an Opus model.
-##
-## ```yaml
-## strategy: score
-## score_formula: |-
-##   {%- set w5 = windows.five_hour -%}
-##   {%- set w7 = windows.seven_day -%}
-##   {%- set h5 = 0 if w5.status == 'rejected' else 100 - (w5.utilization | default(0)) -%}
-##   {%- set h7 = 0 if w7.status == 'rejected' else 100 - (w7.utilization | default(0)) -%}
-##   {%- set ho = 100 - (windows['model:Opus'].utilization | default(0)) if ('opus' in model) and ('model:Opus' in windows) else 100 -%}
-##   {{ min(h5, h7, ho) }}
+##   {%- set ns = namespace(headroom=100, blocked=now) -%}
+##   {%- for r in rows -%}
+##     {%- set h = 0 if r.status == 'rejected' else r.headroom | default(100) -%}
+##     {%- set ns.headroom = min(ns.headroom, h) -%}
+##     {%- if h <= 0 -%}{%- set ns.blocked = max(ns.blocked, r.resets_at | default(now + 604800)) -%}{%- endif -%}
+##   {%- endfor -%}
+##   {{ ns.headroom if ns.headroom > 0 else now - ns.blocked }}
 ## ```
 ##
 ## | Variable | Value |
@@ -741,17 +727,24 @@ workspaces: {}
 ## | `member`, `driver` | Member agent name and driver name |
 ## | `model_class`, `model` | The class and resolved model for this member |
 ## | `now`, `last_used` | Unix seconds. `last_used` is none for an unused member |
-## | `windows` | Mapping of window IDs. Account windows are always present. Model windows appear while tracked |
-## | `windows[id].label`, `windows[id].scope` | Display label and scope (`account` or `model`) |
-## | `windows[id].length` | Window duration in seconds |
-## | `windows[id].utilization` | Percentage from 0 to 100, or none |
-## | `windows[id].resets_at`, `windows[id].observed_at` | Unix seconds, or none |
-## | `windows[id].status` | `allowed`, `warning`, `rejected`, or `unknown` |
+## | `rows` | Applicable limits in provider report order |
+## | `r.id`, `r.label` | Provider limit ID and display label |
+## | `r.kind` | Measure kind, currently `percent` |
+## | `r.utilization`, `r.headroom` | Percentage used and percentage left, or none |
+## | `r.resets_at` | Reset time in Unix seconds, or none |
+## | `r.period` | Limit period in seconds, or none |
+## | `r.observed_age` | Seconds since CyDo observed the limit |
+## | `r.status` | `allowed`, `warning`, `rejected`, or `unknown` |
 ##
-## Use `default` for arithmetic involving unknown utilization and check that a
-## model window exists before reading it. Parenthesize membership tests when
-## combining them. Division between integers truncates, and rendered floats
-## keep six significant digits, so keep timestamps in integer arithmetic.
+## This formula handles weekly-only accounts, accounts with five-hour and weekly
+## limits, and any model-specific limits that apply. Usage is unknown after a
+## reset or when the provider supplies a limit without a value. The example uses
+## `default(100)` to give these rows full headroom and scores a member with no
+## known limits at 100. Use `default(50)` to score rows with unknown usage more
+## cautiously.
+##
+## Division between integers truncates, and rendered floats keep six significant
+## digits, so keep timestamps in integer arithmetic.
 ## See docs/task-types.md for the template helper reference.
 ##
 ## To retire a member, first remove it from `members`. Keep its `agents:`

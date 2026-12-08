@@ -72,32 +72,22 @@ struct SandboxConfig
 
 enum AgentDriver { claude, codex, copilot, pi }
 
-struct PlanWindowSpec
-{
-	string id;
-	string label;
-	Duration length;
-}
-
 bool driverSupportsPlanUsage(AgentDriver driver)
 {
-	return planAccountWindows(driver).length != 0;
+	return !defaultUsagePollingPeriod(driver).isNull;
 }
 
-immutable(PlanWindowSpec)[] planAccountWindows(AgentDriver driver)
+Nullable!UsagePollingPeriod defaultUsagePollingPeriod(AgentDriver driver)
 {
 	final switch (driver)
 	{
 		case AgentDriver.claude:
-			static immutable windows = [
-				PlanWindowSpec("five_hour", "5h", 5.hours),
-				PlanWindowSpec("seven_day", "Week", 7.days),
-			];
-			return windows;
+			return Nullable!UsagePollingPeriod(UsagePollingPeriod(
+				UsagePollingPeriodFields(SetInfo!uint(1), SetInfo!Duration(20.minutes))));
 		case AgentDriver.codex:
 		case AgentDriver.copilot:
 		case AgentDriver.pi:
-			return null;
+			return Nullable!UsagePollingPeriod.init;
 	}
 }
 
@@ -184,9 +174,6 @@ struct UsagePollingPeriod
 	alias fields this;
 	bool disabled;
 
-	enum defaultPeriod = UsagePollingPeriod(
-		UsagePollingPeriodFields(SetInfo!uint(1), SetInfo!Duration(20.minutes)));
-
 	static UsagePollingPeriod fromYAML(scope ConfigParser!UsagePollingPeriod parser)
 	{
 		if (parser.node.nodeID == NodeID.mapping)
@@ -206,9 +193,9 @@ struct AgentConfig
 	@Optional string display_name;
 	@Optional SetInfo!UsagePollingPeriod usage_polling_period;
 
-	@property UsagePollingPeriod effectiveUsagePollingPeriod() const
+	UsagePollingPeriod effectiveUsagePollingPeriod(AgentDriver driver) const
 	{
-		return usage_polling_period.set ? usage_polling_period.value : UsagePollingPeriod.defaultPeriod;
+		return usage_polling_period.set ? usage_polling_period.value : defaultUsagePollingPeriod(driver).get;
 	}
 }
 
@@ -1391,14 +1378,17 @@ unittest // Usage polling uses the default when no period is configured.
 
 	auto config = parseYamlConfigString!CydoConfig(
 		"workspaces: {}\nagents: {claude: {}}\n", "config.yaml");
-	auto period = config.agents["claude"].effectiveUsagePollingPeriod;
+	auto period = config.agents["claude"].effectiveUsagePollingPeriod(AgentDriver.claude);
 	assert(period.turns.set && period.turns.value == 1);
 	assert(period.timespan.set && period.timespan.value == 20.minutes);
 	assert(!period.disabled);
+	assert(period == defaultUsagePollingPeriod(AgentDriver.claude).get);
+	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot, AgentDriver.pi])
+		assert(driverSupportsPlanUsage(driver) == (driver == AgentDriver.claude));
 
 	config = parseYamlConfigString!CydoConfig(
 		"workspaces: {}\nagents: {claude: {usage_polling_period: never}}\n", "config.yaml");
-	assert(config.agents["claude"].effectiveUsagePollingPeriod.disabled);
+	assert(config.agents["claude"].effectiveUsagePollingPeriod(AgentDriver.claude).disabled);
 }
 
 unittest // Usage polling requires a driver with plan usage.

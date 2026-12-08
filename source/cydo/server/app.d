@@ -5218,7 +5218,9 @@ class App
 		import std.algorithm : canFind;
 		import std.conv : to;
 		import std.datetime : Clock;
-		import cydo.domain.usage.plan_usage : PlanUsageWindow, PlanWindowScope, planAccountWindows;
+		import std.algorithm : filter;
+		import std.array : array;
+		import cydo.domain.usage.model_keys : appliesTo, usageModelKey;
 		import cydo.runtime.config : PoolStrategy;
 
 		auto td = &tasks[tid];
@@ -5246,15 +5248,12 @@ class App
 				facts.modelClass = td.overrides.model_class.isNull
 					? resolveModelClass(definition.model_class, td.workspace, name)
 					: td.overrides.model_class.get;
-				facts.model = TaskSessionRunner.resolveTaskModel(td.workspace, name, agent, definition, td.overrides).model;
+				facts.model = TaskSessionRunner.launchModelSpec(td.workspace, name, agent, def, td.overrides).model;
 				auto context = ConfiguredNativeHistoryContext(name, td.workspace, td.repoPath,
 					taskSessionRunner.taskReadOnly(td), TaskIsolationOverrides(td.overrides));
-				auto usage = planUsageService.windowsFor(taskSessionRunner.usageProfileFor(context, agent), nowUnix);
-				facts.observedAt = usage.observedAt;
-				facts.windows = usage.windows;
-				foreach (spec; planAccountWindows(agent.driver))
-					if (!facts.windows.canFind!(window => window.id == spec.id))
-						facts.windows ~= PlanUsageWindow(spec.id, spec.label, PlanWindowScope.account, spec.length);
+				auto modelKey = usageModelKey(agent.driver, facts.model);
+				facts.rows = planUsageService.rowsFor(taskSessionRunner.usageProfileFor(context, agent), nowUnix)
+					.filter!(usage => appliesTo(usage.row, modelKey)).array;
 			}
 			return facts;
 		}, nowUnix);
@@ -6334,13 +6333,48 @@ class App
 		return true;
 	}
 
+	private struct PublishedTaskConfig
+	{
+		TaskLaunchAvailability availability;
+		string usageModel;
+	}
+
+	private PublishedTaskConfig[int] capturePublishedTaskConfig()
+	{
+		PublishedTaskConfig[int] snapshot;
+		foreach (tid, ref task; tasks)
+			if (task.status != TaskStatus.importable || tid in publishedImportAvailability_)
+				snapshot[tid] = PublishedTaskConfig(taskLaunchAvailability(task),
+					taskSessionRunner.usageModelForTask(tid));
+		return snapshot;
+	}
+
+	private void publishTaskConfigChanges(PublishedTaskConfig[int] before, string[int] previousWorktreeCwds = null)
+	{
+		foreach (tid, ref task; tasks)
+		{
+			auto previous = tid in before;
+			auto previousCwd = tid in previousWorktreeCwds;
+			if (previous is null && previousCwd is null)
+				continue;
+			auto availability = taskLaunchAvailability(task);
+			auto cwd = previousCwd is null ? null : taskPathResolver.tryEffectiveCwd(&task);
+			bool usageModelChanged = previous !is null && previous.usageModel != taskSessionRunner.usageModelForTask(tid);
+			if (usageModelChanged || (previousCwd !is null && cwd != *previousCwd))
+			{
+				if (previousCwd is null)
+					cwd = taskPathResolver.tryEffectiveCwd(&task);
+				sendTaskUpdate(task, availability, cwd, null);
+			}
+			else
+				publishAvailabilityChange(task, availability, previous is null ? TaskLaunchAvailability.init : previous.availability);
+		}
+	}
+
 	private void onConfigChanged()
 	{
 		infof("Config file changed, reloading...");
-		TaskLaunchAvailability[int] availabilityBefore;
-		foreach (tid, ref task; tasks)
-			if (task.status != TaskStatus.importable)
-				availabilityBefore[tid] = taskLaunchAvailability(task);
+		auto before = capturePublishedTaskConfig();
 		string[int] previousWorktreeCwds;
 		foreach (tid, ref task; tasks)
 			if (task.hasWorktree)
@@ -6356,21 +6390,7 @@ class App
 		discoveryService.discoverWorkspaces(config);
 		clientHub.broadcast(buildWorkspacesList(discoveryService.workspacesInfo));
 		clientHub.broadcast(buildAgentsList(snapshotAgentEntries(), config.default_agent));
-		foreach (tid, ref task; tasks)
-		{
-			auto availability = taskLaunchAvailability(task);
-			if (auto previousCwd = tid in previousWorktreeCwds)
-			{
-				auto cwd = taskPathResolver.tryEffectiveCwd(&task);
-				if (cwd != *previousCwd)
-				{
-					sendTaskUpdate(task, availability, cwd, null);
-					continue;
-				}
-			}
-			publishAvailabilityChange(task, availability,
-				availabilityBefore.get(tid, TaskLaunchAvailability.init));
-		}
+		publishTaskConfigChanges(before, previousWorktreeCwds);
 		broadcastTaskTypeLists();
 		broadcastServerStatus();
 		infof("Config reloaded successfully");
@@ -6390,18 +6410,22 @@ class App
 	private void onProjectConfigChanged(string projectPath)
 	{
 		infof("Project config changed for %s, reloading task types...", projectPath);
+		auto before = capturePublishedTaskConfig();
 		taskTypeCatalog.reloadProject(projectPath);
 		taskSessionRunner.invalidateUsageProfiles();
+		publishTaskConfigChanges(before);
 		broadcastTaskTypesForPath(projectPath);
 	}
 
 	private void onUserTaskTypesChanged()
 	{
 		infof("User task types file changed, reloading task types...");
+		auto before = capturePublishedTaskConfig();
 		if (tryReloadGlobalTaskTypes())
 		{
 			taskTypeCatalog.reloadProjects();
 			taskSessionRunner.invalidateUsageProfiles();
+			publishTaskConfigChanges(before);
 			broadcastTaskTypeLists();
 		}
 	}
@@ -6466,10 +6490,12 @@ class App
 
 	private void handleRefreshWorkspacesMsg()
 	{
+		auto before = capturePublishedTaskConfig();
 		tryReloadGlobalTaskTypes();
 		taskTypeCatalog.reloadProjects();
 		taskSessionRunner.invalidateUsageProfiles();
 		discoveryService.refresh(config);
+		publishTaskConfigChanges(before);
 		broadcastTaskTypeLists();
 	}
 
@@ -6682,7 +6708,8 @@ class App
 			}
 			entries ~= buildTaskEntry(*td, childCounts[taskScope.tid], alive, canKill,
 				taskPathResolver.tryEffectiveCwd(td), driver,
-				taskSessionRunner.usageProfileForTask(taskScope.tid), availability.nonOfferBrowseOnly,
+				taskSessionRunner.usageProfileForTask(taskScope.tid),
+				taskSessionRunner.usageModelForTask(taskScope.tid), availability.nonOfferBrowseOnly,
 				draftImageSequence(), killScope, availability.importDestinations, availability.importUnavailableReason);
 		}
 		return buildTasksListPackets(entries);
@@ -6726,7 +6753,8 @@ class App
 		auto canKill = taskSessionRunner.taskCanKill(tid, killScope);
 		clientHub.broadcastExcept(excluded, Data(toJson(TaskUpdatedMessage("task_updated",
 			buildTaskEntry(td, countTaskListChildrenOf(tid), taskAlive(tid), canKill,
-				effectiveCwd, driverForTask(tid), taskSessionRunner.usageProfileForTask(tid), availability.nonOfferBrowseOnly,
+				effectiveCwd, driverForTask(tid), taskSessionRunner.usageProfileForTask(tid),
+				taskSessionRunner.usageModelForTask(tid), availability.nonOfferBrowseOnly,
 				draftImageSequence(), killScope, availability.importDestinations, availability.importUnavailableReason))).representation));
 	}
 
@@ -17369,7 +17397,7 @@ unittest // Launch eligibility and task snapshots agree on the stored workspace.
 		auto browseOnly = app.taskLaunchRefusal(task) !is null;
 		assert(browseOnly == entry[3]);
 		auto availability = app.taskLaunchAvailability(task);
-		auto snapshot = buildTaskEntry(task, 0, false, false, task.projectPath, null, null,
+		auto snapshot = buildTaskEntry(task, 0, false, false, task.projectPath, null, null, null,
 			availability.nonOfferBrowseOnly, 0, null, availability.importDestinations, availability.importUnavailableReason);
 		assert(snapshot.browse_only == entry[3]);
 		if (task.status == TaskStatus.importable)

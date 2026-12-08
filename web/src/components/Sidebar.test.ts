@@ -1066,13 +1066,13 @@ describe("Sidebar account strip", () => {
             profile: "claude",
             updated_at: 1_700_000_000,
             credential_expires_at: "2020-01-01T00:00:00Z",
-            windows: [
+            rows: [
               {
                 id: "five_hour",
                 label: "5h",
-                scope: "account",
-                length_seconds: 18_000,
-                utilization: 42,
+                period_seconds: 18_000,
+                observed_at: 1,
+                measure: { kind: "percent", utilization: 42 },
               },
             ],
           },

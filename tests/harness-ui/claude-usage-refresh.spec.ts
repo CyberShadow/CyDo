@@ -50,11 +50,14 @@ async function usageRequests(): Promise<number> {
   return requests;
 }
 
-function usageValue(page: Page, label: string) {
+function usageRow(page: Page, label: string) {
   return page
-    .locator('.sidebar-account [title="Account usage"] .account-usage-row')
-    .filter({ has: page.getByText(label, { exact: true }) })
-    .locator(".account-usage-value");
+    .locator('.sidebar-account .account-usage-row')
+    .filter({ has: page.getByText(label, { exact: true }) });
+}
+
+function usageValue(page: Page, label: string) {
+  return usageRow(page, label).locator(".account-usage-value");
 }
 
 test.beforeEach(() => {
@@ -103,7 +106,14 @@ startupTest("startup refresh shows usage without a rate-limit push", { tag: "@cl
   });
   await expect(usageValue(page, "5h")).toHaveText("13%");
   await expect(usageValue(page, "Week")).toHaveText("35%");
-  await expect(usageValue(page, "Fable")).toHaveText("43%");
+  const bar = usageRow(page, "5h").locator(".account-usage-bar");
+  await bar.hover();
+  const tooltip = await bar.evaluate((element) =>
+    element.closest("[title]")?.getAttribute("title"),
+  );
+  expect(tooltip).toMatch(
+    /^5h: 12\.5%, resets: [^\n]+\nOther limits: Fable weekly 43%$/,
+  );
   expect(await usageRequests()).toBeGreaterThanOrEqual(1);
 });
 

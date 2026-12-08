@@ -21,14 +21,13 @@ const profileVars = {
   pi: "PI_CODING_AGENT_DIR",
 };
 const scoreFormula = `
-        {%- set w5 = windows.five_hour -%}
-        {%- set w7 = windows.seven_day -%}
-        {%- set h5 = 0 if w5.status == 'rejected' else 100 - (w5.utilization | default(0)) -%}
-        {%- set h7 = 0 if w7.status == 'rejected' else 100 - (w7.utilization | default(0)) -%}
-        {%- set h = min(h5, h7) -%}
-        {%- set r5 = (w5.resets_at | default(now + 604800)) if h5 <= 0 else now -%}
-        {%- set r7 = (w7.resets_at | default(now + 604800)) if h7 <= 0 else now -%}
-        {{ h if h > 0 else now - max(r5, r7) }}`;
+        {%- set ns = namespace(headroom=100, blocked=now) -%}
+        {%- for r in rows -%}
+          {%- set h = 0 if r.status == 'rejected' else r.headroom | default(100) -%}
+          {%- set ns.headroom = min(ns.headroom, h) -%}
+          {%- if h <= 0 -%}{%- set ns.blocked = max(ns.blocked, r.resets_at | default(now + 604800)) -%}{%- endif -%}
+        {%- endfor -%}
+        {{ ns.headroom if ns.headroom > 0 else now - ns.blocked }}`;
 
 // Manifest discovery has no selected agent. Each actual cell configures its own driver.
 const driver = parseTestAgent(process.env.CYDO_TEST_AGENT ?? "claude");
@@ -527,7 +526,9 @@ harnessTest(
     await expect(savedPoolOption).toHaveCount(1);
     await expect(savedPoolOption).toBeDisabled();
     for (const pool of ["rr", "lru"])
-      await expect(livePicker.locator(`option[value="${pool}"]`)).toHaveCount(0);
+      await expect(livePicker.locator(`option[value="${pool}"]`)).toHaveCount(
+        0,
+      );
 
     const fresh = new HarnessClient();
     try {
@@ -622,8 +623,9 @@ function waitForUsage(
           "type" in frame &&
           frame.type === "agent_usage" &&
           frame.profile === profile(member) &&
-          frame.windows.some(
-            (entry) => entry.id === window && entry.utilization === utilization,
+          frame.rows.some(
+            (entry) =>
+              entry.id === window && entry.measure.utilization === utilization,
           ),
       ),
   );

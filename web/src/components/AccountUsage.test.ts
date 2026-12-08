@@ -1,7 +1,10 @@
+// @vitest-environment jsdom
+
 import { describe, expect, it, vi } from "vitest";
 import { h } from "preact";
 import renderToString from "preact-render-to-string";
 import type { AgentUsageMessage } from "../protocol";
+import { ownedRoots } from "../test-support/preactAct";
 import {
   AccountUsage,
   computeUsagePaceRatio,
@@ -11,8 +14,8 @@ import {
   usagePercent,
 } from "./AccountUsage";
 
-function renderUsage(props: Parameters<typeof AccountUsage>[0] = {}) {
-  return renderToString(h(AccountUsage, props));
+function renderUsage(props: Partial<Parameters<typeof AccountUsage>[0]> = {}) {
+  return renderToString(h(AccountUsage, { usageModel: "", ...props }));
 }
 
 describe("usage pace", () => {
@@ -47,38 +50,41 @@ describe("usage pace", () => {
   });
 
   it("treats missing utilization as unknown", () => {
-    expect(usagePercent(undefined)).toBeNull();
-    expect(usagePercent(Number.NaN)).toBeNull();
+    expect(usagePercent({ kind: "percent" })).toBeNull();
   });
 });
 
-type UsageWindow = AgentUsageMessage["windows"][number];
+type UsageRow = AgentUsageMessage["rows"][number];
 
-const fiveHour: UsageWindow = {
+const fiveHour: UsageRow = {
   id: "five_hour",
   label: "5h",
-  scope: "account",
-  length_seconds: 18_000,
+  measure: { kind: "percent" },
+  observed_at: 1_700_000_000,
+  period_seconds: 18_000,
 };
-const week: UsageWindow = {
+const week: UsageRow = {
   id: "seven_day",
   label: "Week",
-  scope: "account",
-  length_seconds: 604_800,
+  measure: { kind: "percent" },
+  observed_at: 1_700_000_000,
+  period_seconds: 604_800,
 };
-const fable: UsageWindow = {
-  id: "model:Fable",
-  label: "Fable",
-  scope: "model",
-  length_seconds: 604_800,
+const fable: UsageRow = {
+  id: "model_scoped:Fable",
+  label: "Fable weekly",
+  models: ["fable"],
+  measure: { kind: "percent" },
+  observed_at: 1_700_000_000,
+  period_seconds: 604_800,
 };
 
-function usageMessage(...windows: UsageWindow[]): AgentUsageMessage {
+function usageMessage(...rows: UsageRow[]): AgentUsageMessage {
   return {
     type: "agent_usage",
     profile: "/tmp/claude",
     updated_at: 1_700_000_000,
-    windows,
+    rows,
   };
 }
 
@@ -90,6 +96,42 @@ function usageLabels(html: string): string[] {
 }
 
 describe("AccountUsage", () => {
+  const roots = ownedRoots();
+
+  it("updates model limits when usageModel changes with the same account usage", () => {
+    const root = roots.create();
+    const resetsAt = 1_700_604_800;
+    const weekTitle = `Week: 25.0%, resets: ${new Date(resetsAt * 1000).toLocaleString()}`;
+    const accountUsage = usageMessage(
+      {
+        ...week,
+        resets_at: resetsAt,
+        measure: { kind: "percent", utilization: 25 },
+      },
+      { ...fable, measure: { kind: "percent", utilization: 40 } },
+    );
+    const labels = () =>
+      Array.from(
+        root.querySelectorAll(".account-usage-label"),
+        (label) => label.textContent,
+      );
+    const weekTooltip = () =>
+      Array.from(root.querySelectorAll(".account-usage-row"))
+        .find(
+          (row) =>
+            row.querySelector(".account-usage-label")?.textContent === "Week",
+        )
+        ?.getAttribute("title");
+
+    roots.render(h(AccountUsage, { accountUsage, usageModel: "sonnet" }), root);
+    expect(labels()).toEqual(["Week"]);
+    expect(weekTooltip()).toBe(`${weekTitle}\nOther limits: Fable weekly 40%`);
+
+    roots.render(h(AccountUsage, { accountUsage, usageModel: "fable" }), root);
+    expect(labels()).toEqual(["Week", "Fable weekly"]);
+    expect(weekTooltip()).toBe(weekTitle);
+  });
+
   it("omits the usage section when no window has been reported", () => {
     const html = renderUsage({ accountUsage: usageMessage() });
 
@@ -98,7 +140,10 @@ describe("AccountUsage", () => {
 
   it("renders used share with pace coloring by default", () => {
     const html = renderUsage({
-      accountUsage: usageMessage({ ...fiveHour, utilization: 42 }, week),
+      accountUsage: usageMessage(
+        { ...fiveHour, measure: { kind: "percent", utilization: 42 } },
+        week,
+      ),
     });
 
     expect(html).toContain('title="5h: 42.0%"');
@@ -110,7 +155,10 @@ describe("AccountUsage", () => {
 
   it("renders sub-one-percent utilization as a percentage", () => {
     const html = renderUsage({
-      accountUsage: usageMessage({ ...fiveHour, utilization: 0.5 }),
+      accountUsage: usageMessage({
+        ...fiveHour,
+        measure: { kind: "percent", utilization: 0.5 },
+      }),
     });
 
     expect(html).toContain('class="account-usage-value">1%</span>');
@@ -119,52 +167,91 @@ describe("AccountUsage", () => {
   it("keeps a model window visible after its reset", () => {
     const now = Date.now() / 1000;
     const html = renderUsage({
+      usageModel: "fable",
       accountUsage: usageMessage(
-        { ...fiveHour, utilization: 42 },
+        { ...fiveHour, measure: { kind: "percent", utilization: 42 } },
         { ...fable, resets_at: now - 3600 },
       ),
     });
 
-    expect(html).toContain('title="Fable: unknown, resets:');
-    expect(html).toContain('class="account-usage-label">Fable</span>');
+    expect(html).toContain('title="Fable weekly: unknown, resets:');
+    expect(html).toContain('class="account-usage-label">Fable weekly</span>');
   });
 
   it("renders the reported account windows when there are no model windows", () => {
     const html = renderUsage({
-      accountUsage: usageMessage({ ...fiveHour, utilization: 42 }, week),
+      accountUsage: usageMessage(
+        { ...fiveHour, measure: { kind: "percent", utilization: 42 } },
+        week,
+      ),
     });
 
     expect(usageLabels(html)).toEqual(["5h", "Week"]);
   });
 
-  it("orders account windows by length before model windows", () => {
+  it.each([
+    ["fable", ["5h", "Week", "Fable weekly"]],
+    ["opus", ["5h", "Week"]],
+    ["", ["5h", "Week"]],
+  ] as const)("shows applicable limits for model %j", (usageModel, labels) => {
+    const root = roots.create();
+    const accountUsage = usageMessage(fiveHour, week, {
+      ...fable,
+      measure: { kind: "percent", utilization: 40 },
+    });
+    roots.render(h(AccountUsage, { accountUsage, usageModel }), root);
+
+    const rows = Array.from(root.querySelectorAll(".account-usage-row"));
+    expect(
+      rows.map((row) => row.querySelector(".account-usage-label")?.textContent),
+    ).toEqual(labels);
+    const sharedTitles = ["5h: unknown", "Week: unknown"];
+    const expectedTitles =
+      usageModel === "fable"
+        ? [...sharedTitles, "Fable weekly: 40.0%"]
+        : sharedTitles.map(
+            (title) => `${title}\nOther limits: Fable weekly 40%`,
+          );
+    expect(rows.map((row) => row.getAttribute("title"))).toEqual(
+      expectedTitles,
+    );
+  });
+
+  it("renders rows in wire order", () => {
     const html = renderUsage({
+      usageModel: "fable",
       accountUsage: usageMessage(
-        { ...fable, utilization: 20, length_seconds: 3600 },
-        { ...week, utilization: 30 },
-        { ...fiveHour, utilization: 42 },
+        {
+          ...fable,
+          measure: { kind: "percent", utilization: 20 },
+          period_seconds: 3600,
+        },
+        { ...week, measure: { kind: "percent", utilization: 30 } },
+        { ...fiveHour, measure: { kind: "percent", utilization: 42 } },
       ),
     });
 
-    expect(usageLabels(html)).toEqual(["5h", "Week", "Fable"]);
+    expect(usageLabels(html)).toEqual(["Fable weekly", "Week", "5h"]);
   });
 
-  it("uses the reported window length to color a model's usage", () => {
+  it.each([
+    [18_000, "rgb(242, 153, 74)"],
+    [undefined, "rgb(220, 67, 67)"],
+  ])("colors usage with period %s", (period, color) => {
     const now = 1_700_000_000;
     const clock = vi.spyOn(Date, "now").mockReturnValue(now * 1000);
     try {
       const html = renderUsage({
+        usageModel: "fable",
         accountUsage: usageMessage({
           ...fable,
-          length_seconds: 3600,
-          resets_at: now + 1800,
-          utilization: 60,
+          period_seconds: period,
+          resets_at: now + 9000,
+          measure: { kind: "percent", utilization: 60 },
         }),
       });
 
-      expect(html).toContain(
-        'style="width:60%;background-color:rgb(242, 153, 74);"',
-      );
+      expect(html).toContain(`style="width:60%;background-color:${color};"`);
     } finally {
       clock.mockRestore();
     }
@@ -187,7 +274,10 @@ describe("AccountUsage", () => {
     "renders remaining share with %s coloring based on used share",
     (coloring, color) => {
       const html = renderUsage({
-        accountUsage: usageMessage({ ...fiveHour, utilization: 42 }),
+        accountUsage: usageMessage({
+          ...fiveHour,
+          measure: { kind: "percent", utilization: 42 },
+        }),
         ui: { usage: { coloring, remaining: true } },
       });
 

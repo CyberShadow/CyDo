@@ -17,7 +17,7 @@ import std.math : isNaN;
 import std.typecons : Nullable;
 
 import ae.sys.file : realPath;
-import ae.utils.json : JSONExtras, JSONFragment, JSONName, JSONOptional, JSONPartial, jsonParse, toJson;
+import ae.utils.json : JSONExtras, JSONFragment, JSONName, JSONOptional, JSONPartial, JSONRequired, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 import ae.utils.time.types : AbsTime;
 
@@ -3358,6 +3358,31 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 			return;
 		}
 
+		if (probe.type == "system" && (probe.subtype == "model_fallback"
+			|| probe.subtype == "model_consent_fallback" || probe.subtype == "model_refusal_fallback"))
+		{
+			import cydo.protocol : SessionMetadataEvent;
+
+			@JSONPartial static struct ModelFallbackProbe
+			{
+				@JSONRequired string fallback_model;
+				@JSONOptional @JSONName("scope") string scope_;
+			}
+			ModelFallbackProbe fallback;
+			try
+				fallback = jsonParse!ModelFallbackProbe(rawLine);
+			catch (Exception e)
+			{
+				reportLiveParseFailure("Claude live model fallback parse error", e);
+				return;
+			}
+			emitEvent(TranslatedEvent(
+				translateClaudeEventInner(rawLine, agentName_, probe.type, probe.subtype), rawLine));
+			if (probe.subtype != "model_refusal_fallback" || fallback.scope_ != "local")
+				emitEvent(TranslatedEvent(toJson(SessionMetadataEvent(model: fallback.fallback_model)), rawLine));
+			return;
+		}
+
 		if (probe.type == "system" && probe.subtype == "status")
 		{
 			foreach (translated; translateSystemStatus(rawLine))
@@ -5495,8 +5520,7 @@ unittest
 	import std.string : splitLines;
 	import std.uuid : randomUUID;
 
-	import cydo.domain.usage.plan_usage : PlanWindowScope, planAccountWindows;
-	import cydo.runtime.config : AgentDriver;
+	import core.time : days, hours;
 
 	// Record stdin so the assertions can inspect the actual framed request.
 	auto scratch = TestDir("cl");
@@ -5529,24 +5553,22 @@ unittest
 	usage.then((PlanUsageReport value) { report = value; }).ignoreResult();
 	drainNextTicks();
 	assert(!report.isNull);
-	auto windows = report.get.windows;
-	assert(windows.length == 3);
-	auto specs = planAccountWindows(AgentDriver.claude);
-	foreach (i, spec; specs)
+	auto rows = report.get.rows;
+	assert(rows.length == 4);
+	foreach (i, id; ["five_hour", "seven_day", "seven_day_sonnet", "model_scoped:Fable"])
 	{
-		assert(windows[i].id == spec.id);
-		assert(windows[i].label == spec.label);
-		assert(windows[i].length == spec.length);
-		assert(windows[i].scope_ == PlanWindowScope.account);
-		assert(windows[i].resetsAt.get == 1_795_737_600);
+		assert(rows[i].id == id);
+		assert(rows[i].resetsAt.get == 1_795_737_600);
 	}
-	assert(windows[0].utilization.get == 12.5);
-	assert(windows[1].utilization.get == 34.5);
-	assert(windows[2].id == "model:Fable");
-	assert(windows[2].label == "Fable");
-	assert(windows[2].scope_ == PlanWindowScope.model);
-	assert(windows[2].utilization.get == 42.5);
-	assert(report.get.modelScopedComplete);
+	assert(rows[0].label == "5h" && rows[0].period.get == 5.hours && rows[0].models.isNull);
+	assert(rows[1].label == "Week" && rows[1].period.get == 7.days && rows[1].models.isNull);
+	assert(rows[2].label == "Sonnet weekly" && rows[2].period.get == 7.days && rows[2].models.get == ["sonnet"]);
+	assert(rows[3].label == "Fable weekly" && rows[3].period.get == 7.days && rows[3].models.get == ["fable"]);
+	assert(rows[0].measure.utilization.get == 12.5);
+	assert(rows[1].measure.utilization.get == 34.5);
+	assert(rows[2].measure.utilization.get == 56.5);
+	assert(rows[3].measure.utilization.get == 42.5);
+	assert(report.get.complete);
 
 	session.end(EndMode.finishTurn);
 	socketManager.loop();
@@ -5575,10 +5597,10 @@ unittest
 	}
 
 	auto absent = readReport(`{"rate_limits_available":true,"rate_limits":{}}`);
-	assert(!absent.modelScopedComplete && absent.windows.length == 0);
+	assert(!absent.complete && absent.rows.length == 0);
 
 	auto empty = readReport(`{"rate_limits_available":true,"rate_limits":{"model_scoped":[]}}`);
-	assert(empty.modelScopedComplete && empty.windows.length == 0);
+	assert(empty.complete && empty.rows.length == 0);
 
 	auto unavailable = readReport(`{"rate_limits_available":false,"rate_limits":null}`);
 	assert(unavailable == PlanUsageReport.init);
@@ -9400,23 +9422,17 @@ unittest
 	assert(ev.rate_limit_info.overageDisabledReason == "unknown");
 	assert(ev.rate_limit_info.isUsingOverage == false);
 	assert(ev.rate_limit_info.surpassedThreshold == 0.25);
-	import cydo.domain.usage.plan_usage : PlanUsageStatus, PlanWindowScope, planAccountWindows;
-	import cydo.runtime.config : AgentDriver;
+	import core.time : hours;
+	import cydo.domain.usage.plan_usage : PlanUsageStatus;
 
 	auto report = toPlanUsageReport(ev.rate_limit_info);
-	auto specs = planAccountWindows(AgentDriver.claude);
-	assert(report.windows.length == specs.length);
-	foreach (i, spec; specs)
-	{
-		assert(report.windows[i].id == spec.id);
-		assert(report.windows[i].label == spec.label);
-		assert(report.windows[i].length == spec.length);
-		assert(report.windows[i].scope_ == PlanWindowScope.account);
-	}
-	assert(report.windows[0].utilization.get == 42);
-	assert(report.windows[0].status.get == PlanUsageStatus.warning);
-	assert(report.windows[0].resetsAt.get == 1715702400);
-	assert(report.windows[1].utilization.isNull);
+	assert(report.rows.length == 1 && !report.complete);
+	auto row = report.rows[0];
+	assert(row.id == "five_hour" && row.label == "5h");
+	assert(row.period.get == 5.hours && row.models.isNull);
+	assert(row.measure.utilization.get == 42);
+	assert(row.status.get == PlanUsageStatus.warning);
+	assert(row.resetsAt.get == 1715702400);
 
 	Nullable!PlanUsageReport overageReport;
 	auto overage = translateRateLimitEvent(`{"type":"rate_limit_event","rate_limit_info":{
@@ -9755,6 +9771,87 @@ unittest
 		~ `"content":"Refused; using b"}`, "claude")
 		== `{"type":"cydo/task_diagnostic","severity":"warning","subject":"Model refused; switched",`
 		~ `"body":"Refused; using b"}`);
+}
+
+unittest // Live Claude fallbacks publish the destination after the existing notice.
+{
+	import cydo.protocol : SessionMetadataEvent, TaskDiagnosticEvent, TurnRetractedEvent, translatedEventAs;
+
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) killAndAwaitExit(session);
+	TranslatedEvent[] events;
+	session.onOutput = (TranslatedEvent event) { events ~= event; };
+
+	void assertMetadata(string model)
+	{
+		auto metadata = translatedEventAs!SessionMetadataEvent(events[1].translated);
+		assert(metadata.type == "session/metadata" && metadata.model == model);
+	}
+
+	// Captured from the pinned CLI in spike 64276.
+	enum overload = `{"type":"system","subtype":"model_fallback","uuid":"5ddac460-be8d-4eb2-a593-779ddd2f626a",`
+		~ `"trigger":"overloaded","original_model":"claude-opus-5-5","fallback_model":"claude-sonnet-5-5",`
+		~ `"content":"Switched to Sonnet 5.5 due to high demand for Opus 5.5",`
+		~ `"session_id":"a335fa78-688c-497d-947b-8b5ff07ff863"}`;
+	session.translateLiveLine(overload);
+	assert(events.length == 2);
+	auto diagnostic = translatedEventAs!TaskDiagnosticEvent(events[0].translated);
+	assert(diagnostic.type == "cydo/task_diagnostic" && diagnostic.subject == "Model switched");
+	assert(diagnostic.body == "Switched to Sonnet 5.5 due to high demand for Opus 5.5");
+	assertMetadata("claude-sonnet-5-5");
+	assert(events[0].raw == overload && events[1].raw == overload);
+
+	enum refusal = `{"type":"system","subtype":"model_refusal_fallback","trigger":"refusal",`
+		~ `"direction":"retry","original_model":"claude-fable-5-2","fallback_model":"claude-opus-4-8",`
+		~ `"content":"Refused; switched to Opus","retracted_message_uuids":["refused"]`;
+	foreach (scopeField; [`,"scope":"session"`, `,"scope":"local"`, ""])
+	{
+		auto line = refusal ~ scopeField ~ "}";
+		events = [];
+		session.translateLiveLine(line);
+		const local = scopeField == `,"scope":"local"`;
+		assert(events.length == (local ? 1 : 2), line);
+		auto retraction = translatedEventAs!TurnRetractedEvent(events[0].translated);
+		assert(retraction.type == "turn/retracted" && retraction.uuids == ["refused"]);
+		assert(retraction.notice.subject == "Model refused; switched");
+		if (!local)
+			assertMetadata("claude-opus-4-8");
+	}
+
+	events = [];
+	session.translateLiveLine(`{"type":"system","subtype":"model_consent_fallback",`
+		~ `"fallback_model":"claude-sonnet-5-5","content":"Switched to Sonnet"}`);
+	assert(events.length == 2);
+	assertMetadata("claude-sonnet-5-5");
+}
+
+unittest // A malformed live fallback is dropped and surfaces its parse error during rewind.
+{
+	import std.algorithm : canFind;
+	import std.exception : collectException;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto session = new ClaudeCodeSession("true");
+	scope(exit) killAndAwaitExit(session);
+	TranslatedEvent[] events;
+	session.onOutput = (TranslatedEvent event) { events ~= event; };
+	enum missingModel = `{"type":"system","subtype":"model_fallback","content":"Switched"}`;
+
+	session.translateLiveLine(missingModel);
+	assert(events.length == 0);
+
+	Exception rewindFailure;
+	session.rewind_.promise = new Promise!JSONFragment;
+	session.rewind_.promise.then(
+		(JSONFragment) { assert(false, "Malformed fallback fulfilled the rewind"); },
+		(Exception e) { rewindFailure = e; }).ignoreResult();
+
+	auto error = collectException(session.translateLiveLine(missingModel));
+	drainNextTicks();
+	assert(error && error.msg.canFind("fallback_model"));
+	assert(cast(ClaudeRewindUnconfirmed) rewindFailure !is null);
+	assert(session.rewind_.promise is null);
+	assert(events.length == 0);
 }
 
 /// Translate "system/api_retry" event to a retrying task diagnostic.

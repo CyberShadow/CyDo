@@ -122,7 +122,7 @@ private void validatePools(ref CydoConfig config)
 			if (spec.strategy == PoolStrategy.score)
 			{
 				enforce(driverSupportsPlanUsage(agent.driver.value), memberPath ~ " does not support plan usage");
-				enforce(!agent.effectiveUsagePollingPeriod.disabled, memberPath ~ " sets usage_polling_period to never");
+				enforce(!agent.effectiveUsagePollingPeriod(agent.driver.value).disabled, memberPath ~ " sets usage_polling_period to never");
 			}
 		}
 	}

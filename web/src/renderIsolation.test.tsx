@@ -1674,13 +1674,13 @@ it("skips Sidebar renders for usage updates to an unselected profile", async () 
       type: "agent_usage",
       profile,
       updated_at: 1,
-      windows: [
+      rows: [
         {
           id: "five_hour",
           label: "5h",
-          scope: "account",
-          length_seconds: 18_000,
-          utilization,
+          period_seconds: 18_000,
+          observed_at: 1,
+          measure: { kind: "percent", utilization },
         },
       ],
     });

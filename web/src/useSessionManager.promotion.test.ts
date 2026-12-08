@@ -136,13 +136,13 @@ describe("agent usage", () => {
         type: "agent_usage",
         profile,
         updated_at: updatedAt,
-        windows: [
+        rows: [
           {
             id: "five_hour",
             label: "5h",
-            scope: "account",
-            length_seconds: 18_000,
-            utilization,
+            period_seconds: 18_000,
+            observed_at: 1,
+            measure: { kind: "percent", utilization },
           },
         ],
       }) satisfies ControlMessage;

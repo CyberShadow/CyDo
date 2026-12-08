@@ -211,6 +211,7 @@ export function draftBannerMetadata(task: TaskState) {
   };
 }
 
+export const taskUsageModel = (task: TaskState) => task.usageModel;
 export const taskUsageProfile = (task: TaskState) => task.usageProfile;
 export const taskNeedsAttention = (task: TaskState) => task.needsAttention;
 export const taskTitle = (task: TaskState) => task.title;

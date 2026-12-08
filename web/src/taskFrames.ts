@@ -1,5 +1,6 @@
 import { matchesHistoryReceipt } from "./historyReferenceTargets";
 import type { HistoryReferences } from "./frameDispatch";
+import type { AgentUsageMessage } from "./protocol";
 import { assertHistoryReplyPhase } from "./historyReplyPhase";
 import type {
   AgnosticEvent,
@@ -42,6 +43,13 @@ import {
   type TaskState,
   type UndoPending,
 } from "./types";
+
+export function applyAgentUsage(
+  usage: Record<string, AgentUsageMessage>,
+  message: AgentUsageMessage,
+): Record<string, AgentUsageMessage> {
+  return { ...usage, [message.profile]: message };
+}
 
 export const controlDisposition = {
   tasks_list: "task",
@@ -133,6 +141,7 @@ export function taskStateFromEntry(
   const projectPath = entry.project_path || "";
   const hasDraft = Object.prototype.hasOwnProperty.call(entry, "draft");
   const usageProfile = entry.usage_profile || undefined;
+  const usageModel = entry.usage_model || undefined;
   const importWorkspaces = entry.import_workspaces ?? undefined;
   const browseOnly =
     (entry.status || existing?.status) === "importable"
@@ -175,6 +184,7 @@ export function taskStateFromEntry(
       endRequested: entry.end_requested ?? false,
       usageProfile,
       effectiveCwd: entry.effective_cwd || undefined,
+      usageModel,
       uuid: existingUuid ?? base.uuid,
       overrides: entry.overrides,
       childCount: entry.child_count,
@@ -221,6 +231,7 @@ export function taskStateFromEntry(
     agentName: entry.agent_name || existing.agentName,
     driver: entry.driver || existing.driver,
     usageProfile,
+    usageModel,
     suggestions:
       entry.isProcessing && !existing.isProcessing
         ? undefined

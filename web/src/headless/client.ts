@@ -42,6 +42,10 @@ export class HarnessClient {
     );
   }
 
+  get agentUsage() {
+    return this.model.agentUsage;
+  }
+
   get devMode() {
     return this.model.devMode;
   }

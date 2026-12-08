@@ -11,7 +11,8 @@ import type { DraftImageList } from "./generated/protocol";
 
 export type {
   AgentUsageMessage,
-  AgentUsageWindowMessage,
+  AgentUsageMeasureMessage,
+  AgentUsageRowMessage,
   AskUserQuestionDraftAnswer,
   AskUserDraftUpdatedMessage,
   DraftImage,
@@ -319,6 +320,7 @@ export interface TaskListEntry {
   agent_name?: string;
   driver?: string;
   usage_profile?: string | null;
+  usage_model?: string;
   archived?: boolean;
   archiving?: boolean;
   draft?: string;

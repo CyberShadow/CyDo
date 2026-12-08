@@ -1,9 +1,15 @@
 import type { HistoryReferences } from "../frameDispatch";
 import { eventFindings } from "./diagnostics";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
-import type { AgnosticEvent, ControlMessage, TaskListEntry } from "../protocol";
+import type {
+  AgentUsageMessage,
+  AgnosticEvent,
+  ControlMessage,
+  TaskListEntry,
+} from "../protocol";
 import { replaceHistoryBoundary } from "../sessionReducer";
 import {
+  applyAgentUsage,
   applyTaskControl,
   assertNever,
   reduceTaskEvent,
@@ -18,6 +24,7 @@ import { makeTaskState, type TaskState } from "../types";
 export class TaskModel {
   readonly tasks = new Map<number, TaskState>();
   readonly draftStore = createOrdinaryDraftStore();
+  agentUsage: Record<string, AgentUsageMessage> = {};
   devMode: boolean | undefined;
   private readonly findings = new Set<string>();
 
@@ -154,6 +161,9 @@ export class TaskModel {
         }
         break;
       }
+      case "agent_usage":
+        this.agentUsage = applyAgentUsage(this.agentUsage, msg);
+        break;
       case "server_status":
         this.devMode = msg.dev_mode;
         break;
@@ -164,7 +174,6 @@ export class TaskModel {
       case "project_task_types_list":
       case "agents_list":
       case "notices_list":
-      case "agent_usage":
       case "task_settings":
       case "task_prompts":
       case "task_write_result":

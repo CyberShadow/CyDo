@@ -6,7 +6,7 @@ import std.conv : to;
 import std.meta : AliasSeq, Filter, staticIndexOf;
 import std.string : indexOf;
 import std.typecons : Nullable;
-import std.traits : Fields, FieldNameTuple, isArray, ForeachType;
+import std.traits : Fields, FieldNameTuple, isArray, ForeachType, Unqual;
 import ae.utils.json : JSONFragment, JSONName, JSONOptional, JSONExtras;
 import cydo.protocol;
 
@@ -16,7 +16,7 @@ import cydo.protocol;
 
 template tsTypeName(T)
 {
-	static if (is(T == string))
+	static if (is(Unqual!T == string))
 		enum tsTypeName = "string";
 	else static if (is(T == bool))
 		enum tsTypeName = "boolean";
@@ -34,7 +34,7 @@ template tsTypeName(T)
 		enum tsTypeName = T.stringof;
 	else static if (is(T == V[K], V, K))
 		enum tsTypeName = "Record<" ~ tsTypeName!K ~ ", " ~ tsTypeName!V ~ ">";
-	else static if (isArray!T && !is(T == string))
+	else static if (isArray!T)
 		enum tsTypeName = tsTypeName!(ForeachType!T) ~ "[]";
 	else static if (is(T == Nullable!U, U))
 		enum tsTypeName = tsTypeName!U ~ " | null";
@@ -136,7 +136,7 @@ template referencesType(FT, T)
 		enum referencesType = true;
 	else static if (is(FT == V[K], V, K))
 		enum referencesType = referencesType!(V, T) || referencesType!(K, T);
-	else static if (isArray!FT && !is(FT == string))
+	else static if (isArray!FT && !is(Unqual!FT == string))
 		enum referencesType = referencesType!(ForeachType!FT, T);
 	else static if (is(FT == Nullable!U, U))
 		enum referencesType = referencesType!(U, T);
@@ -269,10 +269,10 @@ string generateAll() pure
 	static foreach (S; DepStructs)
 		out_ ~= generateStruct!S() ~ "\n";
 
-	static foreach (E; AliasSeq!(PlanUsageStatus, PlanWindowScope, UsageColoring, SidebarOrder, SidebarSort, DirectoryEntryKind,
+	static foreach (E; AliasSeq!(PlanUsageStatus, PlanUsageMeasureKind, UsageColoring, SidebarOrder, SidebarSort, DirectoryEntryKind,
 		GitChangeStatus, GitFileDiffKind, GitReferenceStatus, TaskReloadReason, WorkspaceDiscoveryState))
 		out_ ~= generateEnum!E() ~ "\n";
-	static foreach (S; AliasSeq!(AgentUsageWindowMessage, AgentUsageMessage, ServerUsageUi, ServerSidebarUi, ServerHistoryUi,
+	static foreach (S; AliasSeq!(AgentUsageMeasureMessage, AgentUsageRowMessage, AgentUsageMessage, ServerUsageUi, ServerSidebarUi, ServerHistoryUi,
 		ServerRenderedTasksUi, ServerPerformanceUi, ServerUi,
 		HeicConversionStatus, ServerStatusMessage, ProjectInfo, WorkspaceInfo, WorkspacesListMessage,
 		DirectoryEntry, DirectoryListing,

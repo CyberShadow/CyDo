@@ -833,16 +833,16 @@ button.task-bar-title {
 }
 
 .account-usage {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  display: grid;
+  grid-template-columns: max-content 1fr 30px;
+  gap: 2px 6px;
 }
 
 .account-usage-row {
   display: grid;
-  grid-template-columns: 32px 1fr 30px;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
   align-items: center;
-  gap: 6px;
   line-height: 1;
 }
 

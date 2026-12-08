@@ -19,7 +19,7 @@ import type { HarnessClient } from "./client";
 
 type RenderClient = Pick<
   HarnessClient,
-  "connected" | "draftStore" | "devMode" | "tasks"
+  "agentUsage" | "connected" | "draftStore" | "devMode" | "tasks"
 >;
 
 // CSSOM's identifier serialization, needed by Sidebar and TaskTypeIcon
@@ -120,13 +120,17 @@ if (typeof document === "undefined") {
     }),
   });
 }
-const [{ SessionView }, { Sidebar }, { TaskRoutesContext }, { WelcomePage }] =
-  await Promise.all([
-    import("../components/SessionView"),
-    import("../components/Sidebar"),
-    import("../components/TaskLink"),
-    import("../components/WelcomePage"),
-  ]);
+const [
+  { SessionView },
+  { AgentUsageContext, Sidebar },
+  { TaskRoutesContext },
+  { WelcomePage },
+] = await Promise.all([
+  import("../components/SessionView"),
+  import("../components/Sidebar"),
+  import("../components/TaskLink"),
+  import("../components/WelcomePage"),
+]);
 
 const unexpectedInteraction = () => {
   throw new Error("The render probe cannot invoke browser event handlers");
@@ -288,26 +292,28 @@ function HeadlessSession({
 
 function sidebarMarkup(
   activeTaskId: string | null,
-  client: Pick<HarnessClient, "tasks" | "draftStore">,
+  client: Pick<HarnessClient, "tasks" | "draftStore" | "agentUsage">,
 ) {
   // The headless cell has one workspace and project, so it uses the full
   // sidebar index.
   return (
-    <Sidebar
-      readInputDraft={(tid) => readInputDraft(client, tid)}
-      tasksLoading={false}
-      activeTaskId={activeTaskId}
-      onSelectTask={unexpectedInteraction}
-      onNewTask={unexpectedInteraction}
-      newTaskHref="/"
-      showBackButton
-      onBack={unexpectedInteraction}
-      backHref="/"
-      getTaskHref={getTaskHref}
-      visible
-      onOpenSearch={unexpectedInteraction}
-      onArchive={unexpectedInteraction}
-    />
+    <AgentUsageContext.Provider value={client.agentUsage}>
+      <Sidebar
+        readInputDraft={(tid) => readInputDraft(client, tid)}
+        tasksLoading={false}
+        activeTaskId={activeTaskId}
+        onSelectTask={unexpectedInteraction}
+        onNewTask={unexpectedInteraction}
+        newTaskHref="/"
+        showBackButton
+        onBack={unexpectedInteraction}
+        backHref="/"
+        getTaskHref={getTaskHref}
+        visible
+        onOpenSearch={unexpectedInteraction}
+        onArchive={unexpectedInteraction}
+      />
+    </AgentUsageContext.Provider>
   );
 }
 

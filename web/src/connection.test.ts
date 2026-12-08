@@ -628,13 +628,13 @@ describe("Connection client behavior", () => {
       type: "agent_usage",
       profile: "/tmp/claude",
       updated_at: 1715702400,
-      windows: [
+      rows: [
         {
           id: "five_hour",
           label: "5h",
-          scope: "account",
-          length_seconds: 18_000,
-          utilization: 42.5,
+          period_seconds: 18_000,
+          observed_at: 1,
+          measure: { kind: "percent", utilization: 42.5 },
           resets_at: 1715703000,
         },
       ],

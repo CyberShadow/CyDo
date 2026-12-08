@@ -1,5 +1,7 @@
 module cydo.domain.agents.pool_selection;
 
+import core.time : hours, days;
+
 import djinja.ast.node : TemplateNode;
 import uninode.node : UniNode;
 
@@ -11,7 +13,8 @@ import std.math : isFinite;
 import std.string : strip;
 import std.typecons : Nullable;
 
-import cydo.domain.usage.plan_usage : PlanUsageStatus, PlanUsageWindow, PlanWindowScope, planAccountWindows;
+import cydo.domain.usage.plan_usage : PlanUsageRow, PlanUsageStatus;
+import cydo.domain.usage.tracker : EffectiveUsageRow;
 import cydo.foundation.text.template_functions : TemplateHelpers, loadTemplate, parseTemplateOverride, renderStrictTemplate;
 import cydo.runtime.config : AgentDriver, AgentsConfig, PoolStrategy;
 
@@ -21,8 +24,7 @@ struct MemberFacts
 	string driver;
 	Nullable!long lastUsedStdTime;
 	string modelClass, model;
-	PlanUsageWindow[] windows;
-	Nullable!long[string] observedAt;
+	EffectiveUsageRow[] rows;
 }
 
 class PoolScoreError : Exception
@@ -65,8 +67,13 @@ final class PoolAllocator
 				foreach (member; spec.members)
 				{
 					const driver = agents.runnable[member].driver.value;
-					evaluate(formula, trialFacts(member, driver, nowUnix, false), nowUnix);
-					evaluate(formula, trialFacts(member, driver, nowUnix, true), nowUnix);
+					foreach (rows; trialRows(nowUnix))
+					{
+						auto facts = MemberFacts(member: member, driver: driver.to!string, rows: rows);
+						evaluate(formula, facts, nowUnix);
+						facts.lastUsedStdTime = SysTime.fromUnixTime(nowUnix - 60).stdTime;
+						evaluate(formula, facts, nowUnix);
+					}
 				}
 				prepared.formulas[name] = formula;
 			}
@@ -135,44 +142,52 @@ final class PoolAllocator
 private const(bool[string]) scoreNames()
 {
 	return ["member": true, "driver": true, "model_class": true, "model": true,
-		"now": true, "last_used": true, "windows": true];
+		"now": true, "last_used": true, "rows": true];
 }
 
-private MemberFacts trialFacts(string member, AgentDriver driver, long nowUnix, bool known)
+private EffectiveUsageRow[][] trialRows(long nowUnix)
 {
-	MemberFacts facts;
-	facts.member = member;
-	facts.driver = driver.to!string;
-	if (known)
-		facts.lastUsedStdTime = SysTime.fromUnixTime(nowUnix - 60).stdTime;
-	foreach (spec; planAccountWindows(driver))
-	{
-		auto window = PlanUsageWindow(spec.id, spec.label, PlanWindowScope.account, spec.length);
-		if (known)
-		{
-			window.utilization = 50;
-			window.resetsAt = nowUnix + 3600;
-			window.status = PlanUsageStatus.allowed;
-			facts.observedAt[spec.id] = nowUnix;
-		}
-		facts.windows ~= window;
-	}
-	return facts;
+	auto unknown = PlanUsageRow(id: "unknown", label: "Unknown");
+	auto fiveHour = PlanUsageRow(id: "five_hour", label: "5h");
+	fiveHour.period = 5.hours;
+	fiveHour.measure.utilization = 50;
+	fiveHour.resetsAt = nowUnix + 3600;
+	fiveHour.status = PlanUsageStatus.allowed;
+	auto week = PlanUsageRow(id: "seven_day", label: "Week");
+	week.period = 7.days;
+	week.measure.utilization = 25;
+	week.resetsAt = nowUnix + 86400;
+	week.status = PlanUsageStatus.warning;
+	auto fable = PlanUsageRow(id: "model_scoped:Fable", label: "Fable weekly");
+	fable.models = ["fable"];
+	fable.measure.utilization = 99;
+	fable.status = PlanUsageStatus.rejected;
+	return [
+		[],
+		[EffectiveUsageRow(unknown, nowUnix)],
+		[EffectiveUsageRow(fiveHour, nowUnix), EffectiveUsageRow(week, nowUnix), EffectiveUsageRow(fable, nowUnix)],
+	];
 }
 
 private double evaluate(TemplateNode formula, MemberFacts facts, long nowUnix)
 {
-	UniNode[string] windows;
-	foreach (ref window; facts.windows)
-		windows[window.id] = UniNode([
-			"label": UniNode(window.label),
-			"scope": UniNode(window.scope_.to!string),
-			"length": UniNode(window.length.total!"seconds"),
-			"utilization": nullableNode(window.utilization),
-			"resets_at": nullableNode(window.resetsAt),
-			"status": UniNode(window.status.isNull ? "unknown" : window.status.get.to!string),
-			"observed_at": nullableNode(facts.observedAt.get(window.id, Nullable!long.init)),
+	UniNode[] rows;
+	foreach (ref usage; facts.rows)
+	{
+		auto row = usage.row;
+		auto utilization = row.measure.utilization;
+		rows ~= UniNode([
+			"id": UniNode(row.id),
+			"label": UniNode(row.label),
+			"kind": UniNode(row.measure.kind.to!string),
+			"utilization": nullableNode(utilization),
+			"headroom": utilization.isNull ? UniNode.init : UniNode(100 - utilization.get),
+			"resets_at": nullableNode(row.resetsAt),
+			"period": row.period.isNull ? UniNode.init : UniNode(row.period.get.total!"seconds"),
+			"observed_age": UniNode(nowUnix - usage.observedAtUnix),
+			"status": UniNode(row.status.isNull ? "unknown" : row.status.get.to!string),
 		]);
+	}
 
 	auto data = UniNode([
 		"member": UniNode(facts.member),
@@ -182,7 +197,7 @@ private double evaluate(TemplateNode formula, MemberFacts facts, long nowUnix)
 		"now": UniNode(nowUnix),
 		"last_used": facts.lastUsedStdTime.isNull ? UniNode.init
 			: UniNode(SysTime(facts.lastUsedStdTime.get).toUnixTime),
-		"windows": UniNode(windows),
+		"rows": UniNode(rows),
 	]);
 	const score = renderStrictTemplate(formula, data, null, TemplateHelpers.common,
 		checkEvaluatedNames: false).strip.to!double;
@@ -196,23 +211,13 @@ private UniNode nullableNode(T)(Nullable!T value)
 }
 
 version (unittest) private enum accountScoreExample = q"EOS
-{%- set w5 = windows.five_hour -%}
-{%- set w7 = windows.seven_day -%}
-{%- set h5 = 0 if w5.status == 'rejected' else 100 - (w5.utilization | default(0)) -%}
-{%- set h7 = 0 if w7.status == 'rejected' else 100 - (w7.utilization | default(0)) -%}
-{%- set h = min(h5, h7) -%}
-{%- set r5 = (w5.resets_at | default(now + 604800)) if h5 <= 0 else now -%}
-{%- set r7 = (w7.resets_at | default(now + 604800)) if h7 <= 0 else now -%}
-{{ h if h > 0 else now - max(r5, r7) }}
-EOS";
-
-version (unittest) private enum opusScoreExample = q"EOS
-{%- set w5 = windows.five_hour -%}
-{%- set w7 = windows.seven_day -%}
-{%- set h5 = 0 if w5.status == 'rejected' else 100 - (w5.utilization | default(0)) -%}
-{%- set h7 = 0 if w7.status == 'rejected' else 100 - (w7.utilization | default(0)) -%}
-{%- set ho = 100 - (windows['model:Opus'].utilization | default(0)) if ('opus' in model) and ('model:Opus' in windows) else 100 -%}
-{{ min(h5, h7, ho) }}
+{%- set ns = namespace(headroom=100, blocked=now) -%}
+{%- for r in rows -%}
+  {%- set h = 0 if r.status == 'rejected' else r.headroom | default(100) -%}
+  {%- set ns.headroom = min(ns.headroom, h) -%}
+  {%- if h <= 0 -%}{%- set ns.blocked = max(ns.blocked, r.resets_at | default(now + 604800)) -%}{%- endif -%}
+{%- endfor -%}
+{{ ns.headroom if ns.headroom > 0 else now - ns.blocked }}
 EOS";
 
 version (unittest) private AgentsConfig allocatorTestConfig(PoolStrategy strategy,
@@ -320,52 +325,85 @@ unittest // Least recently used prefers unused members, then older use, then mem
 	assert(allocator.allocate("pool", &facts, 1000) == "b");
 }
 
-unittest // README account-window formula scores headroom and the last blocking reset.
+unittest // The README formula scores the lowest headroom and the last blocking reset.
 {
 	enum now = 1000L;
 	auto formula = loadTemplate(accountScoreExample);
-	auto a = trialFacts("a", AgentDriver.claude, now, false);
-	auto b = trialFacts("b", AgentDriver.claude, now, false);
-	assert(evaluate(formula, a, now) == 100);
-	a.windows[0].utilization = 80;
-	a.windows[1].utilization = 10;
-	assert(evaluate(formula, a, now) == 20);
+	auto facts = MemberFacts("a");
+	auto fiveHour = PlanUsageRow(id: "five_hour", label: "5h");
+	fiveHour.measure.utilization = 75;
+	auto week = PlanUsageRow(id: "seven_day", label: "Week");
+	week.measure.utilization = 25.5;
+	auto unknown = PlanUsageRow(id: "unknown", label: "Unknown");
 
+	assert(evaluate(formula, facts, now) == 100);
+	facts.rows = [EffectiveUsageRow(week, now)];
+	assert(evaluate(formula, facts, now) == 74.5);
+	facts.rows ~= EffectiveUsageRow(fiveHour, now);
+	assert(evaluate(formula, facts, now) == 25);
+	facts.rows = [EffectiveUsageRow(unknown, now)];
+	assert(evaluate(formula, facts, now) == 100);
+
+	unknown.status = PlanUsageStatus.rejected;
+	unknown.resetsAt = now + 120;
+	facts.rows = [EffectiveUsageRow(unknown, now)];
+	assert(evaluate(formula, facts, now) == -120);
+	fiveHour.measure.utilization = 100;
+	fiveHour.resetsAt = now + 3600;
+	unknown.resetsAt.nullify();
+	facts.rows = [EffectiveUsageRow(fiveHour, now), EffectiveUsageRow(unknown, now)];
+	assert(evaluate(formula, facts, now) == -604800);
+}
+
+unittest // Exhausted members are ranked by when their last blocking row resets.
+{
+	enum now = 1000L;
 	auto agents = allocatorTestConfig(PoolStrategy.score, ["a", "b"], accountScoreExample);
 	auto allocator = new PoolAllocator;
 	allocator.commit(allocator.prepare(agents, now));
+	auto fiveHour = PlanUsageRow(id: "five_hour", label: "5h");
+	fiveHour.status = PlanUsageStatus.rejected;
+	fiveHour.resetsAt = now + 3600;
+	auto week = PlanUsageRow(id: "seven_day", label: "Week");
+	week.status = PlanUsageStatus.rejected;
+	week.resetsAt = now + 7200;
+	auto a = MemberFacts(member: "a", rows: [EffectiveUsageRow(fiveHour, now), EffectiveUsageRow(week, now)]);
+	auto b = MemberFacts(member: "b", rows: [EffectiveUsageRow(fiveHour, now)]);
 	assert(allocator.allocate("pool", name => name == "a" ? a : b, now) == "b");
 	assert(allocator.allocate("pool", _ => b, now) == "a");
-
-	a.windows[0].status = PlanUsageStatus.rejected;
-	a.windows[0].resetsAt = now + 3600;
-	assert(evaluate(formula, a, now) == -3600);
-	a.windows[1].status = PlanUsageStatus.rejected;
-	a.windows[1].resetsAt = now + 7200;
-	assert(evaluate(formula, a, now) == -7200);
-	b.windows[0].status = PlanUsageStatus.rejected;
-	b.windows[0].resetsAt = now + 3600;
-	assert(allocator.allocate("pool", name => name == "a" ? a : b, now) == "b");
 }
 
-unittest // README model-window formula applies Opus usage only to an Opus launch.
+unittest // The score formula sees only limits that apply to the candidate model.
 {
-	auto facts = trialFacts("a", AgentDriver.claude, 1000, false);
-	facts.windows[0].utilization = 20;
-	facts.windows[1].utilization = 30;
-	PlanUsageWindow opus;
-	opus.id = "model:Opus";
-	opus.scope_ = PlanWindowScope.model;
-	opus.utilization = 90;
-	facts.windows ~= opus;
-	auto formula = loadTemplate(opusScoreExample);
-	facts.model = "claude-opus-4";
-	assert(evaluate(formula, facts, 1000) == 10);
-	facts.model = "claude-sonnet-4";
-	assert(evaluate(formula, facts, 1000) == 70);
-	facts.model = "claude-opus-4";
-	facts.windows = facts.windows[0 .. $ - 1];
-	assert(evaluate(formula, facts, 1000) == 70);
+	import std.algorithm : filter;
+	import std.array : array;
+
+	import cydo.domain.usage.model_keys : appliesTo, usageModelKey;
+
+	enum now = 1000L;
+	auto agents = allocatorTestConfig(PoolStrategy.score, ["a", "b"], accountScoreExample);
+	auto allocator = new PoolAllocator;
+	allocator.commit(allocator.prepare(agents, now));
+	auto week = PlanUsageRow(id: "seven_day", label: "Week");
+	week.measure.utilization = 25.5;
+	auto opus = PlanUsageRow(id: "seven_day_opus", label: "Opus weekly");
+	opus.models = ["opus"];
+	opus.measure.utilization = 99;
+	auto a = [EffectiveUsageRow(week, now), EffectiveUsageRow(opus, now)];
+	week.measure.utilization = 50;
+	auto b = [EffectiveUsageRow(week, now)];
+
+	string allocate(string model)
+	{
+		auto key = usageModelKey(AgentDriver.claude, model);
+		return allocator.allocate("pool", (string name) {
+			auto rows = (name == "a" ? a : b).filter!(usage => appliesTo(usage.row, key)).array;
+			return MemberFacts(member: name, model: model, rows: rows);
+		}, now);
+	}
+
+	assert(allocate("claude-opus-5-5") == "b");
+	assert(allocate("sonnet") == "a");
 }
 
 unittest // Invalid formulas fail during preparation, including names behind a branch.
@@ -373,10 +411,10 @@ unittest // Invalid formulas fail during preparation, including names behind a b
 	import std.algorithm : canFind;
 	import std.exception : collectException;
 
-	enum unguarded = "{{ 100 - windows.five_hour.utilization }}";
-	assert(evaluate(loadTemplate(unguarded), trialFacts("a", AgentDriver.claude, 1000, true), 1000) == 50);
 	foreach (formula; [
-		unguarded,
+		"{{ 100 - rows[0].utilization }}",
+		"{{ rows[0].utilization * 2 if rows else 0 }}",
+		"{{ rows[0].utilization * 2 }}",
 		"{{",
 		"{{ absent if false else 100 }}",
 		"{{ true }}",
@@ -389,22 +427,22 @@ unittest // Invalid formulas fail during preparation, including names behind a b
 		auto error = collectException(allocator.prepare(agents, 1000));
 		assert(error !is null && error.msg.canFind("agents[pool].pool.score_formula"), formula);
 	}
-	auto facts = trialFacts("a", AgentDriver.claude, 1000, false);
-	assert(evaluate(loadTemplate("{{ 1 if windows.five_hour.status == 'unknown' else 0 }}"),
+	auto facts = MemberFacts(member: "a", rows: [EffectiveUsageRow(PlanUsageRow(id: "unknown", label: "Unknown"), 1000)]);
+	assert(evaluate(loadTemplate("{{ 1 if rows[0].status == 'unknown' else 0 }}"),
 		facts, 1000) == 1);
 }
 
-unittest // A missing model window fails allocation with the pool and member in the error.
+unittest // A missing model row fails allocation with the pool and member in the error.
 {
 	import std.algorithm : canFind;
 	import std.exception : collectException;
 
 	auto agents = allocatorTestConfig(PoolStrategy.score, ["a", "b"],
-		"{{ windows['model:Opus'].utilization if model == 'opus' else 0 }}");
+		"{{ rows[0].utilization if model == 'opus' else 0 }}");
 	auto allocator = new PoolAllocator;
 	allocator.commit(allocator.prepare(agents, 1000));
 	auto error = collectException!PoolScoreError(allocator.allocate("pool", (string name) {
-		auto facts = trialFacts(name, AgentDriver.claude, 1000, false);
+		auto facts = MemberFacts(name);
 		facts.model = name == "b" ? "opus" : "sonnet";
 		return facts;
 	}, 1000));

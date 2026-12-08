@@ -2440,6 +2440,7 @@ struct TaskListEntry
 	string agent_name;
 	string driver;  // resolved runtime driver ("claude"/"codex"/"copilot"); empty for orphaned agents
 	string usage_profile;
+	@JSONOptional string usage_model;
 	bool archived;
 	bool archiving;  // true while an archive/unarchive transition is in progress
 	string draft;

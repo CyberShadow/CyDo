@@ -6,9 +6,9 @@ import std.logger : errorf, tracef;
 import std.typecons : Nullable;
 
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsageSourceClosed;
-import cydo.domain.usage.tracker : AgentUsageTracker, EffectiveUsageWindows, PlanUsageObservation;
+import cydo.domain.usage.tracker : AgentUsageTracker, EffectiveUsageRow, PlanUsageObservation;
 import cydo.protocol : translatedEventHead;
-import cydo.runtime.config : AgentConfig, CydoConfig, UsagePollingPeriod;
+import cydo.runtime.config : AgentDriver, CydoConfig, UsagePollingPeriod, defaultUsagePollingPeriod, driverSupportsPlanUsage;
 
 private struct RefreshSchedule
 {
@@ -39,6 +39,7 @@ class PlanUsageService
 		PlanUsageSource source;
 		string profile;
 		string agentName;
+		AgentDriver driver;
 		MonoTime registeredAt;
 	}
 
@@ -63,18 +64,18 @@ class PlanUsageService
 		nowUnix_ = nowUnix;
 	}
 
-	void sessionStarted(int tid, PlanUsageSource source, string profile, string agentName)
+	void sessionStarted(int tid, PlanUsageSource source, string profile, string agentName, AgentDriver driver)
 	{
 		auto previous = profileForSession(tid);
 		if (previous.length > 0 && previous != profile)
 			sessionEnded(tid);
 
-		sessions_[tid] = Registration(source, profile, agentName, now_());
+		sessions_[tid] = Registration(source, profile, agentName, driver, now_());
 		if (profile !in schedules_)
 			schedules_[profile] = new RefreshSchedule;
 		auto schedule = schedules_[profile];
 		auto period = effectivePeriod(profile);
-		if (source.planUsageAvailable && !periodForAgent(agentName).disabled && !schedule.inFlight)
+		if (source.planUsageAvailable && !periodForAgent(agentName, driver).disabled && !schedule.inFlight)
 			send(profile, schedule, source, period);
 		else
 			updateTimer(profile, schedule, period);
@@ -117,7 +118,7 @@ class PlanUsageService
 			return;
 
 		reconcileRollover(nowUnix_());
-		if (periodForAgent(registration.agentName).disabled)
+		if (periodForAgent(registration.agentName, registration.driver).disabled)
 			return;
 
 		auto schedule = schedules_[registration.profile];
@@ -147,16 +148,19 @@ class PlanUsageService
 	{
 		UsagePollingPeriod[string] periods;
 		foreach (name, ref agent; config.agents)
-			periods[name] = agent.effectiveUsagePollingPeriod;
+			if (driverSupportsPlanUsage(agent.driver.value))
+				periods[name] = agent.effectiveUsagePollingPeriod(agent.driver.value);
 		periods_ = periods;
 
 		foreach (profile, schedule; schedules_)
 			updateTimer(profile, schedule, effectivePeriod(profile));
 	}
 
-	private UsagePollingPeriod periodForAgent(string agentName)
+	private UsagePollingPeriod periodForAgent(string agentName, AgentDriver driver)
 	{
-		return periods_.get(agentName, AgentConfig.init.effectiveUsagePollingPeriod);
+		if (auto period = agentName in periods_)
+			return *period;
+		return defaultUsagePollingPeriod(driver).get;
 	}
 
 	private UsagePollingPeriod effectivePeriod(string profile)
@@ -166,7 +170,7 @@ class PlanUsageService
 		{
 			if (session.profile != profile)
 				continue;
-			auto period = periodForAgent(session.agentName);
+			auto period = periodForAgent(session.agentName, session.driver);
 			if (period.turns.set && (!effective.turns.set || period.turns.value < effective.turns.value))
 				effective.turns = period.turns;
 			if (period.timespan.set
@@ -189,7 +193,7 @@ class PlanUsageService
 	{
 		Registration* latest;
 		foreach (ref session; sessions_)
-			if (session.profile == profile && !periodForAgent(session.agentName).disabled && session.source.planUsageAvailable
+			if (session.profile == profile && !periodForAgent(session.agentName, session.driver).disabled && session.source.planUsageAvailable
 				&& (latest is null || session.registeredAt >= latest.registeredAt))
 				latest = &session;
 		return latest is null ? null : latest.source;
@@ -310,9 +314,9 @@ class PlanUsageService
 		});
 	}
 
-	EffectiveUsageWindows windowsFor(string profile, long nowUnix)
+	EffectiveUsageRow[] rowsFor(string profile, long nowUnix)
 	{
-		return tracker_.windowsFor(profile, nowUnix);
+		return tracker_.rowsFor(profile, nowUnix);
 	}
 
 	string[] snapshotMessages()
@@ -331,11 +335,11 @@ version (unittest)
 	import cydo.foundation.testing : drainNextTicks;
 	import cydo.protocol : RateLimitInfo;
 
-	private auto wireWindow(string payload, string id)
+	private auto wireRow(string payload, string id)
 	{
 		import std.algorithm : find;
 		import std.json : parseJSON;
-		return parseJSON(payload)["windows"].array.find!(window => window["id"].str == id)[0];
+		return parseJSON(payload)["rows"].array.find!(window => window["id"].str == id)[0];
 	}
 
 	private final class TestUsageSource : PlanUsageSource
@@ -424,7 +428,7 @@ unittest
 {
 	auto fixture = new UsageTestFixture;
 	auto source = new TestUsageSource;
-	fixture.service.sessionStarted(1, source, "work", "claude");
+	fixture.service.sessionStarted(1, source, "work", "claude", AgentDriver.claude);
 	assert(source.requests == 0);
 	assert(fixture.arms == 0);
 	fixture.service.observeReport(1, toPlanUsageReport(jsonParse!RateLimitInfo(
@@ -457,12 +461,12 @@ unittest
 		~ "custom: {driver: claude, usage_polling_period: {turns: 2, timespan: {seconds: 2}}}}");
 	auto first = new TestUsageSource;
 	auto second = new TestUsageSource;
-	fixture.service.sessionStarted(1, first, "work", "claude");
+	fixture.service.sessionStarted(1, first, "work", "claude", AgentDriver.claude);
 	assert(first.requests == 1);
 	assert(fixture.arms == 1);
 	assert(fixture.delay == 5.seconds);
 	fixture.now += 1.seconds;
-	fixture.service.sessionStarted(2, second, "work", "custom");
+	fixture.service.sessionStarted(2, second, "work", "custom", AgentDriver.claude);
 	assert(second.requests == 0);
 	assert(fixture.delay == 1.seconds);
 	assert(fixture.arms == 2);
@@ -508,7 +512,7 @@ unittest
 	enum config = "{claude: {usage_polling_period: {turns: 1, timespan: {seconds: 5}}}}";
 	fixture.configure(config);
 	auto source = new TestUsageSource;
-	fixture.service.sessionStarted(1, source, "work", "claude");
+	fixture.service.sessionStarted(1, source, "work", "claude", AgentDriver.claude);
 	source.settle();
 	source.running = false;
 
@@ -517,13 +521,13 @@ unittest
 	assert(fixture.timer is null);
 	fixture.configure(config);
 	fixture.service.observeEvent(1, `{"type":"turn/result"}`);
-	fixture.service.sessionStarted(2, source, "work", "claude");
+	fixture.service.sessionStarted(2, source, "work", "claude", AgentDriver.claude);
 	fixture.service.sessionEnded(2);
 	assert(source.requests == 1);
 	assert(fixture.timer is null);
 
 	auto replacement = new TestUsageSource;
-	fixture.service.sessionStarted(3, replacement, "work", "claude");
+	fixture.service.sessionStarted(3, replacement, "work", "claude", AgentDriver.claude);
 	assert(replacement.requests == 1);
 	assert(fixture.timer !is null);
 }
@@ -537,7 +541,7 @@ unittest
 	enum shortPeriod = "{claude: {usage_polling_period: {timespan: {seconds: 5}}}}";
 	fixture.configure(longPeriod);
 	auto source = new TestUsageSource;
-	fixture.service.sessionStarted(1, source, "work", "claude");
+	fixture.service.sessionStarted(1, source, "work", "claude", AgentDriver.claude);
 	source.settle();
 
 	auto deadline = fixture.now + fixture.delay;
@@ -561,7 +565,7 @@ unittest
 	import std.exception : assertThrown;
 
 	auto fixture = new UsageTestFixture;
-	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude");
+	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude", AgentDriver.claude);
 	assertThrown!AssertError(fixture.service.observeEvent(1, `{"type":"session/rate_limit"`));
 }
 
@@ -571,7 +575,7 @@ unittest
 	import cydo.protocol : AgentUsageMessage;
 
 	auto fixture = new UsageTestFixture;
-	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude");
+	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude", AgentDriver.claude);
 	assertThrown!Exception(fixture.service.observeEvent(1, `{}`));
 	fixture.service.observeEvent(1, `{"type":"turn/result"}`);
 	assert(fixture.service.snapshotMessages().length == 0);
@@ -590,15 +594,15 @@ unittest
 	auto fixture = new UsageTestFixture;
 	fixture.configure("{claude: {usage_polling_period: {turns: 1}}}");
 	auto source = new TestUsageSource;
-	fixture.service.sessionStarted(1, source, "work", "claude");
+	fixture.service.sessionStarted(1, source, "work", "claude", AgentDriver.claude);
 	fixture.now += 1.seconds;
 	fixture.service.observeReport(1, toPlanUsageReport(jsonParse!RateLimitInfo(
 		`{"rateLimitType":"five_hour","utilization":0.42}`)));
 	fixture.now += 1.seconds;
 	source.settle();
 
-	auto window = wireWindow(fixture.service.snapshotMessages()[0], "five_hour");
-	assert(to!double(window["utilization"].toString()) == 42);
+	auto window = wireRow(fixture.service.snapshotMessages()[0], "five_hour");
+	assert(to!double(window["measure"]["utilization"].toString()) == 42);
 	assert(fixture.broadcasts.length == 1);
 }
 
@@ -607,7 +611,7 @@ unittest
 	auto fixture = new UsageTestFixture;
 	fixture.configure("{claude: {usage_polling_period: {turns: 1}}}");
 	auto source = new TestUsageSource;
-	fixture.service.sessionStarted(1, source, "work", "claude");
+	fixture.service.sessionStarted(1, source, "work", "claude", AgentDriver.claude);
 	assert(source.requests == 1);
 	source.settle();
 
@@ -621,7 +625,7 @@ unittest
 unittest
 {
 	auto fixture = new UsageTestFixture;
-	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude");
+	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude", AgentDriver.claude);
 	fixture.service.observeReport(1, toPlanUsageReport(jsonParse!RateLimitInfo(
 		`{"rateLimitType":"five_hour","utilization":0.94,"resetsAt":120}`)));
 	assert(fixture.delay == 20.seconds);
@@ -633,15 +637,15 @@ unittest
 	fixture.fire();
 	assert(fixture.broadcasts.length == 3);
 	auto message = fixture.broadcasts[$ - 1];
-	auto week = wireWindow(message, "seven_day");
-	assert("utilization" !in week);
+	auto week = wireRow(message, "seven_day");
+	assert("utilization" !in week["measure"]);
 	assert(week["resets_at"].integer == 110);
-	assert("utilization" in wireWindow(message, "five_hour"));
+	assert("utilization" in wireRow(message, "five_hour")["measure"]);
 	assert(fixture.delay == 10.seconds);
 
 	fixture.fire();
 	assert(fixture.broadcasts.length == 4);
-	assert("utilization" !in wireWindow(fixture.broadcasts[$ - 1], "five_hour"));
+	assert("utilization" !in wireRow(fixture.broadcasts[$ - 1], "five_hour")["measure"]);
 	assert(fixture.timer is null);
 }
 
@@ -651,13 +655,13 @@ unittest
 	import std.json : parseJSON;
 
 	auto fixture = new UsageTestFixture;
-	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude");
-	fixture.service.sessionStarted(2, new TestUsageSource, "personal", "claude");
+	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude", AgentDriver.claude);
+	fixture.service.sessionStarted(2, new TestUsageSource, "personal", "claude", AgentDriver.claude);
 	fixture.service.observeReport(1, toPlanUsageReport(jsonParse!RateLimitInfo(
 		`{"rateLimitType":"five_hour","utilization":0.94,"resetsAt":86500}`)));
 	assert(fixture.delay == 24.hours);
 	auto initial = parseJSON(fixture.broadcasts[0]);
-	assert("utilization" in wireWindow(fixture.broadcasts[0], "five_hour"));
+	assert("utilization" in wireRow(fixture.broadcasts[0], "five_hour")["measure"]);
 
 	fixture.now += 1.seconds;
 	fixture.nowUnix = 86501;
@@ -670,7 +674,7 @@ unittest
 	auto rollover = parseJSON(fixture.broadcasts[$ - 1]);
 	assert(rollover["profile"].str == "work");
 	assert(rollover["updated_at"] == initial["updated_at"]);
-	assert("utilization" !in wireWindow(fixture.broadcasts[$ - 1], "five_hour"));
+	assert("utilization" !in wireRow(fixture.broadcasts[$ - 1], "five_hour")["measure"]);
 
 	fixture.fire();
 	assert(fixture.timer is null);
@@ -686,8 +690,8 @@ unittest
 	{
 		auto fixture = new UsageTestFixture;
 		auto personal = new TestUsageSource;
-		fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude");
-		fixture.service.sessionStarted(2, personal, "personal", "personal");
+		fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude", AgentDriver.claude);
+		fixture.service.sessionStarted(2, personal, "personal", "personal", AgentDriver.claude);
 		auto personalPush = toPlanUsageReport(jsonParse!RateLimitInfo(
 			`{"rateLimitType":"five_hour","utilization":25}`));
 
@@ -719,14 +723,14 @@ unittest
 		assert(fixture.broadcasts.length == 3);
 		auto expired = parseJSON(fixture.broadcasts[$ - 1]);
 		assert(expired["profile"].str == "work");
-		assert("utilization" !in wireWindow(fixture.broadcasts[$ - 1], "five_hour"));
+		assert("utilization" !in wireRow(fixture.broadcasts[$ - 1], "five_hour")["measure"]);
 	}
 }
 
 unittest
 {
 	auto fixture = new UsageTestFixture;
-	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude");
+	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude", AgentDriver.claude);
 	fixture.service.observeReport(1, toPlanUsageReport(jsonParse!RateLimitInfo(
 		`{"rateLimitType":"five_hour","utilization":0.94,"resetsAt":120}`)));
 	fixture.fire();
@@ -742,7 +746,7 @@ unittest
 	fixture.fire();
 	assert(fixture.timer is null);
 	assert(fixture.broadcasts.length == 3);
-	assert("utilization" !in wireWindow(fixture.broadcasts[$ - 1], "five_hour"));
+	assert("utilization" !in wireRow(fixture.broadcasts[$ - 1], "five_hour")["measure"]);
 }
 
 unittest
@@ -753,13 +757,13 @@ unittest
 	fixture.configure("{claude: {}, disabled: {driver: claude, usage_polling_period: never}}");
 	auto enabled = new TestUsageSource;
 	auto disabled = new TestUsageSource;
-	fixture.service.sessionStarted(1, enabled, "shared", "claude");
+	fixture.service.sessionStarted(1, enabled, "shared", "claude", AgentDriver.claude);
 	assert(enabled.requests == 1);
 	assert(fixture.delay == 20.minutes);
 	enabled.settle();
 
 	fixture.now += 1.seconds;
-	fixture.service.sessionStarted(2, disabled, "shared", "disabled");
+	fixture.service.sessionStarted(2, disabled, "shared", "disabled", AgentDriver.claude);
 	fixture.service.observeEvent(2, `{"type":"turn/result"}`);
 	assert(enabled.requests == 1);
 	assert(disabled.requests == 0);
@@ -776,19 +780,19 @@ unittest
 {
 	auto fixture = new UsageTestFixture;
 	auto source = new TestUsageSource;
-	fixture.service.sessionStarted(1, source, "work", "claude");
+	fixture.service.sessionStarted(1, source, "work", "claude", AgentDriver.claude);
 	fixture.service.observeReport(1, toPlanUsageReport(jsonParse!RateLimitInfo(
 		`{"rateLimitType":"five_hour","utilization":0.94,"resetsAt":120}`)));
 	assert(fixture.timer !is null);
 	assert(fixture.broadcasts.length == 1);
-	assert("utilization" in wireWindow(fixture.broadcasts[0], "five_hour"));
+	assert("utilization" in wireRow(fixture.broadcasts[0], "five_hour")["measure"]);
 
 	fixture.nowUnix = 121;
 	fixture.service.observeEvent(1, `{"type":"turn/result"}`);
 
 	assert(fixture.broadcasts.length == 2);
-	auto expired = wireWindow(fixture.broadcasts[1], "five_hour");
-	assert("utilization" !in expired);
+	auto expired = wireRow(fixture.broadcasts[1], "five_hour");
+	assert("utilization" !in expired["measure"]);
 	assert(expired["resets_at"].integer == 120);
 	assert(source.requests == 0);
 	assert(fixture.timer is null);
@@ -799,15 +803,15 @@ unittest
 	import cydo.protocol : AgentUsageMessage;
 
 	auto fixture = new UsageTestFixture;
-	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude");
+	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude", AgentDriver.claude);
 	fixture.service.observeReport(1, toPlanUsageReport(jsonParse!RateLimitInfo(
 		`{"rateLimitType":"five_hour","utilization":0.94,"resetsAt":12000000000}`)));
 	assert(fixture.timer !is null);
 	assert(fixture.deadline == fixture.now + int.max.msecs);
 	assert(fixture.broadcasts.length == 1);
-	auto window = jsonParse!AgentUsageMessage(fixture.broadcasts[0]).windows[0];
+	auto window = jsonParse!AgentUsageMessage(fixture.broadcasts[0]).rows[0];
 	assert(window.id == "five_hour");
-	assert(window.utilization.get == 94);
+	assert(window.measure.utilization.get == 94);
 	assert(window.resets_at.get == 12_000_000_000);
 
 	fixture.fire();
@@ -823,8 +827,8 @@ unittest
 	fixture.fire();
 	assert(fixture.timer is null);
 	assert(fixture.broadcasts.length == 2);
-	window = jsonParse!AgentUsageMessage(fixture.broadcasts[1]).windows[0];
-	assert(window.utilization.isNull);
+	window = jsonParse!AgentUsageMessage(fixture.broadcasts[1]).rows[0];
+	assert(window.measure.utilization.isNull);
 	assert(window.resets_at.get == 12_000_000_000);
 }
 
@@ -836,7 +840,7 @@ unittest
 	auto fixture = new UsageTestFixture;
 	fixture.configure("{claude: {usage_polling_period: {turns: 2}}}");
 	auto source = new TestUsageSource;
-	fixture.service.sessionStarted(1, source, "work", "claude");
+	fixture.service.sessionStarted(1, source, "work", "claude", AgentDriver.claude);
 	assert(source.requests == 1);
 	source.pending.fulfill(toPlanUsageReport(parseClaudeUsageReport(
 		`{"rate_limits_available":true,"rate_limits":{
@@ -845,9 +849,9 @@ unittest
 	assert(fixture.timer !is null);
 	assert(fixture.deadline == fixture.now + int.max.msecs);
 	assert(fixture.broadcasts.length == 1);
-	auto window = jsonParse!AgentUsageMessage(fixture.broadcasts[0]).windows[0];
+	auto window = jsonParse!AgentUsageMessage(fixture.broadcasts[0]).rows[0];
 	assert(window.id == "five_hour");
-	assert(window.utilization.get == 25);
+	assert(window.measure.utilization.get == 25);
 	assert(window.resets_at.get == 12_000_000_000);
 
 	fixture.fire();
@@ -863,8 +867,8 @@ unittest
 	fixture.fire();
 	assert(fixture.timer is null);
 	assert(fixture.broadcasts.length == 2);
-	window = jsonParse!AgentUsageMessage(fixture.broadcasts[1]).windows[0];
-	assert(window.utilization.isNull);
+	window = jsonParse!AgentUsageMessage(fixture.broadcasts[1]).rows[0];
+	assert(window.measure.utilization.isNull);
 	assert(window.resets_at.get == 12_000_000_000);
 }
 
@@ -875,7 +879,7 @@ unittest
 		auto fixture = new UsageTestFixture;
 		fixture.configure("{claude: {usage_polling_period: {turns: 1}}}");
 		auto source = new TestUsageSource;
-		fixture.service.sessionStarted(1, source, "work", "claude");
+		fixture.service.sessionStarted(1, source, "work", "claude", AgentDriver.claude);
 		assert(source.requests == 1);
 
 		fixture.service.observeEvent(1, `{"type":"turn/result"}`);
@@ -911,7 +915,7 @@ unittest
 		auto fixture = new UsageTestFixture;
 		fixture.configure("{claude: {usage_polling_period: {turns: 1}}}");
 		auto source = new TestUsageSource;
-		fixture.service.sessionStarted(1, source, "work", "claude");
+		fixture.service.sessionStarted(1, source, "work", "claude", AgentDriver.claude);
 		assert(source.requests == 1);
 		fixture.service.sessionEnded(1);
 
@@ -928,11 +932,11 @@ unittest
 	fixture.configure("{claude: {usage_polling_period: {turns: 1}}}");
 	auto draining = new TestUsageSource;
 	auto live = new TestUsageSource;
-	fixture.service.sessionStarted(1, draining, "work", "claude");
+	fixture.service.sessionStarted(1, draining, "work", "claude", AgentDriver.claude);
 	assert(draining.requests == 1);
 	draining.settle();
 
-	fixture.service.sessionStarted(2, live, "work", "claude");
+	fixture.service.sessionStarted(2, live, "work", "claude", AgentDriver.claude);
 	assert(live.requests == 1);
 	live.settle();
 
@@ -941,4 +945,20 @@ unittest
 	assert(draining.requests == 1);
 	assert(live.requests == 2);
 	live.settle();
+}
+
+unittest // A session keeps polling on its driver's default after its agent is removed.
+{
+	import core.time : minutes;
+
+	auto fixture = new UsageTestFixture;
+	fixture.configure("{custom: {driver: claude, usage_polling_period: never}}");
+	auto source = new TestUsageSource;
+	fixture.service.sessionStarted(1, source, "work", "custom", AgentDriver.claude);
+	assert(source.requests == 0 && fixture.timer is null);
+
+	fixture.configure("{}");
+	assert(fixture.delay == 20.minutes);
+	fixture.service.observeEvent(1, `{"type":"turn/result"}`);
+	assert(source.requests == 1);
 }
