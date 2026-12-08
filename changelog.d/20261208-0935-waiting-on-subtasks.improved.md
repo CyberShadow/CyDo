@@ -1,0 +1,3 @@
+Tasks wait for their outstanding sub-tasks and questions when a turn ends
+
+CyDo keeps the session open until outstanding results arrive, then delivers them in a new turn. End waits for those results, and End now still closes the session immediately. Stopping a main work turn can let the task settle while work is outstanding. If an unfinished sub-task asks its autonomous parent a question and the parent waits for that sub-task, CyDo reminds the parent to answer and releases the child if its question remains unanswered. Handoff asks you to wait for running sub-tasks and open questions before handing off.

@@ -12,7 +12,8 @@ private enum string mailboxDescription =
 	~ "It may belong to an earlier call. In a call's result, check `status` (`question` or `answered`) "
 	~ "and `qid` for questions and replies, or the child `tid`s in the `tasks` list for batch results. "
 	~ "Question failures returned by a call are tool errors. "
-	~ "When you go idle, queued events arrive as system messages.";
+	~ "When you go idle, queued events arrive as system messages. "
+	~ "Ending your turn while sub-tasks or questions you started are outstanding does not end your task; it waits for them.";
 
 enum string taskToolDescription =
 	"Create sub-tasks that run autonomously and return their output.\n\n"

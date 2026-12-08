@@ -37,7 +37,7 @@ import cydo.agent.contract : Agent, HistoryReplay, DiscoveredSession, Interrupte
 import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
 	ItemResultEvent, ItemStartedEvent, makeUnrecognizedEvent, ProcessExitEvent,
 	ProcessStderrEvent, SessionInitEvent, TranslatedEvent, TurnResultEvent, TurnWorkingEvent,
-	TurnStopEvent, UsageInfo;
+	TurnEndReason, TurnStopEvent, UsageInfo;
 import cydo.agent.session : AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SubmissionHistoryCancelled;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
@@ -1289,6 +1289,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	private bool alive_;
 	private string startupFailure_;
 	private bool turnInProgress;
+	private bool turnAborted;
 	private bool replayMode; // true during session.resume replay
 	private bool closing_;
 	// Tool dispatch is unordered by contract, like the MCP side channel.
@@ -1759,6 +1760,9 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			case "assistant.turn_end":
 				handleAssistantTurnEnd();
 				break;
+			case "abort":
+				turnAborted = turnInProgress;
+				break;
 			case "session.idle":
 				handleSessionIdle();
 				break;
@@ -2024,6 +2028,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		assert(eventId.length > 0, "Copilot assistant.turn_start has no native ID");
 		assert(currentAssistantMessageId_.length == 0,
 			"Copilot assistant message ID leaked into the next sub-turn");
+		turnAborted = false;
 		turnInProgress = true;
 		nextItemIndex = 0;
 		activeTextItem = ActiveTextItem.init;
@@ -2327,6 +2332,9 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		// Include the last text item as "result" so extractResultText can retrieve it.
 		TurnResultEvent trEv;
 		trEv.subtype        = "success";
+		if (turnAborted)
+			trEv.end_reason = TurnEndReason.interrupted;
+		turnAborted = false;
 		trEv.is_error       = false;
 		trEv.num_turns      = 1;
 		trEv.duration_ms    = 0;
@@ -4187,6 +4195,35 @@ unittest
 	assert(stop.type == "turn/stop" && stop.uuid == "native-assistant-1");
 }
 
+@("Copilot reports an interrupted idle result only for the aborted turn")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto session = new CopilotSession(null, 1, "session-123", "", ".");
+	TurnEndReason[] reasons;
+	session.onOutput = (TranslatedEvent event) {
+		if (translatedEventHead(event.translated).type == "turn/result")
+			reasons ~= jsonParse!TurnResultEvent(event.translated).end_reason;
+	};
+	void send(string type, string id)
+	{
+		SdkEvent event;
+		event.timestamp = "2026-03-30T14:29:14.993Z";
+		event.id = id;
+		event.type = type;
+		event.data = jsonParse!(typeof(event.data))(`{}`);
+		session.handleEvent(event);
+	}
+	send("assistant.turn_start", "aborted-turn");
+	send("abort", "abort");
+	send("session.idle", "aborted-idle");
+	send("assistant.turn_start", "following-turn");
+	send("session.idle", "following-idle");
+	drainNextTicks();
+	assert(reasons == [TurnEndReason.interrupted, TurnEndReason.unspecified]);
+}
+
 unittest
 {
 	foreach (terminal; ["assistant.turn_end", "session.idle", "interrupted"])
@@ -5876,4 +5913,42 @@ SH", "test-copilot", release, phase]), null, null, "copilot");
 		guard.assertNotFired();
 		assert(requestPending && exits == [137]);
 	}
+}
+
+@("Copilot consumes abort at idle and across a new native sub-turn")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto session = new CopilotSession(null, 1, "abort-probe", "", ".");
+	TurnEndReason[] reasons;
+	session.onOutput = (TranslatedEvent event) {
+		if (translatedEventHead(event.translated).type == "turn/result")
+			reasons ~= jsonParse!TurnResultEvent(event.translated).end_reason;
+	};
+	void send(string type, string id)
+	{
+		SdkEvent event;
+		event.timestamp = "2026-03-30T14:29:14.993Z";
+		event.id = id;
+		event.type = type;
+		event.data = jsonParse!(typeof(event.data))(`{}`);
+		session.handleEvent(event);
+	}
+	send("abort", "abort-while-idle");
+	send("session.idle", "idle-while-idle");
+	send("assistant.turn_start", "first-turn");
+	send("abort", "abort-first");
+	send("abort", "abort-first-again");
+	send("session.idle", "first-idle");
+	send("session.idle", "first-idle-again");
+	send("assistant.turn_start", "second-turn");
+	send("abort", "abort-second");
+	send("assistant.turn_start", "third-turn");
+	send("session.idle", "third-idle");
+	drainNextTicks();
+	assert(reasons == [TurnEndReason.unspecified, TurnEndReason.interrupted,
+		TurnEndReason.unspecified, TurnEndReason.unspecified]);
+	import std.stdio : writeln;
+	writeln("COPILOT_ABORT_SEQUENCE ", reasons);
 }

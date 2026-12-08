@@ -877,19 +877,19 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				case HeldEndProbe.branchProbeThrows:
 					assert(task.status == TaskStatus.failed && task.error.canFind("rev-parse"));
 					assert(diagnostics == ["Pre-yield check failed"]);
-					assert(scans == 0 && retries == 0 && 1 !in runner.endGateScans_);
+					assert(scans == 0 && retries == 0 && 1 !in runner.endScans_);
 					closed();
 					break;
 				case HeldEndProbe.scanSetupThrows:
 					expect(1, 0, [], 0, diskSetupError);
 					assert(task.status == TaskStatus.failed && task.error == diskSetupError);
 					assert(diagnostics == ["Disk usage evaluation failed"]);
-					assert(1 !in runner.endGateScans_);
+					assert(1 !in runner.endScans_);
 					closed();
 					break;
 				case HeldEndProbe.sharedTmpOverlap:
 					held();
-					assert(1 in runner.endGateScans_);
+					assert(1 in runner.endScans_);
 					auto path = task.launch.sandbox.sharedTmpPath;
 					auto endRun = runner.sharedTmpRuns_.trackedRunForTest(path, 1);
 					assert(endRun !is null);
@@ -900,7 +900,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					pendingScan.fulfill(diskEvaluation);
 					drainNextTicks();
 					expect(1, 1, [YieldGate.diskCleanup], 2);
-					assert(1 !in runner.endGateScans_);
+					assert(1 !in runner.endScans_);
 					assert(runner.sharedTmpRuns_.trackedRunForTest(path, 1) is endRun);
 					break;
 				case HeldEndProbe.clean:
@@ -940,13 +940,30 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					held();
 					expect(1, 1, [], 0);
 					runner.requestTaskEnd(1);
-					assert(1 in runner.endGateScans_);
+					assert(1 in runner.endScans_);
 					closed();
 					pendingScan.fulfill(diskEvaluation);
 					drainNextTicks();
 					expect(1, 1, [], 0);
 					closed();
-					assert(1 !in runner.endGateScans_);
+					assert(diagnostics.length == 0);
+					session.exit(0);
+					drainNextTicks();
+					assert(1 !in runner.endScans_);
+					assert(runner.sessionForTask(1) is null && task.turns.owed.isNull);
+					task.status = TaskStatus.active;
+					pendingScan = new Promise!DiskEvaluation;
+					runner.resumeTask(1).ignoreResult();
+					drainNextTicks();
+					assert(agent.session !is session);
+					session = agent.session;
+					runner.requestTaskEnd(1);
+					held();
+					assert(scans == 2);
+					pendingScan.fulfill(DiskEvaluation.init);
+					drainNextTicks();
+					assert(diagnostics.length == 0 && retries == 0);
+					closed();
 					break;
 				case HeldEndProbe.endNowPending:
 					held();
@@ -1046,7 +1063,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					drainNextTicks();
 					held();
 					expect(1, 1, [], 0);
-					assert(1 !in runner.endGateScans_);
+					assert(1 in runner.endScans_);
 					runner.requestDead(1, null, EndMode.cancelTurn).ignoreResult();
 					closed(EndMode.cancelTurn, false);
 					break;
@@ -1115,7 +1132,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				tasks[1].turns.observeTurn();
 				backend.rebuildWaits();
 				assert(backend.hasLiveBatchOwner(1) && backend.hasBatchChild(1));
-				assert(backend.hasRestoredWork(1));
+				assert(backend.hasOutstandingWork(1));
 				backend.pumpRestoredMailboxes();
 				socketManager.loop();
 				assert(wakeRequests == 0 && preparedAnswers.length == 0);
@@ -1134,7 +1151,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				assert(deliveries == 0 && failedDeliveries == 0);
 				assert(tasks[1].status == TaskStatus.active);
 
-				assert(!backend.hasRestoredWork(1));
+				assert(!backend.hasOutstandingWork(1));
 				session.result();
 				assert(tasks[1].processQueue.deadPending && !session.stdinClosed);
 				drainNextTicks();
@@ -1942,7 +1959,7 @@ unittest
 			},
 		));
 		backend.rebuildWaits();
-		runner.host_.hasRestoredWork = &backend.hasRestoredWork;
+		runner.host_.hasOutstandingWork = &backend.hasOutstandingWork;
 		runner.host_.pump = &backend.pump;
 		runner.host_.unparkMailbox = &backend.unparkMailbox;
 		if (mode != "unparked")
@@ -1952,7 +1969,7 @@ unittest
 			assert(attempts == ["original"] && refusals == ["original refused"]);
 			assert(!backend.pump(1), "Original refusal must park the mailbox");
 		}
-		assert(backend.hasRestoredWork(1) && !delivered);
+		assert(backend.hasOutstandingWork(1) && !delivered);
 
 		if (mode == "active turn")
 		{
@@ -1983,12 +2000,12 @@ unittest
 		assert(attempts == (mode == "unparked" ? ["replacement"] : ["original", "replacement"]));
 		if (mode == "replacement refuses")
 		{
-			assert(!delivered && backend.hasRestoredWork(1));
+			assert(!delivered && backend.hasOutstandingWork(1));
 			assert(refusals == ["original refused", "replacement refused"]);
 			assert(!backend.pump(1), "Replacement refusal must park the mailbox again");
 		}
 		else
-			assert(delivered && !backend.hasRestoredWork(1));
+			assert(delivered && !backend.hasOutstandingWork(1));
 	}
 }
 

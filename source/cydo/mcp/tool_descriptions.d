@@ -367,6 +367,11 @@ unittest
 	assert(toolsList.tools[$ - 2].name == "Ask");
 	assert(toolsList.tools[$ - 1].name == "Answer");
 
+	enum waitingSentence = "Ending your turn while sub-tasks or questions you started are outstanding "
+		~ "does not end your task; it waits for them.";
+	assert(toolsList.tools[$ - 2].description.canFind(waitingSentence));
+	assert(toolsList.tools[$ - 1].description.canFind(waitingSentence));
+
 	ToolDef taskTool;
 	ToolDef handoffTool;
 	bool foundTask;
@@ -385,6 +390,7 @@ unittest
 		}
 	}
 	assert(foundTask);
+	assert(taskTool.description.canFind(waitingSentence));
 	assert(foundHandoff);
 
 	auto creatableSuffix = "\n\nAvailable task types:\n\n"

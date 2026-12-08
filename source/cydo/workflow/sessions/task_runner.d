@@ -29,7 +29,7 @@ import cydo.agent.session : AbortedToolCallCorrection, AgentSession, EndingCause
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 	ToolDescriptionViolation, buildCydoSessionTools, buildRenderedCydoToolsList,
 	checkToolDescriptionViolations;
-import cydo.protocol : SessionInitEvent, SessionMetadataEvent, TaskReloadReason, translatedEventHead;
+import cydo.protocol : SessionInitEvent, SessionMetadataEvent, TaskReloadReason, TurnEndReason, translatedEventHead;
 import cydo.domain.usage.model_keys : usageModelKey;
 import cydo.protocol : ContentBlock, ItemDeltaEvent, ItemStartedEvent, ProcessExitEvent,
 	ProcessStderrEvent, TaskOverrides, TranslatedEvent, markdownLiteral, translatedEventAs;
@@ -293,24 +293,18 @@ unittest
 		TranslatedEvent(`{"type":"item/started"`, null)));
 }
 
-/// Whether a translated turn/result event reports a terminal agent error
-/// (e.g. Codex usage limit exceeded) instead of a normal completion.
-private bool isErrorTurnResult(string translated)
+@JSONPartial private struct TurnResultProbe
 {
-	@JSONPartial struct ResultProbe
-	{
-		@JSONOptional bool is_error;
-	}
-
-	return translatedEventAs!ResultProbe(translated).is_error;
+	@JSONOptional bool is_error;
+	@JSONOptional TurnEndReason end_reason;
 }
 
 unittest
 {
-	assert(isErrorTurnResult(
-		`{"type":"turn/result","subtype":"error","is_error":true,"result":"limit"}`));
-	assert(!isErrorTurnResult(`{"type":"turn/result","subtype":"success","result":"ok"}`));
-	assert(!isErrorTurnResult(`{"type":"turn/result"}`));
+	assert(translatedEventAs!TurnResultProbe(
+		`{"type":"turn/result","subtype":"error","is_error":true,"result":"limit"}`).is_error);
+	assert(!translatedEventAs!TurnResultProbe(`{"type":"turn/result","subtype":"success","result":"ok"}`).is_error);
+	assert(!translatedEventAs!TurnResultProbe(`{"type":"turn/result"}`).is_error);
 }
 
 enum HistoryOwner { none, unbound, bound }
@@ -452,7 +446,8 @@ struct TaskSessionRunnerHost
 	Promise!SubmissionOutcome delegate(int tid, AgentSession target, TurnClaim claim, MemoryKillNotice notice) sendMemoryKillResume;
 	int[] delegate() snapshotTaskIds;
 	bool delegate(const TaskData* td) isSingletonTask;
-	bool delegate(int tid) hasRestoredWork;
+	bool delegate(int tid) hasOutstandingWork;
+	bool delegate(int tid, AgentSession target) breakWaitCycles;
 	bool delegate() shuttingDown;
 	TaskTypeCatalog taskTypeCatalog;
 }
@@ -563,7 +558,8 @@ class TaskSessionRunner
 	package(cydo) CodexForkSourceOperation[int] forkSourceOperations_;
 	private ulong nextDiskGateToken_;
 	package(cydo) PendingDiskExit[int] pendingDiskExits_;
-	package(cydo) ulong[int] endGateScans_;
+	private struct EndScan { ulong token; void delegate(SharedTmpExclusivity) finish; }
+	package(cydo) EndScan[int] endScans_;
 
 	void discardPendingExit(int tid)
 	{
@@ -587,6 +583,13 @@ class TaskSessionRunner
 	this(TaskSessionRunnerHost host)
 	{
 		host_ = host;
+		version (unittest)
+		{
+			if (host_.hasOutstandingWork is null)
+				host_.hasOutstandingWork = (int) => false;
+			if (host_.breakWaitCycles is null)
+				host_.breakWaitCycles = (int, AgentSession) => false;
+		}
 	}
 
 	private void completeIdleSubtask(TaskData* task)
@@ -680,19 +683,24 @@ class TaskSessionRunner
 		auto task = requireTask(tid, "End gates require a live task");
 		if (task.turns.failed || task.nativeUndoBlocksDelivery)
 			return endTask(tid);
-		auto session = sessionForTask(tid);
+		if (auto scan = tid in endScans_)
+		{
+			if (auto finish = scan.finish)
+			{
+				endScans_.remove(tid);
+				finish(sharedTmpRuns_.exclusivity(task.launch.sandbox.sharedTmpPath, tid));
+			}
+			return;
+		}
 		ulong token;
 		runYieldGates(task, task.launch.sandbox.isolate_filesystem, {
-			endGateScans_[tid] = token = ++nextDiskGateToken_;
-		}, () {
-			if (endGateScans_.get(tid, 0) != token)
-				return Nullable!SharedTmpExclusivity.init;
-			endGateScans_.remove(tid);
-			if (sessionForTask(tid) is session && !sessionEnding(tid)
-				&& !host_.shuttingDown() && task.turns.endRequested && task.turns.quiescent)
-				return Nullable!SharedTmpExclusivity(sharedTmpRuns_.exclusivity(task.launch.sandbox.sharedTmpPath, tid));
-			tracef("Discarding stale disk evaluation for tid=%d token=%s", tid, token);
-			return Nullable!SharedTmpExclusivity.init;
+			endScans_[tid] = EndScan(token = ++nextDiskGateToken_);
+		}, (void delegate(SharedTmpExclusivity) finish) {
+			auto scan = tid in endScans_;
+			if (scan is null || scan.token != token)
+				return;
+			scan.finish = finish;
+			resettleIdle(tid);
 		}, () => endTask(tid), (Exception e, string subject) {
 			failDiskGateEvaluation(tid, e, subject);
 			endTask(tid);
@@ -700,7 +708,7 @@ class TaskSessionRunner
 	}
 
 	private void runYieldGates(TaskData* task, bool isolateFilesystem,
-		void delegate() beginScan, Nullable!SharedTmpExclusivity delegate() takeCurrentScan,
+		void delegate() beginScan, void delegate(void delegate(SharedTmpExclusivity) finish) scanDone,
 		void delegate() pass, void delegate(Exception, string) fail)
 	{
 		auto tid = task.tid;
@@ -744,18 +752,16 @@ class TaskSessionRunner
 		}
 		beginScan();
 		evaluationPromise.then((DiskEvaluation evaluation) {
-			auto exclusivity = takeCurrentScan();
-			if (exclusivity.isNull)
-				return;
-			auto diskFinding = checkDiskCleanupGate(evaluation, threshold,
-				taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir, exclusivity.get);
-			if (shouldRetryYieldGate(host_.getTask(tid).naggedYieldGates, diskFinding))
-				refuseYield(tid, diskFinding);
-			else
-				pass();
+			scanDone((SharedTmpExclusivity exclusivity) {
+				auto diskFinding = checkDiskCleanupGate(evaluation, threshold,
+					taskDir, temporaryDir, sharedTmpDir, hostTemporaryDir, exclusivity);
+				if (shouldRetryYieldGate(host_.getTask(tid).naggedYieldGates, diskFinding))
+					refuseYield(tid, diskFinding);
+				else
+					pass();
+			});
 		}, (Exception e) {
-			if (!takeCurrentScan().isNull)
-				fail(e, "Disk usage evaluation failed");
+			scanDone((SharedTmpExclusivity) => fail(e, "Disk usage evaluation failed"));
 		}).except(&failFast).ignoreResult();
 	}
 
@@ -1809,7 +1815,8 @@ public:
 			auto turnText = taskAgent.extractResultText(ev.translated);
 			// A delivered question retains its existing error and close semantics.
 			bool preservesOutcome = purpose == TurnPurpose.aside && !current.turns.resultHadQuestionDelivery;
-			bool failed = !preservesOutcome && isErrorTurnResult(ev.translated);
+			auto outcome = translatedEventAs!TurnResultProbe(ev.translated);
+			bool failed = !preservesOutcome && outcome.is_error;
 			bool hasOnYield = taskHasOnYield(current);
 			bool batchWaiting = host_.hasLiveBatchOwner(tid);
 			bool awaited = batchWaiting && current.pendingContinuation is null && !hasOnYield;
@@ -1817,7 +1824,9 @@ public:
 				? turnFailureReason(ev.translated, turnText) : null;
 			bool failedYield = inYieldGateWindow(current) && failed && awaited;
 			bool wasBusy = current.turns.busy;
-			current.turns.turnResult(TurnResult(failureReason, failedYield, batchWaiting));
+			endScans_.remove(tid);
+			current.turns.turnResult(TurnResult(failureReason, failedYield, batchWaiting),
+				outcome.end_reason == TurnEndReason.interrupted);
 			if (wasBusy && current.turns.quiescent)
 				host_.publishTaskSnapshot(tid);
 			if (current.status == TaskStatus.failed)
@@ -2001,6 +2010,7 @@ public:
 				enforce((*binding).owner is session,
 					"Exiting session does not own its live history binding");
 			auto current = host_.getTask(tid);
+			endScans_.remove(tid);
 			if (current !is null)
 			{
 				if (current.turns.detach())
@@ -2202,17 +2212,17 @@ public:
 					pendingDiskExits_[tid] = PendingDiskExit(token,
 						current.history.generation, current.status, exitCode, sharedTmpRun);
 					diskExitPending = true;
-				}, () {
+				}, (void delegate(SharedTmpExclusivity) finish) {
 					auto pending = tid in pendingDiskExits_;
 					if (pending is null || pending.token != token)
-						return Nullable!SharedTmpExclusivity.init;
+						return;
 					auto exit = *pending;
 					auto exclusivity = sharedTmpRuns_.finish(exit.sharedTmpRun);
 					pendingDiskExits_.remove(tid);
 					if (exitStillAwaited(tid, exit))
-						return Nullable!SharedTmpExclusivity(exclusivity);
-					tracef("Discarding stale disk evaluation for tid=%d token=%s", tid, token);
-					return Nullable!SharedTmpExclusivity.init;
+						finish(exclusivity);
+					else
+						tracef("Discarding stale disk evaluation for tid=%d token=%s", tid, token);
 				}, () => finishTaskExit(tid, exitCode),
 					(Exception e, string subject) => failDiskGateEvaluation(tid, e, subject));
 				return;
@@ -2370,7 +2380,7 @@ public:
 			// The completed transition settles mailbox questions, so preserve
 			// startup recovery for singletons with restored work.
 			if (td.status == TaskStatus.alive && host_.isSingletonTask(td)
-				&& !host_.hasRestoredWork(tid))
+				&& !host_.hasOutstandingWork(tid))
 				host_.transitionTask(tid, TaskStatus.alive, TaskStatus.completed,
 					TaskNotificationChange.preserve);
 			else if (td.status == TaskStatus.alive || td.status == TaskStatus.active
@@ -2403,7 +2413,7 @@ public:
 		// Active tasks can owe restored results after another event released
 		// their carrier. Capture restored work before waking the task.
 		bool restoredWork = (status == TaskStatus.active || status == TaskStatus.waiting)
-			&& host_.hasRestoredWork(tid);
+			&& host_.hasOutstandingWork(tid);
 		if (status == TaskStatus.active || (status == TaskStatus.waiting && !restoredWork))
 			resumeActiveTask(tid, !restoredWork, interruption);
 		else if (interruption.memoryKill.isNull)
@@ -2473,13 +2483,20 @@ public:
 		settleIdle(tid);
 	}
 
+	void resettleIdle(int tid)
+	{
+		if (auto task = host_.getTask(tid))
+			if (task.turns.quiescent)
+				settleIdle(tid);
+	}
+
 	private void settleIdle(int tid)
 	{
 		auto current = requireTask(tid, "Idle settlement requires a live task");
 		assert(current.turns.quiescent);
 		if (host_.shuttingDown() || sessionEnding(tid) || host_.pump(tid))
 			return;
-		auto owed = current.turns.takeResult();
+		auto owed = current.turns.owed;
 		auto result = owed.get(TurnResult(current.turns.failureReason,
 			false, host_.hasLiveBatchOwner(tid)));
 		bool failed = result.failureReason.length > 0;
@@ -2502,23 +2519,23 @@ public:
 		bool hasOnYield = taskHasOnYield(current);
 		bool awaited = result.batchWaiting && current.pendingContinuation is null && !hasOnYield;
 
-		// The agent ended its turn with work still running in the
-		// background. Either it waits for that work (it starts a turn of
-		// its own when the work reports) or it forgot about it, and only
-		// the agent can tell: ask it, once per piece of work. An agent
-		// that ends its turn again with nothing new running is waiting.
-		// Only an accepted continuation (which ends this session whatever
-		// it left running) and a failed turn are final regardless.
+		// Native background work can need a reminder. CyDo work resumes
+		// through the mailbox when results arrive.
 		auto running = session.backgroundWork;
-		if (running.length > 0 && current.pendingContinuation is null
-			&& !failed)
+		if (current.pendingContinuation is null && !failed
+			&& (running.length > 0 || (!current.turns.interrupted && host_.hasOutstandingWork(tid))))
 		{
-			if (current.turns.remindBackgroundWork(running))
+			if (!current.turns.interrupted && host_.breakWaitCycles(tid, session))
+			{
+				host_.publishTaskSnapshot(tid);
+				return;
+			}
+			if (running.length > 0 && current.turns.remindBackgroundWork(running))
 			{
 				host_.sendBackgroundWorkReminder(tid, session, running);
 				host_.publishTaskSnapshot(tid);
 			}
-			else if (current.status == TaskStatus.waiting)
+			else if (owed.isNull || current.status == TaskStatus.waiting)
 				host_.publishTaskSnapshot(tid);
 			else
 				host_.transitionTaskFrom(tid,
@@ -2564,6 +2581,7 @@ public:
 			runEndGates(tid);
 		else if (!owed.isNull)
 		{
+			current.turns.takeResult();
 			host_.onTaskTurnCompletedAlive(tid);
 			return;
 		}
@@ -2944,7 +2962,7 @@ unittest
 			snapshotTaskIds: () => [tid],
 			publishTaskSnapshot: (int tid) {},
 			isSingletonTask: (const TaskData* td) => singleton,
-			hasRestoredWork: (int id) => restoredWork,
+			hasOutstandingWork: (int id) => restoredWork,
 			transitionTask: (int id, TaskStatus from, TaskStatus to,
 				TaskNotificationChange notification) {
 				assert(id == tid && task.status == from);
@@ -6936,7 +6954,7 @@ version (unittest) package(cydo) final class MemoryExitFixture
 			publishTaskSnapshot = (int tid) {};
 			broadcastTask = (int tid, TranslatedEvent event) {};
 			hasLiveBatchOwner = (int tid) => true;
-			hasRestoredWork = (int tid) => false;
+			hasOutstandingWork = (int tid) => false;
 			hasPendingChildQuestion = (int tid) => pendingQuestion;
 			sendPendingChildAnswerReminder = (int tid, AgentSession target) => false;
 			pump = (int tid) => false;
@@ -7243,7 +7261,7 @@ unittest // Pool allocation occurs at the launch boundary and is sticky on failu
 			currentConfig: () => &config,
 			snapshotTaskIds: () => [tid],
 			shuttingDown: () => false,
-			hasRestoredWork: id => false,
+			hasOutstandingWork: id => false,
 			hasLiveBatchOwner: id => false,
 			pump: id => false,
 			publishTaskSnapshot: (int id) {},

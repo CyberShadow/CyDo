@@ -755,6 +755,7 @@ class App
 			claimTurn: (int tid, TurnPurpose purpose) => taskSessionRunner.claimTurn(tid, purpose),
 			settleClaim: (int tid, TurnClaim claim, SubmissionOutcome outcome) =>
 				taskSessionRunner.settleClaim(tid, claim, outcome),
+			resettleIdle: (int tid) => taskSessionRunner.resettleIdle(tid),
 			sendTaskMessage: (int tid, AgentSession target, TurnClaim claim, const(ContentBlock)[] content,
 				const(ContentBlock)[] broadcastContent, string cydoMeta, string nonce, void delegate(TaskData*) commit) {
 				return sendTaskMessage(tid, target, claim, content, broadcastContent, cydoMeta, nonce,
@@ -1013,7 +1014,8 @@ class App
 			sendMemoryKillResume: &sendMemoryKillResume,
 			snapshotTaskIds: &snapshotTaskIdsForResume,
 			isSingletonTask: &isSingletonTask,
-			hasRestoredWork: &workflowTools.hasRestoredWork,
+			hasOutstandingWork: &workflowTools.hasOutstandingWork,
+			breakWaitCycles: &workflowTools.breakWaitCycles,
 			shuttingDown: () => shuttingDown,
 			taskTypeCatalog: taskTypeCatalog,
 		));
@@ -10208,7 +10210,7 @@ version (unittest) private final class PendingBatchDeletionFixture
 
 	void assertBatchCleared()
 	{
-		assert(!app.workflowTools.hasRestoredWork(parent));
+		assert(!app.workflowTools.hasOutstandingWork(parent));
 		assert(app.persistence.loadTaskDeps().length == 0);
 	}
 }
@@ -10285,7 +10287,7 @@ unittest // A privileged refusal during restart settles the restored batch.
 			getTask: (int id) => id in app.tasks,
 			snapshotTaskIds: () => [f.deleted],
 			isSingletonTask: (const TaskData*) => false,
-			hasRestoredWork: &app.workflowTools.hasRestoredWork,
+			hasOutstandingWork: &app.workflowTools.hasOutstandingWork,
 			hasLiveBatchOwner: &app.workflowTools.hasLiveBatchOwner,
 			pump: &app.workflowTools.pump,
 			publishTaskSnapshot: (int id) {},
@@ -13550,7 +13552,53 @@ unittest { testSubmissionThroughExit("held End with pending continuation"); }
 @("held End overtaken by exit")
 unittest { testSubmissionThroughExit("held End overtaken by exit"); }
 
-version (unittest) private void testSubmissionThroughExit(string scenario)
+version (unittest) private enum ObsoleteEndScanOutcome { pass, retry, fail }
+
+@("A completed browser turn starts a fresh held-End disk scan")
+unittest
+{
+	foreach (outcome; [ObsoleteEndScanOutcome.pass, ObsoleteEndScanOutcome.retry, ObsoleteEndScanOutcome.fail])
+		testSubmissionThroughExit("held End disk scan superseded by browser turn", true, outcome);
+}
+
+@("Disk refusal starts a held-End gate turn and still closes")
+unittest { testSubmissionThroughExit("held End disk scan refusal retries"); }
+
+@("An answer reminder precedes a fresh held-End disk scan")
+unittest { testSubmissionThroughExit("held End disk scan precedes owed question"); }
+
+@("MCP-first native turns invalidate a pending End scan")
+unittest { testSubmissionThroughExit("held End MCP first"); }
+
+@("A pending End scan survives a rejected browser claim")
+unittest { testSubmissionThroughExit("held End disk scan with rejected claim"); }
+
+@("Held End runs after MCP-first answer delivery")
+unittest { testSubmissionThroughExit("held End MCP first with delivery"); }
+
+@("Withdrawing a parked Ask runs the answer reminder before fresh End gates")
+unittest
+{
+	foreach (withdrawFirst; [false, true])
+		foreach (outcome; [ObsoleteEndScanOutcome.pass, ObsoleteEndScanOutcome.retry, ObsoleteEndScanOutcome.fail])
+			testSubmissionThroughExit("held End disk scan with parked Ask and owed question", withdrawFirst, outcome);
+}
+
+@("Withdrawal alone preserves waiting after a refused Ask without a later turn")
+unittest { testSubmissionThroughExit("held End fixture only mailbox withdrawal without a later turn"); }
+
+@("An interactive task settles after mailbox withdrawal during a rejected browser claim")
+unittest
+{
+	foreach (withdrawFirst; [false, true])
+		testSubmissionThroughExit("held End fixture only mailbox withdrawal during browser claim", withdrawFirst);
+}
+
+@("MCP admission with a pending rejected browser claim holds End without opening a turn")
+unittest { testSubmissionThroughExit("held End MCP first with pending browser claim"); }
+
+version (unittest) private void testSubmissionThroughExit(string scenario, bool withdrawFirst = true,
+	ObsoleteEndScanOutcome scanOutcome = ObsoleteEndScanOutcome.pass)
 {
 	import std.algorithm : canFind, endsWith, find, startsWith;
 	import std.conv : to;
@@ -13591,7 +13639,12 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	bool gatePurpose = scenario == "purpose: gate retry";
 	bool liveSubtaskSteering = scenario == "live subtask steering";
 	bool heldEnd = scenario.startsWith("held End");
+	bool mailboxWithdrawal = scenario.startsWith("held End fixture only mailbox withdrawal");
+	bool parkedAskReminder = scenario == "held End disk scan with parked Ask and owed question";
 	bool heldEndGate = scenario.startsWith("held End gate");
+	bool endDiskProbe = scenario.startsWith("held End disk scan") || scenario.startsWith("held End MCP first");
+	auto firstDiskScan = new Promise!DiskEvaluation;
+	auto secondDiskScan = new Promise!DiskEvaluation;
 	bool historyCancelledGate = scenario == "held End gate history cancelled after send";
 	bool undoIdleAfterRefusal = scenario == "held End gate refused before undo becomes idle";
 	bool mootGateRefusal = historyCancelledGate || undoIdleAfterRefusal;
@@ -13622,6 +13675,8 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	}
 	mkdirRecurse(buildPath(defs, "gates"));
 	write(buildPath(defs, "gates", "missing_outputs.md"), "{{missing_outputs}}\n");
+	if (endDiskProbe)
+		write(buildPath(defs, "gates", "disk_cleanup.md"), "Clean disk now\n");
 	write(buildPath(defs, "prompts", "start.md"), "{{task_description}}\n");
 	write(buildPath(defs, "task-types.yaml"),
 		"user_entry_points:\n"
@@ -13647,6 +13702,8 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.config.system_keyword = "SYSTEM";
+	if (endDiskProbe)
+		fixture.app.config.disk_cleanup_threshold_bytes = 1;
 	fixture.app.config.workspaces = [WorkspaceConfig(name: "test", root: root)];
 	fixture.app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
 	fixture.app.taskTypeCatalog = new TaskTypeCatalog(fixture.app.configDir, defs,
@@ -13676,7 +13733,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			fixture.app.persistence.setNeedsAttention(tid, needsAttention);
 		},
 		onTaskTerminal: (int tid) {
-			if (questionAutoEnd)
+			if (questionAutoEnd || mailboxWithdrawal || parkedAskReminder)
 				fixture.app.workflowTools.onTaskTerminal(tid);
 			if (scenario == "terminal mailbox wake" || scenario.startsWith("mailbox rejected"))
 			{
@@ -13707,6 +13764,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			recoveryDiagnostics ~= subject ~ ": " ~ body;
 		},
 		taskAlive: (int tid) => fixture.app.taskSessionRunner.sessionForTask(tid) !is null,
+		claimTurn: (int tid, TurnPurpose purpose) => fixture.app.taskSessionRunner.claimTurn(tid, purpose),
 		getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks),
 		loadTaskDeps: &fixture.app.persistence.loadTaskDeps,
 		persistAddTaskDep: &fixture.app.persistence.addTaskDep,
@@ -13757,6 +13815,11 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			fixture.app.sendTaskMessage(tid, target, claim, blocks, broadcastContent, meta, nonce, acceptedSubmissionMutation: commit),
 		settleClaim: (int tid, TurnClaim claim, SubmissionOutcome outcome) =>
 			fixture.app.taskSessionRunner.settleClaim(tid, claim, outcome),
+		onNextTick: (void delegate() cb) { onNextTick(socketManager, cb); },
+		resettleIdle: (int tid) {
+			if (mailboxWithdrawal || endDiskProbe)
+				fixture.app.taskSessionRunner.resettleIdle(tid);
+		},
 		sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim,
 			const(ContentBlock)[] blocks, string meta, string nonce, void delegate(TaskData*) commit) =>
 			fixture.app.sendTaskMessage(tid, target, claim, blocks, null, meta, nonce, acceptedSubmissionMutation: commit),
@@ -13794,6 +13857,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			fixture.app.broadcastTaskUpdate(tid);
 		},
 		pump: (int tid) => fixture.app.workflowTools.pump(tid),
+		hasOutstandingWork: (int tid) => (endDiskProbe || mailboxWithdrawal) && fixture.app.workflowTools.hasOutstandingWork(tid),
 		hasLiveBatchOwner: (int tid) => ((gatePurpose || liveSubtaskSteering) && fixture.app.workflowTools.hasLiveBatchOwner(tid))
 			|| scenario == "yield retry wake" || consumerAutoEnd || answerReminder
 			|| emptyMailboxAtGrant || awaitedDeliveryRefusal,
@@ -13803,6 +13867,8 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		resolveSharedTmpPath: (int tid) => buildPath(root, "shared-tmp"),
 		evaluateDiskUsage: (int tid) {
 			++diskScans;
+			if (endDiskProbe)
+				return diskScans == 1 ? firstDiskScan : secondDiskScan;
 			return mootGateRefusal
 				? reject!DiskEvaluation(new Exception("Unexpected disk scan after moot End gate refusal"))
 				: resolve(DiskEvaluation.init);
@@ -13825,7 +13891,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 		sendBackgroundWorkReminder: &fixture.app.sendBackgroundWorkReminder,
 		onTaskTurnCompletedAlive: (int tid) {
 			++completedTurns;
-			if (completionScenario)
+			if (completionScenario || mailboxWithdrawal)
 				fixture.app.onTaskTurnCompletedAlive(tid);
 		},
 		recordChildTerminal: (int tid) => false,
@@ -14094,7 +14160,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 				old.accept(index, AgentSubmissionReceipt.appServerAccepted);
 				drainNextTicks();
 			}
-			void question(string text, bool presented = true)
+			int question(string text, bool presented = true)
 			{
 				auto asker = app.persistence.createTask();
 				app.tasks[asker] = TaskData(asker, "test", projectPath);
@@ -14107,6 +14173,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 				}
 				app.workflowTools.handleAsk(asker.to!string, new RecordingEnricher, text, createdTid, new ToolCallCancellation).ignoreResult();
 				drainNextTicks();
+				return asker;
 			}
 			void assertClose(EndMode mode = EndMode.finishTurn)
 			{
@@ -14117,6 +14184,22 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 				drainNextTicks();
 				assert(old.closes == 1 && old.inputClosed && old.endMode == mode);
 			}
+			void completeObsoleteScan()
+			{
+				if (scanOutcome == ObsoleteEndScanOutcome.fail)
+					firstDiskScan.reject(new Exception("obsolete scan failed"));
+				else
+				{
+					DiskEvaluation evaluation;
+					if (scanOutcome == ObsoleteEndScanOutcome.retry)
+						evaluation.usage.totalBytes = 1;
+					firstDiskScan.fulfill(evaluation);
+				}
+				drainNextTicks();
+				assertHeld();
+				assert(launchDiagnostics.length == 0 && yieldWakes == 0);
+			}
+
 			size_t heldSnapshots()
 			{
 				return fixture.socket.sent.count!(frame =>
@@ -14126,6 +14209,208 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 
 			switch (scenario)
 			{
+			case "held End disk scan superseded by browser turn":
+				result();
+				end();
+				assertHeld();
+				assert(diskScans == 1);
+				app.handleUserMessage(fixture.socket, testBrowserSubmission(createdTid, "browser supersedes the scan",
+					"00000000-0000-4000-8000-000000000250"));
+				drainNextTicks();
+				assert(old.sendCalls == 2);
+				accept(1);
+				result();
+				assertHeld();
+				assert(diskScans == 2);
+				completeObsoleteScan();
+				assert(task.status != TaskStatus.failed && diskScans == 2);
+				secondDiskScan.fulfill(DiskEvaluation.init);
+				assertClose();
+				assert(yieldWakes == 0);
+				break;
+			case "held End disk scan refusal retries":
+				result();
+				end();
+				assertHeld();
+				assert(diskScans == 1);
+				DiskEvaluation high;
+				high.usage.totalBytes = 1;
+				firstDiskScan.fulfill(high);
+				drainNextTicks();
+				assertHeld();
+				assert(old.sendCalls == 2 && yieldWakes == 1);
+				assert(task.naggedYieldGates.contains(YieldGate.diskCleanup));
+				assert(old.contents[1][0].text.canFind("Clean disk now"));
+				accept(1);
+				assert(task.turns.turnPurpose == TurnPurpose.gate);
+				result();
+				assertClose();
+				assert(diskScans == 1 && yieldWakes == 1 && launchDiagnostics.length == 0);
+				break;
+			case "held End disk scan with parked Ask and owed question":
+				result();
+				end();
+				assertHeld();
+				assert(diskScans == 1);
+				question("first question needs an answer", false);
+				assert(old.sendCalls == 2);
+				accept(1);
+				assert(task.turns.turnOpen);
+				auto parkedAsker = question("second question will be withdrawn", false);
+				assert(old.sendCalls == 2);
+				result();
+				assert(old.sendCalls == 3 && task.turns.busy && !task.turns.turnOpen);
+				old.reject(2, "second question refused");
+				drainNextTicks();
+				assert(task.status == TaskStatus.waiting && task.turns.quiescent && !task.turns.owed.isNull);
+				assert(app.workflowTools.describeWait(createdTid).queued_events == 1);
+
+				if (!withdrawFirst)
+				{
+					completeObsoleteScan();
+					assert(old.sendCalls == 3 && diskScans == 1);
+				}
+				app.transitionTask(parkedAsker, TaskStatus.waiting, TaskStatus.completed, TaskNotificationChange.preserve);
+				drainNextTicks();
+				assertHeld();
+				assert(old.sendCalls == 4 && diskScans == 1);
+				assert(old.contents[3][0].text.canFind("first question needs an answer"));
+				accept(3);
+				result();
+				assertHeld();
+				assert(diskScans == 2 && old.sendCalls == 4);
+				if (withdrawFirst)
+					completeObsoleteScan();
+				secondDiskScan.fulfill(DiskEvaluation.init);
+				assertClose();
+				assert(launchDiagnostics.length == 0 && yieldWakes == 0);
+				break;
+			case "held End disk scan precedes owed question":
+				result();
+				end();
+				assertHeld();
+				assert(diskScans == 1);
+				app.handleUserMessage(fixture.socket, testBrowserSubmission(createdTid, "one more turn before End",
+					"00000000-0000-4000-8000-000000000251"));
+				drainNextTicks();
+				accept(1);
+				question("answer requested during the newer turn");
+				result();
+				assertHeld();
+				assert(old.sendCalls == 3 && diskScans == 1);
+				assert(old.contents[2][0].text.canFind("answer requested during the newer turn"));
+				firstDiskScan.reject(new Exception("Scan invalidated before the answer reminder"));
+				drainNextTicks();
+				assertHeld();
+				assert(launchDiagnostics.length == 0);
+				accept(2);
+				assert(task.turns.turnPurpose == TurnPurpose.aside);
+				result();
+				assertHeld();
+				assert(diskScans == 2 && old.sendCalls == 3);
+				secondDiskScan.fulfill(DiskEvaluation.init);
+				assertClose();
+				break;
+			case "held End disk scan with rejected claim":
+				end();
+				result();
+				assertHeld();
+				assert(diskScans == 1 && !task.turns.owed.isNull);
+				foreach (_; 0 .. 3)
+					app.taskSessionRunner.resettleIdle(createdTid);
+				drainNextTicks();
+				assertHeld();
+				assert(diskScans == 1 && old.sendCalls == 1 && !task.turns.owed.isNull);
+				app.handleUserMessage(fixture.socket, testBrowserSubmission(createdTid, "driver rejects this turn",
+					"00000000-0000-4000-8000-000000000252"));
+				drainNextTicks();
+				assert(old.sendCalls == 2 && task.turns.busy && !task.turns.turnOpen);
+				old.reject(1, "submission rejected before acceptance");
+				drainNextTicks();
+				assertHeld();
+				assert(task.turns.quiescent && diskScans == 1 && !task.turns.owed.isNull);
+				firstDiskScan.fulfill(DiskEvaluation.init);
+				assertClose();
+				break;
+			case "held End MCP first with delivery":
+			case "held End MCP first":
+			case "held End MCP first with pending browser claim":
+				bool hasPendingClaim = scenario.endsWith("pending browser claim");
+				result();
+				end();
+				assertHeld();
+				assert(diskScans == 1);
+				if (hasPendingClaim)
+				{
+					app.handleUserMessage(fixture.socket, testBrowserSubmission(createdTid, "claim before MCP",
+						"00000000-0000-4000-8000-000000000293"));
+					drainNextTicks();
+					assert(old.sendCalls == 2 && task.turns.busy && !task.turns.turnOpen);
+				}
+				auto peer = app.persistence.createTask();
+				app.tasks[peer] = TaskData(peer, "test", projectPath);
+				app.tasks[peer].status = TaskStatus.active;
+				app.tasks[peer].turns.observeTurn();
+				app.liveToolCalls.openTask(createdTid);
+				McpResult[] replies;
+				app.dispatchTool("Ask", createdTid.to!string, "first-tool-of-native-turn",
+					JSONFragment(`{"message":"pending","tid":` ~ peer.to!string ~ "}"),
+					new ToolCallCancellation).then((McpResult reply) { replies ~= reply; }).ignoreResult();
+				drainNextTicks();
+				assert(task.turns.turnOpen == !hasPendingClaim && task.status == TaskStatus.waiting && replies.length == 0,
+					"Admitted MCP Ask must open the turn and hold its carrier");
+				question("a peer interrupts the outgoing Ask", false);
+				assert(replies.length == 1 && !replies[0].isError
+					&& replies[0].text.canFind("a peer interrupts the outgoing Ask"));
+				app.workflowTools.onToolCallDelivered(createdTid.to!string, replies[0]);
+				assert(task.status == (hasPendingClaim ? TaskStatus.waiting : TaskStatus.active));
+				// On the separate agent-output channel a CyDo tool-use start
+				// deliberately does not observe work a second time.
+				old.outputHandler_(TranslatedEvent(
+					`{"type":"item/started","item_id":"first-tool-of-native-turn","item_type":"tool_use","tool_server":"cydo"}`, null));
+				if (hasPendingClaim)
+				{
+					assert(!task.turns.turnOpen);
+					old.reject(1, "pending browser submission refused");
+					drainNextTicks();
+				}
+				else
+					result();
+				assert(task.turns.quiescent && task.status == TaskStatus.waiting
+					&& app.workflowTools.hasOutstandingWork(createdTid));
+				firstDiskScan.reject(new Exception("Disk scan completed after the admitted MCP Ask"));
+				drainNextTicks();
+				assert(task.status == TaskStatus.waiting && launchDiagnostics.length == 0);
+				assertHeld();
+				if (scenario == "held End MCP first with delivery")
+				{
+					auto wait = app.workflowTools.describeWait(createdTid);
+					assert(wait.questions.length == 1);
+					auto qid = wait.questions[0].qid;
+					McpResult[] questions;
+					awaitTestMailboxEvent(app.workflowTools, peer)
+						.then((McpResult item) { questions ~= item; }).ignoreResult();
+					drainNextTicks();
+					assert(questions.length == 1 && !questions[0].isError);
+					app.workflowTools.onToolCallDelivered(peer.to!string, questions[0]);
+					app.workflowTools.handleAnswer(peer.to!string, new RecordingEnricher, qid, "answer after stale scan")
+						.ignoreResult();
+					drainNextTicks();
+					assertHeld();
+					assert(old.sendCalls == 2 && old.contents[1][0].text.canFind("answer after stale scan"));
+					accept(1);
+					result();
+					assertHeld();
+					assert(old.sendCalls == 3 && old.contents[2][0].text.canFind("a peer interrupts the outgoing Ask"));
+					accept(2);
+					result();
+					assert(diskScans == 2 && launchDiagnostics.length == 0);
+					secondDiskScan.fulfill(DiskEvaluation.init);
+				}
+				else
+					end();
+				assertClose();
+				break;
 			case "held End gate history cancelled after send", "held End gate refused before undo becomes idle":
 				result();
 				end();
@@ -14342,6 +14627,66 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 				accept(3);
 				result();
 				assertClose();
+				break;
+			case "held End fixture only mailbox withdrawal without a later turn":
+			case "held End fixture only mailbox withdrawal during browser claim":
+				result();
+				assert(task.status == TaskStatus.alive && task.turns.quiescent);
+				auto asker = app.persistence.createTask();
+				app.tasks[asker] = TaskData(asker, "test", projectPath);
+				app.tasks[asker].status = TaskStatus.active;
+				app.persistence.setStatus(asker, "active");
+				app.workflowTools.handleAsk(asker.to!string, new RecordingEnricher, "withdraw while a browser send is pending",
+					createdTid, new ToolCallCancellation).ignoreResult();
+				drainNextTicks();
+				assert(old.sendCalls == 2 && task.turns.busy && !task.turns.turnOpen);
+				old.reject(1, "mailbox send refused");
+				drainNextTicks();
+				assert(task.turns.quiescent && app.workflowTools.describeWait(createdTid).queued_events == 1);
+				assert(task.status == TaskStatus.waiting && task.turns.owed.isNull);
+				void withdrawQuestion()
+				{
+					app.transitionTask(asker, TaskStatus.waiting, TaskStatus.completed, TaskNotificationChange.preserve);
+					drainNextTicks();
+					assert(app.workflowTools.describeWait(createdTid).queued_events == 0);
+				}
+				if (scenario.endsWith("without a later turn"))
+				{
+					withdrawQuestion();
+					assert(task.status == TaskStatus.waiting && task.turns.quiescent && !old.inputClosed);
+					assert(completedTurns == 1 && fixture.suggestionChecks == 1);
+					break;
+				}
+
+				old.outputHandler_(TranslatedEvent(`{"type":"turn/working"}`, null));
+				assert(task.turns.turnOpen);
+				result();
+				assert(task.status == TaskStatus.waiting && task.turns.quiescent && !task.turns.owed.isNull);
+				assert(app.workflowTools.describeWait(createdTid).queued_events == 1);
+
+				enum nonce = "00000000-0000-4000-8000-000000000291";
+				app.handleUserMessage(fixture.socket, testBrowserSubmission(createdTid, "pending browser prompt", nonce));
+				drainNextTicks();
+				assert(old.sendCalls == 3 && task.turns.busy && !task.turns.turnOpen);
+				if (withdrawFirst)
+				{
+					withdrawQuestion();
+					assert(task.turns.busy && !task.turns.turnOpen && !task.turns.owed.isNull);
+				}
+				old.reject(2, "browser send refused");
+				drainNextTicks();
+				if (!withdrawFirst)
+				{
+					assert(task.status == TaskStatus.waiting && !task.turns.owed.isNull);
+					withdrawQuestion();
+				}
+				assert(task.turns.quiescent && !old.inputClosed && task.turns.owed.isNull);
+				assert(task.status == TaskStatus.alive && completedTurns == 2 && fixture.suggestionChecks == 2);
+				foreach (_; 0 .. 3)
+					app.taskSessionRunner.resettleIdle(createdTid);
+				drainNextTicks();
+				assert(task.status == TaskStatus.alive && completedTurns == 2 && fixture.suggestionChecks == 2);
+				assert(old.sendCalls == 3 && !old.inputClosed);
 				break;
 			case "held End idle":
 				result();
@@ -14903,7 +15248,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 			assert(task.processQueue.deadPending && old.inputClosed);
 			old.accept(1, AgentSubmissionReceipt.appServerAccepted);
 			drainNextTicks();
-			assert(backend.hasRestoredWork(createdTid));
+			assert(backend.hasOutstandingWork(createdTid));
 			assert(task.turns.turnOpen && task.status == TaskStatus.completed);
 			fixture.socket.sent = null;
 			old.deliverServerExit(0);
@@ -14952,7 +15297,7 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 				drainNextTicks();
 			}
 			assert(old.sendCalls == (overlapsBrowser ? 3 : 2) && task.turns.quiescent);
-			assert(backend.hasRestoredWork(createdTid) && app.persistence.loadTaskDeps().length == 1);
+			assert(backend.hasOutstandingWork(createdTid) && app.persistence.loadTaskDeps().length == 1);
 			assert(recoveryDiagnostics == ["Failed to deliver recovered sub-task results: mailbox send refused"]);
 			assert(old.inputClosed == awaitedDeliveryRefusal && task.turns.yielded == awaitedDeliveryRefusal);
 			return;
@@ -15598,12 +15943,12 @@ version (unittest) private void testSubmissionThroughExit(string scenario)
 					["00000000-0000-4000-8000-000000000106", "batch:1"]);
 				latestSession.accept(1, AgentSubmissionReceipt.appServerAccepted);
 				drainNextTicks();
-				assert(!fixture.app.workflowTools.hasRestoredWork(createdTid));
+				assert(!fixture.app.workflowTools.hasOutstandingWork(createdTid));
 			}
 			if (mailboxRetry)
 			{
 				assert(latestSession.correlations == ["batch:1"]);
-				assert(task.turns.turnOpen && !fixture.app.workflowTools.hasRestoredWork(createdTid));
+				assert(task.turns.turnOpen && !fixture.app.workflowTools.hasOutstandingWork(createdTid));
 			}
 		}
 		if (scenario == "unrelated history reset" || scenario == "transport closes after wake with reset")

@@ -1337,6 +1337,7 @@ struct TurnLedger
 	private bool endRequested_;
 	private TurnClaim endGateClaim_;
 	private string failureReason_;
+	private bool interrupted_;
 	// Completion effects are consumed by idle settlement. The outcome stays
 	// available through both idle settlement and process exit.
 	private struct IdleEffects { bool failedYield, batchWaiting; }
@@ -1345,7 +1346,13 @@ struct TurnLedger
 	@property string failureReason() const { return failureReason_; }
 	@property bool failed() const { return failureReason_.length > 0; }
 
-	void resetOutcome() { failureReason_ = null; }
+	@property bool interrupted() const { return interrupted_; }
+
+	void resetOutcome()
+	{
+		failureReason_ = null;
+		interrupted_ = false;
+	}
 	private bool[string] remindedBackgroundWork_;
 
 	@property bool quiescent() const { return pending_ == 0 && !turnOpen_; }
@@ -1353,7 +1360,7 @@ struct TurnLedger
 	@property bool userOwned() const { return userOwned_; }
 	void reopenForUser() { userOwned_ = true; }
 	void endUserOwnership() { userOwned_ = false; }
-	version (unittest) @property bool turnOpen() const { return turnOpen_; }
+	@property bool turnOpen() const { return turnOpen_; }
 
 	version (unittest) @property TurnPurpose turnPurpose() const
 	{
@@ -1416,7 +1423,7 @@ struct TurnLedger
 		return turnOpen_ ? turnPurpose_ : TurnPurpose.mainWork;
 	}
 
-	TurnPurpose turnResult(TurnResult result)
+	TurnPurpose turnResult(TurnResult result, bool interrupted = false)
 	{
 		auto purpose = resultPurpose;
 		assert(purpose != TurnPurpose.gate || yielded_ || endRequested_,
@@ -1424,6 +1431,7 @@ struct TurnLedger
 		if (purpose != TurnPurpose.aside || questionDelivered_)
 		{
 			failureReason_ = result.failureReason;
+			interrupted_ = interrupted;
 			owed_ = IdleEffects(result.failedYield, result.batchWaiting);
 		}
 		else if (owed_.isNull)
@@ -1443,15 +1451,20 @@ struct TurnLedger
 		yielded_ = false;
 	}
 
+	@property Nullable!TurnResult owed() const
+	{
+		if (owed_.isNull)
+			return Nullable!TurnResult.init;
+		return Nullable!TurnResult(TurnResult(failureReason_, owed_.get.failedYield,
+			owed_.get.batchWaiting));
+	}
+
 	Nullable!TurnResult takeResult()
 	{
 		assert(quiescent);
-		auto effects = owed_;
+		auto result = owed;
 		owed_.nullify();
-		if (effects.isNull)
-			return Nullable!TurnResult.init;
-		return Nullable!TurnResult(TurnResult(failureReason_, effects.get.failedYield,
-			effects.get.batchWaiting));
+		return result;
 	}
 	version (unittest) void closeTurnForTest()
 	{
@@ -1680,6 +1693,31 @@ unittest
 	ledger.accept(ledger.claim(TurnPurpose.mainWork));
 	ledger.turnResult(second);
 	assert(ledger.takeResult().get == second);
+}
+
+
+@("Only turns that replace the outcome update its interruption flag")
+unittest
+{
+	TurnLedger ledger;
+	foreach (mainInterrupted; [false, true])
+	{
+		auto main = TurnResult(null, false, true);
+		ledger.turnResult(main, mainInterrupted);
+		ledger.accept(ledger.claim(TurnPurpose.aside));
+		ledger.turnResult(TurnResult.init, !mainInterrupted);
+		assert(ledger.interrupted == mainInterrupted && ledger.takeResult().get == main);
+
+		ledger.accept(ledger.claim(TurnPurpose.aside));
+		ledger.turnResult(TurnResult.init, !mainInterrupted);
+		assert(ledger.interrupted == mainInterrupted && ledger.takeResult().get == TurnResult.init);
+
+		auto delivery = ledger.claim(TurnPurpose.aside);
+		delivery.bindQuestionDelivery();
+		ledger.accept(delivery);
+		ledger.turnResult(TurnResult.init, !mainInterrupted);
+		assert(ledger.interrupted == !mainInterrupted);
+	}
 }
 
 struct TaskData

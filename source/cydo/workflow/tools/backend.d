@@ -102,6 +102,7 @@ struct WorkflowToolsHost
 	void delegate(int tid, string resultText) persistResultText;
 	TurnClaim delegate(int tid, TurnPurpose purpose) claimTurn;
 	void delegate(int tid, TurnClaim claim, SubmissionOutcome outcome) settleClaim;
+	void delegate(int tid) resettleIdle;
 	void delegate(int tid, string reason, string fallback) settleFailedOutcome;
 	void delegate(int tid, string taskStartHead) persistTaskStartHead;
 	void delegate(int tid) touchTask;
@@ -378,6 +379,14 @@ public:
 	{
 		assert(host.resolveTaskAgentChoice !is null);
 		host_ = host;
+		batchRegistry_ = BatchRegistry(&publishWait);
+		version (unittest)
+		{
+			import ae.net.asockets : onNextTick, socketManager;
+			if (host_.onNextTick is null)
+				host_.onNextTick = (void delegate() cb) { onNextTick(socketManager, cb); };
+			if (host_.resettleIdle is null) host_.resettleIdle = (int) {};
+		}
 		subtaskResultDelivery_ = new SubtaskResultDelivery(
 			SubtaskResultDeliveryHost(
 				getTask: host_.getTask,
@@ -827,6 +836,18 @@ public:
 				true);
 		}
 
+		auto wait = describeWait(tid);
+		if (wait.batches.length || wait.questions.length)
+		{
+			string message = "Handoff cannot continue while the following are outstanding:\n";
+			foreach (batch; wait.batches)
+				foreach (child; batch.running)
+					message ~= format!"- subtask, tid=%d\n"(child);
+			foreach (question; wait.questions)
+				message ~= format!"- unanswered question, qid=%d\n"(question.qid);
+			return McpResult(message ~ "End your turn to wait for them first. Do not call Handoff before these are addressed.", true);
+		}
+
 		auto result = McpResult(
 			"Handoff to '" ~ contDef.task_type
 			~ "' accepted. Yield your turn IMMEDIATELY — do not call any more tools or generate output. "
@@ -1127,7 +1148,6 @@ public:
 			host_.persistAddTaskDep(parentTid, childTid, handle.batchId, ordinal);
 		}
 
-		publishWait(parentTid);
 		auto parent = requireTask(parentTid, "Registered parent must exist");
 		// Cancellation identifies an abandoned call even if a replacement turn is active.
 		// The status guard covers a stop that arrives ahead of cancellation. If a
@@ -1197,8 +1217,7 @@ public:
 						~ "). Use Answer(qid, message) instead.", true));
 			}
 			auto qid = host_.persistInsertQuestion(askerTid, targetTid, message);
-			questions_[qid] = QuestionRecord(qid, askerTid, targetTid, message);
-			publishWait(askerTid);
+			storeQuestion(QuestionRecord(qid, askerTid, targetTid, message));
 			mailbox(targetTid).push(MailboxEvent(MailboxEvent.Kind.question, 0, qid));
 			pump(targetTid);
 			if (asker.status != TaskStatus.waiting)
@@ -1238,10 +1257,11 @@ public:
 			return resolve(McpResult(format!"Question %s was cancelled: the asking task has ended"(qid), true));
 		}
 		host_.persistAnswerQuestion(qid, message);
-		q.state = QuestionState.answered;
-		q.answer = message;
+		auto answered = *q;
+		answered.state = QuestionState.answered;
+		answered.answer = message;
+		storeQuestion(answered);
 		mailbox(q.askerTid).push(MailboxEvent(MailboxEvent.Kind.answer, 0, qid));
-		publishWait(q.askerTid);
 		pump(q.askerTid);
 		host_.broadcastFocusHint(answererTid, q.askerTid);
 		call.enrich(CydoItemEnrichedEvent(target_tid: q.askerTid));
@@ -1599,7 +1619,7 @@ public:
 		if (td is null)
 			return;
 
-		if (td.status == TaskStatus.waiting)
+		if (td.turns.turnOpen && td.status == TaskStatus.waiting)
 			host_.transitionTask(tid, TaskStatus.waiting, TaskStatus.active,
 				TaskNotificationChange.preserve);
 	}
@@ -1912,21 +1932,26 @@ public:
 
 	bool sendPendingChildAnswerReminder(int tid, AgentSession target)
 	{
+		return sendAnswerReminder(tid, target, presentedQuestionFor(tid, 0, true));
+	}
+
+	private bool sendAnswerReminder(int tid, AgentSession target, int qid)
+	{
 		import std.conv : to;
 
 		auto task = requireTask(tid, "Reminder target must be a live task");
 		if (task.processQueue.deadPending
 			|| (target !is null && target.inputClosed))
 			return false;
-		auto qid = presentedQuestionFor(tid, 0, true);
 		if (qid == 0)
 			return false;
 
 		host_.persistRemindQuestion(qid);
 		auto claim = host_.claimTurn(tid, TurnPurpose.aside);
 		claim.bindQuestionDelivery();
-		auto q = &questions_[qid];
+		auto q = questions_[qid];
 		q.reminded = true;
+		storeQuestion(q);
 		auto childTid = q.askerTid;
 		auto question = q.text;
 		auto childTd = requireTask(childTid,
@@ -1991,17 +2016,13 @@ public:
 	{
 		auto result = recordedResult(childResult(tid));
 		host_.persistTaskDepResult(handle.batchId, tid, result.text);
-		auto complete = batchRegistry_.recordChildDone(handle, slot, tid, result);
-		publishWait(handle.parentTid);
-		return complete;
+		return batchRegistry_.recordChildDone(handle, slot, tid, result);
 	}
 
 	void removeDeletedBatchChild(int tid)
 	{
 		BatchHandle handle;
 		auto complete = batchRegistry_.dropPendingChild(tid, handle);
-		if (handle.parentTid)
-			publishWait(handle.parentTid);
 		if (complete)
 			deliverCompletedBatch(handle);
 	}
@@ -2169,7 +2190,7 @@ public:
 
 		auto questions = host_.loadQuestions();
 		foreach (question; questions)
-			questions_[question.qid] = question;
+			storeQuestion(question);
 		rebuildMailbox(questions, batches);
 
 		// Finish interrupted terminal cleanup before any mailbox can present
@@ -2191,9 +2212,8 @@ public:
 			cleanUpAskedQuestions(tid);
 	}
 
-	// A lost in-memory failure notice triggers a restart nudge only when
-	// it was the waiting task's sole outstanding obligation.
-	bool hasRestoredWork(int tid)
+	/// Whether the task owns pending requests or has mailbox events to receive.
+	bool hasOutstandingWork(int tid)
 	{
 		auto pending = tid in mailboxes_;
 		return hasOutstandingWait(tid) || (pending !is null && !pending.empty);
@@ -2284,8 +2304,8 @@ private:
 
 	void cleanUpAskedQuestions(int tid)
 	{
-		int[] removeQids, failedQids;
-		foreach (qid, ref q; questions_)
+		int[] removeQids;
+		foreach (qid, q; questions_)
 		{
 			if (q.askerTid != tid)
 				continue;
@@ -2298,23 +2318,20 @@ private:
 				{
 					host_.persistCancelQuestion(qid);
 					q.state = QuestionState.cancelled;
+					storeQuestion(q);
 				}
 				break;
 			case QuestionState.answered:
-				removeQuestionEvent(tid, MailboxEvent.Kind.answer, qid);
-				removeQids ~= qid;
-				break;
 			case QuestionState.failed:
-				removeQuestionEvent(tid, MailboxEvent.Kind.failed, qid);
-				failedQids ~= qid;
+				auto kind = q.state == QuestionState.answered ? MailboxEvent.Kind.answer : MailboxEvent.Kind.failed;
+				removeQuestionEvent(tid, kind, qid);
+				removeQids ~= qid;
 				break;
 			case QuestionState.cancelled:
 				break;
 			}
 		}
 		foreach (qid; removeQids) removeQuestion(qid);
-		foreach (qid; failedQids) questions_.remove(qid);
-		publishWait(tid);
 	}
 
 	bool removeQuestionEvent(int tid, MailboxEvent.Kind kind, int qid)
@@ -2328,16 +2345,28 @@ private:
 		assert(q !is null && q.state == QuestionState.open);
 		removeQuestionEvent(q.answererTid, MailboxEvent.Kind.question, qid);
 		host_.persistDeleteQuestion(qid);
-		q.state = QuestionState.failed;
+		auto failed = *q;
+		failed.state = QuestionState.failed;
+		storeQuestion(failed);
 		mailbox(q.askerTid).push(MailboxEvent(MailboxEvent.Kind.failed, 0, qid, notice, q.answererTid));
-		publishWait(q.askerTid);
 		return q.askerTid;
+	}
+
+	private void storeQuestion(QuestionRecord question)
+	{
+		questions_[question.qid] = question;
+		publishWait(question.askerTid);
+		publishWait(question.answererTid);
 	}
 
 	void removeQuestion(int qid)
 	{
-		host_.persistDeleteQuestion(qid);
+		auto question = questions_[qid];
+		if (question.state != QuestionState.failed)
+			host_.persistDeleteQuestion(qid);
 		questions_.remove(qid);
+		publishWait(question.askerTid);
+		publishWait(question.answererTid);
 	}
 
 	McpResult makeInternalBatchError(string message)
@@ -2381,6 +2410,36 @@ private:
 		return earliest == int.max ? 0 : earliest;
 	}
 
+	public bool breakWaitCycles(int tid, AgentSession target)
+	{
+		import std.algorithm : canFind;
+
+		// A human driver can answer questions while the task is waiting.
+		auto task = requireTask(tid, "Cycle detection requires a live task");
+		if (task.turns.userOwned || isInteractiveTask(task))
+			return false;
+
+		auto wait = describeWait(tid);
+		int nextQid = int.max;
+		int[] askers;
+		foreach (qid, ref q; questions_)
+		{
+			if (q.answererTid != tid || q.state != QuestionState.open || !q.presented
+				|| !wait.batches.any!(b => b.running.canFind(q.askerTid)))
+				continue;
+			if (q.reminded)
+				askers ~= failQuestion(qid, format!(
+					"Question %d was not answered: task %d is waiting on you and ended its turn without answering.\n"
+					~ "Stop here: park your work, then end your turn with a report of your progress so far. Task %d can resume you with a follow-up question."
+				)(qid, tid, tid));
+			else if (qid < nextQid)
+				nextQid = qid;
+		}
+		foreach (asker; askers)
+			pump(asker);
+		return nextQid != int.max && sendAnswerReminder(tid, target, nextQid);
+	}
+
 	bool owesQuestion(int tid)
 	{
 		foreach (qid, q; questions_)
@@ -2416,6 +2475,7 @@ private:
 
 	private void publishWait(int tid)
 	{
+		host_.onNextTick(() => host_.resettleIdle(tid));
 		auto carriers = tid in carriers_;
 		if (carriers is null)
 			return;
@@ -2479,12 +2539,12 @@ private:
 						host_.persistRemoveTaskBatch(handle.batchId);
 						batchRegistry_.remove(handle);
 						break;
-					case MailboxEvent.Kind.answer:
-						removeQuestion(event.qid);
-						break;
 					case MailboxEvent.Kind.failed:
 						host_.broadcastFocusHint(event.answererTid, tid);
-						questions_.remove(event.qid);
+						goto case MailboxEvent.Kind.answer;
+					case MailboxEvent.Kind.answer:
+						if (event.qid in questions_)
+							removeQuestion(event.qid);
 						break;
 					case MailboxEvent.Kind.question:
 						if (auto question = event.qid in questions_)
@@ -2493,7 +2553,9 @@ private:
 							bool recipientEnded = task is null || task.mailboxTerminalGeneration != terminalGeneration
 								|| (recipient !is null && host_.sessionForTask !is null
 									&& host_.sessionForTask(tid) !is recipient);
-							question.presented = true;
+							auto presented = *question;
+							presented.presented = true;
+							storeQuestion(presented);
 							if (recipientEnded && question.state == QuestionState.open)
 								pump(failQuestion(event.qid,
 									format!"Question %d: %s"(event.qid, sessionEnded)));
@@ -3074,7 +3136,6 @@ private:
 			{
 				batchRegistry_.replaceChild(tid, childTid);
 				host_.persistReplaceTaskDepChild(owner.batchId, tid, childTid);
-				publishWait(owner.parentTid);
 			}
 
 			host_.transitionTaskFrom(tid,
@@ -4381,7 +4442,7 @@ unittest
 
 	auto gitEnv = testGitEnvironment();
 
-	void assertRestart(BatchInvariantFixture f, int[] taskIds, int[] expectedNudges, int[] expectedRetries)
+	WorkflowToolsBackend assertRestart(BatchInvariantFixture f, int[] taskIds, int[] expectedNudges, int[] expectedRetries)
 	{
 		auto b = f.makeBackend();
 		b.rebuildWaits();
@@ -4394,7 +4455,7 @@ unittest
 			snapshotTaskIds: () => taskIds,
 			publishTaskSnapshot: (int tid) {},
 			isSingletonTask: (const TaskData* td) => false,
-			hasRestoredWork: &b.hasRestoredWork,
+			hasOutstandingWork: &b.hasOutstandingWork,
 			sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retryToolCall) {
 				nudged ~= tid;
 				if (retryToolCall)
@@ -4409,6 +4470,7 @@ unittest
 			assert(!f.tasks[tid].processQueue.alivePending && !f.tasks[tid].processQueue.deadPending);
 		assert(nudged == expectedNudges);
 		assert(retries == expectedRetries);
+		return b;
 	}
 
 	// Restart on either side of batch registration.
@@ -4440,6 +4502,31 @@ unittest
 		assertRestart(f, [1, 3, 4],
 			wait == ParentWait.waitingBatch ? [3, 4] : [1, 3, 4],
 			wait == ParentWait.beforeRegistration ? [1, 3, 4] : [3, 4]);
+	}
+
+	// Restore fresh task data as on startup. The unrecorded child slot
+	// suppresses a restart nudge even though no native carrier survives.
+	{
+		auto scratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(scratch.path);
+		assert(f.persistence.createTask("local", f.projectPath) == 1);
+		assert(f.persistence.createTask("local", f.projectPath) == 2);
+		f.persistence.setStatus(1, "waiting");
+		f.persistence.setStatus(2, "active");
+		f.createHeldBatch(f.makeBackend(), 1, [2]);
+		f.tasks.clear();
+		foreach (row; f.persistence.loadTasks())
+		{
+			f.tasks[row.tid] = TaskData(row.tid, row.workspace, row.projectPath);
+			f.tasks[row.tid].status = cast(TaskStatus) row.status;
+		}
+		auto b = assertRestart(f, [1], [], []);
+		assert(f.tasks[1].status == TaskStatus.waiting && f.tasks[1].turns.quiescent);
+		f.tasks[2].resultText = "result after restart";
+		assert(b.finalizeCompletedSubTask(2));
+		drainNextTicks();
+		assert(f.sentTids == [1] && f.sentBodies[0].canFind("result after restart"));
+		assert(f.tasks[1].turns.turnPurpose == TurnPurpose.mainWork);
 	}
 
 	enum HandoffOutcome { started, startFailure }
@@ -4784,7 +4871,7 @@ unittest
 			snapshotTaskIds: () => waitingTasks,
 			publishTaskSnapshot: (int tid) {},
 			isSingletonTask: (const TaskData* td) => false,
-			hasRestoredWork: &b.hasRestoredWork,
+			hasOutstandingWork: &b.hasOutstandingWork,
 			sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retryToolCall) {
 				assert(retryToolCall);
 				nudged ~= tid;
@@ -4862,6 +4949,7 @@ unittest
 		f.tasks[2].turns.observeTurn();
 		auto b = f.makeBackend();
 		McpResult requested, presented, delivered;
+		f.tasks[1].turns.observeTurn();
 		auto requestCall = new RecordingEnricher;
 		b.handleRequest("1", requestCall, "integrator", "land this", new ToolCallCancellation).then((McpResult r) {
 			requested = r;
@@ -8962,7 +9050,7 @@ unittest
 		drainNextTicks();
 		assert(b.mailbox(1).empty && !b.hasPendingChildQuestion(1));
 		assert(taskCarrier ? carrier.settleDelivery !is null : f.sentTids == [1]);
-		assert(!b.handleHandoff("1", "continue", "successor prompt").isError);
+		assert(b.handleHandoff("1", "continue", "successor prompt").isError == taskCarrier);
 
 		b.handleAsk("1", new RecordingEnricher, "reciprocal question before delivery", 2, new ToolCallCancellation).ignoreResult();
 		drainNextTicks();
@@ -9048,6 +9136,50 @@ version (unittest) private int presentReminderTestQuestion(WorkflowToolsBackend 
 	return qid;
 }
 
+@("Resolving an off-queue question schedules the answerer for idle settlement")
+unittest
+{
+	foreach (settled; [QuestionState.answered, QuestionState.failed, QuestionState.cancelled])
+	{
+		auto scratch = TestDir("bi");
+		auto f = new BatchInvariantFixture(scratch.path);
+		auto b = f.makeBackend();
+		f.tasks[1].turns.observeTurn();
+		auto qid = presentReminderTestQuestion(b, "2", "question to settle");
+		drainNextTicks();
+		assert(b.presentedQuestionFor(1, 2) == qid);
+		assert(b.describeWait(1).queued_events == 0);
+
+		int answererSettlements;
+		b.host_.resettleIdle = (int tid) {
+			if (tid == 1)
+			{
+				assert(b.presentedQuestionFor(1, 2) == 0);
+				++answererSettlements;
+			}
+		};
+		switch (settled)
+		{
+		case QuestionState.answered:
+			b.handleAnswer("1", new RecordingEnricher, qid, "answer").ignoreResult();
+			break;
+		case QuestionState.failed:
+			b.failSessionQuestionsOnExit(1, false);
+			break;
+		case QuestionState.cancelled:
+			b.onTaskTerminal(2);
+			break;
+		default:
+			assert(0);
+		}
+		assert(b.presentedQuestionFor(1, 2) == 0);
+		assert(answererSettlements == 0);
+		drainNextTicks();
+		assert(answererSettlements == 1,
+			format!"Expected exactly one answerer settlement after question became %s"(settled));
+	}
+}
+
 @("A later question gets its own reminder while the first remains open")
 unittest
 {
@@ -9112,7 +9244,11 @@ unittest
 	import cydo.protocol : TranslatedEvent;
 	auto batchScratch = TestDir("bi");
 	auto f = new BatchInvariantFixture(batchScratch.path);
+	f.tasks[3] = TaskData(3, "local", f.projectPath);
+	f.tasks[3].status = TaskStatus.active;
+	f.tasks[3].parentTid = 1;
 	auto b = f.makeBackend();
+	f.createHeldBatch(b, 1, [3]);
 	void delegate(int) replyThenExit;
 	auto session = makeCodexSubmissionSessionForTest(1, replyThenExit);
 	b.host_.sessionForTask = (int tid) => tid == 1 ? session : null;
@@ -9157,6 +9293,13 @@ unittest
 	auto claimedAtIdle = b.sendPendingChildAnswerReminder(1, session);
 	drainNextTicks();
 	assert(!claimedAtIdle && prompts.length == 2);
+	assert(f.tasks[1].taskType == "child");
+	f.tasks[1].turns.closeTurnForTest();
+	f.tasks[3].resultText = "result for switched mode";
+	assert(b.finalizeCompletedSubTask(3));
+	drainNextTicks();
+	assert(f.sentTids == [1] && f.sentBodies[0].canFind("result for switched mode"));
+	assert(f.tasks[1].turns.turnPurpose == TurnPurpose.mainWork);
 }
 
 version (unittest) private WorkflowToolsBackend restoreContinuationBatch(
@@ -11377,4 +11520,1288 @@ unittest
 		"Print working directory", task.projectPath, 1, new ToolCallCancellation));
 	assert(result.isError && result.text == unavailablePermissionReason);
 	assert(diagnostics == [unavailablePermissionReason]);
+}
+
+@("Handoff asks the parent to answer a running child's presented question first")
+unittest
+{
+	auto scratch = TestDir("ho");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].turns.observeTurn();
+	auto b = f.makeBackend();
+	f.createHeldBatch(b, 1, [2]);
+	auto qid = presentReminderTestQuestion(b, "2", "Which approach should I take?");
+	assert(b.describeWait(1).batches[0].running == [2]);
+	assert(b.presentedQuestionFor(1, 2) == qid);
+
+	auto result = b.handleHandoff("1", "continue", "successor prompt");
+	assert(result.isError);
+	assert(result.text == format!(
+		"Handoff cannot continue while sub-task question qid=%d is waiting for your answer. "
+		~ "Use mcp__cydo__Answer(...) first, or mcp__cydo__SwitchMode if you need a different mode before answering."
+	)(qid));
+	assert(f.tasks[1].pendingContinuation is null);
+}
+
+@("Handoff lists outstanding subtask tids and the outgoing Ask qid without accepting")
+unittest
+{
+	auto scratch = TestDir("ho");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[3] = TaskData(3, "local", f.projectPath);
+	f.tasks[4] = TaskData(4, "local", f.projectPath);
+	f.tasks[4].status = TaskStatus.active;
+	auto b = f.makeBackend();
+	f.createHeldBatch(b, 1, [2, 3]);
+	b.handleAsk("1", new RecordingEnricher, "outstanding question", 4,
+		new ToolCallCancellation).ignoreResult();
+	drainNextTicks();
+	auto qid = b.presentedQuestionFor(4, 1);
+	assert(qid > 0);
+
+	auto result = b.handleHandoff("1", "continue", "successor prompt");
+	assert(result.isError);
+	assert(result.text == format!(
+		"Handoff cannot continue while the following are outstanding:\n"
+		~ "- subtask, tid=2\n"
+		~ "- subtask, tid=3\n"
+		~ "- unanswered question, qid=%d\n"
+		~ "End your turn to wait for them first. Do not call Handoff before these are addressed."
+	)(qid));
+	assert(f.tasks[1].pendingContinuation is null);
+}
+
+@("Handoff accepts while a completed batch result is queued")
+unittest
+{
+	auto scratch = TestDir("ho");
+	auto f = new BatchInvariantFixture(scratch.path);
+	f.tasks[1].turns.observeTurn();
+	auto b = f.makeBackend();
+	f.createHeldBatch(b, 1, [2]);
+	assert(b.finalizeCompletedSubTask(2));
+	drainNextTicks();
+	assert(b.describeWait(1) == CarrierWait(null, null, 1));
+
+	assert(!b.handleHandoff("1", "continue", "successor prompt").isError);
+	assert(f.tasks[1].pendingContinuation !is null);
+}
+
+version (unittest) private enum OutstandingTurnCase { interactive, batchChild, askOnly, twoObligations, heldEnd, forceEnd, failed, background, unrelated, cycles, interactiveCycles, userOwnedCycles, continuationCycle, switchMode, stopAsk, stopInteractive, reciprocalAsk, staleEndBatch, staleEndNative, staleEndMcp, unacceptedEndClaim, parkedEnd, lateEndBatch, pendingMcpEnd, withdrawnYield, withdrawnAlive, stoppedEnd, lateBatch, lateAnswer, lateFailure, latePresentation, lateNonCarrier }
+
+version (unittest) private enum StaleEndScan { pass, retry, fail }
+
+version (unittest) private enum LateSettlement { alive, yield, end, keepWaiting }
+version (unittest) private enum AnswererChange { none, fail, cancel, answer }
+
+version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario,
+	void delegate(ref TaskData) checkHeldEnd = null, StaleEndScan staleScan = StaleEndScan.pass,
+	bool interruptedSwitch = true, bool scanBeforeRelease = false,
+	bool settleStaleAfterDelivery = false, bool withdrawDuringClaim = false,
+	bool scanDuringTurn = false, bool rejectBeforeWithdrawal = false,
+	bool withdrawBeforeScan = false, LateSettlement late = LateSettlement.alive,
+	AnswererChange answererChange = AnswererChange.none)
+{
+	import ae.net.asockets : socketManager;
+	import cydo.agent.session : BackgroundWork;
+	import cydo.domain.tasks.lifecycle : TaskLifecycle;
+	import cydo.protocol : TranslatedEvent;
+	import cydo.runtime.config : CydoConfig;
+	import cydo.workflow.sessions.disk_usage : DiskEvaluation;
+	import cydo.workflow.sessions.task_runner : FollowUpExitRunner, GitMetadataLaunchFixture,
+		YieldGateTestAgent, configureControllableSessionHost, gitMetadataTaskCatalog,
+		withGitMetadataLaunchFixture;
+	import cydo.workflow.sessions.yield_gates : YieldGateFinding;
+	import cydo.domain.tasks.yield_gate : YieldGate;
+
+	enum t = 2, parent = 1, child = 3, answerer = 4, interrupter = 5, secondInterrupter = 6, predecessor = 7;
+	alias Case = OutstandingTurnCase;
+	bool reciprocalAsk = scenario == Case.reciprocalAsk;
+	bool batchAfterScan = scenario == Case.staleEndBatch || scenario == Case.staleEndMcp;
+	bool staleEnd = batchAfterScan || scenario == Case.staleEndNative || scenario == Case.unacceptedEndClaim
+		|| scenario == Case.parkedEnd || scenario == Case.lateEndBatch || scenario == Case.pendingMcpEnd;
+	bool askOnly = scenario == Case.askOnly || scenario == Case.stopAsk || reciprocalAsk;
+	bool batchChild = scenario == Case.batchChild || askOnly
+		|| scenario == Case.twoObligations || scenario == Case.failed || scenario == Case.cycles
+		|| scenario == Case.continuationCycle || scenario == Case.interactiveCycles
+		|| scenario == Case.unrelated || scenario == Case.withdrawnYield || scenario == Case.latePresentation
+		|| late == LateSettlement.yield;
+	bool userOwned = scenario == Case.heldEnd || scenario == Case.forceEnd || scenario == Case.userOwnedCycles || staleEnd || late == LateSettlement.end;
+	bool leaveAskOpen = askOnly || scenario == Case.twoObligations;
+	bool cycles = scenario == Case.cycles || scenario == Case.interactiveCycles || scenario == Case.userOwnedCycles || scenario == Case.continuationCycle;
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-carrierless-idle", (GitMetadataLaunchFixture git) {
+		auto f = new BatchInvariantFixture(git.root);
+		foreach (tid; 1 .. 8)
+		{
+			assert(f.persistence.createTask("local", git.linkedCheckout) == tid);
+			f.tasks[tid] = TaskData(tid, "local", git.linkedCheckout);
+			f.tasks[tid].status = TaskStatus.active;
+			f.persistence.setStatus(tid, "active");
+		}
+		auto task = t in f.tasks;
+		task.taskType = scenario == Case.switchMode ? "parent" : "runner";
+		task.agentName = "fake";
+		if (batchChild || userOwned)
+		{
+			task.relationType = "subtask";
+			task.parentTid = parent;
+		}
+		if (scenario == Case.interactiveCycles || scenario == Case.stopInteractive)
+		{
+			TaskTypeDef interactiveType;
+			interactiveType.name = "runner";
+			interactiveType.agent = "fake";
+			f.taskTypes ~= interactiveType;
+			f.entryPointsByProject[task.projectPath] = [UserEntryPointDef("runner", "runner", "Runner")];
+		}
+		if (scenario == Case.continuationCycle)
+		{
+			task.relationType = "continuation";
+			task.parentTid = predecessor;
+			f.tasks[predecessor].relationType = "subtask";
+			f.tasks[predecessor].parentTid = parent;
+			f.tasks[predecessor].status = TaskStatus.completed;
+			f.persistence.setStatus(predecessor, "completed");
+		}
+		if (userOwned)
+			task.turns.reopenForUser();
+		f.tasks[child].parentTid = t;
+		f.tasks[child].relationType = "subtask";
+
+		auto b = f.makeBackend();
+		auto lifecycle = TaskLifecycle(
+			getTask: (int tid) => tid in f.tasks,
+			persistStatus: &f.persistence.setLifecycleStatus,
+			onTaskTerminal: (int tid) { b.onTaskTerminal(tid); },
+		);
+		int transitions;
+		void transition(int tid, TaskStatus[] from, TaskStatus to, TaskNotificationChange notice)
+		{
+			if (tid == t)
+				++transitions;
+			lifecycle.applyTransition(tid, from, to, notice);
+		}
+		b.host_.transitionTaskFrom = &transition;
+		b.host_.transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange notice) {
+			transition(tid, [from], to, notice);
+		};
+		b.host_.persistResultText = &f.persistence.setResultText;
+
+		int aliveTurns, outputChecks, backgroundReminders, diskScans, gateRetries, diagnostics;
+		auto pendingScan = new Promise!DiskEvaluation;
+		auto nextScan = new Promise!DiskEvaluation;
+		string[] deliveries, reminders;
+		auto config = new CydoConfig;
+		config.disk_cleanup_threshold_bytes = 1;
+		auto host = TaskSessionRunnerHost(
+			getTask: lifecycle.getTask,
+			currentConfig: () => config,
+			taskTypeCatalog: gitMetadataTaskCatalog(git, "task_types:\n  runner:\n    model_class: large\n  parent:\n    model_class: large\n  child:\n    model_class: large\n"),
+			hasLiveBatchOwner: &b.hasLiveBatchOwner,
+			hasPendingChildQuestion: &b.hasPendingChildQuestion,
+			hasOutstandingWork: &b.hasOutstandingWork,
+			breakWaitCycles: &b.breakWaitCycles,
+			sendPendingChildAnswerReminder: &b.sendPendingChildAnswerReminder,
+			sendBackgroundWorkReminder: (int tid, AgentSession target, const(BackgroundWork)[] work) {
+				assert(tid == t && work.length == 1);
+				backgroundReminders++;
+				task.turns.accept(task.turns.claim(TurnPurpose.aside));
+			},
+			onTaskTurnCompletedAlive: (int tid) {
+				aliveTurns++;
+				transition(tid, [TaskStatus.active, TaskStatus.waiting], TaskStatus.alive, TaskNotificationChange.preserve);
+			},
+			pump: &b.pump,
+			spawnContinuation: &b.spawnContinuation,
+			persistYieldedOutcome: &f.persistence.setYieldedOutcome,
+			persistResultText: &f.persistence.setResultText,
+			transitionTaskFrom: &transition,
+			checkOutputGate: (int tid) { outputChecks++; return YieldGateFinding.init; },
+			checkWorktreeBranchGate: (int tid) => YieldGateFinding.init,
+			evaluateDiskUsage: (int tid) {
+				++diskScans;
+				if (diskScans == 1 && (staleEnd || scenario == Case.stoppedEnd))
+					return pendingScan;
+				if (diskScans == 2 && settleStaleAfterDelivery)
+					return nextScan;
+				return resolve(DiskEvaluation.init);
+			},
+			markYieldGateNagged: (int tid, YieldGate gate) {},
+			requestYieldGateRetry: (int tid, YieldGateFinding finding) { gateRetries++; },
+			appendTaskDiagnostic: (int tid, string subject, string body) { diagnostics++; },
+			taskDir: (const TaskData*) => git.root,
+			resolveSharedTmpPath: (int tid) => git.root ~ "/shared-tmp",
+			finalizeCompletedSubTask: &b.finalizeCompletedSubTask,
+			recordChildTerminal: &b.recordChildTerminal,
+		);
+		auto agent = new YieldGateTestAgent;
+		configureControllableSessionHost(host, agent);
+		host.failSessionQuestionsOnExit = &b.failSessionQuestionsOnExit;
+		auto runner = new FollowUpExitRunner(git.root, host);
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(t));
+		b.host_.correctAbortedToolCall = (int tid, AgentSession target, string correction) {
+			assert(tid == t && target is runner.sessionForTask(t) && correction.length > 0);
+			return resolve();
+		};
+		b.host_.sessionForTask = &runner.sessionForTask;
+		b.host_.canWrite = &runner.canWrite;
+		auto fixtureWake = b.host_.wakeSession;
+		b.host_.wakeSession = (int tid, TaskWakeWrite write) =>
+			tid == t ? runner.wakeSession(tid, write) : fixtureWake(tid, write);
+		b.host_.sendPreparedKnownSystemMessage = (int tid, AgentSession target, TurnClaim claim,
+			const(ContentBlock)[] content, string meta, string nonce, void delegate(TaskData*) commit) {
+			assert(runner.sessionForTask(tid) is target);
+			f.sentTids ~= tid;
+			foreach (block; content)
+				deliveries ~= block.text;
+			auto recipient = tid in f.tasks;
+			if (recipient.status != TaskStatus.active)
+				transition(tid, [TaskStatus.waiting, TaskStatus.alive, TaskStatus.completed],
+					TaskStatus.active, TaskNotificationChange.preserve);
+			return resolve(receiveForTest(recipient, claim, SubmissionOutcome(), true, commit));
+		};
+
+		McpResult[] parentResults, asks, taskResults;
+		if (batchChild)
+		{
+			f.tasks[parent].turns.observeTurn();
+			b.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(t)], new ToolCallCancellation)
+				.then((McpResult result) { parentResults ~= result; }).ignoreResult();
+		}
+		runner.resumeTask(t).ignoreResult();
+		drainNextTicks();
+		auto originalSession = agent.session;
+		task.launch.sandbox.sharedTmpPath = host.resolveSharedTmpPath(t);
+		int answererSettles;
+		b.host_.resettleIdle = (int tid) {
+			if (tid == t)
+				++answererSettles;
+			runner.resettleIdle(tid);
+		};
+		void completeScan()
+		{
+			if (staleScan == StaleEndScan.fail)
+				pendingScan.reject(new Exception("obsolete disk scan failed"));
+			else
+			{
+				DiskEvaluation evaluation;
+				if (staleScan == StaleEndScan.retry)
+					evaluation.usage.totalBytes = 1;
+				pendingScan.fulfill(evaluation);
+			}
+		}
+		void assertRepeatSettlement()
+		{
+			auto status = task.status;
+			auto before = [transitions, aliveTurns, outputChecks, backgroundReminders, diskScans, gateRetries, diagnostics];
+			auto sent = f.sentTids.length;
+			auto busy = task.turns.busy;
+			auto closed = originalSession.inputClosed;
+			foreach (_; 0 .. 3)
+				runner.resettleIdle(t);
+			drainNextTicks();
+			assert(task.status == status && task.turns.busy == busy && originalSession.inputClosed == closed);
+			assert(before == [transitions, aliveTurns, outputChecks, backgroundReminders, diskScans, gateRetries, diagnostics]);
+			assert(f.sentTids.length == sent);
+		}
+		if (scenario == Case.lateNonCarrier)
+		{
+			task.turns.accept(task.turns.claim(TurnPurpose.mainWork));
+			auto abandoned = new ToolCallCancellation;
+			abandoned.cancel();
+			b.registerBatchAndAwait("2", new RecordingEnricher, [LaunchedTask(child)], abandoned).ignoreResult();
+			drainNextTicks();
+			McpResult[] responses;
+			b.handleAsk("2", new RecordingEnricher, "self Ask validation error", t, new ToolCallCancellation)
+				.then((McpResult result) { responses ~= result; }).ignoreResult();
+			drainNextTicks();
+			assert(responses.length == 1 && responses[0].isError && responses[0].settleDelivery is null);
+			assert(b.hasOutstandingWork(t));
+
+			originalSession.result(false, "ended with unfinished child work");
+			drainNextTicks();
+			assert(task.turns.quiescent && !task.turns.owed.isNull && task.status == TaskStatus.waiting);
+			assertRepeatSettlement();
+
+			auto before = transitions;
+			b.onToolCallDelivered("2", responses[0]);
+			drainNextTicks();
+			import std.conv : text;
+			assert(task.status == TaskStatus.waiting,
+				text("noncarrier acknowledgement changed the idle task from waiting to ", task.status));
+			assert(transitions == before && aliveTurns == 0 && !originalSession.inputClosed);
+			assertRepeatSettlement();
+			return;
+		}
+		if (scenario == Case.lateBatch || scenario == Case.lateAnswer
+			|| scenario == Case.lateFailure || scenario == Case.latePresentation)
+		{
+			bool incomingQuestion = scenario == Case.latePresentation;
+			task.turns.accept(task.turns.claim(TurnPurpose.mainWork));
+
+			if (late == LateSettlement.keepWaiting)
+			{
+				auto abandoned = new ToolCallCancellation;
+				abandoned.cancel();
+				b.registerBatchAndAwait("2", new RecordingEnricher, [LaunchedTask(secondInterrupter)], abandoned).ignoreResult();
+				drainNextTicks();
+			}
+			if (late == LateSettlement.end)
+			{
+				runner.requestTaskEnd(t);
+				assert(task.turns.endRequested && diskScans == 0);
+			}
+			McpResult[] childAnswers;
+			void collect(McpResult result) { taskResults ~= result; }
+			if (scenario == Case.lateBatch || incomingQuestion)
+			{
+				b.registerBatchAndAwait("2", new RecordingEnricher, [LaunchedTask(child)], new ToolCallCancellation)
+					.then(&collect).ignoreResult();
+				drainNextTicks();
+				assert(taskResults.length == 0 && task.status == TaskStatus.waiting);
+				if (incomingQuestion)
+				{
+					b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim,
+						const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent,
+						string meta, string nonce, void delegate(TaskData*) commit) {
+						assert(tid == t && target is originalSession && content.length == 1 && commit is null);
+						reminders ~= content[0].text;
+						task.turns.accept(claim);
+						return resolve(SubmissionOutcome());
+					};
+					b.handleAsk("3", new RecordingEnricher, "late child question", t, new ToolCallCancellation)
+						.then((McpResult result) { childAnswers ~= result; }).ignoreResult();
+				}
+				else
+				{
+					f.tasks[child].resultText = "late batch delivery";
+					assert(b.finalizeCompletedSubTask(child));
+				}
+			}
+			else
+			{
+				b.handleAsk("2", new RecordingEnricher, "outgoing question", answerer, new ToolCallCancellation)
+					.then(&collect).ignoreResult();
+				drainNextTicks();
+				auto qid = b.presentedQuestionFor(answerer, t);
+				assert(qid > 0 && taskResults.length == 0 && task.status == TaskStatus.waiting);
+				if (scenario == Case.lateAnswer)
+					b.handleAnswer("4", new RecordingEnricher, qid, "late answer delivery").ignoreResult();
+				else
+					b.failSessionQuestionsOnExit(answerer, false);
+			}
+			drainNextTicks();
+			assert(taskResults.length == 1);
+			auto delivery = taskResults[0];
+			switch (scenario)
+			{
+			default: assert(0);
+			case Case.lateBatch:
+				assert(!delivery.isError && delivery.text.canFind("late batch delivery"));
+				break;
+			case Case.lateAnswer:
+				assert(!delivery.isError && delivery.text.jsonParse!AnswerResult.message == "late answer delivery");
+				break;
+			case Case.lateFailure:
+				assert(delivery.isError && delivery.text.canFind("Session ended while waiting for Ask response"));
+				break;
+			case Case.latePresentation:
+				assert(!delivery.isError && delivery.text.jsonParse!QuestionResult.tid == child);
+				assert(b.presentedQuestionFor(t, child) == 0);
+				break;
+			}
+
+			auto sentBeforeTurnEnd = deliveries.length;
+			// The agent ends its turn after receiving the tool reply, before
+			// the transport acknowledges delivery to the backend.
+			originalSession.result(false, "turn ended before delivery commit");
+			drainNextTicks();
+			assert(task.turns.quiescent && !task.turns.owed.isNull && task.status == TaskStatus.waiting);
+			assert(aliveTurns == 0 && outputChecks == 0 && reminders.length == 0 && deliveries.length == sentBeforeTurnEnd);
+			assertRepeatSettlement();
+
+			auto focusHints = f.focusHints.length;
+			auto transitionsBeforeCommit = transitions;
+			b.onToolCallDelivered("2", delivery);
+			if (answererChange != AnswererChange.none)
+			{
+				// Suppress the presentation's queued re-entry so the mutation
+				// itself must notify both owners.
+				b.host_.resettleIdle = (int) {};
+				drainNextTicks();
+				b.host_.resettleIdle = (int tid) {
+					if (tid == t)
+						++answererSettles;
+					runner.resettleIdle(tid);
+				};
+				assert(task.turns.quiescent && reminders.length == 0);
+				auto qid = delivery.text.jsonParse!QuestionResult.qid;
+				assert(b.presentedQuestionFor(t, child) == qid);
+				auto before = answererSettles;
+				final switch (answererChange)
+				{
+				case AnswererChange.none: assert(0);
+				case AnswererChange.fail:
+					b.failSessionQuestionsOnExit(t, false);
+					break;
+				case AnswererChange.cancel:
+					transition(child, [TaskStatus.waiting], TaskStatus.completed, TaskNotificationChange.preserve);
+					break;
+				case AnswererChange.answer:
+					b.handleAnswer("2", new RecordingEnricher, qid, "answered elsewhere").ignoreResult();
+					break;
+				}
+				drainNextTicks();
+				assert(answererSettles > before && b.presentedQuestionFor(t, child) == 0);
+				assert(task.status == TaskStatus.waiting && task.turns.quiescent && !task.turns.owed.isNull);
+				assert(reminders.length == 0 && aliveTurns == 0 && outputChecks == 0);
+				assertRepeatSettlement();
+
+				return;
+			}
+			drainNextTicks();
+			if (late == LateSettlement.end || late == LateSettlement.yield)
+			{
+				assert(originalSession.inputClosed && aliveTurns == 0 && !b.hasOutstandingWork(t));
+				assert(diskScans == (late == LateSettlement.end ? 1 : 0));
+				assert(task.turns.yielded == (late == LateSettlement.yield));
+				assert(parentResults.length == 0 && reminders.length == 0);
+				assertRepeatSettlement();
+				originalSession.exit(0);
+				socketManager.loop();
+				assert(task.status == TaskStatus.completed && runner.sessionForTask(t) is null && task.turns.owed.isNull);
+				assert(outputChecks == 1 && parentResults.length == (late == LateSettlement.yield ? 1 : 0));
+				assert(diagnostics == 0 && gateRetries == 0 && aliveTurns == 0);
+				assertRepeatSettlement();
+				return;
+			}
+			if (late == LateSettlement.keepWaiting)
+			{
+				assert(task.status == TaskStatus.waiting && task.turns.quiescent && b.hasOutstandingWork(t));
+				assert(!task.turns.owed.isNull && aliveTurns == 0 && !originalSession.inputClosed);
+				import std.conv : text;
+				assert(transitions == transitionsBeforeCommit,
+					text("late delivery caused ", transitions - transitionsBeforeCommit,
+						" status transitions without opening a turn or releasing the hold"));
+				assertRepeatSettlement();
+				return;
+			}
+			if (incomingQuestion)
+			{
+				auto qid = delivery.text.jsonParse!QuestionResult.qid;
+				assert(b.presentedQuestionFor(t, child) == qid);
+				assert(reminders.length == 1 && reminders[0].canFind("late child question"),
+					"presentation commit must break the wait cycle without another agent event");
+				assert(task.turns.turnPurpose == TurnPurpose.aside && childAnswers.length == 0);
+				b.handleAnswer("2", new RecordingEnricher, qid, "reply after reminder").ignoreResult();
+				drainNextTicks();
+				assert(childAnswers.length == 1 && !childAnswers[0].isError);
+				assert(childAnswers[0].text.jsonParse!AnswerResult.message == "reply after reminder");
+				b.onToolCallDelivered("3", childAnswers[0]);
+				originalSession.result(false, "child answered");
+				drainNextTicks();
+				assert(task.turns.quiescent && task.status == TaskStatus.waiting);
+				assertRepeatSettlement();
+				assert(reminders.length == 1 && childAnswers.length == 1 && parentResults.length == 0);
+				assert(aliveTurns == 0 && outputChecks == 0 && !originalSession.inputClosed);
+			}
+			else
+			{
+				assert(task.status == TaskStatus.alive && aliveTurns == 1 && task.turns.owed.isNull,
+					"delivery commit must settle the held turn without another agent event");
+				assert(task.resultText == "turn ended before delivery commit" && !b.hasOutstandingWork(t));
+				assertRepeatSettlement();
+				assert(f.focusHints.length == focusHints + (scenario == Case.lateAnswer ? 0 : 1));
+			}
+			assert(taskResults.length == 1 && deliveries.length == sentBeforeTurnEnd);
+			return;
+		}
+		if (scenario == Case.parkedEnd || scenario == Case.withdrawnYield || scenario == Case.withdrawnAlive)
+		{
+			if (scenario == Case.parkedEnd)
+			{
+				runner.requestTaskEnd(t);
+				assert(diskScans == 1);
+				assertRepeatSettlement();
+			}
+			auto fixtureClaim = b.host_.claimTurn;
+			b.host_.claimTurn = (int tid, TurnPurpose purpose) =>
+				tid == t ? runner.claimTurn(tid, purpose) : fixtureClaim(tid, purpose);
+			b.host_.settleClaim = &runner.settleClaim;
+			auto refused = new Promise!SubmissionOutcome;
+			b.host_.sendPreparedKnownSystemMessage = (int tid, AgentSession target, TurnClaim claim,
+				const(ContentBlock)[] content, string meta, string nonce, void delegate(TaskData*) commit) => refused;
+			b.handleAsk("5", new RecordingEnricher, "park this question", t, new ToolCallCancellation).ignoreResult();
+			drainNextTicks();
+			assert(task.turns.busy && !task.turns.turnOpen);
+			if (scenario == Case.parkedEnd && scanBeforeRelease)
+			{
+				completeScan();
+				drainNextTicks();
+			}
+			refused.fulfill(SubmissionOutcome(new Exception("mailbox submission refused")));
+			drainNextTicks();
+			assert(task.status == TaskStatus.waiting && task.turns.quiescent && b.mailbox(t).parked);
+			if (scenario == Case.parkedEnd && !scanBeforeRelease && !withdrawBeforeScan)
+			{
+				completeScan();
+				drainNextTicks();
+			}
+			assert(runner.writableSession(t) is originalSession && gateRetries == 0 && diagnostics == 0);
+			assertRepeatSettlement();
+			if (scenario == Case.parkedEnd && staleScan != StaleEndScan.pass)
+				return; // A current scan must hold while the refused question is parked.
+			if (scenario == Case.withdrawnAlive)
+			{
+				originalSession.outputCallback(TranslatedEvent(`{"type":"turn/working"}`, null));
+				originalSession.result(false, "finished after the refused delivery");
+				drainNextTicks();
+				assert(!task.turns.owed.isNull);
+				assertRepeatSettlement();
+				assert(!task.turns.owed.isNull);
+			}
+
+			auto browserClaim = withdrawDuringClaim ? runner.claimTurn(t, TurnPurpose.userWork) : null;
+			void rejectBrowser()
+			{
+				assert(task.status == TaskStatus.waiting && task.turns.busy && !task.turns.turnOpen);
+				runner.settleClaim(t, browserClaim, SubmissionOutcome(new Exception("browser submission rejected")));
+				drainNextTicks();
+			}
+			if (rejectBeforeWithdrawal)
+			{
+				rejectBrowser();
+				assert(b.hasOutstandingWork(t) && !originalSession.inputClosed);
+				if (scenario == Case.withdrawnAlive)
+					assert(!task.turns.owed.isNull);
+			}
+			transition(interrupter, [TaskStatus.waiting], TaskStatus.completed, TaskNotificationChange.preserve);
+			drainNextTicks();
+			assert(!b.hasOutstandingWork(t));
+			if (browserClaim !is null && !rejectBeforeWithdrawal)
+				rejectBrowser();
+			if (scenario == Case.withdrawnAlive)
+			{
+				assert(task.status == TaskStatus.alive && aliveTurns == 1 && !originalSession.inputClosed);
+				assert(task.turns.owed.isNull);
+				assertRepeatSettlement();
+				return;
+			}
+			if (withdrawBeforeScan)
+			{
+				assert(runner.writableSession(t) is originalSession && diskScans == 1);
+				completeScan();
+				drainNextTicks();
+			}
+			assert(originalSession.inputClosed);
+			assertRepeatSettlement();
+			originalSession.exit(0);
+			socketManager.loop();
+			assert(task.status == TaskStatus.completed && outputChecks == 1);
+			assert(parentResults.length == (scenario == Case.withdrawnYield ? 1 : 0));
+			return;
+		}
+		if (staleEnd)
+		{
+			runner.requestTaskEnd(t);
+			drainNextTicks();
+			assert(diskScans == 1 && task.turns.endRequested && task.turns.quiescent);
+			if (scenario == Case.unacceptedEndClaim)
+			{
+				auto claim = runner.claimTurn(t, TurnPurpose.aside);
+				assert(task.turns.busy && !task.turns.turnOpen);
+				pendingScan.fulfill(DiskEvaluation.init);
+				drainNextTicks();
+				assert(runner.writableSession(t) is originalSession && diagnostics == 0);
+				runner.settleClaim(t, claim, SubmissionOutcome(new Exception("submission rejected")));
+				drainNextTicks();
+				assert(diskScans == 1 && originalSession.inputClosed);
+				originalSession.exit(0);
+				socketManager.loop();
+				assert(task.status == TaskStatus.completed);
+				return;
+			}
+
+			if (scenario == Case.lateEndBatch || scenario == Case.pendingMcpEnd)
+			{
+				if (scenario == Case.lateEndBatch && scanBeforeRelease)
+				{
+					completeScan();
+					drainNextTicks();
+					assert(originalSession.inputClosed && diskScans == 1 && gateRetries == 0 && diagnostics == 0);
+				}
+				auto claim = scenario == Case.pendingMcpEnd ? runner.claimTurn(t, TurnPurpose.aside) : null;
+				auto cancellation = new ToolCallCancellation;
+				if (claim is null)
+					cancellation.cancel();
+				else
+					assert(!task.turns.quiescent && !task.turns.turnOpen); // MCP admission skips observeTurn.
+				auto statusBeforeRegistration = task.status;
+				b.registerBatchAndAwait("2", new RecordingEnricher, [LaunchedTask(child)], cancellation).ignoreResult();
+				drainNextTicks();
+				assert(b.hasOutstandingWork(t) && !task.turns.turnOpen);
+				if (scenario == Case.lateEndBatch && scanBeforeRelease)
+				{
+					assert(originalSession.inputClosed && diskScans == 1 && gateRetries == 0 && diagnostics == 0);
+					originalSession.exit(0);
+					socketManager.loop();
+					assert(task.status == TaskStatus.completed);
+					return;
+				}
+				if (claim !is null && !scanBeforeRelease)
+					runner.settleClaim(t, claim, SubmissionOutcome(new Exception("submission rejected")));
+				completeScan();
+				drainNextTicks();
+				if (claim !is null && scanBeforeRelease)
+					runner.settleClaim(t, claim, SubmissionOutcome(new Exception("submission rejected")));
+				drainNextTicks();
+				assert(runner.writableSession(t) is originalSession && task.turns.endRequested);
+				assert(diskScans == 1 && gateRetries == 0 && diagnostics == 0);
+				if (scenario == Case.lateEndBatch)
+					assert(task.turns.owed.isNull && task.status == statusBeforeRegistration);
+				return;
+			}
+
+			enum working = TranslatedEvent(`{"type":"turn/working"}`, null);
+			void completeWhileBusy()
+			{
+				assert(task.turns.turnOpen);
+				completeScan();
+				drainNextTicks();
+				assert(runner.writableSession(t) is originalSession && diskScans == 1);
+				assert(gateRetries == 0 && diagnostics == 0);
+				assertRepeatSettlement();
+			}
+			if (batchAfterScan)
+			{
+				auto claimTurn = b.host_.claimTurn;
+				b.host_.claimTurn = (int tid, TurnPurpose purpose) =>
+					tid == t ? runner.claimTurn(tid, purpose) : claimTurn(tid, purpose);
+				if (scenario == Case.staleEndMcp)
+				{
+					// MCP admission opens the ledger before native output arrives.
+					assert(task.turns.quiescent && task.turns.observeTurn());
+					originalSession.outputCallback(working);
+				}
+				else
+				{
+					b.handleAsk("5", new RecordingEnricher, "wake the task during End", t,
+						new ToolCallCancellation).ignoreResult();
+					drainNextTicks();
+					assert(task.turns.turnOpen && deliveries[$ - 1].canFind("wake the task during End"));
+					transition(interrupter, [TaskStatus.waiting], TaskStatus.completed, TaskNotificationChange.preserve);
+				}
+
+				McpResult[] childQuestions;
+				b.registerBatchAndAwait("2", new RecordingEnricher, [LaunchedTask(child)], new ToolCallCancellation)
+					.then((McpResult result) { childQuestions ~= result; }).ignoreResult();
+				drainNextTicks();
+				b.handleAsk("3", new RecordingEnricher, "release the Task carrier", t,
+					new ToolCallCancellation).ignoreResult();
+				drainNextTicks();
+				assert(childQuestions.length == 1 && childQuestions[0].text.jsonParse!QuestionResult.tid == child);
+				b.onToolCallDelivered("2", childQuestions[0]);
+				if (scanDuringTurn)
+					completeWhileBusy();
+				originalSession.result(false, "waiting for the batch");
+			}
+			else
+			{
+				originalSession.outputCallback(working);
+				originalSession.runningBackgroundWork = [BackgroundWork("native", "running command")];
+				originalSession.result(false, "native work started");
+				drainNextTicks();
+				assert(backgroundReminders == 1);
+				if (scanDuringTurn)
+					completeWhileBusy();
+				originalSession.result(false, "waiting for native work");
+			}
+			drainNextTicks();
+			assert(task.status == TaskStatus.waiting && task.turns.quiescent);
+
+			assert(!task.turns.owed.isNull);
+			assertRepeatSettlement();
+			assert(!task.turns.owed.isNull);
+			if (!settleStaleAfterDelivery && !scanDuringTurn)
+				completeScan();
+			drainNextTicks();
+			assert(runner.writableSession(t) is originalSession && task.turns.endRequested);
+			assert(task.status == TaskStatus.waiting && diskScans == 1 && gateRetries == 0 && diagnostics == 0);
+
+			if (batchAfterScan)
+			{
+				f.tasks[child].resultText = "batch delivered after stale End scan";
+				assert(b.finalizeCompletedSubTask(child));
+				drainNextTicks();
+				assert(deliveries[$ - 1].canFind("batch delivered after stale End scan"));
+			}
+			else
+			{
+				originalSession.runningBackgroundWork = [];
+				originalSession.outputCallback(working);
+			}
+			originalSession.result(false, "work done");
+			drainNextTicks();
+			if (settleStaleAfterDelivery)
+			{
+				assert(diskScans == 2 && !originalSession.inputClosed);
+				completeScan();
+				drainNextTicks();
+				assert(runner.writableSession(t) is originalSession && task.turns.endRequested);
+				assert(gateRetries == 0 && diagnostics == 0 && diskScans == 2);
+				nextScan.fulfill(DiskEvaluation.init);
+				drainNextTicks();
+			}
+			assert(originalSession.inputClosed && diskScans == 2 && gateRetries == 0 && diagnostics == 0);
+			originalSession.exit(0);
+			socketManager.loop();
+			assert(task.status == TaskStatus.completed && runner.sessionForTask(t) is null);
+			return;
+		}
+		task.turns.accept(task.turns.claim(userOwned ? TurnPurpose.userWork : TurnPurpose.mainWork));
+
+		b.handleAsk("2", new RecordingEnricher, "outgoing question", answerer, new ToolCallCancellation)
+			.then((McpResult result) { asks ~= result; }).ignoreResult();
+		drainNextTicks();
+		auto qid = b.presentedQuestionFor(answerer, t);
+		assert(qid > 0 && asks.length == 0 && task.status == TaskStatus.waiting);
+
+		// The incoming question releases the first carrier in the same agent turn.
+		McpResult[] incomingAskResults;
+		b.handleAsk(reciprocalAsk ? "4" : "5", new RecordingEnricher, "release the Ask carrier", t,
+			new ToolCallCancellation)
+			.then((McpResult result) { incomingAskResults ~= result; }).ignoreResult();
+		drainNextTicks();
+		assert(asks.length == 1 && asks[0].text.jsonParse!QuestionResult.tid == (reciprocalAsk ? answerer : interrupter));
+		b.onToolCallDelivered("2", asks[0]);
+		// Keep the first question open in the C1 cases. It is older than
+		// the cycle questions and its asker is outside the wait set.
+		if (!cycles && !reciprocalAsk && scenario != Case.unrelated)
+			transition(interrupter, [TaskStatus.waiting], TaskStatus.completed, TaskNotificationChange.preserve);
+
+		McpResult[] childAnswers, secondChildAnswers;
+		auto unrelatedQid = asks[0].text.jsonParse!QuestionResult.qid;
+		int childQid, secondChildQid;
+		if (!askOnly)
+		{
+			if (cycles)
+				f.tasks[secondInterrupter].parentTid = t;
+			auto children = cycles ? [LaunchedTask(child), LaunchedTask(secondInterrupter)] : [LaunchedTask(child)];
+			b.registerBatchAndAwait("2", new RecordingEnricher, children, new ToolCallCancellation)
+				.then((McpResult result) { taskResults ~= result; }).ignoreResult();
+			drainNextTicks();
+			assert(taskResults.length == 0 && task.status == TaskStatus.waiting);
+
+			if (cycles)
+				b.handleAsk("3", new RecordingEnricher, "first cycle", t, new ToolCallCancellation)
+					.then((McpResult result) { childAnswers ~= result; }).ignoreResult();
+			else if (leaveAskOpen)
+				b.handleAsk("6", new RecordingEnricher, "release the Task carrier", t, new ToolCallCancellation).ignoreResult();
+			else
+				b.handleAnswer("4", new RecordingEnricher, qid, "the answer").ignoreResult();
+			drainNextTicks();
+			assert(taskResults.length == 1 && !taskResults[0].isError);
+			if (cycles)
+				childQid = taskResults[0].text.jsonParse!QuestionResult.qid;
+			else if (leaveAskOpen)
+				assert(taskResults[0].text.jsonParse!QuestionResult.tid == secondInterrupter);
+			else
+				assert(taskResults[0].text.jsonParse!AnswerResult.message == "the answer");
+			b.onToolCallDelivered("2", taskResults[0]);
+			if (leaveAskOpen)
+				transition(secondInterrupter, [TaskStatus.waiting], TaskStatus.completed, TaskNotificationChange.preserve);
+
+			if (cycles)
+			{
+				McpResult[] incoming;
+				b.awaitEvent(t, new RecordingEnricher)
+					.then((McpResult result) { incoming ~= result; }).ignoreResult();
+				b.handleAsk("6", new RecordingEnricher, "second cycle", t, new ToolCallCancellation)
+					.then((McpResult result) { secondChildAnswers ~= result; }).ignoreResult();
+				drainNextTicks();
+				assert(incoming.length == 1 && !incoming[0].isError);
+				secondChildQid = incoming[0].text.jsonParse!QuestionResult.qid;
+				b.onToolCallDelivered("2", incoming[0]);
+				// Resolved on a carrier so the wait set now consists only of
+				// the two child slots.
+				b.awaitEvent(t, new RecordingEnricher)
+					.then((McpResult result) { incoming ~= result; }).ignoreResult();
+				b.handleAnswer("4", new RecordingEnricher, qid, "the answer").ignoreResult();
+				drainNextTicks();
+				assert(incoming.length == 2 && incoming[1].text.jsonParse!AnswerResult.qid == qid);
+				b.onToolCallDelivered("2", incoming[1]);
+			}
+		}
+		if (cycles || reciprocalAsk)
+		{
+			b.host_.sendTaskMessage = (int tid, AgentSession target, TurnClaim claim,
+				const(ContentBlock)[] content, const(ContentBlock)[] broadcastContent,
+				string meta, string nonce, void delegate(TaskData*) commit) {
+				assert(tid == t && target is originalSession && content.length == 1 && commit is null);
+				reminders ~= content[0].text;
+				task.turns.accept(claim);
+				return resolve(SubmissionOutcome());
+			};
+		}
+
+		assert(t !in b.carriers_ && task.status == TaskStatus.active);
+		assert(b.describeWait(t).batches.length == (askOnly ? 0 : 1));
+		assert(b.describeWait(t).questions.length == (leaveAskOpen ? 1 : 0));
+		if (scenario == Case.background)
+			originalSession.runningBackgroundWork = [BackgroundWork("native", "running command")];
+		if (scenario == Case.switchMode)
+			assert(!b.handleSwitchMode("2", "keep").isError);
+		if (scenario == Case.stopAsk || scenario == Case.stopInteractive || scenario == Case.stoppedEnd)
+			runner.interruptTask(t);
+		if (scenario == Case.stopAsk || scenario == Case.stopInteractive || scenario == Case.stoppedEnd || (scenario == Case.switchMode && interruptedSwitch))
+			originalSession.outputCallback(TranslatedEvent(
+				`{"type":"turn/result","subtype":"interrupted","end_reason":"interrupted"}`, null));
+		else
+			originalSession.result(scenario == Case.failed, "first report");
+		drainNextTicks();
+
+		if (scenario == Case.stoppedEnd)
+		{
+			assert(task.status == TaskStatus.alive && b.hasOutstandingWork(t));
+			runner.requestTaskEnd(t);
+			drainNextTicks();
+			assert(diskScans == 1 && !originalSession.inputClosed);
+			pendingScan.fulfill(DiskEvaluation.init);
+			drainNextTicks();
+			assert(originalSession.inputClosed && b.hasOutstandingWork(t));
+			originalSession.exit(0);
+			socketManager.loop();
+			assert(task.status == TaskStatus.completed);
+			f.tasks[child].resultText = "child finishes after Stop and End";
+			assert(b.finalizeCompletedSubTask(child));
+			drainNextTicks();
+			assert(agent.session !is originalSession);
+			assert(deliveries[$ - 1].canFind("child finishes after Stop and End"));
+			assert(task.turns.turnOpen && task.turns.turnPurpose == TurnPurpose.mainWork);
+			return;
+		}
+
+		if (scenario == Case.switchMode)
+		{
+			assert(originalSession.inputClosed && task.pendingContinuation !is null);
+			assert(task.turns.interrupted == interruptedSwitch);
+			originalSession.exit(0);
+			socketManager.loop();
+			assert(task.taskType == "child" && task.pendingContinuation is null);
+			assert(b.hasOutstandingWork(t) && runner.sessionForTask(t) !is originalSession);
+			agent.session.result(false, "successor ready");
+			drainNextTicks();
+			assert(task.status == TaskStatus.waiting);
+			f.tasks[child].resultText = "batch for switched mode";
+			assert(b.finalizeCompletedSubTask(child));
+			drainNextTicks();
+			assert(deliveries[$ - 1].canFind("batch for switched mode"));
+			assert(task.turns.turnPurpose == TurnPurpose.mainWork);
+			return;
+		}
+
+		if (scenario == Case.stopAsk)
+		{
+			assert(originalSession.inputClosed && parentResults.length == 0);
+			originalSession.exit(0);
+			socketManager.loop();
+			assert(task.status == TaskStatus.completed && runner.sessionForTask(t) is null);
+			assert(parentResults.length == 1 && !parentResults[0].isError);
+			McpResult late;
+			b.handleAnswer("4", new RecordingEnricher, qid, "late answer")
+				.then((McpResult result) { late = result; }).ignoreResult();
+			drainNextTicks();
+			assert(late.isError && late.text == format!"Question %d was cancelled: the asking task has ended"(qid));
+			return;
+		}
+		if (scenario == Case.failed)
+		{
+			assert(originalSession.inputClosed && !task.turns.yielded);
+			originalSession.exit(0);
+			socketManager.loop();
+			assert(task.status == TaskStatus.failed && outputChecks == 0);
+			assert(parentResults.length == 1 && parentResults[0].isError);
+			return;
+		}
+		if (scenario == Case.background)
+		{
+			assert(backgroundReminders == 1 && task.turns.turnPurpose == TurnPurpose.aside);
+			originalSession.result(false, "waiting for both kinds of work");
+			drainNextTicks();
+			assert(backgroundReminders == 1 && task.turns.quiescent && task.status == TaskStatus.waiting);
+			originalSession.runningBackgroundWork = [];
+			// Native completion starts a turn of its own. Ending that turn
+			// leaves the CyDo result as the only outstanding work.
+			task.turns.accept(task.turns.claim(TurnPurpose.mainWork));
+			transition(t, [TaskStatus.waiting], TaskStatus.active, TaskNotificationChange.preserve);
+			originalSession.result(false, "native work finished");
+			drainNextTicks();
+			assert(backgroundReminders == 1);
+		}
+		if (scenario == Case.cycles || scenario == Case.continuationCycle)
+		{
+			assert(reminders.length == 1 && reminders[0].canFind("first cycle"));
+			assert(task.turns.turnPurpose == TurnPurpose.aside);
+			assert(childAnswers.length == 0 && secondChildAnswers.length == 0);
+			originalSession.result(false, "still owe both answers");
+			drainNextTicks();
+			assert(reminders.length == 2 && reminders[1].canFind("second cycle"));
+			assert(task.turns.turnPurpose == TurnPurpose.aside);
+			assert(childAnswers.length == 1 && childAnswers[0].isError);
+			assert(secondChildAnswers.length == 0 && b.questions_[unrelatedQid].state == QuestionState.open);
+			originalSession.result(false, "still owe the second answer");
+			drainNextTicks();
+			assert(reminders.length == 2 && secondChildAnswers.length == 1 && secondChildAnswers[0].isError);
+			foreach (index, result; [childAnswers[0], secondChildAnswers[0]])
+			{
+				auto failedQid = index == 0 ? childQid : secondChildQid;
+				assert(result.text == format!(
+					"Question %d was not answered: task 2 is waiting on you and ended its turn without answering.\n"
+					~ "Stop here: park your work, then end your turn with a report of your progress so far. Task 2 can resume you with a follow-up question."
+				)(failedQid));
+			}
+		}
+		if (scenario == Case.stopInteractive)
+			assert(task.status == TaskStatus.alive && aliveTurns == 1 && task.turns.quiescent);
+		else
+			assert(task.status == TaskStatus.waiting && aliveTurns == 0 && task.turns.quiescent);
+		assert(b.hasOutstandingWork(t) && runner.writableSession(t) is originalSession);
+		assert(runner.sessionForTask(t) is originalSession && !originalSession.inputClosed);
+		assert(!task.turns.yielded && !f.persistence.loadTasks()[t - 1].yielded);
+		assert(!task.needsAttention && outputChecks == 0 && parentResults.length == 0);
+		if (reciprocalAsk)
+		{
+			assert(reminders.length == 0 && incomingAskResults.length == 0);
+			assert(b.questions_[qid].state == QuestionState.open);
+			assert(b.presentedQuestionFor(t, answerer) == unrelatedQid && !b.questions_[unrelatedQid].reminded);
+			return;
+		}
+		if (cycles || scenario == Case.unrelated)
+		{
+			if (scenario == Case.interactiveCycles || scenario == Case.userOwnedCycles)
+			{
+				assert(reminders.length == 0 && childAnswers.length == 0 && secondChildAnswers.length == 0);
+				assert(b.questions_[childQid].state == QuestionState.open && !b.questions_[childQid].reminded);
+				assert(b.questions_[secondChildQid].state == QuestionState.open && !b.questions_[secondChildQid].reminded);
+			}
+			assert(b.questions_[unrelatedQid].state == QuestionState.open && !b.questions_[unrelatedQid].reminded);
+			return;
+		}
+
+		if (userOwned)
+		{
+			runner.requestTaskEnd(t);
+			drainNextTicks();
+			assert(task.turns.endRequested && task.status == TaskStatus.waiting);
+			assert(!originalSession.inputClosed && outputChecks == 0);
+			if (scenario == Case.heldEnd)
+			{
+				checkHeldEnd(*task);
+				auto owed = task.turns.owed;
+				assert(!owed.isNull && diskScans == 0);
+				task.turns.accept(runner.claimTurn(t, TurnPurpose.aside));
+				runner.interruptTask(t);
+				originalSession.result(true, "interrupted incidental aside",
+					`"subtype":"error","is_error":true,"end_reason":"interrupted"`);
+				drainNextTicks();
+				assert(!task.turns.interrupted && task.turns.owed == owed);
+				assert(task.status == TaskStatus.waiting && task.turns.endRequested
+					&& b.hasOutstandingWork(t) && !originalSession.inputClosed && diskScans == 0);
+			}
+			if (scenario == Case.forceEnd)
+			{
+				runner.requestTaskEnd(t);
+				drainNextTicks();
+				assert(originalSession.inputClosed && outputChecks == 0);
+				originalSession.exit(0);
+				socketManager.loop();
+				assert(task.status == TaskStatus.completed && runner.sessionForTask(t) is null);
+			}
+		}
+
+		if (leaveAskOpen)
+		{
+			assert(b.questions_[qid].state == QuestionState.open);
+			b.handleAnswer("4", new RecordingEnricher, qid, "the delayed answer").ignoreResult();
+			drainNextTicks();
+			assert(f.sentTids == [answerer, t] && deliveries[$ - 1].canFind("the delayed answer"));
+			assert(task.status == TaskStatus.active && task.turns.turnPurpose == TurnPurpose.mainWork);
+			if (scenario == Case.twoObligations)
+			{
+				originalSession.result(false, "answer received");
+				drainNextTicks();
+				assert(task.status == TaskStatus.waiting && task.turns.quiescent);
+				assert(!task.turns.yielded && !originalSession.inputClosed);
+				assert(outputChecks == 0 && parentResults.length == 0);
+			}
+		}
+
+		if (!askOnly)
+		{
+			auto sendsBefore = f.sentTids.length;
+			f.tasks[child].resultText = "grandchild report";
+			assert(b.finalizeCompletedSubTask(child));
+			drainNextTicks();
+			assert(f.sentTids[sendsBefore .. $] == [t] && deliveries[$ - 1].canFind("grandchild report"));
+			assert(task.status == TaskStatus.active && task.turns.turnPurpose == TurnPurpose.mainWork);
+			assert((agent.session !is originalSession) == (scenario == Case.forceEnd));
+			auto deps = f.persistence.loadTaskDeps();
+			assert(deps.length == (batchChild ? 1 : 0));
+			if (batchChild)
+				assert(deps[0].parentTid == parent && deps[0].childTids == [t]);
+		}
+		if (scenario == Case.forceEnd)
+			return;
+		if (scenario == Case.heldEnd)
+		{
+			assert(task.turns.endRequested && outputChecks == 0 && diskScans == 0 && !originalSession.inputClosed);
+			checkHeldEnd(*task);
+		}
+		agent.session.result(false, "after delivery");
+		drainNextTicks();
+		if (batchChild || scenario == Case.heldEnd)
+		{
+			assert(agent.session.inputClosed);
+			if (batchChild)
+			{
+				assert(task.turns.yielded && f.persistence.loadTasks()[t - 1].yielded);
+				assert(outputChecks == 0 && parentResults.length == 0);
+			}
+			agent.session.exit(0);
+			socketManager.loop();
+			assert(task.status == TaskStatus.completed && runner.sessionForTask(t) is null);
+			assert(outputChecks == 1);
+			if (batchChild)
+			{
+				assert(parentResults.length == 1 && !parentResults[0].isError);
+				auto report = parentResults[0].text.jsonParse!BatchResultEnvelope.tasks[0].json.jsonParse!TaskResult;
+				assert(report.summary == "after delivery" && report.tid == t);
+			}
+		}
+		else
+		{
+			assert(task.status == TaskStatus.alive && aliveTurns == (scenario == Case.stopInteractive ? 2 : 1));
+			assert(task.resultText == "after delivery" && !agent.session.inputClosed);
+		}
+	});
+}
+
+@("Late batch delivery commit settles a held interactive turn once")
+unittest { testCarrierlessTurn(OutstandingTurnCase.lateBatch); }
+
+@("Late answer delivery commit settles a held interactive turn once")
+unittest { testCarrierlessTurn(OutstandingTurnCase.lateAnswer); }
+
+@("Late failed-question delivery commit settles a held interactive turn once")
+unittest { testCarrierlessTurn(OutstandingTurnCase.lateFailure); }
+
+@("Late child-question presentation reminds a waiting autonomous parent once")
+unittest { testCarrierlessTurn(OutstandingTurnCase.latePresentation); }
+
+@("Interactive turn waits for its carrierless Task result")
+unittest { testCarrierlessTurn(OutstandingTurnCase.interactive); }
+
+@("Batch child yields its report only after the outstanding Task result")
+unittest { testCarrierlessTurn(OutstandingTurnCase.batchChild); }
+
+@("Batch child waits with only an unanswered outgoing Ask")
+unittest { testCarrierlessTurn(OutstandingTurnCase.askOnly); }
+
+@("Batch child waits again after the first of two obligations resolves")
+unittest { testCarrierlessTurn(OutstandingTurnCase.twoObligations); }
+
+version (unittest) package(cydo) void testHeldEndWhileWaiting(void delegate(ref TaskData) checkSnapshot)
+{
+	testCarrierlessTurn(OutstandingTurnCase.heldEnd, checkSnapshot);
+}
+
+@("End now completes a waiting task and its outstanding result still wakes it")
+unittest { testCarrierlessTurn(OutstandingTurnCase.forceEnd); }
+
+@("A failed batch child exits despite outstanding work")
+unittest { testCarrierlessTurn(OutstandingTurnCase.failed); }
+
+@("Native background work gets one reminder alongside outstanding CyDo work")
+unittest { testCarrierlessTurn(OutstandingTurnCase.background); }
+
+@("An unrelated presented question stays open while a task waits")
+unittest { testCarrierlessTurn(OutstandingTurnCase.unrelated); }
+
+@("Two direct cycles each get one reminder while an older unrelated question stays open")
+unittest { testCarrierlessTurn(OutstandingTurnCase.cycles); }
+
+@("An interactive task waits for the user to answer a child in a cycle")
+unittest { testCarrierlessTurn(OutstandingTurnCase.interactiveCycles); }
+
+@("A reopened user-owned subtask waits for the user to answer a child in a cycle")
+unittest { testCarrierlessTurn(OutstandingTurnCase.userOwnedCycles); }
+
+
+@("C1 breaks a direct cycle for an autonomous Handoff successor")
+unittest { testCarrierlessTurn(OutstandingTurnCase.continuationCycle); }
+
+@("SwitchMode settles with outstanding work and delivers the result to the successor")
+unittest { testCarrierlessTurn(OutstandingTurnCase.switchMode); }
+
+@("A stopped autonomous child closes and cancels its open Ask")
+unittest { testCarrierlessTurn(OutstandingTurnCase.stopAsk); }
+
+@("A stopped interactive task becomes alive and still receives its child result")
+unittest { testCarrierlessTurn(OutstandingTurnCase.stopInteractive); }
+
+
+@("Reciprocal Asks between peers stay open while the autonomous task waits")
+unittest { testCarrierlessTurn(OutstandingTurnCase.reciprocalAsk); }
+
+@("A completed End scan cannot settle a newer mailbox turn waiting on a batch")
+unittest
+{
+	foreach (scan; [StaleEndScan.pass, StaleEndScan.retry, StaleEndScan.fail])
+		testCarrierlessTurn(OutstandingTurnCase.staleEndBatch, null, scan);
+}
+
+@("A completed End scan cannot settle a newer native turn waiting on background work")
+unittest
+{
+	foreach (scan; [StaleEndScan.pass, StaleEndScan.retry, StaleEndScan.fail])
+		testCarrierlessTurn(OutstandingTurnCase.staleEndNative, null, scan);
+}
+
+@("A normal SwitchMode result settles despite outstanding work")
+unittest { testCarrierlessTurn(OutstandingTurnCase.switchMode, null, StaleEndScan.pass, false); }
+
+@("A completed End scan cannot settle a turn opened by MCP admission before native output")
+unittest
+{
+	foreach (scan; [StaleEndScan.pass, StaleEndScan.retry, StaleEndScan.fail])
+		testCarrierlessTurn(OutstandingTurnCase.staleEndMcp, null, scan);
+}
+
+@("A pending End scan cannot settle while an unaccepted claim owns processing")
+unittest { testCarrierlessTurn(OutstandingTurnCase.unacceptedEndClaim); }
+
+@("End scan cannot close while an undelivered question is parked, and withdrawal re-settles End")
+unittest
+{
+	foreach (beforeRelease; [true, false])
+		testCarrierlessTurn(OutstandingTurnCase.parkedEnd, null, StaleEndScan.pass, true, beforeRelease);
+}
+
+@("End scan cannot close over a cancelled Task batch registered after the scan started")
+unittest
+{
+	foreach (outcome; [StaleEndScan.pass, StaleEndScan.retry, StaleEndScan.fail])
+		testCarrierlessTurn(OutstandingTurnCase.lateEndBatch, null, outcome);
+	testCarrierlessTurn(OutstandingTurnCase.lateEndBatch, null, StaleEndScan.pass, true, true);
+}
+
+@("End scan cannot close over work admitted by MCP while another submission is pending")
+unittest
+{
+	foreach (outcome; [StaleEndScan.pass, StaleEndScan.retry, StaleEndScan.fail])
+		foreach (beforeRelease; [true, false])
+			testCarrierlessTurn(OutstandingTurnCase.pendingMcpEnd, null, outcome, true, beforeRelease);
+}
+
+@("Withdrawal of the last undelivered question lets an awaited child yield")
+unittest { testCarrierlessTurn(OutstandingTurnCase.withdrawnYield); }
+
+@("Withdrawal of the last undelivered question lets an interactive task become alive")
+unittest { testCarrierlessTurn(OutstandingTurnCase.withdrawnAlive); }
+
+@("End after an interrupted turn completes its scan with a child batch still running")
+unittest { testCarrierlessTurn(OutstandingTurnCase.stoppedEnd); }
+
+@("Superseded accepted, native, and MCP turns keep a replacement End scan pending")
+unittest
+{
+	foreach (scenario; [OutstandingTurnCase.staleEndBatch, OutstandingTurnCase.staleEndNative, OutstandingTurnCase.staleEndMcp])
+		foreach (outcome; [StaleEndScan.pass, StaleEndScan.retry, StaleEndScan.fail])
+			testCarrierlessTurn(scenario, null, outcome, true, false, true);
+}
+
+@("Rejected browser submission does not lose a mailbox withdrawal")
+unittest
+{
+	testCarrierlessTurn(OutstandingTurnCase.withdrawnYield, null, StaleEndScan.pass, true, false, false, true);
+	foreach (outcome; [StaleEndScan.pass, StaleEndScan.retry, StaleEndScan.fail])
+		foreach (beforeRelease; [true, false])
+			testCarrierlessTurn(OutstandingTurnCase.parkedEnd, null, outcome, true, beforeRelease, false, true);
+	testCarrierlessTurn(OutstandingTurnCase.withdrawnAlive, null, StaleEndScan.pass, true, false, false, true);
+}
+
+
+@("An obsolete End scan completing during a newer turn cannot supply its End gates")
+unittest
+{
+	foreach (scenario; [OutstandingTurnCase.staleEndBatch, OutstandingTurnCase.staleEndNative, OutstandingTurnCase.staleEndMcp])
+		foreach (outcome; [StaleEndScan.pass, StaleEndScan.retry, StaleEndScan.fail])
+			testCarrierlessTurn(scenario, null, outcome, true, false, false, false, true);
+}
+
+@("Withdrawal and rejected browser claims settle in either order")
+unittest
+{
+	foreach (scenario; [OutstandingTurnCase.withdrawnYield, OutstandingTurnCase.withdrawnAlive, OutstandingTurnCase.parkedEnd])
+		testCarrierlessTurn(scenario, null, StaleEndScan.pass, true, false, false, true, false, true);
+}
+
+@("Withdrawing a parked Ask before the current scan resolves still lets End close")
+unittest
+{
+	testCarrierlessTurn(OutstandingTurnCase.parkedEnd, null, StaleEndScan.pass, true, false,
+		false, false, false, false, true);
+}
+
+@("Late carrier deliveries release held End and batch yield exactly once")
+unittest
+{
+	import std.stdio : writeln;
+	foreach (scenario; [OutstandingTurnCase.lateBatch, OutstandingTurnCase.lateAnswer, OutstandingTurnCase.lateFailure])
+		foreach (settlement; [LateSettlement.end, LateSettlement.yield])
+		{
+			testCarrierlessTurn(scenario, null, StaleEndScan.pass,
+				true, false, false, false, false, false, false, settlement);
+			writeln("delivery probe passed: ", scenario, " then ", settlement);
+		}
+}
+
+@("Changing a presented question notifies its autonomous answerer without repeating settlement effects")
+unittest
+{
+	import std.stdio : writeln;
+	foreach (change; [AnswererChange.fail, AnswererChange.cancel, AnswererChange.answer])
+	{
+		testCarrierlessTurn(OutstandingTurnCase.latePresentation, null, StaleEndScan.pass,
+			true, false, false, false, false, false, false, LateSettlement.alive, change);
+		writeln("answerer notification probe passed: ", change);
+	}
+}
+
+@("A late acknowledgment cannot reactivate a quiescent task with outstanding work")
+unittest
+{
+	import core.exception : AssertError;
+	import std.array : join;
+	import std.conv : text;
+	import std.stdio : writeln;
+	string[] failures;
+	foreach (scenario; [OutstandingTurnCase.lateNonCarrier, OutstandingTurnCase.lateBatch])
+	{
+		try
+		{
+			auto settlement = scenario == OutstandingTurnCase.lateBatch
+				? LateSettlement.keepWaiting : LateSettlement.alive;
+			testCarrierlessTurn(scenario, null, StaleEndScan.pass,
+				true, false, false, false, false, false, false, settlement);
+		}
+		catch (AssertError e)
+		{
+			auto message = text(scenario, " (", e.file, ":", e.line, "): ", e.msg);
+			writeln("late acknowledgement probe failed: ", message);
+			failures ~= message;
+		}
+	}
+	assert(failures.length == 0, failures.join("\n"));
 }

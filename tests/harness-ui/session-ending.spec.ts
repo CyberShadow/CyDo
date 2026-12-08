@@ -129,6 +129,57 @@ test("End during a running turn lets it finish", async ({
   }
 });
 
+test("End stays held while an idle task waits for a subtask result", async ({
+  page,
+  agentType,
+  backend,
+}) => {
+  const releasePath = join(backend.wsDir, `held-question-${randomUUID()}`);
+  const timeout = responseTimeout(agentType);
+  const parent = page.locator('.sidebar-item[data-tid="2"]');
+  const end = page.locator(".btn-banner-end:visible");
+  const held = page.locator(".task-bar-end-requested:visible");
+  const archive = page.locator(".btn-banner-archive:visible");
+  const parentExitReload = new Promise<void>((resolve) => {
+    let exited = false;
+    page.on("websocket", (ws) => {
+      ws.on("framereceived", ({ payload }) => {
+        const frame = JSON.parse(payload.toString());
+        if (frame.tid !== 2) return;
+        if (frame.event?.type === "process/exit") exited = true;
+        if (exited && frame.type === "task_reload") resolve();
+      });
+    });
+  });
+
+  await enterSession(page);
+  try {
+    await sendMessage(page, `call task research call held-question-test ${releasePath}`);
+
+    // The asking child releases the Task call. Its cycle resolves while
+    // the other child is still blocked on the release file.
+    await expect(
+      page
+        .locator('.sidebar-item[data-tid="4"]')
+        .locator(".task-type-icon.completed, .task-type-icon.resumable"),
+    ).toBeVisible({ timeout });
+    await parent.click();
+    await expect(parent.locator(".task-type-icon.waiting")).toBeVisible({
+      timeout,
+    });
+
+    await end.click();
+    await expect(held).toHaveText("Ending when it finishes…");
+    await expect(end).toHaveText("End now");
+    await expect(archive).not.toBeVisible();
+
+    writeFileSync(releasePath, "");
+    await parentExitReload;
+  } finally {
+    rmSync(releasePath, { force: true });
+  }
+});
+
 // Copilot excluded: Copilot did not support the background-command fixture
 // when introduced (26ce19f2).
 // Pi does not support background commands.

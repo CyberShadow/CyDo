@@ -916,17 +916,11 @@ harnessTest(
       await expect(
         currentMessageList(view).getByText("Done.", { exact: true }).last(),
       ).toBeVisible();
-      const latestStatus = client.frames
-        .flatMap((frame) =>
-          "type" in frame &&
-          frame.type === "task_updated" &&
-          frame.task.tid === parent
-            ? [frame.task.status]
-            : [],
-        )
-        .at(-1);
       // master ask-answer.spec.ts:1524
-      assert.notEqual(latestStatus, "waiting");
+      await client.waitFor(
+        "parent waits for its outstanding children",
+        () => client.tasks.get(parent)?.status === "waiting",
+      );
       const start = client.frames.length;
       client.sendMessage(parent, `call ask ${child} held non-direct question?`);
       // master ask-answer.spec.ts:1526
@@ -1425,5 +1419,67 @@ harnessTest(
       status: "success",
       summary: "held-sibling-done",
     });
+  },
+);
+
+// Copilot emits its SDK abort before the idle result that settles the child.
+harnessTest(
+  "Stop settles a child with an outstanding Ask",
+  {
+    only: ["copilot"],
+    because: "Checks Copilot native session.abort while an SDK tool is pending.",
+    allowUnknownAgentData: true,
+  },
+  async ({ client, agentType }) => {
+    const parent = await client.createTask(
+      agentType,
+      "call task research call ask copilot-stop-pending",
+    );
+    const { child, qid } = await pendingQuestion(
+      client,
+      parent,
+      "copilot-stop-pending",
+    );
+    await client.waitForTurnIdle(parent);
+    assert.equal(client.tasks.get(child)?.status, "waiting");
+
+    const cursor = client.frames.length;
+    client.interrupt(child);
+    await waitForFrame(
+      client,
+      cursor,
+      (frame) =>
+        "event" in frame &&
+        frame.tid === child &&
+        frame.event.type === "turn/result",
+    );
+    await waitForCompletion(client, child);
+    await waitForStart(
+      client,
+      parent,
+      cursor,
+      (event) =>
+        event.item_type === "user_message" &&
+        eventText(event).includes("Sub-task results"),
+    );
+
+    client.sendMessage(parent, `call answer ${qid} late-after-stop`);
+    await client.waitFor("late answer reports cancelled question", () =>
+      client.toolBlocks(parent, "cydo:Answer").some((block) =>
+        extractResultText(block.result?.content)?.includes(
+          `Question ${qid} was cancelled`,
+        ),
+      ),
+    );
+    const diagnostics = client.unknownAgentData();
+    assert.ok(
+      diagnostics.every((item) =>
+        ["abort", "session.info"].some(
+          (event) =>
+            item === `Task ${child}: Unrecognized agent data: "unknown copilot event: ${event}"`,
+        ),
+      ),
+      diagnostics.join("\n"),
+    );
   },
 );

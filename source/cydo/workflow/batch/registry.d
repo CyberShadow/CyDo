@@ -28,8 +28,11 @@ struct BatchRegistry
 private:
 	BatchState[ulong] batches_;
 	ulong[int] ownerByChild_;
+	void delegate(int) onChanged_;
 
 public:
+	this(void delegate(int) onChanged) { onChanged_ = onChanged; }
+
 	bool create(int parentTid, int[] childTids, out BatchHandle handle,
 		out string error)
 	{
@@ -75,6 +78,7 @@ public:
 		batches_[batchId] = batch;
 		foreach (childTid; childTids)
 			ownerByChild_[childTid] = batchId;
+		onChanged_(parentTid);
 		return BatchHandle(parentTid, batchId);
 	}
 
@@ -129,6 +133,7 @@ public:
 		batch.results[slot] = result;
 		batch.done[slot] = true;
 		batch.completed++;
+		onChanged_(handle.parentTid);
 		return batch.complete;
 	}
 
@@ -145,6 +150,7 @@ public:
 		batch.results = batch.results[0 .. slot] ~ batch.results[slot + 1 .. $];
 		batch.done = batch.done[0 .. slot] ~ batch.done[slot + 1 .. $];
 		ownerByChild_.remove(childTid);
+		onChanged_(handle.parentTid);
 		return batch.complete;
 	}
 
@@ -203,6 +209,7 @@ public:
 		batches_[handle.batchId].childTids[slot] = newTid;
 		ownerByChild_.remove(oldTid);
 		ownerByChild_[newTid] = handle.batchId;
+		onChanged_(handle.parentTid);
 	}
 
 	void remove(BatchHandle handle)
@@ -214,12 +221,13 @@ public:
 		foreach (childTid; batch.childTids)
 			ownerByChild_.remove(childTid);
 		batches_.remove(handle.batchId);
+		onChanged_(handle.parentTid);
 	}
 }
 
 unittest
 {
-	BatchRegistry registry;
+	auto registry = BatchRegistry((int) {});
 	BatchHandle handle, owner;
 	string error;
 	size_t slot;
@@ -240,7 +248,7 @@ unittest
 
 unittest
 {
-	BatchRegistry registry;
+	auto registry = BatchRegistry((int) {});
 	// A handoff can make the first child's tid differ from the batch id.
 	auto handle = registry.rebuild(1, 2, [9, 3]);
 	assert(handle.batchId == 2);
@@ -261,7 +269,7 @@ unittest
 @("Batch handles belong to the requested parent and are sorted by ID")
 unittest
 {
-	BatchRegistry registry;
+	auto registry = BatchRegistry((int) {});
 	auto newer = registry.rebuild(1, 8, [8]);
 	registry.rebuild(2, 5, [5]);
 	auto older = registry.rebuild(1, 3, [3, 4]);

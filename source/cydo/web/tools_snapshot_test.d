@@ -146,3 +146,19 @@ unittest
 			assert(backend.mailbox(1).events == [event]);
 	}
 }
+
+@("A held End remains in the snapshot through the outstanding result's delivery")
+unittest
+{
+	import cydo.domain.tasks.model : TaskData, TaskStatus;
+	import cydo.web.snapshots : buildTaskEntry;
+	import cydo.workflow.tools.backend : testHeldEndWhileWaiting;
+
+	TaskStatus[] statuses;
+	testHeldEndWhileWaiting((ref TaskData task) {
+		auto entry = buildTaskEntry(task, 0, true, false, task.projectPath, "claude", null, null, false, 0);
+		assert(entry.end_requested);
+		statuses ~= task.status;
+	});
+	assert(statuses == [TaskStatus.waiting, TaskStatus.active]);
+}
