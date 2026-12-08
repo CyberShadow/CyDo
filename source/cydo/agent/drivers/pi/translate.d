@@ -69,7 +69,6 @@ TranslatedEvent[] translateMessage(AgentMessage message, string messageId, strin
 		emit(ItemStartedEvent(item_id: messageId, item_type: "user_message",
 			text: text, content: content, is_meta: message.role == "custom",
 			extras: extraFields(message.extras)));
-		emit(ItemCompletedEvent(item_id: messageId, text: text));
 		break;
 	case "assistant":
 		foreach (index, ref block; messageBlocks(message.content))
@@ -235,6 +234,26 @@ HistoryReplay createHistoryReplay()
 		}
 	}
 	return HistoryReplay(&translateLine, &finish);
+}
+
+@("Pi journal replay emits a user row without a block completion")
+unittest
+{
+	import cydo.protocol : translatedEventHead;
+
+	auto replay = createHistoryReplay();
+	auto events = replay.translateHistoryLine(
+		`{"type":"message","id":"user","parentId":null,"timestamp":"2026-12-05T00:00:00Z","message":{"role":"user","content":"Hello"}}`, 2);
+	events ~= replay.finishHistoryReplay();
+	auto users = 0;
+	foreach (ref event; events)
+	{
+		auto head = translatedEventHead(event.translated);
+		assert(head.type != "item/completed");
+		if (head.type == "item/started" && head.item_type == "user_message")
+			++users;
+	}
+	assert(users == 1);
 }
 
 @("Pi replay emits one final result per prompt across retries and aborts")

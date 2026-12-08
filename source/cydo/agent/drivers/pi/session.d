@@ -765,8 +765,6 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			{
 				enforce(echoId.length > 0, "Pi ended a user echo without starting it");
 				matchEcho(record.message);
-				auto events = translateMessage(record.message, echoId, raw);
-				output.publishEcho(echoes[0].barrier, events[1]);
 				echoes = echoes[1 .. $];
 				echoId = null;
 				confirmFirstJournal();
@@ -1444,6 +1442,14 @@ version (unittest)
 		{
 			return events.count!(event => translatedEventHead(event.translated).type == type);
 		}
+
+		size_t countUserEchoes()
+		{
+			return events.count!((event) {
+				auto head = translatedEventHead(event.translated);
+				return head.type == "item/started" && head.item_type == "user_message";
+			});
+		}
 	}
 
 	private enum started = `{"disposition":"started"}`;
@@ -1497,7 +1503,8 @@ version (unittest)
 		test.echo("steer two");
 		assert(accepted == [AgentSubmissionReceipt.appServerAccepted,
 			AgentSubmissionReceipt.appServerAccepted, AgentSubmissionReceipt.appServerAccepted]);
-		assert(test.countEvents("item/completed") == 3);
+		assert(test.countUserEchoes() == 3);
+		assert(test.countEvents("item/completed") == 0);
 	}
 
 	private void assertReplay(FakePi test, Promise!AgentSubmissionReceipt[] receipts, string[] ids)
@@ -1506,7 +1513,7 @@ version (unittest)
 		assert(users.map!(item => item.correlation_id).array == ids.map!(id => "capture-" ~ id).array);
 		foreach (user; users)
 			assert(test.events.count!(e => translatedEventHead(e.translated).type == "item/completed"
-				&& translatedEventHead(e.translated).item_id == user.item_id) == 1);
+				&& translatedEventHead(e.translated).item_id == user.item_id) == 0);
 
 		size_t accepted;
 		foreach (receipt; receipts)
@@ -1732,7 +1739,7 @@ version (unittest)
 				assert(users[$ - 1].content.filter!(block => block.type == "image").array == expectedImages);
 				foreach (user; users)
 					assert(test.events.count!(e => translatedEventHead(e.translated).type == "item/completed"
-						&& translatedEventHead(e.translated).item_id == user.item_id) == 1);
+						&& translatedEventHead(e.translated).item_id == user.item_id) == 0);
 				assert(test.countEvents("agent/unrecognized") == 0);
 				auto results = test.events.filter!(e => translatedEventHead(e.translated).type == "turn/result")
 					.map!(e => jsonParse!TurnResultEvent(e.translated).end_reason).array;
@@ -1800,7 +1807,7 @@ version (unittest)
 		test.event(`{"type":"queue_update","steering":[],"followUp":[]}`);
 		test.echo("A");
 		test.echo("C");
-		assert(test.countEvents("item/completed") == 3);
+		assert(test.countUserEchoes() == 3);
 	}
 
 	@("Pi requires the queue push to agree with the prompt receipt")
@@ -1902,7 +1909,7 @@ version (unittest)
 		assert(test.writes.length == 1 && test.command.type == "get_state");
 		test.finishStartup();
 		test.start("prompt after startup");
-		assert(test.countEvents("item/completed") == 1);
+		assert(test.countUserEchoes() == 1);
 
 		auto ending = new FakePi;
 		string failure;
@@ -2196,7 +2203,7 @@ version (unittest)
 		assert(test.command.type == "prompt" && test.command.message == "b");
 		test.reply("prompt", started);
 		test.echo("b");
-		assert(test.countEvents("item/completed") == 2);
+		assert(test.countUserEchoes() == 2);
 	}
 
 	private FakePi stoppedWithRetainedSteers(out FakePi.Input abort,
@@ -2286,7 +2293,7 @@ version (unittest)
 		assert(notice.severity == TaskDiagnosticSeverity.error
 			&& notice.subject == "Pi refused to redeliver a queued message"
 			&& notice.body.canFind("rejected on retry"));
-		assert(accepted == 2 && rejected == 0 && test.countEvents("item/completed") == 2);
+		assert(accepted == 2 && rejected == 0 && test.countUserEchoes() == 2);
 	}
 
 	@("Pi cancel and terminate suppress redelivery of retained steers")
@@ -2393,7 +2400,7 @@ version (unittest)
 		test.session.interrupt();
 		test.reply("abort");
 		test.start("next");
-		assert(test.countEvents("item/completed") == 1 && test.countEvents("turn/result") == 0);
+		assert(test.countUserEchoes() == 1 && test.countEvents("turn/result") == 0);
 	}
 
 	@("Pi defers and coalesces interrupts until the started receipt")
@@ -2459,7 +2466,7 @@ version (unittest)
 			if (failure !is null)
 				test.reply("prompt", started);
 			test.echo("c");
-			assert(test.countEvents("item/completed") == (failure is null ? 3 : 2));
+			assert(test.countUserEchoes() == (failure is null ? 3 : 2));
 			assertInterrupted(test);
 		}
 	}
@@ -2634,7 +2641,7 @@ version (unittest)
 						assert(test.writes.length == written + 1 && test.command.type == "abort");
 				});
 				drainNextTicks();
-				assert(test.countEvents("item/completed") == (disposition == "queued" ? 2 : 1));
+				assert(test.countUserEchoes() == (disposition == "queued" ? 2 : 1));
 				assert(!test.closed && test.countEvents("agent/unrecognized") == 0);
 				assert(disposition == "rejected" ? rejected == "prompt rejected" : accepted);
 

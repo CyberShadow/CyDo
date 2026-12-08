@@ -399,7 +399,6 @@ async function reply(client: HarnessClient, tid: number, text: string) {
   await expectReply(client, tid, text);
   expectLiveSequence(client, tid, cursor, client.frames.length, [
     `user start: reply with "${text}"`,
-    `user complete: reply with "${text}"`,
     `assistant: ${text}`,
     "turn stop",
     "result: completed",
@@ -469,10 +468,8 @@ harnessTest(
     assert.ok(reply > echo.index, "reply follows the steer echo");
     expectLiveSequence(client, tid, 0, client.frames.length, [
       `user start: pi hold ${label}`,
-      `user complete: pi hold ${label}`,
       `assistant: Released ${label}`,
       `user start: ${steer}`,
-      `user complete: ${steer}`,
       "assistant: steer-consumed",
       "turn stop",
       "result: completed",
@@ -505,7 +502,6 @@ harnessTest(
     assert.equal(providerRequests("pi retry once").length, 2);
     expectLiveSequence(client, tid, 0, client.frames.length, [
       "user start: pi retry once",
-      "user complete: pi retry once",
       "assistant: Pi retry succeeded",
       "turn stop",
       "result: completed",
@@ -543,7 +539,6 @@ harnessTest(
     assert.equal(client.tasks.get(tid)?.alive, true);
     expectLiveSequence(client, tid, 0, client.frames.length, [
       "user start: pi rate limit",
-      "user complete: pi rate limit",
       "turn stop",
       "result: unspecified",
     ]);
@@ -564,7 +559,6 @@ harnessTest(
     assertSessionSurvived(client, tid, cursor);
     expectLiveSequence(client, tid, 0, client.frames.length, [
       "user start: pi hold stop",
-      "user complete: pi hold stop",
       "turn stop",
       "result: interrupted",
     ]);
@@ -621,7 +615,6 @@ harnessTest(
     await client.waitForTurnIdle(parent);
     expectLiveSequence(client, parent, 0, client.frames.length, [
       "user start: call task research call ask pi-stop-question",
-      "user complete: call task research call ask pi-stop-question",
       "assistant: Done.",
       "turn stop",
       "result: completed",
@@ -645,7 +638,6 @@ harnessTest(
     const closed = await waitForClosure(client, child, beforeStop);
     expectLiveSequence(client, child, 0, closed, [
       "user start: call ask pi-stop-question",
-      "user complete: call ask pi-stop-question",
       "turn stop",
       "result: interrupted",
     ]);
@@ -697,7 +689,6 @@ harnessTest(
     ].join("\n");
     expectLiveSequence(client, parent, beforeStop, client.frames.length, [
       `user start: ${batch}`,
-      `user complete: ${batch}`,
       "assistant: Done.",
       "turn stop",
       "result: completed",
@@ -719,7 +710,6 @@ harnessTest(
     await client.waitForTurnIdle(parent);
     expectLiveSequence(client, parent, beforeAnswer, client.frames.length, [
       `user start: call answer ${qid} late-answer-after-stop`,
-      `user complete: call answer ${qid} late-answer-after-stop`,
       "assistant: Done.",
       "turn stop",
       "result: completed",
@@ -739,7 +729,6 @@ harnessTest(
     await reply(client, child, "after-ask-stop");
     expectLiveSequence(client, child, cursor, client.frames.length, [
       'user start: reply with "after-ask-stop"',
-      'user complete: reply with "after-ask-stop"',
       "assistant: after-ask-stop",
       "turn stop",
       "result: completed",
@@ -778,7 +767,6 @@ harnessTest(
     const closed = await endAndWaitForClosure(client, tid);
     expectLiveSequence(client, tid, 0, closed, [
       'user start: reply with "before-pi-resume"',
-      'user complete: reply with "before-pi-resume"',
       "assistant: before-pi-resume",
       "turn stop",
       "result: completed",
@@ -805,7 +793,6 @@ harnessTest(
     const resumedClosed = await endAndWaitForClosure(client, tid);
     expectLiveSequence(client, tid, cursor, resumedClosed, [
       'user start: reply with "after-pi-resume"',
-      'user complete: reply with "after-pi-resume"',
       "assistant: after-pi-resume",
       "turn stop",
       "result: completed",
@@ -878,7 +865,6 @@ harnessTest(
     const altClosed = await endAndWaitForClosure(client, alt);
     expectLiveSequence(client, alt, 0, altClosed, [
       'user start: reply with "alternate-profile"',
-      'user complete: reply with "alternate-profile"',
       "assistant: alternate-profile",
       "turn stop",
       "result: completed",
@@ -896,12 +882,10 @@ harnessTest(
     const mainClosed = await endAndWaitForClosure(client, main);
     expectLiveSequence(client, main, 0, mainClosed, [
       'user start: reply with "main-profile"',
-      'user complete: reply with "main-profile"',
       "assistant: main-profile",
       "turn stop",
       "result: completed",
       'user start: reply with "second-main-profile-turn"',
-      'user complete: reply with "second-main-profile-turn"',
       "assistant: second-main-profile-turn",
       "turn stop",
       "result: completed",
@@ -954,7 +938,6 @@ harnessTest(
     assert.equal((await settled(client, tid, 0)).is_error, false);
     expectLiveSequence(client, tid, 0, client.frames.length, [
       "user start: run command pwd",
-      "user complete: run command pwd",
       "assistant: Done.",
       "turn stop",
       "result: completed",
@@ -977,7 +960,6 @@ harnessTest(
     await client.waitForTurnIdle(parent);
     expectLiveSequence(client, parent, 0, client.frames.length, [
       "user start: call task spike run command pwd",
-      "user complete: call task spike run command pwd",
       "assistant: Done.",
       "turn stop",
       "result: completed",
@@ -1029,7 +1011,6 @@ harnessTest(
     );
     expectLiveSequence(client, parent, 0, client.frames.length, [
       "user start: call task research call ask pi-round-trip-question",
-      "user complete: call task research call ask pi-round-trip-question",
       "assistant: Done.",
       "turn stop",
       "result: completed",
@@ -1076,7 +1057,6 @@ harnessTest(
     await client.waitForTurnIdle(parent);
     expectLiveSequence(client, parent, beforeAnswer, client.frames.length, [
       `user start: call answer ${item.qid} pi-round-trip-answer`,
-      `user complete: call answer ${item.qid} pi-round-trip-answer`,
       "assistant: Done.",
       "turn stop",
       "result: completed",
@@ -1087,7 +1067,6 @@ harnessTest(
     );
     expectLiveSequence(client, child, 0, client.frames.length, [
       "user start: call ask pi-round-trip-question",
-      "user complete: call ask pi-round-trip-question",
       "assistant: Done.",
       "turn stop",
       "result: completed",
@@ -1120,7 +1099,6 @@ harnessTest(
     assert.equal((await settled(client, tid, 0)).is_error, false);
     expectLiveSequence(client, tid, 0, client.frames.length, [
       'user start: reply with "pi-model-probe"',
-      'user complete: reply with "pi-model-probe"',
       "assistant: pi-model-probe",
       "turn stop",
       "result: completed",
@@ -1225,14 +1203,11 @@ harnessTest(
 
     expectLiveSequence(client, tid, 0, client.frames.length, [
       "user start: pi hold stop-image",
-      "user complete: pi hold stop-image",
       "turn stop",
       "result: interrupted",
       `user start: ${first}`,
-      `user complete: ${first}`,
       "assistant: Released redriven-image",
       `user start: ${second}`,
-      `user complete: ${second}`,
       "assistant: after-redriven-image",
       "turn stop",
       "result: completed",
@@ -1323,11 +1298,9 @@ harnessTest(
     assert.deepEqual(events(client, tid, "session/init", cursor), []);
     expectLiveSequence(client, tid, 0, boundary, [
       "user start: pi hold stop-end",
-      "user complete: pi hold stop-end",
       "turn stop",
       "result: interrupted",
       `user start: ${steer}`,
-      `user complete: ${steer}`,
       "assistant: Released before-end",
       "turn stop",
       "result: completed",
@@ -1370,16 +1343,12 @@ harnessTest(
     assert.ok(replyAt(client, tid, "pi-steer-charlie") > previous);
     expectLiveSequence(client, tid, 0, client.frames.length, [
       "user start: pi hold reload-order",
-      "user complete: pi hold reload-order",
       "assistant: Released reload-order",
       "user start: pi-steer-alpha",
-      "user complete: pi-steer-alpha",
       "assistant: pi-steer-alpha",
       "user start: pi-steer-bravo",
-      "user complete: pi-steer-bravo",
       "assistant: pi-steer-bravo",
       'user start: reply with "pi-steer-charlie"',
-      'user complete: reply with "pi-steer-charlie"',
       "assistant: pi-steer-charlie",
       "turn stop",
       "result: completed",
@@ -1432,7 +1401,6 @@ harnessTest(
     const closed = await waitForClosure(client, tid, beforeKill);
     expectLiveSequence(client, tid, 0, closed, [
       "user start: pi hold kill-draft",
-      "user complete: pi hold kill-draft",
     ]);
     const reloaded = await restartedHistory(client, backend, tid);
     for (const state of [history, reloaded]) {
