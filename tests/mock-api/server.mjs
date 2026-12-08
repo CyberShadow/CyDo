@@ -9,6 +9,7 @@ import { appendFileSync, existsSync, readFileSync, watch } from "node:fs";
 import {
   matchPattern,
   matchUsageHeadersFixture,
+  stallBeforeHeaders,
   stallOnFollowupMarker,
   waitForBackgroundCommandsRelease,
 } from "./patterns.mjs";
@@ -1152,6 +1153,8 @@ function handleResponses(req, res) {
       `[responses] model=${requestedModel} userText=${JSON.stringify(userText)} intentText=${JSON.stringify(intentText)} isToolOutput=${isToolOutput} inputLen=${input.length}`,
     );
 
+    if (intent?.type === "stall" && intentText.includes(stallBeforeHeaders)) return;
+
     // Codex compaction reminder fixture:
     // `call switchmode check_old_user_absent` should only proceed when the
     // in-flight reminder already reached the model request.
@@ -1703,6 +1706,11 @@ function handleMessages(req, res) {
       `model=${requestedModel} userText=${JSON.stringify(userText)} isToolResult=${isToolResult} msgCount=${messages.length}`,
     );
     const model = requestedModel;
+    if (
+      userText?.includes(stallBeforeHeaders) &&
+      matchPattern(userText).type === "stall"
+    ) return;
+
     const fixturePrompt = interruptedReplyPrompt(userText);
     if (
       piServer && res.socket?.server === piServer && parsed.tools?.length &&

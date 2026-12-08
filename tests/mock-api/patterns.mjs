@@ -12,6 +12,8 @@ export const waitForBackgroundCommandsRelease =
 //   { type: "tool_call", name: string, input: object }
 //   { type: "stall" }  — keep the LLM connection open indefinitely (for kill tests)
 //
+export const stallBeforeHeaders = "stall session before response headers";
+
 // A prompt containing `stallOnFollowupMarker` makes the follow-up request of
 // its turn stall instead of finishing: Claude's request after an interrupted
 // tool call, Codex's request after a tool's output (e.g. an answered

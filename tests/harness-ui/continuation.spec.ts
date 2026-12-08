@@ -1,4 +1,8 @@
-import { assertPiContinuationHistory } from "../lib/history";
+import {
+  assertPiContinuationHistory,
+  defaultBackendDbPath,
+  findTaskSession,
+} from "../lib/history";
 import { existsSync, readFileSync } from "node:fs";
 import type { AgentType } from "./fixtures";
 import {
@@ -539,6 +543,7 @@ test(
       tid: number;
       alive: boolean;
       status: string;
+      resumable: boolean;
     }> = [];
     const returnFocusSources = new Set<number>();
     const messageTargets: number[] = [];
@@ -563,6 +568,7 @@ test(
               tid: data.task.tid,
               alive: data.task.alive,
               status: data.task.status,
+              resumable: data.task.resumable,
             });
           }
         } catch {}
@@ -590,6 +596,10 @@ test(
       page.locator(`.sidebar-item[data-tid="${subTaskTid}"]`),
     ).toHaveClass(/\bactive\b/);
 
+    await expect
+      .poll(() => findTaskSession(subTaskTid, defaultBackendDbPath)?.sessionId)
+      .toBeTruthy();
+
     // Other task panes stay mounted while hidden, so scope Kill to the child.
     await taskPane(page, subTaskTid)
       .getByRole("button", { name: "Kill", exact: true })
@@ -612,7 +622,11 @@ test(
     await expect
       .poll(() =>
         taskUpdatedEvents.some(
-          (e) => e.tid === subTaskTid && !e.alive && e.status === "failed",
+          (e) =>
+            e.tid === subTaskTid &&
+            !e.alive &&
+            e.status === "failed" &&
+            e.resumable,
         ),
       )
       .toBe(true);

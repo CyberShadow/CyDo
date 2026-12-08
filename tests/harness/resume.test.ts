@@ -9,7 +9,7 @@ import {
   type ProbeView,
 } from "../../web/src/headless/locator";
 import type { HarnessClient } from "../../web/src/headless/client";
-import { follow, taskView, welcomeView } from "../../web/src/headless/render";
+import { follow, messageListView, taskView, welcomeView } from "../../web/src/headless/render";
 import type { TaskListEntry } from "../../web/src/protocol";
 import { computeStatusClass } from "../../web/src/taskStatus";
 import {
@@ -1116,5 +1116,76 @@ harnessTest(
     await expect(
       toolResult(view, "Task").getByText("respawn-child-done", { exact: true }),
     ).toBeVisible();
+  },
+);
+
+harnessTest(
+  "reopening a task killed right after session init answers the follow-up",
+  {},
+  async ({ client, agentType }) => {
+    const tid = await client.createTask(
+      agentType,
+      "stall session before response headers",
+    );
+    await client.waitFor("first session init", () =>
+      client.frames.some(
+        (frame) =>
+          "event" in frame &&
+          frame.tid === tid &&
+          frame.event.type === "session/init",
+      ),
+    );
+
+    const killCursor = client.frames.length;
+    client.killTask(tid);
+    const deadTask = await client.waitFor("terminal killed task update", () =>
+      client.frames.slice(killCursor).flatMap((frame) =>
+        "type" in frame &&
+        frame.type === "task_updated" &&
+        frame.task.tid === tid &&
+        !frame.task.alive &&
+        frame.task.status === "failed"
+          ? [frame.task]
+          : [],
+      )[0],
+    );
+
+    const view = messageListView(client, tid);
+    // The terminal task update can arrive before the history replay containing
+    // the notice. Read the rendered history after that replay completes.
+    await client.reloadHistory(tid);
+    const notice = deadTask.resumable
+      ? view.getByText("Conversation not saved", { exact: true })
+      : view.getByText(
+          "The agent stopped before it saved this conversation. " +
+            (deadTask.error
+              ? "The earlier prompt was not delivered."
+              : "Your next message starts a new conversation without the earlier prompt."),
+          { exact: true },
+        );
+    if (deadTask.resumable) await expect(notice).toHaveCount(0);
+    else await expect(notice).toBeVisible();
+
+    const reopenCursor = client.frames.length;
+    client.sendMessage(tid, 'reply with "follow-up-replied"');
+    const reopenedExit = () =>
+      client.frames.slice(reopenCursor).flatMap((frame) =>
+        "event" in frame &&
+        frame.tid === tid &&
+        frame.event.type === "process/exit"
+          ? [frame.event]
+          : [],
+      )[0];
+    await client.waitFor("follow-up reply or process exit", async () =>
+      (await assistantText(view, /^follow-up-replied$/).count()) > 0 ||
+      reopenedExit() !== undefined,
+    );
+    assert.equal(reopenedExit(), undefined, "process exited before replying");
+    await expect(assistantText(view, /^follow-up-replied$/)).toBeVisible();
+
+    await client.waitForTurnIdle(tid);
+    client.closeStdin(tid);
+    const exit = await client.waitFor("reopened process exit", reopenedExit);
+    assert.equal(exit.code, 0);
   },
 );

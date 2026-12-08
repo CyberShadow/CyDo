@@ -10,7 +10,7 @@ import { TLSSocket } from "node:tls";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { matchPattern } from "./patterns.mjs";
+import { matchPattern, stallBeforeHeaders } from "./patterns.mjs";
 import { monitorEventLoop } from "./loop-monitor.mjs";
 
 function log(message) {
@@ -247,6 +247,7 @@ function respondToIntent(socket, intent, parsed, userText) {
       "[DONE]",
     ]);
   } else if (intent.type === "stall") {
+    if (userText?.includes(stallBeforeHeaders)) return;
     // Send an initial SSE header and one empty assistant delta, then stall indefinitely.
     // The connection stays open so the copilot process keeps waiting for more data.
     const initialChunk = `data: ${JSON.stringify({ id: chatId, object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] })}\n\n`;

@@ -28,7 +28,7 @@ export function queryLiveBackendDb<Row>(dbPath: string, sql: string): Row[] {
   return output === "" ? [] : JSON.parse(output);
 }
 
-function findTaskSession(tid: number, dbPath: string): {
+export function findTaskSession(tid: number, dbPath: string): {
   sessionId: string;
   projectPath: string;
   agentType: AgentType;
