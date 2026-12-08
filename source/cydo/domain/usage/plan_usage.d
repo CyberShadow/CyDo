@@ -58,6 +58,7 @@ void validate(ref const PlanUsageReport report)
 interface PlanUsageSource
 {
 	@property void onPlanUsage(void delegate(PlanUsageReport) callback);
+	@property void onPlanUsageRejected(void delegate(string reason) callback);
 	Promise!PlanUsageReport requestPlanUsage();
 	@property bool planUsageAvailable();
 }

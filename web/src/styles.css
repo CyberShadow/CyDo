@@ -914,6 +914,14 @@ button.task-bar-title {
   gap: 8px;
 }
 
+.account-usage-error {
+  color: var(--error);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .account-login-expiry {
   color: var(--color-warning, #c8a000);
   font-size: 12px;

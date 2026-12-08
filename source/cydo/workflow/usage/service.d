@@ -144,6 +144,16 @@ class PlanUsageService
 		publishObservation(payload, nowUnix);
 	}
 
+	void observeRejection(int tid, string reason)
+	{
+		auto registration = tid in sessions_;
+		if (registration is null)
+			return;
+		auto nowUnix = nowUnix_();
+		publishObservation(tracker_.recordError(registration.profile, reason, PlanUsageObservation.push, nowUnix),
+			nowUnix);
+	}
+
 	void configChanged(const ref CydoConfig config)
 	{
 		UsagePollingPeriod[string] periods;
@@ -254,11 +264,17 @@ class PlanUsageService
 			publishObservation(payload, nowUnix);
 			finishRefresh(profile, schedule);
 		}).except((Exception e) {
+			string payload;
+			auto nowUnix = nowUnix_();
 			if (cast(PlanUsageSourceClosed) e !is null)
 				tracef("Plan usage refresh for %s: %s", profile, e.msg);
 			else
+			{
 				errorf("Plan usage refresh for %s: %s", profile, e.msg);
-			reconcileRollover(nowUnix_());
+				if (schedules_.get(profile, null) is schedule)
+					payload = tracker_.recordError(profile, e.msg, PlanUsageObservation.poll, nowUnix);
+			}
+			publishObservation(payload, nowUnix);
 			finishRefresh(profile, schedule);
 		}).ignoreResult();
 	}
@@ -350,6 +366,7 @@ version (unittest)
 
 		@property bool planUsageAvailable() { return running; }
 		@property void onPlanUsage(void delegate(PlanUsageReport) callback) {}
+		@property void onPlanUsageRejected(void delegate(string) callback) {}
 
 		Promise!PlanUsageReport requestPlanUsage()
 		{
@@ -961,4 +978,146 @@ unittest // A session keeps polling on its driver's default after its agent is r
 	assert(fixture.delay == 20.minutes);
 	fixture.service.observeEvent(1, `{"type":"turn/result"}`);
 	assert(source.requests == 1);
+}
+
+unittest // A poll failure publishes an error even for a profile without rows.
+{
+	import std.json : parseJSON;
+
+	auto fixture = new UsageTestFixture;
+	fixture.configure("{claude: {usage_polling_period: {turns: 1}}}");
+	auto source = new TestUsageSource;
+	fixture.service.sessionStarted(1, source, "work", "claude", AgentDriver.claude);
+	source.pending.reject(new Exception("Usage request failed"));
+	drainNextTicks();
+
+	assert(fixture.broadcasts.length == 1);
+	auto message = parseJSON(fixture.broadcasts[0]);
+	assert(message["profile"].str == "work");
+	assert(message["error"].str == "Usage request failed");
+	assert(message["rows"].array.length == 0);
+	assert(fixture.service.snapshotMessages() == fixture.broadcasts);
+}
+
+unittest // Closing a usage source does not publish an error.
+{
+	auto fixture = new UsageTestFixture;
+	fixture.configure("{claude: {usage_polling_period: {turns: 1}}}");
+	auto source = new TestUsageSource;
+	fixture.service.sessionStarted(1, source, "work", "claude", AgentDriver.claude);
+	source.pending.reject(new PlanUsageSourceClosed("Usage source closed"));
+	drainNextTicks();
+
+	assert(fixture.broadcasts.length == 0);
+	assert(fixture.service.snapshotMessages().length == 0);
+}
+
+unittest // Successful empty polls clear a refresh error, even with no rows to merge.
+{
+	import std.json : parseJSON;
+	import cydo.domain.usage.claude_usage : parseClaudeUsageReport;
+
+	foreach (reply; [
+		`{"rate_limits_available":true,"rate_limits":null}`,
+		`{"rate_limits_available":false,"rate_limits":null}`,
+	])
+	{
+		auto fixture = new UsageTestFixture;
+		fixture.configure("{claude: {usage_polling_period: {turns: 1}}}");
+		auto source = new TestUsageSource;
+		fixture.service.sessionStarted(1, source, "work", "claude", AgentDriver.claude);
+		source.pending.reject(new Exception("Usage request failed"));
+		drainNextTicks();
+		assert(fixture.broadcasts.length == 1);
+
+		fixture.service.observeEvent(1, `{"type":"turn/result"}`);
+		assert(source.requests == 2);
+		source.pending.fulfill(toPlanUsageReport(parseClaudeUsageReport(reply)));
+		drainNextTicks();
+
+		assert(fixture.broadcasts.length == 2);
+		auto message = parseJSON(fixture.broadcasts[1]);
+		assert("error" !in message);
+		assert(message["rows"].array.length == 0);
+		assert(fixture.service.snapshotMessages() == fixture.broadcasts[1 .. 2]);
+	}
+}
+
+unittest // Successful no-cap polls alone leave no usage state.
+{
+	auto fixture = new UsageTestFixture;
+	fixture.configure("{claude: {usage_polling_period: {turns: 1}}}");
+	auto source = new TestUsageSource;
+	fixture.service.sessionStarted(1, source, "work", "claude", AgentDriver.claude);
+	source.pending.fulfill(PlanUsageReport.init);
+	drainNextTicks();
+	fixture.service.observeEvent(1, `{"type":"turn/result"}`);
+	assert(source.requests == 2);
+	source.pending.fulfill(PlanUsageReport.init);
+	drainNextTicks();
+
+	assert(fixture.broadcasts.length == 0);
+	assert(fixture.service.snapshotMessages().length == 0);
+}
+
+unittest // A valid push clears a rejected push.
+{
+	import std.json : parseJSON;
+
+	auto fixture = new UsageTestFixture;
+	fixture.service.sessionStarted(1, new TestUsageSource, "work", "claude", AgentDriver.claude);
+	fixture.service.observeRejection(1, "Usage push failed");
+	assert(fixture.broadcasts.length == 1);
+	assert(parseJSON(fixture.broadcasts[0])["error"].str == "Usage push failed");
+
+	fixture.service.observeReport(1, toPlanUsageReport(jsonParse!RateLimitInfo(
+		`{"rateLimitType":"five_hour","utilization":0.42}`)));
+	assert(fixture.broadcasts.length == 2);
+	assert("error" !in parseJSON(fixture.broadcasts[1]));
+	assert(wireRow(fixture.broadcasts[1], "five_hour")["id"].str == "five_hour");
+	assert(fixture.service.snapshotMessages() == fixture.broadcasts[1 .. 2]);
+}
+
+unittest // A valid push publishes rows while leaving a poll failure visible.
+{
+	import std.json : parseJSON;
+
+	auto fixture = new UsageTestFixture;
+	fixture.configure("{claude: {usage_polling_period: {turns: 1}}}");
+	auto source = new TestUsageSource;
+	fixture.service.sessionStarted(1, source, "work", "claude", AgentDriver.claude);
+	source.pending.reject(new Exception("Usage request failed"));
+	drainNextTicks();
+
+	fixture.service.observeReport(1, toPlanUsageReport(jsonParse!RateLimitInfo(
+		`{"rateLimitType":"five_hour","utilization":0.42}`)));
+	assert(fixture.broadcasts.length == 2);
+	assert(parseJSON(fixture.broadcasts[1])["error"].str == "Usage request failed");
+	assert(wireRow(fixture.broadcasts[1], "five_hour")["id"].str == "five_hour");
+	assert(fixture.service.snapshotMessages() == fixture.broadcasts[1 .. 2]);
+}
+
+unittest // A validation failure during poll conversion becomes a usage error.
+{
+	import std.exception : collectException;
+	import std.json : parseJSON;
+	import cydo.domain.usage.claude_usage : parseClaudeUsageReport;
+
+	auto fixture = new UsageTestFixture;
+	fixture.configure("{claude: {usage_polling_period: {turns: 1}}}");
+	auto source = new TestUsageSource;
+	fixture.service.sessionStarted(1, source, "work", "claude", AgentDriver.claude);
+
+	auto reply = parseClaudeUsageReport(`{"rate_limits_available":true,"rate_limits":{
+		"model_scoped":[
+			{"display_name":"Fable","utilization":10,"resets_at":null},
+			{"display_name":"Fable","utilization":20,"resets_at":null}
+		]}}`);
+	auto error = collectException(toPlanUsageReport(reply));
+	assert(error !is null && error.msg == "Duplicate usage row ID model_scoped:Fable");
+	source.pending.reject(error);
+	drainNextTicks();
+
+	assert(fixture.broadcasts.length == 1);
+	assert(parseJSON(fixture.broadcasts[0])["error"].str == error.msg);
 }

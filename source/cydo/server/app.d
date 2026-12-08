@@ -927,6 +927,7 @@ class App
 			usageProfileForSession: &planUsageService.profileForSession,
 			observeUsageEvent: &planUsageService.observeEvent,
 			observeUsageReport: &planUsageService.observeReport,
+			observeUsageRejection: &planUsageService.observeRejection,
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			taskDir: &taskPathResolver.taskDir,
 			outputPath: &taskPathResolver.outputPath,

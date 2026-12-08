@@ -366,6 +366,7 @@ struct TaskSessionRunnerHost
 	string delegate(int) usageProfileForSession;
 	void delegate(int, string) observeUsageEvent;
 	void delegate(int, PlanUsageReport) observeUsageReport;
+	void delegate(int, string) observeUsageRejection;
 	TaskData* delegate(int tid) getTask;
 	string delegate(const TaskData* td) taskDir;
 	string delegate(const TaskData* td) outputPath;
@@ -1952,6 +1953,12 @@ public:
 					auto stored = tid in sessions_;
 					if (stored !is null && *stored is session && !host_.shuttingDown())
 						host_.observeUsageReport(tid, report);
+				};
+			if (host_.observeUsageRejection !is null)
+				source.onPlanUsageRejected = (string reason) {
+					auto stored = tid in sessions_;
+					if (stored !is null && *stored is session && !host_.shuttingDown())
+						host_.observeUsageRejection(tid, reason);
 				};
 			if (host_.usageSessionStarted !is null)
 				host_.usageSessionStarted(tid, source, launch.processLaunch.nativeHistoryProfile.root,
@@ -6816,6 +6823,7 @@ unittest // An empty live launch model stays unset until the driver reports one.
 	static class UsageTestSession : YieldGateTestSession, PlanUsageSource
 	{
 		@property void onPlanUsage(void delegate(PlanUsageReport) callback) {}
+		@property void onPlanUsageRejected(void delegate(string) callback) {}
 		Promise!PlanUsageReport requestPlanUsage() { assert(0, "Unexpected usage poll"); }
 		@property bool planUsageAvailable() { return false; }
 	}

@@ -73,6 +73,12 @@ private void writeField(T)(ref Nullable!T value, ref Stamp current, Nullable!T i
 	}
 }
 
+private struct UsageError
+{
+	string message;
+	PlanUsageObservation origin;
+}
+
 private struct ProfileUsage
 {
 	long updatedAt;
@@ -80,6 +86,7 @@ private struct ProfileUsage
 	string[] rowOrder;
 	MonoTime completeReportAt;
 	string credentialExpiresAt;
+	Nullable!UsageError error;
 }
 
 class AgentUsageTracker
@@ -127,15 +134,31 @@ class AgentUsageTracker
 		return payloads;
 	}
 
+	string recordError(string profile, string message, PlanUsageObservation origin, long nowUnix)
+	{
+		auto state = &usageByProfile.require(profile);
+		auto error = UsageError(message, origin);
+		if (!state.error.isNull && state.error.get == error)
+			return null;
+		state.error = error;
+		state.updatedAt = nowUnix;
+		return toJson(buildAgentUsageMessage(profile, *state, nowUnix));
+	}
+
 	bool applyReport(string profile, PlanUsageReport report, MonoTime observedAt, long nowUnix,
 		out string payload, PlanUsageObservation observation = PlanUsageObservation.poll)
 	{
 		validate(report);
-		if (report.rows.length == 0 && !report.complete && report.credentialExpiresAt.length == 0)
+		auto state = profile in usageByProfile;
+		bool changed = state !is null && !state.error.isNull
+			&& (observation == PlanUsageObservation.poll || state.error.get.origin == PlanUsageObservation.push);
+		if (changed)
+			state.error.nullify();
+		if (!changed && report.rows.length == 0 && !report.complete && report.credentialExpiresAt.length == 0)
 			return false;
 
-		auto state = &usageByProfile.require(profile);
-		bool changed;
+		if (state is null)
+			state = &usageByProfile.require(profile);
 		if (observedAt >= state.completeReportAt)
 		{
 			const stamp = Stamp(observedAt, nowUnix);
@@ -237,6 +260,8 @@ private AgentUsageMessage buildAgentUsageMessage(string profile, ref ProfileUsag
 	msg.profile = profile;
 	msg.updated_at = state.updatedAt;
 	msg.credential_expires_at = state.credentialExpiresAt;
+	if (!state.error.isNull)
+		msg.error = state.error.get.message;
 	foreach (usage; effectiveRows(state, nowUnix))
 	{
 		auto row = usage.row;

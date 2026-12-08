@@ -140,7 +140,8 @@ export function AccountUsage({
     Date.now(),
   );
   const showAccountUsage = visibleRows.length > 0;
-  if (!showAccountUsage && !loginWarning) return null;
+  const error = accountUsage?.error;
+  if (!showAccountUsage && !loginWarning && !error) return null;
   return (
     <div class="sidebar-account">
       {loginWarning && (
@@ -149,6 +150,11 @@ export function AccountUsage({
           title={`The Claude login expires ${accountUsage!.credential_expires_at!}. Run /login in Claude Code to renew it.`}
         >
           {loginWarning}
+        </span>
+      )}
+      {error && (
+        <span class="account-usage-error" title={error}>
+          usage unavailable: {error}
         </span>
       )}
       {showAccountUsage && (

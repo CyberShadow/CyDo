@@ -138,6 +138,50 @@ describe("AccountUsage", () => {
     expect(html).not.toContain("Account usage");
   });
 
+  it("shows a refresh error with its full message when no rows are available", () => {
+    const root = roots.create();
+    const error = "Claude usage response is missing resets_at";
+    const accountUsage = { ...usageMessage(), error };
+    roots.render(h(AccountUsage, { accountUsage, usageModel: "" }), root);
+
+    const message = root.querySelector(".sidebar-account .account-usage-error");
+    expect(message?.textContent).toBe(`usage unavailable: ${error}`);
+    expect(message?.getAttribute("title")).toBe(error);
+  });
+
+  it("keeps the previous usage bar visible during a refresh failure", () => {
+    const html = renderUsage({
+      accountUsage: {
+        ...usageMessage({
+          ...fiveHour,
+          measure: { kind: "percent", utilization: 42 },
+        }),
+        error: "Usage request failed",
+      },
+    });
+
+    expect(html).toContain("usage unavailable: Usage request failed");
+    expect(usageLabels(html)).toEqual(["5h"]);
+    expect(html).toContain('class="account-usage-value">42%</span>');
+  });
+
+  it("removes the error message when usage recovers", () => {
+    const root = roots.create();
+    const accountUsage = usageMessage(fiveHour);
+    roots.render(
+      h(AccountUsage, {
+        accountUsage: { ...accountUsage, error: "Usage request failed" },
+        usageModel: "",
+      }),
+      root,
+    );
+    expect(root.querySelector(".account-usage-error")).not.toBeNull();
+
+    roots.render(h(AccountUsage, { accountUsage, usageModel: "" }), root);
+    expect(root.querySelector(".account-usage-error")).toBeNull();
+    expect(root.querySelector(".account-usage-label")?.textContent).toBe("5h");
+  });
+
   it("renders used share with pace coloring by default", () => {
     const html = renderUsage({
       accountUsage: usageMessage(

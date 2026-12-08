@@ -12,6 +12,7 @@ type AgentRestriction = [AgentType, ...AgentType[]];
 type Options = {
   backendEnv?: Record<string, string>;
   cydoConfig?: string | ((agentType: AgentType) => string);
+  backendLogPath?: string;
   backendReadiness?: { path: "/_/ws"; connection: "close" };
   allowUnknownAgentData?: boolean;
 } & (
@@ -139,6 +140,7 @@ export async function runHarness(file: string) {
       cydoConfig,
       budget: budget.signal,
       readinessRequest: options.backendReadiness,
+      logPath: options.backendLogPath,
     },
   ).finally(() => {
     clearTimeout(timer);

@@ -321,6 +321,7 @@ struct AgentUsageMessage
 	string profile;
 	long updated_at;
 	AgentUsageRowMessage[] rows;
+	@JSONOptional string error;
 	@JSONOptional string credential_expires_at;
 }
 

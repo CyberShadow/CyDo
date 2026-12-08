@@ -2311,6 +2311,12 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 	}
 
 	private void delegate(PlanUsageReport) planUsageHandler_;
+	private void delegate(string) planUsageRejectedHandler_;
+
+	@property void onPlanUsageRejected(void delegate(string) callback)
+	{
+		planUsageRejectedHandler_ = callback;
+	}
 
 	@property void onPlanUsage(void delegate(PlanUsageReport) callback)
 	{
@@ -3454,7 +3460,8 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource
 				handleTranscriptMirror(rawLine);
 				return;
 			case "rate_limit_event":
-				emitEvent(TranslatedEvent(translateRateLimitEvent(rawLine, planUsageHandler_), rawLine));
+				emitEvent(TranslatedEvent(translateRateLimitEvent(rawLine, planUsageHandler_,
+					planUsageRejectedHandler_), rawLine));
 				return;
 			case "control_response":
 				if (settleControlResponse(rawLine))
@@ -9345,7 +9352,8 @@ unittest
 }
 
 /// Translate "rate_limit_event" event to session/rate_limit.
-private string translateRateLimitEvent(string rawLine, void delegate(PlanUsageReport) onUsage = null)
+private string translateRateLimitEvent(string rawLine, void delegate(PlanUsageReport) onUsage = null,
+	void delegate(string) onRejected = null)
 {
 	static struct ClaudeRawRateLimitInfo
 	{
@@ -9386,7 +9394,7 @@ private string translateRateLimitEvent(string rawLine, void delegate(PlanUsageRe
 	catch (Exception e)
 	{ tracef("translateRateLimitEvent: parse error: %s", e.msg); return makeUnrecognizedEvent("rate_limit_event parse error: " ~ e.msg); }
 
-	if (onUsage !is null)
+	if (onUsage !is null || onRejected !is null)
 	{
 		PlanUsageReport report;
 		try
@@ -9394,9 +9402,12 @@ private string translateRateLimitEvent(string rawLine, void delegate(PlanUsageRe
 		catch (Exception e)
 		{
 			errorf("Claude usage push rejected: %s", e.msg);
+			if (onRejected !is null)
+				onRejected(e.msg);
 			return translated;
 		}
-		onUsage(report);
+		if (onUsage !is null)
+			onUsage(report);
 	}
 	return translated;
 }
@@ -12914,4 +12925,19 @@ unittest
 	assertThrown!ClaudeHistoryError(session.translateLiveLine(
 		stop ~ `,"abandoned_blocks":{"api_message_id":"A","from_block_index":-1}}`));
 	assertThrown!ClaudeHistoryError(session.translateLiveLine(stop ~ `,"abandoned_blocks":{}}`));
+}
+
+unittest // A rejected rate-limit push reports its conversion error once.
+{
+	PlanUsageReport[] reports;
+	string[] rejections;
+	auto translated = translateRateLimitEvent(
+		`{"type":"rate_limit_event","rate_limit_info":{
+			"rateLimitType":"five_hour","status":"unexpected","utilization":0.42}}`,
+		(PlanUsageReport report) { reports ~= report; },
+		(string reason) { rejections ~= reason; });
+
+	assert(reports.length == 0);
+	assert(rejections == ["Unknown Claude usage status unexpected"]);
+	assert(translatedEventAs!SessionRateLimitEvent(translated).rate_limit_info.utilization == 0.42);
 }
