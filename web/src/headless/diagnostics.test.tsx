@@ -11,6 +11,7 @@ import { installedTreeSitterBytes } from "../test-support/treeSitterAssets";
 import { withTaskLinks } from "../test-support/taskLinks";
 import type { AgnosticEvent } from "../protocol";
 import type { TaskState } from "../types";
+import { agentMessageHandlingFailedSubject } from "./diagnostics";
 import { TaskModel } from "./taskModel";
 
 function renderAssistant(task: TaskState): HTMLElement {
@@ -80,6 +81,41 @@ function startText(model: TaskModel) {
 }
 
 describe("unknownAgentData", () => {
+  const dispatchFailure = {
+    type: "cydo/task_diagnostic",
+    severity: "error",
+    subject: agentMessageHandlingFailedSubject,
+    body: "Codex notification item/completed could not be handled.",
+  } as const;
+
+  it("reports an agent message handling failure", () => {
+    const model = new TaskModel();
+    model.applyEvent(2, dispatchFailure);
+
+    expect(model.unknownAgentData()).toEqual([
+      expect.stringMatching(/^Task 2: Agent message handling failed(?:$|:)/),
+    ]);
+  });
+
+  it("does not report an unrelated error diagnostic", () => {
+    const model = new TaskModel();
+    model.applyEvent(2, { ...dispatchFailure, subject: "Agent error" });
+
+    expect(model.unknownAgentData()).toEqual([]);
+  });
+
+  it("renders the handling failure label outside dev mode", () => {
+    const model = new TaskModel();
+    model.applyEvent(2, dispatchFailure);
+
+    const html = renderMessages(model.tasks.get(2)!, false);
+    const labels = html.querySelectorAll(
+      ".diagnostic-error .error-block-label",
+    );
+    expect(labels).toHaveLength(1);
+    expect(labels[0]?.textContent).toBe("Agent message handling failed");
+  });
+
   const unrecognized = {
     type: "agent/unrecognized",
     reason: "Unsupported event: vendor/new-event",

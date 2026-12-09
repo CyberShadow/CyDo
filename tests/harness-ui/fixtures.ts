@@ -325,6 +325,12 @@ export async function expectNoUnknownAgentData(page: Page) {
     ".message.system-message",
     /Unrecognized agent data|Unknown system subtype/,
   );
+  // Matches agentMessageHandlingFailedSubject in codex/app_server.d.
+  await collect(
+    "Agent message handling failed",
+    ".diagnostic-error .error-block-label",
+    /^Agent message handling failed$/,
+  );
   await collect("Unknown block", ".unknown-block");
   await collect("Unknown tool result fields", ".unknown-result-fields");
   await collect("Unknown extra fields", ".unknown-extra-fields");

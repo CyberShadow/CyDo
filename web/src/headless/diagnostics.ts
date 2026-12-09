@@ -8,6 +8,9 @@ import {
 } from "../toolResultFields";
 import type { TaskState } from "../types";
 
+export const agentMessageHandlingFailedSubject =
+  "Agent message handling failed";
+
 export function eventFindings(
   state: TaskState,
   event: AgnosticEvent,
@@ -20,6 +23,11 @@ export function eventFindings(
     report("Unknown message type", event);
   if (event.type === "agent/unrecognized")
     report("Unrecognized agent data", event.reason);
+  if (
+    event.type === "cydo/task_diagnostic" &&
+    event.subject === agentMessageHandlingFailedSubject
+  )
+    report(agentMessageHandlingFailedSubject, event.body);
   if (
     event.type === "item/started" &&
     (!supportedItemTypes.has(event.item_type) ||
