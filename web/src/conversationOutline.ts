@@ -1,3 +1,4 @@
+import { messageBadges } from "./components/MessageBadges";
 import type { Block, TaskState } from "./types";
 import {
   canonicalUserTextFromContentAndMeta,
@@ -6,7 +7,9 @@ import {
 
 export interface ConversationOutlineEntry {
   kind: "user" | "agent";
-  badge?: { label: string; class: "meta meta-kind" | "synthetic" };
+  badge?: ReturnType<typeof messageBadges>[number];
+  cydoLabel?: string;
+  cydoLabelIsPreview?: boolean;
   preview: string;
   key: string;
   messageKey: string;
@@ -54,18 +57,20 @@ export function conversationOutline({
       )
         continue;
 
-      const text = msg.cydoMeta
-        ? canonicalUserTextFromContentAndMeta(undefined, msg.cydoMeta) ||
-          msg.cydoMeta.label
-        : canonicalUserTextFromDisplayMessage(msg);
+      const cydoLabel = msg.cydoMeta?.label;
+      const body = outlinePreview(
+        msg.cydoMeta
+          ? canonicalUserTextFromContentAndMeta(undefined, msg.cydoMeta)
+          : canonicalUserTextFromDisplayMessage(msg),
+      );
       entries.push({
         kind: "user",
-        badge: msg.cydoMeta
-          ? { label: msg.cydoMeta.label, class: "meta meta-kind" }
-          : msg.isSynthetic
-            ? { label: "synthetic", class: "synthetic" }
-            : undefined,
-        preview: outlinePreview(text),
+        badge: messageBadges(msg).find(
+          ({ class: name }) => name === "steering" || name === "synthetic",
+        ),
+        cydoLabel,
+        cydoLabelIsPreview: !!cydoLabel && !body,
+        preview: body || outlinePreview(cydoLabel ?? ""),
         key: msg.id,
         messageKey: msg.id,
         final: false,

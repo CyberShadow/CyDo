@@ -23,7 +23,6 @@ const entries: ConversationOutlineEntry[] = [
     key: "prompt",
     messageKey: "prompt",
     kind: "user",
-    badge: { label: "Task prompt", class: "meta meta-kind" },
     preview: "Question",
     final: false,
   },
@@ -68,22 +67,43 @@ describe("ConversationOutline", () => {
       "assistant-message",
     ]);
     expect(rows.map((row) => row.textContent)).toEqual([
-      "Task promptQuestion",
+      "Question",
       "Working",
       "Answer",
     ]);
   });
 
-  it("uses the transcript badge modifiers for system and synthetic labels", () => {
+  it.each(["steering", "synthetic"] as const)(
+    "styles the %s badge and includes it in the button name",
+    (label) => {
+      const root = roots.create();
+      roots.render(
+        <ConversationOutline
+          entries={[{ ...entries[0]!, badge: { label, class: label } }]}
+          onSelect={vi.fn()}
+          onClose={vi.fn()}
+        />,
+        root,
+      );
+      const button = root.querySelector("ol button")!;
+      const badge = button.querySelector(".meta-badge");
+      expect(badge?.classList.contains(label)).toBe(true);
+      expect(badge?.textContent).toBe(label);
+      expect(button.getAttribute("aria-label")).toBe(`${label} Question`);
+      expect(button.title).toBe("Question");
+    },
+  );
+
+  it("shows a named CyDo icon and includes its label in the row tooltip", () => {
     const root = roots.create();
     roots.render(
       <ConversationOutline
         entries={[
-          entries[0]!,
           {
             ...entries[0]!,
-            key: "generated",
-            badge: { label: "synthetic", class: "synthetic" },
+            cydoLabel: "Task result",
+            cydoLabelIsPreview: false,
+            preview: "Checks passed",
           },
         ]}
         onSelect={vi.fn()}
@@ -91,13 +111,38 @@ describe("ConversationOutline", () => {
       />,
       root,
     );
-    const badges = [...root.querySelectorAll(".user-message .meta-badge")];
-    expect(badges.map((badge) => [badge.className, badge.textContent])).toEqual(
-      [
-        ["meta-badge meta meta-kind", "Task prompt"],
-        ["meta-badge synthetic", "synthetic"],
-      ],
+    const button = root.querySelector("ol button")!;
+    const icon = button.querySelector('[role="img"]');
+    expect(icon?.getAttribute("aria-label")).toBe("Task result");
+    expect(icon?.querySelector("svg")).toBeTruthy();
+    expect(button.title).toBe("Task result: Checks passed");
+    expect(button.textContent.trim()).toBe("Checks passed");
+    expect(button.querySelector(".meta-badge")).toBeNull();
+  });
+
+  it("uses the original CyDo label once when it supplies the preview", () => {
+    const root = roots.create();
+    const label = "Task   result";
+    roots.render(
+      <ConversationOutline
+        entries={[
+          {
+            ...entries[0]!,
+            cydoLabel: label,
+            cydoLabelIsPreview: true,
+            preview: "Task result",
+          },
+        ]}
+        onSelect={vi.fn()}
+        onClose={vi.fn()}
+      />,
+      root,
     );
+    const button = root.querySelector("ol button")!;
+    expect(button.getAttribute("aria-label")).toBe(label);
+    expect(button.title).toBe(label);
+    expect(button.textContent.trim()).toBe("Task result");
+    expect(button.querySelector('[aria-hidden="true"] svg')).toBeTruthy();
   });
 
   it("describes empty previews", () => {

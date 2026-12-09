@@ -1054,6 +1054,11 @@ button.task-bar-title {
 .overview-empty-preview {
   color: var(--text-dim);
 }
+.overview-text .action-icon {
+  display: inline-block;
+  vertical-align: middle;
+}
+.overview-text .action-icon,
 .overview-text .meta-badge {
   margin-inline-end: 4px;
 }

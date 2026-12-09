@@ -2,8 +2,64 @@ import { describe, expect, it } from "vitest";
 import { conversationOutline, outlinePreview } from "./conversationOutline";
 import { reduceMessage } from "./sessionReducer";
 import { replayInitialState, replayStream } from "./testing/replayStreams";
+import type { DisplayMessage } from "./types";
 
 describe("conversation overview", () => {
+  const prompt: DisplayMessage = {
+    id: "prompt",
+    type: "user",
+    seq: 1,
+    content: [{ type: "text", text: "Question" }],
+  };
+
+  it.each([
+    ["steering", { isSteering: true, isSynthetic: true }],
+    ["synthetic", { isSynthetic: true }],
+  ])("keeps the transcript's %s badge on user entries", (label, flags) => {
+    const entries = conversationOutline({
+      messages: [{ ...prompt, ...flags }],
+      blocks: new Map(),
+    });
+    expect(entries).toMatchObject([
+      { preview: "Question", badge: { class: label, label } },
+    ]);
+  });
+
+  it("uses the CyDo label separately from the result preview and text badge", () => {
+    const entries = conversationOutline({
+      messages: [
+        {
+          ...prompt,
+          cydoMeta: {
+            label: "Task result",
+            bodyVar: "result",
+            vars: { result: "Checks passed" },
+          },
+        },
+      ],
+      blocks: new Map(),
+    });
+    expect(entries).toMatchObject([
+      {
+        preview: "Checks passed",
+        cydoLabel: "Task result",
+        cydoLabelIsPreview: false,
+      },
+    ]);
+    expect(entries[0]?.badge).toBeUndefined();
+  });
+
+  it("marks the preview as a fallback to the original CyDo label", () => {
+    const label = "Task   result";
+    const entries = conversationOutline({
+      messages: [{ ...prompt, cydoMeta: { label } }],
+      blocks: new Map(),
+    });
+    expect(entries).toMatchObject([
+      { preview: "Task result", cydoLabel: label, cydoLabelIsPreview: true },
+    ]);
+  });
+
   it("uses the display order of user and text rows from a replay stream", () => {
     let task = replayInitialState("claude");
     for (const op of replayStream("claude", 1)) {

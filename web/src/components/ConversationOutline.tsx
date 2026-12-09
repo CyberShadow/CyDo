@@ -2,6 +2,7 @@ import { useLayoutEffect, useState } from "preact/hooks";
 import type { ConversationOutlineEntry } from "../conversationOutline";
 import { HistoryWindowRow } from "./HistoryWindowRow";
 import closeIcon from "../icons/close.svg?raw";
+import cydoIcon from "../icons/cydo.svg?raw";
 import { Modal } from "../overlay";
 
 export function ConversationOutline({
@@ -60,6 +61,12 @@ export function ConversationOutline({
         {entries.map((entry) => {
           const user = entry.kind === "user";
           const preview = entry.preview || "(no text)";
+          const { badge, cydoLabel, cydoLabelIsPreview } = entry;
+          const title = cydoLabelIsPreview
+            ? cydoLabel
+            : cydoLabel
+              ? `${cydoLabel}: ${preview}`
+              : preview;
           return (
             <li
               key={entry.key}
@@ -77,13 +84,28 @@ export function ConversationOutline({
                 onClick={() => {
                   onSelect(entry);
                 }}
-                aria-label={entry.preview ? undefined : preview}
-                title={preview}
+                aria-label={
+                  badge
+                    ? `${badge.label} ${title}`
+                    : cydoLabelIsPreview || !entry.preview
+                      ? title
+                      : undefined
+                }
+                title={title}
               >
                 <span class="overview-text">
-                  {entry.badge && (
-                    <span class={`meta-badge ${entry.badge.class}`}>
-                      {entry.badge.label}
+                  {cydoLabel && (
+                    <span
+                      class="action-icon"
+                      role={cydoLabelIsPreview ? undefined : "img"}
+                      aria-hidden={cydoLabelIsPreview || undefined}
+                      aria-label={cydoLabelIsPreview ? undefined : cydoLabel}
+                      dangerouslySetInnerHTML={{ __html: cydoIcon }}
+                    />
+                  )}
+                  {badge && (
+                    <span class={`meta-badge ${badge.class}`}>
+                      {badge.label}
                     </span>
                   )}
                   {entry.preview ? (
