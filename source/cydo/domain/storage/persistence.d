@@ -285,6 +285,9 @@ struct Persistence
 			// Migration 42: recognize child sessions when rebuilding the Codex cache.
 			"ALTER TABLE session_meta_cache ADD COLUMN owner_session_id TEXT NOT NULL DEFAULT '';" ~
 			"DELETE FROM session_meta_cache WHERE driver = 'codex';",
+
+			// Migration 43: persist task pause across service restarts.
+			"ALTER TABLE tasks ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;",
 		]);
 
 		// In CI, disable durability to speed up tests. This trades crash-safety
@@ -573,6 +576,11 @@ struct Persistence
 		db.stmt!"UPDATE tasks SET creator_tid = ? WHERE tid = ?".exec(creatorTid, tid);
 	}
 
+	void setTaskPaused(int tid, bool paused)
+	{
+		db.stmt!"UPDATE tasks SET paused = ? WHERE tid = ?".exec(paused ? 1 : 0, tid);
+	}
+
 	struct TaskRow
 	{
 		int tid;
@@ -603,6 +611,7 @@ struct Persistence
 		string resourceKind;
 		string resourceId;
 		string resourceToolUseId;
+		bool paused;
 	}
 
 	TaskRow[] loadTasks()
@@ -611,11 +620,11 @@ struct Persistence
 		foreach (int tid, string agentSessionId, string description, string taskType,
 			int parentTid, string relationType, string workspace, string projectPath,
 			int worktreeTid, string taskStartHead, string title, string status, string agentName, int archived, string draft,
-			string resultText, long createdAt, long lastActive, string entryPoint, int needsAttention, long yieldGatesNagged, int creatorTid, int yielded, string overrides, int firstSubmissionAccepted, string resourceKind, string resourceId, string resourceToolUseId;
-			db.stmt!"SELECT tid, COALESCE(agent_session_id,''), COALESCE(description,''), COALESCE(task_type,'blank'), COALESCE(parent_tid,0), COALESCE(relation_type,''), COALESCE(workspace,''), COALESCE(project_path,''), COALESCE(worktree_tid,0), COALESCE(task_start_head,''), COALESCE(title,''), COALESCE(status,'completed'), COALESCE(agent_type,'claude'), COALESCE(archived,0), COALESCE(draft,''), COALESCE(result_text,''), COALESCE(created_at,0), COALESCE(last_active,0), COALESCE(entry_point,''), COALESCE(needs_attention,0), yield_gates_nagged, creator_tid, yielded, overrides, first_submission_accepted, resource_kind, resource_id, resource_tool_use_id FROM tasks".iterate())
+			string resultText, long createdAt, long lastActive, string entryPoint, int needsAttention, long yieldGatesNagged, int creatorTid, int yielded, string overrides, int firstSubmissionAccepted, string resourceKind, string resourceId, string resourceToolUseId, int paused;
+			db.stmt!"SELECT tid, COALESCE(agent_session_id,''), COALESCE(description,''), COALESCE(task_type,'blank'), COALESCE(parent_tid,0), COALESCE(relation_type,''), COALESCE(workspace,''), COALESCE(project_path,''), COALESCE(worktree_tid,0), COALESCE(task_start_head,''), COALESCE(title,''), COALESCE(status,'completed'), COALESCE(agent_type,'claude'), COALESCE(archived,0), COALESCE(draft,''), COALESCE(result_text,''), COALESCE(created_at,0), COALESCE(last_active,0), COALESCE(entry_point,''), COALESCE(needs_attention,0), yield_gates_nagged, creator_tid, yielded, overrides, first_submission_accepted, resource_kind, resource_id, resource_tool_use_id, paused FROM tasks".iterate())
 		{
 			// tasks.agent_type stores the configured agent name from config.agents.
-			result ~= TaskRow(tid, agentSessionId, description, taskType, parentTid, relationType, workspace, projectPath, worktreeTid, taskStartHead, title, status, agentName, archived != 0, draft, resultText, createdAt, lastActive, entryPoint, needsAttention != 0, NaggedYieldGates.fromStored(yieldGatesNagged), creatorTid, yielded != 0, overrides, firstSubmissionAccepted != 0, resourceKind, resourceId, resourceToolUseId);
+			result ~= TaskRow(tid, agentSessionId, description, taskType, parentTid, relationType, workspace, projectPath, worktreeTid, taskStartHead, title, status, agentName, archived != 0, draft, resultText, createdAt, lastActive, entryPoint, needsAttention != 0, NaggedYieldGates.fromStored(yieldGatesNagged), creatorTid, yielded != 0, overrides, firstSubmissionAccepted != 0, resourceKind, resourceId, resourceToolUseId, paused != 0);
 		}
 		return result;
 	}
@@ -810,7 +819,8 @@ private void removeVirtualTaskSchema(ref Persistence persistence)
 		"ALTER TABLE tasks DROP COLUMN resource_kind;" ~
 		"ALTER TABLE tasks DROP COLUMN resource_id;" ~
 		"ALTER TABLE tasks DROP COLUMN resource_tool_use_id;" ~
-		"ALTER TABLE session_meta_cache DROP COLUMN owner_session_id;");
+		"ALTER TABLE session_meta_cache DROP COLUMN owner_session_id;" ~
+		"ALTER TABLE tasks DROP COLUMN paused;");
 }
 
 unittest
@@ -1002,7 +1012,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 43);
+	assert(userVersion == 44);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1);
@@ -1040,7 +1050,7 @@ unittest
 		"result_text", "created_at", "last_active", "worktree_tid", "entry_point",
 		"needs_attention", "task_start_head", "yield_gates_nagged", "creator_tid", "yielded", "overrides",
 		"first_submission_accepted", "native_driver", "native_profile_root",
-		"resource_kind", "resource_id", "resource_tool_use_id",
+		"resource_kind", "resource_id", "resource_tool_use_id", "paused",
 	]);
 
 	persistence.upsertSessionMetaCache("claude", "/profiles/one", "same-id", 1,
@@ -1115,7 +1125,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 43);
+	assert(userVersion == 44);
 
 	auto rows = persistence.loadSessionMetaCache();
 	assert(rows == [Persistence.CacheRow("other", "/profiles/one", "same-id", 2,
@@ -1156,7 +1166,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 43);
+	assert(userVersion == 44);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 3, "/workspace", "Other session", true)]);
 }
@@ -1187,7 +1197,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 43);
+	assert(userVersion == 44);
 	assert(persistence.loadSessionMetaCache() ==
 		[Persistence.CacheRow("other", "/profiles/one", "same-id", 4, "/workspace", "Other title", true)]);
 }
@@ -1219,7 +1229,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 43);
+	assert(userVersion == 44);
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
 	assert(rows == [
@@ -1332,7 +1342,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 43);
+	assert(userVersion == 44);
 
 	auto rows = persistence.loadTasks();
 	assert(rows.length == 1 && rows[0].tid == tid && rows[0].creatorTid == 0);
@@ -1746,7 +1756,7 @@ unittest
 		int userVersion;
 		foreach (int value; upgraded.db.stmt!"PRAGMA user_version".iterate())
 			userVersion = value;
-		assert(userVersion == 43);
+		assert(userVersion == 44);
 
 		auto rows = upgraded.loadTasks();
 		assert(rows.length == 1);
@@ -1860,7 +1870,7 @@ unittest
 	int[] versions;
 	foreach (int value; migrated.db.stmt!"PRAGMA user_version".iterate())
 		versions ~= value;
-	assert(versions == [43]);
+	assert(versions == [44]);
 }
 
 @("Importable tasks round-trip their identity and metadata")
@@ -2019,7 +2029,7 @@ unittest
 	}
 
 	auto migrated = Persistence(path, Durability.fast);
-	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 43);
+	assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 44);
 	auto tasks = migrated.loadTasks();
 	assert(tasks.length == 1 && tasks[0].tid == tid && tasks[0].title == "Existing task");
 	assert(migrated.loadDraftImageMetadata().length == 0);
@@ -2061,7 +2071,7 @@ unittest
 	}
 	{
 		auto migrated = Persistence(path, Durability.fast);
-		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 43);
+		assert(migrated.db.stmt!"PRAGMA user_version".iterate().selectValue!int == 44);
 		auto taskType = migrated.db.stmt!"SELECT task_type FROM tasks WHERE tid = ?";
 		assert(taskType.iterate(importableTid).selectValue!string == "blank");
 		assert(taskType.iterate(conversationTid).selectValue!string == "conversation");
@@ -2180,7 +2190,7 @@ unittest
 			"('codex', '/profiles/one', 'same-id', 1, '/workspace', 'Codex session', 1), " ~
 			"('claude', '/profiles/one', 'same-id', 2, '/workspace', 'Claude session', 1), " ~
 			"('copilot', '/profiles/one', 'same-id', 3, '/workspace', 'Copilot session', 0);");
-		legacy.db.exec("PRAGMA user_version = 42;");
+		legacy.db.exec("CREATE TABLE tasks (tid INTEGER PRIMARY KEY); PRAGMA user_version = 42;");
 	}
 	scope (exit) remove(dbPath);
 
@@ -2188,7 +2198,7 @@ unittest
 	int userVersion;
 	foreach (int value; persistence.db.stmt!"PRAGMA user_version".iterate())
 		userVersion = value;
-	assert(userVersion == 43);
+	assert(userVersion == 44);
 
 	auto rows = persistence.loadSessionMetaCache();
 	rows.sort!((a, b) => a.driverName < b.driverName);
@@ -2196,4 +2206,35 @@ unittest
 		Persistence.CacheRow("claude", "/profiles/one", "same-id", 2, "/workspace", "Claude session", true, ""),
 		Persistence.CacheRow("copilot", "/profiles/one", "same-id", 3, "/workspace", "Copilot session", false, ""),
 	]);
+}
+
+@("Pause defaults to false and persists across reopen on fresh and upgraded databases")
+unittest
+{
+	import std.path : buildPath;
+
+	foreach (upgrade; [false, true])
+	{
+		auto scratch = TestDir("paused-task-db");
+		auto path = buildPath(scratch.path, "fixture.sqlite");
+		int tid;
+		{
+			auto fixture = Persistence(path, Durability.fast);
+			if (upgrade)
+				fixture.db.db.exec("ALTER TABLE tasks DROP COLUMN paused; PRAGMA user_version = 43;");
+			tid = fixture.createTask("workspace", "/project");
+		}
+		{
+			auto persistence = Persistence(path, Durability.fast);
+			auto tasks = persistence.loadTasks();
+			assert(tasks.length == 1 && tasks[0].tid == tid && !tasks[0].paused);
+			persistence.setTaskPaused(tid, true);
+		}
+		{
+			auto persistence = Persistence(path, Durability.fast);
+			assert(persistence.loadTasks()[0].paused);
+			persistence.setTaskPaused(tid, false);
+		}
+		assert(!Persistence(path, Durability.fast).loadTasks()[0].paused);
+	}
 }

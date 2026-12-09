@@ -357,6 +357,7 @@ class AppServerProcess : NativeRunHost
 		};
 
 		process.onExit = &confirmedExit;
+		process.onHeldReaped = { if (heldReapedHandler_) heldReapedHandler_(); };
 		process.onReaped = {
 			foreach (route; allSessions())
 				if (route.onReaped)
@@ -612,6 +613,30 @@ class AppServerProcess : NativeRunHost
 			process.terminate();
 		shutdown();
 	}
+	@property string pauseUnavailable() const
+	{
+		return process is null ? "Task is starting" : process.pauseUnavailable;
+	}
+
+	void setFrozen(bool frozen) { process.setFrozen(frozen); }
+	@property bool frozen() const { return process !is null && process.frozen; }
+	private void delegate() heldReapedHandler_;
+	@property void onHeldReaped(void delegate() callback) { heldReapedHandler_ = callback; }
+
+	package(cydo.agent) void whenLaunchSettled(void delegate() callback)
+	{
+		if (process !is null)
+			process.whenLaunchSettled(callback);
+		else if (callback !is null)
+			callback();
+	}
+
+	package(cydo.agent) void thawForEnd()
+	{
+		if (process !is null)
+			process.thawForEnd();
+	}
+
 	@property bool canKill() const
 	{
 		if (state_ == State.dead)
@@ -695,6 +720,7 @@ class AppServerProcess : NativeRunHost
 
 	private void retire(Retirement cause, string detail = null)
 	{
+		thawForEnd();
 		bool started;
 		if (cause == Retirement.transport)
 			started = observeTransportEnding(EndingCause.lost, "lost contact with the Codex app-server: " ~ detail);

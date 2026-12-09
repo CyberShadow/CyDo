@@ -609,6 +609,50 @@ unittest
 		}
 }
 
+@("A failed Kill thaw replies with a task error and preserves Pause")
+unittest
+{
+	class FailedThawSession : GatedSubmissionSession
+	{
+		override @property bool frozen() const { return true; }
+		override void setFrozen(bool value)
+		{
+			assert(!value);
+			throw new Exception("Freezer write failed");
+		}
+	}
+
+	auto scratch = TestDir("kill-thaw-refused");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = tid in app.tasks;
+	task.paused = true;
+	auto session = new FailedThawSession;
+	int pauseWrites;
+	app.taskSessionRunner = new GatedSubmissionRunner(app, session, false, TaskSessionRunnerHost(
+		persistTaskPaused: (int, bool) { ++pauseWrites; },
+	));
+	auto before = fixture.socket.sent.length;
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+	drainNextTicks();
+
+	assert(task.paused && session.frozen && pauseWrites == 0);
+	assert(!task.wasKilledByUser && !task.sessionKilled && !task.processQueue.deadPending);
+	assert(session.stops == 0 && session.closes == 0);
+	assert(fixture.socket.sent.length == before + 1);
+	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
+	assert(error.type == "error" && error.tid == tid && error.message == "Freezer write failed");
+}
+
+@("A disk retry holds Pause through its submission receipt")
+unittest
+{
+	assertRejectedYieldGateReminder(RejectedYieldRetry.heldReceiptAccepted);
+	assertRejectedYieldGateReminder(RejectedYieldRetry.heldReceiptRejected);
+}
+
 @("a late successful turn preserves the refused gate retry outcome through exit")
 unittest { assertRejectedYieldGateReminder(RejectedYieldRetry.lateSuccess); }
 

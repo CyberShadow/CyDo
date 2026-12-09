@@ -1345,6 +1345,12 @@ class CopilotSession : AgentSession, SdkSessionHandler
 	private string activeTurnNamespace_;
 
 	private bool sessionReady_; // true after session.create/resume response
+	private bool pauseReady_;
+	private void delegate() pauseAvailabilityChanged;
+	@property void onPauseAvailabilityChanged(void delegate() callback)
+	{
+		pauseAvailabilityChanged = callback;
+	}
 	private string agentName_;
 	private string copilotVersion_;
 	private void delegate(string sessionId) nativeSessionStartedHandler_;
@@ -1436,6 +1442,12 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		initEv.agent_name      = agentName_;
 
 		emitEvent(toJson(initEv));
+		// The init event lets the task runner persist the confirmed native ID.
+		output_.afterHeld(() {
+			pauseReady_ = true;
+			if (pauseAvailabilityChanged !is null)
+				server.whenLaunchSettled(pauseAvailabilityChanged);
+		});
 
 		// Drain queued messages now that the session is ready.
 		drainPendingMessages();
@@ -1662,6 +1674,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 	void end(EndMode mode)
 	{
+		server.thawForEnd();
 		if (inputClosed && mode != EndMode.terminate)
 			return;
 		closing_ = true;
@@ -1687,6 +1700,15 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		if (ending_.begin(cause))
 			ending_.notify(reason);
 	}
+	@property string pauseUnavailable() const
+	{
+		return pauseReady_ ? server.pauseUnavailable : "Task is starting";
+	}
+
+	void setFrozen(bool frozen) { server.setFrozen(frozen); }
+	@property bool frozen() const { return server.frozen; }
+	@property void onHeldReaped(void delegate() callback) { server.onHeldReaped = callback; }
+
 	@property bool canKill() const { return alive_ && server.canKill; }
 	private void delegate() reapedHandler_;
 	@property void onReaped(void delegate() callback) { reapedHandler_ = callback; }

@@ -1,3 +1,5 @@
+import re
+
 def journal(*match):
     records = output(shlex.join(["journalctl", "--no-pager", "--all", "-o", "json", *match])).split(b"\n")
     assert records.pop() == b""

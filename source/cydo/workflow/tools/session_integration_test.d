@@ -13,18 +13,19 @@ import std.conv : to;
 import std.algorithm : canFind;
 import std.file : exists, mkdirRecurse;
 import std.path : buildPath;
+import std.json : parseJSON;
 import std.typecons : Nullable;
 import ae.net.asockets : onNextTick, socketManager;
 import ae.utils.json : JSONFragment, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract : Agent;
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
-import cydo.agent.session : AgentSession, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
+import cydo.agent.session : AgentSubmissionReceipt, AgentSession, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.mcp.tool_descriptions : ToolDescriptionViolation;
 import cydo.protocol : ContentBlock, TranslatedEvent;
 import cydo.runtime.config : AgentDriver, CydoConfig, UnsandboxedCommandExecution;
 import cydo.runtime.launch.sandbox_materialization : taskTmpHostPath;
-import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost;
+import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, ProcessLaunch;
 import launchSandbox = cydo.runtime.launch.sandbox;
 import cydo.agent.contract : TaskHistoryResolution;
 import cydo.domain.tasks.model : PendingContinuation, ProcessState, TaskProcessQueue, TaskWakeWrite, TurnClaim, TurnPurpose, TaskData, TaskStatus;
@@ -34,10 +35,12 @@ import cydo.workflow.sessions.yield_gates : YieldGateFinding, shouldRetryYieldGa
 import cydo.workflow.sessions.disk_usage : DiskEvaluation;
 import cydo.domain.tasks.yield_gate : YieldGate;
 import cydo.foundation.testing : drainNextTicks;
-import cydo.workflow.sessions.task_runner : GitMetadataLaunchFixture, MemoryExitFixture,
+import cydo.workflow.sessions.task_runner : GitMetadataLaunchFixture, maxMemoryKillResumes, MemoryExitFixture, MemoryKillNotice,
 	SynchronousCloseTestAgent, TaskSessionRunner, TaskSessionRunnerHost, YieldGateTestAgent,
 	YieldGateTestSession, assertRunnerMcpConfigCleanup, gitMetadataTaskCatalog,
 	unrestrictedLaunchTestSandbox, withGitMetadataLaunchFixture;
+
+private enum heldReapNotice = "Agent process exited while paused; handled on Unpause";
 
 version (unittest) private enum PermissionTeardown
 {
@@ -202,6 +205,16 @@ version (unittest) private enum FollowUpProbe
 	none, user, parentDuringUser, endAfterFailure, parentAfterEnd,
 }
 
+version (unittest) private enum FailedDiskRetryProbe
+{
+	none, paused, unpausedThenSuccess, pausedThenSuccess, pausedThenMemoryExit,
+}
+
+version (unittest) private enum FirstFailureProbe
+{
+	none, control, openSuccessor, memoryExit,
+}
+
 version (unittest) private void assertYieldGateRunnerCase(scope ref const(ScopedEnv) gitEnv,
 	string caseName, bool outputsPresent, bool consumerWaiting, bool failedTurn,
 	int exitCode, bool continuation, bool onYield, bool secondExit,
@@ -214,7 +227,9 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 	bool isolateFilesystem = false, bool repeatReminderTurn = false, bool userEnd = false,
 	TaskStatus statusAtEnd = TaskStatus.active, bool overlappingSubtask = false,
 	bool failDiskSetup = false, bool failBranchProbe = false, HeldEndProbe endProbe = HeldEndProbe.none,
-	FollowUpProbe followUp = FollowUpProbe.none)
+	FollowUpProbe followUp = FollowUpProbe.none, bool probePause = false,
+	bool bufferedWhilePaused = false, FailedDiskRetryProbe failedDiskRetry = FailedDiskRetryProbe.none,
+	FirstFailureProbe firstFailure = FirstFailureProbe.none, string[]* observations = null)
 {
 	import ae.net.asockets : onNextTick, socketManager;
 	import std.algorithm.searching : canFind;
@@ -286,11 +301,17 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				assert(Persistence(buildPath(fixture.root, "yield-gates.db"), Durability.fast)
 					.loadTasks()[0].naggedYieldGates.bits == 3);
 			}
+			const memoryExitAfterFailure = failedDiskRetry == FailedDiskRetryProbe.pausedThenMemoryExit;
+			const pauseFailedRetry = failedDiskRetry != FailedDiskRetryProbe.none
+				&& failedDiskRetry != FailedDiskRetryProbe.unpausedThenSuccess;
 			auto agent = new YieldGateTestAgent;
+			agent.useFreezer = bufferedWhilePaused || pauseFailedRetry || firstFailure != FirstFailureProbe.none;
 			bool keptQuestions;
 			bool shuttingDown;
 			TurnClaim gateClaim;
 			string[] diagnostics;
+			string[] turnReports;
+			string[] heldReapSubjects;
 			int checks, scans, retries, diskRetries, deliveries, failedDeliveries, completedLiveTurns,
 				continuations,
 				onYieldContinuations;
@@ -315,10 +336,20 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				persistStatus: &persistence.setLifecycleStatus,
 				onTaskTerminal: (int tid) => backend.onTaskTerminal(tid),
 			);
+			string[] publishedPauseReasons, diagnosticBodies;
+			const observeParentWrites = failedDiskRetry != FailedDiskRetryProbe.none
+				|| firstFailure != FirstFailureProbe.none;
+			string[] parentWrites;
 			TaskSessionRunner runner;
 			runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 				runtimeBase: RuntimeDirBase(fixture.root, "cydo"),
 				getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
+				pauseUnavailableReason: () => cast(string) null,
+				persistTaskPaused: &persistence.setTaskPaused,
+				pauseAvailabilityChanged: (int tid) {
+					if (probePause && staleMode.length && tid == 1)
+						publishedPauseReasons ~= runner.pauseUnavailable(&tasks[tid], null);
+				},
 				taskDir: (const TaskData* td) => buildPath(fixture.root, "tasks", "task"),
 				outputPath: (const TaskData* td) => buildPath(fixture.root, "tasks", "task", "output.md"),
 				effectiveCwd: (const TaskData* td) => fixture.linkedCheckout,
@@ -332,7 +363,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					if (diskSetupFailureArmed)
 					{
 						assert(tid == 1);
-						assert(tid !in runner.pendingDiskExits_);
+						assert(!runner.hasPendingDiskExit(tid));
 						if (exitingSharedTmpPath !is null)
 							exitedRun = runner.sharedTmpRuns_.trackedRunForTest(exitingSharedTmpPath, tid);
 						diskSetupFailureArmed = false;
@@ -343,9 +374,26 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				mcpSocketPath: () => "",
 				agentForTask: (int tid) => agent,
 				taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
-				broadcastTask: (int tid, TranslatedEvent event) {},
+				broadcastTask: (int tid, TranslatedEvent event) {
+					if (tid != 1 || (failedDiskRetry == FailedDiskRetryProbe.none && firstFailure == FirstFailureProbe.none))
+						return;
+					auto json = parseJSON(event.translated);
+					if (json["type"].str == "cydo/task_diagnostic")
+					{
+						assert(json["severity"].str == "info");
+						heldReapSubjects ~= json["subject"].str;
+					}
+					if (json["type"].str == "turn/result")
+						turnReports ~= json["result"].str;
+				},
 				appendTaskDiagnostic: (int tid, string subject, string body) {
 					diagnostics ~= subject;
+					diagnosticBodies ~= body;
+					if (memoryExitAfterFailure || firstFailure == FirstFailureProbe.memoryExit)
+					{
+						assert(subject == "Agent killed for memory");
+						return;
+					}
 					if (failBranchProbe)
 					{
 						assert(subject == "Pre-yield check failed" && body.canFind("rev-parse"));
@@ -391,6 +439,8 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					return true;
 				},
 				recordChildTerminal: (int tid) {
+					if (observeParentWrites)
+						return backend.recordChildTerminal(tid);
 					failedDeliveries++;
 					return true;
 				},
@@ -460,6 +510,10 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 						assert(body.canFind("\n1 " ~ storePath ~ " "
 							~ buildPath(temporaryDir, "result") ~ "\n"), body);
 						diskRetries++;
+						if (probePause)
+							runner.wakeSession(tid, (AgentSession target) => target.sendMessage(
+								[ContentBlock("text", "Clean up disk usage")]).then((AgentSubmissionReceipt) {}))
+								.ignoreResult();
 					}
 					retryGates ~= finding.gate;
 					retries++;
@@ -486,7 +540,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 
 			tasks[1].processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1));
 			if (heldEventAtIdle || unansweredFollowUp || endProbe == HeldEndProbe.consumer
-				|| followUp != FollowUpProbe.none)
+				|| followUp != FollowUpProbe.none || observeParentWrites)
 			{
 				assert(persistence.createTask("local", fixture.linkedCheckout) == 2);
 				persistence.setParentTid(1, 2);
@@ -495,6 +549,48 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				tasks[2].status = TaskStatus.active;
 				tasks[1].parentTid = 2;
 				tasks[1].relationType = "subtask";
+			}
+
+			if (observeParentWrites)
+			{
+				import cydo.workflow.tasks.subtask_delivery : parseRecoveredBatchResults;
+
+				persistence.addTaskDep(2, 1, 1, 0);
+				auto parentSession = new YieldGateTestSession;
+				backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+					getTask: (int tid) => withTestProcessQueue(tid in tasks),
+					shuttingDown: () => shuttingDown,
+					persistTaskDepResult: &persistence.setTaskDepResult,
+					loadTaskDeps: &persistence.loadTaskDeps,
+					loadQuestions: &persistence.loadQuestions,
+					persistRemoveTaskBatch: &persistence.removeTaskBatch,
+					outputPath: (const TaskData*) => "",
+					taskProducesCommitOutput: (string projectPath, string taskType) => false,
+					broadcastTaskUpdate: (int) {},
+					broadcastFocusHint: (int, int) {},
+					wakeSession: (int tid, TaskWakeWrite write) {
+						assert(tid == 2);
+						return write(parentSession);
+					},
+					systemKeyword: () => "SYSTEM",
+					buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
+						string[string] vars, string bodyVar) => "{}",
+					sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim,
+						const(ContentBlock)[] blocks, string meta, string nonce, void delegate(TaskData*) commit) {
+						assert(tid == 2 && target is parentSession);
+						assert(blocks.length == 1 && nonce == "batch:1");
+						auto results = parseRecoveredBatchResults(blocks[0].text);
+						assert(results.length == 1 && results[0].tid == 1 && results[0].status == "error");
+						parentWrites ~= results[0].summary;
+						commit(&tasks[2]);
+						tasks[2].turns.accept(claim);
+						// Keep the recipient ready to receive any subsequent write.
+						tasks[2].turns.closeTurnForTest();
+						return resolve(SubmissionOutcome());
+					},
+				));
+				backend.rebuildWaits();
+				assert(backend.hasLiveBatchOwner(1));
 			}
 
 			enum originalReport = "Original task report";
@@ -806,7 +902,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				{
 					assert(task.turns.endRequested);
 					assert(!task.processQueue.deadPending && !session.stdinClosed);
-					assert(1 !in runner.pendingDiskExits_);
+					assert(!runner.hasPendingDiskExit(1));
 				}
 				void closed(EndMode mode = EndMode.finishTurn, bool userEnd = true)
 				{
@@ -815,7 +911,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 					assert(intent.mode == mode && intent.userEnd == userEnd);
 					drainNextTicks();
 					assert(session.endModes == [mode] && session.stdinClosed);
-					assert(1 !in runner.pendingDiskExits_);
+					assert(!runner.hasPendingDiskExit(1));
 				}
 				void acceptGate()
 				{
@@ -862,9 +958,9 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				else
 					session.result(failedTurn);
 				if (endProbe == HeldEndProbe.undoBlocks || endProbe == HeldEndProbe.undoUnverified)
-					task.beginConfirmedNativeUndo();
+					task.beginConfirmedNativeUndo((int) {});
 				if (endProbe == HeldEndProbe.undoUnverified)
-					task.markNativeUndoUnverified();
+					task.markNativeUndoUnverified((int) {});
 				diskSetupFailureArmed = endProbe == HeldEndProbe.scanSetupThrows;
 				shuttingDown = endProbe == HeldEndProbe.shutdownBefore;
 				runner.requestTaskEnd(1);
@@ -1184,7 +1280,86 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				runner.cleanupTaskLaunch(&tasks[2]);
 			if (continuation)
 				tasks[1].pendingContinuation = new PendingContinuation;
-			if (consumerWaiting)
+			if (firstFailure != FirstFailureProbe.none)
+			{
+				import std.stdio : writeln;
+				import cydo.runtime.launch.types : AgentMemoryScope, MemoryKill, MemoryKiller;
+
+				auto task = &tasks[1];
+				auto session = cast(YieldGateTestAgent.FreezerSession) agent.session;
+				bool paused = firstFailure != FirstFailureProbe.control;
+				bool memory = firstFailure == FirstFailureProbe.memoryExit;
+				int recoveryNudges;
+				runner.host_.hasOutstandingWork = (int tid) => false;
+				runner.host_.unparkMailbox = (int tid) {};
+				runner.host_.sendMemoryKillResume = (int tid, AgentSession target, TurnClaim claim,
+					MemoryKillNotice notice) {
+					assert(tid == 1 && target !is session);
+					recoveryNudges++;
+					task.turns.accept(claim);
+					return resolve(SubmissionOutcome());
+				};
+
+				session.outputCallback(TranslatedEvent(`{"type":"turn/working"}`, null));
+				assert(task.turns.turnOpen && !task.turns.yielded && !task.turns.submissionPending);
+				if (paused)
+					assert(runner.pauseTask(1) is null && session.frozen);
+
+				session.result(true, "first report", `"subtype":"error","is_error":true,"errors":["first-turn sentinel"]`);
+				if (paused)
+					assert(task.status == TaskStatus.active && parentWrites.length == 0 && task.turns.turnOpen && !task.hadTurnResult);
+				if (memory)
+				{
+					task.agentSessionId = "resumable-first-turn";
+					task.launch.sandbox.memoryScope = AgentMemoryScope.init;
+					session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
+					session.exit(-9);
+					drainNextTicks();
+					assert(task.paused && task.status == TaskStatus.active && runner.sessionForTask(1) is session);
+					assert(!session.canKill && !task.ending && !task.processQueue.deadPending);
+					assert(task.memoryKillResumes == 0 && diagnostics.length == 0 && heldReapSubjects == [heldReapNotice]);
+				}
+				else
+				{
+					// Observe the next turn before its result. An unpaused source
+					// has already recorded the failure at this boundary.
+					session.outputCallback(TranslatedEvent(`{"type":"turn/working"}`, null));
+					assert(task.turns.turnOpen == paused);
+				}
+				if (paused)
+					assert(runner.unpauseTask(1) is null && !task.paused);
+				drainNextTicks();
+
+				auto boundary = task.status.to!string ~ ":" ~ parentWrites.length.to!string;
+				assert(agent.session is session);
+				if (memory)
+					assert(runner.sessionForTask(1) is null && task.memoryKillResumes == 0 && diagnostics.length == 0 && heldReapSubjects == [heldReapNotice]);
+				else
+					session.result(false, "second-turn sentinel");
+				drainNextTicks();
+				auto report = task.status.to!string ~ ":" ~ parentWrites.length.to!string
+					~ ":" ~ task.resultText;
+				writeln("FIRST_FAILURE ", firstFailure, " at-unpause=", boundary,
+					" after-success=", report, " delivered=", parentWrites,
+					" recovery-nudges=", recoveryNudges);
+				assert(parentWrites == ["first-turn sentinel"]);
+				*observations ~= boundary ~ " " ~ report ~ " " ~ recoveryNudges.to!string;
+				return;
+			}
+			if (bufferedWhilePaused)
+			{
+				auto session = cast(YieldGateTestAgent.FreezerSession) agent.session;
+				assert(runner.pauseTask(1) is null && tasks[1].paused && session.frozen);
+				session.result();
+				drainNextTicks();
+				assert(!session.stdinClosed && session.frozen && !tasks[1].processQueue.deadPending,
+					"A buffered result must leave the paused consumer's session frozen");
+				assert(scans == 0 && retries == 0 && continuations == 0);
+				assert(runner.unpauseTask(1) is null && !tasks[1].paused && !session.frozen);
+				drainNextTicks();
+				assert(session.endModes == [EndMode.finishTurn]);
+			}
+			else if (consumerWaiting)
 				agent.session.result(failedTurn);
 			assert(deliveries == 0);
 			if (userEnd)
@@ -1215,7 +1390,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				drainNextTicks();
 				assert(tasks[1].status == TaskStatus.failed && tasks[1].error.canFind("rev-parse"));
 				assert(diagnostics == ["Pre-yield check failed"]);
-				assert(1 !in runner.pendingDiskExits_);
+				assert(!runner.hasPendingDiskExit(1));
 				assert(scans == 0 && retries == 0 && deliveries == 0 && failedDeliveries == 1);
 				return;
 			}
@@ -1225,7 +1400,7 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				assert(exitedRun !is null);
 				assert(runner.sharedTmpRuns_.trackedRunForTest(exitingSharedTmpPath, 1) is null);
 				assert(scans == 0 && retries == 0 && diskRetries == 0);
-				assert((1 in runner.pendingDiskExits_) is null && !runner.taskCanKill(1));
+				assert(!runner.hasPendingDiskExit(1) && !runner.taskCanKill(1));
 				assert(diagnostics == ["Disk usage evaluation failed"] && tasks[1].error == diskSetupError);
 				assert(tasks[1].status == TaskStatus.failed);
 				assert(failedDeliveries == 1 && deliveries == 0);
@@ -1260,6 +1435,20 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			if (deferredScan && scans > 0)
 			{
 				assert(deliveries == 0 && diskRetries == 0);
+				if (probePause)
+				{
+					drainNextTicks();
+					assert(runner.hasPendingDiskExit(1) && !tasks[1].processQueue.deadPending);
+					assert(runner.pauseTask(1) == "Task is ending" && !tasks[1].paused,
+						"Pause must refuse during post-exit disk evaluation");
+					assert(!persistence.loadTasks()[0].paused);
+					if (staleMode.length)
+					{
+						assert(publishedPauseReasons.length > 0
+							&& publishedPauseReasons[$ - 1] == "Task is ending");
+						publishedPauseReasons.length = 0;
+					}
+				}
 				if (overlappingSubtask)
 					startOverlappingSession(true);
 				assert(diskEvaluation.usage.totalBytes >= 10_485_760
@@ -1320,6 +1509,10 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 				{
 					import ae.net.asockets : socketManager;
 					socketManager.loop();
+					if (probePause)
+						assert(publishedPauseReasons.length > 0
+							&& publishedPauseReasons[$ - 1] is null,
+							"Discarding the stale scan must publish that Pause is available");
 					assert(deliveries == 0 && retries == 0 && failedDeliveries == 0);
 					if (staleMode != "removal")
 						assert(tasks[1].status == beforeStatus);
@@ -1369,6 +1562,93 @@ version (unittest) private void assertYieldGateRunnerCase(scope ref const(Scoped
 			{
 				import ae.net.asockets : socketManager;
 				socketManager.loop();
+			}
+			if (probePause)
+			{
+				assert(runner.pauseUnavailable(&tasks[1], null) != "Task is ending");
+				assert(tasks[1].status != TaskStatus.failed && !tasks[1].error.canFind("Task is paused"));
+				foreach (body; diagnosticBodies)
+					assert(!body.canFind("Task is paused"), body);
+				if (highDisk)
+					assert(runner.sessionForTask(1) is agent.session && agent.session.submissions == 1);
+			}
+			if (failedDiskRetry != FailedDiskRetryProbe.none)
+			{
+				auto session = agent.session;
+				auto freezer = cast(YieldGateTestAgent.FreezerSession) session;
+				assert(runner.sessionForTask(1) is session);
+				assert(diskRetries == 1 && session.submissions == 1);
+				assert(tasks[1].turns.yielded && tasks[1].status == TaskStatus.active);
+				assert(parentWrites.length == 0 && deliveries == 0);
+				auto claim = runner.claimTurn(1, TurnPurpose.gate);
+				tasks[1].turns.accept(claim);
+				if (pauseFailedRetry)
+					assert(runner.pauseTask(1) is null && tasks[1].paused && freezer.frozen);
+
+				turnReports.length = 0;
+				session.result(true);
+				drainNextTicks();
+				const laterSuccess = failedDiskRetry == FailedDiskRetryProbe.pausedThenSuccess
+					|| failedDiskRetry == FailedDiskRetryProbe.unpausedThenSuccess;
+				if (laterSuccess)
+				{
+					session.result(false, "Later successful result");
+					drainNextTicks();
+				}
+
+				if (pauseFailedRetry)
+				{
+					assert(tasks[1].paused && freezer.frozen && !session.stdinClosed && turnReports.length == 0);
+					assert(tasks[1].status == TaskStatus.active && parentWrites.length == 0 && deliveries == 0,
+						"A failed retry must stay buffered until Unpause");
+					if (memoryExitAfterFailure)
+					{
+						import cydo.runtime.launch.types : AgentMemoryScope, MemoryKill, MemoryKiller;
+
+						tasks[1].agentSessionId = "resumable-disk-retry";
+						tasks[1].launch.sandbox.memoryScope = AgentMemoryScope.init;
+						session.memoryKillAtExit = MemoryKill(MemoryKiller.kernelTaskLimit, 1);
+						session.exit(-9);
+						drainNextTicks();
+						assert(runner.sessionForTask(1) is session && tasks[1].paused);
+						assert(tasks[1].status == TaskStatus.active && parentWrites.length == 0 && deliveries == 0);
+						assert(tasks[1].memoryKillResumes == 0 && diagnostics.length == 0 && heldReapSubjects == [heldReapNotice]);
+						runner.host_.hasOutstandingWork = (int tid) => false;
+						runner.host_.unparkMailbox = (int tid) {};
+						runner.host_.sendMemoryKillResume = (int tid, AgentSession target, TurnClaim claim,
+							MemoryKillNotice notice) {
+							assert(false, "A terminal outcome must skip the memory recovery nudge");
+							return resolve(SubmissionOutcome());
+						};
+					}
+					assert(runner.unpauseTask(1) is null && !tasks[1].paused);
+					drainNextTicks();
+				}
+
+				assert(turnReports == (laterSuccess ? ["done", "Later successful result"] : ["done"]));
+				if (laterSuccess)
+					assert(!tasks[1].turns.failed, "The later success must reach turn settlement");
+				assert(tasks[1].status == TaskStatus.failed && parentWrites.length == 1 && deliveries == 0,
+					"The awaiting parent must receive the failed retry");
+				assert(parentWrites == [
+					"done\n\nNote added after a pre-yield check: first detail\nπ second detail",
+				], "The awaiting parent must receive the original report with the retry failure");
+				if (memoryExitAfterFailure)
+				{
+					assert(runner.sessionForTask(1) is null && agent.session is session
+						&& tasks[1].memoryKillResumes == 0 && diagnostics.length == 0 && heldReapSubjects == [heldReapNotice],
+						"A terminal outcome must skip memory recovery");
+					return;
+				}
+
+				if (pauseFailedRetry)
+					assert(!freezer.frozen);
+				assert(session.endModes == [EndMode.finishTurn]);
+				session.exit(0);
+				drainNextTicks();
+				assert(tasks[1].status == TaskStatus.failed && parentWrites.length == 1 && deliveries == 0,
+					"Session exit must not deliver the buffered failure again");
+				return;
 			}
 			bool eligible = consumerWaiting && !failedTurn && exitCode == 0
 				&& !continuation && !onYield;
@@ -1764,6 +2044,66 @@ unittest
 		false, false, false, highDisk: true, deferredScan: true, overlappingSubtask: true);
 }
 
+@("A buffered result holds idle close and post-exit work until Unpause")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "paused-buffered-result", true, true, false, 0,
+		false, false, false, highDisk: true, bufferedWhilePaused: true);
+	assertYieldGateRunnerCase(gitEnv, "paused-buffered-continuation", true, true, false, 0,
+		true, false, false, bufferedWhilePaused: true);
+}
+
+@("Pause refuses a pending disk scan until the exit settles or the retry wakes a fresh session")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	foreach (highDisk; [false, true])
+		assertYieldGateRunnerCase(gitEnv, highDisk ? "pause-disk-retry" : "pause-disk-pass",
+			true, true, false, 0, false, false, false, highDisk: highDisk, deferredScan: true,
+			probePause: true);
+}
+
+@("Discarding a stale post-exit disk scan publishes that Pause is available")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	foreach (mode; ["generation", "generation-reject", "consumer"])
+		assertYieldGateRunnerCase(gitEnv, "pause-disk-stale-" ~ mode,
+			true, true, false, 0, false, false, false, highDisk: true, deferredScan: true,
+			staleMode: mode, rejectScan: mode == "generation-reject", probePause: true);
+}
+
+@("Unpause settles a buffered disk retry failure exactly once")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "paused-failed-disk-retry", true, true, false, 0,
+		false, false, false, highDisk: true, deferredScan: true, probePause: true,
+		failedDiskRetry: FailedDiskRetryProbe.paused);
+}
+
+@("A failed disk retry followed by success delivers the same failure with or without Pause")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "unpaused-failed-disk-retry-then-success", true, true, false, 0,
+		false, false, false, highDisk: true, deferredScan: true, probePause: true,
+		failedDiskRetry: FailedDiskRetryProbe.unpausedThenSuccess);
+	assertYieldGateRunnerCase(gitEnv, "paused-failed-disk-retry-then-success", true, true, false, 0,
+		false, false, false, highDisk: true, deferredScan: true, probePause: true,
+		failedDiskRetry: FailedDiskRetryProbe.pausedThenSuccess);
+}
+
+@("Unpause after a memory exit delivers the buffered disk retry failure without restarting")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	assertYieldGateRunnerCase(gitEnv, "paused-failed-disk-retry-then-memory-exit", true, true, false, 0,
+		false, false, false, highDisk: true, deferredScan: true, probePause: true,
+		failedDiskRetry: FailedDiskRetryProbe.pausedThenMemoryExit);
+}
+
 unittest
 {
 	auto gitEnv = testGitEnvironment();
@@ -1814,6 +2154,200 @@ unittest
 		false, false, false, false, true);
 }
 
+private enum HeldClosedInput
+{
+	memoryReap, stdinDisconnect, heldResult,
+}
+
+private void assertHeldClosedInputBatch(HeldClosedInput path)
+{
+	import cydo.agent.session : EndingCause;
+	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
+	import cydo.mcp : ToolCallCancellation;
+	import cydo.mcp.tools : LaunchedTask;
+	import cydo.workflow.tools.backend : WorkflowToolsHost;
+
+	auto scratch = TestDir("held-closed-input-batch");
+	const heldResult = path == HeldClosedInput.heldResult;
+	auto fixture = new MemoryExitFixture(scratch.path,
+		heldResult ? TaskStatus.active : TaskStatus.waiting);
+	auto runner = fixture.runner;
+	auto original = fixture.agent.sessions[0];
+	fixture.tasks[2] = TaskData(2, "local", "");
+	fixture.tasks[2].status = TaskStatus.active;
+
+	enum report = "child finished while input was closed";
+	ulong batchId;
+	int wakes, cancelled, deliveries, removals;
+	auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+		getTask: (int tid) => tid in fixture.tasks,
+		sessionForTask: &runner.sessionForTask,
+		canWrite: &runner.canWrite,
+		shuttingDown: () => false,
+		wakeSession: (int tid, TaskWakeWrite write) {
+			if (heldResult)
+			{
+				assert(fixture.task.status == TaskStatus.failed);
+				assert(fixture.exitCodes == [-9] && runner.sessionForTask(tid) is null);
+			}
+			++wakes;
+			return runner.wakeSession(tid, write);
+		},
+		broadcastTaskUpdate: (int tid) {},
+		broadcastFocusHint: (int from, int to) {},
+		persistAddTaskDep: (int parent, int child, ulong id, size_t ordinal) {
+			assert(parent == 1 && child == 2 && ordinal == 0);
+			batchId = id;
+		},
+		persistTaskDepResult: (ulong id, int child, string result) {
+			assert(id == batchId && child == 2 && result.canFind(report));
+		},
+		persistRemoveTaskBatch: (ulong id) {
+			assert(id == batchId);
+			++removals;
+		},
+		outputPath: (const TaskData*) => "",
+		taskProducesCommitOutput: (string projectPath, string taskType) => false,
+		systemKeyword: () => "SYSTEM",
+		buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
+			string[string] vars, string bodyVar) => "{}",
+		sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim,
+			const(ContentBlock)[] blocks, string meta, string nonce, void delegate(TaskData*) commit) {
+			assert(tid == 1 && blocks.length == 1 && blocks[0].text.canFind(report));
+			if (!runner.canWrite(tid, target))
+			{
+				// Match the app's cancellation and bound a broken next-tick retry loop.
+				assert(++cancelled == 1, "Mailbox rescheduled a send to the closed input");
+				return resolve(SubmissionOutcome(new SessionSubmissionCancelled("agent input is closed")));
+			}
+			assert(target !is original);
+			++deliveries;
+			commit(fixture.task);
+			fixture.task.turns.accept(claim);
+			return resolve(SubmissionOutcome());
+		},
+	));
+	runner.host_.persistTaskPaused = (int, bool) {};
+	runner.host_.hasLiveBatchOwner = &backend.hasLiveBatchOwner;
+	runner.host_.hasOutstandingWork = &backend.hasOutstandingWork;
+	runner.host_.pump = &backend.pump;
+	runner.host_.unparkMailbox = &backend.unparkMailbox;
+
+	enum recipientResult = "recipient finished before exit";
+	TaskStatus[] transitions;
+	if (heldResult)
+	{
+		fixture.task.relationType = "subtask";
+		runner.host_.startJsonlWatch = (int tid) {};
+		runner.host_.broadcastHistoryOperations = (int tid) {};
+		auto transition = runner.host_.transitionTaskFrom;
+		runner.host_.transitionTaskFrom = (int tid, TaskStatus[] from, TaskStatus to,
+			TaskNotificationChange change) {
+			assert(tid == 1);
+			if (to == TaskStatus.waiting)
+			{
+				assert(runner.sessionForTask(tid) is original && original.inputClosed);
+				assert(!fixture.task.processQueue.deadPending && fixture.exitCodes.length == 0);
+				assert(fixture.task.resultText == recipientResult);
+			}
+			else
+			{
+				assert(to == TaskStatus.failed);
+				assert(runner.sessionForTask(tid) is null && fixture.exitCodes == [-9]);
+			}
+			transitions ~= to;
+			transition(tid, from, to, change);
+			if (to == TaskStatus.failed)
+				backend.onTaskTerminal(tid);
+		};
+	}
+
+	// Register through the real batch registry with an abandoned carrier.
+	auto carrier = new ToolCallCancellation;
+	carrier.cancel();
+	backend.registerBatchAndAwait("1", new RecordingEnricher, [LaunchedTask(2)], carrier).ignoreResult();
+	assert(batchId != 0 && backend.hasLiveBatchOwner(2));
+	assert(runner.pauseTask(1) is null && original.frozen);
+	final switch (path)
+	{
+	case HeldClosedInput.memoryReap:
+		fixture.exit();
+		break;
+	case HeldClosedInput.stdinDisconnect:
+		original.beginEnding(EndingCause.lost);
+		break;
+	case HeldClosedInput.heldResult:
+		original.result(false, recipientResult);
+		fixture.exit(false);
+		break;
+	}
+
+	void assertReleasePending()
+	{
+		assert(runner.sessionForTask(1) is original && original.inputClosed);
+		assert(!fixture.task.ending && !fixture.task.processQueue.deadPending
+			&& fixture.task.turns.quiescent && fixture.exitCodes.length == 0);
+	}
+	assertReleasePending();
+
+	fixture.tasks[2].status = TaskStatus.completed;
+	fixture.tasks[2].resultText = report;
+	assert(backend.recordChildTerminal(2));
+	drainNextTicks();
+	assert(wakes == 0 && cancelled == 0 && deliveries == 0 && removals == 0);
+	assert(backend.describeWait(1).queued_events == 1);
+
+	assert(runner.unpauseTask(1) is null && !fixture.task.paused && !original.frozen);
+	assertReleasePending();
+	if (heldResult)
+		assert(fixture.task.status == TaskStatus.active && transitions.length == 0);
+	else
+	{
+		const admitted = backend.pump(1);
+		assert(!admitted && cancelled == 0, "Mailbox admitted a wake before the ending callback");
+	}
+	drainNextTicks();
+	assert(cancelled == 0);
+	if (path == HeldClosedInput.stdinDisconnect)
+	{
+		assert(fixture.task.ending && fixture.exitCodes.length == 0);
+		assert(wakes == 0 && deliveries == 0 && removals == 0);
+		assert(backend.describeWait(1).queued_events == 1);
+		fixture.exit();
+	}
+
+	assert(fixture.exitCodes == [-9]);
+	if (heldResult)
+	{
+		assert(transitions == [TaskStatus.waiting, TaskStatus.failed] && fixture.task.status == TaskStatus.failed);
+		assert(fixture.task.memoryKillResumes == 0 && fixture.nudges.length == 0);
+	}
+	else
+		assert(fixture.task.memoryKillResumes == 1);
+	assert(wakes == 1 && deliveries == 1 && removals == 1,
+		"Queued batch must be delivered and retired after the old session exits");
+	assert(runner.sessionForTask(1) is fixture.agent.sessions[1]);
+	assert(!backend.hasOutstandingWork(1));
+}
+
+@("A completed batch waits for Unpause and recovery after held reap closes input")
+unittest
+{
+	assertHeldClosedInputBatch(HeldClosedInput.memoryReap);
+}
+
+@("A completed batch waits for exit after a held stdin disconnect")
+unittest
+{
+	assertHeldClosedInputBatch(HeldClosedInput.stdinDisconnect);
+}
+
+@("A held result leaves a recipient waiting for its batch until an unexpected exit")
+unittest
+{
+	assertHeldClosedInputBatch(HeldClosedInput.heldResult);
+}
+
 @("a clean child exit fails and releases its shared temporary run when scan setup throws")
 unittest
 {
@@ -1839,6 +2373,8 @@ unittest
 		hasLiveBatchOwner: (int tid) => false,
 		pump: (int tid) => false,
 		publishTaskSnapshot: (int tid) {},
+		unparkMailbox: (int) {},
+		broadcastHistoryOperations: (int) {},
 		sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retry) {
 			++nudges;
 			return delivery.sendSystemRestartNudge(tid, target, claim, retry);
@@ -1863,11 +2399,13 @@ unittest
 	drainNextTicks();
 	assert(nudges == 0 && task.status == TaskStatus.active && task.turns.quiescent);
 
-	runner.forkSourceOperations_[1] = null;
+	import cydo.workflow.sessions.task_runner : CodexForkSourceOperation;
+	auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
+	runner.registerForkSourceOperation(1, operation);
 	expectRejection(runner.resumeTask(1));
 	drainNextTicks();
 	assert(cast(TaskWakeFailed) rejected && task.status == TaskStatus.active);
-	runner.forkSourceOperations_.remove(1);
+	operation.closeStdin();
 
 	auto session = new YieldGateTestSession;
 	runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, new ClaudeCodeAgent);
@@ -1922,12 +2460,17 @@ unittest
 
 	import std.algorithm : canFind;
 
-	foreach (mode; ["unparked", "parked", "replacement refuses", "active turn"])
+	foreach (mode; ["unparked", "parked", "replacement refuses", "active turn",
+		"paused waiting", "paused active"])
 	{
 		auto scratch = TestDir("memory-exit");
 		auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.waiting);
 		auto runner = fixture.runner;
 		auto original = runner.sessionForTask(1);
+		const paused = mode == "paused waiting" || mode == "paused active";
+		const active = mode == "active turn" || mode == "paused active";
+		int removals;
+		runner.host_.persistTaskPaused = (int, bool) {};
 		fixture.tasks[2] = TaskData(2, "local", "");
 		fixture.tasks[2].status = TaskStatus.completed;
 		enum report = "queued child report";
@@ -1936,6 +2479,7 @@ unittest
 		bool delivered;
 		auto backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 			getTask: (int tid) => tid in fixture.tasks,
+			sessionForTask: &runner.sessionForTask,
 			loadTaskDeps: () => [PersistedBatch(1, 1, [2], [toJson(TaskResult(summary: report))])],
 			loadQuestions: () => cast(QuestionRecord[]) null,
 			shuttingDown: () => false,
@@ -1946,7 +2490,7 @@ unittest
 				refusals ~= error;
 			},
 			broadcastFocusHint: (int from, int to) {},
-			persistRemoveTaskBatch: (ulong batchId) { assert(batchId == 1); },
+			persistRemoveTaskBatch: (ulong batchId) { assert(batchId == 1); ++removals; },
 			systemKeyword: () => "SYSTEM",
 			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
 				string[string] vars, string bodyVar) => "{}",
@@ -1978,7 +2522,7 @@ unittest
 		}
 		assert(backend.hasOutstandingWork(1) && !delivered);
 
-		if (mode == "active turn")
+		if (active)
 		{
 			auto userClaim = runner.claimTurn(1, TurnPurpose.mainWork);
 			runner.wakeSession(1, (AgentSession target) {
@@ -1991,9 +2535,25 @@ unittest
 			assert(fixture.task.status == TaskStatus.active && fixture.task.turns.busy);
 		}
 
+		if (paused)
+			assert(runner.pauseTask(1) is null && fixture.agent.sessions[0].frozen);
+		fixture.pendingQuestion = true;
+		const statusBeforeDeath = fixture.task.status;
 		fixture.exit();
+		if (paused)
+		{
+			assert(fixture.task.paused && fixture.task.status == statusBeforeDeath
+				&& runner.sessionForTask(1) is original && backend.hasOutstandingWork(1));
+			assert(original.inputClosed && fixture.task.turns.quiescent == !active);
+			assert(fixture.exitCodes.length == 0);
+			assert(fixture.task.memoryKillResumes == 0 && fixture.pendingQuestion);
+			assert(fixture.diagnostics.length == 0 && fixture.heldReapSubjects == [heldReapNotice] && fixture.nudges.length == 0);
+			assert(runner.unpauseTask(1) is null);
+			drainNextTicks();
+			assert(fixture.exitCodes == [-9] && fixture.heldReapSubjects == [heldReapNotice]);
+		}
 		assert(fixture.task.memoryKillResumes == 1 && fixture.agent.sessions.length == 2);
-		if (mode == "active turn")
+		if (active)
 		{
 			assert(fixture.nudges.length == 1 && fixture.task.turns.busy);
 			assert(attempts == ["original"] && !delivered);
@@ -2003,8 +2563,13 @@ unittest
 			drainNextTicks();
 		}
 		else
+			{
 			assert(fixture.nudges.length == 0 && fixture.diagnostics.length == 1);
+			assert(fixture.diagnostics[$-1].canFind("resumed automatically (1 of"));
+		}
 		assert(attempts == (mode == "unparked" ? ["replacement"] : ["original", "replacement"]));
+		if (paused)
+			assert(removals == 1 && !backend.hasOutstandingWork(1));
 		if (mode == "replacement refuses")
 		{
 			assert(!delivered && backend.hasOutstandingWork(1));
@@ -2070,4 +2635,281 @@ unittest
 	auto gitEnv = testGitEnvironment();
 	assertYieldGateRunnerCase(gitEnv, "failedOwnTurn", true, false, false, 0,
 		false, false, false, endProbe: HeldEndProbe.failedOwnTurn);
+}
+
+@("Unpause processes a held memory exit at the recovery limit")
+unittest
+{
+	import std.algorithm : canFind;
+
+	auto scratch = TestDir("paused-memory-limit");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	auto runner = fixture.runner;
+	auto original = fixture.agent.sessions[0];
+	runner.host_.persistTaskPaused = (int, bool) {};
+	fixture.task.memoryKillResumes = maxMemoryKillResumes;
+	assert(runner.pauseTask(1) is null);
+	fixture.exit();
+	assert(fixture.task.paused && fixture.task.status == TaskStatus.active);
+	assert(runner.sessionForTask(1) is original && fixture.diagnostics.length == 0 && fixture.heldReapSubjects == [heldReapNotice]);
+	assert(fixture.terminalResults.length == 0);
+
+	assert(runner.unpauseTask(1) is null);
+	drainNextTicks();
+	assert(!fixture.task.paused && fixture.task.status == TaskStatus.failed);
+	assert(runner.sessionForTask(1) is null && fixture.agent.sessions.length == 1);
+	assert(fixture.task.memoryKillResumes == maxMemoryKillResumes && fixture.nudges.length == 0);
+	assert(fixture.terminalResults.length == 1);
+	assert(fixture.diagnostics.length == 1 && fixture.diagnostics[0].canFind("resume limit"));
+	assert(fixture.heldReapSubjects == [heldReapNotice]);
+}
+
+@("Kill releases a paused, already reaped session as a user kill")
+unittest
+{
+	auto scratch = TestDir("kill-held-memory-exit");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	auto runner = fixture.runner;
+	auto original = fixture.agent.sessions[0];
+	bool[] persistedPause;
+	runner.host_.persistTaskPaused = (int, bool paused) { persistedPause ~= paused; };
+	assert(runner.pauseTask(1) is null);
+	fixture.exit();
+	assert(fixture.task.paused && original.frozen && !original.canKill);
+	assert(runner.sessionForTask(1) is original && !fixture.task.ending && runner.taskCanKill(1));
+	assert(fixture.heldReapSubjects == [heldReapNotice] && fixture.exitCodes.length == 0);
+
+	runner.killTask(1);
+	drainNextTicks();
+	assert(!fixture.task.paused && !original.frozen && persistedPause == [true, false]);
+	assert(fixture.task.wasKilledByUser && fixture.task.sessionKilled && fixture.task.status == TaskStatus.failed);
+	assert(runner.sessionForTask(1) is null && fixture.agent.sessions.length == 1);
+	assert(fixture.task.memoryKillResumes == 0 && fixture.nudges.length == 0
+		&& fixture.diagnostics.length == 0 && fixture.heldReapSubjects == [heldReapNotice]);
+	assert(fixture.terminalResults.length == 1 && fixture.exitCodes == [-9]);
+}
+
+@("Pause gates dormant delivery and refuses a batch wake already queued to launch")
+unittest
+{
+	import cydo.domain.storage.persistence : PersistedBatch, QuestionRecord;
+	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
+	import cydo.mcp.payloads : TaskResult;
+	import cydo.workflow.tools.backend : WorkflowToolsBackend, WorkflowToolsHost;
+	import std.algorithm : canFind;
+
+	foreach (admittedFirst; [false, true])
+	{
+		auto parent = TaskData(1, "local", "");
+		parent.status = TaskStatus.waiting;
+		auto child = TaskData(2, "local", "");
+		child.status = TaskStatus.completed;
+		auto session = new YieldGateTestSession;
+		WorkflowToolsBackend backend;
+		bool[] persisted;
+		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			getTask: (int tid) => &parent,
+			persistTaskPaused: (int tid, bool paused) { persisted ~= paused; },
+			pauseUnavailableReason: () => "systemd user service required",
+			publishTaskSnapshot: (int tid) {},
+			hasOutstandingWork: (int tid) => backend.hasOutstandingWork(tid),
+			pump: (int tid) => backend.pump(tid),
+		));
+		int starts;
+		parent.processQueue = new TaskProcessQueue((ProcessState state) {
+			assert(state == ProcessState.Alive && !parent.paused);
+			starts++;
+			runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, new ClaudeCodeAgent);
+			return resolve(state);
+		});
+		int diagnostics;
+		int deliveries;
+		int removals;
+		enum report = "queued child report";
+		backend = makeTestWorkflowToolsBackend(WorkflowToolsHost(
+			getTask: (int tid) => tid == 1 ? &parent : &child,
+			sessionForTask: &runner.sessionForTask,
+			loadTaskDeps: () => [PersistedBatch(1, 1, [2], [toJson(TaskResult(summary: report))])],
+			loadQuestions: () => cast(QuestionRecord[]) null,
+			shuttingDown: () => false,
+			wakeSession: (int tid, TaskWakeWrite write) {
+				return runner.wakeSession(tid, write);
+			},
+			broadcastTaskUpdate: (int tid) {},
+			appendAndBroadcastRecoveryDeliveryDiagnostic: (int tid, string subject, string error) {
+				diagnostics++;
+			},
+			broadcastFocusHint: (int from, int to) {},
+			persistRemoveTaskBatch: (ulong batchId) {
+				assert(batchId == 1);
+				removals++;
+			},
+			systemKeyword: () => "SYSTEM",
+			buildKnownSystemMessageMeta: (KnownSystemMessageKind kind, string subject,
+				string[string] vars, string bodyVar) => "{}",
+			sendPreparedKnownSystemMessage: (int tid, AgentSession target, TurnClaim claim,
+				const(ContentBlock)[] blocks, string meta, string nonce, void delegate(TaskData*) commit) {
+				assert(tid == 1 && target is session);
+				assert(blocks.length == 1 && nonce == "batch:1" && blocks[0].text.canFind(report));
+				deliveries++;
+				commit(&parent);
+				parent.turns.accept(claim);
+				return resolve(SubmissionOutcome());
+			},
+		));
+		if (!admittedFirst)
+			assert(runner.pauseTask(1) is null && parent.paused);
+		backend.rebuildWaits();
+		assert(backend.hasOutstandingWork(1));
+		if (admittedFirst)
+		{
+			assert(backend.pump(1) && parent.processQueue.alivePending && starts == 0);
+			assert(runner.pauseTask(1) == "Task is starting" && !parent.paused && persisted.length == 0);
+			drainNextTicks();
+			assert(starts == 1 && deliveries == 1 && diagnostics == 0 && removals == 1);
+			continue;
+		}
+		assert(!backend.pump(1));
+		drainNextTicks();
+		assert(parent.turns.quiescent && starts == 0 && diagnostics == 0 && removals == 0);
+
+		// Releasing the dormant gate must allow delivery without a new mailbox push.
+		assert(runner.unpauseTask(1) is null && !parent.paused);
+		assert(persisted == [true, false]);
+		drainNextTicks();
+		assert(starts == 1 && deliveries == 1 && diagnostics == 0 && removals == 1);
+		assert(!backend.hasOutstandingWork(1));
+	}
+}
+
+@("Independent probe: first-turn failure survives a successor or attributed memory exit")
+unittest
+{
+	auto gitEnv = testGitEnvironment();
+	string[] observations;
+	foreach (mode; [FirstFailureProbe.control, FirstFailureProbe.openSuccessor, FirstFailureProbe.memoryExit])
+		assertYieldGateRunnerCase(gitEnv, "first-failure-" ~ mode.to!string, true, true, false,
+			0, false, false, false, firstFailure: mode, observations: &observations);
+	assert(observations[0] == "failed:1 failed:1:first-turn sentinel 0", observations[0]);
+	assert(observations[1] == observations[0] && observations[2] == observations[0],
+		observations.to!string);
+}
+
+@("Unpause handles an unexpected held exit")
+unittest
+{
+	auto scratch = TestDir("unpause-unexpected-exit");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	auto runner = fixture.runner;
+	auto session = fixture.agent.sessions[0];
+	runner.host_.persistTaskPaused = (int, bool) {};
+	assert(runner.pauseTask(1) is null);
+	fixture.exit(false);
+	assert(fixture.task.paused && fixture.task.status == TaskStatus.active && !fixture.task.ending);
+	assert(runner.sessionForTask(1) is session && !session.canKill);
+	assert(fixture.diagnostics.length == 0 && fixture.heldReapSubjects == [heldReapNotice] && fixture.terminalResults.length == 0);
+
+	assert(runner.unpauseTask(1) is null);
+	assert(!fixture.task.paused && runner.sessionForTask(1) is session);
+	drainNextTicks();
+	assert(runner.sessionForTask(1) is null && fixture.agent.sessions.length == 1);
+	assert(fixture.task.status == TaskStatus.failed
+		&& fixture.terminalResults == ["Process exited unexpectedly"]);
+}
+
+@("Shutdown releases held output without settling or clearing Pause")
+unittest
+{
+	auto scratch = TestDir("shutdown-held-output");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	auto runner = fixture.runner;
+	auto session = fixture.agent.sessions[0];
+	bool[] persistedPause;
+	string[] enteredResults;
+	runner.outputEnteredForTest = (int tid, TranslatedEvent event) {
+		assert(tid == 1);
+		auto json = parseJSON(event.translated);
+		if (json["type"].str == "turn/result")
+			enteredResults ~= json["result"].str;
+	};
+	runner.host_.persistTaskPaused = (int, bool paused) { persistedPause ~= paused; };
+	runner.host_.broadcastTask = (int, TranslatedEvent) {
+		assert(false, "Held output must not be broadcast during shutdown");
+	};
+
+	assert(runner.pauseTask(1) is null);
+	session.result(true, "held during shutdown");
+	assert(enteredResults.length == 0);
+	fixture.shuttingDown = true;
+	runner.shutdownSessions();
+	drainNextTicks();
+	assert(enteredResults == ["held during shutdown"]);
+	assert(session.endModes == [EndMode.terminate] && !session.frozen);
+	session.exit(-15);
+	drainNextTicks();
+
+	assert(fixture.task.paused && persistedPause == [true]);
+	assert(fixture.task.status == TaskStatus.active && !fixture.task.hadTurnResult);
+	assert(fixture.terminalResults.length == 0 && runner.sessionForTask(1) is null);
+}
+
+@("Unpause settles a local claim rejection before delivering held output")
+unittest
+{
+	auto scratch = TestDir("unpause-idle-before-output");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	auto runner = fixture.runner;
+	auto session = fixture.agent.sessions[0];
+	runner.host_.persistTaskPaused = (int, bool) {};
+	runner.host_.startJsonlWatch = (int) {};
+	runner.host_.broadcastHistoryOperations = (int) {};
+	bool idleSettled, receivedResult;
+	runner.host_.persistYieldedOutcome = (int, string) { idleSettled = true; };
+	runner.host_.broadcastTask = (int, TranslatedEvent event) {
+		if (parseJSON(event.translated)["type"].str == "turn/result")
+		{
+			assert(idleSettled);
+			receivedResult = true;
+		}
+	};
+
+	assert(runner.pauseTask(1) is null);
+	auto claim = runner.claimTurn(1, TurnPurpose.mainWork);
+	runner.settleClaim(1, claim, SubmissionOutcome(new Exception("local rejection")));
+	drainNextTicks();
+	assert(fixture.task.turns.quiescent && !idleSettled && session.endModes.length == 0);
+	session.result(false, "held until idle follow-up");
+
+	assert(runner.unpauseTask(1) is null && idleSettled && !receivedResult);
+	drainNextTicks();
+	assert(receivedResult);
+	fixture.shuttingDown = true;
+	session.exit(0);
+	drainNextTicks();
+	assert(runner.sessionForTask(1) is null);
+}
+
+@("A turn result that bypasses the hold is rejected while paused")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	auto scratch = TestDir("paused-output-invariant");
+	auto fixture = new MemoryExitFixture(scratch.path, TaskStatus.active);
+	auto runner = fixture.runner;
+	auto session = fixture.agent.sessions[0];
+	runner.host_.persistTaskPaused = (int, bool) {};
+	runner.host_.startJsonlWatch = (int) {};
+	runner.host_.broadcastHistoryOperations = (int) {};
+	assert(runner.pauseTask(1) is null);
+
+	assertThrown!AssertError(session.bypassHold(
+		TranslatedEvent(`{"type":"turn/result","result":"escaped the hold"}`, null)));
+	assert(!fixture.task.hadTurnResult && fixture.terminalResults.length == 0);
+	fixture.shuttingDown = true;
+	runner.shutdownSessions();
+	drainNextTicks();
+	session.exit(-15);
+	drainNextTicks();
 }

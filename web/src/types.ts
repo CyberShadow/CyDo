@@ -404,6 +404,8 @@ export interface TaskState {
   endRequested: boolean;
   canKill: boolean;
   killScope?: string;
+  paused: boolean;
+  pauseUnavailable?: string;
   needsAttention: boolean;
   hasPendingQuestion: boolean;
   totalCost?: number;
@@ -558,6 +560,7 @@ export function makeTaskState(
     endRequested: false,
     canKill,
     killScope,
+    paused: false,
     needsAttention,
     hasPendingQuestion,
     alive,

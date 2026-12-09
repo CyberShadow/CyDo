@@ -1908,6 +1908,11 @@ EOF
             claude = pkgs.claude-code;
             testsSrc = ./tests;
           };
+          vm-agy-pause = import ./tests/vm/agy-pause.nix {
+            inherit pkgs cydoTest mockApiSrc;
+            claude = pkgs.claude-code;
+            testsSrc = ./tests;
+          };
           vm-memory-limits = import ./tests/vm/memory-limits.nix {
             inherit pkgs cydoTest mockApiSrc;
             claude = pkgs.claude-code;

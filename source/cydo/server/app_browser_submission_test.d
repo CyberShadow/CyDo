@@ -9,7 +9,7 @@ import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
 import core.lifetime : move;
 import core.time : MonoTime, seconds;
-import std.algorithm : sort, uniq;
+import std.algorithm : any, sort, uniq;
 import std.array : appender, join;
 import std.exception : collectException, enforce;
 import std.file : FileException, exists, isFile, thisExePath;
@@ -594,6 +594,22 @@ unittest
 	assert(ready.type == "history_operations" && ready.tid == tid);
 	assert(ready.history_operations.compact.ready);
 
+	task.paused = true;
+	assert(runner.canWrite(tid, driver.session));
+	app.scheduleHistoryOperations(tid);
+	drainNextTicks();
+	assert(fixture.socket.sent.length == sent + 1);
+	auto paused = jsonParse!HistoryOperationsMessage(fixture.socket.sent[sent++]);
+	assert(paused.history_operations.compact.mechanism == CompactionMechanism.claude_command);
+	assert(!paused.history_operations.compact.ready);
+
+	task.paused = false;
+	app.scheduleHistoryOperations(tid);
+	drainNextTicks();
+	assert(fixture.socket.sent.length == sent + 1);
+	auto unpaused = jsonParse!HistoryOperationsMessage(fixture.socket.sent[sent++]);
+	assert(unpaused.history_operations.compact.ready);
+
 	remove(transcript);
 	assert(driver.session.idle && runner.canWrite(tid, driver.session));
 	assert(runner.liveHistoryBinding(tid, driver.session) !is null);
@@ -1034,6 +1050,26 @@ unittest
 	});
 }
 
+@("Pause preserves a persisted browser nonce's duplicate disposition")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		auto app = fixture.app;
+		auto task = &app.tasks[fixture.tid];
+		task.paused = true;
+		assert(!task.history.isLoaded && persistedBrowserNonce !in task.recentNonces);
+		auto observer = new TestWebSocket;
+		registerTestWebSocket(app, observer);
+		app.clientHub.subscribe(observer, fixture.tid);
+		scope (exit) observer.disconnectIfConnected("test complete", DisconnectType.requested);
+
+		app.handleWsMessage(fixture.socket, toJson(
+			testBrowserSubmission(fixture.tid, "browser submission", persistedBrowserNonce)));
+		assertBrowserDuplicate(fixture, persistedBrowserNonce);
+		assert(observer.sent.length == 0 && fixture.session.sendCalls == 0);
+	});
+}
+
 @("Claude retires browser resends of both UUIDs in a persisted merge")
 unittest
 {
@@ -1407,6 +1443,9 @@ unittest { testDeferredBrowserSubmission(HistorySubmissionCase.invalidWindow); }
 @("A disconnected browser's deferred submission is dropped")
 unittest { testDeferredBrowserSubmission(HistorySubmissionCase.disconnected); }
 
+@("A deferred browser submission is refused while paused and can reuse its nonce after Unpause")
+unittest { testDeferredBrowserSubmission(HistorySubmissionCase.paused); }
+
 @("An unsubscribed browser submission is rejected before agent dispatch or storage")
 unittest
 {
@@ -1549,7 +1588,7 @@ unittest
 		auto task = &fixture.app.tasks[fixture.tid];
 		task.agentName = "test";
 		if (undo)
-			task.beginConfirmedNativeUndo();
+			task.beginConfirmedNativeUndo((int) {});
 		else
 			task.archiving = true;
 		auto message = testBrowserSubmission(fixture.tid, "blocked message", "00000000-0000-4000-8000-000000000056");
@@ -2812,7 +2851,7 @@ unittest
 	enum nonce = "00000000-0000-4000-8000-000000000008";
 	fixture.app.handleUserMessage(fixture.socket,
 		testBrowserSubmission(fixture.tid, "queued before undo", nonce));
-	fixture.app.tasks[fixture.tid].beginConfirmedNativeUndo();
+	fixture.app.tasks[fixture.tid].beginConfirmedNativeUndo((int) {});
 	drainNextTicks();
 
 	assert(fixture.session.sendCalls == 0);
@@ -2918,4 +2957,116 @@ unittest
 		&& receipt.kind == "task_archiving");
 	assert(submissionRejectionCount(bystander.sent) == 1);
 	assert(jsonParse!SubmissionRejectionProbe(bystander.sent[$ - 1]) == receipt);
+}
+
+@("Paused task requests receive their normal rejection frames")
+unittest
+{
+	auto project = TestDir("paused-requests");
+	auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	app.tasks[tid].status = TaskStatus.active;
+	app.tasks[tid].paused = true;
+	auto caps = app.currentTaskCapabilities(app.tasks[tid]);
+	assert(caps.actions_paused && !caps.send && !caps.stop && !caps.interrupt && !caps.resume
+		&& !caps.fork && !caps.undo && !caps.edit_message && !caps.edit_raw_event
+		&& !caps.unsend && !caps.background_tool_call && !caps.approve_retry);
+	enum reason = "Task is paused";
+	enum nonce = "00000000-0000-4000-8000-000000000022";
+
+	foreach (type; ["message", "resume", "interrupt", "close_stdin", "unsend_message",
+		"background_tool_call", "compact_task", "undo_task", "fork_task", "edit_message", "edit_raw_event",
+		"set_archived", "set_task_overrides", "approve_retry"])
+	{
+		auto request = WsMessage(type: type, tid: tid, correlation_id: nonce);
+		if (type == "message")
+			request.content = JSONFragment(toJson([ContentBlock("text", "paused prompt")]));
+		auto before = fixture.socket.sent.length;
+		app.handleWsMessage(fixture.socket, toJson(request));
+		assert(fixture.socket.sent.length == before + 1, type);
+		auto reply = fixture.socket.sent[before];
+		switch (type)
+		{
+			case "message":
+				auto rejection = jsonParse!BrowserSubmissionRejectedEvent(reply);
+				assert(rejection.type == "cydo/submission_rejected" && rejection.tid == tid
+					&& rejection.correlation_id == nonce && rejection.reason == reason
+					&& rejection.kind == BrowserSubmissionRejectionKind.validation, reply);
+				break;
+			case "set_task_overrides":
+				assertTaskWriteResult(reply, request, reason);
+				break;
+			default:
+				auto error = jsonParse!ErrorMessage(reply);
+				assert(error.type == "error" && error.tid == tid && error.message == reason, reply);
+				if (type == "undo_task")
+					assert(error.operation == "undo" && error.correlation_id == nonce, reply);
+				break;
+		}
+	}
+	assert(fixture.session.sendCalls == 0 && !app.tasks[tid].browserSubmissionInFlight);
+}
+
+@("Virtual tasks refuse Pause and inherit the owner's request guard")
+unittest
+{
+	auto project = TestDir("paused-virtual-requests");
+	auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto owner = fixture.tid;
+	auto tid = app.persistence.createTask("", project.path);
+	app.tasks[tid] = TaskData(tid, "", project.path);
+	auto task = &app.tasks[tid];
+	task.parentTid = owner;
+	task.resource = TaskResource(TaskResourceKind.codex_thread, "child-thread");
+	task.status = TaskStatus.active;
+
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "pause", tid: tid)));
+	auto error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
+	assert(error.tid == tid && error.message == "Pause the owning task" && !task.paused);
+
+	app.tasks[owner].paused = true;
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "fork_task", tid: tid)));
+	error = jsonParse!ErrorMessage(fixture.socket.sent[$ - 1]);
+	assert(error.tid == tid && error.message == "Task is paused" && !task.paused);
+
+	task.status = TaskStatus.completed;
+	task.resourceMissing = true;
+	fixture.resolveHistoryWith((int) => TaskHistoryResolution.missingResource());
+	auto before = fixture.socket.sent.length;
+	app.handleWsMessage(fixture.socket, toJson(RequestHistory(tid: tid)));
+	drainNextTicks();
+	assert(fixture.socket.sent[before .. $].any!(
+		frame => jsonParse!TestPublicationProbe(frame).type == "task_history_end"));
+}
+
+@("Kill clears a dormant Pause when its configured agent is unavailable")
+unittest
+{
+	auto project = TestDir("paused-kill-removed-agent");
+	auto fixture = new GatedSubmissionFixture(":memory:", project.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	auto task = &app.tasks[tid];
+	task.status = TaskStatus.alive;
+	task.agentName = "removed-agent";
+	task.agentSessionId = "interrupted-session";
+	task.paused = true;
+	app.persistence.setTaskPaused(tid, true);
+	app.taskSessionRunner = new GatedSubmissionRunner(app, null,
+		host: TaskSessionRunnerHost(persistTaskPaused: &app.persistence.setTaskPaused));
+	assert(!app.admitTaskAction(tid, TaskAction.stop).admitted);
+
+	app.broadcastTaskUpdate(tid);
+	auto snapshot = jsonParse!TaskUpdatedMessage(fixture.socket.sent[$ - 1]).task;
+	assert(snapshot.tid == tid && snapshot.paused && !snapshot.alive && snapshot.canKill);
+
+	auto before = fixture.socket.sent.length;
+	app.handleWsMessage(fixture.socket, toJson(WsMessage(type: "kill", tid: tid)));
+	assert(!task.paused && !app.persistence.loadTasks()[0].paused);
+	assert(fixture.socket.sent.length == before);
 }

@@ -277,7 +277,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 48;
+enum protocolRevision = 49;
 
 enum WorkspaceRouteSegment : string
 {
@@ -354,6 +354,7 @@ struct TaskCapabilities
 	bool ask_target;
 	bool file_revert;
 	bool background_tool_call;
+	@JSONOptional bool actions_paused;
 }
 
 enum UsageColoring : string { pace = "pace", percent = "percent" }

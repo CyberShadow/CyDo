@@ -590,22 +590,22 @@ unittest
 	app.clientHub.subscribe(ws, tid, Nullable!HistoryOperations(
 		app.historyOperationsForTask(tid)));
 
-	task.beginConfirmedNativeUndo();
+	task.beginConfirmedNativeUndo((int) {});
 	app.scheduleHistoryOperations(tid);
 	drainNextTicks();
 	assert(ws.sent.length == 1);
 	auto busy = jsonParse!HistoryOperationsMessage(ws.sent[0]);
 	assert(busy.history_operations.fork.agent_turn == HistoryOperationMechanism.none);
 
-	task.completeVerifiedNativeUndoCleanup();
+	task.completeVerifiedNativeUndoCleanup((int) {});
 	app.scheduleHistoryOperations(tid);
-	task.beginConfirmedNativeUndo();
+	task.beginConfirmedNativeUndo((int) {});
 	app.scheduleHistoryOperations(tid);
 	assert(ws.sent.length == 1, "A compound transition cannot publish synchronously");
 	drainNextTicks();
 	assert(ws.sent.length == 1, "A release and reacquisition must not advertise Fork");
 
-	task.completeVerifiedNativeUndoCleanup();
+	task.completeVerifiedNativeUndoCleanup((int) {});
 	app.scheduleHistoryOperations(tid);
 	drainNextTicks();
 	assert(ws.sent.length == 2);

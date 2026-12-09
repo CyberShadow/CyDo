@@ -2326,6 +2326,11 @@ unittest
 
 	auto caps = app.currentTaskCapabilities(*task);
 	assert(!caps.fork && caps.interrupt);
+	app.tasks[owner].paused = true;
+	caps = app.currentTaskCapabilities(*task);
+	assert(caps.actions_paused && !caps.interrupt && !task.paused);
+	app.tasks[owner].paused = false;
+	assert(app.currentTaskCapabilities(*task).interrupt);
 	auto socket = new TestWebSocket;
 	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	registerTestWebSocket(app, socket);
@@ -2343,6 +2348,11 @@ unittest
 		~ `"turn":{"id":"unseen","status":"completed"}}}`);
 	drainNextTicks();
 	assert(!task.isRunning(false));
+	assert(app.currentTaskCapabilities(*task).fork);
+	app.tasks[owner].paused = true;
+	caps = app.currentTaskCapabilities(*task);
+	assert(caps.actions_paused && !caps.fork && !task.paused);
+	app.tasks[owner].paused = false;
 	assert(app.currentTaskCapabilities(*task).fork);
 
 	app.archiveManager.handleSetArchived(null, tid, true);
@@ -2671,7 +2681,7 @@ unittest
 		"background_tool_call": A.background_tool_call,
 	];
 	// Compact shares the live history operation between its projection and handler.
-	string[] globals = ["create_task", "request_history", "suggestion_outcome", "compact_task",
+	string[] globals = ["create_task", "request_history", "suggestion_outcome", "compact_task", "pause", "unpause",
 		"request_task_settings", "request_task_prompts", "refresh_workspaces", "request_task_types"];
 	auto source = readText(repositoryTestPath("source/cydo/server/app.d"));
 	string[] commandCases(string signature, string switchHead)

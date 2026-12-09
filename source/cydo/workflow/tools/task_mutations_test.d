@@ -86,9 +86,14 @@ unittest
 				ending_.notify("test end");
 		}
 		SessionEnding ending_;
+		@property bool frozen() const { return false; }
+		@property void onHeldReaped(void delegate() callback) {}
 		@property void onReaped(void delegate() callback) {}
 		@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
 		@property bool canKill() const { return false; }
+		@property string pauseUnavailable() const { return "Agent scope unavailable"; }
+		void setFrozen(bool frozen) { assert(0, "Test session has no freezer"); }
+		@property void onPauseAvailabilityChanged(void delegate() callback) {}
 	@property string killScope() const { return "test process"; }
 		@property void onNativeSessionStarted(void delegate(string)) {}
 		@property void onOutput(void delegate(TranslatedEvent)) {}
@@ -240,6 +245,7 @@ unittest
 						typeof(HistoryOperationLaunchContext.history.sandbox).init,
 						typeof(HistoryOperationLaunchContext.history.rule).init, access.profile))),
 			invalidateJsonlLineage: (int) {},
+			historyOperationsChanged: (int) {},
 			unsubscribeTaskHistorySubscribers: (int) {},
 			emitTaskReload: (int, TaskReloadReason, string) { ++reloads; },
 			broadcastTaskCreated: (TaskCreatedMessage) {},

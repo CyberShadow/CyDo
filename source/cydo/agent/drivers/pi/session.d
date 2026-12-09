@@ -33,11 +33,22 @@ private struct PiConnection
 	bool delegate() kill;
 	void delegate(void delegate()) onReaped;
 	Nullable!MemoryKill delegate() memoryKill;
+	string delegate() pauseUnavailable;
+	void delegate(bool) setFrozen;
+	void delegate() thawForEnd;
+	void delegate(void delegate()) whenLaunchSettled;
+	bool delegate() frozen;
+	void delegate(void delegate()) onHeldReaped;
 }
 
 final class PiSession : AgentSession, AbortedToolCallCorrection
 {
 	private PiConnection connection;
+	private void delegate() pauseAvailabilityChanged;
+	@property void onPauseAvailabilityChanged(void delegate() callback)
+	{
+		pauseAvailabilityChanged = callback;
+	}
 	private SessionOutput output;
 	private Promise!void ready;
 	private AgentProcess delegate() launchDefaultsProbe;
@@ -120,7 +131,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		return PiConnection(&process.sendMessage, &process.closeInput, &process.terminate,
 			() => process.inputClosed, () => process.exited, () => process.canKill,
 			() => process.execFailure, &process.kill, (callback) { process.onReaped = callback; },
-			() => process.memoryKill);
+			() => process.memoryKill, &process.pauseUnavailable, &process.setFrozen, &process.thawForEnd, &process.whenLaunchSettled,
+			&process.frozen, (callback) { process.onHeldReaped = callback; });
 	}
 
 	private void bindProcess(AgentProcess process, void delegate() cleanup)
@@ -266,6 +278,8 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 					if (actual != piTestedVersion)
 						warn("Untested Pi version", "Pi " ~ actual ~ " differs from the tested version " ~ piTestedVersion);
 					reportEffortClamp(state, config.effort);
+					if (journalRegistered)
+						connection.whenLaunchSettled(pauseAvailabilityChanged);
 				});
 			});
 		ready.then(&closeWhenIdle, (Exception error) {
@@ -309,6 +323,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 			parseReply!EntriesReply(record);
 			enforce(exists(unregisteredJournalPath), "Pi did not create its journal: " ~ unregisteredJournalPath);
 			registerFreshJournal();
+			connection.whenLaunchSettled(pauseAvailabilityChanged);
 		});
 	}
 
@@ -1041,6 +1056,7 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 	}
 	void end(EndMode mode)
 	{
+		connection.thawForEnd();
 		auto first = !ending.begun;
 		if (first || mode == EndMode.terminate)
 			requestedEnd = mode;
@@ -1153,6 +1169,19 @@ final class PiSession : AgentSession, AbortedToolCallCorrection
 		}
 		return false;
 	}
+	@property string pauseUnavailable() const
+	{
+		return phase == Phase.running && journalRegistered ? connection.pauseUnavailable() : "Task is starting";
+	}
+
+	void setFrozen(bool frozen) { connection.setFrozen(frozen); }
+	@property bool frozen() const { return connection.frozen !is null && connection.frozen(); }
+	@property void onHeldReaped(void delegate() callback)
+	{
+		if (connection.onHeldReaped)
+			connection.onHeldReaped(callback);
+	}
+
 	@property bool canKill() const { return connection.canKill() || (defaultsProbe !is null && defaultsProbe.process.canKill); }
 	mixin ResourceSessionCallbacks;
 
@@ -1222,7 +1251,9 @@ version (unittest)
 			resume = resume || !journalPath.length;
 			session = new PiSession(PiConnection((line) { writes ~= line; }, { closed = true; ++closes; },
 				{ ++terminations; }, () => closed, () => exited, () => !closed,
-				() => Nullable!ExecFailure.init, () => true, (void delegate()) {}, () => Nullable!MemoryKill.init),
+				() => Nullable!ExecFailure.init, () => true, (void delegate()) {}, () => Nullable!MemoryKill.init,
+				() => "Agent scope unavailable", (bool) { assert(0, "Test session has no freezer"); }, () {},
+				(void delegate() callback) { if (callback !is null) callback(); }),
 				config, resume ? "session" : "", dirName(journal), resume ? journal : "", "cydo-correct-nonce",
 				["read", "bash"], () { ++versionProbes; return resolve(piTestedVersion); }, (id, path) {});
 			session.onOutput = (event) { events ~= event; };

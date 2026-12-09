@@ -34,7 +34,8 @@ import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
 import cydo.protocol : SessionInitEvent, SessionMetadataEvent, TaskReloadReason, TurnEndReason, translatedEventHead;
 import cydo.domain.usage.model_keys : usageModelKey;
 import cydo.protocol : ContentBlock, ItemDeltaEvent, ItemStartedEvent, ProcessExitEvent,
-	ProcessStderrEvent, TaskOverrides, TranslatedEvent, markdownLiteral, translatedEventAs;
+	ProcessStderrEvent, TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskOverrides, TranslatedEvent,
+	markdownLiteral, translatedEventAs;
 import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, driverSupportsPlanUsage;
 import cydo.runtime.config : AgentDriver, CydoConfig, ModelSpec, PathMode, SandboxConfig, UnsandboxedCommandExecution,
 	driverSupportsEffort, parseUnsandboxedCommandExecution;
@@ -477,6 +478,8 @@ struct MemoryKillNotice
 	}
 }
 
+package(cydo) enum agentExitWhilePausedDiagnostic = "Agent process exited while paused; handled on Unpause";
+
 private struct Interruption
 {
 	Nullable!MemoryKillNotice memoryKill;
@@ -501,6 +504,8 @@ struct TaskSessionRunnerHost
 	CydoConfig* delegate() currentConfig;
 	const(PreparedNativeHistoryEnv)* delegate() currentNativeHistoryEnv;
 	Nullable!AgentScopeHost delegate() currentAgentScopeHost;
+	string delegate() pauseUnavailableReason;
+	void delegate(int, bool) persistTaskPaused;
 	PermissionSettings delegate(const TaskData*) permissionSettings;
 	string delegate(const TaskData*) taskCreationRefusal;
 	void delegate(string projectPath, string taskType,
@@ -524,6 +529,8 @@ struct TaskSessionRunnerHost
 	void delegate(int owner) resourceOwnerBindingChanged;
 	void delegate(int tid, string subject, string body) appendTaskDiagnostic;
 	void delegate(int tid) publishTaskSnapshot;
+	void delegate(int tid) pauseAvailabilityChanged;
+	void delegate(int tid) publishPauseChange;
 	void delegate(int tid) onTaskTurnCompletedAlive;
 	bool delegate(int tid) pump;
 	void delegate(int tid) unparkMailbox;
@@ -714,6 +721,7 @@ class TaskSessionRunner
 		SharedTmpRuns.Run sharedTmpRun;
 	}
 
+	version (unittest) package(cydo) void delegate(int, TranslatedEvent) outputEnteredForTest;
 	package(cydo) TaskSessionRunnerHost host_;
 	package(cydo) struct SessionBinding
 	{
@@ -747,19 +755,55 @@ class TaskSessionRunner
 	private Rebindable!(immutable(SharedTmpBaseline))[int] sharedTmpBaselines_;
 	private ulong nextIncarnation_;
 	private LiveHistoryBinding[int] liveHistoryBindings_;
-	package(cydo) CodexForkSourceOperation[int] forkSourceOperations_;
+	private CodexForkSourceOperation[int] forkSourceOperations_;
 	private Promise!void sessionDrain_;
 	private ulong nextDiskGateToken_;
-	package(cydo) PendingDiskExit[int] pendingDiskExits_;
+	private PendingDiskExit[int] pendingDiskExits_;
 	private struct EndScan { ulong token; void delegate(SharedTmpExclusivity) finish; }
 	package(cydo) EndScan[int] endScans_;
+
+	private void pauseAvailabilityChanged(int tid)
+	{
+		if (host_.pauseAvailabilityChanged)
+			host_.pauseAvailabilityChanged(tid);
+	}
+
+	private TaskProcessQueue observeProcessQueue(TaskData* task)
+	{
+		auto queue = task.processQueue;
+		if (host_.pauseAvailabilityChanged)
+		{
+			auto tid = task.tid;
+			queue.observePendingChanges(() => pauseAvailabilityChanged(tid));
+		}
+		return queue;
+	}
+
+	version (unittest) package(cydo) bool hasPendingDiskExit(int tid)
+	{
+		return (tid in pendingDiskExits_) !is null;
+	}
+
+	private void beginDiskExit(int tid, PendingDiskExit exit)
+	{
+		assert(tid !in pendingDiskExits_);
+		pendingDiskExits_[tid] = exit;
+		pauseAvailabilityChanged(tid);
+	}
+
+	private void removeDiskExit(int tid)
+	{
+		assert(tid in pendingDiskExits_);
+		pendingDiskExits_.remove(tid);
+		pauseAvailabilityChanged(tid);
+	}
 
 	void discardPendingExit(int tid)
 	{
 		if (auto pending = tid in pendingDiskExits_)
 		{
 			sharedTmpRuns_.finish(pending.sharedTmpRun);
-			pendingDiskExits_.remove(tid);
+			removeDiskExit(tid);
 		}
 	}
 
@@ -832,6 +876,7 @@ class TaskSessionRunner
 	void settleFailedOutcome(int tid, string reason, string fallback)
 	{
 		auto task = requireTask(tid, "Settled outcome task must exist");
+		assert(!task.paused, "A paused task cannot settle a failed turn or submission");
 		applySessionFailure(task, reason, fallback);
 		host_.transitionTaskFrom(tid,
 			[TaskStatus.pending, TaskStatus.active, TaskStatus.alive, TaskStatus.waiting,
@@ -909,6 +954,7 @@ class TaskSessionRunner
 		void delegate() pass, void delegate(Exception, string) fail)
 	{
 		auto tid = task.tid;
+		assert(!task.paused, "Paused task must not run yield gates");
 		YieldGateFinding finding;
 		try
 			finding = checkYieldGates(task.naggedYieldGates,
@@ -1030,7 +1076,7 @@ class TaskSessionRunner
 				onRejected(error);
 			return reject!(void, Exception)(error);
 		}
-		auto queue = task.processQueue;
+		auto queue = observeProcessQueue(task);
 
 		Promise!void grant()
 		{
@@ -1073,7 +1119,7 @@ class TaskSessionRunner
 		if (session !is null)
 			task.exitRequested |= intentional;
 		auto wasEnding = sessionEnding(tid);
-		auto pending = task.processQueue.requestDead(granted, true,
+		auto pending = observeProcessQueue(task).requestDead(granted, true,
 			TaskProcessQueue.DeadIntent(mode, userEnd), task.sessionIncarnation);
 		if (!wasEnding)
 			publishMappedSessionHistoryOperations(tid, session);
@@ -1085,7 +1131,7 @@ class TaskSessionRunner
 		auto task = requireTask(tid, "Task must exist when waiting for exit");
 		auto session = sessionForTask(tid);
 		auto wasEnding = sessionEnding(tid);
-		auto pending = task.processQueue.requestDead(granted, false,
+		auto pending = observeProcessQueue(task).requestDead(granted, false,
 			TaskProcessQueue.DeadIntent.init, task.sessionIncarnation);
 		if (!wasEnding)
 			publishMappedSessionHistoryOperations(tid, session);
@@ -1406,6 +1452,7 @@ class TaskSessionRunner
 		liveUsageBindings_.remove(tid);
 		if (!resourcesReleased)
 			releaseSessionResources(tid);
+		pauseAvailabilityChanged(tid);
 		host_.closeToolCalls(tid);
 		if (host_.usageSessionEnded !is null)
 			host_.usageSessionEnded(tid);
@@ -1629,11 +1676,30 @@ class TaskSessionRunner
 		return CodexHistorySource(cold: plan);
 	}
 
+	package(cydo) void registerForkSourceOperation(int tid, CodexForkSourceOperation operation)
+	{
+		assert(tid !in forkSourceOperations_);
+		forkSourceOperations_[tid] = operation;
+		operation.activate(() {
+			auto mapped = tid in forkSourceOperations_;
+			if (mapped !is null && *mapped is operation)
+			{
+				forkSourceOperations_.remove(tid);
+				pauseAvailabilityChanged(tid);
+				host_.broadcastHistoryOperations(tid);
+				completeSessionDrain();
+			}
+		});
+		pauseAvailabilityChanged(tid);
+		host_.broadcastHistoryOperations(tid);
+	}
+
 	CodexForkSourceOperation openCodexForkSourceOperation(int tid,
 		const ref HistoryAccess source, CodexHistorySource captured)
 	{
 		auto td = requireTask(tid,
 			"Codex fork source operation requires an existing task");
+		assert(!td.paused, "Paused task must not open a fork source operation");
 		auto sourceAgent = cast(Agent) source.agent;
 		auto codex = cast(CodexAgent) sourceAgent;
 		enforce(codex !is null && source.profile.driver == AgentDriver.codex,
@@ -1657,17 +1723,7 @@ class TaskSessionRunner
 			enforce(launch.processLaunch.nativeHistoryProfile == source.profile,
 				"Codex fork source operation launch must use the captured source profile");
 			operation = new CodexForkSourceOperation(launch.processLaunch);
-			forkSourceOperations_[tid] = operation;
-			operation.activate(() {
-				auto mapped = tid in forkSourceOperations_;
-				if (mapped !is null && *mapped is operation)
-				{
-					forkSourceOperations_.remove(tid);
-					host_.broadcastHistoryOperations(tid);
-					completeSessionDrain();
-				}
-			});
-			host_.broadcastHistoryOperations(tid);
+			registerForkSourceOperation(tid, operation);
 			auto owner = codex.openForkSourceOwner(tid, source.sessionId,
 				launch.processLaunch, launch.sessionConfig);
 			operation.attachOwner(owner);
@@ -1692,12 +1748,13 @@ class TaskSessionRunner
 	bool taskCanKill(int tid, out string killScope)
 	{
 		auto session = sessionForTask(tid);
-		if (session !is null && session.canKill)
+		if (session !is null && (session.canKill || session.frozen))
 		{
 			killScope = session.killScope;
 			return true;
 		}
-		return (tid in pendingDiskExits_) !is null;
+		auto task = host_.getTask(tid);
+		return (task !is null && task.paused) || (tid in pendingDiskExits_) !is null;
 	}
 
 	TaskHistoryResolution resolveTaskHistory(int tid)
@@ -2040,27 +2097,179 @@ public:
 		}
 	}
 
-	void killTask(int tid)
+	private static bool pauseStatus(TaskStatus status)
 	{
+		return status == TaskStatus.active || status == TaskStatus.alive || status == TaskStatus.waiting;
+	}
+
+	string pauseUnavailable(const TaskData* task, string hostReason)
+	{
+		auto tid = task.tid;
+		if (task.resource.isVirtual)
+			return "Pause the owning task";
+		if (!pauseStatus(task.status))
+			return "Task is not in flight";
+		auto session = sessionForTask(tid);
+		if (task.ending || task.turns.endRequested || tid in pendingDiskExits_
+			|| (task.processQueue !is null && task.processQueue.deadPending)
+			|| (session !is null && session.inputClosed))
+			return "Task is ending";
+		if (task.undoStopInProgress || (task.nativeUndoState == NativeUndoState.inFlight
+			|| task.nativeUndoState == NativeUndoState.backingUp))
+			return "Undo is in progress";
+		if (task.historyOperations > 0)
+			return "Fork or undo is in progress";
+		// Codex virtual forks lease their own history and use the owner's transport.
+		foreach (resourceTid; host_.codexRunResources(tid))
+			if (requireTask(resourceTid, "Codex resource requires a task").historyOperations > 0)
+				return "Fork or undo is in progress";
+		if (forkSourceOperationInProgress(tid))
+			return "Fork source operation is in progress";
+		if (task.turns.submissionPending
+			|| (session is null && task.processQueue !is null && task.processQueue.alivePending))
+			return "Task is starting";
+		if (session is null)
+			return null;
+		return hostReason is null ? session.pauseUnavailable : hostReason;
+	}
+
+	void delegate() beginHistoryOperation(int tid)
+	{
+		auto task = requireTask(tid, "History operation requires an existing task");
+		auto owner = ownerTid(*task, host_.getTask);
+		assert(!requireTask(owner, "History operation owner requires a task").paused,
+			"Paused task must not start a history mutation");
+		void onChanged(int changedTid)
+		{
+			host_.publishTaskSnapshot(changedTid);
+			if (changedTid != owner)
+				pauseAvailabilityChanged(owner);
+		}
+		task.acquireHistoryOperation(&onChanged);
+
+		bool released;
+		return {
+			if (released)
+				return;
+			released = true;
+			if (auto current = host_.getTask(tid))
+				current.releaseHistoryOperation(&onChanged);
+		};
+	}
+
+	private void setTaskPaused(TaskData* task, bool paused)
+	{
+		host_.persistTaskPaused(task.tid, paused);
+		task.paused = paused;
+	}
+
+	private void publishPauseChange(int tid)
+	{
+		if (host_.publishPauseChange !is null)
+			host_.publishPauseChange(tid);
+		else
+			host_.publishTaskSnapshot(tid);
+	}
+
+	string pauseTask(int tid)
+	{
+		auto task = requireTask(tid, "Task must exist to pause");
+		if (task.paused)
+			return null;
+		if (auto reason = pauseUnavailable(task, host_.pauseUnavailableReason()))
+			return reason;
+		auto session = sessionForTask(tid);
+		setTaskPaused(task, true);
+		try
+		{
+			if (session !is null)
+				session.setFrozen(true);
+		}
+		catch (Exception e)
+		{
+			setTaskPaused(task, false);
+			return e.msg;
+		}
+		publishPauseChange(tid);
+		publishMappedSessionHistoryOperations(tid, session);
+		return null;
+	}
+
+	string unpauseTask(int tid)
+	{
+		auto task = requireTask(tid, "Task must exist to unpause");
+		if (!task.paused)
+			return null;
+		auto session = sessionForTask(tid);
+		assert(session is null || session.frozen);
+		try
+		{
+			if (session !is null)
+				session.setFrozen(false);
+		}
+		catch (Exception e)
+			return e.msg;
+		setTaskPaused(task, false);
+		publishPauseChange(tid);
+		publishMappedSessionHistoryOperations(tid, session);
+		if (session is null)
+		{
+			if (pauseStatus(task.status))
+				resumeInterruptedTask(tid, Interruption.init);
+			host_.pump(tid);
+		}
+		else if (!session.inputClosed)
+		{
+			// A reaped session's held output and exit still have to drain.
+			if (task.turns.quiescent)
+				settleIdle(tid);
+			else
+				host_.pump(tid);
+		}
+		return null;
+	}
+
+	string killTask(int tid)
+	{
+		auto target = requireTask(tid, "Task must exist to kill");
+		auto session = sessionForTask(tid);
+		const wasPaused = target.paused;
+		if (wasPaused)
+		{
+			try
+			{
+				if (session !is null)
+					session.setFrozen(false);
+			}
+			catch (Exception e)
+				return e.msg;
+			// Release delivers callbacks asynchronously, after Kill is marked.
+			setTaskPaused(target, false);
+			publishPauseChange(tid);
+		}
 		if (tid in pendingDiskExits_)
 		{
 			settlePendingExit(tid);
-			return;
+			return null;
 		}
 		if (auto operation = tid in forkSourceOperations_)
 			(*operation).closeStdin();
-		if (auto session = sessionForTask(tid))
+		if (session !is null)
 		{
-			if (!session.canKill)
-				return;
-			auto task = requireTask(tid, "Mapped task must exist");
-			task.wasKilledByUser = true;
-			task.sessionKilled = true;
+			const canKill = session.canKill;
+			if (!canKill && !wasPaused)
+				return null;
+			target.wasKilledByUser = true;
+			target.sessionKilled = true;
 			requestDead(tid).ignoreResult();
-			auto effective = session.kill();
-			assert(effective);
+			if (canKill)
+			{
+				auto effective = session.kill();
+				assert(effective);
+			}
 			endSessionToolCalls(tid, session);
 		}
+		return null;
 	}
 
 	/// Settle prompts and close the call gate while this session still owns the task.
@@ -2447,6 +2656,7 @@ public:
 	private StartedTaskSession startTaskSession(int tid)
 	{
 		auto td = requireTask(tid, "Task must exist before spawning session");
+		assert(!td.paused, "Paused task must not start a session");
 		assert(td.taskType.length > 0,
 			"Task must have a task_type before spawning session");
 		auto selected = host_.taskAgent(td);
@@ -2575,6 +2785,13 @@ public:
 				if (sessionForTask(tid) is session && !host_.shuttingDown())
 					host_.publishTaskSnapshot(tid);
 			};
+		session.onPauseAvailabilityChanged = {
+			auto task = host_.getTask(tid);
+			if (task !is null && pauseStatus(task.status) && sessionForTask(tid) is session
+				&& !host_.shuttingDown() && host_.pauseUnavailableReason !is null
+				&& host_.pauseUnavailableReason() is null)
+				host_.publishTaskSnapshot(tid);
+		};
 		session.onNativeSessionStarted = (string sessionId) {
 			enforce(sessionId.length > 0,
 				"Native session lifecycle callback returned an empty session ID");
@@ -2641,8 +2858,16 @@ public:
 			auto stored = tid in sessions_;
 			if (stored is null || stored.session !is session)
 				return;
+			version (unittest)
+				if (outputEnteredForTest)
+					outputEnteredForTest(tid, ev);
 			if (host_.shuttingDown())
 				return;
+			const assistantWork = isAssistantTurnWork(ev);
+			const turnResult = taskAgent.isTurnResult(ev.translated);
+			if (auto task = host_.getTask(tid))
+				assert(!task.paused || (!assistantWork && !turnResult),
+					"A paused session's output is held until release");
 			if (host_.observeUsageEvent !is null)
 				host_.observeUsageEvent(tid, ev.translated);
 			host_.broadcastTask(tid, ev);
@@ -2671,10 +2896,10 @@ public:
 				return;
 			}
 
-			if (!sessionEnding(tid) && isAssistantTurnWork(ev))
+			if (!sessionEnding(tid) && assistantWork)
 				assistantTurnWorkObserved(tid, current);
 
-			if (!taskAgent.isTurnResult(ev.translated))
+			if (!turnResult)
 				return;
 			if (auto binding = liveHistoryBinding(tid, session))
 				binding.manualClaudeCompaction = false;
@@ -2775,6 +3000,15 @@ public:
 			settleIdle(tid);
 		};
 
+		session.onHeldReaped = {
+			auto task = host_.getTask(tid);
+			if (task is null || sessionForTask(tid) !is session || host_.shuttingDown())
+				return;
+			assert(task.paused && session.frozen);
+			auto notice = TaskDiagnosticEvent(severity: TaskDiagnosticSeverity.info,
+				subject: agentExitWhilePausedDiagnostic);
+			host_.broadcastTask(tid, TranslatedEvent(toJson(notice), null));
+		};
 		session.onReaped = {
 			auto task = host_.getTask(tid);
 			if (task !is null && task.ending && sessionForTask(tid) is session)
@@ -2797,7 +3031,7 @@ public:
 				break;
 			case EndingCause.lost:
 				if (!current.processQueue.deadPending)
-					current.processQueue.requeueWakesAfterTransportLoss(current.sessionIncarnation);
+					observeProcessQueue(current).requeueWakesAfterTransportLoss(current.sessionIncarnation, !current.paused);
 				break;
 			case EndingCause.startupFailed:
 				if (!current.processQueue.mergePendingDeadIntent(current.sessionIncarnation,
@@ -3008,7 +3242,7 @@ public:
 			// A handshake interrupted by an attributed kill can report a
 			// startup error even though the task has a resumable session.
 			bool reportStartupFailure = failedStartup && !memoryInterrupted;
-			bool memoryResume = memoryInterrupted && current.memoryKillResumes < maxMemoryKillResumes;
+			bool memoryRecovers = memoryInterrupted && current.memoryKillResumes < maxMemoryKillResumes;
 			MemoryKillNotice notice;
 			if (memoryInterrupted)
 			{
@@ -3026,7 +3260,7 @@ public:
 
 			bool plannedContinuation = explicitExit && cleanExit
 				&& (current.pendingContinuation !is null || hasOnYield);
-			host_.failSessionQuestionsOnExit(tid, plannedContinuation || memoryResume);
+			host_.failSessionQuestionsOnExit(tid, plannedContinuation || memoryRecovers);
 
 			// A Codex revert settles and reloads its own history, even
 			// if the app-server exits before the request callback runs.
@@ -3082,7 +3316,7 @@ public:
 
 			if (current.undoStopInProgress)
 			{
-				current.undoStopInProgress = false;
+				current.setUndoStopInProgress(false, &pauseAvailabilityChanged);
 				if (cast(CodexSession) session !is null)
 					current.applyCodexUndoStopStatus = () {
 						applyStoppedTaskStatus(tid, requireTask(tid, "Stopped undo task must exist"),
@@ -3093,11 +3327,12 @@ public:
 
 			if (!intentionalExit && !exitKeepsStatus(current.status))
 			{
-				if (memoryResume)
+				if (memoryRecovers)
 				{
 					current.error = null;
 					++current.memoryKillResumes;
-					resumeInterruptedTask(tid, Interruption(Nullable!MemoryKillNotice(notice)));
+					auto interruption = Interruption(Nullable!MemoryKillNotice(notice));
+					resumeInterruptedTask(tid, interruption);
 					return;
 				}
 				if (memoryInterrupted)
@@ -3134,16 +3369,16 @@ public:
 				ulong token;
 				runYieldGates(current, launch.processLaunch.sandbox.isolate_filesystem, {
 					token = ++nextDiskGateToken_;
-					pendingDiskExits_[tid] = PendingDiskExit(token,
-						current.history.generation, current.status, exitCode, sharedTmpRun);
 					diskExitPending = true;
+					beginDiskExit(tid, PendingDiskExit(token,
+						current.history.generation, current.status, exitCode, sharedTmpRun));
 				}, (void delegate(SharedTmpExclusivity) finish) {
 					auto pending = tid in pendingDiskExits_;
 					if (pending is null || pending.token != token)
 						return;
 					auto exit = *pending;
 					auto exclusivity = sharedTmpRuns_.finish(exit.sharedTmpRun);
-					pendingDiskExits_.remove(tid);
+					removeDiskExit(tid);
 					if (exitStillAwaited(tid, exit))
 						finish(exclusivity);
 					else
@@ -3289,7 +3524,7 @@ public:
 		auto td = requireTask(tid, "Mapped session must have a task");
 		auto exited = td.killPromise = new Promise!ProcessState;
 		auto intent = td.processQueue.deadIntentFor(td.sessionIncarnation);
-		if (intent.mode == EndMode.terminate || (!td.wasKilledByUser && !session.inputClosed))
+		if (intent.mode == EndMode.terminate || (!td.wasKilledByUser && (td.paused || !session.inputClosed)))
 			endSession(tid, session, intent.mode);
 		return exited;
 	}
@@ -3300,7 +3535,7 @@ public:
 		foreach (tid; host_.snapshotTaskIds())
 		{
 			auto td = host_.getTask(tid);
-			if (td is null)
+			if (td is null || td.paused)
 				continue;
 			// The completed transition settles mailbox questions, so preserve
 			// startup recovery for singletons with restored work.
@@ -3308,8 +3543,7 @@ public:
 				&& !host_.hasOutstandingWork(tid))
 				host_.transitionTask(tid, TaskStatus.alive, TaskStatus.completed,
 					TaskNotificationChange.preserve);
-			else if (td.status == TaskStatus.alive || td.status == TaskStatus.active
-				|| td.status == TaskStatus.waiting)
+			else if (pauseStatus(td.status))
 				toResume ~= tid;
 		}
 
@@ -3339,14 +3573,15 @@ public:
 		// their carrier. Capture restored work before waking the task.
 		bool restoredWork = (status == TaskStatus.active || status == TaskStatus.waiting)
 			&& host_.hasOutstandingWork(tid);
-		if (status == TaskStatus.active || (status == TaskStatus.waiting && !restoredWork))
+		if (status == TaskStatus.active
+			|| (status == TaskStatus.waiting && !restoredWork))
 			resumeActiveTask(tid, !restoredWork, interruption);
 		else if (interruption.memoryKill.isNull)
 			resumeTask(tid).ignoreResult();
 		else
 		{
 			auto notice = interruption.memoryKill.get;
-			wakeInterruptedSession(tid, interruption, target => resolve()).then(() {
+			wakeInterruptedSession(tid, target => resolve()).then(() {
 				host_.appendTaskDiagnostic(tid, "Agent killed for memory",
 					notice.reason() ~ "; resumed automatically (" ~ notice.attempt.to!string
 					~ " of " ~ maxMemoryKillResumes.to!string ~ ")");
@@ -3360,11 +3595,11 @@ public:
 		return wakeSession(tid, (AgentSession target) => resolve());
 	}
 
-	private Promise!void wakeInterruptedSession(int tid, Interruption interruption, TaskWakeWrite write)
+	private Promise!void wakeInterruptedSession(int tid, TaskWakeWrite write)
 	{
 		return wakeSession(tid, (AgentSession target) {
-			if (!interruption.memoryKill.isNull)
-				host_.unparkMailbox(tid);
+			// The replacement transport can retry a mailbox parked by the old one.
+			host_.unparkMailbox(tid);
 			return write(target);
 		});
 	}
@@ -3373,7 +3608,7 @@ public:
 	{
 		auto task = requireTask(tid, "Restart nudge requires a live task");
 		auto claim = claimTurn(tid, task.turns.yielded ? TurnPurpose.gate : TurnPurpose.mainWork);
-		submitThroughWake((int wakeTid, TaskWakeWrite write) => wakeInterruptedSession(wakeTid, interruption, write),
+		submitThroughWake((int wakeTid, TaskWakeWrite write) => wakeInterruptedSession(wakeTid, write),
 			tid, target => interruption.memoryKill.isNull
 				? host_.sendSystemRestartNudge(tid, target, claim, retryToolCall)
 				: host_.sendMemoryKillResume(tid, target, claim, interruption.memoryKill.get))
@@ -3388,7 +3623,7 @@ public:
 	{
 		auto task = requireTask(tid, "Turn claim requires a live task");
 		bool wasIdle = task.turns.quiescent;
-		auto claim = task.turns.claim(purpose, endGate);
+		auto claim = task.turns.claim(purpose, endGate, () => pauseAvailabilityChanged(tid));
 		if (wasIdle)
 			host_.publishTaskSnapshot(tid);
 		return claim;
@@ -3420,6 +3655,9 @@ public:
 		auto current = requireTask(tid, "Idle settlement requires a live task");
 		assert(current.turns.quiescent);
 		if (host_.shuttingDown() || sessionEnding(tid) || host_.pump(tid))
+			return;
+		// A CyDo-side claim rejection can reach idle settlement during Pause.
+		if (current.paused)
 			return;
 		auto owed = current.turns.owed;
 		auto result = owed.get(TurnResult(current.turns.failureReason,
@@ -3878,11 +4116,12 @@ unittest
 	import cydo.foundation.testing : drainNextTicks;
 
 	void assertRestart(TaskStatus before, bool singleton, bool restoredWork,
-		TaskStatus after, ProcessState expectedGoal, bool[] expectedNudges)
+		TaskStatus after, ProcessState expectedGoal, bool[] expectedNudges, bool paused = false)
 	{
 		enum tid = 1;
 		auto task = TaskData(tid, "local", "/tmp/cydo-singleton-restart");
 		task.status = before;
+		task.paused = paused;
 		bool[] nudges;
 		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: (int id) {
@@ -3899,6 +4138,7 @@ unittest
 				assert(notification == TaskNotificationChange.preserve);
 				task.status = to;
 			},
+			unparkMailbox: (int) {},
 			sendSystemRestartNudge: (int id, AgentSession target, TurnClaim claim, bool retryToolCall) {
 				assert(id == tid);
 				nudges ~= retryToolCall;
@@ -3917,7 +4157,7 @@ unittest
 		});
 		runner.resumeInFlightTasks();
 		drainNextTicks();
-		assert(task.status == after);
+		assert(task.status == after && task.paused == paused);
 		assert(observedGoal == expectedGoal);
 		assert(nudges == expectedNudges);
 	}
@@ -3928,6 +4168,9 @@ unittest
 	assertRestart(TaskStatus.active, true, false, TaskStatus.active, ProcessState.Alive, [true]);
 	assertRestart(TaskStatus.waiting, true, false, TaskStatus.waiting, ProcessState.Alive, [true]);
 	assertRestart(TaskStatus.waiting, true, true, TaskStatus.waiting, ProcessState.Alive, []);
+	assertRestart(TaskStatus.active, false, false, TaskStatus.active, ProcessState.Dead, [], true);
+	assertRestart(TaskStatus.waiting, false, true, TaskStatus.waiting, ProcessState.Dead, [], true);
+	assertRestart(TaskStatus.alive, false, false, TaskStatus.alive, ProcessState.Dead, [], true);
 }
 
 // Codex announces a call to a CyDo tool in its output and makes the call over
@@ -6340,7 +6583,8 @@ version (unittest) class YieldGateTestSession : AgentSession
 {
 	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
 
-	void delegate(TranslatedEvent) outputCallback;
+	private void delegate(TranslatedEvent) onOutput_;
+	void outputCallback(TranslatedEvent event) { onOutput_(event); }
 	void delegate(int) exitCallback;
 	int stdinCloses;
 	int submissions;
@@ -6367,6 +6611,8 @@ version (unittest) class YieldGateTestSession : AgentSession
 		beginEnding(EndingCause.requested);
 	}
 	private SessionEnding ending_;
+	@property bool frozen() const { return false; }
+	@property void onHeldReaped(void delegate() callback) {}
 	@property void onReaped(void delegate() callback) {}
 	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
 	void beginEnding(EndingCause cause)
@@ -6376,11 +6622,14 @@ version (unittest) class YieldGateTestSession : AgentSession
 	}
 	@property bool stdinClosed() const { return stdinCloses != 0; }
 	@property bool canKill() const { return true; }
+	@property string pauseUnavailable() const { return "Agent scope unavailable"; }
+	void setFrozen(bool frozen) { assert(0, "Test session has no freezer"); }
+	@property void onPauseAvailabilityChanged(void delegate() callback) {}
 	@property string killScope() const { return "test process"; }
 	@property void onNativeSessionStarted(void delegate(string) callback) {}
 	mixin ResourceSessionCallbacks;
 
-	@property void onOutput(void delegate(TranslatedEvent) callback) { outputCallback = callback; }
+	@property void onOutput(void delegate(TranslatedEvent) callback) { onOutput_ = callback; }
 	@property string startupFailure() { return null; }
 	@property TranslatedEvent startupFailureReport() { return TranslatedEvent.init; }
 	Nullable!MemoryKill memoryKillAtExit;
@@ -6449,14 +6698,109 @@ version (unittest) package(cydo) final class SynchronousCloseTestAgent : ClaudeC
 
 version (unittest) final class YieldGateTestAgent : ClaudeCodeAgent
 {
+	static class FreezerSession : YieldGateTestSession
+	{
+		private bool frozen_;
+		private void delegate() heldReaped;
+		override @property bool frozen() const { return frozen_; }
+		override @property void onHeldReaped(void delegate() callback) { heldReaped = callback; }
+
+		void bypassHold(TranslatedEvent event) { super.outputCallback(event); }
+		private TranslatedEvent[] heldOutput;
+		private Nullable!int heldExit;
+		private Nullable!EndingCause heldEnding;
+
+		override @property bool canKill() const { return heldExit.isNull; }
+		override @property bool inputClosed() { return !heldExit.isNull || super.inputClosed; }
+		override @property string pauseUnavailable() const { return null; }
+
+		override void setFrozen(bool value)
+		{
+			assert(frozen != value);
+			frozen_ = value;
+			if (value)
+				return;
+			onNextTick(socketManager, &deliverHeld);
+		}
+
+		private void deliverHeld()
+		{
+			foreach (event; heldOutput)
+				super.outputCallback(event);
+			heldOutput = null;
+			if (!heldEnding.isNull)
+			{
+				auto cause = heldEnding.get;
+				heldEnding.nullify();
+				beginEnding(cause);
+			}
+			if (!heldExit.isNull)
+			{
+				auto code = heldExit.get;
+				heldExit.nullify();
+				exit(code);
+			}
+		}
+
+		override void outputCallback(TranslatedEvent event)
+		{
+			if (frozen)
+				heldOutput ~= event;
+			else
+				super.outputCallback(event);
+		}
+
+		override void beginEnding(EndingCause cause)
+		{
+			if (frozen && (cause == EndingCause.exited || cause == EndingCause.lost))
+			{
+				if (heldEnding.isNull)
+					heldEnding = cause;
+			}
+			else
+				super.beginEnding(cause);
+		}
+
+		override void exit(int code)
+		{
+			if (frozen)
+			{
+				assert(heldExit.isNull);
+				heldExit = code;
+				if (heldReaped)
+					heldReaped();
+			}
+			else
+				super.exit(code);
+		}
+
+		override void end(EndMode mode)
+		{
+			const reaped = !heldExit.isNull;
+			if (frozen)
+				setFrozen(false);
+			if (!reaped)
+				super.end(mode);
+		}
+
+		override bool kill()
+		{
+			const killed = canKill;
+			if (frozen)
+				setFrozen(false);
+			return killed;
+		}
+	}
+
 	YieldGateTestSession session;
+	bool useFreezer;
 
 	override AgentSession createSession(int tid, string resumeSessionId,
 		ProcessLaunch launch, SessionConfig config = SessionConfig.init)
 	{
 		import std.file : write;
 		write(buildPath(launch.sandbox.sharedTmpPath, "agent-first-write"), "agent");
-		session = new YieldGateTestSession;
+		session = useFreezer ? new FreezerSession : new YieldGateTestSession;
 		return session;
 	}
 }
@@ -6782,68 +7126,41 @@ unittest
 	assert(access.sessionId == "driver-session");
 }
 
-version (unittest) package(cydo) final class DeferredExitTestSession : AgentSession, DeferredProcessSession
+version (unittest) package(cydo) final class DeferredExitTestSession : YieldGateTestAgent.FreezerSession, DeferredProcessSession
 {
-	Promise!void setModel(ModelChange change) { assert(false, "Live model changes are unsupported"); }
-	import cydo.agent.session : AgentSubmissionReceipt, MessageSource;
-	import cydo.protocol : ContentBlock;
-
 	bool running = true;
 	bool killable;
 	string failureAtExit;
 	TranslatedEvent reportAtExit;
-	void delegate(TranslatedEvent) emit;
-	void delegate(int) exitCallback;
 	void delegate(string) nativeSessionStarted;
 	void delegate() workerSpawned, reaped;
 
-	Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content,
+	override Promise!AgentSubmissionReceipt sendMessage(const(ContentBlock)[] content,
 		string correlationId, bool isContextBootstrap, string nativeSubmissionUuid,
 		MessageSource source) { assert(false, "unexpected submission"); }
-	void invalidatePendingSubmittedMessages() {}
-	@property bool supportsImages() const { return false; }
-	void interrupt() { assert(false, "unexpected interrupt"); }
+	override void interrupt() { assert(false, "unexpected interrupt"); }
 
-	bool kill() { assert(false, "unexpected stop"); }
-	void end(EndMode mode) { beginEnding(EndingCause.requested); }
-	private SessionEnding ending_;
-	@property void onReaped(void delegate() callback) { reaped = callback; }
+	override @property void onReaped(void delegate() callback) { reaped = callback; }
 	@property void onWorkerSpawned(void delegate() callback) { workerSpawned = callback; }
-	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
-	void beginEnding(EndingCause cause)
+	override void beginEnding(EndingCause cause)
 	{
 		running = false;
-		if (ending_.begin(cause))
-			ending_.notify("test ending");
+		super.beginEnding(cause);
 	}
-
-	void exit(int status)
-	{
-		beginEnding(EndingCause.exited);
-		exitCallback(status);
-	}
-	@property bool canKill() const { return killable; }
-	@property string killScope() const { return "test process"; }
-	@property void onNativeSessionStarted(void delegate(string) callback) { nativeSessionStarted = callback; }
-	mixin ResourceSessionCallbacks;
-	@property void onOutput(void delegate(TranslatedEvent) callback) { emit = callback; }
+	override @property bool canKill() const { return killable; }
+	override @property void onNativeSessionStarted(void delegate(string) callback) { nativeSessionStarted = callback; }
+	void emit(TranslatedEvent event) { outputCallback(event); }
 	Nullable!ExecFailure execFailureAtExit;
-	@property string startupFailure() { return failureAtExit; }
-	@property TranslatedEvent startupFailureReport() { return reportAtExit; }
-	Nullable!MemoryKill memoryKillAtExit;
+	override @property string startupFailure() { return failureAtExit; }
+	override @property TranslatedEvent startupFailureReport() { return reportAtExit; }
+	override @property Nullable!ExecFailure execFailure() { return execFailureAtExit; }
+	override @property bool inputClosed() { return !running || super.inputClosed; }
+	override @property bool alive() { return running; }
 	private void delegate(string) nativeSessionPersisted;
-	@property void onNativeSessionPersisted(void delegate(string) callback) { nativeSessionPersisted = callback; }
+	override @property void onNativeSessionPersisted(void delegate(string) callback) { nativeSessionPersisted = callback; }
 	void emitNativeSessionPersisted(string id) { nativeSessionPersisted(id); }
-	@property Nullable!MemoryKill memoryKill() { return memoryKillAtExit; }
-	@property Nullable!ExecFailure execFailure() { return execFailureAtExit; }
 	void delegate(string) emitStderr;
-	@property void onStderr(void delegate(string) callback) { emitStderr = callback; }
-	@property void onExit(void delegate(int) callback) { exitCallback = callback; }
-	@property void onToolCallsAbandoned(void delegate() callback) {}
-	@property bool toolCallsSurviveStdinClose() { return false; }
-	@property bool inputClosed() { return !running; }
-	@property bool alive() { return running; }
-	@property const(BackgroundWork)[] backgroundWork() { return null; }
+	override @property void onStderr(void delegate(string) callback) { emitStderr = callback; }
 }
 
 version (unittest) package(cydo) final class DeferredExitTestAgent : ClaudeCodeAgent
@@ -8039,6 +8356,8 @@ version (unittest) package(cydo) final class MemoryExitFixture
 	MemoryKillNotice[] nudges;
 	string[] terminalResults;
 	string[] diagnostics;
+	string[] heldReapSubjects;
+	int[] exitCodes;
 
 	this(string root, TaskStatus status, string nativeId = "existing-session")
 	{
@@ -8051,9 +8370,24 @@ version (unittest) package(cydo) final class MemoryExitFixture
 		{
 			agentForTask = (int tid) => agent;
 			taskAgent = (const TaskData* task) => testTaskAgent(task.agentName, agent);
+			pauseUnavailableReason = () => cast(string) null;
 			shuttingDown = () => this.shuttingDown;
 			publishTaskSnapshot = (int tid) {};
-			broadcastTask = (int tid, TranslatedEvent event) {};
+			broadcastTask = (int tid, TranslatedEvent event) {
+				import std.json : parseJSON;
+				auto json = parseJSON(event.translated);
+				switch (json["type"].str)
+				{
+					case "cydo/task_diagnostic":
+						assert(json["severity"].str == "info");
+						heldReapSubjects ~= json["subject"].str;
+						break;
+					case "process/exit":
+						exitCodes ~= cast(int) json["code"].integer;
+						break;
+					default: break;
+				}
+			};
 			hasLiveBatchOwner = (int tid) => true;
 			hasOutstandingWork = (int tid) => false;
 			hasPendingChildQuestion = (int tid) => pendingQuestion;
@@ -8075,6 +8409,7 @@ version (unittest) package(cydo) final class MemoryExitFixture
 			resetHistoryWatermarkOnly = (int tid) => false;
 			unsubscribeTaskHistorySubscribers = (int tid) {};
 			persistResultText = (int tid, string result) {};
+			persistYieldedOutcome = (int tid, string result) {};
 			transitionTask = (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange change) {
 				assert(tasks[tid].status == from);
 				tasks[tid].status = to;
@@ -8386,7 +8721,7 @@ unittest
 		{
 			fixture.task.sessionKilled = mode == "killed";
 			fixture.task.exitRequested = mode == "requested";
-			fixture.task.undoStopInProgress = mode == "undo";
+			fixture.task.setUndoStopInProgress(mode == "undo", (int) {});
 			fixture.shuttingDown = mode == "shutdown";
 			if (mode == "startup")
 				fixture.agent.sessions[0].failureAtExit = "Agent could not start";
@@ -8918,4 +9253,222 @@ unittest
 	drainNextTicksAndDueTimers();
 	assert(runner.sessionForTask(owner.tid) is null && !f.server.hasThreadRouteForTest("owner"));
 	assert(!f.server.hasThreadRouteForTest("child"));
+}
+
+@("Startup skips paused tasks and Unpause preserves the normal singleton and active wake paths")
+unittest
+{
+	foreach (singleton; [false, true])
+	{
+		auto task = TaskData(1, "local", "");
+		task.status = singleton ? TaskStatus.alive : TaskStatus.active;
+		task.paused = true;
+		int nudges;
+		bool[] persisted;
+		auto session = new YieldGateTestSession;
+		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+			getTask: (int tid) => &task,
+			persistTaskPaused: (int tid, bool paused) { persisted ~= paused; },
+			publishTaskSnapshot: (int tid) {},
+			hasOutstandingWork: (int tid) => false,
+			snapshotTaskIds: () => [1],
+			isSingletonTask: (const TaskData*) => singleton,
+			transitionTask: (int tid, TaskStatus from, TaskStatus to, TaskNotificationChange change) {
+				assert(0, "Startup must skip a paused singleton before deciding its status");
+			},
+			pump: (int tid) => false,
+			unparkMailbox: (int) {},
+			sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retryTool) {
+				assert(tid == 1 && target is session && retryTool);
+				nudges++;
+				task.turns.accept(claim);
+				return resolve(SubmissionOutcome());
+			},
+		));
+		task.processQueue = new TaskProcessQueue((ProcessState state) {
+			assert(state == ProcessState.Alive && !task.paused && persisted == [false]);
+			runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, new ClaudeCodeAgent);
+			return resolve(state);
+		});
+
+		runner.resumeInFlightTasks();
+		drainNextTicks();
+		assert(task.paused && runner.sessionForTask(1) is null);
+		assert(runner.unpauseTask(1) is null);
+		drainNextTicks();
+		assert(nudges == (singleton ? 0 : 1) && !task.paused && runner.sessionForTask(1) is session);
+	}
+}
+
+@("Live pause refusal preserves task state and a failed freezer write rolls back persistence")
+unittest
+{
+	class FreezerRefusal : YieldGateTestSession
+	{
+		string unavailable = "Task is starting";
+		bool freezeAttempted;
+		override @property string pauseUnavailable() const { return unavailable; }
+		override void setFrozen(bool frozen)
+		{
+			assert(frozen);
+			freezeAttempted = true;
+			throw new Exception("Freezer write failed");
+		}
+	}
+
+	auto task = TaskData(1, "local", "");
+	task.status = TaskStatus.active;
+	string hostReason = "Pausing requires a systemd user service";
+	bool[] persisted;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => &task,
+		pauseUnavailableReason: () => hostReason,
+		persistTaskPaused: (int tid, bool paused) { persisted ~= paused; },
+	));
+	auto session = new FreezerRefusal;
+	task.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
+	runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, new ClaudeCodeAgent);
+
+	assert(runner.pauseTask(1) == hostReason);
+	hostReason = null;
+	assert(runner.pauseTask(1) == "Task is starting");
+	assert(!task.paused && persisted.length == 0 && !session.freezeAttempted);
+
+	session.unavailable = null;
+	assert(runner.pauseTask(1) == "Freezer write failed");
+	assert(session.freezeAttempted && persisted == [true, false] && !task.paused);
+}
+
+@("Kill thaws before clearing Pause and signalling")
+unittest
+{
+	class PausedKillSession : YieldGateTestSession
+	{
+		bool delegate() pauseCleared;
+		bool thawed, killed;
+		override void setFrozen(bool frozen)
+		{
+			assert(!frozen && !pauseCleared());
+			thawed = true;
+		}
+		override bool kill()
+		{
+			assert(thawed && pauseCleared());
+			killed = true;
+			return true;
+		}
+	}
+
+	auto task = TaskData(1, "local", "");
+	task.status = TaskStatus.active;
+	task.paused = true;
+	bool persistedPaused = true;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => &task,
+		persistTaskPaused: (int tid, bool paused) { persistedPaused = paused; },
+		publishTaskSnapshot: (int tid) {},
+		failPendingPermissionPromptOnExit: (int tid) {},
+		closeToolCalls: (int tid) {},
+	));
+	task.processQueue = new TaskProcessQueue((ProcessState state) => resolve(state), ProcessState.Alive);
+	auto session = new PausedKillSession;
+	session.pauseCleared = () => !persistedPaused && !task.paused;
+	runner.sessions_[1] = TaskSessionRunner.SessionBinding(session, new ClaudeCodeAgent);
+
+	runner.killTask(1);
+	drainNextTicks();
+	assert(session.killed && task.wasKilledByUser && !task.paused && !persistedPaused);
+}
+
+@("Paused task starts assert at the session and fork-source launch boundaries")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	auto task = TaskData(1, "local", "");
+	task.status = TaskStatus.active;
+	task.paused = true;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int) => &task, shuttingDown: () => false));
+	task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(1));
+	task.processQueue.requestAlive(() => resolve()).ignoreResult();
+	assertThrown!AssertError(drainNextTicks());
+	HistoryAccess source;
+	assertThrown!AssertError(runner.openCodexForkSourceOperation(1, source, CodexHistorySource.init));
+}
+
+@("A held private Codex fork owner publishes pause availability when it closes")
+unittest
+{
+	import cydo.agent.drivers.codex : makeUnattachedCodexSessionForTest;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	enum tid = 1;
+	auto task = TaskData(tid, "local", "");
+	task.status = TaskStatus.active;
+	string[] snapshots;
+	TaskSessionRunner runner;
+	void publish(int id)
+	{
+		assert(id == tid);
+		snapshots ~= runner.pauseUnavailable(&task, null);
+	}
+	runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int id) => &task,
+		publishTaskSnapshot: &publish,
+		pauseAvailabilityChanged: &publish,
+		broadcastHistoryOperations: (int) {},
+	));
+
+	auto releaseLease = runner.beginHistoryOperation(tid);
+	auto operation = new CodexForkSourceOperation(ProcessLaunch.init);
+	runner.registerForkSourceOperation(tid, operation);
+	void delegate(int) confirmedExit;
+	auto session = makeUnattachedCodexSessionForTest(tid, SessionConfig.init, confirmedExit);
+	__traits(getMember, session, "startupOutstanding_") = true;
+	operation.attachOwner(new CodexForkSourceOwner(session, "source-thread"));
+	operation.routeReady.except((Exception error) {
+		assert(error.msg == "Codex fork source owner closed before its route was ready");
+		releaseLease();
+	}).ignoreResult();
+
+	runner.killTask(tid);
+	drainNextTicks();
+	assert(task.historyOperations == 0 && runner.forkSourceOperationInProgress(tid));
+	assert(snapshots[$ - 1] == "Fork source operation is in progress");
+
+	confirmedExit(0);
+	drainNextTicksAndDueTimers();
+	assert(!runner.forkSourceOperationInProgress(tid));
+	assert(snapshots[$ - 2 .. $] == ["Fork source operation is in progress", null]);
+}
+
+@("An owning task cannot pause while its virtual Codex fork holds a history lease")
+unittest
+{
+	auto owner = TaskData(1, "local", "");
+	owner.status = TaskStatus.active;
+	auto resource = TaskData(2, "local", "");
+	resource.parentTid = owner.tid;
+	resource.resource = TaskResource(TaskResourceKind.codex_thread, "child-thread");
+	int[] pauseUpdates;
+	auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
+		getTask: (int tid) => tid == owner.tid ? &owner : &resource,
+		codexRunResources: (int tid) => tid == owner.tid ? [resource.tid] : null,
+		pauseUnavailableReason: () => cast(string) null,
+		persistTaskPaused: (int tid, bool paused) {
+			assert(tid == owner.tid && paused);
+		},
+		publishTaskSnapshot: (int) {},
+		pauseAvailabilityChanged: (int tid) { pauseUpdates ~= tid; },
+	));
+
+	auto release = runner.beginHistoryOperation(resource.tid);
+	assert(resource.historyOperations == 1 && owner.historyOperations == 0);
+	assert(runner.pauseTask(owner.tid) == "Fork or undo is in progress");
+	assert(!owner.paused && pauseUpdates == [owner.tid]);
+	release();
+	assert(resource.historyOperations == 0 && pauseUpdates == [owner.tid, owner.tid]);
+	assert(runner.pauseTask(owner.tid) is null && owner.paused);
 }

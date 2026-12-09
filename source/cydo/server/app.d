@@ -12,6 +12,7 @@ import std.array : join;
 import std.exception : collectException, enforce;
 import std.file : FileException, exists, isFile, thisExePath;
 import std.format : format;
+import std.meta : AliasSeq;
 import std.logger : tracef, infof, warningf, errorf, fatalf;
 import std.stdio : File, stderr;
 import std.string : representation, strip;
@@ -346,6 +347,7 @@ class App
 	package(cydo.server) DiscoveryService discoveryService;
 	package(cydo.server) ImportableScanRecord[int] importableScanRecords_;
 	package(cydo.server) TaskLaunchAvailability[int] publishedImportAvailability_;
+	private bool[int] pendingPauseAvailability_;
 	private bool[int]* configReloadSnapshots_;
 	package(cydo.server) ulong importableScanGeneration_;
 	package(cydo.server) ConfigWatcher configWatcher;
@@ -901,6 +903,13 @@ class App
 			},
 		));
 		taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost(
+			pauseAvailabilityChanged: &schedulePauseAvailability,
+			publishPauseChange: (int tid) {
+				broadcastTaskUpdate(tid);
+				scheduleHistoryOperations(tid);
+				if (auto resources = tid in resourceTasks)
+					broadcastTaskUpdates((*resources).values);
+			},
 			runtimeBase: runtimeBase,
 			usageSessionStarted: &planUsageService.sessionStarted,
 			usageSessionEnded: &planUsageService.sessionEnded,
@@ -917,6 +926,8 @@ class App
 			currentConfig: () => &config,
 			currentNativeHistoryEnv: () => &nativeHistoryEnv,
 			currentAgentScopeHost: () => agentScopeHost_,
+			pauseUnavailableReason: &pauseUnavailableReason,
+			persistTaskPaused: (int tid, bool paused) { persistence.setTaskPaused(tid, paused); },
 			permissionSettings: &permissionSettings,
 			taskCreationRefusal: (const TaskData* task) => taskLaunchRefusal(*task),
 			reportMcpToolDescriptionLimit: &notices.reportMcpToolDescriptionLimit,
@@ -1027,6 +1038,7 @@ class App
 			writableSession: &taskSessionRunner.writableSession,
 			historyOwner: &taskSessionRunner.historyOwner,
 			resourceSessionForTask: &taskSessionRunner.resourceSessionForTask,
+			beginHistoryOperation: &taskSessionRunner.beginHistoryOperation,
 			taskTypeForProject: (string projectPath, string taskTypeName) {
 				return taskTypeCatalog.getTaskTypesForProject(projectPath).byName(taskTypeName);
 			},
@@ -1061,7 +1073,10 @@ class App
 			captureCodexHistorySource: &taskSessionRunner.captureCodexHistorySource,
 			openCodexForkSourceOperation: &taskSessionRunner.openCodexForkSourceOperation,
 			nativeSessionState: &nativeSessionState,
-			historyOperationsChanged: &scheduleHistoryOperations,
+			historyOperationsChanged: (int tid) {
+				scheduleHistoryOperations(tid);
+				schedulePauseAvailability(tid);
+			},
 			readHistorySnapshot: (int tid, HistoryAccess access) =>
 				historyPipeline.readHistorySnapshot(tid, access),
 			validateHistorySnapshot: &historyPipeline.validateHistorySnapshot,
@@ -1349,6 +1364,7 @@ class App
 			td.agentSessionId = row.agentSessionId;
 			td.description = row.description;
 			td.firstSubmissionAccepted = row.firstSubmissionAccepted;
+			td.paused = row.paused;
 			td.entryPoint = row.entryPoint;
 			td.taskType = row.taskType;
 			td.agentName = row.agentName;
@@ -1827,6 +1843,44 @@ class App
 
 	version (unittest) package(cydo.server) bool delegate(string command, Nullable!TaskActionDecision) interceptTaskCommand;
 
+	private bool effectivelyPaused(ref const TaskData task)
+	{
+		return task.resource.isVirtual ? tasks[ownerTid(task, &lookupTask)].paused : task.paused;
+	}
+
+	private alias PausedActions = AliasSeq!(TaskAction.send, TaskAction.interrupt,
+		TaskAction.stop, TaskAction.resume, TaskAction.fork, TaskAction.undo,
+		TaskAction.edit_message, TaskAction.edit_raw_event, TaskAction.unsend,
+		TaskAction.background_tool_call, TaskAction.approve_retry);
+
+	private static bool rejectsPausedCommand(string command)
+	{
+		import std.algorithm : canFind;
+		if (command == "set_archived" || command == "set_task_overrides" || command == "compact_task")
+			return true;
+		auto action = commandAction(command);
+		return command != "kill" && !action.isNull && [PausedActions].canFind(action.get);
+	}
+
+	private bool rejectPausedTaskRequest(WebSocketAdapter ws, WsMessage json)
+	{
+		if (!rejectsPausedCommand(json.type))
+			return false;
+		enum reason = "Task is paused";
+		switch (json.type)
+		{
+			case "undo_task":
+				TaskMutationService.rejectUndoTask(ws, json, reason);
+				return true;
+			case "set_task_overrides":
+				finishTaskWrite(ws, json, reason);
+				return true;
+			default:
+				ws.send(Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
+				return true;
+		}
+	}
+
 	package(cydo.server) void handleWsMessage(WebSocketAdapter ws, string text)
 	{
 		WsMessage json;
@@ -1883,8 +1937,13 @@ class App
 
 		version (unittest) Nullable!TaskActionDecision gateDecision;
 		auto task = json.tid in tasks;
+		if (task !is null && json.type != "message" && effectivelyPaused(*task)
+			&& rejectPausedTaskRequest(ws, json))
+			return;
+
 		// Browser submissions check send after nonce deduplication.
-		if (task !is null && json.type != "message" && json.type != "request_history")
+		if (task !is null && json.type != "message" && json.type != "request_history"
+			&& !(task.paused && json.type == "kill"))
 		{
 			auto action = commandAction(json.type);
 			if (!action.isNull)
@@ -1916,6 +1975,13 @@ class App
 
 		switch (json.type)
 		{
+			case "pause", "unpause":
+				auto reason = task is null ? "Task does not exist"
+					: json.type == "pause" ? taskSessionRunner.pauseTask(json.tid)
+					: taskSessionRunner.unpauseTask(json.tid);
+				if (reason !is null)
+					ws.send(Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
+				break;
 			case "create_task":       handleCreateTaskMsg(ws, json); break;
 			case "request_history":   handleRequestHistory(ws, historyRequest); break;
 			case "message":           handleUserMessage(ws, json); break;
@@ -1925,7 +1991,7 @@ class App
 			case "background_tool_call": handleBackgroundToolCallMsg(ws, json); break;
 			case "compact_task":      handleCompactTaskMsg(ws, json); break;
 			case "close_stdin":       handleCloseStdinMsg(json); break;
-			case "kill":              handleKillMsg(json); break;
+			case "kill":              handleKillMsg(ws, json); break;
 			case "dismiss_attention": handleDismissAttention(json); break;
 			case "fork_task":         handleForkTaskMsg(ws, json); break;
 			case "undo_task":         handleUndoTaskMsg(ws, json); break;
@@ -3615,7 +3681,11 @@ class App
 
 	package(cydo.server) void handleUserMessage(WebSocketAdapter ws, WsMessage json)
 	{
-		if (!historyPipeline.deferSubmission(json.tid, ws, () { admitUserMessage(ws, json); }))
+		// Decide paused submissions now, even when a history reply is pending.
+		// The same admission path checks again when an earlier send leaves that queue.
+		auto task = json.tid in tasks;
+		if ((task !is null && effectivelyPaused(*task))
+			|| !historyPipeline.deferSubmission(json.tid, ws, () { admitUserMessage(ws, json); }))
 			admitUserMessage(ws, json);
 	}
 
@@ -3644,8 +3714,16 @@ class App
 		if (msgNonce in td.inFlightUiNonceLineage)
 			return;
 		const submissionLineage = td.history.lineage;
+		const paused = effectivelyPaused(*td);
 		Agent agent;
-		auto eligibility = browserSubmissionRefusal(tid, submissionLineage, &agent);
+		BrowserSubmissionRefusal eligibility;
+		if (paused)
+		{
+			if (!td.resource.isVirtual)
+				agent = taskSessionRunner.taskAgent(tid);
+		}
+		else
+			eligibility = browserSubmissionRefusal(tid, submissionLineage, &agent);
 		if (eligibility.kind == BrowserSubmissionRejectionKind.delivery_failed && eligibility.reason.length)
 		{
 			if (isValidBrowserMessageNonce(msgNonce))
@@ -3660,7 +3738,7 @@ class App
 			return;
 		}
 		version (unittest)
-			if (interceptTaskCommand !is null && interceptTaskCommand(json.type, Nullable!TaskActionDecision.init))
+			if (!paused && interceptTaskCommand !is null && interceptTaskCommand(json.type, Nullable!TaskActionDecision.init))
 				return;
 		if (!validateBrowserMessageNonce(ws, msgNonce, tid))
 			return;
@@ -3675,7 +3753,7 @@ class App
 			}());
 			if (failure !is null && workspaceRefusal !is null)
 				warningf("Could not check the persisted submission nonce for task %d: %s", tid, failure.msg);
-			else if (failure !is null && td.history.lineage == submissionLineage)
+			else if (!paused && failure !is null && td.history.lineage == submissionLineage)
 			{
 				rejectBrowserSubmission(ws, tid, msgNonce, failure);
 				return;
@@ -3685,6 +3763,13 @@ class App
 				sendBrowserSubmissionDuplicate(ws, tid, msgNonce);
 				return;
 			}
+		}
+
+		if (paused)
+		{
+			sendBrowserSubmissionRejected(ws, msgNonce, tid,
+				BrowserSubmissionRejectionKind.validation, "Task is paused");
+			return;
 		}
 
 		// Loading durable history can itself invalidate the submission lineage.
@@ -4169,12 +4254,13 @@ class App
 		taskSessionRunner.requestTaskEnd(tid);
 	}
 
-	package(cydo.server) void handleKillMsg(WsMessage json)
+	package(cydo.server) void handleKillMsg(WebSocketAdapter ws, WsMessage json)
 	{
 		auto tid = json.tid;
 		if (tid < 0 || tid !in tasks)
 			return;
-		taskSessionRunner.killTask(tid);
+		if (auto reason = taskSessionRunner.killTask(tid))
+			ws.send(Data(toJson(ErrorMessage("error", reason, tid)).representation));
 	}
 
 	private void handleDismissAttention(WsMessage json)
@@ -4425,6 +4511,7 @@ class App
 	private void publishTaskDeletion(int tid)
 	{
 		publishedImportAvailability_.remove(tid);
+		pendingPauseAvailability_.remove(tid);
 		clientHub.broadcast(toJson(TaskDeletedMessage("task_deleted", tid)));
 		historyPipeline.taskDeleted(tid);
 	}
@@ -6969,10 +7056,15 @@ class App
 		agentScopeHost_ = candidateHost;
 		version (linux)
 		{
-			if (candidatePauseUnavailableReason.length
-				&& candidatePauseUnavailableReason != pauseUnavailableReason_)
-				infof("Agent scopes unavailable: %s", candidatePauseUnavailableReason);
-			pauseUnavailableReason_ = candidatePauseUnavailableReason;
+			if (candidatePauseUnavailableReason != pauseUnavailableReason_)
+			{
+				pauseUnavailableReason_ = candidatePauseUnavailableReason;
+				if (pauseUnavailableReason_.length)
+					infof("Agent scopes unavailable: %s", pauseUnavailableReason_);
+				foreach (tid; tasks.byKey)
+					if (taskSessionRunner.sessionForTask(tid) !is null)
+						schedulePauseAvailability(tid);
+			}
 		}
 		if (authLifetimeChanged)
 			transport.sweepAuthSessions();
@@ -7222,7 +7314,7 @@ class App
 	{
 		auto canCompact = binding !is null && !binding.manualClaudeCompaction
 			&& taskSessionRunner.canWrite(tid, session)
-			&& !tasks[tid].nativeUndoBlocksDelivery
+			&& !tasks[tid].paused && !tasks[tid].nativeUndoBlocksDelivery
 			&& !taskSessionRunner.forkSourceOperationInProgress(tid);
 		if (auto claude = cast(ClaudeCodeSession) session)
 			return CompactOperation(CompactionMechanism.claude_command, true, canCompact && claude.idle);
@@ -7238,7 +7330,16 @@ class App
 			*resolved = admission.displayAgent;
 		if (runtime !is null)
 			*runtime = admission.runtimeAgent;
-		return admission.capabilities;
+		auto capabilities = admission.capabilities;
+		if (effectivelyPaused(task))
+		{
+			capabilities.actions_paused = true;
+			capabilities.file_revert = false;
+			import std.conv : to;
+			static foreach (action; PausedActions)
+				__traits(getMember, capabilities, action.to!string) = false;
+		}
+		return capabilities;
 	}
 
 	package(cydo.server) HistoryOperations historyOperationsForTask(int tid)
@@ -7253,12 +7354,13 @@ class App
 		auto runtime = admission.runtimeAgent;
 		auto operations = runtime is null ? HistoryOperations.init : selectHistoryOperations(runtime.driver,
 			nativeSessionState(tid), servedHistoryMode(tid));
-		if (!fork.admitted)
+		const paused = effectivelyPaused(tasks[tid]);
+		if (paused || !fork.admitted)
 			operations.fork = operations.fork.init;
-		if (!undo.admitted)
+		if (paused || !undo.admitted)
 			operations.undo = operations.undo.init;
-		operations.edit_message = editMessage.admitted;
-		operations.edit_raw_event = editRawEvent.admitted;
+		operations.edit_message = !paused && editMessage.admitted;
+		operations.edit_raw_event = !paused && editRawEvent.admitted;
 		auto session = sessionForTask(tid);
 		if (session !is null)
 			operations.compact = liveCompactOperation(tid, session, taskSessionRunner.liveHistoryBinding(tid, session));
@@ -7279,6 +7381,8 @@ class App
 			else
 				operations.codex_undo_state = turn.length ? "turn:" ~ turn : "idle";
 		}
+		if (paused)
+			operations.compact.ready = false;
 		return operations;
 	}
 
@@ -7417,9 +7521,23 @@ class App
 			entries ~= buildTaskEntry(*td, childCounts[taskScope.tid], alive, canKill,
 				taskPathResolver.tryEffectiveCwd(td), agent,
 				taskSessionRunner.usageAgentForTask(taskScope.tid), availability.nonOfferBrowseOnly,
-				draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, taskSessionRunner.usageModelForTask(taskScope.tid));
+				draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, taskSessionRunner.usageModelForTask(taskScope.tid),
+				taskSessionRunner.pauseUnavailable(td, pauseUnavailableReason));
 		}
 		return buildTasksListPackets(entries);
+	}
+
+	package(cydo.server) void schedulePauseAvailability(int tid)
+	{
+		if (shuttingDown || tid in pendingPauseAvailability_)
+			return;
+		// Publish after the queue or registry update is complete, unless a task
+		// snapshot already published the new state during the transition.
+		pendingPauseAvailability_[tid] = true;
+		onNextTick(socketManager, () {
+			if (pendingPauseAvailability_.remove(tid) && !shuttingDown && tid in tasks)
+				broadcastTaskUpdate(tid);
+		});
 	}
 
 	private string encodeTaskCreated(TaskCreatedMessage message)
@@ -7473,7 +7591,7 @@ class App
 			auto task = tid in tasks;
 			assert(task !is null, "Task update requested for missing task");
 			sendTaskUpdate(*task, taskLaunchAvailability(*task), null, childCounts);
-			if (task.resource.kind == TaskResourceKind.codex_thread)
+			if (task.resource.isVirtual)
 				scheduleHistoryOperations(tid);
 		}
 	}
@@ -7510,10 +7628,13 @@ class App
 		auto caps = currentTaskCapabilities(td, &agent, &runtimeAgent);
 		string killScope;
 		auto canKill = taskSessionRunner.taskCanKill(tid, killScope);
+		auto pauseReason = taskSessionRunner.pauseUnavailable(&td, pauseUnavailableReason);
+		if (excluded is null)
+			pendingPauseAvailability_.remove(tid);
 		clientHub.broadcastExcept(excluded, Data(toJson(TaskUpdatedMessage("task_updated",
 			buildTaskEntry(td, (childCounts is null ? countTaskListChildrenOf(tid) : childCounts[tid]), taskAlive(tid), canKill,
 				effectiveCwd, agent, taskSessionRunner.usageAgentForTask(tid), availability.nonOfferBrowseOnly,
-				draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, taskSessionRunner.usageModelForTask(tid)))).representation));
+				draftImageSequence(), caps, killScope, availability.importDestinations, availability.importUnavailableReason, runtimeAgent, taskSessionRunner.usageModelForTask(tid), pauseReason))).representation));
 	}
 
 	package(cydo.server) void transitionTask(int tid, TaskStatus expectedFrom, TaskStatus to,

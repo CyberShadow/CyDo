@@ -885,6 +885,35 @@ class AcpProcess
 		shutdown();
 	}
 
+	@property string pauseUnavailable() const
+	{
+		version (unittest)
+			if (process is null)
+				return "Agent scope unavailable";
+		return process.pauseUnavailable;
+	}
+
+	@property bool frozen() const { return process !is null && process.frozen; }
+	void setFrozen(bool frozen) { process.setFrozen(frozen); }
+	@property void onHeldReaped(void delegate() callback)
+	{
+		version (unittest)
+			if (process is null)
+				return;
+		process.onHeldReaped = callback;
+	}
+
+	void whenLaunchSettled(void delegate() callback)
+	{
+		version (unittest)
+			if (process is null)
+			{
+				callback();
+				return;
+			}
+		process.whenLaunchSettled(callback);
+	}
+
 	@property void onReaped(void delegate() callback) { reapedHandler_ = callback; }
 
 	@property bool canKill() const

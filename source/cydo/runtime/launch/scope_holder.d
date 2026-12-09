@@ -160,8 +160,22 @@ public:
 		return holder;
 	}
 
+	void setFrozen(bool frozen)
+	{
+		auto fd = openat(dirFd, "cgroup.freeze", O_WRONLY | O_CLOEXEC);
+		errnoEnforce(fd >= 0, "Open scope cgroup.freeze");
+		scope (exit) close(fd);
+		char value = frozen ? '1' : '0';
+		errnoEnforce(write(fd, &value, 1) == 1, "Write scope cgroup.freeze");
+	}
+
+	version (unittest) package(cydo) void delegate() beforeRelease;
+
 	Nullable!MemoryKill classifyAndRelease(int agentStatus)
 	{
+		version (unittest)
+			if (beforeRelease !is null)
+				beforeRelease();
 		scope (exit)
 		{
 			close(writer);
@@ -448,4 +462,33 @@ unittest
 version (unittest) package(cydo) ScopeHolder attachScopeHolderFixture(string root, string path)
 {
 	return ScopeHolder.attachAt(root, path, "test scope");
+}
+
+@("Scope holder writes the freeze and thaw values relative to its open directory")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.foundation.testing : TestDir;
+	import std.file : mkdir, readText, rename, write;
+
+	auto fixture = TestDir("scope-freezer");
+	enum path = "/run-test.scope";
+	auto dir = fixture.path ~ path;
+	mkdir(dir);
+	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+	write(dir ~ "/cgroup.procs", "");
+	write(dir ~ "/cgroup.freeze", "0");
+	auto holder = ScopeHolder.attachAt(fixture.path, path, "test scope");
+	scope (exit)
+	{
+		holder.classifyAndRelease(0);
+		socketManager.loop();
+	}
+
+	rename(dir, dir ~ ".moved");
+	auto freezer = dir ~ ".moved/cgroup.freeze";
+	holder.setFrozen(true);
+	assert(readText(freezer) == "1");
+	holder.setFrozen(false);
+	assert(readText(freezer) == "0");
 }

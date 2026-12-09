@@ -242,6 +242,23 @@ unittest
 		(string source, Exception e) { throw new Exception("bad report"); });
 }
 
+/// Keep the process aware of stdout EOF before notifying the RPC codec.
+private final class AgentRpcDisconnectGate : ConnectionAdapter
+{
+	private void delegate(string, void delegate()) stdoutClosed;
+
+	this(IConnection transport, void delegate(string, void delegate()) stdoutClosed)
+	{
+		super(transport);
+		this.stdoutClosed = stdoutClosed;
+	}
+
+	override protected void onDisconnect(string reason, DisconnectType type)
+	{
+		stdoutClosed(reason, { super.onDisconnect(reason, type); });
+	}
+}
+
 /// RPC operations on a transport whose disconnect handler is fixed at construction.
 package(cydo.agent) final class AgentRpcCodec
 {
@@ -363,12 +380,77 @@ private final class AgentInputPipe : FileConnection
 	}
 }
 
+private final class AgentReadPipe : FileConnection
+{
+	this(int fd) { super(fd); }
+
+	version (linux)
+	{
+		private int bufferedBytes;
+
+		// Drain only the bytes already available when this pass starts.
+		// A live peer can keep writing without delaying the ending callback.
+		void drainAvailable()
+		{
+			import core.sys.posix.sys.ioctl : FIONREAD, ioctl;
+			import std.exception : errnoEnforce;
+
+			if (!notifyRead)
+				return;
+			errnoEnforce(ioctl(socket.handle, FIONREAD, &bufferedBytes) == 0, "agent pipe FIONREAD");
+			scope (exit) bufferedBytes = 0;
+			while (bufferedBytes > 0 && notifyRead)
+				onReadable();
+		}
+
+		override protected sizediff_t doReceive(scope void[] buffer)
+		{
+			import std.algorithm : min;
+
+			if (bufferedBytes == 0)
+				return super.doReceive(buffer);
+			auto count = super.doReceive(buffer[0 .. min(buffer.length, cast(size_t) bufferedBytes)]);
+			if (count > 0)
+				bufferedBytes -= cast(int) count;
+			return count;
+		}
+	}
+}
+
+/// Suspend read interest below framing and codec ownership.
+private final class AgentReadGate : ConnectionAdapter
+{
+	private bool held;
+
+	this(AgentReadPipe connection) { super(connection); }
+
+	version (linux) void drainAvailable() { (cast(AgentReadPipe) next).drainAvailable(); }
+
+	override @property void handleReadData(ReadDataHandler handler)
+	{
+		readDataHandler = handler;
+		updateReadInterest();
+	}
+
+	void setHeld(bool value)
+	{
+		assert(held != value);
+		held = value;
+		updateReadInterest();
+	}
+
+	private void updateReadInterest()
+	{
+		next.handleReadData = !held && readDataHandler ? &onReadData : null;
+	}
+}
+
 /// Read-side lifetime follows stdout. Closing or losing stdin leaves stdout open.
 private final class AgentDuplex : ConnectionAdapter
 {
 	private AgentInputPipe writer;
 
-	this(FileConnection reader, AgentInputPipe writer)
+	this(AgentReadGate reader, AgentInputPipe writer)
 	{
 		super(reader);
 		this.writer = writer;
@@ -419,6 +501,11 @@ class AgentProcess
 	private ConnectionAdapter stderrLines;
 	private AgentDuplex duplex;
 	private bool reaped;
+	private AgentReadGate stdoutGate, stderrGate;
+	private enum Reads { live, held, drainingLoss, drainingReap }
+	private Reads reads;
+	private void delegate() deferredStdoutClose;
+	private string heldStdinLoss;
 	private bool terminateRequested;
 	private bool closeAfterTerminate;
 	version (linux)
@@ -440,6 +527,7 @@ class AgentProcess
 	private TimerTask pipeDrainTimer;
 	version (linux) version (unittest) private void delegate() onLaunchSettledForTest;
 	private bool execStatusSettled = true;
+	private void delegate()[] launchSettledHandlers;
 	private Nullable!ExecFailure execFailure_;
 	private Nullable!MemoryKill memoryKill_;
 	version (linux)
@@ -455,6 +543,7 @@ class AgentProcess
 	void delegate(int status) onExit;
 	void delegate(ProcessEnding cause, string reason) onEnding;
 	void delegate() onReaped;
+	void delegate() onHeldReaped;
 
 	/// Called when a line handler throws. These handlers run from the socket
 	/// event loop, which has no way to attribute a fault to one agent: an
@@ -625,13 +714,14 @@ class AgentProcess
 		scope (failure) if (stdinConn !is null) stdinConn.forceClose("agent setup failed");
 		if (!noStdin)
 			stdinConn = new AgentInputPipe(takeFd(stdinFd));
-		auto stdoutConn = new FileConnection(takeFd(stdoutFd));
+		auto stdoutConn = new AgentReadPipe(takeFd(stdoutFd));
 		scope (failure) stdoutConn.disconnect("agent setup failed", DisconnectType.requested);
 
-		IConnection output = stdoutConn;
+		stdoutGate = new AgentReadGate(stdoutConn);
+		IConnection output = stdoutGate;
 		if (!noStdin)
 		{
-			duplex = new AgentDuplex(stdoutConn, stdinConn);
+			duplex = new AgentDuplex(stdoutGate, stdinConn);
 			stdinConn.handleDisconnect = &onStdinDisconnect;
 			output = duplex;
 		}
@@ -644,8 +734,10 @@ class AgentProcess
 			framedConn = new LineBufferedAdapter(output, "\n");
 		stdoutLines = logName.length ? new LoggingAdapter(framedConn, logName) : framedConn;
 
-		auto stderrConn = new FileConnection(takeFd(stderrFd));
+		auto stderrConn = new AgentReadPipe(takeFd(stderrFd));
 		scope (failure) stderrConn.disconnect("agent setup failed", DisconnectType.requested);
+
+		stderrGate = new AgentReadGate(stderrConn);
 
 		stdoutLines.handleReadData = (Data data) {
 			if (onStdoutLine)
@@ -658,9 +750,9 @@ class AgentProcess
 		stdoutLines.handleDisconnect = &onStdoutDisconnect;
 
 		if (rawStderr)
-			stderrLines = new ConnectionAdapter(stderrConn);
+			stderrLines = new ConnectionAdapter(stderrGate);
 		else
-			stderrLines = new LineBufferedAdapter(stderrConn, "\n");
+			stderrLines = new LineBufferedAdapter(stderrGate, "\n");
 		stderrLines.handleReadData = (Data data) {
 			if (onStderrLine)
 			{
@@ -754,22 +846,56 @@ class AgentProcess
 
 	private void onChildReaped(int status)
 	{
-		reaped = true;
-		exitStatus = status;
 		version (linux)
 		if (scopeHolder !is null)
 		{
+			if (frozen)
+			{
+				import core.stdc.errno : ENODEV, ENOENT;
+				import std.exception : ErrnoException;
+
+				try
+					scopeHolder.setFrozen(false);
+				catch (ErrnoException e)
+				{
+					if (e.errno != ENOENT && e.errno != ENODEV)
+						throw e;
+				}
+			}
 			memoryKill_ = scopeHolder.classifyAndRelease(status);
 			scopeHolder = null;
 			if (!memoryKill_.isNull)
 				infof("memory kill of %s pid %d: %s", registration.label, registration.pid, memoryKill_.get);
 		}
+		reaped = true;
+		exitStatus = status;
+		final switch (reads)
+		{
+		case Reads.held:
+			if (onHeldReaped)
+				onHeldReaped();
+			break;
+		case Reads.drainingLoss:
+			heldStdinLoss = null;
+			reads = Reads.drainingReap;
+			goto case Reads.drainingReap;
+		case Reads.drainingReap:
+			tryFireExit();
+			break;
+		case Reads.live:
+			finishReap();
+			tryFireExit();
+			break;
+		}
+	}
+
+	private void finishReap()
+	{
 		if (onReaped)
 			onReaped();
 		beginEnding(ProcessEnding.reaped, "agent process exited");
 		if (duplex !is null)
 			duplex.writer.forceClose("child exited");
-		tryFireExit();
 	}
 
 	private FileConnection readExecStatus(int fd, string executable)
@@ -897,10 +1023,20 @@ class AgentProcess
 	/// Deliver exit after reaping the child and draining both read pipes.
 	private void tryFireExit()
 	{
-		if (!reaped || exited || !execStatusSettled)
+		if (!reaped || reads == Reads.held || exited || !execStatusSettled)
 			return;
 		if (stdoutEOF && stderrEOF)
 		{
+			if (reads == Reads.drainingReap)
+			{
+				reads = Reads.live;
+				finishReap();
+				if (auto notify = deferredStdoutClose)
+				{
+					deferredStdoutClose = null;
+					notify();
+				}
+			}
 			assert(phase_ == Phase.ending);
 			phase_ = Phase.exited;
 			if (pipeDrainTimer !is null)
@@ -938,17 +1074,31 @@ class AgentProcess
 
 	private void onStdinDisconnect(string reason, DisconnectType type)
 	{
-		if (type != DisconnectType.requested)
+		if (type == DisconnectType.requested)
+			return;
+		if (reads == Reads.held)
+			heldStdinLoss = reason;
+		else if (reads == Reads.live)
 			beginEnding(ProcessEnding.transportLost, reason);
 	}
 
 	private void onStdoutDisconnect(string reason, DisconnectType)
 	{
+		finishStdout(reason, { if (onStdoutClosed) onStdoutClosed(); });
+	}
+
+	private void finishStdout(string reason, void delegate() notify)
+	{
+		assert(reads != Reads.held);
 		stdoutEOF = true;
-		if (onStdoutClosed)
-			onStdoutClosed();
+		scope (exit) tryFireExit();
+		if (reads == Reads.drainingLoss || reads == Reads.drainingReap)
+		{
+			deferredStdoutClose = notify;
+			return;
+		}
+		notify();
 		beginEnding(ProcessEnding.transportLost, reason);
-		tryFireExit();
 	}
 
 	private void beginEnding(ProcessEnding cause, string reason)
@@ -963,21 +1113,16 @@ class AgentProcess
 	@property bool inputClosed() { return reaped || duplex is null || duplex.inputClosed; }
 	@property bool exited() const { return phase_ == Phase.exited; }
 
-	/// Transfer the framed transport to a codec, forwarding disconnect after
-	/// the codec settles its pending requests.
+	/// Transfer framing to a codec. Hold EOF below it until the process drain
+	/// completes, then let the codec reject pending requests and notify its owner.
 	package(cydo.agent) AgentRpcCodec attachJsonRpcCodec(
 		IConnection.DisconnectHandler onDisconnect = null)
 	{
 		enforce(!codecAttached && !stdoutEOF,
 			"JSON-RPC codec requires an open process transport without a codec");
 		codecAttached = true;
-		return new AgentRpcCodec(stdoutLines, (string reason, DisconnectType type) {
-			stdoutEOF = true;
-			scope (exit) tryFireExit();
-			if (onDisconnect !is null)
-				onDisconnect(reason, type);
-			beginEnding(ProcessEnding.transportLost, reason);
-		}, () => inputClosed);
+		auto transport = new AgentRpcDisconnectGate(stdoutLines, &finishStdout);
+		return new AgentRpcCodec(transport, onDisconnect, () => inputClosed);
 	}
 
 	/// The child's Phobos Pid; negative `processID` once waited on.
@@ -997,6 +1142,7 @@ class AgentProcess
 	/// Close stdin while preserving stdout and stderr.
 	void closeInput()
 	{
+		thawForEnd();
 		if (terminateRequested && !launchSettled)
 		{
 			closeAfterTerminate = true;
@@ -1005,16 +1151,119 @@ class AgentProcess
 		if (duplex !is null && !duplex.inputClosed)
 		{
 			registration.inputClosedAt = MonoTime.currTime;
+			version (unittest)
+				if (beforeInputClose !is null)
+					beforeInputClose();
 			duplex.closeInput();
 		}
+	}
+
+	@property bool frozen() const { return reads == Reads.held; }
+
+	@property string pauseUnavailable() const
+	{
+		if (!launchSettled)
+			return "Task is starting";
+		version (linux)
+			if (scopeHolder !is null && canKill)
+				return null;
+		return "Agent scope unavailable";
+	}
+
+	void setFrozen(bool frozen)
+	{
+		version (linux)
+		{
+			assert(frozen != this.frozen);
+			if (frozen)
+			{
+				assert(pauseUnavailable is null);
+				scopeHolder.setFrozen(true);
+				holdReads();
+			}
+			else
+			{
+				if (!reaped)
+					scopeHolder.setFrozen(false);
+				releaseReads();
+			}
+		}
+		else
+			assert(0, "Freezing requires Linux");
+	}
+
+	private void holdReads()
+	{
+		assert(reads == Reads.live && !reaped && !stdoutEOF);
+		reads = Reads.held;
+		stdoutGate.setHeld(true);
+		stderrGate.setHeld(true);
+	}
+
+	private void releaseReads()
+	{
+		assert(reads == Reads.held);
+		if (reaped)
+		{
+			heldStdinLoss = null;
+			reads = Reads.drainingReap;
+		}
+		else if (heldStdinLoss !is null)
+		{
+			reads = Reads.drainingLoss;
+			version (linux)
+				onNextTick(socketManager, &deliverHeldStdinLoss);
+			else
+				assert(false, "Freezing requires Linux");
+		}
+		else
+			reads = Reads.live;
+		stdoutGate.setHeld(false);
+		stderrGate.setHeld(false);
+		tryFireExit();
+	}
+
+	version (linux) private void deliverHeldStdinLoss()
+	{
+		if (reads != Reads.drainingLoss)
+			return; // Reap took ownership of the drain.
+		stdoutGate.drainAvailable();
+		stderrGate.drainAvailable();
+		reads = Reads.live;
+		auto reason = heldStdinLoss;
+		heldStdinLoss = null;
+		beginEnding(ProcessEnding.transportLost, reason);
+		if (auto notify = deferredStdoutClose)
+		{
+			deferredStdoutClose = null;
+			notify();
+		}
+	}
+
+	package(cydo.agent) void thawForEnd()
+	{
+		if (frozen)
+			setFrozen(false);
+	}
+
+	version (unittest) private void delegate(int) beforeSignal;
+	version (unittest) package(cydo.agent) void delegate() beforeInputClose;
+
+	private void signalLeader(int signal)
+	{
+		version (unittest)
+			if (beforeSignal !is null)
+				beforeSignal(signal);
+		killProcess(pid, signal);
 	}
 
 	/// For agents, user-requested only: App Kill handlers and the second shutdown signal.
 	bool kill()
 	{
+		thawForEnd();
 		if (!canKill)
 			return false;
-		killProcess(pid, SIGKILL);
+		signalLeader(SIGKILL);
 		infof("signal SIGKILL to %s pid %s",
 			registry is null ? "image filter" : registration.label, pid.processID);
 		return true;
@@ -1024,8 +1273,13 @@ class AgentProcess
 	/// has settled. A pending request also defers closeInput.
 	package(cydo.agent) void terminate()
 	{
-		if (!canKill || terminateRequested)
+		if (terminateRequested)
 			return;
+		if (!canKill)
+		{
+			thawForEnd();
+			return;
+		}
 		terminateRequested = true;
 		if (launchSettled)
 			deliverTerminate();
@@ -1036,12 +1290,22 @@ class AgentProcess
 	/// the fork that leads to exec-status EOF), and any bwrap child is known.
 	/// A SIGTERM sent earlier can be discarded by a bwrap --as-pid-1 child that
 	/// has not yet exec'd sandbox-init.
-	private @property bool launchSettled()
+	private @property bool launchSettled() const
 	{
 		version (linux)
 		if (bwrapReportState == BwrapReportState.pending)
 			return false;
 		return execStatusSettled;
+	}
+
+	package(cydo.agent) void whenLaunchSettled(void delegate() callback)
+	{
+		if (callback is null)
+			return;
+		if (launchSettled)
+			callback();
+		else
+			launchSettledHandlers ~= callback;
 	}
 
 	private void settleLaunch()
@@ -1051,6 +1315,10 @@ class AgentProcess
 		version (linux) attachScopeHolder();
 		if (terminateRequested)
 			deliverTerminate();
+		auto handlers = launchSettledHandlers;
+		launchSettledHandlers = null;
+		foreach (handler; handlers)
+			handler();
 		version (linux) version (unittest)
 			if (auto notify = onLaunchSettledForTest)
 			{
@@ -1087,6 +1355,7 @@ class AgentProcess
 	{
 		if (!canKill)
 			return;
+		thawForEnd();
 		if (execFailure_.isNull)
 			signalTerminateTarget();
 		if (closeAfterTerminate)
@@ -1103,7 +1372,7 @@ class AgentProcess
 			return;
 		}
 		infof("signal SIGTERM to %s pid %s", registration.label, pid.processID);
-		killProcess(pid, SIGTERM);
+		signalLeader(SIGTERM);
 	}
 
 	package(cydo.agent) void retire()
@@ -2537,4 +2806,563 @@ unittest
 			assert(skipped == [true, true]);
 		});
 	}
+}
+
+version (linux)
+@("AgentProcess thaws before closing or signaling and tolerates a vanished scope")
+unittest
+{
+	import core.time : msecs;
+	import std.file : mkdir, readText, rmdirRecurse, write;
+
+	foreach (mode; ["close input", "terminate", "kill", "external exit", "scope vanished"])
+	{
+		auto scratch = TestDir("agent-freezer");
+		enum path = "/run-test.scope";
+		auto dir = scratch.path ~ path;
+		mkdir(dir);
+		write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+		write(dir ~ "/cgroup.procs", "");
+		auto freezer = dir ~ "/cgroup.freeze";
+		write(freezer, "0");
+
+		auto child = new AgentProcess(["sh", "-c", mode == "close input"
+			? "IFS= read -r line; echo closed; exit 0"
+			: "echo ready; exec sleep 600"]);
+		auto cleanup = new FixtureProcessCleanup(child);
+		auto guard = HangGuard("termination of agent with fixture scope", &cleanup.kill);
+		scope (exit) guard.cancel();
+		bool froze, released;
+		string[] lines;
+		child.onStdoutLine = (string line) { lines ~= line; };
+		child.beforeInputClose = { assert(readText(freezer) == "0"); };
+		string atRelease;
+		string[] atSignal;
+		child.beforeSignal = (int signal) {
+			assert(signal == (mode == "terminate" ? SIGTERM : SIGKILL));
+			atSignal ~= readText(freezer);
+		};
+		int[] statuses;
+		attachMemoryScopeFixture(child, scratch.path, path, {
+			child.setFrozen(true);
+			froze = readText(freezer) == "1";
+			child.scopeHolder.beforeRelease = {
+				if (mode != "scope vanished")
+					atRelease = readText(freezer);
+				released = true;
+			};
+			switch (mode)
+			{
+				case "close input": child.closeInput(); break;
+				case "terminate": child.terminate(); break;
+				case "kill": child.kill(); break;
+				case "scope vanished":
+					rmdirRecurse(dir);
+					goto case "external exit";
+				case "external exit":
+					killProcess(child.processId, SIGKILL);
+					void resumeAfterReap()
+					{
+						if (child.reaped)
+							child.setFrozen(false);
+						else
+							setTimeout(&resumeAfterReap, 10.msecs);
+					}
+					resumeAfterReap();
+					break;
+				default: assert(0);
+			}
+		});
+		child.onExit = (int status) {
+			statuses ~= status;
+			guard.cancel();
+		};
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(froze && released && (mode == "scope vanished" || atRelease == "0"), mode);
+		assert(atSignal == (mode == "terminate" || mode == "kill" ? ["0"] : []), mode);
+		assert(statuses == [mode == "close input" ? 0 : mode == "terminate" ? -SIGTERM : -SIGKILL], mode);
+		if (mode == "close input")
+			assert(lines == ["closed"]);
+		assert(liveAgentProcesses().length == 0);
+	}
+}
+
+
+@("AgentProcess holds stdout and stderr until release and drains before reporting a held reap")
+unittest
+{
+	import core.time : msecs;
+	import std.file : exists;
+	import std.path : buildPath;
+
+	foreach (exitHeld; [false, true])
+	{
+		auto scratch = TestDir("agent-read-hold");
+		auto written = buildPath(scratch.path, "written");
+		auto child = new AgentProcess(["sh", "-c", q"SH
+			printf 'ready\npart'
+			IFS= read -r command
+			printf 'ial\nsecond\n'
+			printf 'error one\nerror two\n' >&2
+			touch "$1"
+			if test "$command" = wait; then IFS= read -r command; fi
+			exit 23
+SH", "test", written]);
+		auto cleanup = new FixtureProcessCleanup(child);
+		auto guard = HangGuard("held child output and exit", &cleanup.kill);
+		scope (exit) guard.cancel();
+
+		string[] stdout, stderr, callbacks;
+		int[] statuses;
+		void releaseWhenWritten()
+		{
+			if (guard.fired())
+			{
+				child.releaseReads();
+				return;
+			}
+			if (!exists(written) || (exitHeld && !child.reaped))
+			{
+				setTimeout(&releaseWhenWritten, 10.msecs);
+				return;
+			}
+			// Give the event loop a chance to deliver any enabled read or EOF.
+			setTimeout({
+				assert(stdout == ["ready"] && stderr.length == 0);
+				assert(callbacks.length == 0 && child.pipeDrainTimer is null);
+				child.releaseReads();
+			}, 50.msecs);
+		}
+
+		child.onStdoutLine = (string line) {
+			stdout ~= line;
+			if (line == "ready")
+			{
+				child.holdReads();
+				child.sendMessage(exitHeld ? "exit" : "wait");
+				releaseWhenWritten();
+			}
+			else if (!exitHeld && line == "second")
+				child.closeInput();
+		};
+		child.onStderrLine = (string line) { stderr ~= line; };
+		auto cleanupReaped = child.onReaped;
+		child.onReaped = {
+			cleanupReaped();
+			callbacks ~= "reaped";
+		};
+		child.onEnding = (ProcessEnding cause, string) {
+			if (exitHeld)
+			{
+				assert(cause == ProcessEnding.reaped);
+				assert(stdout == ["ready", "partial", "second"]);
+				assert(stderr == ["error one", "error two"]);
+			}
+			callbacks ~= "ending";
+		};
+		child.onExit = (int status) {
+			callbacks ~= "exit";
+			statuses ~= status;
+			guard.cancel();
+		};
+
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(stdout == ["ready", "partial", "second"]);
+		assert(stderr == ["error one", "error two"]);
+		assert(statuses == [23]);
+		assert(callbacks.length == 3 && callbacks[$ - 1] == "exit");
+		if (exitHeld)
+			assert(callbacks == ["reaped", "ending", "exit"]);
+		assert(liveAgentProcesses().length == 0);
+	}
+}
+
+@("AgentProcess holds a JSON-RPC response below the codec")
+unittest
+{
+	import core.time : msecs;
+	import std.file : exists;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("agent-rpc-read-hold");
+	auto written = buildPath(scratch.path, "written");
+	auto child = new AgentProcess(["sh", "-c", q"SH
+		IFS= read -r request
+		printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":0}'
+		touch "$1"
+		IFS= read -r request
+		exit 0
+SH", "test", written]);
+	auto cleanup = new FixtureProcessCleanup(child);
+	auto guard = HangGuard("held JSON-RPC response", &cleanup.kill);
+	scope (exit) guard.cancel();
+	bool answered, rejected;
+	int[] statuses;
+	child.holdReads();
+	// The codec installs its own read handler while the lower gate is held.
+	auto codec = child.attachJsonRpcCodec();
+	JsonRpcRequest request;
+	request.method = "probe";
+	codec.sendRequest(request).then((JsonRpcResponse) {
+		answered = true;
+		child.closeInput();
+	}, (Exception) { rejected = true; });
+	void releaseWhenWritten()
+	{
+		if (guard.fired())
+		{
+			child.releaseReads();
+			return;
+		}
+		if (!exists(written))
+		{
+			setTimeout(&releaseWhenWritten, 10.msecs);
+			return;
+		}
+		setTimeout({
+			assert(!answered && !rejected);
+			child.releaseReads();
+		}, 50.msecs);
+	}
+	releaseWhenWritten();
+	child.onExit = (int status) { statuses ~= status; guard.cancel(); };
+
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(answered && !rejected && statuses == [0]);
+}
+
+@("A held reap delays RPC rejection until inherited stderr drains")
+unittest
+{
+	import core.time : msecs;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("agent-held-rpc-eof");
+	auto release = buildPath(scratch.path, "release");
+	auto child = new AgentProcess(["sh", "-c", q"SH
+		IFS= read -r request
+		(
+			exec 0<&- 1>&-
+			while test ! -f "$1"; do sleep 0.01; done
+			printf 'last stderr\n' >&2
+		) &
+		exit 17
+SH", "test", release]);
+	auto cleanup = new FixtureProcessCleanup(child, descendants: true);
+	auto guard = HangGuard("held RPC EOF with inherited stderr", &cleanup.kill);
+	scope (exit) guard.cancel();
+
+	bool rejected;
+	string[] callbacks;
+	auto codec = child.attachJsonRpcCodec((string, DisconnectType) {
+		assert(callbacks == ["last stderr", "reaped"]);
+		callbacks ~= "codec closed";
+	});
+	child.onStderrLine = (string line) { callbacks ~= line; };
+	child.onReaped = { callbacks ~= "reaped"; };
+	child.onExit = (int status) {
+		assert(status == 17);
+		callbacks ~= "exit";
+		guard.cancel();
+	};
+	JsonRpcRequest request;
+	request.method = "unanswered";
+	child.holdReads();
+	codec.sendRequest(request).then((JsonRpcResponse) {
+		assert(false, "The child never replies to this RPC");
+	}, (Exception) {
+		assert(callbacks == ["last stderr", "reaped", "codec closed", "exit"]);
+		rejected = true;
+	}).ignoreResult();
+
+	void observeStdoutEOF()
+	{
+		if (guard.fired())
+			return;
+		if (!child.stdoutEOF)
+		{
+			setTimeout(&observeStdoutEOF, 10.msecs);
+			return;
+		}
+		assert(!rejected && !child.stderrEOF && callbacks.length == 0);
+		write(release, "");
+	}
+	void releaseOnReap()
+	{
+		if (guard.fired())
+		{
+			child.releaseReads();
+			return;
+		}
+		if (!child.reaped)
+		{
+			setTimeout(&releaseOnReap, 10.msecs);
+			return;
+		}
+		assert(callbacks.length == 0 && !rejected);
+		child.releaseReads();
+		setTimeout(&observeStdoutEOF, 10.msecs);
+	}
+	releaseOnReap();
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(rejected && callbacks == ["last stderr", "reaped", "codec closed", "exit"]);
+}
+
+@("AgentProcess bounds an inherited stdout pipe after releasing a held reap")
+unittest
+{
+	import core.time : msecs;
+	import core.sys.posix.signal : killPid = kill;
+	import core.sys.posix.sys.types : pid_t;
+	import std.conv : to;
+	import std.file : write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("agent-held-inherited-pipe");
+	auto hold = buildPath(scratch.path, "hold");
+	write(hold, "");
+	auto fixture = new FixtureProcessCleanup;
+	auto handshake = new FixtureExitHandshake("held reap with inherited pipes", &fixture.kill);
+	scope (exit) handshake.dispose();
+	auto child = new AgentProcess(["sh", "-c",
+		"IFS= read -r command\n" ~ holdDrainWriter ~ "exit 7", "drain",
+		scratch.path, handshake.ackPath]);
+	fixture.capture(child, true);
+
+	pid_t descendant;
+	string[] callbacks;
+	child.onStdoutLine = (string line) {
+		descendant = line.to!pid_t;
+		callbacks ~= "output";
+	};
+	child.onReaped = { callbacks ~= "reaped"; };
+	child.onEnding = (ProcessEnding cause, string reason) {
+		assert(cause == ProcessEnding.reaped);
+		callbacks ~= "ending";
+	};
+	child.onStdoutClosed = { callbacks ~= "stdout closed"; };
+	child.onExit = (int status) {
+		assert(status == 7 && descendant > 0 && killPid(descendant, 0) == 0);
+		callbacks ~= "exit";
+		write(buildPath(scratch.path, "release"), "");
+		handshake.observedExit();
+	};
+
+	void releaseAfterReap()
+	{
+		if (handshake.fired())
+			return;
+		if (!child.reaped || !child.execStatusSettled)
+		{
+			setTimeout(&releaseAfterReap, 10.msecs);
+			return;
+		}
+		assert(callbacks.length == 0 && child.pipeDrainTimer is null);
+		child.releaseReads();
+		assert(callbacks.length == 0 && child.pipeDrainTimer !is null);
+	}
+	child.holdReads();
+	child.sendMessage("exit");
+	releaseAfterReap();
+	socketManager.loop();
+	handshake.assertComplete();
+	assert(callbacks == ["output", "reaped", "ending", "stdout closed", "exit"]);
+	assert(liveAgentProcesses().length == 0);
+}
+
+version (linux)
+@("AgentProcess delivers held stdin loss after buffered output if release precedes reap")
+unittest
+{
+	foreach (releaseBeforeReap; [false, true])
+		checkHeldStdinLoss(releaseBeforeReap);
+}
+
+version (linux) version (unittest) private void checkHeldStdinLoss(bool releaseBeforeReap)
+{
+	import core.time : msecs;
+	import std.exception : assertThrown;
+	import std.file : exists, write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("agent-held-stdin-loss");
+	auto closed = buildPath(scratch.path, "closed");
+	auto exitGate = buildPath(scratch.path, "exit");
+	auto child = new AgentProcess(["sh", "-c", q"SH
+		IFS= read -r command
+		exec 0<&-
+		echo buffered
+		touch "$1"
+		while test ! -f "$2"; do sleep 0.01; done
+		exit 17
+SH", "test", closed, exitGate]);
+	auto cleanup = new FixtureProcessCleanup(child, descendants: true);
+	auto guard = HangGuard("held stdin transport loss", &cleanup.kill);
+	scope (exit) guard.cancel();
+
+	string[] callbacks;
+	child.onStdoutLine = (string line) { callbacks ~= line; };
+	child.onEnding = (ProcessEnding cause, string reason) {
+		assert(cause == (releaseBeforeReap ? ProcessEnding.transportLost : ProcessEnding.reaped));
+		assert(callbacks == ["buffered"]);
+		callbacks ~= "ending";
+		if (releaseBeforeReap)
+		{
+			assert(!child.reaped);
+			write(exitGate, "");
+		}
+	};
+	child.onExit = (int status) {
+		assert(status == 17);
+		callbacks ~= "exit";
+		guard.cancel();
+	};
+	void releaseAfterReap()
+	{
+		if (guard.fired() || child.reaped)
+		{
+			assert(callbacks.length == 0);
+			assertThrown(child.sendMessage("after reap"));
+			child.releaseReads();
+		}
+		else
+			setTimeout(&releaseAfterReap, 10.msecs);
+	}
+	void releaseAfterStdinLoss()
+	{
+		if (guard.fired())
+			return;
+		if (!child.inputClosed)
+		{
+			setTimeout(&releaseAfterStdinLoss, 10.msecs);
+			return;
+		}
+		assert(child.heldStdinLoss.length && !child.reaped && callbacks.length == 0);
+		child.releaseReads();
+		assert(callbacks.length == 0);
+	}
+	void writeAfterStdinCloses()
+	{
+		if (guard.fired())
+		{
+			child.releaseReads();
+			return;
+		}
+		if (!exists(closed))
+		{
+			setTimeout(&writeAfterStdinCloses, 10.msecs);
+			return;
+		}
+		// If the event loop has already noticed the closed reader, the write
+		// is rejected. Otherwise it triggers the transport disconnect.
+		if (!child.inputClosed)
+			child.sendMessage("after stdin closure");
+		assert(callbacks.length == 0);
+		if (releaseBeforeReap)
+			releaseAfterStdinLoss();
+		else
+		{
+			write(exitGate, "");
+			releaseAfterReap();
+		}
+	}
+	child.holdReads();
+	child.sendMessage("close stdin");
+	writeAfterStdinCloses();
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(callbacks == ["buffered", "ending", "exit"]);
+}
+
+version (linux)
+@("AgentProcess changes read interest only after a successful freezer write")
+unittest
+{
+	import core.time : msecs;
+	import std.exception : assertThrown;
+	import std.file : exists, mkdir, rmdir, remove, write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("agent-freezer-write-failure");
+	enum path = "/run-test.scope";
+	auto dir = scratch.path ~ path;
+	mkdir(dir);
+	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+	write(dir ~ "/cgroup.procs", "");
+	auto freezer = dir ~ "/cgroup.freeze";
+	auto written = buildPath(scratch.path, "written");
+	// A directory gives a deterministic write-open failure even as root.
+	mkdir(freezer);
+	auto child = new AgentProcess(["sh", "-c", q"SH
+		while IFS= read -r line; do
+			touch "$1"
+			printf '%s\n' "$line"
+		done
+SH", "test", written]);
+	auto cleanup = new FixtureProcessCleanup(child);
+	auto guard = HangGuard("failed freeze and thaw", {
+		if (child.frozen)
+		{
+			rmdir(freezer);
+			write(freezer, "1");
+			child.setFrozen(false);
+		}
+		cleanup.kill();
+	});
+	scope (exit) guard.cancel();
+
+	string[] output;
+	void checkHeld()
+	{
+		if (guard.fired())
+			return;
+		if (!exists(written))
+		{
+			setTimeout(&checkHeld, 10.msecs);
+			return;
+		}
+		setTimeout({
+			assert(output == ["live"] && child.frozen);
+			rmdir(freezer);
+			write(freezer, "1");
+			child.setFrozen(false);
+		}, 50.msecs);
+	}
+	child.onStdoutLine = (string line) {
+		output ~= line;
+		if (line == "live")
+		{
+			remove(written);
+			rmdir(freezer);
+			write(freezer, "0");
+			child.setFrozen(true);
+			remove(freezer);
+			mkdir(freezer);
+			assertThrown(child.setFrozen(false));
+			assertThrown(child.onChildReaped(17));
+			assert(!child.reaped && child.exitStatus == 0 && child.scopeHolder !is null);
+			assert(child.frozen);
+			child.sendMessage("held");
+			checkHeld();
+		}
+		else
+			child.closeInput();
+	};
+	attachMemoryScopeFixture(child, scratch.path, path, {
+		assertThrown(child.setFrozen(true));
+		assert(!child.frozen);
+		child.sendMessage("live");
+	});
+	child.onExit = (int status) {
+		assert(status == 0);
+		guard.cancel();
+	};
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(output == ["live", "held"]);
 }

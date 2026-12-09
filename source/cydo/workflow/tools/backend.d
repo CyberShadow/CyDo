@@ -2640,13 +2640,18 @@ public:
 		auto td = host_.getTask(tid);
 		if (td is null)
 			return false;
+		auto session = host_.sessionForTask is null ? null : host_.sessionForTask(tid);
+		if (td.paused && session is null)
+			return false;
 		if (mailbox(tid).empty || mailbox(tid).parked)
 			return false;
 		if (td.status != TaskStatus.active && td.status != TaskStatus.alive
 			&& td.status != TaskStatus.waiting
 			&& td.status != TaskStatus.completed && td.status != TaskStatus.failed)
 			return false;
-		if (td.processQueue.deadPending)
+		// Closed input can precede the ending callback, including on a
+		// paused session. Register the retry even before Dead is queued.
+		if (td.processQueue.deadPending || (session !is null && session.inputClosed))
 		{
 			td.processQueue.repumpAfterDead({ pump(tid); });
 			return false;
@@ -2991,8 +2996,9 @@ private:
 
 	void failContinuation(int tid, string subject, string message, bool modeSwitch = false)
 	{
-		failPresentedChildQuestions(tid, sessionEnded);
 		auto td = requireTask(tid, "Task must exist when continuation fails");
+		assert(!td.paused, "A paused task cannot settle a failed continuation");
+		failPresentedChildQuestions(tid, sessionEnded);
 		if (modeSwitch && td.turns.yielded && hasLiveBatchOwner(tid) && td.status != TaskStatus.failed)
 		{
 			import cydo.workflow.sessions.yield_gates : failureNote;
@@ -3045,6 +3051,7 @@ private:
 
 		if (contDef.keep_context)
 		{
+			assert(!td.paused, "Paused task must not wake a continuation");
 			string renderedContinuationPrompt, correction;
 			TaskTypeChange change;
 			auto sourceTaskType = td.taskType;
@@ -4694,6 +4701,7 @@ unittest
 			publishTaskSnapshot: (int tid) {},
 			isSingletonTask: (const TaskData* td) => false,
 			hasOutstandingWork: &b.hasOutstandingWork,
+			unparkMailbox: (int) {},
 			sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retryToolCall) {
 				nudged ~= tid;
 				if (retryToolCall)
@@ -5161,6 +5169,7 @@ unittest
 			publishTaskSnapshot: (int tid) {},
 			isSingletonTask: (const TaskData* td) => false,
 			hasOutstandingWork: &b.hasOutstandingWork,
+			unparkMailbox: (int) {},
 			sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retryToolCall) {
 				assert(retryToolCall);
 				nudged ~= tid;

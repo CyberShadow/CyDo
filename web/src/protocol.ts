@@ -304,6 +304,8 @@ export interface TaskListEntry {
   end_requested?: boolean;
   canKill?: boolean;
   killScope?: string | null;
+  paused?: boolean;
+  pause_unavailable?: string | null;
   needsAttention?: boolean;
   hasPendingQuestion?: boolean;
   notificationBody?: string;

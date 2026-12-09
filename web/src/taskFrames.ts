@@ -142,6 +142,8 @@ export function taskStateFromEntry(
   const hasDraft = Object.prototype.hasOwnProperty.call(entry, "draft");
   const usageAgent = entry.usage_agent || undefined;
   const usageModel = entry.usage_model || undefined;
+  const paused = entry.paused ?? false;
+  const pauseUnavailable = entry.pause_unavailable ?? undefined;
   const importWorkspaces = entry.import_workspaces ?? undefined;
   const browseOnly =
     (entry.status || existing?.status) === "importable"
@@ -183,6 +185,8 @@ export function taskStateFromEntry(
       ...base,
       driver: entry.runtime_driver ?? undefined,
       configuredDriver: entry.driver ?? undefined,
+      paused,
+      pauseUnavailable,
       browseOnly,
       importWorkspaces,
       importUnavailableReason: entry.import_unavailable_reason,
@@ -215,6 +219,8 @@ export function taskStateFromEntry(
     ...existing,
     ...resource,
     capabilities: entry.capabilities,
+    paused,
+    pauseUnavailable,
     alive: entry.alive,
     resumable: entry.resumable,
     browseOnly,

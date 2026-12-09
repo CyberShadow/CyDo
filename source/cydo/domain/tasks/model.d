@@ -1238,18 +1238,27 @@ final class TaskProcessQueue
 		}
 	}
 	private Wake[] wakes_;
+	private void delegate() onPendingChanged_;
+
+	void observePendingChanges(void delegate() callback)
+	{
+		assert(callback !is null);
+		if (onPendingChanged_ is null)
+			onPendingChanged_ = callback;
+	}
 
 	this(Promise!ProcessState delegate(ProcessState) stateFunc, ProcessState initial = ProcessState.Dead)
 	{
 		queue_ = Queue(stateFunc, initial);
 	}
 
-	@property bool deadPending() { return pendingDead_.length > 0; }
-	@property bool alivePending() { return wakes_.length > 0; }
+	@property bool deadPending() const { return pendingDead_.length > 0; }
+	@property bool alivePending() const { return wakes_.length > 0; }
 
+	/// Closed input can be observed before the owner enqueues Dead.
 	void repumpAfterDead(void delegate() callback)
 	{
-		assert(deadPending);
+		assert(callback !is null);
 		if (afterDead_ is null)
 			afterDead_ = callback;
 	}
@@ -1270,6 +1279,8 @@ final class TaskProcessQueue
 			wake.granted = granted;
 			wakes_ ~= wake;
 			enqueueWake(wake);
+			if (wakes_.length == 1 && onPendingChanged_)
+				onPendingChanged_();
 		}
 		return wake.result;
 	}
@@ -1280,6 +1291,8 @@ final class TaskProcessQueue
 		closed_ = true;
 		auto pending = wakes_;
 		wakes_ = null;
+		if (pending.length && onPendingChanged_)
+			onPendingChanged_();
 		foreach (wake; pending)
 		{
 			wake.refusedOnShutdown = true;
@@ -1294,6 +1307,8 @@ final class TaskProcessQueue
 		{
 			assert(!wake.refusedOnShutdown && wakes_[0] is wake);
 			wakes_ = wakes_[1 .. $];
+			if (!alivePending && onPendingChanged_)
+				onPendingChanged_();
 		}
 		queue_.addGoal(ProcessState.Alive).then((Queue.Lock lock) {
 			scope(exit) queue_.release(lock);
@@ -1327,14 +1342,14 @@ final class TaskProcessQueue
 
 	/// Move the whole pending Alive prefix behind one transport-implied Dead
 	/// before another caller can enqueue a wake.
-	void requeueWakesAfterTransportLoss(ulong incarnation)
+	void requeueWakesAfterTransportLoss(ulong incarnation, bool reopen = true)
 	{
 		assert(!deadPending);
 		requestDead(null, false, DeadIntent.init, incarnation).ignoreResult();
 		auto pending = wakes_;
 		wakes_ = null;
 		foreach (wake; pending)
-			if (wake.sessionBound)
+			if (wake.sessionBound || !reopen)
 			{
 				++wake.ticket;
 				wake.reject(new SessionSubmissionCancelled("session transport lost"));
@@ -1383,10 +1398,14 @@ final class TaskProcessQueue
 		request.incarnation = incarnation;
 		pendingDead_[request] = true;
 		supersedingDead_ += supersedes;
+		if (pendingDead_.length == 1 && onPendingChanged_)
+			onPendingChanged_();
 		void dequeue()
 		{
 			pendingDead_.remove(request);
 			supersedingDead_ -= supersedes;
+			if (!deadPending && onPendingChanged_)
+				onPendingChanged_();
 		}
 		return queue_.addGoal(ProcessState.Dead).then((Queue.Lock lock) {
 			dequeue();
@@ -1562,9 +1581,10 @@ unittest
 	auto exit = new Promise!ProcessState;
 	auto queue = new TaskProcessQueue(state => exit, ProcessState.Alive);
 	string[] calls;
+	queue.repumpAfterDead({ calls ~= "repump"; });
+	assert(calls.length == 0 && !queue.deadPending);
 	queue.requestDead(() { calls ~= "first Dead"; }).ignoreResult();
 	queue.requestDead(() { calls ~= "second Dead"; }).ignoreResult();
-	queue.repumpAfterDead({ calls ~= "repump"; });
 	queue.repumpAfterDead({ calls ~= "duplicate"; });
 	socketManager.loop();
 	assert(calls.length == 0);
@@ -1572,7 +1592,7 @@ unittest
 	exit.fulfill(ProcessState.Dead);
 	socketManager.loop();
 	assert(calls == ["first Dead", "second Dead", "repump"]);
-	assertThrown!AssertError(queue.repumpAfterDead({}));
+	assertThrown!AssertError(queue.repumpAfterDead(null));
 }
 
 @("submitThroughWake preserves cancellation from an explicit Dead")
@@ -1789,6 +1809,7 @@ final class TurnClaim
 {
 	private bool settled_, accepted_, questionDelivery_;
 	private TurnPurpose purpose_;
+	private void delegate() submissionStateChanged_;
 
 	void bindPurpose(TurnPurpose purpose)
 	{
@@ -1839,7 +1860,8 @@ struct TurnLedger
 	}
 	private bool[string] remindedBackgroundWork_;
 
-	@property bool quiescent() const { return pending_ == 0 && !turnOpen_; }
+	@property bool submissionPending() const { return pending_ != 0; }
+	@property bool quiescent() const { return !submissionPending && !turnOpen_; }
 	@property bool busy() const { return !quiescent; }
 	@property bool userOwned() const { return userOwned_; }
 	void reopenForUser() { userOwned_ = true; }
@@ -1862,12 +1884,14 @@ struct TurnLedger
 		endRequested_ = true;
 	}
 
-	TurnClaim claim(TurnPurpose purpose, bool endGate = false)
+	TurnClaim claim(TurnPurpose purpose, bool endGate = false, void delegate() submissionStateChanged = null)
 	{
-		++pending_;
 		auto claim = new TurnClaim;
 		claim.purpose_ = purpose;
 		if (endGate) endGateClaim_ = claim;
+		claim.submissionStateChanged_ = submissionStateChanged;
+		if (++pending_ == 1 && submissionStateChanged)
+			submissionStateChanged();
 		return claim;
 	}
 
@@ -1887,7 +1911,9 @@ struct TurnLedger
 		assert(!claim.settled_ && pending_ > 0);
 		claim.settled_ = true;
 		if (claim is endGateClaim_) endGateClaim_ = null;
-		--pending_;
+		if (--pending_ == 0 && claim.submissionStateChanged_)
+			claim.submissionStateChanged_();
+		claim.submissionStateChanged_ = null;
 		return quiescent;
 	}
 
@@ -2331,6 +2357,24 @@ struct TaskData
 	string description;
 	// The browser must leave the initial prompt alone once accepted or assigned by a workflow.
 	bool firstSubmissionAccepted;
+	bool paused;
+	// Driver-served fork/undo requests admitted and not yet answered; Pause is refused while non-zero.
+	private uint historyOperations_;
+	@property uint historyOperations() const { return historyOperations_; }
+
+	void acquireHistoryOperation(void delegate(int) changed)
+	{
+		assert(!paused);
+		if (++historyOperations_ == 1)
+			changed(tid);
+	}
+
+	void releaseHistoryOperation(void delegate(int) changed)
+	{
+		assert(historyOperations_ > 0);
+		if (--historyOperations_ == 0)
+			changed(tid);
+	}
 	string entryPoint;
 	string taskType = "blank";
 	string agentName = "claude";
@@ -2422,11 +2466,11 @@ struct TaskData
 	/// An explicit Kill targets this session directly or through its shared owner.
 	bool sessionKilled;
 	bool wasKilledByUser = false;  // set when user explicitly kills via stop button
-	bool undoStopInProgress; // true while undo fallback owns post-stop reload/finalization
+	private bool undoStopInProgress_; // true while undo fallback owns post-stop reload/finalization
 	void delegate() applyCodexUndoStopStatus; // set on exit and consumed by revert settlement
 	/// Runtime-only native rollback serialization. This is intentionally not
 	/// persisted: uncertainty blocks this server process only.
-	NativeUndoState nativeUndoState = NativeUndoState.idle;
+	private NativeUndoState nativeUndoState_ = NativeUndoState.idle;
 	ulong sessionIncarnation;
 	bool exitRequested;
 	bool ending;
@@ -2653,37 +2697,57 @@ struct TaskData
 		return browserOriginated;
 	}
 
+	@property NativeUndoState nativeUndoState() const { return nativeUndoState_; }
+	@property bool undoStopInProgress() const { return undoStopInProgress_; }
+
+	void setUndoStopInProgress(bool value, void delegate(int) changed)
+	{
+		if (undoStopInProgress_ == value)
+			return;
+		undoStopInProgress_ = value;
+		changed(tid);
+	}
+
 	@property bool nativeUndoBlocksDelivery() const
 	{
-		return nativeUndoState != NativeUndoState.idle;
+		return nativeUndoState_ != NativeUndoState.idle;
 	}
 
-	void beginConfirmedNativeUndo()
+	private void transitionNativeUndo(NativeUndoState from, NativeUndoState to, void delegate(int) changed)
 	{
-		assert(nativeUndoState == NativeUndoState.idle,
-			"Confirmed Codex native undo must begin from idle");
-		nativeUndoState = NativeUndoState.inFlight;
+		assert(nativeUndoState_ == from);
+		nativeUndoState_ = to;
+		changed(tid);
 	}
 
-	void clearNativeUndoRefusalBeforeDispatch()
+	void beginNativeUndoBackup(void delegate(int) changed)
 	{
-		assert(nativeUndoState == NativeUndoState.inFlight,
-			"Codex native undo refusal must clear an in-flight operation");
-		nativeUndoState = NativeUndoState.idle;
+		transitionNativeUndo(NativeUndoState.idle, NativeUndoState.backingUp, changed);
 	}
 
-	void completeVerifiedNativeUndoCleanup()
+	void releaseNativeUndoBackup(void delegate(int) changed)
 	{
-		assert(nativeUndoState == NativeUndoState.inFlight,
-			"Verified Codex native undo cleanup must complete an in-flight operation");
-		nativeUndoState = NativeUndoState.idle;
+		transitionNativeUndo(NativeUndoState.backingUp, NativeUndoState.idle, changed);
 	}
 
-	void markNativeUndoUnverified()
+	void beginConfirmedNativeUndo(void delegate(int) changed)
 	{
-		assert(nativeUndoState == NativeUndoState.inFlight,
-			"Codex native undo uncertainty must follow an in-flight operation");
-		nativeUndoState = NativeUndoState.unverified;
+		transitionNativeUndo(NativeUndoState.idle, NativeUndoState.inFlight, changed);
+	}
+
+	void clearNativeUndoRefusalBeforeDispatch(void delegate(int) changed)
+	{
+		transitionNativeUndo(NativeUndoState.inFlight, NativeUndoState.idle, changed);
+	}
+
+	void completeVerifiedNativeUndoCleanup(void delegate(int) changed)
+	{
+		transitionNativeUndo(NativeUndoState.inFlight, NativeUndoState.idle, changed);
+	}
+
+	void markNativeUndoUnverified(void delegate(int) changed)
+	{
+		transitionNativeUndo(NativeUndoState.inFlight, NativeUndoState.unverified, changed);
 	}
 
 	void setLastSessionStatus(string translatedStatus, long ts)
@@ -2736,31 +2800,31 @@ unittest
 	assert(task.nativeSubmissionCount == 0);
 	assert(task.nativeUndoState == NativeUndoState.idle
 		&& !task.nativeUndoBlocksDelivery);
-	assertThrown!AssertError(task.clearNativeUndoRefusalBeforeDispatch());
-	assertThrown!AssertError(task.completeVerifiedNativeUndoCleanup());
-	assertThrown!AssertError(task.markNativeUndoUnverified());
+	assertThrown!AssertError(task.clearNativeUndoRefusalBeforeDispatch((int) {}));
+	assertThrown!AssertError(task.completeVerifiedNativeUndoCleanup((int) {}));
+	assertThrown!AssertError(task.markNativeUndoUnverified((int) {}));
 
-	task.beginConfirmedNativeUndo();
+	task.beginConfirmedNativeUndo((int) {});
 	assert(task.nativeUndoState == NativeUndoState.inFlight
 		&& task.nativeUndoBlocksDelivery);
-	assertThrown!AssertError(task.beginConfirmedNativeUndo());
-	task.clearNativeUndoRefusalBeforeDispatch();
+	assertThrown!AssertError(task.beginConfirmedNativeUndo((int) {}));
+	task.clearNativeUndoRefusalBeforeDispatch((int) {});
 	assert(task.nativeUndoState == NativeUndoState.idle
 		&& !task.nativeUndoBlocksDelivery);
 
-	task.beginConfirmedNativeUndo();
-	task.completeVerifiedNativeUndoCleanup();
+	task.beginConfirmedNativeUndo((int) {});
+	task.completeVerifiedNativeUndoCleanup((int) {});
 	assert(task.nativeUndoState == NativeUndoState.idle
 		&& !task.nativeUndoBlocksDelivery);
 
-	task.beginConfirmedNativeUndo();
-	task.markNativeUndoUnverified();
+	task.beginConfirmedNativeUndo((int) {});
+	task.markNativeUndoUnverified((int) {});
 	assert(task.nativeUndoState == NativeUndoState.unverified
 		&& task.nativeUndoBlocksDelivery);
-	assertThrown!AssertError(task.beginConfirmedNativeUndo());
-	assertThrown!AssertError(task.clearNativeUndoRefusalBeforeDispatch());
-	assertThrown!AssertError(task.completeVerifiedNativeUndoCleanup());
-	assertThrown!AssertError(task.markNativeUndoUnverified());
+	assertThrown!AssertError(task.beginConfirmedNativeUndo((int) {}));
+	assertThrown!AssertError(task.clearNativeUndoRefusalBeforeDispatch((int) {}));
+	assertThrown!AssertError(task.completeVerifiedNativeUndoCleanup((int) {}));
+	assertThrown!AssertError(task.markNativeUndoUnverified((int) {}));
 
 	auto undoPreview = UndoPreviewMessage("undo_preview", 7, "preview-7", 3, "history_entries", true, "3 anchor");
 	assert(toJson(undoPreview)
@@ -2963,6 +3027,8 @@ struct TaskListEntry
 	bool end_requested;
 	bool canKill;
 	string killScope;
+	bool paused;
+	string pause_unavailable;
 	bool needsAttention;
 	bool hasPendingQuestion;
 	string notificationBody;

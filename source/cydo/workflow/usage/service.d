@@ -201,7 +201,10 @@ class PlanUsageService
 
 	private void updateTimer(string agentName, RefreshSchedule* schedule, UsagePollingPeriod period)
 	{
-		if (!period.timespan.set || latestAliveSource(agentName) is null)
+		import std.algorithm : any;
+
+		if (!period.timespan.set || !sessions_.byValue.any!(
+			session => session.agentName == agentName && session.pollable))
 		{
 			cancelTimer(schedule);
 			return;
@@ -224,10 +227,8 @@ class PlanUsageService
 			schedule.cancelTimer = null;
 			// Process reaping can precede the exit callback when stdout remains open.
 			auto source = latestAliveSource(agentName);
-			if (source is null)
-				return;
 			auto currentPeriod = periodForAgent(schedule.agentName, schedule.driver);
-			if (schedule.inFlight)
+			if (source is null || schedule.inFlight)
 			{
 				auto interval = currentPeriod.timespan.value;
 				armTimer(agentName, schedule, interval, interval);
@@ -351,10 +352,11 @@ version (unittest)
 	private final class TestUsageSource : PlanUsageSource
 	{
 		bool running = true;
+		bool frozen;
 		uint requests;
 		Promise!PlanUsageReport pending;
 
-		@property bool planUsageAvailable() { return running; }
+		@property bool planUsageAvailable() { return running && !frozen; }
 		string unsupportedReason;
 		@property string planUsageUnsupportedReason() { return unsupportedReason; }
 		@property void onPlanUsage(void delegate(PlanUsageReport) callback) {}
@@ -500,10 +502,105 @@ unittest // Each configured agent has independent refresh periods and usage rows
 	assert(first.requests == 2 && second.requests == 2);
 }
 
+@("Plan-usage polling skips the newest Codex source while frozen")
+unittest
+{
+	import core.time : seconds;
+
+	auto fixture = new UsageTestFixture;
+	fixture.configure("{codex: {driver: codex, usage_polling_period: {timespan: {seconds: 5}}}}");
+	auto older = new TestUsageSource;
+	auto newer = new TestUsageSource;
+	fixture.service.sessionStarted(1, older, "codex", AgentDriver.codex);
+	fixture.now += 1.seconds;
+	fixture.service.sessionStarted(2, newer, "codex", AgentDriver.codex);
+	older.settle();
+
+	newer.frozen = true;
+	fixture.fire();
+	assert(older.requests == 2 && newer.requests == 0);
+	older.settle();
+
+	newer.frozen = false;
+	fixture.fire();
+	assert(older.requests == 2 && newer.requests == 1);
+	newer.settle();
+}
+
+version (linux)
+@("Antigravity usage polling skips a frozen worker and selects it again after thaw")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import std.conv : octal;
+	import std.file : mkdir, mkdirRecurse, setAttributes, write;
+	import cydo.agent.drivers.agy : AgyAgent, AgySession, attachAgyUsageScopeFixture;
+	import cydo.agent.process : liveAgentProcesses, withAgentProcessRegistryForTest;
+	import cydo.foundation.testing : HangGuard, TestDir;
+	import cydo.runtime.launch.environment : resolveNativeHistoryProfile;
+	import cydo.runtime.launch.types : ProcessLaunch;
+
+	auto scratch = TestDir("agy-usage-freeze");
+	enum scopePath = "/run-agy.scope";
+	auto scopeDir = scratch.path ~ scopePath;
+	mkdir(scopeDir);
+	write(scopeDir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+	write(scopeDir ~ "/cgroup.procs", "");
+	write(scopeDir ~ "/cgroup.freeze", "0");
+
+	auto agent = new AgyAgent;
+	ProcessLaunch launch;
+	launch.workDir = scratch.path;
+	launch.sandbox.env["HOME"] = scratch.path;
+	launch.nativeHistoryRule = agent.nativeHistoryRule;
+	launch.nativeHistoryProfile = resolveNativeHistoryProfile(launch.sandbox, launch.nativeHistoryRule);
+	mkdirRecurse(launch.nativeHistoryProfile.root);
+	launch.executablePath = scratch.path ~ "/agy";
+	write(launch.executablePath, q"SH
+#!/bin/sh
+if [ "$1" = usage ]; then
+	printf '%s\n' '{"command":{"name":"usage","data":{"groups":[{"name":"Gemini","buckets":[{"id":"test","window":"5h","remaining_fraction":0.95,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}'
+	exit
+fi
+while IFS= read -r line; do :; done
+SH");
+	setAttributes(launch.executablePath, octal!700);
+
+	withAgentProcessRegistryForTest({
+		auto fixture = new UsageTestFixture;
+		fixture.configure("{agy: {driver: agy, usage_polling_period: never}}");
+		auto session = cast(AgySession) agent.createSession(1, null, launch);
+		auto guard = HangGuard("Antigravity usage polling across freeze and thaw", { session.kill(); });
+		scope (exit) guard.cancel();
+		session.onExit = (int) { guard.cancel(); };
+		bool polledAfterThaw;
+		session.onWorkerSpawned = {
+			attachAgyUsageScopeFixture(session, scratch.path, scopePath, {
+				fixture.service.sessionStarted(1, session, "agy", AgentDriver.agy);
+				fixture.configure("{agy: {driver: agy, usage_polling_period: {timespan: {seconds: 5}}}}");
+				assert(liveAgentProcesses().length == 1);
+
+				session.setFrozen(true);
+				fixture.fire();
+				assert(liveAgentProcesses().length == 1);
+				session.setFrozen(false);
+				fixture.fire();
+				assert(liveAgentProcesses().length == 2);
+				polledAfterThaw = true;
+				session.kill();
+			});
+		};
+		socketManager.loop();
+		guard.assertNotFired();
+		assert(polledAfterThaw);
+	});
+}
+
+@("Time-only polling skips an unavailable source and resumes when it thaws")
 unittest
 {
 	auto fixture = new UsageTestFixture;
-	enum config = "{claude: {usage_polling_period: {turns: 1, timespan: {seconds: 5}}}}";
+	enum config = "{claude: {usage_polling_period: {timespan: {seconds: 5}}}}";
 	fixture.configure(config);
 	auto source = new TestUsageSource;
 	fixture.service.sessionStarted(1, source, "claude", AgentDriver.claude);
@@ -511,19 +608,20 @@ unittest
 	source.running = false;
 
 	fixture.fire();
-	assert(source.requests == 1);
-	assert(fixture.timer is null);
+	assert(source.requests == 1 && fixture.delay == 5.seconds);
 	fixture.configure(config);
 	fixture.service.observeEvent(1, `{"type":"turn/result"}`);
 	fixture.service.sessionStarted(2, source, "claude", AgentDriver.claude);
 	fixture.service.sessionEnded(2);
-	assert(source.requests == 1);
-	assert(fixture.timer is null);
+	fixture.fire();
+	assert(source.requests == 1 && fixture.delay == 5.seconds);
 
-	auto replacement = new TestUsageSource;
-	fixture.service.sessionStarted(3, replacement, "claude", AgentDriver.claude);
-	assert(replacement.requests == 1);
-	assert(fixture.timer !is null);
+	source.running = true;
+	fixture.fire();
+	assert(source.requests == 2);
+	source.settle();
+	fixture.service.sessionEnded(1);
+	assert(fixture.timer is null);
 }
 
 unittest

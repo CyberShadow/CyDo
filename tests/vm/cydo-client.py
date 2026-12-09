@@ -16,12 +16,14 @@ from websockets.sync.client import connect
 HANG_TIMEOUT = 540
 
 
-def receive(ws, deadline, *, allow_exit=False, allow_diagnostic=False):
+def receive(ws, deadline, *, allow_exit=False, allow_diagnostic=False, allow_rejection=False):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("Timed out waiting for a matching CyDo message")
     message = json.loads(ws.recv(timeout=remaining))
-    if message.get("type") in ("error", "cydo/submission_rejected"):
+    if message.get("type") == "error" or (
+        message.get("type") == "cydo/submission_rejected" and not allow_rejection
+    ):
         raise RuntimeError(message)
     event = message.get("event", {})
     if (event.get("type") == "process/exit" and not allow_exit) or (
@@ -39,6 +41,48 @@ def wait_for(ws, message_type, **fields):
             message.get(key) == value for key, value in fields.items()
         ):
             return message
+
+
+def observe_held_death(ws, tid, task, ready):
+    def assert_paused(frame):
+        if frame.get("type") == "task_updated" and frame["task"]["tid"] == tid:
+            current = frame["task"]
+            assert current["paused"] and current["status"] == task["status"], current
+
+    assert task["paused"], task
+    ready.touch()
+    deadline = time.monotonic() + 30
+    while True:
+        frame = receive(ws, deadline)
+        assert_paused(frame)
+        event = frame.get("event", {})
+        if frame.get("tid") == tid and event.get("type") == "cydo/task_diagnostic":
+            if event["subject"] == "Agent process exited while paused; handled on Unpause":
+                assert event["severity"] == "info", event
+                break
+
+    # Wait longer than the ordinary two-second pipe-drain timeout.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            assert_paused(receive(ws, deadline))
+        except TimeoutError:
+            break
+
+    ws.send(json.dumps({"type": "unpause", "tid": tid}))
+    deadline = time.monotonic() + 30
+    exit_event = None
+    failed_task = None
+    while exit_event is None or failed_task is None:
+        frame = receive(ws, deadline, allow_exit=True, allow_diagnostic=True)
+        event = frame.get("event", {})
+        if frame.get("tid") == tid and event.get("type") == "process/exit":
+            exit_event = event
+        if frame.get("type") == "task_updated":
+            current = frame["task"]
+            if current["tid"] == tid and current["status"] == "failed" and not current["alive"]:
+                failed_task = current
+    return {"exit": exit_event, "task": failed_task}
 
 
 def observe_one_shot_cgroups(stop):
@@ -83,7 +127,12 @@ def run(args):
         cookies.save(ignore_discard=True)
     with connect("ws://localhost:3940/_/ws", origin=origin, open_timeout=HANG_TIMEOUT,
                  additional_headers={"Cookie": f"{session.name}={session.value}"}) as ws:
-        wait_for(ws, "tasks_list", complete=True)
+        tasks = {}
+        while True:
+            snapshot = wait_for(ws, "tasks_list")
+            tasks.update((task["tid"], task) for task in snapshot["tasks"])
+            if snapshot["complete"]:
+                break
         creating = args.command == "create-and-send"
         if creating:
             correlation_id = str(uuid.uuid4())
@@ -100,6 +149,19 @@ def run(args):
         else:
             tid = args.tid
 
+        if args.command == "snapshot":
+            return tasks[tid]
+        if args.command in ("pause", "unpause", "kill") and not getattr(args, "wait_turn", False):
+            ws.send(json.dumps({"type": args.command, "tid": tid}))
+            deadline = time.monotonic() + HANG_TIMEOUT
+            while True:
+                frame = receive(ws, deadline, allow_exit=args.command == "kill")
+                if frame.get("type") != "task_updated":
+                    continue
+                task = frame["task"]
+                if task["tid"] == tid and task["paused"] is (args.command == "pause"):
+                    return task
+
         ws.send(json.dumps({"type": "request_history", "tid": tid}))
         if args.command == "history":
             history = []
@@ -115,12 +177,26 @@ def run(args):
                 if frame.get("unconfirmedUserEvent"):
                     history.append(frame["unconfirmedUserEvent"])
         wait_for(ws, "task_history_end", tid=tid)
-        ws.send(json.dumps({
-            "type": "message",
-            "tid": tid,
-            "content": [{"type": "text", "text": args.text}],
-            "correlation_id": str(uuid.uuid4()),
-        }))
+        if args.command == "observe-held-death":
+            return observe_held_death(ws, tid, tasks[tid], args.ready)
+        nonce = str(uuid.uuid4())
+        if args.command == "unpause":
+            ws.send(json.dumps({"type": "unpause", "tid": tid}))
+        else:
+            ws.send(json.dumps({
+                "type": "message",
+                "tid": tid,
+                "content": [{"type": "text", "text": args.text}],
+                "correlation_id": nonce,
+            }))
+        if args.command == "expect-paused-rejection":
+            deadline = time.monotonic() + HANG_TIMEOUT
+            while True:
+                frame = receive(ws, deadline, allow_rejection=True)
+                if frame.get("type") == "cydo/submission_rejected":
+                    assert frame["tid"] == tid and frame["correlation_id"] == nonce, frame
+                    assert frame["kind"] == "validation" and frame["reason"] == "Task is paused", frame
+                    return frame
 
         titles = []
         text_items = {}
@@ -136,7 +212,7 @@ def run(args):
                 # The first update contains the provisional title from the prompt.
                 titles.append(message["title"])
             event = message.get("event", {})
-            if args.command == "kill-and-resume":
+            if args.command in ("kill-and-resume", "submit"):
                 # Wait until this submission has reached the process it is meant to kill.
                 sent = message.get("unconfirmedUserEvent", event)
                 if sent.get("item_type") == "user_message" and sent.get("text") == args.text:
@@ -180,6 +256,16 @@ kill.add_argument("tid", type=int)
 kill.add_argument("text")
 history = commands.add_parser("history")
 history.add_argument("tid", type=int)
+for mode in ("pause", "unpause", "kill", "snapshot", "submit", "expect-paused-rejection"):
+    command = commands.add_parser(mode)
+    command.add_argument("tid", type=int)
+    if mode in ("submit", "expect-paused-rejection"):
+        command.add_argument("text")
+    if mode == "unpause":
+        command.add_argument("--wait-turn", action="store_true")
+held_death = commands.add_parser("observe-held-death")
+held_death.add_argument("tid", type=int)
+held_death.add_argument("ready", type=Path)
 args = parser.parse_args()
 if args.command == "create-and-send":
     stop = Event()

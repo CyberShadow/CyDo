@@ -338,7 +338,7 @@ unittest
 
 	auto target = new GatedSubmissionSession;
 	app.taskSessionRunner = new GatedSubmissionRunner(app, target);
-	app.tasks[tid].beginConfirmedNativeUndo();
+	app.tasks[tid].beginConfirmedNativeUndo((int) {});
 
 	// The entry guard precedes idle-start/active-steer work. It rejects both
 	// paths to the task's subscribers without materializing a message.
@@ -367,7 +367,7 @@ unittest
 		"Refused funnel delivery must report native rejection");
 	assert(ws.sent.length == 4, "Funnel refusal must not emit a socket error");
 
-	app.tasks[tid].markNativeUndoUnverified();
+	app.tasks[tid].markNativeUndoUnverified((int) {});
 	app.handleUserMessage(ws, WsMessage(type: "message", tid: tid,
 		correlation_id: "00000000-0000-4000-8000-000000000001"));
 	assert(ws.sent.length == 6);

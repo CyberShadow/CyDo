@@ -439,7 +439,8 @@ private string[] buildAgyAcpCmd(string exe, string geminiDir, string appDataName
 private AcpProcess spawnAgyAcp(ProcessLaunch launch, AcpWorkerHandler handler,
 	string processLabel, string serverLabel,
 	string clientCapabilities = `{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}`,
-	bool bypassPermissions = true, string disposableProfile = null, void delegate() release = null)
+	bool bypassPermissions = true, string disposableProfile = null, void delegate() release = null,
+	string memoryScopeSlice = null)
 {
 	auto profileDir = disposableProfile is null ? launch.nativeHistoryProfile.root : disposableProfile;
 	auto env = launch.sandbox.env.dup;
@@ -471,7 +472,8 @@ private AcpProcess spawnAgyAcp(ProcessLaunch launch, AcpWorkerHandler handler,
 	// Keep the memory-limit wrapper in prefix. ACP memory-kill attribution
 	// is deferred until the session can report it for OOM recovery.
 	return new AcpProcess(
-		SandboxInitLaunch(prefix, cmd, launch.bwrapIndex, requireNonInitParent: true),
+		SandboxInitLaunch(prefix, cmd, launch.bwrapIndex,
+			memoryScopeSlice, requireNonInitParent: true),
 		env, launch.workDir, processLabel, handler, opts, release);
 }
 
@@ -641,6 +643,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private AgyUpdateTranslator translator_;
 	private AgyUpdateTranslator replayTranslator_;
 	private SessionOutput output_;
+	private SessionOutput.Barrier pauseOutput_;
 	private SessionEnding ending_;
 
 	private AgyWorkerLifecycle lifecycle_;
@@ -659,6 +662,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	private void delegate(string) onStderr_;
 	private void delegate(int) onExit_;
 	private void delegate() onReaped_;
+	private void delegate() onHeldReaped_;
+	private void delegate() onPauseAvailabilityChanged_;
 	private void delegate() onToolCallsAbandoned_;
 	private void delegate() onToolCallsClosed_;
 	private Promise!string delegate(PermissionPrompt, PermissionEscalation) permissionRequestHandler_;
@@ -695,6 +700,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			}
 			lifecycle_.leaseGranted();
 			server_ = spawnWorker(this);
+			server_.onHeldReaped = onHeldReaped_;
 			server_.onReaped = {
 				if (onReaped_)
 					onReaped_();
@@ -976,6 +982,8 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 				lifecycle_.opened();
 				finishSessionStart(toJson(openingSource_));
 				openingSource_ = null;
+				if (onPauseAvailabilityChanged_)
+					server_.whenLaunchSettled(onPauseAvailabilityChanged_);
 				advance();
 			}
 			break;
@@ -1033,18 +1041,26 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		// Hold the user echo and turn/working behind a barrier until the App's
 		// submission-acceptance continuation runs on the next tick.
 		auto barrier = new SessionOutput.Barrier;
+		// App acceptance also publishes a provisional history row. Queue it
+		// before the echo barrier so Pause holds that row while writes proceed.
+		output_.afterHeld({
+			prompt.receipt.fulfill(AgentSubmissionReceipt.appServerAccepted);
+			output_.commit(barrier);
+		});
 		ItemStartedEvent userEv;
 		userEv.item_id = format("user-%s", prompt.correlationId.length ? prompt.correlationId : "msg");
 		userEv.item_type = "user_message";
 		userEv.text = extractContentText(prompt.content);
 		userEv.content = cast(ContentBlock[]) prompt.content;
 		userEv.correlation_id = prompt.correlationId;
-		output_.publishEcho(barrier, TranslatedEvent(toJson(userEv), null, AbsTime.init, 0));
+		output_.hold(barrier);
+		auto echo = TranslatedEvent(toJson(userEv), null, AbsTime.init, 0);
 		if (resumeSessionId_.length == 0)
 		{
 			userEv.is_replay = true;
-			resumedHistoryEvents_ ~= TranslatedEvent(toJson(userEv), null, AbsTime.init, 0);
+			appendReplayAfterHeld([TranslatedEvent(toJson(userEv), null, AbsTime.init, 0)]);
 		}
+		output_.publish(echo);
 		output_.publish(TranslatedEvent(toJson(TurnWorkingEvent()), null, AbsTime.init, 0));
 
 		AcpPromptContentBlock[] blocks;
@@ -1057,9 +1073,6 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		}
 		if (blocks.length == 0)
 			blocks ~= AcpPromptContentBlock("text", "");
-
-		prompt.receipt.fulfill(AgentSubmissionReceipt.appServerAccepted);
-		output_.commit(barrier);
 
 		lifecycle_.begin(AgyOp.prompt);
 		server_.request("session/prompt", toJson(AcpSessionPromptParams(server_.boundSessionId, blocks)),
@@ -1091,7 +1104,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		foreach (event; translator_.flushOpenItems())
 			output_.publish(event);
 		if (resumeSessionId_.length == 0)
-			resumedHistoryEvents_ ~= replayTranslator_.flushOpenItems();
+			appendReplayAfterHeld(replayTranslator_.flushOpenItems());
 
 		if (failure !is null)
 		{
@@ -1159,7 +1172,10 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 	bool kill()
 	{
-		if (!canKill)
+		const killable = canKill;
+		if (frozen)
+			setFrozen(false);
+		if (!killable)
 			return false;
 		lifecycle_.requestEnd(EndMode.terminate);
 		rejectPendingPrompts(new Exception("Antigravity session killed"));
@@ -1168,11 +1184,36 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	}
 
 	@property bool canKill() const { return server_ !is null && server_.canKill; }
+	@property string pauseUnavailable() const
+	{
+		return lifecycle_.phase == AgyPhase.ready ? server_.pauseUnavailable : "Task is starting";
+	}
+	@property bool frozen() const { return server_ !is null && server_.frozen; }
+	void setFrozen(bool frozen)
+	{
+		server_.setFrozen(frozen);
+		if (frozen)
+		{
+			// Prompt writes still queue on the transport, but their local events
+			// must wait alongside the worker's held output.
+			pauseOutput_ = new SessionOutput.Barrier;
+			output_.hold(pauseOutput_);
+		}
+		else
+		{
+			output_.commit(pauseOutput_);
+			pauseOutput_ = null;
+		}
+	}
+	@property void onHeldReaped(void delegate() callback) { onHeldReaped_ = callback; }
+	@property void onPauseAvailabilityChanged(void delegate() callback) { onPauseAvailabilityChanged_ = callback; }
 	@property void onReaped(void delegate() callback) { onReaped_ = callback; }
 	@property string killScope() const { return "process"; }
 
 	void end(EndMode mode)
 	{
+		if (frozen)
+			setFrozen(false);
 		if (lifecycle_.phase >= AgyPhase.exited || !lifecycle_.requestEnd(mode))
 			return;
 		applyEnd(new Exception(startupFailure_.length > 0
@@ -1214,6 +1255,12 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 	}
 
 	@property void onToolCallsAbandoned(void delegate() dg) { onToolCallsAbandoned_ = dg; }
+	private void appendReplayAfterHeld(TranslatedEvent[] events)
+	{
+		if (events.length > 0)
+			output_.afterHeld({ resumedHistoryEvents_ ~= events; });
+	}
+
 	private DriverHistory liveHistory() @async
 	{
 		auto ready = new Promise!void;
@@ -1228,7 +1275,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 
 	@property void onPlanUsage(void delegate(PlanUsageReport)) {}
 	@property void onPlanUsageRejected(void delegate(string)) {}
-	@property bool planUsageAvailable() { return !inputClosed; }
+	@property bool planUsageAvailable() { return !inputClosed && !frozen; }
 
 	@property string planUsageUnsupportedReason()
 	{
@@ -1359,7 +1406,7 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 			goto case;
 		case AgyAdmission.turnOutput:
 			if (resumeSessionId_.length == 0 && upd.sessionUpdate != "user_message_chunk")
-				resumedHistoryEvents_ ~= replayTranslator_.translate(upd, raw);
+				appendReplayAfterHeld(replayTranslator_.translate(upd, raw));
 			foreach (ev; translator_.translate(upd, raw))
 				output_.publish(ev);
 		}
@@ -1466,8 +1513,10 @@ final class AgySession : AgentSession, DeferredProcessSession, DeferredToolCalls
 		rejectPendingPrompts(new Exception("Antigravity ACP server exited"));
 		if (onToolCallsAbandoned_)
 			onToolCallsAbandoned_();
-		if (onExit_)
-			onExit_(status);
+		output_.afterHeld({
+			if (onExit_)
+				onExit_(status);
+		});
 	}
 
 	void beginEnding(EndingCause cause, string reason)
@@ -1721,7 +1770,8 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 				if (spawnWorkerForTest_ !is null)
 					return spawnWorkerForTest_(handler);
 			return spawnAgyAcp(launch, handler, format("agy-%d", tid), "Antigravity ACP",
-				bypassPermissions: config.permissions.policy == "allow");
+				bypassPermissions: config.permissions.policy == "allow",
+				memoryScopeSlice: launch.sandbox.memoryScope.isNull ? null : launch.sandbox.memoryScope.get.host.slice);
 		});
 	}
 
@@ -2400,6 +2450,14 @@ unittest
 
 version (unittest) import cydo.foundation.testing : TestDir;
 
+version (linux) version (unittest) package(cydo)
+void attachAgyUsageScopeFixture(AgySession session, string root, string path, void delegate() onAttached)
+{
+	import cydo.agent.process : attachMemoryScopeFixture;
+
+	attachMemoryScopeFixture(__traits(getMember, session.server_, "process"), root, path, onAttached);
+}
+
 version (unittest) private final class AgyLifecycleFixture
 {
 	import core.sys.posix.fcntl : O_RDWR, open;
@@ -2591,6 +2649,33 @@ unittest
 		socketManager.loop();
 		assert(f.spawns.length == 0);
 	}
+}
+
+@("Antigravity reports pause availability after the startup overlay is loaded")
+unittest
+{
+	auto dir = TestDir("agy-pause-availability");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	f.start(null, "overlay");
+	string[] availability;
+	f.session.onPauseAvailabilityChanged = {
+		availability ~= f.session.pauseUnavailable;
+	};
+
+	assert(f.session.pauseUnavailable == "Task is starting");
+	socketManager.loop();
+	f.reply(`{"sessionId":"X"}`);
+	assert(f.methods == ["session/new", "session/load"]);
+	assert(f.session.pauseUnavailable == "Task is starting");
+	assert(availability.length == 0);
+
+	f.reply(`{"sessionId":"X"}`);
+	assert(f.session.pauseUnavailable == "Agent scope unavailable");
+	assert(availability == ["Agent scope unavailable"]);
+
+	f.session.end(EndMode.terminate);
+	f.finish();
 }
 
 @("Antigravity closes a session created after termination was requested")
@@ -2885,6 +2970,53 @@ unittest
 			close(fd);
 		f.assertLeaseFree();
 	}
+}
+
+@("Antigravity's cold live-history read excludes a buffered mailbox prompt until output release")
+unittest
+{
+	import std.algorithm : any, canFind;
+
+	auto dir = TestDir("agy-paused-history");
+	auto f = new AgyLifecycleFixture(dir.path);
+	scope (exit) f.assertWritesComplete();
+	f.start();
+	socketManager.loop();
+	f.reply(`{"sessionId":"X"}`);
+
+	auto session = cast(AgySession) f.session;
+	// Use the same output barrier as Pause with the ACP fixture transport.
+	auto pause = new SessionOutput.Barrier;
+	session.output_.hold(pause);
+	enum prompt = "buffered mailbox question";
+	bool accepted;
+	session.sendMessage([ContentBlock("text", prompt)], "question:1").then(
+		(AgentSubmissionReceipt) { accepted = true; }).ignoreResult();
+	socketManager.loop();
+	assert(!accepted && f.methods == ["session/new", "session/prompt"]);
+	assert(f.published("turn/working").length == 0);
+
+	bool readBefore, readAfter;
+	async({
+		auto history = session.liveHistory();
+		assert(!history.events.any!(event => event.translated.canFind(prompt)));
+		readBefore = true;
+	}).ignoreResult();
+	socketManager.loop();
+	assert(readBefore);
+
+	session.output_.commit(pause);
+	socketManager.loop();
+	async({
+		auto history = session.liveHistory();
+		assert(history.events.any!(event => event.translated.canFind(prompt)));
+		readAfter = true;
+	}).ignoreResult();
+	socketManager.loop();
+	assert(accepted && readAfter && f.published("turn/working").length == 1);
+	f.reply(`{"stopReason":"end_turn"}`);
+	session.end(EndMode.finishTurn);
+	f.finish();
 }
 
 @("Antigravity waits for live model configuration before dispatching a queued prompt")

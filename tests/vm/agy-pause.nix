@@ -1,0 +1,41 @@
+{ pkgs, cydoTest, mockApiSrc, claude, testsSrc }:
+
+pkgs.testers.runNixOSTest {
+  name = "cydo-agy-pause";
+
+  nodes.machine = {
+    imports = [ (import ./agent-scope-guest.nix { inherit cydoTest mockApiSrc claude testsSrc; }) ];
+    environment.systemPackages = [ pkgs.agy-cli ];
+    environment.etc."cydo-vm/agy-pause-client.py".source = ./agy-pause-client.py;
+    systemd.user.services.cydo = {
+      path = [ pkgs.agy-cli ];
+      environment = {
+        CYDO_AUTH = "disabled";
+        CYDO_LISTEN_ADDRESS = "127.0.0.1";
+        ANTIGRAVITY_APP_DATA_DIR = pkgs.lib.mkForce "/home/alice/.agy-probe";
+        CLOUD_CODE_URL = pkgs.lib.mkForce "http://127.0.0.1:9000";
+        DBUS_SESSION_BUS_ADDRESS = pkgs.lib.mkForce "unix:path=/tmp/agy-no-dbus";
+      };
+    };
+  };
+
+  testScript = builtins.readFile ./agent-scope-common.py + "\n" + ''
+    prepare_workspace("""default_agent: agy
+    workspaces:
+      local:
+        root: /home/alice/ws
+    """)
+    machine.succeed(alice("""mkdir -p ~/.agy-probe
+    (umask 077; cat > ~/.agy-probe/antigravity-oauth-token <<'JSON'
+    {"auth_method":"consumer","id_token_email":"fixture@example.invalid","token":{"access_token":"fixture","refresh_token":"fixture","token_type":"Bearer","expiry":"2099-01-01T00:00:00Z"}}
+    JSON
+    )
+    """))
+    machine.succeed(ctl("start cydo.service"))
+    machine.wait_for_open_port(3940)
+    status, _ = machine.execute(redirected(alice("python3 /etc/cydo-vm/agy-pause-client.py")))
+    print(stdout().decode())
+    assert status == 0, status
+    machine.succeed(ctl("stop cydo.service"))
+  '';
+}

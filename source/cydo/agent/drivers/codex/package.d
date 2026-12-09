@@ -1742,6 +1742,11 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 	private void delegate(string sessionId) nativeSessionPersistedHandler_;
 	private bool nativeSessionPersisted_;
 	private bool routeReady_;
+	private void delegate() pauseAvailabilityChanged;
+	@property void onPauseAvailabilityChanged(void delegate() callback)
+	{
+		pauseAvailabilityChanged = callback;
+	}
 	private Promise!void routeReadiness_;
 	private void delegate() routeReadyHandler_;
 	private Promise!void[] turnStartWaiters_;
@@ -1867,7 +1872,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 
 	@property bool planUsageAvailable()
 	{
-		return !inputClosed;
+		return !inputClosed && !frozen;
 	}
 
 	Promise!PlanUsageReport requestPlanUsage()
@@ -1875,7 +1880,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		enum closedMessage = "Codex session closed during plan usage refresh";
 		void requireOpen(string message = closedMessage)
 		{
-			if (!planUsageAvailable)
+			if (inputClosed)
 				throw new PlanUsageSourceClosed(message);
 		}
 
@@ -1963,6 +1968,8 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		enforce(threadId.length > 0,
 			"Codex route readiness requires a thread ID");
 		routeReady_ = true;
+		if (pauseAvailabilityChanged !is null)
+			server.whenLaunchSettled(pauseAvailabilityChanged);
 		if (auto ready = routeReadiness_)
 		{
 			routeReadiness_ = null;
@@ -3032,6 +3039,7 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 
 	void end(EndMode mode)
 	{
+		server.thawForEnd();
 		beginEnding(EndingCause.requested, "ending Codex session");
 		if (mode == EndMode.terminate)
 			server.terminate();
@@ -3116,6 +3124,15 @@ class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 		if (cb)
 			output_.afterHeld(() { cb(status); });
 	}
+
+	@property string pauseUnavailable() const
+	{
+		return routeReady_ ? server.pauseUnavailable : "Task is starting";
+	}
+
+	void setFrozen(bool frozen) { server.setFrozen(frozen); }
+	@property bool frozen() const { return server.frozen; }
+	@property void onHeldReaped(void delegate() callback) { server.onHeldReaped = callback; }
 
 	@property bool canKill() const { return alive_ && server.canKill; }
 	private void delegate() reapedHandler_;
@@ -8817,6 +8834,7 @@ private void testSharedCodexMemoryExit(bool oneShotFirst)
 	auto events = dir ~ "/memory.events.local";
 	write(events, "oom 0\noom_kill 0\n");
 	write(dir ~ "/cgroup.procs", "");
+	write(dir ~ "/cgroup.freeze", "0");
 
 	ProcessLaunch launch;
 	launch.nativeHistoryProfile = NativeHistoryProfile(AgentDriver.codex, scratch.path);
@@ -8883,6 +8901,11 @@ SH");
 		task.whenRouteReady().then({
 			assert(nativeId == "task-thread" && errors.length == 0);
 			attachMemoryScopeFixture(child, scratch.path, scopePath, {
+				assert(task.planUsageAvailable);
+				task.setFrozen(true);
+				assert(!task.inputClosed && !task.planUsageAvailable);
+				task.setFrozen(false);
+				assert(task.planUsageAvailable);
 				write(events, "oom 1\noom_kill 1\n");
 				child.sendMessage("release");
 			});
@@ -9369,6 +9392,44 @@ unittest // A usage read waits for readiness, checks auth, then reads all limit 
 	drainNextTicks();
 	assert(reports.length == 1 && reports[0].complete && reports[0].rows.length == 0);
 	assert(connection.sentMessages.length == 0);
+}
+
+@("A Codex usage refresh survives Pause between an RPC response and its continuation")
+unittest
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicks;
+
+	class FreezableServer : AppServerProcess
+	{
+		private bool frozen_;
+		this() { super(SandboxInitLaunch.init); }
+		override @property bool frozen() const { return frozen_; }
+		override void setFrozen(bool frozen) { frozen_ = frozen; }
+	}
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection, false, new FreezableServer);
+	auto session = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
+	PlanUsageReport[] reports;
+	session.requestPlanUsage().then((PlanUsageReport report) { reports ~= report; },
+		(Exception e) { assert(false, e.msg); }).ignoreResult();
+	drainNextTicks();
+
+	connection.respond(connection.takeRequest("account/read"),
+		oneShotPoolResult(`{"account":{"type":"chatgpt"}}`));
+	assert(connection.sentMessages.length == 0);
+	session.setFrozen(true);
+	assert(!session.planUsageAvailable && !session.inputClosed);
+	drainNextTicks();
+	auto limits = connection.takeRequest("account/rateLimits/read");
+	assert(reports.length == 0);
+
+	session.setFrozen(false);
+	connection.respond(limits, oneShotPoolResult(
+		`{"rateLimitsByLimitId":{"codex":{"limitId":"codex","limitName":null,"normalModelSlug":null,"primary":null,"secondary":null}}}`));
+	drainNextTicks();
+	assert(reports.length == 1 && reports[0].complete);
 }
 
 unittest // Absent and API-key accounts complete without a rate-limits RPC.

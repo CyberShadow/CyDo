@@ -2192,6 +2192,12 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 
 	private PendingRewind rewind_;
 	private Promise!void initialized_;
+	private bool controlInitialized, nativeStartupComplete;
+	private void delegate() pauseAvailabilityChanged;
+	@property void onPauseAvailabilityChanged(void delegate() callback)
+	{
+		pauseAvailabilityChanged = callback;
+	}
 	/// Whether this CLI version supports in-process `rewind_conversation`.
 	/// Unknown until the version is known and, for an unseen version, the
 	/// capability probe answered.
@@ -2453,7 +2459,11 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		static struct Request { string subtype; Hooks hooks; }
 		initialized_ = sendControlRequest(Request("initialize",
 			Hooks([Matcher([preToolUseCallbackId], "block")])))
-			.then((JSONFragment) {});
+			.then((JSONFragment) {
+				controlInitialized = true;
+				if (nativeStartupComplete)
+					process.whenLaunchSettled(pauseAvailabilityChanged);
+			});
 		initialized_.then(() {}, (Exception e) {
 			reportLineHandlerError("initialize response", new Exception(
 				"Claude did not register the permission policy hook: " ~ e.msg));
@@ -2477,7 +2487,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 
 	@property bool planUsageAvailable()
 	{
-		return alive && !inputClosed;
+		return alive && !inputClosed && !process.frozen;
 	}
 
 	Promise!PlanUsageReport requestPlanUsage()
@@ -2488,9 +2498,13 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			bool skip_behaviors;
 			bool detached;
 		}
+		enum closedMessage = "Claude session closed before requesting plan usage";
+		if (!planUsageAvailable)
+			return reject!(PlanUsageReport, Exception)(new PlanUsageSourceClosed(closedMessage));
+
 		return initialized_.then(() {
-			if (!planUsageAvailable)
-				return reject!(JSONFragment, Exception)(new PlanUsageSourceClosed("Claude session closed before requesting plan usage"));
+			if (!alive || inputClosed)
+				return reject!(JSONFragment, Exception)(new PlanUsageSourceClosed(closedMessage));
 			return sendControlRequest(Request("get_usage", true, true));
 		})
 			.then((JSONFragment fragment) => toPlanUsageReport(parseClaudeUsageReport(fragment.json)),
@@ -2646,6 +2660,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 
 	void end(EndMode mode)
 	{
+		process.thawForEnd();
 		import std.uuid : randomUUID;
 		if (mode == EndMode.terminate)
 			process.terminate();
@@ -2694,6 +2709,15 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			ending_.notify(reason);
 		}
 	}
+
+	@property string pauseUnavailable() const
+	{
+		return controlInitialized && nativeStartupComplete ? process.pauseUnavailable : "Task is starting";
+	}
+
+	void setFrozen(bool frozen) { process.setFrozen(frozen); }
+	@property bool frozen() const { return process.frozen; }
+	@property void onHeldReaped(void delegate() callback) { process.onHeldReaped = callback; }
 
 	@property bool canKill() const { return process.canKill; }
 	@property void onReaped(void delegate() callback) { process.onReaped = callback; }
@@ -3561,6 +3585,12 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 			emitEvent(TranslatedEvent(translateSessionInit(rawLine, agentName_), rawLine));
 			emitPluginDiagnostics(init.plugin_errors, lastPluginErrors_, "Plugin errors", rawLine);
 			emitPluginDiagnostics(init.plugin_warnings, lastPluginWarnings_, "Plugin warnings", rawLine);
+			if (!nativeStartupComplete)
+			{
+				nativeStartupComplete = true;
+				if (controlInitialized)
+					process.whenLaunchSettled(pauseAvailabilityChanged);
+			}
 			return;
 		}
 
@@ -13521,4 +13551,70 @@ unittest
 
 	verdict = ClaudeCodeAgent.historyPromptUuids(repeated ~ spaced ~ "\n");
 	assert(verdict.contains("prompt") && verdict.ambiguous("prompt"));
+}
+
+version (linux)
+@("Claude refuses pause during startup and excludes frozen sessions from plan usage")
+unittest
+{
+	import ae.net.asockets : socketManager;
+	import cydo.agent.process : attachMemoryScopeFixture, FixtureProcessCleanup;
+	import cydo.foundation.testing : HangGuard;
+	import std.conv : octal;
+	import std.file : mkdir, readText, setAttributes, write;
+
+	auto scratch = TestDir("claude-freezer");
+	enum scopePath = "/run-claude.scope";
+	auto dir = scratch.path ~ scopePath;
+	mkdir(dir);
+	write(dir ~ "/memory.events.local", "oom 0\noom_kill 0\n");
+	write(dir ~ "/cgroup.procs", "");
+	write(dir ~ "/cgroup.freeze", "0");
+
+	auto executable = scratch.path ~ "/claude";
+	// Drain requests without closing the agent stdout pipe before Pause.
+	write(executable, "#!/bin/sh\nwhile IFS= read -r line; do :; done\n");
+	setAttributes(executable, octal!700);
+	auto session = new ClaudeCodeSession(executable);
+	auto fixture = new FixtureProcessCleanup(session.process);
+	auto guard = HangGuard("Claude freeze and usage availability", &fixture.kill);
+	scope (exit) guard.cancel();
+	string startupReason, controlOnlyReason, readyReason;
+	bool availableBefore, availableFrozen, availableAfter;
+	bool readyPublished;
+	string atClose;
+	session.onPauseAvailabilityChanged = {
+		readyPublished = session.pauseUnavailable is null;
+	};
+	session.process.beforeInputClose = { atClose = readText(dir ~ "/cgroup.freeze"); };
+	session.onExit = (int status) { guard.cancel(); };
+	attachMemoryScopeFixture(session.process, scratch.path, scopePath, {
+		startupReason = session.pauseUnavailable;
+		session.initialized_.then(() {
+			controlOnlyReason = session.pauseUnavailable;
+			session.translateLiveLine(`{"type":"system","subtype":"init","session_id":"fixture-session","cwd":"/tmp","model":"fixture","claude_code_version":"fixture"}`);
+			readyReason = session.pauseUnavailable;
+			availableBefore = session.planUsageAvailable;
+			if (readyReason is null)
+			{
+				session.setFrozen(true);
+				availableFrozen = session.planUsageAvailable;
+				session.setFrozen(false);
+				availableAfter = session.planUsageAvailable;
+				session.setFrozen(true);
+				session.end(EndMode.finishTurn);
+			}
+			else
+				session.kill();
+		}).ignoreResult();
+		session.translateLiveLine(`{"type":"control_response","response":{"request_id":"`
+			~ pendingUsageTestRequestId(session) ~ `","subtype":"success","response":{}}}`);
+	});
+	socketManager.loop();
+	guard.assertNotFired();
+	assert(startupReason == "Task is starting", startupReason);
+	assert(controlOnlyReason == "Task is starting", controlOnlyReason);
+	assert(readyReason is null, readyReason);
+	assert(availableBefore && !availableFrozen && availableAfter);
+	assert(readyPublished && atClose == "0");
 }

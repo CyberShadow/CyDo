@@ -1,0 +1,94 @@
+import json
+from pathlib import Path
+from time import monotonic, sleep
+from uuid import uuid4
+
+from websockets.sync.client import connect
+
+project = Path("/home/alice/ws/proj")
+scopes = Path("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/cydo.slice")
+
+
+def send(kind, **fields):
+    ws.send(json.dumps(dict(type=kind, **fields)))
+
+
+def until(description, predicate):
+    deadline = monotonic() + 60
+    while (remaining := deadline - monotonic()) > 0:
+        frame = json.loads(ws.recv(timeout=remaining))
+        if predicate(frame):
+            return frame
+        if frame.get("type") in ("error", "cydo/submission_rejected"):
+            raise AssertionError((description, frame))
+    raise TimeoutError(description)
+
+
+def task_update(tid, predicate):
+    return until("task update", lambda f: f.get("type") == "task_updated"
+                 and f["task"]["tid"] == tid and predicate(f["task"]))["task"]
+
+
+def message(tid, prompt):
+    send("message", tid=tid, content=[dict(type="text", text=prompt)],
+         correlation_id=str(uuid4()))
+
+
+def turn_result(tid):
+    frame = until("turn result", lambda f: f.get("tid") == tid
+                  and f.get("event", {}).get("type") == "turn/result")
+    assert not frame["event"].get("is_error"), frame
+
+
+def create_ready(label):
+    nonce = str(uuid4())
+    send("create_task", workspace="local", project_path=str(project), entry_point="blank",
+         agent_name="agy", content=[], correlation_id=nonce)
+    tid = until("task created", lambda f: f.get("type") == "task_created"
+                and f.get("correlation_id") == nonce)["tid"]
+    send("request_history", tid=tid)
+    until("history", lambda f: f.get("type") == "task_history_end" and f["tid"] == tid)
+    message(tid, f'reply with "{label}"')
+    turn_result(tid)
+    task_update(tid, lambda task: task["alive"] and not task["isProcessing"])
+    return tid
+
+
+def assert_frozen():
+    deadline = monotonic() + 10
+    while monotonic() < deadline:
+        for path in scopes.glob("*/run-*.scope/cgroup.events"):
+            try:
+                if "frozen 1" in path.read_text().splitlines():
+                    for pid in (path.parent / "cgroup.procs").read_text().split():
+                        args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+                        if b"--acp" in args or b"acp" in args:
+                            return
+            except FileNotFoundError:
+                continue
+        sleep(0.1)
+    raise AssertionError("Antigravity worker was not frozen in its scope")
+
+
+with connect("ws://localhost:3940/_/ws", origin="http://localhost:3940") as ws:
+    until("initial tasks", lambda f: f.get("type") == "tasks_list" and f["complete"])
+    target = create_ready("pause-target-ready")
+    asker = create_ready("pause-asker-ready")
+    send("pause", tid=target)
+    paused = task_update(target, lambda task: task["paused"])
+    assert paused.get("pause_unavailable") is None, paused
+    assert_frozen()
+    message(asker, f"call ask {target} pause-mailbox-question")
+    task_update(target, lambda task: task["paused"] and task["isProcessing"])
+    with connect("ws://localhost:3940/_/ws", origin="http://localhost:3940") as reader:
+        reader.send(json.dumps(dict(type="request_history", tid=target)))
+        while True:
+            frame = json.loads(reader.recv(timeout=60))
+            assert "pause-mailbox-question" not in json.dumps(frame), frame
+            if frame.get("type") == "task_history_end" and frame.get("tid") == target:
+                break
+    send("unpause", tid=target)
+    task_update(target, lambda task: not task["paused"])
+    turn_result(target)
+    task_update(target, lambda task: task["alive"] and not task["isProcessing"])
+    print("Antigravity scope froze and the buffered mailbox prompt settled after Unpause")

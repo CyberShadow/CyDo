@@ -267,6 +267,16 @@ interface AgentSession
 	/// Force-kill the process backing this session and report whether it took effect.
 	bool kill();
 	@property bool canKill() const;
+	@property string pauseUnavailable() const;
+	/// Freeze the process and hold output, transport ending and exit callbacks.
+	/// Thaw and release on false, or just release if the process has been reaped.
+	/// A failed thaw leaves the hold intact. End and Kill also release.
+	/// Release is asynchronous and delivers output before held ending and exit.
+	void setFrozen(bool frozen);
+	@property bool frozen() const;
+	/// Informational only. Normal reap handling still waits for release.
+	@property void onHeldReaped(void delegate() callback);
+	@property void onPauseAvailabilityChanged(void delegate() callback);
 	@property void onReaped(void delegate() callback);
 	@property string killScope() const;
 

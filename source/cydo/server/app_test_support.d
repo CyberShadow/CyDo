@@ -352,6 +352,9 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 			deliverServerExit(0);
 	}
 	@property bool canKill() const { return !reapedForTest; }
+	@property string pauseUnavailable() const { return "Agent scope unavailable"; }
+	void setFrozen(bool frozen) { assert(0, "Test session has no freezer"); }
+	@property void onPauseAvailabilityChanged(void delegate() callback) {}
 	@property string killScope() const { return "test process"; }
 	BackgroundWork[] runningWork;
 	@property const(BackgroundWork)[] backgroundWork() { return runningWork; }
@@ -377,6 +380,8 @@ version (unittest) package(cydo.server) class GatedSubmissionSession : AgentSess
 	@property void onStderr(void delegate(string line) dg) { stderrHandler = dg; }
 	private SessionEnding ending_;
 	void delegate() reapedHandler;
+	@property bool frozen() const { return false; }
+	@property void onHeldReaped(void delegate() callback) {}
 	@property void onReaped(void delegate() callback) { reapedHandler = callback; }
 	@property void onEnding(void delegate(EndingCause, string) callback) { ending_.handler = callback; }
 	private void beginEnding(EndingCause cause)
@@ -415,6 +420,8 @@ version (unittest) package(cydo.server) final class GatedSubmissionRunner : Task
 			host.hasLiveBatchOwner = (int tid) => false;
 		if (host.shuttingDown is null)
 			host.shuttingDown = () => false;
+		if (host.pauseUnavailableReason is null)
+			host.pauseUnavailableReason = &app.pauseUnavailableReason;
 		if (host.pump is null)
 			host.pump = (int tid) => false;
 		if (host.publishTaskSnapshot is null)
@@ -725,6 +732,8 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			publicationOrder ~= "unconfirmed";
 		}
 		app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+			subscribers: &app.clientHub.subscribers,
+			publishTaskSnapshot: &app.broadcastTaskUpdate,
 			getTask: (int lookupTid) {
 				auto task = lookupTid in app.tasks;
 				return task is null ? null : task;
@@ -931,7 +940,7 @@ version (unittest) package(cydo.server) auto assertBrowserRejection(
 	return rejection;
 }
 
-version (unittest) package(cydo.server) enum HistorySubmissionCase { ordered, invalidWindow, disconnected }
+version (unittest) package(cydo.server) enum HistorySubmissionCase { ordered, invalidWindow, disconnected, paused }
 
 version (unittest) package(cydo.server) void testDeferredBrowserSubmission(HistorySubmissionCase scenario)
 {
@@ -951,6 +960,19 @@ version (unittest) package(cydo.server) void testDeferredBrowserSubmission(Histo
 	auto agent = new DriverHistoryTestAgent;
 	auto access = HistoryAccess.driverServed(agent,
 		NativeHistoryProfile(agent.driver, "/unused-profile"), "driver-session");
+	size_t wakes;
+	if (scenario == HistorySubmissionCase.paused)
+	{
+		auto host = TaskSessionRunnerHost(
+			persistTaskPaused: &app.persistence.setTaskPaused,
+			pauseUnavailableReason: &app.pauseUnavailableReason,
+		);
+		auto runner = new GatedSubmissionRunner(app, fixture.session, true, host);
+		runner.onLaunch = (int) { ++wakes; };
+		app.taskSessionRunner = runner;
+		task.status = TaskStatus.alive;
+		task.processQueue = new TaskProcessQueue(runner.makeProcessQueueSF(tid), ProcessState.Dead);
+	}
 	fixture.resolveHistoryWith((int) => TaskHistoryResolution.access(access));
 
 	enum first = "00000000-0000-4000-8000-0000000000a1";
@@ -968,7 +990,7 @@ version (unittest) package(cydo.server) void testDeferredBrowserSubmission(Histo
 	registerTestWebSocket(app, sender);
 	app.handleRequestHistory(sender, RequestHistory(tid: tid,
 		start_before: scenario == HistorySubmissionCase.invalidWindow ? 1 : 0));
-	app.handleUserMessage(sender, message);
+	app.handleWsMessage(sender, toJson(message));
 	if (scenario == HistorySubmissionCase.ordered)
 		app.handleUserMessage(sender, testBrowserSubmission(tid, "second", second));
 	assert(task.history.isLoading && sender.sent.length == 0 && fixture.session.sendCalls == 0);
@@ -976,6 +998,17 @@ version (unittest) package(cydo.server) void testDeferredBrowserSubmission(Histo
 	{
 		assert(sender.state == ConnectionState.connected);
 		sender.disconnect("sender left", DisconnectType.requested);
+	}
+	if (scenario == HistorySubmissionCase.paused)
+	{
+		app.handleWsMessage(sender, toJson(WsMessage(type: "pause", tid: tid)));
+		assert(task.paused && app.taskSessionRunner.sessionForTask(tid) is null);
+		app.handleWsMessage(sender, toJson(testBrowserSubmission(tid, "sent while paused", second)));
+		assert(task.history.isLoading);
+		assert(assertBrowserRejection(sender, second, tid,
+			BrowserSubmissionRejectionKind.validation)["reason"].str == "Task is paused");
+		assert(second !in task.cancelledNonces && second !in task.inFlightUiNonceLineage);
+		sender.sent = null;
 	}
 	read.fulfill(DriverHistory.init);
 	drainNextTicks();
@@ -1004,6 +1037,45 @@ version (unittest) package(cydo.server) void testDeferredBrowserSubmission(Histo
 	assert(historyEnd >= 0);
 	assert(sender.sent[0 .. historyEnd].countUntil!(frame =>
 		("unconfirmedUserEvent" in parseJSON(frame)) !is null) == -1);
+	if (scenario == HistorySubmissionCase.paused)
+	{
+		auto rejection = assertBrowserRejection(sender, first, tid, BrowserSubmissionRejectionKind.validation);
+		assert(rejection["reason"].str == "Task is paused");
+		assert(fixture.session.sendCalls == 0 && wakes == 0);
+		assert(task.turns.quiescent && !task.processQueue.alivePending && task.history.length == 0);
+		assert(first !in task.inFlightUiNonceLineage && first !in task.cancelledNonces);
+
+		app.handleWsMessage(sender, toJson(WsMessage(type: "unpause", tid: tid)));
+		drainNextTicks();
+		assert(!task.paused && wakes == 1 && fixture.session.sendCalls == 0);
+		app.handleWsMessage(sender, toJson(message));
+		drainNextTicks();
+		assert(fixture.session.correlations == [first] && wakes == 1);
+		fixture.session.accept(0, AgentSubmissionReceipt.appServerAccepted);
+		drainNextTicks();
+		assert(task.history.length == 1 && submissionRejectionCount(sender.sent) == 1);
+
+		task.paused = true;
+		assert(first in task.recentNonces);
+		auto before = sender.sent.length;
+		app.handleWsMessage(sender, toJson(message));
+		assert(sender.sent.length == before + 1);
+		auto duplicate = jsonParse!BrowserSubmissionDuplicateEvent(sender.sent[$ - 1]);
+		assert(duplicate.type == "cydo/submission_duplicate" && duplicate.browser_nonce == first);
+
+		task.cancelledNonces[second] = BrowserSubmissionRejection(
+			BrowserSubmissionRejectionKind.session_ended, "Session closed");
+		task.inFlightUiNonceLineage[third] = task.history.lineage;
+		app.handleWsMessage(sender, toJson(testBrowserSubmission(tid, "cancelled", second)));
+		auto cancelled = jsonParse!BrowserSubmissionRejectedEvent(sender.sent[$ - 1]);
+		assert(cancelled.correlation_id == second && cancelled.kind == BrowserSubmissionRejectionKind.session_ended
+			&& cancelled.reason == "Session closed");
+		before = sender.sent.length;
+		app.handleWsMessage(sender, toJson(testBrowserSubmission(tid, "in flight", third)));
+		assert(sender.sent.length == before && fixture.session.sendCalls == 1);
+		return;
+	}
+
 	foreach (i, text; ["first", "second", "third"])
 	{
 		assert(fixture.session.sendCalls > i);
@@ -1515,6 +1587,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		cancelExitBackgroundWork: (int tid) {},
 		spawnContinuation: (int tid) {},
 		spawnOnYieldContinuation: (int tid) {},
+		unparkMailbox: (int) {},
 		sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retry) {
 			++restartNudges;
 			return fixture.app.sendTaskMessage(tid, target, claim, [ContentBlock("text", "restart nudge")]);
@@ -2044,12 +2117,12 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				else
 				{
 					assert(task.processQueue.alivePending && old.sendCalls == 1);
-					task.beginConfirmedNativeUndo();
+					task.beginConfirmedNativeUndo((int) {});
 					while (task.processQueue.alivePending)
 						drainSubmissionTick();
 					assertHeld();
 					assert(task.turns.busy && old.sendCalls == 1 && runner.canWrite(createdTid, old));
-					task.clearNativeUndoRefusalBeforeDispatch();
+					task.clearNativeUndoRefusalBeforeDispatch((int) {});
 				}
 				assertClose();
 				assert(branchProbes == 0 && diskScans == 0,
@@ -2068,7 +2141,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				end();
 				assertHeld();
 				assert(yieldWakes == 1 && old.sendCalls == 1);
-				task.beginConfirmedNativeUndo();
+				task.beginConfirmedNativeUndo((int) {});
 				drainNextTicks();
 				assert(old.sendCalls == 1 && task.status != TaskStatus.failed && task.error.length == 0);
 				assert(!task.history.lastEventContents().canFind("Failed to request missing outputs"));
@@ -2076,7 +2149,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				break;
 			case "held End gate during native undo":
 				result();
-				task.beginConfirmedNativeUndo();
+				task.beginConfirmedNativeUndo((int) {});
 				end();
 				assert(yieldWakes == 0 && old.sendCalls == 1 && task.status != TaskStatus.failed);
 				assertClose();
@@ -2982,7 +3055,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 			if (scenario == "end-reload-wire")
 				fixture.app.taskSessionRunner.endTask(createdTid);
 			else
-				fixture.app.handleKillMsg(request);
+				fixture.app.handleKillMsg(fixture.socket, request);
 			drainNextTicks();
 			assert(old.closes == (scenario == "end-reload-wire" ? 1 : 0));
 			assert(old.stops == (scenario == "end-reload-wire" ? 0 : 1));
@@ -3329,7 +3402,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		else if (scenario == "kill before send")
 		{
 			old.exitsOnClose = true;
-			fixture.app.handleKillMsg(request);
+			fixture.app.handleKillMsg(fixture.socket, request);
 		}
 		else if (scenario != "crash supersedes send" && scenario != "shutdown wake"
 			&& scenario != "undo before exit")
@@ -3360,7 +3433,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		if (scenario == "undo before exit")
 		{
 			// The mutation owns the new lineage and settles it at the Dead grant.
-			task.undoStopInProgress = true;
+			task.setUndoStopInProgress(true, (int) {});
 			runner.requestDead(createdTid, {
 				task.history.reset(Watermark.none());
 				fixture.app.emitTaskReload(createdTid, TaskReloadReason.undo);
@@ -3375,7 +3448,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		if (scenario == "restart nudge")
 			runner.resumeActiveTask(createdTid, true);
 		if (scenario == "kill after send")
-			fixture.app.handleKillMsg(request);
+			fixture.app.handleKillMsg(fixture.socket, request);
 		bool reset = scenario.canFind("reset") || scenario == "undo before exit";
 		if (scenario.canFind("reset"))
 			task.history.reset(Watermark.none());
@@ -3790,7 +3863,10 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		attachClaudeRewindPrefix: &app.jsonlTracker.attachClaudeRewindPrefix,
 		sessionForTask: &app.sessionForTask,
 		nativeSessionState: &app.nativeSessionState,
-		historyOperationsChanged: &app.scheduleHistoryOperations,
+		historyOperationsChanged: (int tid) {
+			app.scheduleHistoryOperations(tid);
+			app.schedulePauseAvailability(tid);
+		},
 		writableSession: &app.taskSessionRunner.writableSession,
 
 		prepareHistoryForkDestination: (int, const ref HistoryAccess, const ref HistoryOperationLaunchContext) => HistoryForkDestination("backup", backup),
@@ -3826,16 +3902,38 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		app.onClaudeTranscriptRow(id, row, events);
 	};
 
+	string latestPublishedPauseReason(size_t since)
+	{
+		foreach_reverse (payload; fixture.socket.sent[since .. $])
+		{
+			if (jsonParse!TestPublicationProbe(payload).type != "task_updated")
+				continue;
+			auto task = jsonParse!TaskUpdatedMessage(payload).task;
+			if (task.tid == tid)
+				return task.pause_unavailable;
+		}
+		assert(false, "Expected a new task snapshot for Claude Undo");
+	}
+
+	const beforeSnapshot = fixture.socket.sent.length;
+	app.broadcastTaskUpdate(tid);
+	const initialPauseReason = latestPublishedPauseReason(beforeSnapshot);
+	enum undoPauseReason = "Undo is in progress";
+	assert(initialPauseReason != undoPauseReason);
+
 	app.handleWsMessage(fixture.socket, `{"type":"undo_task","tid":` ~ to!string(tid)
 		~ `,"anchor":"dead","dry_run":true,"correlation_id":"undo-preview"}`);
 	driver.answer(`{"canRewind":false}`);
 	auto preview = jsonParse!UndoPreviewMessage(fixture.socket.sent[$ - 1]);
 	enum undoCorrelation = "undo-confirmation";
+	const beforeAdmission = fixture.socket.sent.length;
 	app.handleWsMessage(fixture.socket, `{"type":"undo_task","tid":` ~ to!string(tid)
 		~ `,"anchor":"dead","revert_conversation":true,"expected_scope":` ~ toJson(preview.scope_)
 		~ `,"correlation_id":"` ~ undoCorrelation ~ `"}`);
 	drainNextTicks();
 	assert(td.nativeUndoState == NativeUndoState.inFlight, fixture.socket.sent.join("\n"));
+	assert(latestPublishedPauseReason(beforeAdmission) == undoPauseReason);
+	const beforeSettlement = fixture.socket.sent.length;
 
 	auto wireCount(string type)
 	{
@@ -3905,6 +4003,17 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		break;
 	}
 	drainNextTicks();
+	if (scenario == Scenario.exitBeforeMarker)
+	{
+		auto peer = new TestWebSocket;
+		scope (exit) peer.disconnectIfConnected("test complete", DisconnectType.requested);
+		registerTestWebSocket(app, peer);
+		app.broadcastTaskUpdate(tid);
+		auto snapshot = jsonParse!TaskUpdatedMessage(peer.sent[$ - 1]).task;
+		assert(snapshot.tid == tid && snapshot.pause_unavailable == "Task is ending", toJson(snapshot));
+	}
+	else
+		assert(latestPublishedPauseReason(beforeSettlement) == initialPauseReason);
 
 	if (scenario == Scenario.exitBeforeMarker || scenario == Scenario.markerMissingOnDisk
 		|| scenario == Scenario.refusal)
@@ -3913,7 +4022,7 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		assert(td.nativeUndoState == (refused ? NativeUndoState.idle : NativeUndoState.unverified));
 		assert(td.history.generation == generation && reloads == 0);
 		assert(wireCount("task_reload") == 0 && wireCount("undo_result") == 0);
-		auto errors = fixture.socket.sent
+		auto errors = fixture.socket.sent[beforeSettlement .. $]
 			.filter!(payload => jsonParse!TestPublicationProbe(payload).type == "error").array;
 		assert(errors.length == 1);
 		auto error = jsonParse!ErrorMessage(errors[0]);
@@ -4545,7 +4654,7 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 	}
 }
 
-version (unittest) package(cydo.server) enum RejectedYieldRetry { missingTemplate, stopped, blankRejection, launchFailure, blankLaunchFailure, endDuringLaunch, holdDuringLaunch, lateSuccess, lateError, resultBeforeRefusal }
+version (unittest) package(cydo.server) enum RejectedYieldRetry { missingTemplate, stopped, blankRejection, launchFailure, blankLaunchFailure, endDuringLaunch, holdDuringLaunch, lateSuccess, lateError, resultBeforeRefusal, heldReceiptAccepted, heldReceiptRejected }
 
 version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(RejectedYieldRetry retry)
 {
@@ -4561,10 +4670,13 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	mkdirRecurse(buildPath(root, "prompts"));
 	write(buildPath(root, "prompts", "blank.md"), "Blank prompt\n");
 	bool holdDuringLaunch = retry == RejectedYieldRetry.holdDuringLaunch;
-	if (holdDuringLaunch)
+	bool heldReceipt = retry == RejectedYieldRetry.heldReceiptAccepted || retry == RejectedYieldRetry.heldReceiptRejected;
+	if (holdDuringLaunch || heldReceipt)
 	{
 		mkdirRecurse(buildPath(root, "gates"));
 		write(buildPath(root, "gates", "missing_outputs.md"), "{{missing_outputs}}");
+		if (heldReceipt)
+			write(buildPath(root, "gates", "disk_cleanup.md"), "Clear the task scratch directory.");
 	}
 	auto configPath = buildPath(root, "task-types.yaml");
 	write(configPath, "task_types:\n  test:\n    model_class: large\n");
@@ -4585,6 +4697,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(
 		canReceiveAsk: (int tid) => true,
 		getTask: (int tid) => withTestProcessQueue(tid in app.tasks),
+		sessionForTask: &app.sessionForTask,
 		persistTaskDepResult: &app.persistence.setTaskDepResult,
 		persistResultText: &app.persistence.setResultText,
 		outputPath: (const TaskData* task) => "",
@@ -4654,6 +4767,55 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		app.agentsByName["claude"] = agent;
 		task.agentName = "claude";
 	}
+	if (heldReceipt)
+	{
+		class FreezerReceiptSession : GatedSubmissionSession
+		{
+			private bool frozen_;
+			override @property bool frozen() const { return frozen_; }
+			override @property string pauseUnavailable() const { return null; }
+			override void setFrozen(bool value) { frozen_ = value; }
+		}
+
+		auto session = new FreezerReceiptSession;
+		host.pauseUnavailableReason = () => cast(string) null;
+		host.persistTaskPaused = &app.persistence.setTaskPaused;
+		string[] publishedReasons;
+		host.pauseAvailabilityChanged = (int tid) {
+			if (tid == child)
+				publishedReasons ~= app.taskSessionRunner.pauseUnavailable(task, null);
+		};
+		app.taskSessionRunner = new GatedSubmissionRunner(app, session, false, host);
+		task.processQueue = new TaskProcessQueue(
+			app.taskSessionRunner.makeProcessQueueSF(child), ProcessState.Alive);
+
+		assert(app.workflowTools.hasLiveBatchOwner(child));
+		assert(app.taskSessionRunner.pauseUnavailable(task, null) is null);
+		app.requestYieldGateRetry(child, YieldGateFinding(YieldGate.diskCleanup, "excess scratch usage"));
+		drainNextTicks();
+		assert(session.sendCalls == 1 && task.turns.busy && !task.turns.turnOpen);
+		assert(app.taskSessionRunner.pauseTask(child) == "Task is starting");
+		assert(!task.paused && !session.frozen);
+		assert(publishedReasons[$ - 1] == "Task is starting");
+
+		if (retry == RejectedYieldRetry.heldReceiptRejected)
+		{
+			session.reject(0, "native gate submission rejected");
+			drainNextTicks();
+			assert(!task.paused && task.status == TaskStatus.failed && results.length == 1);
+		}
+		else
+		{
+			session.accept(0, AgentSubmissionReceipt.localEnqueued);
+			drainNextTicks();
+			assert(publishedReasons[$ - 1] is null);
+			assert(app.taskSessionRunner.pauseTask(child) is null && task.paused && session.frozen);
+			assert(app.taskSessionRunner.unpauseTask(child) is null && !task.paused && !session.frozen);
+			assert(task.status == TaskStatus.active && results.length == 0);
+		}
+		return;
+	}
+
 	if (liveSession)
 	{
 		task.agentSessionId = "yielded-session";
@@ -4767,7 +4929,8 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	string reason;
 	final switch (retry)
 	{
-		case RejectedYieldRetry.endDuringLaunch, RejectedYieldRetry.holdDuringLaunch: assert(0);
+		case RejectedYieldRetry.endDuringLaunch, RejectedYieldRetry.holdDuringLaunch,
+			RejectedYieldRetry.heldReceiptAccepted, RejectedYieldRetry.heldReceiptRejected: assert(0);
 		case RejectedYieldRetry.missingTemplate, RejectedYieldRetry.stopped,
 			RejectedYieldRetry.lateSuccess, RejectedYieldRetry.lateError, RejectedYieldRetry.resultBeforeRefusal:
 			reason = "Prompt file not found: gates/missing_outputs.md";
@@ -4818,7 +4981,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 		{
 			WsMessage stop;
 			stop.tid = child;
-			app.handleKillMsg(stop);
+			app.handleKillMsg(fixture.socket, stop);
 			assert(task.wasKilledByUser);
 		}
 		else

@@ -342,6 +342,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				gateClaim = runner.claimTurn(tid, TurnPurpose.gate);
 				assert(Persistence(dbPath, Durability.fast).loadTasks()[1].naggedYieldGates.contains(finding.gate));
 			},
+			unparkMailbox: (int) {},
 			sendSystemRestartNudge: (int tid, AgentSession target, TurnClaim claim, bool retryToolCall) {
 				assert(tid == 2 && target is agent.session && !retryToolCall);
 				child.turns.accept(claim);
@@ -1739,7 +1740,7 @@ unittest
 		auto session = runner.sessionForTask(1);
 		assert(session !is null && session.alive);
 		auto generation = task.history.generation;
-		task.undoStopInProgress = true;
+		task.setUndoStopInProgress(true, (int) {});
 		enum failure = "independently settled child failure";
 		if (settledFailure)
 		{
