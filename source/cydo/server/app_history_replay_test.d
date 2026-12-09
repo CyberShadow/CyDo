@@ -726,18 +726,25 @@ unittest
 		string uuid;
 		@JSONOptional ContextTarget owner;
 	}
+	import cydo.protocol : BoundaryPatchEvent;
+
 	string[] indexed;
 	foreach (payload; fixture.submissionMessages)
 		if (!jsonParse!TestPublicationProbe(payload).type.length)
 			indexed ~= payload;
-	assert(td.history.length == 3 && indexed.length == 3);
-	foreach (i, uuid; ["prompt", "first", "second"])
+	assert(td.history.length == 4 && indexed.length == 4);
+	auto frame = jsonParse!TaskEventSeqEnvelope(indexed[1]);
+	auto patch = jsonParse!BoundaryPatchEvent(frame.event.json);
+	assert(frame.seq == 1 && jsonParse!int(frame.base.json) == 0);
+	assert(patch.type == "cydo/boundary_patch" && patch.boundary.get.anchor == "prompt");
+	foreach (i, seq; [0, 2, 3])
 	{
-		auto wire = parseRawTaskEnvelope(indexed[i]);
-		auto stored = parseRawTaskEnvelope(cast(string) td.history[i].toGC());
+		auto uuid = ["prompt", "first", "second"][i];
+		auto wire = parseRawTaskEnvelope(indexed[seq]);
+		auto stored = parseRawTaskEnvelope(cast(string) td.history[seq].toGC());
 		auto record = jsonParse!Record(wire.event);
 		assert(record.uuid == uuid && jsonParse!Record(stored.event) == record);
-		if (i > 0)
+		if (seq > 0)
 			assert(record.type == "agent/context" && record.owner.id == "prompt" && wire.event == stored.event);
 	}
 }
@@ -776,7 +783,7 @@ unittest
 		publishClaudeFixtureOwners(fixture, [prompt]);
 		write(path, prompt ~ "\n" ~ mirrored ~ "\n");
 		fixture.app.jsonlTracker.ingestMirrorRows(tid, [mirrored]);
-		assert(td.history.length == 2);
+		assert(collectClaudeContext(fixture).length == 1);
 
 		auto generation = td.history.generation;
 		fixture.app.emitTaskReload(tid, TaskReloadReason.continuation);
@@ -784,7 +791,6 @@ unittest
 		write(path, prompt ~ "\n" ~ mirrored ~ "\n" ~ unmirrored ~ "\n");
 		fixture.app.jsonlTracker.finalReconcileJsonlIfPresent(tid);
 		fixture.app.jsonlTracker.finalReconcileJsonlIfPresent(tid);
-		assert(td.history.length == 3);
 
 		auto live = collectClaudeContext(fixture);
 		fixture.app.jsonlTracker.invalidateLineage(tid);
@@ -938,7 +944,9 @@ unittest
 	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
 	publishClaudeFixtureOwners(fixture, [prompt]);
 	auto replay = fixture.app.runtimeState.registeredAgent("claude").createHistoryReplay();
-	assert(td.history.length == 2);
+	auto promptEvent = jsonParse!ItemStartedEvent(
+		extractEventFromEnvelope(cast(string) td.history[1].toGC()));
+	assert(promptEvent.item_type == "user_message" && promptEvent.uuid == "prompt");
 	auto envelope = cast(string) td.history[0].toGC();
 	assert(extractEventFromEnvelope(envelope) == replay.translateHistoryLine(malformed, 1)[0].translated);
 	fixture.app.jsonlTracker.ingestMirrorRows(tid, [
@@ -1145,7 +1153,11 @@ unittest
 			assert(td.nativeSubmission(nativeOne).tailState == SubmissionTailState.pending
 				&& td.nativeSubmission(nativeTwo).tailState == SubmissionTailState.pending);
 			foreach (message; fixture.submissionMessages[publicationStart .. $])
-				assert(!message.canFind(`"type":"task_history_boundary_replaced"`));
+			{
+				auto envelope = jsonParse!TestPublicationProbe(message);
+				if (envelope.event.json.length)
+					assert(jsonParse!TestPublicationProbe(envelope.event.json).type != "cydo/boundary_patch");
+			}
 			fixture.app.jsonlTracker.startJsonlWatch(tid);
 			fixture.app.jsonlTracker.ingestMirrorRows(tid, rows[10 .. $]);
 		}
@@ -1153,9 +1165,10 @@ unittest
 			fixture.app.jsonlTracker.ingestMirrorRows(tid, rows);
 		assert(td.nativeSubmission(nativeOne).tailState == SubmissionTailState.absorbed
 			&& td.nativeSubmission(nativeTwo).tailState == SubmissionTailState.absorbed);
-		import cydo.protocol : HistoryBoundaryKind, TaskHistoryBoundaryReplacedEnvelope;
+		import cydo.protocol : HistoryBoundaryKind, BoundaryPatchEvent;
 
 		size_t canonicalBoundaries;
+		size_t canonicalSeq;
 		foreach (index; 0 .. td.history.length)
 		{
 			auto envelope = jsonParse!TestPublicationProbe(cast(string) td.history.opIndex(index).unsafeContents);
@@ -1175,18 +1188,24 @@ unittest
 			if (item.item_type == "user_message" && item.uuid == "native-user"
 				&& item.history_boundary.kind == HistoryBoundaryKind.user
 				&& item.history_boundary.anchor == "native-user")
+			{
+				canonicalSeq = index;
 				++canonicalBoundaries;
+			}
 		}
 		assert(canonicalBoundaries == 1);
 		size_t canonicalReplacements;
 		foreach (message; fixture.submissionMessages[publicationStart .. $])
 		{
-			if (jsonParse!TestPublicationProbe(message).type != "task_history_boundary_replaced")
+			auto probe = jsonParse!TestPublicationProbe(message);
+			if (!probe.event.json.length || jsonParse!TestPublicationProbe(probe.event.json).type != "cydo/boundary_patch")
 				continue;
-			auto envelope = jsonParse!TaskHistoryBoundaryReplacedEnvelope(message);
-			auto item = jsonParse!ItemStartedEvent(envelope.event.json);
-			assert(item.uuid == "native-user" && item.history_boundary.kind == HistoryBoundaryKind.user
-				&& item.history_boundary.anchor == "native-user");
+			auto frame = jsonParse!TaskEventSeqEnvelope(message);
+			auto patch = jsonParse!BoundaryPatchEvent(frame.event.json);
+			assert(frame.tid == tid && frame.seq > canonicalSeq && frame.seq < td.history.length
+				&& jsonParse!int(frame.base.json) == canonicalSeq);
+			assert(!patch.native_uuid_ambiguous && patch.boundary.get.kind == HistoryBoundaryKind.user
+				&& patch.boundary.get.anchor == "native-user");
 			++canonicalReplacements;
 		}
 		assert(canonicalReplacements == 1);

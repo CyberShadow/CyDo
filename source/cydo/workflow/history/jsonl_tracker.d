@@ -110,7 +110,7 @@ struct JsonlTracker
 	TaskHistoryResolution delegate(int tid) resolveTaskHistory;
 	LiveHistoryWatchResolution delegate(int tid) resolveLiveHistoryWatch;
 	void delegate(int tid, string msg) sendToSubscribed;
-	void delegate(int tid, size_t seq, HistoryBoundary boundary, bool publish, ulong generation) onBoundaryResolved;
+	void delegate(int tid, size_t seq, HistoryBoundary boundary, ulong generation) onBoundaryResolved;
 	void delegate(int tid, const(string)[] newlyAmbiguous) onClaudePromptUuidsBecameAmbiguous;
 	void delegate(int tid, size_t seq) onClaudePromptBoundaryWithheld;
 	void delegate(int tid) onLineageInvalidated;
@@ -530,7 +530,7 @@ struct JsonlTracker
 						break;
 					*lives = (*lives)[j + 1 .. $];
 					*persisted = (*persisted)[i + 1 .. $];
-					resolveBoundary(tid, live.seq, candidate.boundary, true, current);
+					resolveBoundary(tid, live.seq, candidate.boundary, current);
 					published = true;
 					break;
 				}
@@ -674,7 +674,7 @@ struct JsonlTracker
 				if (i != persistedIndex)
 					remaining ~= candidate;
 			(*state).persistedByKind[kind] = remaining;
-			resolveBoundary(tid, live.seq, persisted.boundary, true, live.generation);
+			resolveBoundary(tid, live.seq, persisted.boundary, live.generation);
 		}
 	}
 
@@ -1662,7 +1662,7 @@ struct JsonlTracker
 	}
 
 	private void resolveBoundary(int tid, size_t seq, PersistedHistoryBoundary boundary,
-		bool publish, ulong generation)
+		ulong generation)
 	{
 		if (onBoundaryResolved is null)
 			return;
@@ -1689,7 +1689,7 @@ struct JsonlTracker
 				? HistoryBoundaryKind.user
 				: boundary.kind == PersistedHistoryBoundaryKind.provisional_user
 					? HistoryBoundaryKind.provisional_user : HistoryBoundaryKind.agent_turn,
-			boundary.checkpointUuid), publish, generation);
+			boundary.checkpointUuid), generation);
 	}
 }
 
@@ -1736,7 +1736,7 @@ unittest
 	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 	tracker.historyGeneration = (int) => 0;
 	string[] resolved;
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool, ulong) {
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
 		resolved ~= boundary.anchor ~ ":" ~ to!string(seq);
 	};
 	tracker.boundaryState[1] = JsonlTracker.BoundaryReconcileState.init;
@@ -1765,7 +1765,7 @@ unittest
 	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 	tracker.historyGeneration = (int) => 0;
 	string[] resolved;
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool, ulong) {
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
 		resolved ~= boundary.anchor ~ ":" ~ to!string(seq);
 	};
 	tracker.boundaryState[1] = JsonlTracker.BoundaryReconcileState.init;
@@ -1791,7 +1791,7 @@ unittest
 	tracker.historyGeneration = (int) => task.history.generation;
 	startTestClaudeFeed(tracker, 1);
 	string[] resolved;
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool, ulong) {
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
 		resolved ~= boundary.anchor ~ ":" ~ to!string(seq);
 	};
 
@@ -1831,7 +1831,7 @@ unittest
 	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 	tracker.historyGeneration = (int) => task.history.generation;
 	string[] resolved;
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary b, bool, ulong) { resolved ~= b.anchor; };
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary b, ulong) { resolved ~= b.anchor; };
 	string[] lines;
 	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { lines ~= row; };
 	tracker.noteLiveBoundaryCandidate(1, 0,
@@ -1866,10 +1866,10 @@ unittest
 	tracker.historyGeneration = (int) => task.history.generation;
 	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 	string[] published;
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool publish, ulong) {
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
 		assert(seq == 4);
 		assert(boundary.kind == HistoryBoundaryKind.user);
-		assert(publish);
+
 		published ~= boundary.anchor;
 	};
 
@@ -1897,11 +1897,11 @@ unittest
 		setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 		startTestClaudeFeed(tracker, 1);
 		string[] publishedCheckpoints;
-		tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool publish, ulong) {
+		tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
 			assert(seq == 4);
 			assert(boundary.kind == HistoryBoundaryKind.user);
 			assert(boundary.anchor == uuid);
-			assert(publish);
+
 			publishedCheckpoints ~= boundary.checkpoint_uuid;
 		};
 
@@ -1947,7 +1947,7 @@ unittest
 	setTestLiveContext(tracker, 1, new ClaudeCodeAgent(), true);
 	string[] rows;
 	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { rows ~= row; };
-	tracker.onBoundaryResolved = (int, size_t, HistoryBoundary, bool, ulong) {
+	tracker.onBoundaryResolved = (int, size_t, HistoryBoundary, ulong) {
 		assert(false, "resumed attachment must not resolve a pre-existing boundary");
 	};
 	tracker.noteLiveBoundaryCandidate(1, 4,
@@ -2166,9 +2166,9 @@ unittest
 		}
 		rows ~= row;
 	};
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool publish, ulong) {
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
 		assert(rows == [attachment, legacy]);
-		assert(seq == 7 && publish);
+		assert(seq == 7);
 		resolved ~= boundary.anchor;
 	};
 	tracker.noteLiveBoundaryCandidate(1, 7,
@@ -2214,8 +2214,8 @@ unittest
 	string[] rows;
 	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { rows ~= row; };
 	string[] resolved;
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool publish, ulong) {
-		assert(publish);
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
+
 		resolved ~= boundary.anchor ~ ":" ~ to!string(seq);
 	};
 
@@ -2386,7 +2386,7 @@ unittest
 	ulong current = 2;
 	tracker.historyGeneration = (int) => current;
 	string[] resolved;
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool, ulong) {
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
 		resolved ~= boundary.anchor ~ ":" ~ to!string(seq);
 	};
 	tracker.boundaryState[1] = JsonlTracker.BoundaryReconcileState.init;
@@ -2424,8 +2424,7 @@ unittest
 	task.history.reset(Watermark.none());
 	tracker.historyGeneration = (int) => task.history.generation;
 	string[] resolved;
-	tracker.onBoundaryResolved = (int tid, size_t seq, HistoryBoundary boundary, bool,
-		ulong generation) {
+	tracker.onBoundaryResolved = (int tid, size_t seq, HistoryBoundary boundary, ulong generation) {
 		if (tracker.historyGeneration(tid) == generation)
 			resolved ~= boundary.anchor ~ ":" ~ to!string(seq);
 	};
@@ -2460,7 +2459,7 @@ unittest
 	tracker.getTask = (int tid) => &tasks[tid];
 	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 	tracker.historyGeneration = (int) => 0;
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool, ulong) {
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
 		resolved ~= boundary.anchor ~ ":" ~ to!string(seq);
 	};
 	// Live callback first: the canonical persisted identity resolves the queued live event.
@@ -2546,7 +2545,7 @@ unittest
 	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 	tracker.historyGeneration = (int) => 0;
 	string[] resolved;
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool, ulong) {
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
 		resolved ~= boundary.anchor ~ ":" ~ to!string(seq);
 	};
 
@@ -2697,7 +2696,7 @@ unittest
 	tracker.getTask = (int) => &task;
 	tracker.historyGeneration = (int) => task.history.generation;
 	string[] resolved;
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool, ulong) {
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
 		resolved ~= boundary.anchor ~ ":" ~ to!string(seq);
 	};
 	string[] lines;
@@ -2728,7 +2727,7 @@ unittest
 	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 	tracker.historyGeneration = (int) => 0;
 	string[] resolved;
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool, ulong) {
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
 		resolved ~= boundary.anchor ~ ":" ~ to!string(seq);
 	};
 	tracker.boundaryState[1] = JsonlTracker.BoundaryReconcileState.init;
@@ -2778,8 +2777,8 @@ unittest
 		tracker.historyGeneration = (int) => task.history.generation;
 		startTestClaudeFeed(tracker, 1);
 		string[] resolved;
-		tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool publish, ulong) {
-			assert(seq == 1 && publish);
+		tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
+			assert(seq == 1);
 			resolved ~= boundary.anchor;
 		};
 		if (liveFirst) tracker.noteLiveBoundaryCandidate(1, 1, `{"type":"turn/stop","uuid":"X","api_block_count":2}`);
@@ -3021,8 +3020,8 @@ unittest
 		startTestClaudeFeed(tracker, 1, path);
 		string[] published;
 		tracker.onHistoryError = (int t, string body) { assert(false, body); };
-		tracker.onBoundaryResolved = (int t, size_t seq, HistoryBoundary boundary, bool publish, ulong generation) {
-			assert(publish);
+		tracker.onBoundaryResolved = (int t, size_t seq, HistoryBoundary boundary, ulong generation) {
+
 			published ~= boundary.anchor;
 		};
 
@@ -3117,8 +3116,8 @@ unittest
 		diagnosedTasks ~= tid;
 		diagnostics ~= body;
 	};
-	tracker.onBoundaryResolved = (int tid, size_t, HistoryBoundary boundary, bool publish, ulong) {
-		assert(publish && boundary.anchor == "Y");
+	tracker.onBoundaryResolved = (int tid, size_t, HistoryBoundary boundary, ulong) {
+		assert(boundary.anchor == "Y");
 		publishedTasks ~= tid;
 	};
 
@@ -3193,7 +3192,7 @@ unittest
 		tracker.historyGeneration = (int) => task.history.generation;
 		startTestClaudeFeed(tracker, 1);
 		string[] resolved;
-		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
+		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, ulong) {
 			resolved ~= boundary.anchor;
 		};
 		tracker.noteLiveBoundaryCandidate(1, 1, `{"type":"turn/stop","uuid":"X","api_block_count":2}`);
@@ -3246,7 +3245,7 @@ unittest
 		tracker.historyGeneration = (int) => task.history.generation;
 		startTestClaudeFeed(tracker, 1);
 		size_t[] resolved;
-		tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool, ulong) {
+		tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
 			assert(boundary.anchor == "X");
 			resolved ~= seq;
 		};
@@ -3289,7 +3288,7 @@ unittest
 		tracker.getTask = (int) => &task;
 		tracker.historyGeneration = (int) => task.history.generation;
 		string[] resolved;
-		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
+		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, ulong) {
 			resolved ~= boundary.anchor;
 		};
 		startTestClaudeFeed(tracker, 1);
@@ -3372,7 +3371,7 @@ unittest
 		int[] appends;
 		tracker.onUndoHistoryAppended = (int tid) { appends ~= tid; };
 		string[] resolved;
-		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
+		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, ulong) {
 			resolved ~= boundary.anchor;
 		};
 		startTestClaudeFeed(tracker, 1);
@@ -3444,7 +3443,7 @@ unittest
 			tracker.historyGeneration = (int) => task.history.generation;
 			startTestClaudeFeed(tracker, 1);
 			string[] resolved;
-			tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
+			tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, ulong) {
 				resolved ~= boundary.anchor;
 			};
 
@@ -3506,7 +3505,7 @@ unittest
 		tracker.getTask = (int) => &task;
 		tracker.historyGeneration = (int) => task.history.generation;
 		string[] resolved;
-		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
+		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, ulong) {
 			resolved ~= boundary.anchor;
 		};
 
@@ -3571,7 +3570,7 @@ unittest
 			tracker.getTask = (int) => &task;
 			tracker.historyGeneration = (int) => task.history.generation;
 			string[] resolved;
-			tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
+			tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, ulong) {
 				resolved ~= boundary.anchor;
 			};
 
@@ -3658,7 +3657,7 @@ unittest
 			HistoryAccess(agent, context.profile, context.sessionId, path));
 		string[] received;
 		tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { received ~= row; };
-		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary, bool, ulong) {
+		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary, ulong) {
 			assert(false, "Resume bookkeeping cannot resolve a live boundary");
 		};
 
@@ -3777,8 +3776,8 @@ unittest
 	tracker.historyGeneration = (int) => task.history.generation;
 	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 	size_t[] resolved;
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool publish, ulong generation) {
-		assert(boundary.anchor == "reply" && publish);
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong generation) {
+		assert(boundary.anchor == "reply");
 		assert(generation == task.history.generation);
 		resolved ~= seq;
 	};
@@ -3845,8 +3844,8 @@ unittest
 	string[] received;
 	size_t[] published;
 	tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { received ~= row; };
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool publish, ulong generation) {
-		assert(publish && generation == task.history.generation && boundary.anchor == "reply");
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong generation) {
+		assert(generation == task.history.generation && boundary.anchor == "reply");
 		published ~= seq;
 	};
 	tracker.startJsonlWatch(1);
@@ -3902,8 +3901,8 @@ unittest
 			string[] received;
 			string[] published;
 			tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) { received ~= row; };
-			tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool publish, ulong) {
-				assert(seq == 7 && publish);
+			tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
+				assert(seq == 7);
 				published ~= boundary.anchor;
 			};
 			startTestClaudeFeed(tracker, 1, path);
@@ -3974,7 +3973,7 @@ unittest
 	tracker.getTask = (int tid) => &tasks[tid];
 	tracker.historyGeneration = (int) => 0;
 	size_t[] resolved;
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool, ulong) {
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
 		assert(boundary.anchor == "later-user");
 		resolved ~= seq;
 	};
@@ -5105,7 +5104,7 @@ unittest
 			diagnostics ~= body;
 		};
 		string[] boundaries;
-		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
+		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, ulong) {
 			boundaries ~= boundary.anchor;
 		};
 
@@ -5147,8 +5146,8 @@ unittest
 		setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 		startTestClaudeFeed(tracker, 1, path);
 		string[] published, delivered;
-		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool publish, ulong) {
-			if (publish) published ~= boundary.anchor;
+		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, ulong) {
+			published ~= boundary.anchor;
 		};
 		tracker.onClaudeTranscriptRow = (int, string row, TranslatedEvent[]) {
 			delivered ~= row;
@@ -5201,8 +5200,8 @@ unittest
 		setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 		startTestClaudeFeed(tracker, 1, path);
 		string[] published;
-		tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool publish, ulong) {
-			if (publish) published ~= format!"%s:%s"(seq, boundary.anchor);
+		tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
+			published ~= format!"%s:%s"(seq, boundary.anchor);
 		};
 
 		// Older stdout echoes may have no native ID. The persisted rows do.
@@ -5284,8 +5283,8 @@ unittest
 		return true;
 	};
 	string[] published;
-	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, bool publish, ulong) {
-		if (publish) published ~= format!"%s:%s"(seq, boundary.anchor);
+	tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary boundary, ulong) {
+		published ~= format!"%s:%s"(seq, boundary.anchor);
 	};
 
 	write(path, content);
@@ -5376,7 +5375,7 @@ unittest
 		string[] diagnostics;
 		tracker.onHistoryError = (int, string body) { diagnostics ~= body; };
 		size_t[] published;
-		tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary, bool, ulong) {
+		tracker.onBoundaryResolved = (int, size_t seq, HistoryBoundary, ulong) {
 			published ~= seq;
 		};
 
@@ -5423,7 +5422,7 @@ unittest
 	JsonlTracker tracker;
 	tracker.getTask = (int) => &task;
 	tracker.historyGeneration = (int) => task.history.generation;
-	tracker.onBoundaryResolved = (int, size_t, HistoryBoundary, bool, ulong) {};
+	tracker.onBoundaryResolved = (int, size_t, HistoryBoundary, ulong) {};
 	tracker.onHistoryError = (int, string message) { throw new Exception(message); };
 	auto agent = new ClaudeCodeAgent();
 	setTestLiveContext(tracker, tid, agent, true);
@@ -5543,8 +5542,8 @@ private void testClaudePromptVerdictRewrite(bool sameSize)
 
 	string[] published, ambiguous;
 	size_t[] withheld;
-	tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool publish, ulong) {
-		if (publish) published ~= boundary.anchor;
+	tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, ulong) {
+		published ~= boundary.anchor;
 	};
 	tracker.onClaudePromptUuidsBecameAmbiguous = (int, const(string)[] uuids) {
 		ambiguous ~= uuids;
@@ -5682,7 +5681,7 @@ unittest
 		startTestClaudeFeed(tracker, 1, path);
 
 		HistoryBoundary[] resolved;
-		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
+		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, ulong) {
 			resolved ~= boundary;
 		};
 		write(path, prompt ~ "\n" ~ withdrawn ~ "\n");

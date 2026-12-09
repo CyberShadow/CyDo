@@ -542,7 +542,6 @@ it("dispatches a valid ask result and ignores its out-of-window target", () => {
         state = reduceMessage(state, event, seq, ts, refs);
       },
       onUnconfirmedUserMessage: null,
-      onHistoryBoundaryReplaced: null,
       onControlMessage: null,
       reportClientError: (message) => {
         throw new Error(message);

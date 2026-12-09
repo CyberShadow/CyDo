@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  type HarnessClient,
+  HarnessClient,
   WaitTimeoutError,
 } from "../../web/src/headless/client";
 import { expect, type ProbeView } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
+import { liveBoundaryPatches } from "../lib/history-wire";
 import { harnessTest } from "../lib/harness";
 import { assistantText } from "../lib/rendered-fixtures";
 import { endTask } from "../lib/session-lifecycle";
@@ -62,7 +63,7 @@ function userPrompt(turn: string) {
 
 // These tests require conversation undo and canonical undo boundaries; agy lacks JSONL undo.
 harnessTest(
-  "all agents publish canonical boundary replacements without duplicate transcript messages",
+  "all agents publish canonical boundary patches without duplicate transcript messages",
   { except: ["pi", "agy"], because: "Pi and agy lack conversation undo." },
   async ({ client, agentType }) => {
     const bootstrap = "boundary-bootstrap";
@@ -79,6 +80,26 @@ harnessTest(
     client.sendMessage(tid, targetPrompt);
     // master undo-claude-live-middle.spec.ts:206
     await expect(assistantText(view, turn)).toBeVisible();
+    if (agentType === "claude") {
+      const liveUser = await waitForUserHistoryAnchor(client, tid, turn);
+      const liveReply = await assistantUndoAnchor(client, tid, view, turn);
+      const replay = new HarnessClient();
+      try {
+        await replay.waitForTaskList();
+        await replay.reloadHistory(tid);
+        assert.equal(
+          await waitForUserHistoryAnchor(replay, tid, turn),
+          liveUser,
+        );
+        assert.equal(
+          await assistantUndoAnchor(replay, tid, taskView(replay, tid), turn),
+          liveReply,
+        );
+        replay.assertHealthy();
+      } finally {
+        replay.close();
+      }
+    }
     const frames = client.rawFrames as readonly any[];
     // Codex and Copilot publish user boundaries with the emitted row. End can
     // replay the same message in a new history generation.
@@ -91,25 +112,24 @@ harnessTest(
     // master undo-claude-live-middle.spec.ts:214
     await waitForSocketAssertion(
       client,
-      "canonical boundary replacements",
+      "canonical boundary patches",
       function assertCanonicalBoundaries() {
-        const replacements = frames.filter(
-          (frame) =>
-            frame?.type === "task_history_boundary_replaced" &&
-            typeof frame?.seq === "number" &&
-            typeof frame?.event?.history_boundary?.anchor === "string",
+        const replacements = liveBoundaryPatches(frames).filter(
+          ({ patch }) =>
+            patch.tid === tid &&
+            typeof patch.event.boundary?.anchor === "string",
         );
         // master undo-claude-live-middle.spec.ts:221
         assert.ok(replacements.length > 0);
         // master undo-claude-live-middle.spec.ts:222
         assert.equal(
-          new Set(replacements.map((frame) => frame.seq)).size,
+          new Set(replacements.map(({ patch }) => patch.base)).size,
           replacements.length,
         );
         // master undo-claude-live-middle.spec.ts:230
         assert.deepEqual(
           new Set(
-            replacements.map((frame) => frame.event.history_boundary.kind),
+            replacements.map(({ patch }) => patch.event.boundary?.kind),
           ),
           new Set(
             userBoundaryAtEmission ? ["agent_turn"] : ["user", "agent_turn"],
@@ -117,7 +137,6 @@ harnessTest(
         );
         const targetUsers = (liveFrames ?? frames).filter(
           (frame) =>
-            frame?.type !== "task_history_boundary_replaced" &&
             frame?.event?.type === "item/started" &&
             frame?.event?.item_type === "user_message" &&
             !frame?.event?.is_meta &&
@@ -130,25 +149,22 @@ harnessTest(
         );
         // master undo-claude-live-middle.spec.ts:248
         assert.equal(targetUsers.length, 1);
-        const targetSeq = targetUsers[0]?.seq;
         // master undo-claude-live-middle.spec.ts:250
         assert.equal(
           replacements.filter(
-            (frame) =>
-              frame.seq === targetSeq &&
-              frame.event.history_boundary.kind === "user",
+            ({ patch, target }) =>
+              target === targetUsers[0] &&
+              patch.event.boundary?.kind === "user",
           ).length,
           userBoundaryAtEmission ? 0 : 1,
         );
-        for (const replacement of replacements) {
+        for (const { patch, target } of replacements) {
           // master undo-claude-live-middle.spec.ts:258
+          assert.ok(target && patch.base < patch.seq);
+          assert.ok(target.event);
           assert.ok(
-            frames.some(
-              (frame) =>
-                frame?.type !== "task_history_boundary_replaced" &&
-                frame?.seq === replacement.seq &&
-                !frame?.event?.history_boundary,
-            ),
+            !("history_boundary" in target.event) ||
+              !target.event.history_boundary,
           );
         }
       },
@@ -345,7 +361,12 @@ harnessTest(
       assistantView,
       "assistant-undo-selected",
     );
-    await waitForReplyBoundary(client, assistantTid, assistantView, "assistant-undo-later");
+    await waitForReplyBoundary(
+      client,
+      assistantTid,
+      assistantView,
+      "assistant-undo-later",
+    );
     const assistantPreview = await previewUndo(client, assistantTid, selected);
     await confirmConversationUndo(client, assistantTid, assistantPreview);
     // master undo-claude-live-middle.spec.ts:445
@@ -446,9 +467,8 @@ harnessTest(
     const cursor = client.frames.length;
     try {
       writeFileSync(replyRelease, "");
-      await client.waitFor(
-        "Claude Stop hook holds the turn result",
-        () => existsSync(stopReached),
+      await client.waitFor("Claude Stop hook holds the turn result", () =>
+        existsSync(stopReached),
       );
       await client.waitFor(
         "joined reply makes the Undo preview stale",
@@ -477,9 +497,8 @@ harnessTest(
       assert.deepEqual(client.tasks.get(tid)!.historyOperations, operations);
       assert.ok(client.tasks.get(tid)!.isProcessing);
       for (const frame of taskFrames(client, tid, cursor)) {
-        if ("type" in frame) {
-          assert.notEqual(frame.type, "task_history_boundary_replaced");
-        } else {
+        if (!("type" in frame)) {
+          assert.notEqual(frame.event.type, "cydo/boundary_patch");
           assert.notEqual(frame.event.type, "turn/result");
           assert.notEqual(frame.event.type, "turn/working");
           assert.equal(

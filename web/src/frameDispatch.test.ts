@@ -19,7 +19,6 @@ function handlers() {
   return {
     onTaskMessage: vi.fn(),
     onUnconfirmedUserMessage: vi.fn(),
-    onHistoryBoundaryReplaced: vi.fn(),
     onControlMessage: vi.fn(),
     reportClientError: vi.fn(),
   };
@@ -27,10 +26,6 @@ function handlers() {
 
 describe.each([
   ["receipt", { tid: 1, seq: 3, unconfirmedUserEvent: user }],
-  [
-    "boundary replacement",
-    { type: "task_history_boundary_replaced", tid: 1, seq: 3, event: user },
-  ],
   ["control message", { type: "task_history_end", tid: 1 }],
 ] as const)("%s references", (_, frame) => {
   it.each(["base", "anchor_base", "launcher_base", "row_base"])(
@@ -40,7 +35,9 @@ describe.each([
       expect(() => {
         dispatchServerFrame({ ...frame, [field]: null }, callbacks);
       }).toThrow(
-        `Unexpected ${field} on ${"type" in frame ? frame.type : "unconfirmed user event"}`,
+        `Unexpected ${field} on ${
+          "type" in frame ? frame.type : "unconfirmed user event"
+        }`,
       );
       for (const callback of Object.values(callbacks))
         expect(callback).not.toHaveBeenCalled();
@@ -135,6 +132,30 @@ it("rejects row_base on item abandonment", () => {
       handlers(),
     );
   }).toThrow("Unexpected row_base on item/abandoned");
+});
+
+it.each([
+  [undefined, "Missing history base on cydo/boundary_patch"],
+  [null, "Null history base on cydo/boundary_patch"],
+  [3, "Invalid history base reference (base)"],
+])("rejects an invalid boundary patch base %s", (base, message) => {
+  const callbacks = handlers();
+  expect(() => {
+    dispatchServerFrame(
+      {
+        tid: 1,
+        seq: 3,
+        base,
+        event: {
+          type: "cydo/boundary_patch",
+          boundary: null,
+          native_uuid_ambiguous: true,
+        },
+      },
+      callbacks,
+    );
+  }).toThrow(message);
+  expect(callbacks.onTaskMessage).not.toHaveBeenCalled();
 });
 
 it("rejects anchor_base on a context frame without a setup anchor", () => {
@@ -247,7 +268,12 @@ describe.each([
         callbacks,
       );
     }).toThrow(
-      `Invalid history base reference (${field === "anchor_base" && (seq === undefined || !Number.isSafeInteger(seq)) ? "base" : field})`,
+      `Invalid history base reference (${
+        field === "anchor_base" &&
+        (seq === undefined || !Number.isSafeInteger(seq))
+          ? "base"
+          : field
+      })`,
     );
     expect(callbacks.onTaskMessage).not.toHaveBeenCalled();
   });

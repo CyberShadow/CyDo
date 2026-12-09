@@ -1488,21 +1488,15 @@ export function replaceHistoryBoundaryIn(
   event: AgnosticEvent & { history_boundary?: HistoryBoundary },
   seq: number,
 ): SessionState {
-  if (seq < s.historyWindowStart) return s;
-
-  const boundary = event.history_boundary;
+  const boundary =
+    event.type === "cydo/boundary_patch"
+      ? event.boundary
+      : event.history_boundary;
   const isUserBoundary =
     !boundary ||
     boundary.kind === "user" ||
     boundary.kind === "provisional_user";
   const expectedType = isUserBoundary ? "user" : "assistant";
-  const eventMatchesBoundary = isUserBoundary
-    ? event.type === "item/started" && event.item_type === "user_message"
-    : event.type === "turn/stop";
-  if (!eventMatchesBoundary)
-    throw new Error(
-      "Replacement event identity does not match history boundary",
-    );
   let message: DisplayMessage | undefined;
   for (let i = s.messages.length - 1; i >= 0; i--) {
     const candidate = s.messages[i]!;
@@ -1533,11 +1527,10 @@ export function replaceHistoryBoundaryIn(
     throw new Error(
       `History replacement matched ${rawMatches} raw contributions at seq ${seq}`,
     );
-  const existing = raw[rawIndex] as Partial<
-    Pick<AgnosticEvent, "type"> &
-      Pick<ItemStartedEvent, "item_type" | "item_id"> &
-      Pick<TurnStopEvent, "uuid">
-  >;
+  const existing = (message.originalUserEvent ?? raw[rawIndex]) as (
+    | ItemStartedEvent
+    | TurnStopEvent
+  ) & { native_uuid_ambiguous?: boolean };
   const existingMatchesBoundary = isUserBoundary
     ? existing.type === "item/started" && existing.item_type === "user_message"
     : existing.type === "turn/stop";
@@ -1545,15 +1538,31 @@ export function replaceHistoryBoundaryIn(
     throw new Error(
       "Replacement target identity does not match history boundary",
     );
+  if (event.type === "cydo/boundary_patch") {
+    const patched = { ...existing };
+    if (event.boundary) patched.history_boundary = event.boundary;
+    else delete patched.history_boundary;
+    if (event.native_uuid_ambiguous) patched.native_uuid_ambiguous = true;
+    else delete patched.native_uuid_ambiguous;
+    event = patched;
+  }
+  const eventMatchesBoundary = isUserBoundary
+    ? event.type === "item/started" && event.item_type === "user_message"
+    : event.type === "turn/stop";
+  if (!eventMatchesBoundary)
+    throw new Error(
+      "Replacement event identity does not match history boundary",
+    );
   if (
-    isUserBoundary &&
-    existing.item_id !==
-      (event as Partial<Pick<ItemStartedEvent, "item_id">>).item_id
+    existing.type === "item/started" &&
+    event.type === "item/started" &&
+    existing.item_id !== event.item_id
   )
     throw new Error("Replacement target item identity does not match");
   if (
-    !isUserBoundary &&
-    existing.uuid !== (event as Pick<TurnStopEvent, "uuid">).uuid
+    existing.type === "turn/stop" &&
+    event.type === "turn/stop" &&
+    existing.uuid !== event.uuid
   )
     throw new Error("Replacement target turn identity does not match");
   const t = b.object(s);
@@ -1574,6 +1583,9 @@ function reduceItemStartedUserMessage(
 ): SessionState {
   const { local_command_recovery: localCommandRecovery, ...displayEvent } =
     event;
+  const source = localCommandRecovery
+    ? { rawSource: displayEvent, originalUserEvent: event }
+    : { rawSource: event };
   const content = event.content ?? [];
   const blocks =
     content.length > 0 ? content : [{ type: "text" as const, text: "" }];
@@ -1640,7 +1652,7 @@ function reduceItemStartedUserMessage(
       isCompactSummary: event.isCompactSummary || undefined,
       parentToolUseId: event.parent_tool_use_id,
       extraFields: mergeExtras(getExtras(event), contentExtras(content)),
-      rawSource: localCommandRecovery ? displayEvent : event,
+      ...source,
       seq,
       uuid: event.uuid,
       nativeId: event.uuid,
@@ -1676,7 +1688,7 @@ function reduceItemStartedUserMessage(
     isCompactSummary: event.isCompactSummary || undefined,
     parentToolUseId: event.parent_tool_use_id,
     extraFields: mergeExtras(getExtras(event), contentExtras(content)),
-    rawSource: localCommandRecovery ? displayEvent : event,
+    ...source,
     seq,
     uuid: event.uuid,
     nativeId: event.uuid,

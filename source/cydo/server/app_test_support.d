@@ -704,11 +704,11 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			app.historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
 		};
 		app.jsonlTracker.onBoundaryResolved = (int resolvedTid, size_t seq,
-			HistoryBoundary boundary, bool publish, ulong generation) {
+			HistoryBoundary boundary, ulong generation) {
 			auto task = resolvedTid in app.tasks;
 			if (task is null || task.history.generation != generation)
 				return;
-			app.historyPipeline.backfillHistoryBoundary(resolvedTid, seq, boundary, publish);
+			app.historyPipeline.backfillHistoryBoundary(resolvedTid, seq, boundary);
 		};
 		app.archiveManager = new ArchiveManager(ArchiveManagerHost(
 			tryGetTask: (int lookupTid, out ArchiveTaskSnapshot snapshot) {

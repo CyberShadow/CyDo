@@ -2411,6 +2411,7 @@ ask item start/completion: ask      decoded questions                           
 ask item result: ask                decoded answers and optional comment        no
 agent/context: base                 tool or message identified by owner         no
 agent/context: anchor_base          context message identified by setup_anchor  no
+cydo/boundary_patch: base           exact patched event sequence                 no
 
 Confirmation lists contain strictly ascending origins and are absent when empty.
 
@@ -2458,14 +2459,12 @@ package(cydo) string sequencedUserReceipt(string stored, size_t seq, Base base)
 		~ (base.confirmed.length ? `,"confirmed_bases":` ~ Base.wire(base.confirmed).json : "") ~ "}").idup;
 }
 
-@WireSemantics(`History-boundary enrichment of a canonical sequenced event after persistence correlation.`)
-struct TaskHistoryBoundaryReplacedEnvelope
+@WireSemantics("A boundary patch assigns boundary and native UUID ambiguity to the earlier event named by base. Null clears the boundary.")
+struct BoundaryPatchEvent
 {
-	string type = "task_history_boundary_replaced";
-	int tid;
-	int seq;
-	long ts;
-	@TSType("AgnosticEvent") JSONFragment event;
+	string type = "cydo/boundary_patch";
+	Nullable!HistoryBoundary boundary;
+	bool native_uuid_ambiguous;
 }
 
 @WireSemantics("Pi's started reply accepts the opening submission. If the opener's echo is rewritten, CyDo retains that acceptance and records the rewrite as a cydo/task_diagnostic.")
@@ -2656,18 +2655,6 @@ unittest
 			&& !json.canFind(`"user_message"`) && !json.canFind(`"is_meta"`)
 			&& !json.canFind(`"meta"`));
 	}
-}
-
-unittest
-{
-	import cydo.foundation.json : toJson;
-	auto boundary = HistoryBoundary("anchor", HistoryBoundaryKind.user, "checkpoint");
-	auto replacement = toJson(TaskHistoryBoundaryReplacedEnvelope("task_history_boundary_replaced", 7, 4, 9,
-		JSONFragment(`{"type":"item/started","item_type":"user_message","history_boundary":` ~ toJson(boundary) ~ `}`)));
-	auto ordinary = toJson(TaskEventSeqEnvelope(7, 4, 9,
-		JSONFragment(`{"type":"item/started","item_type":"user_message"}`)));
-	assert(replacement == `{"type":"task_history_boundary_replaced","tid":7,"seq":4,"ts":9,"event":{"type":"item/started","item_type":"user_message","history_boundary":{"anchor":"anchor","kind":"user","checkpoint_uuid":"checkpoint"}}}`);
-	assert(ordinary == `{"tid":7,"seq":4,"ts":9,"event":{"type":"item/started","item_type":"user_message"}}`);
 }
 
 unittest

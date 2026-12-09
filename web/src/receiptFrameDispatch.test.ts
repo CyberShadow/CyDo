@@ -15,7 +15,6 @@ it.each([{}, { base: -1 }, { base: 3 }, { base: "1" }])(
         },
         {
           onTaskMessage: null,
-          onHistoryBoundaryReplaced: null,
           onUnconfirmedUserMessage: null,
           onControlMessage: null,
           reportClientError: (message) => {

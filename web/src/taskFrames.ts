@@ -492,7 +492,18 @@ export function reduceTaskEventIn(
   ts?: number,
   refs?: HistoryReferences,
 ): TaskState {
+  const replaying = isReplaying(task);
+  if (replaying && seq !== undefined) {
+    task = batch.object(task);
+    task.historyReceived = (task.historyReceived ?? 0) + 1;
+  }
   const beforeWindow = isLiveBeforeHistoryWindow(task, seq);
+  if (msg.type === "cydo/boundary_patch") {
+    const target = refs?.base;
+    if (target == null) throw new Error("Boundary patch requires a base");
+    if (target < task.historyWindowStart) return task;
+    return replaceHistoryBoundaryIn(batch, task, msg, target);
+  }
   const nonce = browserSubmissionNonce(msg);
   if (nonce !== undefined)
     task = recordStoredSubmissionIn(batch, task, nonce, "echo");
@@ -524,10 +535,10 @@ export function reduceTaskEventIn(
       updated.preReloadDrafts = drafts;
     }
   }
-  if (isReplaying(updated)) {
-    updated = batch.object(updated);
-    updated.historyReceived = (updated.historyReceived ?? 0) + 1;
-  } else if (msg.type === "turn/result" || msg.type === "process/exit") {
+  if (
+    !replaying &&
+    (msg.type === "turn/result" || msg.type === "process/exit")
+  ) {
     updated = batch.object(updated);
     updated.isProcessing = false;
   }

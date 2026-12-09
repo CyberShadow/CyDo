@@ -1088,11 +1088,11 @@ class App
 			historyPipeline.appendTaskDiagnostic(tid, "Failed to load session history", body);
 		};
 		jsonlTracker.onBoundaryResolved = (int tid, size_t seq, HistoryBoundary boundary,
-			bool publish, ulong generation) {
+			ulong generation) {
 			auto td = tid in tasks;
 			if (td is null || td.history.generation != generation)
 				return;
-			historyPipeline.backfillHistoryBoundary(tid, seq, boundary, publish);
+			historyPipeline.backfillHistoryBoundary(tid, seq, boundary);
 		};
 		jsonlTracker.onClaudePromptUuidsBecameAmbiguous = &historyPipeline.withholdAmbiguousClaudePrompts;
 		jsonlTracker.onClaudePromptBoundaryWithheld = &historyPipeline.withholdClaudePromptBoundary;

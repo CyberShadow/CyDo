@@ -13,7 +13,8 @@ export type HistoryReferenceKind =
   | "run"
   | "user"
   | "context"
-  | "row";
+  | "row"
+  | "boundary";
 
 interface Target {
   kind: HistoryReferenceKind;
@@ -50,6 +51,8 @@ export function historyReferenceTargets(
       return { base: { kind: "block", nullable: false } };
     case "item/permission":
       return { base: { kind: "block", nullable: true } };
+    case "cydo/boundary_patch":
+      return { base: { kind: "boundary", nullable: false } };
     case "cydo/item_enriched":
       return { base: { kind: "tool", nullable: false } };
     case "task/started":

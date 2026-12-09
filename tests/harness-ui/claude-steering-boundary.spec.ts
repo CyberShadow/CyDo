@@ -1,3 +1,4 @@
+import { liveBoundaryPatches } from "../lib/history-wire";
 import {
   test,
   expect,
@@ -146,19 +147,20 @@ test(
       )
       .toBe(1);
     await expect(() => {
-      const baselineFrames = frames.filter(
-        (frame) =>
-          frame?.type === "task_history_boundary_replaced" &&
-          frame?.event?.type === "item/started" &&
-          frame?.event?.item_type === "user_message" &&
-          !frame?.event?.pending &&
-          !frame?.event?.is_meta &&
-          eventHasText(frame.event, 'Please reply with "steering-baseline"') &&
-          frame?.event?.history_boundary?.kind === "user" &&
-          frame?.event?.history_boundary?.anchor === baselineInput.uuid,
+      const baselineFrames = liveBoundaryPatches(frames).filter(
+        ({ patch, target }) =>
+          target?.event?.type === "item/started" &&
+          target?.event?.item_type === "user_message" &&
+          !target?.event?.pending &&
+          !target?.event?.is_meta &&
+          eventHasText(
+            target?.event,
+            'Please reply with "steering-baseline"',
+          ) &&
+          patch.event.boundary?.kind === "user" &&
+          patch.event.boundary?.anchor === baselineInput.uuid,
       );
       expect(baselineFrames).toHaveLength(1);
-      expect(typeof baselineFrames[0].seq).toBe("number");
     }).toPass({ timeout: responseTimeout(agentType) });
 
     await killSession(page, agentType);
@@ -199,16 +201,15 @@ test(
       )
       .toBe(1);
     await expect(() => {
-      const resumedFrames = frames.filter(
-        (frame) =>
-          frame?.type === "task_history_boundary_replaced" &&
-          frame?.event?.type === "item/started" &&
-          frame?.event?.item_type === "user_message" &&
-          !frame?.event?.pending &&
-          !frame?.event?.is_meta &&
-          eventHasText(frame.event, 'Please reply with "steering-resumed"') &&
-          frame?.event?.history_boundary?.kind === "user" &&
-          frame?.event?.history_boundary?.anchor === resumedInput.uuid,
+      const resumedFrames = liveBoundaryPatches(frames).filter(
+        ({ patch, target }) =>
+          target?.event?.type === "item/started" &&
+          target?.event?.item_type === "user_message" &&
+          !target?.event?.pending &&
+          !target?.event?.is_meta &&
+          eventHasText(target?.event, 'Please reply with "steering-resumed"') &&
+          patch.event.boundary?.kind === "user" &&
+          patch.event.boundary?.anchor === resumedInput.uuid,
       );
       expect(resumedFrames).toHaveLength(1);
     }).toPass({ timeout: responseTimeout(agentType) });
@@ -315,13 +316,12 @@ test(
       )
       .toBe(true);
     expect(
-      frames.filter(
-        (frame) =>
-          frame?.type === "task_history_boundary_replaced" &&
-          frame?.event?.type === "item/started" &&
-          frame?.event?.item_type === "user_message" &&
-          eventHasText(frame.event, prompt) &&
-          frame?.event?.history_boundary,
+      liveBoundaryPatches(frames).filter(
+        ({ patch, target }) =>
+          target?.event?.type === "item/started" &&
+          target?.event?.item_type === "user_message" &&
+          eventHasText(target?.event, prompt) &&
+          patch.event.boundary,
       ),
     ).toHaveLength(0);
 

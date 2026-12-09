@@ -155,6 +155,8 @@ export interface DisplayMessage {
   nextCreationOrder?: number;
   // Original wire-protocol message(s) for "view source"
   rawSource?: unknown;
+  /** Full wire event when a user row has a separate display source. */
+  originalUserEvent?: ItemStartedEvent;
   /** Backend history sequence number(s) for on-demand raw source fetching. */
   seq?: number | number[];
   /** Extra/unknown fields from the wire protocol, surfaced in the UI. */

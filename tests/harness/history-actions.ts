@@ -36,13 +36,6 @@ export function replayPayload(frames: readonly Frame[], after: number) {
   assert.ok(start && after < start.index && start.index < end);
   assert.ok(Number.isSafeInteger(start.frame.total) && start.frame.total >= 0);
   const payload = frames.slice(start.index + 1, end);
-  assert.ok(
-    payload.every(
-      (frame) =>
-        !("type" in frame) || frame.type !== "task_history_boundary_replaced",
-    ),
-    "history replay carries its boundaries inline",
-  );
   const events = payload.filter(isTaskFrame);
   assert.deepEqual(
     events.map(({ seq }) => seq),

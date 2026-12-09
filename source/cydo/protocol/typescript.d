@@ -285,7 +285,7 @@ template collectDependencies(Structs...)
 }
 
 alias TaskEnvelopes = AliasSeq!(TaskEventEnvelope, TaskEventSeqEnvelope,
-	TaskHistoryBoundaryReplacedEnvelope, UnconfirmedUserEventEnvelope, SequencedUserReceipt);
+	UnconfirmedUserEventEnvelope, SequencedUserReceipt);
 alias ServerControlMessages = AliasSeq!(
 	TaskCreatedMessage, TasksListMessage, TaskUpdatedMessage, TaskPromptsMessage,
 	TaskSettingsMessage, TaskReloadMessage, FocusHintMessage, TitleUpdateMessage,

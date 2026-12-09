@@ -219,6 +219,37 @@ export function createWireReferenceChecker(configuredDriver = "") {
         const origin = parent.seq;
         const start = parent.event;
         switch (kind) {
+          case "boundary": {
+            assert.equal(event?.type, "cydo/boundary_patch");
+            switch (event.boundary?.kind) {
+              case "agent_turn":
+                return (
+                  start?.type === "turn/stop" &&
+                  !start.is_sidechain &&
+                  !start.parent_tool_use_id
+                );
+              case "provisional_user":
+                return (
+                  userStart(start) &&
+                  !!start.pending &&
+                  event.boundary.anchor.startsWith("enqueue-") &&
+                  !start.is_meta &&
+                  !start.is_synthetic &&
+                  !start.is_sidechain &&
+                  !start.parent_tool_use_id
+                );
+              case "user":
+              default:
+                return (
+                  userStart(start) &&
+                  !start.pending &&
+                  !start.is_meta &&
+                  !start.is_synthetic &&
+                  !start.is_sidechain &&
+                  !start.parent_tool_use_id
+                );
+            }
+          }
           case "block":
           case "tool": {
             const id =

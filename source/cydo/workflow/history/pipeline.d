@@ -32,7 +32,7 @@ import cydo.agent.drivers.claude_branches : ClaudeRewindMarker, claudeRewindMark
 import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
 	classifyClaudeQueueRecords, replayHistoryRowEligible;
 import cydo.protocol : Base, ContentBlock, ItemStartedEvent, TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskEventEnvelope, TaskResourceKind,
-	TaskHistoryBoundaryReplacedEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
+	BoundaryPatchEvent, TaskEventSeqEnvelope, TranslatedEvent,
 	UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageOriginEvent, HistoryBoundary,
 	HistoryBoundaryKind, extractContentText, historyFrame, sequencedUserReceipt, translatedEventAs, ErrorMessage, HistoryOperations, HistoryOperationsMessage, TaskHistoryEndMessage, TaskHistoryStartMessage, TaskStatus, ErrorOperation;
 import cydo.runtime.config : AgentDriver;
@@ -748,7 +748,7 @@ class HistoryEventPipeline
 				continue;
 			if (frames.length == 0)
 				foreach (seq; 0 .. length)
-					frames ~= indexedHistoryFrame(tid, seq, task.history.replayFrameAt(seq), false, task.history.baseAt(seq));
+					frames ~= sequencedFrame(task, seq, false);
 			foreach (frame; frames)
 				ws.send(frame);
 			host_.recordHistoryDelivery(ws, tid, generation, length);
@@ -797,9 +797,9 @@ class HistoryEventPipeline
 					subscribed[socket] = true;
 		foreach (seq; sequences)
 		{
-			const stored = task.history.replayFrameAt(seq);
+			ref const(Data) stored = task.history.replayFrameAt(seq);
 			auto view = readHistoryEnvelope(stored);
-			auto frame = indexedHistoryFrame(tid, seq, stored, false, task.history.baseAt(seq));
+			auto frame = sequencedFrame(task, seq, false);
 			WebSocketAdapter origin;
 			if (view.isUnconfirmed)
 			{
@@ -1228,6 +1228,15 @@ class HistoryEventPipeline
 				return;
 			}
 
+			rebuildHistoryIndexes(td);
+			finishBoundaries(td, i => &td.history[i],
+				(size_t i, long ts, JSONFragment event) {
+					td.history.foldBoundaryBeforeDelivery(i, Data(toJson(TaskEventEnvelope(tid, ts, event)).representation));
+				});
+
+			if (discoveredResources)
+				host_.discoverResources(tid, discoveries);
+
 			// Replay already withheld boundaries for ambiguous rows in this verdict.
 			if (readClaudeFile && host_.seedClaudePromptVerdict !is null)
 				host_.seedClaudePromptVerdict(tid, jsonlPath, td.history.lineage,
@@ -1251,15 +1260,15 @@ class HistoryEventPipeline
 					synEv.uuid = uuid;
 					auto translated = toJsonWithSyntheticUserMeta(text, synEv, tid);
 					auto now = Clock.currStdTime;
-					td.history.appendLive(Data(toJson(TaskEventEnvelope(tid, now,
+					auto seq = td.history.appendLive(Data(toJson(TaskEventEnvelope(tid, now,
 						JSONFragment(translated))).representation), null);
+					auto probe = translatedEventAs!AnchorProbe(translated);
+					registerVisibleTurnAnchor(td, seq, probe, () => RawHistorySource.primary(td.history.rawAt(seq)));
+					td.history.contextOrder.establish(
+						ContextOrder.target(probe.type, probe.item_type, probe.item_id, probe.uuid));
 				}
 			}
-			rebuildVisibleTurnAnchors(tid);
-			finishBoundaries(td, i => &td.history[i],
-				(size_t i, long ts, JSONFragment event) {
-					replaceHistoryBoundary(td, i, ts, event, false);
-				});
+			publishReadyHistoryContext(td);
 			if (scratch !is null)
 				collectSnapshotBoundaries(*scratch, td.history, firstByLastLine);
 			else if (ta !is null)
@@ -1324,8 +1333,6 @@ class HistoryEventPipeline
 
 		if (!td.history.load(readPrefix))
 			return false;
-		if (discoveredResources)
-			host_.discoverResources(tid, discoveries);
 		finishReplay();
 		return true;
 	}
@@ -1335,7 +1342,7 @@ class HistoryEventPipeline
 	{
 		replayHistoryBoundary(td.history[seq], td, candidate, driver,
 			(long ts, JSONFragment event) {
-				replaceHistoryBoundary(td, seq, ts, event, false);
+				td.history.foldBoundaryBeforeDelivery(seq, Data(toJson(TaskEventEnvelope(td.tid, ts, event)).representation));
 			});
 	}
 
@@ -1508,13 +1515,23 @@ class HistoryEventPipeline
 		ws.send(Data(toJson(ErrorMessage("error", message, tid, ErrorOperation.request_history)).representation));
 	}
 
-	private Data indexedHistoryFrame(int tid, size_t seq, ref const Data stored, bool replay, Base base)
+	private Data sequencedFrame(TaskData* td, size_t seq, bool replay)
 	{
+		auto stored = td.history.replayFrameAt(seq);
 		auto view = readHistoryEnvelope(stored);
 		if (view.isUnconfirmed)
-			return Data(sequencedUserReceipt(cast(string) stored.toGC(), seq, base).representation);
-		auto event = replay ? host_.normalizeKnownSystemMessageMeta(view.event, tid) : view.event;
-		return Data(toJson(historyFrame(tid, seq, view.ts, JSONFragment(event), base)).representation);
+			return sequencedFrame(td, seq, view.ts, null, cast(string) stored.toGC());
+		auto event = replay ? host_.normalizeKnownSystemMessageMeta(view.event, td.tid) : view.event;
+		return sequencedFrame(td, seq, view.ts, event);
+	}
+
+	private Data sequencedFrame(TaskData* td, size_t seq, long ts, string event, string receipt = null)
+	{
+		td.history.noteDelivered();
+		auto base = td.history.baseAt(seq);
+		return receipt is null
+			? Data(toJson(historyFrame(td.tid, seq, ts, JSONFragment(event), base)).representation)
+			: Data(sequencedUserReceipt(receipt, seq, base).representation);
 	}
 
 	private void sendHistory(HistoryReply reply, int tid, size_t maxEvents,
@@ -1558,7 +1575,7 @@ class HistoryEventPipeline
 		size_t bytesSent;
 		void sendFrame(size_t i)
 		{
-			auto outgoing = indexedHistoryFrame(tid, i, td.history.replayFrameAt(i), true, td.history.baseAt(i));
+			auto outgoing = sequencedFrame(td, i, true);
 			replay ~= outgoing;
 			bytesSent += outgoing.length;
 		}
@@ -1638,7 +1655,7 @@ class HistoryEventPipeline
 		}
 		else
 		{
-			auto frame = indexedHistoryFrame(tid, seq, data, false, td.history.baseAt(seq));
+			auto frame = sequencedFrame(td, seq, false);
 			if (origin !is null)
 				host_.sendBrowserSubmissionReceipt(origin, tid, frame, true);
 			else
@@ -1887,11 +1904,10 @@ class HistoryEventPipeline
 			publishResourceEvent(task, seq, event);
 	}
 
-	private void publishResourceEvent(const TaskData* task, size_t seq, TranslatedEvent event)
+	private void publishResourceEvent(TaskData* task, size_t seq, TranslatedEvent event)
 	{
 		if (seq != cast(size_t) -1)
-			host_.sendToSubscribed(task.tid, Data(toJson(historyFrame(task.tid, seq,
-				event.ts.stdTime, JSONFragment(event.translated), task.history.baseAt(seq))).representation));
+			host_.sendToSubscribed(task.tid, sequencedFrame(task, seq, event.ts.stdTime, event.translated));
 		host_.resourceFeedActivity(task.tid);
 	}
 
@@ -1932,25 +1948,21 @@ class HistoryEventPipeline
 		auto merged = event.type == "item/delta"
 			&& mergeStreamingDelta(*td, event.item_id, event.delta_type, event.content);
 		auto generation = td.history.generation;
-		Base base;
 		auto seq = merged
 			? (td.history.isLoaded ? td.history.length - 1 : cast(size_t) -1)
-			: td.history.appendLive(historyData, ev.raw, base,
+			: td.history.appendLive(historyData, ev.raw,
 				retained: retention == HistoryEventRetention.task
 					|| (retention == HistoryEventRetention.inferred && event.type == "cydo/task_diagnostic"));
 
 		if (seq != cast(size_t) -1)
 		{
-			if (merged)
-				base = td.history.baseAt(seq);
 			if (event.type == "agent/context")
 				td.history.contextOrder.notePublished(event.uuid);
 			if (!merged)
 				registerVisibleTurnAnchor(td, seq, event, () => ev.raw);
 			auto queue = tid in historyQueues_;
 			if (queue is null || !(*queue).completingDriverLoad)
-				host_.sendToSubscribed(tid, Data(
-					toJson(historyFrame(tid, seq, ev.ts.stdTime, JSONFragment(ev.translated), base)).representation));
+				host_.sendToSubscribed(tid, sequencedFrame(td, seq, ev.ts.stdTime, ev.translated));
 			if (!merged && host_.noteLiveBoundaryCandidate !is null)
 				host_.noteLiveBoundaryCandidate(tid, seq, ev.translated, ev.raw, ev.sourceLine,
 					localUserProvenance);
@@ -2042,7 +2054,7 @@ class HistoryEventPipeline
 				}
 			});
 			if (event.json !is null)
-				replaceHistoryBoundary(td, seq, ts, event, true);
+				patchBoundary(td, seq, ts, event);
 			if (kind != TurnEvent.other)
 				return;
 		}
@@ -2084,8 +2096,7 @@ class HistoryEventPipeline
 			plan.localUserProvenance);
 	}
 
-	void backfillHistoryBoundary(int tid, size_t seq, HistoryBoundary boundary,
-		bool publish = true)
+	void backfillHistoryBoundary(int tid, size_t seq, HistoryBoundary boundary)
 	{
 		auto td = host_.getTask(tid);
 		assert(td !is null, "history boundary resolved for missing task");
@@ -2096,7 +2107,7 @@ class HistoryEventPipeline
 		auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
 		auto event = validatedHistoryBoundary(view.event, probe, boundary);
 		if (event.json !is null)
-			replaceHistoryBoundary(td, seq, view.ts, event, publish);
+			patchBoundary(td, seq, view.ts, event);
 	}
 
 	void withholdClaudePromptBoundary(int tid, size_t seq)
@@ -2106,7 +2117,7 @@ class HistoryEventPipeline
 		auto probe = translatedEventAs!HistoryBoundaryEvent(view.event);
 		auto event = markAmbiguousClaudePrompt(view.event, probe);
 		if (event.json !is null)
-			replaceHistoryBoundary(td, seq, view.ts, event, true);
+			patchBoundary(td, seq, view.ts, event);
 	}
 
 	void withholdAmbiguousClaudePrompts(int tid, const(string)[] newlyAmbiguous)
@@ -2125,7 +2136,7 @@ class HistoryEventPipeline
 				continue;
 			auto event = markAmbiguousClaudePrompt(view.event, probe);
 			if (event.json !is null)
-				replaceHistoryBoundary(td, seq, view.ts, event, true);
+				patchBoundary(td, seq, view.ts, event);
 		}
 	}
 
@@ -2171,15 +2182,24 @@ class HistoryEventPipeline
 		return withHistoryBoundary(event, boundary);
 	}
 
-	private void replaceHistoryBoundary(TaskData* td, size_t seq, long ts,
-		JSONFragment event, bool publish)
+	private void patchBoundary(TaskData* td, size_t seq, long ts, JSONFragment event)
 	{
-		td.history.replaceAt(seq, Data(toJson(TaskEventEnvelope(td.tid, ts, event)).representation));
-		if (!publish)
-			return;
-		host_.sendToSubscribed(td.tid, Data(toJson(TaskHistoryBoundaryReplacedEnvelope(
-			"task_history_boundary_replaced", td.tid, cast(int) seq, ts, event)).representation));
-		host_.broadcastHistoryOperations(td.tid);
+		import std.typecons : nullable;
+		import std.datetime : Clock;
+
+		auto tid = td.tid;
+		td.history.foldBoundary(seq, Data(toJson(TaskEventEnvelope(tid, ts, event)).representation));
+		auto folded = translatedEventAs!HistoryBoundaryEvent(event.json);
+		BoundaryPatchEvent patch;
+		if (folded.history_boundary.anchor.length)
+			patch.boundary = nullable(folded.history_boundary);
+		patch.native_uuid_ambiguous = folded.native_uuid_ambiguous;
+		auto now = Clock.currStdTime;
+		auto payload = toJson(patch);
+		auto data = Data(toJson(TaskEventEnvelope(tid, now, JSONFragment(payload))).representation);
+		auto patchSeq = td.history.appendBoundaryPatch(data, seq);
+		host_.sendToSubscribed(tid, sequencedFrame(td, patchSeq, now, payload));
+		host_.broadcastHistoryOperations(tid);
 	}
 
 private:
@@ -2260,6 +2280,12 @@ private:
 		auto td = host_.getTask(tid);
 		if (td is null)
 			return;
+		rebuildHistoryIndexes(td);
+		publishReadyHistoryContext(td);
+	}
+
+	private void rebuildHistoryIndexes(TaskData* td)
+	{
 		td.visibleTurnAnchors.reset();
 		foreach (i, ref const(Data) entry; td.history)
 		{
@@ -2276,8 +2302,12 @@ private:
 						ContextOrder.target(probe.type, probe.item_type, probe.item_id, probe.uuid));
 			});
 		}
+	}
+
+	private void publishReadyHistoryContext(TaskData* td)
+	{
 		foreach (event; td.history.contextOrder.takeReady())
-			appendAndBroadcastTaskEvent(tid, event);
+			appendAndBroadcastTaskEvent(td.tid, event);
 	}
 
 	private void cacheSessionStatus(TaskData* td, string status, string translated, long ts)
@@ -2463,10 +2493,20 @@ unittest
 	pipeline.backfillHistoryBoundary(1, 0, boundary);
 	assert(published.length == 1);
 	assert(publicationOrder == ["replacement", "operations"]);
-	assert(published[0].canFind(`"type":"task_history_boundary_replaced","tid":1,"seq":0,"ts":123`));
-	auto stored = cast(string) td.history[0].toGC();
-	assert(stored.canFind(`"meta":{"codex":true}`));
-	assert(stored.canFind(`"history_boundary":{"anchor":"anchor","kind":"user"}`));
+	auto frame = jsonParse!TaskEventSeqEnvelope(published[0]);
+	assert(frame.tid == 1 && frame.seq == 1 && jsonParse!int(frame.base.json) == 0);
+	auto patch = jsonParse!BoundaryPatchEvent(frame.event.json);
+	assert(patch.type == "cydo/boundary_patch" && patch.boundary.get == boundary
+		&& !patch.native_uuid_ambiguous);
+	assert(td.history.length == 2 && td.history.baseAt(1).primary == 0);
+	@JSONPartial static struct FoldedPrompt
+	{
+		HistoryBoundary history_boundary;
+		struct Meta { bool codex; }
+		Meta meta;
+	}
+	auto stored = jsonParse!FoldedPrompt(HistoryEventPipeline.readHistoryEnvelope(td.history[0]).event);
+	assert(stored.meta.codex && stored.history_boundary == boundary);
 	pipeline.backfillHistoryBoundary(1, 0, boundary);
 	assert(published.length == 1);
 	import std.exception : assertThrown;
@@ -2493,12 +2533,14 @@ unittest
 	host.sendToSubscribed = (int, Data data) { published ~= cast(string) data.toGC(); };
 	host.broadcastHistoryOperations = (int) {};
 	auto pipeline = new HistoryEventPipeline(host);
-	pipeline.backfillHistoryBoundary(1, 0,
-		HistoryBoundary("replay-anchor", HistoryBoundaryKind.user, null), false);
+	auto boundary = PersistedHistoryBoundary("replay-anchor", PersistedHistoryBoundaryKind.user);
+	pipeline.replayHistoryBoundary(&td, 0, boundary, AgentDriver.codex);
+	assert(td.history.length == 1);
 	assert(published.length == 0);
-	auto stored = cast(string) td.history[0].toGC();
-	assert(stored.canFind(`"ts":123`));
-	assert(stored.canFind(`"history_boundary":{"anchor":"replay-anchor","kind":"user"}`));
+	auto stored = HistoryEventPipeline.readHistoryEnvelope(td.history[0]);
+	assert(stored.ts == 123);
+	auto prompt = jsonParse!HistoryBoundaryEvent(stored.event);
+	assert(prompt.history_boundary == HistoryBoundary("replay-anchor", HistoryBoundaryKind.user));
 }
 
 unittest
@@ -4186,9 +4228,11 @@ unittest
 	string[] boundaries(ref TaskData task)
 	{
 		string[] found;
-		foreach (ref const(Data) entry; task.history)
-			found ~= (cast(string) entry.toGC()).canFind("history_boundary")
-				? (cast(string) entry.toGC()).canFind("through:t1") ? "t1" : "t2" : "-";
+		foreach (ref entry; task.history)
+		{
+			auto row = HistoryEventPipeline.readHistoryEnvelope(entry);
+			found ~= jsonParse!HistoryBoundaryEvent(row.event).history_boundary.anchor;
+		}
 		return found;
 	}
 
@@ -4211,19 +4255,22 @@ unittest
 	pipeline.whenHistoryLoaded(tid, () {});
 	fixture.reads[0].fulfill(DriverHistory.init);
 	drainNextTicks();
-	assert(boundaries(fixture.task) == ["-", "t1", "-", "-"]);
+	assert(boundaries(fixture.task) == ["", "through:t1", "", ""]);
 
-	// In a loaded history the boundary is published as a replacement.
+	// In a loaded history the boundary is published as a patch.
 	fixture.sent = null;
 	pipeline.broadcastTask(tid, TranslatedEvent(stop, null));
 	pipeline.broadcastTask(tid, TranslatedEvent(`{"type":"item/started","item_id":"i"}`, null));
 	pipeline.broadcastTask(tid, result("t2"));
-	assert(boundaries(fixture.task) == ["-", "t1", "-", "-", "t2", "-", "-"]);
+	assert(boundaries(fixture.task) == ["", "through:t1", "", "", "through:t2", "", "", ""]);
 	assert(fixture.sent.length == 4);
-	assert(fixture.sent[3].canFind("task_history_boundary_replaced")
-		&& fixture.sent[3].canFind("through:t2") && fixture.sent[3].canFind(`"seq":4`));
+	auto frame = jsonParse!TaskEventSeqEnvelope(fixture.sent[3]);
+	assert(frame.tid == tid && frame.seq == 7 && jsonParse!int(frame.base.json) == 4);
+	auto patch = jsonParse!BoundaryPatchEvent(frame.event.json);
+	assert(patch.type == "cydo/boundary_patch" && !patch.native_uuid_ambiguous
+		&& patch.boundary.get == HistoryBoundary("through:t2", HistoryBoundaryKind.agent_turn));
 	pipeline.broadcastTask(tid, result("t2"));
-	assert(boundaries(fixture.task) == ["-", "t1", "-", "-", "t2", "-", "-", "-"]);
+	assert(boundaries(fixture.task) == ["", "through:t1", "", "", "through:t2", "", "", "", ""]);
 }
 
 
@@ -4659,7 +4706,13 @@ unittest
 			f.pipeline.whenHistoryLoaded(f.tid, () {});
 			finishEnrichmentHistoryRead(f, []);
 		}
-		assert(f.task.history.length == 4);
+		assert(f.task.history.length == (loaded ? 5 : 4));
+		if (loaded)
+		{
+			assert(f.task.history.baseAt(4).primary == 0);
+			auto patch = jsonParse!BoundaryPatchEvent(historyEvent(f.task.history[4]));
+			assert(patch.type == "cydo/boundary_patch" && patch.boundary.get == result.turnBoundary);
+		}
 		auto stop = jsonParse!HistoryBoundaryEvent(historyEvent(f.task.history[0]));
 		assert(stop.history_boundary == result.turnBoundary);
 		foreach (i, nonce; ["u1", "u2"])
@@ -4902,9 +4955,8 @@ JSONL");
 	tracker.onClaudeTranscriptRow = (int t, string row, TranslatedEvent[] events) {
 		contexts += events.length;
 	};
-	tracker.onBoundaryResolved = (int t, size_t seq, HistoryBoundary boundary, bool publish, ulong generation) {
-		if (publish)
-			boundaries++;
+	tracker.onBoundaryResolved = (int t, size_t seq, HistoryBoundary boundary, ulong generation) {
+		boundaries++;
 	};
 	enum prompt = `{"type":"user","uuid":"new","message":{"content":"next prompt"}}`;
 	enum contextRow = `{"type":"attachment","uuid":"hook","parentUuid":"new","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`;
@@ -5014,7 +5066,7 @@ unittest
 		tracker.onClaudeTranscriptRow = (int, string, TranslatedEvent[]) {
 			assert(false, "rejected generation published a transcript row");
 		};
-		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary, bool, ulong) {
+		tracker.onBoundaryResolved = (int, size_t, HistoryBoundary, ulong) {
 			assert(false, "rejected generation resolved a boundary");
 		};
 		write(path, first ~ sibling ~ "\n" ~ repeated ~ "\n" ~ next ~ "\n");
@@ -6653,7 +6705,7 @@ unittest
 unittest
 {
 	import cydo.domain.tasks.model : Watermark;
-	import cydo.protocol : ItemStartedEvent, TaskHistoryBoundaryReplacedEnvelope;
+	import cydo.protocol : ItemStartedEvent, BoundaryPatchEvent;
 
 	TaskData task = TaskData(1, "", "");
 	task.history.reset(Watermark.none());
@@ -6686,11 +6738,17 @@ unittest
 	assert(replacements.length == 3);
 	foreach (i, seq; [0, 1, 4])
 	{
-		auto frame = jsonParse!TaskHistoryBoundaryReplacedEnvelope(replacements[i]);
-		assert(frame.type == "task_history_boundary_replaced" && frame.seq == seq);
-		auto prompt = jsonParse!ItemStartedEvent(frame.event.json);
-		assert(prompt.native_uuid_ambiguous == (seq != 4));
-		assert(prompt.history_boundary.anchor == (seq == 4 ? "unique-second" : ""));
+		auto frame = jsonParse!TaskEventSeqEnvelope(replacements[i]);
+		assert(frame.tid == 1 && frame.seq == 5 + i && jsonParse!int(frame.base.json) == seq);
+		auto patch = jsonParse!BoundaryPatchEvent(frame.event.json);
+		assert(patch.type == "cydo/boundary_patch" && patch.native_uuid_ambiguous == (seq != 4));
+		if (seq == 4)
+			assert(patch.boundary.get == HistoryBoundary("unique-second", HistoryBoundaryKind.user));
+		else
+			assert(patch.boundary.isNull);
+		auto folded = jsonParse!ItemStartedEvent(HistoryEventPipeline.readHistoryEnvelope(task.history[seq]).event);
+		assert(folded.native_uuid_ambiguous == patch.native_uuid_ambiguous);
+		assert(folded.history_boundary.anchor == (patch.boundary.isNull ? "" : patch.boundary.get.anchor));
 	}
 }
 
@@ -6717,13 +6775,16 @@ unittest
 	bool reopened;
 	pipeline.whenHistoryLoaded(f.tid, () {
 		reopened = true;
-		assert(f.task.history.length == 3);
+		assert(f.task.history.length == 4);
 		assert(f.task.history.rawAt(0) == "durable prefix");
 		assert(f.task.history.rawAt(1) == "live turn");
 		auto stop = jsonParse!HistoryBoundaryEvent(historyEvent(f.task.history[1]));
 		assert(stop.history_boundary == result.turnBoundary);
+		auto patch = jsonParse!BoundaryPatchEvent(historyEvent(f.task.history[3]));
+		assert(patch.type == "cydo/boundary_patch" && patch.boundary.get == result.turnBoundary);
+		assert(f.task.history.baseAt(3).primary == 1);
 	});
-	assert(reopened && f.reads.length == 1 && f.task.history.isLoaded && f.task.history.length == 3);
+	assert(reopened && f.reads.length == 1 && f.task.history.isLoaded && f.task.history.length == 4);
 }
 
 @("The first terminal report for an unseen Codex turn reloads history once")
@@ -6841,4 +6902,63 @@ unittest
 	assert(ran == 1 && f.reads.length == 2);
 	assert(f.pipeline.historyQueues_[f.tid].pending.length == 1);
 	assert(backing[0] == typeof(backing[0]).init);
+}
+
+@("Boundary patch suffix folds to the same stored events")
+unittest
+{
+	import cydo.domain.tasks.model : Watermark;
+
+	TaskData task = TaskData(1, "", "");
+	task.history.reset(Watermark.none());
+	enum user = `{"type":"item/started","item_type":"user_message","item_id":"user","history_boundary":{"anchor":"old","kind":"user"}}`;
+	enum stop = `{"type":"turn/stop","uuid":"turn"}`;
+	string[] prefix = [user, stop];
+	foreach (event; prefix)
+		task.history.appendLive(Data(toJson(TaskEventEnvelope(1, 123, JSONFragment(event))).representation), null);
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task,
+		sendToSubscribed: (int, Data) {},
+		broadcastHistoryOperations: (int) {},
+	));
+	pipeline.withholdClaudePromptBoundary(1, 0);
+	pipeline.backfillHistoryBoundary(1, 0, HistoryBoundary("new", HistoryBoundaryKind.user));
+	task.history.appendLive(Data(`{"tid":1,"ts":123,"event":{"type":"turn/result"}}`), null);
+	pipeline.attachTurnBoundary(1, &task, HistoryBoundary("end", HistoryBoundaryKind.agent_turn));
+	assert(task.history.length == 6);
+
+	foreach (seq; [2, 3, 5])
+	{
+		auto target = task.history.baseAt(seq).primary;
+		auto patch = jsonParse!BoundaryPatchEvent(HistoryEventPipeline.readHistoryEnvelope(task.history[seq]).event);
+		JSONFragment apply(string event)
+		{
+			auto probe = translatedEventAs!HistoryBoundaryEvent(event);
+			return patch.native_uuid_ambiguous
+				? HistoryEventPipeline.markAmbiguousClaudePrompt(event, probe)
+				: HistoryEventPipeline.validatedHistoryBoundary(event, probe, patch.boundary.get);
+		}
+		prefix[target] = apply(prefix[target]).json.idup;
+		assert(apply(prefix[target]).json is null);
+	}
+	foreach (seq, event; prefix)
+		assert(HistoryEventPipeline.readHistoryEnvelope(task.history[seq]).event == event);
+}
+
+@("Boundary patch rows count toward the replay window without anchoring it")
+unittest
+{
+	import cydo.domain.tasks.model : Watermark, HistoryStore;
+
+	HistoryStore history;
+	history.reset(Watermark.none());
+	history.appendLive(Data(`{"tid":1,"ts":0,"event":{"type":"session/init"}}`), null);
+	history.appendLive(Data(`{"tid":1,"ts":0,"event":{"type":"item/started","item_type":"user_message"}}`), null);
+	history.appendBoundaryPatch(
+		Data(`{"tid":1,"ts":0,"event":{"type":"cydo/boundary_patch","boundary":null,"native_uuid_ambiguous":true}}`), 1);
+	history.appendLive(Data(`{"tid":1,"ts":0,"event":{"type":"item/started","item_type":"user_message"}}`), null);
+	auto latest = selectReplayWindow(history, 2, 0);
+	assert(latest.start == 3 && latest.context == [0]);
+	auto earlier = selectReplayWindow(history, 2, 3);
+	assert(earlier.start == 1 && earlier.context == [0]);
 }

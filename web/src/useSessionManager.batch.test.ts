@@ -27,7 +27,7 @@ import { configureTreeSitterAssets } from "./lib/treeSitterRuntime";
 import { installedTreeSitterBytes } from "./test-support/treeSitterAssets";
 import { createDraftImageUploads } from "./draftImageUploads";
 import type { Connection } from "./connection";
-import type { TaskListEntry } from "./protocol";
+import type { HistoryBoundary, TaskListEntry } from "./protocol";
 import { replaceHistoryBoundary } from "./sessionReducer";
 import { sidebarRow } from "./taskProjections";
 import { deepFreeze } from "./testing/deepFreeze";
@@ -87,9 +87,6 @@ const MockConnection = vi.hoisted(
   () =>
     class MockConnection {
       onTaskMessage!: NonNullable<Connection["onTaskMessage"]>;
-      onHistoryBoundaryReplaced!: NonNullable<
-        Connection["onHistoryBoundaryReplaced"]
-      >;
       onUnconfirmedUserMessage!: NonNullable<
         Connection["onUnconfirmedUserMessage"]
       >;
@@ -124,6 +121,26 @@ type ReplayEvent = Extract<ReplayOperation, { kind: "event" }>;
 
 function deliver({ event, seq, ts, refs }: ReplayEvent) {
   deliverFixtureEvent(connection.onTaskMessage, tid, event, seq, ts, refs);
+}
+
+function deliverBoundaryPatch(
+  boundary: HistoryBoundary | null,
+  base: number,
+  seq: number,
+  ambiguous = false,
+) {
+  deliverFixtureEvent(
+    connection.onTaskMessage,
+    tid,
+    {
+      type: "cydo/boundary_patch",
+      boundary,
+      native_uuid_ambiguous: ambiguous,
+    },
+    seq,
+    undefined,
+    { base },
+  );
 }
 
 function reduceEvent(task: TaskState, { event, seq, ts, refs }: ReplayEvent) {
@@ -455,71 +472,56 @@ describe("task event batches", () => {
       history_boundary: { kind: "user", anchor: "next-anchor" },
     } as const;
     await flush(() => {
-      connection.onHistoryBoundaryReplaced(tid, replacement, user.seq);
-      connection.onHistoryBoundaryReplaced(tid, deferred, nextUser.seq);
       deliver(nextUser);
+      deliverBoundaryPatch(replacement.history_boundary, user.seq, 3);
+      deliverBoundaryPatch(deferred.history_boundary, nextUser.seq, 4);
     });
 
-    const updated = replaceHistoryBoundary(before, replacement, user.seq);
+    const updated = replaceHistoryBoundary(
+      reduceEvent(before, nextUser),
+      replacement,
+      user.seq,
+    );
     expect(currentTask()).toEqual(
-      replaceHistoryBoundary(
-        reduceEvent(updated, nextUser),
-        deferred,
-        nextUser.seq,
-      ),
+      replaceHistoryBoundary(updated, deferred, nextUser.seq),
     );
     expect(currentTask().messages).toContainEqual(
       expect.objectContaining({ nonce, ackState: 2 }),
     );
   });
 
-  it.each([false, true])(
-    "withdraws a published prompt boundary through the connection (before replay: %s)",
-    async (beforeReplay) => {
-      const user = {
-        kind: "event",
-        event: {
-          type: "item/started",
-          item_type: "user_message",
-          item_id: "legacy-prompt",
-          content: [{ type: "text", text: "Legacy prompt" }],
-        },
-        seq: 1,
-        ts: 1_700_000_000_001,
-        refs: { base: null },
-      } satisfies ReplayEvent;
-      const publication = {
-        ...user.event,
-        history_boundary: { kind: "user", anchor: "shared" },
-      } as const;
+  it("withdraws a published prompt boundary through the connection", async () => {
+    const user = {
+      kind: "event",
+      event: {
+        type: "item/started",
+        item_type: "user_message",
+        item_id: "legacy-prompt",
+        content: [{ type: "text", text: "Legacy prompt" }],
+      },
+      seq: 1,
+      ts: 1_700_000_000_001,
+      refs: { base: null },
+    } satisfies ReplayEvent;
+    const publication = {
+      ...user.event,
+      history_boundary: { kind: "user", anchor: "shared" },
+    } as const;
 
-      if (beforeReplay) {
-        await flush(() => {
-          connection.onHistoryBoundaryReplaced(tid, publication, user.seq);
-          connection.onHistoryBoundaryReplaced(tid, user.event, user.seq);
-        });
-        await flush(() => {
-          deliver(user);
-        });
-      } else {
-        await flush(() => {
-          deliver(user);
-        });
-        await flush(() => {
-          connection.onHistoryBoundaryReplaced(tid, publication, user.seq);
-        });
-        expect(currentTask().replacementEvents.get(user.seq)).toEqual(
-          publication,
-        );
-        await flush(() => {
-          connection.onHistoryBoundaryReplaced(tid, user.event, user.seq);
-        });
-      }
-
-      expect(currentTask().replacementEvents.get(user.seq)).toEqual(user.event);
-      expect(currentTask().messages).toHaveLength(1);
-    },
-  );
+    await flush(() => {
+      deliver(user);
+      deliverBoundaryPatch(publication.history_boundary, user.seq, 2);
+    });
+    expect(currentTask().replacementEvents.get(user.seq)).toEqual(publication);
+    await flush(() => {
+      deliverBoundaryPatch(null, user.seq, 3, true);
+    });
+    expect(currentTask().replacementEvents.get(user.seq)).toEqual({
+      ...user.event,
+      native_uuid_ambiguous: true,
+    });
+    expect(currentTask().messages).toHaveLength(1);
+  });
 
   it("keeps a task deleted after an event in the same flush", async () => {
     const { uuid } = currentTask();
@@ -1280,14 +1282,14 @@ describe("task event batches", () => {
               );
             });
             snapshots.push(snapshot());
-            expectLoadingView();
+            expectLoadingView(1);
             if (initiator) expect(accept).not.toHaveBeenCalled();
             if (replayReceipt) {
               await flush(receiveReceipt);
               if (initiator)
                 expect(accept).toHaveBeenCalledExactlyOnceWith(tid, nonce);
               snapshots.push(snapshot());
-              expectLoadingView();
+              expectLoadingView(2);
             }
             await flush(endHistory);
             snapshots.push(snapshot());
@@ -2369,14 +2371,7 @@ describe("task event batches", () => {
 
     const before = currentTask();
     await flush(() => {
-      connection.onHistoryBoundaryReplaced(
-        tid,
-        {
-          ...olderUser,
-          history_boundary: { kind: "user", anchor: "stale-anchor" },
-        },
-        1,
-      );
+      deliverBoundaryPatch({ kind: "user", anchor: "stale-anchor" }, 1, 3);
     });
     expect(currentTask()).toBe(before);
 
@@ -2531,7 +2526,7 @@ describe("task event batches", () => {
     await flush(() => {
       first.forEach(deliver);
     });
-    expectLoadingView();
+    expectLoadingView(first.length);
     await flush(() => {
       connection.onControlMessage({ type: "title_update", tid, title });
     });
@@ -2571,7 +2566,7 @@ describe("task event batches", () => {
           deliver(event);
         });
         expect(currentTask().historyReceived).toBe(index + 1);
-        expectLoadingView();
+        expectLoadingView(index + 1);
       }
       await flushHidden(endHistory);
       expect(currentTask()).toEqual(
@@ -2816,7 +2811,7 @@ describe("task event batches", () => {
     expect(html).toContain("Local text");
   });
 
-  function expectLoadingView() {
+  function expectLoadingView(expectedReceived: number) {
     const published = currentTask();
     const live = getLiveTaskForTest!(tid)!;
     expect(live.historyLoaded).toBe(false);
@@ -2827,7 +2822,7 @@ describe("task event batches", () => {
         .map((row) => row.nonce),
       hasMessages: live.messages.length > 0,
     });
-    expect(published.historyReceived).toBe(live.historyReceived);
+    expect(published.historyReceived).toBe(expectedReceived);
     expect(published.historyTotal).toBe(live.historyTotal);
   }
 
@@ -2841,9 +2836,9 @@ describe("task event batches", () => {
       loadingView(currentTask()).optimistic;
     await submitPermission();
 
-    const step = async (receive: () => void) => {
+    const step = async (received: number, receive: () => void) => {
       await flush(receive);
-      expectLoadingView();
+      expectLoadingView(received);
     };
     const receipt = (
       nonce: string | undefined,
@@ -2861,17 +2856,17 @@ describe("task event batches", () => {
         base,
       );
     };
-    await step(() => {
-      startHistory(9);
+    await step(0, () => {
+      startHistory(8);
     });
     expect(loadingView(currentTask()).optimistic).toHaveLength(3);
-    await step(() => {
+    await step(1, () => {
       receipt(receiptNonce, 1, null);
     });
-    await step(() => {
+    await step(2, () => {
       receipt("numeric-base-receipt", 2, 1);
     });
-    await step(() => {
+    await step(3, () => {
       connection.onTaskMessage(
         tid,
         { ...historyUser("early"), browser_nonce: echoNonce },
@@ -2880,7 +2875,7 @@ describe("task event batches", () => {
         { base: null },
       );
     });
-    await step(() => {
+    await step(4, () => {
       connection.onTaskMessage(
         tid,
         { ...historyUser("correlation-only"), correlation_id: controlNonce },
@@ -2889,7 +2884,7 @@ describe("task event batches", () => {
         { base: null },
       );
     });
-    await step(() => {
+    await step(5, () => {
       connection.onTaskMessage(
         tid,
         {
@@ -2913,7 +2908,7 @@ describe("task event batches", () => {
         correlation_id: "duplicate",
       });
     });
-    expectLoadingView();
+    expectLoadingView(5);
     expect(loadingView(currentTask()).optimistic).toEqual([]);
     await act(() => {
       manager.send(currentTask().uuid, "Rejected during replay");
@@ -2928,18 +2923,18 @@ describe("task event batches", () => {
         reason: "Rejected",
       });
     });
-    expectLoadingView();
+    expectLoadingView(5);
     expect(loadingView(currentTask()).optimistic).toEqual([]);
-    await step(() => {
-      receipt(echoNonce, 7, 3);
+    await step(6, () => {
+      receipt(echoNonce, 6, 3);
     });
-    await step(() => {
+    await step(7, () => {
       deliver(permissionTool);
     });
     expect(loadingView(currentTask()).permission?.toolUseId).toBe(
       permissionToolId,
     );
-    await step(() => {
+    await step(8, () => {
       deliver(permissionStage("accepted"));
     });
     expect(loadingView(currentTask()).permission).toBeUndefined();
@@ -2986,22 +2981,41 @@ describe("task event batches", () => {
       });
       await flush(() => {
         startHistory(
-          operations.filter((operation) => operation.kind === "event").length,
+          operations.filter((operation) => operation.kind !== "reject").length,
         );
       });
       expect(loadingView(currentTask()).optimistic).toEqual([...nonces]);
-      expectLoadingView();
+      expectLoadingView(0);
+      const sequenceByOriginal = new Map<number, number>();
+      let seq = 0;
+      const remap = (base: number | null | undefined) =>
+        base == null ? base : sequenceByOriginal.get(base)!;
       for (const operation of operations) {
         if (operation.kind === "event") {
+          sequenceByOriginal.set(operation.seq, seq);
+          const refs = operation.refs;
           await flush(() => {
-            deliver(operation);
+            deliver({
+              ...operation,
+              seq: seq++,
+              refs: refs && {
+                ...refs,
+                base: remap(refs.base),
+                anchorBase: remap(refs.anchorBase),
+                launcherBase: remap(refs.launcherBase),
+                rowBase: remap(refs.rowBase),
+                confirmedBases: refs.confirmedBases?.map(
+                  (base) => sequenceByOriginal.get(base)!,
+                ),
+              },
+            });
           });
         } else if (operation.kind === "boundary") {
           await flush(() => {
-            connection.onHistoryBoundaryReplaced(
-              tid,
-              operation.event,
-              operation.seq,
+            deliverBoundaryPatch(
+              operation.event.history_boundary ?? null,
+              sequenceByOriginal.get(operation.seq)!,
+              seq++,
             );
           });
         } else {
@@ -3015,7 +3029,7 @@ describe("task event batches", () => {
             });
           });
         }
-        expectLoadingView();
+        expectLoadingView(seq);
       }
       await flush(endHistory);
       expect(loadingView(currentTask()).optimistic).toEqual([]);

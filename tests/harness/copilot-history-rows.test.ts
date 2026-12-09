@@ -5,6 +5,7 @@ import { serverEndpoints } from "../../web/src/serverEndpoints";
 import type { TaskState } from "../../web/src/types";
 import type { TestBackend } from "../lib/backend";
 import { harnessTest } from "../lib/harness";
+import { liveBoundaryPatches } from "../lib/history-wire";
 import { endTask } from "../lib/session-lifecycle";
 import { taskFrames } from "./history-actions";
 
@@ -190,14 +191,13 @@ harnessTest(
       hasText(task, "Done."),
     );
 
-    await client.waitFor("agent-turn boundary replacement", () =>
-      taskFrames(client, tid).some(
-        (frame) =>
-          "type" in frame &&
-          frame.type === "task_history_boundary_replaced" &&
-          (frame.event.type === "item/started" ||
-            frame.event.type === "turn/stop") &&
-          frame.event.history_boundary?.kind === "agent_turn",
+    await client.waitFor("agent-turn boundary patch", () =>
+      liveBoundaryPatches(client.rawFrames).some(
+        ({ patch, target }) =>
+          patch.tid === tid &&
+          (target?.event?.type === "item/started" ||
+            target?.event?.type === "turn/stop") &&
+          patch.event.boundary?.kind === "agent_turn",
       ),
     );
     const live = await captureRows(client, backend, tid, 0);

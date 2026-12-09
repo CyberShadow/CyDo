@@ -152,7 +152,6 @@ function buildTasksFromExportData(data: ExportData): Map<string, TaskState> {
               base,
             );
           },
-          onHistoryBoundaryReplaced: null,
           onControlMessage: null,
           reportClientError: (message) => {
             throw new Error(message);

@@ -1187,8 +1187,14 @@ unittest
 			append(access.path, row ~ "\n");
 			tracker.ingestMirrorRows(fixture.tid, [row]);
 			auto task = &fixture.app.tasks[fixture.tid];
+			import cydo.protocol : BoundaryPatchEvent;
+
 			auto envelope = jsonParse!TaskEventEnvelope(task.history.lastEventContents());
-			auto echo = jsonParse!ItemStartedEvent(envelope.event.json);
+			auto patch = jsonParse!BoundaryPatchEvent(envelope.event.json);
+			assert(patch.type == "cydo/boundary_patch" && patch.boundary.get.anchor == uuid);
+			auto target = task.history.baseAt(task.history.length - 1).primary;
+			auto echo = jsonParse!ItemStartedEvent(parseRawTaskEnvelope(
+				cast(string) task.history[target].toGC()).event);
 			assert(echo.uuid == uuid && echo.browser_nonce == nonce && echo.correlation_id == nonce);
 			assert(echo.history_boundary.anchor == uuid && !echo.native_uuid_ambiguous);
 			fixture.socket.sent = null;

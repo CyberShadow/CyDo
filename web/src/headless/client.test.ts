@@ -170,7 +170,7 @@ it("rejects an error for a different task while expecting a server error", async
   client.close();
 });
 
-it("records original and replacement events with their history sequence", () => {
+it("records original and patch events with their history sequences", () => {
   const client = new HarnessClient();
   const socket = completeHandshake(sockets[0]!);
   const event = {
@@ -180,15 +180,16 @@ it("records original and replacement events with their history sequence", () => 
     content: [{ type: "text", text: "hello" }],
   } satisfies AgnosticEvent;
   const original = { tid: 7, seq: 3, event };
-  const replacement = {
-    type: "task_history_boundary_replaced",
+  const patch = {
     tid: 7,
-    seq: 3,
+    seq: 4,
     event: {
-      ...event,
-      history_boundary: { kind: "user", anchor: "line:2" },
+      type: "cydo/boundary_patch",
+      boundary: { kind: "user", anchor: "line:2" },
+      native_uuid_ambiguous: false,
     },
   } satisfies HarnessClient["frames"][number];
+  const wirePatch = { ...patch, ts: 124, base: 3 };
 
   const wireOriginal = { ...original, ts: 123, base: null };
   const ack = {
@@ -202,22 +203,17 @@ it("records original and replacement events with their history sequence", () => 
   const typed = { type: "title_update", tid: 8, title: "other", event };
   socket.receive(wireOriginal);
   socket.receive(ack);
-  socket.receive(replacement);
+  socket.receive(wirePatch);
   socket.receive(typed);
 
   expect(client.rawFrames).toEqual([
     matchingServerStatus,
     wireOriginal,
     ack,
-    replacement,
+    wirePatch,
     typed,
   ]);
-  expect(client.frames).toEqual([
-    matchingServerStatus,
-    original,
-    replacement,
-    typed,
-  ]);
+  expect(client.frames).toEqual([matchingServerStatus, original, patch, typed]);
   client.close();
 });
 

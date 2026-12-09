@@ -1155,27 +1155,26 @@ describe("Connection client behavior", () => {
     },
   );
 
-  it("routes replacements separately from ordinary task events", () => {
+  it("routes a boundary patch as a sequenced task event", () => {
     const conn = new Connection();
     const ordinary = vi.fn();
-    const replacement = vi.fn();
     conn.onTaskMessage = ordinary;
-    conn.onHistoryBoundaryReplaced = replacement;
     conn.connect();
+    const event = {
+      type: "cydo/boundary_patch",
+      boundary: { anchor: "a", kind: "agent_turn" },
+      native_uuid_ambiguous: false,
+    };
     completeHandshake(MockWebSocket.instances[0]!).emitMessage(
-      JSON.stringify({
-        type: "task_history_boundary_replaced",
-        tid: 7,
-        seq: 4,
-        ts: 9,
-        event: {
-          type: "turn/stop",
-          history_boundary: { anchor: "a", kind: "agent_turn" },
-        },
-      }),
+      JSON.stringify({ tid: 7, seq: 4, ts: 9, base: 3, event }),
     );
-    expect(replacement).toHaveBeenCalledOnce();
-    expect(ordinary).not.toHaveBeenCalled();
+    expect(ordinary).toHaveBeenCalledExactlyOnceWith(
+      7,
+      event,
+      4,
+      9,
+      expect.objectContaining({ base: 3 }),
+    );
   });
   it("sends a request to background the specified tool call", () => {
     const conn = new Connection();

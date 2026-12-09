@@ -1285,6 +1285,7 @@
             ./tests/lib/backend.ts
             ./tests/lib/config.ts
             ./tests/lib/history.ts
+            ./tests/lib/history-wire.ts
             ./tests/playwright-fixtures.ts
             ./tests/playwright.config.ts
             ./tests/ui/fixtures.ts

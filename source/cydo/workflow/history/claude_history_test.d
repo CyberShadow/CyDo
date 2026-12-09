@@ -71,8 +71,8 @@ unittest
 	tracker.resolveLiveHistoryWatch = (int) =>
 		LiveHistoryWatchResolution.target(LiveHistoryWatchTarget(context, path));
 	string[] resolved;
-	tracker.onBoundaryResolved = (int, size_t eventSeq, HistoryBoundary boundary, bool publish, ulong) {
-		assert(eventSeq == seq && publish && boundary.kind == HistoryBoundaryKind.user);
+	tracker.onBoundaryResolved = (int, size_t eventSeq, HistoryBoundary boundary, ulong) {
+		assert(eventSeq == seq && boundary.kind == HistoryBoundaryKind.user);
 		resolved ~= boundary.anchor;
 	};
 	tracker.startJsonlWatch(tid);

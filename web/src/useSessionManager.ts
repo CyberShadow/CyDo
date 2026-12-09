@@ -87,7 +87,6 @@ import {
 } from "./ordinaryDraftStore";
 import type { HistoryRequestKind, TaskState, UndoPending } from "./types";
 import { makeTaskState } from "./types";
-import { replaceHistoryBoundaryIn } from "./sessionReducer";
 import {
   applyAgentUsage,
   applyTaskControl,
@@ -2126,13 +2125,14 @@ export function useTaskManager(
     ) => {
       if (tombstoneTidToEditorRef.current.has(tid)) return;
       const editorId = controlledOwnerByTidRef.current.get(tid)?.editorId;
-      const effects = editorId
-        ? applyDraftEvent({
-            type: "task-observed",
-            editorId,
-            observation: { tid, hasMessages: true },
-          }).effects
-        : [];
+      const effects =
+        editorId && msg.type !== "cydo/boundary_patch"
+          ? applyDraftEvent({
+              type: "task-observed",
+              editorId,
+              observation: { tid, hasMessages: true },
+            }).effects
+          : [];
       const uuid = tidToUuid.get(tid);
       if (!uuid) {
         executeDraftEffectsRef.current(effects);
@@ -3174,12 +3174,6 @@ export function useTaskManager(
           refs?: HistoryReferences;
         }
       | {
-          kind: "historyBoundary";
-          tid: number;
-          msg: AgnosticEvent;
-          seq: number;
-        }
-      | {
           kind: "unconfirmed";
           tid: number;
           msg: AgnosticEvent;
@@ -3201,10 +3195,6 @@ export function useTaskManager(
         };
     type BufferedMsg = BufferedPayload & { epoch: number };
     let buffer: BufferedMsg[] = [];
-    const pendingHistoryBoundaries = new Map<
-      number,
-      { msg: AgnosticEvent; seq: number }[]
-    >();
     let flushId: number | null = null;
     let flushTimerId: ReturnType<typeof setTimeout> | null = null;
 
@@ -3236,38 +3226,8 @@ export function useTaskManager(
             item.correlationId,
             item.base,
           );
-        else if (item.kind === "historyBoundary") {
+        else {
           if (tombstoneTidToEditorRef.current.has(item.tid)) continue;
-          const uuid = tidToUuid.get(item.tid);
-          if (uuid === undefined)
-            throw new Error(`Replacement for unknown task ${item.tid}`);
-          const task = liveStates.get(uuid);
-          if (task === undefined)
-            throw new Error(`Replacement for unknown task ${item.tid}`);
-          if (item.seq < task.historyWindowStart) continue;
-          const hasTarget = task.messages.some(
-            (message) =>
-              message.seq === item.seq ||
-              (Array.isArray(message.seq) && message.seq.includes(item.seq)),
-          );
-          if (!hasTarget) {
-            const pending = pendingHistoryBoundaries.get(item.tid) ?? [];
-            pending.push({ msg: item.msg, seq: item.seq });
-            pendingHistoryBoundaries.set(item.tid, pending);
-            continue;
-          }
-          const updated = replaceHistoryBoundaryIn(
-            batchFor(uuid),
-            task,
-            item.msg,
-            item.seq,
-          );
-          markDirty(dirty, uuid, updated);
-        } else {
-          if (tombstoneTidToEditorRef.current.has(item.tid)) {
-            pendingHistoryBoundaries.delete(item.tid);
-            continue;
-          }
           handleTaskMessage(
             dirty,
             item.tid,
@@ -3276,36 +3236,6 @@ export function useTaskManager(
             item.ts,
             item.refs,
           );
-          const pending = pendingHistoryBoundaries.get(item.tid);
-          if (pending && item.seq !== undefined) {
-            const matching = pending.filter(
-              (replacement) => replacement.seq === item.seq,
-            );
-            if (matching.length > 0) {
-              const uuid = tidToUuid.get(item.tid);
-              if (uuid === undefined)
-                throw new Error(`Replacement for unknown task ${item.tid}`);
-              const initialTask = liveStates.get(uuid);
-              if (initialTask === undefined)
-                throw new Error(`Replacement for unknown task ${item.tid}`);
-              const taskBatch = batchFor(uuid);
-              let updated = initialTask;
-              for (const replacement of matching)
-                updated = replaceHistoryBoundaryIn(
-                  taskBatch,
-                  updated,
-                  replacement.msg,
-                  replacement.seq,
-                );
-              markDirty(dirty, uuid, updated);
-              const remaining = pending.filter(
-                (replacement) => replacement.seq !== item.seq,
-              );
-              if (remaining.length > 0)
-                pendingHistoryBoundaries.set(item.tid, remaining);
-              else pendingHistoryBoundaries.delete(item.tid);
-            }
-          }
         }
       }
       publishDirtyTasks(dirty);
@@ -3429,7 +3359,6 @@ export function useTaskManager(
         openConnectionEpochRef.current = null;
         cancelPendingFlush();
         buffer = [];
-        pendingHistoryBoundaries.clear();
         deletedHistoryRequestsRef.current.clear();
         writeOwnersRef.current.clear();
         setPendingTitleSaves(new Set());
@@ -3496,9 +3425,6 @@ export function useTaskManager(
       )
         acceptOutboxSend(tid, nonce);
       enqueue({ kind: "task", tid, msg, seq, ts, refs });
-    };
-    conn.onHistoryBoundaryReplaced = (tid, msg, seq) => {
-      enqueue({ kind: "historyBoundary", tid, msg, seq });
     };
     conn.onUnconfirmedUserMessage = (
       tid,

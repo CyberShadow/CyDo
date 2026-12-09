@@ -3,7 +3,6 @@ import { dispatchServerFrame, ServerFrameGate } from "../frameDispatch";
 import type {
   TaskEventEnvelope,
   TaskEventSeqEnvelope,
-  TaskHistoryBoundaryReplacedEnvelope,
   AskUserQuestionDraft,
   AskUserQuestionSubmittedAnswer,
   PermissionPromptDraft,
@@ -27,7 +26,6 @@ import { TaskModel } from "./taskModel";
 type ReceivedFrame =
   | (Pick<TaskEventEnvelope, "tid" | "event"> &
       Partial<Pick<TaskEventSeqEnvelope, "seq">>)
-  | Omit<TaskHistoryBoundaryReplacedEnvelope, "ts">
   | ControlMessage;
 
 export class WaitTimeoutError extends Error {
@@ -135,16 +133,6 @@ export class HarnessClient {
               );
               if (!this.historyRequests.isDeleted(tid))
                 this.model.applyEvent(tid, event, seq, ts, refs);
-            },
-            onHistoryBoundaryReplaced: (tid, event, seq) => {
-              this.received.push({
-                type: "task_history_boundary_replaced",
-                tid,
-                event,
-                seq,
-              });
-              if (!this.historyRequests.isDeleted(tid))
-                this.model.replaceBoundary(tid, event, seq);
             },
             onUnconfirmedUserMessage: (
               tid,

@@ -34,6 +34,7 @@ import { DevModeContext } from "./devMode";
 import { TaskSettingsForm } from "./components/TaskSettingsForm";
 import renderToString from "preact-render-to-string";
 import { waitFor } from "./test-support/waitFor";
+import * as draftReconciler from "./draftReconciler";
 import { CREATE_DELAY_MS, DRAFT_SAVE_DELAY_MS } from "./draftReconciler";
 import { createContext, h, render, type ComponentChildren } from "preact";
 import { act } from "preact/test-utils";
@@ -112,7 +113,6 @@ const testState = vi.hoisted(() => {
     reload: vi.fn<() => void>(),
     connection: null as {
       onTaskMessage: Connection["onTaskMessage"];
-      onHistoryBoundaryReplaced: ((...args: unknown[]) => void) | null;
       onUnconfirmedUserMessage: Connection["onUnconfirmedUserMessage"];
       onControlMessage: ((message: ControlMessage) => void) | null;
       onStatusChange: Connection["onStatusChange"];
@@ -276,7 +276,6 @@ vi.mock("preact-iso", () => ({
 vi.mock("./connection", () => {
   class MockConnection {
     onTaskMessage: Connection["onTaskMessage"] = null;
-    onHistoryBoundaryReplaced: ((...args: unknown[]) => void) | null = null;
     onUnconfirmedUserMessage: ((...args: unknown[]) => void) | null = null;
     onControlMessage: ((message: ControlMessage) => void) | null = null;
     onStatusChange: Connection["onStatusChange"] = null;
@@ -10304,7 +10303,6 @@ describe("submission acknowledgement routing", () => {
             {
               onTaskMessage: connection.onTaskMessage,
               onUnconfirmedUserMessage: connection.onUnconfirmedUserMessage,
-              onHistoryBoundaryReplaced: null,
               onControlMessage: connection.onControlMessage,
               reportClientError: (message) => {
                 throw new Error(message);
@@ -11230,6 +11228,106 @@ describe("submission acknowledgement routing", () => {
     );
   });
 
+  it("observes message and receipt activity without observing boundary patches", async () => {
+    await prepareSubmittingDraft();
+    const connection = testState.connection!;
+    const reduceDraft = vi.spyOn(draftReconciler, "reduceDraft");
+    const tid = 71;
+    const event = {
+      type: "item/started",
+      item_type: "user_message",
+      item_id: "history-user",
+      content: [{ type: "text", text: "Stored user prompt" }],
+    } satisfies AgnosticEvent;
+    const activity = {
+      type: "task-observed",
+      observation: { tid, hasMessages: true },
+    };
+    const historyStart = {
+      type: "task_history_start" as const,
+      outline: [],
+      tid,
+      total: 1,
+      window_start: 1,
+      history_length: 2,
+      user_before_window: true,
+      epoch: "test-epoch",
+      generation: 1,
+    };
+    try {
+      await act(() => {
+        connection.onControlMessage?.(
+          taskCreatedMessage({
+            agent_name: "agent",
+            tid,
+            workspace: "source",
+            project_path: "/source-project",
+            correlation_id: "submission-uuid",
+          }),
+        );
+        connection.onControlMessage?.(historyStart);
+      });
+      reduceDraft.mockClear();
+      await act(() => {
+        deliverFixtureEvent(
+          connection.onTaskMessage,
+          tid,
+          event,
+          1,
+          undefined,
+          {
+            base: null,
+          },
+        );
+        connection.onControlMessage?.({ type: "task_history_end", tid });
+      });
+      expect(reduceDraft.mock.calls.map(([, event]) => event)).toMatchObject([
+        activity,
+      ]);
+
+      const boundary = { kind: "user", anchor: "history-anchor" } as const;
+      for (const target of [0, 1]) {
+        reduceDraft.mockClear();
+        await act(() => {
+          deliverFixtureEvent(
+            connection.onTaskMessage,
+            tid,
+            {
+              type: "cydo/boundary_patch",
+              boundary,
+              native_uuid_ambiguous: false,
+            },
+            target + 2,
+            undefined,
+            { base: target },
+          );
+        });
+        expect(reduceDraft).not.toHaveBeenCalled();
+      }
+      expect(getLiveTaskForTest!(tid)?.replacementEvents.get(1)).toMatchObject({
+        history_boundary: boundary,
+      });
+
+      await act(() => {
+        connection.onUnconfirmedUserMessage?.(
+          tid,
+          { ...event, pending: true },
+          undefined,
+          "peer-native-id",
+          false,
+          4,
+          undefined,
+          null,
+        );
+      });
+      expect(reduceDraft.mock.calls.map(([, event]) => event)).toMatchObject([
+        activity,
+      ]);
+    } finally {
+      reduceDraft.mockRestore();
+    }
+  });
+
   it("drops a detached pending save when the transport epoch closes", async () => {
     const view = await prepareEditableDraft();
     const connection = testState.connection!;
@@ -11841,10 +11939,21 @@ describe("submission acknowledgement routing", () => {
         content: [{ type: "text", text: "stale history" }],
         history_boundary: { anchor: "stale", kind: "user" },
       } satisfies AgnosticEvent;
-      connection.onHistoryBoundaryReplaced?.(71, event, 1);
       deliverFixtureEvent(connection.onTaskMessage, 71, event, 1, undefined, {
         base: null,
       });
+      deliverFixtureEvent(
+        connection.onTaskMessage,
+        71,
+        {
+          type: "cydo/boundary_patch",
+          boundary: event.history_boundary,
+          native_uuid_ambiguous: false,
+        },
+        2,
+        undefined,
+        { base: 1 },
+      );
     };
     emitPeerTraffic();
     await act(() => {

@@ -59,7 +59,6 @@ vi.mock("preact-iso", () => ({
 vi.mock("./connection", () => {
   class MockConnection {
     onTaskMessage: ((...args: unknown[]) => void) | null = null;
-    onHistoryBoundaryReplaced: ((...args: unknown[]) => void) | null = null;
     onUnconfirmedUserMessage: ((...args: unknown[]) => void) | null = null;
     onControlMessage: ((message: unknown) => void) | null = null;
     onStatusChange: Connection["onStatusChange"] = null;

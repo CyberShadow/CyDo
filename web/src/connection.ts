@@ -52,9 +52,6 @@ export class Connection {
         refs?: HistoryReferences,
       ) => void)
     | null = null;
-  onHistoryBoundaryReplaced:
-    | ((tid: number, event: AgnosticEvent, seq: number, ts?: number) => void)
-    | null = null;
   onUnconfirmedUserMessage:
     | ((
         tid: number,
@@ -200,7 +197,6 @@ export class Connection {
               this.onControlMessage?.(message);
             },
             onTaskMessage: this.onTaskMessage,
-            onHistoryBoundaryReplaced: this.onHistoryBoundaryReplaced,
             onUnconfirmedUserMessage: this.onUnconfirmedUserMessage,
             reportClientError: (message, detail) => {
               this.reportClientError(message, detail);

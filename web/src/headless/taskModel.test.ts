@@ -153,26 +153,32 @@ describe("TaskModel", () => {
     expect(task.blocks.size).toBe(0);
   });
 
-  it("reports boundary replacement extras without changing the displayed message", () => {
+  it("applies a boundary patch without changing the displayed message", () => {
     const model = new TaskModel();
     const message = userMessage("Original prompt");
     model.applyEvent(1, message, 4, undefined, { base: null });
 
     const displayed = [...model.tasks.get(1)!.messages];
-    const replacement: ItemStartedEvent = {
-      ...message,
-      extras: { vendorBoundary: "replacement metadata" },
-      history_boundary: { anchor: "line:12", kind: "user" },
-    };
-    model.replaceBoundary(1, replacement, 4);
+    const boundary = { anchor: "line:12", kind: "user" } as const;
+
+    model.applyEvent(
+      1,
+      {
+        type: "cydo/boundary_patch",
+        boundary,
+        native_uuid_ambiguous: false,
+      },
+      5,
+      undefined,
+      { base: 4 },
+    );
 
     const task = model.tasks.get(1)!;
-    expect(model.unknownAgentData()).toEqual([
-      'Task 1: Unknown extra fields: {"vendorBoundary":"replacement metadata"}',
-    ]);
     expect(task.messages).toEqual(displayed);
-    expect(task.messages[0]!.extraFields).toBeUndefined();
-    expect(task.replacementEvents.get(4)).toEqual(replacement);
+    expect(task.replacementEvents.get(4)).toEqual({
+      ...message,
+      history_boundary: boundary,
+    });
   });
 
   it("retains a live unrecognized event omitted from replay", () => {

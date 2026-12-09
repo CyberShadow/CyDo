@@ -795,19 +795,20 @@ describe("history boundary replacement", () => {
     expect(withdrawn.replacementEvents.get(4)).toEqual(event);
   });
 
-  it("ignores a replacement for history before the loaded window", () => {
+  it("ignores a boundary patch targeting history before the loaded window", () => {
     const state = { ...makeState(), historyWindowStart: 26 };
 
     expect(
-      replaceHistoryBoundary(
+      reduceTaskEvent(
         state,
         {
-          type: "item/started",
-          item_type: "user_message",
-          item_id: "prompt",
-          history_boundary: { anchor: "prompt", kind: "user" },
+          type: "cydo/boundary_patch",
+          boundary: { anchor: "prompt", kind: "user" },
+          native_uuid_ambiguous: false,
         },
-        7,
+        26,
+        undefined,
+        { base: 7 },
       ),
     ).toBe(state);
   });

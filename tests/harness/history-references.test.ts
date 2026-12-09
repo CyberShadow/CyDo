@@ -68,11 +68,18 @@ function expectBrowserNonceLink(receipt: StoredFrame, echo: StoredFrame) {
     echo.event?.type === "item/started" &&
     echo.event.item_type === "user_message"
   ) {
-    assert.equal(echo.event.browser_nonce, receipt.browser_nonce, `browser nonce at seq ${echo.seq}`);
+    assert.equal(
+      echo.event.browser_nonce,
+      receipt.browser_nonce,
+      `browser nonce at seq ${echo.seq}`,
+    );
   }
 }
 
-function expectWireReferences(frames: StoredFrame[], driver: string | undefined) {
+function expectWireReferences(
+  frames: StoredFrame[],
+  driver: string | undefined,
+) {
   const checker = createWireReferenceChecker(driver);
   for (const frame of frames) checker.check(frame);
 }
@@ -240,11 +247,18 @@ harnessTest(
       originFrames().find((frame) => "unconfirmedUserEvent" in frame),
     );
     const opening = originFrames();
-    const start = opening.findIndex(({ type }) => type === "task_history_start");
+    const start = opening.findIndex(
+      ({ type }) => type === "task_history_start",
+    );
     const end = opening.findIndex(({ type }) => type === "task_history_end");
-    const receipt = opening.findIndex((frame) => "unconfirmedUserEvent" in frame);
+    const receipt = opening.findIndex(
+      (frame) => "unconfirmedUserEvent" in frame,
+    );
     assert.ok(start >= 0 && start < end && end < receipt);
-    assert.equal(client.sentFrames.some(({ type }) => type === "request_history"), false);
+    assert.equal(
+      client.sentFrames.some(({ type }) => type === "request_history"),
+      false,
+    );
 
     const other = new HarnessClient();
     try {
@@ -255,18 +269,31 @@ harnessTest(
       assert.equal(typeof nonce, "string");
       const rejection = await other.waitForOne("unsubscribed rejection", () =>
         taskWireFrames(other, tid).filter(
-          (frame) => frame.type === "cydo/submission_rejected" && frame.correlation_id === nonce,
+          (frame) =>
+            frame.type === "cydo/submission_rejected" &&
+            frame.correlation_id === nonce,
         ),
       );
-      assert.equal(rejection.reason, "Request task history before sending a message");
+      assert.equal(
+        rejection.reason,
+        "Request task history before sending a message",
+      );
 
       const cursor = other.rawFrames.length;
       await other.reloadHistory(tid);
       const frames = storedFrames(taskWireFrames(other, tid, cursor));
-      assert.ok(frames.some(({ unconfirmedUserEvent }) => userHasText(unconfirmedUserEvent, prompt)));
-      assert.ok(frames.every(({ event, unconfirmedUserEvent, browser_nonce }) =>
-        browser_nonce !== nonce && !userHasText(event ?? unconfirmedUserEvent, rejectedText),
-      ));
+      assert.ok(
+        frames.some(({ unconfirmedUserEvent }) =>
+          userHasText(unconfirmedUserEvent, prompt),
+        ),
+      );
+      assert.ok(
+        frames.every(
+          ({ event, unconfirmedUserEvent, browser_nonce }) =>
+            browser_nonce !== nonce &&
+            !userHasText(event ?? unconfirmedUserEvent, rejectedText),
+        ),
+      );
       other.assertHealthy();
     } finally {
       other.close();
@@ -286,6 +313,13 @@ harnessTest(
       task.messages.some((row) => row.type === "assistant"),
     );
 
+    if (agentType === "claude") {
+      await client.waitFor("Claude publishes a sequenced boundary patch", () =>
+        storedFrames(taskWireFrames(client, tid)).find(
+          ({ event }) => event?.type === "cydo/boundary_patch",
+        ),
+      );
+    }
     const live = storedFrames(taskWireFrames(client, tid));
     expectWireReferences(live, agentType);
     expectBaseline(live);

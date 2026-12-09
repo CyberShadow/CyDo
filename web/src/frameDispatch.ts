@@ -5,7 +5,6 @@ import type {
   ControlMessage,
   SequencedUserReceipt,
   TaskEventSeqEnvelope,
-  TaskHistoryBoundaryReplacedEnvelope,
 } from "./protocol";
 
 const controlMessageTypes = {
@@ -244,9 +243,6 @@ interface FrameHandlers {
         refs?: HistoryReferences,
       ) => void)
     | null;
-  onHistoryBoundaryReplaced:
-    | ((tid: number, event: AgnosticEvent, seq: number, ts?: number) => void)
-    | null;
   onUnconfirmedUserMessage:
     | ((
         tid: number,
@@ -374,23 +370,6 @@ export function dispatchServerFrame(
     if (typeof raw.complete !== "boolean" || !Array.isArray(raw.tasks))
       throw new Error("Invalid tasks list message");
     if (accept()) handlers.onControlMessage?.(raw as unknown as ControlMessage);
-  } else if (raw.type === "task_history_boundary_replaced") {
-    const replacement = raw as Partial<TaskHistoryBoundaryReplacedEnvelope>;
-    if (
-      typeof replacement.tid !== "number" ||
-      typeof replacement.seq !== "number" ||
-      !replacement.event
-    )
-      throw new Error("Invalid task replacement envelope");
-    if (!accept()) return;
-    handlers.onHistoryBoundaryReplaced?.(
-      replacement.tid,
-      replacement.event,
-      replacement.seq,
-      typeof replacement.ts === "number" && replacement.ts !== 0
-        ? replacement.ts
-        : undefined,
-    );
   } else if (raw.type === "history_operations") {
     if (!isHistoryOperationsMessage(raw))
       throw new Error("Invalid history operations message");

@@ -1,6 +1,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { TaskUpdatedMessage } from "../../web/src/protocol";
+import { liveBoundaryPatches } from "../lib/history-wire";
 import {
   test,
   expect,
@@ -333,7 +334,6 @@ test(
     await expect(() => {
       const originals = frames.filter(
         (frame) =>
-          frame?.type !== "task_history_boundary_replaced" &&
           frame?.event?.type === "item/started" &&
           frame?.event?.item_type === "user_message" &&
           !frame?.event?.pending &&
@@ -343,13 +343,13 @@ test(
       expect(originals).toHaveLength(1);
       const seq = originals[0].seq;
       expect(typeof seq).toBe("number");
-      const canonicalUserFrames = frames.filter(
-        (frame) =>
-          frame?.type === "task_history_boundary_replaced" &&
-          frame?.seq === seq &&
-          frame?.event?.history_boundary?.kind === "user" &&
-          typeof frame.event.history_boundary.anchor === "string" &&
-          frame.event.history_boundary.anchor.length > 0,
+      const canonicalUserFrames = liveBoundaryPatches(frames).filter(
+        ({ patch, target }) =>
+          target === originals[0] &&
+          patch.base === seq &&
+          patch.event.boundary?.kind === "user" &&
+          typeof patch.event.boundary.anchor === "string" &&
+          patch.event.boundary.anchor.length > 0,
       );
       expect(canonicalUserFrames).toHaveLength(1);
       expect(
@@ -506,31 +506,30 @@ test(
 
     const seqToAnchor = new Map<number, string>();
     const conflicts: string[] = [];
-    for (const frame of frames) {
-      if (frame?.type !== "task_history_boundary_replaced") continue;
-      const boundary = frame.event?.history_boundary;
-      if (typeof frame.seq !== "number" || typeof boundary?.anchor !== "string")
-        continue;
-      const prev = seqToAnchor.get(frame.seq);
+    const anchoredPatches = liveBoundaryPatches(frames).flatMap(
+      ({ patch, target }) => {
+        const boundary = patch.event.boundary;
+        return boundary ? [{ patch, target, boundary }] : [];
+      },
+    );
+    expect(anchoredPatches.length).toBeGreaterThan(0);
+    for (const { patch, target, boundary } of anchoredPatches) {
+      expect(typeof boundary.anchor).toBe("string");
+      expect(target).toBeDefined();
+      expect(patch.base).toBeLessThan(patch.seq);
+      const prev = seqToAnchor.get(patch.base);
       if (prev && prev !== boundary.anchor) {
-        conflicts.push(`seq ${frame.seq}: ${prev} -> ${boundary.anchor}`);
+        conflicts.push(`seq ${patch.base}: ${prev} -> ${boundary.anchor}`);
       } else {
-        seqToAnchor.set(frame.seq, boundary.anchor);
+        seqToAnchor.set(patch.base, boundary.anchor);
       }
     }
     expect(
       conflicts,
-      `Unexpected boundary replacement conflicts: ${conflicts.join(", ")}`,
+      `Unexpected boundary patch conflicts: ${conflicts.join(", ")}`,
     ).toEqual([]);
-    for (const [seq, anchor] of seqToAnchor) {
+    for (const anchor of seqToAnchor.values()) {
       expect(anchor).not.toEqual("");
-      expect(
-        frames.some(
-          (frame) =>
-            frame?.type !== "task_history_boundary_replaced" &&
-            frame?.seq === seq,
-        ),
-      ).toBe(true);
     }
   },
 );

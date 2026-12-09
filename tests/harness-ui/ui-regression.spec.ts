@@ -1,3 +1,4 @@
+import { liveBoundaryPatches } from "../lib/history-wire";
 import {
   test,
   expect,
@@ -169,10 +170,8 @@ test(
 
     if (agentType === "claude") {
       await expect(async () => {
-        const completedTurns = frames.filter(
-          (frame) =>
-            frame?.type === "task_history_boundary_replaced" &&
-            frame?.event?.history_boundary?.kind === "agent_turn",
+        const completedTurns = liveBoundaryPatches(frames).filter(
+          ({ patch }) => patch.event.boundary?.kind === "agent_turn",
         );
         expect(completedTurns).toHaveLength(3);
       }).toPass();
@@ -196,7 +195,6 @@ test(
         nativeFork ? frames.slice(0, preStopFrameEnd) : frames;
       const targetUsers = liveFrames.filter(
         (frame) =>
-          frame?.type !== "task_history_boundary_replaced" &&
           frame?.event?.type === "item/started" &&
           frame?.event?.item_type === "user_message" &&
           !frame?.event?.is_meta &&
@@ -208,11 +206,9 @@ test(
       );
       expect(targetUsers).toHaveLength(1);
       const target = targetUsers[0];
-      const targetReplacements = frames.filter(
-        (frame) =>
-          frame?.type === "task_history_boundary_replaced" &&
-          frame?.seq === target.seq &&
-          frame?.event?.history_boundary?.kind === "user",
+      const targetReplacements = liveBoundaryPatches(frames).filter(
+        ({ patch, target: original }) =>
+          original === target && patch.event.boundary?.kind === "user",
       );
       expect(targetReplacements).toHaveLength(nativeFork ? 0 : 1);
       expect(

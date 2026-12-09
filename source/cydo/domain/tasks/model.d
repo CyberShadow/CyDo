@@ -453,6 +453,7 @@ struct HistoryStore
 {
 	import cydo.agent.contract : TaskHistoryResolution, TaskHistoryResolutionKind;
 	private ulong generation_;
+	private bool delivered_;
 	package(cydo) ContextOrder contextOrder;
 	/// A generation identifies a replay. After it changes, replay from scratch.
 	/// The replayed content may differ even within the same conversation lineage.
@@ -854,8 +855,32 @@ public:
         replaceAt(history_.length - 1, event);
     }
 
-    /// In-place replace inside loaded history (for backfillHistoryAnchor).
-    /// The replacement must preserve indexed user identity fields.
+    size_t appendBoundaryPatch(Data patch, size_t target)
+    {
+        assert(isLoaded && target < length);
+        auto seq = appendLive(patch, null);
+        base_[seq] = cast(int) target;
+        return seq;
+    }
+
+    void noteDelivered()
+    {
+        assert(isLoaded);
+        delivered_ = true;
+    }
+
+    void foldBoundaryBeforeDelivery(size_t i, Data event)
+    {
+        assert(!delivered_);
+        foldBoundary(i, event);
+    }
+
+    void foldBoundary(size_t i, Data event)
+    {
+        replaceAt(i, event);
+    }
+
+    /// Replace a loaded row while preserving indexed event facts.
     void replaceAt(size_t i, Data event)
     {
         assert(isLoaded, "HistoryStore.replaceAt requires loaded state");
@@ -976,6 +1001,7 @@ public:
 	{
 		retainedIndices_ = null;
 		generation_++;
+		delivered_ = false;
 		contextOrder = ContextOrder.init;
         history_ = DataVec();
         rawSource_ = null;
@@ -3561,12 +3587,12 @@ unittest
         assert(cast(string) hs[hs.length - 1].unsafeContents == "mutated");
     }
 
-    // 8. replaceAt asserts for non-loaded state (deferred).
+    // 8. foldBoundary asserts for non-loaded state (deferred).
     {
         HistoryStore hs;
         hs.reset(Watermark.atBytes(5));
         hs.appendLive(makeData("x"), null);
-        assertThrown!AssertError(hs.replaceAt(0, makeData("y")));
+        assertThrown!AssertError(hs.foldBoundary(0, makeData("y")));
     }
 
     // 9. Invariant: loaded state must have empty pending buffer; parallel arrays
@@ -3928,7 +3954,7 @@ unittest
     });
     live.replaceLastEvent(coalesced);
     assert(live.baseAt(seq) == base);
-    live.replaceAt(seq, delta);
+    live.foldBoundary(seq, delta);
     assert(live.baseAt(seq) == base);
 
     live.appendLive(echo, null);
@@ -4290,4 +4316,25 @@ unittest
 	assert(!runStateFromOwnerHost(TaskResourceKind.claude_subagent));
 	assert(!runStateFromOwnerHost(TaskResourceKind.claude_pre_undo));
 	assert(!runStateFromOwnerHost(TaskResourceKind.copilot_subagent));
+}
+
+@("History boundary patches reference an earlier row and pre-delivery folds stop at delivery")
+unittest
+{
+    import core.exception : AssertError;
+    import std.exception : assertThrown;
+
+    auto target = Data(`{"tid":1,"ts":0,"event":{"type":"turn/stop"}}`);
+    auto patch = Data(`{"tid":1,"ts":1,"event":{"type":"cydo/boundary_patch","boundary":null,"native_uuid_ambiguous":false}}`);
+    HistoryStore history;
+    history.reset(Watermark.none());
+    history.appendLive(target, null);
+    assertThrown!AssertError(history.appendBoundaryPatch(patch, 1));
+    auto seq = history.appendBoundaryPatch(patch, 0);
+    assert(seq == 1 && history.baseAt(seq).primary == 0);
+    history.noteDelivered();
+    assertThrown!AssertError(history.foldBoundaryBeforeDelivery(0, target));
+    history.reload(Watermark.none());
+    history.appendLive(target, null);
+    history.foldBoundaryBeforeDelivery(0, target);
 }

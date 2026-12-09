@@ -7,7 +7,6 @@ import type {
   ControlMessage,
   TaskListEntry,
 } from "../protocol";
-import { replaceHistoryBoundary } from "../sessionReducer";
 import {
   applyAgentUsage,
   applyTaskControl,
@@ -60,11 +59,6 @@ export class TaskModel {
   ) {
     this.classify(tid, event);
     this.update(tid, (state) => reduceTaskEvent(state, event, seq, ts, refs));
-  }
-
-  replaceBoundary(tid: number, event: AgnosticEvent, seq: number) {
-    this.classify(tid, event);
-    this.update(tid, (state) => replaceHistoryBoundary(state, event, seq));
   }
 
   applyUnconfirmed(

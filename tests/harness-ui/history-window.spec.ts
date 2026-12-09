@@ -21,7 +21,8 @@ test.use({
     await use(`${original.slice(sharedPrefix.length).trimEnd()}
 ui:
   history:
-    initial_events: 8
+    # Boundary patch rows consume two slots per completed Claude turn.
+    initial_events: 10
 `);
   },
 });
@@ -91,11 +92,14 @@ test(
   async ({ page, agentType }) => {
     let closeSocket: (() => Promise<void>) | undefined;
     let connections = 0;
-    await page.routeWebSocket((url) => url.pathname === "/_/ws", (socket) => {
-      socket.connectToServer();
-      connections++;
-      closeSocket = () => socket.close();
-    });
+    await page.routeWebSocket(
+      (url) => url.pathname === "/_/ws",
+      (socket) => {
+        socket.connectToServer();
+        connections++;
+        closeSocket = () => socket.close();
+      },
+    );
     const timeout = responseTimeout(agentType);
     await openWindow(page, timeout);
     const loadAll = page.getByTestId("history-load-all");
