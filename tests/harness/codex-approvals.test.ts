@@ -118,7 +118,7 @@ harnessTest(
             "type" in frame &&
             frame.type === "task_updated" &&
             frame.task.tid === tid &&
-            frame.task.needsAttention === false
+            (frame.task.needsAttention ?? false) === false
         )
     );
     await client.waitForTurnIdle(tid, () =>

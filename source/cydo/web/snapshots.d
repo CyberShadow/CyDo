@@ -605,6 +605,63 @@ unittest // A queued archive exposes its requested state in the task list.
 	assert(entry.archived && entry.archiving);
 }
 
+@("Task list packets retain populated catalog fields")
+unittest
+{
+	import cydo.protocol : ConditionWaitView, OutboxEntry, OutboxItemState;
+
+	TaskListEntry entry;
+	entry.tid = 7;
+	entry.canKill = true;
+	entry.creator_tid = 3;
+	entry.status = TaskStatus.sleeping;
+	entry.title = "Wait for build";
+	entry.workspace = "work";
+	entry.project_path = "/repo";
+	entry.parent_tid = 3;
+	entry.driver = Nullable!string("codex");
+	entry.first_submission_accepted = true;
+	entry.draft = "Next prompt";
+	entry.draft_rev = 4;
+	entry.outbox = [OutboxEntry("sealed-1", "Queued", [], OutboxItemState.queued)];
+	entry.draft_images = DraftImageList([], 5);
+	entry.condition_wait = Nullable!ConditionWaitView(ConditionWaitView(
+		"Build ready", "test -f build.done", 10, 1000));
+
+	TaskListEntry live;
+	live.tid = 8;
+	live.alive = true;
+	live.input_state = TaskInputState.ready;
+	live.status = TaskStatus.active;
+
+	auto packet = buildTasksList([entry, live], true);
+	assert(packet ==
+		`{"type":"tasks_list","complete":true,"tasks":[`
+		~ `{"tid":7,"agent_session_id":"","agent_bound":false,"first_submission_accepted":true,"canKill":true,"killScope":null,`
+		~ `"paused":false,"pause_unavailable":null,"image_input_unavailable":null,"notificationBody":null,"title":"Wait for build",`
+		~ `"workspace":"work","project_path":"/repo","parent_tid":3,"child_count":0,"creator_tid":3,`
+		~ `"status":"sleeping","entry_point":null,"agent_name":null,"driver":"codex","runtime_driver":null,`
+		~ `"usage_agent":null,"draft":"Next prompt","draft_rev":4,`
+		~ `"outbox":[{"id":"sealed-1","text":"Queued","images":[],"state":"queued"}],`
+		~ `"draft_images":{"images":[],"seq":5},"error":null,"created_at":0,"overrides":{},`
+		~ `"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,`
+		~ `"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"send_now":false,"draft":false,`
+		~ `"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,`
+		~ `"ask_target":false,"file_revert":false,"background_tool_call":false,"mcp_status":false,"mcp_reconnect":false,"mcp_toggle":false},`
+		~ `"resource_id":null,"resource_missing":false,"tool_use_id":null,`
+		~ `"condition_wait":{"description":"Build ready","command":"test -f build.done","interval_seconds":10,`
+		~ `"started_at":1000,"checking":false,"check_count":0,"consecutive_errors":0}},`
+		~ `{"tid":8,"agent_session_id":"","alive":true,"input_state":"ready","agent_bound":false,"canKill":false,"killScope":null,`
+		~ `"paused":false,"pause_unavailable":null,"image_input_unavailable":null,"notificationBody":null,"child_count":0,"creator_tid":0,`
+		~ `"status":"active","entry_point":null,"agent_name":null,"driver":null,"runtime_driver":null,`
+		~ `"usage_agent":null,"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"overrides":{},`
+		~ `"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,`
+		~ `"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"send_now":false,"draft":false,`
+		~ `"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,`
+		~ `"ask_target":false,"file_revert":false,"background_tool_call":false,"mcp_status":false,"mcp_reconnect":false,"mcp_toggle":false},`
+		~ `"resource_id":null,"resource_missing":false,"tool_use_id":null}]}`, packet);
+}
+
 unittest
 {
 	import std.algorithm : canFind;
@@ -624,9 +681,8 @@ unittest
 		return result;
 	}
 
-
 	auto exact = buildTasksList([entry(1, 0, false, false, TaskStatus.completed, 2)], true);
-	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"agent_session_id":"","alive":false,"input_state":"stopped","resumable":false,"browse_only":false,"agent_bound":false,"isProcessing":false,"ending":false,"end_requested":false,"canKill":false,"killScope":null,"paused":false,"pause_unavailable":null,"image_input_unavailable":null,"needsAttention":false,"hasPendingQuestion":false,"notificationBody":null,"title":null,"workspace":null,"project_path":null,"parent_tid":0,"child_count":2,"relation_type":null,"creator_tid":0,"status":"completed","task_type":null,"entry_point":null,"agent_name":null,"driver":null,"runtime_driver":null,"usage_agent":null,"archived":false,"archiving":false,"draft":null,"draft_rev":0,"outbox":[],"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"last_active":0,"overrides":{},"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"send_now":false,"draft":false,"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,"ask_target":false,"file_revert":false,"background_tool_call":false,"mcp_status":false,"mcp_reconnect":false,"mcp_toggle":false},"resource_id":null,"resource_missing":false,"tool_use_id":null}]}`,
+	assert(exact == `{"type":"tasks_list","complete":true,"tasks":[{"tid":1,"agent_session_id":"","agent_bound":false,"canKill":false,"killScope":null,"paused":false,"pause_unavailable":null,"image_input_unavailable":null,"notificationBody":null,"child_count":2,"creator_tid":0,"status":"completed","entry_point":null,"agent_name":null,"driver":null,"runtime_driver":null,"usage_agent":null,"draft_images":{"images":[],"seq":0},"error":null,"created_at":0,"overrides":{},"capabilities":{"send":false,"interrupt":false,"stop":false,"resume":false,"fork":false,"undo":false,"edit_message":false,"edit_raw_event":false,"unsend":false,"send_now":false,"draft":false,"configure":false,"respond":false,"approve_retry":false,"manage":false,"promote":false,"ask_target":false,"file_revert":false,"background_tool_call":false,"mcp_status":false,"mcp_reconnect":false,"mcp_toggle":false},"resource_id":null,"resource_missing":false,"tool_use_id":null}]}`,
 		exact);
 	assert(!exact.canFind(`"stage"`), exact);
 	assert(buildTasksList([], false).canFind(`"complete":false`));

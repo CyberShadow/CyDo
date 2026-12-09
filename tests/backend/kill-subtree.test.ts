@@ -64,7 +64,7 @@ harnessTest(
         parentStopped ||= frame.task.status === "failed";
         if (parentStopped)
           assert.equal(
-            frame.task.alive,
+            frame.task.alive ?? false,
             false,
             "the killed parent became live",
           );

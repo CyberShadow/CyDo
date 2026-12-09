@@ -41,13 +41,12 @@ test(
         if (
           data.type === "task_updated" &&
           data.task?.tid === 1 &&
-          data.task.status &&
-          typeof data.task.isProcessing === "boolean"
+          data.task.status
         ) {
           events.push({
             kind: "status",
             status: data.task.status,
-            isProcessing: data.task.isProcessing,
+            isProcessing: data.task.isProcessing ?? false,
           });
         } else if (data.tid === 1 && data.event?.type) {
           events.push({ kind: "output", event: data.event });

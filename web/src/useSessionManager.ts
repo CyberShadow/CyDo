@@ -617,9 +617,9 @@ export function taskObservationFromEntry(
     observation.agent = entry.agent_name;
   if (entry.status !== undefined) observation.status = entry.status;
   if (entry.overrides !== undefined) observation.overrides = entry.overrides;
-  observation.alive = entry.alive;
+  observation.alive = entry.alive ?? false;
   observation.agentBound = entry.agent_bound;
-  observation.isProcessing = entry.isProcessing;
+  observation.isProcessing = entry.isProcessing ?? false;
   observation.hasMessages = hasKnownMessages;
   return observation;
 }
@@ -2851,11 +2851,14 @@ export function useTaskManager(
               typeof childCount !== "number" ||
               !Number.isSafeInteger(childCount) ||
               childCount < 0 ||
-              typeof entry.alive !== "boolean" ||
-              typeof entry.resumable !== "boolean" ||
-              typeof entry.browse_only !== "boolean" ||
+              (entry.alive !== undefined && typeof entry.alive !== "boolean") ||
+              (entry.resumable !== undefined &&
+                typeof entry.resumable !== "boolean") ||
+              (entry.browse_only !== undefined &&
+                typeof entry.browse_only !== "boolean") ||
               typeof entry.agent_bound !== "boolean" ||
-              typeof entry.isProcessing !== "boolean"
+              (entry.isProcessing !== undefined &&
+                typeof entry.isProcessing !== "boolean")
             )
               throw new Error("Invalid tasks list entry");
             if (

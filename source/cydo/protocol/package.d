@@ -2301,20 +2301,21 @@ enum TaskInputState : string
 	busy = "busy",
 }
 
+@WireSemantics("Omitted fields take their defaults. An omitted creator_tid keeps the previous creator.")
 struct TaskListEntry
 {
 	int tid;
 	@WireSemantics("The driver's native session or thread identifier used to resume the native session, such as a Claude session UUID. Empty until assigned by the agent.")
 	string agent_session_id = "";
-	bool alive;
-	TaskInputState input_state;
-	bool resumable;
-	bool browse_only;
+	@JSONOptional bool alive;
+	@JSONOptional TaskInputState input_state;
+	@JSONOptional bool resumable;
+	@JSONOptional bool browse_only;
 	bool agent_bound;
 	@JSONOptional bool first_submission_accepted;
-	bool isProcessing;
-	bool ending;
-	bool end_requested;
+	@JSONOptional bool isProcessing;
+	@JSONOptional bool ending;
+	@JSONOptional bool end_requested;
 	@WireSemantics("Current Kill admission, including tasks that have not started a process. A task can be killable without a mapped session.")
 	bool canKill;
 	Nullable!string killScope;
@@ -2327,19 +2328,19 @@ struct TaskListEntry
 	Nullable!string pause_unavailable;
 	@WireSemantics(`The reason the task currently refuses image attachments, or null when they are accepted or acceptance is unknown until the session reports its model. For Copilot it reflects the session's current model; it is advisory and the server re-checks at dispatch.`)
 	Nullable!string image_input_unavailable;
-	bool needsAttention;
-	bool hasPendingQuestion;
+	@JSONOptional bool needsAttention;
+	@JSONOptional bool hasPendingQuestion;
 	string notificationBody;
-	string title;
-	string workspace;
-	string project_path;
+	@JSONOptional string title;
+	@JSONOptional string workspace;
+	@JSONOptional string project_path;
 	@JSONOptional string effective_cwd;
-	int parent_tid;
+	@JSONOptional int parent_tid;
 	@JSONName("child_count") size_t childCount;
-	string relation_type;
+	@JSONOptional string relation_type;
 	int creator_tid;
 	TaskStatus status;
-	string task_type;
+	@JSONOptional string task_type;
 	string entry_point;
 	@WireSemantics("The stored agent name. A draft can name a pool until its first message binds a member. A sub-task or successor binds its member before framing its first prompt.")
 	string agent_name;
@@ -2348,22 +2349,22 @@ struct TaskListEntry
 	Nullable!string runtime_driver;
 	Nullable!string usage_agent;
 	@JSONOptional string usage_model;
-	bool archived;
+	@JSONOptional bool archived;
 	@WireSemantics(`true while an archive/unarchive transition is in progress`)
-	bool archiving;
-	@WireSemantics("Composer text only.")
-	string draft;
+	@JSONOptional bool archiving;
+	@WireSemantics("Composer text only. An omitted draft is empty.")
+	@JSONOptional string draft;
 	@WireSemantics("Persisted composer text revision. It never decreases.")
-	long draft_rev;
+	@JSONOptional long draft_rev;
 	@WireSemantics("Full list of immutable sealed items, oldest first.")
-	OutboxEntry[] outbox;
+	@JSONOptional OutboxEntry[] outbox;
 	@WireSemantics("Composer images only. Sealed items carry their own images.")
 	DraftImageList draft_images;
 	@WireSemantics("Why the task failed. Set while status is failed, or on an unaccepted draft whose last launch failed. Otherwise null. Persisted, so it survives reconnects and server restarts. Cleared when the task leaves failed or a new session starts. Tasks that failed before this field was persisted, and virtual resource tasks, have none.")
 	string error;
 	long created_at;
 	@WireSemantics("For resource-backed tasks, advances and broadcasts task_updated on: an accepted live mirror batch (sent before that batch's events), a live run settling, or—for Codex child routes—each live event (sent after the event and before its boundary patch). Applies whether or not the task's history is open; cold history loads, replays and diagnostics never advance it.")
-	long last_active;
+	@JSONOptional long last_active;
 	TaskOverrides overrides;
 	@JSONOptional Nullable!(string[]) import_workspaces;
 	@JSONOptional ImportUnavailableReason import_unavailable_reason;

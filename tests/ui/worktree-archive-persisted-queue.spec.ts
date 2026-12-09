@@ -98,7 +98,7 @@ test(
                 } else if (data.type === "task_updated") {
                   taskUpdatedEvents.push({
                     tid: data.task.tid,
-                    alive: data.task.alive,
+                    alive: data.task.alive ?? false,
                   });
                 }
               } catch {

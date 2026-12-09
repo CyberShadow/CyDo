@@ -584,8 +584,8 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
   expect(proxy.earlyTaskEntry(parentTid)).toMatchObject({
     tid: parentTid,
     child_count: 1,
-    archived: false,
   });
+  expect(proxy.earlyTaskEntry(parentTid)?.archived ?? false).toBe(false);
   expect(proxy.heldTaskEntry(childTid)).toMatchObject({
     tid: childTid,
     parent_tid: parentTid,
@@ -714,8 +714,8 @@ test("held incremental bootstrap keeps an archived child route truthful", async 
     expect(focusedProxy.heldTaskEntry(parentTid)).toMatchObject({
       tid: parentTid,
       child_count: 1,
-      archived: false,
     });
+    expect(focusedProxy.heldTaskEntry(parentTid)?.archived ?? false).toBe(false);
     expect(focusedProxy.heldTaskEntry(childTid)).toMatchObject({
       tid: childTid,
       parent_tid: parentTid,

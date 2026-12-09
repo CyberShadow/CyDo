@@ -35,7 +35,7 @@ test("archive and unarchive a spike task's worktree", { tag: "@no-codex" }, asyn
         } else if (data.type === "task_updated") {
           taskUpdatedEvents.push({
             tid: data.task.tid,
-            alive: data.task.alive,
+            alive: data.task.alive ?? false,
           });
         } else if (data.type === "focus_hint" && data.to_tid === 1) {
           returnFocusSources.add(data.from_tid);

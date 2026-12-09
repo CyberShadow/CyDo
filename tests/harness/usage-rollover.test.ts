@@ -484,8 +484,8 @@ harnessTest(
         ),
     );
     assert.ok("type" in before && before.type === "task_updated");
-    assert.equal(before.task.alive, false);
-    assert.equal(before.task.browse_only, false);
+    assert.equal(before.task.alive ?? false, false);
+    assert.equal(before.task.browse_only ?? false, false);
     const since = client.frames.length;
     writeTestConfig(
       configPath,
@@ -519,9 +519,9 @@ harnessTest(
           ),
     );
     assert.ok("type" in after && after.type === "task_updated");
-    assert.equal(after.task.alive, false);
-    assert.equal(after.task.browse_only, before.task.browse_only);
-    assert.equal(after.task.resumable, before.task.resumable);
+    assert.equal(after.task.alive ?? false, false);
+    assert.equal(after.task.browse_only ?? false, before.task.browse_only ?? false);
+    assert.equal(after.task.resumable ?? false, before.task.resumable ?? false);
     assert.equal(client.tasks.get(tid)?.usageModel, updatedModel);
   },
 );
@@ -579,7 +579,7 @@ harnessTest(
               "type" in frame &&
               frame.type === "task_updated" &&
               frame.task.tid === tid &&
-              frame.task.alive === false &&
+              !frame.task.alive &&
               frame.task.usage_model === model,
           ),
       );

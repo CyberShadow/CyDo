@@ -96,30 +96,25 @@ for (let tid = 1; tid <= 60000; tid++) {
           : "completed";
   buckets[bucket].push({
     tid,
-    alive: tid <= 8,
+    ...(tid <= 8 ? { alive: true } : {}),
     resumable: status !== "pending",
-    input_state: tid <= 8 ? "ready" : "stopped",
-    browse_only: false,
+    ...(tid <= 8 ? { input_state: "ready" } : {}),
     agent_bound: status !== "pending",
-    isProcessing: tid <= 8,
-    ending: false,
-    end_requested: false,
+    ...(tid <= 8 ? { isProcessing: true } : {}),
     canKill: tid <= 8,
     killScope: tid <= 8 ? "session" : "",
-    needsAttention: false,
-    hasPendingQuestion: false,
     notificationBody: "",
     capabilities:
       status === "importable" ? importCapabilities : sessionCapabilities,
     title: `${["Review", "Investigate", "Implement", "Verify"][tid % 4]} ${project.name} regression in asynchronous task lifecycle (#${tid})`,
     workspace: projects.indexOf(project) < 2 ? workspace : secondWorkspace,
     project_path: project.path,
-    parent_tid: parent,
+    ...(parent ? { parent_tid: parent } : {}),
     child_count: 0,
     ...(tid % 13 === 0
       ? { effective_cwd: `${project.path}/worktrees/${tid}` }
       : {}),
-    relation_type: parent ? "spawned" : "",
+    ...(parent ? { relation_type: "spawned" } : {}),
     creator_tid: parent,
     status,
     task_type: parent ? "quick_research" : "plan",
@@ -127,12 +122,13 @@ for (let tid = 1; tid <= 60000; tid++) {
     agent_name: tid % 7 ? "codex" : "claude",
     driver: tid % 7 ? "codex" : "claude",
     usage_profile: tid % 7 ? "pro" : "",
-    archived: bucket === 3,
-    archiving: false,
-    draft:
-      tid % 151 === 0
-        ? "Follow up with the reproduction and confirm the failing case."
-        : "",
+    ...(bucket === 3 ? { archived: true } : {}),
+    ...(tid % 151 === 0
+      ? {
+          draft:
+            "Follow up with the reproduction and confirm the failing case.",
+        }
+      : {}),
     draft_images: { images: [], seq: 0 },
     error: status === "failed" ? "Agent exited with status 1" : "",
     created_at: 1700000000000 + tid * 131,
@@ -144,7 +140,9 @@ for (let tid = 1; tid <= 60000; tid++) {
 for (const row of buckets.flat())
   if (row.parent_tid) buckets[0][row.parent_tid - 1].child_count++;
 for (const bucket of buckets)
-  bucket.sort((a, b) => a.parent_tid - b.parent_tid || a.tid - b.tid);
+  bucket.sort(
+    (a, b) => (a.parent_tid ?? 0) - (b.parent_tid ?? 0) || a.tid - b.tid,
+  );
 const rowsByTid = new Map(buckets.flat().map((row) => [row.tid, row]));
 function* packets(focus) {
   const closure = new Set();

@@ -27,7 +27,7 @@ export function taskListEntry(
 ): TaskListEntry {
   return {
     alive: false,
-    input_state: entry.alive ? "ready" : "stopped",
+    ...(entry.alive ? { input_state: "ready" } : {}),
     resumable: false,
     browse_only: false,
     agent_bound: false,

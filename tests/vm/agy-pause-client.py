@@ -56,8 +56,8 @@ def create_ready(label):
     until("history", lambda f: f.get("type") == "task_history_end" and f["tid"] == tid)
     seal(tid, 0, f'reply with "{label}"')
     turn_result(tid)
-    task = task_update(tid, lambda task: task["alive"] and not task["isProcessing"])
-    return tid, task["draft_rev"]
+    task = task_update(tid, lambda task: task.get("alive", False) and not task.get("isProcessing", False))
+    return tid, task.get("draft_rev", 0)
 
 
 def wait_for_task_scope(tid, previous=None):
@@ -112,14 +112,14 @@ with ws_connect() as ws:
     if not force_shutdown:
         asker, asker_revision = create_ready("pause-asker-ready")
     send("pause", tid=target)
-    paused = task_update(target, lambda task: task["paused"])
+    paused = task_update(target, lambda task: task.get("paused", False))
     assert paused.get("pause_unavailable") is None, paused
     assert_frozen(scope)
     if force_shutdown:
         print(scope)
         sys.exit(0)
     seal(asker, asker_revision, f"call ask {target} pause-mailbox-question")
-    task_update(target, lambda task: task["paused"] and task["isProcessing"])
+    task_update(target, lambda task: task.get("paused", False) and task.get("isProcessing", False))
     with ws_connect() as reader:
         reader.send(json.dumps(dict(type="request_history", tid=target)))
         deadline = monotonic() + HANG_TIMEOUT
@@ -131,9 +131,9 @@ with ws_connect() as ws:
         else:
             raise TimeoutError("paused target history")
     send("unpause", tid=target)
-    task_update(target, lambda task: not task["paused"])
+    task_update(target, lambda task: not task.get("paused", False))
     turn_result(target)
-    task_update(target, lambda task: task["alive"] and not task["isProcessing"])
+    task_update(target, lambda task: task.get("alive", False) and not task.get("isProcessing", False))
     print("Antigravity scope froze and the buffered mailbox prompt settled after Unpause")
 
     # Charge the allocator to the idle agent's limited cgroup. Group OOM

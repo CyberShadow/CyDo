@@ -120,7 +120,7 @@ exec '${executable.replaceAll("'", "'\\''")}' "$@"
               "type" in frame &&
               frame.type === "task_updated" &&
               frame.task.tid === tid &&
-              (frame.task.alive || frame.task.input_state !== "stopped"),
+              (frame.task.alive || (frame.task.input_state ?? "stopped") !== "stopped"),
           ),
         "A never-accepted task should stay stopped after restart",
       );

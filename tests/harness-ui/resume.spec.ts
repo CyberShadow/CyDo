@@ -472,12 +472,11 @@ test(
           if (
             data.type === "task_updated" &&
             data.task?.tid === 1 &&
-            typeof data.task.status === "string" &&
-            typeof data.task.isProcessing === "boolean"
+            typeof data.task.status === "string"
           ) {
             parentTaskUpdates.push({
               status: data.task.status,
-              isProcessing: data.task.isProcessing,
+              isProcessing: data.task.isProcessing ?? false,
             });
           }
         } catch {

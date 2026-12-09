@@ -883,7 +883,7 @@ startingTest(
               (candidate: { tid: number }) => candidate.tid === tid,
             );
             if (task)
-              snapshots.push({ rev: task.draft_rev, text: task.draft ?? "" });
+              snapshots.push({ rev: task.draft_rev ?? 0, text: task.draft ?? "" });
           }
           if (frame.type === "draft_updated") {
             committed.push({ rev: frame.rev, op: frame.op, text: frame.text });

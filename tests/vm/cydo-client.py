@@ -80,7 +80,7 @@ def observe_held_death(ws, tid, task, ready):
             exit_event = event
         if frame.get("type") == "task_updated":
             current = frame["task"]
-            if current["tid"] == tid and current["status"] == "failed" and not current["alive"]:
+            if current["tid"] == tid and current["status"] == "failed" and not current.get("alive", False):
                 failed_task = current
     return {"exit": exit_event, "task": failed_task}
 
@@ -134,7 +134,7 @@ def run(args):
                 frame = receive(ws, deadline)
                 if frame.get("type") == "task_updated":
                     task = frame["task"]
-                    if (task["tid"] == tid and task["alive"] and not task["isProcessing"]
+                    if (task["tid"] == tid and task.get("alive", False) and not task.get("isProcessing", False)
                             and task.get("pause_unavailable") is None):
                         return task
         if args.command in ("pause", "unpause", "kill") and not getattr(args, "wait_turn", False):
@@ -149,7 +149,7 @@ def run(args):
                     continue
                 task = frame["task"]
                 if (task["tid"] == tid and task["paused"] is (args.command == "pause")
-                        and (args.command != "kill" or not task["alive"])):
+                        and (args.command != "kill" or not task.get("alive", False))):
                     return task
 
         ws.send(json.dumps({"type": "request_history", "tid": tid}))
@@ -176,7 +176,7 @@ def run(args):
             ws.send(json.dumps({
                 "type": "seal_draft",
                 "tid": tid,
-                "base_rev": 0 if creating else tasks[tid]["draft_rev"],
+                "base_rev": 0 if creating else tasks[tid].get("draft_rev", 0),
                 "item_id": str(uuid.uuid4()),
                 "text": args.text,
                 "image_ids": [],

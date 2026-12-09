@@ -419,7 +419,7 @@ harnessTest(
     const restored = await restart(client, backend, tid);
     assert.notEqual(backend.pid, beforeResumeRestart, "backend must restart");
     assert.equal(
-      restored.get(tid)?.isProcessing,
+      restored.get(tid)!.isProcessing ?? false,
       false,
       "idle task must not be processing after restart",
     );
@@ -1306,7 +1306,7 @@ harnessTest(
       )[0],
     );
 
-    if (agentType === "pi") assert.equal(deadTask.resumable, false);
+    if (agentType === "pi") assert.equal(deadTask.resumable ?? false, false);
 
     const view = messageListView(client, tid);
     // The terminal task update can arrive before the history replay containing

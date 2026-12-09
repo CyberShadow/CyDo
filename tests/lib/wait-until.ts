@@ -43,8 +43,8 @@ export function waitForSleep(client: HarnessClient, tid: number) {
   return client.waitFor("task is sleeping", () => {
     const task = taskSnapshots(client, tid).at(-1);
     if (task?.status !== "sleeping" || !task.condition_wait) return;
-    assert.equal(task.alive, false);
-    assert.equal(task.resumable, false);
+    assert.equal(task.alive ?? false, false);
+    assert.equal(task.resumable ?? false, false);
     return task.condition_wait;
   });
 }

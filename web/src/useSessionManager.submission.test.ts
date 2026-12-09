@@ -764,7 +764,6 @@ function persistedSnapshot(
     browse_only: false,
     alive: false,
     resumable: false,
-    input_state: "stopped" as const,
     agent_bound: false,
     isProcessing: false,
     status: "pending",
@@ -1053,7 +1052,7 @@ describe("submission acknowledgement routing", () => {
             ...activeSnapshot(42),
             alive: false,
             resumable: true,
-            input_state: "stopped" as const,
+            input_state: undefined,
             agent_bound: true,
             isProcessing: false,
             status: "importable",
@@ -1406,11 +1405,11 @@ describe("submission acknowledgement routing", () => {
 
   it.each([
     [
-      "a missing alive flag",
-      (entry: TaskSnapshotEntry): Record<string, unknown> => {
-        const { alive: _alive, ...withoutAlive } = entry;
-        return withoutAlive;
-      },
+      "a non-boolean alive flag",
+      (entry: TaskSnapshotEntry): Record<string, unknown> => ({
+        ...entry,
+        alive: "false",
+      }),
     ],
     [
       "a non-boolean resumable flag",
@@ -1419,13 +1418,6 @@ describe("submission acknowledgement routing", () => {
         resumable: "false",
         agent_bound: false,
       }),
-    ],
-    [
-      "a missing browse_only flag",
-      (entry: TaskSnapshotEntry): Record<string, unknown> => {
-        const { browse_only: _browseOnly, ...withoutBrowseOnly } = entry;
-        return withoutBrowseOnly;
-      },
     ],
     [
       "a non-boolean browse_only flag",
@@ -6630,7 +6622,8 @@ describe("submission acknowledgement routing", () => {
           type: "task_settings",
           tid,
           agent_name: snapshot.agent_name,
-          task_type: input === "task type" ? "other" : snapshot.task_type,
+          task_type:
+            input === "task type" ? "other" : (snapshot.task_type ?? ""),
           task_types: { options: [] },
           defaults: freshDefaults,
           overrides: {},
@@ -6719,7 +6712,7 @@ describe("submission acknowledgement routing", () => {
             ? {
                 type: "project_task_types_list",
                 workspace: "source",
-                project_path: snapshot.project_path,
+                project_path: snapshot.project_path ?? "",
                 entry_points: [],
                 type_info: [],
               }
@@ -8830,8 +8823,8 @@ describe("submission acknowledgement routing", () => {
       persistedSnapshot(95, "server baseline"),
     );
     const connection = testState.connection!;
-    const { draft: _pendingDraft, ...pending } = persistedSnapshot(95);
-    const { draft: _activeDraft, ...active } = activeSnapshot(95);
+    const pending = persistedSnapshot(95, "server baseline");
+    const active = { ...activeSnapshot(95), draft: "server baseline" };
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     await act(() => {
       view.onTextChange("unsaved sidebar projection");

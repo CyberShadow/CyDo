@@ -179,7 +179,7 @@ with subtest("graceful restart leaves the interrupted task dormant and paused"):
     assert not re.search(rf"signal SIGKILL to claude pid (?:{bwrap}|{signal_target}|{pid})\b", old_logs), old_logs
     machine.wait_for_open_port(3940, timeout=HANG_TIMEOUT)
     snapshot = client("snapshot", tid)
-    assert snapshot["paused"] and not snapshot["alive"], snapshot
+    assert snapshot["paused"] and not snapshot.get("alive", False), snapshot
     assert not restart_nudges(tid)
     assert not process_matches(task_pattern(tid)), tid
 
@@ -209,7 +209,7 @@ with subtest("Kill ends a paused scope without letting the tool or its backgroun
     wait_processes_gone(members)
     assert not path_exists(f"{marker}-finished")
     assert not path_exists(f"{marker}-background-heartbeat")
-    assert not snapshot["paused"] and not snapshot["alive"], snapshot
+    assert not snapshot["paused"] and not snapshot.get("alive", False), snapshot
 
 with subtest("Kill also ends a detached background process in an unpaused scope"):
     tid = assert_scoped_turn("vm-running-kill", slice_name, isolate_processes=False)
@@ -224,20 +224,20 @@ with subtest("Kill also ends a detached background process in an unpaused scope"
     snapshot = client("kill", tid)
     wait_collected(group)
     wait_processes_gone(members)
-    assert not snapshot["paused"] and not snapshot["alive"], snapshot
+    assert not snapshot["paused"] and not snapshot.get("alive", False), snapshot
 
 with subtest("an idle resumed Claude task can be paused"):
     tid = assert_scoped_turn("vm-idle-resume", slice_name)
-    assert not client("kill", tid)["alive"]
+    assert not client("kill", tid).get("alive", False)
     resumed = client("resume", tid)
-    assert resumed["alive"] and not resumed["isProcessing"] and resumed.get("pause_unavailable") is None, resumed
+    assert resumed.get("alive", False) and not resumed.get("isProcessing", False) and resumed.get("pause_unavailable") is None, resumed
     _, group, _ = task_scope(tid, slice_name)
     paused = client("pause", tid)
     assert paused["paused"], paused
     wait_frozen(group, True)
     snapshot = client("kill", tid)
     wait_collected(group)
-    assert not snapshot["paused"] and not snapshot["alive"], snapshot
+    assert not snapshot["paused"] and not snapshot.get("alive", False), snapshot
 
 with subtest("a paused Claude death is reported at reap and processed at Unpause"):
     tid = assert_scoped_turn("vm-held-death", slice_name)
@@ -273,7 +273,7 @@ for pid in targets:
     ]), timeout=HANG_TIMEOUT)
     observed = client("observe-held-death", tid, ready)
     assert observed["exit"]["code"] == -9, observed
-    assert not observed["task"]["paused"] and not observed["task"]["alive"], observed
+    assert not observed["task"]["paused"] and not observed["task"].get("alive", False), observed
     machine.succeed(alice(f"touch {marker}-gate"), timeout=HANG_TIMEOUT)
     wait_collected(group)
     assert not process_matches(task_pattern(tid)), tid
@@ -283,7 +283,7 @@ with subtest("--no-resume-tasks pauses an interrupted turn until Unpause"):
     _, group, _ = task_scope(tid, slice_name)
     marker = gated_turn(tid, "no-resume")
     snapshot = client("snapshot", tid)
-    assert snapshot["alive"] and not snapshot["paused"], snapshot
+    assert snapshot.get("alive", False) and not snapshot["paused"], snapshot
 
     cydo = value(alice('readlink -f "$(command -v cydo)"'))
     machine.succeed(alice(
@@ -298,7 +298,7 @@ with subtest("--no-resume-tasks pauses an interrupted turn until Unpause"):
     machine.wait_for_open_port(3940, timeout=HANG_TIMEOUT)
 
     snapshot = client("snapshot", tid)
-    assert snapshot["paused"] and not snapshot["alive"], snapshot
+    assert snapshot["paused"] and not snapshot.get("alive", False), snapshot
     assert not restart_nudges(tid)
     assert not path_exists(f"{marker}-finished")
     assert not process_matches(task_pattern(tid)), tid

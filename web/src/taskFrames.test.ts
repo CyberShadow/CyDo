@@ -288,7 +288,7 @@ it.each(["stopped", "starting", "ready", "busy"] as const)(
   (input_state) => {
     const snapshot = {
       ...entry,
-      input_state,
+      input_state: input_state === "stopped" ? undefined : input_state,
       alive: input_state !== "stopped",
     };
     const previous = {

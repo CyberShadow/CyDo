@@ -82,7 +82,7 @@ harnessTest(
       () => taskSnapshots(client, tid, after)[0],
     );
     assert.equal(restored.status, "sleeping");
-    assert.equal(restored.alive, false);
+    assert.equal(restored.alive ?? false, false);
     assert.equal(restored.condition_wait?.started_at, before.started_at);
     assert.ok(restored.condition_wait);
     assert.ok(restored.condition_wait.check_count >= before.check_count);
@@ -120,7 +120,7 @@ harnessTest(
     const snapshots = taskSnapshots(client, tid, after);
     for (const task of snapshots) {
       assert.equal(task.status, "sleeping");
-      assert.equal(task.alive, false);
+      assert.equal(task.alive ?? false, false);
       assert.equal(task.condition_wait?.check_count, paused.check_count);
       assert.equal(task.condition_wait?.next_check_at ?? null, null);
     }
@@ -215,7 +215,7 @@ for (const [action, status] of [
         const task = taskSnapshots(client, tid, after).at(-1);
         return task?.status === status ? task : undefined;
       });
-      assert.equal(terminal.alive, false);
+      assert.equal(terminal.alive ?? false, false);
       assert.equal(terminal.condition_wait ?? null, null);
       assert.ok(taskSnapshots(client, tid, after).every((task) => !task.alive));
       assert.ok(
@@ -274,7 +274,7 @@ for (const [action, status] of [
             (task) => task.status === status,
           ),
         );
-        assert.equal(terminal.alive, false);
+        assert.equal(terminal.alive ?? false, false);
         assert.equal(terminal.condition_wait ?? null, null);
 
         const beforeRestart = client.frames.length;
@@ -286,7 +286,7 @@ for (const [action, status] of [
           () => taskSnapshots(client, tid, beforeRestart)[0],
         );
         assert.equal(restored.status, status);
-        assert.equal(restored.alive, false);
+        assert.equal(restored.alive ?? false, false);
         assert.equal(restored.condition_wait ?? null, null);
       },
     );
@@ -462,7 +462,7 @@ harnessTest(
     const refused = taskSnapshots(client, target).at(-1);
     assert.equal(refused?.paused, false);
     assert.equal(refused?.status, "sleeping");
-    assert.equal(refused?.alive, false);
+    assert.equal(refused?.alive ?? false, false);
     assert.equal(refused?.condition_wait?.started_at, before.started_at);
     assert.ok(askPending(), "Ask remains outstanding after the refusal");
 
@@ -567,7 +567,7 @@ harnessTest(
       ),
     );
     assert.equal(third.status, "sleeping");
-    assert.equal(third.alive, false);
+    assert.equal(third.alive ?? false, false);
     assert.equal(third.condition_wait?.last_check?.outcome, "error");
     assert.equal(third.condition_wait?.last_check?.exit_code, 2);
     assert.match(

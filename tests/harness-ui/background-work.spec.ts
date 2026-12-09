@@ -41,8 +41,8 @@ function captureTaskSnapshots(page: Page): Snapshot[] {
         tid: data.task.tid,
         parentTid: data.task.parent_tid,
         status: data.task.status,
-        isProcessing: data.task.isProcessing,
-        needsAttention: data.task.needsAttention,
+        isProcessing: data.task.isProcessing ?? false,
+        needsAttention: data.task.needsAttention ?? false,
       });
     });
   });

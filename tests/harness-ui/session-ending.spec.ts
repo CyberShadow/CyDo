@@ -198,9 +198,10 @@ test("background command output re-enters processing state", { tag: ["@no-copilo
       try {
         const data = JSON.parse(event.payload.toString());
         if (data.type === "task_updated" && data.task) {
+          const processing = data.task.isProcessing ?? false;
           const last = processingTransitions.at(-1);
-          if (last !== data.task.isProcessing) {
-            processingTransitions.push(data.task.isProcessing);
+          if (last !== processing) {
+            processingTransitions.push(processing);
           }
         }
       } catch {

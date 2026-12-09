@@ -24,7 +24,6 @@ describe("taskStateFromEntry draft merge", () => {
       browse_only: false,
       alive: false,
       resumable: false,
-      input_state: "stopped" as const,
       agent_bound: false,
       isProcessing: false,
       ...(draft === undefined ? {} : { draft }),
@@ -42,18 +41,13 @@ describe("taskStateFromEntry draft merge", () => {
     ).toBeUndefined();
   });
 
-  it("preserves a prior draft when a snapshot omits the field", () => {
+  it("clears a prior draft when a snapshot omits the field", () => {
     const existing = { ...makeTaskState(11, false), serverDraft: "old draft" };
 
     const { draft: _draft, ...snapshot } = entry();
     expect(
-      taskStateFromEntry(
-        // A legacy snapshot can omit its draft.
-        snapshot satisfies Partial<TaskListEntry> as TaskListEntry,
-        existing,
-        existing.uuid,
-      ).serverDraft,
-    ).toBe("old draft");
+      taskStateFromEntry(snapshot, existing, existing.uuid).serverDraft,
+    ).toBeUndefined();
   });
 });
 
@@ -65,7 +59,6 @@ describe("taskStateFromEntry usage agent", () => {
     browse_only: false,
     alive: false,
     resumable: false,
-    input_state: "stopped" as const,
     agent_bound: false,
     isProcessing: false,
   });
@@ -124,7 +117,6 @@ describe("task observation adapter", () => {
     browse_only: false,
     alive: false,
     resumable: false,
-    input_state: "stopped" as const,
     agent_bound: false,
     isProcessing: false,
     ...fields,
@@ -153,7 +145,10 @@ describe("task observation adapter", () => {
   });
 
   it("omits absent form facts", () => {
-    expect(taskObservationFromEntry(entry(), false)).toEqual(idleFacts);
+    expect(taskObservationFromEntry(entry(), false)).toEqual({
+      ...idleFacts,
+      text: "",
+    });
   });
 
   it("preserves explicitly empty form strings", () => {
@@ -191,6 +186,7 @@ describe("task observation activity facts", () => {
       ),
     ).toEqual({
       tid: 11,
+      text: "",
       alive: true,
       agentBound: true,
       isProcessing: false,
@@ -271,7 +267,6 @@ describe("taskStateFromEntry creator", () => {
     tid: 11,
     alive: false,
     resumable: false,
-    input_state: "stopped" as const,
     agent_bound: false,
     isProcessing: false,
     child_count: 0,

@@ -631,20 +631,20 @@
   {
     "site": "resume.spec.ts:470",
     "ruling": "composer",
-    "coveredBy": "tests/harness-ui/resume.spec.ts:496"
+    "coveredBy": "tests/harness-ui/resume.spec.ts:495"
   },
   {
     "site": "resume.spec.ts:472",
     "ruling": "composer",
-    "coveredBy": "tests/harness-ui/resume.spec.ts:498"
+    "coveredBy": "tests/harness-ui/resume.spec.ts:497"
   },
   {
     "site": "resume.spec.ts:480",
     "ruling": "composer",
-    "coveredBy": "tests/harness-ui/resume.spec.ts:506"
+    "coveredBy": "tests/harness-ui/resume.spec.ts:505"
   },
   {
-    "site": "resume.spec.ts:506",
+    "site": "resume.spec.ts:505",
     "ruling": "nav",
     "coveredBy": "tests/harness-ui/fixtures.ts:38 and tests/harness-ui/optimistic-message.spec.ts:43, :94, :131"
   },

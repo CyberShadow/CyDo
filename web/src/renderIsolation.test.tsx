@@ -1183,7 +1183,6 @@ it.each([
             alive: false,
             resumable: false,
             browse_only: false,
-            input_state: "stopped" as const,
             agent_bound: false,
             isProcessing: false,
             status: isDestination ? "completed" : "importable",

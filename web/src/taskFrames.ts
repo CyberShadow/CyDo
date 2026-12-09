@@ -169,7 +169,6 @@ export function taskStateFromEntry(
 ): TaskState {
   const workspace = entry.workspace || "";
   const projectPath = entry.project_path || "";
-  const hasDraft = Object.prototype.hasOwnProperty.call(entry, "draft");
   const usageAgent = entry.usage_agent || undefined;
   const usageModel = entry.usage_model || undefined;
   const paused = entry.paused;
@@ -180,7 +179,7 @@ export function taskStateFromEntry(
   const browseOnly =
     entry.status === "importable"
       ? !importWorkspaces?.length
-      : entry.browse_only;
+      : (entry.browse_only ?? false);
   const resource = {
     resourceKind: entry.resource_kind,
     resourceId: entry.resource_id || undefined,
@@ -190,9 +189,9 @@ export function taskStateFromEntry(
   if (!existing || !existingUuid) {
     const base = makeTaskState(
       entry.tid,
-      entry.alive,
-      entry.resumable,
-      entry.title,
+      entry.alive ?? false,
+      entry.resumable ?? false,
+      entry.title ?? "",
       false,
       workspace,
       projectPath,
@@ -224,13 +223,13 @@ export function taskStateFromEntry(
       pauseUnavailable,
       imageInputUnavailable,
       conditionWait,
-      inputState: entry.input_state,
+      inputState: entry.input_state ?? "stopped",
       browseOnly,
       importWorkspaces,
       importUnavailableReason: entry.import_unavailable_reason,
       agentBound: entry.agent_bound,
       firstSubmissionAccepted: entry.first_submission_accepted ?? false,
-      endRequested: entry.end_requested,
+      endRequested: entry.end_requested ?? false,
       capabilities: entry.capabilities,
       ...resource,
       usageAgent,
@@ -242,9 +241,9 @@ export function taskStateFromEntry(
       childCount: entry.child_count,
       creatorTid: entry.creator_tid || undefined,
       serverDraftImages: entry.draft_images,
-      serverDraft: hasDraft ? entry.draft || undefined : base.serverDraft,
-      draftRev: entry.draft_rev,
-      outbox: entry.outbox,
+      serverDraft: entry.draft || undefined,
+      draftRev: entry.draft_rev ?? 0,
+      outbox: entry.outbox ?? [],
       error: entry.error || undefined,
     };
   }
@@ -265,9 +264,9 @@ export function taskStateFromEntry(
     pauseUnavailable,
     imageInputUnavailable,
     conditionWait,
-    inputState: entry.input_state,
-    alive: entry.alive,
-    resumable: entry.resumable,
+    inputState: entry.input_state ?? "stopped",
+    alive: entry.alive ?? false,
+    resumable: entry.resumable ?? false,
     browseOnly,
     importWorkspaces,
     importUnavailableReason: entry.import_unavailable_reason,
@@ -275,25 +274,24 @@ export function taskStateFromEntry(
     firstSubmissionAccepted: entry.first_submission_accepted ?? false,
     isProcessing: entry.isProcessing || false,
     ending: entry.ending || false,
-    endRequested: entry.end_requested,
+    endRequested: entry.end_requested ?? false,
     canKill: entry.canKill,
-
     killScope: entry.killScope ?? undefined,
     needsAttention: entry.needsAttention || false,
     hasPendingQuestion: entry.hasPendingQuestion || false,
     historyLoaded: needsHistory ? false : existing.historyLoaded,
-    title: entry.title || existing.title,
+    title: entry.title ?? "",
     overrides: entry.overrides,
-    workspace: workspace || existing.workspace,
-    projectPath: projectPath || existing.projectPath,
+    workspace,
+    projectPath,
     effectiveCwd: entry.effective_cwd || undefined,
     agent_session_id: entry.agent_session_id,
-    parentTid: entry.parent_tid || existing.parentTid,
+    parentTid: normalizeParentTid(entry.parent_tid),
     childCount: entry.child_count,
-    relationType: entry.relation_type || existing.relationType,
+    relationType: entry.relation_type || undefined,
     creatorTid: entry.creator_tid || existing.creatorTid,
     status: entry.status,
-    taskType: entry.task_type || existing.taskType,
+    taskType: entry.task_type || undefined,
     entryPoint: entry.entry_point || existing.entryPoint,
     agentName: entry.agent_name || existing.agentName,
 
@@ -306,11 +304,11 @@ export function taskStateFromEntry(
     archiving: entry.archiving || false,
     error: entry.error || undefined,
     createdAt: entry.created_at || existing.createdAt,
-    lastActive: entry.last_active || existing.lastActive,
+    lastActive: entry.last_active || undefined,
     serverDraftImages: entry.draft_images,
-    serverDraft: hasDraft ? entry.draft || undefined : existing.serverDraft,
-    draftRev: entry.draft_rev,
-    outbox: entry.outbox,
+    serverDraft: entry.draft || undefined,
+    draftRev: entry.draft_rev ?? 0,
+    outbox: entry.outbox ?? [],
   };
 }
 
