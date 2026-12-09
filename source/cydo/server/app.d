@@ -17792,12 +17792,23 @@ unittest
 	assert(minimalBody.canFind("Task directory /task: 12 bytes"));
 	assert(minimalBody.canFind("Signed total: 12 bytes"));
 	assert(minimalBody.replace("\n", " ").canFind("Apparent size overstates physical use of sparse files."));
+	enum remainderLine = "Smaller untracked files elsewhere: 4, holding 9 apparent bytes in total.";
 	foreach (optional; ["Temporary directory", "Shared temporary directory",
-		"Top positive subtree deltas", "Paths whose size could not be measured",
+		"Largest paths to review for cleanup", "Paths whose size could not be measured",
+		"Smaller untracked files",
 		"chmod", "shared temporary total", nixClosureLabel,
 		"does not guarantee reclamation", "fork-base blob size", "Deleted tracked files",
 		"(none)", "{{", "{%", "\n\n\n"])
 		assert(!minimalBody.canFind(optional), minimalBody);
+
+	auto remainderOnly = minimal;
+	remainderOnly.usage.remainingFileCount = 4;
+	remainderOnly.usage.remainingFileBytes = 9;
+	auto remainderVars = checkDiskCleanupGate(remainderOnly, 10,
+		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
+	auto remainderBody = app.readPromptFile("gates/disk_cleanup.md", project, remainderVars);
+	assert(remainderBody.canFind("Largest paths to review for cleanup:\n" ~ remainderLine),
+		remainderBody);
 
 	DiskEvaluation sharedTemporary;
 	sharedTemporary.usage.sharedTemporaryBytes = 12;
@@ -17836,6 +17847,7 @@ unittest
 	auto zeroByteBody = app.readPromptFile("gates/disk_cleanup.md", project, zeroByteVars);
 	assert(zeroByteBody.canFind("Temporary directory /tmp/task: 0 bytes"));
 	assert(zeroByteBody.canFind("15 temporary scratch"));
+	assert(!zeroByteBody.canFind("Smaller untracked files"));
 	assert(zeroByteBody.canFind("Shared temporary directory /tmp: 0 bytes"));
 	assert(zeroByteBody.canFind("sharedTemporary /tmp/blocked"));
 	assert(zeroByteBody.canFind("shared temporary total"));
@@ -17875,6 +17887,8 @@ unittest
 	evaluation.usage.sharedTemporaryBytes = 7;
 	evaluation.usage.totalBytes = 12;
 	evaluation.usage.topPaths = [DiskTopPath(DiskCategory.temporary, "build{{x}}", 15)];
+	evaluation.usage.remainingFileCount = 4;
+	evaluation.usage.remainingFileBytes = 9;
 	evaluation.usage.unmeasured = [
 		DiskUnmeasured(DiskCategory.task, "blocked", "Permission denied"),
 	];
@@ -17892,8 +17906,8 @@ unittest
 	assert(bundledBody.canFind("Temporary directory /tmp/task: 15 bytes"));
 	assert(bundledBody.canFind("Shared temporary directory /tmp: 7 bytes"));
 	assert(bundledBody.canFind("Signed total: 12 bytes"));
-	assert(bundledBody.canFind("Top positive subtree deltas"));
-	assert(bundledBody.canFind("15 temporary build{{x}}"));
+	assert(bundledBody.canFind("Largest paths to review for cleanup"));
+	assert(bundledBody.canFind("15 temporary build{{x}}\n" ~ remainderLine), bundledBody);
 	assert(!bundledBody.canFind("must-not-expand"));
 	assert(!bundledBody.replace("build{{x}}", "").canFind("{{"));
 	assert(bundledBody.canFind("Paths whose size could not be measured"));

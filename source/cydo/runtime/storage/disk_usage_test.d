@@ -91,15 +91,53 @@ unittest
     ];
     long[string] baseline;
     auto result = aggregateDiskUsage(input, entries, baseline);
-    assert(result.topPaths.length >= 2);
+    assert(result.topPaths.length == 2);
     assert(result.topPaths[0].relativePath == "dir");
     assert(result.topPaths[0].bytes == 25);
     assert(result.topPaths[1].relativePath == "other");
     assert(result.topPaths[1].bytes == 10);
+    assert(result.remainingFileCount == 0);
+    assert(result.remainingFileBytes == 0);
 }
 
-// A deleted tracked child reduces its ancestor's rank, rather than being
-// omitted when positive candidates are selected.
+// Cleanup lists the largest paths and summarizes uncovered files across roots.
+unittest
+{
+    auto input = DiskScanInput("/task", "/tmp/task", "/task/fork", "base",
+        sharedTmpDir: "/shared");
+    long[string] baseline;
+    const(string)[] tracked;
+    DiskEntry[] entries;
+    foreach (i; 1 .. 13)
+    {
+        auto dir = "src" ~ i.to!string;
+        auto trackedPath = dir ~ "/tracked";
+        baseline[trackedPath] = 10;
+        tracked ~= trackedPath;
+        entries ~= diskEntry(DiskCategory.task, "fork/" ~ trackedPath, 100, 1, i);
+        entries ~= diskEntry(DiskCategory.task, "fork/" ~ dir ~ "/output", i, 1, i + 12);
+    }
+    entries ~= [
+        diskEntry(DiskCategory.task, "cache/a", 20, 1, 25),
+        diskEntry(DiskCategory.task, "cache/b", 1, 1, 26),
+    ];
+    auto temporary = diskEntry(DiskCategory.temporary, "cache/b", 2, 1, 27);
+    temporary.absolutePath = "/tmp/task/cache/b";
+    entries ~= temporary;
+    auto sharedFile = diskEntry(DiskCategory.sharedTemporary, "cache/b", 3, 1, 28);
+    sharedFile.absolutePath = "/shared/cache/b";
+    entries ~= sharedFile;
+
+    auto result = aggregateDiskUsage(input, entries, baseline, &tracked);
+    DiskTopPath[] expected = [DiskTopPath(DiskCategory.task, "cache", 21)];
+    foreach_reverse (i; 4 .. 13)
+        expected ~= DiskTopPath(DiskCategory.task, "fork/src" ~ i.to!string ~ "/output", i);
+    assert(result.topPaths == expected);
+    assert(result.remainingFileCount == 5);
+    assert(result.remainingFileBytes == 11);
+}
+
+// A deleted tracked child still offsets growth in an excluded directory.
 unittest
 {
     DiskScanInput input;
@@ -112,13 +150,16 @@ unittest
     ];
     long[string] baseline;
     baseline["dir/deleted"] = 10;
-    auto result = aggregateDiskUsage(input, entries, baseline);
+    const(string)[] tracked = ["dir/deleted"];
+    auto result = aggregateDiskUsage(input, entries, baseline, &tracked);
     assert(result.taskBytes == 25);
-    assert(result.topPaths.length >= 1);
-    assert(result.topPaths[0].relativePath == "fork/dir/new");
-    assert(result.topPaths[1].relativePath == "sibling");
-    foreach (path; result.topPaths)
-        assert(path.relativePath != "fork/dir");
+    assert(result.topPaths == [
+        DiskTopPath(DiskCategory.task, "fork/dir/new", 20),
+        DiskTopPath(DiskCategory.task, "sibling", 15),
+    ]);
+    auto withoutIndex = aggregateDiskUsage(input, entries, baseline);
+    assert(withoutIndex.totalBytes == result.totalBytes);
+    assert(withoutIndex.topPaths == [DiskTopPath(DiskCategory.task, "sibling", 15)]);
 }
 
 // Directory inode sizes are excluded; sparse files use apparent st_size.
@@ -178,8 +219,9 @@ unittest
 
     foreach (dir; [temporary, siblingTmp, runtime])
     {
-        mkdirRecurse(dir);
-        write(buildPath(dir, "scratch"), "12345");
+        auto scratch = buildPath(dir, "scratch");
+        mkdirRecurse(scratch);
+        write(buildPath(scratch, "file"), "12345");
     }
     // Similar names outside the reserved directories still count.
     auto runtimeLookalike = tmpRuntimeDirName() ~ "-notes";
@@ -370,9 +412,7 @@ unittest
     // Base checkout: unchanged blobs and the tracked link net to zero.
     auto unchanged = measureDiskUsage(input);
     assert(unchanged.taskBytes == pointerBytes);
-    assert(unchanged.topPaths.length == 1);
-    assert(unchanged.topPaths[0].relativePath == "repo");
-    assert(unchanged.topPaths[0].bytes == pointerBytes);
+    assert(unchanged.topPaths.length == 0);
     assert(unchanged.symlinks.length == 1);
     assert(unchanged.symlinks[0].rawTarget == "same");
     // A same-size edit has zero delta.
@@ -386,17 +426,115 @@ unittest
     assert(measureDiskUsage(input).taskBytes == pointerBytes - 2);
     // An untracked five-byte file counts fully.
     write(buildPath(repo, "new"), "12345");
-    assert(measureDiskUsage(input).taskBytes == pointerBytes + 3);
+    auto beforeCommit = measureDiskUsage(input);
+    assert(beforeCommit.taskBytes == pointerBytes + 3);
+    assert(beforeCommit.topPaths == [DiskTopPath(DiskCategory.task, "repo/new", 5)]);
     checkedTestGit(["-C", repo, "add", "."]);
     checkedTestGit(["-C", repo, "commit", "-qm", "child"]);
     // Moving child HEAD does not replace the supplied fork-base SHA.
     auto afterCommit = measureDiskUsage(input);
     assert(afterCommit.taskBytes == pointerBytes + 3);
+    assert(afterCommit.topPaths.length == 0);
     assert(afterCommit.symlinks.length == 1);
     assert(afterCommit.symlinks[0].rawTarget == "same");
     // Supplying child HEAD explicitly makes the edited tree the baseline.
     input.forkBaseSha = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
     assert(measureDiskUsage(input).taskBytes == pointerBytes);
+
+    // Staging a new file also removes it from the candidate list.
+    write(buildPath(repo, "staged file"), "123456");
+    auto beforeStaging = measureDiskUsage(input);
+    assert(beforeStaging.topPaths == [DiskTopPath(DiskCategory.task, "repo/staged file", 6)]);
+    checkedTestGit(["-C", repo, "add", "staged file"]);
+    auto afterStaging = measureDiskUsage(input);
+    assert(afterStaging.taskBytes == beforeStaging.taskBytes);
+    assert(afterStaging.topPaths.length == 0);
+}
+
+// Disk scans exclude tracked files without running the configured fsmonitor hook.
+unittest
+{
+    import core.sys.posix.sys.stat : chmod;
+    import std.file : exists;
+    import std.string : strip, toStringz;
+
+    auto gitEnv = testGitEnvironment();
+    auto fixture = TestDir("du");
+    auto task = buildPath(fixture.path, "task");
+    auto fork = buildPath(task, "fork");
+    auto temporary = buildPath(fixture.path, "tmp");
+    auto repository = buildPath(fixture.path, "git-metadata");
+    mkdirRecurse(fork);
+    mkdirRecurse(temporary);
+    initTestRepo(gitEnv, fork, ["--separate-git-dir", repository]);
+    checkedTestGit(["-C", fork, "commit", "--allow-empty", "-qm", "base"]);
+    auto base = checkedTestGit(["-C", fork, "rev-parse", "HEAD"]).strip;
+    write(buildPath(fork, "first"), "123456");
+    write(buildPath(fork, "second"), "12345");
+    checkedTestGit(["-C", fork, "add", "first", "second"]);
+    write(buildPath(fork, "untracked"), "1234");
+
+    auto hook = buildPath(fixture.path, "fsmonitor-hook");
+    auto marker = hook ~ ".ran";
+    write(hook, `#!/bin/sh
+: > "$0.ran"
+printf 'test-token\000'
+`);
+    assert(chmod(hook.toStringz, 448) == 0);
+    checkedTestGit(["-C", fork, "config", "core.fsmonitor", hook]);
+    checkedTestGit(["-C", fork, "config", "core.fsmonitorHookVersion", "2"]);
+
+    auto result = measureDiskUsage(DiskScanInput(task, temporary, fork, base, repository));
+    assert(!exists(marker), "disk scan ran the configured fsmonitor hook");
+    assert(result.topPaths == [DiskTopPath(DiskCategory.task, "fork/untracked", 4)]);
+
+    checkedTestGit(["-C", fork, "ls-files", "-z"]);
+    assert(exists(marker), "Git did not run the test fsmonitor hook");
+}
+
+// Removing a fork's Git pointer must not make the enclosing index authoritative.
+unittest
+{
+    import std.file : getSize, remove;
+    import std.string : strip;
+
+    auto gitEnv = testGitEnvironment();
+    auto fixture = TestDir("du");
+    auto enclosing = buildPath(fixture.path, "enclosing");
+    auto task = buildPath(enclosing, "task");
+    auto fork = buildPath(task, "fork");
+    auto temporary = buildPath(fixture.path, "tmp");
+    auto repository = buildPath(fixture.path, "git-metadata");
+    mkdirRecurse(fork);
+    mkdirRecurse(temporary);
+    initTestRepo(gitEnv, enclosing);
+    initTestRepo(gitEnv, fork, ["--separate-git-dir", repository]);
+    write(buildPath(fork, "tracked"), "abc");
+    checkedTestGit(["-C", fork, "add", "tracked"]);
+    checkedTestGit(["-C", fork, "commit", "-qm", "base"]);
+    auto base = checkedTestGit(["-C", fork, "rev-parse", "HEAD"]).strip;
+    write(buildPath(fork, "tracked"), "abcde");
+    write(buildPath(fork, "untracked"), "123456");
+    write(buildPath(temporary, "scratch"), "123");
+
+    auto pointer = buildPath(fork, ".git");
+    auto pointerBytes = cast(long) getSize(pointer);
+    auto input = DiskScanInput(task, temporary, fork, base, repository);
+    auto before = measureDiskUsage(input);
+    assert(before.taskBytes == pointerBytes + 8);
+    assert(before.totalBytes == pointerBytes + 11);
+    assert(before.topPaths == [
+        DiskTopPath(DiskCategory.task, "fork/untracked", 6),
+        DiskTopPath(DiskCategory.temporary, "scratch", 3),
+    ]);
+
+    remove(pointer);
+    assert(checkedTestGit(["-C", fork, "rev-parse", "--show-prefix"]) == "task/fork/\n");
+    assert(checkedTestGit(["-C", fork, "ls-files", "-z"]).length == 0);
+    auto after = measureDiskUsage(input);
+    assert(after.taskBytes == before.taskBytes - pointerBytes);
+    assert(after.totalBytes == before.totalBytes - pointerBytes);
+    assert(after.topPaths == [DiskTopPath(DiskCategory.temporary, "scratch", 3)]);
 }
 
 // Link target text is charged, while linked targets are never traversed.
@@ -593,7 +731,7 @@ unittest
     assert(result.topPaths.length == 0);
 }
 
-// A: linked worktree baseline excludes the project checkout.
+// A linked worktree counts its own untracked paths, including ignored output.
 unittest
 {
     import std.file : getSize;
@@ -611,8 +749,10 @@ unittest
     mkdirRecurse(task);
     mkdirRecurse(temporary);
     initTestRepo(gitEnv, repo);
-    write(buildPath(repo, "one"), "abc");
+    mkdirRecurse(buildPath(repo, "web"));
+    write(buildPath(repo, "web", "one"), "abc");
     write(buildPath(repo, "two"), "12345");
+    write(buildPath(repo, ".gitignore"), "/build/\n");
     checkedTestGit(["-C", repo, "add", "."]);
     checkedTestGit(["-C", repo, "commit", "-qm", "base"]);
     auto base = checkedTestGit(["-C", repo, "rev-parse", "HEAD"]).strip;
@@ -621,15 +761,28 @@ unittest
     auto result = measureDiskUsage(DiskScanInput(task, temporary, fork, base, repo));
     assert(result.taskBytes == getSize(buildPath(fork, ".git")));
     assert(result.temporaryBytes == 0);
-    assert(result.topPaths.length == 1);
-    assert(result.topPaths[0].relativePath == "fork");
+    assert(result.topPaths.length == 0);
+
+    auto modules = buildPath(fork, "web", "node_modules");
+    mkdirRecurse(modules);
+    write(buildPath(modules, "package.js"), "123456");
+    write(buildPath(modules, "package.json"), "12345");
+    auto withModules = measureDiskUsage(DiskScanInput(task, temporary, fork, base, repo));
+    assert(withModules.taskBytes == result.taskBytes + 11);
+    assert(withModules.topPaths == [
+        DiskTopPath(DiskCategory.task, "fork/web/node_modules", 11),
+    ]);
 
     auto buildDir = buildPath(fork, "build");
     mkdirRecurse(buildDir);
-    enum artifact = "untracked build output";
+    enum artifact = "ignored build output";
     write(buildPath(buildDir, "artifact"), artifact);
     auto withBuild = measureDiskUsage(DiskScanInput(task, temporary, fork, base, repo));
-    assert(withBuild.taskBytes == result.taskBytes + artifact.length);
+    assert(withBuild.taskBytes == withModules.taskBytes + artifact.length);
+    assert(withBuild.topPaths == [
+        DiskTopPath(DiskCategory.task, "fork/build", artifact.length),
+        DiskTopPath(DiskCategory.task, "fork/web/node_modules", 11),
+    ]);
 }
 
 // C: gitlinks have no blob baseline; live submodule files count fully.
@@ -645,8 +798,6 @@ unittest
         diskEntry(DiskCategory.task, "fork/unchanged", 3, 1, 3)];
     auto result = aggregateDiskUsage(input, entries, baseline);
     assert(result.taskBytes == 9);
-    assert(result.topPaths[0].relativePath == "fork/sub");
-    assert(result.topPaths[0].bytes == 10);
 }
 
 // E: a deleted ancestor carries its negative baseline into the total.
@@ -795,15 +946,13 @@ unittest
     };
     auto unreadable = measureDiskUsage(input, list);
     assert(unreadable.totalBytes == readable.totalBytes);
-    assert(unreadable.topPaths == readable.topPaths);
+    assert(unreadable.topPaths.length == 0);
     assert(unreadable.unmeasured.length == 1);
 
     remove(deleted);
     auto afterDeletion = measureDiskUsage(input, list);
     assert(afterDeletion.totalBytes == readable.totalBytes - 5);
-    assert(afterDeletion.topPaths.length == 1);
-    assert(afterDeletion.topPaths[0].relativePath == "fork/.git");
-    assert(afterDeletion.topPaths[0].bytes == readable.topPaths[0].bytes);
+    assert(afterDeletion.topPaths.length == 0);
 }
 
 // The baseline comes from the project even when the linked fork is blocked.
@@ -834,6 +983,7 @@ unittest
     auto base = checkedTestGit(["-C", project, "rev-parse", "HEAD"]).strip;
     checkedTestGit(["-C", project, "worktree", "add", "-q", "--detach", fork]);
     remove(buildPath(fork, "deleted"));
+    write(buildPath(fork, "untracked"), "123456");
     write(buildPath(task, "sibling"), "12345");
 
     auto input = DiskScanInput(task, temporary, fork, base, project);
@@ -850,6 +1000,10 @@ unittest
 
     auto readable = measureDiskUsage(input);
     assert(readable.unmeasured.length == 0);
+    assert(readable.topPaths == [
+        DiskTopPath(DiskCategory.task, "fork/untracked", 6),
+        DiskTopPath(DiskCategory.task, "sibling", 5),
+    ]);
     requireUnprivilegedTestRunner();
     foreach (mode; [0, 256]) // 0000, 0400
     {
@@ -863,16 +1017,18 @@ unittest
         assert(result.unmeasured[0].category == DiskCategory.task);
         assert(result.unmeasured[0].relativePath == "fork");
     }
+    auto withoutIndex = readable;
+    withoutIndex.topPaths = [DiskTopPath(DiskCategory.task, "sibling", 5)];
     auto pointer = buildPath(fork, ".git");
     {
         assert(chmod(pointer.toStringz, 0) == 0);
         scope (exit) assert(chmod(pointer.toStringz, 384) == 0);
-        assert(measureDiskUsage(input) == readable);
+        assert(measureDiskUsage(input) == withoutIndex);
     }
     auto metadata = buildPath(project, ".git", "worktrees", "fork");
     assert(chmod(metadata.toStringz, 0) == 0);
     scope (exit) assert(chmod(metadata.toStringz, 448) == 0);
-    assert(measureDiskUsage(input) == readable);
+    assert(measureDiskUsage(input) == withoutIndex);
 }
 
 // Task-owned worktree metadata is measured by the walk alone.

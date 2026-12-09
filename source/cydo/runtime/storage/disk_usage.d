@@ -7,12 +7,12 @@ import core.sys.posix.fcntl : AT_FDCWD, AT_SYMLINK_NOFOLLOW;
 import core.sys.posix.unistd : X_OK, access;
 import core.sys.posix.sys.stat : S_ISDIR, S_ISLNK, S_ISREG, lstat, stat_t;
 import core.sys.posix.sys.types : mode_t;
-import std.algorithm : sort, startsWith;
+import std.algorithm : any, sort, startsWith;
 import std.conv : to;
 import std.exception : enforce;
 import std.file : FileException, readLink;
 import std.path : baseName, buildNormalizedPath, buildPath, isAbsolute;
-import cydo.foundation.process : executeDetached;
+import cydo.foundation.process : executeDetachedSeparateStderr;
 import std.string : indexOf, fromStringz, lastIndexOf, split, toStringz;
 import std.traits : EnumMembers;
 
@@ -92,6 +92,8 @@ struct DiskUsageResult
 	long sharedTemporaryBytes;
 	long totalBytes;
 	DiskTopPath[] topPaths;
+	size_t remainingFileCount;
+	long remainingFileBytes;
 	DiskSymlink[] symlinks;
 	DiskUnmeasured[] unmeasured;
 }
@@ -122,15 +124,45 @@ long[string] parseLsTreeBlobs(string output)
 
 private bool beneath(string path, string root)
 {
-	return root.length > 0 && path.startsWith(root ~ "/");
+	return root.length > 0 && path.length > root.length &&
+		path[root.length] == '/' && path.startsWith(root);
 }
 
 DiskUsageResult aggregateDiskUsage(DiskScanInput input, DiskEntry[] entries,
-	long[string] baseline, DiskUnmeasured[] unmeasured = null)
+	long[string] baseline, const(string)[]* trackedPaths = null, DiskUnmeasured[] unmeasured = null)
 {
+	string forkRelative;
+	string gitMetadata;
+	bool[string] protectedPaths;
 	if (input.forkWorktree.length > 0)
+	{
 		enforce(beneath(input.forkWorktree, input.taskDir),
 			"Fork worktree " ~ input.forkWorktree ~ " is not inside task directory " ~ input.taskDir);
+		forkRelative = input.forkWorktree[input.taskDir.length + 1 .. $];
+		gitMetadata = forkRelative ~ "/.git";
+		for (auto path = forkRelative; path.length > 0;)
+		{
+			protectedPaths[path] = true;
+			auto slash = path.lastIndexOf('/');
+			if (slash < 0) break;
+			path = path[0 .. slash];
+		}
+		if (trackedPaths !is null)
+			foreach (tracked; *trackedPaths)
+			{
+				for (auto path = forkRelative ~ "/" ~ tracked; path !in protectedPaths;)
+				{
+					protectedPaths[path] = true;
+					path = path[0 .. path.lastIndexOf('/')];
+				}
+			}
+	}
+	bool excludedFromCleanup(DiskCategory category, string path)
+	{
+		return category == DiskCategory.task && (path in protectedPaths ||
+			path == gitMetadata || beneath(path, gitMetadata) ||
+			(trackedPaths is null && beneath(path, forkRelative)));
+	}
 	unmeasured.sort!((a, b) => a.category != b.category
 		? a.category < b.category : a.relativePath < b.relativePath);
 	DiskUsageResult result;
@@ -155,11 +187,11 @@ DiskUsageResult aggregateDiskUsage(DiskScanInput input, DiskEntry[] entries,
 		}
 		if (entry.category == DiskCategory.task && beneath(entry.absolutePath, input.forkWorktree))
 		{
-			auto forkRelative = entry.absolutePath[input.forkWorktree.length + 1 .. $];
-			if (auto base = forkRelative in baseline)
+			auto indexPath = entry.absolutePath[input.forkWorktree.length + 1 .. $];
+			if (auto base = indexPath in baseline)
 			{
 				bytes = checkedAdd(bytes, -(*base));
-				baselinePaths[forkRelative] = true;
+				baselinePaths[indexPath] = true;
 			}
 		}
 		deltas[entry.category][entry.relativePath] = checkedAdd(
@@ -216,7 +248,7 @@ DiskUsageResult aggregateDiskUsage(DiskScanInput input, DiskEntry[] entries,
 		case DiskCategory.sharedTemporary: result.sharedTemporaryBytes = categoryBytes; break;
 		}
 		foreach (path, bytes; subtrees)
-			if (bytes > 0)
+			if (bytes > 0 && !excludedFromCleanup(category, path))
 				candidates ~= DiskTopPath(category, path, bytes);
 	}
 	result.totalBytes = checkedAdd(checkedAdd(result.taskBytes, result.temporaryBytes),
@@ -236,6 +268,22 @@ DiskUsageResult aggregateDiskUsage(DiskScanInput input, DiskEntry[] entries,
 		if (!overlaps)
 			result.topPaths ~= candidate;
 		if (result.topPaths.length == maxDiskTopPaths) break;
+	}
+	// Positive leaf deltas come only from measured files. Missing baseline
+	// entries add negative deltas, and directory sums live in subtrees.
+	foreach (index, paths; deltas)
+	{
+		auto category = cast(DiskCategory) index;
+		foreach (path, bytes; paths)
+		{
+			if (bytes <= 0 || excludedFromCleanup(category, path))
+				continue;
+			if (result.topPaths.any!(selected => selected.category == category &&
+				(path == selected.relativePath || beneath(path, selected.relativePath))))
+				continue;
+			++result.remainingFileCount;
+			result.remainingFileBytes = checkedAdd(result.remainingFileBytes, bytes);
+		}
 	}
 	return result;
 }
@@ -482,10 +530,10 @@ DiskUsageResult measureDiskUsage(DiskScanInput input,
 			"Cannot resolve fork base for " ~ input.forkWorktree);
 		enforce(input.forkRepository.length > 0,
 			"Cannot resolve fork repository for " ~ input.forkWorktree);
-		auto listing = executeDetached(["git", "-C", input.forkRepository, "ls-tree",
+		auto listing = executeDetachedSeparateStderr(["git", "-C", input.forkRepository, "ls-tree",
 			"--full-tree", "-r", "-l", "-z", input.forkBaseSha]);
 		enforce(listing.status == 0, "Cannot list fork base for " ~ input.forkWorktree
-			~ " in " ~ input.forkRepository ~ ": " ~ listing.output);
+			~ " in " ~ input.forkRepository ~ ": " ~ listing.errors);
 		baseline = parseLsTreeBlobs(listing.output);
 	}
 	DiskEntry[] entries;
@@ -495,5 +543,26 @@ DiskUsageResult measureDiskUsage(DiskScanInput input,
 	if (input.sharedTmpDir.length > 0)
 		walkRoot(input.sharedTmpDir, DiskCategory.sharedTemporary, entries, unmeasured, list,
 			input.sharedBaseline);
-	return aggregateDiskUsage(input, entries, baseline, unmeasured);
+	const(string)[] trackedPaths;
+	const(string)[]* trackedIndex;
+	// A blocked fork root has no candidates. If Git cannot read its index,
+	// the scan still accounts for usage but cannot identify cleanable fork paths.
+	// Pin the Git directory so discovery cannot select an enclosing checkout.
+	if (input.forkWorktree.length > 0 &&
+		!unmeasured.any!(path => path.category == DiskCategory.task &&
+			path.relativePath == input.forkWorktree[input.taskDir.length + 1 .. $]))
+	{
+		// The server must read the index without invoking repository-configured programs.
+		auto listing = executeDetachedSeparateStderr(["git", "--no-pager",
+			"-C", input.forkWorktree, "-c", "core.fsmonitor=false",
+			"--git-dir=.git", "--work-tree=.", "ls-files", "-z"],
+			["GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""]);
+		if (listing.status == 0)
+		{
+			trackedPaths = listing.output.split("\0");
+			if (trackedPaths.length > 0) trackedPaths = trackedPaths[0 .. $ - 1];
+			trackedIndex = &trackedPaths;
+		}
+	}
+	return aggregateDiskUsage(input, entries, baseline, trackedIndex, unmeasured);
 }

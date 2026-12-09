@@ -79,6 +79,72 @@ auto executeDetached(scope const(char[])[] args, const string[string] env = null
 	return execute(args, env, detachedConfig(config), maxOutput, workDir);
 }
 
+auto executeDetachedSeparateStderr(scope const(char[])[] args, const string[string] env = null)
+{
+	import core.stdc.errno : EINTR, errno;
+	import core.sys.posix.poll : POLLIN, poll, pollfd;
+	import core.sys.posix.unistd : read;
+	import std.array : Appender;
+	import std.exception : errnoEnforce;
+	import std.process : wait;
+	import std.typecons : tuple;
+
+	auto pipes = pipeDetached(args, Redirect.stdout | Redirect.stderr, env);
+	scope (failure)
+	{
+		pipes.stdout.close();
+		pipes.stderr.close();
+		wait(pipes.pid);
+	}
+	pollfd[2] descriptors = [
+		pollfd(pipes.stdout.fileno, POLLIN, 0),
+		pollfd(pipes.stderr.fileno, POLLIN, 0),
+	];
+	Appender!string[2] streams;
+	size_t remaining = descriptors.length;
+	// Either stream can fill its pipe while the other has no data to read.
+	while (remaining > 0)
+	{
+		auto ready = poll(descriptors.ptr, descriptors.length, -1);
+		if (ready < 0 && errno == EINTR) continue;
+		errnoEnforce(ready >= 0, "Poll child output");
+		foreach (index, ref descriptor; descriptors)
+		{
+			if (descriptor.revents == 0) continue;
+			char[4096] buffer;
+			auto count = read(descriptor.fd, buffer.ptr, buffer.length);
+			if (count < 0 && errno == EINTR) continue;
+			errnoEnforce(count >= 0, "Read child output");
+			if (count == 0)
+			{
+				descriptor.fd = -1;
+				--remaining;
+			}
+			else
+				streams[index].put(buffer[0 .. count]);
+		}
+	}
+	return tuple!("status", "output", "errors")(
+		wait(pipes.pid), streams[0].data, streams[1].data);
+}
+
+version (linux)
+@("executeDetachedSeparateStderr captures both streams with large stderr output")
+unittest
+{
+	import std.algorithm.comparison : equal;
+	import std.range : repeat;
+
+	auto result = executeDetachedSeparateStderr(["/bin/sh", "-c", q"SH
+printf 'before\n'
+printf '%02097152d' 0 >&2 || exit 1
+printf 'after\n'
+SH"]);
+	assert(result.status == 0);
+	assert(result.output == "before\nafter\n", result.output);
+	assert(result.errors.equal('0'.repeat(2 * 1024 * 1024)));
+}
+
 version (linux)
 @("executeDetached starts the child in its own session")
 unittest

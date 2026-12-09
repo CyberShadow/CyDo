@@ -8,10 +8,15 @@ Temporary directory {{temporary_dir}}: {{temporary_bytes}} bytes
 Shared temporary directory {{shared_tmp_dir}}: {{shared_tmp_bytes}} bytes
 {%- endif %}
 Signed total: {{total_bytes}} bytes
-{%- if top_paths %}
+{%- if top_paths or remaining_file_count %}
 
-Top positive subtree deltas:
+Largest paths to review for cleanup:
+{%- if top_paths %}
 {{top_paths}}
+{%- endif %}
+{%- if remaining_file_count %}
+Smaller untracked files elsewhere: {{remaining_file_count}}, holding {{remaining_file_bytes}} apparent bytes in total. Look for patterns such as `*.o`.
+{%- endif %}
 {%- endif %}
 {%- if unmeasured_paths %}
 
