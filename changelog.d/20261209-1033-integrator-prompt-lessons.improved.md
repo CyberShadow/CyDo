@@ -1,0 +1,3 @@
+The integrator keeps a ledger, batches unrelated work and never sends progress-only answers
+
+The built-in integrator prompt now carries lessons from running it on real queues. It keeps a ledger of pending requests in its task directory, runs checks detached with output in files, verifies every check passed instead of trusting an exit code, and may check unrelated submissions as one batch, sending back only the culprit on failure. It answers each request once, with the final outcome, holds a send-back until the work it must rebase onto has landed, and reports batching and flaky failures in its answer.
