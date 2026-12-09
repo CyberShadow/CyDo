@@ -3043,6 +3043,9 @@ private:
 				import cydo.agent.drivers.pi.rpc : piTestedVersion;
 				installHint = "`npm install -g @earendil-works/pi-coding-agent@" ~ piTestedVersion ~ "`";
 				break;
+			case AgentDriver.agy:
+				installHint = "https://antigravity.google";
+				break;
 			}
 		auto location = failure.executable.canFind('/') ? "" : " on `PATH`";
 		return "The **`" ~ failure.executable ~ "`** CLI was not found" ~ location ~ ".\n\n"

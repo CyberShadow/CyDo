@@ -390,6 +390,12 @@ struct DriverHistory
 	string[] nativeTurnIds;
 }
 
+interface NativeSessionMetadataAgent : Agent
+{
+	/// Resolve native metadata for the profile in a single agent operation.
+	Promise!(SessionMeta[string]) listNativeSessionMetadata(ProcessLaunch launch);
+}
+
 interface DriverServedHistoryAgent : Agent
 {
 	/// Reject with the detail to display when history is unavailable.

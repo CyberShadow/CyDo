@@ -17,10 +17,11 @@ import std.typecons : Nullable;
 
 import ae.net.asockets : onNextTick, socketManager;
 import ae.utils.promise : all, Promise, resolve;
+import ae.utils.promise.await : async, await;
 import ae.utils.promise.concurrency : threadAsync;
 
 import cydo.agent.resolver : isConfiguredAgentName, resolveConfiguredAgent;
-import cydo.agent.contract : Agent, DiscoveredSession;
+import cydo.agent.contract : Agent, DiscoveredSession, NativeSessionMetadataAgent, SessionMeta;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig;
 import cydo.domain.storage.persistence : Persistence;
 import cydo.foundation.platform.path : bestEffortProjectPathIdentity, canonicalProjectPath;
@@ -28,7 +29,7 @@ import cydo.workflow.discovery.scanner : discoveryProjectName;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext,
 	ResolvedNativeHistoryContext;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, ResolvedSandbox;
-import cydo.runtime.launch.sandbox : buildCommandPrefix, cleanup, cydoBinaryPath,
+import cydo.runtime.launch.sandbox : buildCommandPrefix, cleanup, cydoBinaryPath, prepareProcessLaunch,
 	resolveSandboxForDiscovery;
 import cydo.protocol : ProjectInfo, WorkspaceDiscoveryState, WorkspaceInfo;
 import cydo.workflow.workspace.task_path_resolver : TaskPathResolver;
@@ -173,6 +174,7 @@ class DiscoveryService
 	private bool closed_;
 	private Promise!void[] workspacesSettledWaiters_;
 	private Promise!DiscoveryScanOutput delegate(DiscoveryScanInput) runScan_;
+	private Promise!(SessionMeta[string])[string] metadataListings_;
 	private Promise!(WorkspaceDiscoveryOutcome[]) delegate(WorkspaceDiscoveryJob[]) runDiscovery_;
 
 	this(DiscoveryServiceHost host,
@@ -399,6 +401,8 @@ class DiscoveryService
 		);
 
 		runScan_(scanInput).then((DiscoveryScanOutput output) {
+			return generation == scanGeneration_ ? enrichSessionMetadata(groups, output) : resolve(output);
+		}).then((DiscoveryScanOutput output) {
 			if (generation != scanGeneration_)
 				return;
 			ScannedSessionRecord[] results;
@@ -496,6 +500,90 @@ class DiscoveryService
 			enumerationInFlight_ = false;
 			updateScanStatus();
 		}).except(&failFast).ignoreResult();
+	}
+
+	private Promise!DiscoveryScanOutput enrichSessionMetadata(DiscoveryGroup[] groups, DiscoveryScanOutput output)
+	{
+		return async({
+			bool[string] requiresMetadata;
+			foreach (ref group; groups)
+				if (cast(NativeSessionMetadataAgent) group.agent !is null)
+					requiresMetadata[groupKey(group.agent.driver, group.profile.root)] = true;
+
+			size_t[][string] missing;
+			foreach (i, ref record; output.records)
+			{
+				auto key = groupKey(record.scanRecord.key.driver, record.scanRecord.key.profileRoot);
+				if (key in requiresMetadata && record.hasMessages && !record.metaReadFailed
+					&& record.projectPath.length == 0)
+					missing[key] ~= i;
+			}
+
+			Promise!(SessionMeta[string])[string] listings;
+			foreach (ref group; groups)
+			{
+				auto key = groupKey(group.agent.driver, group.profile.root);
+				if (key in missing)
+					listings[key] = listSessionMetadata(key, group);
+			}
+			foreach (key, listing; listings)
+			{
+				try
+				{
+					auto metadata = listing.await;
+					foreach (index; missing[key])
+					{
+						auto record = &output.records[index];
+						if (auto native = record.scanRecord.key.sessionId in metadata)
+						{
+							record.projectPath = native.projectPath;
+							if (native.title.length)
+								record.title = native.title;
+							record.fromCache = false;
+						}
+					}
+				}
+				catch (Exception)
+					output.failedGroupKeys[key] = true;
+			}
+			output.records = output.records.filter!((ref record) {
+				auto key = groupKey(record.scanRecord.key.driver, record.scanRecord.key.profileRoot);
+				return key !in requiresMetadata || (key !in output.failedGroupKeys
+					&& (!record.hasMessages || record.projectPath.length > 0));
+			}).array;
+			return output;
+		});
+	}
+
+	private Promise!(SessionMeta[string]) listSessionMetadata(string key, DiscoveryGroup group)
+	{
+		if (auto pending = key in metadataListings_)
+			return *pending;
+
+		auto listing = async({
+			try
+			{
+				auto metadataAgent = cast(NativeSessionMetadataAgent) group.agent;
+				auto resolved = host_.resolveCurrentNativeHistoryContext(group.agent, group.producingContexts[0]);
+				enforce(resolved.profile.sameHistory(group.profile),
+					"Native history profile changed before session discovery");
+				if (auto reason = group.agent.unavailableReason(resolved.sandbox))
+					throw new Exception(reason);
+				auto launch = prepareProcessLaunch(resolved.sandbox, resolved.rule, resolved.profile,
+					"", group.agent.executableName(resolved.sandbox.env));
+				scope (exit) cleanup(launch.sandbox);
+				return metadataAgent.listNativeSessionMetadata(launch).await;
+			}
+			catch (Exception e)
+			{
+				warningf("native session metadata unavailable for %s/%s: %s",
+					to!string(group.agent.driver), group.profile.root, e.msg);
+				throw e;
+			}
+		});
+		metadataListings_[key] = listing;
+		listing.finish({ metadataListings_.remove(key); }).ignoreResult();
+		return listing;
 	}
 
 private:
@@ -1776,6 +1864,77 @@ unittest
 	assert(imported[0].scanRecord.key == original.scanRecord.key);
 	assert(imported[0].scanRecord.discovered == original.scanRecord.discovered);
 	assert(cache.length == 1 && cache[0].title == "First message");
+}
+
+@("Discovery shares a profile metadata request and keeps the transcript title when the native title is empty")
+unittest
+{
+	import cydo.agent.drivers.claude : ClaudeCodeAgent;
+	import cydo.runtime.launch.types : ProcessLaunch;
+
+	static class MetadataAgent : ClaudeCodeAgent, NativeSessionMetadataAgent
+	{
+		int calls;
+		Promise!(SessionMeta[string]) listing;
+
+		this()
+		{
+			listing = new Promise!(SessionMeta[string]);
+		}
+
+		Promise!(SessionMeta[string]) listNativeSessionMetadata(ProcessLaunch launch)
+		{
+			++calls;
+			return listing;
+		}
+	}
+
+	auto scratch = TestDir("ds");
+	auto agent = new MetadataAgent;
+	auto rule = agent.nativeHistoryRule;
+	auto profile = NativeHistoryProfile(agent.driver, scratch.path, true);
+	auto context = ConfiguredNativeHistoryContext("claude", "", "", false);
+	auto service = new DiscoveryService(DiscoveryServiceHost(
+		resolveCurrentNativeHistoryContext: (Agent actual, const ref ConfiguredNativeHistoryContext) {
+			ResolvedSandbox sandbox;
+			sandbox.env["HOME"] = scratch.path;
+			sandbox.env[rule.profileEnvName] = profile.root;
+			sandbox.isolate_filesystem = false;
+			sandbox.isolate_environment = false;
+			sandbox.isolate_processes = false;
+			return ResolvedNativeHistoryContext(actual, sandbox, rule, profile);
+		},
+	));
+	auto group = DiscoveryGroup(agent, profile, "claude", [context]);
+	service.enrichSessionMetadata([group], DiscoveryScanOutput.init).ignoreResult();
+	socketManager.loop();
+	assert(agent.calls == 0);
+
+	ScannedSessionRecord[] records;
+	foreach (sid; ["first", "second"])
+		records ~= ScannedSessionRecord(
+			scanRecord: ImportableScanRecord(key: NativeSessionKey(agent.driver, profile.root, sid)),
+			title: "Transcript " ~ sid);
+	auto first = service.enrichSessionMetadata([group], DiscoveryScanOutput(records.dup));
+	auto second = service.enrichSessionMetadata([group], DiscoveryScanOutput(records.dup));
+	socketManager.loop();
+	assert(agent.calls == 1);
+
+	agent.listing.fulfill([
+		"first": SessionMeta("", scratch.path),
+		"second": SessionMeta("Native second", scratch.path),
+	]);
+	int checked;
+	foreach (listing; [first, second])
+		listing.then((DiscoveryScanOutput result) {
+			assert(result.records.length == 2);
+			assert(result.records[0].title == "Transcript first");
+			assert(result.records[1].title == "Native second");
+			assert(result.records[0].projectPath == scratch.path && result.records[1].projectPath == scratch.path);
+			++checked;
+		}).ignoreResult();
+	socketManager.loop();
+	assert(checked == 2);
 }
 
 @("Discovery offers sessions whose preview failed without caching the failure")

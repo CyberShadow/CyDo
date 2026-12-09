@@ -54,6 +54,7 @@ layer core
   codex: cydo.agent.drivers.codex*
   copilot: cydo.agent.drivers.copilot
   pi: cydo.agent.drivers.pi*
+  agy: cydo.agent.drivers.agy*
 
 layer agent-api
   agent: cydo.agent.contract cydo.agent.session cydo.agent.session_output cydo.agent.acp cydo.agent.sdk cydo.agent.queue_operation

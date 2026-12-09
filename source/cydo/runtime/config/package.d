@@ -70,7 +70,7 @@ struct SandboxConfig
 	@Optional SetInfo!string unsandboxed_command_execution;
 }
 
-enum AgentDriver { claude, codex, copilot, pi }
+enum AgentDriver { claude, codex, copilot, pi, agy }
 
 bool driverSupportsPlanUsage(AgentDriver driver)
 {
@@ -89,6 +89,7 @@ Nullable!UsagePollingPeriod defaultUsagePollingPeriod(AgentDriver driver)
 				UsagePollingPeriodFields(SetInfo!uint.init, SetInfo!Duration(20.minutes))));
 		case AgentDriver.copilot:
 		case AgentDriver.pi:
+		case AgentDriver.agy:
 			return Nullable!UsagePollingPeriod.init;
 	}
 }
@@ -104,6 +105,7 @@ bool driverSupportsEffort(AgentDriver driver)
 		case AgentDriver.codex:   return true;   // `model_reasoning_effort` config key
 		case AgentDriver.copilot: return false;  // no reasoning-effort knob
 		case AgentDriver.pi:      return true;   // RPC set_thinking_level
+		case AgentDriver.agy:     return true;   // ACP `thought_level` config option
 	}
 }
 

@@ -16,7 +16,8 @@ CompactionMechanism compactionMechanism(AgentDriver driver)
 	case AgentDriver.claude: return CompactionMechanism.claude_command;
 	case AgentDriver.codex: return CompactionMechanism.codex_native;
 	case AgentDriver.copilot:
-	case AgentDriver.pi: return CompactionMechanism.none;
+	case AgentDriver.pi:
+	case AgentDriver.agy: return CompactionMechanism.none;
 	}
 }
 
@@ -33,6 +34,7 @@ UnjournaledSubmissionRecovery unjournaledSubmissionRecovery(AgentDriver driver)
 		return UnjournaledSubmissionRecovery.historyRows;
 	case AgentDriver.codex:
 	case AgentDriver.pi:
+	case AgentDriver.agy:
 		return UnjournaledSubmissionRecovery.reloadDraft;
 	}
 }
@@ -51,6 +53,7 @@ bool supportsRawEventEditing(Agent agent)
 		return HistoryAccess.driverServingHistory(agent) is null;
 	case AgentDriver.codex:
 	case AgentDriver.pi:
+	case AgentDriver.agy:
 		return false;
 	}
 }
@@ -91,6 +94,7 @@ HistoryOperations selectHistoryOperations(AgentDriver driver,
 		return result;
 
 	case AgentDriver.pi:
+	case AgentDriver.agy:
 		return result;
 
 	case AgentDriver.codex:

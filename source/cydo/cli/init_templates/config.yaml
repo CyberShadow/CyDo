@@ -760,7 +760,7 @@ workspaces: {}
 ## Type: Driver name string.
 ## Default: Inferred if the entry name is a built-in driver name. Required for
 ##   custom names.
-## Accepted values: claude, codex, copilot, pi.
+## Accepted values: claude, codex, copilot, pi, agy.
 # agents:
 #   claude-auto:
 #     driver: claude
@@ -934,6 +934,14 @@ workspaces: {}
 #       large: claude-sonnet
 #   custom-pi:
 #     driver: pi
+## Antigravity uses Google account sign-in. Run agy acp --login first.
+## AGY_ADC_AUTH makes the agent unavailable. The permission policy applies.
+#   custom-agy:
+#     driver: agy
+#     model_aliases:
+#       large:
+#         model: gemini-4-neon
+#         effort: high
 ## cydo-init: complete-example end
 
 ## ===========================================================================

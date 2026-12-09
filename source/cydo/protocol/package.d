@@ -1626,25 +1626,47 @@ struct BatchResultEnvelope
 	JSONFragment[] tasks;
 }
 
-/// Decompose a raw tool name (possibly `mcp__server__tool`) into structured fields.
-/// On return, `name` holds the canonical display name, `tool_server` and `tool_source`
-/// are set for MCP tools and left unchanged (null) for built-in tools.
-void decomposeToolName(string rawName, ref string name, ref string tool_server, ref string tool_source)
+/// Decompose a raw tool name (e.g. `mcp__server__tool` or `mcp_server_tool`)
+/// into structured fields using `delimiter`. On return, `name` holds the
+/// canonical display name; `tool_server` and `tool_source` are set for MCP
+/// tools and left unchanged (null) for built-in tools.
+void decomposeToolName(string rawName, ref string name, ref string tool_server,
+	ref string tool_source, string delimiter = "__")
 {
 	import std.string : indexOf;
-	if (rawName.length > 5 && rawName[0 .. 5] == "mcp__")
+	auto prefix = "mcp" ~ delimiter;
+	if (rawName.length > prefix.length && rawName[0 .. prefix.length] == prefix)
 	{
-		auto rest = rawName[5 .. $];
-		auto sep = indexOf(rest, "__");
-		if (sep >= 0)
+		auto rest = rawName[prefix.length .. $];
+		auto sep = indexOf(rest, delimiter);
+		if (sep > 0 && sep + delimiter.length < rest.length)
 		{
 			tool_server = rest[0 .. sep];
-			name = rest[sep + 2 .. $];
+			name = rest[sep + delimiter.length .. $];
 			tool_source = "mcp";
 			return;
 		}
 	}
 	name = rawName;
+}
+
+unittest
+{
+	string name, server, source;
+	decomposeToolName("mcp__cydo__Task", name, server, source);
+	assert(name == "Task" && server == "cydo" && source == "mcp");
+
+	name = server = source = null;
+	decomposeToolName("mcp_cydo_Task", name, server, source, "_");
+	assert(name == "Task" && server == "cydo" && source == "mcp");
+
+	name = server = source = null;
+	decomposeToolName("mcp_cydo_Task", name, server, source);
+	assert(name == "mcp_cydo_Task" && server is null && source is null);
+
+	name = server = source = null;
+	decomposeToolName("read_file", name, server, source, "_");
+	assert(name == "read_file" && server is null && source is null);
 }
 
 unittest
