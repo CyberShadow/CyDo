@@ -1,7 +1,7 @@
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { hangTimeout } from "../../web/src/test-support/hangTimeout";
 import { writeTestConfig } from "./config";
@@ -20,6 +20,7 @@ export interface TestBackend {
   stop(): Promise<void>;
   crash(): Promise<void>;
   restart(): Promise<void>;
+  resetState(): void;
   wsDir: string;
 }
 
@@ -199,6 +200,10 @@ export async function withBackend<T>(
       stop: backend.stop,
       crash: backend.crash,
       restart: backend.restart,
+      resetState() {
+        if (backend.running) throw new Error("Stop the backend before resetting its state");
+        rmSync(join(env.XDG_DATA_HOME!, "cydo"), { recursive: true, force: true });
+      },
       get pid() {
         return backend.pid;
       },
@@ -228,6 +233,7 @@ export async function withBackend<T>(
 }
 
 interface BackendLifecycle {
+  readonly running: boolean;
   readonly pid: number;
   readonly exitCode: number | null;
   start(): Promise<void>;
@@ -365,6 +371,9 @@ export async function withBackendProcess<T>(
   try {
     await start();
     const result = run({
+      get running() {
+        return current !== undefined;
+      },
       get pid() {
         return current!.proc.pid!;
       },

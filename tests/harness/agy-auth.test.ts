@@ -1,0 +1,294 @@
+import assert from "node:assert/strict";
+import { appendFileSync, readFileSync, renameSync } from "node:fs";
+import { join } from "node:path";
+import type { HarnessClient } from "../../web/src/headless/client";
+import { expect } from "../../web/src/headless/locator";
+import { messageListView } from "../../web/src/headless/render";
+import { readGeminiRequests } from "../lib/gemini-capture";
+import { harnessTest } from "../lib/harness";
+
+function waitForAgy(client: HarnessClient, name: string) {
+  return client.waitFor("Antigravity agent catalog entry", () => {
+    for (const frame of client.frames) {
+      if ("type" in frame && frame.type === "agents_list") {
+        const agent = frame.agents.find((entry) => entry.name === name);
+        if (agent) return agent;
+      }
+    }
+  });
+}
+
+function diagnosticBody(client: HarnessClient, tid: number) {
+  return messageListView(client, tid).locator(
+    ".diagnostic-error .error-block p",
+  );
+}
+
+function waitForReply(client: HarnessClient, tid: number, reply: string) {
+  return client.waitForTurnIdle(tid, undefined, (task) =>
+    [...task.blocks.values()].some(
+      (block) => block.type === "text" && block.text.trim() === reply,
+    ),
+  );
+}
+
+const disabledLog = "/tmp/cydo-agy-disabled.log";
+
+// AGY_ADC_AUTH can override Antigravity's OAuth authentication.
+harnessTest(
+  "configured ADC disables agy before launch",
+  {
+    only: ["agy"],
+    because: "Checks Antigravity's AGY_ADC_AUTH availability rule",
+    backendLogPath: disabledLog,
+    cydoConfig: `
+default_agent: agy
+log_level: trace
+agents:
+  agy:
+    driver: agy
+    sandbox:
+      env:
+        AGY_ADC_AUTH: "1"
+workspaces:
+  local:
+    root: /tmp/cydo-test-workspace
+`,
+  },
+  async ({ client, agentType, backend }) => {
+    const agent = await waitForAgy(client, agentType);
+    assert.equal(agent.availability, "unavailable");
+    assert.ok(agent.unavailable_reason);
+    assert.match(agent.unavailable_reason, /Google account sign-in/);
+    assert.match(agent.unavailable_reason, /AGY_ADC_AUTH/);
+
+    const capture = process.env.MOCK_GEMINI_CAPTURE;
+    assert.ok(capture);
+    appendFileSync(capture, "");
+    const before = readGeminiRequests().length;
+
+    const tid = await client.createTask(agentType);
+    client.sendMessage(tid, "This task requires Google account sign-in");
+    const reason = agent.unavailable_reason;
+    await client.waitFor("task diagnostic carries the catalog reason", () =>
+      client.frames.some(
+        (frame) =>
+          "event" in frame &&
+          frame.tid === tid &&
+          frame.event.type === "cydo/task_diagnostic" &&
+          frame.event.severity === "error" &&
+          frame.event.body.includes(reason),
+      ),
+    );
+
+    client.disconnect();
+    await backend.stop();
+    assert.doesNotMatch(
+      readFileSync(disabledLog, "utf8"),
+      /agent process spawned: agy-/,
+    );
+    assert.equal(readGeminiRequests().length, before);
+  },
+);
+
+// Checks the real Antigravity ACP authentication reply with no saved token.
+harnessTest(
+  "signed out agy reports the login command and native error",
+  {
+    only: ["agy"],
+    because: "Checks Antigravity's native ACP authentication error",
+  },
+  async ({ client, agentType, backend }) => {
+    const profile = backend.env.ANTIGRAVITY_APP_DATA_DIR;
+    assert.ok(profile);
+    const token = join(profile, "antigravity-oauth-token");
+    const backup = `${token}.saved`;
+    client.disconnect();
+    await backend.stop();
+    renameSync(token, backup);
+    try {
+      await backend.start();
+      await client.reconnect();
+
+      const tid = await client.createTask(agentType);
+      client.sendMessage(tid, "This task needs a Google account");
+      const instruction =
+        "Sign in to Antigravity with a Google account by running `agy acp --login` in a terminal, then retry.";
+      const nativeError =
+        "No browser is available here (no graphical display is available to open a browser). Run `agy acp --login` in a terminal on this machine, then retry; or use a Gemini API key.";
+      await expect(diagnosticBody(client, tid)).toHaveText(
+        `${instruction} ${nativeError}`,
+      );
+    } finally {
+      renameSync(backup, token);
+    }
+  },
+);
+
+// Uses a native Antigravity command and the OAuth Cloud Code capture.
+harnessTest(
+  "agy isolates an inherited Gemini API key",
+  {
+    only: ["agy"],
+    because: "Checks Antigravity's worker environment and OAuth model route",
+    backendEnv: {
+      GEMINI_API_KEY: "fixture",
+      GOOGLE_GEMINI_BASE_URL: "http://127.0.0.1:9000",
+    },
+    cydoConfig: `
+default_agent: agy
+agents:
+  agy:
+    driver: agy
+    sandbox:
+      isolate_environment: true
+workspaces:
+  local:
+    root: /tmp/cydo-test-workspace
+`,
+  },
+  async ({ client, agentType, backend }) => {
+    assert.equal(
+      (await waitForAgy(client, agentType)).availability,
+      "available",
+    );
+    const marker = join(backend.wsDir, "agy-isolated-key");
+    const tid = await client.createTask(
+      agentType,
+      `run command test -z "\${GEMINI_API_KEY+x}" && touch '${marker}'`,
+    );
+    await waitForReply(client, tid, "Done.");
+    assert.equal(readFileSync(marker, "utf8"), "");
+
+    const requests = readGeminiRequests();
+    assert.ok(requests.length > 0);
+    assert.deepEqual(
+      [...new Set(requests.map(({ route }) => route))],
+      ["cloud-code"],
+    );
+  },
+);
+
+const importLog = "/tmp/cydo-agy-import.log";
+
+async function scanNativeSessions(client: HarnessClient) {
+  const offset = client.frames.length;
+  client.refreshWorkspaces();
+  await client.waitFor("native session scan completes", () =>
+    client.frames
+      .slice(offset)
+      .some(
+        (frame) =>
+          "type" in frame && frame.type === "scan_status" && !frame.scanning,
+      ),
+  );
+}
+
+// Exercises discovery and history preview from Antigravity's shared profile.
+harnessTest(
+  "agy imports native conversations using one listing worker",
+  {
+    only: ["agy"],
+    because: "Checks Antigravity's native discovery and ACP history replay",
+    backendLogPath: importLog,
+    cydoConfig: `default_agent: agy
+log_level: trace
+workspaces:
+  local:
+    root: /tmp/cydo-test-workspace
+`,
+  },
+  async ({ client, agentType, backend }) => {
+    await scanNativeSessions(client);
+    assert.doesNotMatch(
+      readFileSync(importLog, "utf8"),
+      /agent process spawned: agy-/,
+    );
+
+    const replies = [
+      "Antigravity Import Marker",
+      "Another Native Conversation",
+    ];
+    for (const reply of replies) {
+      const tid = await client.createTask(
+        agentType,
+        `Please reply with "${reply}"`,
+        undefined,
+        "blank",
+      );
+      await waitForReply(client, tid, reply);
+      await client.waitFor(
+        "the title one-shot completes",
+        () => client.tasks.get(tid)?.title === reply,
+      );
+    }
+    await scanNativeSessions(client);
+    assert.doesNotMatch(
+      readFileSync(importLog, "utf8"),
+      /agent process spawned: agy-list/,
+    );
+
+    client.disconnect();
+    await backend.stop();
+    backend.resetState();
+    await backend.start();
+    await client.reconnect();
+    await scanNativeSessions(client);
+
+    const offers = [...client.tasks.values()].filter(
+      (task) => task.status === "importable",
+    );
+    assert.deepEqual(
+      offers.map((task) => task.title),
+      ["Test Conversation", "Test Conversation"],
+    );
+    const listingLog = readFileSync(importLog, "utf8");
+    assert.equal(
+      [...listingLog.matchAll(/agent process spawned: agy-list/g)].length,
+      1,
+    );
+    const outbound = "[agy-list] > ";
+    const requests = listingLog
+      .split("\n")
+      .filter((line) => line.includes(outbound))
+      .map((line): { method?: string } =>
+        JSON.parse(line.slice(line.indexOf(outbound) + outbound.length)),
+      );
+    assert.equal(
+      requests.filter((request) => request.method === "session/list").length,
+      1,
+    );
+
+    const importedReplies: string[] = [];
+    for (const imported of offers) {
+      assert.ok(imported.tid != null);
+      const beforeHistory = client.frames.length;
+      await client.reloadHistory(imported.tid);
+      for (const frame of client.frames.slice(beforeHistory)) {
+        if (
+          "event" in frame &&
+          frame.tid === imported.tid &&
+          frame.event.type === "cydo/task_diagnostic"
+        ) {
+          assert.notEqual(frame.event.severity, "error", frame.event.body);
+        }
+      }
+
+      const history = messageListView(client, imported.tid);
+      for (const reply of replies) {
+        const user = history.locator(".message.user-message", {
+          hasText: `Please reply with "${reply}"`,
+        });
+        if ((await user.count()) === 1) {
+          await expect(
+            history.locator(".message.assistant-message", {
+              hasText: reply,
+            }),
+          ).toBeVisible();
+          importedReplies.push(reply);
+        }
+      }
+    }
+    assert.deepEqual(importedReplies.sort(), replies.sort());
+  },
+);
