@@ -3,30 +3,11 @@ import {
   createWireReferenceChecker,
   type WireReferenceFrame,
 } from "./wireReferenceChecker";
-import streams from "./user-reference-streams.json";
 
 function check(frames: readonly WireReferenceFrame[]) {
   const checker = createWireReferenceChecker();
   for (const frame of frames) checker.check(frame);
 }
-
-it.each([
-  ["Late member names the re-originated canonical", 3],
-  ["Receipt alias cannot become the canonical echo", 2],
-] as const)("rejects the old canonical bases in %s", (name, firstInvalid) => {
-  const { frames } = streams.find((stream) => stream.name === name)!;
-  const fixed = frames as WireReferenceFrame[];
-  expect(() => {
-    check(fixed);
-  }).not.toThrow();
-  expect(() => {
-    check(
-      fixed.map((frame) =>
-        frame.seq >= firstInvalid ? { ...frame, base: 0 } : frame,
-      ),
-    );
-  }).toThrow(/invalid canonical target/);
-});
 
 it("rejects null and wrong-kind bases for strict block mutations", () => {
   const assistantNotice: WireReferenceFrame = {
@@ -49,17 +30,32 @@ it("rejects null and wrong-kind bases for strict block mutations", () => {
 });
 
 it("rejects a user reference to a superseded row origin", () => {
-  const { frames } = streams.find(
-    (stream) => stream.name === "Late member names the re-originated canonical",
-  )!;
+  const echo = {
+    type: "item/started",
+    item_type: "user_message",
+    item_id: "original",
+    uuid: "original",
+  } as const;
+  const frames: WireReferenceFrame[] = [
+    { seq: 0, event: echo, base: null },
+    {
+      seq: 1,
+      event: {
+        ...echo,
+        uuid: "replacement",
+        native_submission_uuid: "original",
+      },
+      base: 0,
+    },
+  ];
   expect(() => {
     check([
-      ...(frames as WireReferenceFrame[]),
+      ...frames,
       {
-        seq: 4,
+        seq: 2,
         event: {
           type: "user_message/consumed",
-          uuid: "canonical",
+          uuid: "replacement",
           consumed_as: "cancelled",
         },
         base: 0,
@@ -83,19 +79,6 @@ it("requires the standalone owner for a backgrounding-only run update", () => {
   expect(() => {
     check([frames[0]!, { ...frames[1]!, base: null }]);
   }).toThrow(/known run has null base/);
-});
-
-it("rejects a merge_base naming a non-merge frame", () => {
-  const { frames } = streams.find(
-    (stream) => stream.name === "Late member names the re-originated canonical",
-  )!;
-  expect(() => {
-    check(
-      (frames as WireReferenceFrame[]).map((frame) =>
-        frame.seq === 3 ? { ...frame, merge_base: 2 } : frame,
-      ),
-    );
-  }).toThrow(/merge_base/);
 });
 
 it("requires a matching receipt identity on a root user target", () => {
@@ -234,11 +217,6 @@ it("rejects a sidechain echo claiming a root canonical even with a null base", (
     item_id: "canonical",
     uuid: "canonical",
   } as const;
-  const merge = {
-    type: "user_message/merged",
-    uuid: "canonical",
-    merged_uuids: ["member"] as string[],
-  } as const;
   const sidechain = {
     ...canonical,
     uuid: "sidechain",
@@ -248,8 +226,7 @@ it("rejects a sidechain echo claiming a root canonical even with a null base", (
   expect(() => {
     check([
       { seq: 0, event: canonical, base: null },
-      { seq: 1, event: merge, base: 0 },
-      { seq: 2, event: sidechain, base: null },
+      { seq: 1, event: sidechain, base: null },
     ]);
   }).toThrow(/Sidechain echo claims a root submission/);
 });

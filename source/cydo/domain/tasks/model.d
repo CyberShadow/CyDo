@@ -26,7 +26,7 @@ import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.protocol : AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
-import cydo.protocol.references : EventFacts, EventKind, PersistedUserIdentities, ReferenceIndex;
+import cydo.protocol.references : EventFacts, EventKind, ReferenceIndex;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.domain.storage.persistence : LoadedHistory, noSourceLine;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
@@ -434,7 +434,6 @@ private:
     bool hasSessionInit_;
     int[size_t] anchorBases_;
     int[size_t] launcherBases_;
-    int[size_t] mergeBases_;
 
     DataVec  pendingEvents_;
     size_t[] bufferedReceiptIndices_;
@@ -464,7 +463,7 @@ public:
     Base baseAt(size_t seq) const
     {
         return Base(base_[seq], anchorBases_.get(seq, Base.absent),
-            launcherBases_.get(seq, Base.absent), mergeBases_.get(seq, Base.absent));
+            launcherBases_.get(seq, Base.absent));
     }
 
     EventFacts factsAt(size_t seq) const
@@ -485,20 +484,17 @@ private:
         Base base;
         auto seq = history_.length;
         event.enter((scope const(ubyte)[] bytes) {
-            PersistedUserIdentities identities;
-            auto indexed = references_.commit(seq, cast(const(char)[]) bytes, raw !is null, &identities);
+            string persistedUserUuid;
+            auto indexed = references_.commit(seq, cast(const(char)[]) bytes, raw !is null, &persistedUserUuid);
             base = indexed.base;
             facts_ ~= indexed.facts;
             hasSessionInit_ |= indexed.facts.kind == EventKind.sessionInit;
-            if (identities.primary.length)
-                persistedUserIdentities_[identities.primary] = true;
-            foreach (uuid; identities.merged)
-                persistedUserIdentities_[uuid] = true;
+            if (persistedUserUuid.length)
+                persistedUserIdentities_[persistedUserUuid] = true;
         });
         base_ ~= base.primary;
         if (base.anchor != Base.absent) anchorBases_[seq] = base.anchor;
         if (base.launcher != Base.absent) launcherBases_[seq] = base.launcher;
-        if (base.merge != Base.absent) mergeBases_[seq] = base.merge;
         return base;
     }
 
@@ -850,7 +846,6 @@ public:
         hasSessionInit_ = false;
         anchorBases_ = null;
         launcherBases_ = null;
-        mergeBases_ = null;
         pendingEvents_ = DataVec();
         pendingRaw_ = null;
         liveNativeTurnIds_ = null;
@@ -976,6 +971,8 @@ private:
 
     void appendLoaded(ref LoadedHistory loaded)
     {
+        foreach (uuid, _; loaded.legacyClaudeMergeMembers)
+            persistedUserIdentities_[uuid] = true;
         foreach (i, ref ev; loaded.history)
         {
             auto raw = (i < loaded.rawSource.length ? loaded.rawSource[i] : null);
@@ -1577,7 +1574,7 @@ struct PendingContinuation
 	/// by the persisted repair, set only after the JSONL rewrite succeeds.
 }
 
-enum SubmissionTailState { pending, canonical, absorbed, merged }
+enum SubmissionTailState { pending, canonical, absorbed }
 
 struct NativeSubmissionObservation
 {
@@ -3637,16 +3634,16 @@ unittest
     assert(installed);
 
     auto generation = store.generation;
-    auto merge = TranslatedEvent("merge", null);
-    store.contextOrder.establishClaudeUserEcho("old-echo");
-    auto acceptedBeforeReset = store.contextOrder.acceptClaudeMerge("old-echo", merge, true);
+    auto context = TranslatedEvent(`{"uuid":"context","owner":{"kind":"message","id":"old-echo"}}`, null);
+    store.contextOrder.establish(ContextOrder.target("item/started", "user_message", null, "old-echo"));
+    auto acceptedBeforeReset = store.contextOrder.accept(context, true);
     assert(acceptedBeforeReset);
     size_t resets;
     store.onReset = () {
         ++resets;
         assert(store.generation == generation + 1);
         assert(!store.isLoaded);
-        auto acceptedAfterReset = store.contextOrder.acceptClaudeMerge("old-echo", merge, true);
+        auto acceptedAfterReset = store.contextOrder.accept(context, true);
         assert(!acceptedAfterReset);
     };
 
@@ -3876,10 +3873,6 @@ unittest
     auto receipt = Data(`{"unconfirmedUserEvent":{},"native_uuid":"echo"}`.representation);
     buffered.appendLive(echo, null);
     buffered.appendLive(receipt, null);
-    auto merge = Data(`{"event":{"type":"user_message/merged","uuid":"echo","merged_uuids":["member"]}}`.representation);
-    auto member = Data(`{"event":{"type":"item/started","item_type":"user_message","uuid":"member"}}`.representation);
-    buffered.appendLive(merge, null);
-    buffered.appendLive(member, null);
     buffered.load((ulong) {
         LoadedHistory prefix;
         prefix.history ~= start;
@@ -3892,12 +3885,9 @@ unittest
 
     live.appendLive(echo, null);
     live.appendLive(receipt, null);
-    live.appendLive(merge, null);
-    live.appendLive(member, null);
     foreach (i; 0 .. live.length)
         assert(live.baseAt(i) == buffered.baseAt(i));
     assert(live.baseAt(3) == Base(2));
-    assert(live.baseAt(5) == Base(2, Base.absent, Base.absent, 4));
 
     live.reload(Watermark.none());
     seq = live.appendLive(delta, null, base);

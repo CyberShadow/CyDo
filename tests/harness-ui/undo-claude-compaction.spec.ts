@@ -3,6 +3,7 @@ import {
   expect,
   enterSession,
   sendMessage,
+  taskDetailsToggle,
   assistantText,
   openUndoMenu,
   chooseUndo,
@@ -29,7 +30,14 @@ test(
         timeout,
       });
     }
-    await sendMessage(page, "/compact");
+    await taskDetailsToggle(page).click();
+    const panel = page.getByRole("region", { name: "Task details" });
+    await panel.getByRole("button", { name: "Compact", exact: true }).click({
+      timeout,
+    });
+    await panel
+      .getByRole("textbox", { name: "Compaction focus" })
+      .press("Enter");
     await expect(page.locator(".compact-boundary-message")).toContainText(
       "[manual]",
       { timeout },

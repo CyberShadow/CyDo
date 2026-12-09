@@ -99,7 +99,7 @@ import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
-	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
+	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
@@ -4156,7 +4156,7 @@ class App
 			auto text = ClaudeCodeSession.compactCommand(json.instructions);
 			sendPreparedTaskMessage(tid, claude, claim, [ContentBlock("text", text)],
 				acceptedSubmissionMutation: (TaskData*) { activateRunningTurn(tid, false); },
-				source: MessageSource.user, compactAgent: binding.agent)
+				source: MessageSource.user, compactAgent: binding.agent, manualClaudeCompact: true)
 				.then((SubmissionOutcome outcome) {
 					taskSessionRunner.settleClaim(tid, claim, outcome);
 					if (outcome.rejection !is null)
@@ -4534,7 +4534,8 @@ class App
 		bool isContextBootstrap = false,
 		void delegate(TaskData*) acceptedSubmissionMutation = null,
 		MessageSource source = MessageSource.harness, bool browserOriginated = false,
-		WebSocketAdapter submitter = null, Agent compactAgent = null, bool manualCodexReminder = false)
+		WebSocketAdapter submitter = null, Agent compactAgent = null, bool manualCodexReminder = false,
+		bool manualClaudeCompact = false)
 	{
 		import std.algorithm : min, filter;
 		import std.array : array;
@@ -4604,7 +4605,13 @@ class App
 		}
 		Promise!AgentSubmissionReceipt submission;
 		try
-			if (manualCodexReminder)
+			if (manualClaudeCompact)
+			{
+				auto claudeSession = cast(ClaudeCodeSession) target;
+				assert(claudeSession !is null);
+				submission = claudeSession.sendCompactCommand(toSend, nativeSubmissionUuid);
+			}
+			else if (manualCodexReminder)
 			{
 				auto codex = cast(CodexSession) target;
 				assert(codex !is null && compactAgent !is null);
@@ -6114,17 +6121,13 @@ class App
 		import cydo.agent.drivers.claude_history_user :
 			ClaudeHistoryError, claudeQueueObject, claudeQueueString, partialClaudeQueueString,
 			requireClaudeQueueUuid, isClaudeRootUser;
-		import cydo.agent.drivers.claude_queue : decodeClaudeQueueUser;
 
-		@JSONPartial static struct Header { @JSONOptional JSONFragment type, uuid, attachment, mergedSendUuids,
-				parent_tool_use_id, isSidechain, operation, reason, commandUuid; }
+		@JSONPartial static struct Header { @JSONOptional JSONFragment type, uuid, attachment, parent_tool_use_id, isSidechain; }
 		@JSONPartial static struct Attachment { @JSONOptional JSONFragment type, source_uuid; }
 		Header header;
 		string canonical, rowUuid;
 		bool isAttachment;
-		string[] members;
 		auto generation = td.history.generation;
-		auto identities = &jsonlTracker.claudeSendIdentities(tid);
 		try
 		{
 			try jsonParse(row, header);
@@ -6146,17 +6149,6 @@ class App
 			isAttachment = rowType == "attachment";
 			if (header.uuid.json.length && header.uuid.json[0] == '"')
 				rowUuid = claudeQueueString(header.uuid, physicalLine, "uuid");
-			if ((rowType == "queue-operation" || rowType == "queue/operation")
-				&& claudeQueueString(header.operation, physicalLine, "operation") == "remove"
-				&& claudeQueueString(header.reason, physicalLine, "reason") == "absorbed_mid_turn")
-			{
-				auto uuid = claudeQueueString(header.commandUuid, physicalLine, "commandUuid", false);
-				if (uuid.length)
-					requireClaudeQueueUuid(uuid, physicalLine, "commandUuid");
-				identities.check(uuid, null, physicalLine, "commandUuid");
-				identities.record(uuid, null);
-				return true;
-			}
 			if (isAttachment && header.attachment.json.length
 				&& header.attachment.json[0] != 'n')
 			{
@@ -6181,35 +6173,13 @@ class App
 			if (rowType != "user" || !rowUuid.length
 				|| !isClaudeRootUser(header.parent_tool_use_id, header.isSidechain))
 				return true;
-			const bool registered = !identityOnly && td.nativeSubmission(rowUuid).found;
-			// Historical non-merge metadata remains on the ordinary rendering path.
-			auto rawMembers = header.mergedSendUuids.json;
-			if (rawMembers.length && (registered || (rawMembers[0] == '[' && jsonParse!(JSONFragment[])(rawMembers).length)))
-			{
-				auto merge = decodeClaudeQueueUser(row, physicalLine);
-				canonical = merge.uuid;
-				members = merge.members;
-			}
-			identities.check(rowUuid, members, physicalLine);
-			if (!registered || (!members.length && !promptUuid.length))
-			{
-				identities.record(rowUuid, members);
+			if (identityOnly || !promptUuid.length || !td.nativeSubmission(rowUuid).found)
 				return true;
-			}
 			canonical = rowUuid;
 			if (!td.canObserveNativeTail(canonical, SubmissionTailState.canonical, generation)
 				|| !jsonlTracker.canObserveClaudeQueueIdentity(tid, canonical, SubmissionTailState.canonical))
 				throw new ClaudeHistoryError("Conflicting canonical Claude submission " ~ canonical,
 					physicalLine, "uuid");
-			foreach (member; members)
-			{
-				auto previous = td.nativeSubmission(member);
-				if ((previous.found && previous.tailState != SubmissionTailState.pending)
-					|| !td.canObserveNativeTail(member, SubmissionTailState.merged, generation)
-					|| !jsonlTracker.canObserveClaudeQueueIdentity(tid, member, SubmissionTailState.merged))
-					throw new ClaudeHistoryError("Conflicting Claude merge member " ~ member,
-						physicalLine, "mergedSendUuids");
-			}
 		}
 		catch (ClaudeHistoryError error)
 		{
@@ -6218,25 +6188,9 @@ class App
 			jsonlTracker.rejectClaudeHistory(tid, location ~ ": " ~ error.msg);
 			return false;
 		}
-		identities.record(canonical, members);
-		foreach (member; members)
-		{
-			auto merged = td.observeNativeTail(member, SubmissionTailState.merged, generation);
-			// Reserve membership even when there is no local echo to retire.
-			jsonlTracker.noteNonCanonicalLocalUser(tid, member, generation, merged.found);
-		}
 		td.observeNativeTail(canonical, SubmissionTailState.canonical, generation);
 		jsonlTracker.noteQueueCanonicalIdentity(tid, canonical, row, generation);
 
-		if (members.length > 0)
-		{
-			import std.datetime : Clock;
-			import ae.utils.time.types : AbsTime;
-
-			auto link = toJson(UserMessageMergedEvent(uuid: canonical, merged_uuids: members));
-			historyPipeline.appendClaudeMerge(tid, canonical,
-				TranslatedEvent(link, null, AbsTime(Clock.currStdTime)));
-		}
 		return true;
 	}
 

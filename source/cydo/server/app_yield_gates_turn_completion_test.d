@@ -98,7 +98,7 @@ import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
-	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
+	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
@@ -168,391 +168,10 @@ version (unittest) import std.logger.core : Logger, LogLevel, stdThreadLocalLog;
 import cydo.server.app;
 import cydo.server.app_test_support;
 
-@("Claude merged mirror retires both sends and publishes their canonical link")
-unittest
-{
-	foreach (stdoutFirst; [false, true])
-		verifyClaudeMergePublication(stdoutFirst, false);
-	verifyClaudeMergePublication(false, true);
-}
-
-@("Claude merge links keep their canonical ordering across replay cuts")
-unittest
-{
-	import cydo.protocol : TurnStopEvent;
-	import cydo.workflow.history.window : selectReplayWindow;
-
-	foreach (mirrorFirst; [false, true])
-	{
-		auto projectScratch = TestDir("a");
-		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-		scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-		auto app = fixture.app;
-		auto tid = fixture.tid;
-		auto td = &app.tasks[tid];
-		auto mirrorScratch = fixture.attachClaudeMirror(tid);
-		scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
-		enum first = "00000000-0000-4000-8000-000000000001";
-		enum second = "00000000-0000-4000-8000-000000000002";
-		enum canonical = "00000000-0000-4000-8000-000000000003";
-		foreach (uuid; [first, second, canonical])
-		{
-			td.reserveNativeSubmission(uuid, true, td.history.generation);
-			app.historyPipeline.appendUnconfirmedUserMessage(tid,
-				[ContentBlock("text", uuid)], null, null, null, uuid);
-		}
-		foreach (uuid; [first, second])
-			app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho(uuid, null, uuid));
-		enum merge = `{"type":"user","uuid":"` ~ canonical ~ `","mergedSendUuids":["`
-			~ first ~ `","` ~ second ~ `"],"message":{"role":"user","content":"merged"}}`;
-		if (mirrorFirst)
-			app.jsonlTracker.ingestMirrorRows(tid, [merge]);
-		const canonicalSeq = td.history.length;
-		app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho("merged", null, canonical));
-		const assistantSeq = td.history.length;
-		app.historyPipeline.appendAndBroadcastTaskEvent(tid,
-			TranslatedEvent(toJson(ItemStartedEvent(item_id: "answer", item_type: "text", text: "answer")), null));
-		app.historyPipeline.appendAndBroadcastTaskEvent(tid,
-			TranslatedEvent(toJson(TurnStopEvent(uuid: "assistant", api_block_count: 1)), null));
-		if (!mirrorFirst)
-			app.jsonlTracker.ingestMirrorRows(tid, [merge]);
-
-		const mergeSeq = mirrorFirst ? canonicalSeq + 1 : td.history.length - 1;
-		auto stored = parseRawTaskEnvelope(cast(string) td.history[mergeSeq].toGC());
-		auto link = jsonParse!UserMessageMergedEvent(stored.event);
-		assert(link.uuid == canonical && link.merged_uuids == [first, second]);
-		assert(canonicalSeq < mergeSeq);
-		if (mirrorFirst)
-		{
-			foreach (budget; 1 .. td.history.length)
-			{
-				const start = selectReplayWindow(td.history, budget, 0).start;
-				assert(start <= canonicalSeq || start > mergeSeq);
-			}
-		}
-		else
-			assert(selectReplayWindow(td.history, td.history.length - assistantSeq, 0).start == assistantSeq);
-	}
-}
-
-@("Claude mirror rejects reuse of an unregistered merge member")
-unittest
-{
-	@JSONPartial static struct DiagnosticProbe { string type, severity, subject, body; }
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto app = fixture.app;
-	auto tid = fixture.tid;
-	auto td = &app.tasks[tid];
-	td.agentName = "claude";
-	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
-
-	auto mirrorScratch = fixture.attachClaudeMirror(tid);
-	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
-
-	enum member = "00000000-0000-4000-8000-000000000001";
-	enum first = "00000000-0000-4000-8000-000000000002";
-	enum second = "00000000-0000-4000-8000-000000000003";
-	enum mergedText = "first\nsecond";
-	foreach (uuid; [first, second])
-	{
-		td.reserveNativeSubmission(uuid, true, td.history.generation);
-		td.publishNativeSubmissionReceipt(uuid, td.history.generation);
-		app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho(mergedText, null, uuid));
-	}
-	assert(td.nativeSubmissionCount == 2 && !td.nativeSubmission(member).found);
-
-	auto firstBroadcast = fixture.socket.sent.length;
-	auto firstAppend = td.history.length;
-	string mergeRow(string uuid)
-	{
-		return `{"type":"user","uuid":"` ~ uuid ~ `","mergedSendUuids":["` ~ member
-			~ `"],"message":{"role":"user","content":` ~ toJson(mergedText) ~ "}}";
-	}
-	app.jsonlTracker.ingestMirrorRows(tid, [mergeRow(first), mergeRow(second)]);
-
-	assert(td.nativeSubmissionCount == 1 && !td.nativeSubmission(first).found);
-	auto pending = td.nativeSubmission(second);
-	assert(pending.found && pending.stdoutSeen && pending.tailState == SubmissionTailState.pending);
-	assert(td.history.length == firstAppend + 2);
-	assert(fixture.socket.sent.length == firstBroadcast + 2);
-	foreach (payloads; [fixture.socket.sent[firstBroadcast .. $], [
-		cast(string) td.history.opIndex(firstAppend).unsafeContents,
-		cast(string) td.history.opIndex(firstAppend + 1).unsafeContents]])
-	{
-		auto published = parseRawTaskEnvelope(payloads[0]);
-		auto merged = jsonParse!UserMessageMergedEvent(published.event);
-		assert(published.tid == tid && merged.type == "user_message/merged");
-		assert(merged.uuid == first && merged.merged_uuids == [member]);
-
-		auto rejected = parseRawTaskEnvelope(payloads[1]);
-		auto diagnostic = jsonParse!DiagnosticProbe(rejected.event);
-		assert(rejected.tid == tid && diagnostic.type == "cydo/task_diagnostic");
-		assert(diagnostic.severity == "error" && diagnostic.subject == "Failed to load session history");
-		assert(diagnostic.body.canFind("Live mirror row " ~ second ~ ": "), diagnostic.body);
-		assert(diagnostic.body.canFind(member) && diagnostic.body.canFind("[field mergedSendUuids[0]]"),
-			diagnostic.body);
-	}
-}
-
-@("Claude mirror reserves structural send identities before reconciling local submissions")
-unittest
-{
-	import std.uuid : randomUUID;
-	import cydo.workflow.history.jsonl_store : loadTaskHistory, translateTestHistoryRow;
-
-	@JSONPartial static struct DiagnosticProbe { string type, severity, subject, body; }
-	static struct Scenario
-	{
-		string name, row, field;
-		bool mergeFirst, baseline;
-		string canonical;
-	}
-
-	enum member = "00000000-0000-4000-8000-000000000001";
-	enum canonical = "00000000-0000-4000-8000-000000000002";
-	enum localMember = "00000000-0000-4000-8000-000000000003";
-	enum prompt = `{"type":"user","uuid":"` ~ member
-		~ `","message":{"role":"user","content":"prior"}}`;
-	enum meta = `{"type":"user","uuid":"` ~ member
-		~ `","isMeta":true,"message":{"role":"user","content":"unattributed"}}`;
-	enum absorbed = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","commandUuid":"`
-		~ member ~ `","content":"prior"}`;
-	enum memberField = "mergedSendUuids[1]";
-	foreach (scenario; [
-		Scenario("ordinary prompt before merge", prompt, "mergedSendUuids[0]", false, false, canonical),
-		Scenario("ordinary prompt after merge", prompt, "uuid", true, false, canonical),
-		Scenario("ordinary prompt shares the merge canonical UUID", prompt, "uuid", false, false, member),
-		Scenario("ordinary prompt in attach baseline", prompt, memberField, false, true, canonical),
-		Scenario("unattributed meta before merge", meta, memberField, false, false, canonical),
-		Scenario("unattributed meta after merge", meta, "uuid", true, false, canonical),
-		Scenario("absorbed remove before merge", absorbed, memberField, false, false, canonical),
-		Scenario("absorbed remove after merge", absorbed, "commandUuid", true, false, canonical),
-	])
-	{
-		auto projectScratch = TestDir("a");
-		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-		scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-		auto app = fixture.app;
-		auto tid = fixture.tid;
-		auto td = &app.tasks[tid];
-		td.agentName = "claude";
-		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-			fixture.app.agentsByName["claude"];
-
-		auto historyScratch = TestDir("a");
-		string path;
-		if (scenario.baseline)
-		{
-			auto baseline = scenario.row ~ "\n";
-			path = buildPath(historyScratch.path, "identity.jsonl");
-			write(path, baseline);
-			td.history.reset(Watermark.atBytes(baseline.length));
-			td.history.load(maxBytes => loadTaskHistory(tid, path, translateTestHistoryRow, maxBytes));
-		}
-		scope(exit) if (path !is null) remove(path);
-		auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
-		scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
-
-		assert(!td.nativeSubmission(member).found, scenario.name);
-		if (!scenario.mergeFirst && !scenario.baseline)
-			app.jsonlTracker.ingestMirrorRows(tid, [scenario.row]);
-
-		foreach (uuid; [localMember, scenario.canonical])
-		{
-			td.reserveNativeSubmission(uuid, true, td.history.generation);
-			td.publishNativeSubmissionReceipt(uuid, td.history.generation);
-			app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho("first\nsecond", null, uuid));
-		}
-		auto members = scenario.canonical == member ? [localMember] : [localMember, member];
-		if (scenario.field == "mergedSendUuids[0]")
-			members = [member, localMember];
-		auto merge = `{"type":"user","uuid":"` ~ scenario.canonical ~ `","mergedSendUuids":`
-			~ toJson(members) ~ `,"message":{"role":"user","content":"first\nsecond"}}`;
-		if (scenario.mergeFirst)
-		{
-			auto start = fixture.socket.sent.length;
-			app.jsonlTracker.ingestMirrorRows(tid, [merge]);
-			assert(td.nativeSubmissionCount == 0, scenario.name);
-			assert(fixture.socket.sent.length == start + 1, scenario.name);
-			auto envelope = parseRawTaskEnvelope(fixture.socket.sent[start]);
-			auto merged = jsonParse!UserMessageMergedEvent(envelope.event);
-			assert(merged.type == "user_message/merged" && merged.uuid == scenario.canonical
-				&& merged.merged_uuids == members, scenario.name);
-		}
-
-		auto firstBroadcast = fixture.socket.sent.length;
-		auto firstAppend = td.history.length;
-		app.jsonlTracker.ingestMirrorRows(tid, [scenario.mergeFirst ? scenario.row : merge]);
-		assert(td.nativeSubmissionCount == (scenario.mergeFirst ? 0 : 2), scenario.name);
-		if (!scenario.mergeFirst)
-			foreach (uuid; [localMember, scenario.canonical])
-			{
-				auto pending = td.nativeSubmission(uuid);
-				assert(pending.found && pending.stdoutSeen && pending.tailState == SubmissionTailState.pending,
-					scenario.name);
-			}
-
-		assert(fixture.socket.sent.length == firstBroadcast + 1, scenario.name);
-		assert(td.history.length == firstAppend + 1, scenario.name);
-		foreach (payload; [fixture.socket.sent[firstBroadcast],
-			cast(string) td.history.opIndex(firstAppend).unsafeContents])
-		{
-			auto envelope = parseRawTaskEnvelope(payload);
-			auto diagnostic = jsonParse!DiagnosticProbe(envelope.event);
-			assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic", scenario.name);
-			assert(diagnostic.severity == "error" && diagnostic.subject == "Failed to load session history",
-				scenario.name);
-			assert(diagnostic.body.canFind(member) && diagnostic.body.canFind("[field " ~ scenario.field ~ "]"),
-				scenario.name ~ ": " ~ diagnostic.body);
-		}
-	}
-}
-
-@("Claude mirror diagnoses invalid merge rows without retiring submissions")
-unittest
-{
-	@JSONPartial static struct DiagnosticProbe { string type, severity, subject, body; }
-	static struct Scenario
-	{
-		string name;
-		string members;
-		SubmissionTailState priorTail;
-		bool retired;
-		string content = `"first\nsecond"`;
-		string field = "mergedSendUuids";
-	}
-
-	enum member = "00000000-0000-4000-8000-00000000000a";
-	enum canonical = "00000000-0000-4000-8000-000000000002";
-	enum prior = "00000000-0000-4000-8000-000000000003";
-	enum firstMember = `["` ~ member ~ `",`;
-	enum priorMember = firstMember ~ `"` ~ prior ~ `"]`;
-	enum priorFirst = `["` ~ prior ~ `","` ~ member ~ `"]`;
-	foreach (scenario; [
-		Scenario("null member", firstMember ~ "null]",
-			SubmissionTailState.pending, false, `"first\nsecond"`, "mergedSendUuids[1]"),
-		Scenario("noncanonical UUID", firstMember ~ `"00000000-0000-4000-8000-00000000000A"]`,
-			SubmissionTailState.pending, false, `"first\nsecond"`, "mergedSendUuids[1]"),
-		Scenario("duplicate member", firstMember ~ `"` ~ member ~ `"]`,
-			SubmissionTailState.pending, false, `"first\nsecond"`, "mergedSendUuids[1]"),
-		Scenario("canonical UUID used as a member", firstMember ~ `"` ~ canonical ~ `"]`,
-			SubmissionTailState.pending, false, `"first\nsecond"`, "mergedSendUuids[1]"),
-		Scenario("outstanding absorbed member", priorMember, SubmissionTailState.absorbed),
-		Scenario("outstanding canonical member", priorFirst, SubmissionTailState.canonical, false,
-			`"first\nsecond"`, "mergedSendUuids[0]"),
-		Scenario("retired absorbed member", priorMember, SubmissionTailState.absorbed, true),
-		Scenario("retired canonical member", priorFirst, SubmissionTailState.canonical, true,
-			`"first\nsecond"`, "mergedSendUuids[0]"),
-		Scenario("numeric merge text", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
-			`[{"type":"text","text":88}]`, "message.content[0].text"),
-		Scenario("empty merge text", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
-			`[{"type":"text","text":""}]`, "message.content[0].text"),
-		Scenario("unsupported merge sibling", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
-			`[{"type":"text","text":"first\nsecond"},{"type":"unsupported"}]`, "message.content[1].type"),
-		Scenario("empty merge image data", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
-			`[{"type":"text","text":"first\nsecond"},{"type":"image","source":{"data":"","media_type":"image/png"}}]`,
-			"message.content[1].source.data"),
-		Scenario("omitted merge text", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
-			`[{"type":"text"}]`, "message.content[0].text"),
-		Scenario("untyped merge sibling", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
-			`[{"type":"text","text":"first"},{"text":"second"}]`, "message.content[1].type"),
-		Scenario("omitted image source", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
-			`[{"type":"image"}]`, "message.content[0].source"),
-		Scenario("wrong image source type", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
-			`[{"type":"image","source":[]}]`, "message.content[0].source"),
-		Scenario("omitted image data", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
-			`[{"type":"image","source":{"media_type":"image/png"}}]`, "message.content[0].source.data"),
-		Scenario("wrong image data type", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
-			`[{"type":"image","source":{"data":88,"media_type":"image/png"}}]`, "message.content[0].source.data"),
-		Scenario("omitted image media type", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
-			`[{"type":"image","source":{"data":"AA=="}}]`, "message.content[0].source.media_type"),
-		Scenario("wrong image media type", `["` ~ member ~ `"]`, SubmissionTailState.pending, false,
-			`[{"type":"image","source":{"data":"AA==","media_type":88}}]`, "message.content[0].source.media_type"),
-	])
-	{
-		auto projectScratch = TestDir("a");
-		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-		scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-		auto app = fixture.app;
-		auto tid = fixture.tid;
-		auto td = &app.tasks[tid];
-		td.agentName = "claude";
-		(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-			fixture.app.agentsByName["claude"];
-
-		auto mirrorScratch = fixture.attachClaudeMirror(tid);
-		scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
-
-		if (scenario.priorTail != SubmissionTailState.pending)
-		{
-			td.reserveNativeSubmission(prior, true, td.history.generation);
-			td.publishNativeSubmissionReceipt(prior, td.history.generation);
-			auto priorRow = scenario.priorTail == SubmissionTailState.absorbed
-				? `{"type":"attachment","uuid":"prior-attachment","attachment":{"type":"queued_command","source_uuid":"`
-					~ prior ~ `"}}`
-				: `{"type":"user","uuid":"` ~ prior ~ `","message":{"role":"user","content":"prior"}}`;
-			app.jsonlTracker.ingestMirrorRows(tid, [priorRow]);
-			auto observed = td.nativeSubmission(prior);
-			assert(observed.found && observed.tailState == scenario.priorTail && !observed.stdoutSeen,
-				scenario.name);
-			if (scenario.retired)
-			{
-				app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho("prior", null, prior));
-				assert(!td.nativeSubmission(prior).found, scenario.name);
-			}
-		}
-
-		td.reserveNativeSubmission(member, true, td.history.generation);
-		td.publishNativeSubmissionReceipt(member, td.history.generation);
-		td.reserveNativeSubmission(canonical, true, td.history.generation);
-		td.publishNativeSubmissionReceipt(canonical, td.history.generation);
-		app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho("first", null, member));
-		app.historyPipeline.broadcastTask(tid, fixture.session.nativeUserEcho("first\nsecond", null, canonical));
-
-		auto firstBroadcast = fixture.socket.sent.length;
-		auto firstAppend = td.history.length;
-		auto submissionCount = td.nativeSubmissionCount;
-		auto priorSubmission = td.nativeSubmission(prior);
-		app.jsonlTracker.ingestMirrorRows(tid, [
-			`{"type":"user","uuid":"` ~ canonical ~ `","mergedSendUuids":` ~ scenario.members
-			~ `,"message":{"role":"user","content":` ~ scenario.content ~ "}}"]);
-
-		assert(td.nativeSubmissionCount == submissionCount, scenario.name);
-		assert(td.nativeSubmission(prior) == priorSubmission, scenario.name);
-		foreach (uuid; [member, canonical])
-		{
-			auto submission = td.nativeSubmission(uuid);
-			assert(submission.found && submission.stdoutSeen
-				&& submission.tailState == SubmissionTailState.pending, scenario.name);
-		}
-
-		assert(td.history.length == firstAppend + 1, scenario.name);
-		assert(fixture.socket.sent.length == firstBroadcast + 1, scenario.name);
-		foreach (payload; [fixture.socket.sent[firstBroadcast],
-			cast(string) td.history.opIndex(firstAppend).unsafeContents])
-		{
-			auto envelope = parseRawTaskEnvelope(payload);
-			auto diagnostic = jsonParse!DiagnosticProbe(envelope.event);
-			assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic", scenario.name);
-			assert(diagnostic.severity == "error", scenario.name);
-			assert(diagnostic.subject == "Failed to load session history", scenario.name);
-			assert(diagnostic.body.canFind("[field " ~ scenario.field ~ "]"), diagnostic.body);
-			assert(diagnostic.body.canFind("Live mirror row " ~ canonical ~ ": "), diagnostic.body);
-			assert(!diagnostic.body.canFind("line 0"), diagnostic.body);
-			if (scenario.priorTail != SubmissionTailState.pending)
-				assert(diagnostic.body.canFind(prior), scenario.name);
-		}
-	}
-}
-
 @("Claude mirror catch-up diagnoses malformed rows at their physical file lines")
 unittest
 {
 	import std.file : mkdir;
-	import std.uuid : randomUUID;
 
 	auto rootScratch = TestDir("a");
 	auto root = buildPath(rootScratch.path, "cydo-claude-mirror-diagnostics");
@@ -562,11 +181,9 @@ unittest
 
 	enum member = "00000000-0000-4000-8000-000000000001";
 	enum canonical = "00000000-0000-4000-8000-000000000002";
-	enum merge = `{"type":"user","uuid":"` ~ canonical ~ `","mergedSendUuids":["` ~ member
-		~ `"],"message":{"role":"user","content":[{"type":"text","text":88}]}}`;
 	enum attachment = `{"type":"attachment","attachment":{"type":"queued_command","source_uuid":88}}`;
 	enum invalidUuidAttachment = `{"type":"attachment","attachment":{"type":"queued_command","source_uuid":"invalid"}}`;
-	write(path, "\n" ~ merge ~ "\n\n" ~ attachment ~ "\n" ~ invalidUuidAttachment ~ "\n");
+	write(path, "\n" ~ attachment ~ "\n" ~ invalidUuidAttachment ~ "\n");
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
@@ -575,8 +192,6 @@ unittest
 	auto tid = fixture.tid;
 	auto td = &app.tasks[tid];
 	td.agentName = "claude";
-	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
 	td.reserveNativeSubmission(member, true, td.history.generation);
 	td.reserveNativeSubmission(canonical, true, td.history.generation);
 	auto firstBroadcast = fixture.socket.sent.length;
@@ -591,7 +206,7 @@ unittest
 	auto diagnostic = jsonParse!DiagnosticProbe(envelope.event.json);
 	assert(envelope.tid == tid && diagnostic.type == "cydo/task_diagnostic");
 	assert(diagnostic.subject == "Failed to load session history");
-	assert(diagnostic.body.canFind("[line 2, field message.content[0].text]"), diagnostic.body);
+	assert(diagnostic.body.canFind("[line 2, field attachment.source_uuid]"), diagnostic.body);
 }
 
 unittest

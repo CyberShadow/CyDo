@@ -33,7 +33,7 @@ describe.each([
   ],
   ["control message", { type: "task_history_end", tid: 1 }],
 ] as const)("%s references", (_, frame) => {
-  it.each(["base", "anchor_base", "launcher_base", "merge_base"])(
+  it.each(["base", "anchor_base", "launcher_base"])(
     "rejects %s before invoking a handler",
     (field) => {
       const callbacks = handlers();
@@ -66,22 +66,6 @@ it("rejects anchor_base on a context frame without a setup anchor", () => {
       handlers(),
     );
   }).toThrow("Unexpected anchor_base on agent/context");
-});
-
-it("forwards the explicit merge-member marker and requires a canonical base", () => {
-  const callbacks = handlers();
-  const frame = { tid: 1, seq: 3, event: user, merge_base: 2 };
-  dispatchServerFrame({ ...frame, base: 1 }, callbacks);
-  expect(callbacks.onTaskMessage).toHaveBeenCalledWith(
-    1,
-    user,
-    3,
-    undefined,
-    expect.objectContaining({ base: 1, mergeBase: 2 }),
-  );
-  expect(() => {
-    dispatchServerFrame({ ...frame, base: null }, callbacks);
-  }).toThrow("Null history base on item/started");
 });
 
 it.each([

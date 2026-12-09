@@ -19,7 +19,6 @@ import {
 import {
   rowBoundaryStreams,
   confirmedEchoStream,
-  lateClaudeMergeStream,
   unconfirmedStderrStream,
 } from "./testing/rowBoundaryStreams";
 import type { AgnosticEvent } from "./protocol";
@@ -343,38 +342,9 @@ it("Load all closes Copilot's historically outstanding nested tools", () => {
   expect(expanded.messages.filter((row) => row.streaming)).toEqual([]);
 });
 
-it.each([
-  { start: 29, canonicalVisible: true },
-  { start: 30, canonicalVisible: false },
-])(
-  "preserves late Claude merge parity and Load all at cut $start",
-  ({ start, canonicalVisible }) => {
-    const { driver, operations } = lateClaudeMergeStream;
-    const merge = operations
-      .map(({ event }) => event)
-      .find((event) => event.type === "user_message/merged")!;
-    const initial = { ...makeTaskState(1), driver };
-    const full = replay(initial, operations, 0);
-    const window = replay(initial, operations, start);
-    expect(window.messages.some((row) => row.nativeId === merge.uuid)).toBe(
-      canonicalVisible,
-    );
-    expect(transcript(window, start)).toEqual(transcript(full, start));
-
-    const expanded = replay(window, operations, 0);
-    expect(canonicalReplay(expanded, window)).toEqual(
-      canonicalReplay(full, initial),
-    );
-    expect(
-      expanded.messages.find((row) => row.nativeId === merge.uuid)?.mergedUuids,
-    ).toEqual(merge.merged_uuids);
-  },
-);
-
 interface UserReferenceFrame {
   seq: number;
   base?: number | null;
-  merge_base?: number;
   event?: object;
   unconfirmedUserEvent?: object;
   browser_nonce?: string;
@@ -390,16 +360,8 @@ const receiptStreams: {
 }[] = userReferenceStreams;
 
 it.each(
-  receiptStreams.filter(
-    ({ frames }) =>
-      frames.some(
-        (frame) => frame.unconfirmedUserEvent && frame.browser_nonce,
-      ) &&
-      !frames.some(
-        (frame) =>
-          (frame.event as AgnosticEvent | undefined)?.type ===
-            "user_message/merged" && frame.base === null,
-      ),
+  receiptStreams.filter(({ frames }) =>
+    frames.some((frame) => frame.unconfirmedUserEvent && frame.browser_nonce),
   ),
 )(
   "preserves stored rows and settles only stamped nonces at every cut of $name",
@@ -428,9 +390,6 @@ it.each(
                   ? undefined
                   : {
                       base: frame.base,
-                      ...(frame.merge_base !== undefined && {
-                        mergeBase: frame.merge_base,
-                      }),
                     },
             },
     );

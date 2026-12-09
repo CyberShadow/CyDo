@@ -241,7 +241,6 @@ function resetTaskTimeline(
     historyTotal: undefined,
     historyReceived: undefined,
     storedSubmissions: undefined,
-    merges: undefined,
     historyOperations: null,
     error: undefined,
     undoPending: undefined,

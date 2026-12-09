@@ -3,7 +3,6 @@ import {
   historyReferenceTargets,
   historyRunKey,
   followsHistoryContext,
-  isRootHistoryUser,
   isHistoryItemTarget,
   isRootSubmissionClaim,
   matchesHistoryConsumption,
@@ -26,7 +25,6 @@ export interface WireReferenceFrame {
   base?: number | null;
   anchor_base?: number | null;
   launcher_base?: number | null;
-  merge_base?: number;
 }
 
 type Start = Extract<AgnosticEvent, { type: "item/started" }>;
@@ -44,7 +42,6 @@ interface AssistantRow {
 
 interface WireUser {
   position: number;
-  echo?: boolean;
   pending?: boolean;
   provisional?: boolean;
   echoPending?: boolean;
@@ -52,7 +49,6 @@ interface WireUser {
   uuid?: string;
   nonce?: string;
   nativeSubmission?: string;
-  wireNativeSubmission?: string;
   correlation?: string;
   parent?: string;
   sidechain?: boolean;
@@ -62,26 +58,11 @@ export function createWireReferenceChecker(configuredDriver = "") {
   let driver = configuredDriver;
   const prior = new Map<number, WireReferenceFrame>();
   const users = new Map<number, WireUser>();
-  const mergedMembers = new Map<string, number>();
-  const canonicalOrigins = new Map<number, number>();
   const items = new Map<string, { origin: number; row: AssistantRow }>();
   const streams = new Map<string, AssistantRow>();
   const launchers = new Map<number, string>();
   const standalone = new Map<string, number>();
   const context = new Map<number, { id: string; position: number }>();
-
-  function rootEcho(frame: WireReferenceFrame): boolean {
-    const event = frame.event;
-    return (
-      userStart(event) &&
-      isUserEcho(event) &&
-      frame.merge_base === undefined &&
-      isRootHistoryUser({
-        parent: event.parent_tool_use_id,
-        sidechain: event.is_sidechain,
-      })
-    );
-  }
 
   return {
     check(frame: WireReferenceFrame): void {
@@ -91,29 +72,7 @@ export function createWireReferenceChecker(configuredDriver = "") {
         frame.unconfirmedUserEvent && (frame.browser_nonce || frame.native_uuid)
           ? "receipt"
           : event,
-        frame.merge_base !== undefined,
       );
-      const memberIds =
-        userStart(event) &&
-        isUserEcho(event) &&
-        isRootHistoryUser({
-          parent: event.parent_tool_use_id,
-          sidechain: event.is_sidechain,
-        })
-          ? [event.uuid, event.native_submission_uuid, event.browser_nonce]
-          : [];
-      let latestMerge: number | undefined;
-      for (const id of memberIds) {
-        if (!id) continue;
-        const merge = mergedMembers.get(id);
-        if (
-          merge !== undefined &&
-          (latestMerge === undefined || merge > latestMerge)
-        )
-          latestMerge = merge;
-      }
-      assert.equal(frame.merge_base, latestMerge, `${label}: merge_base`);
-
       const run =
         event?.type === "task/started" ||
         event?.type === "task/notification" ||
@@ -234,27 +193,6 @@ export function createWireReferenceChecker(configuredDriver = "") {
             return origin === standaloneOrigin;
           case "run":
             return origin === runOwner;
-          case "merge":
-            return (
-              start?.type === "user_message/merged" &&
-              memberIds.some(
-                (id) => id !== undefined && start.merged_uuids.includes(id),
-              )
-            );
-          case "canonical":
-            return (
-              rootEcho(parent) &&
-              users.has(origin) &&
-              (latestMerge === undefined ||
-                canonicalOrigins.get(latestMerge) === origin) &&
-              (event?.type !== "user_message/merged" ||
-                firstUser(
-                  (row) =>
-                    sameHistoryIdentity(row.uuid, event.uuid) &&
-                    isRootHistoryUser(row) &&
-                    row.echo === true,
-                ) === origin)
-            );
           case "user":
             return userOrigin === origin;
           case "context": {
@@ -266,12 +204,7 @@ export function createWireReferenceChecker(configuredDriver = "") {
         }
       }
 
-      for (const field of [
-        "base",
-        "anchor_base",
-        "launcher_base",
-        "merge_base",
-      ] as const) {
+      for (const field of ["base", "anchor_base", "launcher_base"] as const) {
         const reference = target[field];
         const value = frame[field];
         if (!reference) {
@@ -352,7 +285,6 @@ export function createWireReferenceChecker(configuredDriver = "") {
           provisional: true,
           nonce: frame.browser_nonce,
           nativeSubmission: frame.native_uuid,
-          wireNativeSubmission: frame.native_uuid,
           correlation: frame.correlation_id,
         });
       switch (event?.type) {
@@ -361,33 +293,24 @@ export function createWireReferenceChecker(configuredDriver = "") {
           break;
         case "item/started": {
           if (event.item_type === "user_message") {
-            if (frame.merge_base === undefined) {
-              const echoPending =
-                typeof base === "number" &&
-                !!event.is_replay &&
-                !!users.get(base)?.pending;
-              if (typeof base === "number") {
-                users.delete(base);
-                for (const [merge, origin] of canonicalOrigins)
-                  if (origin === base) canonicalOrigins.set(merge, seq);
-              }
-              users.set(seq, {
-                position: event.is_meta
-                  ? seq
-                  : (streams.get(event.parent_tool_use_id || "")?.origin ??
-                    seq),
-                echo: isUserEcho(event),
-                pending: !!event.pending || echoPending,
-                echoPending,
-                uuid: event.uuid,
-                nonce: event.browser_nonce,
-                nativeSubmission: event.native_submission_uuid,
-                wireNativeSubmission: event.native_submission_uuid,
-                correlation: event.correlation_id,
-                parent: event.parent_tool_use_id,
-                sidechain: event.is_sidechain,
-              });
-            }
+            const echoPending =
+              typeof base === "number" &&
+              !!event.is_replay &&
+              !!users.get(base)?.pending;
+            if (typeof base === "number") users.delete(base);
+            users.set(seq, {
+              position: event.is_meta
+                ? seq
+                : (streams.get(event.parent_tool_use_id || "")?.origin ?? seq),
+              pending: !!event.pending || echoPending,
+              echoPending,
+              uuid: event.uuid,
+              nonce: event.browser_nonce,
+              nativeSubmission: event.native_submission_uuid,
+              correlation: event.correlation_id,
+              parent: event.parent_tool_use_id,
+              sidechain: event.is_sidechain,
+            });
             break;
           }
           const scope = event.parent_tool_use_id || "";
@@ -426,21 +349,6 @@ export function createWireReferenceChecker(configuredDriver = "") {
         case "task/started":
           if (typeof base === "number") launchers.set(base, run!);
           else if (!standalone.has(run!)) standalone.set(run!, seq);
-          break;
-        case "user_message/merged":
-          for (const member of event.merged_uuids)
-            if (member) mergedMembers.set(member, seq);
-          canonicalOrigins.set(seq, base!);
-          for (const [origin, row] of users) {
-            if (
-              origin !== base &&
-              isRootHistoryUser(row) &&
-              [row.uuid, row.wireNativeSubmission, row.nonce].some(
-                (id) => !!id && event.merged_uuids.includes(id),
-              )
-            )
-              users.delete(origin);
-          }
           break;
         case "user_message/consumed":
           if (typeof base === "number") {

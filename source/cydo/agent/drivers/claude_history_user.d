@@ -451,7 +451,7 @@ package(cydo) void requireClaudeQueueUuid(string text, int line, string field)
 		throw new ClaudeHistoryError("Claude queue identity must be a canonical UUID", line, field);
 }
 
-/// Decode merge metadata only at the queue or registered mirror boundary.
+/// Decode membership recorded by older, unflagged Claude sends.
 string[] claudeMergeMembers(JSONFragment value, int line, string canonicalUuid)
 {
 	import std.format : format;

@@ -32,7 +32,7 @@ import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistor
 	classifyClaudeQueueRecords, replayHistoryRowEligible;
 import cydo.protocol : Base, ContentBlock, ItemStartedEvent, TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskEventEnvelope, TaskResourceKind,
 	TaskHistoryBoundaryReplacedEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
-	UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent, UserMessageOriginEvent, HistoryBoundary,
+	UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageOriginEvent, HistoryBoundary,
 	HistoryBoundaryKind, extractContentText, historyFrame, sequencedUserReceipt, translatedEventAs;
 import cydo.runtime.config : AgentDriver;
 import cydo.protocol.context_order : ContextOrder;
@@ -1044,14 +1044,6 @@ class HistoryEventPipeline
 							event.translated = event.translated[0 .. $ - 1]
 								~ `,"native_submission_uuid":` ~ toJson(consumed.uuid) ~ "}";
 						}
-						// Only merged prompts need an explicit link to the other sends.
-						if (merged !is null)
-						{
-							auto link = UserMessageMergedEvent(uuid: echo.uuid, merged_uuids: *merged);
-							confirmations ~= event;
-							confirmations ~= TranslatedEvent(toJson(link), null, AbsTime.init, lineNum);
-							return stripTransientStatus(events[0 .. i] ~ confirmations ~ events[i + 1 .. $]);
-						}
 						return stripTransientStatus(events[0 .. i] ~ confirmations ~ events[i .. $]);
 					}
 					throw new ClaudeHistoryError("Claude queue echo did not translate to a user message", lineNum, "message.content");
@@ -1061,6 +1053,11 @@ class HistoryEventPipeline
 				return stripTransientStatus(replay.translateHistoryLine(line, lineNum)
 					~ queueOriginUpdates.get(lineNum, null));
 			}, replay.finishHistoryReplay);
+			// Only queue classification can establish that a legacy member
+			// reached the conversation.
+			foreach (members; queueClassification.mergedSendUuids)
+				foreach (uuid; members)
+					loaded.legacyClaudeMergeMembers[uuid] = true;
 			persistedBoundaries.length = loaded.rawSource.length;
 			bool[string] claudeAnchors;
 			foreach (i, raw; loaded.rawSource)
@@ -1663,13 +1660,6 @@ class HistoryEventPipeline
 		@JSONOptional JSONFragment content;
 	}
 
-	void appendClaudeMerge(int tid, string canonical, TranslatedEvent event)
-	{
-		auto td = host_.getTask(tid);
-		if (td.history.contextOrder.acceptClaudeMerge(canonical, event, td.history.isLoaded))
-			appendAndBroadcastTaskEvent(tid, event);
-	}
-
 	bool appendResourceRows(int tid, string[] rows)
 	{
 		auto task = host_.getTask(tid);
@@ -1900,10 +1890,6 @@ class HistoryEventPipeline
 		}
 		if (generation == td.history.generation)
 		{
-			// Native submission UUIDs are reserved based on the Claude driver,
-			// independently of the configured profile name.
-			if (localUserProvenance == LocalUserProvenance.registeredLocal)
-				td.history.contextOrder.establishClaudeUserEcho(event.uuid);
 			td.history.contextOrder.establish(
 				ContextOrder.target(event.type, event.item_type, event.item_id, event.uuid));
 			if (td.history.isLoaded)
@@ -4387,11 +4373,10 @@ unittest
 	}
 }
 
-@("Claude history confirms both queued sends before emitting their canonical user item and merge")
+@("Claude history consumes both legacy queued sends before emitting their canonical user item")
 unittest
 {
 	import std.algorithm : sort;
-	import std.array : replace;
 	import std.file : getSize, mkdir, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 	import std.array : array;
@@ -4404,7 +4389,6 @@ unittest
 	enum tid = 1;
 	enum sessionId = "0ff13be1-89bf-4350-91df-7b3539acf68b";
 	enum canonicalUuid = "00000000-0000-4000-8000-000000000002";
-	enum memberUuid = "00000000-0000-4000-8000-000000000001";
 	auto scratch = TestDir("hp");
 	auto dir = buildPath(scratch.path, "cydo-history-merge");
 	mkdir(dir);
@@ -4443,8 +4427,6 @@ unittest
 	string[] sequence;
 	ItemStartedEvent[] users;
 	UserMessageConsumedEvent[] confirmations;
-	UserMessageMergedEvent[] merges;
-	size_t canonicalIndex;
 	size_t[string] queueIndices;
 	foreach (i, ref const(Data) event; task.history)
 	{
@@ -4458,8 +4440,6 @@ unittest
 			users ~= user;
 			if (user.pending) queueIndices[user.uuid] = i;
 			sequence ~= "user";
-			if (user.uuid == canonicalUuid)
-				canonicalIndex = i;
 		}
 		else if (probe.type == "user_message/consumed")
 		{
@@ -4468,18 +4448,10 @@ unittest
 			confirmations ~= consumed;
 			sequence ~= "consumed";
 		}
-		else if (probe.type == "user_message/merged")
-		{
-			assert(i == canonicalIndex + 1);
-			assert(task.history.baseAt(i) == Base(cast(int) canonicalIndex));
-			merges ~= jsonParse!UserMessageMergedEvent(json);
-			sequence ~= "merged";
-		}
+
 	}
 
-	assert(sequence == ["user", "user", "consumed", "consumed", "user", "merged"]);
-	assert(merges[0].uuid == canonicalUuid);
-	assert(merges[0].merged_uuids == [memberUuid]);
+	assert(sequence == ["user", "user", "consumed", "consumed", "user"]);
 	assert(users[0].uuid == "enqueue-1" && users[0].pending);
 	assert(users[1].uuid == "enqueue-2" && users[1].pending);
 	assert(users[2].uuid == canonicalUuid && !users[2].pending);
@@ -4495,45 +4467,13 @@ unittest
 	string[] targets = [confirmations[0].uuid, confirmations[1].uuid];
 	assert(sort(targets).release == ["enqueue-1", "enqueue-2"]);
 
-	// The replay confirmations retire synthetic enqueue rows before the merge.
+	// The replay confirmations retire synthetic enqueue rows before the canonical echo.
 	foreach (target; targets)
 	{
 		auto consumed = UserMessageConsumedEvent(uuid: target, consumed_as: "removed");
 		auto envelope = TaskEventEnvelope(tid, 0, JSONFragment(toJson(consumed)));
 		auto seq = task.history.appendLive(Data(toJson(envelope).representation), null);
 		assert(task.history.baseAt(seq) == Base(Base.missing));
-	}
-
-	foreach (marker; ["[Request interrupted by user]", "[Request interrupted by user for tool use]"])
-	{
-		write(jsonlPath, claudeTwoSendMergeFixture.replace(
-			`"content":"reply with text 1\nreply with text 2"`, `"content":` ~ toJson(marker)));
-		task.history.reset(Watermark.atBytes(getSize(jsonlPath)));
-		pipeline.ensureHistoryLoaded(tid);
-
-		size_t canonicalSeq = size_t.max;
-		size_t mergeSeq = size_t.max;
-		foreach (i, ref const(Data) event; task.history)
-		{
-			auto json = parseRawTaskEnvelope(cast(string) event.toGC()).event;
-			auto probe = jsonParse!EventProbe(json);
-			if (probe.type == "item/started" && probe.item_type == "user_message")
-			{
-				auto user = jsonParse!ItemStartedEvent(json);
-				if (user.uuid == canonicalUuid)
-				{
-					assert(extractContentText(user.content) == marker);
-					canonicalSeq = i;
-				}
-			}
-			else if (probe.type == "user_message/merged")
-			{
-				auto merge = jsonParse!UserMessageMergedEvent(json);
-				assert(merge.uuid == canonicalUuid && merge.merged_uuids == [memberUuid]);
-				mergeSeq = i;
-			}
-		}
-		assert(canonicalSeq != size_t.max && mergeSeq == canonicalSeq + 1);
 	}
 }
 

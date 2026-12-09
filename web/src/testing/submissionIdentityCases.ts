@@ -67,26 +67,5 @@ export function submissionIdentityCases(nonce: string) {
           ],
         })),
     ),
-    ...(["uuid", "merged_uuids"] as const).map((field) => ({
-      name: `merge ${field}`,
-      settles: false,
-      frames: [
-        {
-          seq: 1,
-          base: null,
-          event: identityUser(field === "uuid" ? nonce : "receipt"),
-        },
-        {
-          seq: 2,
-          base: 1,
-          event: {
-            type: "user_message/merged",
-            uuid: "receipt",
-            merged_uuids: ["other-member"],
-            [field]: field === "uuid" ? nonce : [nonce],
-          },
-        },
-      ],
-    })),
   ];
 }

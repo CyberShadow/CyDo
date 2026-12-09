@@ -111,7 +111,6 @@ const strictEvents = [
   { type: "item/denied", item_id: "missing", by: "settingsRule" },
   { type: "item/abandoned", item_id: "missing" },
   { type: "cydo/item_enriched", item_id: "missing", target_tid: 2 },
-  { type: "user_message/merged", uuid: "missing", merged_uuids: ["member"] },
   {
     type: "agent/context",
     uuid: "context",
@@ -140,11 +139,9 @@ describe.each([0, 5])("strict references at cut %i", (historyWindowStart) => {
       expect(() =>
         reduceMessage(state, event, 7, undefined, { base: 5 }),
       ).toThrow(
-        event.type === "user_message/merged"
-          ? "History base 5 does not match canonical user message for merge missing origin undefined"
-          : event.type === "agent/context"
-            ? "Missing context target message:missing"
-            : "Missing item missing for history base 5",
+        event.type === "agent/context"
+          ? "Missing context target message:missing"
+          : "Missing item missing for history base 5",
       );
     },
   );

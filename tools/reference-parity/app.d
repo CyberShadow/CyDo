@@ -11,7 +11,7 @@ import cydo.protocol.references : ReferenceIndex;
 {
     string stream, driver;
     size_t seq;
-    JSONFragment envelope, base, anchor_base, launcher_base, merge_base;
+    JSONFragment envelope, base, anchor_base, launcher_base;
 }
 
 @JSONPartial struct Event
@@ -59,7 +59,6 @@ int main(string[] args)
             compare("base", frame.base, Base.wire(actual.primary));
             compare("anchor_base", frame.anchor_base, Base.wire(actual.anchor));
             compare("launcher_base", frame.launcher_base, Base.wire(actual.launcher));
-            compare("merge_base", frame.merge_base, Base.wire(actual.merge));
         }
     }
 

@@ -34,12 +34,9 @@ export function canonicalUserTextFromDisplayMessage(
 }
 
 export function submissionIdentities(message: DisplayMessage): string[] {
-  return [
-    message.uuid,
-    message.nativeSubmissionUuid,
-    message.nonce,
-    ...(message.mergedUuids ?? []),
-  ].filter((identity) => identity !== undefined);
+  return [message.uuid, message.nativeSubmissionUuid, message.nonce].filter(
+    (identity) => identity !== undefined,
+  );
 }
 
 /** Only a stamped user echo confirms a browser submission. */

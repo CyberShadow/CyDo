@@ -277,7 +277,7 @@ JSONFragment extrasToFragment(JSONExtras extras)
 /// handshake changes, browser-to-server WsMessage requests change, or fields
 /// parsed by hand in web/src/connection.ts or web/src/frameDispatch.ts change.
 /// Then run npm run generate.
-enum protocolRevision = 47;
+enum protocolRevision = 48;
 
 enum WorkspaceRouteSegment : string
 {
@@ -1214,14 +1214,6 @@ struct UserMessageOriginEvent
 	string native_origin;
 }
 
-/// The canonical user message is the last send. Members are in send order.
-struct UserMessageMergedEvent
-{
-	string type = "user_message/merged";
-	string uuid;
-	string[] merged_uuids;
-}
-
 /// turn/stop — the assistant turn has finished (replaces stream/turn_stop + message/assistant).
 struct TurnStopEvent
 {
@@ -1515,7 +1507,6 @@ struct Base
     int primary = absent;
     int anchor = absent;
     int launcher = absent;
-    int merge = absent;
 
     static JSONFragment wire(int seq)
     {
@@ -1541,11 +1532,8 @@ struct Base
 /// task/notification: base             first standalone start for task_id/run_id   no standalone
 /// task/updated: base                  launcher, else standalone for task_id/run_id unknown run
 /// user echo: base                     user row in the same parent scope           new row
-/// late member echo: base              canonical echo for a merge member           no
-/// late member echo: merge_base        merge declaring the member                   no
 /// receipt with identity: base         root user row                               new row
 /// user_message/consumed: base         user row by uuid or correlation nonce       unknown row
-/// user_message/merged: base           root non-sidechain echo by its own uuid      no
 /// agent/context: base                 tool or message identified by owner         no
 /// agent/context: anchor_base          context message identified by setup_anchor  no
 ///
@@ -1553,9 +1541,7 @@ struct Base
 /// a start with the same id in another row. Launcher ownership ends at
 /// abandonment or reassignment. A standalone run never ends.
 /// Receipts and pending/enqueue starts create user rows. Cancellation,
-/// replacement of an enqueue row at turn start, and merge-member removal end
-/// them. A member echo arriving after its merge names the canonical echo's
-/// current origin in base and the merge in merge_base. It creates no row.
+/// replacement of an enqueue row at turn start end them.
 /// Context names a message's current origin or its notice origin. A turn
 /// stop names its assistant row without creating it.
 struct TaskEventSeqEnvelope
@@ -1567,14 +1553,12 @@ struct TaskEventSeqEnvelope
 	@JSONOptional JSONFragment base;
 	@JSONOptional JSONFragment anchor_base;
 	@JSONOptional JSONFragment launcher_base;
-	@JSONOptional JSONFragment merge_base;
 }
 
 TaskEventSeqEnvelope historyFrame(int tid, size_t seq, long ts, JSONFragment event, Base base)
 {
 	return TaskEventSeqEnvelope(tid, cast(int) seq, ts, event,
-		Base.wire(base.primary), Base.wire(base.anchor), Base.wire(base.launcher),
-		Base.wire(base.merge));
+		Base.wire(base.primary), Base.wire(base.anchor), Base.wire(base.launcher));
 }
 
 package(cydo) string sequencedUserReceipt(string stored, size_t seq, Base base)

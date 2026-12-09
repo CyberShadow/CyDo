@@ -25,7 +25,6 @@ import type { HistoryBoundary } from "./types";
 import {
   matchesHistoryContextTarget,
   isHistoryItemTarget,
-  isRootHistoryUser,
   isRootSubmissionClaim,
   isUserEcho,
   matchesHistoryConsumption,
@@ -61,7 +60,6 @@ import type {
   TurnStopEvent,
   TurnDeltaEvent,
   UserMessageConsumedEvent,
-  UserMessageMergedEvent,
   StderrMessage,
   CydoItemEnrichedEvent,
 } from "./protocol";
@@ -667,65 +665,13 @@ export function resolveUserRow(
   const index = s.messages.findIndex(
     (row) =>
       row.type === "user" &&
-      row.userOrigin !== undefined &&
+      row.storedUser &&
       row.originSeq === base &&
       check(row),
   );
   const row = s.messages[index];
   assertOrigin(row?.originSeq, base, target);
   return { index, row: row! };
-}
-
-function resolveCanonicalEcho(
-  s: SessionState,
-  base: number | null,
-  check: (row: DisplayMessage) => boolean,
-  target: string,
-): DisplayMessage | undefined {
-  return resolveUserRow(
-    s,
-    base,
-    (row) =>
-      row.userOrigin === "echo" &&
-      isRootHistoryUser(historyUserIdentity(row)) &&
-      check(row),
-    target,
-  )?.row;
-}
-
-function resolveMarkedMember(
-  s: SessionState,
-  base: number,
-  mergeBase: number,
-  event: ItemStartedEvent,
-): void {
-  if (
-    !isRootHistoryUser({
-      parent: event.parent_tool_use_id,
-      sidechain: event.is_sidechain,
-    })
-  )
-    throw new Error("Marked member echo must be a root user");
-  if (classifyBase(s, base) === "outside") return;
-  const merge = s.merges?.get(mergeBase);
-  const identities = [
-    event.uuid,
-    event.native_submission_uuid,
-    event.browser_nonce,
-  ];
-  resolveCanonicalEcho(
-    s,
-    base,
-    (row) =>
-      classifyBase(s, mergeBase) === "outside"
-        ? row.userEntity! < s.historyWindowStart
-        : merge !== undefined &&
-          row.userEntity === merge.entity &&
-          identities.some(
-            (identity) => identity !== undefined && merge.members.has(identity),
-          ),
-    "canonical user message for member echo",
-  );
 }
 
 type TaskLifecycleEvent =
@@ -1558,7 +1504,7 @@ function reduceItemStartedUserMessage(
     event.is_sidechain &&
     s.messages.some(
       (row) =>
-        row.userOrigin !== undefined &&
+        row.storedUser &&
         isRootSubmissionClaim(
           historyUserIdentity(row),
           event,
@@ -1585,12 +1531,6 @@ function reduceItemStartedUserMessage(
   // The echo inherits the render identity of the single row it reconciles.
   state = b.object(state);
   const id = reconciled?.id ?? `user-echo-${++state.msgIdCounter}`;
-  const mergedUuids = reconciled?.mergedUuids;
-  const mergeIdentities = [
-    event.uuid,
-    eventNonce,
-    event.native_submission_uuid,
-  ];
   if (event.pending) {
     const echoMsg = b.adopt<DisplayMessage>({
       id,
@@ -1603,9 +1543,7 @@ function reduceItemStartedUserMessage(
       localCommandRecovery,
       isMeta: event.is_meta || undefined,
       metaKinds: event.meta_kinds,
-      isSteering: mergedUuids ? undefined : event.is_steering || undefined,
-      mergedUuids,
-      mergeIdentities,
+      isSteering: event.is_steering || undefined,
       isCompactSummary: event.isCompactSummary || undefined,
       parentToolUseId: event.parent_tool_use_id,
       extraFields: mergeExtras(getExtras(event), contentExtras(content)),
@@ -1614,8 +1552,7 @@ function reduceItemStartedUserMessage(
       uuid: event.uuid,
       nativeId: event.uuid,
       originSeq: seq,
-      userOrigin: "start",
-      userEntity: seq,
+      storedUser: true,
       nonce: eventNonce,
       nativeSubmissionUuid: event.native_submission_uuid,
       correlationId: event.correlation_id,
@@ -1640,9 +1577,8 @@ function reduceItemStartedUserMessage(
     localCommandRecovery,
     isMeta: event.is_meta || undefined,
     metaKinds: event.meta_kinds,
-    isSteering: mergedUuids
-      ? undefined
-      : event.is_steering || displacedPlaceholder?.isSteering || undefined,
+    isSteering:
+      event.is_steering || displacedPlaceholder?.isSteering || undefined,
     isCompactSummary: event.isCompactSummary || undefined,
     parentToolUseId: event.parent_tool_use_id,
     extraFields: mergeExtras(getExtras(event), contentExtras(content)),
@@ -1651,12 +1587,9 @@ function reduceItemStartedUserMessage(
     uuid: event.uuid,
     nativeId: event.uuid,
     originSeq: seq,
-    userOrigin: isUserEcho(event) ? "echo" : "start",
-    userEntity: reconciled ? reconciled.userEntity : (base ?? seq),
+    storedUser: true,
     nonce: eventNonce ?? (event.is_replay ? undefined : reconciled?.nonce),
     cydoMeta: reconciled?.cydoMeta ?? eventCydoMeta,
-    mergedUuids,
-    mergeIdentities,
     nativeSubmissionUuid:
       event.native_submission_uuid ?? reconciled?.nativeSubmissionUuid,
     correlationId: event.correlation_id ?? reconciled?.correlationId,
@@ -1682,48 +1615,6 @@ function reduceItemStartedUserMessage(
   }
 
   return state;
-}
-
-function reduceUserMessageMerged(
-  b: WriteBatch,
-  s: SessionState,
-  event: UserMessageMergedEvent,
-  base: number,
-  seq: number,
-): SessionState {
-  const canonical = resolveCanonicalEcho(
-    s,
-    base,
-    (row) => row.uuid === event.uuid,
-    `canonical user message for merge ${event.uuid}`,
-  );
-
-  const members = new Set(event.merged_uuids);
-  const messages = s.messages.flatMap((message) => {
-    if (message === canonical) {
-      // The session file identifies the whole batch as a turn opener.
-      return [
-        { ...message, mergedUuids: event.merged_uuids, isSteering: undefined },
-      ];
-    }
-    if (
-      message.type === "user" &&
-      !message.parentToolUseId &&
-      !message.isSidechain &&
-      message.mergeIdentities?.some((uuid) => uuid && members.has(uuid))
-    ) {
-      return [];
-    }
-    return [message];
-  });
-  const t = b.object(s);
-  t.messages = messages;
-  t.merges = b.map(s.merges ?? new Map());
-  t.merges.set(seq, {
-    entity: canonical ? canonical.userEntity! : base,
-    members,
-  });
-  return t;
 }
 
 /// A queue confirmation reported what became of a previously displayed user
@@ -2550,19 +2441,8 @@ function reduceEvent(
       return reduceStopHookSummary(b, s, msg, seq);
 
     case "item/started":
-      if (refs?.mergeBase !== undefined) {
-        resolveMarkedMember(
-          s,
-          refs.base as number,
-          refs.mergeBase as number,
-          msg,
-        );
-        return s;
-      }
       return reduceItemStarted(b, s, msg, seq, ts, refs?.base);
 
-    case "user_message/merged":
-      return reduceUserMessageMerged(b, s, msg, refs!.base as number, seq!);
     case "user_message/consumed":
       return reduceUserMessageConsumed(b, s, msg, refs!.base as number | null);
     case "user_message/origin":

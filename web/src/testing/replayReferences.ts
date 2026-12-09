@@ -1,12 +1,10 @@
 import type { HistoryReferences } from "../frameDispatch";
 import {
-  isRootHistoryUser,
   isRootSubmissionClaim,
   isUserEcho,
   matchesHistoryConsumption,
   matchesHistoryReceipt,
   matchesUserEcho,
-  sameHistoryIdentity,
 } from "../historyReferenceTargets";
 import type { AgnosticEvent } from "../protocol";
 
@@ -15,12 +13,10 @@ import { createWireReferenceChecker } from "./wireReferenceChecker";
 
 interface UserRow {
   id: number;
-  kind: "receipt" | "start" | "echo";
   seq: number;
   position: number;
   uuid?: string;
   nativeSubmission?: string;
-  wireNativeSubmission?: string;
   nonce?: string;
   correlation?: string;
   expectedNative?: string;
@@ -51,15 +47,6 @@ export function enableReferenceCapture(factory: typeof createCapture) {
   createCapture = factory;
 }
 
-function hasMergeIdentity(row: UserRow, id: string) {
-  return (
-    isRootHistoryUser(row) &&
-    [row.uuid, row.wireNativeSubmission, row.nonce].some((value) =>
-      sameHistoryIdentity(value, id),
-    )
-  );
-}
-
 // Reference-parity checks that this recorder agrees with ReferenceIndex
 // on every stream the suite stamps.
 // Test streams use a scan in display order. Keep the identity fields and
@@ -79,7 +66,6 @@ export function replayReferenceRecorder(configuredDriver = "") {
     }
     return last;
   });
-  const mergedUsers = new Map<string, { entity: number; mergeSeq: number }>();
   let driver = configuredDriver;
 
   function firstUser(matches: (row: UserRow) => boolean): UserRow | undefined {
@@ -112,13 +98,11 @@ export function replayReferenceRecorder(configuredDriver = "") {
       if (previous) return previous.seq;
       users.set(seq, {
         id: seq,
-        kind: "receipt",
         seq,
         position: seq,
         nonce: browserNonce,
         correlation: correlationId,
         nativeSubmission: nativeUuid,
-        wireNativeSubmission: nativeUuid,
 
         sidechain: false,
         pending: true,
@@ -149,30 +133,6 @@ export function replayReferenceRecorder(configuredDriver = "") {
           const dependent = isUserEcho(event);
           if (
             dependent &&
-            isRootHistoryUser({ parent, sidechain: event.is_sidechain })
-          ) {
-            let latest: { entity: number; mergeSeq: number } | undefined;
-            for (const identity of [
-              event.uuid,
-              event.native_submission_uuid,
-              event.browser_nonce,
-            ]) {
-              if (!identity) continue;
-              const candidate = mergedUsers.get(identity);
-              if (
-                candidate &&
-                (!latest || candidate.mergeSeq > latest.mergeSeq)
-              )
-                latest = candidate;
-            }
-            if (latest)
-              return {
-                base: users.get(latest.entity)?.seq ?? null,
-                mergeBase: latest.mergeSeq,
-              };
-          }
-          if (
-            dependent &&
             event.is_sidechain &&
             firstUser((row) => isRootSubmissionClaim(row, event, driver))
           )
@@ -187,14 +147,12 @@ export function replayReferenceRecorder(configuredDriver = "") {
             previous?.pending === true && event.is_replay === true;
           const row: UserRow = {
             id,
-            kind: dependent ? "echo" : "start",
             seq,
             position: event.is_meta ? seq : (items.activeRow(parent) ?? seq),
             uuid: event.uuid,
             nonce: event.browser_nonce,
             correlation: event.correlation_id,
             nativeSubmission: event.native_submission_uuid,
-            wireNativeSubmission: event.native_submission_uuid,
             parent: event.parent_tool_use_id,
             sidechain: event.is_sidechain === true,
             pending: event.pending === true || echoPending,
@@ -226,25 +184,6 @@ export function replayReferenceRecorder(configuredDriver = "") {
           }
           return { base: row.seq };
         }
-        case "user_message/merged": {
-          const canonical = firstUser(
-            (row) =>
-              row.kind === "echo" &&
-              isRootHistoryUser(row) &&
-              row.uuid === event.uuid,
-          );
-          if (canonical)
-            for (const member of event.merged_uuids)
-              mergedUsers.set(member, { entity: canonical.id, mergeSeq: seq });
-          for (const row of users.values()) {
-            if (
-              row !== canonical &&
-              event.merged_uuids.some((id) => hasMergeIdentity(row, id))
-            )
-              users.delete(row.id);
-          }
-          return { base: canonical?.seq ?? null };
-        }
         default:
           return items.emit(event, seq);
       }
@@ -263,7 +202,6 @@ export function replayReferenceRecorder(configuredDriver = "") {
         base: references?.base,
         anchor_base: references?.anchorBase,
         launcher_base: references?.launcherBase,
-        merge_base: references?.mergeBase ?? undefined,
       });
       capture?.(seq, { event }, references);
       return references;

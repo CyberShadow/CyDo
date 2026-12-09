@@ -487,7 +487,6 @@ export function reduceTaskEventIn(
   let updated = reduceMessageIn(batch, task, msg, seq, ts, refs, beforeWindow);
   if (beforeWindow) return updated;
   if (
-    refs?.mergeBase === undefined &&
     seq !== undefined &&
     (hasHistoryBoundary(msg) ||
       (msg.type === "item/started" &&
@@ -704,14 +703,12 @@ export function reduceUnconfirmedUserMessageIn(
     content,
     seq,
     originSeq: seq,
-    userOrigin: "receipt",
-    userEntity: seq,
+    storedUser: true,
     ackState,
     pending: true,
     nonce: browserNonce,
     correlationId,
     nativeSubmissionUuid: nativeUuid,
-    mergeIdentities: [browserNonce, nativeUuid],
     cydoMeta: meta,
     isProvisional: true,
   };

@@ -74,9 +74,6 @@ export interface DisplayMessage {
   outboxWriteFailed?: boolean;
   nativeSubmissionUuid?: string;
   correlationId?: string;
-  mergedUuids?: string[];
-  /** Creating-frame identities used only for merge membership. */
-  mergeIdentities?: readonly (string | undefined)[];
   pending?: boolean;
   /** Agent echoed this message on receipt (submitted to the harness), but no
    *  assistant output has proven it reached the LLM's context yet. */
@@ -158,10 +155,8 @@ export interface DisplayMessage {
   nativeId?: string;
   /** Stored event that created the current base target. */
   originSeq?: number;
-  /** Kind of stored user entity at originSeq. */
-  userOrigin?: "receipt" | "start" | "echo";
-  /** Earliest origin of the stored user entity visible to this replay. */
-  userEntity?: number;
+  /** Whether the row is indexed by a stored user event. */
+  storedUser?: boolean;
   noticeOrigins?: Map<string, number | undefined>;
   contextRecords?: AgentContextEvent[];
   setupContext?: AgentContextEvent[];
@@ -433,7 +428,6 @@ export interface TaskState {
   historyReceived?: number;
   historyWindowStart: number;
   storedSubmissions?: StoredSubmissions;
-  merges?: Map<number, { entity: number; members: ReadonlySet<string> }>;
   optimisticNonces?: ReadonlySet<string>;
   historyLength: number;
   historyUserBeforeWindow: boolean;

@@ -98,7 +98,7 @@ import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
-	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
+	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
@@ -713,7 +713,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			auto payload = cast(string) data.toGC().as!string;
 			auto event = jsonParse!TestPublicationProbe(payload).event.json;
 			auto type = event.length > 0 ? jsonParse!TestPublicationProbe(event).type : null;
-			if (type == "cydo/task_diagnostic" || type == "user_message/merged")
+			if (type == "cydo/task_diagnostic")
 			{
 				app.clientHub.sendToSubscribed(broadcastTid, data);
 				return;
@@ -3721,7 +3721,7 @@ version (unittest) package(cydo.server) void publishClaudeFixtureOwners(GatedSub
 
 version (unittest) package(cydo.server) enum ClaudeUndoMirrorCase
 {
-	separateFrames, sameFrame, reservedBeforeUndo, exitBeforeMarker, markerMissingOnDisk, refusal,
+	separateFrames, sameFrame, exitBeforeMarker, markerMissingOnDisk, refusal,
 }
 
 version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase scenario)
@@ -3730,7 +3730,6 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 	import std.array : array, join;
 	import std.exception : collectException;
 	import cydo.domain.tasks.model : UndoPreviewMessage;
-	import cydo.agent.drivers.claude_history_user : ClaudeHistoryError;
 	import cydo.agent.drivers.claude : ClaudeUndoTestSession;
 	import cydo.runtime.launch.types : NativeHistoryProfile;
 	import cydo.workflow.history.jsonl_store : HistoryForkDestination;
@@ -3745,8 +3744,8 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 	enum removal = `{"type":"queue-operation","operation":"remove","reason":"absorbed_mid_turn","content":"abandoned steering","commandUuid":"` ~ member ~ `"}`;
 	enum marker = `{"type":"last-prompt","leafUuid":"retained","lastPrompt":"<retained>","rewound":true,"cutUuid":"dead"}`;
 	enum canonical = "00000000-0000-4000-8000-000000000002";
-	enum merge = `{"type":"user","uuid":"` ~ canonical ~ `","parentUuid":"retained","mergedSendUuids":["`
-		~ member ~ `"],"message":{"role":"user","content":"merged"}}`;
+	enum prompt = `{"type":"user","uuid":"` ~ canonical
+		~ `","parentUuid":"retained","message":{"role":"user","content":"after rewind"}}`;
 	enum before = initial ~ abandoned ~ "\n" ~ enqueue ~ "\n";
 	enum withRemoval = before ~ removal ~ "\n";
 	enum rewound = withRemoval ~ marker ~ "\n";
@@ -3820,19 +3819,10 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 	auto mirrorScratch = fixture.attachClaudeMirror(tid, path);
 	app.historyPipeline.ensureHistoryLoaded(tid);
 	mirror(abandoned, enqueue);
-	if (scenario == Scenario.reservedBeforeUndo)
-	{
-		write(path, withRemoval);
-		mirror(removal);
-		auto reserved = collectException!ClaudeHistoryError(
-			app.jsonlTracker.claudeSendIdentities(tid).check(canonical, [member], 0));
-		assert(reserved !is null && reserved.msg.canFind("Claude merge member was already used"));
-	}
-
-	ulong[] mergeGenerations;
+	ulong[] promptGenerations;
 	app.jsonlTracker.onClaudeTranscriptRow = (int id, string row, TranslatedEvent[] events) {
-		if (row == merge)
-			mergeGenerations ~= td.history.generation;
+		if (row == prompt)
+			promptGenerations ~= td.history.generation;
 		app.onClaudeTranscriptRow(id, row, events);
 	};
 
@@ -3870,27 +3860,21 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 	final switch (scenario)
 	{
 	case Scenario.sameFrame:
-		write(path, rewound ~ merge ~ "\n");
+		write(path, rewound ~ prompt ~ "\n");
 		driver.answer(success, false);
 		assertAwaitingMarker();
-		mirror(removal, marker, merge);
+		mirror(removal, marker, prompt);
 		break;
 	case Scenario.separateFrames:
-	case Scenario.reservedBeforeUndo:
 		write(path, rewound);
 		driver.answer(success);
 		assertAwaitingMarker();
-		if (scenario == Scenario.separateFrames)
-		{
-			mirror(removal);
-			drainNextTicks();
-			assertAwaitingMarker();
-		}
+		mirror(removal);
+		drainNextTicks();
+		assertAwaitingMarker();
 		mirror(marker);
-		// The new feed must allow this merge member before it is mirrored again.
-		app.jsonlTracker.claudeSendIdentities(tid).check(canonical, [member], 0);
-		write(path, rewound ~ merge ~ "\n");
-		mirror(merge);
+		write(path, rewound ~ prompt ~ "\n");
+		mirror(prompt);
 		break;
 	case Scenario.exitBeforeMarker:
 		driver.answer(success);
@@ -3962,15 +3946,11 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 	assert(reloads == 1 && wireCount("task_reload") == 1 && wireCount("undo_result") == 1);
 	assert(td.history.generation == generation + 1);
 	assert(td.history.watermark.maxBytes == rewound.length);
-	assert(mergeGenerations == [td.history.generation]);
+	assert(promptGenerations == [td.history.generation]);
 	app.historyPipeline.ensureHistoryLoaded(tid);
 	assert(!fixture.socket.sent.any!(payload => isDiagnostic(payload)));
 	assert(!td.history.anyEvent(&isDiagnostic));
-	// A UUID reserved by a removal can be reused as a standalone prompt.
-	// Membership in an admitted merge forbids even standalone reuse.
-	auto used = collectException!ClaudeHistoryError(
-		app.jsonlTracker.claudeSendIdentities(tid).check(member, null, 0));
-	assert(used !is null && used.msg.canFind("Claude send UUID was already used"));
+
 }
 
 version (unittest) package(cydo.server) void verifyClaudeRewindCatchUp(bool withPrefix)
@@ -4563,102 +4543,6 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 		}
 		assert(actual == expected, format!"Expected task frames %s, got %s"(expected, actual));
 	}
-}
-
-version (unittest) package(cydo.server) void verifyClaudeMergePublication(bool stdoutFirst, bool reset)
-{
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto app = fixture.app;
-	auto tid = fixture.tid;
-	auto td = &app.tasks[tid];
-	td.agentName = "claude";
-	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
-		fixture.app.agentsByName["claude"];
-
-	auto mirrorScratch = fixture.attachClaudeMirror(tid);
-	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
-
-	// Stdout and the persisted user row from 330-interrupt-2-False-human.
-	enum member = "00000000-0000-4000-8000-000000000001";
-	enum canonical = "00000000-0000-4000-8000-000000000002";
-	enum mergedText = "reply with text 1\nreply with text 2";
-	td.reserveNativeSubmission(member, true, td.history.generation);
-	td.publishNativeSubmissionReceipt(member, td.history.generation);
-	td.reserveNativeSubmission(canonical, true, td.history.generation);
-	td.publishNativeSubmissionReceipt(canonical, td.history.generation);
-	app.historyPipeline.broadcastTask(tid,
-		fixture.session.nativeUserEcho("reply with text 1", null, member));
-	assert(td.nativeSubmissionCount == 2);
-
-	auto echo = fixture.session.nativeUserEcho(mergedText, null, canonical);
-	if (stdoutFirst)
-		app.historyPipeline.broadcastTask(tid, echo);
-
-	auto firstBroadcast = fixture.socket.sent.length;
-	auto firstAppend = td.history.length;
-	auto merge = `{"type":"user","uuid":"` ~ canonical ~ `","mergedSendUuids":["`
-		~ member ~ `"],"message":{"role":"user","content":` ~ toJson(mergedText) ~ "}}";
-	app.jsonlTracker.ingestMirrorRows(tid, [merge, merge]);
-	if (!stdoutFirst)
-	{
-		assert(td.nativeSubmissionCount == 1);
-		assert(td.history.length == firstAppend);
-		assert(fixture.socket.sent.length == firstBroadcast);
-
-		if (reset)
-		{
-			app.jsonlTracker.invalidateLineage(tid);
-			td.clearSubmissionCorrelationState();
-			td.history.reset(Watermark.none());
-			auto resetMirrorScratch = fixture.attachClaudeMirror(tid);
-			td.reserveNativeSubmission(canonical, true, td.history.generation);
-			td.publishNativeSubmissionReceipt(canonical, td.history.generation);
-			app.historyPipeline.broadcastTask(tid, echo);
-			assert(td.history.length == 1);
-			assert(fixture.socket.sent.length == firstBroadcast);
-			return;
-		}
-
-		td.history.contextOrder.clearHolds();
-		auto pending = jsonParse!ItemStartedEvent(echo.translated);
-		pending.pending = true;
-		app.historyPipeline.broadcastTask(tid, TranslatedEvent(toJson(pending), null));
-		assert(td.history.length == firstAppend + 1);
-		assert(fixture.socket.sent.length == firstBroadcast);
-		app.historyPipeline.broadcastTask(tid, echo);
-		firstAppend += 2;
-	}
-	assert(td.nativeSubmissionCount == 0);
-	assert(td.history.length == firstAppend + 1);
-	assert(fixture.socket.sent.length == firstBroadcast + 1);
-	auto live = jsonParse!TaskEventSeqEnvelope(fixture.socket.sent[firstBroadcast]);
-	auto stored = parseRawTaskEnvelope(cast(string) td.history[firstAppend].toGC());
-	assert(live.seq == firstAppend && live.ts == stored.ts && live.event.json == stored.event);
-	foreach (payload; [fixture.socket.sent[firstBroadcast],
-		cast(string) td.history.opIndex(firstAppend).unsafeContents])
-	{
-		auto envelope = parseRawTaskEnvelope(payload);
-		auto merged = jsonParse!UserMessageMergedEvent(envelope.event);
-		assert(envelope.tid == tid && merged.type == "user_message/merged");
-		assert(merged.uuid == canonical && merged.merged_uuids == [member]);
-	}
-
-	// Once retired, a late member echo must not claim a later ordinary row.
-	string[] resolved;
-	app.jsonlTracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
-		resolved ~= boundary.anchor;
-	};
-	app.historyPipeline.broadcastTask(tid,
-		fixture.session.nativeUserEcho("reply with text 1", null, member));
-	// Empty membership keeps this unregistered row on the ordinary mirror path.
-	app.jsonlTracker.ingestMirrorRows(tid, [
-		`{"type":"user","uuid":"later-user","mergedSendUuids":[ ],"message":{"role":"user","content":"next"}}`]);
-	assert(resolved.length == 0);
-	app.historyPipeline.broadcastTask(tid,
-		fixture.session.nativeUserEcho("next", null, "later-user"));
-	assert(resolved == ["later-user"]);
 }
 
 version (unittest) package(cydo.server) enum RejectedYieldRetry { missingTemplate, stopped, blankRejection, launchFailure, blankLaunchFailure, endDuringLaunch, holdDuringLaunch, lateSuccess, lateError, resultBeforeRefusal }

@@ -6,7 +6,7 @@ import { expect } from "../../web/src/headless/locator";
 import { messageListView, taskView } from "../../web/src/headless/render";
 import { canonicalUserTextFromDisplayMessage } from "../../web/src/userText";
 import { writeTestConfig } from "../lib/config";
-import { queryLiveBackendDb } from "../lib/history";
+import { lookupTaskSession, queryLiveBackendDb } from "../lib/history";
 import { harnessTest } from "../lib/harness";
 import { assistantText, lastAssistantText } from "../lib/rendered-fixtures";
 import { endTask } from "../lib/session-lifecycle";
@@ -376,6 +376,106 @@ agents:
   );
 }
 
+function liveClaudePid(backendPid: number): number {
+  const children = readFileSync(
+    `/proc/${backendPid}/task/${backendPid}/children`,
+    "utf8",
+  )
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const [claudePid, ...otherClaudePids] = children.map(Number).filter((pid) => {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, "utf8")
+        .split("\0")
+        .includes("--input-format");
+    } catch (error) {
+      // A one-shot title or suggestion process can exit during the scan.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "ESRCH") return false;
+      throw error;
+    }
+  });
+  assert.ok(
+    claudePid && otherClaudePids.length === 0,
+    "expected one Claude process",
+  );
+  return claudePid;
+}
+
+// Claude alone parses slash commands from its stream-JSON user input.
+harnessTest(
+  "sends slash prompts literally and compacts the same Claude session",
+  { only: ["claude"], because: "Claude parses native slash commands" },
+  async ({ client, agentType, backend }) => {
+    const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
+    assert.ok(capture, "MOCK_ANTHROPIC_CAPTURE is unset");
+    const isSessionStart = (block: string) =>
+      block.startsWith("[SYSTEM: Session start:") &&
+      block.includes(`Please reply with "${initialReply}"`);
+    type CapturedRequest = {
+      model: string;
+      stream: boolean;
+      lastUserTextBlocks: string[];
+      priorUserTextBlocks: string[];
+    };
+    const conversationRequests = () =>
+      readFileSync(capture, "utf8")
+        .split("\n")
+        .slice(0, -1)
+        .map((line): CapturedRequest => JSON.parse(line))
+        .filter(
+          (request) =>
+            request.stream &&
+            (request.lastUserTextBlocks.some(isSessionStart) ||
+              request.priorUserTextBlocks.some(isSessionStart)),
+        );
+
+    const tid = await startIdleTask(client, agentType);
+    const { sessionId } = lookupTaskSession(tid);
+    const pid = liveClaudePid(backend.pid);
+    const initialRequest = conversationRequests().find((request) =>
+      request.lastUserTextBlocks.some(isSessionStart),
+    );
+    assert.ok(initialRequest, "expected the initial prompt in the API capture");
+
+    for (const prompt of [
+      "/clear",
+      "/model haiku",
+      'Please reply with "after-literal-model-command"',
+    ]) {
+      const requestCursor = conversationRequests().length;
+      const frameCursor = client.frames.length;
+      client.sendMessage(tid, prompt);
+      await client.waitFor(`Claude finishes the turn for ${prompt}`, () =>
+        taskFrames(client, tid, frameCursor).some(
+          (frame) => "event" in frame && frame.event.type === "turn/result",
+        ),
+      );
+      await client.waitForTurnIdle(tid);
+      const request = conversationRequests()
+        .slice(requestCursor)
+        .find((request) => request.lastUserTextBlocks.includes(prompt));
+      assert.ok(
+        request,
+        `expected verbatim ${prompt} in an API user text block`,
+      );
+      assert.equal(request.model, initialRequest.model);
+      assert.equal(lookupTaskSession(tid).sessionId, sessionId);
+      assert.equal(liveClaudePid(backend.pid), pid);
+    }
+
+    await waitForCompactReady(client, tid, true);
+    client.compactTask(tid);
+    await expect(taskView(client, tid).locator(boundary)).toContainText(
+      "[manual]",
+    );
+    await client.waitForTurnIdle(tid);
+    assert.equal(lookupTaskSession(tid).sessionId, sessionId);
+    assert.equal(liveClaudePid(backend.pid), pid);
+  },
+);
+
 // Only Claude's native /compact command takes focus instructions.
 harnessTest(
   "compacts with focus instructions",
@@ -466,31 +566,7 @@ harnessTest(
     const tid = await startIdleTask(client, agentType);
     await waitForCompactReady(client, tid, true);
 
-    const children = readFileSync(
-      `/proc/${backend.pid}/task/${backend.pid}/children`,
-      "utf8",
-    )
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean);
-    const [claudePid, ...otherClaudePids] = children
-      .map(Number)
-      .filter((pid) => {
-        try {
-          return readFileSync(`/proc/${pid}/cmdline`, "utf8")
-            .split("\0")
-            .includes("--input-format");
-        } catch (error) {
-          // A one-shot title or suggestion process can exit during the scan.
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code === "ENOENT" || code === "ESRCH") return false;
-          throw error;
-        }
-      });
-    assert.ok(
-      claudePid && otherClaudePids.length === 0,
-      "expected one Claude process",
-    );
+    const claudePid = liveClaudePid(backend.pid);
 
     process.kill(claudePid, "SIGSTOP");
     try {

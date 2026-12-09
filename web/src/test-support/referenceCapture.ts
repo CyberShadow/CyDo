@@ -17,7 +17,6 @@ if (directory) {
         base: references?.base,
         anchor_base: references?.anchorBase,
         launcher_base: references?.launcherBase,
-        merge_base: references?.mergeBase,
       };
       appendFileSync(file, JSON.stringify(frame) + "\n");
     };

@@ -24,7 +24,7 @@ import ae.sys.timing : setTimeout, TimerTask;
 
 import cydo.agent.drivers.claude : ClaudeCodeAgent;
 import cydo.agent.drivers.claude_context : ClaudeContextChains, ClaudeContextDiagnosticLedger;
-import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, ClaudeIdentityReservations, isClaudeRootUser;
+import cydo.agent.drivers.claude_history_user : ClaudeHistoryError, isClaudeRootUser;
 import cydo.agent.drivers.claude_queue : ClaudeHistoryRowEligibility;
 import cydo.agent.contract : Agent, PersistedHistoryBoundary,
 	PersistedHistoryBoundaryKind;
@@ -118,7 +118,6 @@ struct JsonlTracker
 		private ulong historyGeneration;
 		private bool[string] fedRows;
 		private bool[string] seenUuidRows;
-		ClaudeIdentityReservations identities;
 		private ClaudeCodeAgent.HistoryMessageSequence messages;
 		private ClaudeContextChains chains;
 		private ClaudeContextDiagnosticLedger contextDiagnostics;
@@ -317,7 +316,7 @@ struct JsonlTracker
 			rejectClaudeHistory(tid, error.msg);
 	}
 
-	/// A merge member cannot already have a canonical or noncanonical boundary.
+	/// A send can be a canonical prompt or be absorbed into the active turn.
 	bool canObserveClaudeQueueIdentity(int tid, string uuid, SubmissionTailState terminal) const
 	{
 		auto state = tid in boundaryState;
@@ -327,8 +326,8 @@ struct JsonlTracker
 			&& (terminal == SubmissionTailState.canonical || uuid !in state.queueCanonicalIdentities);
 	}
 
-	/// Reserve a noncanonical send and retire its local echo if it is registered.
-	void noteNonCanonicalLocalUser(int tid, string uuid, ulong generation, bool retireLocalEcho = true)
+	/// Retire the local echo for a send absorbed into the active turn.
+	void noteNonCanonicalLocalUser(int tid, string uuid, ulong generation)
 	{
 		assert(uuid.length > 0, "non-canonical Claude user requires a native identity");
 		assert(historyGeneration(tid) == generation,
@@ -339,8 +338,6 @@ struct JsonlTracker
 		assert(uuid !in state.queueCanonicalIdentities,
 			"Claude user cannot be both canonical and non-canonical");
 		state.nonCanonicalLocalIdentities[uuid] = true;
-		if (!retireLocalEcho)
-			return;
 		if (auto lives = PersistedHistoryBoundaryKind.user in state.liveByKind)
 		{
 			LiveBoundaryCandidate[] remaining;
@@ -719,11 +716,6 @@ struct JsonlTracker
 	}
 
 	/// Check ownership before changing any local submission or boundary.
-	ref ClaudeIdentityReservations claudeSendIdentities(int tid)
-	{
-		return claudeFeeds[tid].identities;
-	}
-
 	private bool admitClaudeIdentityRow(int tid, const ref ClassifiedRow input, bool deliver)
 	{
 		if (!input.row.length || admitClaudeQueueRow is null)
@@ -958,7 +950,7 @@ struct JsonlTracker
 			if (uuids.observe(input) && (previous is null || !previous.uuids.ambiguous(input.probe.uuid)))
 				newlyAmbiguous ~= input.probe.uuid;
 		seedClaudePromptVerdict(tid, feed.path, getTask(tid).history.lineage, completeBytes, observedBytes, uuids);
-		reportNewAmbiguousClaudePrompts(tid, feed, newlyAmbiguous, rows);
+		reportNewAmbiguousClaudePrompts(tid, newlyAmbiguous);
 	}
 
 	private ClaudeCodeAgent.HistoryPromptUuids refreshClaudePromptUuidVerdict(int tid, string path,
@@ -1032,17 +1024,14 @@ struct JsonlTracker
 				newlyAmbiguous ~= input.probe.uuid;
 		auto uuids = verdict.uuids;
 		if (feed !is null)
-			reportNewAmbiguousClaudePrompts(tid, *feed, newlyAmbiguous, inputs);
+			reportNewAmbiguousClaudePrompts(tid, newlyAmbiguous);
 		else if (newlyAmbiguous.length && onClaudePromptUuidsBecameAmbiguous !is null)
 			onClaudePromptUuidsBecameAmbiguous(tid, newlyAmbiguous);
 		return uuids;
 	}
 
-	private void reportNewAmbiguousClaudePrompts(int tid, ref ClaudeTranscriptFeed feed,
-		const(string)[] newlyAmbiguous, const(ClassifiedRow)[] inputs)
+	private void reportNewAmbiguousClaudePrompts(int tid, const(string)[] newlyAmbiguous)
 	{
-		import cydo.agent.drivers.claude_history_user : claudeMergeMembers;
-
 		if (!newlyAmbiguous.length)
 			return;
 		if (auto state = tid in boundaryState)
@@ -1050,21 +1039,6 @@ struct JsonlTracker
 			{
 				if (uuid !in state.liveClaudeUserUuids)
 					continue;
-				// Check current structural ownership before the more general echo
-				// invariant. This is read-only and cannot accept a submission.
-				foreach (ref input; inputs)
-				{
-					if (input.probe.uuid != uuid || input.probe.kind != ClaudeCodeAgent.HistoryRowKind.prompt
-						|| input.row in feed.seenUuidRows)
-						continue;
-					try feed.identities.check(uuid,
-						claudeMergeMembers(input.probe.wire.mergedSendUuids, input.line, uuid), input.line);
-					catch (ClaudeHistoryError error)
-					{
-						rejectClaudeHistory(tid, "Live mirror row " ~ uuid ~ ": " ~ error.msg);
-						return;
-					}
-				}
 				rejectAmbiguousClaudeEcho(tid, uuid);
 				return;
 			}
@@ -3866,7 +3840,7 @@ unittest
 	}
 }
 
-@("a Claude merge member cannot claim the next persisted user boundary in either order")
+@("an absorbed Claude send cannot claim the next persisted user boundary in either order")
 unittest
 {
 	import cydo.agent.drivers.claude : ClaudeCodeAgent;
@@ -3881,13 +3855,13 @@ unittest
 		resolved ~= seq;
 	};
 
-	enum member = `{"type":"item/started","item_type":"user_message","uuid":"merged-member"}`;
+	enum member = `{"type":"item/started","item_type":"user_message","uuid":"absorbed-member"}`;
 	setTestLiveContext(tracker, 1, new ClaudeCodeAgent());
 	tracker.noteLiveBoundaryCandidate(1, 1, member, null, 0, true);
-	tracker.noteNonCanonicalLocalUser(1, "merged-member", 0);
+	tracker.noteNonCanonicalLocalUser(1, "absorbed-member", 0);
 
 	setTestLiveContext(tracker, 2, new ClaudeCodeAgent());
-	tracker.noteNonCanonicalLocalUser(2, "merged-member", 0);
+	tracker.noteNonCanonicalLocalUser(2, "absorbed-member", 0);
 	tracker.noteLiveBoundaryCandidate(2, 1, member);
 
 	foreach (tid; [1, 2])

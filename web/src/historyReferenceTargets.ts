@@ -7,20 +7,14 @@ export type HistoryReferenceKind =
   | "standalone"
   | "run"
   | "user"
-  | "canonical"
-  | "context"
-  | "merge";
+  | "context";
 
 interface Target {
   kind: HistoryReferenceKind;
   nullable: boolean;
 }
 
-export type HistoryReferenceField =
-  | "base"
-  | "anchor_base"
-  | "launcher_base"
-  | "merge_base";
+export type HistoryReferenceField = "base" | "anchor_base" | "launcher_base";
 
 export function isUserEcho(event: AgnosticEvent | undefined): boolean {
   return (
@@ -33,7 +27,6 @@ export function isUserEcho(event: AgnosticEvent | undefined): boolean {
 
 export function historyReferenceTargets(
   event: AgnosticEvent | "receipt" | undefined,
-  lateMember = false,
 ): Partial<Record<HistoryReferenceField, Target>> {
   if (event === "receipt") return { base: { kind: "user", nullable: true } };
 
@@ -58,17 +51,11 @@ export function historyReferenceTargets(
     case "task/updated":
       return { base: { kind: "run", nullable: true } };
     case "item/started":
-      if (!isUserEcho(event)) return {};
-      return {
-        base: lateMember
-          ? { kind: "canonical", nullable: false }
-          : { kind: "user", nullable: true },
-        ...(lateMember && { merge_base: { kind: "merge", nullable: false } }),
-      };
+      return isUserEcho(event)
+        ? { base: { kind: "user", nullable: true } }
+        : {};
     case "user_message/consumed":
       return { base: { kind: "user", nullable: true } };
-    case "user_message/merged":
-      return { base: { kind: "canonical", nullable: false } };
     case "agent/context":
       return {
         base: {

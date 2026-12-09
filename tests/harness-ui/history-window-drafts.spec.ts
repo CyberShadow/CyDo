@@ -1,8 +1,9 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import {
   test,
   expect,
   enterSession,
+  currentTaskTid,
   sendMessage,
   killSession,
   responseTimeout,
@@ -11,6 +12,7 @@ import {
   chooseUndo,
 } from "./fixtures";
 import { withTestAgentEnvironment } from "../lib/config";
+import { claudeHasEnqueued } from "../lib/history";
 
 test.use({
   cydoConfig: async ({}, use) => {
@@ -28,47 +30,62 @@ ui:
   },
 });
 
-// Claude-only: exercises the CLI's native queued-send merge.
+// Claude-only: checks draft recovery for sends accepted by Claude's native queue.
 test(
-  "a bounded Claude reload does not restore already merged sends",
+  "a bounded Claude reload keeps completed queued sends out of the draft",
   { tag: "@claude-only" },
   async ({ page, agentType }) => {
     const timeout = responseTimeout(agentType);
-    await enterSession(page);
-    await sendMessage(page, "run command sleep 15");
-    await expect(
-      page.locator(".tool-call", { hasText: "sleep 15" }),
-    ).toBeVisible({ timeout });
-
-    for (const prompt of [
-      "reply with text 1",
-      "reply with text 2",
-      "reply with text 3",
-    ])
-      await sendMessage(page, prompt);
-    const stop = page.locator(".btn-stop:visible");
-    await stop.click();
-    const merged = page.locator(".message.user-message", {
-      hasText: /reply with text [123]/,
+    const release = "/tmp/cydo-test-workspace/joined-undo-reply.release";
+    const replies = [
+      "queued-draft-one",
+      "queued-draft-two",
+      "queued-draft-three",
+    ];
+    const prompts = replies.map((reply) => `reply with "${reply}"`);
+    const userRows = page.locator(".message.user-message", {
+      hasText: /reply with "queued-draft-(one|two|three)"/,
     });
-    const combined =
-      /reply with text 1\s*reply with text 2\s*reply with text 3/;
-    await expect(merged).toHaveText([combined], { timeout });
-    await expect(stop).toHaveCount(0, { timeout });
-
-    const liveBubble = await merged.elementHandle();
-    await killSession(page, agentType);
-    await expect
-      .poll(() => liveBubble.evaluate((node) => node.isConnected), { timeout })
-      .toBe(false);
-    const all = page.getByTestId("history-load-all");
-    await expect(all).toBeEnabled({ timeout });
     const composer = page.locator(".input-textarea:visible").first();
-    await expect(composer).toHaveAttribute("aria-busy", "false");
-    await expect(composer).toHaveValue("");
-    await all.click();
-    await expect(merged).toHaveText([combined], { timeout });
-    await expect(composer).toHaveValue("");
+    await enterSession(page);
+    await sendMessage(page, 'reply with "queue-bootstrap"');
+    await expect(assistantText(page, "queue-bootstrap")).toBeVisible({
+      timeout,
+    });
+    await expect(page.locator(".btn-stop:visible")).toHaveCount(0, { timeout });
+    try {
+      await sendMessage(page, "Claude joined Undo fixture");
+      await expect(page.locator(".btn-stop:visible")).toBeVisible({ timeout });
+      const tid = currentTaskTid(page);
+      for (const prompt of prompts) await sendMessage(page, prompt);
+      await expect
+        .poll(() => claudeHasEnqueued(tid, ...prompts), { timeout })
+        .toBe(true);
+      writeFileSync(release, "");
+      for (const reply of replies)
+        await expect(assistantText(page, reply)).toBeVisible({ timeout });
+      await expect(page.locator(".btn-stop:visible")).toHaveCount(0, {
+        timeout,
+      });
+      await expect(userRows).toHaveText(prompts, { timeout });
+
+      const liveBubble = await userRows.first().elementHandle();
+      await killSession(page, agentType);
+      await expect
+        .poll(() => liveBubble.evaluate((node) => node.isConnected), {
+          timeout,
+        })
+        .toBe(false);
+      const all = page.getByTestId("history-load-all");
+      await expect(all).toBeEnabled({ timeout });
+      await expect(composer).toHaveAttribute("aria-busy", "false");
+      await expect(composer).toHaveValue("");
+      await all.click();
+      await expect(userRows).toHaveText(prompts, { timeout });
+      await expect(composer).toHaveValue("");
+    } finally {
+      rmSync(release, { force: true });
+    }
   },
 );
 

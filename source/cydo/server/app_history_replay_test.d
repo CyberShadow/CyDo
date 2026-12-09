@@ -96,7 +96,7 @@ import cydo.protocol : BatchResultEnvelope,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
-	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
+	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
@@ -676,56 +676,6 @@ unittest
 	assert(td.nativeSubmissionCount == 0);
 }
 
-@("Claude admission rejection freezes the current mirror batch")
-unittest
-{
-	import cydo.domain.tasks.model : parseTaskEnvelope;
-	import std.algorithm : startsWith;
-	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
-	auto app = fixture.app;
-	auto tid = fixture.tid;
-	auto td = &app.tasks[tid];
-	td.agentName = "claude";
-	auto mirrorScratch = fixture.attachClaudeMirror(tid);
-	scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
-	enum canonical = "00000000-0000-4000-8000-000000000001";
-	td.reserveNativeSubmission(canonical, true, td.history.generation);
-	enum later = "00000000-0000-4000-8000-000000000002";
-	td.reserveNativeSubmission(later, true, td.history.generation);
-
-	string[] resolved;
-	app.jsonlTracker.onBoundaryResolved = (int, size_t, HistoryBoundary boundary, bool, ulong) {
-		resolved ~= boundary.anchor;
-	};
-	app.jsonlTracker.noteLiveBoundaryCandidate(tid, 0, `{"type":"item/started","item_type":"user_message","uuid":"` ~ later ~ `"}`);
-	app.jsonlTracker.noteLiveBoundaryCandidate(tid, 1, `{"type":"turn/stop","uuid":"M","api_block_count":1}`);
-	auto start = fixture.socket.sent.length;
-	app.jsonlTracker.ingestMirrorRows(tid, [
-		`{"type":"user","uuid":"` ~ canonical ~ `","mergedSendUuids":["` ~ canonical ~ `"],"message":{"content":"invalid merge"}}`,
-		`{"type":"user","uuid":"` ~ later ~ `","message":{"content":"next prompt"}}`,
-		`{"type":"assistant","uuid":"reply","parentUuid":"` ~ later ~ `","apiBlockIndex":0,"message":{"id":"M","content":[{"type":"text","text":"reply"}]}}`,
-		`{"type":"attachment","uuid":"context","parentUuid":"` ~ later ~ `","timestamp":"2026-11-25T15:44:37.685Z","attachment":{"type":"hook_success"}}`,
-	]);
-
-	@JSONPartial static struct Diagnostic { string type, subject, body; }
-	Diagnostic[] diagnostics;
-	foreach (payload; fixture.socket.sent[start .. $])
-	{
-		auto view = parseTaskEnvelope!Diagnostic(payload);
-		if (!view.isUnconfirmed && view.event.type == "cydo/task_diagnostic")
-			diagnostics ~= view.event;
-	}
-	assert(td.nativeSubmission(canonical).tailState == SubmissionTailState.pending);
-	assert(td.nativeSubmission(later).tailState == SubmissionTailState.pending);
-	assert(collectClaudeContext(fixture).length == 0);
-	assert(resolved.length == 0 && diagnostics.length == 1
-		&& diagnostics[0].subject == "Failed to load session history"
-		&& diagnostics[0].body.startsWith("Live mirror row " ~ canonical ~ ": "),
-		toJson(resolved) ~ " " ~ toJson(diagnostics));
-}
-
 @("Claude live malformed attachments stop the mirror")
 unittest
 {
@@ -848,11 +798,8 @@ unittest
 @("Claude native undo waits for a separate marker after an in-flight queue removal")
 unittest { verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase.separateFrames); }
 
-@("Claude native undo admits a post-marker merge from the same frame once")
+@("Claude native undo admits a post-marker prompt from the same frame once")
 unittest { verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase.sameFrame); }
-
-@("Claude native undo releases a queue reservation made before dispatch")
-unittest { verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase.reservedBeforeUndo); }
 
 @("Claude native undo blocks sends after an answered rewind exits without a marker")
 unittest { verifyClaudeNativeUndoMirror(ClaudeUndoMirrorCase.exitBeforeMarker); }

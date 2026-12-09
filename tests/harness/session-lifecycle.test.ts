@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect } from "../../web/src/headless/locator";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { follow, taskView } from "../../web/src/headless/render";
 import { assistantText, activeStatusBand } from "../lib/rendered-fixtures";
 import { harnessTest } from "../lib/harness";
+import { claudeHasEnqueued } from "../lib/history";
 import {
   fillComposer,
   sendFromComposer,
@@ -92,43 +95,66 @@ harnessTest(
   },
 );
 
-// Claude's native queue merges submissions behind an interrupted tool turn.
+// Claude's native queue can start a new turn after a tool turn is interrupted.
 harnessTest(
   "status band shows working on a queued turn before assistant output",
   {
     only: ["claude"],
-    because: "Exercises Claude's native queue and merged submissions",
+    because: "Exercises Claude's native queue after interrupt",
   },
-  async ({ client, agentType }) => {
-    const tid = await client.createTask(
-      agentType,
-      "run command sleep 15 && echo stall-on-followup",
-    );
+  async ({ client, agentType, backend }) => {
+    const release = join(backend.wsDir, "status-band-tool.release");
+    const prompt = "stall session";
+    const command = `while [ ! -f ${release} ]; do sleep 0.1; done`;
+    const capture = process.env.MOCK_ANTHROPIC_CAPTURE;
+    assert.ok(capture, "MOCK_ANTHROPIC_CAPTURE is unset");
+    const requests = (): { stream: boolean; lastUserTextBlocks: string[] }[] =>
+      readFileSync(capture, "utf8")
+        .split("\n")
+        .slice(0, -1)
+        .map((line) => JSON.parse(line));
+    const tid = await client.createTask(agentType, `run command ${command}`);
     const view = taskView(client, tid);
     const band = activeStatusBand(view);
-    await expect(
-      view.locator(".tool-call", { hasText: "sleep 15" }),
-    ).toBeVisible();
-
-    await sendFromComposer(client, tid, "stall session");
-    await sendFromComposer(client, tid, "reply with queued band two");
-    await sendFromComposer(client, tid, "reply with queued band three");
-    const interruptFrame = client.frames.length;
-    client.interrupt(tid);
-    await client.waitFor(
-      "new work after the interrupted turn result",
-      () => {
+    try {
+      await expect(
+        view.locator(".tool-call", { hasText: command }),
+      ).toBeVisible();
+      await sendFromComposer(client, tid, prompt);
+      await client.waitFor("Claude enqueues the stalled follow-up", () =>
+        claudeHasEnqueued(tid, prompt),
+      );
+      const interruptFrame = client.frames.length;
+      const requestCursor = requests().length;
+      client.interrupt(tid);
+      await client.waitFor("new work after the interrupted turn result", () => {
         const events = client.frames
           .slice(interruptFrame)
           .flatMap((frame) =>
-            "event" in frame && frame.tid === tid ? [frame.event.type] : [],
+            "event" in frame && frame.tid === tid ? [frame.event] : [],
           );
-        const result = events.indexOf("turn/result");
-        return (
-          result >= 0 && events.indexOf("turn/working", result + 1) > result
+        const result = events.findIndex(
+          (event) =>
+            event.type === "turn/result" && event.end_reason === "interrupted",
         );
-      },
-    );
+        return (
+          result >= 0 &&
+          events
+            .slice(result + 1)
+            .some((event) => event.type === "turn/working")
+        );
+      });
+      await client.waitFor("Claude requests the queued stalled turn", () =>
+        requests()
+          .slice(requestCursor)
+          .some(
+            (request) =>
+              request.stream && request.lastUserTextBlocks.includes(prompt),
+          ),
+      );
+    } finally {
+      writeFileSync(release, "");
+    }
     await client.waitFor(
       "working band before queued turn produces assistant output",
       async () => (await band.getAttribute("data-status")) === "working",

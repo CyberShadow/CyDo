@@ -57,7 +57,6 @@ export interface HistoryReferences {
   base?: number | null;
   anchorBase?: number | null;
   launcherBase?: number | null;
-  mergeBase?: number | null;
 }
 
 type ReferenceRule = "absent" | "nullable" | "non-null";
@@ -70,12 +69,11 @@ export function validateHistoryReferences(
     ? event
     : (event?.type ?? "unconfirmedUserEvent"),
 ): void {
-  const targets = historyReferenceTargets(event, refs?.mergeBase !== undefined);
+  const targets = historyReferenceTargets(event);
   for (const [field, value] of [
     ["base", refs?.base],
     ["anchor_base", refs?.anchorBase],
     ["launcher_base", refs?.launcherBase],
-    ["merge_base", refs?.mergeBase],
   ] as const) {
     const target = targets[field];
     const rule = target
@@ -198,15 +196,11 @@ export function dispatchServerFrame(
 ) {
   const seq = typeof raw.seq === "number" ? raw.seq : undefined;
   const refs: HistoryReferences | undefined =
-    "base" in raw ||
-    "anchor_base" in raw ||
-    "launcher_base" in raw ||
-    "merge_base" in raw
+    "base" in raw || "anchor_base" in raw || "launcher_base" in raw
       ? {
           base: readBase(raw.base, "base"),
           anchorBase: readBase(raw.anchor_base, "anchor_base"),
           launcherBase: readBase(raw.launcher_base, "launcher_base"),
-          mergeBase: readBase(raw.merge_base, "merge_base"),
         }
       : undefined;
   const tid = raw.tid;

@@ -2158,7 +2158,10 @@ function handleMessages(req, res) {
     } else if (
       intent.type === "stall" ||
       (userText.trim() === "[Request interrupted by user for tool use]" &&
-        originalText?.includes(stallOnFollowupMarker))
+        (originalText?.includes(stallOnFollowupMarker) ||
+          textBlocks(
+            messages.findLast(({ role }) => role === "user")?.content,
+          ).includes("stall session")))
     ) {
       // Send message_start to begin the stream, then stall indefinitely.
       // The session stays alive (waiting for LLM) so tests can Kill it.

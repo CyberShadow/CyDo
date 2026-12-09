@@ -1,10 +1,11 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { Locator, Page } from "@playwright/test";
 import {
   test,
   expect,
   enterSession,
   sendMessage,
+  taskDetailsToggle,
   endSession,
   lastAssistantText,
   responseTimeout,
@@ -17,6 +18,8 @@ import {
   type AgentType,
 } from "./fixtures";
 
+import { claudeHasEnqueued } from "../lib/history";
+
 type TranscriptRow = {
   type: string;
   subtype?: string;
@@ -26,7 +29,7 @@ type TranscriptRow = {
   rewound?: boolean;
   cutUuid?: string;
   leafUuid?: string;
-  attachment?: { type: string; hookEvent?: string };
+  attachment?: { type: string; hookEvent?: string; prompt?: string };
   rendered?: { content: string }[];
   message?: {
     content:
@@ -225,7 +228,8 @@ test(
   { tag: "@claude-only" },
   async ({ page, agentType }) => {
     const firstPrompt = "run command echo ctx-tool";
-    const slowCommand = "sleep 2 && echo ctx-queued";
+    const release = "/tmp/cydo-test-workspace/context-disclosure-tool.release";
+    const slowCommand = `while [ ! -f ${release} ]; do sleep 0.1; done; echo ctx-queued`;
     const queued = 'Please reply with "QUEUED"';
     const two = 'Please reply with "TWO"';
     const timeout = responseTimeout(agentType);
@@ -259,11 +263,18 @@ test(
       await expect(slowBash).toBeVisible({ timeout });
       await expect(slowBash.locator(".tool-result-header")).toHaveCount(0);
       await sendMessage(page, queued);
+      const tid = currentTaskTid(page);
+      await expect
+        .poll(() => claudeHasEnqueued(tid, queued), { timeout })
+        .toBe(true);
+      writeFileSync(release, "");
       await expect
         .poll(
           () =>
             attachments(transcript(page)).some(
-              (row) => row.attachment?.type === "queued_command",
+              (row) =>
+                row.attachment?.type === "queued_command" &&
+                row.attachment.prompt === queued,
             ),
           { timeout },
         )
@@ -424,6 +435,7 @@ test(
         },
       );
     } finally {
+      rmSync(release, { force: true });
       restoreSettings();
     }
   },
@@ -440,7 +452,14 @@ test(
     await sendMessage(page, 'Please reply with "BEFORE"');
     await expect(lastAssistantText(page, /^BEFORE$/)).toBeVisible({ timeout });
     await expect(page.locator(".btn-stop:visible")).toHaveCount(0, { timeout });
-    await sendMessage(page, "/compact");
+    await taskDetailsToggle(page).click();
+    const panel = page.getByRole("region", { name: "Task details" });
+    await panel.getByRole("button", { name: "Compact", exact: true }).click({
+      timeout,
+    });
+    await panel
+      .getByRole("textbox", { name: "Compaction focus" })
+      .press("Enter");
     const banner = page.locator(".compact-boundary-message");
     const checkBanner = async () => {
       await expect(banner).toContainText("[manual]", { timeout });

@@ -2525,9 +2525,21 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		bool isContextBootstrap = false, string nativeSubmissionUuid = null,
 		MessageSource source = MessageSource.harness)
 	{
+		return submitUserMessage(content, nativeSubmissionUuid, source, true);
+	}
+
+	Promise!AgentSubmissionReceipt sendCompactCommand(const(ContentBlock)[] content,
+		string nativeSubmissionUuid)
+	{
+		return submitUserMessage(content, nativeSubmissionUuid, MessageSource.user, false);
+	}
+
+	private Promise!AgentSubmissionReceipt submitUserMessage(const(ContentBlock)[] content,
+		string nativeSubmissionUuid, MessageSource source, bool textNotTyped)
+	{
 		try
 		{
-			auto input = serializeClaudeInput(content, nativeSubmissionUuid, source);
+			auto input = serializeClaudeInput(content, nativeSubmissionUuid, source, textNotTyped);
 			if (modelSwitch_ !is null)
 			{
 				auto receipt = new Promise!AgentSubmissionReceipt;
@@ -2542,7 +2554,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 	}
 
 	private static UserLine serializeClaudeInput(const(ContentBlock)[] content,
-		string nativeSubmissionUuid, MessageSource source)
+		string nativeSubmissionUuid, MessageSource source, bool textNotTyped = true)
 	{
 		import std.uuid : UUID, randomUUID;
 		JSONFragment claudeContent;
@@ -2568,7 +2580,7 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 				break;
 		}
 		return UserLine(toJson(ClaudeInput("user", inputUuid,
-			ClaudeInputMessage("user", claudeContent), "default", null, origin)), inputUuid);
+			ClaudeInputMessage("user", claudeContent), "default", null, origin, textNotTyped)), inputUuid);
 	}
 
 	private void writeUserLine(UserLine input)
@@ -2585,8 +2597,14 @@ class ClaudeCodeSession : AgentSession, PlanUsageSource, PermissionPromptSession
 		enum uuid = "6f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b";
 		auto typed = serializeClaudeInput([ContentBlock("text", "hi")], uuid, MessageSource.user).line;
 		assert(typed.canFind(`"origin":{"kind":"human"}`), typed);
+		assert(typed.canFind(`"text_not_typed":true`), typed);
 		auto harness = serializeClaudeInput([ContentBlock("text", "hi")], uuid, MessageSource.harness).line;
 		assert(!harness.canFind(`"origin"`), harness);
+		assert(harness.canFind(`"text_not_typed":true`), harness);
+		auto compact = serializeClaudeInput([ContentBlock("text", "/compact")], uuid,
+			MessageSource.user, false).line;
+		assert(!compact.canFind(`"text_not_typed"`), compact);
+		assert(compact.canFind(`"origin":{"kind":"human"}`), compact);
 	}
 
 	void invalidatePendingSubmittedMessages()
@@ -6755,6 +6773,7 @@ unittest
 		auto input = jsonParse!ClaudeInput(ClaudeCodeSession.serializeClaudeInput(
 			[ContentBlock("text", "browser prompt")], nonce, MessageSource.user).line);
 		assert(input.uuid == nonce);
+		assert(input.text_not_typed);
 	}
 
 	{
@@ -6762,6 +6781,7 @@ unittest
 		auto input = jsonParse!ClaudeInput(ClaudeCodeSession.serializeClaudeInput(
 			[ContentBlock("text", "uuid transport")], supplied, MessageSource.harness).line);
 		assert(input.uuid == supplied);
+		assert(input.text_not_typed);
 	}
 
 	{
@@ -6893,6 +6913,7 @@ struct ClaudeInput
 	string session_id;
 	string parent_tool_use_id;
 	@JSONOptional ClaudeInputOrigin origin;
+	@JSONOptional bool text_not_typed;
 }
 
 /// Provenance of a user-role message (`origin`); absent = unattributed.

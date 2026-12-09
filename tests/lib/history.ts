@@ -152,6 +152,18 @@ export function historyRecordsIfPresent(tid: number): any[] | undefined {
   return task && readHistoryRecordsIfPresent(historyPathForSession(task));
 }
 
+export function claudeHasEnqueued(tid: number, ...prompts: string[]) {
+  const rows = historyRecordsIfPresent(tid);
+  return prompts.every((prompt) =>
+    rows?.some(
+      (row) =>
+        row.type === "queue-operation" &&
+        row.operation === "enqueue" &&
+        row.content === prompt,
+    ),
+  );
+}
+
 export function codexRolloutRecordsIfPresent(
   tid: number,
   dbPath: string,

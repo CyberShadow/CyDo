@@ -98,7 +98,7 @@ import cydo.protocol : BatchResultEnvelope, FailedQuestionResult,
 	BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
 	HistoryBoundary, ItemStartedEvent, SessionRateLimitEvent, TaskCapabilities, TaskDiagnosticEvent, TaskResourceKind,
 	TaskDiagnosticSeverity, TaskEventEnvelope, TaskEventSeqEnvelope, historyFrame,
-	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageMergedEvent,
+	TaskOverrides, TaskPromptOutcome, TaskPromptPreview, TaskPromptsMessage, TaskSettingsDefaults, TaskSettingsMessage, TranslatedEvent, UnconfirmedUserEventEnvelope, UserMessageConsumedEvent,
 	extractContentText, translatedEventAs;
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.session : ResourceSessionCallbacks, AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
@@ -1041,6 +1041,28 @@ unittest
 
 	verifyPersistedBrowserDuplicate(claudeTwoSendMergeFixture, persistedBrowserNonce);
 	verifyPersistedBrowserDuplicate(claudeTwoSendMergeFixture, "00000000-0000-4000-8000-000000000002");
+}
+
+@("Nested legacy merge metadata cannot acknowledge a browser resend")
+unittest
+{
+	import std.algorithm : any;
+	import std.array : array, replace;
+	import cydo.agent.drivers.claude_queue : claudeTwoSendMergeFixture;
+	import cydo.foundation.text.jsonl : jsonlRows;
+
+	auto recordedEcho = claudeTwoSendMergeFixture.jsonlRows.array[$ - 1];
+	auto nestedEcho = recordedEcho.replace(`"mergedSendUuids":`,
+		`"parent_tool_use_id":"toolu_nested","mergedSendUuids":`);
+	withDeferredBrowserTranscript(nestedEcho ~ "\n", "claude", (fixture) {
+		submitBrowserTestMessage(fixture, persistedBrowserNonce);
+		auto td = &fixture.app.tasks[fixture.tid];
+		assert(td.history.isLoaded && td.history.length == 1);
+		assert(td.history.rawAt(0) == nestedEcho);
+		assert(!fixture.socket.sent.any!(payload =>
+			jsonParse!TestPublicationProbe(payload).type == "cydo/submission_duplicate"));
+		acceptClaudeBrowserTestMessage(fixture, persistedBrowserNonce);
+	});
 }
 
 @("Claude retires a browser resend of steering consumed in the transcript")
@@ -2025,7 +2047,7 @@ unittest
 		{
 			auto event = jsonParse!TestPublicationProbe(payload).event.json;
 			auto type = event.length > 0 ? jsonParse!TestPublicationProbe(event).type : null;
-			if (type == "cydo/task_diagnostic" || type == "user_message/merged")
+			if (type == "cydo/task_diagnostic")
 				diagnostics ~= jsonParse!TaskEventSeqEnvelope(payload);
 		}
 		assert(diagnostics.length == 1);

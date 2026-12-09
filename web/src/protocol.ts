@@ -74,7 +74,6 @@ export type {
   TurnDeltaEvent,
   UserMessageConsumedEvent,
   UserMessageOriginEvent,
-  UserMessageMergedEvent,
   AgentUnrecognizedEvent,
   CydoItemEnrichedEvent,
   TaskOverrides,
@@ -126,7 +125,6 @@ import type {
   TurnDeltaEvent,
   UserMessageConsumedEvent,
   UserMessageOriginEvent,
-  UserMessageMergedEvent,
   AgentUnrecognizedEvent,
   CydoItemEnrichedEvent,
   TaskOverrides,
@@ -225,7 +223,6 @@ export type AgnosticEvent =
   | TurnStopEvent
   | UserMessageConsumedEvent
   | UserMessageOriginEvent
-  | UserMessageMergedEvent
   | ControlResponseEvent
   | ProcessExitEvent
   | TaskDiagnosticEvent
@@ -262,7 +259,6 @@ export const agnosticEventTypes: Record<AgnosticEvent["type"], true> = {
   "turn/stop": true,
   "user_message/consumed": true,
   "user_message/origin": true,
-  "user_message/merged": true,
   "control/response": true,
   "process/exit": true,
   "cydo/task_diagnostic": true,

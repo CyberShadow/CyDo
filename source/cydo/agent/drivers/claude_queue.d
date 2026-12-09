@@ -7,7 +7,10 @@
 ///
 /// - consumed as a turn opener: one dequeue per send, followed by the
 ///   echoed `user` row, possibly after a synthetic assistant row. A merged
-///   echo lists the other members in `mergedSendUuids`; the queue is
+///   echo in existing history lists the other members in `mergedSendUuids`.
+///   Claude only writes those members for unflagged queued prompts. CyDo
+///   now submits ordinary prompts with `text_not_typed`, so this path is
+///   needed only to read existing or imported histories. The queue is
 /// priority-ordered; a single
 ///   echo's text identifies it. A peer or matching meta delivery can echo too;
 /// - absorbed mid-turn as steering (≥2.1.250): a `remove` row with reason
@@ -935,7 +938,7 @@ private PromptKind validateClaudeQueuePrompt(string content, int line, bool allo
 	return PromptKind.blocks;
 }
 
-/// The strict user decoder used by replay and live merge admission.
+/// The strict user decoder used by queue replay.
 package(cydo) alias decodeClaudeQueueUser = Row.readUser;
 
 package(cydo) bool versionBefore(string ver, int major, int minor, int patch, int lineNum = 0)

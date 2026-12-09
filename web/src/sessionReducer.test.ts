@@ -15,11 +15,7 @@ import {
 } from "./sessionReducer";
 import { type DisplayMessage, makeTaskState, TaskState } from "./types";
 import { deriveBandStatus } from "./components/StatusBand";
-import {
-  applyTaskControl,
-  enqueueHistoryRequest,
-  insertOptimisticUserInput,
-} from "./taskFrames";
+import { applyTaskControl, insertOptimisticUserInput } from "./taskFrames";
 import { toolInputView } from "./components/ToolCall";
 import { applyPatchCompetingAliases } from "./test-support/toolInputFixtures";
 import type {
@@ -864,8 +860,7 @@ describe("live user echo reconciliation", () => {
           id: "opt-user",
           seq: 40,
           originSeq: 40,
-          userOrigin: "receipt" as const,
-          userEntity: 40,
+          storedUser: true,
           type: "user" as const,
           content: [{ type: "text" as const, text: prompt }],
           ackState: 3 as const,
@@ -1051,8 +1046,7 @@ describe("live user echo reconciliation", () => {
         id: "first-harness",
         seq: 1,
         originSeq: 1,
-        userOrigin: "receipt" as const,
-        userEntity: 1,
+        storedUser: true,
         type: "user" as const,
         content,
         nativeSubmissionUuid: "first-uuid",
@@ -1065,7 +1059,6 @@ describe("live user echo reconciliation", () => {
         id: "second-harness",
         seq: 2,
         originSeq: 2,
-        userEntity: 2,
         nativeSubmissionUuid: "second-uuid",
       };
       const state: TaskState = {
@@ -1187,8 +1180,7 @@ describe("live user echo reconciliation", () => {
           id: "opt-first",
           seq: 40,
           originSeq: 40,
-          userOrigin: "receipt" as const,
-          userEntity: 40,
+          storedUser: true,
           type: "user",
           content: [{ type: "text", text: prompt }],
           ackState: 3,
@@ -1226,8 +1218,7 @@ describe("live user echo reconciliation", () => {
           id: "opt-second",
           seq: 42,
           originSeq: 42,
-          userOrigin: "receipt" as const,
-          userEntity: 42,
+          storedUser: true,
           type: "user",
           content: [{ type: "text", text: prompt }],
           ackState: 3,
@@ -1283,8 +1274,7 @@ describe("live user echo reconciliation", () => {
           id: "pending",
           seq: 10,
           originSeq: 10,
-          userOrigin: "receipt" as const,
-          userEntity: 10,
+          storedUser: true,
           type: "user" as const,
           content: [{ type: "text" as const, text: "steered-reply" }],
           ackState: 3 as const,
@@ -1318,8 +1308,7 @@ describe("live user echo reconciliation", () => {
           id: "pending",
           seq: 10,
           originSeq: 10,
-          userOrigin: "receipt" as const,
-          userEntity: 10,
+          storedUser: true,
           type: "user" as const,
           content: [{ type: "text" as const, text: "live-three" }],
           ackState: 3 as const,
@@ -1359,8 +1348,7 @@ describe("live user echo reconciliation", () => {
           id: "pending",
           seq: 10,
           originSeq: 10,
-          userOrigin: "receipt" as const,
-          userEntity: 10,
+          storedUser: true,
           type: "user" as const,
           content: [{ type: "text" as const, text: "firstsecond" }],
           ackState: 3 as const,
@@ -1476,12 +1464,6 @@ describe("submission rejection", () => {
 });
 
 describe("queue history reducer", () => {
-  const merge = {
-    type: "user_message/merged" as const,
-    uuid: "send-2",
-    merged_uuids: ["send-1"],
-  };
-
   it.each([null, 4])(
     "preserves the visible enqueue row when consumption has base %s",
     (base) => {
@@ -1512,81 +1494,12 @@ describe("queue history reducer", () => {
     },
   );
 
-  it("replays two merged queued sends as one user message with both identities", () => {
-    let state: TaskState = makeState();
-    for (const [base, [uuid, text]] of (
-      [
-        ["enqueue-1", "reply with text 1"],
-        ["enqueue-2", "reply with text 2"],
-      ] as const
-    ).entries()) {
-      state = reduceMessage(
-        state,
-        {
-          type: "item/started",
-          item_type: "user_message",
-          item_id: uuid,
-          uuid,
-          pending: true,
-          content: [{ type: "text", text }],
-        },
-        base,
-      );
-    }
-    for (const [base, uuid] of ["enqueue-1", "enqueue-2"].entries()) {
-      state = reduceMessage(
-        state,
-        {
-          type: "user_message/consumed",
-          uuid,
-          native_uuid: merge.uuid,
-          consumed_as: "turn_start",
-        },
-        base + 2,
-        undefined,
-        { base },
-      );
-    }
-    const content = [
-      { type: "text" as const, text: "reply with text 1\nreply with text 2" },
-    ];
-    state = reduceMessage(
-      state,
-      {
-        type: "item/started",
-        item_type: "user_message",
-        item_id: merge.uuid,
-        uuid: merge.uuid,
-        content,
-      },
-      4,
-    );
-
-    const next = reduceMessage(state, merge, 5, undefined, { base: 4 });
-
-    expect(next.messages).toEqual([
-      expect.objectContaining({
-        type: "user",
-        uuid: "send-2",
-        content,
-        mergedUuids: ["send-1"],
-      }),
-    ]);
-  });
-
-  it("rejects a merge when its canonical user message is missing", () => {
-    expect(() =>
-      reduceMessage(makeState(), merge, 1, undefined, { base: 0 }),
-    ).toThrow(/canonical/i);
-  });
-
   it("keeps the provisional enqueue bubble when steering carries a native UUID", () => {
     const queuedUser = {
       id: "queued-user",
       seq: 1,
       originSeq: 1,
-      userOrigin: "start" as const,
-      userEntity: 1,
+      storedUser: true,
       type: "user" as const,
       content: [{ type: "text" as const, text: "steer the turn" }],
       uuid: "enqueue-42",
@@ -1632,8 +1545,7 @@ describe("queue history reducer", () => {
           id: "queued-user",
           seq: 1,
           originSeq: 1,
-          userOrigin: "start" as const,
-          userEntity: 1,
+          storedUser: true,
           type: "user" as const,
           content: [
             { type: "text" as const, text: "describe this image" },
@@ -3771,445 +3683,6 @@ describe("item/abandoned reducer", () => {
   });
 });
 
-describe("live Claude merged sends", () => {
-  // Translated stdout user frames and the merge notification from the session
-  // row in 330-interrupt-2-False-human.
-  const member = "00000000-0000-4000-8000-000000000001";
-  const canonical = "00000000-0000-4000-8000-000000000002";
-  const echo = (uuid: string, text: string) => ({
-    type: "item/started" as const,
-    item_type: "user_message",
-    item_id: "cc-user-msg",
-    is_replay: true,
-    uuid,
-    browser_nonce: uuid,
-    content: [{ type: "text" as const, text }],
-  });
-  const memberEcho = echo(member, "reply with text 1");
-  const replayEcho = echo(canonical, "reply with text 1\nreply with text 2");
-  const canonicalEcho = { ...replayEcho, is_steering: true };
-  const merge = {
-    type: "user_message/merged" as const,
-    uuid: canonical,
-    merged_uuids: [member],
-  };
-
-  it("rejects a merge with no canonical row in full history", () => {
-    expect(() =>
-      reduceMessage(makeState(), merge, 1, undefined, { base: null }),
-    ).toThrow("Null history base on user_message/merged");
-  });
-
-  it("removes a stored member and keeps a local draft when the canonical row is before the cut", () => {
-    const start = 10;
-    const window = applyTaskControl(
-      enqueueHistoryRequest({ ...makeState(), driver: "claude" }, "replace"),
-      {
-        type: "task_history_start",
-        tid: 1,
-        total: 2,
-        window_start: start,
-        history_length: start + 2,
-        user_before_window: true,
-      },
-    );
-    const withUnrelated = reduceMessage(
-      window,
-      echo("unrelated", "keep me"),
-      start,
-    );
-    const withEcho = reduceMessage(withUnrelated, memberEcho, start + 1);
-    const loaded = applyTaskControl(withEcho, {
-      type: "task_history_end",
-      tid: 1,
-    });
-    expect(loaded.messages.map((row) => row.nativeId)).toEqual([
-      "unrelated",
-      member,
-    ]);
-    const optimisticNonce = "optimistic-member";
-    const withPending = insertOptimisticUserInput(loaded, {
-      id: optimisticNonce,
-      nonce: optimisticNonce,
-      content: [{ type: "text", text: "pending member" }],
-    });
-    const optimistic = withPending.messages.at(-1);
-    const merged = reduceMessage(
-      withPending,
-      { ...merge, merged_uuids: [member, optimisticNonce] },
-      start + 2,
-      undefined,
-      { base: start - 1 },
-    );
-    expect(merged.messages).toEqual([...withUnrelated.messages, optimistic]);
-  });
-
-  it("keeps an echo whose inherited merge alias is named by a later merge", () => {
-    let state = reduceMessage(makeState(), memberEcho, 1);
-    state = reduceMessage(state, canonicalEcho, 2);
-    state = reduceMessage(state, merge, 3, undefined, { base: 2 });
-    state = reduceMessage(state, replayEcho, 4, undefined, { base: 2 });
-    const later = "later-canonical";
-    state = reduceMessage(state, echo(later, "later batch"), 5);
-    state = reduceMessage(state, { ...merge, uuid: later }, 6, undefined, {
-      base: 5,
-    });
-
-    expect(state.messages).toMatchObject([
-      { nativeId: canonical, originSeq: 4, mergedUuids: [member] },
-      { nativeId: later, originSeq: 5, mergedUuids: [member] },
-    ]);
-  });
-
-  const context = {
-    type: "agent/context",
-    uuid: "00000000-0000-4000-8000-000000000003",
-    category: "total_tokens_reminder",
-    kind: "model_context",
-    model_text: ["<system-reminder>15000000 tokens left</system-reminder>"],
-    owner: { kind: "message", id: canonical },
-  } satisfies AgentContextEvent;
-
-  it.each([
-    { order: "after", historyWindowStart: 0 },
-    { order: "before", historyWindowStart: 0 },
-    { order: "before", historyWindowStart: 4 },
-  ])(
-    "shows canonical context $order the merge at cut $historyWindowStart",
-    ({ order, historyWindowStart }) => {
-      let state: TaskState = {
-        ...makeState(),
-        driver: "claude",
-        historyWindowStart,
-      };
-      state = reduceMessage(state, memberEcho, 4);
-      state = reduceMessage(state, canonicalEcho, 5);
-      const events = order === "before" ? [context, merge] : [merge, context];
-      for (const [index, event] of events.entries())
-        state = reduceMessage(state, event, 6 + index, undefined, { base: 5 });
-
-      expect(state.messages).toEqual([
-        expect.objectContaining({
-          type: "user",
-          nativeId: canonical,
-          originSeq: 5,
-          content: canonicalEcho.content,
-          mergedUuids: [member],
-          rawSource: [canonicalEcho, context],
-          seq: [5, order === "before" ? 6 : 7],
-          contextRecords: [context],
-        }),
-      ]);
-    },
-  );
-
-  it("suppresses a marked late merge member in full and bounded replay", () => {
-    const full = reduceStoredMessage(
-      reduceStoredMessage(makeState(), canonicalEcho, 1, undefined, {
-        base: null,
-      }),
-      merge,
-      2,
-      undefined,
-      { base: 1 },
-    );
-    const window = { ...makeState(), historyWindowStart: 3 };
-    for (const state of [full, window]) {
-      expect(
-        reduceStoredMessage(state, memberEcho, 3, undefined, {
-          base: 1,
-          mergeBase: 2,
-        }),
-      ).toBe(state);
-    }
-  });
-
-  it.each([0, 3])(
-    "separates stderr across a suppressed member at cut %i",
-    (cut) => {
-      let state: TaskState = { ...makeState(), historyWindowStart: cut };
-      if (cut === 0) {
-        state = reduceStoredMessage(state, canonicalEcho, 1, undefined, {
-          base: null,
-        });
-        state = reduceStoredMessage(state, merge, 2, undefined, { base: 1 });
-      }
-      state = reduceStoredMessage(
-        state,
-        { type: "process/stderr", text: "before" },
-        3,
-      );
-      state = reduceStoredMessage(state, memberEcho, 4, undefined, {
-        base: 1,
-        mergeBase: 2,
-      });
-      state = reduceStoredMessage(
-        state,
-        { type: "process/stderr", text: "after" },
-        5,
-      );
-      expect(
-        state.messages
-          .filter((row) => row.subtype === "stderr")
-          .map((row) => row.content),
-      ).toEqual([
-        [{ type: "text", text: "before" }],
-        [{ type: "text", text: "after" }],
-      ]);
-      expect(
-        state.messages
-          .filter((row) => row.type === "user")
-          .map((row) => row.uuid),
-      ).toEqual(cut === 0 ? [canonical] : []);
-    },
-  );
-
-  it.each([{ parent_tool_use_id: "delegate" }, { is_sidechain: true }])(
-    "rejects a mark on a non-root member echo %j",
-    (scope) => {
-      let state = reduceStoredMessage(
-        makeState(),
-        canonicalEcho,
-        0,
-        undefined,
-        { base: null },
-      );
-      state = reduceStoredMessage(state, merge, 1, undefined, { base: 0 });
-      const incoming = { ...memberEcho, ...scope };
-      expect(
-        reduceStoredMessage(state, incoming, 2, undefined, { base: null })
-          .messages,
-      ).toHaveLength(2);
-      expect(() =>
-        reduceStoredMessage(state, incoming, 2, undefined, {
-          base: 0,
-          mergeBase: 1,
-        }),
-      ).toThrow(/Marked member echo must be a root user/);
-    },
-  );
-
-  it("rejects a sidechain echo claiming an existing root canonical", () => {
-    let state = reduceStoredMessage(makeState(), canonicalEcho, 0, undefined, {
-      base: null,
-    });
-    state = reduceStoredMessage(state, merge, 1, undefined, { base: 0 });
-    const incoming = {
-      ...memberEcho,
-      is_sidechain: true,
-      native_submission_uuid: canonical,
-    };
-    for (const base of [null, 0])
-      expect(() =>
-        reduceStoredMessage(state, incoming, 2, undefined, { base }),
-      ).toThrow(/Sidechain echo claims a root submission/);
-  });
-
-  it.each(["wrong type", "missing origin"])(
-    "rejects a marked late merge member with an in-window base of %s",
-    (target) => {
-      const initial = makeState();
-      const state =
-        target === "wrong type"
-          ? reduceStoredMessage(
-              initial,
-              { type: "item/started", item_type: "text", item_id: "answer" },
-              0,
-            )
-          : initial;
-      expect(() => {
-        reduceStoredMessage(state, memberEcho, 2, undefined, {
-          base: 0,
-          mergeBase: 1,
-        });
-      }).toThrow(/base 0.*canonical user message for member echo/i);
-    },
-  );
-
-  it("rejects a user echo when its inside base has no row", () => {
-    const state = reduceStoredMessage(makeState(), memberEcho, 1, undefined, {
-      base: null,
-    });
-    expect(() =>
-      reduceStoredMessage(state, memberEcho, 3, undefined, { base: 2 }),
-    ).toThrow(/base 2.*user message for echo/i);
-  });
-});
-
-describe("Claude merge ordering with other pending sends", () => {
-  const a = "00000000-0000-4000-8000-000000000001";
-  const b = "00000000-0000-4000-8000-000000000002";
-  const c = "00000000-0000-4000-8000-000000000003";
-  const cancelled = "00000000-0000-4000-8000-000000000004";
-  const steering = "00000000-0000-4000-8000-000000000005";
-  const text = (value: string) => [{ type: "text" as const, text: value }];
-  const echo = (
-    uuid: string,
-    value: string,
-    correlated = true,
-    isSteering = false,
-  ) =>
-    ({
-      type: "item/started",
-      item_type: "user_message",
-      item_id: "cc-user-msg",
-      is_replay: true,
-      is_steering: isSteering,
-      uuid,
-      browser_nonce: correlated ? uuid : undefined,
-      content: text(value),
-    }) satisfies ItemStartedEvent;
-  const pending = (uuid: string, harness = false) => ({
-    id: uuid,
-    type: "user" as const,
-    content: text(uuid),
-    nonce: harness ? undefined : uuid,
-    nativeSubmissionUuid: harness ? uuid : undefined,
-    pending: true,
-    isProvisional: true,
-    ackState: 3 as const,
-    seq: [a, b, c, cancelled, steering].indexOf(uuid),
-    originSeq: [a, b, c, cancelled, steering].indexOf(uuid),
-    userOrigin: "receipt" as const,
-    userEntity: [a, b, c, cancelled, steering].indexOf(uuid),
-  });
-  const merge = {
-    type: "user_message/merged",
-    uuid: c,
-    merged_uuids: [a, b],
-  } satisfies AgnosticEvent;
-  it("retains one canonical browser bubble for either member order with cancellation and steering", () => {
-    for (const members of [
-      [a, b],
-      [b, a],
-    ]) {
-      const events = [
-        ...members.map((uuid) =>
-          echo(uuid, uuid === a ? "a" : "b", true, true),
-        ),
-        echo(c, "a\nb\nc", true, true),
-        merge,
-      ];
-      let state: TaskState = {
-        ...makeState(),
-        driver: "claude",
-        messages: [a, b, c, cancelled, steering].map((uuid) => pending(uuid)),
-      };
-      state = reduceMessage(
-        state,
-        asEvent({
-          type: "user_message/consumed",
-          consumed_as: "cancelled",
-          uuid: cancelled,
-          correlation_id: cancelled,
-        }),
-        5,
-        undefined,
-        { base: 3 },
-      );
-      state = reduceMessage(
-        state,
-        echo(steering, "steering", true, true),
-        6,
-        undefined,
-        { base: 4 },
-      );
-      for (const [seq, event] of events.entries()) {
-        state = reduceMessage(state, event, seq + 7, undefined, {
-          base: event === merge ? 9 : [a, b, c].indexOf(event.uuid),
-        });
-      }
-      expect(state.messages.map((m) => m.uuid).sort()).toEqual([c, steering]);
-      const replay = reduceMessage(
-        reduceMessage(makeState(), echo(c, "a\nb\nc"), 0),
-        merge,
-        1,
-        undefined,
-        { base: 0 },
-      );
-      expect(replay.messages[0]?.isSteering).toBeUndefined();
-      expect(state.messages.find((m) => m.uuid === steering)?.isSteering).toBe(
-        true,
-      );
-      expect(state.messages.find((m) => m.uuid === c)).toMatchObject({
-        content: text("a\nb\nc"),
-        mergedUuids: [a, b],
-        isSteering: replay.messages[0]?.isSteering,
-      });
-    }
-  });
-
-  it("keeps an unrelated harness bubble ahead of the stored merge batch", () => {
-    const init: TaskState = {
-      ...makeState(),
-      driver: "claude",
-      messages: [
-        pending(steering, true),
-        pending(a, true),
-        pending(b, true),
-        pending(c, true),
-      ],
-    };
-    const state = [
-      echo(a, "a", false),
-      echo(b, "b", false),
-      echo(c, "a\nb\nc", false),
-      merge,
-    ].reduce<TaskState>(
-      (current, event, seq) =>
-        reduceMessage(current, event, seq + 5, undefined, {
-          base: event === merge ? 7 : seq,
-        }),
-      init,
-    );
-    expect(state.messages).toEqual([
-      expect.objectContaining({
-        nativeSubmissionUuid: steering,
-        pending: true,
-      }),
-      expect.objectContaining({
-        uuid: c,
-        content: text("a\nb\nc"),
-        mergedUuids: [a, b],
-      }),
-    ]);
-  });
-
-  it("does not consume an earlier undelivered browser draft with the same text as a harness merge", () => {
-    const mergedText = "a\nb\nc";
-    const init = insertOptimisticUserInput(
-      {
-        ...makeState(),
-        driver: "claude",
-        messages: [pending(a, true), pending(b, true), pending(c, true)],
-      },
-      { id: steering, nonce: steering, content: text(mergedText) },
-      0,
-    );
-    const browserDraft = init.messages[0];
-    const state = [
-      echo(a, "a", false),
-      echo(b, "b", false),
-      echo(c, mergedText, false),
-      merge,
-    ].reduce<TaskState>(
-      (current, event, seq) =>
-        reduceMessage(current, event, seq + 5, undefined, {
-          base: event === merge ? 7 : seq,
-        }),
-      init,
-    );
-    expect(state.messages).toEqual([
-      browserDraft,
-      expect.objectContaining({
-        uuid: c,
-        content: text(mergedText),
-        mergedUuids: [a, b],
-      }),
-    ]);
-  });
-});
-
 describe("agent context ownership", () => {
   const user = {
     type: "item/started",
@@ -4382,8 +3855,7 @@ describe("agent context ownership", () => {
       messages: [
         {
           ...placeholder,
-          userOrigin: "start" as const,
-          userEntity: 0,
+          storedUser: true,
           originSeq: 0,
           seq: 0,
         },
@@ -4644,7 +4116,6 @@ describe("agent context ownership", () => {
           rawSource,
           seq,
           originSeq,
-          userEntity,
           contextRecords,
           setupContext,
           ...message

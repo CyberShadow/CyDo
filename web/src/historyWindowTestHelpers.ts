@@ -129,31 +129,29 @@ export function transcript(
   const messages = state.messages.filter((row) => included.has(row));
   const messageIds = new Map(messages.map(({ id }, index) => [id, index]));
   return {
-    messages: messages.map(
-      ({ id, blockIds, userEntity: _userEntity, ...message }) => ({
-        ...message,
-        // A receipt before the cut can add a second copy of the echo's native
-        // identity. Compare that identity once in bounded transcript views.
-        nativeSubmissionUuid:
-          start > 0 && message.nativeSubmissionUuid === message.nativeId
-            ? undefined
-            : message.nativeSubmissionUuid,
-        id: messageIds.get(id),
-        blocks: blockIds?.map((key, index) => {
-          const block = state.blocks.get(key)!;
-          return {
-            ...block,
-            itemId:
-              block.type === "diagnostic" ||
-              block.type === "unrecognized" ||
-              block.type === "command_output"
-                ? index
-                : block.itemId,
-            enrichment: state.itemEnrichments.get(key),
-          };
-        }),
+    messages: messages.map(({ id, blockIds, ...message }) => ({
+      ...message,
+      // A receipt before the cut can add a second copy of the echo's native
+      // identity. Compare that identity once in bounded transcript views.
+      nativeSubmissionUuid:
+        start > 0 && message.nativeSubmissionUuid === message.nativeId
+          ? undefined
+          : message.nativeSubmissionUuid,
+      id: messageIds.get(id),
+      blocks: blockIds?.map((key, index) => {
+        const block = state.blocks.get(key)!;
+        return {
+          ...block,
+          itemId:
+            block.type === "diagnostic" ||
+            block.type === "unrecognized" ||
+            block.type === "command_output"
+              ? index
+              : block.itemId,
+          enrichment: state.itemEnrichments.get(key),
+        };
       }),
-    ),
+    })),
     trackedFiles: [...state.trackedFiles].flatMap(([path, file]) => {
       const edits = file.edits
         .filter((edit) => toolIds.has(edit.toolUseId))

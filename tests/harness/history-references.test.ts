@@ -4,6 +4,7 @@ import { HarnessClient } from "../../web/src/headless/client";
 import type { AgnosticEvent } from "../../web/src/protocol";
 import { createWireReferenceChecker } from "../../web/src/testing/wireReferenceChecker";
 import { harnessTest } from "../lib/harness";
+import { claudeHasEnqueued } from "../lib/history";
 
 type StoredFrame = {
   tid: number;
@@ -13,7 +14,6 @@ type StoredFrame = {
   base?: number | null;
   anchor_base?: number | null;
   launcher_base?: number | null;
-  merge_base?: number;
 } & (
   | { event: AgnosticEvent; unconfirmedUserEvent?: never }
   | { unconfirmedUserEvent: AgnosticEvent; event?: never }
@@ -367,6 +367,10 @@ harnessTest(
             userHasText(unconfirmedUserEvent, prompt),
           ),
         );
+        if (agentType === "claude")
+          await client.waitFor(`Claude enqueues ${prompt}`, () =>
+            claudeHasEnqueued(tid, prompt),
+          );
         return { receipt, frames, tool };
       }
 
@@ -404,6 +408,7 @@ harnessTest(
           .find(
             ({ event, seq }) =>
               event?.type === "turn/result" &&
+              event.end_reason === "interrupted" &&
               seq > queue.receipt.seq &&
               seq < opener.seq,
           );
@@ -514,46 +519,5 @@ harnessTest(
       rmSync(release, { force: true });
       rmSync(foregroundRelease, { force: true });
     }
-  },
-);
-
-// Claude only: exercises the native merge of three queued browser sends.
-harnessTest(
-  "merged Claude submissions publish stored wire history",
-  {
-    only: ["claude"],
-    because: "Exercises native Claude queued-message merging.",
-  },
-  async ({ client, agentType }) => {
-    const tid = await client.createTask(agentType, "run command sleep 15");
-    const live = () => storedFrames(taskWireFrames(client, tid));
-    await client.waitFor("foreground tool published", () =>
-      live().find(
-        ({ event }) =>
-          event?.type === "item/started" && event.item_type === "tool_use",
-      ),
-    );
-    const prompts = [1, 2, 3].map((n) => `reply with text ${n}`);
-    for (const prompt of prompts) {
-      client.sendMessage(tid, prompt);
-      await client.waitFor(`receipt for ${prompt}`, () =>
-        live().find(({ unconfirmedUserEvent }) =>
-          userHasText(unconfirmedUserEvent, prompt),
-        ),
-      );
-    }
-    client.interrupt(tid);
-    await client.waitFor("merged user echo", () =>
-      live().find(({ event }) => userHasText(event, prompts.join("\n"))),
-    );
-    await client.waitForTurnIdle(tid);
-    expectWireReferences(live(), agentType);
-    await checkReplay(client, tid);
-    client.killTask(tid);
-    await client.waitFor(
-      "native session exit",
-      () => !client.tasks.get(tid)?.alive,
-    );
-    await checkReplay(client, tid);
   },
 );

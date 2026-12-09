@@ -878,6 +878,7 @@ struct LoadedHistory
 	DataVec history;
 	string[] rawSource;
 	int[] sourceLine;
+	bool[string] legacyClaudeMergeMembers;
 }
 
 /// A virtual parent uses its owner as the source of inherited overrides.

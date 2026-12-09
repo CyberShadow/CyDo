@@ -299,31 +299,22 @@ private struct QueueEchoLinks
 {
 	@JSONOptional string item_type, uuid, native_submission_uuid, browser_nonce, correlation_id,
 		consumed_as, native_uuid, native_origin, parent_tool_use_id;
-	@JSONOptional bool pending, is_replay, is_sidechain, is_steering;
-	@JSONOptional string[] merged_uuids;
+	@JSONOptional bool pending, is_replay, is_steering;
 }
 
-/// Explicit conversation merge and cancellation events.
+/// Queue cancellation and echo replacement.
 private struct QueuePresentation
 {
 	private struct VisibleUser
 	{
 		size_t index;
-		string uuid, aliasUuid, nonce, parent;
-		bool sidechain, pending;
-		string[] merged;
-
-		bool matches(string identity) const
-		{
-			import std.algorithm : canFind;
-			return identity.length && (identity == uuid || identity == aliasUuid || identity == nonce || merged.canFind(identity));
-		}
+		string uuid, nonce, parent;
+		bool pending;
 	}
 
 	private VisibleUser[] users;
 	private bool[size_t] removed;
 	private size_t[size_t] replacements;
-	private size_t[string] mergeOwners;
 
 	bool hidden(size_t row) const { return (row in removed) !is null; }
 
@@ -343,20 +334,10 @@ private struct QueuePresentation
 
 	void observe(string type, QueueEvent event, size_t index)
 	{
-		import std.algorithm : any;
-
 		switch (type)
 		{
 			case "item/started":
 				auto start = event;
-				if (auto owner = start.uuid in mergeOwners)
-					if (!hidden(*owner))
-					{
-						removed[index] = true;
-						replacements[index] = *owner;
-						return;
-					}
-				string[] mergedMembers;
 				if (!start.pending || start.is_replay)
 				{
 					foreach (ref user; users)
@@ -367,62 +348,25 @@ private struct QueuePresentation
 						{
 							removed[user.index] = true;
 							replacements[user.index] = index;
-							mergedMembers = user.merged;
-							if (!start.native_submission_uuid.length)
-								start.native_submission_uuid = user.aliasUuid;
 							if (!start.browser_nonce.length && !start.is_replay)
 								start.browser_nonce = user.nonce;
 							break;
 						}
-					foreach (member; mergedMembers)
-						mergeOwners[member] = index;
 				}
-				users ~= VisibleUser(index, start.uuid, start.native_submission_uuid, start.browser_nonce,
-					start.parent_tool_use_id, start.is_sidechain, start.pending, mergedMembers);
+				users ~= VisibleUser(index, start.uuid, start.browser_nonce,
+					start.parent_tool_use_id, start.pending);
 				return;
 			case "user_message/consumed":
 				auto consumed = event;
+				if (consumed.consumed_as != "cancelled")
+					return;
 				foreach (ref user; users)
 					if (!hidden(user.index) && ((consumed.uuid.length && user.uuid == consumed.uuid)
 						|| (consumed.correlation_id.length && user.nonce == consumed.correlation_id)))
 					{
-						if (consumed.consumed_as == "cancelled")
-							removed[user.index] = true;
-						else if (consumed.native_uuid.length)
-							user.aliasUuid = consumed.native_uuid;
+						removed[user.index] = true;
 						break;
 					}
-				return;
-			case "user_message/merged":
-				auto merge = event;
-				VisibleUser* canonical;
-				foreach (ref user; users)
-					if (!hidden(user.index) && !user.parent.length && !user.sidechain && !user.pending
-						&& user.matches(merge.uuid))
-					{
-						if (canonical !is null)
-							return;
-						canonical = &user;
-					}
-				foreach (ref user; users)
-					if (&user != canonical && !hidden(user.index) && !user.parent.length && !user.sidechain
-						&& (canonical !is null || !isPendingEnqueue(user.uuid, user.pending))
-						&& merge.merged_uuids.any!(member => user.matches(member)))
-					{
-						removed[user.index] = true;
-						if (canonical !is null)
-							replacements[user.index] = canonical.index;
-					}
-				if (canonical !is null)
-				{
-					foreach (member; canonical.merged)
-						mergeOwners.remove(member);
-					canonical.merged = merge.merged_uuids;
-					foreach (member; canonical.merged)
-					{
-						mergeOwners[member] = canonical.index;
-					}
-				}
 				return;
 			default:
 				return;
@@ -438,7 +382,7 @@ package(cydo) struct QueueHistory
 	private QueuePresentation presentation;
 	private UserMessageOriginHead[size_t] heads;
 	private size_t[size_t] echoesByConfirmation;
-	private size_t[][size_t] mergedEchoes;
+	private size_t[][size_t] supersededEchoes;
 
 	void observe(string type, string event, size_t index)
 	{
@@ -447,7 +391,7 @@ package(cydo) struct QueueHistory
 			links.recordOriginUpdate(jsonParse!UserMessageOriginEvent(event));
 			return;
 		}
-		if (type != "item/started" && type != "user_message/consumed" && type != "user_message/merged")
+		if (type != "item/started" && type != "user_message/consumed")
 			return;
 
 		auto row = jsonParse!QueueEvent(event);
@@ -482,7 +426,7 @@ package(cydo) struct QueueHistory
 		{
 			auto target = presentation.replacement(index);
 			if (target != size_t.max && echoesByConfirmation.get(target, size_t.max) != index)
-				mergedEchoes.require(target) ~= index;
+				supersededEchoes.require(target) ~= index;
 		}
 	}
 
@@ -524,7 +468,7 @@ package(cydo) struct QueueHistory
 			}
 		}
 
-		foreach (echoIndex; mergedEchoes.get(row, null))
+		foreach (echoIndex; supersededEchoes.get(row, null))
 		{
 			auto echo = &heads[echoIndex];
 			auto echoOrigin = classifyUserMessageOrigin(*echo, systemKeyword);

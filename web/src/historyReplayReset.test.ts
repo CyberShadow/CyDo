@@ -315,8 +315,7 @@ describe("history replay reset", () => {
           {
             id: "local-1",
             originSeq: 0,
-            userOrigin: "receipt",
-            userEntity: 0,
+            storedUser: true,
             type: "user",
             content: [{ type: "text", text: "delivered prompt" }],
             nonce: "c1",
@@ -328,8 +327,7 @@ describe("history replay reset", () => {
           {
             id: "local-2",
             originSeq: 1,
-            userOrigin: "receipt",
-            userEntity: 1,
+            storedUser: true,
             type: "user",
             content: [{ type: "text", text: undeliveredText }],
             nonce: "c2",
@@ -440,29 +438,6 @@ describe("history replay reset", () => {
         preReloadDrafts: snapshotUserDrafts(before),
       });
     }
-
-    const merged = {
-      ...user("send-2", "first send\nsecond send"),
-      uuid: "send-2",
-      mergedUuids: ["send-1"],
-    };
-
-    it.each([
-      {
-        shape: "separate",
-        live: [
-          { ...user("send-1", "first send"), uuid: "send-1" },
-          { ...user("send-2", "second send"), uuid: "send-2" },
-        ],
-      },
-      { shape: "collapsed", live: [merged] },
-    ])("matches $shape drafts to an edited merged replay", ({ live }) => {
-      const edited = {
-        ...merged,
-        content: user("send-2", "edited merged text").content,
-      };
-      expect(replayDrafts(live, [edited])).toBeUndefined();
-    });
 
     it("leaves pre-acceptance input out of the reload draft", () => {
       const before = insertOptimisticUserInput(

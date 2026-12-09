@@ -56,7 +56,6 @@ static assert(EventFacts.sizeof == 2);
         auto parent = parent_tool_use_id.get;
         return parent.length ? parent : null;
     }
-    string[] merged_uuids;
 }
 
 @JSONPartial private struct Envelope
@@ -88,12 +87,6 @@ private EventFacts eventFacts(ref const Probe event) pure
         | (event.pending ? EventFlag.pending : 0)));
 }
 
-package(cydo) struct PersistedUserIdentities
-{
-    string primary;
-    string[] merged;
-}
-
 // A hash lookup selects the bucket. Ordered selection and strict deletion
 // touch only the tree path, even when many rows share an identity.
 private struct OrderedBuckets(Key, Entry, alias less = "a < b")
@@ -123,17 +116,6 @@ private struct OrderedBuckets(Key, Entry, alias less = "a < b")
     Nullable!Entry first(Key key)
     {
         if (auto bucket = key in buckets) return nullable(bucket.front);
-        return Nullable!Entry.init;
-    }
-
-    Nullable!Entry firstExcept(Key key, scope bool delegate(Entry) excluded)
-    {
-        if (auto bucket = key in buckets)
-        {
-            auto entries = (*bucket)[];
-            if (excluded(entries.front)) entries.popFront();
-            if (!entries.empty) return nullable(entries.front);
-        }
         return Nullable!Entry.init;
     }
 
@@ -245,30 +227,20 @@ struct ReferenceIndex
         }
     }
 
-    private enum UserKind { receipt, start, echo }
 
     private struct User
     {
         size_t id, seq;
-        UserKind kind;
         DisplayOrder order;
         string uuid, nativeSubmission, nonce, correlation, parent, expectedNative;
         bool pending, provisional, sidechain, echoPending, hasParent;
-        // Merge membership uses the creating event's native UUID even after steering.
-        string wireNativeSubmission;
-
-        bool mergeEligible() const
-        {
-            return !parent.length && !sidechain;
-        }
-
         Positioned position() const
         {
             return Positioned(order, id);
         }
     }
 
-    private enum Identity { uuid, submission, nonce, correlation, expected, merge, canonical, unboundNonce }
+    private enum Identity { uuid, submission, nonce, correlation, expected, unboundNonce }
     private enum Match { scoped, pending, global, receipt }
 
     private struct UserKey
@@ -280,12 +252,6 @@ struct ReferenceIndex
     }
 
     private User[size_t] users;
-    private struct MergeRef
-    {
-        size_t entity, mergeSeq;
-    }
-
-    private MergeRef[string] mergedUsers;
     private OrderedBuckets!(UserKey, Positioned, byDisplayOrder) identities;
     private bool[size_t] replayPending;
     private string configuredDriver;
@@ -338,14 +304,6 @@ struct ReferenceIndex
             add(Identity.submission, Match.receipt, user.nativeSubmission);
             add(Identity.correlation, Match.receipt, user.correlation);
         }
-        if (user.mergeEligible)
-        {
-            if (user.kind == UserKind.echo)
-                add(Identity.canonical, Match.global, user.uuid);
-            add(Identity.merge, Match.global, user.uuid);
-            add(Identity.merge, Match.global, user.wireNativeSubmission);
-            add(Identity.merge, Match.global, user.nonce);
-        }
         return keys;
     }
 
@@ -397,14 +355,6 @@ struct ReferenceIndex
         return first.isNull ? missing : cast(int) first.get.value;
     }
 
-    private int firstMergeUser(string value, size_t excluding = size_t.max)
-    {
-        if (!value.length) return missing;
-        auto first = identities.firstExcept(UserKey(Identity.merge, Match.global, null, value),
-            (entry) => entry.value == excluding);
-        return first.isNull ? missing : cast(int) first.get.value;
-    }
-
     private void findFirst(ref int best, Identity kind, Match match, string value, string parent = null, bool sidechain = false)
     {
         auto candidate = firstUser(kind, match, value, parent, sidechain);
@@ -438,9 +388,8 @@ struct ReferenceIndex
         if (previous != missing)
             return Base(cast(int) users[previous].seq);
 
-        addUser(User(seq: seq, kind: UserKind.receipt, order: DisplayOrder(seq), nativeSubmission: receipt.native_uuid,
+        addUser(User(seq: seq, order: DisplayOrder(seq), nativeSubmission: receipt.native_uuid,
             nonce: receipt.browser_nonce, correlation: receipt.correlation_id,
-            wireNativeSubmission: receipt.native_uuid,
             pending: true, provisional: true));
         return Base(missing);
     }
@@ -471,9 +420,8 @@ struct ReferenceIndex
         if (!e.is_meta)
             if (auto row = parent in streams)
                 order = DisplayOrder(*row, seq);
-        User echo = User(seq: seq, kind: dependent ? UserKind.echo : UserKind.start, order: order, uuid: e.uuid, nativeSubmission: e.native_submission_uuid,
+        User echo = User(seq: seq, order: order, uuid: e.uuid, nativeSubmission: e.native_submission_uuid,
             nonce: e.browser_nonce, correlation: e.correlation_id,
-            wireNativeSubmission: e.native_submission_uuid,
             parent: parent, pending: e.pending, sidechain: e.is_sidechain,
             hasParent: !e.parent_tool_use_id.isNull);
 
@@ -481,24 +429,6 @@ struct ReferenceIndex
         {
             addUser(echo);
             return Base.init;
-        }
-
-        if (echo.mergeEligible())
-        {
-            MergeRef* latest;
-            foreach (identity; [echo.uuid, echo.wireNativeSubmission, echo.nonce])
-                if (identity.length)
-                    if (auto candidate = identity in mergedUsers)
-                        if (latest is null || candidate.mergeSeq > latest.mergeSeq)
-                            latest = candidate;
-            if (latest !is null)
-            {
-                auto row = latest.entity in users;
-                auto mergeSeq = cast(int) latest.mergeSeq;
-                if (row is null) return Base(missing, absent, absent, mergeSeq);
-                assert(row.kind == UserKind.echo && row.mergeEligible());
-                return Base(cast(int) row.seq, absent, absent, mergeSeq);
-            }
         }
 
         enforce(!e.is_sidechain || matchingEcho(e, null, false) == missing,
@@ -532,34 +462,31 @@ struct ReferenceIndex
     }
 
     CommitResult commit(size_t seq, scope const(char)[] raw, bool indexRawUser = false,
-        scope PersistedUserIdentities* identities = null)
+        scope string* persistedUserUuid = null)
     {
         // HistoryStore also accepts opaque entries in its unit fixtures.
         if (raw.length == 0 || raw[0] != '{') return CommitResult.init;
         auto envelope = jsonParse!Envelope(raw);
-        return CommitResult(commitEnvelope(seq, envelope, indexRawUser, identities),
+        return CommitResult(commitEnvelope(seq, envelope, indexRawUser, persistedUserUuid),
             eventFacts(envelope.event));
     }
 
     private Base commitEnvelope(size_t seq, Envelope envelope, bool indexRawUser,
-        scope PersistedUserIdentities* identities)
+        scope string* persistedUserUuid)
     {
         auto event = envelope.event;
         // Canonical events take precedence for identity lookup, even when a
         // receipt is also present. Display references keep their own precedence.
-        if (identities !is null)
+        if (persistedUserUuid !is null)
             switch (event.type)
             {
             case "item/started":
                 if (indexRawUser && event.item_type == "user_message")
-                    identities.primary = event.uuid;
-                break;
-            case "user_message/merged":
-                *identities = PersistedUserIdentities(event.uuid, event.merged_uuids);
+                    *persistedUserUuid = event.uuid;
                 break;
             case "user_message/consumed":
                 if (event.consumed_as == "steering")
-                    identities.primary = event.native_uuid;
+                    *persistedUserUuid = event.native_uuid;
                 break;
             default:
                 break;
@@ -723,19 +650,6 @@ struct ReferenceIndex
                 if (e.consumed_as == "steering") row.nativeSubmission = e.native_uuid;
                 updateUser(users[id], row);
                 return base;
-            case "user_message/merged":
-                auto canonical = firstUser(Identity.canonical, Match.global, e.uuid);
-                foreach (member; e.merged_uuids)
-                {
-                    if (canonical != missing)
-                        mergedUsers[member] = MergeRef(users[canonical].id, seq);
-                    for (auto id = firstMergeUser(member, canonical);
-                        id != missing;
-                        id = firstMergeUser(member, canonical))
-                        removeUser(id);
-                }
-
-                return canonical == missing ? missing : cast(int) users[canonical].seq;
             default:
                 return absent;
         }
@@ -871,7 +785,7 @@ unittest
     assert(commit(`{"type":"task/updated","task_id":"a","run_id":"old","status":"running"}`) == standalone);
 }
 
-@("User row references follow receipts, echoes, queue removal and merges")
+@("User row references follow receipts, echoes, queue removal")
 unittest
 {
     ReferenceIndex index;
@@ -883,9 +797,6 @@ unittest
     assert(index.commit(5, `{"event":{"type":"user_message/consumed","uuid":"enqueue-1","consumed_as":"turn_start","native_uuid":"canon"}}`).base == Base(4));
     assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"enqueue-1"}}`).base == Base(Base.missing));
     assert(index.commit(7, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canon"}}`).base == Base(Base.missing));
-    assert(index.commit(8, `{"event":{"type":"user_message/merged","uuid":"missing","merged_uuids":["extra"]}}`).base == Base(Base.missing));
-    assert(index.commit(9, `{"event":{"type":"user_message/merged","uuid":"canon","merged_uuids":["extra"]}}`).base == Base(7));
-    assert(index.commit(10, `{"event":{"type":"item/started","item_type":"user_message","uuid":"extra"}}`).base == Base(7, Base.absent, Base.absent, 9));
     assert(index.commit(11, `{"event":{"type":"user_message/consumed","uuid":"extra"}}`).base == Base(Base.missing));
 }
 
@@ -951,21 +862,6 @@ unittest
         == Base(3, Base.missing));
     assert(index.commit(5, `{"event":{"type":"user_message/consumed","correlation_id":"shared","consumed_as":"cancelled"}}`).base == Base(3));
     assert(index.commit(6, `{"event":{"type":"user_message/consumed","correlation_id":"shared","consumed_as":"cancelled"}}`).base == Base(1));
-}
-
-@("Merge requires a confirmed canonical echo and removes every matching member")
-unittest
-{
-    ReferenceIndex index;
-    index.commit(0, `{"event":{"type":"item/started","item_type":"text","item_id":"reply"}}`);
-    index.commit(1, `{"unconfirmedUserEvent":{},"browser_nonce":"canonical"}`);
-    index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical","pending":true}}`);
-    index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"one","browser_nonce":"member","pending":true}}`);
-    index.commit(4, `{"event":{"type":"item/started","item_type":"user_message","uuid":"two","browser_nonce":"member","pending":true}}`);
-    assert(index.commit(5, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["member","canonical"]}}`).base == Base(Base.missing));
-    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"canonical","correlation_id":"canonical"}}`).base == Base(Base.missing));
-    assert(index.commit(7, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"one"},"setup_anchor":"two"}}`).base
-        == Base(Base.missing, Base.missing));
 }
 
 @("Root results leave nested rows open and only existing rows acquire context identities")
@@ -1053,18 +949,6 @@ unittest
     assert(index.commit(2 * count, cancel).base == Base(Base.missing));
 }
 
-@("Merge removes each row sharing overlapping aliases and preserves the canonical row")
-unittest
-{
-    ReferenceIndex index;
-    index.commit(0, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical","native_submission_uuid":"alias"}}`);
-    index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member","browser_nonce":"alias"}}`);
-    index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"other","browser_nonce":"alias"}}`);
-    assert(index.commit(3, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["member","alias","other"]}}`).base == Base(0));
-    assert(index.commit(4, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"canonical"},"setup_anchor":"other"}}`).base == Base(0, Base.missing));
-    assert(index.commit(5, `{"event":{"type":"item/started","item_type":"user_message","uuid":"other"}}`).base == Base(0, Base.absent, Base.absent, 3));
-}
-
 @("Ambiguous Claude transcript UUIDs do not resolve an unbound browser nonce")
 unittest
 {
@@ -1072,61 +956,6 @@ unittest
     assert(index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"client"}`).base == Base(Base.missing));
     assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"client","native_uuid_ambiguous":true}}`).base == Base(Base.missing));
     assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"remapped","browser_nonce":"client"}}`).base == Base(0));
-}
-
-@("Claude merge removes the member identified by the live echo UUID")
-unittest
-{
-    // Claude 2.1.330 uses the submitted UUID on the member's stdout echo.
-    ReferenceIndex index = ReferenceIndex("claude");
-    assert(index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"member","native_uuid":"member"}`).base == Base(Base.missing));
-    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member","browser_nonce":"member","is_replay":true}}`).base == Base(0));
-    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical"}}`).base == Base(Base.missing));
-    assert(index.commit(3, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["member"]}}`).base == Base(2));
-    assert(index.commit(4, `{"event":{"type":"user_message/consumed","uuid":"member","consumed_as":"removed"}}`).base == Base(Base.missing));
-    assert(index.commit(5, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member"}}`).base == Base(2, Base.absent, Base.absent, 3));
-    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"member","consumed_as":"steering"}}`).base == Base(Base.missing));
-}
-
-@("A late Claude member stays suppressed when a distinct earlier echo survives")
-unittest
-{
-    auto index = ReferenceIndex("claude");
-    assert(index.commit(1, `{"unconfirmedUserEvent":{},"browser_nonce":"n","native_uuid":"M"}`).base == Base(Base.missing));
-    assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"E","browser_nonce":"n","is_replay":true}}`).base == Base(1));
-    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"C","is_replay":true}}`).base == Base(Base.missing));
-    assert(index.commit(4, `{"event":{"type":"user_message/merged","uuid":"C","merged_uuids":["M"]}}`).base == Base(3));
-    assert(index.commit(5, `{"event":{"type":"item/started","item_type":"user_message","uuid":"M"}}`).base == Base(3, Base.absent, Base.absent, 4));
-    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"M"}}`).base == Base(Base.missing));
-    assert(index.commit(7, `{"event":{"type":"user_message/consumed","uuid":"E"}}`).base == Base(2));
-}
-
-@("Steering changes the echo lookup identity while retaining the opening merge identity")
-unittest
-{
-    auto index = ReferenceIndex("claude");
-    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"first","native_submission_uuid":"wire","pending":true}}`).base == Base.init);
-    assert(index.commit(2, `{"event":{"type":"user_message/consumed","uuid":"first","native_uuid":"steered","consumed_as":"steering"}}`).base == Base(1));
-    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical"}}`).base == Base(Base.missing));
-    assert(index.commit(4, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["steered"]}}`).base == Base(3));
-    assert(index.commit(5, `{"event":{"type":"user_message/consumed","uuid":"first"}}`).base == Base(1));
-    assert(index.commit(6, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["wire"]}}`).base == Base(3));
-    assert(index.commit(7, `{"event":{"type":"user_message/consumed","uuid":"first"}}`).base == Base(Base.missing));
-}
-
-@("Merge ignores receipt and merge identities that a replacement did not carry")
-unittest
-{
-    auto index = ReferenceIndex("claude");
-    assert(index.commit(0, `{"unconfirmedUserEvent":{},"browser_nonce":"client","native_uuid":"receipt-alias"}`).base == Base(Base.missing));
-    assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member-echo","browser_nonce":"client"}}`).base == Base(0));
-    assert(index.commit(2, `{"event":{"type":"user_message/merged","uuid":"member-echo","merged_uuids":["previous-member"]}}`).base == Base(1));
-    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"replacement","native_submission_uuid":"member-echo"}}`).base == Base(1));
-    assert(index.commit(4, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical"}}`).base == Base(Base.missing));
-    assert(index.commit(5, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["receipt-alias","previous-member","client"]}}`).base == Base(4));
-    assert(index.commit(6, `{"event":{"type":"user_message/consumed","uuid":"replacement","consumed_as":"removed"}}`).base == Base(3));
-    assert(index.commit(7, `{"event":{"type":"item/started","item_type":"user_message","uuid":"previous-member"}}`).base == Base(4, Base.absent, Base.absent, 5));
-    assert(index.commit(8, `{"event":{"type":"user_message/consumed","uuid":"previous-member","consumed_as":"steering"}}`).base == Base(Base.missing));
 }
 
 @("Run updates name an owner independent of patch fields")
@@ -1170,7 +999,6 @@ unittest
     {
         size_t seq;
         JSONFragment base;
-        JSONFragment merge_base;
     }
 
     @JSONPartial static struct Stream
@@ -1188,8 +1016,7 @@ unittest
             auto actual = index.commit(frame.seq, envelope.json).base;
             int expected = frame.base.json.length == 0 ? Base.absent
                 : frame.base.json == "null" ? Base.missing : jsonParse!int(frame.base.json);
-            int merge = frame.merge_base.json.length ? jsonParse!int(frame.merge_base.json) : Base.absent;
-            assert(actual == Base(expected, Base.absent, Base.absent, merge), stream.name);
+            assert(actual == Base(expected), stream.name);
         }
     }
 }
@@ -1204,17 +1031,6 @@ unittest
         == Base(0));
 }
 
-@("A late member has a marked null base after its canonical entity ends")
-unittest
-{
-    ReferenceIndex index;
-    index.commit(0, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical"}}`);
-    assert(index.commit(1, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["member"]}}`).base == Base(0));
-    assert(index.commit(2, `{"event":{"type":"user_message/consumed","uuid":"canonical","consumed_as":"cancelled"}}`).base == Base(0));
-    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member"}}`).base
-        == Base(Base.missing, Base.absent, Base.absent, 1));
-}
-
 @("Re-originating a receipt twice retains one echo entity")
 unittest
 {
@@ -1223,18 +1039,15 @@ unittest
     assert(index.commit(1, `{"event":{"type":"item/started","item_type":"user_message","uuid":"echo","browser_nonce":"client"}}`).base == Base(0));
     assert(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"replacement","native_submission_uuid":"echo"}}`).base == Base(1));
     assert(index.users.length == 1 && index.users[0].seq == 2);
-    assert(index.users[0].kind == ReferenceIndex.UserKind.echo);
 }
 
-@("A sidechain echo cannot re-originate a root merge canonical")
+@("A sidechain echo cannot re-originate a root user")
 unittest
 {
     import std.exception : assertThrown;
     ReferenceIndex index;
     index.commit(0, `{"event":{"type":"item/started","item_type":"user_message","uuid":"canonical"}}`);
-    index.commit(1, `{"event":{"type":"user_message/merged","uuid":"canonical","merged_uuids":["member"]}}`);
-    assertThrown(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"side","is_sidechain":true,"native_submission_uuid":"canonical"}}`).base);
-    assert(index.commit(3, `{"event":{"type":"item/started","item_type":"user_message","uuid":"member"}}`).base == Base(0, Base.absent, Base.absent, 1));
+    assertThrown(index.commit(2, `{"event":{"type":"item/started","item_type":"user_message","uuid":"side","is_sidechain":true,"native_submission_uuid":"canonical"}}`));
 }
 
 @("Context owner and anchor use the most recent visible identity")
@@ -1248,31 +1061,27 @@ unittest
     assert(index.commit(4, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"owner"},"setup_anchor":"repeat"}}`).base == Base(2, 1));
 }
 
-@("Claude persisted send identities come from canonical starts, merges and steering")
+@("Claude persisted send identities come from canonical starts and steering")
 unittest
 {
     ReferenceIndex index = ReferenceIndex("claude");
     size_t seq;
     auto identities(string envelope, bool hasRaw = false)
     {
-        PersistedUserIdentities result;
+        string result;
         index.commit(seq++, envelope, hasRaw, &result);
         return result;
     }
 
     enum start = `{"event":{"type":"item/started","item_type":"user_message","uuid":"start"}}`;
-    assert(identities(start, true) == PersistedUserIdentities("start"));
-    assert(identities(start) == PersistedUserIdentities.init);
+    assert(identities(start, true) == "start");
+    assert(identities(start) == null);
     assert(identities(`{"event":{"type":"item/started","item_type":"text","uuid":"reply"}}`,
-        true) == PersistedUserIdentities.init);
-    assert(identities(`{"event":{"type":"user_message/merged","uuid":"survivor","merged_uuids":["first","second"]}}`)
-        == PersistedUserIdentities("survivor", ["first", "second"]));
+        true) == null);
     assert(identities(`{"event":{"type":"user_message/consumed","uuid":"queue","native_uuid":"steered","consumed_as":"steering"}}`)
-        == PersistedUserIdentities("steered"));
+        == "steered");
     assert(identities(`{"event":{"type":"user_message/consumed","uuid":"queue","native_uuid":"cancelled","consumed_as":"cancelled"}}`)
-        == PersistedUserIdentities.init);
+        == null);
     assert(identities(`{"unconfirmedUserEvent":{},"browser_nonce":"receipt","native_uuid":"receipt"}`,
-        true) == PersistedUserIdentities.init);
-    assert(identities(`{"unconfirmedUserEvent":{},"browser_nonce":"receipt","native_uuid":"receipt","event":{"type":"user_message/merged","uuid":"mixed","merged_uuids":["member"]}}`)
-        == PersistedUserIdentities("mixed", ["member"]));
+        true) == null);
 }

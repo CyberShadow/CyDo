@@ -2690,19 +2690,6 @@ describe("task event batches", () => {
         { base: 1 },
       );
     });
-    await step(() => {
-      connection.onTaskMessage(
-        tid,
-        {
-          type: "user_message/merged",
-          uuid: "early",
-          merged_uuids: ["receipt"],
-        },
-        6,
-        6,
-        { base: 3 },
-      );
-    });
     expect(loadingView(currentTask()).optimistic).toEqual([controlNonce]);
     // Sender controls flush synchronously.
     await act(() => {

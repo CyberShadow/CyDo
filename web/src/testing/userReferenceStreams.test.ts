@@ -13,7 +13,6 @@ import streams from "./user-reference-streams.json";
 interface FixtureFrame {
   seq: number;
   base?: number | null;
-  merge_base?: number;
   event?: object;
   unconfirmedUserEvent?: object;
   browser_nonce?: string;
@@ -30,11 +29,7 @@ const fixtures: {
   allCuts?: boolean;
 }[] = streams;
 
-const invalid = fixtures.find(
-  ({ name }) => name === "Merge with no confirmed echo",
-)!;
-
-it.each(fixtures.filter((stream) => stream !== invalid))(
+it.each(fixtures)(
   "$name has the expected bases and surviving rows",
   (stream) => {
     const recorder = replayReferenceRecorder(stream.driver);
@@ -67,9 +62,6 @@ it.each(fixtures.filter((stream) => stream !== invalid))(
           ? undefined
           : {
               base: frame.base,
-              ...(frame.merge_base !== undefined && {
-                mergeBase: frame.merge_base,
-              }),
             };
       expect(recorder.emit(event, seq)).toEqual(refs);
       return {
@@ -105,20 +97,6 @@ it.each(fixtures.filter((stream) => stream !== invalid))(
   },
 );
 
-it("rejects a null canonical base when only a receipt and pending start match", () => {
-  const recorder = replayReferenceRecorder(invalid.driver);
-  const [receipt, pending, merge] = invalid.frames;
-  recorder.recordReceipt(receipt!.seq, {
-    event: receipt!.unconfirmedUserEvent as AgnosticEvent,
-    browserNonce: receipt!.browser_nonce,
-    nativeUuid: receipt!.native_uuid,
-  });
-  recorder.emit(pending!.event as AgnosticEvent, pending!.seq);
-  expect(() =>
-    recorder.emit(merge!.event as AgnosticEvent, merge!.seq),
-  ).toThrow(/null base/);
-});
-
 it("stamps a context owner and anchor after the user row is re-originated", () => {
   const recorder = replayReferenceRecorder("claude");
   const user = {
@@ -153,14 +131,6 @@ it("the recorder rejects a sidechain echo attempting to replace a root canonical
     uuid: "canonical",
   } as const;
   recorder.emit(canonical, 0);
-  recorder.emit(
-    {
-      type: "user_message/merged",
-      uuid: "canonical",
-      merged_uuids: ["member"],
-    },
-    1,
-  );
   expect(() =>
     recorder.emit(
       {
@@ -169,7 +139,7 @@ it("the recorder rejects a sidechain echo attempting to replace a root canonical
         is_sidechain: true,
         native_submission_uuid: "canonical",
       },
-      2,
+      1,
     ),
   ).toThrow(/Sidechain echo claims a root submission/);
 });
