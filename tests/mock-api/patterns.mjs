@@ -1059,6 +1059,35 @@ export function matchPattern(userText, usageFixture = matchUsageHeadersFixture(u
       input: { continuation: match[1].trim(), prompt: match[2].trim() },
     };
 
+  if (/call askuserquestion-overview\b/i.test(userText))
+    return {
+      type: "tool_call",
+      name: "mcp__cydo__AskUserQuestion",
+      input: {
+        questions: [
+          {
+            header: "Regions",
+            question:
+              "Which regions should we include in the quarterly planning report for the team?",
+            options: [
+              { label: "East, Central", description: "Combined region" },
+              { label: "West", description: "Western region" },
+            ],
+            multiSelect: true,
+          },
+          {
+            header: "Schedule",
+            question: "When should the report run?",
+            options: [
+              { label: "Daily", description: "Run every day" },
+              { label: "Weekly", description: "Run every week" },
+            ],
+            multiSelect: false,
+          },
+        ],
+      },
+    };
+
   match = userText.match(/call askuserquestion-multi (.*)/is);
   if (match)
     return {

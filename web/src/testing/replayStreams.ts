@@ -20,7 +20,17 @@ export type ReplayOperation =
   | { kind: "boundary"; event: BoundaryEvent; seq: number }
   | { kind: "reject"; nonce: string };
 
-type Driver = "claude" | "codex";
+type Driver = "claude" | "codex" | "pi";
+type AskUserQuestionOutcome =
+  | "pending"
+  | "free-text"
+  | "whitespace"
+  | "mixed-whitespace"
+  | "structured"
+  | "legacy"
+  | "native"
+  | "cancelled"
+  | "denied";
 const queuedMessages = ["reject", "replay", "pending-replay"] as const;
 
 export function replayInitialState(driver: Driver): TaskState {
@@ -54,7 +64,12 @@ export function* replayStream(
   {
     windowed = false,
     topLevelSidechain,
-  }: { windowed?: boolean; topLevelSidechain?: "block" | "turn" } = {},
+    askUserQuestion,
+  }: {
+    windowed?: boolean;
+    topLevelSidechain?: "block" | "turn";
+    askUserQuestion?: AskUserQuestionOutcome;
+  } = {},
 ): Generator<ReplayOperation> {
   let seq = windowed ? -1 : 0;
   const references = replayReferenceRecorder(driver);
@@ -281,6 +296,190 @@ export function* replayStream(
       content: " delta",
     });
     yield* emit({ type: "item/completed", item_id: item });
+    if (askUserQuestion && turn === 0) {
+      const item_id = "overview-question";
+      const region = "Which regions?";
+      const schedule = "Which schedule?";
+      const freeText = askUserQuestion === "free-text";
+      const regionQuestion = {
+        header: "Regions",
+        question: region,
+        options: freeText
+          ? []
+          : [
+              { label: "East", description: "Eastern region" },
+              { label: "East, Central", description: "Combined region" },
+              { label: "West", description: "Western region" },
+            ],
+        multiSelect: true,
+      };
+      const scheduleQuestion = {
+        header: "Schedule",
+        question: schedule,
+        options: [
+          { label: "Daily", description: "Run every day" },
+          { label: "Weekly", description: "Run every week" },
+        ],
+        multiSelect: false,
+      };
+      const questions = freeText
+        ? [regionQuestion]
+        : [regionQuestion, scheduleQuestion];
+      const native =
+        askUserQuestion === "native" ||
+        askUserQuestion === "cancelled" ||
+        askUserQuestion === "denied";
+      yield* emit({
+        type: "item/started",
+        item_type: "tool_use",
+        item_id,
+        name: "AskUserQuestion",
+        ...(native ? {} : { tool_server: "cydo", tool_source: "mcp" }),
+        ...(driver === "codex" ? { input: { questions } } : {}),
+      });
+      if (driver !== "codex") {
+        const deltas = [`{"questions":[${JSON.stringify(regionQuestion)}`];
+        if (!freeText) {
+          const { header, question, options, multiSelect } = scheduleQuestion;
+          const [daily, weekly] = options;
+          const dailyJson = JSON.stringify(daily);
+          const escapeAt = dailyJson.lastIndexOf("ay");
+          deltas.push(
+            `,{"header":${JSON.stringify(header)}`,
+            `,"question":${JSON.stringify(question)},"options":[`,
+            "{",
+            dailyJson.slice(1, escapeAt),
+            "\\u00",
+            `61${dailyJson.slice(escapeAt + 1)},${JSON.stringify(weekly)}],"multiSelect":${multiSelect}}`,
+          );
+        }
+        deltas.push("]}");
+        for (const content of deltas) {
+          yield* emit({
+            type: "item/delta",
+            item_id,
+            delta_type: "input_json_delta",
+            content,
+          });
+        }
+      }
+      yield* emit({
+        type: "item/completed",
+        item_id,
+        ...(driver === "pi" ? { input: { questions } } : {}),
+      });
+      if (driver === "claude") {
+        // Claude closes the assistant message before the user tool result.
+        yield* emit({ type: "turn/stop", uuid: prefix, api_block_count: 3 });
+      }
+      const joinedRegions = "East, Central, West";
+      switch (askUserQuestion) {
+        case "pending":
+          break;
+        case "free-text":
+        case "whitespace":
+        case "mixed-whitespace":
+        case "structured": {
+          const answers = [
+            {
+              question: region,
+              selectedOptions:
+                askUserQuestion === "structured"
+                  ? ["East, Central", "West"]
+                  : askUserQuestion === "mixed-whitespace"
+                    ? ["East"]
+                    : [],
+              customText:
+                askUserQuestion === "structured"
+                  ? undefined
+                  : freeText
+                    ? "East only"
+                    : " \t\n ",
+            },
+          ];
+          if (!freeText) {
+            answers.push({
+              question: schedule,
+              selectedOptions:
+                askUserQuestion === "mixed-whitespace" ? ["Weekly"] : [],
+              customText:
+                askUserQuestion === "structured"
+                  ? "After\nreview"
+                  : askUserQuestion === "whitespace"
+                    ? " \n\t "
+                    : undefined,
+            });
+          }
+          const result = { type: "ask_user_question_answers", answers };
+          const resultText = JSON.stringify(result);
+          yield* emit({
+            type: "item/result",
+            item_id,
+            content: [{ type: "text", text: resultText }],
+            ...(driver === "codex" ? { tool_result: result } : {}),
+            ...(driver === "claude"
+              ? {
+                  tool_result: {
+                    content: resultText,
+                    structuredContent: result,
+                  },
+                }
+              : {}),
+          });
+          break;
+        }
+        case "legacy":
+          yield* emit({
+            type: "item/result",
+            item_id,
+            content: [
+              {
+                type: "text",
+                text: `User has answered your questions: "${schedule}"="Weekly". "${region}"="${joinedRegions}".`,
+              },
+            ],
+          });
+          break;
+        case "native":
+          yield* emit({
+            type: "item/result",
+            item_id,
+            content: [
+              { type: "text", text: "User has answered your questions" },
+            ],
+            tool_result: {
+              answers: { [schedule]: "Weekly", [region]: joinedRegions },
+            },
+          });
+          break;
+        case "denied":
+          yield* emit({ type: "item/denied", item_id, by: "settingsRule" });
+          yield* emit({
+            type: "item/result",
+            item_id,
+            content: [{ type: "text", text: "Tool use was denied." }],
+            is_error: true,
+          });
+          break;
+        case "cancelled":
+          yield* emit({
+            type: "item/result",
+            item_id,
+            content: [
+              {
+                type: "text",
+                text: "The user doesn't want to proceed with this tool use.",
+              },
+            ],
+            is_error: true,
+          });
+          break;
+      }
+      if (driver !== "claude") {
+        yield* emit({ type: "turn/stop", model: "updated-model" });
+      }
+      return;
+    }
     if (topLevelSidechain === "block" && turn === 0) {
       yield* emit({
         type: "item/started",

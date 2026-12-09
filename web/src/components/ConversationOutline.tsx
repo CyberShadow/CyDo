@@ -3,6 +3,7 @@ import type { ConversationOutlineEntry } from "../conversationOutline";
 import { HistoryWindowRow } from "./HistoryWindowRow";
 import closeIcon from "../icons/close.svg?raw";
 import cydoIcon from "../icons/cydo.svg?raw";
+import questionIcon from "../icons/question.svg?raw";
 import { Modal } from "../overlay";
 
 export function ConversationOutline({
@@ -61,12 +62,15 @@ export function ConversationOutline({
         {entries.map((entry) => {
           const user = entry.kind === "user";
           const preview = entry.preview || "(no text)";
-          const { badge, cydoLabel, cydoLabelIsPreview } = entry;
+          const { badge, cydoLabel, cydoLabelIsPreview, questionCount } = entry;
+          const question = questionCount !== undefined;
+          const suffix =
+            question && questionCount > 1 ? ` (+${questionCount - 1})` : "";
           const title = cydoLabelIsPreview
             ? cydoLabel
             : cydoLabel
               ? `${cydoLabel}: ${preview}`
-              : preview;
+              : preview + suffix;
           return (
             <li
               key={entry.key}
@@ -87,13 +91,28 @@ export function ConversationOutline({
                 aria-label={
                   badge
                     ? `${badge.label} ${title}`
-                    : cydoLabelIsPreview || !entry.preview
+                    : cydoLabelIsPreview || (!question && !entry.preview)
                       ? title
                       : undefined
                 }
                 title={title}
               >
-                <span class="overview-text">
+                <span
+                  class={
+                    question
+                      ? "overview-text overview-question"
+                      : "overview-text"
+                  }
+                >
+                  {question && (
+                    <span
+                      class="action-icon"
+                      role="img"
+                      aria-label="Question"
+                      title="Question"
+                      dangerouslySetInnerHTML={{ __html: questionIcon }}
+                    />
+                  )}
                   {cydoLabel && (
                     <span
                       class="action-icon"
@@ -108,10 +127,15 @@ export function ConversationOutline({
                       {badge.label}
                     </span>
                   )}
-                  {entry.preview ? (
-                    preview
-                  ) : (
-                    <em class="overview-empty-preview">{preview}</em>
+                  <span class="overview-preview">
+                    {entry.preview ? (
+                      preview
+                    ) : (
+                      <em class="overview-empty-preview">{preview}</em>
+                    )}
+                  </span>
+                  {suffix && (
+                    <span class="overview-question-count">{suffix}</span>
                   )}
                 </span>
               </button>

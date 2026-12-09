@@ -1,4 +1,5 @@
 import { messageBadges } from "./components/MessageBadges";
+import { readAskUserQuestion } from "./askUserQuestion";
 import type { Block, TaskState } from "./types";
 import {
   canonicalUserTextFromContentAndMeta,
@@ -10,9 +11,11 @@ export interface ConversationOutlineEntry {
   badge?: ReturnType<typeof messageBadges>[number];
   cydoLabel?: string;
   cydoLabelIsPreview?: boolean;
+  questionCount?: number;
   preview: string;
   key: string;
   messageKey: string;
+  blockKey?: string;
   final: boolean;
 }
 
@@ -78,7 +81,45 @@ export function conversationOutline({
     } else if (msg.type === "assistant") {
       for (const key of msg.blockIds ?? []) {
         const block = blocks.get(key);
-        if (block?.type !== "text" || block.isSidechain) continue;
+        if (!block || block.isSidechain) continue;
+        if (block.type === "tool_use") {
+          const ask = readAskUserQuestion(block);
+          if (!ask) continue;
+          const { questions, answers } = ask;
+          entries.push({
+            kind: "agent",
+            questionCount: questions.length,
+            preview: outlinePreview(questions[0]!.question),
+            key,
+            messageKey: msg.id,
+            blockKey: key,
+            final: false,
+          });
+          if (!answers.some((answer) => answer !== undefined)) continue;
+          const preview = outlinePreview(
+            answers
+              .flatMap((value) =>
+                !value
+                  ? []
+                  : "joined" in value
+                    ? [value.joined]
+                    : [...value.selectedOptions, value.customText ?? ""],
+              )
+              .map(outlinePreview)
+              .filter(Boolean)
+              .join(" · "),
+          );
+          entries.push({
+            kind: "user",
+            preview,
+            key: `${key}:answer`,
+            messageKey: msg.id,
+            blockKey: key,
+            final: false,
+          });
+          continue;
+        }
+        if (block.type !== "text") continue;
         let preview = blockPreviews.get(block);
         if (preview === undefined) {
           preview = outlinePreview(block.text);
@@ -90,6 +131,7 @@ export function conversationOutline({
           preview,
           key,
           messageKey: msg.id,
+          blockKey: key,
           final: false,
         });
       }

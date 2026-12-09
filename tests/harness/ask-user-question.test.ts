@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
-import { taskView } from "../../web/src/headless/render";
+import { conversationOverviewView, taskView } from "../../web/src/headless/render";
 import { harnessTest } from "../lib/harness";
 
 harnessTest(
@@ -182,5 +182,52 @@ harnessTest(
           .find((block) => block.result)?.result,
     );
     assert.ok(!result.isError);
+  },
+);
+
+// All test agents support the CyDo MCP AskUserQuestion tool.
+harnessTest(
+  "shows AskUserQuestion and its answer in the conversation overview",
+  {},
+  async ({ client, agentType }) => {
+    const tid = await client.createTask(
+      agentType,
+      "call askuserquestion-overview",
+    );
+    await client.waitFor(
+      "pending AskUserQuestion with its tool call",
+      () =>
+        client.tasks.get(tid)?.pendingAskUser &&
+        client.toolBlocks(tid, "cydo:AskUserQuestion").length > 0,
+    );
+
+    const view = conversationOverviewView(client, tid);
+    const question = view.locator("li.overview-final").filter({
+      has: view.locator(".overview-question"),
+    });
+    const followingUserRow = view.locator(
+      "li.overview-final + li.overview-user",
+    );
+    await expect(question).toHaveCount(1);
+    await expect(question.locator(".overview-preview")).toHaveText(
+      "Which regions should we include in the quarterly planning report for the team?",
+    );
+    await expect(question.locator(".overview-question-count")).toHaveText(
+      "(+1)",
+    );
+    await expect(followingUserRow).toHaveCount(0);
+
+    client.answerAskUserQuestion(tid, [
+      { selectedOptions: ["East, Central", "West"], customText: "Skip holidays" },
+      { selectedOptions: ["Weekly"] },
+    ]);
+    await client.waitFor("AskUserQuestion result", () =>
+      client
+        .toolBlocks(tid, "cydo:AskUserQuestion")
+        .find((block) => block.result),
+    );
+    await expect(followingUserRow).toHaveText(
+      "East, Central · West · Skip holidays · Weekly",
+    );
   },
 );

@@ -194,6 +194,119 @@ describe("conversation overview", () => {
     expect.unreachable("The replay stream must start the second turn's text");
   });
 
+  it.each(["claude", "pi", "codex"] as const)(
+    "previews questions as %s supplies the tool input",
+    (driver) => {
+      let task = replayInitialState(driver);
+      const snapshots = [];
+      for (const op of replayStream(driver, 1, {
+        askUserQuestion: "pending",
+      })) {
+        if (op.kind !== "event") continue;
+        if (op.event.type === "turn/stop") break;
+        task = reduceMessage(task, op.event, op.seq, op.ts, op.refs);
+        if (
+          !("item_id" in op.event) ||
+          op.event.item_id !== "overview-question"
+        )
+          continue;
+        snapshots.push(
+          conversationOutline(task)
+            .filter(({ questionCount }) => questionCount !== undefined)
+            .map(({ preview, questionCount }) => [preview, questionCount]),
+        );
+      }
+
+      const first = [["Which regions?", 1]];
+      const both = [["Which regions?", 2]];
+      expect(snapshots).toEqual(
+        driver === "codex"
+          ? [both, both]
+          : [[], first, first, first, first, first, first, both, both, both],
+      );
+    },
+  );
+
+  it.each([
+    ["claude", "structured", "East, Central · West · After review"],
+    ["codex", "structured", "East, Central · West · After review"],
+    ["codex", "legacy", "East, Central, West · Weekly"],
+    ["pi", "free-text", "East only"],
+    ["codex", "mixed-whitespace", "East · Weekly"],
+    ["codex", "whitespace", ""],
+    ["claude", "native", "East, Central, West · Weekly"],
+    ["claude", "cancelled", null],
+    ["claude", "denied", null],
+  ] as const)(
+    "lists the question and previews its %s %s outcome",
+    (driver, outcome, preview) => {
+      let task = replayInitialState(driver);
+      const lifecycle = [];
+      for (const op of replayStream(driver, 1, { askUserQuestion: outcome })) {
+        if (op.kind !== "event") continue;
+        task = reduceMessage(task, op.event, op.seq, op.ts, op.refs);
+        if (op.event.type === "turn/stop") {
+          lifecycle.push(op.event.type);
+          if (driver === "claude") {
+            const rows = conversationOutline(task);
+            expect(rows.at(-1)).toMatchObject({
+              kind: "agent",
+              preview: "Which regions?",
+              final: true,
+            });
+          }
+        } else if (
+          (op.event.type === "item/result" ||
+            op.event.type === "item/denied") &&
+          op.event.item_id === "overview-question"
+        ) {
+          lifecycle.push(op.event.type);
+        }
+      }
+      const resolution =
+        outcome === "denied" ? ["item/denied", "item/result"] : ["item/result"];
+      expect(lifecycle).toEqual(
+        driver === "claude"
+          ? ["turn/stop", ...resolution]
+          : [...resolution, "turn/stop"],
+      );
+
+      const rows = conversationOutline(task);
+      const questionIndex = rows.findIndex(
+        (entry) => entry.questionCount !== undefined,
+      );
+      const question = rows[questionIndex]!;
+      expect(
+        task.messages.find(({ id }) => id === question.messageKey)?.streaming,
+      ).toBe(false);
+      expect(rows[questionIndex - 1]).toMatchObject({
+        kind: "agent",
+        preview: "Generated text 1015568748 delta",
+        final: false,
+      });
+      expect(question).toMatchObject({
+        kind: "agent",
+        questionCount: outcome === "free-text" ? 1 : 2,
+        preview: "Which regions?",
+        final: true,
+      });
+      expect(question.blockKey).toBe(task.itemIdMap.get("overview-question"));
+      expect(rows.slice(questionIndex + 1)).toMatchObject(
+        preview === null
+          ? []
+          : [
+              {
+                kind: "user",
+                preview,
+                final: false,
+                messageKey: question.messageKey,
+                blockKey: question.blockKey,
+              },
+            ],
+      );
+    },
+  );
+
   it("collapses whitespace and truncates by Unicode code point", () => {
     const text = "🙂".repeat(76);
     expect(outlinePreview(`\uFEFF a\t\nb \u00a0${text}界`)).toBe(`a b ${text}`);

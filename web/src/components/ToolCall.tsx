@@ -13,11 +13,7 @@ import {
 import { h, Fragment, ComponentChildren } from "preact";
 import { memo } from "preact/compat";
 import { useState, useEffect, useRef } from "preact/hooks";
-import type {
-  AgentContextEvent,
-  AskUserQuestionResultAnswer,
-  ItemPermissionStage,
-} from "../protocol";
+import type { AgentContextEvent, ItemPermissionStage } from "../protocol";
 import type { CarrierWait } from "../generated/protocol";
 import type {
   ItemEnrichment,
@@ -26,7 +22,18 @@ import type {
   ToolResult,
   ToolResultContent,
 } from "../types";
-import { qualifiedToolKey, toolIs } from "../toolIdentity";
+import {
+  askAnswerReaders,
+  decodeAskQuestions,
+  type AskAnswer,
+  type AskQuestions,
+} from "../askUserQuestion";
+import {
+  cydoAskQuestionKey,
+  nativeAskQuestionKey,
+  qualifiedToolKey,
+  toolIs,
+} from "../toolIdentity";
 import {
   highlightClass,
   type Highlight,
@@ -245,6 +252,7 @@ interface Props {
   toolSource?: string;
   driver?: string;
   toolUseId?: string;
+  outlineKey?: string;
   input: Record<string, unknown>;
   result?: ToolResult;
   contextRecords?: readonly AgentContextEvent[];
@@ -650,150 +658,6 @@ function TaskSpecsInput({
       })}
     </Fragment>
   );
-}
-
-const decodeAskOption = object((fields) => {
-  const label = fields.take("label", text);
-  if (label === undefined) return undefined;
-  return { label, description: fields.take("description", text) };
-});
-
-const decodeAskQuestion = object((fields) => {
-  const question = fields.take("question", text);
-  const options = fields.take(
-    "options",
-    arrayOf(decodeAskOption, { nonEmpty: true }),
-  );
-  if (question === undefined || options === undefined) return undefined;
-  return {
-    question,
-    options,
-    header: fields.take("header", text),
-    multiSelect: fields.take("multiSelect", oneOf(true)),
-  };
-});
-
-type AskQuestions = NonNullable<ReturnType<typeof decodeAskQuestion>>[];
-type AskAnswer = { joined: string } | AskUserQuestionResultAnswer | undefined;
-
-function nativeAskAnswers(
-  questions: AskQuestions,
-  result?: ToolResult,
-): AskAnswer[] {
-  const tur = result?.toolResult as Record<string, unknown> | undefined;
-  const answers =
-    tur?.answers && typeof tur.answers === "object"
-      ? new Map(Object.entries(tur.answers))
-      : undefined;
-  return questions.map(({ question }) => {
-    const joined: unknown = answers?.get(question);
-    return typeof joined === "string" ? { joined } : undefined;
-  });
-}
-
-function legacyAskAnswers(questions: string[], body: string) {
-  const answers = new Map<string, string>();
-
-  if (questions.length > 0) {
-    for (const question of questions) {
-      const marker = `"${question}"="`;
-      const start = body.indexOf(marker);
-      if (start < 0) continue;
-      const valueStart = start + marker.length;
-      for (let i = valueStart; i < body.length; i++) {
-        if (body[i] !== '"') continue;
-        const next = body[i + 1];
-        if (next === "." || next === undefined) {
-          answers.set(question, body.slice(valueStart, i));
-          break;
-        }
-      }
-    }
-    if (answers.size > 0) return answers;
-  }
-
-  let cursor = 0;
-  while (cursor < body.length) {
-    const start = body.indexOf('"', cursor);
-    if (start < 0) break;
-    const keyValueSep = body.indexOf('"="', start + 1);
-    if (keyValueSep < 0) break;
-
-    const key = body.slice(start + 1, keyValueSep);
-    const valueStart = keyValueSep + 3;
-    let valueEnd = -1;
-    for (let i = valueStart; i < body.length; i++) {
-      if (body[i] !== '"') continue;
-      const next = body[i + 1];
-      if (next === "." || next === undefined) {
-        valueEnd = i;
-        break;
-      }
-    }
-    if (valueEnd < 0) break;
-
-    const value = body.slice(valueStart, valueEnd);
-    answers.set(key, value);
-
-    cursor = valueEnd + 1;
-    if (body[cursor] === ".") cursor++;
-    if (body[cursor] === " ") cursor++;
-  }
-  return answers;
-}
-
-const decodeAskAnswer = object((fields) => {
-  const question = fields.take("question", text);
-  const selectedOptions = fields.take("selectedOptions", arrayOf(string));
-  const customText = fields.take("customText", string);
-  if (question === undefined || selectedOptions === undefined) return undefined;
-  return { question, selectedOptions, customText };
-});
-
-const decodeAskResult = object((fields) => {
-  if (fields.take("type", oneOf("ask_user_question_answers")) === undefined)
-    return undefined;
-  const answers = fields.take("answers", arrayOf(decodeAskAnswer));
-  if (
-    answers === undefined ||
-    answers.some(({ rest }) => Object.hasOwn(rest, "customText"))
-  )
-    return undefined;
-  return { answers };
-});
-
-function cydoAskAnswers(
-  questions: AskQuestions,
-  result?: ToolResult,
-): AskAnswer[] {
-  if (!result || result.isError) return [];
-  const resultText = extractResultText(result.content);
-  if (resultText == null) return [];
-  const prefix = "User has answered your questions: ";
-  if (resultText.startsWith(prefix)) {
-    const answers = legacyAskAnswers(
-      questions.map(({ question }) => question),
-      resultText.slice(prefix.length),
-    );
-    return questions.map(({ question }) => {
-      const joined = answers.get(question);
-      return joined === undefined ? undefined : { joined };
-    });
-  }
-
-  let value: unknown;
-  try {
-    value = JSON.parse(resultText);
-  } catch {
-    return [];
-  }
-  const answers = decodeAskResult(value)?.answers;
-  if (
-    answers?.length !== questions.length ||
-    answers.some(({ question }, i) => question !== questions[i]!.question)
-  )
-    return [];
-  return answers;
 }
 
 function AskUserQuestionInput({
@@ -1458,9 +1322,11 @@ const todoView: ToolInputView = (fields) => {
 };
 
 const askQuestionView =
-  (lookup: typeof nativeAskAnswers): ToolInputView =>
-  (fields, { result }) => {
-    const questions = fields.take("questions", arrayOf(decodeAskQuestion));
+  (key: keyof typeof askAnswerReaders): ToolInputView =>
+  (fields, { result, streaming }) => {
+    const questions = fields.take("questions", (value) =>
+      decodeAskQuestions(value, streaming),
+    );
     if (questions === undefined) return null;
     const caption =
       questions.length === 1
@@ -1471,7 +1337,7 @@ const askQuestionView =
       body: (
         <AskUserQuestionInput
           questions={questions}
-          answers={lookup(questions, result)}
+          answers={askAnswerReaders[key](questions, result)}
         />
       ),
     };
@@ -1845,7 +1711,7 @@ export const toolInputViews: Readonly<Record<string, ToolInputView>> = {
   "claude/Edit": editView,
   "claude/Write": writeView("file_path"),
   "claude/TodoWrite": todoView,
-  "claude/AskUserQuestion": askQuestionView(nativeAskAnswers),
+  [nativeAskQuestionKey]: askQuestionView(nativeAskQuestionKey),
   "claude/ExitPlanMode": markdownView("plan"),
   "claude/Task": taskPromptView("subagent_type", "agent_type"),
   "claude/Agent": taskPromptView("agent_type", "agentType", true),
@@ -1880,7 +1746,7 @@ export const toolInputViews: Readonly<Record<string, ToolInputView>> = {
   "pi/ls": fileSearchView(true),
   "cydo:Bash": shellView(),
   "cydo:UnsandboxedCommand": shellView("unsandboxed"),
-  "cydo:AskUserQuestion": askQuestionView(cydoAskAnswers),
+  [cydoAskQuestionKey]: askQuestionView(cydoAskQuestionKey),
   "cydo:CreateTask": createTaskView,
   "cydo:Ask": markdownView("message"),
   "cydo:Answer": markdownView("message"),
@@ -2241,7 +2107,7 @@ const defaultExpandedTools = new Set([
   "codex/exec_command",
   "claude/ExitPlanMode",
   "claude/TodoWrite",
-  "claude/AskUserQuestion",
+  nativeAskQuestionKey,
   "claude/WebFetch",
   "claude/Task",
   "claude/Agent",
@@ -2251,7 +2117,7 @@ const defaultExpandedTools = new Set([
   "cydo:Answer",
   "cydo:Request",
   "cydo:Handoff",
-  "cydo:AskUserQuestion",
+  cydoAskQuestionKey,
   "cydo:UnsandboxedCommand",
   "cydo:Bash", // CyDo MCP Bash tool (used by Copilot/Codex)
   "claude/SendMessage",
@@ -2324,10 +2190,7 @@ function defaultResultExpanded(
   return defaultExpandedResults.has(qualifiedToolKey(name, toolServer, driver));
 }
 
-const askToolNames = new Set([
-  "claude/AskUserQuestion",
-  "cydo:AskUserQuestion",
-]);
+const askToolNames = new Set([nativeAskQuestionKey, cydoAskQuestionKey]);
 
 export function resultTaskCaption(
   tool: string,
@@ -2543,6 +2406,7 @@ export const ToolCall = memo(
     toolServer,
     driver,
     toolUseId,
+    outlineKey,
     input,
     result,
     contextRecords,
@@ -2820,6 +2684,7 @@ export const ToolCall = memo(
     const taskFinished = taskFailed || nativeTask?.status === "completed";
     return (
       <div
+        data-outline-key={outlineKey}
         id={toolUseId ? `tool-${toolUseId}` : undefined}
         class={`tool-call${streaming ? " streaming" : ""}${
           (nativeTask ? taskFailed : result?.isError) ? " tool-error" : ""

@@ -1051,6 +1051,18 @@ button.task-bar-title {
   white-space: pre;
   text-overflow: ellipsis;
 }
+.overview-question {
+  display: flex;
+  align-items: center;
+}
+.overview-question .overview-preview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.overview-question .action-icon,
+.overview-question-count {
+  flex-shrink: 0;
+}
 .overview-empty-preview {
   color: var(--text-dim);
 }

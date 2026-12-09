@@ -312,9 +312,11 @@ function SessionViewInner({
         `[data-outline-key="${CSS.escape(entry.messageKey)}"]`,
       );
       const target =
-        entry.kind === "user" || row?.classList.contains("show-source")
+        entry.blockKey === undefined || row?.classList.contains("show-source")
           ? row
-          : row?.querySelector(`[data-outline-key="${CSS.escape(entry.key)}"]`);
+          : row?.querySelector(
+              `[data-outline-key="${CSS.escape(entry.blockKey)}"]`,
+            );
       if (!target)
         throw new Error(`Missing conversation overview target: ${entry.key}`);
       target.scrollIntoView({ block: "start" });

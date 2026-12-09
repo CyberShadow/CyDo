@@ -72,6 +72,20 @@ const task = {
   description: "Sample task description",
   subagent_type: "sample-agent",
 };
+const questionText =
+  (selector: string) =>
+  (value: unknown): DerivedRendering | undefined =>
+    typeof value === "string" ? { selector, text: value } : undefined;
+
+const questionMarkdown =
+  (selector: string, section: string) =>
+  (value: unknown): DerivedRendering | undefined =>
+    typeof value === "string"
+      ? value.trim()
+        ? { selector: `${selector} p`, text: value }
+        : { selector: section, absent: `${selector} p` }
+      : undefined;
+
 const question = {
   sample: {
     questions: [
@@ -87,6 +101,16 @@ const question = {
   },
   nested: ["questions.0", "questions.0.options.0"],
   derived: {
+    "questions.0.question": questionMarkdown(
+      ".ask-question-text",
+      ".ask-question",
+    ),
+    "questions.0.header": questionText(".ask-question-header"),
+    "questions.0.options.0.label": questionText(".ask-option-label"),
+    "questions.0.options.0.description": questionMarkdown(
+      ".ask-option-desc",
+      ".ask-option",
+    ),
     "questions.0.multiSelect": (value: unknown) =>
       value === true
         ? { selector: ".ask-multi-hint", text: "Multiple selections allowed" }

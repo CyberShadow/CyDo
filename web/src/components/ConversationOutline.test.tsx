@@ -3,6 +3,7 @@
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConversationOutlineEntry } from "../conversationOutline";
+import { closeSnapshots, snapshot } from "../headless/snapshot";
 import { ownedRoots } from "../test-support/preactAct";
 import { ConversationOutline } from "./ConversationOutline";
 
@@ -14,8 +15,9 @@ beforeEach(() => {
   }));
 });
 
-afterEach(() => {
+afterEach(async () => {
   vi.unstubAllGlobals();
+  await closeSnapshots();
 });
 
 const entries: ConversationOutlineEntry[] = [
@@ -85,7 +87,7 @@ describe("ConversationOutline", () => {
         />,
         root,
       );
-      const button = root.querySelector("ol button")!;
+      const button = root.querySelector<HTMLButtonElement>("ol button")!;
       const badge = button.querySelector(".meta-badge");
       expect(badge?.classList.contains(label)).toBe(true);
       expect(badge?.textContent).toBe(label);
@@ -111,7 +113,7 @@ describe("ConversationOutline", () => {
       />,
       root,
     );
-    const button = root.querySelector("ol button")!;
+    const button = root.querySelector<HTMLButtonElement>("ol button")!;
     const icon = button.querySelector('[role="img"]');
     expect(icon?.getAttribute("aria-label")).toBe("Task result");
     expect(icon?.querySelector("svg")).toBeTruthy();
@@ -138,12 +140,90 @@ describe("ConversationOutline", () => {
       />,
       root,
     );
-    const button = root.querySelector("ol button")!;
+    const button = root.querySelector<HTMLButtonElement>("ol button")!;
     expect(button.getAttribute("aria-label")).toBe(label);
     expect(button.title).toBe(label);
     expect(button.textContent.trim()).toBe("Task result");
     expect(button.querySelector('[aria-hidden="true"] svg')).toBeTruthy();
   });
+
+  it.each([false, true])(
+    "keeps the named question icon when final is %s",
+    async (final) => {
+      const root = roots.create();
+      const onSelect = vi.fn();
+      const question: ConversationOutlineEntry = {
+        key: "ask",
+        messageKey: "reply",
+        blockKey: "ask",
+        kind: "agent",
+        questionCount: 2,
+        preview: "Which regions?",
+        final,
+      };
+      const answer: ConversationOutlineEntry = {
+        key: "ask:answer",
+        messageKey: "reply",
+        blockKey: "ask",
+        kind: "user",
+        preview: "East, Central · Weekly",
+        final: false,
+      };
+      roots.render(
+        <ConversationOutline
+          entries={[question, answer]}
+          onSelect={onSelect}
+          onClose={vi.fn()}
+        />,
+        root,
+      );
+
+      const [questionButton, answerButton] =
+        root.querySelectorAll<HTMLButtonElement>("ol button");
+      expect(questionButton!.parentElement?.className).toBe(
+        final ? "overview-final" : "overview-intermediate",
+      );
+      expect(questionButton!.className).toBe("assistant-message");
+      expect(
+        questionButton!.querySelector(".overview-preview")?.textContent,
+      ).toBe(question.preview);
+      expect(
+        questionButton!
+          .querySelector(".overview-question-count")
+          ?.textContent.trim(),
+      ).toBe("(+1)");
+      expect(questionButton!.title).toBe("Which regions? (+1)");
+      const { document, injected } = snapshot(root.innerHTML);
+      // Happy DOM does not supply the browser default for visibility.
+      document.body.style.visibility = "visible";
+      const button = document.querySelector("ol button")!;
+      const accessibleName = await injected.expect(
+        button,
+        {
+          expression: "to.have.accessible.name",
+          expectedText: [
+            { regexSource: /^Question ?Which regions\? \(\+1\)$/.source },
+          ],
+        },
+        [button],
+      );
+      expect(accessibleName).toMatchObject({ matches: true });
+      const icons = questionButton!.querySelectorAll(
+        '[role="img"][aria-label="Question"][title="Question"]',
+      );
+      expect(icons).toHaveLength(1);
+      expect(icons[0]!.querySelector("svg")).toBeTruthy();
+
+      expect(answerButton!.className).toBe("user-message");
+      expect(answerButton!.textContent).toBe(answer.preview);
+      expect(answerButton!.querySelector('[role="img"]')).toBeNull();
+      await act(() => {
+        questionButton!.click();
+        answerButton!.click();
+      });
+      expect(onSelect.mock.calls).toEqual([[question], [answer]]);
+    },
+  );
 
   it("describes empty previews", () => {
     const root = roots.create();

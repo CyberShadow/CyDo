@@ -1,3 +1,5 @@
+import { ConversationOutline } from "../components/ConversationOutline";
+import { conversationOutline } from "../conversationOutline";
 import type { TaskState } from "../types";
 import { hasDraftText } from "../ordinaryDraftStore";
 import { createDraftImageUploads } from "../draftImageUploads";
@@ -446,6 +448,20 @@ export function taskView(
   );
   navigation.set(view, { client, welcome: false });
   return view;
+}
+
+// SessionView opens the overview through browser interaction. Render the
+// overview directly from the same reduced conversation in this probe.
+export function conversationOverviewView(client: HarnessClient, tid: number) {
+  return new ProbeView(client.waitFor.bind(client), () =>
+    renderToString(
+      <ConversationOutline
+        entries={conversationOutline(client.tasks.get(tid)!)}
+        onSelect={unexpectedInteraction}
+        onClose={unexpectedInteraction}
+      />,
+    ),
+  );
 }
 
 export function messageListView(client: HarnessClient, tid: number) {

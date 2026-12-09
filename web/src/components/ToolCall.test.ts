@@ -1130,15 +1130,49 @@ describe("tool input views", () => {
     },
   );
 
-  it("keeps an empty AskUserQuestion options array visible", () => {
+  it("renders a free-text AskUserQuestion as a question", () => {
     const root = roots.create();
     const questions = [{ question: "Sample question", options: [] }];
     renderInput(root, toolInputFixtures["claude/AskUserQuestion"]!, {
       questions,
     });
     expect(
-      fieldRows(root, "questions")[0]?.querySelector("pre")?.textContent,
-    ).toBe(JSON.stringify(questions, null, 2));
+      root.querySelector(".ask-question .ask-question-text")?.textContent,
+    ).toBe("Sample question");
+    expect(root.querySelectorAll(".ask-question .ask-option")).toHaveLength(0);
+  });
+
+  it.each([
+    {
+      label: "renders only the valid prefix while streaming",
+      streaming: true,
+      renderedQuestions: ["First question"],
+    },
+    {
+      label: "rejects the entire malformed list after completion",
+      streaming: false,
+      renderedQuestions: [],
+    },
+  ])("AskUserQuestion $label", ({ streaming, renderedQuestions }) => {
+    const root = roots.create();
+    const fixture = toolInputFixtures["claude/AskUserQuestion"]!;
+    renderInput(
+      root,
+      { ...fixture, ctx: { streaming } },
+      {
+        questions: [
+          { question: "First question", options: [] },
+          { header: "Incomplete question" },
+          { question: "Last question", options: [] },
+        ],
+      },
+    );
+    expect(
+      Array.from(
+        root.querySelectorAll(".ask-question-text"),
+        (question) => question.textContent,
+      ),
+    ).toEqual(renderedQuestions);
   });
 
   it.each([

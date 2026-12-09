@@ -5,6 +5,9 @@
 // helpers produce qualified keys that incorporate the driver name for built-ins
 // and the MCP server name for MCP tools, preventing cross-agent mismatches.
 
+export const nativeAskQuestionKey = "claude/AskUserQuestion";
+export const cydoAskQuestionKey = "cydo:AskUserQuestion";
+
 /** Produce a qualified key for a tool, incorporating driver name for built-ins.
  *  MCP tools: "server:name" (e.g. "cydo:Task")
  *  Agent built-ins: "driver/name" (e.g. "claude/Bash", "codex/fileChange")
