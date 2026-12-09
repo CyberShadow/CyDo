@@ -236,13 +236,18 @@ class McpServerImpl : McpProtocol
 	{
 		auto promise = new Promise!SO;
 
-		auto itemId = params.meta.claudeToolUseId.length ? params.meta.claudeToolUseId : params.meta.callId;
-		enforce(!params.meta.callId.length || params.meta.callId == itemId,
-			"Conflicting tool-call IDs in Claude and Codex metadata");
+		string itemId;
+		foreach (candidate; [params.meta.claudeToolUseId, params.meta.callId, params.meta.copilotToolCallId])
+		{
+			if (!candidate.length)
+				continue;
+			enforce(!itemId.length || itemId == candidate, "Conflicting tool-call IDs in MCP metadata");
+			itemId = candidate;
+		}
 		if (!itemId.length && !allowEmptyCallId)
 		{
 			promise.reject(new JsonRpcException(JsonRpcErrorCode.invalidParams,
-				"Missing tool-call ID in _meta: expected claudecode/toolUseId or callId"));
+				"Missing tool-call ID in _meta: expected claudecode/toolUseId, callId, or com.github.copilot/toolCallId"));
 			return promise;
 		}
 
@@ -340,6 +345,7 @@ struct ToolsCallMeta
 {
 	@JSONOptional SO progressToken;
 	@JSONName("claudecode/toolUseId") @JSONOptional string claudeToolUseId;
+	@JSONName("com.github.copilot/toolCallId") @JSONOptional string copilotToolCallId;
 	@JSONOptional string callId;
 }
 
@@ -468,11 +474,14 @@ unittest
 		.jsonParse!ToolsCallParams;
 	auto codexParams = `{"name":"Task","arguments":{},"_meta":{"callId":"call_y","itemId":"fc_unrelated","progressToken":42,"x-codex-turn-metadata":{}}}`
 		.jsonParse!ToolsCallParams;
+	auto copilotParams = `{"name":"Bash","arguments":{},"_meta":{"com.github.copilot/toolCallId":"call_z","progressToken":1}}`
+		.jsonParse!ToolsCallParams;
 	auto noTokenParams = `{"name":"Task","arguments":{}}`.jsonParse!ToolsCallParams;
 	assert(claudeParams.meta.claudeToolUseId == "toolu_x");
 	assert(toJson(claudeParams.meta.progressToken) == "1");
 	assert(codexParams.meta.callId == "call_y");
 	assert(toJson(codexParams.meta.progressToken) == "42");
+	assert(copilotParams.meta.copilotToolCallId == "call_z");
 	assert(!noTokenParams.meta.progressToken);
 
 	auto stringToken = buildProgressNotification(`"token"`.jsonParse!SO, 1);
@@ -539,7 +548,74 @@ unittest
 	auto error = response.error.get;
 	assert(error.code == JsonRpcErrorCode.invalidParams);
 	assert(error.message.canFind("_meta") && error.message.canFind("claudecode/toolUseId")
-		&& error.message.canFind("callId"), error.message);
+		&& error.message.canFind("callId")
+		&& error.message.canFind("com.github.copilot/toolCallId"), error.message);
+}
+
+unittest
+{
+	import std.algorithm.searching : canFind;
+
+	auto proxy = new McpServerImpl("/unused", "17", "0.0.42", (JsonRpcRequest) {
+		assert(false, "unexpected progress notification");
+	});
+	auto request = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"Ask","arguments":{},"_meta":{"com.github.copilot/toolCallId":"copilot_call","callId":"codex_call"}}}`
+		.jsonParse!JsonRpcRequest;
+	JsonRpcResponse response;
+	proxy.handleRequest(request).then((JsonRpcResponse value) { response = value; }).ignoreResult();
+	assert(proxy.inFlight.length == 0, "call with conflicting metadata reached backend forwarding");
+	socketManager.loop();
+
+	assert(response.id.toJson() == "7");
+	assert(response.isError);
+	auto error = response.error.get;
+	assert(error.message.canFind("Conflicting tool-call IDs"), error.message);
+}
+
+unittest
+{
+	import std.path : buildPath;
+	import std.socket : AddressFamily, AddressInfo, ProtocolType, SocketType, UnixAddress;
+	import ae.net.http.common : HttpRequest;
+	import ae.net.http.responseex : HttpResponseEx;
+	import ae.net.http.server : HttpServer, HttpServerConnection;
+	import ae.sys.dataset : joinData;
+
+	auto scratch = TestDir("m");
+	auto socketPath = buildPath(scratch.path, "s");
+	auto backend = new HttpServer(hangTimeout);
+	backend.listen([AddressInfo(AddressFamily.UNIX, SocketType.STREAM,
+		cast(ProtocolType) 0, new UnixAddress(socketPath), socketPath)]);
+	auto guard = HangGuard("Copilot tools/call response", { backend.close(); });
+	scope (exit) guard.cancel();
+	enum result = `{"content":[{"type":"text","text":"tool output"}]}`;
+	BackendToolCall[] forwarded;
+	backend.handleRequest = (HttpRequest request, HttpServerConnection conn) {
+		assert(request.resource == "/mcp/call");
+		auto body = cast(string) request.data[].joinData().toGC();
+		forwarded ~= body.jsonParse!BackendToolCall;
+		conn.sendResponse((new HttpResponseEx).serveData(result));
+	};
+
+	auto proxy = new McpServerImpl(socketPath, "17", "0.0.42", (JsonRpcRequest) {
+		assert(false, "unexpected progress notification");
+	});
+	auto request = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"Ask","arguments":{},"_meta":{"com.github.copilot/toolCallId":"copilot_call"}}}`
+		.jsonParse!JsonRpcRequest;
+	JsonRpcResponse response;
+	proxy.handleRequest(request).then((JsonRpcResponse value) {
+		response = value;
+		guard.cancel();
+		backend.close();
+	}).ignoreResult();
+	socketManager.loop();
+
+	guard.assertNotFired();
+	assert(response.id.toJson() == "7");
+	assert(!response.isError);
+	assert(response.result.toJson() == result);
+	assert(forwarded.length == 1);
+	assert(forwarded[0].item_id == "copilot_call", forwarded[0].item_id);
 }
 
 unittest
