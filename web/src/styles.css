@@ -132,7 +132,8 @@
 
 .agent-picker {
   margin-top: 12px;
-  max-width: min(100%, 640px);
+  width: 100%;
+  max-width: 640px;
   padding: 8px 12px;
   background: var(--bg-secondary);
   color: var(--text);

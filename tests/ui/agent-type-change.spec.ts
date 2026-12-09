@@ -64,6 +64,10 @@ test("changing agent type after draft creation updates backend", async ({
   // Agent picker should be visible in draft mode
   await expect(page.locator(".agent-picker")).toBeVisible();
 
+  const agentPicker = (await page.locator(".agent-picker").boundingBox())!;
+  const taskTypePicker = (await page.locator(".task-type-picker").boundingBox())!;
+  expect(agentPicker.width).toBe(taskTypePicker.width);
+
   const before = await snapshotTids(page);
 
   // Type something to create a draft task
