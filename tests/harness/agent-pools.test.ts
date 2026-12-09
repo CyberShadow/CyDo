@@ -11,6 +11,14 @@ import type { TestBackend } from "../lib/backend";
 import { writeTestConfig } from "../lib/config";
 import { harnessTest } from "../lib/harness";
 import { endTask } from "../lib/session-lifecycle";
+import {
+  codexUsageLimits,
+  codexUsageWindow,
+  configureOAuth,
+  setCodexUsage,
+  setUsage as setClaudeUsage,
+  writeCodexChatgptProfile,
+} from "../lib/plan-usage";
 
 const workspace = "/tmp/cydo-test-workspace";
 const configPath = "/tmp/playwright-home/.config/cydo/config.yaml";
@@ -33,6 +41,10 @@ const scoreFormula = `
 const driver = parseTestAgent(process.env.CYDO_TEST_AGENT ?? "claude");
 const profile = (member: string) => `/tmp/pool-profile-${member}`;
 function poolConfig(reloaded = false, score = false) {
+  const polling =
+    score && driver === "codex"
+      ? "    usage_polling_period: {turns: 1}\n"
+      : "";
   return `default_agent: ${driver}
 workspaces:
   local: {root: ${workspace}}
@@ -43,11 +55,11 @@ agents:
     driver: ${driver}
     sandbox:
       env: {${profileVars[driver]}: ${profile("a")}, POOL_TEST_MEMBER: pool-profile-a}
-  b:
+${polling}  b:
     driver: ${driver}
     sandbox:
       env: {${profileVars[driver]}: ${profile("b")}, POOL_TEST_MEMBER: pool-profile-b}
-  rr:
+${polling}  rr:
     display_name: ${reloaded ? "Reloaded rotation" : "Rotation"}
     pool:
       strategy: round_robin
@@ -582,31 +594,45 @@ harnessTest(
 );
 
 async function setUsage(
-  member: string,
-  fiveHour: number,
-  sevenDay?: number,
+  agentType: AgentType,
+  member: "a" | "b",
+  primary: number,
+  secondary?: number,
   resetSeconds = 18_000,
 ) {
-  const response = await fetch("http://127.0.0.1:9000/api/claude-usage", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      token: `pool-token-${member}`,
-      status: 200,
-      body: {
-        five_hour: { utilization: fiveHour },
+  const token = `pool-token-${member}`;
+  if (agentType === "claude") {
+    await setClaudeUsage(
+      {
+        five_hour: { utilization: primary },
         seven_day:
-          sevenDay === undefined
+          secondary === undefined
             ? null
             : {
-                utilization: sevenDay,
+                utilization: secondary,
                 resets_at: new Date(Date.now() + 7 * 86_400_000).toISOString(),
               },
       },
-      fiveHourResetAfterSeconds: resetSeconds,
-    }),
-  });
-  assert.equal(response.status, 204);
+      resetSeconds,
+      token,
+    );
+  } else {
+    const now = Math.floor(Date.now() / 1000);
+    const weeklyOnly = member === "a";
+    await setCodexUsage(
+      {
+        plan_type: weeklyOnly ? "pro" : "plus",
+        rate_limit: codexUsageLimits(
+          codexUsageWindow(primary, weeklyOnly ? 10080 : 300, now + resetSeconds),
+          weeklyOnly ? null : codexUsageWindow(secondary ?? 0, 10080, now + 604_800),
+        ),
+        credits: null,
+        additional_rate_limits: null,
+      },
+      200,
+      token,
+    );
+  }
 }
 
 function waitForUsage(
@@ -631,15 +657,16 @@ function waitForUsage(
   );
 }
 
-// Only Claude exposes the plan-usage capability.
+// Scoring requires a driver with authenticated plan usage.
 harnessTest(
   "score uses each member's polled usage and picks the earliest exhausted reset",
   {
-    only: ["claude"],
-    because: "Only Claude exposes the plan-usage capability",
+    only: ["claude", "codex"],
+    because: "Exercises polling and scoring with authenticated plan limits",
     cydoConfig: poolConfig(false, true),
     backendEnv: {
       ANTHROPIC_API_KEY: "",
+      OPENAI_API_KEY: "",
       CLAUDE_CODE_OAUTH_TOKEN: "",
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "",
       HTTPS_PROXY: "http://127.0.0.1:9000",
@@ -648,41 +675,33 @@ harnessTest(
   },
   async ({ client, agentType, backend }) => {
     setupProfiles(agentType, backend);
+    const primaryId = agentType === "claude" ? "five_hour" : "codex:primary";
+    const secondaryId = agentType === "claude" ? "seven_day" : "codex:secondary";
     for (const member of ["a", "b"]) {
-      writeFileSync(
-        join(profile(member), ".credentials.json"),
-        JSON.stringify({
-          claudeAiOauth: {
-            accessToken: `pool-token-${member}`,
-            refreshToken: "fake",
-            expiresAt: Date.now() + 86_400_000,
-            scopes: ["user:profile", "user:inference"],
-            subscriptionType: "max",
-            rateLimitTier: "default_claude_max_20x",
-          },
-        }),
-      );
+      const token = `pool-token-${member}`;
+      if (agentType === "claude") configureOAuth(profile(member), token);
+      else writeCodexChatgptProfile(profile(member), token);
     }
-    await setUsage("a", 80);
-    await setUsage("b", 10);
+    await setUsage(agentType, "a", 80);
+    await setUsage(agentType, "b", 10);
     const a = await runPooled(client, "scored", "a");
-    await waitForUsage(client, "a", "five_hour", 80);
+    await waitForUsage(client, "a", primaryId, 80);
     const b = await runPooled(client, "scored", "b");
-    await waitForUsage(client, "b", "five_hour", 10);
+    await waitForUsage(client, "b", primaryId, 10);
     await runPooled(client, "scored", "b");
 
-    await setUsage("b", 10, 95);
+    await setUsage(agentType, "b", 10, 95);
     await sendTurn(client, b);
-    await waitForUsage(client, "b", "seven_day", 95);
+    await waitForUsage(client, "b", secondaryId, 95);
     await runPooled(client, "scored", "a");
 
-    // OAuth polls carry utilization and reset times, so 100% models exhaustion here.
-    await setUsage("a", 100, undefined, 7200);
-    await setUsage("b", 100, 95, 3600);
+    // Both providers carry reset times for windows at 100% utilization.
+    await setUsage(agentType, "a", 100, undefined, 7200);
+    await setUsage(agentType, "b", 100, 95, 3600);
     await sendTurn(client, a);
     await sendTurn(client, b);
-    await waitForUsage(client, "a", "five_hour", 100);
-    await waitForUsage(client, "b", "five_hour", 100);
+    await waitForUsage(client, "a", primaryId, 100);
+    await waitForUsage(client, "b", primaryId, 100);
     await runPooled(client, "scored", "b");
   },
 );

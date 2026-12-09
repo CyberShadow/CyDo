@@ -62,3 +62,11 @@ unittest
 	assert(appliesTo(opus, opusKey));
 	assert(!appliesTo(opus, sonnetKey) && !appliesTo(opus, Nullable!string.init));
 }
+
+unittest // A Codex model-specific limit matches the full model slug.
+{
+	auto spark = PlanUsageRow(id: "codex_spark:primary", label: "Spark 5h");
+	spark.models = ["gpt-5.3-codex-spark"];
+	assert(appliesTo(spark, usageModelKey(AgentDriver.codex, "gpt-5.3-codex-spark")));
+	assert(!appliesTo(spark, usageModelKey(AgentDriver.codex, "gpt-5.3-codex")));
+}

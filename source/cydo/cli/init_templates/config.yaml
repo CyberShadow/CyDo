@@ -776,10 +776,12 @@ workspaces: {}
 
 ## usage_polling_period
 ## Purpose: Refresh account usage through running sessions with plan usage
-##   support (currently Claude). The first poll runs at session start.
+##   support (Claude, and Codex signed in with ChatGPT). The first poll runs
+##   at session start.
 ## Type: Mapping with turns (positive completed-turn count) and/or timespan
 ##   (positive duration mapping), or never to disable polling.
-## Default: {turns: 1, timespan: {minutes: 20}}
+## Default: {turns: 1, timespan: {minutes: 20}} for Claude.
+##   {timespan: {minutes: 20}} for Codex.
 # agents:
 #   claude:
 #     usage_polling_period:
@@ -1007,7 +1009,7 @@ workspaces: {}
 # system_keyword: SYSTEM
 
 ## ui.usage
-## Purpose: Controls how the Claude usage bars appear. Changes apply to
+## Purpose: Controls how the account usage bars appear. Changes apply to
 ##   open pages when CyDo reloads the config.
 ## coloring: pace (default) compares usage against elapsed time in the
 ##   window. percent colors the bar by used share alone.

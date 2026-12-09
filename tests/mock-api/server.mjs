@@ -8,6 +8,7 @@ import { createServer as createHttpsServer } from "node:https";
 import { appendFileSync, existsSync, readFileSync, watch } from "node:fs";
 import {
   matchPattern,
+  matchUsageHeadersFixture,
   stallOnFollowupMarker,
   waitForBackgroundCommandsRelease,
 } from "./patterns.mjs";
@@ -1131,7 +1132,8 @@ function handleResponses(req, res) {
       ? (extractLastIntentUserTextFromInput(input) ?? userText)
       : userText;
     const isToolOutput = hasToolOutput(input);
-    const intent = intentText === null ? null : matchPattern(intentText);
+    const usageFixture = isToolOutput ? null : (matchUsageHeadersFixture(userText) ?? null);
+    const intent = intentText === null ? null : matchPattern(intentText, usageFixture);
     if (process.env.MOCK_OPENAI_CAPTURE) {
       appendFileSync(
         process.env.MOCK_OPENAI_CAPTURE,
@@ -1206,6 +1208,20 @@ function handleResponses(req, res) {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       oaiStreamTextResponse(res, "codex-model-reroute-answer");
       return;
+    }
+
+    if (usageFixture) {
+      const [slot, percent, minutes] = {
+        "5h": ["primary", 42, 300],
+        "7d": ["secondary", 71, 10080],
+        "codex-week": ["primary", 70, 10080],
+        "codex-spark": ["spark-primary", 13, 300],
+      }[usageFixture];
+      res.setHeader(`x-codex-${slot}-used-percent`, percent);
+      res.setHeader(`x-codex-${slot}-window-minutes`, minutes);
+      res.setHeader(`x-codex-${slot}-reset-at`, "2000000000");
+      if (usageFixture === "codex-spark")
+        res.setHeader("x-codex-spark-limit-name", "Spark");
     }
 
     res.writeHead(200, {
@@ -2145,6 +2161,8 @@ function handleMessages(req, res) {
 const claudeUsageAuthority = "api.anthropic.com:443";
 const claudeUsageResponses = new Map();
 let claudeUsageRequests = 0;
+const codexUsageResponses = new Map();
+let codexUsageRequests = 0;
 let previewReceiverHits = 0;
 
 let claudeUsageTlsServer;
@@ -2192,7 +2210,7 @@ function createClaudeUsageTlsServer() {
   );
 }
 
-async function setClaudeUsageResponse(req, res) {
+async function setUsageResponse(req, res, responses) {
   let text = "";
   req.setEncoding("utf8");
   try {
@@ -2218,7 +2236,7 @@ async function setClaudeUsageResponse(req, res) {
       res.writeHead(400).end();
       return;
     }
-    claudeUsageResponses.set(token, { status, body, fiveHourResetAfterSeconds });
+    responses.set(token, { status, body, fiveHourResetAfterSeconds });
     res.writeHead(204).end();
   } catch {
     res.writeHead(400).end();
@@ -2230,13 +2248,59 @@ function handleRequest(req, res) {
   log(`${req.method} ${url.pathname}`);
 
   if (url.pathname === "/api/claude-usage" && req.method === "POST") {
-    void setClaudeUsageResponse(req, res);
+    void setUsageResponse(req, res, claudeUsageResponses);
     return;
   }
 
   if (url.pathname === "/api/claude-usage/requests" && req.method === "GET") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ requests: claudeUsageRequests }));
+    return;
+  }
+
+  if (url.pathname === "/api/codex-usage" && req.method === "POST") {
+    void setUsageResponse(req, res, codexUsageResponses);
+    return;
+  }
+
+  if (url.pathname === "/api/codex-usage/requests" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ requests: codexUsageRequests }));
+    return;
+  }
+
+  if (url.pathname === "/backend-api/wham/usage" && req.method === "GET") {
+    codexUsageRequests++;
+    const token = req.headers.authorization?.replace(/^Bearer /, "");
+    const { status, body } =
+      codexUsageResponses.get(token) ??
+      codexUsageResponses.get(undefined) ??
+      {
+        status: 200,
+        body: {
+          plan_type: "plus",
+          rate_limit: null,
+          credits: null,
+          additional_rate_limits: null,
+        },
+      };
+    res.writeHead(status, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(body));
+    return;
+  }
+
+  if (url.pathname === "/backend-api/wham/accounts/check" && req.method === "GET") {
+    const accountId = "cydo-mock-chatgpt-account";
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({
+      accounts: [{
+        id: accountId,
+        name: "Probe workspace",
+        workspace_backend_origin: "https://chatgpt.com",
+        account_routing_override: "NO_CONSTRAINT",
+      }],
+      default_account_id: accountId,
+    }));
     return;
   }
 

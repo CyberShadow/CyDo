@@ -85,6 +85,8 @@ Nullable!UsagePollingPeriod defaultUsagePollingPeriod(AgentDriver driver)
 			return Nullable!UsagePollingPeriod(UsagePollingPeriod(
 				UsagePollingPeriodFields(SetInfo!uint(1), SetInfo!Duration(20.minutes))));
 		case AgentDriver.codex:
+			return Nullable!UsagePollingPeriod(UsagePollingPeriod(
+				UsagePollingPeriodFields(SetInfo!uint.init, SetInfo!Duration(20.minutes))));
 		case AgentDriver.copilot:
 		case AgentDriver.pi:
 			return Nullable!UsagePollingPeriod.init;
@@ -1384,7 +1386,7 @@ unittest // Usage polling uses the default when no period is configured.
 	assert(!period.disabled);
 	assert(period == defaultUsagePollingPeriod(AgentDriver.claude).get);
 	foreach (driver; [AgentDriver.claude, AgentDriver.codex, AgentDriver.copilot, AgentDriver.pi])
-		assert(driverSupportsPlanUsage(driver) == (driver == AgentDriver.claude));
+		assert(driverSupportsPlanUsage(driver) == (driver == AgentDriver.claude || driver == AgentDriver.codex));
 
 	config = parseYamlConfigString!CydoConfig(
 		"workspaces: {}\nagents: {claude: {usage_polling_period: never}}\n", "config.yaml");
@@ -1398,10 +1400,10 @@ unittest // Usage polling requires a driver with plan usage.
 	import std.format : format;
 	import cydo.runtime.config.yaml : parseYamlConfigString;
 
-	foreach (agent; ["codex", "copilot"])
+	foreach (agent; ["copilot", "pi"])
 	{
 		auto error = collectException(parseYamlConfigString!CydoConfig(format(
-			"workspaces: {}\nagents: {%s: {usage_polling_period: {turns: 1}}}\n", agent),
+			"workspaces: {}\nagents: {%s: {usage_polling_period: never}}\n", agent),
 			"config.yaml"));
 		assert(error, agent);
 		assert(error.toString().canFind(format("agents['%s'].usage_polling_period", agent)),
@@ -1667,4 +1669,17 @@ unittest // Rendered task retention rejects invalid limits and names the offendi
 		assert(error, testCase[0]);
 		assert(error.toString().canFind("ui.performance.rendered_tasks." ~ testCase[0]), error.toString());
 	}
+}
+
+unittest // Codex polls on time alone by default and supports disabling polls.
+{
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	auto config = parseYamlConfigString!CydoConfig(
+		"workspaces: {}\nagents: {codex: {}, manual: {driver: codex, usage_polling_period: never}}\n",
+		"config.yaml");
+	auto period = config.agents["codex"].effectiveUsagePollingPeriod(AgentDriver.codex);
+	assert(!period.turns.set && period.timespan.set && period.timespan.value == 20.minutes);
+	assert(!period.disabled);
+	assert(config.agents["manual"].effectiveUsagePollingPeriod(AgentDriver.codex).disabled);
 }

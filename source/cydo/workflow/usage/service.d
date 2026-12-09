@@ -1121,3 +1121,27 @@ unittest // A validation failure during poll conversion becomes a usage error.
 	assert(fixture.broadcasts.length == 1);
 	assert(parseJSON(fixture.broadcasts[0])["error"].str == error.msg);
 }
+
+unittest // Codex's default refreshes at startup and on the timer.
+{
+	import core.time : minutes;
+
+	auto fixture = new UsageTestFixture(false);
+	fixture.configure("{codex: {driver: codex}}");
+	auto source = new TestUsageSource;
+	fixture.service.sessionStarted(1, source, "work", "codex", AgentDriver.codex);
+	assert(source.requests == 1);
+	source.pending.fulfill(PlanUsageReport.init);
+	drainNextTicks();
+	assert(fixture.delay == 20.minutes);
+
+	foreach (turn; 0 .. 2)
+		fixture.service.observeEvent(1, `{"type":"turn/result"}`);
+	assert(source.requests == 1 && fixture.delay == 20.minutes);
+
+	fixture.fire();
+	assert(source.requests == 2);
+	source.pending.fulfill(PlanUsageReport.init);
+	drainNextTicks();
+	assert(fixture.delay == 20.minutes);
+}

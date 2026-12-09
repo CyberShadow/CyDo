@@ -24,6 +24,9 @@ import ae.utils.serialization.store : SerializedObject;
 package(cydo) alias SO = SerializedObject!(immutable char);
 import ae.utils.promise : Promise, reject, resolve;
 import ae.net.asockets : onNextTick, socketManager;
+import cydo.domain.usage.codex_usage : CodexAccountRead, CodexAccountRateLimits,
+	toPlanUsageReport, usesPlanUsage;
+import cydo.domain.usage.plan_usage : PlanUsageReport, PlanUsageSource, PlanUsageSourceClosed;
 import cydo.agent.session_output : SessionOutput;
 
 version (unittest) import ae.net.asockets : ConnectionState, DisconnectType,
@@ -1622,7 +1625,7 @@ private class AppServerStartupLease
 // ---------------------------------------------------------------------------
 
 
-class CodexSession : AgentSession, AbortedToolCallCorrection
+class CodexSession : AgentSession, AbortedToolCallCorrection, PlanUsageSource
 {
 	private AppServerProcess server;
 	private int tid;
@@ -1736,6 +1739,60 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 	private void delegate() toolCallsAbandonedHandler_;
 	private void delegate() threadIdleChangedHandler_;
 	private void delegate() undoTurnChangedHandler_;
+	private void delegate(PlanUsageReport) planUsageHandler_;
+	private void delegate(string) planUsageRejectedHandler_;
+
+	@property void onPlanUsage(void delegate(PlanUsageReport) callback)
+	{
+		planUsageHandler_ = callback;
+	}
+
+	@property void onPlanUsageRejected(void delegate(string) callback)
+	{
+		planUsageRejectedHandler_ = callback;
+	}
+
+	@property bool planUsageAvailable()
+	{
+		return !inputClosed;
+	}
+
+	Promise!PlanUsageReport requestPlanUsage()
+	{
+		enum closedMessage = "Codex session closed during plan usage refresh";
+		void requireOpen(string message = closedMessage)
+		{
+			if (!planUsageAvailable)
+				throw new PlanUsageSourceClosed(message);
+		}
+
+		if (!planUsageAvailable)
+			return reject!(PlanUsageReport, Exception)(new PlanUsageSourceClosed(closedMessage));
+
+		auto ready = new Promise!void;
+		server.onReady(() => ready.fulfill(), (Exception e) => ready.reject(e));
+		return ready.then(() {
+				requireOpen();
+				return sendCodexRequest("account/read", "{}");
+			})
+			.then((JsonRpcResponse response) {
+				requireOpen();
+				if (!usesPlanUsage(response.getResult!CodexAccountRead()))
+					return resolve(PlanUsageReport.init);
+				return sendCodexRequest("account/rateLimits/read", `{"excludeResetCreditDetails":true}`)
+					.then((JsonRpcResponse limits) {
+						requireOpen();
+						return toPlanUsageReport(limits.getResult!CodexAccountRateLimits());
+					});
+			})
+			.then((PlanUsageReport report) {
+				requireOpen();
+				return report;
+			}, delegate PlanUsageReport(Exception e) {
+				requireOpen(e.msg);
+				throw e;
+			});
+	}
 
 	this(AppServerProcess server, int tid, SessionConfig config, string systemKeyword,
 		RouteOwnerKind ownerKind = RouteOwnerKind.task)
@@ -1804,6 +1861,14 @@ class CodexSession : AgentSession, AbortedToolCallCorrection
 			&emitStartupWait,
 			() { if (onSharedKill) onSharedKill(); },
 			() { if (reapedHandler_) reapedHandler_(); },
+			(PlanUsageReport report) {
+				if (planUsageHandler_)
+					planUsageHandler_(report);
+			},
+			(string reason) {
+				if (planUsageRejectedHandler_)
+					planUsageRejectedHandler_(reason);
+			},
 		);
 	}
 
@@ -8773,5 +8838,164 @@ unittest
 				assert(order.length == beforeReply && rejections.length == 0);
 			}
 		}
+	}
+}
+
+unittest // A usage read waits for readiness, checks auth, then reads all limit families.
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto env = ScopedEnv(["CODEX_API_KEY": "", "OPENAI_API_KEY": ""]);
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection, true);
+	auto session = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
+	auto initialize = connection.takeRequest("initialize");
+
+	PlanUsageReport[] reports;
+	session.requestPlanUsage().then((PlanUsageReport report) { reports ~= report; },
+		(Exception e) { assert(false, e.msg); }).ignoreResult();
+	drainNextTicks();
+	assert(connection.sentMessages.length == 0 && reports.length == 0);
+
+	connection.respond(initialize, oneShotPoolResult("{}"));
+	drainNextTicks();
+	assert(connection.sentMessages.length == 1);
+	auto account = connection.takeRequest("account/read");
+	connection.respond(account, oneShotPoolResult(`{"account":{"type":"chatgpt"}}`));
+	drainNextTicks();
+	assert(connection.sentMessages.length == 1 && reports.length == 0);
+
+	auto limits = connection.takeRequest("account/rateLimits/read");
+	assert(limits.params.toJson() == `{"excludeResetCreditDetails":true}`);
+	connection.respond(limits, oneShotPoolResult(
+		`{"rateLimitsByLimitId":{"codex":{"limitId":"codex","limitName":null,"normalModelSlug":null,"primary":null,"secondary":null}}}`));
+	drainNextTicks();
+	assert(reports.length == 1 && reports[0].complete && reports[0].rows.length == 0);
+	assert(connection.sentMessages.length == 0);
+}
+
+unittest // Absent and API-key accounts complete without a rate-limits RPC.
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicks;
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection);
+	auto session = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
+	PlanUsageReport[] reports;
+	foreach (payload; [
+		`{"account":null,"userId":null,"requiresOpenaiAuth":false,"workspaceRouting":null}`,
+		`{"account":{"type":"apiKey"}}`,
+	])
+	{
+		session.requestPlanUsage().then((PlanUsageReport report) { reports ~= report; },
+			(Exception e) { assert(false, e.msg); }).ignoreResult();
+		drainNextTicks();
+		connection.respond(connection.takeRequest("account/read"), oneShotPoolResult(payload));
+		drainNextTicks();
+		assert(connection.sentMessages.length == 0);
+	}
+	assert(reports == [PlanUsageReport.init, PlanUsageReport.init]);
+}
+
+unittest // RPC errors and malformed snapshots reject the poll without delivering a report.
+{
+	import ae.utils.jsonrpc : JsonRpcErrorCode;
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (malformed; [false, true])
+	{
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection);
+		auto session = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
+		Exception failure;
+		session.requestPlanUsage().then((PlanUsageReport report) { assert(false); },
+			(Exception e) { failure = e; }).ignoreResult();
+		drainNextTicks();
+		connection.respond(connection.takeRequest("account/read"),
+			oneShotPoolResult(`{"account":{"type":"chatgpt"}}`));
+		drainNextTicks();
+
+		auto limits = connection.takeRequest("account/rateLimits/read");
+		if (malformed)
+			connection.respond(limits, oneShotPoolResult(
+				`{"rateLimitsByLimitId":{"codex":{"limitId":"codex","limitName":null,"normalModelSlug":null,"primary":null}}}`));
+		else
+			connection.respond(limits, JsonRpcResponse.failure(limits.id, JsonRpcErrorCode.internalError,
+				"failed to fetch codex rate limits"));
+		drainNextTicks();
+		assert(failure && !cast(PlanUsageSourceClosed) failure);
+		assert(failure.msg == (malformed ? "Missing required field secondary" : "failed to fetch codex rate limits"),
+			failure.msg);
+	}
+}
+
+unittest // Closing the session or losing the server rejects the usage read as closed.
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+
+	foreach (serverDies; [false, true])
+	{
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection, serverDies);
+		auto session = makeCodexSessionForTest(server, 1, SessionConfig.init, "SYSTEM");
+		Exception failure;
+		if (serverDies)
+			connection.takeRequest("initialize");
+		else
+			session.end(EndMode.finishTurn);
+
+		session.requestPlanUsage().then((PlanUsageReport report) { assert(false); },
+			(Exception e) { failure = e; }).ignoreResult();
+		if (serverDies)
+		{
+			connection.peerDisconnected("usage startup disconnected");
+			server.confirmedExit(1);
+		}
+		drainNextTicksAndDueTimers();
+		assert(cast(PlanUsageSourceClosed) failure);
+		assert(connection.sentMessages.length == 0);
+	}
+}
+
+
+unittest // An operation reservation keeps the server alive after the task closes.
+{
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicks;
+
+	foreach (limitsPending; [false, true])
+	{
+		auto connection = new TestCodexConnection;
+		auto server = makeTestAppServerProcess(connection);
+		const tid = 1;
+		auto session = makeCodexSessionForTest(server, tid, SessionConfig.init, "SYSTEM");
+		server.registerSessionByTid(tid, session.asRouteTarget());
+		auto reservation = server.reserveOperationRouteTid();
+		scope (exit) server.cancelOperationRouteReservation(reservation);
+
+		Exception failure;
+		session.requestPlanUsage().then((PlanUsageReport report) { assert(false); },
+			(Exception e) { failure = e; }).ignoreResult();
+		drainNextTicks();
+
+		enum account = `{"account":{"type":"chatgpt"}}`;
+		enum limits = `{"rateLimitsByLimitId":{"codex":{"limitId":"codex","limitName":null,"normalModelSlug":null,"primary":null,"secondary":null}}}`;
+		auto pending = connection.takeRequest("account/read");
+		if (limitsPending)
+		{
+			connection.respond(pending, oneShotPoolResult(account));
+			drainNextTicks();
+			pending = connection.takeRequest("account/rateLimits/read");
+		}
+		session.end(EndMode.finishTurn);
+		assert(session.inputClosed && !server.inputClosed);
+		connection.respond(pending, oneShotPoolResult(limitsPending ? limits : account));
+		drainNextTicks();
+		assert(cast(PlanUsageSourceClosed) failure);
+		assert(connection.sentMessages.length == 0);
 	}
 }

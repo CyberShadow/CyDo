@@ -746,8 +746,8 @@ unittest // Invalid pool definitions identify the offending pool field or member
 		tuple("codex", "[claude]", roundRobin, "", "agents[codex].pool: pool name is reserved for a driver"),
 		tuple("shared", "[claude]", ", strategy: score", "", poolPath ~ formulaError),
 		tuple("shared", "[claude]", roundRobin ~ `, score_formula: "{{ 1 }}"`, "", poolPath ~ formulaError),
-		tuple("shared", "[codex]", score, "  codex: {}\n",
-			poolPath ~ ".members: member 'codex' does not support plan usage"),
+		tuple("shared", "[copilot]", score, "  copilot: {}\n",
+			poolPath ~ ".members: member 'copilot' does not support plan usage"),
 		tuple("shared", "[claude, other]", score, "  other: {driver: claude, usage_polling_period: never}\n",
 			poolPath ~ ".members: member 'other' sets usage_polling_period to never"),
 	])
@@ -759,4 +759,22 @@ unittest // Invalid pool definitions identify the offending pool field or member
 		assert(error !is null, yaml);
 		assert(error.msg == testCase[4], error.msg);
 	}
+}
+
+unittest // Score pools can rank multiple Codex profiles.
+{
+	import cydo.runtime.config.yaml : parseYamlConfigString;
+
+	auto config = parseYamlConfigString!CydoConfig(q"YAML
+workspaces: {}
+agents:
+  codex: {sandbox: {env: {CODEX_HOME: /work-profile}}}
+  home: {driver: codex, sandbox: {env: {CODEX_HOME: /home-profile}}}
+  shared:
+    pool: {members: [codex, home], strategy: score, score_formula: "{{ 1 }}"}
+YAML", "config.yaml");
+	resolveConfig(config);
+
+	auto pool = config.agents.pools["shared"].pool;
+	assert(pool.members == ["codex", "home"] && pool.strategy == PoolStrategy.score);
 }

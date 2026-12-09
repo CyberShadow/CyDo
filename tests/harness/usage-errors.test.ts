@@ -1,24 +1,24 @@
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import type { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
 import { harnessTest } from "../lib/harness";
+import {
+  codexUsageLimits,
+  codexUsageRequests,
+  codexUsageWindow,
+  configureOAuth,
+  hasUncappedCodexAccountReply,
+  setCodexUsage,
+  setUsage,
+  writeCodexChatgptProfile,
+} from "../lib/plan-usage";
 
 const workspaceConfig = `workspaces:
   local:
     root: /tmp/cydo-test-workspace
 `;
-
-async function setUsage(body: object, fiveHourResetAfterSeconds?: number) {
-  const response = await fetch("http://127.0.0.1:9000/api/claude-usage", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ status: 200, body, fiveHourResetAfterSeconds }),
-  });
-  assert.equal(response.status, 204);
-}
 
 async function waitForSuccessfulTurn(
   client: HarnessClient,
@@ -47,18 +47,19 @@ async function waitForSuccessfulTurn(
   return profile;
 }
 
-// The pinned Claude CLI passes a usage window missing its reset through to CyDo.
+// Claude needs a malformed OAuth window and Codex propagates a ChatGPT HTTP error.
 harnessTest(
   "usage refresh failures are shown until the next successful refresh",
   {
-    only: ["claude"],
-    because: "Uses Claude OAuth usage and its missing reset conversion error",
-    cydoConfig: `${workspaceConfig}agents:
-  claude:
+    only: ["claude", "codex"],
+    because: "Uses the Claude and Codex authenticated plan usage endpoints",
+    cydoConfig: (agentType) => `${workspaceConfig}agents:
+  ${agentType}:
     usage_polling_period: {turns: 1}
 `,
     backendEnv: {
       ANTHROPIC_API_KEY: "",
+      OPENAI_API_KEY: "",
       CLAUDE_CODE_OAUTH_TOKEN: "",
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "",
       HTTPS_PROXY: "http://127.0.0.1:9000",
@@ -66,20 +67,18 @@ harnessTest(
     },
   },
   async ({ client, agentType, backend }) => {
-    writeFileSync(
-      join(backend.env.CLAUDE_CONFIG_DIR!, ".credentials.json"),
-      JSON.stringify({
-        claudeAiOauth: {
-          accessToken: "fake",
-          refreshToken: "fake",
-          expiresAt: Date.now() + 86_400_000,
-          scopes: ["user:profile", "user:inference"],
-          subscriptionType: "max",
-          rateLimitTier: "default_claude_max_20x",
-        },
-      }),
-    );
-    await setUsage({ five_hour: { utilization: 5 } });
+    const isClaude = agentType === "claude";
+    const rowId = isClaude ? "five_hour" : "codex:primary";
+    const failure = isClaude
+      ? "missing resets_at"
+      : "failed to fetch codex rate limits";
+    if (isClaude) {
+      configureOAuth(backend.env.CLAUDE_CONFIG_DIR!);
+      await setUsage({ five_hour: { utilization: 5 } });
+    } else {
+      writeCodexChatgptProfile(backend.env.CODEX_HOME!);
+      await setCodexUsage({ error: "Usage temporarily unavailable" }, 500);
+    }
 
     const tid = await client.createTask(agentType, "hello");
     const profile = await waitForSuccessfulTurn(client, tid);
@@ -89,28 +88,39 @@ harnessTest(
           "type" in frame &&
           frame.type === "agent_usage" &&
           frame.profile === profile &&
-          frame.error?.includes("missing resets_at"),
+          frame.error?.includes(failure),
       ),
     );
     const view = taskView(client, tid);
     const error = view.locator(".sidebar-account .account-usage-error");
     await expect(error).toContainText("usage unavailable");
 
-    await setUsage({ five_hour: { utilization: 5 } }, 18_000);
+    if (isClaude) {
+      await setUsage({ five_hour: { utilization: 5 } }, 18_000);
+    } else {
+      await setCodexUsage({
+        plan_type: "plus",
+        rate_limit: codexUsageLimits(codexUsageWindow(5, 300)),
+        credits: null,
+        additional_rate_limits: null,
+      });
+    }
     const secondTurn = client.frames.length;
     client.sendMessage(tid, "hello again");
     await waitForSuccessfulTurn(client, tid, secondTurn);
     await client.waitFor("recovered 5% usage without an error", () =>
-      client.frames.slice(secondTurn).some(
-        (frame) =>
-          "type" in frame &&
-          frame.type === "agent_usage" &&
-          frame.profile === profile &&
-          frame.error === undefined &&
-          frame.rows.some(
-            (row) => row.id === "five_hour" && row.measure.utilization === 5,
-          ),
-      ),
+      client.frames
+        .slice(secondTurn)
+        .some(
+          (frame) =>
+            "type" in frame &&
+            frame.type === "agent_usage" &&
+            frame.profile === profile &&
+            frame.error === undefined &&
+            frame.rows.some(
+              (row) => row.id === rowId && row.measure.utilization === 5,
+            ),
+        ),
     );
     await expect(error).toHaveCount(0);
     await expect(view.locator(".account-usage-value")).toHaveText("5%");
@@ -119,21 +129,25 @@ harnessTest(
 
 const backendLog = "/tmp/cydo-usage-errors-backend.log";
 
-// Claude's API-key get_usage replies indicate that plan rate limits do not apply.
+// Claude and Codex both have API-key modes without plan rate limits.
 harnessTest(
   "sessions without a usage cap show no usage and no error",
   {
-    only: ["claude"],
-    because: "Exercises Claude's successful API-key usage reply with no cap",
-    cydoConfig: `${workspaceConfig}log_level: trace
+    only: ["claude", "codex"],
+    because: "Exercises API-key usage handling on Claude and Codex",
+    cydoConfig: (agentType) => `${workspaceConfig}log_level: trace
 agents:
-  claude:
-    driver: claude
+  ${agentType}:
+    driver: ${agentType}
 `,
     backendLogPath: backendLog,
   },
   async ({ client, agentType, backend }) => {
-    assert.ok(backend.env.ANTHROPIC_API_KEY);
+    assert.ok(
+      backend.env[
+        agentType === "claude" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"
+      ],
+    );
     writeFileSync(backendLog, "");
     const tid = await client.createTask(agentType, "hello");
     const profile = await waitForSuccessfulTurn(client, tid);
@@ -141,14 +155,20 @@ agents:
     client.sendMessage(tid, "hello again");
     await waitForSuccessfulTurn(client, tid, secondTurn);
 
-    // Empty polls emit no usage frame. Observe the actual startup and turn
-    // poll replies before asserting that nothing was published.
-    await client.waitFor("three uncapped Claude usage replies", () => {
-      const replies = readFileSync(backendLog, "utf8").match(
-        /\[claude\] < .*"rate_limits_available"\s*:\s*false/g,
+    if (agentType === "claude") {
+      // Observe all three replies before asserting that nothing was published.
+      await client.waitFor("three uncapped Claude usage replies", () => {
+        const replies = readFileSync(backendLog, "utf8").match(
+          /\[claude\] < .*"rate_limits_available"\s*:\s*false/g,
+        );
+        return (replies?.length ?? 0) >= 3;
+      });
+    } else {
+      await client.waitFor("uncapped Codex account reply", () =>
+        hasUncappedCodexAccountReply(readFileSync(backendLog, "utf8")),
       );
-      return (replies?.length ?? 0) >= 3;
-    });
+      assert.equal(await codexUsageRequests(), 0);
+    }
     await client.reloadHistory(tid);
     assert.ok(
       !readFileSync(backendLog, "utf8").includes(
@@ -163,6 +183,8 @@ agents:
           frame.profile === profile,
       ),
     );
-    await expect(taskView(client, tid).locator(".sidebar-account")).toHaveCount(0);
+    await expect(taskView(client, tid).locator(".sidebar-account")).toHaveCount(
+      0,
+    );
   },
 );

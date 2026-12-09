@@ -1,11 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { HarnessClient } from "../../web/src/headless/client";
 import { expect } from "../../web/src/headless/locator";
 import { taskView } from "../../web/src/headless/render";
 import { writeTestConfig } from "../lib/config";
 import { harnessTest } from "../lib/harness";
+import {
+  codexUsageLimits,
+  codexUsageWindow,
+  configureOAuth,
+  configureUsage,
+  setCodexUsage,
+  setUsage,
+  writeCodexChatgptProfile,
+} from "../lib/plan-usage";
 
 const backendEnv = {
   ANTHROPIC_API_KEY: "",
@@ -15,59 +24,34 @@ const backendEnv = {
   NODE_TLS_REJECT_UNAUTHORIZED: "0",
 };
 
-async function configureUsage(
-  configDir: string,
-  utilization: number,
-  fiveHourResetAfterSeconds: number,
-) {
-  configureOAuth(configDir);
-  await setUsage({ five_hour: { utilization } }, fiveHourResetAfterSeconds);
-}
-
-function configureOAuth(configDir: string) {
-  writeFileSync(
-    join(configDir, ".credentials.json"),
-    JSON.stringify({
-      claudeAiOauth: {
-        accessToken: "fake",
-        refreshToken: "fake",
-        expiresAt: Date.now() + 86_400_000,
-        scopes: ["user:profile", "user:inference"],
-        subscriptionType: "max",
-        rateLimitTier: "default_claude_max_20x",
-      },
-    }),
-  );
-}
-
-async function setUsage(body: object, fiveHourResetAfterSeconds?: number) {
-  const response = await fetch("http://127.0.0.1:9000/api/claude-usage", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      status: 200,
-      body,
-      fiveHourResetAfterSeconds,
-    }),
-  });
-  assert.equal(response.status, 204);
-}
-
-// Only Claude reports plan usage.
+// The idle rollover case needs a driver with plan usage and reset timestamps.
 harnessTest(
   "usage becomes unknown at rollover while idle",
   {
-    only: ["claude"],
-    because: "Only Claude reports plan usage",
-    cydoConfig: `workspaces:
+    only: ["claude", "codex"],
+    because: "Requires plan usage with a five-hour reset",
+    cydoConfig: (agentType) => `workspaces:
   local:
     root: /tmp/cydo-test-workspace
-agents: {claude: {usage_polling_period: {timespan: {hours: 1}}}}
+agents: {${agentType}: {usage_polling_period: {timespan: {hours: 1}}}}
 `,
-    backendEnv,
+    backendEnv: { ...backendEnv, OPENAI_API_KEY: "" },
   },
   async ({ client, agentType, backend }) => {
-    await configureUsage(backend.env.CLAUDE_CONFIG_DIR!, 94, 10);
+    const rowId = agentType === "claude" ? "five_hour" : "codex:primary";
+    if (agentType === "claude") {
+      await configureUsage(backend.env.CLAUDE_CONFIG_DIR!, 94, 10);
+    } else {
+      writeCodexChatgptProfile(backend.env.CODEX_HOME!);
+      await setCodexUsage({
+        plan_type: "plus",
+        rate_limit: codexUsageLimits(
+          codexUsageWindow(94, 300, Math.floor(Date.now() / 1000) + 10),
+        ),
+        credits: null,
+        additional_rate_limits: null,
+      });
+    }
 
     const tid = await client.createTask(agentType, "hello");
     const initialIndex = await client.waitFor("94% five-hour usage", () => {
@@ -77,7 +61,7 @@ agents: {claude: {usage_polling_period: {timespan: {hours: 1}}}}
           frame.type === "agent_usage" &&
           frame.rows.some(
             (window) =>
-              window.id === "five_hour" &&
+              window.id === rowId &&
               window.measure.utilization === 94 &&
               window.resets_at !== undefined,
           ),
@@ -88,7 +72,7 @@ agents: {claude: {usage_polling_period: {timespan: {hours: 1}}}}
     assert.ok(initial && "type" in initial && initial.type === "agent_usage");
 
     const resetsAt = initial.rows.find(
-      (window) => window.id === "five_hour",
+      (window) => window.id === rowId,
     )?.resets_at;
     assert.ok(typeof resetsAt === "number");
 
@@ -117,7 +101,7 @@ agents: {claude: {usage_polling_period: {timespan: {hours: 1}}}}
             frame.updated_at === initial.updated_at &&
             frame.rows.some(
               (window) =>
-                window.id === "five_hour" &&
+                window.id === rowId &&
                 window.resets_at === resetsAt &&
                 window.measure.utilization === undefined,
             ),
@@ -142,21 +126,32 @@ agents: {claude: {usage_polling_period: {timespan: {hours: 1}}}}
   },
 );
 
-// Only Claude supports polling plan usage through its live session.
+// Both plan-usage drivers poll at startup with their default schedule.
 harnessTest(
   "default usage polling reports account usage during the first turn",
   {
-    only: ["claude"],
-    because: "Only Claude supports polling plan usage",
-    cydoConfig: `workspaces:
+    only: ["claude", "codex"],
+    because: "Requires a driver that polls account plan usage at startup",
+    cydoConfig: (agentType) => `workspaces:
   local:
     root: /tmp/cydo-test-workspace
-agents: {claude: {driver: claude}}
+agents: {${agentType}: {driver: ${agentType}}}
 `,
-    backendEnv,
+    backendEnv: { ...backendEnv, OPENAI_API_KEY: "" },
   },
   async ({ client, agentType, backend }) => {
-    await configureUsage(backend.env.CLAUDE_CONFIG_DIR!, 37, 18_000);
+    const rowId = agentType === "claude" ? "five_hour" : "codex:primary";
+    if (agentType === "claude") {
+      await configureUsage(backend.env.CLAUDE_CONFIG_DIR!, 37, 18_000);
+    } else {
+      writeCodexChatgptProfile(backend.env.CODEX_HOME!);
+      await setCodexUsage({
+        plan_type: "plus",
+        rate_limit: codexUsageLimits(codexUsageWindow(37, 300)),
+        credits: null,
+        additional_rate_limits: null,
+      });
+    }
 
     // Keep the first turn open so a turn-end poll cannot satisfy the test.
     const tid = await client.createTask(agentType, "run command sleep 5");
@@ -169,7 +164,7 @@ agents: {claude: {driver: claude}}
               frame.type === "agent_usage" &&
               frame.rows.some(
                 (window) =>
-                  window.id === "five_hour" &&
+                  window.id === rowId &&
                   window.models === undefined &&
                   window.measure.utilization === 37,
               )) ||
@@ -185,54 +180,85 @@ agents: {claude: {driver: claude}}
   },
 );
 
-// Only Claude reports model-scoped plan usage.
+const codexModel = "gpt-5.3-codex";
+const sparkModel = "gpt-5.3-codex-spark";
+
+// Both drivers expose model-scoped limits that the banner filters by task model.
 harnessTest(
   "model-specific limits follow the task's model",
   {
-    only: ["claude"],
-    because: "Only Claude reports model-scoped plan usage",
-    cydoConfig: `workspaces:
+    only: ["claude", "codex"],
+    because: "Requires model-scoped plan limits and live model overrides",
+    cydoConfig: (agentType) => {
+      const aliases =
+        agentType === "claude"
+          ? "large: sonnet, medium: fable, small: haiku"
+          : `large: ${codexModel}, medium: ${sparkModel}, small: ${codexModel}`;
+      return `workspaces:
   local:
     root: /tmp/cydo-test-workspace
 agents:
-  claude:
-    model_aliases: {large: sonnet, medium: fable, small: haiku}
-`,
-    backendEnv,
+  ${agentType}:
+    model_aliases: {${aliases}}
+`;
+    },
+    backendEnv: { ...backendEnv, OPENAI_API_KEY: "" },
   },
   async ({ client, agentType, backend }) => {
-    configureOAuth(backend.env.CLAUDE_CONFIG_DIR!);
-    const resets_at = "2099-01-01T00:00:00Z";
-    await setUsage({
-      seven_day: { utilization: 25, resets_at },
-      limits: [
-        {
-          kind: "weekly_scoped",
-          group: "weekly",
-          percent: 40,
-          resets_at,
-          scope: { model: { display_name: "Fable" } },
-        },
-      ],
-    });
+    const isClaude = agentType === "claude";
+    const initialModel = isClaude ? "sonnet" : codexModel;
+    const scopedModel = isClaude ? "fable" : sparkModel;
+    const scopedLabel = isClaude ? "Fable weekly" : "Spark 5h";
+    const sharedRowId = isClaude ? "seven_day" : "codex:primary";
+    if (isClaude) {
+      configureOAuth(backend.env.CLAUDE_CONFIG_DIR!);
+      const resets_at = "2099-01-01T00:00:00Z";
+      await setUsage({
+        seven_day: { utilization: 25, resets_at },
+        limits: [
+          {
+            kind: "weekly_scoped",
+            group: "weekly",
+            percent: 40,
+            resets_at,
+            scope: { model: { display_name: "Fable" } },
+          },
+        ],
+      });
+    } else {
+      writeCodexChatgptProfile(backend.env.CODEX_HOME!);
+      await setCodexUsage({
+        plan_type: "plus",
+        rate_limit: codexUsageLimits(codexUsageWindow(25, 10080)),
+        credits: null,
+        additional_rate_limits: [
+          {
+            metered_feature: "codex_spark",
+            limit_name: "Spark",
+            normal_model_slug: sparkModel,
+            rate_limit: codexUsageLimits(codexUsageWindow(40, 300)),
+          },
+        ],
+      });
+    }
     const tid = await client.createTask(agentType, "hello");
-    const task = await client.waitFor("Sonnet usage model", () => {
+    const task = await client.waitFor(`usage model ${initialModel}`, () => {
       const current = client.tasks.get(tid);
-      return current?.usageModel === "sonnet" ? current : undefined;
+      return current?.usageModel === initialModel ? current : undefined;
     });
     assert.ok(task.usageProfile);
-    await client.waitFor("shared and Fable limits", () =>
+    await client.waitFor(`shared and ${scopedLabel} limits`, () =>
       client.frames.some(
         (frame) =>
           "type" in frame &&
           frame.type === "agent_usage" &&
           frame.profile === task.usageProfile &&
-          frame.rows.some((row) => row.id === "seven_day") &&
+          frame.rows.some((row) => row.id === sharedRowId) &&
           frame.rows.some(
             (row) =>
-              row.label === "Fable weekly" &&
+              row.label === scopedLabel &&
               row.models?.length === 1 &&
-              row.models[0] === "fable",
+              row.models[0] === scopedModel,
           ),
       ),
     );
@@ -243,7 +269,9 @@ agents:
       .getAttribute("title");
     assert.match(
       tooltip ?? "",
-      /^Week: 25\.0%, resets: [^\n]+\nOther limits: Fable weekly 40%$/,
+      new RegExp(
+        `^Week: 25\\.0%, resets: [^\\n]+\\nOther limits: ${scopedLabel} 40%$`,
+      ),
     );
 
     await client.waitFor("first turn result", () =>
@@ -254,19 +282,21 @@ agents:
           frame.event.type === "turn/result",
       ),
     );
-    const change = await client.setTaskOverrides(tid, { model_class: "medium" });
+    const change = await client.setTaskOverrides(tid, {
+      model_class: "medium",
+    });
     assert.equal(change.error, undefined);
     await client.waitFor(
-      "Fable task update",
-      () => client.tasks.get(tid)?.usageModel === "fable",
+      `task update for ${scopedModel}`,
+      () => client.tasks.get(tid)?.usageModel === scopedModel,
     );
     await expect(
-      taskView(client, tid).getByText("Fable weekly", { exact: true }),
+      taskView(client, tid).getByText(scopedLabel, { exact: true }),
     ).toBeVisible();
   },
 );
 
-// Only Claude reports usage for the model selected by its live session.
+// This checks how Claude's default alias is resolved at session init.
 harnessTest(
   "usage model follows Claude's reported model after session init",
   {
@@ -327,30 +357,40 @@ agents:
 
 const configPath = "/tmp/playwright-home/.config/cydo/config.yaml";
 const workspace = "/tmp/cydo-test-workspace";
-const claudeConfig = `default_agent: claude
+const usageConfig = (agentType: string) => `default_agent: ${agentType}
 workspaces:
   local:
     root: ${workspace}
 agents:
-  claude:
-    driver: claude
+  ${agentType}:
+    driver: ${agentType}
     usage_polling_period: never
 `;
+const claudeConfig = usageConfig("claude");
+const codexInitialModel = "gpt-5.6-sol";
+const codexUpdatedModel = "gpt-5.6-terra";
 
-// Claude reports a concrete usage model when launched with the default alias.
+// Both drivers bind a reported model and usage profile to a live task.
 harnessTest(
   "live usage survives removal of the configured agent",
   {
-    only: ["claude"],
-    because: "Checks the Claude model and usage profile of a live session",
-    cydoConfig: `${claudeConfig}  work-claude:
-    driver: claude
-    model_aliases: {large: default, medium: default, small: default}
+    only: ["claude", "codex"],
+    because: "Requires a live session with a reported usage model and profile",
+    backendEnv: { OPENAI_API_KEY: "" },
+    cydoConfig: (agentType) => {
+      const model = agentType === "claude" ? "default" : codexInitialModel;
+      return `${usageConfig(agentType)}  work-${agentType}:
+    driver: ${agentType}
+    model_aliases: {large: ${model}, medium: ${model}, small: ${model}}
     usage_polling_period: never
-`,
+`;
+    },
   },
-  async ({ client }) => {
-    const tid = await client.createTask("work-claude", "hello");
+  async ({ client, agentType, backend }) => {
+    if (agentType === "codex")
+      writeCodexChatgptProfile(backend.env.CODEX_HOME!);
+    const agentName = `work-${agentType}`;
+    const tid = await client.createTask(agentName, "hello");
     await client.waitForTurnIdle(
       tid,
       undefined,
@@ -369,17 +409,23 @@ harnessTest(
     const { sessionInfo, usageModel, usageProfile } = running;
     assert.ok(usageProfile);
     const model = sessionInfo?.model;
-    const family = model?.match(/^claude-(?:\d+-)*([a-z]+)(?:-|$)/)?.[1];
-    assert.ok(family, `Expected a concrete Claude model, got ${model}`);
-    assert.equal(usageModel, family);
+    const expectedModel =
+      agentType === "claude"
+        ? model?.match(/^claude-(?:\d+-)*([a-z]+)(?:-|$)/)?.[1]
+        : model;
+    assert.ok(
+      expectedModel,
+      `Expected a concrete ${agentType} model, got ${model}`,
+    );
+    assert.equal(usageModel, expectedModel);
 
-    writeTestConfig(configPath, claudeConfig);
-    await client.waitFor("reloaded catalog without work-claude", () =>
+    writeTestConfig(configPath, usageConfig(agentType));
+    await client.waitFor(`reloaded catalog without ${agentName}`, () =>
       client.frames.some(
         (frame) =>
           "type" in frame &&
           frame.type === "agents_list" &&
-          !frame.agents.some(({ name }) => name === "work-claude"),
+          !frame.agents.some(({ name }) => name === agentName),
       ),
     );
 
@@ -390,7 +436,7 @@ harnessTest(
         .filter((frame) => "type" in frame && frame.type === "tasks_list")
         .flatMap((frame) => frame.tasks)
         .find((task) => task.tid === tid);
-      assert.equal(snapshot?.agent_name, "work-claude");
+      assert.equal(snapshot?.agent_name, agentName);
       assert.equal(snapshot.alive, true);
       assert.equal(snapshot.usage_model, usageModel);
       assert.equal(snapshot.usage_profile, usageProfile);
@@ -407,30 +453,37 @@ harnessTest(
   },
 );
 
-// Claude supports model aliases and exposes the draft's model for plan usage.
+// Both drivers expose the model resolved from aliases in draft task snapshots.
 harnessTest(
   "alias reload updates draft usage on the existing connection",
   {
-    only: ["claude"],
-    because: "Checks how Claude model aliases resolve for a draft's plan usage",
-    cydoConfig: `${claudeConfig}    model_aliases: {large: sonnet, medium: sonnet, small: sonnet}
-`,
+    only: ["claude", "codex"],
+    because: "Requires model aliases and a draft usage model",
+    cydoConfig: (agentType) => {
+      const model = agentType === "claude" ? "sonnet" : codexInitialModel;
+      return `${usageConfig(agentType)}    model_aliases: {large: ${model}, medium: ${model}, small: ${model}}
+`;
+    },
   },
   async ({ client, agentType }) => {
+    const initialModel = agentType === "claude" ? "sonnet" : codexInitialModel;
+    const updatedModel = agentType === "claude" ? "fable" : codexUpdatedModel;
     const tid = await client.createDraftTask(
       agentType,
       "Alias reload",
       "local",
       workspace,
     );
-    const before = await client.waitFor("draft snapshot with Sonnet", () =>
-      client.frames.find(
-        (frame) =>
-          "type" in frame &&
-          frame.type === "task_updated" &&
-          frame.task.tid === tid &&
-          frame.task.usage_model === "sonnet",
-      ),
+    const before = await client.waitFor(
+      `draft snapshot with ${initialModel}`,
+      () =>
+        client.frames.find(
+          (frame) =>
+            "type" in frame &&
+            frame.type === "task_updated" &&
+            frame.task.tid === tid &&
+            frame.task.usage_model === initialModel,
+        ),
     );
     assert.ok("type" in before && before.type === "task_updated");
     assert.equal(before.task.alive, false);
@@ -438,8 +491,8 @@ harnessTest(
     const since = client.frames.length;
     writeTestConfig(
       configPath,
-      `${claudeConfig}    display_name: Reloaded aliases
-    model_aliases: {large: fable, medium: fable, small: fable}
+      `${usageConfig(agentType)}    display_name: Reloaded aliases
+    model_aliases: {large: ${updatedModel}, medium: ${updatedModel}, small: ${updatedModel}}
 `,
     );
     await client.waitFor("reloaded alias catalog", () =>
@@ -455,7 +508,7 @@ harnessTest(
         ),
     );
     const after = await client.waitFor(
-      "draft update with Fable",
+      `draft update with ${updatedModel}`,
       () =>
         client.frames
           .slice(since)
@@ -464,7 +517,7 @@ harnessTest(
               "type" in frame &&
               frame.type === "task_updated" &&
               frame.task.tid === tid &&
-              frame.task.usage_model === "fable",
+              frame.task.usage_model === updatedModel,
           ),
       10_000,
     );
@@ -472,26 +525,37 @@ harnessTest(
     assert.equal(after.task.alive, false);
     assert.equal(after.task.browse_only, before.task.browse_only);
     assert.equal(after.task.resumable, before.task.resumable);
-    assert.equal(client.tasks.get(tid)?.usageModel, "fable");
+    assert.equal(client.tasks.get(tid)?.usageModel, updatedModel);
   },
 );
 
-// Claude exposes the task model family in its plan usage snapshots.
+// Both drivers expose the resolved usage model in stopped task snapshots.
 harnessTest(
   "task type reload recovers usage for a stopped task with an invalid model template",
   {
-    only: ["claude"],
-    because: "Checks the Claude model family exposed in task snapshots",
-    cydoConfig: `${claudeConfig}    model_aliases: {large: sonnet, medium: fable, small: haiku}
-`,
+    only: ["claude", "codex"],
+    because: "Requires model aliases and a stopped task usage model",
+    backendEnv: { OPENAI_API_KEY: "" },
+    cydoConfig: (agentType) => {
+      const aliases =
+        agentType === "claude"
+          ? "large: sonnet, medium: fable, small: haiku"
+          : `large: ${codexInitialModel}, medium: ${codexUpdatedModel}, small: gpt-5.6-luna`;
+      return `${usageConfig(agentType)}    model_aliases: {${aliases}}
+`;
+    },
   },
-  async ({ client, agentType }) => {
+  async ({ client, agentType, backend }) => {
+    if (agentType === "codex")
+      writeCodexChatgptProfile(backend.env.CODEX_HOME!);
+    const initialModel = agentType === "claude" ? "sonnet" : codexInitialModel;
+    const updatedModel = agentType === "claude" ? "fable" : codexUpdatedModel;
     const tid = await client.createTask(agentType, "hello", undefined, "blank");
     await client.waitForTurnIdle(tid, undefined, (task) => task.alive);
     client.killTask(tid);
-    await client.waitFor("stopped task with Sonnet usage", () => {
+    await client.waitFor(`stopped task with ${initialModel} usage`, () => {
       const task = client.tasks.get(tid);
-      return task?.alive === false && task.usageModel === "sonnet";
+      return task?.alive === false && task.usageModel === initialModel;
     });
     const healthyTid = await client.createDraftTask(
       agentType,
@@ -534,26 +598,27 @@ harnessTest(
       assert.ok(stopped);
       assert.equal(stopped.alive, false);
       assert.equal(stopped.usageModel, undefined);
-      assert.equal(fresh.tasks.get(healthyTid)?.usageModel, "sonnet");
+      assert.equal(fresh.tasks.get(healthyTid)?.usageModel, initialModel);
 
       const beforeCorrection = client.frames.length;
       writeModelClass("medium");
-      await waitForModelUpdate(beforeCorrection, "fable");
-      assert.equal(client.tasks.get(tid)?.usageModel, "fable");
-      assert.equal(client.tasks.get(healthyTid)?.usageModel, "sonnet");
+      await waitForModelUpdate(beforeCorrection, updatedModel);
+      assert.equal(client.tasks.get(tid)?.usageModel, updatedModel);
+      assert.equal(client.tasks.get(healthyTid)?.usageModel, initialModel);
     } finally {
       fresh.close();
     }
   },
 );
 
-// Claude reports the concrete model it chooses when launched without a model flag.
+// Both drivers report the model they choose when the task omits the model.
 harnessTest(
-  "usage model stays unset until Claude reports the model it launched without",
+  "usage model stays unset until the driver reports its selected model",
   {
-    only: ["claude"],
-    because: "Checks Claude's model selection when no model flag was passed",
-    cydoConfig: () => {
+    only: ["claude", "codex"],
+    because: "Requires a reported model when the launch omits the model",
+    backendEnv: { OPENAI_API_KEY: "" },
+    cydoConfig: (agentType) => {
       const projectConfig = join(workspace, ".cydo");
       mkdirSync(projectConfig, { recursive: true });
       writeFileSync(
@@ -563,10 +628,20 @@ harnessTest(
     model_class: "{% if agent == 'nobody' %}large{% endif %}"
 `,
       );
-      return claudeConfig;
+      return usageConfig(agentType);
     },
   },
-  async ({ client, agentType }) => {
+  async ({ client, agentType, backend }) => {
+    if (agentType === "codex") {
+      const codexHome = backend.env.CODEX_HOME!;
+      writeCodexChatgptProfile(codexHome);
+      const path = join(codexHome, "config.toml");
+      writeFileSync(
+        path,
+        `model = "${codexUpdatedModel}"
+${readFileSync(path, "utf8")}`,
+      );
+    }
     const tid = await client.createDraftTask(
       agentType,
       "Default model",
@@ -586,7 +661,7 @@ harnessTest(
     assert.equal(draft.task.usage_model, undefined);
 
     client.sendMessage(tid, "hello");
-    const init = await client.waitFor("first Claude init", () =>
+    const init = await client.waitFor(`first ${agentType} init`, () =>
       client.frames.find(
         (frame) =>
           "event" in frame &&
@@ -612,13 +687,17 @@ harnessTest(
       assert.equal(entry.usage_model || undefined, undefined);
 
     const model = init.event.model;
-    const family = /^claude-(?:\d+-)*([a-z]+)(?:-|$)/.exec(model)?.[1];
+    const expectedModel =
+      agentType === "claude"
+        ? /^claude-(?:\d+-)*([a-z]+)(?:-|$)/.exec(model)?.[1]
+        : codexUpdatedModel;
     assert.ok(
-      family,
-      `Expected a concrete Claude model from session/init, got ${model}`,
+      expectedModel,
+      `Expected a concrete ${agentType} model, got ${model}`,
     );
+    if (agentType === "codex") assert.equal(model, expectedModel);
     await waitForSuccessfulTurn(client, tid);
-    assert.equal(client.tasks.get(tid)?.usageModel, family);
+    assert.equal(client.tasks.get(tid)?.usageModel, expectedModel);
   },
 );
 

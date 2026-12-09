@@ -1,11 +1,15 @@
 module cydo.agent.drivers.codex.app_server;
 
+import std.logger : warningf;
+
 import ae.net.jsonrpc.binding : RPCName, RPCNamedParams;
 import ae.utils.json : JSONOptional, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise, reject, resolve;
 
 import cydo.agent.session : EndingCause;
 import cydo.agent.drivers.codex.rpc;
+import cydo.domain.usage.codex_usage : codexPushReport;
+import cydo.domain.usage.plan_usage : PlanUsageReport;
 import cydo.protocol : SessionCompactedEvent, TaskDiagnosticEvent,
 	TaskDiagnosticSeverity, TranslatedEvent;
 
@@ -29,6 +33,8 @@ package struct CodexSessionRouteTarget
 	void delegate(string) startupWait;
 	void delegate() sharedKill;
 	void delegate() onReaped;
+	void delegate(PlanUsageReport) planUsage;
+	void delegate(string) planUsageRejected;
 
 	@property bool valid() const
 	{
@@ -100,7 +106,7 @@ package interface ICodexServer
 	Promise!void modelRerouted(ModelReroutedParams params);
 
 	@RPCName("account/rateLimits/updated")
-	Promise!void accountRateLimitsUpdated(IgnoredParams params);
+	Promise!void accountRateLimitsUpdated(AccountRateLimitsUpdatedParams params);
 
 	@RPCName("account/updated")
 	Promise!void accountUpdated(IgnoredParams params);
@@ -442,7 +448,24 @@ package class CodexServerRouter : ICodexServer
 		return resolve();
 	}
 
-	Promise!void accountRateLimitsUpdated(IgnoredParams params) { return resolve(); }
+	Promise!void accountRateLimitsUpdated(AccountRateLimitsUpdatedParams params)
+	{
+		PlanUsageReport report;
+		try
+			report = codexPushReport(params.rateLimits);
+		catch (Exception e)
+		{
+			warningf("Codex usage update failed: %s", e.msg);
+			foreach (session; owner.allSessions())
+				if (session.planUsageRejected)
+					session.planUsageRejected(e.msg);
+			return resolve();
+		}
+		foreach (session; owner.allSessions())
+			if (session.planUsage)
+				session.planUsage(report);
+		return resolve();
+	}
 	Promise!void accountUpdated(IgnoredParams params) { return resolve(); }
 
 	Promise!void error(ErrorParams params)
@@ -544,4 +567,49 @@ unittest
 	}
 	assert(decisions == ["acceptForSession", "acceptForSession",
 		"decline", "decline", "decline", "decline"]);
+}
+
+unittest // A typed usage push reaches every route, including rejection on invalid data.
+{
+	import std.algorithm : canFind;
+	import cydo.foundation.testing : drainNextTicks;
+
+	PlanUsageReport[][2] reports;
+	string[][2] errors;
+	CodexSessionRouteTarget makeRoute(size_t index)
+	{
+		CodexSessionRouteTarget route;
+		route.planUsage = (PlanUsageReport report) { reports[index] ~= report; };
+		route.planUsageRejected = (string error) { errors[index] ~= error; };
+		return route;
+	}
+	auto routes = [makeRoute(0), makeRoute(1)];
+	CodexServerOwner owner;
+	owner.allSessions = () => routes;
+	auto router = new CodexServerRouter(owner);
+	uint resolved;
+	void deliver(string payload)
+	{
+		router.accountRateLimitsUpdated(jsonParse!AccountRateLimitsUpdatedParams(payload))
+			.then({ ++resolved; }, (Exception e) { assert(false, e.msg); }).ignoreResult();
+		drainNextTicks();
+	}
+
+	deliver(`{"rateLimits":{"limitId":"codex","limitName":null,"normalModelSlug":null,"primary":{"usedPercent":70,"windowDurationMins":10080,"resetsAt":1797170656},"secondary":null}}`);
+	assert(resolved == 1);
+	foreach (index; 0 .. 2)
+	{
+		assert(reports[index].length == 1 && errors[index].length == 0);
+		auto report = reports[index][0];
+		assert(!report.complete && report.rows.length == 1);
+		assert(report.rows[0].id == "codex:primary" && report.rows[0].measure.utilization.get == 70);
+	}
+
+	deliver(`{"rateLimits":{"limitId":"codex","limitName":null,"normalModelSlug":null,"primary":{"usedPercent":101,"windowDurationMins":10080,"resetsAt":1797170656},"secondary":null}}`);
+	assert(resolved == 2);
+	foreach (index; 0 .. 2)
+	{
+		assert(reports[index].length == 1);
+		assert(errors[index].length == 1 && errors[index][0].canFind("utilization"));
+	}
 }

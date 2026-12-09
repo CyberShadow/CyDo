@@ -18,15 +18,25 @@ export const waitForBackgroundCommandsRelease =
 // question). Tests use it to hold a resumed turn open while they observe it.
 export const stallOnFollowupMarker = "stall-on-followup";
 
-export function matchPattern(userText) {
-  if (/usage headers fixture 5h/i.test(userText)) {
-    return { type: "text", text: "usage-headers-5h" };
+export function matchUsageHeadersFixture(userText) {
+  const latest = userText?.trim() ?? "";
+  const sessionStart =
+    /^\[SYSTEM: Session start: (blank|agentic|direct|isolated)\]\n\n([\s\S]*)\n\n\[\/SYSTEM\]$/.exec(
+      latest,
+    );
+  // Strip the standard entry-point preface from the first user request.
+  let prompt = latest;
+  if (sessionStart) {
+    const [, entryPoint, body] = sessionStart;
+    const separator = "The user's request follows.\n\n" + "-".repeat(80) + "\n\n";
+    const start = entryPoint === "blank" ? -1 : body.indexOf(separator);
+    prompt = start === -1 ? body.trim() : body.slice(start + separator.length).trim();
   }
+  return /^usage headers fixture (5h|7d|codex-week|codex-spark)$/i
+    .exec(prompt)?.[1].toLowerCase();
+}
 
-  if (/usage headers fixture 7d/i.test(userText)) {
-    return { type: "text", text: "usage-headers-7d" };
-  }
-
+export function matchPattern(userText, usageFixture = matchUsageHeadersFixture(userText)) {
   if (/codex reasoning summary fixture/i.test(userText)) {
     return {
       type: "text",
@@ -79,6 +89,10 @@ export function matchPattern(userText) {
     }
     const innerMatch = userText.match(/reply with "([^"]*)"/i);
     return { type: "text", text: innerMatch ? innerMatch[1] : "Test Task" };
+  }
+
+  if (usageFixture) {
+    return { type: "text", text: `usage-headers-${usageFixture}` };
   }
 
   // Semantic-shell section fixtures should match even when nested inside

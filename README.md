@@ -327,9 +327,13 @@ and the [task-types.yaml template](source/cydo/cli/init_templates/task-types.yam
 For Pi setup and agent configuration, see the [Pi guide](docs/PI.md).
 Run `cydo --help` for commands and see [docs/](docs/) for further documentation.
 
-Under `agents:`, Claude refreshes account usage at session start and defaults
-to `{turns: 1, timespan: {minutes: 20}}` while the session is live. Set
-`usage_polling_period` to a different turn count, duration, or both, or set
+Claude and Codex report plan usage in the sidebar. Codex requires a ChatGPT
+sign-in in the agent's `CODEX_HOME`. API-key sessions show no plan usage.
+
+Both drivers poll at session start. While the session is live, Claude
+defaults to `{turns: 1, timespan: {minutes: 20}}` and Codex defaults to
+`{timespan: {minutes: 20}}`. Under `agents:`, set `usage_polling_period`
+to a different turn count, duration, or both. Set
 `usage_polling_period: never` to disable polling.
 
 ### Agent pools
@@ -371,7 +375,7 @@ every built-in driver name, and its members must be runnable agent names.
   compared at full precision. Member order breaks ties.
 - `score` renders a required `score_formula` template for each member and
   chooses the highest finite number. Member order breaks ties. Every member
-  must support plan usage and have polling enabled.
+  must use Claude or Codex and have polling enabled.
 
 This example uses the lowest headroom across the limits that apply to the
 task's model. When exhausted, it prefers the member whose blocking limits reset

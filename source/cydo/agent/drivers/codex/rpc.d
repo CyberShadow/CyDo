@@ -1,10 +1,12 @@
 module cydo.agent.drivers.codex.rpc;
 
+import cydo.domain.usage.codex_usage : CodexRateLimitSnapshot;
+
 import std.exception : enforce;
 import std.typecons : Nullable;
 
 import ae.net.jsonrpc.binding : RPCFlatten;
-import ae.utils.json : JSONExtras, JSONFragment, JSONOptional, JSONPartial,
+import ae.utils.json : JSONExtras, JSONFragment, JSONOptional, JSONPartial, JSONRequired,
 	jsonParse, toJson;
 import ae.utils.serialization.json : JSONName;
 import ae.utils.serialization.store : SerializedObject;
@@ -702,4 +704,10 @@ unittest
 		.nextCursor == "cursor-2");
 	assert(jsonParse!ThreadTurnsListResult(`{"data":[],"nextCursor":"cursor-2","backwardsCursor":null}`)
 		.nextCursor == "cursor-2");
+}
+
+@RPCFlatten @JSONPartial
+struct AccountRateLimitsUpdatedParams
+{
+	@JSONRequired CodexRateLimitSnapshot rateLimits;
 }
