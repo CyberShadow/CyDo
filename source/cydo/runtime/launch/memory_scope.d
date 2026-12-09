@@ -5,7 +5,7 @@ version (unittest) import cydo.foundation.testing : TestDir, ScopedEnv;
 version (linux):
 
 import core.sys.posix.unistd : getuid;
-import cydo.runtime.config : CydoConfig, MemoryLimitsConfig, SandboxConfig;
+import cydo.runtime.config : CydoConfig, SandboxConfig;
 import cydo.runtime.launch.sandbox_renderer : resolveExecutablePath;
 import cydo.runtime.launch.types : AgentMemoryScope, AgentScopeHost, MemoryEventCounts, MemoryLimits, ResolvedSandbox;
 import std.algorithm : canFind, endsWith, startsWith;
@@ -18,8 +18,8 @@ import std.logger : infof;
 import std.path : absolutePath;
 import std.process : thisProcessID;
 import cydo.foundation.process : executeDetached;
-import std.string : replace, split, strip, toLower;
-import std.typecons : Nullable;
+import std.string : replace, split, splitLines, strip, toLower;
+import std.typecons : Nullable, Tuple;
 
 string agentSliceName(string configDir)
 {
@@ -44,9 +44,6 @@ Nullable!AgentMemoryScope resolveAgentMemoryScope(const ref CydoConfig config,
 			limits.swapMax = layer.swap_max.value;
 	}
 
-	if (limits.max.isNull && limits.high.isNull && limits.swapMax.isNull
-		&& !config.total_agent_memory.anySet())
-		return Nullable!AgentMemoryScope.init;
 	return Nullable!AgentMemoryScope(AgentMemoryScope(limits, host.get));
 }
 
@@ -54,7 +51,7 @@ string findSystemdRun()
 {
 	auto executable = resolveExecutablePath("systemd-run", null);
 	enforce(executable.length,
-		"systemd-run was not found on PATH and is required for agent memory limits");
+		"systemd-run was not found on PATH and is required for agent scopes and memory limits" ~ serviceRemedy);
 	return absolutePath(executable);
 }
 
@@ -69,6 +66,7 @@ string[] memoryScopePrefix(const ref ResolvedSandbox sandbox)
 	auto boundUnit = host.boundUnit.replace(`\`, `\\`);
 	string[] args = [findSystemdRun(), "--user", "--scope", "--quiet", "--collect",
 		"--expand-environment=no", "--slice=" ~ host.slice, "--property=OOMPolicy=continue",
+		"--property=MemoryAccounting=yes",
 		"--property=BindsTo=" ~ boundUnit, "--property=StopPropagatedFrom=" ~ boundUnit,
 		"--property=Before=" ~ boundUnit];
 	if (!limits.max.isNull)
@@ -80,7 +78,7 @@ string[] memoryScopePrefix(const ref ResolvedSandbox sandbox)
 	return args ~ "--";
 }
 
-private enum serviceRemedy = "\nMemory limits need CyDo to run as a systemd user service, "
+private enum serviceRemedy = "\nMemory limits and pausing running agents need CyDo to run as a systemd user service, "
 	~ "so agents stop when CyDo stops and do not outlive it. Use a user unit "
 	~ "(`systemctl --user start cydo`), or `systemd-run --user --unit=cydo "
 	~ "[--setenv=VAR …] cydo`. For development: "
@@ -89,8 +87,6 @@ private enum serviceRemedy = "\nMemory limits need CyDo to run as a systemd user
 
 private string unifiedCgroupPath(string procCgroup, string remedy = null)
 {
-	import std.string : splitLines;
-
 	auto lines = procCgroup.splitLines();
 	enforce(lines.length == 1 && lines[0].startsWith("0::/"),
 		"Memory limits require the cgroup v2 unified hierarchy" ~ remedy);
@@ -143,51 +139,164 @@ private string runSystemctl(string[] args)
 {
 	auto result = executeDetached(args);
 	enforce(result.status == 0, "systemctl failed: " ~ result.output.strip ~ serviceRemedy);
-	return result.output.strip;
+	return result.output;
 }
 
 void requireMainProcess(string unit)
 {
-	auto mainPid = runSystemctl(["systemctl", "--user", "show", "--property=MainPID", "--value", "--", unit]);
+	auto mainPid = runSystemctl(["systemctl", "--user", "show", "--property=MainPID", "--value", "--", unit]).strip;
 	auto pid = thisProcessID.to!string;
 	enforce(mainPid == pid, "CyDo PID " ~ pid ~ " is not MainPID " ~ mainPid ~ " of " ~ unit ~ serviceRemedy);
 }
 
-void requireMemoryControllerDelegated()
+private void requireMemoryControllerDelegated(string cgroupRoot)
 {
-	auto group = runSystemctl(["systemctl", "--user", "show", "--property=ControlGroup", "--value"]);
-	auto controllers = readText("/sys/fs/cgroup" ~ group ~ "/cgroup.controllers").split();
+	auto group = runSystemctl(["systemctl", "--user", "show", "--property=ControlGroup", "--value"]).strip;
+	auto controllers = readText(cgroupRoot ~ group ~ "/cgroup.controllers").split();
 	enforce(controllers.canFind("memory"), "The systemd user manager lacks memory controller delegation");
 }
 
-private string[] sliceSetPropertyArgs(string slice, const ref MemoryLimitsConfig limits)
+private string[] agentSliceSetPropertyArgs(const ref CydoConfig config, string slice)
 {
+	const limits = config.total_agent_memory;
 	return ["systemctl", "--user", "set-property", "--runtime", "--", slice,
 		"MemoryMax=" ~ (limits.max.set ? limits.max.value.toSystemd() : "infinity"),
 		"MemoryHigh=" ~ (limits.high.set ? limits.high.value.toSystemd() : "infinity"),
 		"MemorySwapMax=" ~ (limits.swap_max.set ? limits.swap_max.value.toSystemd() : "infinity")];
 }
 
-string[] agentSliceSetPropertyArgs(const ref CydoConfig config, string slice)
+private void requireSupportedSystemd()
 {
-	return sliceSetPropertyArgs(slice, config.total_agent_memory);
+	import std.algorithm : all;
+	import std.ascii : isDigit;
+
+	auto lines = runSystemctl(["systemctl", "--version"]).splitLines();
+	enforce(lines.length, "systemctl --version returned no version" ~ serviceRemedy);
+	auto fields = lines[0].split();
+	enforce(fields.length >= 2 && fields[0] == "systemd" && fields[1].all!isDigit,
+		"Unrecognized systemctl --version output: " ~ lines[0] ~ serviceRemedy);
+	enforce(fields[1].to!uint >= 254,
+		"Agent scopes require systemd 254 or later (found " ~ fields[1] ~ ")" ~ serviceRemedy);
 }
 
-void resetAgentSlice(string slice)
+Tuple!(Nullable!AgentScopeHost, "host", string, "reason") probeAgentScopeHost(
+	string configDir, const ref CydoConfig config, bool requireHost,
+	lazy string procCgroup = readText("/proc/self/cgroup"))
 {
-	const limits = MemoryLimitsConfig.init;
-	runSystemctl(sliceSetPropertyArgs(slice, limits));
+	return probeAgentScopeHost(configDir, config, requireHost, procCgroup, "/sys/fs/cgroup");
 }
 
-AgentScopeHost establishAgentScopeHost(string configDir, const ref CydoConfig config)
+private Tuple!(Nullable!AgentScopeHost, "host", string, "reason") probeAgentScopeHost(
+	string configDir, const ref CydoConfig config, bool requireHost, lazy string procCgroup,
+	string cgroupRoot)
 {
-	auto unit = serviceUnitFromCgroup(readText("/proc/self/cgroup"), getuid());
-	requireMainProcess(unit);
-	requireMemoryControllerDelegated();
-	auto slice = agentSliceName(configDir);
-	runSystemctl(agentSliceSetPropertyArgs(config, slice));
-	infof("Agent memory limits use %s (bound to %s)", slice, unit);
-	return AgentScopeHost(slice, unit);
+	typeof(return) result;
+	try
+	{
+		auto unit = serviceUnitFromCgroup(procCgroup, getuid());
+		findSystemdRun();
+		requireSupportedSystemd();
+		requireMainProcess(unit);
+		requireMemoryControllerDelegated(cgroupRoot);
+		auto slice = agentSliceName(configDir);
+		runSystemctl(agentSliceSetPropertyArgs(config, slice));
+		if (requireHost)
+			infof("Agent memory limits use %s (bound to %s)", slice, unit);
+		result.host = AgentScopeHost(slice, unit);
+	}
+	catch (Exception e)
+	{
+		if (requireHost)
+			throw e;
+		result.reason = e.msg;
+	}
+	return result;
+}
+
+unittest // A session scope permits startup without limits and rejects configured limits.
+{
+	import configy.attributes : SetInfo;
+	import cydo.runtime.config : MemorySize;
+	import std.exception : collectException;
+
+	auto cgroup = "0::/user.slice/user@" ~ getuid().to!string ~ ".service/run-test.scope";
+	CydoConfig config;
+	auto probe = probeAgentScopeHost("/config", config, false, cgroup);
+	assert(probe.host.isNull);
+	assert(probe.reason.canFind("scope, not a service"), probe.reason);
+	assert(probe.reason.canFind("systemctl --user start cydo"), probe.reason);
+
+	config.sandbox.memory.max = SetInfo!MemorySize(MemorySize.fromString("1G"), true);
+	auto error = collectException(probeAgentScopeHost("/config", config, true, cgroup));
+	assert(error !is null);
+	assert(error.msg.canFind(probe.reason), error.msg);
+}
+
+unittest // The scope probe validates the first version line and reconciles the slice before publishing it.
+{
+	import configy.attributes : SetInfo;
+	import cydo.runtime.config : MemorySize;
+	import std.conv : octal;
+	import std.exception : collectException;
+	import std.file : mkdir, setAttributes, write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("scope-version");
+	auto env = ScopedEnv(["PATH": scratch.path]);
+	auto systemctl = buildPath(scratch.path, "systemctl");
+	auto slice = agentSliceName("/config");
+	write(systemctl, "#!/bin/sh\ncase \"$*\" in\n"
+		~ "--version) printf '%s\\n' \"$TEST_SYSTEMD_VERSION\";;\n"
+		~ "'--user show --property=MainPID --value -- cydo.service') printf '%s\\n' "
+		~ thisProcessID.to!string ~ ";;\n"
+		~ "'--user show --property=ControlGroup --value') printf '%s\\n' '/user-manager';;\n"
+		~ "'--user set-property --runtime -- " ~ slice
+		~ " MemoryMax=infinity MemoryHigh=infinity MemorySwapMax=infinity') "
+		~ "test -z \"$TEST_SYSTEMD_RECONCILE_ERROR\" || "
+		~ "{ printf '%s\\n' \"$TEST_SYSTEMD_RECONCILE_ERROR\" >&2; exit 1; };;\n"
+		~ "'--user set-property --runtime -- " ~ slice
+		~ " MemoryMax=2147483648 MemoryHigh=infinity MemorySwapMax=infinity') "
+		~ "printf '%s\\n' \"$TEST_SYSTEMD_RECONCILE_ERROR\" >&2; exit 1;;\n"
+		~ "*) exit 1;;\nesac\n");
+	setAttributes(systemctl, octal!700);
+	auto systemdRun = buildPath(scratch.path, "systemd-run");
+	write(systemdRun, "");
+	setAttributes(systemdRun, octal!700);
+	mkdir(buildPath(scratch.path, "user-manager"));
+	write(buildPath(scratch.path, "user-manager", "cgroup.controllers"), "cpu memory pids\n");
+
+	auto cgroup = "0::/user.slice/user@" ~ getuid().to!string ~ ".service/cydo.service";
+	CydoConfig config;
+	foreach (output, diagnostic; [
+		"systemd 253 (test)\n+PAM +AUDIT": "require systemd 254 or later (found 253)",
+		"\nsystemd 254 (test)": "Unrecognized systemctl --version output",
+	])
+	{
+		auto reportedVersion = ScopedEnv(["TEST_SYSTEMD_VERSION": output]);
+		auto probe = probeAgentScopeHost("/config", config, false, cgroup, scratch.path);
+		assert(probe.host.isNull);
+		assert(probe.reason.canFind(diagnostic), probe.reason);
+	}
+	foreach (systemdVersion; ["254", "259"])
+	{
+		auto reportedVersion = ScopedEnv(["TEST_SYSTEMD_VERSION":
+			"systemd " ~ systemdVersion ~ " (test)\n+PAM +AUDIT"]);
+		auto probe = probeAgentScopeHost("/config", config, false, cgroup, scratch.path);
+		assert(!probe.host.isNull, probe.reason);
+		assert(probe.host.get == AgentScopeHost(slice, "cydo.service"));
+		assert(probe.reason is null);
+	}
+
+	auto failingReconcile = ScopedEnv(["TEST_SYSTEMD_VERSION": "systemd 254 (test)",
+		"TEST_SYSTEMD_RECONCILE_ERROR": "Failed to set slice properties"]);
+	auto probe = probeAgentScopeHost("/config", config, false, cgroup, scratch.path);
+	assert(probe.host.isNull);
+	assert(probe.reason.canFind("Failed to set slice properties"), probe.reason);
+
+	config.total_agent_memory.max = SetInfo!MemorySize(MemorySize.fromString("2G"), true);
+	auto error = collectException(probeAgentScopeHost("/config", config, true, cgroup, scratch.path));
+	assert(error !is null);
+	assert(error.msg == probe.reason, error.msg);
 }
 
 unittest // Scope limits merge field by field, including explicit infinity.
@@ -198,7 +307,6 @@ unittest // Scope limits merge field by field, including explicit infinity.
 	CydoConfig config;
 	SandboxConfig agent, workspace;
 	auto host = Nullable!AgentScopeHost(AgentScopeHost("cydo-test.slice", "cydo.service"));
-	assert(resolveAgentMemoryScope(config, agent, workspace, host).isNull);
 
 	config.sandbox.memory.max = SetInfo!MemorySize(MemorySize.fromString("8G"), true);
 	agent.memory.high = SetInfo!MemorySize(MemorySize.fromString("6G"), true);
@@ -295,10 +403,46 @@ unittest // Setting only the aggregate maximum clears the other slice limits.
 	]);
 }
 
+unittest // Scopes without limits enable accounting without adding memory limits.
+{
+	import std.algorithm : filter;
+	import std.array : array;
+	import std.conv : octal;
+	import std.file : setAttributes, write;
+	import std.path : buildPath;
+
+	auto scratch = TestDir("ms");
+	auto bin = scratch.path;
+	auto env = ScopedEnv(["PATH": bin]);
+	auto systemdRun = buildPath(bin, "systemd-run");
+	write(systemdRun, "#!/bin/sh\nexit 0\n");
+	setAttributes(systemdRun, octal!700);
+
+	CydoConfig config;
+	auto host = Nullable!AgentScopeHost(AgentScopeHost("cydo-test.slice", "cydo.service"));
+	SandboxConfig agent, workspace;
+	ResolvedSandbox sandbox;
+	sandbox.memoryScope = resolveAgentMemoryScope(config, agent, workspace, host);
+	assert(!sandbox.memoryScope.isNull);
+	const limits = sandbox.memoryScope.get.limits;
+	assert(limits.max.isNull && limits.high.isNull && limits.swapMax.isNull);
+	auto args = memoryScopePrefix(sandbox);
+	assert(args.canFind("--slice=cydo-test.slice"));
+	assert(args.canFind("--property=BindsTo=cydo.service"));
+	assert(args.canFind("--property=StopPropagatedFrom=cydo.service"));
+	assert(args.canFind("--property=Before=cydo.service"));
+	assert(args.filter!(arg => arg.startsWith("--property=Memory")).array
+		== ["--property=MemoryAccounting=yes"]);
+	assert(args.filter!(arg => arg.startsWith("--property=OOM")).array
+		== ["--property=OOMPolicy=continue"]);
+}
+
 unittest // Aggregate limits still place the agent in a scope tied to the service.
 {
 	import configy.attributes : SetInfo;
 	import cydo.runtime.config : MemorySize;
+	import std.algorithm : filter;
+	import std.array : array;
 	import std.conv : octal;
 	import std.file : mkdir, rmdirRecurse, setAttributes, tempDir, write;
 	import std.path : buildPath;
@@ -323,39 +467,10 @@ unittest // Aggregate limits still place the agent in a scope tied to the servic
 	assert(args.canFind("--property=BindsTo=cydo.service"));
 	assert(args.canFind("--property=StopPropagatedFrom=cydo.service"));
 	assert(args.canFind("--property=Before=cydo.service"));
-	foreach (arg; args)
-		assert(!arg.startsWith("--property=Memory"), arg);
-}
-
-unittest // Resetting the slice clears every memory limit and reports systemctl failures.
-{
-	import std.conv : octal;
-	import std.exception : collectException;
-	import std.file : mkdir, rmdirRecurse, setAttributes, tempDir, write;
-	import std.path : buildPath;
-	import std.process : environment;
-	import std.string : splitLines;
-	import std.uuid : randomUUID;
-
-	auto scratch = TestDir("ms");
-	auto bin = scratch.path;
-	auto env = ScopedEnv(["PATH": bin]);
-	auto systemctl = buildPath(bin, "systemctl");
-	auto argsFile = buildPath(bin, "args");
-	enum slice = "cydo-test.slice";
-
-	write(systemctl, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"" ~ argsFile ~ "\"\n");
-	setAttributes(systemctl, octal!700);
-	resetAgentSlice(slice);
-	assert(readText(argsFile).splitLines() == [
-		"--user", "set-property", "--runtime", "--", slice,
-		"MemoryMax=infinity", "MemoryHigh=infinity", "MemorySwapMax=infinity",
-	]);
-
-	write(systemctl, "#!/bin/sh\nprintf '%s\\n' 'Failed to connect to bus' >&2\nexit 1\n");
-	auto error = collectException(resetAgentSlice(slice));
-	assert(error !is null);
-	assert(error.msg.canFind("Failed to connect to bus"), error.msg);
+	assert(args.filter!(arg => arg.startsWith("--property=Memory")).array
+		== ["--property=MemoryAccounting=yes"]);
+	assert(args.filter!(arg => arg.startsWith("--property=OOM")).array
+		== ["--property=OOMPolicy=continue"]);
 }
 
 @("Local memory events distinguish scope, ancestor, and userspace kills")

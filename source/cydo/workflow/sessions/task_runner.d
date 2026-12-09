@@ -4239,7 +4239,8 @@ version (unittest) package(cydo) TaskSessionRunner gitMetadataTestRunner(
 	string mcpSocketPath = "", string taskDirPath = "",
 	bool isolateFilesystem = false, string configuredTmpDir = "",
 	AgentDriver driver = AgentDriver.claude, Agent delegate(int) lookupAgent = null,
-	Nullable!(string[]) bwrapCandidates = Nullable!(string[]).init)
+	Nullable!(string[]) bwrapCandidates = Nullable!(string[]).init,
+	Nullable!AgentScopeHost scopeHost = Nullable!AgentScopeHost.init)
 {
 	import std.conv : to;
 	import configy.attributes : SetInfo;
@@ -4277,7 +4278,7 @@ version (unittest) package(cydo) TaskSessionRunner gitMetadataTestRunner(
 		effectiveCwd: (const TaskData* td) => taskCwd,
 		worktreePath: (const TaskData* td) => worktreePath,
 		currentConfig: () => config,
-		currentAgentScopeHost: () => Nullable!AgentScopeHost.init,
+		currentAgentScopeHost: () => scopeHost,
 		permissionSettings: (const TaskData*) => PermissionSettings.init,
 		reportMcpToolDescriptionLimit: (string projectPath, string taskType,
 			ToolDescriptionViolation[] violations) {},
@@ -4356,9 +4357,14 @@ unittest
 		});
 }
 
-@("Codex task launches in the same workspace have distinct server pool keys")
+version (linux)
+@("Scoped Codex task launches in the same workspace have distinct server pool keys")
 unittest
 {
+	import std.conv : octal;
+	import std.file : setAttributes, write;
+	import std.process : environment;
+
 	auto gitEnv = testGitEnvironment();
 	withGitMetadataLaunchFixture(gitEnv, "cydo-task-runner-codex-pool-key",
 		(GitMetadataLaunchFixture fixture) {
@@ -4371,9 +4377,14 @@ unittest
 				tasks[tid].taskType = "runner";
 				tasks[tid].agentName = "codex";
 			}
+			auto systemdRun = buildPath(fixture.root, "systemd-run");
+			write(systemdRun, "#!/bin/sh\nexit 1\n");
+			setAttributes(systemdRun, octal!700);
+			auto path = ScopedEnv(["PATH": fixture.root ~ ":" ~ environment.get("PATH")]);
+			auto scopeHost = Nullable!AgentScopeHost(AgentScopeHost("cydo-test.slice", "cydo.service"));
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
 				unrestrictedLaunchTestSandbox(), "", fixture.linkedCheckout,
-				driver: AgentDriver.codex);
+				driver: AgentDriver.codex, scopeHost: scopeHost);
 			auto typeDef = catalog.getTaskTypesForProject(fixture.linkedCheckout)
 				.byName("runner");
 			auto agent = new UnattachedExitTestCodexAgent;
@@ -4382,6 +4393,8 @@ unittest
 			auto second = runner.prepareTaskSessionLaunch(2, agent, typeDef);
 			scope (exit) runner.cleanupTaskLaunch(&tasks[2]);
 
+			assert(first.processLaunch.cmdPrefix[0] == systemdRun);
+			assert(second.processLaunch.cmdPrefix[0] == systemdRun);
 			assert(first.sessionConfig.workspace == second.sessionConfig.workspace);
 			assert(first.processLaunch.sandbox.sharedTmpPath
 				== second.processLaunch.sandbox.sharedTmpPath);

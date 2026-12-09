@@ -331,6 +331,17 @@ class App
 	package(cydo.server) CydoConfig config;
 	package(cydo.server) PreparedNativeHistoryEnv nativeHistoryEnv;
 	package(cydo.server) Nullable!AgentScopeHost agentScopeHost_;
+	version (linux)
+		private string pauseUnavailableReason_;
+	else
+		private enum pauseUnavailableReason_ =
+			"Pausing a running agent needs Linux and CyDo running as a systemd user service";
+
+	string pauseUnavailableReason() const
+	{
+		return pauseUnavailableReason_;
+	}
+
 	package(cydo.server) PromptTemplate taskDirTemplate;
 	package(cydo.server) DiscoveryService discoveryService;
 	package(cydo.server) ImportableScanRecord[int] importableScanRecords_;
@@ -454,11 +465,18 @@ class App
 		sharedTmpBase = tempDir();
 		configureHeicConverter();
 		version (linux)
-			if (memoryLimitingInUse(config))
-			{
-				import cydo.runtime.launch.memory_scope : establishAgentScopeHost;
-				agentScopeHost_ = establishAgentScopeHost(configDir, config);
-			}
+		{
+			import cydo.runtime.launch.memory_scope : probeAgentScopeHost;
+
+			const requireHost = memoryLimitingInUse(config);
+			auto probe = probeAgentScopeHost(configDir, config, requireHost);
+			agentScopeHost_ = probe.host;
+			pauseUnavailableReason_ = probe.reason;
+			if (probe.host.isNull)
+				infof("Agent scopes unavailable: %s", probe.reason);
+			else if (!requireHost)
+				infof("Agent scopes use %s (bound to %s)", probe.host.get.slice, probe.host.get.boundUnit);
+		}
 		planUsageService.configChanged(config);
 		{
 			import ae.utils.path : findProgramDirectory;
@@ -6894,6 +6912,8 @@ class App
 	{
 		CydoConfig candidate;
 		Nullable!AgentScopeHost candidateHost;
+		version (linux)
+			string candidatePauseUnavailableReason;
 		Agent[string] planned;
 		string[] reused;
 		PoolAllocator.PreparedConfig pools;
@@ -6919,13 +6939,13 @@ class App
 			}
 			version (linux)
 			{
-				import cydo.runtime.launch.memory_scope : establishAgentScopeHost, resetAgentSlice;
+				import cydo.runtime.launch.memory_scope : probeAgentScopeHost;
 				try
 				{
-					if (memoryLimitingInUse(candidate))
-						candidateHost = establishAgentScopeHost(configDir, candidate);
-					else if (!agentScopeHost_.isNull)
-						resetAgentSlice(agentScopeHost_.get.slice);
+					const requireHost = memoryLimitingInUse(candidate);
+					auto probe = probeAgentScopeHost(configDir, candidate, requireHost);
+					candidateHost = probe.host;
+					candidatePauseUnavailableReason = probe.reason;
 				}
 				catch (Exception e)
 					throw new ConfigFileException(ConfigErrorKind.invalid, configPath(configDir), e.msg);
@@ -6947,6 +6967,13 @@ class App
 		if (jailChanged)
 			configureHeicConverter();
 		agentScopeHost_ = candidateHost;
+		version (linux)
+		{
+			if (candidatePauseUnavailableReason.length
+				&& candidatePauseUnavailableReason != pauseUnavailableReason_)
+				infof("Agent scopes unavailable: %s", candidatePauseUnavailableReason);
+			pauseUnavailableReason_ = candidatePauseUnavailableReason;
+		}
 		if (authLifetimeChanged)
 			transport.sweepAuthSessions();
 		planUsageService.configChanged(config);

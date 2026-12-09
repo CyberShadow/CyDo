@@ -1903,6 +1903,11 @@ EOF
             grep -Eq '^CYDO-GAI-RECORDER: \[tid=[0-9]+ seq=[0-9]+\] first ret=' backend.stderr
             touch "$out"
           '';
+          vm-agent-scopes = import ./tests/vm/agent-scopes.nix {
+            inherit pkgs cydoTest mockApiSrc;
+            claude = pkgs.claude-code;
+            testsSrc = ./tests;
+          };
           vm-memory-limits = import ./tests/vm/memory-limits.nix {
             inherit pkgs cydoTest mockApiSrc;
             claude = pkgs.claude-code;

@@ -49,8 +49,8 @@ Besides the e2e tests, the checks are `unittests`, `frontend-unit-tests`,
 `locator-parity`,
 `typecheck`, `layering`, `lint`, `lint-css`, `format`,
 `tool-descriptions`, `sandbox-init`, `assistant-selector-guard`, `image-jail`,
-`release-notes`, `release-smoke`, `release-build`, `gai-recorder` and `vm-memory-limits`. Run the VM check with
-`nix build -L .#checks.x86_64-linux.vm-memory-limits`.
+`release-notes`, `release-smoke`, `release-build`, `gai-recorder`, `vm-agent-scopes` and `vm-memory-limits`. Run the VM checks with
+`nix build -L .#checks.x86_64-linux.{vm-agent-scopes,vm-memory-limits}`.
 The `frontend-unit-tests` check compares captured test-stream bases with the D index. Run it locally with `nix develop -ic env -C web npm run test:references`.
 Each e2e test is its own check, named
 `e2e-<kind>-<agent>-<spec>-L<line>` (for example,

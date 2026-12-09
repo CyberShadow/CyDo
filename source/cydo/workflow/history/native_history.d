@@ -785,12 +785,14 @@ version (unittest)
 	}
 }
 
-version (linux) unittest // Only the selected workspace's limits wrap its agent launch.
+version (linux) unittest // A host scopes either workspace, with limits from the selected workspace.
 {
 	import configy.attributes : SetInfo;
 	import cydo.agent.resolver : createConfiguredAgent;
 	import cydo.runtime.config : AgentConfig, AgentDriver, MemorySize, WorkspaceConfig;
 	import cydo.runtime.launch.sandbox : cleanup, prepareProcessLaunch;
+	import std.algorithm : filter, startsWith;
+	import std.array : array;
 	import std.conv : octal;
 	import std.file : mkdir, rmdirRecurse, setAttributes, tempDir, write;
 	import std.path : buildPath;
@@ -822,18 +824,22 @@ version (linux) unittest // Only the selected workspace's limits wrap its agent 
 
 	auto agent = createConfiguredAgent(config, "codex");
 	auto host = Nullable!AgentScopeHost(AgentScopeHost("cydo-test.slice", "cydo.service"));
-	void verifyLaunch(string workspace, Nullable!AgentScopeHost scopeHost, string firstArg)
+	void verifyLaunch(string workspace, Nullable!AgentScopeHost scopeHost, string firstArg,
+		string[] memoryProperties)
 	{
 		auto context = ConfiguredNativeHistoryContext("codex", workspace, root, false);
 		auto resolved = resolveNativeHistoryContext(config, agent, context, scopeHost, runtimeBase);
 		auto launch = prepareProcessLaunch(resolved.sandbox, resolved.rule, resolved.profile, root);
 		scope (exit) cleanup(launch.sandbox);
 		assert(launch.cmdPrefix.length && launch.cmdPrefix[0] == firstArg, workspace);
+		assert(launch.cmdPrefix.filter!(arg => arg.startsWith("--property=Memory")).array
+			== memoryProperties, workspace);
 	}
 
-	verifyLaunch("limited", host, systemdRun);
-	verifyLaunch("unlimited", host, "env");
-	verifyLaunch("limited", Nullable!AgentScopeHost.init, "env");
+	verifyLaunch("limited", host, systemdRun,
+		["--property=MemoryAccounting=yes", "--property=MemoryMax=1073741824"]);
+	verifyLaunch("unlimited", host, systemdRun, ["--property=MemoryAccounting=yes"]);
+	verifyLaunch("limited", Nullable!AgentScopeHost.init, "env", []);
 }
 
 @("Prepared history profiles match launch across sandbox environment layers")

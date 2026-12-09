@@ -950,21 +950,6 @@ version (unittest) package(cydo) AppServerProcess makeTestAppServerProcess(
 	return server;
 }
 
-@("one Codex app-server cannot register routes for two task tids")
-unittest
-{
-	import core.exception : AssertError;
-	import std.exception : assertThrown;
-
-	auto server = new AppServerProcess(SandboxInitLaunch.init);
-	CodexSessionRouteTarget first;
-	first.onServerExit = (int status) {};
-	CodexSessionRouteTarget second;
-	second.onServerExit = (int status) {};
-	server.registerSessionByTid(1, first);
-	assertThrown!AssertError(server.registerSessionByTid(2, second));
-}
-
 unittest
 {
 	import std.algorithm : canFind;

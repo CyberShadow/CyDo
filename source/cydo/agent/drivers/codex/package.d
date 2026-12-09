@@ -6957,6 +6957,46 @@ unittest
 	assert(startup.agent.appServerStartupGates.length == 0);
 }
 
+@("a scoped Codex app-server rejects a second task through createSession")
+unittest
+{
+	import core.exception : AssertError;
+	import cydo.agent.drivers.codex.process : makeTestAppServerProcess;
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.runtime.launch.types : AgentMemoryScope, AgentScopeHost;
+	import std.exception : collectException;
+
+	enum slice = "cydo-test.slice";
+	ProcessLaunch launch;
+	launch.wrapperPrefix = ["systemd-run", "--user", "--scope", "--slice=" ~ slice, "--"];
+	launch.cmdPrefix = launch.wrapperPrefix;
+	launch.executablePath = "/unused/codex";
+	launch.sandbox.memoryScope = AgentMemoryScope(host: AgentScopeHost(slice, "cydo.service"));
+
+	auto connection = new TestCodexConnection;
+	auto server = makeTestAppServerProcess(connection,
+		server: new AppServerProcess(SandboxInitLaunch(launch.wrapperPrefix, [launch.executablePath],
+			launch.bwrapIndex, slice)));
+	scope (exit)
+	{
+		server.confirmedExit(0);
+		drainNextTicksAndDueTimers();
+	}
+	auto agent = new CodexAgent;
+	agent.setSystemKeyword("SYSTEM");
+	SessionConfig config;
+	config.workspace = "scoped-task";
+	agent.serverPool[agent.serverPoolKey(config.workspace, launch)] = server;
+
+	auto first = cast(CodexSession) agent.createSession(1, null, launch, config);
+	assert(first.server is server);
+	connection.takeRequest("thread/start");
+
+	auto failure = collectException!AssertError(agent.createSession(2, null, launch, config));
+	assert(failure !is null);
+	assert(failure.msg == "A Codex app-server cannot hold task routes for different task IDs", failure.msg);
+}
+
 // An initialize error settles every startup waiter with the server diagnostic.
 unittest
 {
