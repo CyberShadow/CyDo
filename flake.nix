@@ -1179,7 +1179,9 @@ EOF
             # Fixed port env vars — fixtures inherit these
             CYDO_LISTEN_PORT = "3940";
 
-            buildPhase = runInTmpfsNs pkgs {} ''
+            # Real bwrap needs the build sandbox's user namespace. The inner
+            # uid mapping used by the other cells prevents bwrap from spawning.
+            buildPhase = (if stem == "agy-real-sandbox" then lib.id else runInTmpfsNs pkgs {}) ''
               CELL_START=$EPOCHREALTIME
               ${lib.optionalString profile ''
               ${pkgs.python3}/bin/python3 ${./docs/tools/e2e-cell-memory.py} "$NIX_BUILD_TOP/memory.jsonl" &
@@ -1346,7 +1348,7 @@ EOF
               ''}
 
               mkdir -p /tmp/fake-bin
-              ln -sf ${fake-bwrap} /tmp/fake-bin/bwrap
+              ln -sf ${if stem == "agy-real-sandbox" then "${pkgs.bubblewrap}/bin/bwrap" else fake-bwrap} /tmp/fake-bin/bwrap
               ln -sf ${fail-claude} /tmp/fake-bin/fail-claude
               export PATH="/tmp/fake-bin:$PATH"
               ${if claudeBin != null then "export CYDO_CLAUDE_BIN=\"${claudeBin}\"" else ""}
