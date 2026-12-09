@@ -3,7 +3,7 @@ import type { TaskHref } from "../routing";
 import { Modal } from "../overlay";
 import { useState, useRef, useEffect, useMemo } from "preact/hooks";
 import type { TaskState } from "../types";
-import type { TaskSummary } from "../taskProjections";
+import { taskDisplayTitle, type TaskSummary } from "../taskProjections";
 import { useTaskIndex } from "../useTaskStore";
 import type { TypeInfo } from "../useSessionManager";
 import {
@@ -54,8 +54,15 @@ function isPlainLeftClick(e: MouseEvent): boolean {
 export function selectSearchResults<
   TaskWithTid extends Pick<
     TaskState,
-    "tid" | "title" | "parentTid" | "archived" | "workspace" | "projectPath"
-  > & { tid: number },
+    | "tid"
+    | "title"
+    | "status"
+    | "serverDraft"
+    | "parentTid"
+    | "archived"
+    | "workspace"
+    | "projectPath"
+  > & { tid: number; hasMessages: boolean },
 >(
   sortedTasks: readonly TaskWithTid[],
   {
@@ -101,7 +108,10 @@ export function selectSearchResults<
       continue;
     if (
       q &&
-      !(task.title?.toLowerCase().includes(q) || String(task.tid).includes(q))
+      !(
+        taskDisplayTitle(task)?.toLowerCase().includes(q) ||
+        String(task.tid).includes(q)
+      )
     )
       continue;
     total++;
@@ -306,7 +316,7 @@ export function SearchPopup({
             >
               <TaskAttentionIcon task={t} taskTypes={taskTypes} />
               <span class="search-result-title">
-                {t.title || `Task ${t.tid}`}
+                {taskDisplayTitle(t) || `Task ${t.tid}`}
               </span>
               {t.hasOrdinaryDraft && (
                 <DraftIndicator tid={t.tid} readInputDraft={readInputDraft} />

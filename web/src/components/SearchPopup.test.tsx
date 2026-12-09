@@ -56,9 +56,10 @@ const projectContext: ScopeContext = {
 const scopedTask = (
   tid: number,
   overrides: Partial<TaskWithTid> = {},
-): TaskWithTid => ({
+): TaskWithTid & { hasMessages: boolean } => ({
   ...makeTaskState(tid),
   tid,
+  hasMessages: false,
   title: "Review 42",
   workspace: "work",
   projectPath: "/project",
@@ -874,6 +875,25 @@ describe("SearchPopup", () => {
         popupRoot.querySelector(".search-input"),
       );
     });
+  });
+
+  it("finds an untitled pending draft by its first 100 characters of prompt", () => {
+    const draft = "x".repeat(100) + " tail-beyond-label";
+    const task = {
+      ...makeTaskState(7, false, false, ""),
+      uuid: "task-7",
+      serverDraft: `  fix   the\nflaky ${draft}`,
+    };
+    mount(new Map([[task.uuid, task]]), true);
+
+    search("the flaky xx");
+    expect(resultLinks()).toEqual(["/task/7"]);
+    expect(row(7).querySelector(".search-result-title")!.textContent).toBe(
+      ("fix the flaky " + draft).slice(0, 100),
+    );
+
+    search("tail-beyond-label");
+    expect(resultLinks()).toEqual([]);
   });
 
   it("counts matches in a list of 50,000 tasks as the query crosses the cap", () => {

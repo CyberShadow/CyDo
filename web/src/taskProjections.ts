@@ -126,14 +126,29 @@ export function catalogStatusClass(
   return computeStatusClass({ ...task, hasMessages: undefined });
 }
 
+// The label shown for a task: its title, or for an untitled pending draft the
+// start of its prompt.
+export function taskDisplayTitle(
+  task: Pick<TaskState, "title" | "status" | "serverDraft"> & {
+    hasMessages: boolean;
+  },
+) {
+  return (
+    task.title ||
+    (task.status === "pending" && !task.hasMessages && task.serverDraft
+      ? task.serverDraft.replace(/\s+/g, " ").trim().slice(0, 100)
+      : undefined)
+  );
+}
+
 export function sidebarRow(task: TaskState) {
-  const hasMessages = task.messages.length > 0;
   return {
-    title:
-      task.title ||
-      (task.status === "pending" && !hasMessages && task.serverDraft
-        ? task.serverDraft.replace(/\s+/g, " ").trim().slice(0, 100)
-        : undefined),
+    title: taskDisplayTitle({
+      title: task.title,
+      status: task.status,
+      serverDraft: task.serverDraft,
+      hasMessages: task.messages.length > 0,
+    }),
     statusClass: taskStatusClass(task),
     taskType: task.taskType,
     hasPendingQuestion: task.hasPendingQuestion,
