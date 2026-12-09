@@ -1280,12 +1280,11 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 	{
 		import std.process : environment;
 
-		auto origin = SandboxPathOrigin(SandboxPathOriginKind.agentRequirement, "agy");
 		auto exe = resolveExecutablePath(executableName(env), env);
 		foreach (mountPath; executableMountPaths(exe))
-			paths.require(mountPath, PathAccess.ro, origin);
-		if (cydoBinaryDir.length > 0)
-			paths.require(cydoBinaryDir, PathAccess.ro, origin);
+			paths.requireReadVisible(mountPath,
+				SandboxPathOrigin(SandboxPathOriginKind.agentRequirement, "agy",
+					"Antigravity executable"));
 
 		void passthrough(string key)
 		{
@@ -1297,11 +1296,25 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 		}
 
 		passthrough("PATH");
-		passthrough("ANTIGRAVITY_APP_DATA_DIR");
 		passthrough("DBUS_SESSION_BUS_ADDRESS");
 		passthrough("XDG_CONFIG_HOME");
 		passthrough("XDG_DATA_HOME");
 		passthrough("XDG_CACHE_HOME");
+		passthrough("HTTPS_PROXY");
+		passthrough("HTTP_PROXY");
+		passthrough("NO_PROXY");
+		passthrough("NODE_TLS_REJECT_UNAUTHORIZED");
+
+		// Mount the D-Bus session bus Unix socket when present so OAuth
+		// keyring authentication works inside isolate_filesystem sandboxes.
+		if (auto dbusAddr = "DBUS_SESSION_BUS_ADDRESS" in env)
+		{
+			auto socketPath = parseDbusUnixSocketPath(*dbusAddr);
+			if (socketPath.length > 0 && exists(socketPath))
+				paths.require(socketPath, PathAccess.rw,
+					SandboxPathOrigin(SandboxPathOriginKind.agentRequirement, "agy",
+						"D-Bus session bus for keyring"));
+		}
 	}
 
 	@property string gitName() { return "Antigravity"; }
@@ -1319,6 +1332,11 @@ final class AgyAgent : DriverServedHistoryAgent, NativeSessionMetadataAgent, Unc
 					".config/antigravity",
 					PathAccess.rw,
 					"Antigravity fallback credential and plugin secret storage",
+				),
+				NativeProfileSupportRequirement(
+					".gemini/config",
+					PathAccess.ro,
+					"Antigravity global rules and configuration",
 				),
 			],
 		);
@@ -1947,4 +1965,29 @@ unittest
 	assertThrown(selectAgyPermissionOption(opts[1 .. $], true));
 	opts[0].optionId = null;
 	assertThrown(selectAgyPermissionOption(opts, true));
+}
+
+private string parseDbusUnixSocketPath(string address)
+{
+	enum prefix = "unix:path=";
+	auto start = address.indexOf(prefix);
+	if (start < 0)
+		return null;
+	auto rest = address[start + prefix.length .. $];
+	auto comma = rest.indexOf(',');
+	if (comma >= 0)
+		rest = rest[0 .. comma];
+	auto semi = rest.indexOf(';');
+	if (semi >= 0)
+		rest = rest[0 .. semi];
+	return rest.startsWith("/") ? rest : null;
+}
+
+@("parseDbusUnixSocketPath extracts absolute unix:path socket addresses")
+unittest
+{
+	assert(parseDbusUnixSocketPath("unix:path=/run/user/1000/bus") == "/run/user/1000/bus");
+	assert(parseDbusUnixSocketPath("unix:path=/run/user/1000/bus,guid=abc") == "/run/user/1000/bus");
+	assert(parseDbusUnixSocketPath("unix:abstract=/tmp/dbus-123") is null);
+	assert(parseDbusUnixSocketPath("") is null);
 }
