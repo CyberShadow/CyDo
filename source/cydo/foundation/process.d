@@ -3,6 +3,38 @@ module cydo.foundation.process;
 import std.process : Config, Pid, ProcessPipes, Redirect, execute, pipeProcess, spawnProcess;
 import std.stdio : File, stderr, stdin, stdout;
 
+version (Posix)
+{
+	import core.sys.posix.sys.resource : RLIMIT_NOFILE, getrlimit, rlimit, setrlimit;
+
+	// Written once at server startup, before any child can be spawned.
+	private __gshared rlimit inheritedOpenFileLimit;
+	private __gshared bool openFileLimitRaised;
+
+	private bool restoreOpenFileLimit() nothrow @nogc @trusted
+	{
+		return !openFileLimitRaised || setrlimit(RLIMIT_NOFILE, &inheritedOpenFileLimit) == 0;
+	}
+}
+
+void raiseOpenFileLimit()
+{
+	version (Posix)
+	{
+		import std.exception : errnoEnforce;
+		import std.logger : infof;
+
+		assert(!openFileLimitRaised);
+		errnoEnforce(getrlimit(RLIMIT_NOFILE, &inheritedOpenFileLimit) == 0, "Read open file limit");
+		auto limit = inheritedOpenFileLimit;
+		limit.rlim_cur = limit.rlim_max;
+		errnoEnforce(setrlimit(RLIMIT_NOFILE, &limit) == 0, "Raise open file limit");
+		openFileLimitRaised = true;
+		infof("Open file limit (RLIMIT_NOFILE) soft %s -> %s, hard %s",
+			inheritedOpenFileLimit.rlim_cur, limit.rlim_cur, limit.rlim_max);
+	}
+}
+
 version (linux)
 	// Linux uapi/linux/fcntl.h defines this as F_LINUX_SPECIFIC_BASE + 6.
 	enum F_DUPFD_CLOEXEC = 1030;
@@ -18,6 +50,7 @@ private Config detachedConfig(Config config) @safe
 			import core.sys.posix.unistd : setsid;
 
 			return setsid() != -1
+				&& restoreOpenFileLimit()
 				&& (preExecFunction is null || preExecFunction())
 				&& (preExecDelegate is null || preExecDelegate());
 		};
@@ -66,4 +99,40 @@ SH"]);
 	auto parentSession = getsid(0);
 	assert(parentSession > 0);
 	assert(childSession == childPid && childSession != parentSession, result.output);
+}
+
+version (linux)
+@("executeDetached restores the open file soft limit inherited before startup")
+unittest
+{
+	import std.algorithm.comparison : min;
+	import std.conv : to;
+	import std.exception : errnoEnforce;
+	import std.string : strip;
+
+	rlimit originalLimit;
+	errnoEnforce(getrlimit(RLIMIT_NOFILE, &originalLimit) == 0, "Read test process open file limit");
+	auto originalInheritedLimit = inheritedOpenFileLimit;
+	auto originalRaised = openFileLimitRaised;
+	scope (exit)
+	{
+		inheritedOpenFileLimit = originalInheritedLimit;
+		openFileLimitRaised = originalRaised;
+		errnoEnforce(setrlimit(RLIMIT_NOFILE, &originalLimit) == 0, "Restore test process open file limit");
+	}
+
+	assert(originalLimit.rlim_max > 1);
+	auto inheritedLimit = originalLimit;
+	inheritedLimit.rlim_cur = min(1024, originalLimit.rlim_max - 1);
+	errnoEnforce(setrlimit(RLIMIT_NOFILE, &inheritedLimit) == 0, "Lower test process open file limit");
+	openFileLimitRaised = false;
+	raiseOpenFileLimit();
+
+	rlimit raisedLimit;
+	errnoEnforce(getrlimit(RLIMIT_NOFILE, &raisedLimit) == 0, "Read raised open file limit");
+	assert(raisedLimit.rlim_cur == originalLimit.rlim_max);
+
+	auto result = executeDetached(["/bin/sh", "-c", "ulimit -n"]);
+	assert(result.status == 0, result.output);
+	assert(result.output.strip.to!(typeof(inheritedLimit.rlim_cur)) == inheritedLimit.rlim_cur, result.output);
 }

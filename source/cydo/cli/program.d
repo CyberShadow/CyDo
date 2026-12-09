@@ -36,6 +36,7 @@ import cydo.cli.open_matching : findOpenProjectName, pathIsUnderRoot;
 import cydo.cli.initialize : initializeUserConfiguration;
 import cydo.cli.tasktype_config : loadCliTaskTypes;
 import cydo.foundation.platform.signals : initializeProcessSignals;
+import cydo.foundation.process : raiseOpenFileLimit;
 import cydo.runtime.config.paths : resolveConfigDir;
 import cydo.runtime.config.yaml : yamlConfigDiagnostic;
 import cydo.web.snapshots : buildAgentsList, buildNoticesList,
@@ -466,6 +467,8 @@ static:
 		// Avoid frequent full collections from Data allocations during broadcasts.
 		setGCThreshold(256 * 1024 * 1024);
 		initializeProcessSignals();
+		initLogger();
+		raiseOpenFileLimit();
 		auto app = new App(resolveConfigDir());
 		app.start(databaseDurability());
 
