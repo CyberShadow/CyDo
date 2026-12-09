@@ -23,7 +23,7 @@ import ae.utils.promise : Promise, reject, resolve;
 import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch, SessionConfig;
 import cydo.agent.process : AgentProcess, ExecFailure, FramingMode;
 import cydo.agent.resolver : TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, resolveAllowPrivilegedTaskOverrides,
-	resolveUnsandboxedCommandExecution;
+	checkedAgentExecutable, resolveUnsandboxedCommandExecution;
 import cydo.agent.session : AbortedToolCallCorrection, AgentSession, EndingCause, SessionEnding, EndMode,
 	AgentSubmissionReceipt, BackgroundWork, MessageSource, ModelChange, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.mcp.tool_descriptions : RenderedCydoToolsOptions,
@@ -1524,6 +1524,7 @@ public:
 		enforce(nativeHistoryContext.agent.driver == taskAgent.driver,
 			"Configured native history Agent does not match the task Agent driver");
 		auto sandbox = nativeHistoryContext.sandbox;
+		auto executable = checkedAgentExecutable(taskAgent, sandbox);
 		verdict = effectiveUnsandboxedCommandExecution(verdict,
 			sandbox.isolate_filesystem, sandbox.isolate_processes);
 		sandbox.bwrapCandidates = host_.bwrapCandidates;
@@ -1634,7 +1635,7 @@ public:
 			sandbox.sharedTmpPath, tid, sandbox.isolate_filesystem);
 		auto processLaunch = launchSandbox.prepareProcessLaunch(sandbox,
 			nativeHistoryContext.rule, nativeHistoryContext.profile, chdir,
-			taskAgent.executableName(sandbox.env), prefixTempDir);
+			executable, prefixTempDir);
 		if (ownership == LaunchOwnership.task)
 		{
 			td.launch = processLaunch;
@@ -3223,6 +3224,44 @@ version (unittest) package(cydo) final class LinkedWorktreeSandboxTestAgent : Cl
 	{
 		return "/bin/true";
 	}
+}
+
+version (unittest) import cydo.runtime.launch.types : ResolvedSandbox;
+
+version (unittest) package(cydo) final class AvailabilityTestAgent : ClaudeCodeAgent
+{
+	override string unavailableReason(const ref ResolvedSandbox sandbox)
+	{
+		return sandbox.env.get("CYDO_TEST_AGENT_UNAVAILABLE_REASON", null);
+	}
+}
+
+@("Task launches report the driver reason from the workspace sandbox")
+unittest
+{
+	import std.exception : collectException;
+
+	enum reason = "This agent is disabled in this workspace";
+	auto gitEnv = testGitEnvironment();
+	withGitMetadataLaunchFixture(gitEnv, "cydo-driver-unavailable",
+		(GitMetadataLaunchFixture fixture) {
+			auto catalog = gitMetadataTaskCatalog(fixture, "task_types: {worker: {}}\n");
+			auto type = catalog.getTaskTypesForProject(fixture.linkedCheckout).byName("worker");
+			TaskData[int] tasks;
+			tasks[1] = TaskData(1, "local", fixture.linkedCheckout);
+			tasks[1].agentName = "claude";
+			tasks[1].taskType = "worker";
+			auto agent = new AvailabilityTestAgent;
+			auto sandbox = unrestrictedLaunchTestSandbox();
+			sandbox.env["CYDO_TEST_AGENT_UNAVAILABLE_REASON"] = reason;
+			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
+				sandbox, "", fixture.linkedCheckout, agentForTask: (int) => agent);
+
+			auto failure = collectException!TaskAgentUnavailable(
+				runner.prepareTaskSessionLaunch(1, agent, type));
+			assert(failure && failure.state == TaskAgentState.driverUnavailable);
+			assert(failure.msg == reason);
+		});
 }
 
 version (unittest) private void assertLinkedWorktreeGitMetadataMode(scope ref const(ScopedEnv) gitEnv,

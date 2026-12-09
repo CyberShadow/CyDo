@@ -1940,7 +1940,9 @@ describe("project metadata and ownership handoff", () => {
     trace.dispatch(open);
     const first = {
       type: "agents-list",
-      agents: [{ name: "agent", driver: "claude" }],
+      agents: [
+        { name: "agent", driver: "claude", availability: "available" as const },
+      ],
     } as const;
     expect(trace.dispatch(first)).toEqual([]);
     expect(selectionView(trace.state, getEditor(trace.state, id)).agent).toBe(
@@ -1958,7 +1960,14 @@ describe("project metadata and ownership handoff", () => {
     expect(
       trace.dispatch({
         ...first,
-        agents: [...first.agents, { name: "other", driver: "codex" }],
+        agents: [
+          ...first.agents,
+          {
+            name: "other",
+            driver: "codex",
+            availability: "available" as const,
+          },
+        ],
       }),
     ).toEqual([]);
     expect(trace.state).not.toBe(before);
@@ -2593,7 +2602,13 @@ describe("per-task settings", () => {
     expect(
       trace.dispatch({
         type: "agents-list",
-        agents: [{ name: "agent", driver: "claude" }],
+        agents: [
+          {
+            name: "agent",
+            driver: "claude",
+            availability: "available" as const,
+          },
+        ],
       }),
     ).toContainEqual(
       expect.objectContaining({ type: "schedule-create", editorId: a }),
@@ -2602,9 +2617,24 @@ describe("per-task settings", () => {
   });
 
   const roster = [
-    { name: "agent", driver: "claude", supports_effort: true },
-    { name: "copilot", driver: "copilot", supports_effort: false },
-    { name: "alternate", driver: "codex", supports_effort: true },
+    {
+      name: "agent",
+      driver: "claude",
+      availability: "available" as const,
+      supports_effort: true,
+    },
+    {
+      name: "copilot",
+      driver: "copilot",
+      availability: "available" as const,
+      supports_effort: false,
+    },
+    {
+      name: "alternate",
+      driver: "codex",
+      availability: "available" as const,
+      supports_effort: true,
+    },
   ];
   const effort = { effort: "high" };
   function catalog(
@@ -3318,12 +3348,21 @@ describe("per-task settings", () => {
     draft.dispatch({
       type: "agents-list",
       agents: [
-        { name: "agent", driver: "claude" },
-        { name: "good-member", driver: "claude" },
-        { name: "broken-member", driver: "claude" },
+        { name: "agent", driver: "claude", availability: "available" as const },
+        {
+          name: "good-member",
+          driver: "claude",
+          availability: "available" as const,
+        },
+        {
+          name: "broken-member",
+          driver: "claude",
+          availability: "available" as const,
+        },
         {
           name: "pool",
           driver: "claude",
+          availability: "available",
           pool_members: ["good-member", "broken-member"],
           pool_strategy: "round_robin",
         },
@@ -3401,11 +3440,16 @@ describe("per-task settings", () => {
     const refreshed = draft.dispatch({
       type: "agents-list",
       agents: [
-        { name: "agent", driver: "claude" },
-        { name: "broken-member", driver: "claude" },
+        { name: "agent", driver: "claude", availability: "available" as const },
+        {
+          name: "broken-member",
+          driver: "claude",
+          availability: "available" as const,
+        },
         {
           name: "pool",
           driver: "claude",
+          availability: "available",
           pool_members: ["broken-member"],
           pool_strategy: "round_robin",
         },

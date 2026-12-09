@@ -9,7 +9,7 @@ import ae.utils.json : JSONFragment, jsonParse, toJson;
 
 import cydo.agent.contract : Agent, DriverHistory, DriverHistoryLaunch,
 	DriverServedHistoryAgent, SessionConfig;
-import cydo.agent.resolver : tryCreateConfiguredAgent, resolveTaskAgentName;
+import cydo.agent.resolver : checkedAgentExecutable, tryCreateConfiguredAgent, resolveTaskAgentName;
 import cydo.runtime.config : AgentDriver, CydoConfig, memoryLimitingInUse;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, TaskIsolationOverrides;
 import cydo.protocol : TaskEventEnvelope, TaskOverrides, TranslatedEvent, historyFrame, sequencedUserReceipt;
@@ -38,7 +38,7 @@ private string[] driverServedEvents(DriverServedHistoryAgent driver,
 	Exception failure;
 	driver.loadHistory(t.agentSessionId, resolved.profile, () => null, delegate const(bool[string])() => null, () {
 		launch = prepareProcessLaunch(resolved.sandbox, resolved.rule, resolved.profile,
-			"", driver.executableName(resolved.sandbox.env));
+			"", checkedAgentExecutable(driver, resolved.sandbox));
 		launched = true;
 		SessionConfig config;
 		config.workspace = t.workspace;

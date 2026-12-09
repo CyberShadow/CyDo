@@ -57,7 +57,7 @@ import cydo.web.transport : McpCallbacks, RawSourceLookupResult, RawSourceLookup
 import cydo.domain.usage.tracker : AgentUsageTracker;
 import cydo.mcp.tool_descriptions : checkConfiguredToolDescriptions, mcpToolDescriptionMaxChars;
 
-import cydo.agent.resolver : createConfiguredAgent, agentMembers, viewAgentName;
+import cydo.agent.resolver : checkedAgentExecutable, createConfiguredAgent, agentMembers, viewAgentName;
 import cydo.agent.contract : Agent;
 import cydo.protocol : BatchResultEnvelope, ContentBlock,
 	ItemStartedEvent, SessionRateLimitEvent, TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
@@ -796,7 +796,7 @@ static:
 			auto runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
 			auto resolved = resolveNativeHistoryContext(config, agent, context, Nullable!AgentScopeHost.init, runtimeBase);
 			launch = prepareProcessLaunch(resolved.sandbox, resolved.rule,
-				resolved.profile, "", agent.executableName(resolved.sandbox.env));
+				resolved.profile, "", checkedAgentExecutable(agent, resolved.sandbox));
 		}
 		catch (Exception e)
 		{

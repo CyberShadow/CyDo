@@ -360,10 +360,16 @@ it("disables approving a retry in a live browse-only task", () => {
 
 it("shows the pool assignment label until the task has a concrete agent", () => {
   const root = roots.create();
-  const member = { name: "member", driver: "claude", display_name: "Work" };
+  const member = {
+    name: "member",
+    driver: "claude",
+    availability: "available" as const,
+    display_name: "Work",
+  };
   const pool: AgentInfo = {
     name: "rotation",
     driver: "claude",
+    availability: "available" as const,
     display_name: "Rotation",
     pool_members: ["member", "personal"],
     pool_strategy: "round_robin",
@@ -1460,6 +1466,7 @@ describe("existing task details", () => {
   );
 
   const settingsAgent = {
+    availability: "available" as const,
     name: "claude",
     driver: "claude",
     supports_effort: true,
@@ -1494,12 +1501,16 @@ describe("existing task details", () => {
   it("shows allowed same-driver options and disables the picker with one choice", async () => {
     const root = roots.create();
     const onExistingAgentChange = vi.fn();
-    const otherDriver = { name: "codex", driver: "codex" };
+    const otherDriver = {
+      name: "codex",
+      driver: "codex",
+      availability: "available" as const,
+    };
     const peer = {
       name: "work",
       driver: "claude",
       display_name: "Claude Code",
-      is_available: false,
+      availability: "not_installed" as const,
     };
     const render = (
       alive: boolean,
@@ -1613,10 +1624,15 @@ describe("existing task details", () => {
       const pool = {
         name: "review",
         driver: "claude",
+        availability: "available" as const,
         display_name: "Review team",
         pool_members: ["claude", "work"],
       };
-      const replacement = { name: "work", driver: "claude" };
+      const replacement = {
+        name: "work",
+        driver: "claude",
+        availability: "available" as const,
+      };
       const onExistingAgentChange = vi.fn();
       roots.render(
         session(
@@ -1692,7 +1708,11 @@ describe("existing task details", () => {
     async (firstSubmissionAccepted) => {
       const root = roots.create();
       const removedPool = "removed-pool";
-      const replacement = { name: "replacement", driver: "codex" };
+      const replacement = {
+        name: "replacement",
+        driver: "codex",
+        availability: "available" as const,
+      };
       const writeId = "agent-write";
       const requestTaskSettings = vi.fn();
       let edit = existingTaskSettings({}, removedPool, "");

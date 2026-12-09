@@ -515,7 +515,7 @@ string[] pathComponents(string path)
 	return result;
 }
 
-void renderResolvedEnv(ref string[string] env)
+package(cydo) void renderResolvedEnv(ref string[string] env)
 {
 	auto hostEnv = environment.toAA();
 	string[string] expandedEnv;

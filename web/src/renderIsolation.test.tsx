@@ -337,7 +337,13 @@ it("isolates new-task composer keystrokes before and after draft creation", asyn
       });
       connection.onControlMessage({
         type: "agents_list",
-        agents: [{ name: "agent", driver: "claude" }],
+        agents: [
+          {
+            name: "agent",
+            driver: "claude",
+            availability: "available" as const,
+          },
+        ],
         default_agent: "agent",
       });
     });

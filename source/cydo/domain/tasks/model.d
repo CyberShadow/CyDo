@@ -2543,12 +2543,15 @@ struct ModelChoice
 	string effort;
 }
 
+enum AgentAvailability { available, not_installed, unavailable }
+
 struct AgentInfoEntry
 {
 	string name;           // user-chosen agent name (or driver name when no agents{} block)
 	string driver;         // "claude" | "codex" | "copilot"
 	string display_name;   // "Claude Code", "Codex", "Copilot"
-	bool is_available;
+	AgentAvailability availability;
+	@JSONOptional string unavailable_reason;
 	bool supports_effort;
 	bool supports_live_model_change;
 	ModelChoice[] models;

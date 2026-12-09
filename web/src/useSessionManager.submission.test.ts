@@ -580,7 +580,9 @@ async function bootstrapProject(): Promise<void> {
     } satisfies ControlMessage);
     testState.connection!.onControlMessage?.({
       type: "agents_list",
-      agents: [{ name: "agent", driver: "claude" }],
+      agents: [
+        { name: "agent", driver: "claude", availability: "available" as const },
+      ],
       default_agent: "agent",
     } satisfies ControlMessage);
   });
@@ -660,7 +662,9 @@ function projectTaskTypes(
 function agents(agent: string): ControlMessage {
   return {
     type: "agents_list",
-    agents: [{ name: agent, driver: "claude" }],
+    agents: [
+      { name: agent, driver: "claude", availability: "available" as const },
+    ],
     default_agent: agent,
   };
 }
@@ -4297,7 +4301,10 @@ describe("submission acknowledgement routing", () => {
     const connection = testState.connection!;
     await act(() => connection.onControlMessage?.(agents("agent")));
     const previous = (await renderManager()).agents;
-    const roster = [...previous, { name: "second", driver: "codex" }];
+    const roster = [
+      ...previous,
+      { name: "second", driver: "codex", availability: "available" as const },
+    ];
     await act(() => {
       connection.onControlMessage?.({
         type: "agents_list",
@@ -4554,7 +4561,13 @@ describe("submission acknowledgement routing", () => {
       } satisfies ControlMessage);
       testState.connection!.onControlMessage?.({
         type: "agents_list",
-        agents: [{ name: "agent", driver: "claude" }],
+        agents: [
+          {
+            name: "agent",
+            driver: "claude",
+            availability: "available" as const,
+          },
+        ],
         default_agent: "agent",
       } satisfies ControlMessage);
     });
@@ -4981,7 +4994,13 @@ describe("submission acknowledgement routing", () => {
       );
       testState.connection!.onControlMessage?.({
         type: "agents_list",
-        agents: [{ name: "agent", driver: "claude" }],
+        agents: [
+          {
+            name: "agent",
+            driver: "claude",
+            availability: "available" as const,
+          },
+        ],
         default_agent: "agent",
       } satisfies ControlMessage);
     });
@@ -5100,8 +5119,16 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({
         type: "agents_list",
         agents: [
-          { name: "agent", driver: "claude" },
-          { name: "alternate", driver: "claude" },
+          {
+            name: "agent",
+            driver: "claude",
+            availability: "available" as const,
+          },
+          {
+            name: "alternate",
+            driver: "claude",
+            availability: "available" as const,
+          },
         ],
         default_agent: "agent",
       });
@@ -8638,7 +8665,11 @@ describe("submission acknowledgement routing", () => {
           mode: "existing",
           alive: true,
           defaults: opened.taskSettings.get(tid)!.defaults!.values,
-          agent: { name: "agent", driver: "claude" },
+          agent: {
+            name: "agent",
+            driver: "claude",
+            availability: "available" as const,
+          },
           prompts: opened.taskPrompts[tid],
           overrides: opened.taskSettings.get(tid)!.edit.desiredOverrides,
           errors: [],
@@ -9039,8 +9070,16 @@ describe("submission acknowledgement routing", () => {
       connection.onControlMessage?.({
         type: "agents_list",
         agents: [
-          { name: "agent", driver: "claude" },
-          { name: "alternate", driver: "claude" },
+          {
+            name: "agent",
+            driver: "claude",
+            availability: "available" as const,
+          },
+          {
+            name: "alternate",
+            driver: "claude",
+            availability: "available" as const,
+          },
         ],
         default_agent: "agent",
       });

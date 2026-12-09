@@ -54,7 +54,7 @@ import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.types : RuntimeDirBase, NativeHistoryProfile, NativeHistoryRule,
-	ProcessLaunch;
+	ProcessLaunch, ResolvedSandbox;
 import cydo.runtime.launch.sandbox : cydoBinaryDir, cydoBinaryPath, effectiveEnvValue,
 	executableMountPaths, resolveExecutablePath;
 import cydo.agent.drivers.codex.oneshot : runCodexOneShot;
@@ -219,6 +219,11 @@ class CodexAgent : DriverServedHistoryAgent
 		return NativeHistoryRule(AgentDriver.codex, "CODEX_HOME", ".codex", null);
 	}
 	@property string lastMcpConfigPath() { return lastMcpConfigPath_; }
+	string unavailableReason(const ref ResolvedSandbox sandbox)
+	{
+		return null;
+	}
+
 	string executableName(string[string] env)
 	{
 		return effectiveEnvValue(env, "CYDO_CODEX_BIN", "codex");

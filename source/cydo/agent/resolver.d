@@ -13,6 +13,7 @@ import cydo.agent.drivers.registry : agentRegistry;
 import cydo.domain.policy.permissions : PermissionSettings;
 import cydo.protocol : TaskOverrides;
 import cydo.runtime.config : AgentConfig, AgentDriver, CydoConfig, PermissionsConfig;
+import cydo.runtime.launch.types : ResolvedSandbox;
 
 struct ResolvedAgent
 {
@@ -61,7 +62,7 @@ string viewAgentName(ref CydoConfig config, string name)
 	return name;
 }
 
-enum TaskAgentState { configured, unallocatedPool, boundPool, unconfigured }
+enum TaskAgentState { configured, unallocatedPool, boundPool, unconfigured, driverUnavailable }
 
 final class TaskAgentUnavailable : Exception
 {
@@ -72,6 +73,13 @@ final class TaskAgentUnavailable : Exception
 		super(diagnostic);
 		this.state = state;
 	}
+}
+
+string checkedAgentExecutable(Agent agent, ref ResolvedSandbox sandbox)
+{
+	if (auto reason = agent.unavailableReason(sandbox))
+		throw new TaskAgentUnavailable(TaskAgentState.driverUnavailable, reason);
+	return agent.executableName(sandbox.env);
 }
 
 struct TaskAgentName

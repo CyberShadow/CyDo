@@ -34,11 +34,12 @@ function agentOptionLabel(agent: AgentInfo, showConfiguredName: boolean) {
       ? `${agent.display_name} (${agent.name})`
       : agent.display_name || agent.name;
   const poolSize = agent.pool_members?.length;
-  return (
-    name +
-    (poolSize ? ` — pool of ${poolSize}` : "") +
-    (agent.is_available === false ? " (not installed)" : "")
-  );
+  const availabilitySuffix = {
+    available: "",
+    not_installed: " (not installed)",
+    unavailable: " (unavailable)",
+  }[agent.availability];
+  return name + (poolSize ? ` — pool of ${poolSize}` : "") + availabilitySuffix;
 }
 
 interface Props {
@@ -90,9 +91,10 @@ export function AgentPicker({
     selectedIsListed || unlistedLabel !== undefined
       ? selected
       : (savedSelection?.name ?? selected);
-  const selectedPool = agents.find(
-    (agent) => agent.name === value && agent.pool_members?.length,
-  );
+  const selectedAgent = agents.find((agent) => agent.name === value);
+  const selectedPool = selectedAgent?.pool_members?.length
+    ? selectedAgent
+    : undefined;
   return (
     <>
       <select
@@ -125,14 +127,22 @@ export function AgentPicker({
             <option
               key={agent.name}
               value={agent.name}
-              disabled={agent.is_available === false}
-              title={agent.pool_members?.length ? label : undefined}
+              disabled={agent.availability !== "available"}
+              title={
+                agent.unavailable_reason ??
+                (agent.pool_members?.length ? label : undefined)
+              }
             >
               {label}
             </option>
           );
         })}
       </select>
+      {selectedAgent?.unavailable_reason && (
+        <span class="task-settings-note agent-picker-unavailable-reason">
+          {selectedAgent.unavailable_reason}
+        </span>
+      )}
       {selectedPool && (
         <span class="task-settings-note agent-picker-pool-status">
           Pool of {selectedPool.pool_members?.length} · assigned at first

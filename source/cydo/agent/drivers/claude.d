@@ -98,6 +98,11 @@ class ClaudeCodeAgent : Agent
 			],
 		);
 	}
+	string unavailableReason(const ref ResolvedSandbox sandbox)
+	{
+		return null;
+	}
+
 	string executableName(string[string] env)
 	{
 		return effectiveEnvValue(env, "CYDO_CLAUDE_BIN", "claude");

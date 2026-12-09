@@ -116,7 +116,7 @@ import cydo.domain.storage.persistence : Durability, LoadedHistory, Persistence,
 import cydo.server.config_resolution : loadRuntimeConfig;
 import cydo.runtime.config.yaml : ConfigErrorKind, ConfigFileException;
 import cydo.runtime.image.converter : HeicConverter, createHeicConverter;
-import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, resolveIsolationFlags;
+import cydo.runtime.launch.sandbox_resolver : globalUsesBwrap, renderResolvedEnv, resolveIsolationFlags;
 version (unittest) import cydo.workflow.tools.backend : RecordingEnricher, awaitTestMailboxEvent, makeTestWorkflowToolsBackend;
 
 import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
@@ -6922,27 +6922,48 @@ class App
 	private AgentInfoEntry[] snapshotAgentEntries()
 	{
 		import std.conv : to;
-		import std.path : expandTilde;
-		import std.process : environment;
-		import std.string : toUpper;
+		import std.algorithm : find;
 
 		AgentInfoEntry[] entries;
+		size_t[string] memberIndices;
 		foreach (name, ref ac; config.agents)
 		{
 			// Build merged env: global sandbox.env → per-agent sandbox.env
 			// (per-agent layered on top, matching resolveSandbox launch logic).
-			string[string] env;
+			ResolvedSandbox sandbox;
 			foreach (k, v; config.sandbox.env)
-				env[k] = expandTilde(v);
+				sandbox.env[k] = v;
 			foreach (k, v; ac.sandbox.env)
-				env[k] = expandTilde(v);
+				sandbox.env[k] = v;
 
 			auto driver = ac.driver.value;  // SetInfo: post-overlay always set
 			auto a = agentsByName.get(name, null);
 			if (a is null)
 				a = createConfiguredAppAgent(config, name);
 
-			auto execPath = resolveExecutablePath(a.executableName(env), env);
+			auto availability = AgentAvailability.unavailable;
+			string reason;
+			try
+				renderResolvedEnv(sandbox.env);
+			catch (Exception e)
+				reason = e.msg;
+			if (reason is null)
+			{
+				resolveIsolationFlags(sandbox, config.sandbox, ac.sandbox,
+					SandboxConfig.init, TaskIsolationOverrides.init);
+				reason = a.unavailableReason(sandbox);
+				if (reason is null)
+				{
+					auto executable = a.executableName(sandbox.env);
+					if (resolveExecutablePath(executable, sandbox.env).length)
+						availability = AgentAvailability.available;
+					else
+					{
+						availability = AgentAvailability.not_installed;
+						reason = executable ~ " was not found";
+					}
+				}
+			}
 
 			// Display name resolution priority:
 			//   1. ac.display_name (user-configured override)
@@ -6959,24 +6980,31 @@ class App
 					model.effort is null ? "" : model.effort);
 			}
 
+			memberIndices[name] = entries.length;
 			entries ~= AgentInfoEntry(
 				name,
 				to!string(driver),
 				displayName,
-				execPath.length > 0,
+				availability,
+				reason,
 				driverSupportsEffort(driver),
 				a.supportsLiveModelChange,
 				models,
 			);
 		}
-		bool[string] availability;
-		foreach (ref entry; entries)
-			availability[entry.name] = entry.is_available;
 		foreach (name, ref pool; config.agents.pools)
 		{
-			import std.algorithm : all;
-
 			auto members = pool.pool.members;
+			auto unavailable = members.find!(member =>
+				entries[memberIndices[member]].availability != AgentAvailability.available);
+			auto availability = AgentAvailability.available;
+			string reason;
+			if (unavailable.length)
+			{
+				auto member = entries[memberIndices[unavailable[0]]];
+				availability = member.availability;
+				reason = member.name ~ ": " ~ member.unavailable_reason;
+			}
 			auto agent = tryAgentByName(members[0]);
 			string[] classes = ["small", "medium", "large"];
 			foreach (member; members)
@@ -6992,7 +7020,8 @@ class App
 				name,
 				agent.driver.to!string,
 				pool.display_name.length ? pool.display_name : name,
-				members.all!(member => availability[member]),
+				availability,
+				reason,
 				driverSupportsEffort(agent.driver),
 				agent.supportsLiveModelChange,
 				models,
@@ -12911,7 +12940,7 @@ unittest
 		auto missing = ScopedEnv(["CYDO_COPILOT_BIN": "/nonexistent/cydo-copilot"]);
 		auto entries = fixture.app.snapshotAgentEntries();
 		auto copilot = entries.find!(agent => agent.name == "copilot");
-		assert(copilot.length > 0 && !copilot[0].is_available);
+		assert(copilot.length > 0 && copilot[0].availability == AgentAvailability.not_installed);
 	}
 
 	auto agentEntries = fixture.app.snapshotAgentEntries();
@@ -18250,6 +18279,80 @@ version (unittest) private App setupProjectConfigReloadTest(string configDir, st
 	));
 	app.heicConverter = new UnavailableHeicConverter("not configured");
 	return app;
+}
+
+@("A missing agent credential does not interrupt WebSocket bootstrap or config reload")
+unittest
+{
+	import std.algorithm : canFind, find;
+	import std.logger : sharedLog;
+	import std.range : empty, front;
+	import cydo.domain.tasks.model : AgentsListMessage;
+	import cydo.runtime.config : configPath;
+
+	auto root = TestDir("agent-catalog-credential");
+	auto configDir = buildPath(root.path, "config");
+	mkdirRecurse(configDir);
+	mkdirRecurse(buildPath(root.path, "prompts"));
+	write(buildPath(root.path, "prompts", "blank.md"), "Blank prompt\n");
+	auto definitions = buildPath(root.path, "task-types.yaml");
+	write(definitions, "task_types: {}\n");
+	auto credential = buildPath(root.path, "missing-credential");
+	auto configFile = configPath(configDir);
+	void writeConfig(string displayName)
+	{
+		write(configFile, "workspaces: {}\ndefault_agent: working\nagents:\n"
+			~ "  working:\n    driver: claude\n    display_name: " ~ displayName ~ "\n"
+			~ "    sandbox:\n      env:\n        CYDO_CLAUDE_BIN: " ~ toJson(thisExePath) ~ "\n"
+			~ "  optional:\n    driver: claude\n"
+			~ "    sandbox:\n      env:\n        ANTHROPIC_API_KEY: "
+			~ toJson(`{{ read_file("` ~ credential ~ `") | trim }}`) ~ "\n");
+	}
+	writeConfig("Before reload");
+	auto app = setupProjectConfigReloadTest(configDir, root.path, definitions);
+	scope (exit) app.configWatcher.stop();
+	auto oldLogLevel = (cast()sharedLog).logLevel;
+	scope (exit) (cast()sharedLog).logLevel = oldLogLevel;
+
+	auto socket = new SubmissionCaptureWebSocket;
+	scope (exit)
+	{
+		socket.disconnect("test complete", DisconnectType.requested);
+		app.onWebSocketDisconnected(socket, "test complete", DisconnectType.requested);
+	}
+
+	void assertCatalog(string payload, string displayName)
+	{
+		auto catalog = jsonParse!AgentsListMessage(payload);
+		assert(catalog.default_agent == "working");
+		auto working = catalog.agents.find!(entry => entry.name == "working");
+		assert(!working.empty && working.front.availability == AgentAvailability.available, payload);
+		assert(working.front.display_name == displayName, payload);
+		auto optional = catalog.agents.find!(entry => entry.name == "optional");
+		assert(!optional.empty && optional.front.availability == AgentAvailability.unavailable, payload);
+		assert(optional.front.unavailable_reason.canFind(credential), payload);
+	}
+
+	app.onWebSocketAccepted(socket);
+	auto bootstrap = socket.sent.find!(frame => jsonParse!TestPublicationProbe(frame).type == "agents_list");
+	assert(!bootstrap.empty, "Bootstrap should send the agent catalog");
+	assertCatalog(bootstrap.front, "Before reload");
+	assert(bootstrap[1 .. $].canFind!(frame =>
+		jsonParse!TestPublicationProbe(frame).type == "tasks_list"
+		&& jsonParse!TasksListMessage(frame).complete),
+		"Bootstrap should complete the task snapshot after the catalog");
+
+	socket.sent = null;
+	writeConfig("After reload");
+	app.onConfigChanged();
+	auto reload = socket.sent.find!(frame => jsonParse!TestPublicationProbe(frame).type == "agents_list");
+	assert(!reload.empty, "Reload should broadcast the agent catalog");
+	assertCatalog(reload.front, "After reload");
+	assert(reload[1 .. $].canFind!(frame => jsonParse!TestPublicationProbe(frame).type == "task_types_list"),
+		"Reload should broadcast task types after the catalog");
+	assert(reload[1 .. $].canFind!(frame => jsonParse!TestPublicationProbe(frame).type == "server_status"),
+		"Reload should broadcast server status after the catalog");
+	drainNextTicks();
 }
 
 @("Removing a runnable agent without pools keeps the previous project task types")
@@ -24296,7 +24399,7 @@ unittest
 		auto missing = ScopedEnv(["CYDO_PI_BIN": overridePath, "PATH": scratch.path]);
 		auto pi = app.snapshotAgentEntries().find!(agent => agent.name == "pi");
 		assert(pi.length > 0);
-		assert(pi[0].driver == "pi" && !pi[0].is_available);
+		assert(pi[0].driver == "pi" && pi[0].availability == AgentAvailability.not_installed);
 		assert(app.config.default_agent == "claude");
 	}
 }
@@ -24366,6 +24469,43 @@ unittest
 		runner.confirmNativeSessionFromHistory(tid, "unrelated-session");
 		assert(task.agentSessionId == nativeId && persistedIds == [nativeId]);
 	}
+}
+
+@("Agent snapshots report rendered driver reasons and pools report their first unavailable member")
+unittest
+{
+	import cydo.foundation.testing : ScopedEnv;
+	import cydo.runtime.config : AgentPoolConfig, PoolSpec, PoolStrategy;
+	import cydo.server.config_resolution : resolveConfig;
+	import cydo.workflow.sessions.task_runner : AvailabilityTestAgent;
+	import std.algorithm : find;
+	import std.range : front;
+
+	enum reason = "This agent is disabled by configuration";
+	auto scratch = TestDir("agent-availability");
+	auto app = new App(scratch.path);
+	resolveConfig(app.config);
+	app.config.agents["blocked"] = app.config.agents["claude"];
+	app.config.agents["blocked"].sandbox.env = [
+		"CYDO_TEST_AGENT_UNAVAILABLE_REASON": "{{ env.CYDO_TEST_AVAILABILITY_MESSAGE }}",
+	];
+	app.agentsByName["blocked"] = new AvailabilityTestAgent;
+	app.config.agents.pools["rotation"] = AgentPoolConfig(null,
+		PoolSpec(["blocked", "claude"], PoolStrategy.round_robin));
+	auto env = ScopedEnv([
+		"CYDO_TEST_AVAILABILITY_MESSAGE": reason,
+		"CYDO_CLAUDE_BIN": buildPath(scratch.path, "missing-claude"),
+	]);
+
+	auto entries = app.snapshotAgentEntries();
+	auto blocked = entries.find!(entry => entry.name == "blocked").front;
+	assert(blocked.availability == AgentAvailability.unavailable);
+	assert(blocked.unavailable_reason == reason);
+	auto missing = entries.find!(entry => entry.name == "claude").front;
+	assert(missing.availability == AgentAvailability.not_installed);
+	auto pool = entries.find!(entry => entry.name == "rotation").front;
+	assert(pool.availability == AgentAvailability.unavailable);
+	assert(pool.unavailable_reason == "blocked: " ~ reason);
 }
 
 @("Pi can retry the same task after End or model selection fails before a journal exists")

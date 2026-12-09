@@ -148,6 +148,10 @@
   outline: none;
 }
 
+.agent-picker-unavailable-reason {
+  display: block;
+}
+
 .agent-picker option:disabled {
   color: var(--text-dim);
 }

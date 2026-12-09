@@ -12,7 +12,7 @@ import cydo.agent.session : AgentSession;
 import cydo.runtime.config : AgentDriver, ModelSpec;
 import cydo.runtime.launch.sandbox_paths : SandboxPaths;
 import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
-	ProcessLaunch;
+	ProcessLaunch, ResolvedSandbox;
 
 /// Per-session configuration passed to createSession.
 struct SessionConfig
@@ -144,6 +144,7 @@ interface Agent
 	/// Resolve the executable name/path to launch for this agent using the
 	/// effective sandbox environment (including config-provided overrides).
 	string executableName(string[string] env);
+	string unavailableReason(const ref ResolvedSandbox sandbox);
 
 	/// Create a new session (or resume an existing one).
 	/// launch carries the full process launch context, including the command

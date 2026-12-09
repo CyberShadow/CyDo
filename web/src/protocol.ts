@@ -374,7 +374,8 @@ export interface AgentInfo {
   name: string;
   driver: string;
   display_name?: string;
-  is_available?: boolean;
+  availability: "available" | "not_installed" | "unavailable";
+  unavailable_reason?: string;
   supports_effort?: boolean;
   supports_live_model_change?: boolean;
   models?: ModelChoice[];

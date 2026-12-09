@@ -14,7 +14,7 @@ import cydo.protocol : translatedEventAs;
 import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_renderer : effectiveEnvValue, executableMountPaths, resolveExecutablePath;
 import cydo.runtime.launch.sandbox_resolver : cydoBinaryPath;
-import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule, ProcessLaunch;
+import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule, ProcessLaunch, ResolvedSandbox;
 import cydo.runtime.launch.sandbox_paths : SandboxPathOrigin, SandboxPathOriginKind, SandboxPaths;
 import std.algorithm.searching : endsWith;
 import std.array : join;
@@ -75,6 +75,11 @@ final class PiAgent : Agent
 	{
 		return NativeHistoryRule(AgentDriver.pi, "PI_CODING_AGENT_DIR", ".pi/agent", []);
 	}
+	string unavailableReason(const ref ResolvedSandbox sandbox)
+	{
+		return null;
+	}
+
 	string executableName(string[string] env)
 	{
 		return effectiveEnvValue(env, "CYDO_PI_BIN", "pi");

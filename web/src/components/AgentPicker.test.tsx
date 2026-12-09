@@ -10,19 +10,21 @@ const agents: AgentInfo[] = [
   {
     name: "work",
     driver: "claude",
+    availability: "available",
     display_name: "Work",
     pool_members: [],
     pool_strategy: "",
   },
-  { name: "personal", driver: "claude" },
+  { name: "personal", driver: "claude", availability: "available" as const },
   {
     name: "rotation",
     driver: "claude",
+    availability: "available",
     display_name: "Rotation",
     pool_members: ["work", "personal"],
     pool_strategy: "round_robin",
   },
-  { name: "codex", driver: "codex" },
+  { name: "codex", driver: "codex", availability: "available" as const },
 ];
 
 it.each([
@@ -60,5 +62,40 @@ it.each([
     expect(select.selectedOptions[0]?.title).toBe(poolLabel);
     expect(select.options[0]?.textContent).toBe(agentLabel);
     expect(select.options[1]?.textContent).toBe("personal");
+  },
+);
+
+it.each([
+  ["not_installed", "not installed", "work was not found"],
+  ["unavailable", "unavailable", "Work needs an account sign-in"],
+] as const)(
+  "disables %s agents and explains why",
+  (availability, suffix, reason) => {
+    const root = roots.create();
+    roots.render(
+      <AgentPicker
+        agents={[
+          { name: "personal", driver: "claude", availability: "available" },
+          {
+            name: "work",
+            driver: "claude",
+            display_name: "Work",
+            availability,
+            unavailable_reason: reason,
+          },
+        ]}
+        selected="personal"
+        onChange={() => {}}
+      />,
+      root,
+    );
+
+    const option = root.querySelector<HTMLOptionElement>(
+      'option[value="work"]',
+    )!;
+    expect(option.textContent).toBe(`Work (${suffix})`);
+    expect(option.disabled).toBe(true);
+    expect(option.title).toBe(reason);
+    expect(root.textContent).not.toContain(reason);
   },
 );

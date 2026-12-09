@@ -1511,7 +1511,9 @@ describe("server command errors", () => {
           read_only: false,
         },
       ];
-      state.agents = [{ name: "agent", driver: "claude" }];
+      state.agents = [
+        { name: "agent", driver: "claude", availability: "available" },
+      ];
       state.draftView = projectDraft;
       const container = roots.create();
       await act(() => {
@@ -1699,7 +1701,9 @@ describe("server command errors", () => {
           read_only: false,
         },
       ];
-      state.agents = [{ name: "agent A", driver: "claude" }];
+      state.agents = [
+        { name: "agent A", driver: "claude", availability: "available" },
+      ];
       state.draftView = cachedDraft;
       const container = roots.create();
       await act(() => {
@@ -1894,7 +1898,9 @@ describe("server command errors", () => {
           read_only: false,
         },
       ];
-      state.agents = [{ name: "agent", driver: "claude" }];
+      state.agents = [
+        { name: "agent", driver: "claude", availability: "available" },
+      ];
       state.draftView = draftA;
       await renderApp();
 
@@ -2198,8 +2204,8 @@ describe("server command errors", () => {
         },
       ];
       state.agents = [
-        { name: "agent A", driver: "claude" },
-        { name: "agent B", driver: "codex" },
+        { name: "agent A", driver: "claude", availability: "available" },
+        { name: "agent B", driver: "codex", availability: "available" },
       ];
       state.draftView = draftA;
       const container = roots.create();
@@ -3990,7 +3996,9 @@ describe("completion-aware task loading", () => {
     beforeEach(() => {
       state.activeWorkspace = "workspace";
       state.activeProject = "project";
-      state.agents = [{ name: "claude", driver: "claude" }];
+      state.agents = [
+        { name: "claude", driver: "claude", availability: "available" },
+      ];
     });
 
     function mockScrolling(cleanup: (fn: () => void) => void) {

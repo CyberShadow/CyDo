@@ -44,7 +44,7 @@ import cydo.runtime.config : AgentDriver, ModelSpec, ModelSpecFields;
 import cydo.runtime.launch.sandbox_paths : PathAccess, SandboxPathOrigin,
 	SandboxPathOriginKind, SandboxPaths;
 import cydo.runtime.launch.types : NativeHistoryProfile, NativeHistoryRule,
-	ProcessLaunch;
+	ProcessLaunch, ResolvedSandbox;
 import cydo.runtime.launch.sandbox : cydoBinaryDir, cydoBinaryPath, effectiveEnvValue,
 	executableMountPaths, resolveExecutablePath;
 import cydo.mcp : McpResult, ToolCallCancellation;
@@ -181,6 +181,11 @@ class CopilotAgent : Agent
 		return NativeHistoryRule(AgentDriver.copilot, "COPILOT_HOME", ".copilot", null);
 	}
 	@property string lastMcpConfigPath() { return lastMcpConfigPath_; }
+	string unavailableReason(const ref ResolvedSandbox sandbox)
+	{
+		return null;
+	}
+
 	string executableName(string[string] env)
 	{
 		return effectiveEnvValue(env, "CYDO_COPILOT_BIN", "copilot");

@@ -33,7 +33,12 @@ function mount(props: Partial<ComponentProps<typeof TaskSettingsForm>> = {}) {
       <TaskSettingsForm
         defaults={defaults}
         overrides={{}}
-        agent={{ name: "claude", driver: "claude", supports_effort: true }}
+        agent={{
+          name: "claude",
+          driver: "claude",
+          availability: "available" as const,
+          supports_effort: true,
+        }}
         title=""
         mode="draft"
         errors={[]}
@@ -183,14 +188,24 @@ it("keeps the first-message template out of existing-task settings", () => {
 
 it("hides effort for Copilot", () => {
   const { label } = mount({
-    agent: { name: "copilot", driver: "copilot", supports_effort: false },
+    agent: {
+      name: "copilot",
+      driver: "copilot",
+      availability: "available" as const,
+      supports_effort: false,
+    },
   });
   expect(label("Effort")).toBeUndefined();
 });
 
 it("shows stored effort with a reset when the agent does not support it", async () => {
   const { input, button, onOverridesChange } = mount({
-    agent: { name: "copilot", driver: "copilot", supports_effort: false },
+    agent: {
+      name: "copilot",
+      driver: "copilot",
+      availability: "available" as const,
+      supports_effort: false,
+    },
     overrides: { effort: "high", model_class: "custom" },
   });
   expect(input("Effort").value).toBe("high");
@@ -646,7 +661,12 @@ it("displays a system template diagnostic only on the system tab", async () => {
 
 it("keeps unsupported effort described by its own reason during the lock", () => {
   const { input, button } = mount({
-    agent: { name: "copilot", driver: "copilot", supports_effort: false },
+    agent: {
+      name: "copilot",
+      driver: "copilot",
+      availability: "available" as const,
+      supports_effort: false,
+    },
     overrides: { effort: "high" },
     overridesLocked: true,
   });
@@ -1515,6 +1535,7 @@ it("keeps the same custom model editor when a rejected Enter restores a known cl
     agent: {
       name: "claude",
       driver: "claude",
+      availability: "available",
       models: [{ name: "large", model: "inherited-model", effort: "" }],
     },
     overrides: { model_class: "Previous custom" },
@@ -1601,7 +1622,12 @@ it.each([
     label: "Effort",
     enabled: { overrides: { effort: "high" } },
     restored: {
-      agent: { name: "claude", driver: "claude", supports_effort: false },
+      agent: {
+        name: "claude",
+        driver: "claude",
+        availability: "available" as const,
+        supports_effort: false,
+      },
       overrides: {},
     },
   },
@@ -1633,6 +1659,7 @@ it.each([
 );
 
 const liveModelAgent = {
+  availability: "available" as const,
   name: "claude",
   driver: "claude",
   display_name: "Claude Code",
@@ -1646,9 +1673,14 @@ it("labels existing-task agent options with display and configured names", () =>
     agentPicker: {
       agents: [
         liveModelAgent,
-        { name: "work", driver: "claude" },
-        { name: "same", driver: "claude", display_name: "same" },
-        { ...liveModelAgent, name: "missing", is_available: false },
+        { name: "work", driver: "claude", availability: "available" as const },
+        {
+          name: "same",
+          driver: "claude",
+          availability: "available" as const,
+          display_name: "same",
+        },
+        { ...liveModelAgent, name: "missing", availability: "not_installed" },
       ],
       selected: "claude",
       onChange: vi.fn(),
@@ -1662,6 +1694,29 @@ it("labels existing-task agent options with display and configured names", () =>
     ["missing", "Claude Code (missing) (not installed)"],
   ]);
   expect(agent.options[3]?.disabled).toBe(true);
+});
+
+it("shows the reason when the selected task agent is unavailable", () => {
+  const reason = "Work needs an account sign-in";
+  const { root, select } = mount({
+    mode: "existing",
+    agentPicker: {
+      agents: [
+        { name: "personal", driver: "claude", availability: "available" },
+        {
+          name: "work",
+          driver: "claude",
+          availability: "unavailable",
+          unavailable_reason: reason,
+        },
+      ],
+      selected: "work",
+      onChange: vi.fn(),
+    },
+  });
+
+  expect(select("Agent").value).toBe("work");
+  expect(root.textContent).toContain(reason);
 });
 
 it("locks both identity pickers while a stopped task is processing", () => {
@@ -1776,6 +1831,7 @@ it("explains why Copilot cannot change the model on an alive task", () => {
     agent: {
       name: "work-copilot",
       driver: "copilot",
+      availability: "available" as const,
       display_name: "Copilot",
       supports_live_model_change: false,
     },

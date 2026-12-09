@@ -74,9 +74,13 @@ const entryPoints = [
 ];
 
 const agents = [
-  { name: "codex", driver: "codex" },
-  { name: "codex-alternate", driver: "codex" },
-  { name: "claude", driver: "claude" },
+  { name: "codex", driver: "codex", availability: "available" as const },
+  {
+    name: "codex-alternate",
+    driver: "codex",
+    availability: "available" as const,
+  },
+  { name: "claude", driver: "claude", availability: "available" as const },
 ];
 
 function pasteImage(textarea: HTMLTextAreaElement) {
@@ -694,6 +698,7 @@ describe("DraftSessionView draft availability", () => {
         {
           name: poolName,
           driver: "codex",
+          availability: "available" as const,
           display_name: "Shared Codex",
           pool_members: ["codex", "codex-alternate"],
           pool_strategy: "round_robin",
