@@ -14,14 +14,14 @@ import std.format : format;
 import std.logger : infof, tracef, warningf;
 version (unittest) import std.path : dirName;
 import std.string : representation;
-import std.typecons : Nullable;
+import std.typecons : Nullable, Tuple;
 import std.uuid : randomUUID;
 
 import ae.net.asockets : ConnectionState, onNextTick, socketManager;
 import ae.net.http.websocket : WebSocketAdapter;
 import ae.sys.data : Data;
 import ae.utils.array : as;
-import cydo.foundation.json : JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
+import cydo.foundation.json : JsonParser, JSONFragment, JSONOptional, JSONPartial, jsonParse, toJson;
 import cydo.foundation.queue : popFrontClearing;
 import ae.utils.promise : Promise;
 import ae.utils.time.types : AbsTime;
@@ -54,6 +54,8 @@ import cydo.workflow.history.outline : historyOutline;
 import cydo.workflow.history.window : ReplayWindow, selectReplayWindow;
 
 package(cydo):
+
+private enum maxStreamingDeltaBytes = 64 * 1024;
 
 struct HistoryBroadcastPlan
 {
@@ -1714,7 +1716,6 @@ class HistoryEventPipeline
 		@JSONOptional string item_type, item_id, uuid, parent_tool_use_id, status, delta_type;
 		@JSONOptional string correlation_id;
 		@JSONOptional bool is_meta, is_steering, pending, is_sidechain, is_replay;
-		@JSONOptional JSONFragment content;
 	}
 
 	bool appendResourceRows(int tid, string[] rows)
@@ -1945,8 +1946,8 @@ class HistoryEventPipeline
 
 		auto historyData = Data(toJson(TaskEventEnvelope(tid, ev.ts.stdTime,
 			JSONFragment(ev.translated))).representation);
-		auto merged = event.type == "item/delta"
-			&& mergeStreamingDelta(*td, event.item_id, event.delta_type, event.content);
+		auto merged = event.type == "item/delta" && historyData.length <= maxStreamingDeltaBytes
+			&& mergeStreamingDelta(*td, event.item_id, event.delta_type, ev.translated);
 		auto generation = td.history.generation;
 		auto seq = merged
 			? (td.history.isLoaded ? td.history.length - 1 : cast(size_t) -1)
@@ -2336,44 +2337,89 @@ private:
 		return filtered;
 	}
 
-	private bool mergeStreamingDelta(ref TaskData td, string itemId, string deltaType, JSONFragment content)
+	private static string jsonString(string content)
 	{
-		import std.json : parseJSON;
+		return content.length ? toJson(content) : `""`;
+	}
 
+	@JSONPartial private static struct DeltaHead
+	{
+		string type;
+		@JSONOptional string item_id, delta_type;
+	}
+
+	private alias DeltaContentSpan = Tuple!(size_t, "start", size_t, "end");
+
+	private static DeltaContentSpan deltaContentSpan(string event)
+	{
+		auto parser = JsonParser(event, 0);
+		parser.skipWhitespace();
+		parser.expect('{');
+		parser.skipWhitespace();
+		DeltaContentSpan span;
+		if (parser.peek() != '}')
+			while (true)
+			{
+				auto keyStart = parser.mark();
+				enforce(parser.peek() == '"', "Expected an event field name");
+				parser.skipValue();
+				auto key = jsonParse!string(parser.slice(keyStart, parser.mark()));
+				parser.skipWhitespace();
+				parser.expect(':');
+				parser.skipWhitespace();
+				auto start = parser.mark();
+				parser.skipValue();
+				if (key == "content")
+				{
+					enforce(span.end == 0, "Duplicate streaming delta content");
+					span = DeltaContentSpan(start, parser.mark());
+				}
+				parser.skipWhitespace();
+				if (parser.peek() == '}')
+					break;
+				parser.expect(',');
+				parser.skipWhitespace();
+			}
+		parser.expect('}');
+		parser.skipWhitespace();
+		enforce(parser.eof, "Unexpected input after streaming delta");
+		enforce(span.end != 0, "Missing streaming delta content");
+		enforce(event[span.start] == '"', "Streaming delta content must be a string");
+		return span;
+	}
+
+	private static string spliceDeltaContent(string event, DeltaContentSpan span, string decoded)
+	{
+		return event[0 .. span.start] ~ jsonString(decoded) ~ event[span.end .. $];
+	}
+
+	private bool mergeStreamingDelta(ref TaskData td, string itemId, string deltaType, string incoming)
+	{
 		auto lastEntry = td.history.lastEventContents();
-		if (lastEntry.length == 0 || lastEntry.length > 64 * 1024)
+		if (lastEntry.length == 0 || lastEntry.length > maxStreamingDeltaBytes)
 			return false;
 
-		@JSONPartial static struct DeltaHead
-		{
-			string type;
-			@JSONOptional string item_id, delta_type;
-		}
-		auto previous = parseTaskEnvelope!DeltaHead(lastEntry);
+		auto previous = parseRawTaskEnvelope(lastEntry);
 		if (previous.isUnconfirmed)
 			return false;
-		auto head = previous.event;
+		auto event = previous.event;
+		auto head = jsonParse!DeltaHead(event);
 		if (head.type != "item/delta" || itemId.length == 0 || head.item_id != itemId || head.delta_type != deltaType)
 			return false;
 
-		string merged;
+		auto span = deltaContentSpan(event);
+		auto incomingSpan = deltaContentSpan(incoming);
+		string decoded;
 		try
-		{
-			auto last = parseJSON(parseRawTaskEnvelope(lastEntry).event);
-			auto fields = last.objectNoRef;
-			auto lastContent = "content" in fields;
-			if (lastContent is null || content.json is null)
-				return false;
-			if (content.json[0] != '"')
-				assert(false, "Streaming delta content must be a string");
-			lastContent.str = lastContent.str ~ jsonParse!string(content.json);
-			merged = last.toString();
-		}
+			decoded = jsonParse!string(event[span.start .. span.end])
+				~ jsonParse!string(incoming[incomingSpan.start .. incomingSpan.end]);
 		catch (Exception e)
 			assert(false, "Invalid translated event: " ~ e.msg);
 
-		td.history.replaceLastEvent(Data(toJson(TaskEventEnvelope(previous.tid, previous.ts,
-			JSONFragment(merged))).representation));
+		auto envelope = toJson(TaskEventEnvelope(previous.tid, previous.ts, JSONFragment(spliceDeltaContent(event, span, decoded))));
+		if (envelope.length > maxStreamingDeltaBytes)
+			return false;
+		td.history.replaceLastEvent(Data(envelope.representation));
 		return true;
 	}
 
@@ -6961,4 +7007,82 @@ unittest
 	assert(latest.start == 3 && latest.context == [0]);
 	auto earlier = selectReplayWindow(history, 2, 3);
 	assert(earlier.start == 1 && earlier.context == [0]);
+}
+
+@("Merging adjacent streaming deltas preserves the first event outside content")
+unittest
+{
+	import cydo.domain.tasks.model : Watermark;
+	import std.exception : collectException;
+
+	enum prefix = `{ "extra": {"content":"untouched"}, "content" : `;
+	enum suffix = ` , "item_id":"i", "delta_type":"text_delta", "type":"item/delta" }`;
+	foreach (watermark; [Watermark.none(), Watermark.driverServed()])
+	{
+		TaskData task = TaskData(1, "", "");
+		auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+			getTask: (int) => &task, sendToSubscribed: (int, Data) {},
+		));
+		foreach (chunks; [
+			["ordinary", " ASCII"], ["é", "😀"], ["\"\\", "\r\n\t\x01"],
+			["\u2028", "\xFF"], ["\xF0\x9F", "\x98\x80"], ["", ""],
+		])
+		{
+			task.history.reset(watermark);
+			auto first = prefix ~ HistoryEventPipeline.jsonString(chunks[0]) ~ suffix;
+			auto second = prefix ~ HistoryEventPipeline.jsonString(chunks[1]) ~ suffix;
+			pipeline.appendAndBroadcastTaskEvent(1, TranslatedEvent(first, null, AbsTime(123)));
+			pipeline.appendAndBroadcastTaskEvent(1, TranslatedEvent(second, null, AbsTime(456)));
+			auto stored = parseRawTaskEnvelope(task.history.lastEventContents());
+			auto decoded = chunks[0] ~ chunks[1];
+			auto expected = decoded.length ? toJson(decoded) : `""`;
+			assert(stored.ts == 123 && stored.event == prefix ~ expected ~ suffix);
+			@JSONPartial static struct Content { JSONFragment content; }
+			assert(jsonParse!string(jsonParse!Content(stored.event).content.json) == decoded);
+			if (task.history.isLoaded)
+				assert(task.history.length == 1);
+		}
+		foreach (key; [`"content"`, `"conte\u006et"`])
+		{
+			task.history.reset(watermark);
+			auto first = prefix ~ `"stored"` ~ suffix;
+			pipeline.appendAndBroadcastTaskEvent(1, TranslatedEvent(first, null));
+			auto duplicate = prefix ~ `"first", ` ~ key ~ `:"last"` ~ suffix;
+			auto failure = collectException(
+				pipeline.appendAndBroadcastTaskEvent(1, TranslatedEvent(duplicate, null)));
+			assert(failure && failure.msg == "Duplicate streaming delta content");
+			assert(parseRawTaskEnvelope(task.history.lastEventContents()).event == first);
+		}
+	}
+}
+
+@("Streaming delta envelopes above 64 KiB start their own rows")
+unittest
+{
+	import cydo.domain.tasks.model : Watermark;
+	import std.array : replicate;
+
+	TaskData task = TaskData(1, "", "");
+	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
+		getTask: (int) => &task, sendToSubscribed: (int, Data) {},
+	));
+	string delta(size_t bytes)
+	{
+		return `{"type":"item/delta","item_id":"i","delta_type":"text_delta","content":"`
+			~ "a".replicate(bytes) ~ `"}`;
+	}
+	// A merge uses the first event's metadata, so its envelope would fit.
+	auto oversizedIncoming = `{"type":"item/delta","item_id":"i","delta_type":"text_delta","content":"b","metadata":"`
+		~ "a".replicate(64 * 1024) ~ `"}`;
+	foreach (watermark; [Watermark.none(), Watermark.atBytes(0)])
+	{
+		task.history.reset(watermark);
+		foreach (bytes; [32 * 1024, 32 * 1024, 64 * 1024, 1])
+			pipeline.appendAndBroadcastTaskEvent(1, TranslatedEvent(delta(bytes), null));
+		pipeline.appendAndBroadcastTaskEvent(1, TranslatedEvent(oversizedIncoming, null));
+		if (!task.history.isLoaded)
+			task.history.load((ulong) => LoadedHistory.init);
+		assert(task.history.length == 5, "An oversized incoming envelope must keep its own row");
+		assert(parseRawTaskEnvelope(task.history.lastEventContents()).event == oversizedIncoming);
+	}
 }
