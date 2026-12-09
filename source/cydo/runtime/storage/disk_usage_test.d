@@ -623,6 +623,13 @@ unittest
     assert(result.temporaryBytes == 0);
     assert(result.topPaths.length == 1);
     assert(result.topPaths[0].relativePath == "fork");
+
+    auto buildDir = buildPath(fork, "build");
+    mkdirRecurse(buildDir);
+    enum artifact = "untracked build output";
+    write(buildPath(buildDir, "artifact"), artifact);
+    auto withBuild = measureDiskUsage(DiskScanInput(task, temporary, fork, base, repo));
+    assert(withBuild.taskBytes == result.taskBytes + artifact.length);
 }
 
 // C: gitlinks have no blob baseline; live submodule files count fully.

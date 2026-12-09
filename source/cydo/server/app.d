@@ -43,7 +43,7 @@ import cydo.workflow.workspace.tree_turns : TreeTurns;
 import cydo.workflow.workspace.archive_manager : ArchiveManager, ArchiveManagerHost, ArchiveTaskSnapshot;
 import cydo.workflow.workspace.task_path_resolver : TaskPathResolver, TaskPathResolverHost;
 import cydo.workflow.sessions.disk_usage : DiskUsageHost, buildDiskScanInput, measureDiskUsageAsync;
-import cydo.runtime.storage.disk_usage : DiskScanInput;
+import cydo.runtime.storage.disk_usage : DiskScanInput, SharedTmpBaseline;
 import cydo.workflow.workspace.worktree_allocator : WorktreeAllocator, WorktreeAllocatorHost,
 	WorktreePreparationFailure;
 import cydo.web.client_hub : ClientHub;
@@ -961,7 +961,8 @@ class App
 			failPresentedChildQuestions: &workflowTools.failPresentedChildQuestions,
 			checkOutputGate: &checkOutputGate,
 			checkWorktreeBranchGate: &checkWorktreeBranchGate,
-			evaluateDiskUsage: (int tid) => measureDiskUsageAsync(diskScanInput(tid)),
+			evaluateDiskUsage: (int tid) =>
+				measureDiskUsageAsync(diskScanInput(tid, taskSessionRunner.sharedTmpBaseline(tid))),
 			finalizeCompletedSubTask: &workflowTools.finalizeCompletedSubTask,
 			recordChildTerminal: &workflowTools.recordChildTerminal,
 			failSessionQuestionsOnExit: &workflowTools.failSessionQuestionsOnExit,
@@ -5743,14 +5744,21 @@ class App
 		return result.output.strip;
 	}
 
-	private DiskScanInput diskScanInput(int tid)
+	private DiskScanInput diskScanInput(int tid, immutable(SharedTmpBaseline) baseline)
 	{
+		import std.algorithm : any;
+
+		auto taskDir = taskPathResolver.taskDir(tasks[tid]);
+		auto worktreePath = worktreePathForTaskDir(taskDir);
+		bool hostsWorktree = (tasks[tid].ownsWorktree
+			|| (tasks[tid].parentTid == 0 && tasks.byValue.any!((ref task) => task.worktreeTid == tid)))
+			&& exists(worktreePath);
 		return buildDiskScanInput(tid, DiskUsageHost(
-			taskDir: (int taskTid) => taskPathResolver.taskDir(tasks[taskTid]),
+			taskDir: (int taskTid) => taskDir,
 			sharedTmpPath: &resolveSharedTmpPath,
-			sharedTmpBaseline: &taskSessionRunner.sharedTmpBaseline,
-			ownsWorktree: (int taskTid) => tasks[taskTid].ownsWorktree,
-			worktreePath: (int taskTid) => taskPathResolver.worktreePath(&tasks[taskTid]),
+			sharedTmpBaseline: (int taskTid) => baseline,
+			hostsWorktree: (int taskTid) => hostsWorktree,
+			worktreePath: (int taskTid) => worktreePath,
 			forkBaseSha: (int taskTid) => getWorktreeForkBaseHead(tasks[taskTid]),
 			forkRepository: (int taskTid) => tasks[taskTid].repoPath,
 		));
@@ -16530,6 +16538,58 @@ unittest
 	assertThrown!Exception(app.readPromptFile("gates/absent.md", project, null));
 }
 
+@("The disk scan uses fork accounting for a root hosting its child's worktree")
+unittest
+{
+	import std.string : strip;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("hosted-worktree");
+	auto project = buildPath(scratch.path, "project");
+	mkdirRecurse(project);
+	initTestRepo(gitEnv, project);
+	write(buildPath(project, "tracked"), "base");
+	checkedTestGit(["-C", project, "add", "tracked"]);
+	checkedTestGit(["-C", project, "commit", "-qm", "base"]);
+	auto base = checkedTestGit(["-C", project, "rev-parse", "HEAD"]).strip;
+
+	enum rootTid = 1;
+	enum childTid = 2;
+	auto app = new App(buildPath(scratch.path, "config"));
+	app.sharedTmpBase = scratch.path;
+	app.config.workspaces = [WorkspaceConfig(name: "local", root: scratch.path)];
+	app.tasks[rootTid] = TaskData(rootTid, "local", project);
+	app.tasks[childTid] = TaskData(childTid, "local", project);
+	app.tasks[childTid].parentTid = rootTid;
+	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		getTask: (int tid) => tid in app.tasks,
+		workspaces: () => app.config.workspaces,
+		taskDirTemplate: () => "{{ workspace_root }}/tasks/{{ tid }}",
+	));
+	app.taskSessionRunner = new TaskSessionRunner(TaskSessionRunnerHost.init);
+	app.archiveManager = new ArchiveManager(ArchiveManagerHost(
+		snapshotTasks: &app.snapshotArchiveTasks,
+	), new TreeTurns);
+
+	auto taskDir = app.taskPathResolver.taskDir(app.tasks[rootTid]);
+	auto fork = worktreePathForTaskDir(taskDir);
+	mkdirRecurse(taskDir);
+	checkedTestGit(["-C", project, "worktree", "add", "-q", "--detach", fork]);
+	assert(app.diskScanInput(rootTid, null).forkWorktree.length == 0,
+		"A checkout at the managed path needs a task reference");
+
+	app.tasks[childTid].worktreeTid = rootTid;
+	auto rootScan = app.diskScanInput(rootTid, null);
+	assert(rootScan.forkWorktree == fork);
+	assert(rootScan.forkBaseSha == base);
+	assert(rootScan.forkRepository == project);
+
+	auto childScan = app.diskScanInput(childTid, null);
+	assert(childScan.forkWorktree.length == 0);
+	assert(childScan.forkBaseSha.length == 0);
+	assert(childScan.forkRepository.length == 0);
+}
+
 unittest
 {
 	import std.algorithm : canFind;
@@ -16560,6 +16620,8 @@ unittest
 	auto minimalVars = checkDiskCleanupGate(minimal, 10,
 		"/task", "/tmp/task", "/tmp", "/host-tmp/task", SharedTmpExclusivity.withOthers).vars;
 	auto minimalBody = app.readPromptFile("gates/disk_cleanup.md", project, minimalVars);
+	enum managedWorktreeSentence = "CyDo manages this worktree directory, so leave it in place and clean up only stray files inside it.";
+	assert(!minimalBody.replace("\n", " ").canFind(managedWorktreeSentence), minimalBody);
 	assert(minimalBody.canFind("Task directory /task: 12 bytes"));
 	assert(minimalBody.canFind("Signed total: 12 bytes"));
 	assert(minimalBody.replace("\n", " ").canFind("Apparent size overstates physical use of sparse files."));
@@ -16672,6 +16734,7 @@ unittest
 	assert(bundledBody.canFind("chmod -R u+rwx"));
 	assert(bundledBody.canFind("shared temporary total"));
 	assert(bundledBody.canFind("fork-base blob size"));
+	assert(bundledBody.replace("\n", " ").canFind(managedWorktreeSentence), bundledBody);
 	assert(bundledBody.replace("\n", " ").canFind("Apparent size overstates physical use of sparse files."));
 	assert(bundledBody.canFind(nixClosureLabel));
 	assert(bundledBody.canFind("100 /nix/store/example /task/result, /tmp/nested/result"));

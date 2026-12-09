@@ -46,6 +46,7 @@ you created in the shared directory.
 Inside this task's fork worktree, bytes are current apparent size minus the
 fork-base blob size. Elsewhere the full apparent size is counted. Deleted
 tracked files count negatively.
+CyDo manages this worktree directory, so leave it in place and clean up only stray files inside it.
 {% endif -%}
 Apparent size overstates physical use of sparse files.
 

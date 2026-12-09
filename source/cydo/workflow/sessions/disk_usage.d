@@ -21,7 +21,7 @@ struct DiskUsageHost
 	string delegate(int tid) taskDir;
 	string delegate(int tid) sharedTmpPath;
 	immutable(SharedTmpBaseline) delegate(int tid) sharedTmpBaseline;
-	bool delegate(int tid) ownsWorktree;
+	bool delegate(int tid) hostsWorktree;
 	string delegate(int tid) worktreePath;
 	string delegate(int tid) forkBaseSha;
 	string delegate(int tid) forkRepository;
@@ -32,7 +32,7 @@ DiskScanInput buildDiskScanInput(int tid, DiskUsageHost host)
 	auto input = DiskScanInput(taskDir: host.taskDir(tid),
 		sharedTmpDir: host.sharedTmpPath(tid), sharedBaseline: host.sharedTmpBaseline(tid));
 	input.temporaryDir = taskTmpHostPath(input.sharedTmpDir, tid);
-	if (host.ownsWorktree(tid))
+	if (host.hostsWorktree(tid))
 	{
 		input.forkWorktree = host.worktreePath(tid);
 		input.forkBaseSha = host.forkBaseSha(tid);
@@ -88,7 +88,7 @@ unittest
 		taskDir: (int tid) => task,
 		sharedTmpPath: (int tid) => sharedRoot,
 		sharedTmpBaseline: (int tid) => sharedBaseline,
-		ownsWorktree: (int tid) => false,
+		hostsWorktree: (int tid) => false,
 		worktreePath: (int tid) => "",
 		forkBaseSha: (int tid) => "",
 		forkRepository: (int tid) => repo,
@@ -104,7 +104,7 @@ unittest
 		taskDir: (int tid) => task,
 		sharedTmpPath: (int tid) => sharedRoot,
 		sharedTmpBaseline: (int tid) => sharedBaseline,
-		ownsWorktree: (int tid) => false,
+		hostsWorktree: (int tid) => false,
 		worktreePath: (int tid) => "/elsewhere/parent-fork",
 		forkBaseSha: (int tid) { baseCalled = true; return "base"; },
 		forkRepository: (int tid) { repositoryCalled = true; return repo; },
@@ -169,7 +169,7 @@ unittest
 		taskDir: (int tid) => task,
 		sharedTmpPath: (int tid) => sharedRoot,
 		sharedTmpBaseline: (int tid) => sharedBaseline,
-		ownsWorktree: (int tid) => true,
+		hostsWorktree: (int tid) => true,
 		worktreePath: (int tid) => fork,
 		forkBaseSha: (int tid) => "",
 		forkRepository: (int tid) => repo,
