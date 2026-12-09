@@ -11,7 +11,7 @@ import std.algorithm : any, canFind, splitter;
 import std.file : attrIsDir, attrIsFile, exists, remove;
 import std.logger : infof, warningf;
 import std.path : buildPath;
-import std.string : representation, startsWith;
+import std.string : icmp, representation, startsWith;
 import std.typecons : Nullable;
 
 import ae.net.asockets : ConnectionAdapter, DisconnectType, IConnection, onNextTick, socketManager;
@@ -286,6 +286,12 @@ class TransportAdapter
 		auth_.stopSweep();
 	}
 
+	private static bool isWebSocketUpgrade(HttpRequest request)
+	{
+		// Mirror the Upgrade header check in ae.net.http.websocket.accept.
+		return request.headers.get("Upgrade", null).icmp("websocket") == 0;
+	}
+
 	private void handleRequest(HttpRequest request, HttpServerConnection conn)
 	{
 		auto hosts = request.headers.getAll("Host");
@@ -333,35 +339,39 @@ class TransportAdapter
 			return;
 		}
 
-		with (EndpointKind)
-			switch (endpoint.kind)
-			{
-				case publicFile:
-					auto response = new HttpResponseEx();
-					if (isStaticFile(resource))
-					{
-						response.serveFile(resource, webDistDir_);
-						if (resource == "manifest.json")
-							response.headers["Content-Type"] = "application/manifest+json";
-					}
-					else
-						response.setStatus(HttpStatusCode.NotFound);
-					conn.sendResponse(response);
-					return;
-				case loginPage, login, loginLink, authStatus, authSessions, revokeSession, logout, logoutAll:
-					auth_.handleRequest(endpoint, request, conn, tls_);
-					return;
-				default:
-					break;
-			}
+		const upgrade = isWebSocketUpgrade(request);
+		if (!upgrade)
+		{
+			with (EndpointKind)
+				switch (endpoint.kind)
+				{
+					case publicFile:
+						auto response = new HttpResponseEx();
+						if (isStaticFile(resource))
+						{
+							response.serveFile(resource, webDistDir_);
+							if (resource == "manifest.json")
+								response.headers["Content-Type"] = "application/manifest+json";
+						}
+						else
+							response.setStatus(HttpStatusCode.NotFound);
+						conn.sendResponse(response);
+						return;
+					case loginPage, login, loginLink, authStatus, authSessions, revokeSession, logout, logoutAll:
+						auth_.handleRequest(endpoint, request, conn, tls_);
+						return;
+					default:
+						break;
+				}
+		}
 
 		const servesFiles = endpoint.kind == EndpointKind.site || endpoint.kind == EndpointKind.asset;
-		const staticFile = servesFiles && isStaticFile(resource);
+		const staticFile = !upgrade && servesFiles && isStaticFile(resource);
 		auto response = endpoint.kind == EndpointKind.webSocket ? null : new HttpResponseEx();
 		Nullable!string session;
 		if (auth_.enabled)
 		{
-			const navigation = endpoint.navigation && (resource == "index.html" || !staticFile);
+			const navigation = !upgrade && endpoint.navigation && (resource == "index.html" || !staticFile);
 			session = auth_.authenticate(request, response, navigation);
 			if (session.isNull)
 			{
@@ -370,6 +380,13 @@ class TransportAdapter
 			}
 			if (response !is null)
 				response.headers["Cache-Control"] = "no-store";
+		}
+
+		if (upgrade && endpoint.kind != EndpointKind.webSocket)
+		{
+			response.setStatus(HttpStatusCode.NotFound);
+			conn.sendResponse(response);
+			return;
 		}
 
 		with (EndpointKind)
@@ -1453,7 +1470,8 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	bool authEnabled, string resource, string host, string origin = null, string method = "GET",
 	AuthGate gate = null, string cookie = null, string body = null, string logoutAllCookie = null,
 	string extraCookieField = null, bool tls = false, string* acceptedBuildId = null, GitRoutes git = GitRoutes.init,
-	string contentType = "application/x-www-form-urlencoded", string fixtureParent = null)
+	string contentType = "application/x-www-form-urlencoded", string fixtureParent = null,
+	bool webSocketUpgrade = false)
 {
 	import std.file : mkdir, mkdirRecurse, rmdirRecurse, write;
 	import cydo.foundation.testing : TestDir;
@@ -1555,7 +1573,7 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 
 	HttpResponse logoutResponse;
 	string logoutDisconnectReason;
-	if (resource == webSocketResource || acceptedBuildId !is null)
+	if (webSocketUpgrade || resource == webSocketResource || acceptedBuildId !is null)
 	{
 		auto wsClient = new WebSocketClient(Duration.zero, connector);
 		wsClient.handleResponse = finish;
@@ -2071,6 +2089,41 @@ unittest // Protected routes reject unauthenticated subresource and upgrade requ
 	foreach (resource; ["/_/assets/x.js", "/_/api/raw-source?tid=1&seq=1", "/_/api/live-file?tid=1&path=/file",
 		"/_/api/git-commit", "/_/api/git-commit-file", "/_/api/git-commit-subjects", "/_/ws"])
 		assert(auth.get(resource).status == HttpStatusCode.Unauthorized, resource);
+}
+
+unittest // WebSocket upgrades to other routes return 404 even with access to the site.
+{
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => true);
+	auto cookie = sessionCookie(auth.post("/_/auth/login", "password=correct"));
+	foreach (enabled; [false, true])
+	{
+		foreach (resource; ["/ws", "/projects/example", "/index.html", "/_/assets/app.js",
+			"/_/unknown", "/_/api/raw-source?tid=17&seq=0", "/manifest.json", "/_/auth/status"])
+		{
+			auto response = requestOverUnixSocket(enabled, resource, auth.host, auth.origin,
+				gate: enabled ? auth.gate : null, cookie: enabled ? cookie : null, webSocketUpgrade: true);
+			assert(response.status == HttpStatusCode.NotFound, resource);
+			assert(!responseBody(response).canFind("<html>CyDo</html>"), resource);
+			if (enabled)
+				assert(response.headers.get("Cache-Control", null) == "no-store", resource);
+		}
+	}
+}
+
+unittest // A signed-out upgrade to the old WebSocket route does not redirect to login.
+{
+	auto auth = new AuthHttpFixture(testPassword(), (password, saved) => false);
+	auto response = requestOverUnixSocket(true, "/ws", auth.host, auth.origin,
+		gate: auth.gate, webSocketUpgrade: true);
+	assert(response.status == HttpStatusCode.Unauthorized);
+	assert(response.headers.getAll("Location").length == 0);
+}
+
+unittest // A plain GET to the old WebSocket route still serves the SPA shell.
+{
+	auto response = requestOverUnixSocket(false, "/ws", AuthHttpFixture.host);
+	assert(response.status == HttpStatusCode.OK);
+	assert(responseBody(response) == "<html>CyDo</html>");
 }
 
 unittest // Reserved routes never serve the SPA shell.
