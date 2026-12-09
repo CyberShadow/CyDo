@@ -4,13 +4,14 @@ import cydo.runtime.launch.types : MemoryKill;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
 
+import std.conv : to;
 import std.exception : enforce;
 import std.logger : warningf;
 import std.typecons : Nullable;
 
 import ae.net.jsonrpc.binding : JsonRpcDispatcher, jsonRpcDispatcher;
 import ae.utils.json : JSONFragment, jsonParse, toJson;
-import ae.utils.jsonrpc : JsonRpcErrorCode, JsonRpcException, JsonRpcRequest, JsonRpcResponse;
+import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode, JsonRpcException, JsonRpcRequest, JsonRpcResponse;
 import ae.utils.promise : Promise, reject, resolve;
 
 import ae.net.asockets : DisconnectType, socketManager;
@@ -22,7 +23,8 @@ import cydo.agent.drivers.codex.app_server;
 import cydo.agent.drivers.codex.rpc;
 import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, ProcessEnding, ReadinessQueue,
 	SandboxInitLaunch, scheduleOwnerExit;
-import cydo.protocol : TranslatedEvent;
+import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TranslatedEvent,
+	makeUnrecognizedEvent, markdownLiteral;
 
 // ---------------------------------------------------------------------------
 // AppServerProcess — manages a `codex app-server` process via JSON-RPC 2.0.
@@ -147,47 +149,81 @@ class AppServerProcess
 		if (isSilentlyIgnoredCodexNotificationMethod(request.method))
 			return resolve(JsonRpcResponse.init);
 		return serverDispatcher.dispatch(request).then((JsonRpcResponse resp) {
-			if (resp.isError && resp.error.get.code == JsonRpcErrorCode.methodNotFound)
+			if (resp.isError)
 			{
-				import cydo.protocol : makeUnrecognizedEvent;
-				auto paramsJson = request.params ? request.params.toJson() : "null";
-				auto rawJsonRpc = `{"jsonrpc":"2.0","method":` ~ toJson(request.method) ~ `,"params":`
-					~ paramsJson ~ `}`;
-				auto tev = TranslatedEvent(makeUnrecognizedEvent("unknown method: " ~ request.method), rawJsonRpc);
-				// Unknown packets only produce a dev-mode diagnostic about protocol drift.
-				// Route it by a usable ID when possible. Broadcast when neither field
-				// identifies a thread, so malformed routing hints cannot hide the diagnostic.
-				string routedId;
-				if (request.params.type == SO.Type.object)
+				auto error = resp.error.get;
+				if (error.code == JsonRpcErrorCode.methodNotFound)
 				{
-					foreach (key; ["threadId", "conversationId"])
-					{
-						if (key in request.params)
-						{
-							auto value = request.params[key];
-							if (value.type == SO.Type.string_)
-							{
-								routedId = value.deserializeTo!string;
-								if (routedId.length > 0)
-									break;
-							}
-						}
-					}
-				}
-				if (routedId.length > 0)
-				{
-					auto session = sessionForThread(routedId);
-					if (session.valid)
-						session.emitTranslatedEvent(tev);
+					auto tev = TranslatedEvent(makeUnrecognizedEvent("unknown method: " ~ request.method),
+						serializeRequest(request));
+					emitForRequest(request, tev);
 				}
 				else
 				{
-					foreach (session; allSessions())
-						session.emitTranslatedEvent(tev);
+					auto tev = makeDispatchFailureEvent(request, error);
+					warningf("%s: Codex %s failed with %s (%s): %s. Request: %s",
+						agentMessageHandlingFailedSubject, request.method, (cast(JsonRpcErrorCode) error.code).to!string,
+						error.code, error.message, tev.raw);
+					emitForRequest(request, tev);
 				}
 			}
 			return resp;
 		});
+	}
+
+	private void emitForRequest(JsonRpcRequest request, TranslatedEvent tev)
+	{
+		string routedId;
+		if (request.params.type == SO.Type.object)
+		{
+			foreach (key; ["threadId", "conversationId"])
+			{
+				if (key in request.params)
+				{
+					auto value = request.params[key];
+					if (value.type == SO.Type.string_)
+					{
+						routedId = value.deserializeTo!string;
+						if (routedId.length > 0)
+							break;
+					}
+				}
+			}
+		}
+		if (routedId.length > 0)
+		{
+			auto session = sessionForThread(routedId);
+			if (session.valid)
+				session.emitTranslatedEvent(tev);
+		}
+		else
+		{
+			foreach (session; allSessions())
+				session.emitTranslatedEvent(tev);
+		}
+	}
+
+	private static string serializeRequest(JsonRpcRequest request)
+	{
+		auto raw = `{"jsonrpc":` ~ toJson(request.jsonrpc) ~ `,"method":` ~ toJson(request.method)
+			~ `,"params":` ~ (request.params ? request.params.toJson() : "null");
+		if (!request.isNotification)
+			raw ~= `,"id":` ~ request.id.toJson();
+		return raw ~ "}";
+	}
+
+	private static TranslatedEvent makeDispatchFailureEvent(JsonRpcRequest request, JsonRpcError error)
+	{
+		TaskDiagnosticEvent event;
+		event.severity = TaskDiagnosticSeverity.error;
+		event.subject = agentMessageHandlingFailedSubject;
+		event.body = (request.isNotification ? "Codex notification " : "Codex request ")
+			~ markdownLiteral(request.method) ~ " could not be handled: "
+			~ markdownLiteral((cast(JsonRpcErrorCode) error.code).to!string) ~ " (" ~ error.code.to!string
+			~ "): " ~ markdownLiteral(error.message);
+		if (!request.isNotification)
+			event.body ~= "\n\nCyDo returned this error to Codex.";
+		return TranslatedEvent(toJson(event), serializeRequest(request));
 	}
 
 	package void confirmedExit(int status)
@@ -831,8 +867,111 @@ unittest
 
 		assert(handled, params);
 		assert(mineEvents.length == 1 && otherEvents.length == otherCount, params);
+		assert(jsonParse!SO(mineEvents[0].translated)["type"].deserializeTo!string == "agent/unrecognized");
 		assert(jsonParse!JsonRpcRequest(mineEvents[0].raw).method == method);
+		foreach (event; otherEvents)
+			assert(jsonParse!SO(event.translated)["type"].deserializeTo!string == "agent/unrecognized");
 	}
+}
+
+@("Codex dispatch errors preserve the RPC response and route task diagnostics")
+unittest
+{
+	import cydo.agent.drivers.codex : TestCodexConnection;
+	import cydo.foundation.testing : drainNextTicks;
+	import std.algorithm : canFind;
+
+	auto server = makeTestAppServerProcess(new TestCodexConnection);
+	TranslatedEvent[] mineEvents;
+	TranslatedEvent[] otherEvents;
+	int completedItems;
+	CodexSessionRouteTarget mine;
+	mine.emitTranslatedEvent = (TranslatedEvent event) { mineEvents ~= event; };
+	mine.handleItemCompleted = (ItemCompletedParams params, string raw) {
+		if (++completedItems == 2)
+			throw new Exception("boom");
+	};
+	CodexSessionRouteTarget other;
+	other.emitTranslatedEvent = (TranslatedEvent event) { otherEvents ~= event; };
+	server.registerSession("mine", mine);
+	server.registerSession("other", other);
+	server.registerSessionByTid(1, mine);
+	server.registerOperationSessionByTid(server.reserveOperationRouteTid(), other);
+
+	JsonRpcResponse dispatch(JsonRpcRequest request)
+	{
+		mineEvents = null;
+		otherEvents = null;
+		Nullable!JsonRpcResponse result;
+		server.handleServerRequest(request).then((JsonRpcResponse response) {
+			result = response;
+		}, (Exception e) { assert(false, e.msg); }).ignoreResult();
+		drainNextTicks();
+		assert(!result.isNull, request.method);
+		return result.get;
+	}
+
+	TaskDiagnosticEvent diagnostic(TranslatedEvent[] events)
+	{
+		assert(events.length == 1);
+		auto event = jsonParse!TaskDiagnosticEvent(events[0].translated);
+		assert(event.type == "cydo/task_diagnostic");
+		assert(event.severity == TaskDiagnosticSeverity.error);
+		assert(event.subject == agentMessageHandlingFailedSubject);
+		return event;
+	}
+
+	enum returnedToCodex = "returned this error to Codex";
+	auto malformed = jsonParse!JsonRpcRequest(
+		`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"mine","item":"x"}}`);
+	auto response = dispatch(malformed);
+	assert(response.isError && response.error.get.code == JsonRpcErrorCode.invalidParams);
+	auto body = diagnostic(mineEvents).body;
+	assert(otherEvents.length == 0);
+	assert(body.canFind(markdownLiteral(malformed.method)));
+	assert(body.canFind("invalidParams") && body.canFind("-32602"));
+	assert(body.canFind(markdownLiteral(response.error.get.message)));
+	assert(!body.canFind(returnedToCodex));
+	auto raw = jsonParse!JsonRpcRequest(mineEvents[0].raw);
+	assert(raw.method == malformed.method && raw.params == malformed.params && raw.isNotification);
+
+	auto valid = jsonParse!JsonRpcRequest(
+		`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"mine","item":{"type":"agentMessage","id":"message","text":"Done"}}}`);
+	assert(!dispatch(valid).isError);
+	assert(completedItems == 1);
+	assert(mineEvents.length == 0 && otherEvents.length == 0);
+
+	response = dispatch(valid);
+	assert(response.isError && response.error.get.code == JsonRpcErrorCode.internalError);
+	assert(diagnostic(mineEvents).body.canFind("boom"));
+	assert(otherEvents.length == 0);
+
+	// Approval params only require threadId. Use an item method so the request
+	// can carry a usable route and still fail parameter deserialization.
+	auto request = malformed;
+	request.id = SO.from(42);
+	response = dispatch(request);
+	assert(response.isError && response.error.get.code == JsonRpcErrorCode.invalidParams);
+	assert(response.id == request.id);
+	assert(diagnostic(mineEvents).body.canFind(returnedToCodex));
+	assert(otherEvents.length == 0);
+	assert(jsonParse!JsonRpcRequest(mineEvents[0].raw).id == request.id);
+
+	malformed.params = jsonParse!SO(`{"threadId":"","conversationId":42,"item":"x"}`);
+	response = dispatch(malformed);
+	assert(response.isError && response.error.get.code == JsonRpcErrorCode.invalidParams);
+	diagnostic(mineEvents);
+	diagnostic(otherEvents);
+
+	malformed.params = jsonParse!SO(`{"threadId":"unregistered","item":"x"}`);
+	response = dispatch(malformed);
+	assert(response.isError && response.error.get.code == JsonRpcErrorCode.invalidParams);
+	assert(mineEvents.length == 0 && otherEvents.length == 0);
+
+	auto ignored = jsonParse!JsonRpcRequest(
+		`{"jsonrpc":"2.0","method":"codex/event/item.started","params":{"threadId":"mine"}}`);
+	assert(!dispatch(ignored).isError);
+	assert(mineEvents.length == 0 && otherEvents.length == 0);
 }
 
 version (linux)

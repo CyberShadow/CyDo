@@ -9,6 +9,8 @@ import cydo.agent.drivers.codex.rpc;
 import cydo.protocol : SessionCompactedEvent, TaskDiagnosticEvent,
 	TaskDiagnosticSeverity, TranslatedEvent;
 
+package enum agentMessageHandlingFailedSubject = "Agent message handling failed";
+
 package struct CodexSessionRouteTarget
 {
 	void delegate(ItemStartedParams, string) handleItemStarted;
