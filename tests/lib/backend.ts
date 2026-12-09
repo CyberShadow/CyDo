@@ -18,6 +18,7 @@ export interface TestBackend {
   controlSocket: string;
   start(): Promise<void>;
   stop(): Promise<void>;
+  crash(): Promise<void>;
   restart(): Promise<void>;
   wsDir: string;
 }
@@ -60,6 +61,7 @@ async function killBackend(
   proc: ChildProcess,
   shutdownHangTimeout = hangTimeout,
   escalationWait = 5_000,
+  mode: "stop" | "crash" = "stop",
 ): Promise<void> {
   const pgid = proc.pid;
   if (pgid === undefined) return;
@@ -93,10 +95,16 @@ async function killBackend(
   };
 
   try {
-    const gracefulDeadline = AbortSignal.timeout(shutdownHangTimeout);
-    if (proc.exitCode === null && proc.signalCode === null)
-      proc.kill("SIGTERM");
-    const expired = await waitForExit(gracefulDeadline);
+    let expired = false;
+    if (mode === "crash") {
+      kill(-pgid);
+      if (await waitForExit(AbortSignal.timeout(escalationWait)))
+        throw new Error(`Backend leader ${pgid} did not exit after SIGKILL`);
+    } else {
+      if (proc.exitCode === null && proc.signalCode === null)
+        proc.kill("SIGTERM");
+      expired = await waitForExit(AbortSignal.timeout(shutdownHangTimeout));
+    }
     let cleanupError: unknown;
     try {
       let hardKill = false;
@@ -189,6 +197,7 @@ export async function withBackend<T>(
     (backend) => run({
       start: backend.start,
       stop: backend.stop,
+      crash: backend.crash,
       restart: backend.restart,
       get pid() {
         return backend.pid;
@@ -223,6 +232,7 @@ interface BackendLifecycle {
   readonly exitCode: number | null;
   start(): Promise<void>;
   stop(): Promise<void>;
+  crash(): Promise<void>;
   restart(): Promise<void>;
 }
 
@@ -331,14 +341,18 @@ export async function withBackendProcess<T>(
     }
   };
 
-  const terminate = async (owned = current) => {
+  const terminate = async (owned = current, mode: "stop" | "crash" = "stop") => {
     if (!owned) return;
     const { proc, exited } = owned;
     owned.shutdown ??= (async () => {
       try {
-        await killBackend(proc, shutdownHangTimeout, escalationWait);
+        await killBackend(proc, shutdownHangTimeout, escalationWait, mode);
         const { code, signal } = await exited;
-        if (requireCleanExit && (code !== 0 || signal !== null))
+        const abnormalExit =
+          mode === "crash"
+            ? signal !== "SIGKILL"
+            : requireCleanExit && (code !== 0 || signal !== null);
+        if (abnormalExit)
           throw new Error(`Backend exited abnormally: ${code}/${signal}`);
       } finally {
         current = undefined;
@@ -359,6 +373,10 @@ export async function withBackendProcess<T>(
       },
       start,
       stop: terminate,
+      crash() {
+        if (!current) throw new Error("Backend is not running");
+        return terminate(current, "crash");
+      },
       async restart() {
         await terminate();
         await start();

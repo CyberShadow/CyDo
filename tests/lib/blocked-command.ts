@@ -16,6 +16,7 @@ export function blockedCommand(
   return {
     prompt: `run command with timeout 600000 ${labelCommand}touch '${started}' && until test -f '${release}'; do sleep 0.1; done`,
     started,
+    releasePath: release,
     waitForStart: (client: HarnessClient) =>
       client.waitFor(`${label} command starts`, () => existsSync(started)),
     release: () => writeFileSync(release, ""),
