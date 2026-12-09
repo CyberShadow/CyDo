@@ -3866,7 +3866,7 @@ unittest
 			auto task = tid in tasks;
 			return task is null ? null : &tasks[tid];
 		},
-		effectiveCwd: (const TaskData* td) => td.effectiveCwd(""),
+		effectiveCwd: (const TaskData* td) => td.projectPath,
 		currentConfig: () => config,
 		currentAgentScopeHost: () => Nullable!AgentScopeHost.init,
 		taskAgent: (const TaskData* task) => testTaskAgent(task.agentName, agent),
@@ -5097,9 +5097,10 @@ unittest
 			tasks[1].worktreeTid = 1;
 
 			auto runner = gitMetadataTestRunner(&tasks, catalog, fixture,
-				unrestrictedLaunchTestSandbox(), managedCheckout, managedCheckout);
+				unrestrictedLaunchTestSandbox(), managedCheckout, fixture.linkedCheckout);
 			auto launch = runner.prepareTaskSessionLaunch(1,
 				new LinkedWorktreeSandboxTestAgent(), typeDef);
+			assert(launch.processLaunch.workDir == fixture.linkedCheckout);
 			auto workDirMode = launch.processLaunch.sandbox.paths.exact(fixture.linkedCheckout);
 			auto baseGitMode = launch.processLaunch.sandbox.paths.exact(fixture.linkedGitDir);
 			auto worktreeMode = launch.processLaunch.sandbox.paths.exact(managedCheckout);

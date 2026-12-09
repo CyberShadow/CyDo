@@ -25,6 +25,19 @@ Cases listed under "Must be handled" are real and in scope.
 - **The pinned CLI version defines live behaviour.** Older transcripts need
   only replay correctly.
 
+## Task paths
+
+- **Path inputs stay put under live tasks.** A task's directory, worktree and
+  launch directory are derived on demand from its row, its worktree owner's
+  row and the current configuration (workspace roots, `task_dir` and any file
+  it reads, task types and entry points), plus the Git repository root CyDo
+  probed for the project. Changing any of these, or moving checkouts and
+  symlinks, while tasks have sessions may relocate a task when it next starts.
+  Disabling a checkout entry point or its target task type can move a task
+  back to its project directory. Fixing up the affected agent sessions is
+  the user's responsibility. CyDo does not record or restore earlier
+  locations.
+
 ## Claude transcript
 
 - **The mirror follows the file.** Claude appends rows to the session file

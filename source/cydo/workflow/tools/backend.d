@@ -151,7 +151,7 @@ struct WorkflowToolsHost
 	int delegate(UserTaskSpec spec) createUserTask;
 	Promise!SubmissionOutcome delegate(int tid, string prompt) startUserTask;
 	SingletonDef[] delegate(string projectPath) singletonsForProject;
-	string delegate(const TaskData* td) effectiveCwd;
+	string delegate(const TaskData* td) workDirectory;
 	bool delegate(int aTid, int bTid) tasksShareWorkspace;
 	string delegate(int tid) taskWorkspaceLabel;
 	Promise!void delegate(int tid) reactivateTask;
@@ -1311,7 +1311,7 @@ public:
 		auto vars = [
 			"message": message,
 			"singleton": target,
-			"directory": host_.effectiveCwd(callerTd),
+			"directory": host_.workDirectory(callerTd),
 		];
 		string request;
 		try
@@ -3667,7 +3667,7 @@ version (unittest)
 					WorktreeMode mode) {},
 				linkWorktreeFiles: (const TaskData* td) {},
 				shuttingDown: () => shuttingDown,
-				effectiveCwd: (const TaskData* task) => task.projectPath,
+				workDirectory: (const TaskData* task) => task.projectPath,
 				singletonForTask: (int tid, string name) {
 					singletonForTaskCalls++;
 					assert(tid == 1 && name == "integrator");
@@ -5037,6 +5037,53 @@ unittest
 		assert(f.persistence.loadQuestions().length == 0);
 		assert(f.tasks[1].status == TaskStatus.active && b.questions_.length == 0);
 		assert(f.tasks[2].status == status && f.tasks[2].turns.busy);
+	}
+
+	// Request describes the checkout of a root that created its worktree after launch.
+	{
+		import std.file : mkdir;
+		import std.path : buildPath;
+		import cydo.domain.tasks.model : defaultTaskDirTemplate;
+		import cydo.runtime.config : WorkspaceConfig;
+		import cydo.workflow.workspace.task_path_resolver : TaskPathResolver, TaskPathResolverHost;
+
+		auto scratch = TestDir("request-directory");
+		auto f = new BatchInvariantFixture(scratch.path);
+		f.singletons = [SingletonDef("integrator", "child", "", "", SingletonAudience.all)];
+		f.integratorTid = 2;
+		f.tasks[2].parentTid = 0;
+		f.tasks[2].turns.observeTurn();
+		auto caller = &f.tasks[1];
+		mkdir(caller.projectPath);
+		caller.worktreeTid = caller.tid;
+		caller.entryPoint = "start";
+		f.entryPointsByProject[caller.projectPath] = [
+			UserEntryPointDef(name: "start", task_type: "parent", worktree: WorktreeMode.inherit),
+		];
+		auto resolver = new TaskPathResolver(TaskPathResolverHost(
+			getTask: (int tid) => tid in f.tasks,
+			workspaces: () => [WorkspaceConfig(name: "local", root: scratch.path)],
+			taskDirTemplate: () => defaultTaskDirTemplate,
+			entryPointsForProject: (string path) => f.entryPointsByProject[path],
+		));
+		assert(resolver.effectiveCwd(caller) == caller.projectPath);
+		auto backend = f.makeBackend();
+		backend.host_.workDirectory = &resolver.workDirectory;
+		backend.host_.readPromptFile = (string path, string project, string[string] vars) {
+			assert(path == "prompts/singleton_request.md");
+			return vars["directory"];
+		};
+		backend.handleRequest("1", new RecordingEnricher, "integrator", "land this",
+			new ToolCallCancellation).ignoreResult();
+		drainNextTicks();
+		McpResult presented;
+		backend.awaitEvent(2, new RecordingEnricher).then((McpResult result) {
+			presented = result;
+		}).ignoreResult();
+		drainNextTicks();
+		assert(!presented.isError);
+		assert(presented.text.jsonParse!QuestionResult.message
+			== buildPath(scratch.path, ".cydo", "tasks", "1", "worktree"));
 	}
 
 	// Unknown and unoffered targets are rejected before starting a singleton.

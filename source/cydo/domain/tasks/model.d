@@ -166,11 +166,8 @@ unittest
 	assertThrown!Exception(parseTaskStatus("unknown"));
 }
 
-string effectiveCwdForTask(string projectPath, string repoPath, string worktreePath,
-	int worktreeTid)
+string checkoutCwdForProject(string projectPath, string repoPath, string worktreePath)
 {
-	if (worktreeTid <= 0)
-		return projectPath;
 	enforce(worktreePath.length > 0, "worktreePath must not be empty for worktree task");
 	if (projectPath.length == 0)
 		return worktreePath;
@@ -1720,6 +1717,11 @@ unittest
 	}
 }
 
+bool isHistoryCopyRelation(string relationType)
+{
+	return relationType == "fork" || relationType == "undo-backup";
+}
+
 struct TaskData
 {
 	this(int tid, string workspace, string projectPath)
@@ -1781,11 +1783,6 @@ struct TaskData
 	@property bool hasWorktree() const
 	{
 		return worktreeTid > 0;
-	}
-
-	string effectiveCwd(string worktreePath) const
-	{
-		return effectiveCwdForTask(projectPath, repoPath, worktreePath, worktreeTid);
 	}
 
 	string draft = "";
@@ -2744,11 +2741,10 @@ unittest
 	auto worktreePath = buildPath(taskDir, "worktree");
 	assert(outputPathForTaskDir(taskDir) == buildPath(taskDir, "output.md"));
 	assert(worktreePathForTaskDir(taskDir) == worktreePath);
-	assert(effectiveCwdForTask(
+	assert(checkoutCwdForProject(
 		buildPath("/tmp/repo", "project"),
 		"/tmp/repo",
 		worktreePath,
-		42,
 	) == buildPath(worktreePath, "project"));
 }
 

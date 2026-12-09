@@ -4,7 +4,8 @@ import std.algorithm : endsWith, startsWith;
 import std.exception : enforce;
 import std.format : format;
 
-import cydo.domain.tasks.model : TaskData, outputPathForTaskDir,
+import cydo.domain.task_types.definition : UserEntryPointDef, WorktreeMode, byName;
+import cydo.domain.tasks.model : TaskData, checkoutCwdForProject, isHistoryCopyRelation, outputPathForTaskDir,
 	resolveProjectRepoPath, resolveTaskDir, worktreePathForTaskDir;
 import cydo.foundation.text.template_functions : PromptConfigException;
 import cydo.runtime.config : WorkspaceConfig;
@@ -16,6 +17,7 @@ struct TaskPathResolverHost
 	TaskData* delegate(int tid) getTask;
 	WorkspaceConfig[] delegate() workspaces;
 	string delegate() taskDirTemplate;
+	UserEntryPointDef[] delegate(string projectPath) entryPointsForProject;
 }
 
 class TaskPathResolver
@@ -123,7 +125,38 @@ class TaskPathResolver
 	string effectiveCwd(const TaskData* td)
 	{
 		enforce(td !is null, "TaskData pointer must not be null");
-		return td.effectiveCwd(worktreePath(td));
+		return launchesInCheckout(td) ? workDirectory(td) : td.projectPath;
+	}
+
+	string workDirectory(const TaskData* td)
+	{
+		enforce(td !is null, "TaskData pointer must not be null");
+		return td.hasWorktree
+			? checkoutCwdForProject(td.projectPath, td.repoPath, worktreePath(td))
+			: td.projectPath;
+	}
+
+	private bool launchesInCheckout(const TaskData* td)
+	{
+		if (!td.hasWorktree)
+			return false;
+
+		const(TaskData)* origin = td;
+		while (isHistoryCopyRelation(origin.relationType))
+		{
+			auto parent = host_.getTask(origin.parentTid);
+			enforce(parent !is null, format!"Task %d references missing history origin task %d"(
+				origin.tid, origin.parentTid));
+			origin = parent;
+		}
+		if (origin.parentTid > 0)
+			return true;
+		if (origin.entryPoint.length == 0)
+			return false;
+
+		assert(host_.entryPointsForProject !is null);
+		auto ep = host_.entryPointsForProject(origin.projectPath).byName(origin.entryPoint);
+		return ep !is null && (ep.worktree == WorktreeMode.require || ep.worktree == WorktreeMode.fork);
 	}
 
 	static bool pathIsUnderRoot(string path, string root)
@@ -151,6 +184,7 @@ unittest
 	auto missingInput = `{{ read_file("` ~ missingFile ~ `") }}/{{ tid }}`;
 	auto task = TaskData(7, "outer", "");
 	task.worktreeTid = task.tid;
+	task.entryPoint = "isolated";
 	string taskDirTemplate;
 	auto resolver = new TaskPathResolver(TaskPathResolverHost(
 		getTask: (int tid) => tid == task.tid ? &task : null,
@@ -159,6 +193,7 @@ unittest
 			WorkspaceConfig(name: "inner", root: inner),
 		],
 		taskDirTemplate: () => taskDirTemplate,
+		entryPointsForProject: (string) => [UserEntryPointDef(name: "isolated", worktree: WorktreeMode.require)],
 	));
 
 	struct Failure
@@ -210,5 +245,100 @@ unittest
 		auto error = collectException(resolve());
 		assert(error !is null && cast(PromptConfigException) error is null);
 		assert(error.msg == "Task 7 references missing worktree owner task 42", error.msg);
+	}
+}
+
+@("Launch cwd follows placement at the history origin")
+unittest
+{
+	import std.conv : to;
+	import std.exception : collectException;
+	import std.file : mkdirRecurse;
+	import std.path : buildPath;
+	import cydo.domain.task_types.definition : UserEntryPointDef, WorktreeMode;
+	import cydo.domain.tasks.model : defaultTaskDirTemplate;
+	import cydo.foundation.testing : TestDir, initTestRepo, testGitEnvironment;
+
+	auto gitEnv = testGitEnvironment();
+	auto scratch = TestDir("cwd");
+	auto repo = buildPath(scratch.path, "repo");
+	auto project = buildPath(repo, "nested", "project");
+	mkdirRecurse(project);
+	initTestRepo(gitEnv, repo);
+
+	TaskData[int] tasks;
+	UserEntryPointDef[] entryPoints = [
+		UserEntryPointDef(name: "default", worktree: WorktreeMode.inherit),
+		UserEntryPointDef(name: "isolated", worktree: WorktreeMode.require),
+		UserEntryPointDef(name: "forked", worktree: WorktreeMode.fork),
+	];
+	int entryPointLookups;
+	auto resolver = new TaskPathResolver(TaskPathResolverHost(
+		getTask: (int tid) => tid in tasks,
+		workspaces: () => [WorkspaceConfig(name: "local", root: scratch.path)],
+		taskDirTemplate: () => defaultTaskDirTemplate,
+		entryPointsForProject: (string path) {
+			assert(path == project);
+			entryPointLookups++;
+			return entryPoints;
+		},
+	));
+
+	struct Placement
+	{
+		string description;
+		int tid;
+		int worktreeTid;
+		int parentTid;
+		string relation;
+		string entryPoint;
+		bool checkout;
+		int lookups;
+	}
+	foreach (row; [
+		Placement("project only", 1, 0, 0, "", "isolated", false, 0),
+		Placement("root after CreateWorktree", 3, 3, 0, "", "default", false, 1),
+		Placement("child using parent's worktree", 2, 3, 3, "", "", true, 0),
+		Placement("require entry point", 4, 4, 0, "", "isolated", true, 1),
+		Placement("fork entry point", 5, 5, 0, "", "forked", true, 1),
+		Placement("no entry point", 6, 6, 0, "", "", false, 0),
+		Placement("unknown entry point", 7, 7, 0, "", "unknown", false, 1),
+		Placement("fork of a root after CreateWorktree", 8, 3, 3, "fork", "", false, 1),
+		Placement("fork of an isolated root", 9, 4, 4, "fork", "", true, 1),
+		Placement("fork of a child", 10, 3, 2, "fork", "", true, 0),
+		Placement("undo backup of a fork of a child", 11, 3, 10, "undo-backup", "", true, 0),
+		Placement("undo backup of a fork of a project root", 13, 3, 8, "undo-backup", "", false, 1),
+	])
+	{
+		tasks[row.tid] = TaskData(row.tid, "local", project);
+		auto task = row.tid in tasks;
+		task.worktreeTid = row.worktreeTid;
+		task.parentTid = row.parentTid;
+		task.relationType = row.relation;
+		task.entryPoint = row.entryPoint;
+
+		auto expected = row.checkout
+			? buildPath(scratch.path, ".cydo", "tasks", row.worktreeTid.to!string, "worktree",
+				"nested", "project")
+			: project;
+		entryPointLookups = 0;
+		assert(resolver.effectiveCwd(task) == expected, row.description);
+		assert(entryPointLookups == row.lookups, row.description);
+	}
+
+	entryPoints[1].worktree = WorktreeMode.inherit;
+	assert(resolver.effectiveCwd(&tasks[4]) == project);
+	entryPoints = null;
+	assert(resolver.effectiveCwd(&tasks[5]) == project);
+
+	auto orphan = TaskData(14, "local", project);
+	orphan.worktreeTid = 4;
+	orphan.parentTid = 42;
+	orphan.relationType = "fork";
+	foreach (resolve; [() => resolver.tryEffectiveCwd(&orphan), () => resolver.effectiveCwd(&orphan)])
+	{
+		auto error = collectException(resolve());
+		assert(error !is null && cast(PromptConfigException) error is null);
+		assert(error.msg == "Task 14 references missing history origin task 42", error.msg);
 	}
 }

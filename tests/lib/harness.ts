@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { configureTreeSitterAssets } from "../../web/src/lib/treeSitterRuntime";
 import { HarnessClient } from "../../web/src/headless/client";
 import { closeSnapshots } from "../../web/src/headless/snapshot";
+import { extractResultText } from "../../web/src/toolResultFields";
 import { parseTestAgent, type AgentType } from "./agent";
 import { withBackend, type TestBackend } from "./backend";
 
@@ -47,6 +48,25 @@ export function harnessTest(title: string, options: Options, body: Body) {
       );
   }
   tests.push({ title, options, body });
+}
+
+export function commandResults(
+  client: HarnessClient,
+  tid: number,
+  command: string,
+): string[] {
+  const results: string[] = [];
+  for (const block of client.tasks.get(tid)?.blocks.values() ?? []) {
+    if (block.type !== "tool_use" || !block.result) continue;
+    const input = block.input as
+      | { command?: unknown; cmd?: unknown }
+      | undefined;
+    const source = input?.command ?? input?.cmd;
+    if (typeof source !== "string" || source.trim() !== command) continue;
+    const output = extractResultText(block.result.content);
+    if (output !== null) results.push(output.trim());
+  }
+  return results;
 }
 
 export async function runHarness(file: string) {

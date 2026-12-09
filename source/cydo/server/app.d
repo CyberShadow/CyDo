@@ -550,6 +550,7 @@ class App
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
 			workspaces: () => config.workspaces,
 			taskDirTemplate: () => taskDirTemplate,
+			entryPointsForProject: (string projectPath) => taskTypeCatalog.getEntryPointsForProject(projectPath),
 		));
 		foreach (name, ref ac; config.agents)
 			agentsByName[name] = createConfiguredAppAgent(config, name);
@@ -780,7 +781,7 @@ class App
 			createUserTask: &createUserTask,
 			startUserTask: &startUserTask,
 			singletonsForProject: &taskTypeCatalog.singletonsForProject,
-			effectiveCwd: &taskPathResolver.effectiveCwd,
+			workDirectory: &taskPathResolver.workDirectory,
 			tasksShareWorkspace: (int aTid, int bTid) {
 				auto aTd = aTid in tasks;
 				auto bTd = bTid in tasks;
@@ -6431,6 +6432,7 @@ class App
 	{
 		TaskLaunchAvailability availability;
 		string usageModel;
+		string cwd;
 	}
 
 	private PublishedTaskConfig[int] capturePublishedTaskConfig()
@@ -6440,30 +6442,30 @@ class App
 		foreach (tid, ref task; tasks)
 			if (task.status != TaskStatus.importable || tid in publishedImportAvailability_)
 				snapshot[tid] = PublishedTaskConfig(taskLaunchAvailability(task, false, &owners),
-					taskSessionRunner.usageModelForTask(tid));
+					taskSessionRunner.usageModelForTask(tid),
+					task.hasWorktree ? taskPathResolver.tryEffectiveCwd(&task) : null);
 		return snapshot;
 	}
 
-	private void publishTaskConfigChanges(PublishedTaskConfig[int] before, string[int] previousWorktreeCwds = null)
+	private void publishTaskConfigChanges(PublishedTaskConfig[int] before)
 	{
 		auto owners = snapshotImportOfferOwners();
 		foreach (tid, ref task; tasks)
 		{
 			auto previous = tid in before;
-			auto previousCwd = tid in previousWorktreeCwds;
-			if (previous is null && previousCwd is null)
+			if (previous is null)
 				continue;
 			auto availability = taskLaunchAvailability(task, false, &owners);
-			auto cwd = previousCwd is null ? null : taskPathResolver.tryEffectiveCwd(&task);
-			bool usageModelChanged = previous !is null && previous.usageModel != taskSessionRunner.usageModelForTask(tid);
-			if (usageModelChanged || (previousCwd !is null && cwd != *previousCwd))
+			auto cwd = task.hasWorktree ? taskPathResolver.tryEffectiveCwd(&task) : null;
+			bool usageModelChanged = previous.usageModel != taskSessionRunner.usageModelForTask(tid);
+			if (usageModelChanged || cwd != previous.cwd)
 			{
-				if (previousCwd is null)
+				if (!task.hasWorktree)
 					cwd = taskPathResolver.tryEffectiveCwd(&task);
 				sendTaskUpdate(task, availability, cwd, null);
 			}
 			else
-				publishAvailabilityChange(task, availability, previous is null ? TaskLaunchAvailability.init : previous.availability);
+				publishAvailabilityChange(task, availability, previous.availability);
 		}
 	}
 
@@ -6471,10 +6473,6 @@ class App
 	{
 		infof("Config file changed, reloading...");
 		auto before = capturePublishedTaskConfig();
-		string[int] previousWorktreeCwds;
-		foreach (tid, ref task; tasks)
-			if (task.hasWorktree)
-				previousWorktreeCwds[tid] = taskPathResolver.tryEffectiveCwd(&task);
 		if (!tryApplyRuntimeConfig())
 			return;
 
@@ -6486,7 +6484,7 @@ class App
 		discoveryService.discoverWorkspaces(config);
 		clientHub.broadcast(buildWorkspacesList(discoveryService.workspacesInfo));
 		clientHub.broadcast(buildAgentsList(snapshotAgentEntries(), config.default_agent));
-		publishTaskConfigChanges(before, previousWorktreeCwds);
+		publishTaskConfigChanges(before);
 		broadcastTaskTypeLists();
 		broadcastServerStatus();
 		infof("Config reloaded successfully");
@@ -8601,6 +8599,7 @@ version (unittest) private final class GatedSubmissionFixture
 			getTask: (int tid) => tid in app.tasks,
 			workspaces: () => app.config.workspaces,
 			taskDirTemplate: () => app.taskDirTemplate,
+			entryPointsForProject: (string path) => app.taskTypeCatalog.getEntryPointsForProject(path),
 		));
 		app.discoveryService = new DiscoveryService(DiscoveryServiceHost.init);
 		app.config.workspaces = [WorkspaceConfig(name: "local", root: root)];
@@ -11767,6 +11766,7 @@ unittest
 			taskDirReads++;
 			return fixture.app.taskDirTemplate;
 		},
+		entryPointsForProject: &fixture.app.taskTypeCatalog.getEntryPointsForProject,
 	));
 	fixture.app.worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
 		getTask: (int lookupTid) {
@@ -18618,6 +18618,84 @@ unittest // A failed warm reload reports that the previous project snapshot is k
 	assert(fixture.app.taskTypeCatalog.getEntryPointsForProject(fixture.project).byName("start") !is null);
 }
 
+@("Project config reload publishes a changed launch cwd once")
+unittest
+{
+	@JSONPartial static struct FrameHeader { string type; }
+
+	auto scratch = TestDir("a");
+	auto root = buildPath(scratch.path, "cydo-app-project-cwd");
+	TaskTypeLoadNoticeFixture fixture;
+	fixture.setup(root);
+	auto app = fixture.app;
+	app.configWatcher.start();
+	scope (exit) app.configWatcher.stop();
+	app.persistence = Persistence(":memory:", Durability.fast);
+	app.initializeDraftImageService();
+	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
+		getTask: (int tid) => tid in app.tasks,
+		workspaces: () => app.config.workspaces,
+		taskDirTemplate: () => defaultTaskDirTemplate,
+		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
+	));
+
+	void setWorktreeMode(string mode, string overlay = "")
+	{
+		write(fixture.overridePath, "user_entry_points:\n  start:\n    task_type: worker\n"
+			~ "    description: Start work\n    prompt_template: prompts/blank.md\n"
+			~ "    worktree: " ~ mode ~ "\n" ~ overlay);
+	}
+	setWorktreeMode("require");
+	enum tid = 1;
+	app.tasks[tid] = TaskData(tid, "local", fixture.project);
+	auto task = tid in app.tasks;
+	task.taskType = "worker";
+	task.agentName = "claude";
+	task.entryPoint = "start";
+	task.worktreeTid = tid;
+	auto checkout = buildPath(root, ".cydo", "tasks", "1", "worktree");
+	assert(app.taskPathResolver.effectiveCwd(task) == checkout);
+
+	auto socket = new SubmissionCaptureWebSocket;
+	app.clientHub.add(socket);
+	scope (exit)
+	{
+		app.clientHub.remove(socket);
+		socket.disconnect("test complete", DisconnectType.requested);
+	}
+	TaskListEntry[] reloadUpdates()
+	{
+		auto start = socket.sent.length;
+		app.onProjectConfigChanged(fixture.project);
+		TaskListEntry[] updates;
+		foreach (frame; socket.sent[start .. $])
+			if (jsonParse!FrameHeader(frame).type == "task_updated")
+				updates ~= jsonParse!TaskUpdatedMessage(frame).task;
+		return updates;
+	}
+
+	void checkCwdUpdate(string cwd)
+	{
+		auto updates = reloadUpdates();
+		assert(updates.length == 1 && updates[0].tid == task.tid);
+		assert(updates[0].effective_cwd == cwd);
+		assert(reloadUpdates().length == 0);
+	}
+
+	foreach (overlay; ["    enabled: false\n", "task_types:\n  worker:\n    enabled: false\n"])
+	{
+		setWorktreeMode("require", overlay);
+		checkCwdUpdate(fixture.project);
+		assert(app.taskTypeCatalog.getEntryPointsForProject(fixture.project).byName("start") is null);
+
+		setWorktreeMode("require");
+		checkCwdUpdate(checkout);
+	}
+
+	setWorktreeMode("inherit");
+	checkCwdUpdate(fixture.project);
+}
+
 unittest // A rejected global edit raises a notice until the next accepted edit.
 {
 	import cydo.runtime.config.paths : userTaskTypesPath;
@@ -22320,7 +22398,7 @@ unittest
 		taskTypesForProject: &app.taskTypeCatalog.getTaskTypesForProject,
 		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
 		singletonsForProject: &app.taskTypeCatalog.singletonsForProject,
-		effectiveCwd: (const TaskData* task) => task.projectPath,
+		workDirectory: (const TaskData* task) => task.projectPath,
 		readPromptFile: &app.readPromptFile,
 		findExistingSingleton: &app.findExistingSingleton,
 		singletonForTask: &app.singletonForTask,
@@ -23189,6 +23267,7 @@ unittest
 			app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 				workspaces: () => app.config.workspaces,
 				taskDirTemplate: delegate string() { throw new Exception(reason); },
+				entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
 			));
 		app.worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
 			getTask: (int tid) => tid in app.tasks,
