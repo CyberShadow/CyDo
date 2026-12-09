@@ -10,6 +10,7 @@ import { harnessTest } from "../lib/harness";
 import {
   assertPiContinuationHistory,
   historyPathForTask,
+  lookupTaskSession,
   piHistoryEntries,
   readHistoryFile,
 } from "../lib/history";
@@ -231,10 +232,10 @@ function assertCopilotContinuationResult(
   );
 }
 
-/// The agents whose history is a file CyDo corrects. Codex keeps its own
-/// history: it is told of the accepted call in its conversation instead.
+/// The agents whose history is a file CyDo corrects. Codex and Antigravity keep
+/// their own driver-served histories instead of CyDo-edited JSONL files.
 function assertRepairedContinuationHistory(
-  agentType: Exclude<AgentType, "codex" | "pi">,
+  agentType: Exclude<AgentType, "codex" | "pi" | "agy">,
   rawHistory: string,
   tool: ContinuationTool,
 ) {
@@ -541,6 +542,8 @@ harnessTest(
       return;
     }
 
+    if (agentType === "agy") return;
+
     assertRepairedContinuationHistory(
       agentType,
       readHistoryFile(historyPathForTask(tid)),
@@ -592,7 +595,10 @@ harnessTest(
     await client.waitForTurnIdle(tid, 540_000);
     client.disconnect();
     await client.reconnect();
-    await client.reloadHistory(tid);
+    if (agentType === "agy") {
+      client.subscribeHistory(tid);
+      await client.waitForHistory();
+    } else await client.reloadHistory(tid);
     // master continuation.spec.ts:369
     await expect(
       view.locator(".result-divider.system-user-message", {
@@ -638,6 +644,12 @@ harnessTest(
       assert.ok(source?.threadId);
       assert.ok(successor?.threadId);
       assert.notEqual(successor.threadId, source.threadId);
+    } else if (agentType === "agy") {
+      const source = lookupTaskSession(sourceTid);
+      const successor = lookupTaskSession(successorTid);
+      assert.ok(source.sessionId);
+      assert.ok(successor.sessionId);
+      assert.notEqual(successor.sessionId, source.sessionId);
     } else {
       assertRepairedContinuationHistory(
         agentType,
@@ -678,8 +690,22 @@ harnessTest(
       "Handoff: done",
       () => client.systemMessages(successor, "Handoff: done").length > 0,
     );
-    const replay = await client.reloadHistory(successor);
-    assert.ok(client.systemMessages(replay, "Handoff: done").length > 0);
+    if (agentType === "agy") {
+      await client.waitFor("handoff successor reloads history after exit", () =>
+        client.frames.some(
+          (frame) =>
+            "type" in frame &&
+            frame.type === "task_reload" &&
+            frame.tid === successor &&
+            frame.reason === "exit",
+        ),
+      );
+      await client.waitForHistory();
+      assert.ok(client.systemMessages(successor, "Handoff: done").length > 0);
+    } else {
+      const replay = await client.reloadHistory(successor);
+      assert.ok(client.systemMessages(replay, "Handoff: done").length > 0);
+    }
   },
 );
 

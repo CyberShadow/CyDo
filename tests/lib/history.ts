@@ -15,24 +15,22 @@ export const defaultBackendDbPath = "/tmp/cydo-backend/data/cydo/cydo.db";
 export function queryLiveBackendDb<Row>(dbPath: string, sql: string): Row[] {
   const output = execFileSync(
     "sqlite3",
-    [
-      "-readonly",
-      "-cmd",
-      `.timeout ${hangTimeout}`,
-      "-json",
-      dbPath,
-      sql,
-    ],
+    ["-readonly", "-cmd", `.timeout ${hangTimeout}`, "-json", dbPath, sql],
     { encoding: "utf8" },
   );
   return output === "" ? [] : JSON.parse(output);
 }
 
-export function findTaskSession(tid: number, dbPath: string): {
-  sessionId: string;
-  projectPath: string;
-  agentType: AgentType;
-} | undefined {
+export function findTaskSession(
+  tid: number,
+  dbPath: string,
+):
+  | {
+      sessionId: string;
+      projectPath: string;
+      agentType: AgentType;
+    }
+  | undefined {
   const [row] = queryLiveBackendDb<{
     agent_session_id: string | null;
     project_path: string;
@@ -98,6 +96,12 @@ function historyPathForSession({
           ) ?? undefined)
         : undefined;
     }
+    case "agy": {
+      const full = `/tmp/agy-test-home/brain/${sessionId}/.system_generated/logs/transcript_full.jsonl`;
+      return existsSync(full)
+        ? full
+        : `/tmp/agy-test-home/brain/${sessionId}/.system_generated/logs/transcript.jsonl`;
+    }
   }
 }
 
@@ -107,13 +111,17 @@ export function historyPathForTask(tid: number): string {
   return path;
 }
 
-function codexRolloutPath(sessionId: string, codexHome: string): string | undefined {
+function codexRolloutPath(
+  sessionId: string,
+  codexHome: string,
+): string | undefined {
   const root = join(codexHome, "sessions");
   if (!statSync(root, { throwIfNoEntry: false })) return undefined;
-  return findFileRecursive(
-    root,
-    (candidate) => candidate.endsWith(`${sessionId}.jsonl`),
-  ) ?? undefined;
+  return (
+    findFileRecursive(root, (candidate) =>
+      candidate.endsWith(`${sessionId}.jsonl`),
+    ) ?? undefined
+  );
 }
 
 export function readHistoryFile(historyPath: string): string {
@@ -123,7 +131,9 @@ export function readHistoryFile(historyPath: string): string {
 }
 
 /** Parse complete JSONL records, leaving an in-progress append for the next sample. */
-function readHistoryRecordsIfPresent(path: string | undefined): any[] | undefined {
+function readHistoryRecordsIfPresent(
+  path: string | undefined,
+): any[] | undefined {
   if (path === undefined) return undefined;
   let raw: string;
   try {
@@ -151,7 +161,9 @@ export function codexRolloutRecordsIfPresent(
   if (!task) return undefined;
   if (task.agentType !== "codex")
     throw new Error(`Task ${tid} is not a Codex task: ${task.agentType}`);
-  return readHistoryRecordsIfPresent(codexRolloutPath(task.sessionId, codexHome));
+  return readHistoryRecordsIfPresent(
+    codexRolloutPath(task.sessionId, codexHome),
+  );
 }
 
 export function codexRolloutRecords(
@@ -194,7 +206,8 @@ export function assertPiContinuationHistory(
     )
     .flatMap((entry) => entry.message.content)
     .filter(
-      (block) => block.type === "toolCall" && block.name === `mcp__cydo__${tool}`,
+      (block) =>
+        block.type === "toolCall" && block.name === `mcp__cydo__${tool}`,
     );
   assert.equal(calls.length, 1, `Expected one native Pi ${tool} call`);
   const [{ id: toolCallId }] = calls;
@@ -215,13 +228,15 @@ export function assertPiContinuationHistory(
   assert.match(abort.text, /^(The|This) operation was aborted$/);
 
   const acceptance = `Your \`${tool}\` call was reported to you as aborted, but it was accepted and took effect.`;
-  const corrected = entries.slice(resultIndex + 1).some(
-    (entry) =>
-      entry.type === "custom_message" &&
-      entry.customType === "cydo" &&
-      typeof entry.content === "string" &&
-      entry.content.startsWith(acceptance),
-  );
+  const corrected = entries
+    .slice(resultIndex + 1)
+    .some(
+      (entry) =>
+        entry.type === "custom_message" &&
+        entry.customType === "cydo" &&
+        typeof entry.content === "string" &&
+        entry.content.startsWith(acceptance),
+    );
   assert.equal(corrected, tool === "SwitchMode", `Pi ${tool} correction`);
 }
 

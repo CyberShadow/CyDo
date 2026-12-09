@@ -629,6 +629,12 @@ export class HarnessClient {
     );
   }
 
+  subscribeHistory(tid: number) {
+    if (!this.tasks.has(tid))
+      throw new Error(`Cannot request history for unknown task ${tid}`);
+    this.historyRequests.subscribe(tid);
+  }
+
   async reloadHistory(tid: number, timeoutMs?: number) {
     const task = this.tasks.get(tid);
     if (!task)

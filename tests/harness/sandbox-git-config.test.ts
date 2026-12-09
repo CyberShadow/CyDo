@@ -15,7 +15,8 @@ harnessTest(
         .get(tid)
         ?.messages.some((message) => message.type === "result"),
     );
-    const name = agentType === "codex" ? "commandExecution" : "Bash";
+    const name =
+      agentType === "codex" ? "commandExecution" : agentType === "agy" ? "run_command" : "Bash";
     const tool =
       agentType === "pi"
         ? client.toolBlocks(tid, "pi/bash")[0]

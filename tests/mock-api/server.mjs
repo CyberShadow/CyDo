@@ -1,7 +1,8 @@
 // Mock API server for CyDo integration tests.
 // Implements:
-//   POST /v1/messages      — Anthropic Messages API (Claude Code)
-//   POST /v1/responses      — OpenAI Responses API  (Codex CLI)
+//   POST /v1/messages                                   — Anthropic Messages API (Claude Code)
+//   POST /v1/responses                                  — OpenAI Responses API   (Codex CLI)
+//   POST /v1internal:*                                 — Cloud Code API          (Antigravity CLI OAuth)
 
 import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
@@ -2166,6 +2167,496 @@ function handleMessages(req, res) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Gemini GenerateContent API (Antigravity CLI / agy)
+// ---------------------------------------------------------------------------
+
+function geminiSend(res, stream, parts, model, totalTokens) {
+  const promptTokens = 10;
+  const candidateTokens =
+    totalTokens != null
+      ? Math.max(1, totalTokens - promptTokens)
+      : Math.max(
+          1,
+          parts.reduce((sum, p) => sum + (p.text ? p.text.length : 10), 0),
+        );
+  const response = {
+    candidates: [
+      {
+        content: {
+          role: "model",
+          parts,
+        },
+        finishReason: "STOP",
+      },
+    ],
+    usageMetadata: {
+      promptTokenCount: promptTokens,
+      candidatesTokenCount: candidateTokens,
+      totalTokenCount: promptTokens + candidateTokens,
+    },
+    modelVersion: model,
+  };
+  const payload = { response };
+  if (stream) {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    });
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    res.end();
+  } else {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(payload));
+  }
+}
+
+function unwrapGeminiUserRequest(text) {
+  const m = text.match(/<USER_REQUEST>\r?\n?([\s\S]*?)\r?\n?<\/USER_REQUEST>/);
+  return m ? m[1] : text;
+}
+
+function extractGeminiSystemText(parsed) {
+  const parts = parsed.systemInstruction?.parts;
+  if (!Array.isArray(parts)) return "";
+  return parts
+    .filter((p) => typeof p?.text === "string")
+    .map((p) => p.text)
+    .join("\n");
+}
+
+function extractGeminiWorkspaceDir(systemText) {
+  const m = systemText.match(/Active Workspaces:\r?\n-\s+([^\r\n]+)/);
+  return m ? m[1].trim() : null;
+}
+
+function resolveGeminiPath(p, workspaceDir) {
+  if (!p || p.startsWith("/") || !workspaceDir) return p;
+  return `${workspaceDir.replace(/\/+$/, "")}/${p}`;
+}
+
+function mapGeminiToolCall(name, input, workspaceDir) {
+  const args = input && typeof input === "object" ? input : {};
+  if (name === "Bash") {
+    return {
+      name: "run_command",
+      args: {
+        CommandLine: args.command ?? "",
+        WaitMsBeforeAsync: args.timeout ?? 5000,
+        toolSummary: args.description || "Run command",
+      },
+    };
+  }
+  if (name === "write_file" || name === "Write") {
+    return {
+      name: "write_file",
+      args: {
+        Path: resolveGeminiPath(args.path ?? args.file_path ?? "", workspaceDir),
+        Content: args.content ?? "",
+        Overwrite: true,
+      },
+    };
+  }
+  if (name === "read_file" || name === "Read") {
+    return {
+      name: "read_file",
+      args: {
+        Path: resolveGeminiPath(args.path ?? args.file_path ?? "", workspaceDir),
+      },
+    };
+  }
+  if (name === "edit_file" || name === "Edit") {
+    return {
+      name: "edit_file",
+      args: {
+        Path: resolveGeminiPath(args.path ?? args.file_path ?? "", workspaceDir),
+        Target: args.old_string ?? args.target ?? "",
+        Replacement: args.new_string ?? args.replacement ?? "",
+      },
+    };
+  }
+  if (name.startsWith("mcp__")) {
+    return {
+      name: name.replaceAll("__", "_"),
+      args: { toolSummary: "Call MCP tool", ...args },
+    };
+  }
+  return { name, args };
+}
+
+function extractGeminiTurnInfo(contents) {
+  if (!Array.isArray(contents) || contents.length === 0) {
+    return {
+      userText: null,
+      originalUserText: null,
+      isToolOutput: false,
+      images: [],
+    };
+  }
+
+  const lastEntry = contents[contents.length - 1];
+  const isToolOutput =
+    Array.isArray(lastEntry?.parts) &&
+    lastEntry.parts.some((p) => p?.functionResponse != null);
+
+  const extractEntryText = (entry) => {
+    if (!Array.isArray(entry?.parts)) return null;
+    const texts = entry.parts
+      .filter((p) => typeof p?.text === "string" && p.text.length > 0)
+      .map((p) => p.text);
+    return texts.length > 0 ? texts.join("\n") : null;
+  };
+  const isInternalSystemMessage = (text) =>
+    text != null &&
+    text.includes("<SYSTEM_MESSAGE>") &&
+    !text.includes("<USER_REQUEST>");
+
+  // If the last turn is a standalone <SYSTEM_MESSAGE> (e.g., background task
+  // completion) after a model response, do not re-execute an earlier user turn.
+  if (
+    !isToolOutput &&
+    lastEntry?.role === "user" &&
+    isInternalSystemMessage(extractEntryText(lastEntry)) &&
+    (contents.length < 2 || contents[contents.length - 2]?.role !== "user")
+  ) {
+    return {
+      userText: null,
+      originalUserText: null,
+      isToolOutput: false,
+      images: [],
+    };
+  }
+
+  let lastUser = null;
+  for (let i = contents.length - 1; i >= 0; i--) {
+    const entry = contents[i];
+    if (entry?.role !== "user" || !Array.isArray(entry.parts)) continue;
+    if (entry.parts.some((p) => p?.functionResponse != null)) continue;
+    const raw = extractEntryText(entry);
+    if (isInternalSystemMessage(raw)) continue;
+    lastUser = entry;
+    break;
+  }
+  if (!lastUser) {
+    return {
+      userText: null,
+      originalUserText: null,
+      isToolOutput,
+      images: [],
+    };
+  }
+
+  const images = lastUser.parts
+    .filter((p) => p?.inlineData?.data && p?.inlineData?.mimeType)
+    .map((p) => p.inlineData);
+
+  const rawText = extractEntryText(lastUser);
+  const userText = rawText ? unwrapGeminiUserRequest(rawText) : null;
+  const originalUserText = userText;
+
+  return { userText, originalUserText, isToolOutput, images };
+}
+
+const geminiResumeActivePrompt = "run command sleep 20 # active-restart";
+let geminiResumeActiveFollowUps = 0;
+const geminiResumeSubtaskPrompt = "call task research run command sleep 10";
+let geminiResumeSubtaskFollowUps = 0;
+
+function handleGeminiGenerateContent(req, res) {
+  const stream = true;
+  let body = "";
+  req.on("data", (chunk) => (body += chunk));
+  req.on("end", () => {
+    let model, parsed;
+    try {
+      ({ model, request: parsed } = JSON.parse(body));
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Invalid JSON" } }));
+      return;
+    }
+
+    const systemText = extractGeminiSystemText(parsed);
+    const workspaceDir = extractGeminiWorkspaceDir(systemText);
+    const contents = parsed.contents || [];
+    const { userText, originalUserText, isToolOutput, images } =
+      extractGeminiTurnInfo(contents);
+
+    log(
+      `[gemini] model=${model} stream=${stream} contents=${contents.length} toolOut=${isToolOutput} user=${JSON.stringify((userText ?? "").slice(0, 120))}`,
+    );
+
+    // Antigravity runs a background title-generator call alongside user turns.
+    if (systemText.includes("conversation title generator")) {
+      geminiSend(res, stream, [{ text: "Test Conversation" }], model);
+      return;
+    }
+
+    if (isToolOutput) {
+      if (userText?.includes(geminiResumeActivePrompt)) {
+        const text = `Interrupted command acknowledgement ${++geminiResumeActiveFollowUps}.`;
+        geminiSend(res, stream, [{ text }], model);
+        return;
+      }
+      if (userText?.includes(geminiResumeSubtaskPrompt)) {
+        const text = `Task tool acknowledgement ${++geminiResumeSubtaskFollowUps}.`;
+        geminiSend(res, stream, [{ text }], model);
+        return;
+      }
+      if (originalUserText?.includes(stallOnFollowupMarker)) {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+        return;
+      }
+      geminiSend(res, stream, [{ text: "Done." }], model);
+      return;
+    }
+
+    if (userText === null) {
+      geminiSend(res, stream, [{ text: "Done." }], model);
+      return;
+    }
+
+    if (
+      userText.startsWith("[SYSTEM: Restart nudge]") &&
+      contents.some((entry) =>
+        entry.parts.some(
+          (part) => part.text?.includes(geminiResumeActivePrompt),
+        ),
+      )
+    ) {
+      geminiSend(res, stream, [{ text: "Recovered active command." }], model);
+      return;
+    }
+
+    if (
+      userText.startsWith("[SYSTEM: Sub-task results]") &&
+      contents.some((entry) =>
+        entry.parts.some((part) => part.text?.includes(geminiResumeSubtaskPrompt)),
+      )
+    ) {
+      geminiSend(res, stream, [{ text: "Recovered sub-task result." }], model);
+      return;
+    }
+
+    const intent = matchPattern(userText);
+    if (images.length && intent.type === "text") {
+      const details = images.map(({ data, mimeType }) => {
+        const prefix = Buffer.from(data, "base64")
+          .subarray(0, 3)
+          .toString("hex");
+        return `${mimeType} ${prefix}`;
+      });
+      intent.text = `image received: ${details.join(", ")}`;
+    }
+
+    if (intent.type === "check_context") {
+      const needle = Buffer.from(intent.needle, "base64").toString("utf-8");
+      const haystack = JSON.stringify(parsed);
+      const found = haystack.includes(needle);
+      geminiSend(
+        res,
+        stream,
+        [{ text: found ? "context-check-passed" : "context-check-failed" }],
+        model,
+      );
+      return;
+    }
+    if (intent.type === "check_user_text") {
+      const needle = Buffer.from(intent.needle, "base64").toString("utf-8");
+      const found = typeof userText === "string" && userText.includes(needle);
+      geminiSend(
+        res,
+        stream,
+        [{ text: found ? "context-check-passed" : "context-check-failed" }],
+        model,
+      );
+      return;
+    }
+    if (intent.type === "stall") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      });
+      // Keep connection open until killed.
+      return;
+    }
+    if (intent.type === "text") {
+      geminiSend(res, stream, [{ text: intent.text }], model, intent.totalTokens);
+      return;
+    }
+    if (intent.type === "narration") {
+      geminiSend(
+        res,
+        stream,
+        [
+          { thought: true, text: intent.reasoning },
+          { text: intent.text },
+        ],
+        model,
+      );
+      return;
+    }
+    if (intent.type === "parallel_shell") {
+      const parts = intent.commands.map((command) => {
+        const mapped = mapGeminiToolCall(
+          "Bash",
+          { command, description: "Running command" },
+          workspaceDir,
+        );
+        return {
+          functionCall: {
+            id: nextCallId(),
+            name: mapped.name,
+            args: mapped.args,
+          },
+        };
+      });
+      geminiSend(res, stream, parts, model);
+      return;
+    }
+    if (intent.type === "multi_tool_call") {
+      const parts = intent.tool_calls.map((tc) => {
+        const mapped = mapGeminiToolCall(tc.name, tc.input, workspaceDir);
+        return {
+          functionCall: {
+            id: nextCallId(),
+            name: mapped.name,
+            args: mapped.args,
+          },
+        };
+      });
+      geminiSend(res, stream, parts, model);
+      return;
+    }
+    if (
+      intent.type === "shell" ||
+      intent.type === "background_shell" ||
+      intent.type === "timed_shell"
+    ) {
+      const mapped = mapGeminiToolCall(
+        "Bash",
+        {
+          command: intent.command,
+          timeout:
+            intent.type === "background_shell"
+              ? 500
+              : (intent.timeout ?? 5000),
+          description: "Running command",
+        },
+        workspaceDir,
+      );
+      const respond = () =>
+        geminiSend(
+          res,
+          stream,
+          [
+            {
+              functionCall: {
+                id: nextCallId(),
+                name: mapped.name,
+                args: mapped.args,
+              },
+            },
+          ],
+          model,
+        );
+      if (intent.delay) {
+        const timer = setTimeout(respond, intent.delay);
+        res.on("close", () => clearTimeout(timer));
+      } else {
+        respond();
+      }
+      return;
+    }
+    if (intent.type === "tool_call" || intent.type === "text_then_tool") {
+      const name = intent.type === "text_then_tool" ? "Bash" : intent.name;
+      const mapped = mapGeminiToolCall(name, intent.input, workspaceDir);
+      geminiSend(
+        res,
+        stream,
+        [
+          ...(intent.type === "text_then_tool" ? [{ text: intent.text }] : []),
+          {
+            functionCall: {
+              id: nextCallId(),
+              name: mapped.name,
+              args: mapped.args,
+            },
+          },
+        ],
+        model,
+      );
+      return;
+    }
+
+    geminiSend(res, stream, [{ text: "Done." }], model);
+  });
+}
+
+const cloudCodeModels = {};
+const cloudCodeModelGroups = {};
+const cloudCodeVariants = new Map();
+// Variant enums from Antigravity 1.5.23's embedded Gemini model catalog.
+for (const [id, displayName, variants, defaultLevel] of [
+  ["gemini-4-hydrogen", "Gemini 4 Hydrogen", { low: 463, medium: 462, high: 461, xhigh: 464 }, "low"],
+  ["gemini-4-carbon", "Gemini 4 Carbon", { low: 438, medium: 437, high: 427 }, "medium"],
+  ["gemini-4-neon", "Gemini 4 Neon", { low: 465, medium: 466, high: 467, xhigh: 468 }, "high"],
+  ["gemini-3.1-pro", "Gemini 3.1 Pro", { low: 36, high: 37 }, "high"],
+]) {
+  const supportedThinkingLevels = [];
+  for (const [effort, enumId] of Object.entries(variants)) {
+    const thinkingSuffix = `-${effort}`;
+    const thinkingDisplayName = effort[0].toUpperCase() + effort.slice(1);
+    const variantId = id + thinkingSuffix;
+    supportedThinkingLevels.push({ thinkingSuffix, thinkingDisplayName });
+    cloudCodeVariants.set(variantId, { model: id, effort });
+    cloudCodeModels[variantId] = {
+      displayName: `${displayName} (${thinkingDisplayName})`,
+      model: `MODEL_PLACEHOLDER_M${enumId}`,
+      apiProvider: "API_PROVIDER_GOOGLE_GEMINI",
+      maxTokens: 100000,
+      maxOutputTokens: 8192,
+    };
+  }
+  cloudCodeModelGroups[id] = {
+    displayName,
+    supportedThinkingLevels,
+    defaultThinkingSuffix: `-${defaultLevel}`,
+  };
+}
+const cloudCodeResponses = {
+  "/v1internal:loadCodeAssist": {
+    currentTier: { id: "free-tier", name: "Free" },
+    cloudaicompanionProject: "mock-project",
+  },
+  "/v1internal:fetchAvailableModels": {
+    models: cloudCodeModels,
+    groupedModels: cloudCodeModelGroups,
+    defaultAgentModelId: "gemini-4-neon-high",
+    agentModelSorts: [{ groups: [{ modelIds: Object.keys(cloudCodeModels) }] }],
+  },
+  "/v1internal:listExperiments": {
+    flags: [
+      // Task 64577’s Cloud Code MCP probe confirmed this flag enables MCP declarations under OAuth.
+      { name: "enable-customization-kind-mcp", boolValue: true },
+      {
+        name: "enable-resume-conversations-from-restart",
+        // Spike 64547 found that OAuth ACP reads the gate before this refresh.
+        boolValue: process.env.MOCK_AGY_RESUME_CONVERSATIONS === "1",
+      },
+    ],
+  },
+  "/v1internal:fetchUserInfo": {},
+  "/v1internal:retrieveUserQuotaSummary": {},
+  "/v1internal:fetchAdminControls": {},
+};
+
 const claudeUsageAuthority = "api.anthropic.com:443";
 const claudeUsageResponses = new Map();
 let claudeUsageRequests = 0;
@@ -2409,6 +2900,23 @@ function handleRequest(req, res) {
     return;
   }
 
+  if (req.method === "POST" && url.pathname.startsWith("/v1internal:")) {
+    if (url.pathname === "/v1internal:streamGenerateContent") {
+      handleGeminiGenerateContent(req, res);
+      return;
+    }
+    if (Object.hasOwn(cloudCodeResponses, url.pathname)) {
+      const response = cloudCodeResponses[url.pathname];
+      if (url.pathname === "/v1internal:listExperiments") {
+        log(`[cloud-code] listExperiments: ${JSON.stringify(response)}`);
+      }
+      req.resume();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(response));
+      return;
+    }
+  }
+
   // Catch-all: return 404
   res.writeHead(404, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ error: "Not found" }));
@@ -2444,6 +2952,6 @@ server.on("connect", (req, socket, head) => {
 server.listen(PORT, "127.0.0.1", () => {
   const actualPort = server.address().port;
   log(
-    `Mock API server (Anthropic + OpenAI) listening on http://127.0.0.1:${actualPort}`,
+    `Mock API server (Anthropic + OpenAI + Gemini) listening on http://127.0.0.1:${actualPort}`,
   );
 });

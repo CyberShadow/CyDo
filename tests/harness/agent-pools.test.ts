@@ -91,6 +91,11 @@ function setupProfiles(agentType: AgentType, backend: TestBackend) {
       );
     if (agentType === "codex")
       copyFileSync(join(source, "config.toml"), join(target, "config.toml"));
+    if (agentType === "agy")
+      copyFileSync(
+        join(source, "antigravity-oauth-token"),
+        join(target, "antigravity-oauth-token"),
+      );
     if (agentType === "pi")
       for (const file of ["models.json", "auth.json", "settings.json"])
         copyFileSync(join(source, file), join(target, file));

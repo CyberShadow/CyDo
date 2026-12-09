@@ -67,6 +67,39 @@
                 runHook postInstall
               '';
             };
+          agy-cli =
+            let
+              # Re-run the OAuth restart-gate probe (spike 64547) before bumping.
+              version = "1.5.23";
+              buildTag = "1.5.23-4790387785728000";
+              agySrc = {
+                x86_64-linux = {
+                  url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/${buildTag}/linux-x64/cli_linux_x64.tar.gz";
+                  sha512 = "cc4e39f1b45ea810ffebb0616d0d411202462429078fc95bd70ca944f6d9845c55b07c2a768107b19460aa8b7cdd83ec6894d050d43eba56dcee36414ca88397";
+                };
+                aarch64-linux = {
+                  url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/${buildTag}/linux-arm/cli_linux_arm64.tar.gz";
+                  sha512 = "88cae256113f33260a6bff218c23e69724f07d2e62a50637b0195b5082abd73e7d2189fde58ed7ee8d6014b1720e71feab529f9a3579ddc26834c3c9eeeaa4e3";
+                };
+              }.${system} or (throw "Antigravity CLI: unsupported system ${system}");
+            in final.stdenv.mkDerivation {
+              pname = "agy-cli";
+              inherit version;
+              src = final.fetchurl {
+                inherit (agySrc) url sha512;
+              };
+              nativeBuildInputs = [ final.patchelf ];
+              dontStrip = true;
+              unpackPhase = ''
+                tar -xzf $src
+              '';
+              installPhase = ''
+                runHook preInstall
+                install -Dm755 antigravity $out/bin/agy
+                patchelf --set-interpreter ${final.stdenv.cc.bintools.dynamicLinker} $out/bin/agy
+                runHook postInstall
+              '';
+            };
         })];
         config = {
           allowUnfree = true;
@@ -1127,6 +1160,10 @@ EOF
             CODEX_API_KEY = "";
             CODEX_HOME = "/tmp/codex-test-home";
 
+            DBUS_SESSION_BUS_ADDRESS = "unix:path=/tmp/agy-no-dbus";
+            CLOUD_CODE_URL = "http://127.0.0.1:9000";
+            ANTIGRAVITY_APP_DATA_DIR = "/tmp/agy-test-home";
+
             CLAUDE_CODE_ENTRYPOINT = "";
             CLAUDE_CODE_OAUTH_TOKEN = "";
             CYDO_REAL_CLAUDE_BIN = "";
@@ -1189,6 +1226,12 @@ EOF
               export MOCK_OPENAI_REQUIRE_CHATGPT_AUTH=1
               ''}
               mkdir -p $CODEX_HOME/shell_snapshots
+              mkdir -p "$ANTIGRAVITY_APP_DATA_DIR"
+              (umask 077
+              cat > "$ANTIGRAVITY_APP_DATA_DIR/antigravity-oauth-token" <<'AGYAUTH'
+              {"auth_method":"consumer","id_token_email":"fixture@example.invalid","token":{"access_token":"fixture","refresh_token":"fixture","token_type":"Bearer","expiry":"2099-01-01T00:00:00Z"}}
+              AGYAUTH
+              )
 
               mkdir -p /tmp/cydo-test-workspace
               mkdir -p /tmp/cydo-test-workspace/.claude
@@ -1507,7 +1550,7 @@ EOF
               "Playwright manifest contains errors: ${builtins.toJSON report.errors}";
             report;
 
-          allAgents = [ "claude" "codex" "copilot" "pi" ];
+          allAgents = [ "claude" "codex" "copilot" "pi" "agy" ];
           defaultTestAgent = builtins.fromJSON (builtins.readFile ./tests/default-agent.json);
           kinds = {
             harness    = { runner = "node";       agents = allAgents; };
@@ -1758,6 +1801,7 @@ EOF
             codex   = { agentType = "codex";  claudeBin = null; extraNativeBuildInputs = []; };
             copilot = { agentType = "copilot"; claudeBin = null; extraNativeBuildInputs = [ copilotForTests ]; };
             pi      = { agentType = "pi"; claudeBin = null; extraNativeBuildInputs = [ piForTests pkgs.openssl ]; };
+            agy     = { agentType = "agy";    claudeBin = null; extraNativeBuildInputs = [ pkgs.agy-cli ]; };
             failure = { agentType = "claude"; claudeBin = "fail-claude"; extraNativeBuildInputs = []; };
           };
 

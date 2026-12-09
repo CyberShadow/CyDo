@@ -352,7 +352,8 @@ harnessTest(
       { hasText: "Follow-up from parent" },
     );
     await expect(followUpLabel).toBeVisible();
-    await client.reloadHistory(child);
+    if (agentType === "agy") await client.waitForHistory();
+    else await client.reloadHistory(child);
     await expect(followUpLabel).toBeVisible();
   },
 );
@@ -1086,7 +1087,10 @@ harnessTest(
     ).toBeVisible();
     client.disconnect();
     await client.reconnect();
-    await client.reloadHistory(parent);
+    if (agentType === "agy") {
+      client.subscribeHistory(parent);
+      await client.waitForHistory();
+    } else await client.reloadHistory(parent);
     // master ask-answer.spec.ts:1658
     // strengthen: S3 master ask-answer.spec.ts:1658
     const reloaded = await follow(row, parent);

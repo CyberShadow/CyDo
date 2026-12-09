@@ -54,7 +54,17 @@ async function reconnectAndRestore(client: HarnessClient, ...tids: number[]) {
       `task ${tid} missing from the reconnect task list`,
     );
   }
-  await Promise.all(tids.map((tid) => client.reloadHistory(tid)));
+  await Promise.all(
+    tids.map(async (tid) => {
+      if (restored.get(tid)?.driver !== "agy") {
+        await client.reloadHistory(tid);
+        return;
+      }
+      // A boot-time worker can publish an exit reload while history is loading.
+      client.subscribeHistory(tid);
+      await client.waitForHistory();
+    }),
+  );
   return restored;
 }
 
@@ -84,6 +94,7 @@ function persistedReplyCount(tid: number, agentType: AgentType) {
       message?: { content: NativeText[] };
       payload?: { type: string; role: string; content: NativeText[] };
       data?: { content: string };
+      content?: string;
     };
     switch (agentType) {
       case "claude":
@@ -112,6 +123,10 @@ function persistedReplyCount(tid: number, agentType: AgentType) {
           row.type === "assistant.message" &&
           row.data!.content.includes("Done.")
         )
+          count++;
+        break;
+      case "agy":
+        if (row.type === "PLANNER_RESPONSE" && row.content?.includes("Done."))
           count++;
         break;
     }
@@ -337,6 +352,11 @@ harnessTest(
     await client.waitFor("native restart-alive turn end", () =>
       historyRecordsIfPresent(tid)?.some((row) => {
         switch (agentType) {
+          case "agy":
+            return (
+              row.type === "PLANNER_RESPONSE" &&
+              row.content?.includes("restart-alive")
+            );
           case "pi":
             return (
               row.type === "message" &&
@@ -362,6 +382,7 @@ harnessTest(
       }),
     );
     if (agentType === "pi") await client.waitForTurnIdle(tid);
+    if (agentType === "agy") await client.waitForTurnIdle(tid);
     const beforeRestart = backend.pid;
     await restart(client, backend, tid);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
@@ -553,11 +574,29 @@ harnessTest(
   },
 );
 
+function assistantReplyLines(task: TaskState, messages: TaskState["messages"]) {
+  return messages
+    .filter((message) => message.type === "assistant")
+    .flatMap((message) =>
+      (message.blockIds ?? []).flatMap((id) => {
+        const block = task.blocks.get(id);
+        return block?.type === "text"
+          ? block.text.split(/\n+/).filter(Boolean)
+          : [];
+      }),
+    );
+}
+
 harnessTest(
   "active task receives nudge and continues after restart",
   {},
   async ({ client, agentType, backend }) => {
-    const tid = await client.createTask(agentType, "run command sleep 20");
+    const tid = await client.createTask(
+      agentType,
+      agentType === "agy"
+        ? "run command sleep 20 # active-restart"
+        : "run command sleep 20",
+    );
     // master resume.spec.ts:515
     await expect(
       taskView(client, tid).locator(".tool-call", { hasText: "sleep 20" }),
@@ -571,12 +610,20 @@ harnessTest(
     );
     assert.equal(client.tasks.get(tid)?.isProcessing, true);
     const beforeRestart = backend.pid;
-    const { priorReplies } = await restartAndCountReplies(
-      client,
-      backend,
-      tid,
-      agentType,
-    );
+    client.disconnect();
+    await backend.stop();
+    const priorReplies =
+      agentType === "agy"
+        ? (historyRecordsIfPresent(tid) ?? [])
+            .filter(
+              (row) =>
+                row.type === "PLANNER_RESPONSE" &&
+                row.content?.startsWith("Interrupted command acknowledgement "),
+            )
+            .map((row) => row.content.trim())
+        : persistedReplyCount(tid, agentType);
+    await backend.start();
+    await reconnectAndRestore(client, tid);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
     const welcome = welcomeView(client);
     // master resume.spec.ts:526
@@ -584,17 +631,50 @@ harnessTest(
     // master resume.spec.ts:529
     // strengthen: S3 master resume.spec.ts:529
     const view = await follow(welcome.locator(".sidebar-item").first(), tid);
-    // The restart interrupts the active sleep before it can produce a reply.
-    await waitForReplyAfter(
-      client,
-      view,
-      tid,
-      "Restart nudge",
+    if (typeof priorReplies === "number") {
+      // The restart interrupts the active sleep before it can produce a reply.
+      await waitForReplyAfter(
+        client,
+        view,
+        tid,
+        "Restart nudge",
+        priorReplies,
+        0,
+      );
+      // master resume.spec.ts:533
+      await expect(assistantText(view, "Done.")).toBeVisible();
+      return;
+    }
+
+    // Antigravity may acknowledge the cancelled command once during shutdown.
+    assert.deepEqual(
       priorReplies,
-      0,
+      ["Interrupted command acknowledgement 1."].slice(0, priorReplies.length),
     );
-    // master resume.spec.ts:533
-    await expect(assistantText(view, "Done.")).toBeVisible();
+    const recovered = await client.waitForOne("Restart nudge", () =>
+      client.systemMessages(tid, "Restart nudge"),
+    );
+    await client.waitForTurnIdle(tid, undefined, (task) => {
+      const index = task.messages.findIndex((m) => m.id === recovered.id);
+      return (
+        index >= 0 &&
+        task.messages.slice(index + 1).some((m) => m.type === "result")
+      );
+    });
+    const task = client.tasks.get(tid)!;
+    const recoveryIndex = task.messages.findIndex((m) => m.id === recovered.id);
+    assert.ok(recoveryIndex >= 0);
+    assert.deepEqual(
+      assistantReplyLines(task, task.messages.slice(0, recoveryIndex)),
+      priorReplies,
+    );
+    assert.deepEqual(
+      assistantReplyLines(task, task.messages.slice(recoveryIndex + 1)),
+      ["Recovered active command."],
+    );
+    await expect(
+      assistantText(view, "Recovered active command."),
+    ).toBeVisible();
   },
 );
 
@@ -676,12 +756,20 @@ harnessTest(
       }),
     ).toBeVisible();
     const beforeRestart = backend.pid;
-    const { priorReplies } = await restartAndCountReplies(
-      client,
-      backend,
-      parent,
-      agentType,
-    );
+    client.disconnect();
+    await backend.stop();
+    const priorReplies =
+      agentType === "agy"
+        ? (historyRecordsIfPresent(parent) ?? [])
+            .filter(
+              (row) =>
+                row.type === "PLANNER_RESPONSE" &&
+                row.content?.startsWith("Task tool acknowledgement "),
+            )
+            .map((row) => row.content.trim())
+        : persistedReplyCount(parent, agentType);
+    await backend.start();
+    await reconnectAndRestore(client, parent);
     assert.notEqual(backend.pid, beforeRestart, "backend must restart");
     const taskItems = welcomeView(client).locator(
       ".sidebar-item:not(.sidebar-new-task)",
@@ -691,16 +779,47 @@ harnessTest(
     // master resume.spec.ts:610
     // strengthen: S3 master resume.spec.ts:610
     const view = await follow(taskItems.last(), parent);
-    // master resume.spec.ts:613
-    await expect(assistantText(view, "Done.")).toBeVisible();
-    // The parent can acknowledge the pending single child once before stop.
-    await waitForReplyAfter(
-      client,
-      view,
-      parent,
-      "Sub-task results",
+    if (typeof priorReplies === "number") {
+      // master resume.spec.ts:613
+      await expect(assistantText(view, "Done.")).toBeVisible();
+      // The parent can acknowledge the pending single child once before stop.
+      await waitForReplyAfter(
+        client,
+        view,
+        parent,
+        "Sub-task results",
+        priorReplies,
+        1,
+      );
+      return;
+    }
+
+    // Antigravity can replay multiple Gemini tool follow-ups in one item.
+    assert.deepEqual(
       priorReplies,
-      1,
+      ["Task tool acknowledgement 1.", "Task tool acknowledgement 2."].slice(
+        0,
+        priorReplies.length,
+      ),
+    );
+    const recovered = await client.waitForOne("Sub-task results", () =>
+      client.systemMessages(parent, "Sub-task results"),
+    );
+    // strengthen: exact reply order across the recovery message
+    await expect(
+      assistantText(view, "Recovered sub-task result."),
+    ).toBeVisible();
+    await client.waitForTurnIdle(parent);
+    const task = client.tasks.get(parent)!;
+    const recoveryIndex = task.messages.findIndex((m) => m.id === recovered.id);
+    assert.ok(recoveryIndex >= 0);
+    assert.deepEqual(
+      assistantReplyLines(task, task.messages.slice(0, recoveryIndex)),
+      priorReplies,
+    );
+    assert.deepEqual(
+      assistantReplyLines(task, task.messages.slice(recoveryIndex + 1)),
+      ["Recovered sub-task result."],
     );
   },
 );
@@ -1007,7 +1126,11 @@ harnessTest(
     assert.ok(model, "expected a non-empty rendered model before restart");
 
     await client.waitFor("native deferred-history-check turn completion", () =>
-      codexRolloutRecordsIfPresent(tid, defaultBackendDbPath, "/tmp/codex-test-home")?.some(
+      codexRolloutRecordsIfPresent(
+        tid,
+        defaultBackendDbPath,
+        "/tmp/codex-test-home",
+      )?.some(
         (row) =>
           row.type === "event_msg" &&
           row.payload.type === "task_complete" &&

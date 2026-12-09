@@ -23,6 +23,9 @@ pkgs.testers.runNixOSTest {
         CYDO_REAL_CLAUDE_BIN = "";
         CYDO_CAPTURE_DIR = "";
         COPILOT_HOME = "";
+        ANTIGRAVITY_APP_DATA_DIR = "";
+        DBUS_SESSION_BUS_ADDRESS = "";
+        CLOUD_CODE_URL = "";
         COPILOT_GITHUB_TOKEN = "";
         GH_TOKEN = "";
         GITHUB_TOKEN = "";

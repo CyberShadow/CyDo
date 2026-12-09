@@ -19,7 +19,14 @@ test("tool call flow", async ({ page, agentType }) => {
   await page.getByRole("button", { name: "Send" }).click();
 
   const timeout = responseTimeout(agentType);
-  const toolName = agentType === "codex" ? "commandExecution" : agentType === "pi" ? "bash" : "Bash";
+  const toolName =
+    agentType === "codex"
+      ? "commandExecution"
+      : agentType === "agy"
+        ? "run_command"
+        : agentType === "pi"
+          ? "bash"
+          : "Bash";
 
   await expect(page.locator(".tool-name", { hasText: toolName })).toBeVisible({
     timeout,
@@ -93,11 +100,9 @@ test(
       .last();
     await expect(tool).toBeVisible({ timeout });
     await expect(
-      page
-        .locator(".tool-call")
-        .filter({
-          has: page.locator(".tool-name", { hasText: /apply_patch/i }),
-        }),
+      page.locator(".tool-call").filter({
+        has: page.locator(".tool-name", { hasText: /apply_patch/i }),
+      }),
     ).toHaveCount(0);
     const toolHeader = tool.locator(".tool-header");
     await expect(toolHeader).toContainText("codex-fileviewer-create.txt");
