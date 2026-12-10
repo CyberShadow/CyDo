@@ -115,7 +115,7 @@ import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
-import cydo.domain.task_types.definition : DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+import cydo.domain.task_types.definition : DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
@@ -226,7 +226,7 @@ unittest
 	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.config.system_keyword = "SYSTEM";
 	fixture.app.config.workspaces = [WorkspaceConfig(name: "create", root: root)];
-	fixture.app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
+	fixture.app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
 	fixture.app.taskTypeCatalog = new TaskTypeCatalog(fixture.app.configDir, defs,
 		buildPath(defs, "task-types.yaml"), (string name) => (name == "claude") ? [name] : null);
 	fixture.app.agentsByName["claude"] = new TestClaudePromptAgent;

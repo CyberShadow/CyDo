@@ -115,7 +115,7 @@ import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
-import cydo.domain.task_types.definition : DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+import cydo.domain.task_types.definition : DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
@@ -503,7 +503,7 @@ unittest // A deferred first submission uses the override after its type and ent
 	app.config.workspaces = [WorkspaceConfig(name: "local", root: tempDir())];
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 		workspaces: () => app.config.workspaces,
-		taskDirTemplate: () => "{{ workspace_root }}/cydo-prompt-override/{{ tid }}",
+		taskDirTemplate: () => parsePromptTemplateText("{{ workspace_root }}/cydo-prompt-override/{{ tid }}"),
 	));
 	app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
 

@@ -651,7 +651,7 @@ unittest // The complete examples and documented edits load through the runtime.
 	import cydo.agent.resolver : createConfiguredAgent, effectiveDefaultAgentName,
 		agentMembers, resolvePermissionSettings;
 	import cydo.domain.policy.permissions : evaluatePermissionPolicy;
-	import cydo.domain.task_types.definition : validateTaskTypes;
+	import cydo.domain.task_types.definition : parsePromptTemplateText, validateTaskTypes;
 	import cydo.domain.tasks.model : resolveTaskDir;
 	import cydo.runtime.launch.sandbox_resolver : resolveSandboxForDiscovery;
 	import cydo.server.config_resolution : resolveConfig;
@@ -686,7 +686,7 @@ unittest // The complete examples and documented edits load through the runtime.
 	assert(evaluatePermissionPolicy(globalPolicy.policy, globalPolicy.autoMode,
 		"Read", "{}", false, true) == "allow");
 	assert(resolveTaskDir(7, workspaceName, "/workspace", "/workspace", "/workspace",
-		config.task_dir) == "/workspace/.cydo/tasks/7");
+		parsePromptTemplateText(config.task_dir)) == "/workspace/.cydo/tasks/7");
 
 	auto rootScratch = TestDir("in");
 	auto root = buildPath(rootScratch.path, "cydo-init-template-examples");

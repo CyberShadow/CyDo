@@ -115,7 +115,7 @@ import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
-import cydo.domain.task_types.definition : DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+import cydo.domain.task_types.definition : DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
@@ -567,7 +567,7 @@ unittest
 				app.config.agents["claude"] = app.config.agents["test"];
 				app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 					workspaces: () => app.config.workspaces,
-					taskDirTemplate: () => defaultTaskDirTemplate,
+					taskDirTemplate: () => parsePromptTemplateText(defaultTaskDirTemplate),
 				));
 				app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost(
 					systemKeyword: () => app.config.system_keyword,
@@ -948,13 +948,13 @@ unittest
 	mkdirRecurse(app.configDir);
 	auto templateBase = buildPath(defsScratch.path, "task-dir-base");
 	write(templateBase, buildPath(defsScratch.path, "tasks"));
-	app.taskDirTemplate = `{{ read_file("` ~ templateBase ~ `") }}/{{ tid }}`;
+	app.taskDirTemplate = parsePromptTemplateText(`{{ read_file("` ~ templateBase ~ `") }}/{{ tid }}`);
 	auto configFile = configPath(app.configDir);
 	string configWithWorkspace(string name, string root)
 	{
 		return "workspaces:\n  " ~ name ~ ": {root: " ~ root ~ "}\n"
 			~ "default_agent: claude\nagents: {claude: {driver: claude}}\n"
-			~ "task_dir: '" ~ app.taskDirTemplate ~ "'\n";
+			~ "task_dir: '" ~ app.taskDirTemplate.text ~ "'\n";
 	}
 	write(configFile, configWithWorkspace("main", defsScratch.path));
 	app.config = loadRuntimeConfig(app.configDir);
@@ -1097,8 +1097,8 @@ unittest
 	reloadAndCheckCwd("renamed", defsScratch.path, null, true);
 	reloadAndCheckCwd("main", defsScratch.path, checkout, false);
 
-	auto missingInputTemplate = app.taskDirTemplate;
-	app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
+	auto missingInputTemplate = app.taskDirTemplate.text;
+	app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
 	assert(!app.taskLaunchAvailability(app.tasks[3]).nonOfferBrowseOnly);
 	reloadAndCheckCwd("main", defs, buildPath(defs, "tasks", "3", "worktree"), false);
 	reloadAndCheckCwd("main", defsScratch.path, checkout, false);
@@ -1108,9 +1108,9 @@ unittest
 	mkdirRecurse(alternateRoot);
 	foreach (template_; ["/x/{{ range(tid) }}", "tasks/{{ tid }}", missingInputTemplate])
 	{
-		app.taskDirTemplate = `{% if workspace_root == "` ~ alternateRoot ~ `" %}`
+		app.taskDirTemplate = parsePromptTemplateText(`{% if workspace_root == "` ~ alternateRoot ~ `" %}`
 			~ template_ ~ "{% else %}" ~ buildPath(defsScratch.path, "tasks")
-			~ "/{{ tid }}{% endif %}";
+			~ "/{{ tid }}{% endif %}");
 		reloadAndCheckCwd("main", alternateRoot, null, true);
 
 		auto packets = app.buildCurrentTasksListPackets(ws);

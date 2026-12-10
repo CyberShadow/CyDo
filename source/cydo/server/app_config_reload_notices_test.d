@@ -115,7 +115,7 @@ import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
-import cydo.domain.task_types.definition : DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+import cydo.domain.task_types.definition : DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
@@ -757,7 +757,7 @@ unittest
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 		getTask: (int tid) => tid in app.tasks,
 		workspaces: () => app.config.workspaces,
-		taskDirTemplate: () => defaultTaskDirTemplate,
+		taskDirTemplate: () => parsePromptTemplateText(defaultTaskDirTemplate),
 		entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
 	));
 
@@ -1099,7 +1099,7 @@ unittest
 	copilotConfig.sandbox.env["CYDO_COPILOT_BIN"] = buildPath(tmp, "copilot");
 	copilotConfig.sandbox.env["COPILOT_HOME"] = buildPath(tmp, "copilot-profile");
 	app.config.agents["copilot"] = copilotConfig;
-	app.taskDirTemplate = "{{ workspace_root }}/.cydo/tasks/{{ tid }}";
+	app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/.cydo/tasks/{{ tid }}");
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, buildPath(tmp, "defs"),
 		buildPath(tmp, "defs", "task-types.yaml"),
 		&isKnownPromptParityAgent);
@@ -1420,7 +1420,7 @@ unittest
 			return td is null ? null : &tasks[tid];
 		},
 		workspaces: () => [WorkspaceConfig(name: "local", root: workspaceRoot)],
-		taskDirTemplate: () => "{{ workspace_root }}/.cydo/tasks/{{ tid }}",
+		taskDirTemplate: () => parsePromptTemplateText("{{ workspace_root }}/.cydo/tasks/{{ tid }}"),
 	));
 
 	ToolDescriptionViolation[][] reportedViolations;

@@ -115,7 +115,7 @@ import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
-import cydo.domain.task_types.definition : DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+import cydo.domain.task_types.definition : DjinjaTemplate, PromptTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
@@ -1202,7 +1202,7 @@ unittest
 		if (unexpected)
 			app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 				workspaces: () => app.config.workspaces,
-				taskDirTemplate: delegate string() { throw new Exception(reason); },
+				taskDirTemplate: delegate PromptTemplate() { throw new Exception(reason); },
 				entryPointsForProject: &app.taskTypeCatalog.getEntryPointsForProject,
 			));
 		app.worktreeAllocator = new WorktreeAllocator(WorktreeAllocatorHost(
@@ -1223,7 +1223,7 @@ unittest
 		if (taskDirTemplate.length || renameWorkspace)
 			td.worktreeTid = tid;
 		if (taskDirTemplate.length)
-			app.taskDirTemplate = taskDirTemplate;
+			app.taskDirTemplate = parsePromptTemplateText(taskDirTemplate);
 		if (renameWorkspace)
 			app.config.workspaces[0].name = "renamed";
 		size_t stops;

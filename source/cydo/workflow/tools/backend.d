@@ -4050,7 +4050,7 @@ version (unittest) Promise!McpResult awaitTestMailboxEvent(WorkflowToolsBackend 
 	return backend.awaitEvent(tid, new RecordingEnricher);
 }
 
-version (unittest) import cydo.domain.task_types.definition : CreatableEntryPointDef;
+version (unittest) import cydo.domain.task_types.definition : CreatableEntryPointDef, parsePromptTemplateText;
 
 version (unittest) private McpResult awaitCreateTaskResult(Promise!McpResult pending)
 {
@@ -5339,7 +5339,7 @@ unittest
 		auto resolver = new TaskPathResolver(TaskPathResolverHost(
 			getTask: (int tid) => tid in f.tasks,
 			workspaces: () => [WorkspaceConfig(name: "local", root: scratch.path)],
-			taskDirTemplate: () => defaultTaskDirTemplate,
+			taskDirTemplate: () => parsePromptTemplateText(defaultTaskDirTemplate),
 			entryPointsForProject: (string path) => f.entryPointsByProject[path],
 		));
 		assert(resolver.effectiveCwd(caller) == caller.projectPath);

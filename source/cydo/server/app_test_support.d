@@ -115,7 +115,7 @@ import cydo.server.draft_images : DraftImageService, draftImageSubmissionBlock;
 import cydo.server.environment : consumeServerEnvironment;
 import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBaseDir, selectRuntimeDirBase;
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
-import cydo.domain.task_types.definition : DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
+import cydo.domain.task_types.definition : DjinjaTemplate, parsePromptTemplateText, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
 	isInteractive, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
@@ -838,7 +838,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 	void configureInitialSubmission(string workspaceRoot)
 	{
 		app.config.workspaces = [WorkspaceConfig(name: "local", root: workspaceRoot)];
-		app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
+		app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
 		app.systemMessageNormalizer = new SystemMessageNormalizer(SystemMessageNormalizerHost.init);
 		app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(canReceiveAsk: (int tid) => true, getTask: (int tid) => withTestProcessQueue(tid in app.tasks)));
 	}
@@ -1344,7 +1344,7 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	if (endDiskProbe)
 		fixture.app.config.disk_cleanup_threshold_bytes = 1;
 	fixture.app.config.workspaces = [WorkspaceConfig(name: "test", root: root)];
-	fixture.app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
+	fixture.app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
 	fixture.app.taskTypeCatalog = new TaskTypeCatalog(fixture.app.configDir, defs,
 		buildPath(defs, "task-types.yaml"), (string name) => (name == "codex" || name == "copilot") ? [name] : null);
 	fixture.app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
@@ -5152,7 +5152,7 @@ version (unittest) package(cydo.server) App makeResourceTestApp(string configDir
 	app.taskTypeCatalog = new TaskTypeCatalog(configDir, definitions,
 		buildPath(definitions, "task-types.yaml"), (string name) => [name]);
 	app.persistence = Persistence(":memory:", Durability.fast);
-	app.taskDirTemplate = "{{ workspace_root }}/tasks/{{ tid }}";
+	app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
 	app.taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 		getTask: &app.lookupTask,
 		workspaces: () => app.config.workspaces,

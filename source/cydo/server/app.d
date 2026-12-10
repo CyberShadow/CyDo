@@ -117,6 +117,7 @@ import cydo.runtime.launch.sandbox : cleanup, resolveExecutablePath, sharedTmpBa
 import cydo.runtime.launch.types : RuntimeDirBase, AgentScopeHost, NativeHistoryProfile, NativeHistoryRule, ResolvedSandbox, TaskIsolationOverrides;
 import cydo.domain.task_types.definition : DjinjaTemplate, TaskOverrideCarry, TaskOverrideDrop, TaskTemplateSource, TaskTypeDef, UserEntryPointDef, OutputType, WorktreeMode, byName, loadTaskTypes,
 	loadTaskTypeSystemPrompt, formatCompactSingletonToolSummary, singletonsOfferedTo, promptTemplateSource, resolvePromptSource, renderPromptSource, substituteVars,
+	PromptTemplate, parsePromptTemplateText,
 	isInteractive, isUserFacingTask, taskTypeChangeDestinationRefusal, taskTypeChangeDestinations, taskTypeChangeInteractiveSet, loadProjectMemory, readProjectMemory,
 	resolveAgent, resolveModelClass, resolveSystemPromptSource;
 import cydo.foundation.text.template_functions : PromptConfigException;
@@ -378,7 +379,7 @@ class App
 	package(cydo.server) CydoConfig config;
 	package(cydo.server) PreparedNativeHistoryEnv nativeHistoryEnv;
 	package(cydo.server) Nullable!AgentScopeHost agentScopeHost_;
-	package(cydo.server) string taskDirTemplate;
+	package(cydo.server) PromptTemplate taskDirTemplate;
 	package(cydo.server) DiscoveryService discoveryService;
 	package(cydo.server) ImportableScanRecord[int] importableScanRecords_;
 	package(cydo.server) TaskLaunchAvailability[int] publishedImportAvailability_;
@@ -492,6 +493,8 @@ class App
 				])));
 
 		config = loadRuntimeConfig(configDir);
+		// DJinja reads include/import/extends files here at startup; read_file runs on every render.
+		taskDirTemplate = parsePromptTemplateText(config.task_dir.length > 0 ? config.task_dir : defaultTaskDirTemplate);
 		auto pools = preparePools(config);
 		poolAllocator.commit(pools);
 		runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
@@ -539,7 +542,6 @@ class App
 		auto auth = new AuthGate(authEnabled, &persistence, credential,
 			lifetime: () => config.auth.lifetimeSeconds());
 		persistence.normalizeProjectPaths(&bestEffortProjectPathIdentity);
-		taskDirTemplate = config.task_dir.length > 0 ? config.task_dir : defaultTaskDirTemplate;
 		applyConfiguredLogLevel(config.log_level);
 		taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
 			getTask: (int tid) => tid in tasks ? &tasks[tid] : null,
@@ -7039,7 +7041,7 @@ class App
 		applyConfiguredLogLevel(config.log_level);
 		auto reloadedTaskDirTemplate = config.task_dir.length > 0
 			? config.task_dir : defaultTaskDirTemplate;
-		if (reloadedTaskDirTemplate != taskDirTemplate)
+		if (reloadedTaskDirTemplate != taskDirTemplate.text)
 			warningf("Config task_dir changed; restart CyDo for the new task directory template to take effect");
 
 		foreach (name; reused)

@@ -2247,14 +2247,34 @@ private TemplateNode parsePromptTemplate(string text)
 		throw new PromptConfigException("Invalid UTF-8 in prompt template: " ~ e.msg, e);
 }
 
+struct PromptTemplate
+{
+	string text;
+	private TemplateNode ast;
+}
+
+PromptTemplate parsePromptTemplateText(string text)
+{
+	try
+		return PromptTemplate(text, parsePromptTemplate(text));
+	catch (PromptConfigException e)
+		throw new PromptConfigException(e.msg ~ " in " ~ text, e);
+}
+
+string renderPromptTemplate(const PromptTemplate template_, string[string] vars)
+{
+	try
+		// DJinja's visitor takes a mutable AST but keeps render state in the renderer.
+		return renderPromptTemplate(cast(TemplateNode) template_.ast, vars, true);
+	catch (PromptConfigException e)
+		throw new PromptConfigException(e.msg ~ " in " ~ template_.text, e);
+}
+
 /// Render a prompt template: `{{key}}` placeholders take their values from
 /// the given map, and `{{ read_file("path") }}` is the text of that file.
 string substituteVars(string text, string[string] vars)
 {
-	try
-		return renderPromptTemplate(parsePromptTemplate(text), vars, true);
-	catch (PromptConfigException e)
-		throw new PromptConfigException(e.msg ~ " in " ~ text, e);
+	return renderPromptTemplate(parsePromptTemplateText(text), vars);
 }
 
 unittest // Line prefixes are literal in task templates.

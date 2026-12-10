@@ -32,7 +32,7 @@ import cydo.domain.storage.persistence : LoadedHistory, noSourceLine;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
 
 import cydo.mcp : McpResult;
-import cydo.domain.task_types.definition : substituteVars;
+import cydo.domain.task_types.definition : PromptTemplate, parsePromptTemplateText, renderPromptTemplate;
 import cydo.foundation.text.template_functions : PromptConfigException;
 import std.exception : enforce;
 import std.format : format;
@@ -94,11 +94,11 @@ string resolveProjectRepoPath(string projectPath)
 }
 
 string resolveTaskDir(int tid, string workspace, string workspaceRoot, string projectPath,
-	string repoPath, string taskDirTemplate)
+	string repoPath, const PromptTemplate taskDirTemplate)
 {
 	enforce(tid > 0, "Task id must be positive");
 	enforce(workspaceRoot.length > 0, "workspace_root must not be empty");
-	enforce(taskDirTemplate.length > 0, "task_dir template must not be empty");
+	enforce(taskDirTemplate.text.length > 0, "task_dir template must not be empty");
 	string[string] vars = [
 		"tid": format!"%d"(tid),
 		"workspace": workspace,
@@ -107,9 +107,9 @@ string resolveTaskDir(int tid, string workspace, string workspaceRoot, string pr
 		"repo_path": repoPath,
 	];
 
-	auto path = expandTilde(substituteVars(taskDirTemplate, vars));
+	auto path = expandTilde(renderPromptTemplate(taskDirTemplate, vars));
 	enforce!PromptConfigException(path.isAbsolute,
-		format!"task_dir must render an absolute path; got '%s' from template '%s'"(path, taskDirTemplate));
+		format!"task_dir must render an absolute path; got '%s' from template '%s'"(path, taskDirTemplate.text));
 	return path;
 }
 
@@ -121,11 +121,11 @@ unittest
 	auto scratch = TestDir("td");
 	auto home = ScopedEnv(["HOME": scratch.path]);
 	foreach (template_; ["{% if false %}x{% endif %}", "tasks/{{ tid }}", "~cydo-no-such-user/{{ tid }}"])
-		assertThrown!PromptConfigException(resolveTaskDir(7, "local", scratch.path, "", "", template_));
+		assertThrown!PromptConfigException(resolveTaskDir(7, "local", scratch.path, "", "", parsePromptTemplateText(template_)));
 
-	assert(resolveTaskDir(7, "local", scratch.path, "", "", defaultTaskDirTemplate)
+	assert(resolveTaskDir(7, "local", scratch.path, "", "", parsePromptTemplateText(defaultTaskDirTemplate))
 		== buildPath(scratch.path, ".cydo", "tasks", "7"));
-	assert(resolveTaskDir(7, "local", scratch.path, "", "", "~/t/{{ tid }}")
+	assert(resolveTaskDir(7, "local", scratch.path, "", "", parsePromptTemplateText("~/t/{{ tid }}"))
 		== buildPath(scratch.path, "t", "7"));
 }
 
@@ -3217,22 +3217,36 @@ unittest
 		"/tmp/ws",
 		"/tmp/ws/project",
 		"/tmp/ws/project",
-		defaultTaskDirTemplate,
+		parsePromptTemplateText(defaultTaskDirTemplate),
 	);
 	assert(dir == buildPath("/tmp/ws", ".cydo", "tasks", "42"));
 }
 
+@("One parsed task directory template renders distinct task IDs")
 unittest
 {
-	auto dir = resolveTaskDir(
-		7,
-		"main",
-		"/tmp/ws",
-		"/tmp/ws/project",
-		"/tmp/ws/project",
-		"{{ workspace_root }}/runs/{{ tid }}",
-	);
-	assert(dir == buildPath("/tmp/ws", "runs", "7"));
+	const template_ = parsePromptTemplateText("{{ workspace_root }}/runs/{{ tid }}");
+	assert(resolveTaskDir(7, "main", "/tmp/ws", "/tmp/ws/project", "/tmp/ws/project", template_)
+		== buildPath("/tmp/ws", "runs", "7"));
+	assert(resolveTaskDir(42, "main", "/tmp/ws", "/tmp/ws/project", "/tmp/ws/project", template_)
+		== buildPath("/tmp/ws", "runs", "42"));
+}
+
+@("A parsed task directory template reads current file contents on each render")
+unittest
+{
+	import std.file : write;
+
+	auto scratch = TestDir("td");
+	auto file = buildPath(scratch.path, "task-root");
+	auto firstRoot = buildPath(scratch.path, "first");
+	auto secondRoot = buildPath(scratch.path, "second");
+	write(file, firstRoot);
+	const template_ = parsePromptTemplateText(`{{ read_file("` ~ file ~ `") }}/{{ tid }}`);
+	assert(resolveTaskDir(7, "local", scratch.path, "", "", template_) == buildPath(firstRoot, "7"));
+
+	write(file, secondRoot);
+	assert(resolveTaskDir(7, "local", scratch.path, "", "", template_) == buildPath(secondRoot, "7"));
 }
 
 unittest

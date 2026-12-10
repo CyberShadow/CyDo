@@ -4,7 +4,7 @@ import std.algorithm : endsWith, startsWith;
 import std.exception : enforce;
 import std.format : format;
 
-import cydo.domain.task_types.definition : UserEntryPointDef, WorktreeMode, byName;
+import cydo.domain.task_types.definition : PromptTemplate, UserEntryPointDef, WorktreeMode, byName, parsePromptTemplateText;
 import cydo.domain.tasks.model : TaskData, checkoutCwdForProject, isHistoryCopyRelation, outputPathForTaskDir, ownerTid,
 	resolveProjectRepoPath, resolveTaskDir, worktreePathForTaskDir;
 import cydo.foundation.text.template_functions : PromptConfigException;
@@ -16,7 +16,7 @@ struct TaskPathResolverHost
 {
 	TaskData* delegate(int tid) getTask;
 	WorkspaceConfig[] delegate() workspaces;
-	string delegate() taskDirTemplate;
+	PromptTemplate delegate() taskDirTemplate;
 	UserEntryPointDef[] delegate(string projectPath) entryPointsForProject;
 }
 
@@ -196,7 +196,7 @@ unittest
 	auto task = TaskData(7, "outer", "");
 	task.worktreeTid = task.tid;
 	task.entryPoint = "isolated";
-	string taskDirTemplate;
+	PromptTemplate taskDirTemplate;
 	auto resolver = new TaskPathResolver(TaskPathResolverHost(
 		getTask: (int tid) => tid == task.tid ? &task : null,
 		workspaces: () => [
@@ -230,7 +230,7 @@ unittest
 	];
 	foreach (ref failure; failures)
 	{
-		taskDirTemplate = failure.template_;
+		taskDirTemplate = parsePromptTemplateText(failure.template_);
 		task.workspace = failure.workspace;
 		task.projectPath = failure.projectPath;
 		foreach (resolve; strictResolvers)
@@ -288,7 +288,7 @@ unittest
 	auto resolver = new TaskPathResolver(TaskPathResolverHost(
 		getTask: (int tid) => tid in tasks,
 		workspaces: () => [WorkspaceConfig(name: "local", root: scratch.path)],
-		taskDirTemplate: () => defaultTaskDirTemplate,
+		taskDirTemplate: () => parsePromptTemplateText(defaultTaskDirTemplate),
 		entryPointsForProject: (string path) {
 			assert(path == project);
 			entryPointLookups++;
