@@ -430,10 +430,10 @@
   width: 16px;
   height: 16px;
   background-color: var(--text-dim);
-  mask-size: contain;
+  mask-size: auto;
   mask-repeat: no-repeat;
   mask-position: center;
-  -webkit-mask-size: contain;
+  -webkit-mask-size: auto;
   -webkit-mask-repeat: no-repeat;
   -webkit-mask-position: center;
 }
