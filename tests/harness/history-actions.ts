@@ -52,10 +52,13 @@ export function replayPayload(frames: readonly Frame[], after: number) {
   return { payload, events, end };
 }
 
+/** With `canonicalFor`, wait for the boundary of that submitted message.
+ * The display row can still be pending while the reply is gated. */
 export function waitForUserHistoryAnchor(
   client: HarnessClient,
   tid: number,
   marker: string,
+  { canonicalFor }: { canonicalFor?: string } = {},
 ) {
   return client.waitFor(`reply boundary for ${marker}`, () => {
     const task = client.tasks.get(tid)!;
@@ -63,12 +66,16 @@ export function waitForUserHistoryAnchor(
       (message) =>
         message.type === "user" &&
         !message.isMeta &&
-        !message.pending &&
-        canonicalUserTextFromDisplayMessage(message).includes(marker),
+        (canonicalFor === undefined
+          ? !message.pending &&
+            canonicalUserTextFromDisplayMessage(message).includes(marker)
+          : message.correlationId === canonicalFor),
     );
     assert.ok(messages.length <= 1, `ambiguous user message for ${marker}`);
     const [message] = messages;
     if (!message || message.seq === undefined) return;
+    if (canonicalFor !== undefined)
+      assert.equal(canonicalUserTextFromDisplayMessage(message), marker);
     const seqs = Array.isArray(message.seq) ? message.seq : [message.seq];
     assert.equal(new Set(seqs).size, seqs.length);
     const boundaries = seqs.flatMap((seq) => {
@@ -92,8 +99,16 @@ export function waitForUserHistoryAnchor(
       ?.filter((block) => block.type === "text")
       .map((block) => block.text)
       .join("");
-    assert.ok(prompt?.includes(marker), `boundary must belong to ${marker}`);
     assert.ok(boundary.kind === "user" || boundary.kind === "provisional_user");
+    if (canonicalFor !== undefined) {
+      assert.equal(prompt, marker);
+      if (boundary.kind === "user") {
+        assert.ok(boundary.anchor.trim().length > 0);
+        return boundary.anchor;
+      }
+      return;
+    }
+    assert.ok(prompt?.includes(marker), `boundary must belong to ${marker}`);
     // MessageList.tsx:1248–1284 uses the first eligible user row to
     // select the advertised capability for this boundary.
     const firstUserMessage = task.messages.find(
@@ -117,62 +132,100 @@ export function waitForUserHistoryAnchor(
   });
 }
 
-/** A boundary published after you request a preview makes it stale. Settle the
- * last reply before requesting a preview you intend to confirm. */
+/** Refresh an invalidated preview like the Undo menu. History changes after
+ * this returns can still invalidate the preview before confirmation. */
 export async function previewUndo(
   client: HarnessClient,
   tid: number,
   anchor: string,
 ) {
   await client.waitForHistory();
-  const correlationId = crypto.randomUUID();
+  return requestUndoPreview(client, tid, anchor);
+}
+
+function requestUndoPreview(
+  client: HarnessClient,
+  tid: number,
+  anchor: string,
+) {
   const start = client.frames.length;
-  const task = client.tasks.get(tid)!;
-  const boundary = [...task.replacementEvents.values()]
-    .filter(hasHistoryBoundary)
-    .find((event) => event.history_boundary.anchor === anchor);
-  // Seed the requesting state as useSessionManager.undoPreview does. The
-  // normal task reducer handles the response and supplies the menu state.
-  client.tasks.set(tid, {
-    ...task,
-    undoPending: {
-      anchor,
-      kind: "requesting",
-      requestId: correlationId,
-      retainsPrompt: boundary?.history_boundary.kind === "agent_turn",
-    },
-  });
-  client.undoTask(tid, anchor, true, false, false, undefined, correlationId);
-  const preview = await client.waitForOne("undo preview", () =>
-    taskFrames(client, tid, start).filter(
-      (frame) => "type" in frame && frame.type === "undo_preview",
-    ),
-  );
-  assert.equal(preview.correlation_id, correlationId);
-  const request = await client.waitForOne(
-    "correlated undo preview request",
+  const requested = new Set<string>();
+  const request = () => {
+    const correlationId = crypto.randomUUID();
+    const task = client.tasks.get(tid)!;
+    const boundary = [...task.replacementEvents.values()]
+      .filter(hasHistoryBoundary)
+      .find((event) => event.history_boundary.anchor === anchor);
+    const pending = task.undoPending;
+    assert.ok(pending?.kind !== "applying", "expected undo preview");
+    const shown =
+      pending?.anchor === anchor
+        ? pending.kind === "stale" || pending.kind === "requesting"
+          ? pending.shown
+          : pending
+        : undefined;
+    // Seed the requesting state as useSessionManager.undoPreview does.
+    client.tasks.set(tid, {
+      ...task,
+      undoPending: {
+        anchor,
+        kind: "requesting",
+        requestId: correlationId,
+        shown,
+        retainsPrompt: boundary?.history_boundary.kind === "agent_turn",
+      },
+    });
+    requested.add(correlationId);
+    client.undoTask(tid, anchor, true, false, false, undefined, correlationId);
+    return correlationId;
+  };
+  let current = request();
+  return client.waitFor(
     () =>
-      client.sentFrames.filter(
+      `current undo preview for ${anchor} after ${requested.size} request(s)`,
+    () => {
+      const previews = taskFrames(client, tid, start).filter(
+        (frame) => "type" in frame && frame.type === "undo_preview",
+      );
+      const seen = new Set<string>();
+      for (const { correlation_id: id } of previews) {
+        assert.ok(id && requested.has(id), "unexpected undo preview response");
+        assert.ok(!seen.has(id), "duplicate undo preview response");
+        seen.add(id);
+      }
+      const pending = client.tasks.get(tid)?.undoPending;
+      assert.ok(
+        pending && pending.anchor === anchor && pending.kind !== "applying",
+        "expected undo preview",
+      );
+      const preview = previews.find(
+        (frame) => frame.correlation_id === current,
+      );
+      if (!preview) return;
+      const sent = client.sentFrames.filter(
         (frame) =>
           frame.type === "undo_task" &&
           frame.tid === tid &&
           frame.dry_run === true &&
-          frame.correlation_id === preview.correlation_id,
-      ),
+          frame.correlation_id === current,
+      );
+      assert.equal(sent.length, 1, "one correlated undo preview request");
+      assert.equal(sent[0]!.anchor, anchor, "dispatched undo preview anchor");
+      if (pending.kind === "stale") {
+        current = request();
+        return;
+      }
+      assert.ok(pending.kind === preview.count_unit, "expected undo preview");
+      assert.ok(pending.scope);
+      assert.equal(pending.scope, preview.scope);
+      assert.equal(pending.messagesRemoved, preview.messages_removed);
+      assert.ok(
+        Number.isSafeInteger(pending.messagesRemoved) &&
+          pending.messagesRemoved > 0,
+      );
+      return pending;
+    },
   );
-  assert.equal(request.anchor, anchor, "dispatched undo preview anchor");
-  const pending = client.tasks.get(tid)?.undoPending;
-  assert.ok(
-    pending && pending.kind === preview.count_unit,
-    "expected undo preview",
-  );
-  assert.ok(pending.scope);
-  assert.equal(pending.scope, preview.scope);
-  assert.ok(
-    Number.isSafeInteger(pending.messagesRemoved) &&
-      pending.messagesRemoved > 0,
-  );
-  return pending;
 }
 
 export async function waitForReplyBoundary(
@@ -218,8 +271,9 @@ export async function assistantUndoAnchor(
   marker: string,
 ) {
   const anchor = await waitForReplyBoundary(client, tid, view, marker);
-  await client.waitFor(`undo capability for ${marker}`, () =>
-    client.tasks.get(tid)?.historyOperations?.undo.agent_turn,
+  await client.waitFor(
+    `undo capability for ${marker}`,
+    () => client.tasks.get(tid)?.historyOperations?.undo.agent_turn,
   );
   return anchor;
 }

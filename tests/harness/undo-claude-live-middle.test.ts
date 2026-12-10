@@ -430,18 +430,11 @@ harnessTest(
       taskView(client, tid),
       bootstrap,
     );
-    const started = client.frames.length;
-    client.sendMessage(tid, "Claude joined Undo fixture");
-    await client.waitFor(
-      "persisted prompt before opening Undo",
-      () =>
-        taskFrames(client, tid, started).some(
-          (frame) =>
-            "type" in frame &&
-            frame.type === "history_operations" &&
-            frame.undo_history_appended,
-        ),
-    );
+    const prompt = "Claude joined Undo fixture";
+    const correlationId = client.sendMessage(tid, prompt);
+    await waitForUserHistoryAnchor(client, tid, prompt, {
+      canonicalFor: correlationId,
+    });
     const preview = await previewUndo(client, tid, anchor);
     const operations = client.tasks.get(tid)!.historyOperations;
     const cursor = client.frames.length;
