@@ -91,6 +91,10 @@ Check the screenshots for missing glyphs.
   the fix into that commit (`git commit --fixup=<commit>` then
   `git rebase --autosquash`) instead of adding a separate "fix tests" commit
   on top. The same applies to work sent back by the integrator.
+- Per-commit checks are a handoff gate, not something to repeat after every
+  fix. While addressing review findings, run only the checks that cover the
+  changed code, on the tip. Once the series is final, build every commit and
+  run the relevant checks once, before submitting it.
 - If a test fails and the failure looks flaky (non-deterministic, unrelated to
   the change), report it to the `flaky_tests` singleton with
   `mcp__cydo__Request` when that tool is available: give the check name, the

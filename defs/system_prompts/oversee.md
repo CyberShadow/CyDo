@@ -52,6 +52,10 @@ blocking findings are resolved.
      the code must satisfy, not only the cited line: when a finding is one
      instance of a class (an assertion that cannot fail, an unvalidated
      input, a missed call site), have implement find and fix every instance.
+     Say which checks each correction needs. Size them to the fix: the checks
+     that cover the changed code, run on the latest commit. Ask for the
+     project's full gate, including any per-commit checks it requires, once,
+     in the final round. Don't make "the same checks as before" the default.
 
 5. **Stop when it is not converging** — If the third round still raises
    objections, stop sending corrections and work out why:
