@@ -28,15 +28,6 @@ import cydo.agent.process : AgentProcess, AgentRpcCodec, ExecFailure, FramingMod
 
 // ---- Permission ----
 
-@RPCFlatten @JSONPartial
-struct SdkPermissionRequest
-{
-	string sessionId;
-	string kind;       // "shell", "write", "read", "mcp", "custom-tool", "url"
-	string toolCallId;
-	@JSONOptional string fullCommandText;
-}
-
 struct SdkPermissionResult
 {
 	string kind;
@@ -50,30 +41,6 @@ package(cydo.agent) struct HandlePermissionRequestParams
 	string sessionId;
 	string requestId;
 	SdkPermissionResult result;
-}
-
-// ---- Tool call ----
-
-@RPCFlatten @JSONPartial
-struct SdkToolCallRequest
-{
-	string sessionId;
-	string toolCallId;
-	string toolName;
-	SO arguments;
-	@JSONOptional string traceparent;
-}
-
-struct SdkToolResult
-{
-	string textResultForLlm;
-	string resultType;  // "success" or "failure"
-	@JSONOptional string error;
-}
-
-struct SdkToolCallResult
-{
-	SdkToolResult result;
 }
 
 // ---- Session event ----
@@ -106,7 +73,6 @@ struct PingParams
 struct PingResult
 {
 	string message;
-	long timestamp;
 	int protocolVersion;
 }
 
@@ -141,9 +107,7 @@ package(cydo.agent) interface SdkSessionHandler
 {
 	void handleEvent(SdkEvent event);
 	@property bool inputClosed();
-	Promise!SdkPermissionResult handlePermissionRequest(SdkPermissionRequest params);
 	Nullable!SdkPermissionResult permissionEventDecision();
-	Promise!SdkToolCallResult handleToolCall(SdkToolCallRequest params);
 	void handleStderr(string line);
 	void handleServerExit(int status, Exception startupError);
 	void beginEnding(EndingCause cause, string reason);
@@ -161,12 +125,6 @@ private interface ISdkServer
 	@RPCName("session.event")
 	Promise!void sessionEvent(SdkSessionEventParams params);
 
-	// Server → Client synchronous RPC requests
-	@RPCName("permission.request")
-	Promise!SdkPermissionResult permissionRequest(SdkPermissionRequest params);
-
-	@RPCName("tool.call")
-	Promise!SdkToolCallResult toolCall(SdkToolCallRequest params);
 }
 
 // ---------------------------------------------------------------------------
@@ -195,25 +153,6 @@ private class SdkServerRouter : ISdkServer
 		return resolve();
 	}
 
-	Promise!SdkPermissionResult permissionRequest(SdkPermissionRequest params)
-	{
-		auto session = params.sessionId in server.sessions;
-		if (server.inputClosed || session is null || (*session).inputClosed)
-			return resolve(SdkPermissionResult.denied);
-		return (*session).handlePermissionRequest(params);
-	}
-
-	Promise!SdkToolCallResult toolCall(SdkToolCallRequest params)
-	{
-		if (auto session = params.sessionId in server.sessions)
-		{
-			if (server.inputClosed || (*session).inputClosed)
-				return reject!SdkToolCallResult(new Exception("agent input is closed"));
-			return (*session).handleToolCall(params);
-		}
-		return resolve(SdkToolCallResult(SdkToolResult(
-			"Unknown session: " ~ params.sessionId, "failure")));
-	}
 }
 
 // ---------------------------------------------------------------------------
@@ -561,17 +500,20 @@ class SdkProcess
 				recordStartupReplyFailure(new Exception(resp.error.get.message));
 				return;
 			}
-			int protocolVersion = 0;
+			int protocolVersion;
 			try
+				protocolVersion = resp.result.deserializeTo!PingResult().protocolVersion;
+			catch (Exception error)
 			{
-				auto pr = resp.result.deserializeTo!PingResult();
-				protocolVersion = pr.protocolVersion;
+				recordStartupReplyFailure(error);
+				return;
 			}
-			catch (Exception) {}
-
-			if (protocolVersion < 2)
+			if (protocolVersion != 4)
 			{
-				recordStartupReplyFailure(new Exception("Copilot SDK protocol version is unsupported"));
+				import std.format : format;
+				recordStartupReplyFailure(new Exception(format(
+					"Copilot CLI speaks SDK protocol %s; CyDo requires protocol 4 (Copilot CLI 1.0.123 or newer)",
+					protocolVersion)));
 				return;
 			}
 			if (state_ != State.initializing)
@@ -623,9 +565,7 @@ version (unittest) private final class TestSdkExitHandler : SdkSessionHandler
 
 	void handleEvent(SdkEvent) { unexpectedCallback = true; }
 	@property bool inputClosed() { return false; }
-	Promise!SdkPermissionResult handlePermissionRequest(SdkPermissionRequest) { unexpectedCallback = true; return resolve(SdkPermissionResult.denied); }
 	Nullable!SdkPermissionResult permissionEventDecision() { unexpectedCallback = true; return typeof(return).init; }
-	Promise!SdkToolCallResult handleToolCall(SdkToolCallRequest) { unexpectedCallback = true; return resolve(SdkToolCallResult.init); }
 	void handleStderr(string line) { unexpectedCallback = true; }
 	void handleServerExit(int status, Exception startupError)
 	{
@@ -671,7 +611,7 @@ unittest
 		auto marker = buildPath(scratch.path, "marker");
 		auto release = buildPath(scratch.path, "release");
 		auto action = unsupportedVersion ? q"SH
-			payload='{"jsonrpc":"2.0","id":1,"result":{"message":"health check","timestamp":0,"protocolVersion":1}}'
+			payload='{"jsonrpc":"2.0","id":1,"result":{"message":"health check","timestamp":"2026-07-24T00:00:00Z","protocolVersion":3}}'
 			printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
 SH" : "exec 1>&-; while IFS= read -r line; do :; done; touch \"$1\"; exit 0\n";
 		auto server = new SdkProcess(SandboxInitLaunch(null, ["sh", "-c", "trap 'exit 42' TERM\nread -r header\n"
@@ -706,7 +646,7 @@ SH" : "exec 1>&-; while IFS= read -r line; do :; done; touch \"$1\"; exit 0\n";
 		assert(warnings.length == 1, format("%s", log.messages));
 		if (unsupportedVersion)
 		{
-			assert(errors[0] == "Copilot SDK protocol version is unsupported");
+			assert(errors[0] == "Copilot CLI speaks SDK protocol 3; CyDo requires protocol 4 (Copilot CLI 1.0.123 or newer)");
 			assert(warnings[0] == format("Copilot SDK startup failed (pid %s, state initializing): object.Exception: %s",
 				server.process.registeredPid, errors[0]), warnings[0]);
 		}

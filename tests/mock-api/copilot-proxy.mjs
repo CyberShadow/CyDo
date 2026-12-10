@@ -2,8 +2,8 @@
 // Intercepts Copilot CLI's outbound HTTPS traffic via TLS termination.
 //
 // Usage: node copilot-proxy.mjs
-// Then set HTTPS_PROXY=http://127.0.0.1:9001 and NODE_TLS_REJECT_UNAUTHORIZED=0
-// in the process that runs the Copilot CLI.
+// Set HTTPS_PROXY=http://127.0.0.1:9001 and SSL_CERT_FILE to the absolute
+// path to certs/proxy.crt in the process that runs the Copilot CLI.
 
 import { createServer } from "node:http";
 import { TLSSocket } from "node:tls";
@@ -106,16 +106,19 @@ const MODEL_CAPABILITIES = {
   supports: { tool_calls: true, vision: false },
 };
 
+const MODEL_CATALOG = {
+  object: "list",
+  data: [
+    { id: "claude-sonnet-4.5", object: "model", name: "Claude Sonnet 4.5", model_picker_enabled: true, capabilities: MODEL_CAPABILITIES },
+    { id: "claude-haiku-4.5", object: "model", name: "Claude Haiku 4.5", model_picker_enabled: true, capabilities: MODEL_CAPABILITIES },
+    { id: "claude-sonnet-4.6", object: "model", name: "Claude Sonnet 4.6", model_picker_enabled: true, capabilities: MODEL_CAPABILITIES },
+    { id: "claude-opus-4.6", object: "model", name: "Claude Opus 4.6", model_picker_enabled: true, capabilities: MODEL_CAPABILITIES },
+  ],
+};
+
 function handleModels(socket) {
   log("models list");
-  sendJson(socket, 200, "OK", {
-    object: "list",
-    data: [
-      { id: "claude-sonnet-4.5", object: "model", name: "Claude Sonnet 4.5", model_picker_enabled: true, capabilities: MODEL_CAPABILITIES },
-      { id: "claude-haiku-4.5", object: "model", name: "Claude Haiku 4.5", model_picker_enabled: true, capabilities: MODEL_CAPABILITIES },
-      { id: "gpt-4.1", object: "model", name: "GPT-4.1", model_picker_enabled: true, capabilities: MODEL_CAPABILITIES },
-    ],
-  });
+  sendJson(socket, 200, "OK", MODEL_CATALOG);
 }
 
 function handleChatCompletions(socket, body) {
@@ -127,6 +130,7 @@ function handleChatCompletions(socket, body) {
     return;
   }
 
+  log(`chat completions model: ${parsed.model}`);
   const messages = parsed.messages || [];
   const tools = parsed.tools || [];
 
@@ -174,12 +178,13 @@ function handleChatCompletions(socket, body) {
     const msg = messages[i];
     if (msg.role === "user") {
       if (typeof msg.content === "string") {
+        if (msg.content.startsWith("<system_reminder>")) continue;
         userText = msg.content;
         break;
       }
       if (Array.isArray(msg.content)) {
         for (const part of msg.content) {
-          if (part.type === "text") {
+          if (part.type === "text" && !part.text.startsWith("<system_reminder>")) {
             userText = part.text;
             break;
           }
@@ -382,6 +387,10 @@ function handleDecryptedRequest(id, socket, host, method, path, body) {
       return;
     }
   } else if (host === "api.githubcopilot.com" || host === "copilot-proxy.githubusercontent.com") {
+    if (method === "GET" && path === "/meta") {
+      sendJson(socket, 200, "OK", { models: MODEL_CATALOG });
+      return;
+    }
     if (method === "POST" && path.startsWith("/mcp/readonly")) {
       handleMcpReadonly(socket, body);
       return;

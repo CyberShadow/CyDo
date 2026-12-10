@@ -200,12 +200,6 @@ function assertCopilotContinuationResult(
     `Copilot ${tool} completion result content`,
   );
   assertAcceptedContinuationText(content, successPrefix);
-  expect(
-    requireJsonString(
-      result.detailedContent,
-      `Copilot ${tool} completion result detailed content`,
-    ),
-  ).toBe(content);
 }
 
 /// The agents whose history is a file CyDo corrects. Codex keeps its own

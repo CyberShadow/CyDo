@@ -26,8 +26,7 @@ version (unittest) import ae.utils.jsonrpc : JsonRpcError, JsonRpcErrorCode,
 
 import cydo.agent.process : ExecFailure, SandboxInitLaunch;
 import cydo.agent.sdk : SdkProcess, SdkSessionHandler,
-	SdkPermissionRequest, SdkPermissionResult, HandlePermissionRequestParams,
-	SdkToolCallRequest, SdkToolCallResult, SdkToolResult,
+	SdkPermissionResult, HandlePermissionRequestParams,
 	SdkEvent, EmptyResult;
 version (unittest) import cydo.agent.sdk : makeTestSdkProcess;
 import cydo.foundation.system.framing : isSystemFramed;
@@ -36,9 +35,9 @@ import cydo.agent.contract : HistoryAccess;
 import cydo.agent.contract : Agent, HistoryTarget, HistoryReplay, DiscoveredSession, InterruptedToolCallRepair,
 	PersistedHistoryBoundary, PersistedHistoryBoundaryKind,
 	RewindResult, SessionConfig, SessionMeta, ResourceLiveState, wholeSessionCapabilities;
-import cydo.protocol : translatedEventAs, translatedEventHead, ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
+import cydo.protocol : translatedEventAs, translatedEventHead, AgentNoticeEvent, markdownLiteral, ContentBlock, ItemCompletedEvent, ItemDeltaEvent,
 	ItemResultEvent, ItemStartedEvent, makeUnrecognizedEvent, ProcessExitEvent,
-	ProcessStderrEvent, SessionInitEvent, TaskCapabilities, TaskResourceKind, TranslatedEvent, TurnResultEvent, TurnWorkingEvent,
+	ProcessStderrEvent, SessionInitEvent, TaskCapabilities, TaskResourceKind, TaskDiagnosticSeverity, TranslatedEvent, TurnResultEvent, TurnWorkingEvent,
 	TurnEndReason, TurnStopEvent, UsageInfo;
 import cydo.agent.session : ResourceSessionCallbacks, AgentSession, EndingCause, SessionEnding, EndMode, AgentSubmissionReceipt, BackgroundWork,
 	MessageSource, ModelChange, SubmissionHistoryCancelled;
@@ -64,6 +63,19 @@ private struct CpPersistedEventBase
 	string type;
 	string id;
 	@JSONOptional Nullable!string timestamp;
+}
+
+@JSONPartial
+private struct CpSessionWarning
+{
+	string message;
+	string warningType;
+
+	AgentNoticeEvent notice(string id) const
+	{
+		return AgentNoticeEvent(uuid: id, severity: TaskDiagnosticSeverity.warning,
+			subject: "Copilot warning (" ~ warningType ~ ")", body: markdownLiteral(message));
+	}
 }
 
 unittest
@@ -723,6 +735,15 @@ class CopilotAgent : Agent
 				evStrings = [toJson(initEv)];
 				break;
 			}
+			case "session.warning":
+			{
+				@JSONPartial static struct WarningEvent { CpSessionWarning data; }
+				WarningEvent event;
+				try event = jsonParse!WarningEvent(line);
+				catch (Exception) return null;
+				evStrings = [toJson(event.data.notice(base.id))];
+				break;
+			}
 			case "user.message":
 			{
 				CpUserMsgEvent ev;
@@ -954,7 +975,7 @@ class CopilotAgent : Agent
 	InterruptedToolCallRepair repairInterruptedToolCall(string[] lines, string toolName,
 		string resultText)
 	{
-		// Native SDK tool dispatch (at handleToolCall/toolDispatch_) never reaches
+		// Inline SDK tool dispatch never reaches
 		// transport.d's interrupted MCP path; continuation e2e coverage pins its
 		// already-successful tool.execution_complete record instead.
 		return null;
@@ -1352,7 +1373,6 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		pauseAvailabilityChanged = callback;
 	}
 	private string agentName_;
-	private string copilotVersion_;
 	private void delegate(string sessionId) nativeSessionStartedHandler_;
 	private void delegate(string sessionId) nativeSessionPersistedHandler_;
 	private bool nativeSessionPersisted_;
@@ -1783,11 +1803,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		if (!alive_)
 			return;
 		if (replayMode)
-		{
-			if (event.type == "session.start")
-				handleSessionStart(JSONFragment(event.data.toJson()));
 			return;
-		}
 
 		import cydo.protocol : parseIso8601Timestamp;
 		currentEventTs_ = parseIso8601Timestamp(event.timestamp);
@@ -1826,11 +1842,11 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			case "session.idle":
 				handleSessionIdle();
 				break;
-			case "session.start":
-				handleSessionStart(data);
-				break;
 			case "session.resume":
 				handleSessionResume(data);
+				break;
+			case "session.warning":
+				emitEvent(toJson(jsonParse!CpSessionWarning(data.json).notice(event.id)), currentRawJson_);
 				break;
 			case "session.error":
 				handleSessionError(data);
@@ -1841,12 +1857,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			case "subagent.started":
 				handleSubagentStarted(data);
 				break;
-			case "plan":
-			case "available_commands_update":
-			case "config_option_update":
-			case "current_mode_update":
-			case "session_info_update":
-			case "usage_update":
+			case "session.start":
+			case "commands.changed":
 			case "pending_messages.modified":
 			case "session.title_changed":
 			case "session.tools_updated":
@@ -1855,6 +1867,23 @@ class CopilotSession : AgentSession, SdkSessionHandler
 			case "assistant.usage":
 			case "external_tool.completed":
 			case "permission.completed":
+			case "session.managed_settings_resolved":
+			case "session.skills_loaded":
+			case "session.mcp_servers_loaded":
+			case "session.mcp_server_status_changed":
+			case "session.custom_agents_updated":
+			case "instruction.update":
+			case "system.message":
+			case "model.call_start":
+			case "model.model_call_started":
+			case "model.call_finished":
+			case "model.call_final_result":
+			case "assistant.message_start":
+			case "assistant.tool_call_delta":
+			case "assistant.idle":
+			case "session.usage_checkpoint":
+			case "session.indexed_search":
+			case "prompt_cache_prefix_change":
 				break;
 			default:
 				emitEvent(makeUnrecognizedEvent(
@@ -1863,59 +1892,12 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		}
 	}
 
-	Promise!SdkPermissionResult handlePermissionRequest(SdkPermissionRequest params)
-	{
-		if (ending_.begun || inputClosed)
-			return resolve(SdkPermissionResult.denied);
-		// Auto-approve all permissions (same policy as prior ACP implementation).
-		return resolve(SdkPermissionResult("approved"));
-	}
-
 	Nullable!SdkPermissionResult permissionEventDecision()
 	{
 		if (replayMode)
 			return Nullable!SdkPermissionResult.init;
 		return Nullable!SdkPermissionResult(ending_.begun || inputClosed
-			? SdkPermissionResult.denied : permissionDecisionForCopilotVersion(copilotVersion_));
-	}
-
-	Promise!SdkToolCallResult handleToolCall(SdkToolCallRequest params)
-	{
-		if (ending_.begun || inputClosed)
-			return resolve(SdkToolCallResult(SdkToolResult("agent input is closed", "failure")));
-		if (toolDispatch_ is null)
-			return resolve(SdkToolCallResult(SdkToolResult(
-				"Tool dispatch not configured", "failure")));
-
-		import std.algorithm : startsWith;
-
-		// Strip cydo- prefix so the backend dispatcher sees canonical names
-		// (e.g., "cydo-Task" → "Task", "cydo-Bash" → "Bash").
-		auto toolName = params.toolName;
-		if (toolName.startsWith("cydo-"))
-			toolName = toolName[5 .. $];
-
-		auto result = new Promise!SdkToolCallResult;
-		void finish(McpResult reply)
-		{
-			result.fulfill(SdkToolCallResult(SdkToolResult(
-				reply.text, reply.isError ? "failure" : "success")));
-			onNextTick(socketManager, {
-				// Snapshot delivery before later exit I/O can change liveness.
-				const delivered = !inputClosed;
-				if (!delivered && onToolResultDeliveryFailed_ is null && reply.settleDelivery !is null)
-					output_.afterHeld(() { reply.settleDelivery(false); });
-				else
-					notifyDelivered(delivered, reply);
-			});
-		}
-		enforce(params.toolCallId.length, "Copilot tool.call is missing toolCallId");
-		toolDispatch_(toolName, to!string(tid), params.toolCallId, JSONFragment(params.arguments.toJson()), new ToolCallCancellation)
-			.then(&finish)
-			.except((Exception e) {
-				onNextTick(socketManager, () { throw e; });
-			}).ignoreResult();
-		return result;
+			? SdkPermissionResult.denied : SdkPermissionResult("approve-once"));
 	}
 
 	private void notifyDelivered(bool ok, McpResult reply)
@@ -1928,10 +1910,8 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		}
 	}
 
-	/// Handle external_tool.requested session event (protocol v3).
-	/// The copilot binary dispatches custom tool calls as broadcast events
-	/// instead of tool.call JSON-RPC requests.  We execute the tool via the
-	/// same dispatch path as handleToolCall and send the result back via
+	/// Handle an external_tool.requested session event.
+	/// Execute the tool and send the result back via
 	/// session.tools.handlePendingToolCall.
 	///
 	/// The native start arrives on the same stream before the request and
@@ -1961,7 +1941,7 @@ class CopilotSession : AgentSession, SdkSessionHandler
 
 		enforce(req.toolCallId.length, "Copilot external_tool.requested is missing toolCallId");
 
-		// Strip cydo- prefix for backend dispatch (same as handleToolCall).
+		// Strip cydo- prefix for backend dispatch.
 		auto dispatchName = req.toolName;
 		if (dispatchName.startsWith("cydo-"))
 			dispatchName = dispatchName[5 .. $];
@@ -2306,22 +2286,6 @@ class CopilotSession : AgentSession, SdkSessionHandler
 		output_.publishEcho(submission.echoBarrier, translated);
 	}
 
-	private void handleSessionStart(JSONFragment data)
-	{
-		@JSONPartial
-		static struct SessionStartData
-		{
-			@JSONOptional string copilotVersion;
-		}
-
-		try
-		{
-			auto start = jsonParse!SessionStartData(data.json);
-			copilotVersion_ = start.copilotVersion;
-		}
-		catch (Exception) {}
-	}
-
 	private void handleSessionResume(JSONFragment data)
 	{
 		// Replay complete — re-enable live event processing.
@@ -2534,20 +2498,9 @@ private final class OneShotCopilotSession : SdkSessionHandler
 
 	@property bool inputClosed() { return settled_; }
 
-	Promise!SdkPermissionResult handlePermissionRequest(SdkPermissionRequest params)
-	{
-		return resolve(inputClosed ? SdkPermissionResult.denied : SdkPermissionResult("approved"));
-	}
-
 	Nullable!SdkPermissionResult permissionEventDecision()
 	{
 		return Nullable!SdkPermissionResult(SdkPermissionResult.denied);
-	}
-
-	Promise!SdkToolCallResult handleToolCall(SdkToolCallRequest params)
-	{
-		return resolve(SdkToolCallResult(SdkToolResult(
-			"Tool calls not supported in one-shot mode", "failure")));
 	}
 
 	void handleStderr(string line)
@@ -2699,74 +2652,6 @@ private struct HandlePendingToolCallParams
 	ToolCallResultInner result;
 }
 
-private struct CopilotCliVersion
-{
-	uint[3] components;
-	bool valid;
-}
-
-private CopilotCliVersion parseCopilotCliVersion(string versionText)
-{
-	CopilotCliVersion parsed;
-	uint componentIndex;
-	bool sawDigit;
-
-	foreach (ch; versionText)
-	{
-		if (ch >= '0' && ch <= '9')
-		{
-			auto digit = cast(uint)(ch - '0');
-			auto current = parsed.components[componentIndex];
-			if (current > (uint.max - digit) / 10)
-				return CopilotCliVersion.init;
-			parsed.components[componentIndex] = current * 10 + digit;
-			sawDigit = true;
-			continue;
-		}
-
-		if (ch == '.')
-		{
-			if (!sawDigit || componentIndex >= parsed.components.length - 1)
-				return CopilotCliVersion.init;
-			componentIndex++;
-			sawDigit = false;
-			continue;
-		}
-
-		return CopilotCliVersion.init;
-	}
-
-	if (!sawDigit || componentIndex != parsed.components.length - 1)
-		return CopilotCliVersion.init;
-
-	parsed.valid = true;
-	return parsed;
-}
-
-private bool copilotVersionUsesApproveOnce(string versionText)
-{
-	auto parsed = parseCopilotCliVersion(versionText);
-	if (!parsed.valid)
-		return false;
-
-	immutable uint[3] threshold = [1u, 0u, 39u];
-	foreach (i; 0 .. parsed.components.length)
-	{
-		if (parsed.components[i] > threshold[i])
-			return true;
-		if (parsed.components[i] < threshold[i])
-			return false;
-	}
-	return true;
-}
-
-private SdkPermissionResult permissionDecisionForCopilotVersion(string versionText)
-{
-	return copilotVersionUsesApproveOnce(versionText)
-		? SdkPermissionResult("approve-once")
-		: SdkPermissionResult("approved");
-}
-
 version (unittest) private void assertRejectedToolDispatchIsFatal(string[] messages...)
 {
 	import cydo.foundation.testing : drainNextTicks;
@@ -2795,13 +2680,6 @@ version (unittest) private void assertRejectedToolDispatchIsFatal(string[] messa
 	drainNextTicks();
 	assert(escaped is failure);
 	assert(connection.sentMessages.length == 0);
-}
-
-unittest
-{
-	assertRejectedToolDispatchIsFatal(
-		`{"jsonrpc":"2.0","id":1,"method":"tool.call","params":` ~
-		`{"sessionId":"dispatch-failure","toolCallId":"call-1","toolName":"cydo-Ask","arguments":{}}}`);
 }
 
 unittest
@@ -2852,51 +2730,6 @@ unittest
 		assert(outcome.rejectionMessage.length > 0);
 		if (expectedMessage.length > 0)
 			assert(outcome.rejectionMessage == expectedMessage);
-	}
-
-	foreach (toolError; [false, true])
-	{
-		auto connection = new TestCopilotConnection;
-		auto server = makeTestSdkProcess(connection);
-		auto dispatch = new Promise!McpResult;
-		auto session = new CopilotSession(server, 7, "legacy-exit",
-			"test-model", "/test/workdir", null,
-			(string tool, string tid, string itemId, JSONFragment args,
-				ToolCallCancellation cancellation) {
-				assert(itemId == "legacy-tool-call");
-				return dispatch;
-			});
-		server.registerSession("legacy-exit", session);
-
-		int delivered, failed, settlements;
-		session.onToolResultDelivered_ = (string tid, McpResult reply) {
-			assert(tid == "7" && reply.isError == toolError);
-			assert(reply.text == (toolError ? "tool error" : "mailbox event"));
-			if (reply.settleDelivery !is null)
-				reply.settleDelivery(true);
-			delivered++;
-		};
-		session.onToolResultDeliveryFailed_ = (string tid, McpResult reply) {
-			assert(tid == "7" && reply.isError == toolError);
-			if (reply.settleDelivery !is null)
-				reply.settleDelivery(false);
-			failed++;
-		};
-		SdkToolCallRequest request;
-		request.toolName = "cydo-Ask";
-		request.toolCallId = "legacy-tool-call";
-		request.arguments = jsonParse!(typeof(request.arguments))("{}");
-		session.handleToolCall(request).ignoreResult();
-		drainNextTicksAndDueTimers();
-		server.shutdown();
-		if (toolError)
-			dispatch.fulfill(McpResult("tool error", true));
-		else
-			dispatch.fulfill(McpResult("mailbox event", false, JSONFragment.init,
-				(bool accepted) { assert(!accepted); settlements++; }));
-		drainNextTicksAndDueTimers();
-		assert(delivered == 0 && failed == 1);
-		assert(settlements == (toolError ? 0 : 1));
 	}
 
 	// Withhold the auth response until the connection has no other requests.
@@ -3876,7 +3709,7 @@ unittest // Native external requests dispatch after acceptance and preceding out
 	}
 }
 
-version (unittest) private void checkCopilotHeldToolDelivery(bool legacy, bool failed)
+version (unittest) private void checkCopilotHeldToolDelivery(bool failed)
 {
 	import std.algorithm : canFind;
 	import cydo.foundation.testing : drainNextTicks;
@@ -3907,102 +3740,32 @@ version (unittest) private void checkCopilotHeldToolDelivery(bool legacy, bool f
 	};
 	test.echo();
 	test.tool();
-	if (legacy)
-	{
-		test.connection.receive(`{"jsonrpc":"2.0","id":123,"method":"tool.call","params":{"sessionId":"echo-order","toolCallId":"answer","toolName":"cydo-Answer","arguments":{}}}`);
-		test.event("tool.execution_complete", "answer-complete",
-			`{"toolCallId":"answer","success":true,"result":"done"}`);
-	}
-	else
-		test.event("external_tool.requested", "answer-requested",
-			`{"requestId":"request-answer","toolCallId":"answer","toolName":"cydo-Answer","arguments":{}}`);
+	test.event("external_tool.requested", "answer-requested",
+		`{"requestId":"request-answer","toolCallId":"answer","toolName":"cydo-Answer","arguments":{}}`);
 	dispatch.fulfill(McpResult("done"));
 	drainNextTicks();
-	if (legacy)
-	{
-		assert(test.connection.sentMessages.length == 1);
-		assert(test.connection.sentMessages[0].canFind(`"textResultForLlm":"done"`));
-	}
 	assert(test.order.length == 0, toJson(test.order));
 
 	test.connection.respond(test.request, test.success());
 	drainNextTicks();
-	if (!legacy)
-	{
-		auto delivery = test.connection.takeRequest("session.tools.handlePendingToolCall");
-		auto reply = failed
-			? JsonRpcResponse.failure(delivery.id, JsonRpcErrorCode.invalidRequest, "delivery refused")
-			: test.success();
-		test.connection.respond(delivery, reply);
-		drainNextTicks();
-	}
+	auto delivery = test.connection.takeRequest("session.tools.handlePendingToolCall");
+	auto reply = failed
+		? JsonRpcResponse.failure(delivery.id, JsonRpcErrorCode.invalidRequest, "delivery refused")
+		: test.success();
+	test.connection.respond(delivery, reply);
+	drainNextTicks();
 	assert(test.order == ["accepted", "user_message", "tool_start", "tool_completed",
 		"tool_result", failed ? "delivery failed" : "delivered"], toJson(test.order));
 }
 
 unittest // External tool delivery follows the held tool output.
 {
-	checkCopilotHeldToolDelivery(false, false);
+	checkCopilotHeldToolDelivery(false);
 }
 
 unittest // External tool delivery failure follows the held tool output.
 {
-	checkCopilotHeldToolDelivery(false, true);
-}
-
-unittest // Legacy tool.call replies on the wire before notifying the App.
-{
-	checkCopilotHeldToolDelivery(true, false);
-}
-
-unittest // SDK exit cannot undo a legacy tool reply sent before the echo was released.
-{
-	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
-	import std.algorithm : canFind;
-
-	auto dispatch = new Promise!McpResult;
-	auto test = new TestCopilotEchoOrder(true, (string tool, string tid, string itemId,
-		JSONFragment args, ToolCallCancellation cancellation) {
-		assert(tool == "Answer" && itemId == "answer");
-		return dispatch;
-	});
-	bool[] settlements;
-	int failures, redeliveries;
-	test.session.onToolResultDelivered_ = (string tid, McpResult reply) {
-		if (reply.settleDelivery !is null)
-			reply.settleDelivery(true);
-	};
-	test.session.onToolResultDeliveryFailed_ = (string tid, McpResult reply) {
-		failures++;
-		if (reply.settleDelivery !is null)
-			reply.settleDelivery(false);
-	};
-
-	test.echo();
-	test.tool();
-	test.connection.receive(`{"jsonrpc":"2.0","id":123,"method":"tool.call","params":{"sessionId":"echo-order","toolCallId":"answer","toolName":"cydo-Answer","arguments":{}}}`);
-	test.event("tool.execution_complete", "answer-complete",
-		`{"toolCallId":"answer","success":true,"result":"done"}`);
-	dispatch.fulfill(McpResult("done", false, JSONFragment.init, (bool delivered) {
-		settlements ~= delivered;
-		// A failed delivery puts a still-deliverable event back in the mailbox.
-		if (!delivered)
-			redeliveries++;
-	}));
-	drainNextTicks();
-
-	assert(!test.server.dead && test.order.length == 0, toJson(test.order));
-	assert(test.connection.sentMessages.length == 1, toJson(test.connection.sentMessages));
-	auto reply = test.connection.sentMessages[0];
-	assert(reply.canFind(`"id":123`) && reply.canFind(`"textResultForLlm":"done"`)
-		&& reply.canFind(`"resultType":"success"`), reply);
-
-	test.server.confirmedExit(42);
-	drainNextTicksAndDueTimers();
-	assert(test.order.canFind("exit") && test.rejections.length == 0, toJson(test.order));
-	assert(settlements == [true] && failures == 0 && redeliveries == 0,
-		"Legacy tool reply settlement: " ~ toJson(settlements)
-		~ ", failures: " ~ toJson(failures) ~ ", redeliveries: " ~ toJson(redeliveries));
+	checkCopilotHeldToolDelivery(true);
 }
 
 unittest // Two sends can overlap while their acceptance replies are pending.
@@ -4034,7 +3797,6 @@ unittest // Two sends can overlap while their acceptance replies are pending.
 	assert(test.order == ["accepted", "nonce", "accepted second", "second-nonce"],
 		toJson(test.order));
 }
-
 
 unittest // A replay cannot consume an identical second send.
 {
@@ -4159,30 +3921,6 @@ unittest
 				toJson(test.rejections));
 		}
 	}
-}
-
-unittest
-{
-	assert(!copilotVersionUsesApproveOnce("1.0.9"));
-	assert(!copilotVersionUsesApproveOnce("1.0.38"));
-	assert(copilotVersionUsesApproveOnce("1.0.39"));
-	assert(copilotVersionUsesApproveOnce("1.0.40"));
-}
-
-unittest
-{
-	import std.algorithm : canFind;
-
-	auto session = new CopilotSession(null, 1, "session-123", "", ".");
-	session.startReplay();
-
-	SdkEvent event;
-	event.timestamp = "2026-03-30T14:29:14.993Z";
-	event.type = "session.start";
-	event.data = jsonParse!(typeof(event.data))(`{"copilotVersion":"1.0.39"}`);
-	session.handleEvent(event);
-
-	assert(session.copilotVersion_ == "1.0.39");
 }
 
 unittest
@@ -4458,51 +4196,6 @@ unittest
 	assert(boundaries[0].kind == PersistedHistoryBoundaryKind.user);
 }
 
-unittest
-{
-	@JSONPartial
-	struct SerializedPermissionRequest
-	{
-		string sessionId;
-		string requestId;
-		@JSONPartial struct ResultPayload { string kind; }
-		ResultPayload result;
-	}
-
-	void assertPayloadKind(string versionText, string expectedKind)
-	{
-		HandlePermissionRequestParams params;
-		params.sessionId = "session-123";
-		params.requestId = "request-456";
-		params.result    = permissionDecisionForCopilotVersion(versionText);
-
-		auto json = toJson(params);
-		auto expected = format(
-			`{"sessionId":"session-123","requestId":"request-456","result":{"kind":"%s"}}`,
-			expectedKind,
-		);
-		assert(
-			json == expected,
-			format(
-				"session.permissions.handlePendingPermissionRequest payload mismatch for version '%s': %s",
-				versionText,
-				json,
-			),
-		);
-
-		auto payload = jsonParse!SerializedPermissionRequest(json);
-		assert(payload.sessionId == "session-123");
-		assert(payload.requestId == "request-456");
-		assert(payload.result.kind == expectedKind);
-	}
-
-	assertPayloadKind("1.0.9", "approved");
-	assertPayloadKind("1.0.39", "approve-once");
-	assertPayloadKind("1.0.40", "approve-once");
-	assertPayloadKind("", "approved");
-	assertPayloadKind("1.0.x", "approved");
-}
-
 // ---- Session create/resume param structs ----
 
 private struct ToolDefinition
@@ -4545,7 +4238,7 @@ private struct SessionResumeParams
 /// Build tool definitions JSON array for session.create params.
 /// Only includes tools if an MCP socket is configured (tools backend is available).
 /// Tool names use `cydo-` prefix to avoid collisions with built-in or third-party tools.
-/// The prefix is stripped to canonical names for dispatch (handleToolCall), and structured
+/// The prefix is stripped to canonical names for dispatch, and structured
 /// tool_server/tool_source fields are set for UI events.
 string buildToolDefinitions(SessionConfig config)
 {
@@ -4904,7 +4597,8 @@ unittest
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 
 	foreach (ending; ["pending ping", "answered ping", "ping error",
-		"ping error before EOF", "unsupported version before EOF"])
+		"ping error before EOF", "unsupported version before EOF",
+		"malformed version", "malformed version before EOF"])
 	{
 		auto previousLog = stdThreadLocalLog;
 		scope (exit) stdThreadLocalLog = previousLog;
@@ -4948,13 +4642,21 @@ unittest
 		}
 		if (ending == "unsupported version before EOF")
 		{
-			diagnostic = "Copilot SDK protocol version is unsupported";
+			diagnostic = "Copilot CLI speaks SDK protocol 3; CyDo requires protocol 4 (Copilot CLI 1.0.123 or newer)";
 			JsonRpcResponse unsupported;
 			unsupported.result = jsonParse!(typeof(unsupported.result))(
-				`{"message":"health check","timestamp":0,"protocolVersion":1}`);
+				`{"message":"health check","timestamp":"2026-07-24T00:00:00Z","protocolVersion":3}`);
 			connection.respond(ping, unsupported);
 		}
-		if (ending != "ping error")
+		if (ending == "malformed version" || ending == "malformed version before EOF")
+		{
+			diagnostic = "Can't parse int from boolean";
+			JsonRpcResponse malformed;
+			malformed.result = jsonParse!(typeof(malformed.result))(
+				`{"message":"health check","timestamp":"2026-07-24T00:00:00Z","protocolVersion":true}`);
+			connection.respond(ping, malformed);
+		}
+		if (ending != "ping error" && ending != "malformed version")
 			connection.disconnect("shared SDK EOF", DisconnectType.graceful);
 		drainNextTicks();
 		assert(sdk.state == SdkProcess.State.retiring && failures.length == 0);
@@ -5132,7 +4834,7 @@ version (unittest) private void respondToTestSdkPing(TestCopilotConnection conne
 {
 	JsonRpcResponse response;
 	response.result = jsonParse!(typeof(response.result))(
-		`{"message":"health check","timestamp":0,"protocolVersion":2}`);
+		`{"message":"health check","timestamp":"2026-07-24T00:00:00Z","protocolVersion":4}`);
 	connection.respond(ping, response);
 }
 
@@ -5630,7 +5332,7 @@ unittest
 	server = new SdkProcess(SandboxInitLaunch([], ["sh", "-c", q"SCRIPT
 trap 'touch "$1"; exit 42' TERM
 IFS= read -r ping || exit 1
-payload='{"jsonrpc":"2.0","id":1,"result":{"message":"ready","timestamp":0,"protocolVersion":2}}'
+payload='{"jsonrpc":"2.0","id":1,"result":{"message":"ready","timestamp":"2026-07-24T00:00:00Z","protocolVersion":4}}'
 printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
 while ! test -f "$4"; do :; done
 exec 0<&-
@@ -5748,48 +5450,90 @@ unittest
 	}
 }
 
+@("Copilot translates session warnings identically live and in history")
 unittest
 {
 	import cydo.foundation.testing : drainNextTicksAndDueTimers;
 
-	foreach (closure; ["retirement", "end", "route exit", "ending", "detached"])
+	enum warning = `{"type":"session.warning","id":"warning-id","timestamp":"2026-07-24T00:00:00Z",`
+		~ `"data":{"warningType":"context_limit","message":"Review *settings*\n[details]"}}`;
+
+	auto connection = new TestCopilotConnection;
+	auto owner = makeTestSdkProcess(connection);
+	auto session = new CopilotSession(owner, 1, "warning-test", "model", "/work");
+	owner.registerSession("warning-test", session);
+	session.onSessionStarted("model", "/work");
+	string[] emitted;
+	session.onOutput = (TranslatedEvent event) { emitted ~= event.translated; };
+	connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":`
+		~ `{"sessionId":"warning-test","event":` ~ warning ~ `}}`);
+	drainNextTicksAndDueTimers();
+
+	auto replayed = (new CopilotAgent).createHistoryReplay().translateHistoryLine(warning, 1);
+	assert(emitted.length == 1, toJson(emitted));
+	assert(replayed.length == 1);
+	auto notice = jsonParse!AgentNoticeEvent(emitted[0]);
+	assert(notice == jsonParse!AgentNoticeEvent(replayed[0].translated));
+	assert(notice.type == "agent/notice");
+	assert(notice.uuid == "warning-id");
+	assert(notice.severity == TaskDiagnosticSeverity.warning);
+	assert(notice.subject == "Copilot warning (context_limit)");
+	assert(notice.body == "Review &#42;settings&#42;&#10;&#91;details&#93;");
+}
+
+@("Copilot ignores known informational SDK events and reports unknown events")
+unittest
+{
+	import cydo.foundation.testing : drainNextTicksAndDueTimers;
+	import cydo.protocol : AgentUnrecognizedEvent;
+
+	auto connection = new TestCopilotConnection;
+	auto owner = makeTestSdkProcess(connection);
+	auto session = new CopilotSession(owner, 1, "event-test", "model", "/work");
+	owner.registerSession("event-test", session);
+	session.onSessionStarted("model", "/work");
+	string[] emitted;
+	session.onOutput = (TranslatedEvent event) { emitted ~= event.translated; };
+
+	void sendEvent(string type)
 	{
-		auto connection = new TestCopilotConnection;
-		auto server = makeTestSdkProcess(connection, false, false);
-		auto session = new CopilotSession(server, 1, "permission-test", "model", "/work");
-		server.registerSession("permission-test", session);
-		session.onSessionStarted("model", "/work");
-		JsonRpcResponse permission()
-		{
-			connection.receive(`{"jsonrpc":"2.0","id":103,"method":"permission.request","params":{"sessionId":"permission-test","kind":"shell","toolCallId":"test"}}`);
-			drainNextTicksAndDueTimers();
-			assert(connection.sentMessages.length == 1);
-			auto response = jsonParse!JsonRpcResponse(connection.sentMessages[0]);
-			connection.sentMessages = null;
-			return response;
-		}
-		auto response = permission();
-		assert(!response.isError && jsonParse!SdkPermissionResult(toJson(response.result)).kind == "approved");
-		if (closure == "retirement")
-			server.shutdown();
-		else if (closure == "route exit")
-			session.handleExit(0);
-		else if (closure == "ending")
-			session.beginEnding(EndingCause.requested, "Ending for test");
-		else if (closure == "detached")
-			server.unregisterSession("permission-test");
-		else
-		{
-			session.end(EndMode.finishTurn);
-			connection.takeRequest("session.abort");
-		}
-		response = permission();
-		assert(!response.isError);
-		assert(jsonParse!SdkPermissionResult(toJson(response.result)).kind
-			== "denied-no-approval-rule-and-could-not-request-from-user");
-		server.confirmedExit(0);
+		connection.receive(`{"jsonrpc":"2.0","method":"session.event","params":`
+			~ `{"sessionId":"event-test","event":{"id":` ~ toJson(type)
+			~ `,"timestamp":"2026-07-24T00:00:00Z","type":` ~ toJson(type)
+			~ `,"data":{}}}}`);
 		drainNextTicksAndDueTimers();
 	}
+
+	foreach (type; [
+		"commands.changed",
+		"session.managed_settings_resolved",
+		"session.skills_loaded",
+		"session.mcp_servers_loaded",
+		"session.mcp_server_status_changed",
+		"session.custom_agents_updated",
+		"instruction.update",
+		"system.message",
+		"model.call_start",
+		"model.model_call_started",
+		"model.call_finished",
+		"model.call_final_result",
+		"assistant.message_start",
+		"assistant.tool_call_delta",
+		"assistant.idle",
+		"session.usage_checkpoint",
+		"session.indexed_search",
+		"prompt_cache_prefix_change",
+	])
+	{
+		sendEvent(type);
+		assert(emitted.length == 0, "Unexpected output for " ~ type ~ ": " ~ toJson(emitted));
+	}
+
+	sendEvent("test.unlisted_event");
+	assert(emitted.length == 1, toJson(emitted));
+	auto unknown = jsonParse!AgentUnrecognizedEvent(emitted[0]);
+	assert(unknown.type == "agent/unrecognized");
+	assert(unknown.reason == "unknown copilot event: test.unlisted_event");
 }
 
 @("Copilot event permissions get typed decisions for live, ending and detached routes")
@@ -5836,7 +5580,7 @@ unittest
 	sendPermissionEvent();
 	assert(connection.sentMessages.length == 0);
 	session.replayMode = false;
-	expectPermission("approved");
+	expectPermission("approve-once");
 	enum denied = "denied-no-approval-rule-and-could-not-request-from-user";
 	session.beginEnding(EndingCause.requested, "Ending for test");
 	expectPermission(denied);
@@ -5874,7 +5618,7 @@ unittest
 	owner = new SdkProcess(SandboxInitLaunch([], ["sh", "-c",
 		q"SCRIPT
 IFS= read -r header || exit 1
-payload='{"jsonrpc":"2.0","id":1,"result":{"message":"ready","timestamp":0,"protocolVersion":2}}'
+payload='{"jsonrpc":"2.0","id":1,"result":{"message":"ready","timestamp":"2026-07-24T00:00:00Z","protocolVersion":4}}'
 printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
 while ! test -f "$3"; do :; done
 exec 3< "$1" 4> "$2"
@@ -5936,7 +5680,7 @@ unittest
 			read_frame || exit 10
 			case "$request" in *'"method":"ping"'*'"id":1'*) ;; *) exit 11 ;; esac
 			if test "$2" = session.resume; then
-				send_frame '{"jsonrpc":"2.0","id":1,"result":{"message":"health check","timestamp":0,"protocolVersion":2}}'
+				send_frame '{"jsonrpc":"2.0","id":1,"result":{"message":"health check","timestamp":"2026-07-24T00:00:00Z","protocolVersion":4}}'
 				read_frame || exit 12
 				case "$request" in *'"method":"auth.getStatus"'*'"id":2'*) ;; *) exit 13 ;; esac
 				send_frame '{"jsonrpc":"2.0","id":2,"result":{"isAuthenticated":true,"login":"test"}}'

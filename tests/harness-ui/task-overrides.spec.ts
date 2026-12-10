@@ -46,7 +46,7 @@ test("a new task keeps its preset title and custom model across resume", async (
   const models = {
     claude: "claude-sonnet-4-20250514",
     codex: "codex-mini-latest",
-    copilot: "gpt-4.1",
+    copilot: "claude-sonnet-4.5",
     pi: "anthropic/claude-opus-4-6",
     agy: "gemini-4-carbon",
   } as const;

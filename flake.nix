@@ -372,15 +372,15 @@
           };
 
           # Copilot CLI — pre-built binary from GitHub releases
-          copilotVersion = "1.0.9";
+          copilotVersion = "1.0.123";
           copilotSrc = {
             x86_64-linux = {
               url = "https://github.com/github/copilot-cli/releases/download/v${copilotVersion}/copilot-linux-x64.tar.gz";
-              hash = "sha256-FwRLHgibSeqOuq142SRIuPbIw8YVHgSgmwuH41kvWD0=";
+              hash = "sha256-v3W9lg3G4zuCk7yDi/cOBCXWPh+P+Lja6M3gDiSz8QM=";
             };
             aarch64-linux = {
               url = "https://github.com/github/copilot-cli/releases/download/v${copilotVersion}/copilot-linux-arm64.tar.gz";
-              hash = "sha256-YFaVWsztnMBG3xo4DSAPzlEAMTPLRCYUt34G8M7/yls=";
+              hash = "sha256-yw/UmoAaV3yG3cW/hg9CjRKPGKHLnobFgPRXUSNdJ0w=";
             };
           }.${system} or (throw "Copilot CLI: unsupported system ${system}");
 
@@ -388,24 +388,18 @@
             pname = "copilot-cli";
             version = copilotVersion;
             src = pkgs.fetchurl { inherit (copilotSrc) url hash; };
-            dontStrip = true;
-            dontPatchELF = true;
+            nativeBuildInputs = [ pkgs.patchelf ];
+            # Preserve the embedded application and let the launcher re-exec itself.
             dontFixup = true;
             unpackPhase = ''tar xzf $src'';
             installPhase = ''
-              mkdir -p $out/bin $out/lib
-              install -m755 copilot $out/lib/copilot
-              INTERP=$(cat $NIX_CC/nix-support/dynamic-linker)
-              LIB_PATH="${pkgs.lib.makeLibraryPath [
-                pkgs.stdenv.cc.cc.lib
-                pkgs.glibc
-              ]}"
-              cat > $out/bin/copilot <<EOF
-#!/bin/sh
-export COPILOT_RUN_APP=1
-exec $INTERP --library-path $LIB_PATH $out/lib/copilot "\$@"
-EOF
-              chmod +x $out/bin/copilot
+              install -Dm755 copilot "$out/bin/copilot"
+              # The runtime addon's dlopen of libcrypto does not inherit DT_RUNPATH.
+              # Its embedded OpenSSL fallback rejects the relocated ELF image.
+              patchelf --force-rpath \
+                --set-interpreter "$(cat "$NIX_CC/nix-support/dynamic-linker")" \
+                --set-rpath "${pkgs.lib.makeLibraryPath [ pkgs.stdenv.cc.cc.lib pkgs.glibc pkgs.openssl ]}" \
+                "$out/bin/copilot"
             '';
             meta.platforms = [ "x86_64-linux" "aarch64-linux" ];
           };
@@ -1342,7 +1336,7 @@ EOF
                 http://127.0.0.1:9001/ '{"error":"Use CONNECT for HTTPS"} 400' 0.5 "$readinessDeadline"
 
               export HTTPS_PROXY=http://127.0.0.1:9001
-              export NODE_TLS_REJECT_UNAUTHORIZED=0
+              export CYDO_TEST_COPILOT_CA="$src/mock-api/certs/proxy.crt"
               export COPILOT_GITHUB_TOKEN=gho_mock_oauth_token
               ''}
 

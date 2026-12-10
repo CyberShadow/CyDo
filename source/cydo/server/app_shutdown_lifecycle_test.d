@@ -432,7 +432,7 @@ unittest
 		auto sdk = new SdkProcess(SandboxInitLaunch([], ["sh", "-c", q"SCRIPT
 trap 'exit 0' TERM
 IFS= read -r ping || exit 1
-payload='{"jsonrpc":"2.0","id":1,"result":{"message":"ready","timestamp":0,"protocolVersion":2}}'
+payload='{"jsonrpc":"2.0","id":1,"result":{"message":"ready","timestamp":"2026-07-24T00:00:00Z","protocolVersion":4}}'
 printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
 while IFS= read -r line; do :; done
 SCRIPT"]), null, null, "copilot-shutdown", {
@@ -567,7 +567,7 @@ unittest
 		auto mcp = cast(ShutdownTestMcpServer) app.transport.mcpServer;
 		auto sdk = new SdkProcess(SandboxInitLaunch([], ["sh", "-c", q"SCRIPT
 read -r header
-payload='{"jsonrpc":"2.0","id":1,"result":{"message":"health check","timestamp":0,"protocolVersion":2}}'
+payload='{"jsonrpc":"2.0","id":1,"result":{"message":"health check","timestamp":"2026-07-24T00:00:00Z","protocolVersion":4}}'
 printf 'Content-Length: %d\r\n\r\n%s' "${#payload}" "$payload"
 while ! test -f "$1"; do sleep 0.02; done
 exec 1>&-

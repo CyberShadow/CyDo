@@ -21,7 +21,7 @@ import type { SpawnOptions } from "node:child_process";
 import { test, expect } from "../playwright-fixtures";
 import { execFileSync } from "child_process";
 import { randomUUID } from "node:crypto";
-import { copyFileSync, globSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync } from "fs";
+import { copyFileSync, globSync, mkdirSync, readFileSync, rmSync, symlinkSync } from "fs";
 import { writeTestConfig } from "../lib/config";
 import { activeStatusBand } from "./fixtures";
 
@@ -566,15 +566,15 @@ test(
           XDG_CONFIG_HOME: `${workerHome}/.config`,
           XDG_DATA_HOME: `${workDir}/data`,
           COPILOT_HOME: profileRoot,
+          SSL_CERT_FILE: process.env.CYDO_TEST_COPILOT_CA,
         },
         timeout: hangTimeout,
       });
 
       const stateDir = `${profileRoot}/session-state`;
-      const sessions = readdirSync(stateDir, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory());
-      expect(sessions).toHaveLength(1);
-      const history = readFileSync(`${stateDir}/${sessions[0].name}/events.jsonl`, "utf8")
+      const histories = globSync("*/events.jsonl", { cwd: stateDir });
+      expect(histories).toHaveLength(1);
+      const history = readFileSync(`${stateDir}/${histories[0]}`, "utf8")
         .trimEnd().split("\n").map((line) => JSON.parse(line));
       expect(history).toEqual(expect.arrayContaining([
         expect.objectContaining({
