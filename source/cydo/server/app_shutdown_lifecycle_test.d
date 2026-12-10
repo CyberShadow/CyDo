@@ -2,6 +2,8 @@ module cydo.server.app_shutdown_lifecycle_test;
 
 version (unittest):
 
+import cydo.foundation.testing.websocket : TestWebSocket;
+
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
@@ -145,8 +147,7 @@ version (unittest)
 	import std.file : exists, mkdirRecurse, remove, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 	import std.process : environment, execute;
-	import ae.net.asockets : ConnectionState, IConnection;
-	import ae.sys.dataset : joinData;
+	import ae.net.asockets : ConnectionState;
 	import ae.utils.array : as;
 
 	import cydo.agent.contract : SessionConfig;
@@ -319,40 +320,6 @@ unittest
 	import ae.utils.array : as;
 	import std.algorithm : canFind;
 
-	class StubWebSocketAdapter : WebSocketAdapter
-	{
-		string[] sent;
-
-		this()
-		{
-			super(new class IConnection
-			{
-				ConnectionState state_ = ConnectionState.connected;
-				void delegate(string, DisconnectType) disconnectHandler;
-
-				@property ConnectionState state() { return state_; }
-				void send(scope Data[] data, int priority) {}
-				void disconnect(string reason, DisconnectType type)
-				{
-					state_ = ConnectionState.disconnected;
-					disconnectHandler(reason, type);
-				}
-				@property void handleConnect(void delegate() value) {}
-				@property void handleReadData(void delegate(Data) value) {}
-				@property void handleDisconnect(void delegate(string, DisconnectType) value)
-				{
-					disconnectHandler = value;
-				}
-				@property void handleBufferFlushed(void delegate() value) {}
-			});
-		}
-
-		override void send(scope Data[] data, int priority)
-		{
-			sent ~= cast(string) data.joinData().toGC().as!string;
-		}
-	}
-
 	enum tid = 91;
 	auto configScratch = TestDir("a");
 	auto app = new App(configScratch.path);
@@ -365,8 +332,8 @@ unittest
 	app.tasks[tid].taskType = "implement";
 	app.tasks[tid].processQueue = new TaskProcessQueue(
 		(ProcessState state) => resolve(state), ProcessState.Alive);
-	auto ws = new StubWebSocketAdapter;
-	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto ws = new TestWebSocket;
+	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	app.clientHub.add(ws);
 	app.clientHub.subscribe(ws, tid);
 
@@ -541,6 +508,8 @@ unittest
 		withAgentProcessRegistryForTest({
 			auto projectScratch = TestDir("a");
 			auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+			scope (exit)
+				fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 			auto app = fixture.app;
 			auto task = fixture.tid in app.tasks;
 			app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
@@ -831,10 +800,10 @@ unittest
 		lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
 		recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
 	));
-	auto socket = new SubmissionCaptureWebSocket;
+	auto socket = new TestWebSocket;
+	scope(exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	app.clientHub.add(socket);
 	app.clientHub.subscribe(socket, tid);
-	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
 
 	app.handleWsMessage(socket, `{"type":"request_history","tid":74,"max_events":2,"start_before":4}`);
 
@@ -853,9 +822,9 @@ unittest
 	assert(error.message == "History start_before exceeds history length");
 	assert(app.clientHub.isSubscribed(socket, tid));
 
-	auto fresh = new SubmissionCaptureWebSocket;
+	auto fresh = new TestWebSocket;
+	scope(exit) fresh.disconnectIfConnected("test complete", DisconnectType.requested);
 	app.clientHub.add(fresh);
-	scope(exit) fresh.disconnect("test complete", DisconnectType.requested);
 	enum outside = `{"type":"request_history","tid":74,"max_events":2,"start_before":7}`;
 	app.handleWsMessage(fresh, outside);
 	assert(fresh.sent.length == 1);
@@ -1014,10 +983,10 @@ unittest
 		assert(app.countTaskListChildrenOf(tid) == bulkCounts[tid],
 			"Single-task and bulk child counts agree");
 
-	auto ws = new SubmissionCaptureWebSocket;
+	auto ws = new TestWebSocket;
 	scope(exit)
 	{
-		ws.disconnect("test complete", DisconnectType.requested);
+		ws.disconnectIfConnected("test complete", DisconnectType.requested);
 		app.clientHub.remove(ws);
 	}
 	app.onWebSocketAccepted(ws);
@@ -1137,7 +1106,7 @@ unittest
 
 	auto scratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(scratch.path);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -1163,7 +1132,7 @@ unittest
 
 	auto scratch = TestDir("codex-undo-availability");
 	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(scratch.path);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -1192,7 +1161,7 @@ unittest
 
 	auto scratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(scratch.path);
 	auto app = fixture.app;
 	app.config.system_keyword = "SYSTEM";

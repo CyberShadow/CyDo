@@ -3,6 +3,8 @@ module cydo.web.history_delivery_test;
 version (unittest):
 
 import std.algorithm : canFind;
+import cydo.foundation.testing.websocket : TestWebSocket;
+
 import std.format : format;
 import std.path : buildPath;
 import std.string : representation;
@@ -23,7 +25,7 @@ import cydo.protocol : TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent,
 import cydo.agent.contract : HistoryAccess, TaskHistoryResolution;
 import cydo.workflow.history.operations : HistoryBoundaryEvent;
 import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture, HistoryBroadcastPlan,
-	HistoryEventPipeline, HistoryEventPipelineHost, ResourceFeedPipelineFixture, StubWebSocketAdapter,
+	HistoryEventPipeline, HistoryEventPipelineHost, ResourceFeedPipelineFixture,
 	SyntheticResourceReplayAgent, finishEnrichmentHistoryRead;
 
 unittest
@@ -72,8 +74,8 @@ unittest
 	auto operationsFrame = toJson(HistoryOperationsMessage("history_operations", tid, operations));
 	auto endFrame = toJson(TaskHistoryEndMessage("task_history_end", tid));
 
-	auto ws = new StubWebSocketAdapter();
-	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto ws = new TestWebSocket();
+	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto hub = new ClientHub();
 	hub.add(ws);
 
@@ -154,8 +156,8 @@ unittest
 	enum body = "The Codex session is unavailable.";
 	auto td = TaskData(tid, "local", "/tmp");
 	td.history.reset(Watermark.none());
-	auto ws = new StubWebSocketAdapter();
-	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto ws = new TestWebSocket();
+	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto hub = new ClientHub();
 	hub.add(ws);
 	hub.subscribe(ws, tid);
@@ -277,8 +279,8 @@ unittest
 			recordUnavailable(t, resolution);
 			pipeline.appendTaskDiagnostic(t, "Failed to load session history", "");
 		};
-		auto ws = new StubWebSocketAdapter();
-		scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+		auto ws = new TestWebSocket();
+		scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto hub = new ClientHub;
 		hub.add(ws);
 		pipeline.host_.subscribe = &hub.subscribe;
@@ -377,8 +379,8 @@ unittest
 	import cydo.web.client_hub : ClientHub;
 
 	auto fixture = new DriverHistoryPipelineFixture;
-	auto ws = new StubWebSocketAdapter;
-	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto ws = new TestWebSocket;
+	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 	fixture.pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 	fixture.pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
@@ -440,8 +442,8 @@ unittest
 
 	auto f = new DriverHistoryPipelineFixture;
 	auto hub = new ClientHub;
-	auto ws = new StubWebSocketAdapter;
-	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto ws = new TestWebSocket;
+	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	hub.add(ws);
 	auto pipeline = f.pipeline;
 	pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int tid) => event;
@@ -495,14 +497,16 @@ version (unittest) private final class ResourceHistoryTabs
 	import cydo.web.client_hub : ClientHub;
 
 	ClientHub hub;
-	StubWebSocketAdapter requester;
-	StubWebSocketAdapter survivor;
+	TestWebSocket requester;
+	TestWebSocket survivor;
 
 	this(HistoryEventPipeline pipeline)
 	{
 		hub = new ClientHub;
-		requester = new StubWebSocketAdapter;
-		survivor = new StubWebSocketAdapter;
+		requester = new TestWebSocket;
+		scope (failure) requester.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
+		survivor = new TestWebSocket;
+		scope (failure) survivor.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 		hub.add(requester);
 		hub.add(survivor);
 		pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
@@ -520,8 +524,8 @@ version (unittest) private final class ResourceHistoryTabs
 
 	void close()
 	{
-		requester.disconnect("test complete", DisconnectType.requested);
-		survivor.disconnect("test complete", DisconnectType.requested);
+		requester.disconnectIfConnected("test complete", DisconnectType.requested);
+		survivor.disconnectIfConnected("test complete", DisconnectType.requested);
 	}
 
 	static void assertRows(int tid, string[] frames, string[] expected)
@@ -569,8 +573,8 @@ unittest
 			assert(0, "The superseded read cannot publish its error");
 		};
 		auto first = tabs.requester;
-		auto second = new StubWebSocketAdapter;
-		scope (exit) second.disconnect("test complete", DisconnectType.requested);
+		auto second = new TestWebSocket;
+		scope (exit) second.disconnectIfConnected("test complete", DisconnectType.requested);
 		pipeline.handleRequestHistory(first, f.tid);
 		auto access = f.resolution.requireAccess();
 		access.profile = NativeHistoryProfile(access.agent.driver, "/new-profile");
@@ -638,8 +642,8 @@ unittest
 	auto profile = NativeHistoryProfile(agent.driver, root);
 	auto target = HistoryTarget(task.resource.kind, task.resource.id);
 	auto hub = new ClientHub;
-	auto ws = new StubWebSocketAdapter;
-	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto ws = new TestWebSocket;
+	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	hub.add(ws);
 
 	auto pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
@@ -923,9 +927,9 @@ unittest
 	scope (exit) tabs.close();
 	pipeline.host_.resourceFeedActivity = (int) {};
 	openProvisionalResourceTabs(f, tabs);
-	auto queued = new StubWebSocketAdapter;
+	auto queued = new TestWebSocket;
+	scope (exit) queued.disconnectIfConnected("test complete", DisconnectType.requested);
 	tabs.hub.add(queued);
-	scope (exit) queued.disconnect("test complete", DisconnectType.requested);
 
 	pipeline.resolveResource(f.tid);
 	assert(f.task.history.needsResourceRecheck);
@@ -1118,15 +1122,12 @@ unittest
 		reloads++;
 	};
 
-	auto first = new StubWebSocketAdapter;
-	auto concurrent = new StubWebSocketAdapter;
-	auto second = new StubWebSocketAdapter;
-	scope (exit)
-	{
-		first.disconnect("test complete", DisconnectType.requested);
-		concurrent.disconnect("test complete", DisconnectType.requested);
-		second.disconnect("test complete", DisconnectType.requested);
-	}
+	auto first = new TestWebSocket;
+	scope (exit) first.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto concurrent = new TestWebSocket;
+	scope (exit) concurrent.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto second = new TestWebSocket;
+	scope (exit) second.disconnectIfConnected("test complete", DisconnectType.requested);
 	pipeline.handleRequestHistory(first, f.tid);
 	pipeline.handleRequestHistory(concurrent, f.tid);
 	drainNextTicks();

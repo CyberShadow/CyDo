@@ -2,6 +2,8 @@ module cydo.server.app_archive_discovery_import_test;
 
 version (unittest):
 
+import cydo.foundation.testing.websocket : TestWebSocket;
+
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
@@ -172,7 +174,7 @@ unittest
 	enum uuid = "00000000-0000-4000-8000-000000000001";
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto mirrorScratch = fixture.attachClaudeMirror(tid);
@@ -199,7 +201,7 @@ unittest
 	enum uuid = "00000000-0000-4000-8000-000000000001";
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto mirrorScratch = fixture.attachClaudeMirror(tid);
@@ -241,7 +243,7 @@ unittest
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
@@ -260,7 +262,7 @@ unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.config.system_keyword = "SYSTEM";
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
@@ -398,7 +400,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto td = &app.tasks[fixture.tid];
 	// Use the fixture's Codex agent, which receives task instructions as user messages.
@@ -445,7 +447,7 @@ unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new DriverHistoryTurnFixture(projectScratch.path);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto td = fixture.td;
 	fixture.base.app.onTaskTurnCompletedAlive(fixture.base.tid);
 	assert(td.status == TaskStatus.alive && td.needsAttention);
@@ -464,7 +466,7 @@ unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
 		fixture.app.agentsByName["claude"];
@@ -484,7 +486,7 @@ unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
 		fixture.app.agentsByName["claude"];
@@ -516,7 +518,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new DriverHistoryTurnFixture(projectScratch.path);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.base.app;
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, definitions, (string name) => [name]);
 	auto td = fixture.td;
@@ -543,7 +545,7 @@ unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new DriverHistoryTurnFixture(projectScratch.path);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto td = fixture.td;
 	fixture.base.app.onTaskTurnCompletedAlive(fixture.base.tid);
 	assert(fixture.reads.length == 1);
@@ -582,8 +584,8 @@ unittest
 	task.agentName = "codex";
 	app.config.agents[task.agentName] = AgentConfig(driver: SetInfo!AgentDriver(AgentDriver.codex, true));
 	app.agentsByName[task.agentName] = agent;
-	auto ws = new SubmissionCaptureWebSocket;
-	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto ws = new TestWebSocket;
+	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	app.clientHub.add(ws);
 	app.clientHub.subscribe(ws, tid, Nullable!HistoryOperations(
 		app.historyOperationsForTask(tid)));
@@ -620,7 +622,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto agent = new DriverHistoryTestAgent;
 	auto access = HistoryAccess.driverServed(agent,
@@ -662,7 +664,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto agent = new CopilotAgent;
 	agent.setSystemKeyword(app.config.system_keyword);
@@ -731,9 +733,9 @@ unittest
 	auto agent = new CapabilityTestAgent;
 	app.taskSessionRunner = makeTestTaskSessionRunner(TaskSessionRunnerHost(getTask: (int tid) => tid in app.tasks, taskAgent: &app.taskAgent));
 	app.historyPipeline = new HistoryEventPipeline(HistoryEventPipelineHost(getTask: (int tid) => tid in app.tasks));
-	auto socket = new SubmissionCaptureWebSocket;
+	auto socket = new TestWebSocket;
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	app.clientHub.add(socket);
-	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
 	AgentConfig testConfig;
 	testConfig.driver = SetInfo!AgentDriver(AgentDriver.claude, true);
 	app.config.agents["test"] = testConfig;
@@ -834,9 +836,9 @@ unittest
 	{
 		auto scratch = TestDir("owned-import-offer");
 		auto fixture = new CodexOfferFixture(scratch.path);
+		scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto app = fixture.app;
 		auto socket = fixture.base.socket;
-		scope (exit) socket.disconnect("test complete", DisconnectType.requested);
 		auto task = &app.tasks[fixture.base.tid];
 		task.agentName = "test";
 		task.projectPath = app.tasks[fixture.tid].projectPath;
@@ -923,9 +925,9 @@ unittest
 	{
 		auto scratch = TestDir("import-ownership-publication");
 		auto fixture = new CodexOfferFixture(scratch.path);
+		scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto app = fixture.app;
 		auto socket = fixture.base.socket;
-		scope (exit) socket.disconnect("test complete", DisconnectType.requested);
 		auto task = &app.tasks[fixture.base.tid];
 		task.agentName = "test";
 		auto agent = app.taskAgent(task).require();
@@ -987,7 +989,7 @@ unittest
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto queue = app.tasks[tid].processQueue;
@@ -1015,7 +1017,7 @@ unittest
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto createdAt = app.tasks[tid].createdAt;
@@ -1044,7 +1046,7 @@ unittest
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto generation = app.tasks[tid].history.generation;
@@ -1067,7 +1069,7 @@ unittest
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	fixture.requestHistory();
 	assert(fixture.driverReads == 1 && fixture.app.tasks[tid].history.isLoaded);
@@ -1091,11 +1093,13 @@ unittest
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	fixture.firstRead = new Promise!DriverHistory;
-	auto disconnected = new SubmissionCaptureWebSocket;
+	auto disconnected = new TestWebSocket;
+	scope (exit)
+		disconnected.disconnectIfConnected("test complete", DisconnectType.requested);
 	app.handleWsMessage(disconnected, toJson(RequestHistory(tid: tid, workspace: "local")));
 	fixture.requestHistory();
 	assert(fixture.driverReads == 1 && app.tasks[tid].history.isLoading);
@@ -1108,6 +1112,7 @@ unittest
 	fixture.reconcile(2, [spec]);
 	assert(!app.tasks[tid].history.isLoaded && !app.tasks[tid].history.isLoading);
 	fixture.base.socket.sent = null;
+	assert(disconnected.state == ConnectionState.connected);
 	disconnected.disconnect("preview waiter disconnected", DisconnectType.requested);
 
 	fixture.firstRead.fulfill(DriverHistory([TranslatedEvent(CodexOfferFixture.retainedEvent, null)], 0));
@@ -1137,7 +1142,7 @@ unittest
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto kept = fixture.specFor(2);
 	auto added = kept;
@@ -1172,13 +1177,16 @@ unittest
 	ImportableTaskSpec spec;
 	{
 		auto first = new CodexOfferFixture(root, path);
+		scope (exit)
+		{
+			first.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+			first.app.persistence = Persistence.init;
+		}
 		tid = first.tid;
 		spec = first.specFor(1);
-		first.base.socket.disconnect("test complete", DisconnectType.requested);
-		first.app.persistence = Persistence.init;
 	}
 	auto fixture = new CodexOfferFixture(root, path, true);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	assert(app.tasks[tid].status == TaskStatus.importable);
 	assert(app.resolveTaskHistory(tid).kind == TaskHistoryResolutionKind.unavailable);
@@ -1203,7 +1211,7 @@ unittest
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto spec = fixture.specFor(2);
 	auto profileRoot = buildPath(root, "other-profile");
@@ -1237,7 +1245,7 @@ unittest
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	app.handleWsMessage(fixture.base.socket,
@@ -1259,7 +1267,7 @@ unittest
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	fixture.reconcile(2, [fixture.specFor(2)]);
 	auto rows = app.persistence.loadTasks();
@@ -1291,16 +1299,16 @@ unittest
 		auto scratch = TestDir("a");
 		auto root = scratch.path;
 		auto fixture = new CodexOfferFixture(root);
+		scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto reader = fixture.base.socket;
-		auto origin = new SubmissionCaptureWebSocket();
-		auto rejected = new SubmissionCaptureWebSocket();
-		auto subscriber = new SubmissionCaptureWebSocket();
-		auto liveSubscriber = new SubmissionCaptureWebSocket();
-		scope(exit) rejected.disconnect("test complete", DisconnectType.requested);
-		scope(exit) subscriber.disconnect("test complete", DisconnectType.requested);
-		scope(exit) liveSubscriber.disconnect("test complete", DisconnectType.requested);
-		scope(exit) reader.disconnect("test complete", DisconnectType.requested);
-		scope(exit) origin.disconnect("test complete", DisconnectType.requested);
+		auto origin = new TestWebSocket();
+		scope (exit) origin.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto rejected = new TestWebSocket();
+		scope (exit) rejected.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto subscriber = new TestWebSocket();
+		scope (exit) subscriber.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto liveSubscriber = new TestWebSocket();
+		scope (exit) liveSubscriber.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto app = fixture.app;
 		foreach (socket; [origin, rejected, subscriber, liveSubscriber])
 			app.clientHub.add(socket);
@@ -1355,15 +1363,17 @@ unittest
 	{
 		auto scratch = TestDir("a");
 		auto fixture = new CodexOfferFixture(scratch.path);
+		scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto app = fixture.app;
 		auto reader = fixture.base.socket;
-		auto subscriber = new SubmissionCaptureWebSocket();
-		auto observer = new SubmissionCaptureWebSocket();
-		auto outsider = new SubmissionCaptureWebSocket();
-		auto origin = new SubmissionCaptureWebSocket();
-		scope(exit)
-			foreach (socket; [reader, subscriber, observer, outsider, origin])
-				socket.disconnect("test complete", DisconnectType.requested);
+		auto subscriber = new TestWebSocket();
+		scope (exit) subscriber.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto observer = new TestWebSocket();
+		scope (exit) observer.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto outsider = new TestWebSocket();
+		scope (exit) outsider.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto origin = new TestWebSocket();
+		scope (exit) origin.disconnectIfConnected("test complete", DisconnectType.requested);
 		foreach (socket; [subscriber, observer, outsider, origin])
 			app.clientHub.add(socket);
 		auto tid = fixture.tid;
@@ -1424,8 +1434,8 @@ unittest
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto socket = fixture.base.socket;
-	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	fixture.blockedRead = new Promise!DriverHistory;
 	socket.sent.length = 0;
@@ -1481,7 +1491,7 @@ unittest
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
-	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto spec = fixture.specFor(2);
 	auto originalTitle = spec.title;
@@ -1528,7 +1538,7 @@ unittest
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	auto fixture = new CodexOfferFixture(root);
-	scope (exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 
 	ImportableReconciliationCommit publish;
@@ -1555,9 +1565,9 @@ unittest
 	auto rootScratch = TestDir("a");
 	auto root = rootScratch.path;
 	auto fixture = new CodexOfferFixture(root);
+	scope (exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto socket = fixture.base.socket;
-	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto agent = app.taskSessionRunner.taskAgent(tid);
 	auto operations = app.historyOperationsForTask(tid);
@@ -1583,7 +1593,7 @@ unittest
 	auto root = buildPath(rootScratch.path, "cydo-app-codex-offer-commands");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new CodexOfferFixture(root);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto task = fixture.tid in app.tasks;
 	auto socket = fixture.base.socket;
@@ -1682,7 +1692,7 @@ unittest
 	auto root = buildPath(rootScratch.path, "cydo-app-codex-offer-history");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new CodexOfferFixture(root);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto resolution = fixture.app.resolveTaskHistory(fixture.tid);
 	assert(resolution.kind == TaskHistoryResolutionKind.access);
 	auto access = resolution.requireAccess();
@@ -1701,7 +1711,7 @@ unittest
 	auto root = buildPath(rootScratch.path, "cydo-app-codex-offer-selected-workspace");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new CodexOfferFixture(root);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto task = fixture.tid in app.tasks;
 	auto other = app.config.workspaces[0];
@@ -1770,7 +1780,7 @@ unittest
 	scope (exit)
 	{
 		fixture.app.clientHub.remove(fixture.base.socket);
-		fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+		fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	}
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -1854,18 +1864,21 @@ unittest
 	{
 		auto scratch = TestDir("import-refusal");
 		auto fixture = new CodexOfferFixture(scratch.path);
+		scope (exit)
+		{
+			fixture.app.clientHub.remove(fixture.base.socket);
+			fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
+		}
 		auto app = fixture.app;
 		auto tid = fixture.tid;
 		auto socket = fixture.base.socket;
-		auto observer = new SubmissionCaptureWebSocket;
-		app.clientHub.add(observer);
+		auto observer = new TestWebSocket;
 		scope (exit)
 		{
 			app.clientHub.remove(observer);
-			observer.disconnect("test complete", DisconnectType.requested);
-			app.clientHub.remove(socket);
-			socket.disconnect("test complete", DisconnectType.requested);
+			observer.disconnectIfConnected("test complete", DisconnectType.requested);
 		}
+		app.clientHub.add(observer);
 		fixture.requestHistory();
 		socket.sent = null;
 		observer.sent = null;
@@ -1899,7 +1912,7 @@ unittest
 	auto root = buildPath(rootScratch.path, "cydo-app-codex-offer-raw-source");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new CodexOfferFixture(root);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	bool answered;
 	fixture.app.lookupRawSource(fixture.tid, 0, (RawSourceLookupResult result) {
 		assert(result.status == RawSourceLookupStatus.historyNotLoaded);
@@ -1915,7 +1928,7 @@ unittest
 	auto root = buildPath(rootScratch.path, "cydo-app-codex-offer-promotion");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new CodexOfferFixture(root);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto td = fixture.tid in app.tasks;
 	assert(!td.history.isLoaded && !td.history.isLoading);
@@ -1941,7 +1954,7 @@ unittest
 	auto root = buildPath(rootScratch.path, "cydo-app-codex-offer-edits");
 	scope(exit) if (exists(root)) rmdirRecurse(root);
 	auto fixture = new CodexOfferFixture(root);
-	scope(exit) fixture.base.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.base.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	size_t editLoads;
 	app.taskMutationService = makeTestTaskMutationService(TaskMutationServiceHost(

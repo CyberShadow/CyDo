@@ -1,5 +1,7 @@
 module cydo.web.client_hub;
 
+version (unittest) import cydo.foundation.testing.websocket : TestWebSocket;
+
 import std.algorithm : remove;
 import std.string : representation;
 import std.typecons : Nullable;
@@ -185,56 +187,15 @@ class ClientHub
 
 unittest
 {
-	import ae.net.asockets : ConnectionState, DisconnectType, IConnection;
-	import ae.sys.dataset : joinData;
-	import ae.utils.array : as;
-
-	alias ConnectHandler = void delegate();
-	alias ReadDataHandler = void delegate(Data);
-	alias DisconnectHandler = void delegate(string, DisconnectType);
-	alias BufferFlushedHandler = void delegate();
-
-	class StubWebSocketAdapter : WebSocketAdapter
-	{
-		string[] sent;
-
-		this()
-		{
-			super(new class IConnection
-			{
-				ConnectionState state_ = ConnectionState.connected;
-				DisconnectHandler disconnectHandler;
-
-				@property ConnectionState state() { return state_; }
-				void send(scope Data[] data, int priority) {}
-				void disconnect(string reason, DisconnectType type)
-				{
-					state_ = ConnectionState.disconnected;
-					disconnectHandler(reason, type);
-				}
-				@property void handleConnect(ConnectHandler value) {}
-				@property void handleReadData(ReadDataHandler value) {}
-				@property void handleDisconnect(DisconnectHandler value) { disconnectHandler = value; }
-				@property void handleBufferFlushed(BufferFlushedHandler value) {}
-			});
-		}
-
-		override void send(scope Data[] data, int priority)
-		{
-			sent ~= cast(string) data.joinData().toGC().as!string;
-		}
-	}
+	import ae.net.asockets : DisconnectType;
 
 	auto hub = new ClientHub();
-	auto excluded = new StubWebSocketAdapter();
-	auto included = new StubWebSocketAdapter();
-	auto unsubscribed = new StubWebSocketAdapter();
-	scope(exit)
-	{
-		excluded.disconnect("test complete", DisconnectType.requested);
-		included.disconnect("test complete", DisconnectType.requested);
-		unsubscribed.disconnect("test complete", DisconnectType.requested);
-	}
+	auto excluded = new TestWebSocket();
+	scope (exit) excluded.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto included = new TestWebSocket();
+	scope (exit) included.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto unsubscribed = new TestWebSocket();
+	scope (exit) unsubscribed.disconnectIfConnected("test complete", DisconnectType.requested);
 	hub.add(excluded);
 	hub.add(included);
 	hub.add(unsubscribed);

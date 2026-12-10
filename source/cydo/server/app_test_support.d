@@ -2,6 +2,8 @@ module cydo.server.app_test_support;
 
 version (unittest):
 
+import cydo.foundation.testing.websocket : TestWebSocket;
+
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
@@ -145,8 +147,7 @@ version (unittest)
 	import std.file : exists, mkdirRecurse, remove, rmdirRecurse, tempDir, write;
 	import std.path : buildPath;
 	import std.process : environment, execute;
-	import ae.net.asockets : ConnectionState, IConnection;
-	import ae.sys.dataset : joinData;
+	import ae.net.asockets : ConnectionState;
 	import ae.utils.array : as;
 
 	import cydo.agent.contract : SessionConfig;
@@ -547,58 +548,13 @@ version (unittest) private final class PreparedSubmissionExitRunner : TaskSessio
 	}
 }
 
-version (unittest) package(cydo.server) final class SubmissionCaptureWebSocket : WebSocketAdapter
-{
-	string[] sent;
-	private void delegate(string) onSend_;
-
-	this(void delegate(string) onSend = null)
-	{
-		onSend_ = onSend;
-		super(new class IConnection
-		{
-			ConnectionState state_ = ConnectionState.connected;
-			void delegate(string, DisconnectType) disconnectHandler;
-
-			@property ConnectionState state() { return state_; }
-			void send(scope Data[] data, int priority) {}
-			void disconnect(string reason, DisconnectType type)
-			{
-				state_ = ConnectionState.disconnected;
-				disconnectHandler(reason, type);
-			}
-			@property void handleConnect(void delegate() value) {}
-			@property void handleReadData(void delegate(Data) value) {}
-			@property void handleDisconnect(void delegate(string, DisconnectType) value)
-			{
-				disconnectHandler = value;
-			}
-			@property void handleBufferFlushed(void delegate() value) {}
-		});
-	}
-
-	override void send(scope Data[] data, int priority)
-	{
-		// Mirrors ae's own TcpConnection.send assert: a real disconnected
-		// socket would abort the process here, so the fake must too, or a
-		// caller that forgets to route through ClientHub's liveness check
-		// would pass this test suite while still crashing in production.
-		assert(state == ConnectionState.connected,
-			"Attempted to send on a disconnected fake socket");
-		auto payload = cast(string) data.joinData().toGC().as!string;
-		sent ~= payload;
-		if (onSend_)
-			onSend_(payload);
-	}
-}
-
 version (unittest) package(cydo.server) final class GatedSubmissionFixture
 {
 	import cydo.protocol : DraftImage;
 
 	App app;
 	GatedSubmissionSession session;
-	SubmissionCaptureWebSocket socket;
+	TestWebSocket socket;
 	string[] submissionMessages;
 	int[] submissionTids;
 	string[] publicationOrder;
@@ -690,16 +646,18 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 		claudeConfig.driver = typeof(claudeConfig.driver)(AgentDriver.claude, true);
 		app.config.agents["claude"] = claudeConfig;
 		app.agentsByName["claude"] = new TestClaudePromptAgent;
-		auto defsScratch = TestDir("a");
-		auto defs = buildPath(defsScratch.path, "cydo-app-submission-task-types");
-		mkdirRecurse(defs);
-		scope (exit) rmdirRecurse(defs);
-		auto definitions = buildPath(defs, "task-types.yaml");
-		write(definitions, "task_types: {}\n");
-		auto bundled = repositoryTestPath("defs");
-		app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, bundled, definitions, (string name) => [name]);
-		app.taskTypeCatalog.reloadGlobal();
-		socket = new SubmissionCaptureWebSocket((string payload) {
+		{
+			auto defsScratch = TestDir("a");
+			auto defs = buildPath(defsScratch.path, "cydo-app-submission-task-types");
+			mkdirRecurse(defs);
+			scope (exit) rmdirRecurse(defs);
+			auto definitions = buildPath(defs, "task-types.yaml");
+			write(definitions, "task_types: {}\n");
+			auto bundled = repositoryTestPath("defs");
+			app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, bundled, definitions, (string name) => [name]);
+			app.taskTypeCatalog.reloadGlobal();
+		}
+		socket = new TestWebSocket((string payload) {
 			auto publication = jsonParse!TestPublicationProbe(payload);
 			switch (publication.type)
 			{
@@ -711,6 +669,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 				break;
 			}
 		});
+		scope (failure) socket.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 		app.clientHub.add(socket);
 		app.clientHub.subscribe(socket, tid);
 		app.tasks[tid].processQueue = new TaskProcessQueue(
@@ -884,7 +843,7 @@ JSONL";
 		scope(exit) remove(path);
 		auto projectScratch = TestDir("a");
 		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto td = &fixture.app.tasks[fixture.tid];
 		td.agentName = agentName;
 		td.agentSessionId = "browser-session";
@@ -922,10 +881,10 @@ JSONL";
 	package(cydo.server) void verifyPersistedBrowserDuplicate(string transcript, string nonce)
 	{
 		withDeferredBrowserTranscript(transcript, "claude", (fixture) {
-			auto observer = new SubmissionCaptureWebSocket();
+			auto observer = new TestWebSocket();
+			scope(exit) observer.disconnectIfConnected("test complete", DisconnectType.requested);
 			fixture.app.clientHub.add(observer);
 			fixture.app.clientHub.subscribe(observer, fixture.tid);
-			scope(exit) observer.disconnect("test complete", DisconnectType.requested);
 
 			submitBrowserTestMessage(fixture, nonce);
 			assertBrowserDuplicate(fixture, nonce);
@@ -954,7 +913,7 @@ version (unittest) package(cydo.server) string testUserCorrelation(TranslatedEve
 }
 
 version (unittest) package(cydo.server) auto assertBrowserRejection(
-	SubmissionCaptureWebSocket socket, string nonce, int tid, BrowserSubmissionRejectionKind kind)
+	TestWebSocket socket, string nonce, int tid, BrowserSubmissionRejectionKind kind)
 {
 	import std.algorithm : find;
 	import std.conv : to;
@@ -983,7 +942,7 @@ version (unittest) package(cydo.server) void testDeferredBrowserSubmission(Histo
 	auto read = new Promise!DriverHistory;
 	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path,
 		(int, HistoryAccess) => read);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto task = &app.tasks[tid];
@@ -998,16 +957,15 @@ version (unittest) package(cydo.server) void testDeferredBrowserSubmission(Histo
 	enum second = "00000000-0000-4000-8000-0000000000a2";
 	enum third = "00000000-0000-4000-8000-0000000000a3";
 	auto message = testBrowserSubmission(tid, "first", first);
-	SubmissionCaptureWebSocket sender;
-	sender = new SubmissionCaptureWebSocket((string frame) {
+	TestWebSocket sender;
+	sender = new TestWebSocket((string frame) {
 		if (scenario == HistorySubmissionCase.ordered
 			&& jsonParse!TestPublicationProbe(frame).type == "task_history_end")
 			app.handleUserMessage(sender, testBrowserSubmission(tid, "third", third));
 	});
+	scope (exit)
+		sender.disconnectIfConnected("test complete", DisconnectType.requested);
 	app.clientHub.add(sender);
-	scope(exit)
-		if (scenario != HistorySubmissionCase.disconnected)
-			sender.disconnect("test complete", DisconnectType.requested);
 	app.handleRequestHistory(sender, RequestHistory(tid: tid,
 		start_before: scenario == HistorySubmissionCase.invalidWindow ? 1 : 0));
 	app.handleUserMessage(sender, message);
@@ -1015,7 +973,10 @@ version (unittest) package(cydo.server) void testDeferredBrowserSubmission(Histo
 		app.handleUserMessage(sender, testBrowserSubmission(tid, "second", second));
 	assert(task.history.isLoading && sender.sent.length == 0 && fixture.session.sendCalls == 0);
 	if (scenario == HistorySubmissionCase.disconnected)
+	{
+		assert(sender.state == ConnectionState.connected);
 		sender.disconnect("sender left", DisconnectType.requested);
+	}
 	read.fulfill(DriverHistory.init);
 	drainNextTicks();
 
@@ -1056,9 +1017,9 @@ version (unittest) package(cydo.server) void testDeferredBrowserSubmission(Histo
 			receiptNonces ~= jsonParse!UnconfirmedUserEventEnvelope(frame).browser_nonce;
 	assert(receiptNonces == [first, second, third]);
 	assert(fixture.session.sendCalls == 3 && task.history.length == 3);
-	auto outsider = new SubmissionCaptureWebSocket;
+	auto outsider = new TestWebSocket;
+	scope(exit) outsider.disconnectIfConnected("test complete", DisconnectType.requested);
 	app.clientHub.add(outsider);
-	scope(exit) outsider.disconnect("test complete", DisconnectType.requested);
 	app.handleUserMessage(outsider, message);
 	assert(outsider.sent.length == 1);
 	assert(jsonParse!TestPublicationProbe(outsider.sent[0]).type == "cydo/submission_duplicate");
@@ -1155,8 +1116,12 @@ version (unittest) package(cydo.server) final class PendingBatchDeletionFixture
 
 version (unittest) package(cydo.server) GatedSubmissionFixture deferredClaudeHistoryFixture()
 {
+	GatedSubmissionFixture fixture;
+	scope (failure)
+		if (fixture !is null)
+			fixture.socket.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
@@ -1339,7 +1304,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit)
+		fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.config.system_keyword = "SYSTEM";
 	if (endDiskProbe)
 		fixture.app.config.disk_cleanup_threshold_bytes = 1;
@@ -2469,8 +2435,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				assert(task.processQueue.alivePending && old.sendCalls == 1);
 				assert(submissionRejectionCount(fixture.socket.sent) == 0);
 				assertHeld();
-				auto other = new SubmissionCaptureWebSocket;
-				scope (exit) other.disconnect("test complete", DisconnectType.requested);
+				auto other = new TestWebSocket;
+				scope (exit) other.disconnectIfConnected("test complete", DisconnectType.requested);
 				app.handleWsMessage(other, wire);
 				assert(task.processQueue.deadPending);
 				// Wake rejection reports immediately when the queued grant is consumed.
@@ -2489,8 +2455,8 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 				assert(old.sendCalls == 2);
 				end();
 				assertHeld();
-				auto other = new SubmissionCaptureWebSocket;
-				scope (exit) other.disconnect("test complete", DisconnectType.requested);
+				auto other = new TestWebSocket;
+				scope (exit) other.disconnectIfConnected("test complete", DisconnectType.requested);
 				app.handleWsMessage(other, wire);
 				assert(task.processQueue.deadPending);
 				assertClose();
@@ -2988,12 +2954,12 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		}
 		if (checkWireOrder)
 		{
-			auto sender = new SubmissionCaptureWebSocket;
-			fixture.app.clientHub.add(sender);
+			auto sender = new TestWebSocket;
 			scope (exit) {
 				fixture.app.clientHub.remove(sender);
-				sender.disconnect("probe complete", DisconnectType.requested);
+				sender.disconnectIfConnected("probe complete", DisconnectType.requested);
 			}
+			fixture.app.clientHub.add(sender);
 			enum nonce = "00000000-0000-4000-8000-000000000105";
 			auto request = WsMessage(tid: createdTid);
 			if (scenario == "pending-successor-kill-wire")
@@ -3196,14 +3162,14 @@ version (unittest) package(cydo.server) void testSubmissionThroughExit(string sc
 		// The separate sending tab holds the subscription. The original
 		// creation socket stays unsubscribed in these routing scenarios.
 		fixture.app.clientHub.unsubscribeAll(createdTid);
-		auto tab = new SubmissionCaptureWebSocket;
-		fixture.app.clientHub.add(tab);
-		fixture.app.clientHub.subscribe(tab, createdTid);
+		auto tab = new TestWebSocket;
 		scope(exit)
 		{
 			fixture.app.clientHub.remove(tab);
-			tab.disconnect("test complete", DisconnectType.requested);
+			tab.disconnectIfConnected("test complete", DisconnectType.requested);
 		}
+		fixture.app.clientHub.add(tab);
+		fixture.app.clientHub.subscribe(tab, createdTid);
 		auto request = WsMessage(tid: createdTid);
 		void submit(string nonce = "00000000-0000-4000-8000-000000000106")
 		{
@@ -3670,7 +3636,7 @@ version (unittest) package(cydo.server) void verifyClaudeAttachmentDiagnostics(b
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
@@ -3791,12 +3757,13 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 	enum rewound = withRemoval ~ marker ~ "\n";
 
 	auto driver = ClaudeUndoTestSession(sessionId);
-	bool driverClosed, socketDisconnected;
+	bool driverClosed;
 	scope(exit) if (!driverClosed) driver.close();
 	auto scratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
 	// Cancel the socket's idle timer before the driver's event loop drains.
-	scope(exit) if (!socketDisconnected) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit)
+		fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto path = buildPath(scratch.path, sessionId ~ ".jsonl");
@@ -3874,22 +3841,6 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		app.onClaudeTranscriptRow(id, row, events);
 	};
 
-	if (scenario == Scenario.exitBeforeMarker)
-	{
-		app.clientHub.remove(fixture.socket);
-		fixture.socket.disconnect("replace exit test socket", DisconnectType.requested);
-		fixture.socket = new SubmissionCaptureWebSocket((string payload) {
-			auto reply = jsonParse!TestPublicationProbe(payload);
-			if (reply.type == "error")
-			{
-				app.clientHub.remove(fixture.socket);
-				fixture.socket.disconnect("undo error received", DisconnectType.requested);
-				socketDisconnected = true;
-			}
-		});
-		app.clientHub.add(fixture.socket);
-		app.clientHub.subscribe(fixture.socket, tid);
-	}
 	app.handleWsMessage(fixture.socket, `{"type":"undo_task","tid":` ~ to!string(tid)
 		~ `,"anchor":"dead","dry_run":true,"correlation_id":"undo-preview"}`);
 	driver.answer(`{"canRewind":false}`);
@@ -3949,6 +3900,17 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 	case Scenario.exitBeforeMarker:
 		driver.answer(success);
 		assertAwaitingMarker();
+		driver.session.onExit = (int) {
+			// Stdout closure settles the rewind before exit. Deliver its queued
+			// callbacks before releasing the peer that keeps the loop alive.
+			scope (exit)
+				if (fixture.socket.state == ConnectionState.connected)
+				{
+					app.clientHub.remove(fixture.socket);
+					fixture.socket.disconnect("Claude process exited", DisconnectType.requested);
+				}
+			drainNextTicks();
+		};
 		driver.close();
 		driverClosed = true;
 		break;
@@ -3989,8 +3951,8 @@ version (unittest) package(cydo.server) void verifyClaudeNativeUndoMirror(Claude
 		if (scenario == Scenario.exitBeforeMarker)
 		{
 			assert(error.message.canFind("Claude exited before mirroring its rewind marker"), error.message);
-			auto sender = new SubmissionCaptureWebSocket;
-			scope(exit) sender.disconnect("test complete", DisconnectType.requested);
+			auto sender = new TestWebSocket;
+			scope(exit) sender.disconnectIfConnected("test complete", DisconnectType.requested);
 			app.clientHub.add(sender);
 			app.clientHub.subscribe(sender, tid);
 			enum correlation = "00000000-0000-4000-8000-000000000003";
@@ -4051,7 +4013,7 @@ version (unittest) package(cydo.server) void verifyClaudeRewindCatchUp(bool with
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
@@ -4316,7 +4278,7 @@ version (unittest) package(cydo.server) struct TaskTypeLoadNoticeFixture
 		assert(notice.action.canFind(path) && notice.action.canFind("syntax error"), notice.action);
 	}
 
-	void assertSubmissionRefused(SubmissionCaptureWebSocket socket, string correlationId, int tid)
+	void assertSubmissionRefused(TestWebSocket socket, string correlationId, int tid)
 	{
 		import std.algorithm : startsWith;
 
@@ -4396,7 +4358,7 @@ version (unittest) package(cydo.server) void withLegacyLastActiveTask(
 	auto dbPath = buildPath(root, "tasks.sqlite");
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto db = Database(dbPath);
 	auto tid = fixture.tid;
 	db.stmt!"UPDATE tasks SET last_active = NULL WHERE tid = ?".exec(tid);
@@ -4424,6 +4386,7 @@ version (unittest) package(cydo.server) final class DriverHistoryTurnFixture
 		import cydo.workflow.history.native_history : DriverHistoryTestAgent;
 
 		base = new GatedSubmissionFixture(":memory:", root);
+		scope (failure) base.socket.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 		auto app = base.app;
 		app.config.suggestions = false;
 		auto agent = new DriverHistoryTestAgent;
@@ -4471,6 +4434,7 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 		import cydo.agent.contract : DiscoveredSession;
 
 		base = new GatedSubmissionFixture(restart ? ":memory:" : dbPath, root);
+		scope (failure) base.socket.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 		app = base.app;
 		app.runtimeBase = RuntimeDirBase(root, "cydo");
 		profileRoot = buildPath(root, "codex-profile");
@@ -4614,7 +4578,7 @@ version (unittest) package(cydo.server) void verifyClaudeMergePublication(bool s
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto td = &app.tasks[tid];
@@ -4731,7 +4695,7 @@ version (unittest) package(cydo.server) void assertRejectedYieldGateReminder(Rej
 	write(configPath, "task_types:\n  test:\n    model_class: large\n");
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(root);
 	auto app = fixture.app;
 	app.taskTypeCatalog = new TaskTypeCatalog(app.configDir, root, configPath, (string name) => [name]);
@@ -5002,7 +4966,7 @@ version (unittest) package(cydo.server) void assertLateBrowserReceiptRejected(bo
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto task = tid in app.tasks;
@@ -5050,7 +5014,7 @@ version (unittest) package(cydo.server) void testUnexpectedFirstPromptFailure(bo
 
 	auto scratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(scratch.path);
 	auto app = fixture.app;
 	auto definitions = buildPath(scratch.path, "task-types.yaml");
@@ -5234,6 +5198,7 @@ version (unittest) package(cydo.server) GatedSubmissionFixture rewindCaptureFixt
 
 	enum sessionId = "c52ee7be-ca44-4591-927e-25814c861168";
 	auto fixture = new GatedSubmissionFixture(":memory:", root);
+	scope (failure) fixture.socket.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 	auto app = fixture.app;
 	auto owner = fixture.tid;
 	auto agent = new ClaudeCodeAgent;
@@ -5325,6 +5290,7 @@ version (unittest) package(cydo.server) final class AgentChangeFixture
 	this(string root)
 	{
 		base = new GatedSubmissionFixture(":memory:", root);
+		scope (failure) base.socket.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 		app = base.app;
 		base.socket.handleDisconnect = (string reason, DisconnectType type) {
 			app.onWebSocketDisconnected(base.socket, reason, type);
@@ -5437,7 +5403,7 @@ version (unittest) package(cydo.server) void testRemovedAgentFirstMessage(bool b
 	{
 		auto scratch = TestDir("a");
 		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
-		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		configureUnavailableAgentTaskType(fixture, scratch.path);
 		auto app = fixture.app;
 		auto task = fixture.tid in app.tasks;
@@ -5539,7 +5505,7 @@ version (unittest) package(cydo.server) void testPoolTypeChange(bool allocated)
 
 	auto scratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	app.config.workspaces = [WorkspaceConfig(name: "local", root: scratch.path)];
 	app.config.agents.pools["pool"] = AgentPoolConfig(null, PoolSpec(["claude"], PoolStrategy.round_robin));

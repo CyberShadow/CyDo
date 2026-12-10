@@ -1,5 +1,7 @@
 module cydo.workflow.tools.live_calls;
 
+version (unittest) import cydo.foundation.testing.websocket : TestWebSocket;
+
 version (unittest)
 {
 	import std.typecons : Nullable;
@@ -11,7 +13,7 @@ version (unittest)
 	import cydo.domain.tasks.history_operations : HistoryOperations;
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.protocol : TaskEventSeqEnvelope;
-	import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture, StubWebSocketAdapter,
+	import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture,
 		enrichmentTestResult, enrichmentTestStart, enrichmentTestStop, finishEnrichmentHistoryRead, historyEvent;
 }
 
@@ -633,8 +635,8 @@ unittest
 	pipeline.host_.subscribe = (WebSocketAdapter ws, int tid, Nullable!HistoryOperations) {};
 	pipeline.host_.onHistorySubscribed = (int tid) {};
 
-	auto ws = new StubWebSocketAdapter;
-	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto ws = new TestWebSocket;
+	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	pipeline.handleRequestHistory(ws, f.driver.tid);
 	f.enrich();
 	f.append(start);

@@ -2,6 +2,8 @@ module cydo.server.app_task_creation_test;
 
 version (unittest):
 
+import cydo.foundation.testing.websocket : TestWebSocket;
+
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
@@ -223,7 +225,7 @@ unittest
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.config.system_keyword = "SYSTEM";
 	fixture.app.config.workspaces = [WorkspaceConfig(name: "create", root: root)];
 	fixture.app.taskDirTemplate = parsePromptTemplateText("{{ workspace_root }}/tasks/{{ tid }}");
@@ -589,9 +591,9 @@ unittest
 		&& fixture.publicationOrder.length == 0);
 	enum atomicNonce = "00000000-0000-4000-8000-000000000032";
 	assert(accepted.inFlightUiNonceLineage[atomicNonce] == accepted.history.lineage);
-	auto peer = new SubmissionCaptureWebSocket;
+	auto peer = new TestWebSocket;
+	scope (exit) peer.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.clientHub.add(peer);
-	scope (exit) peer.disconnect("test complete", DisconnectType.requested);
 	auto replay = testBrowserSubmission(acceptedTid, "duplicate first send", atomicNonce);
 	fixture.app.handleUserMessage(peer, replay);
 	fixture.app.handleUserMessage(fixture.socket, replay);
@@ -691,7 +693,9 @@ unittest
 	// (a bare ws.send would assert on a disconnected socket). Uses a throwaway
 	// socket rather than fixture.socket, since disconnecting the shared one
 	// would break every scenario after it in this test.
-	auto disconnectingSocket = new SubmissionCaptureWebSocket();
+	auto disconnectingSocket = new TestWebSocket();
+	scope (exit)
+		disconnectingSocket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.clientHub.add(disconnectingSocket);
 	disconnectingSocket.handleDisconnect = (string reason, DisconnectType type) {
 		fixture.app.onWebSocketDisconnected(disconnectingSocket, reason, type);
@@ -702,6 +706,7 @@ unittest
 	auto disconnecting = &fixture.app.tasks[disconnectingTid];
 	drainNextTicks();
 	assert(fixture.session.sendCalls == 9);
+	assert(disconnectingSocket.state == ConnectionState.connected);
 	disconnectingSocket.disconnect();
 	disconnectingSocket.sent = null;
 	fixture.session.reject(8, "disconnected direct first message rejected");
@@ -1793,15 +1798,15 @@ unittest
 		{
 			*gate = SetInfo!bool(true);
 			auto overrides = jsonParse!TaskOverrides(stored);
-			auto socket = new SubmissionCaptureWebSocket((string payload) {
+			auto socket = new TestWebSocket((string payload) {
 				if (launchPath == LaunchPath.createWithContent && payload.canFind(`"type":"task_created"`))
 					*gate = SetInfo!bool(false);
 			});
+			scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 			socket.handleDisconnect = (string reason, DisconnectType type) {
 				app.onWebSocketDisconnected(socket, reason, type);
 			};
 			app.clientHub.add(socket);
-			scope (exit) socket.disconnect("test complete", DisconnectType.requested);
 			int tid;
 			if (launchPath == LaunchPath.createWithContent)
 			{

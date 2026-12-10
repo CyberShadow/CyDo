@@ -2,6 +2,8 @@ module cydo.web.session_delivery_test;
 
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner;
 
+version (unittest) import cydo.foundation.testing.websocket : TestWebSocket;
+
 version (unittest) import cydo.agent.resolver : testTaskAgent;
 
 version (unittest):
@@ -88,7 +90,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 	import ae.net.http.websocket : WebSocketAdapter;
 	import cydo.domain.tasks.model : parseTaskStatus, TaskHistoryStartMessage, Watermark;
 	import cydo.web.client_hub : ClientHub;
-	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost, StubWebSocketAdapter;
+	import cydo.workflow.history.pipeline : HistoryEventPipeline, HistoryEventPipelineHost;
 	import cydo.foundation.system.known_messages : KnownSystemMessageKind;
 	import cydo.mcp.payloads : TaskResult;
 	import cydo.mcp : McpResult, ToolCallCancellation;
@@ -355,12 +357,14 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 		configureControllableSessionHost(host, agent);
 		bool shuttingDown;
 		host.shuttingDown = () => shuttingDown;
-		StubWebSocketAdapter ws;
+		auto ws = probe.observeFirstDiskYield ? new TestWebSocket : null;
+		scope (exit)
+			if (ws !is null)
+				ws.disconnectIfConnected("test complete", DisconnectType.requested);
 		HistoryEventPipeline pipeline;
-		if (probe.observeFirstDiskYield)
+		if (ws !is null)
 		{
 			auto hub = new ClientHub;
-			ws = new StubWebSocketAdapter;
 			pipeline = new HistoryEventPipeline(HistoryEventPipelineHost(
 				getTask: host.getTask,
 				resolveTaskHistory: (int tid) => TaskHistoryResolution.noSession(),
@@ -584,7 +588,6 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				pipeline.handleRequestHistory(ws, 2);
 				assert(ws.sent.length == 3);
 				assert(jsonParse!TaskHistoryStartMessage(ws.sent[1]).tid == 2);
-				ws.disconnect("test complete", DisconnectType.requested);
 			}
 			if (probe.restartDuringDiskScan)
 			{
@@ -606,6 +609,8 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				scan.fulfill(evaluation);
 			}
 		}
+		if (ws !is null)
+			ws.disconnectIfConnected("test complete", DisconnectType.requested);
 		socketManager.loop();
 
 		foreach (i, gate; gates)
@@ -1231,7 +1236,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	import cydo.domain.tasks.lifecycle : TaskLifecycle;
 	import cydo.domain.tasks.model : TaskHistoryEndMessage, TaskHistoryStartMessage, Watermark, parseRawTaskEnvelope;
 	import cydo.protocol : TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskReloadMessage, TaskReloadReason, TranslatedEventHead;
-	import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline, HistoryEventPipelineHost, StubWebSocketAdapter;
+	import cydo.workflow.history.pipeline : HistoryBroadcastPlan, HistoryEventPipeline, HistoryEventPipelineHost;
 
 	auto scratch = TestDir("tr");
 	auto root = buildPath(scratch.path, "cydo-startup-failure");
@@ -1277,8 +1282,8 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 	);
 	TaskStatus[] terminalOutcomes;
 	auto hub = new ClientHub;
-	auto ws = new StubWebSocketAdapter;
-	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto ws = new TestWebSocket;
+	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	hub.add(ws);
 	hub.subscribe(ws, 1);
 	int startupHistoryResets;
@@ -1647,7 +1652,6 @@ unittest
 	import ae.sys.data : Data;
 	import ae.net.asockets : ConnectionState, DisconnectType;
 	import cydo.web.client_hub : ClientHub;
-	import cydo.workflow.history.pipeline : StubWebSocketAdapter;
 	import cydo.foundation.testing : drainNextTicks, drainNextTicksAndDueTimers;
 
 	auto scratch = TestDir("tr");
@@ -1684,10 +1688,9 @@ unittest
 		int reloads;
 		int[] exitCodes;
 		auto hub = new ClientHub;
-		auto ws = new StubWebSocketAdapter;
+		auto ws = new TestWebSocket;
 		scope(exit)
-			if (ws.state == ConnectionState.connected)
-				ws.disconnect("test complete", DisconnectType.requested);
+			ws.disconnectIfConnected("test complete", DisconnectType.requested);
 		hub.add(ws);
 		hub.subscribe(ws, 1);
 		with (runner.host_)

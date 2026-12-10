@@ -2,6 +2,8 @@ module cydo.server.app_task_settings_test;
 
 version (unittest):
 
+import cydo.foundation.testing.websocket : TestWebSocket;
+
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
@@ -196,7 +198,7 @@ import cydo.server.app_test_support;
 	{
 		auto projectScratch = TestDir("a");
 		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto td = fixture.tid in fixture.app.tasks;
 		td.title = "Provisional title";
 		fixture.app.persistence.setTitle(fixture.tid, td.title);
@@ -216,7 +218,7 @@ unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	app.config.sandbox.allow_privileged_task_overrides = SetInfo!bool(true);
 	app.config.workspaces = [WorkspaceConfig(name: "local", root: projectScratch.path)];
@@ -248,8 +250,8 @@ unittest
 	app.persistence.setEntryPoint(tid, task.entryPoint);
 	app.persistence.setOverrides(tid, toJson(task.overrides));
 
-	auto observer = new SubmissionCaptureWebSocket();
-	scope (exit) observer.disconnect("test complete", DisconnectType.requested);
+	auto observer = new TestWebSocket();
+	scope (exit) observer.disconnectIfConnected("test complete", DisconnectType.requested);
 	app.clientHub.add(observer);
 	app.clientHub.subscribe(observer, tid);
 
@@ -407,7 +409,7 @@ unittest
 {
 	auto scratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto defs = repositoryTestPath("defs");
@@ -490,7 +492,7 @@ unittest // A deferred first submission uses the override after its type and ent
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto task = &fixture.app.tasks[fixture.tid];
 	task.agentName = "test";
 	task.taskType = "removed-type";
@@ -899,7 +901,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto task = &fixture.app.tasks[fixture.tid];
 	fixture.app.workflowTools = makeTestWorkflowToolsBackend(WorkflowToolsHost(canReceiveAsk: (int tid) => true, getTask: (int tid) => withTestProcessQueue(tid in fixture.app.tasks)));
 	fixture.app.taskLifecycle = TaskLifecycle(
@@ -929,7 +931,7 @@ unittest
 	{
 		auto projectScratch = TestDir("a");
 		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto task = &fixture.app.tasks[fixture.tid];
 		task.agentSessionId = "resume";
 		fixture.app.taskSessionRunner = new GatedSubmissionRunner(fixture.app, null);
@@ -990,7 +992,7 @@ unittest
 	{
 		auto scratch = TestDir("copilot-persisted-prompt");
 		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
-		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto app = fixture.app;
 		auto tid = fixture.tid;
 		auto task = tid in app.tasks;
@@ -1093,7 +1095,7 @@ unittest
 	{
 		auto scratch = TestDir("pi-journalless-retry");
 		auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
-		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto app = fixture.app;
 		auto tid = fixture.tid;
 		auto task = tid in app.tasks;
@@ -1195,7 +1197,7 @@ unittest
 	{
 		auto projectScratch = TestDir("a");
 		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-		scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto tid = fixture.tid;
 		auto app = fixture.app;
 		auto replace = mode == "replace";
@@ -1422,7 +1424,7 @@ unittest
 		auto success = outcome == "fulfilled";
 		auto projectScratch = TestDir("a");
 		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		fixture.configureInitialSubmission(projectScratch.path);
 		auto app = fixture.app;
 		auto tid = fixture.tid;
@@ -1514,7 +1516,7 @@ unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	fixture.configureInitialSubmission(root);
@@ -1559,7 +1561,7 @@ unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	fixture.configureInitialSubmission(root);
@@ -1619,7 +1621,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	fixture.configureInitialSubmission(root);
@@ -1677,7 +1679,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto scratch = TestDir("a");
 	auto root = scratch.path;
 	fixture.configureInitialSubmission(root);
@@ -1739,7 +1741,7 @@ unittest
 	{
 		auto projectScratch = TestDir("a");
 		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		fixture.configureInitialSubmission(projectScratch.path);
 		auto app = fixture.app;
 		auto tid = fixture.tid;
@@ -1784,7 +1786,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(projectScratch.path);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -1825,7 +1827,7 @@ unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(projectScratch.path);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -1850,7 +1852,7 @@ unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(projectScratch.path);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -1889,7 +1891,7 @@ unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(projectScratch.path);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
@@ -1929,7 +1931,7 @@ unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.configureInitialSubmission(projectScratch.path);
 	auto app = fixture.app;
 	auto tid = fixture.tid;

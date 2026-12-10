@@ -416,7 +416,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
@@ -488,7 +488,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
 		fixture.app.agentsByName["claude"];
@@ -538,7 +538,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
 	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "first app-server prompt")], null, null,
@@ -577,7 +577,7 @@ unittest
 {
 	auto scratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(buildPath(scratch.path, "pi-receipt.sqlite"), scratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto task = &fixture.app.tasks[fixture.tid];
 	enum nonce = "00000000-0000-4000-8000-000000000033";
 	task.history.configureDriver("pi");
@@ -603,7 +603,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "test";
 	fixture.app.sendTaskMessage(fixture.tid, fixture.app.sessionForTask(fixture.tid), fixture.app.tasks[fixture.tid].turns.claim(TurnPurpose.mainWork),
 		[ContentBlock("text", "receipt prompt")], null, null,
@@ -636,7 +636,7 @@ unittest
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto td = &fixture.app.tasks[fixture.tid];
 	td.agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
@@ -683,7 +683,7 @@ unittest
 	import std.algorithm : startsWith;
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto td = &app.tasks[tid];
@@ -746,7 +746,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	auto path = buildPath(projectScratch.path, "cydo-app-context-owner-order.jsonl");
@@ -800,7 +800,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
@@ -874,7 +874,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
@@ -933,7 +933,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
@@ -976,7 +976,7 @@ unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
@@ -1013,7 +1013,7 @@ unittest
 	{
 		auto projectScratch = TestDir("a");
 		auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-		scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+		scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		auto tid = fixture.tid;
 		auto td = &fixture.app.tasks[tid];
 		td.agentName = "claude";
@@ -1042,7 +1042,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
@@ -1106,7 +1106,7 @@ unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto tid = fixture.tid;
 	auto td = &fixture.app.tasks[tid];
 	td.agentName = "claude";
@@ -1143,7 +1143,7 @@ unittest
 	scope(exit) if (exists(dbPath)) remove(dbPath);
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto splitTid = fixture.app.persistence.createTask();
 	fixture.app.tasks[splitTid] = TaskData(splitTid, "local", fixture.app.tasks[fixture.tid].projectPath);
 	fixture.app.tasks[splitTid].taskType = "test";
@@ -1264,7 +1264,7 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(dbPath, projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.app.tasks[fixture.tid].agentName = "claude";
 	(cast(GatedSubmissionRunner) fixture.app.taskSessionRunner).binding.agent =
 		fixture.app.agentsByName["claude"];
@@ -1374,10 +1374,10 @@ unittest
 	}
 
 	auto projectScratch = TestDir("a");
-	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
 	auto session = new WithdrawalSession;
-	scope(exit) killAndAwaitExit(session);
+	scope (exit) killAndAwaitExit(session);
+	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	app.taskSessionRunner = new GatedSubmissionRunner(app, session);
 	auto td = &app.tasks[fixture.tid];

@@ -2,6 +2,8 @@ module cydo.workflow.tasks.mutations;
 
 version (unittest) import cydo.workflow.sessions.task_runner : withTestAdmissionDefaults;
 
+version (unittest) import cydo.foundation.testing.websocket : TestWebSocket;
+
 import cydo.runtime.launch.types : MemoryKill;
 
 import cydo.agent.resolver : TaskAgent, TaskAgentUnavailable;
@@ -3929,38 +3931,6 @@ unittest
 	assert(result.type == "undo_result" && result.tid == tid);
 }
 
-version (unittest) private final class MutationTestSocket : WebSocketAdapter
-{
-	import ae.net.asockets : ConnectionState, DisconnectType, IConnection;
-	import ae.sys.dataset : joinData;
-
-	string[] replies;
-
-	this()
-	{
-		super(new class IConnection
-		{
-			void delegate(string, DisconnectType) disconnectHandler;
-
-			@property ConnectionState state() { return ConnectionState.connected; }
-			void send(scope Data[] data, int priority) {}
-			void disconnect(string reason, DisconnectType type) { disconnectHandler(reason, type); }
-			@property void handleConnect(void delegate() callback) {}
-			@property void handleReadData(void delegate(Data) callback) {}
-			@property void handleDisconnect(void delegate(string, DisconnectType) callback)
-			{
-				disconnectHandler = callback;
-			}
-			@property void handleBufferFlushed(void delegate() callback) {}
-		});
-	}
-
-	override void send(scope Data[] data, int priority)
-	{
-		replies ~= cast(string) data.joinData().toGC();
-	}
-}
-
 @("Message editing refuses an unbound history owner and leaves the transcript intact")
 unittest
 {
@@ -3990,13 +3960,13 @@ unittest
 		emitTaskReload: (int, TaskReloadReason, string) {},
 		broadcastTaskUpdate: (int) {},
 	));
-	auto socket = new MutationTestSocket;
-	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
+	auto socket = new TestWebSocket;
+	scope(exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	service.handleEditMessage(socket, WsMessage(type: "edit_message", tid: tid,
 		anchor: "user-id", content: JSONFragment(toJson("replacement"))));
 	assert(readText(path) == original);
-	assert(socket.replies.length == 1);
-	auto reply = jsonParse!ErrorMessage(socket.replies[0]);
+	assert(socket.sent.length == 1);
+	auto reply = jsonParse!ErrorMessage(socket.sent[0]);
 	assert(reply.type == "error" && reply.tid == tid
 		&& reply.message == "Stop the session before editing messages");
 }
@@ -4033,9 +4003,9 @@ unittest
 		readHistorySnapshot: (int, HistoryAccess) => snapshot,
 	));
 
-	auto socket = new MutationTestSocket;
-	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
-	MutationReply reply = (Data data) { socket.replies ~= cast(string) data.toGC(); };
+	auto socket = new TestWebSocket;
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
+	MutationReply reply = (Data data) { socket.sent ~= cast(string) data.toGC(); };
 	service.handleForkTaskMsg(reply, WsMessage(type: "fork_task", tid: tid, anchor: "prompt"));
 	service.handleUndoTaskMsg(reply, WsMessage(type: "undo_task", tid: tid, anchor: "prompt",
 		dry_run: true, revert_conversation: true));
@@ -4043,8 +4013,8 @@ unittest
 		revert_conversation: true, revert_files: true));
 	service.handleEditMessage(socket, WsMessage(type: "edit_message", tid: tid, anchor: "prompt"));
 	service.handleEditRawEvent(socket, WsMessage(type: "edit_raw_event", tid: tid, seq: 0));
-	assert(socket.replies.length == 5);
-	foreach (raw; socket.replies)
+	assert(socket.sent.length == 5);
+	foreach (raw; socket.sent)
 		assert(jsonParse!ErrorMessage(raw).type == "error");
 	assert(readText(path) == original);
 }

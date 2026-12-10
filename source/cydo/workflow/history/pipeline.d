@@ -1,5 +1,7 @@
 module cydo.workflow.history.pipeline;
 
+version (unittest) import cydo.foundation.testing.websocket : TestWebSocket;
+
 version (unittest) import std.path : buildPath;
 
 version (unittest) import cydo.foundation.testing : ScopedEnv, TestDir;
@@ -2795,44 +2797,6 @@ unittest
 	assert(replayMismatches.length == 0, replayMismatches.join("\n"));
 }
 
-version (unittest) package(cydo) class StubWebSocketAdapter : WebSocketAdapter
-{
-	import ae.net.asockets : DisconnectType, IConnection;
-	import ae.sys.dataset : joinData;
-
-	string[] sent;
-
-	this()
-	{
-		super(new class IConnection
-		{
-			ConnectionState state_ = ConnectionState.connected;
-			void delegate(string, DisconnectType) disconnectHandler;
-
-			@property ConnectionState state() { return state_; }
-			void send(scope Data[] data, int priority) {}
-			void disconnect(string reason, DisconnectType type)
-			{
-				assert(state_ == ConnectionState.connected);
-				state_ = ConnectionState.disconnected;
-				disconnectHandler(reason, type);
-			}
-			@property void handleConnect(void delegate() value) {}
-			@property void handleReadData(void delegate(Data) value) {}
-			@property void handleDisconnect(void delegate(string, DisconnectType) value)
-			{
-				disconnectHandler = value;
-			}
-			@property void handleBufferFlushed(void delegate() value) {}
-		});
-	}
-
-	override void send(scope Data[] data, int priority)
-	{
-		sent ~= cast(string) data.joinData().toGC().as!string;
-	}
-}
-
 unittest
 {
 	import cydo.agent.contract : PersistedHistoryBoundaryKind;
@@ -3286,8 +3250,8 @@ unittest
 	task.history.reset(Watermark.atBytes(1));
 	auto agent = new ClaudeCodeAgent;
 	auto profile = NativeHistoryProfile(agent.driver, root);
-	auto ws = new StubWebSocketAdapter;
-	scope(exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto ws = new TestWebSocket;
+	scope(exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	HistoryEventPipeline pipeline;
 	bool first = true;
 	HistoryEventPipelineHost host;
@@ -3512,8 +3476,8 @@ unittest
 	auto fixture = new DriverHistoryPipelineFixture;
 	auto pipeline = fixture.pipeline;
 	enum tid = DriverHistoryPipelineFixture.tid;
-	auto sender = new StubWebSocketAdapter;
-	scope(exit) sender.disconnect("test complete", DisconnectType.requested);
+	auto sender = new TestWebSocket;
+	scope(exit) sender.disconnectIfConnected("test complete", DisconnectType.requested);
 	pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
 	pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
@@ -3573,14 +3537,12 @@ unittest
 		auto fixture = new DriverHistoryPipelineFixture;
 		auto pipeline = fixture.pipeline;
 		enum tid = DriverHistoryPipelineFixture.tid;
-		auto origin = new StubWebSocketAdapter;
-		auto requester = queuedOrigin ? origin : new StubWebSocketAdapter;
-		scope(exit)
-		{
+		auto origin = new TestWebSocket;
+		scope (exit) origin.disconnectIfConnected("test complete", DisconnectType.requested);
+		auto requester = queuedOrigin ? origin : new TestWebSocket;
+		scope (exit)
 			if (requester !is origin)
-				requester.disconnect("test complete", DisconnectType.requested);
-			origin.disconnect("test complete", DisconnectType.requested);
-		}
+				requester.disconnectIfConnected("test complete", DisconnectType.requested);
 		pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 		pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
@@ -3637,8 +3599,8 @@ unittest
 	auto fixture = new DriverHistoryPipelineFixture;
 	auto pipeline = fixture.pipeline;
 	enum tid = DriverHistoryPipelineFixture.tid;
-	auto origin = new StubWebSocketAdapter;
-	scope(exit) origin.disconnect("test complete", DisconnectType.requested);
+	auto origin = new TestWebSocket;
+	scope(exit) origin.disconnectIfConnected("test complete", DisconnectType.requested);
 	pipeline.host_.isSubscribed = (WebSocketAdapter ws, int) => ws is origin;
 	pipeline.host_.sendBrowserSubmissionReceipt = (WebSocketAdapter ws, int, Data data, bool) {
 		assert(fixture.task.history.isLoaded && fixture.task.history.length == 1);
@@ -3668,8 +3630,8 @@ unittest
 		auto fixture = new DriverHistoryPipelineFixture;
 		auto pipeline = fixture.pipeline;
 		enum tid = DriverHistoryPipelineFixture.tid;
-		auto origin = new StubWebSocketAdapter;
-		scope(exit) origin.disconnect("test complete", DisconnectType.requested);
+		auto origin = new TestWebSocket;
+		scope(exit) origin.disconnectIfConnected("test complete", DisconnectType.requested);
 		pipeline.host_.isSubscribed = (WebSocketAdapter ws, int) => subscribed && ws is origin;
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 		pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
@@ -3753,10 +3715,10 @@ unittest
 		return toJson(diagnostic);
 	};
 
-	auto first = new StubWebSocketAdapter;
-	auto second = new StubWebSocketAdapter;
-	scope (exit) first.disconnect("test complete", DisconnectType.requested);
-	scope (exit) second.disconnect("test complete", DisconnectType.requested);
+	auto first = new TestWebSocket;
+	scope (exit) first.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto second = new TestWebSocket;
+	scope (exit) second.disconnectIfConnected("test complete", DisconnectType.requested);
 	pipeline.handleRequestHistory(first, f.tid);
 	pipeline.handleRequestHistory(second, f.tid);
 	assert(f.reads.length == 1);
@@ -3795,10 +3757,10 @@ unittest
 	pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
 	pipeline.host_.onHistorySubscribed = (int) {};
 
-	auto initial = new StubWebSocketAdapter;
-	auto waiting = new StubWebSocketAdapter;
-	scope (exit) initial.disconnect("test complete", DisconnectType.requested);
-	scope (exit) waiting.disconnect("test complete", DisconnectType.requested);
+	auto initial = new TestWebSocket;
+	scope (exit) initial.disconnectIfConnected("test complete", DisconnectType.requested);
+	auto waiting = new TestWebSocket;
+	scope (exit) waiting.disconnectIfConnected("test complete", DisconnectType.requested);
 	pipeline.handleRequestHistory(initial, f.tid);
 	f.reads[0].fulfill(DriverHistory([TranslatedEvent(`{"type":"turn/stop","uuid":"initial"}`, "initial")], 0));
 	drainNextTicks();
@@ -3958,8 +3920,8 @@ unittest
 	import ae.net.asockets : DisconnectType;
 
 	auto fixture = new DriverHistoryPipelineFixture;
-	auto ws = new StubWebSocketAdapter;
-	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto ws = new TestWebSocket;
+	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 	fixture.pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
 	fixture.pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
@@ -4311,8 +4273,8 @@ unittest
 	import std.json : parseJSON;
 
 	auto fixture = loadedReplayFixture();
-	auto ws = new StubWebSocketAdapter;
-	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto ws = new TestWebSocket;
+	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.pipeline.appendUnconfirmedUserMessage(fixture.tid,
 		[ContentBlock("text", "provisional")], null, null, "nonce");
 	auto envelope = fixture.task.history.lastEventContents().idup;
@@ -4335,8 +4297,8 @@ unittest
 	import std.exception : assertThrown;
 
 	auto fixture = loadedReplayFixture();
-	auto ws = new StubWebSocketAdapter;
-	scope (exit) ws.disconnect("test complete", DisconnectType.requested);
+	auto ws = new TestWebSocket;
+	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.task.history.appendLive(Data(`{"tid":7,"ts":0}`), null);
 
 	bool terminal;
@@ -5758,10 +5720,10 @@ unittest
 		}, a1),
 		Scenario("16: resubscribe keeps the replay and tail", (F f) {
 			f.observe();
-			auto first = new StubWebSocketAdapter;
-			auto second = new StubWebSocketAdapter;
-			scope (exit) first.disconnect("test complete", DisconnectType.requested);
-			scope (exit) second.disconnect("test complete", DisconnectType.requested);
+			auto first = new TestWebSocket;
+			scope (exit) first.disconnectIfConnected("test complete", DisconnectType.requested);
+			auto second = new TestWebSocket;
+			scope (exit) second.disconnectIfConnected("test complete", DisconnectType.requested);
 			f.pipeline.handleRequestHistory(first, f.tid);
 			f.pipeline.handleRequestHistory(second, f.tid);
 			assert(first.sent == second.sent && first.sent.length > 0);

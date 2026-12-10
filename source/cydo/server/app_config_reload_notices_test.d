@@ -2,6 +2,8 @@ module cydo.server.app_config_reload_notices_test;
 
 version (unittest):
 
+import cydo.foundation.testing.websocket : TestWebSocket;
+
 version (unittest) import cydo.workflow.sessions.task_runner : makeTestTaskSessionRunner, withTestAdmissionDefaults;
 import cydo.runtime.launch.types : MemoryKill, MemoryKiller;
 version (unittest) import cydo.foundation.testing : ScopedEnv, initTestRepo, repositoryTestPath, testGitEnvironment, checkedTestGit, TestDir;
@@ -221,6 +223,7 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 
 	auto root = TestDir("browse-only-reload");
 	auto fixture = new GatedSubmissionFixture(":memory:", root.path);
+	scope (exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	app.taskSessionRunner = new GatedSubmissionRunner(app, null);
 	app.heicConverter = new UnavailableHeicConverter("not configured");
@@ -247,9 +250,9 @@ unittest // Config reload publishes browse-only changes only for affected tasks.
 		reportImportFailures: (ImportFailure[]) {},
 	), null, (WorkspaceDiscoveryJob[] jobs) =>
 		resolve(jobs.map!(job => WorkspaceDiscoveryOutcome(job.workspace, true)).array));
-	auto socket = new SubmissionCaptureWebSocket;
+	auto socket = new TestWebSocket;
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	app.clientHub.add(socket);
-	scope (exit) app.clientHub.remove(socket);
 	app.tasks.clear();
 	app.tasks[1] = TaskData(1, "a", a);
 	app.tasks[2] = TaskData(2, "b", b);
@@ -409,7 +412,9 @@ unittest // Config reload publishes agent changes only after validation.
 		null, null, McpCallbacks.init, auth);
 	auto sessions = SessionStore(&persistence, () => Clock.currTime());
 	auto token = sessions.create(AuthMethod.password, "");
-	auto socket = new SubmissionCaptureWebSocket;
+	auto socket = new TestWebSocket;
+	scope (exit)
+		socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auth.register(socket, sessions.validate(token, "").get.hash);
 	persistence.db.db.exec("UPDATE auth_sessions SET last_seen_at = last_seen_at - 10800");
 	assert(!sessions.validate(token, "").isNull);
@@ -456,10 +461,10 @@ unittest
 	auto oldLogLevel = (cast()sharedLog).logLevel;
 	scope (exit) (cast()sharedLog).logLevel = oldLogLevel;
 
-	auto socket = new SubmissionCaptureWebSocket;
+	auto socket = new TestWebSocket;
 	scope (exit)
 	{
-		socket.disconnect("test complete", DisconnectType.requested);
+		socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		app.onWebSocketDisconnected(socket, "test complete", DisconnectType.requested);
 	}
 
@@ -708,8 +713,8 @@ unittest // A cold project publishes its load error and clears it after repair.
 	write(fixture.overridePath, fixture.invalidYaml);
 	fixture.app.configWatcher.start();
 	{
-		auto socket = new SubmissionCaptureWebSocket;
-		scope (exit) socket.disconnect("test complete", DisconnectType.requested);
+		auto socket = new TestWebSocket;
+		scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		fixture.app.handleRequestTaskTypesMsg(socket, WsMessage(project_path: fixture.project));
 	}
 
@@ -778,13 +783,13 @@ unittest
 	auto checkout = buildPath(root, ".cydo", "tasks", "1", "worktree");
 	assert(app.taskPathResolver.effectiveCwd(task) == checkout);
 
-	auto socket = new SubmissionCaptureWebSocket;
-	app.clientHub.add(socket);
+	auto socket = new TestWebSocket;
 	scope (exit)
 	{
 		app.clientHub.remove(socket);
-		socket.disconnect("test complete", DisconnectType.requested);
+		socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	}
+	app.clientHub.add(socket);
 	TaskListEntry[] reloadUpdates()
 	{
 		auto start = socket.sent.length;
@@ -857,13 +862,13 @@ unittest // A create-first load rejects until the watcher observes a repair.
 		project_path: fixture.project, agent_name: "claude", entry_point: "start",
 		correlation_id: "create-with-broken-task-types");
 	{
-		auto socket = new SubmissionCaptureWebSocket;
-		app.clientHub.add(socket);
+		auto socket = new TestWebSocket;
 		scope (exit)
 		{
 			app.clientHub.remove(socket);
-			socket.disconnect("test complete", DisconnectType.requested);
+			socket.disconnectIfConnected("test complete", DisconnectType.requested);
 		}
+		app.clientHub.add(socket);
 		app.handleCreateTaskMsg(socket, message);
 		fixture.assertSubmissionRefused(socket, "create-with-broken-task-types", -1);
 	}
@@ -871,13 +876,13 @@ unittest // A create-first load rejects until the watcher observes a repair.
 	assert(fixture.projectNoticeId in app.activeNotices);
 
 	fixture.repairThroughWatcher();
-	auto socket = new SubmissionCaptureWebSocket;
-	app.clientHub.add(socket);
+	auto socket = new TestWebSocket;
 	scope (exit)
 	{
 		app.clientHub.remove(socket);
-		socket.disconnect("test complete", DisconnectType.requested);
+		socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	}
+	app.clientHub.add(socket);
 	message.correlation_id = "create-after-repair";
 	app.handleCreateTaskMsg(socket, message);
 	assert(submissionRejectionCount(socket.sent) == 0);
@@ -924,10 +929,10 @@ unittest // Sending the first message to a pending task requires a project snaps
 			return lookupTid == tid;
 		},
 	), new TreeTurns);
-	auto socket = new SubmissionCaptureWebSocket;
+	auto socket = new TestWebSocket;
+	scope (exit) socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	app.clientHub.add(socket);
 	app.clientHub.subscribe(socket, tid);
-	scope (exit) socket.disconnect("test complete", DisconnectType.requested);
 
 	enum nonce = "00000000-0000-4000-8000-00000000003c";
 	app.handleUserMessage(socket, testBrowserSubmission(tid, "Start work", nonce));
@@ -1531,10 +1536,13 @@ unittest
 unittest
 {
 	App buildFixture(string dbPath, out int tid, out int* reloadCount,
-		out SubmissionCaptureWebSocket socket)
+		out TestWebSocket socket)
 	{
 		if (exists(dbPath))
 			remove(dbPath);
+		scope (failure)
+			if (socket !is null)
+				socket.disconnectIfConnected("fixture setup failed", DisconnectType.requested);
 		auto configScratch = TestDir("a");
 		auto app = new App(configScratch.path);
 		app.persistence = Persistence(dbPath, Durability.fast);
@@ -1584,7 +1592,7 @@ unittest
 		// closure outlives this call frame, so closing over `reloadCount`
 		// directly would leave it pointing at a dangling slot in the caller.
 		auto reloadCountRef = reloadCount;
-		socket = new SubmissionCaptureWebSocket((string payload) {
+		socket = new TestWebSocket((string payload) {
 			if (payload.canFind(`"type":"task_reload"`))
 				(*reloadCountRef)++;
 		});
@@ -1602,11 +1610,11 @@ unittest
 		scope(exit) if (exists(dbPath)) remove(dbPath);
 		int tid;
 		int* reloadCount;
-		SubmissionCaptureWebSocket socket;
+		TestWebSocket socket;
 		auto app = buildFixture(dbPath, tid, reloadCount, socket);
 		scope(exit)
 		{
-			socket.disconnect("test complete", DisconnectType.requested);
+			socket.disconnectIfConnected("test complete", DisconnectType.requested);
 			app.clientHub.remove(socket);
 		}
 
@@ -1631,11 +1639,11 @@ unittest
 		scope(exit) if (exists(dbPath)) remove(dbPath);
 		int tid;
 		int* reloadCount;
-		SubmissionCaptureWebSocket socket;
+		TestWebSocket socket;
 		auto app = buildFixture(dbPath, tid, reloadCount, socket);
 		scope(exit)
 		{
-			socket.disconnect("test complete", DisconnectType.requested);
+			socket.disconnectIfConnected("test complete", DisconnectType.requested);
 			app.clientHub.remove(socket);
 		}
 		app.tasks[tid].history.reset(Watermark.unreadable());

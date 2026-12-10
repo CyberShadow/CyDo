@@ -420,7 +420,7 @@ unittest // A draft title cleared during submission falls back to automatic gene
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
-	scope(exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto task = fixture.tid in app.tasks;
 	auto socket = fixture.socket;
@@ -449,8 +449,8 @@ unittest
 {
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto socket = fixture.socket;
-	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
 	fixture.app.config.dev_mode = false;
 	fixture.app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
 		devMode: () => fixture.app.config.dev_mode,
@@ -473,10 +473,10 @@ unittest
 
 	auto projectScratch = TestDir("a");
 	auto fixture = new GatedSubmissionFixture(":memory:", projectScratch.path);
+	scope(exit) fixture.socket.disconnectIfConnected("test complete", DisconnectType.requested);
 	auto app = fixture.app;
 	auto tid = fixture.tid;
 	auto socket = fixture.socket;
-	scope(exit) socket.disconnect("test complete", DisconnectType.requested);
 	auto root = buildPath(projectScratch.path, "suggestion-debug");
 	mkdir(root);
 	app.derivedTextJobs = makeTestDerivedTextJobs(DerivedTextJobsHost(
