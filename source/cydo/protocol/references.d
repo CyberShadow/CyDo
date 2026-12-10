@@ -39,6 +39,12 @@ import std.typecons : Nullable, nullable;
     string browser_nonce, native_uuid, correlation_id;
 }
 
+package(cydo) struct PersistedUserIdentities
+{
+    string primary;
+    string[] merged;
+}
+
 // A hash lookup selects the bucket. Ordered selection and strict deletion
 // touch only the tree path, even when many rows share an identity.
 private struct OrderedBuckets(Key, Entry, alias less = "a < b")
@@ -463,14 +469,34 @@ struct ReferenceIndex
         return Base(missing);
     }
 
-    Base commit(size_t seq, scope const(char)[] raw)
+    Base commit(size_t seq, scope const(char)[] raw, bool indexRawUser = false,
+        scope PersistedUserIdentities* identities = null)
     {
         // HistoryStore also accepts opaque entries in its unit fixtures.
         if (raw.length == 0 || raw[0] != '{') return Base.init;
         auto envelope = jsonParse!Envelope(raw);
+        auto event = envelope.event;
+        // Canonical events take precedence for identity lookup, even when a
+        // receipt is also present. Display references keep their own precedence.
+        if (identities !is null)
+            switch (event.type)
+            {
+            case "item/started":
+                if (indexRawUser && event.item_type == "user_message")
+                    identities.primary = event.uuid;
+                break;
+            case "user_message/merged":
+                *identities = PersistedUserIdentities(event.uuid, event.merged_uuids);
+                break;
+            case "user_message/consumed":
+                if (event.consumed_as == "steering")
+                    identities.primary = event.native_uuid;
+                break;
+            default:
+                break;
+            }
         if (envelope.unconfirmedUserEvent.json.length)
             return commitReceipt(seq, envelope);
-        auto event = envelope.event;
         if (event.type == "agent/context")
         {
             auto owner = event.owner.kind == "tool"
@@ -1089,4 +1115,33 @@ unittest
     index.commit(2, `{"event":{"type":"agent/notice","uuid":"owner"}}`);
     assert(index.commit(3, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"repeat"}}}`) == Base(1));
     assert(index.commit(4, `{"event":{"type":"agent/context","owner":{"kind":"message","id":"owner"},"setup_anchor":"repeat"}}`) == Base(2, 1));
+}
+
+@("Claude persisted send identities come from canonical starts, merges and steering")
+unittest
+{
+    ReferenceIndex index = ReferenceIndex("claude");
+    size_t seq;
+    auto identities(string envelope, bool hasRaw = false)
+    {
+        PersistedUserIdentities result;
+        index.commit(seq++, envelope, hasRaw, &result);
+        return result;
+    }
+
+    enum start = `{"event":{"type":"item/started","item_type":"user_message","uuid":"start"}}`;
+    assert(identities(start, true) == PersistedUserIdentities("start"));
+    assert(identities(start) == PersistedUserIdentities.init);
+    assert(identities(`{"event":{"type":"item/started","item_type":"text","uuid":"reply"}}`,
+        true) == PersistedUserIdentities.init);
+    assert(identities(`{"event":{"type":"user_message/merged","uuid":"survivor","merged_uuids":["first","second"]}}`)
+        == PersistedUserIdentities("survivor", ["first", "second"]));
+    assert(identities(`{"event":{"type":"user_message/consumed","uuid":"queue","native_uuid":"steered","consumed_as":"steering"}}`)
+        == PersistedUserIdentities("steered"));
+    assert(identities(`{"event":{"type":"user_message/consumed","uuid":"queue","native_uuid":"cancelled","consumed_as":"cancelled"}}`)
+        == PersistedUserIdentities.init);
+    assert(identities(`{"unconfirmedUserEvent":{},"browser_nonce":"receipt","native_uuid":"receipt"}`,
+        true) == PersistedUserIdentities.init);
+    assert(identities(`{"unconfirmedUserEvent":{},"browser_nonce":"receipt","native_uuid":"receipt","event":{"type":"user_message/merged","uuid":"mixed","merged_uuids":["member"]}}`)
+        == PersistedUserIdentities("mixed", ["member"]));
 }

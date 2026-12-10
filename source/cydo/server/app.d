@@ -3514,7 +3514,7 @@ class App
 			bool delivered;
 			auto failure = collectException!FileException({
 				historyPipeline.ensureHistoryLoaded(tid);
-				delivered = historyPipeline.hasPersistedUserIdentity(tid, msgNonce)
+				delivered = td.history.hasPersistedUserIdentity(msgNonce)
 					&& !jsonlTracker.persistedClaudeUserUuids(tid).ambiguous(msgNonce);
 			}());
 			if (failure !is null && workspaceRefusal !is null)

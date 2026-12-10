@@ -26,7 +26,7 @@ import cydo.domain.policy.permissions : PermissionPrompt;
 import cydo.protocol : AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskOverrides, TaskSettingsDefaults, decomposeToolName;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
-import cydo.protocol.references : ReferenceIndex;
+import cydo.protocol.references : PersistedUserIdentities, ReferenceIndex;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.domain.storage.persistence : LoadedHistory, noSourceLine;
 import cydo.domain.tasks.yield_gate : NaggedYieldGates;
@@ -265,6 +265,8 @@ struct HistoryReplayDelivery
 	size_t length;
 }
 
+version (unittest) package(cydo) size_t historyStoreFullTraversals;
+
 struct HistoryStore
 {
 	private ulong generation_;
@@ -278,6 +280,7 @@ private:
     string[] rawSource_;
     int[]    sourceLine_;
     ReferenceIndex references_;
+    bool[string] persistedUserIdentities_;
     int[] base_;
     int[size_t] anchorBases_;
     int[size_t] launcherBases_;
@@ -307,12 +310,17 @@ public:
     }
 
 private:
-    Base indexReference(ref const Data event)
+    Base indexReference(ref const Data event, string raw)
     {
         Base base;
         auto seq = history_.length;
         event.enter((scope const(ubyte)[] bytes) {
-            base = references_.commit(seq, cast(const(char)[]) bytes);
+            PersistedUserIdentities identities;
+            base = references_.commit(seq, cast(const(char)[]) bytes, raw !is null, &identities);
+            if (identities.primary.length)
+                persistedUserIdentities_[identities.primary] = true;
+            foreach (uuid; identities.merged)
+                persistedUserIdentities_[uuid] = true;
         });
         base_ ~= base.primary;
         if (base.anchor != Base.absent) anchorBases_[seq] = base.anchor;
@@ -322,6 +330,18 @@ private:
     }
 
 public:
+    /// Looks for a nonce in the active transcript lineage. Sends before
+    /// 83e8381a used random UUIDs. A send enqueued on stdin before the
+    /// crash may lack an identifying transcript record, including when
+    /// only a text-only enqueue-N record was written. Live rows beyond
+    /// the replay snapshot awaiting catch-up and unavailable or unreadable
+    /// transcripts cannot establish a match.
+    package(cydo) bool hasPersistedUserIdentity(string uuid) const
+    {
+        assert(isLoaded && uuid.length);
+        return (uuid in persistedUserIdentities_) !is null;
+    }
+
     // -------- queries (any initialized state) --------
 
     @property bool isLoaded() const { return state_ == State.loaded; }
@@ -410,6 +430,7 @@ public:
     ref const(Data) opIndex(size_t i) const
     {
         assert(state_ == State.loaded, "HistoryStore.opIndex requires loaded state");
+        version (unittest) ++historyStoreFullTraversals;
         return history_[i];
     }
 
@@ -434,6 +455,7 @@ public:
     int opApply(scope int delegate(size_t, ref Data) dg)
     {
         assert(state_ == State.loaded, "HistoryStore.opApply requires loaded state");
+        version (unittest) ++historyStoreFullTraversals;
         foreach (i, ref d; history_)
             if (auto r = dg(i, d)) return r;
         return 0;
@@ -442,6 +464,7 @@ public:
     int opApply(scope int delegate(ref Data) dg)
     {
         assert(state_ == State.loaded, "HistoryStore.opApply requires loaded state");
+        version (unittest) ++historyStoreFullTraversals;
         foreach (ref d; history_)
             if (auto r = dg(d)) return r;
         return 0;
@@ -450,6 +473,7 @@ public:
     int opApplyReverse(scope int delegate(ref Data) dg)
     {
         assert(state_ == State.loaded, "HistoryStore.opApplyReverse requires loaded state");
+        version (unittest) ++historyStoreFullTraversals;
         foreach_reverse (ref d; history_)
             if (auto r = dg(d)) return r;
         return 0;
@@ -481,7 +505,7 @@ public:
             pendingRaw_ ~= raw;
             return cast(size_t) -1;
         }
-        base = indexReference(event);
+        base = indexReference(event, raw);
         history_ ~= event;
         rawSource_ ~= raw;
         sourceLine_ ~= noSourceLine;
@@ -499,6 +523,7 @@ public:
 
     /// Replace the most recently appended event (pending if deferred, history if loaded).
     /// Used by mergeStreamingDelta to merge streaming item/delta chunks in-place.
+    /// The replacement must preserve indexed user identity fields.
     void replaceLastEvent(Data event)
     {
         assertInitialized();
@@ -513,6 +538,7 @@ public:
     }
 
     /// In-place replace inside loaded history (for backfillHistoryAnchor).
+    /// The replacement must preserve indexed user identity fields.
     void replaceAt(size_t i, Data event)
     {
         assert(state_ == State.loaded, "HistoryStore.replaceAt requires loaded state");
@@ -555,6 +581,7 @@ public:
         rawSource_ = null;
         sourceLine_ = null;
         references_.reset();
+        persistedUserIdentities_ = null;
         base_ = null;
         anchorBases_ = null;
         launcherBases_ = null;
@@ -626,9 +653,10 @@ private:
     {
         foreach (i, ref ev; loaded.history)
         {
-            indexReference(ev);
+            auto raw = (i < loaded.rawSource.length ? loaded.rawSource[i] : null);
+            indexReference(ev, raw);
             history_ ~= ev;
-            rawSource_ ~= (i < loaded.rawSource.length ? loaded.rawSource[i] : null);
+            rawSource_ ~= raw;
             sourceLine_ ~= (i < loaded.sourceLine.length ? loaded.sourceLine[i] : noSourceLine);
         }
         size_t nextReceipt;
@@ -638,9 +666,10 @@ private:
                 continue;
             if (nextReceipt < bufferedReceiptIndices_.length && bufferedReceiptIndices_[nextReceipt] == i)
                 bufferedReceiptIndices_[nextReceipt++] = history_.length;
-            indexReference(ev);
+            auto raw = (i < pendingRaw_.length ? pendingRaw_[i] : null);
+            indexReference(ev, raw);
             history_ ~= ev;
-            rawSource_ ~= (i < pendingRaw_.length ? pendingRaw_[i] : null);
+            rawSource_ ~= raw;
             sourceLine_ ~= noSourceLine;
         }
         assert(nextReceipt == bufferedReceiptIndices_.length);
@@ -3364,4 +3393,44 @@ unittest
         return loaded;
     });
     assert(history.baseAt(1) == Base(0));
+}
+
+@("HistoryStore indexes live, replayed and installed pending user identities")
+unittest
+{
+    import core.exception : AssertError;
+    import std.exception : assertThrown;
+
+    auto user(string uuid)
+    {
+        auto envelope = `{"event":{"type":"item/started","item_type":"user_message","uuid":"` ~ uuid ~ `"}}`;
+        return Data(cast(void[]) envelope.dup);
+    }
+
+    HistoryStore history;
+    history.reset(Watermark.atBytes(1));
+    history.appendLive(user("discarded"), "discarded pending row");
+    history.reload(Watermark.atBytes(1));
+    history.appendLive(user("pending"), "native pending row");
+    assertThrown!AssertError(history.hasPersistedUserIdentity("pending"));
+    history.load((ulong) {
+        LoadedHistory loaded;
+        loaded.history ~= user("replayed");
+        loaded.rawSource ~= "native replayed row";
+        return loaded;
+    });
+    assert(history.hasPersistedUserIdentity("replayed"));
+    assert(history.hasPersistedUserIdentity("pending"));
+    assert(!history.hasPersistedUserIdentity("discarded"));
+
+    history.appendLive(user("live"), "native live row");
+    assert(history.hasPersistedUserIdentity("live"));
+    history.reload(Watermark.none());
+    foreach (uuid; ["replayed", "pending", "live"])
+        assert(!history.hasPersistedUserIdentity(uuid));
+
+    history.appendLive(user("new-lineage"), "native row");
+    assert(history.hasPersistedUserIdentity("new-lineage"));
+    history.reset(Watermark.none());
+    assert(!history.hasPersistedUserIdentity("new-lineage"));
 }
