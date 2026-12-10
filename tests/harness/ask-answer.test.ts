@@ -1422,6 +1422,55 @@ harnessTest(
   },
 );
 
+// Claude exits 1 on EOF after an interrupted turn.
+harnessTest(
+  "Stop completes an awaited child while its shell tool is running",
+  {
+    only: ["codex"],
+    because:
+      "Covers Codex shell interruption. Claude exits 1 on EOF after an interrupted turn.",
+  },
+  async ({ client, agentType, backend }) => {
+    // The mock model keeps polling Codex's exec session for this gate.
+    const releasePath = join(backend.wsDir, `end-hold-${randomUUID()}`);
+    const command = `until test -f '${releasePath}'; do sleep 0.1; done && echo end-hold-done`;
+    try {
+      const parent = await client.createTask(
+        agentType,
+        `call task research run command ${command}`,
+      );
+      const child = await client.waitFor(
+        "parent's awaited child",
+        () => client.childTids(parent, "subtask")[0],
+      );
+      await client.waitFor("child's shell tool is running", () =>
+        client
+          .toolBlocks(child, "codex/commandExecution")
+          .some((block) => !block.result),
+      );
+
+      const cursor = client.frames.length;
+      client.interrupt(child);
+      await waitForFrame(
+        client,
+        cursor,
+        (frame) =>
+          "event" in frame &&
+          frame.tid === child &&
+          frame.event.type === "turn/result" &&
+          frame.event.end_reason === "interrupted",
+      );
+      await waitForCompletion(client, child);
+      await waitForItem(client, parent, "cydo:Task", {
+        tid: child,
+        status: "success",
+      });
+    } finally {
+      writeFileSync(releasePath, "");
+    }
+  },
+);
+
 // Copilot emits its SDK abort before the idle result that settles the child.
 harnessTest(
   "Stop settles a child with an outstanding Ask",

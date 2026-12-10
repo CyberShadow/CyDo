@@ -11688,7 +11688,7 @@ unittest
 	assert(f.tasks[1].pendingContinuation !is null);
 }
 
-version (unittest) private enum OutstandingTurnCase { interactive, batchChild, askOnly, twoObligations, heldEnd, forceEnd, failed, background, unrelated, cycles, interactiveCycles, userOwnedCycles, continuationCycle, switchMode, stopAsk, stopInteractive, reciprocalAsk, staleEndBatch, staleEndNative, staleEndMcp, unacceptedEndClaim, parkedEnd, lateEndBatch, pendingMcpEnd, withdrawnYield, withdrawnAlive, stoppedEnd, lateBatch, lateAnswer, lateFailure, latePresentation, lateNonCarrier }
+version (unittest) private enum OutstandingTurnCase { interactive, batchChild, askOnly, twoObligations, heldEnd, forceEnd, failed, background, unrelated, cycles, interactiveCycles, userOwnedCycles, continuationCycle, switchMode, stopAsk, claudeStopAsk, stopInteractive, reciprocalAsk, staleEndBatch, staleEndNative, staleEndMcp, unacceptedEndClaim, parkedEnd, lateEndBatch, pendingMcpEnd, withdrawnYield, withdrawnAlive, stoppedEnd, claudeStoppedEnd, stoppedForceEnd, stoppedCycle, lateBatch, lateAnswer, lateFailure, latePresentation, lateNonCarrier }
 
 version (unittest) private enum StaleEndScan { pass, retry, fail }
 
@@ -11718,10 +11718,14 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 	enum t = 2, parent = 1, child = 3, answerer = 4, interrupter = 5, secondInterrupter = 6, predecessor = 7;
 	alias Case = OutstandingTurnCase;
 	bool reciprocalAsk = scenario == Case.reciprocalAsk;
+	bool stopAsk = scenario == Case.stopAsk || scenario == Case.claudeStopAsk;
+	bool stoppedEnd = scenario == Case.stoppedEnd || scenario == Case.claudeStoppedEnd;
+	bool stoppedCycle = scenario == Case.stoppedCycle;
+	bool claudeInterruption = scenario == Case.claudeStopAsk || scenario == Case.claudeStoppedEnd;
 	bool batchAfterScan = scenario == Case.staleEndBatch || scenario == Case.staleEndMcp;
 	bool staleEnd = batchAfterScan || scenario == Case.staleEndNative || scenario == Case.unacceptedEndClaim
 		|| scenario == Case.parkedEnd || scenario == Case.lateEndBatch || scenario == Case.pendingMcpEnd;
-	bool askOnly = scenario == Case.askOnly || scenario == Case.stopAsk || reciprocalAsk;
+	bool askOnly = scenario == Case.askOnly || stopAsk || reciprocalAsk;
 	bool batchChild = scenario == Case.batchChild || askOnly
 		|| scenario == Case.twoObligations || scenario == Case.failed || scenario == Case.cycles
 		|| scenario == Case.continuationCycle || scenario == Case.interactiveCycles
@@ -11729,7 +11733,8 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 		|| late == LateSettlement.yield;
 	bool userOwned = scenario == Case.heldEnd || scenario == Case.forceEnd || scenario == Case.userOwnedCycles || staleEnd || late == LateSettlement.end;
 	bool leaveAskOpen = askOnly || scenario == Case.twoObligations;
-	bool cycles = scenario == Case.cycles || scenario == Case.interactiveCycles || scenario == Case.userOwnedCycles || scenario == Case.continuationCycle;
+	bool cycles = scenario == Case.cycles || scenario == Case.interactiveCycles || scenario == Case.userOwnedCycles
+		|| scenario == Case.continuationCycle || stoppedCycle;
 	auto gitEnv = testGitEnvironment();
 	withGitMetadataLaunchFixture(gitEnv, "cydo-carrierless-idle", (GitMetadataLaunchFixture git) {
 		auto f = new BatchInvariantFixture(git.root);
@@ -11822,7 +11827,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			checkWorktreeBranchGate: (int tid) => YieldGateFinding.init,
 			evaluateDiskUsage: (int tid) {
 				++diskScans;
-				if (diskScans == 1 && (staleEnd || scenario == Case.stoppedEnd))
+				if (diskScans == 1 && (staleEnd || stoppedEnd))
 					return pendingScan;
 				if (diskScans == 2 && settleStaleAfterDelivery)
 					return nextScan;
@@ -12453,33 +12458,62 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			originalSession.runningBackgroundWork = [BackgroundWork("native", "running command")];
 		if (scenario == Case.switchMode)
 			assert(!b.handleSwitchMode("2", "keep").isError);
-		if (scenario == Case.stopAsk || scenario == Case.stopInteractive || scenario == Case.stoppedEnd)
+		bool stop = stopAsk || scenario == Case.stopInteractive || stoppedEnd || scenario == Case.stoppedForceEnd || stoppedCycle;
+		if (stop)
 			runner.interruptTask(t);
-		if (scenario == Case.stopAsk || scenario == Case.stopInteractive || scenario == Case.stoppedEnd || (scenario == Case.switchMode && interruptedSwitch))
+		if (claudeInterruption)
+			originalSession.outputCallback(TranslatedEvent(
+				`{"type":"turn/result","subtype":"error_during_execution","is_error":true,"end_reason":"interrupted"}`, null));
+		else if (stop || (scenario == Case.switchMode && interruptedSwitch))
 			originalSession.outputCallback(TranslatedEvent(
 				`{"type":"turn/result","subtype":"interrupted","end_reason":"interrupted"}`, null));
 		else
 			originalSession.result(scenario == Case.failed, "first report");
 		drainNextTicks();
 
-		if (scenario == Case.stoppedEnd)
+		if (stoppedCycle)
+		{
+			assert(task.status == TaskStatus.alive && reminders.length == 0);
+			assert(b.hasOutstandingWork(t) && !originalSession.inputClosed);
+
+			runner.requestTaskEnd(t);
+			drainNextTicks();
+		}
+
+		if (stoppedEnd || scenario == Case.stoppedForceEnd)
 		{
 			assert(task.status == TaskStatus.alive && b.hasOutstandingWork(t));
 			runner.requestTaskEnd(t);
 			drainNextTicks();
-			assert(diskScans == 1 && !originalSession.inputClosed);
-			pendingScan.fulfill(DiskEvaluation.init);
-			drainNextTicks();
-			assert(originalSession.inputClosed && b.hasOutstandingWork(t));
+			assert(task.turns.endRequested && task.status != TaskStatus.completed);
+			assert(b.hasOutstandingWork(t) && diskScans == 0 && !originalSession.inputClosed);
+
+			if (scenario == Case.stoppedForceEnd)
+			{
+				runner.requestTaskEnd(t);
+				drainNextTicks();
+				assert(originalSession.inputClosed && b.hasOutstandingWork(t) && diskScans == 0);
+			}
+			else
+			{
+				auto sendsBefore = f.sentTids.length;
+				f.tasks[child].resultText = "child finishes after Stop and End";
+				assert(b.finalizeCompletedSubTask(child));
+				drainNextTicks();
+				assert(f.sentTids[sendsBefore .. $] == [t] && deliveries[$ - 1].canFind("child finishes after Stop and End"));
+				assert(agent.session is originalSession && task.turns.turnOpen);
+				assert(diskScans == 0 && !originalSession.inputClosed);
+
+				originalSession.result(false, "after delivery");
+				drainNextTicks();
+				assert(diskScans == 1 && !originalSession.inputClosed);
+				pendingScan.fulfill(DiskEvaluation.init);
+				drainNextTicks();
+				assert(originalSession.inputClosed && diskScans == 1);
+			}
 			originalSession.exit(0);
 			socketManager.loop();
-			assert(task.status == TaskStatus.completed);
-			f.tasks[child].resultText = "child finishes after Stop and End";
-			assert(b.finalizeCompletedSubTask(child));
-			drainNextTicks();
-			assert(agent.session !is originalSession);
-			assert(deliveries[$ - 1].canFind("child finishes after Stop and End"));
-			assert(task.turns.turnOpen && task.turns.turnPurpose == TurnPurpose.mainWork);
+			assert(task.status == TaskStatus.completed && runner.sessionForTask(t) is null);
 			return;
 		}
 
@@ -12502,13 +12536,15 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			return;
 		}
 
-		if (scenario == Case.stopAsk)
+		if (stopAsk)
 		{
 			assert(originalSession.inputClosed && parentResults.length == 0);
 			originalSession.exit(0);
 			socketManager.loop();
 			assert(task.status == TaskStatus.completed && runner.sessionForTask(t) is null);
 			assert(parentResults.length == 1 && !parentResults[0].isError);
+			auto report = parentResults[0].text.jsonParse!BatchResultEnvelope.tasks[0].json.jsonParse!TaskResult;
+			assert(report.tid == t && report.status == "success" && report.summary.length == 0);
 			McpResult late;
 			b.handleAnswer("4", new RecordingEnricher, qid, "late answer")
 				.then((McpResult result) { late = result; }).ignoreResult();
@@ -12540,7 +12576,7 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 			drainNextTicks();
 			assert(backgroundReminders == 1);
 		}
-		if (scenario == Case.cycles || scenario == Case.continuationCycle)
+		if (scenario == Case.cycles || scenario == Case.continuationCycle || stoppedCycle)
 		{
 			assert(reminders.length == 1 && reminders[0].canFind("first cycle"));
 			assert(task.turns.turnPurpose == TurnPurpose.aside);
@@ -12562,6 +12598,13 @@ version (unittest) private void testCarrierlessTurn(OutstandingTurnCase scenario
 					~ "Stop here: park your work, then end your turn with a report of your progress so far. Task 2 can resume you with a follow-up question."
 				)(failedQid));
 			}
+		}
+		if (stoppedCycle)
+		{
+			assert(b.questions_[unrelatedQid].state == QuestionState.open && !b.questions_[unrelatedQid].reminded);
+			assert(task.turns.endRequested && task.turns.quiescent && b.hasOutstandingWork(t));
+			assert(outputChecks == 0 && diskScans == 0 && !originalSession.inputClosed);
+			return;
 		}
 		if (scenario == Case.stopInteractive)
 			assert(task.status == TaskStatus.alive && aliveTurns == 1 && task.turns.quiescent);
@@ -12732,6 +12775,9 @@ unittest { testCarrierlessTurn(OutstandingTurnCase.unrelated); }
 @("Two direct cycles each get one reminder while an older unrelated question stays open")
 unittest { testCarrierlessTurn(OutstandingTurnCase.cycles); }
 
+@("End after Stop reminds both children and releases their blocked Asks")
+unittest { testCarrierlessTurn(OutstandingTurnCase.stoppedCycle); }
+
 @("An interactive task waits for the user to answer a child in a cycle")
 unittest { testCarrierlessTurn(OutstandingTurnCase.interactiveCycles); }
 
@@ -12747,6 +12793,9 @@ unittest { testCarrierlessTurn(OutstandingTurnCase.switchMode); }
 
 @("A stopped autonomous child closes and cancels its open Ask")
 unittest { testCarrierlessTurn(OutstandingTurnCase.stopAsk); }
+
+@("A typed interruption with an error flag settles a child successfully on clean exit")
+unittest { testCarrierlessTurn(OutstandingTurnCase.claudeStopAsk); }
 
 @("A stopped interactive task becomes alive and still receives its child result")
 unittest { testCarrierlessTurn(OutstandingTurnCase.stopInteractive); }
@@ -12811,8 +12860,14 @@ unittest { testCarrierlessTurn(OutstandingTurnCase.withdrawnYield); }
 @("Withdrawal of the last undelivered question lets an interactive task become alive")
 unittest { testCarrierlessTurn(OutstandingTurnCase.withdrawnAlive); }
 
-@("End after an interrupted turn completes its scan with a child batch still running")
+@("End after Stop waits for the running child and its delivery turn")
 unittest { testCarrierlessTurn(OutstandingTurnCase.stoppedEnd); }
+
+@("End after a Claude interruption waits for the running child and its delivery turn")
+unittest { testCarrierlessTurn(OutstandingTurnCase.claudeStoppedEnd); }
+
+@("A second End after Stop closes while the child is still running")
+unittest { testCarrierlessTurn(OutstandingTurnCase.stoppedForceEnd); }
 
 @("Superseded accepted, native, and MCP turns keep a replacement End scan pending")
 unittest

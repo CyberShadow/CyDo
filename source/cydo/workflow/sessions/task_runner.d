@@ -1923,7 +1923,8 @@ public:
 			// A delivered question retains its existing error and close semantics.
 			bool preservesOutcome = purpose == TurnPurpose.aside && !current.turns.resultHadQuestionDelivery;
 			auto outcome = translatedEventAs!TurnResultProbe(ev.translated);
-			bool failed = !preservesOutcome && outcome.is_error;
+			bool interrupted = outcome.end_reason == TurnEndReason.interrupted;
+			bool failed = !preservesOutcome && !interrupted && outcome.is_error;
 			bool hasOnYield = taskHasOnYield(current);
 			bool batchWaiting = host_.hasLiveBatchOwner(tid);
 			bool awaited = batchWaiting && current.pendingContinuation is null && !hasOnYield;
@@ -1933,7 +1934,7 @@ public:
 			bool wasBusy = current.turns.busy;
 			endScans_.remove(tid);
 			current.turns.turnResult(TurnResult(failureReason, failedYield, batchWaiting),
-				outcome.end_reason == TurnEndReason.interrupted);
+				interrupted);
 			if (wasBusy && current.turns.quiescent)
 				host_.publishTaskSnapshot(tid);
 			if (current.status == TaskStatus.failed)
@@ -2650,10 +2651,11 @@ public:
 		// Native background work can need a reminder. CyDo work resumes
 		// through the mailbox when results arrive.
 		auto running = session.backgroundWork;
+		bool stoppedWithoutEnd = current.turns.interrupted && !current.turns.endRequested;
 		if (current.pendingContinuation is null && !failed
-			&& (running.length > 0 || (!current.turns.interrupted && host_.hasOutstandingWork(tid))))
+			&& (running.length > 0 || (!stoppedWithoutEnd && host_.hasOutstandingWork(tid))))
 		{
-			if (!current.turns.interrupted && host_.breakWaitCycles(tid, session))
+			if (!stoppedWithoutEnd && host_.breakWaitCycles(tid, session))
 			{
 				host_.publishTaskSnapshot(tid);
 				return;
