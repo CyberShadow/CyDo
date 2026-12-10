@@ -21,6 +21,7 @@ import ae.net.http.server : HttpServer, HttpServerConnection, HttpsServer;
 import ae.net.http.websocket : PerMessageDeflate, WebSocketAdapter, accept;
 import ae.sys.data : Data;
 import ae.sys.dataset : bytes, joinData;
+import ae.utils.compression.zlib;
 import ae.utils.json : JSONFragment, JSONPartial, jsonParse, toJson;
 import ae.utils.promise : Promise;
 
@@ -54,6 +55,9 @@ version (unittest) import ae.sys.dataset : DataVec;
 version (unittest) import ae.utils.array : asBytes;
 
 package(cydo):
+
+private enum webSocketCompressionLevel = 1;
+private enum webSocketMaxMessageSize = 16 * 1024 * 1024;
 
 // Keep idle connections open through intermediaries.
 private enum webSocketPingInterval = 1.minutes;
@@ -468,8 +472,8 @@ class TransportAdapter
 	{
 		WebSocketAdapter ws;
 		try
-			ws = accept(request, conn, PerMessageDeflate.negotiate, -1,
-				webSocketPingInterval, webSocketPongTimeout);
+			ws = accept(request, conn, PerMessageDeflate.negotiate, webSocketCompressionLevel,
+				webSocketPingInterval, webSocketPongTimeout, webSocketMaxMessageSize);
 		catch (Exception e)
 		{
 			auto response = new HttpResponseEx();
@@ -1233,7 +1237,7 @@ version (unittest) private void assertMcpSettledDispatchIsNotCancelled(bool with
 	{
 		assert(observedResponse !is null);
 		assert(observedResponse.status == HttpStatusCode.OK);
-		auto body = cast(string) observedResponse.data[].joinData().toGC();
+		auto body = cast(string) observedResponse.getContent().toGC();
 		auto result = body.jsonParse!McpContentResult;
 		assert(!result.isError);
 		assert(result.content.length == 1 && result.content[0].text == "tool output");
@@ -1476,7 +1480,8 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	AuthGate gate = null, string cookie = null, string body = null, string logoutAllCookie = null,
 	string extraCookieField = null, bool tls = false, string* acceptedBuildId = null, GitRoutes git = GitRoutes.init,
 	string contentType = "application/x-www-form-urlencoded", string fixtureParent = null,
-	bool webSocketUpgrade = false)
+	bool webSocketUpgrade = false, string webSocketPayload = null,
+	PerMessageDeflate deflateMode = PerMessageDeflate.negotiate)
 {
 	import std.file : mkdir, mkdirRecurse, rmdirRecurse, write;
 	import cydo.foundation.testing : TestDir;
@@ -1509,6 +1514,8 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 		accepted++;
 		if (acceptedBuildId !is null)
 			*acceptedBuildId = frontendBuildId;
+		if (webSocketPayload !is null)
+			ws.send(Data(webSocketPayload.representation));
 	};
 	callbacks.onDisconnected = (WebSocketAdapter ws, string reason, DisconnectType type) {
 		websocketDisconnectReason = reason;
@@ -1578,12 +1585,22 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 
 	HttpResponse logoutResponse;
 	string logoutDisconnectReason;
+	string receivedPayload;
 	if (webSocketUpgrade || resource == webSocketResource || acceptedBuildId !is null)
 	{
 		auto wsClient = new WebSocketClient(Duration.zero, connector);
 		wsClient.handleResponse = finish;
 		wsClient.handleWebSocketConnect = (WebSocketAdapter ws, HttpResponse response) {
 			connection = ws;
+			if (webSocketPayload !is null)
+			{
+				ws.handleReadData = (Data data) {
+					receivedPayload = cast(string) data.toGC();
+					ws.disconnect();
+					finish(response, null);
+				};
+				return;
+			}
 			if (logoutAllCookie is null)
 			{
 				ws.disconnect();
@@ -1611,7 +1628,7 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 			};
 			logoutClient.request(logout);
 		};
-		wsClient.upgradeRequest(request, PerMessageDeflate.negotiate, -1,
+		wsClient.upgradeRequest(request, deflateMode, -1,
 			webSocketPingInterval, webSocketPongTimeout);
 	}
 	else
@@ -1634,7 +1651,41 @@ version (unittest) private HttpResponse requestOverUnixSocket(
 	}
 	else
 		assert(accepted == (observedResponse.status == HttpStatusCode.SwitchingProtocols ? 1 : 0));
+	assert(receivedPayload == webSocketPayload, "WebSocket payload did not round-trip");
 	return observedResponse;
+}
+
+version (unittest) private void assertTaskListOverWebSocket(PerMessageDeflate mode, string expectedExtension)
+{
+	import cydo.domain.tasks.model : TaskListEntry;
+	import cydo.web.snapshots : buildTasksList;
+
+	auto tasks = new TaskListEntry[256];
+	foreach (i, ref task; tasks)
+	{
+		task.tid = cast(int) i + 1;
+		task.title = "Completed task";
+		task.status = "completed";
+	}
+	auto payload = buildTasksList(tasks, true);
+	assert(payload.length > 64 * 1024);
+
+	auto response = requestOverUnixSocket(false, webSocketResource, "localhost:3940",
+		webSocketPayload: payload, deflateMode: mode);
+	assert(response.status == HttpStatusCode.SwitchingProtocols);
+	assert(response.headers.get("Sec-WebSocket-Extensions", null) == expectedExtension);
+}
+
+@("Round-trip a large task list with permessage-deflate")
+unittest
+{
+	assertTaskListOverWebSocket(PerMessageDeflate.negotiate, "permessage-deflate");
+}
+
+@("Round-trip a large task list without offering WebSocket extensions")
+unittest
+{
+	assertTaskListOverWebSocket(PerMessageDeflate.disable, null);
 }
 
 @("Accept WebSocket upgrades with malformed or Vite-format build IDs")
@@ -1659,7 +1710,7 @@ unittest
 	auto response = requestOverUnixSocket(true, webSocketResource, "cydo.example", "https://evil.example");
 	assert(response.status == HttpStatusCode.Forbidden, response.status.to!string);
 	assert(response.headers.get("Content-Type", null) == "text/plain; charset=utf-8");
-	assert(cast(string) response.data[].joinData().toGC() == originMismatchText);
+	assert(cast(string) response.getContent().toGC() == originMismatchText);
 }
 
 // An arbitrary Host can reach the authentication challenge on a regular route.
@@ -1677,7 +1728,7 @@ unittest
 
 	auto response = requestOverUnixSocket(true, "/", "cydo.example", null, "POST");
 	assert(response.status == HttpStatusCode.Forbidden, response.status.to!string);
-	assert(cast(string) response.data[].joinData().toGC() == unsafeOriginText);
+	assert(cast(string) response.getContent().toGC() == unsafeOriginText);
 }
 
 // A POST with a matching Origin reaches session authentication.
@@ -1707,11 +1758,11 @@ unittest
 	auto allowed = requestOverUnixSocket(false, "/manifest.json", "localhost:3940");
 	assert(allowed.status == HttpStatusCode.OK, allowed.status.to!string);
 	assert(allowed.headers.get("Content-Type", null) == "application/manifest+json");
-	assert(cast(string) allowed.data[].joinData().toGC() == `{"name":"CyDo"}`);
+	assert(cast(string) allowed.getContent().toGC() == `{"name":"CyDo"}`);
 
 	auto rejected = requestOverUnixSocket(false, "/manifest.json", "evil.example:3940");
 	assert(rejected.status == HttpStatusCode.Forbidden, rejected.status.to!string);
-	assert(cast(string) rejected.data[].joinData().toGC() == noAuthHostText);
+	assert(cast(string) rejected.getContent().toGC() == noAuthHostText);
 }
 
 // A request without a Host header is forbidden when auth is disabled.
@@ -1721,7 +1772,7 @@ unittest
 
 	auto response = requestOverUnixSocket(false, "/", null);
 	assert(response.status == HttpStatusCode.Forbidden, response.status.to!string);
-	assert(cast(string) response.data[].joinData().toGC() == noAuthHostText);
+	assert(cast(string) response.getContent().toGC() == noAuthHostText);
 }
 
 // An allowed Host reaches the application index without credentials.
@@ -1729,7 +1780,7 @@ unittest
 {
 	auto response = requestOverUnixSocket(false, "/", "localhost:3940");
 	assert(response.status == HttpStatusCode.OK, response.status.to!string);
-	assert(cast(string) response.data[].joinData().toGC() == "<html>CyDo</html>");
+	assert(cast(string) response.getContent().toGC() == "<html>CyDo</html>");
 }
 
 unittest // The live-file route serves status, headers and bytes over HTTP.
@@ -2028,7 +2079,7 @@ version (unittest) private Nullable!PasswordCredential testPassword(string epoch
 
 version (unittest) private string responseBody(HttpResponse response)
 {
-	return cast(string) response.data[].joinData().toGC();
+	return cast(string) response.getContent().toGC();
 }
 
 version (unittest) private string sessionCookie(HttpResponse response, bool secure = false, bool persistent = false)

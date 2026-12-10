@@ -73,6 +73,7 @@ must match Host. The tool skips TLS
 certificate verification for deployments whose certificate names the public
 host instead of localhost.
 
+Offer the `permessage-deflate` extension to reduce initial download size.
 Decode JSON in binary frames as UTF-8 with replacement for invalid bytes.
 Allow messages without a size limit because the initial snapshot can
 span several megabytes. Wait for a `tasks_list` frame with `complete: true` before sending

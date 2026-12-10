@@ -1,8 +1,8 @@
 {
   "dependencies": {
     "ae": {
-      "version": "0.0.4055",
-      "sha256": "0c62kvlyqjx2r27930vfdy4aq6217cxn9lzr62za7xax0rhhpxva"
+      "version": "0.0.4082",
+      "sha256": "1ic74hk23bvqfbiygpc1i5x7zwb7mwdkzq9hzdrmkshgxji1ph9z"
     },
     "bolts": {
       "version": "1.7.0",

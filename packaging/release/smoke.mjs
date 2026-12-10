@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { lstat, mkdir, readFile, readlink } from "node:fs/promises";
+import { get } from "node:http";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { text } from "node:stream/consumers";
@@ -125,6 +126,30 @@ async function withServer(run) {
 }
 
 
+function webSocketExtensions(url) {
+  return new Promise((resolve, reject) => {
+    const request = get(new URL("/_/ws", url), {
+      signal: AbortSignal.timeout(5_000),
+      headers: {
+        Connection: "Upgrade",
+        Upgrade: "websocket",
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version": "13",
+        "Sec-WebSocket-Extensions": "permessage-deflate",
+      },
+    });
+    request.once("error", reject);
+    request.once("response", (response) => {
+      response.destroy();
+      reject(new Error(`WebSocket upgrade returned HTTP ${response.statusCode}`));
+    });
+    request.once("upgrade", (response, socket) => {
+      socket.destroy();
+      resolve(response.headers["sec-websocket-extensions"]);
+    });
+  });
+}
+
 function runDirect(...args) {
   const [file, ...commandArgs] = direct(...args);
   return exec(file, commandArgs, options);
@@ -178,6 +203,7 @@ await withServer(async (child, url, index) => {
     )
   );
   assert.deepEqual(index, await readFile(join(dist, "index.html")));
+  assert.equal(await webSocketExtensions(url), "permessage-deflate");
   const [, asset] = index
     .toString()
     .match(/<script[^>]+src="(\/_\/assets\/[^"]+\.js)"/);
