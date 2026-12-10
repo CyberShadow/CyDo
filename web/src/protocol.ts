@@ -56,6 +56,7 @@ export type {
   TaskListEntry,
   TasksListMessage,
   TaskStatus,
+  TaskStateMessage,
   TaskTypesListMessage,
   TaskUpdatedMessage,
   TitleUpdateMessage,

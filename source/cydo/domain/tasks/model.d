@@ -23,6 +23,7 @@ import ae.utils.statequeue : LockingStateQueue;
 import cydo.agent.contract : HistoryAccess, HistoryReplay, TaskResource, ResourceDiscovery, ResourceRunState;
 import cydo.agent.session : NativeRunView, BackgroundWork, AgentSession, AgentSubmissionReceipt, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
 import cydo.domain.policy.permissions : PermissionPrompt;
+import cydo.protocol : PermissionPromptPayload;
 import cydo.protocol : RawHistorySource, AskUserQuestionDraftAnswer, Base, BrowserSubmissionRejectionKind, ContentBlock, DraftImage, DraftImageList, ItemStartedEvent, PermissionPromptDraft, TaskCapabilities, TaskOverrides, TaskResourceKind, TaskSettingsDefaults, decomposeToolName, FileRevertPreview, PermissionPromptMessage, SuggestionTraceMessage, TaskStatus, UndoPreviewMessage, UndoCountUnit, WsMessage;
 import cydo.runtime.launch.types : ProcessLaunch;
 import cydo.protocol.context_order : ContextOrder;
@@ -2735,6 +2736,7 @@ struct TaskData
 	bool needsAttention = false;
 	bool hasPendingQuestion = false;
 	string lastSessionStatus;
+	string livePermissionMode;
 	long lastSessionStatusTs; // StdTime, 0 when unset
 	long turnWorkingTs; // StdTime, 0 when unset
 	string notificationBody;
@@ -3250,22 +3252,28 @@ struct PendingPermission
 	PermissionPromptDraft draft;
 }
 
-PermissionPromptMessage permissionPromptMessage(int tid, const PendingPermission pending)
-	{
-		import std.datetime.systime : unixTimeToStdTime;
+PermissionPromptPayload permissionPromptPayload(const PendingPermission pending)
+{
+	import std.datetime.systime : unixTimeToStdTime;
 
-		auto prompt = pending.prompt;
-		string name = prompt.toolName;
-		string server = prompt.toolServer;
-		string source = prompt.toolSource;
-		if (server is null)
-			decomposeToolName(prompt.toolName, name, server, source);
-		return PermissionPromptMessage("permission_prompt", tid, prompt.toolUseId,
-			prompt.toolName, name, server, source, prompt.input, prompt.reason,
-			pending.deadline == SysTime.init ? 0
-				: (pending.deadline - SysTime(unixTimeToStdTime(0))).total!"msecs",
-			pending.draft);
-	}
+	auto prompt = pending.prompt;
+	string name = prompt.toolName;
+	string server = prompt.toolServer;
+	string source = prompt.toolSource;
+	if (server is null)
+		decomposeToolName(prompt.toolName, name, server, source);
+	return PermissionPromptPayload(prompt.toolUseId,
+		prompt.toolName, name, server, source, prompt.input, prompt.reason,
+		pending.deadline == SysTime.init ? 0
+			: (pending.deadline - SysTime(unixTimeToStdTime(0))).total!"msecs",
+		pending.draft);
+}
+
+PermissionPromptMessage permissionPromptMessage(int tid, const PendingPermission pending)
+{
+	auto payload = permissionPromptPayload(pending);
+	return PermissionPromptMessage("permission_prompt", tid, payload.tupleof);
+}
 
 unittest
 {

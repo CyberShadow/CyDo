@@ -300,15 +300,14 @@ it("tracks permission and Ask User forms until their control frames clear them",
   expect(model.tasks.get(1)?.pendingPermission?.reason).toBe(
     "Requires approval",
   );
-  model.applyControl({ ...permission, tool_use_id: "" });
+  model.applyControl({
+    type: permission.type,
+    tid: permission.tid,
+    tool_use_id: null,
+  });
   expect(model.tasks.get(1)?.pendingPermission).toBeNull();
   expect(model.tasks.get(1)?.pendingAskUser?.toolUseId).toBe("ask");
-  model.applyControl({
-    ...ask,
-    tool_use_id: "",
-    questions: [],
-    draft: { answers: [], comment: "" },
-  });
+  model.applyControl({ type: ask.type, tid: ask.tid, tool_use_id: null });
   expect(model.tasks.get(1)?.pendingAskUser).toBeNull();
 });
 

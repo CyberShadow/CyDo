@@ -365,6 +365,7 @@ export type UndoPending =
 
 export interface PermissionPromptState {
   draft: PermissionPromptDraft;
+  pendingDraftEdit?: string;
   toolUseId: string;
   toolName: string;
   tool_server?: string;
@@ -506,6 +507,7 @@ export interface TaskState {
     toolUseId: string;
     questions: AskQuestion[];
     draft: AskUserQuestionDraft;
+    pendingDraftEdit?: string;
   } | null;
   /** Pending PermissionPrompt from the agent, waiting for Allow/Deny. */
   pendingPermission?: PermissionPromptState | null;

@@ -89,11 +89,8 @@ version (unittest) private void assertPermissionPromptTeardown(scope ref const(S
 			auto cwd = task.projectPath;
 			string[] replay()
 			{
-				string[] ids;
-				backend.replayPendingClientPrompts(1, (string payload) {
-					ids ~= jsonParse!PermissionPromptMessage(payload).tool_use_id;
-				});
-				return ids;
+				auto prompt = backend.pendingClientPrompts(1).permissionPrompt;
+				return prompt.isNull ? [] : [prompt.get.tool_use_id];
 			}
 
 			McpResult[] visibleResults, queuedResults;

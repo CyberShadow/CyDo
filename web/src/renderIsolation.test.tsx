@@ -586,10 +586,15 @@ it.each([1, 2])(
     await act(() => {
       other.click();
     });
-    expect(connection.setAskUserDraft).toHaveBeenLastCalledWith(tid, "ask", {
-      answers: [{ selectedOptions: [], other: true, customText: "" }],
-      comment: "",
-    });
+    expect(connection.setAskUserDraft).toHaveBeenLastCalledWith(
+      tid,
+      "ask",
+      {
+        answers: [{ selectedOptions: [], other: true, customText: "" }],
+        comment: "",
+      },
+      expect.any(String),
+    );
     takeCounts();
 
     for (const value of ["a", "ab", "abc"]) {

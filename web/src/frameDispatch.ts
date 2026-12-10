@@ -17,6 +17,7 @@ const controlMessageTypes = {
   title_update: true,
   task_history_start: true,
   task_history_end: true,
+  task_state: true,
   workspaces_list: true,
   task_types_list: true,
   project_task_types_list: true,
@@ -44,14 +45,9 @@ const controlMessageTypes = {
   history_operations: true,
 } satisfies Record<ControlMessage["type"], true>;
 
-function isHistoryOperationsMessage(raw: Record<string, unknown>): boolean {
-  if (
-    typeof raw.tid !== "number" ||
-    typeof raw.history_operations !== "object" ||
-    raw.history_operations === null
-  )
-    return false;
-  const operations = raw.history_operations as Record<string, unknown>;
+function isHistoryOperations(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const operations = value as Record<string, unknown>;
   const { edit_message, edit_raw_event, compact } = operations;
   if (
     (edit_message !== undefined && typeof edit_message !== "boolean") ||
@@ -96,6 +92,38 @@ function isHistoryOperationsMessage(raw: Record<string, unknown>): boolean {
       )
     );
   });
+}
+
+function isTaskStateMessage(raw: Record<string, unknown>): boolean {
+  const {
+    tid,
+    session_status,
+    session_status_ts,
+    suggestion_trace_id,
+    permission_mode,
+    turn_working_ts,
+    ask_user_question,
+    permission_prompt,
+    history_operations,
+  } = raw;
+  return (
+    typeof tid === "number" &&
+    (session_status === null ||
+      (typeof session_status === "object" &&
+        (session_status as Record<string, unknown>).type ===
+          "session/status")) &&
+    (suggestion_trace_id === null || typeof suggestion_trace_id === "string") &&
+    (session_status_ts === null || typeof session_status_ts === "number") &&
+    (permission_mode === null || typeof permission_mode === "string") &&
+    (turn_working_ts === null || typeof turn_working_ts === "number") &&
+    [ask_user_question, permission_prompt].every(
+      (prompt) =>
+        prompt === null ||
+        (typeof prompt === "object" &&
+          typeof (prompt as Record<string, unknown>).tool_use_id === "string"),
+    ) &&
+    (history_operations === null || isHistoryOperations(history_operations))
+  );
 }
 
 export type HistoryReferences = {
@@ -371,8 +399,11 @@ export function dispatchServerFrame(
       throw new Error("Invalid tasks list message");
     if (accept()) handlers.onControlMessage?.(raw as unknown as ControlMessage);
   } else if (raw.type === "history_operations") {
-    if (!isHistoryOperationsMessage(raw))
+    if (typeof tid !== "number" || !isHistoryOperations(raw.history_operations))
       throw new Error("Invalid history operations message");
+    if (accept()) handlers.onControlMessage?.(raw as unknown as ControlMessage);
+  } else if (raw.type === "task_state") {
+    if (!isTaskStateMessage(raw)) throw new Error("Invalid task state message");
     if (accept()) handlers.onControlMessage?.(raw as unknown as ControlMessage);
   } else if (
     typeof raw.type === "string" &&

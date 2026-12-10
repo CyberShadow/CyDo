@@ -93,6 +93,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : KillScope;
+import cydo.protocol : TaskStateMessage;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, NoticeLevel, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -782,7 +783,7 @@ version (unittest) package(cydo.server) final class GatedSubmissionFixture
 			lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
 			recordHistoryDelivery: &app.clientHub.recordHistoryDelivery,
 			historyOperations: (int tid, Agent) => app.historyOperationsPublisher.forTask(tid),
-			sendReplaySupplementalState: &app.sendHistoryReplaySupplementalState,
+			taskState: &app.taskState,
 			onHistorySubscribed: &app.onHistorySubscribed,
 			broadcastHistoryOperations: (int) {},
 			loadDriverHistory: loadDriverHistory,
@@ -4581,7 +4582,7 @@ version (unittest) package(cydo.server) final class CodexOfferFixture
 			sendBrowserSubmissionReceipt: &app.sendBrowserSubmissionReceipt,
 			isSubscribed: &app.clientHub.isSubscribed,
 			sendBufferedHistory: &app.clientHub.sendToSubscribedExcept,
-			sendReplaySupplementalState: (WebSocketAdapter ws, int taskId) {},
+			taskState: (int tid) => TaskStateMessage(tid: tid),
 			subscribe: (WebSocketAdapter ws, int taskId, Nullable!HistoryOperations) {},
 			onHistorySubscribed: (int taskId) {},
 			injectAgentNameIntoSessionInit: (string event, string agentName) => event,
@@ -5301,7 +5302,7 @@ version (unittest) package(cydo.server) GatedSubmissionFixture rewindCaptureFixt
 		injectAgentNameIntoSessionInit: &app.injectAgentNameIntoSessionInit,
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		historyOperations: (int, Agent) => HistoryOperations.init,
-		sendReplaySupplementalState: (WebSocketAdapter, int) {},
+		taskState: (int tid) => TaskStateMessage(tid: tid),
 		subscribe: &app.clientHub.subscribe,
 		onHistorySubscribed: (int) {},
 		broadcastHistoryOperations: (int) {},

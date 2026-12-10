@@ -1,19 +1,53 @@
 import type {
   AskUserDraftUpdatedMessage,
-  AskUserQuestionMessage,
-  PermissionPromptMessage,
+  ControlMessage,
   PermissionDraftUpdatedMessage,
-  PermissionPromptTimeoutCancelledMessage,
 } from "./protocol";
 import { askUserDraftEquals } from "./promptDrafts";
 import type { TaskState } from "./types";
 
+function retainPromptDraft<Draft>(
+  previous:
+    | { toolUseId: string; draft: Draft; pendingDraftEdit?: string }
+    | null
+    | undefined,
+  toolUseId: string,
+  draft: Draft,
+) {
+  return previous?.toolUseId === toolUseId && previous.pendingDraftEdit
+    ? { draft: previous.draft, pendingDraftEdit: previous.pendingDraftEdit }
+    : { draft };
+}
+
+export function acknowledgePromptDraft(
+  task: TaskState,
+  correlationId: string,
+): TaskState {
+  const { pendingAskUser, pendingPermission } = task;
+  if (pendingAskUser?.pendingDraftEdit === correlationId)
+    return {
+      ...task,
+      pendingAskUser: { ...pendingAskUser, pendingDraftEdit: undefined },
+    };
+  if (pendingPermission?.pendingDraftEdit === correlationId)
+    return {
+      ...task,
+      pendingPermission: { ...pendingPermission, pendingDraftEdit: undefined },
+    };
+  return task;
+}
+
 export function applyPromptControl(
   task: TaskState,
-  message:
-    | AskUserQuestionMessage
-    | PermissionPromptMessage
-    | PermissionPromptTimeoutCancelledMessage,
+  message: Extract<
+    ControlMessage,
+    {
+      type:
+        | "ask_user_question"
+        | "permission_prompt"
+        | "permission_prompt_timeout_cancelled";
+    }
+  >,
 ): TaskState {
   const { tool_use_id } = message;
   if (message.type === "permission_prompt_timeout_cancelled") {
@@ -26,32 +60,42 @@ export function applyPromptControl(
     };
   }
 
-  // Empty IDs clear resolved prompts.
+  if (tool_use_id === "") throw new Error("Empty prompt tool_use_id");
   if (message.type === "ask_user_question")
     return {
       ...task,
-      pendingAskUser: tool_use_id
-        ? {
-            toolUseId: tool_use_id,
-            questions: message.questions,
-            draft: message.draft,
-          }
-        : null,
+      pendingAskUser:
+        tool_use_id !== null
+          ? {
+              toolUseId: tool_use_id,
+              questions: message.questions,
+              ...retainPromptDraft(
+                task.pendingAskUser,
+                tool_use_id,
+                message.draft,
+              ),
+            }
+          : null,
     };
 
   return {
     ...task,
-    pendingPermission: tool_use_id
-      ? {
-          toolUseId: tool_use_id,
-          toolName: message.name,
-          tool_server: message.tool_server,
-          input: message.input,
-          reason: message.reason,
-          expiresAt: message.expires_at,
-          draft: message.draft,
-        }
-      : null,
+    pendingPermission:
+      tool_use_id !== null
+        ? {
+            toolUseId: tool_use_id,
+            toolName: message.name,
+            tool_server: message.tool_server,
+            input: message.input,
+            reason: message.reason,
+            expiresAt: message.expires_at,
+            ...retainPromptDraft(
+              task.pendingPermission,
+              tool_use_id,
+              message.draft,
+            ),
+          }
+        : null,
   };
 }
 
@@ -63,6 +107,7 @@ export function applyPromptDraftUpdate(
     const pending = task.pendingPermission;
     if (
       pending?.toolUseId !== message.tool_use_id ||
+      pending.pendingDraftEdit ||
       pending.draft.reasonOpen !== message.old_draft.reasonOpen ||
       pending.draft.reason !== message.old_draft.reason
     )
@@ -76,6 +121,7 @@ export function applyPromptDraftUpdate(
   const pending = task.pendingAskUser;
   if (
     pending?.toolUseId !== message.tool_use_id ||
+    pending.pendingDraftEdit ||
     !askUserDraftEquals(pending.draft, message.old_draft)
   )
     return task;

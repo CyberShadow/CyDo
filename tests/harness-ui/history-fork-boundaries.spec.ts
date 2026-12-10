@@ -324,17 +324,30 @@ test(
     const sourceTid = currentTaskTid(page);
 
     const forkPolicies: boolean[] = [];
+    const sourceFrames: any[] = [];
     page.on("websocket", (ws) => {
       ws.on("framereceived", ({ payload }) => {
         const frame = JSON.parse(payload.toString());
-        if (frame.type === "history_operations" && frame.tid === sourceTid) {
+        if (frame.tid !== sourceTid) return;
+        sourceFrames.push(frame);
+        if (frame.type === "history_operations") {
           forkPolicies.push(!!frame.history_operations.fork.agent_turn);
         }
       });
     });
     await page.reload();
     await expect(assistantText(page, reply)).toBeVisible();
-    await expect.poll(() => forkPolicies.at(-1)).toBe(true);
+    await expect(async () => {
+      const end = sourceFrames.findIndex(
+        (frame) => frame.type === "task_history_end",
+      );
+      expect(end).toBeGreaterThan(1);
+      expect(typeof sourceFrames[end - 2]?.seq).toBe("number");
+      expect(sourceFrames[end - 1]?.type).toBe("task_state");
+      expect(!!sourceFrames[end - 1]?.history_operations?.fork?.agent_turn).toBe(
+        true,
+      );
+    }).toPass();
     const before = await snapshotTids(page);
 
     forkPolicies.length = 0;

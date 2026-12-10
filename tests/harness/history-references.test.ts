@@ -136,7 +136,11 @@ async function checkReplay(client: HarnessClient, tid: number) {
   );
   const end = frames.findIndex((frame) => frame.type === "task_history_end");
   assert.ok(start >= 0 && end > start, "history replay markers");
-  const events = storedFrames(frames.slice(start + 1, end));
+  assert.ok(end > start + 1, "history replay includes task state");
+  assert.equal(frames[end - 1]!.type, "task_state");
+  const rows = frames.slice(start + 1, end - 1);
+  const events = storedFrames(rows);
+  assert.equal(events.length, rows.length, "only sequenced rows precede task state");
   assert.equal(events.length, frames[start]!.total);
   assert.equal(events.length, frames[start]!.history_length);
   assert.deepEqual(

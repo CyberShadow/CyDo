@@ -92,6 +92,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
+import cydo.protocol : TaskStateMessage;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskListEntry, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -1111,7 +1112,7 @@ unittest
 		broadcastHistoryOperations: (int taskId) {},
 		historyOperations: (int taskId, Agent historyAgent) => HistoryOperations.init,
 		normalizeKnownSystemMessageMeta: (string event, int taskId) => event,
-		sendReplaySupplementalState: (WebSocketAdapter ws, int taskId) {},
+		taskState: (int tid) => TaskStateMessage(tid: tid),
 		subscribe: (WebSocketAdapter ws, int taskId, Nullable!HistoryOperations operations) {},
 		onHistorySubscribed: (int taskId) {},
 		lastHistoryDelivery: &app.clientHub.lastHistoryDelivery,
@@ -1124,11 +1125,11 @@ unittest
 
 	app.handleWsMessage(socket, `{"type":"request_history","tid":74,"max_events":2,"start_before":4}`);
 
-	assert(socket.sent.length == 6);
+	assert(socket.sent.length == 7);
 	auto header = jsonParse!TaskHistoryStartMessage(socket.sent[0]);
 	assert(header.type == "task_history_start" && header.tid == tid);
 	assert(header.window_start == 2 && header.history_length == 6 && header.total == 4);
-	assert(socket.sent[1 .. $ - 1] == frames[2 .. $]);
+	assert(socket.sent[1 .. $ - 2] == frames[2 .. $]);
 	assert(socket.sent[$ - 1] == toJson(TaskHistoryEndMessage("task_history_end", tid)));
 
 	socket.sent.length = 0;

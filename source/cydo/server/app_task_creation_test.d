@@ -96,6 +96,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	TaskAgent, TaskAgentName, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, effectiveDefaultAgentName, TaskAgentCheck, isPoolName, isConfiguredAgentName, isSelectableAgentName, viewAgentName, PrivilegedTaskOverrideRefusal, privilegedTaskOverrideError, taskOverrideLabel,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
+import cydo.protocol : TaskStateMessage;
 import cydo.protocol : AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AgentAvailability, CompactOperation, CompactionMechanism, ErrorMessage, FocusHintMessage, HistoryOperations, ModelChoice, ProjectTaskTypesListMessage, TaskCreatedMessage, TaskHistoryEndMessage, TaskHistoryStartMessage, TaskStatus, TaskTypesListMessage, TaskUpdatedMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -584,12 +585,13 @@ unittest
 	assert(fixture.app.clientHub.isSubscribed(fixture.socket, rejectedTid));
 	auto rejected = &fixture.app.tasks[rejectedTid];
 	auto rejectedCreationPublications = fixture.socket.sent.dup;
-	assert(rejectedCreationPublications.length == 5
+	assert(rejectedCreationPublications.length == 6
 		&& jsonParse!TaskCreatedMessage(rejectedCreationPublications[0]).type == "task_created"
 		&& jsonParse!FocusHintMessage(rejectedCreationPublications[1]).type == "focus_hint"
 		&& jsonParse!TaskUpdatedMessage(rejectedCreationPublications[2]).type == "task_updated"
 		&& jsonParse!TaskHistoryStartMessage(rejectedCreationPublications[3]).tid == rejectedTid
-		&& jsonParse!TaskHistoryEndMessage(rejectedCreationPublications[4]).tid == rejectedTid);
+		&& jsonParse!TaskStateMessage(rejectedCreationPublications[4]).tid == rejectedTid
+		&& jsonParse!TaskHistoryEndMessage(rejectedCreationPublications[5]).tid == rejectedTid);
 	assert(rejected.worktreeTid == rejectedTid
 		&& exists(fixture.app.taskPathResolver.worktreePath(rejected)));
 	auto beforeRejectedReceipt = rowFor(rejectedTid);
@@ -667,12 +669,13 @@ unittest
 	auto acceptedCreationPublications = fixture.socket.sent.dup;
 	auto created = jsonParse!TaskCreatedMessage(acceptedCreationPublications[0]);
 	auto updated = jsonParse!TaskUpdatedMessage(acceptedCreationPublications[2]);
-	assert(acceptedCreationPublications.length == 5
+	assert(acceptedCreationPublications.length == 6
 		&& created.type == "task_created"
 		&& jsonParse!FocusHintMessage(acceptedCreationPublications[1]).type == "focus_hint"
 		&& updated.type == "task_updated"
 		&& jsonParse!TaskHistoryStartMessage(acceptedCreationPublications[3]).tid == acceptedTid
-		&& jsonParse!TaskHistoryEndMessage(acceptedCreationPublications[4]).tid == acceptedTid);
+		&& jsonParse!TaskStateMessage(acceptedCreationPublications[4]).tid == acceptedTid
+		&& jsonParse!TaskHistoryEndMessage(acceptedCreationPublications[5]).tid == acceptedTid);
 	assert(created.capabilities.draft && created.capabilities.send
 		&& created.capabilities == updated.task.capabilities);
 	assert(accepted.worktreeTid == acceptedTid

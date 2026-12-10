@@ -19,10 +19,10 @@ import cydo.domain.tasks.model : PendingPermission, ProcessState, TaskData, Task
 import cydo.foundation.json : JSONFragment, jsonParse, toJson;
 import cydo.foundation.testing : TestDir, drainNextTicks;
 import cydo.protocol : BrowserSubmissionDuplicateEvent, BrowserSubmissionRejectedEvent, BrowserSubmissionRejectionKind, ContentBlock,
-	HistoryOperationsMessage, ItemStartedEvent, PermissionAllow, PermissionDeny, PermissionPromptMessage, PoolStrategy, RequestHistory, SequencedUserReceipt,
+	ItemStartedEvent, PermissionAllow, PermissionDeny, PermissionPromptClearedMessage, PermissionPromptMessage, PoolStrategy, RequestHistory, SequencedUserReceipt,
 	TaskCapabilities, TaskDiagnosticEvent,
 	TaskEventSeqEnvelope, TaskHistoryEndMessage, TaskHistoryStartMessage, TaskReloadMessage, TaskResourceKind,
-	TaskStatus, TranslatedEvent, UserMessageConsumedEvent, WsMessage;
+	TaskStateMessage, TaskStatus, TranslatedEvent, UserMessageConsumedEvent, WsMessage;
 import cydo.runtime.config : AgentDriver, AgentPoolConfig, PoolSpec;
 import cydo.runtime.launch.types : NativeHistoryProfile;
 import cydo.server.app_test_support : GatedSubmissionFixture, GatedSubmissionSession, TestPublicationProbe,
@@ -222,7 +222,7 @@ private final class VirtualRouteHistoryFixture
 				app.clientHub.sendToSubscribed(id, Data(toJson(permissionPromptMessage(id, pending)).representation));
 			},
 			clearPermissionPrompt: (int id) {
-				app.clientHub.sendToSubscribed(id, Data(toJson(PermissionPromptMessage(tid: id, input: JSONFragment("{}"))).representation));
+				app.clientHub.sendToSubscribed(id, Data(toJson(PermissionPromptClearedMessage(tid: id)).representation));
 			},
 			persistNeedsAttention: (int, bool) {},
 			touchTask: (int) {},
@@ -750,7 +750,8 @@ unittest
 	assert(start.type == "task_history_start" && start.tid == f.task.tid);
 	assert(start.total == 1 && start.window_start == 1 && start.history_length == 2);
 	assert(f.itemAt(f.frames[1], 1).correlation_id == f.nonce);
-	assert(jsonParse!HistoryOperationsMessage(f.frames[2]).tid == f.task.tid);
+	auto state = jsonParse!TaskStateMessage(f.frames[2]);
+	assert(state.type == "task_state" && state.tid == f.task.tid);
 	auto end = jsonParse!TaskHistoryEndMessage(f.frames[3]);
 	assert(end.type == "task_history_end" && end.tid == f.task.tid);
 	f.assertReceipt(f.frames[4], 0);
@@ -1013,8 +1014,8 @@ unittest
 	assert(denied.behavior == "deny" && denied.message == "Task exited");
 	assert(!f.task.hasPendingQuestion && !f.task.needsAttention);
 	assert(f.frames.length == 2);
-	auto cleared = jsonParse!PermissionPromptMessage(f.frames[1]);
-	assert(cleared.type == "permission_prompt" && cleared.tid == f.task.tid && cleared.tool_use_id.length == 0);
+	auto cleared = jsonParse!PermissionPromptClearedMessage(f.frames[1]);
+	assert(cleared.type == "permission_prompt" && cleared.tid == f.task.tid && cleared.tool_use_id.json == "null");
 
 	auto replacement = new FakeRouteSession(f.ownerSession);
 	app.taskSessionRunner.registerResourceSession(f.base.tid, f.task.tid, replacement);

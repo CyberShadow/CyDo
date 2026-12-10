@@ -325,7 +325,7 @@ harnessTest(
     await client.waitFor(
       "pending AskUserQuestion with its tool call",
       () =>
-        client.tasks.get(tid)?.pendingAskUser &&
+        client.tasks.get(tid)?.pendingAskUser != null &&
         client.toolBlocks(tid, "cydo:AskUserQuestion").length > 0,
     );
 

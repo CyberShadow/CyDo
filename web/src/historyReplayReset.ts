@@ -311,6 +311,12 @@ export function resetTaskForReload(
     }),
     // A rewritten history can assign an old sequence to a different event.
     messageIdEpoch: task.messageIdEpoch + 1,
+    pendingAskUser: task.pendingAskUser?.pendingDraftEdit
+      ? task.pendingAskUser
+      : undefined,
+    pendingPermission: task.pendingPermission?.pendingDraftEdit
+      ? task.pendingPermission
+      : undefined,
     preReloadDrafts,
     undoPending:
       task.undoPending?.kind === "applying" ? task.undoPending : undefined,

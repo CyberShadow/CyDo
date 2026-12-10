@@ -1,6 +1,7 @@
 import type { KillScope } from "./generated/protocol";
 import { serverEndpoints } from "./serverEndpoints";
 import { browserSubmissionMessageId } from "./messageId";
+import { acknowledgePromptDraft } from "./promptControls";
 import {
   canTaskActivateSuggestion,
   ordinaryDraftIndicatorPresent,
@@ -1611,6 +1612,7 @@ export function useTaskManager(
   const writeOwnersRef = useRef(
     new Map<
       string,
+      | { kind: "prompt-draft"; tid: number }
       | { kind: "recovered-draft"; tid: number; recoveryNonce: string }
       | {
           kind: "draft";
@@ -2114,6 +2116,21 @@ export function useTaskManager(
     [applyDraftEvent],
   );
 
+  const observeTaskMessage = useCallback(
+    (tid: number) => {
+      if (tombstoneTidToEditorRef.current.has(tid)) return [];
+      const editorId = controlledOwnerByTidRef.current.get(tid)?.editorId;
+      return editorId
+        ? applyDraftEvent({
+            type: "task-observed",
+            editorId,
+            observation: { tid, hasMessages: true },
+          }).effects
+        : [];
+    },
+    [applyDraftEvent],
+  );
+
   const handleTaskMessage = useCallback(
     (
       dirty: Set<string>,
@@ -2124,15 +2141,8 @@ export function useTaskManager(
       refs?: HistoryReferences,
     ) => {
       if (tombstoneTidToEditorRef.current.has(tid)) return;
-      const editorId = controlledOwnerByTidRef.current.get(tid)?.editorId;
       const effects =
-        editorId && msg.type !== "cydo/boundary_patch"
-          ? applyDraftEvent({
-              type: "task-observed",
-              editorId,
-              observation: { tid, hasMessages: true },
-            }).effects
-          : [];
+        msg.type === "cydo/boundary_patch" ? [] : observeTaskMessage(tid);
       const uuid = tidToUuid.get(tid);
       if (!uuid) {
         executeDraftEffectsRef.current(effects);
@@ -2172,7 +2182,7 @@ export function useTaskManager(
       } else markDirty(dirty, uuid, updated);
       executeDraftEffectsRef.current(effects);
     },
-    [applyDraftEvent, commitTask],
+    [observeTaskMessage, commitTask],
   );
 
   const handleDraftUpdatedMessage = useCallback(
@@ -2460,6 +2470,18 @@ export function useTaskManager(
           )
             outbox.acknowledgeDraft(msg.tid, owner.recoveryNonce);
           switch (owner.kind) {
+            case "prompt-draft": {
+              const task = findByTid(msg.tid);
+              if (task && msg.error === undefined) {
+                const updated = acknowledgePromptDraft(
+                  task,
+                  msg.correlation_id,
+                );
+                if (updated !== task)
+                  commitTask(task.uuid, updated, "if-present");
+              }
+              break;
+            }
             case "recovered-draft":
               break;
             case "draft":
@@ -2993,6 +3015,19 @@ export function useTaskManager(
           }
           break;
         }
+        case "task_state": {
+          const { tid } = msg;
+          // These fields replace two unsequenced task events, in this order.
+          const statusEffects =
+            msg.session_status === null ? [] : observeTaskMessage(tid);
+          const task = findByTid(tid);
+          if (task)
+            commitTask(task.uuid, applyTaskControl(task, msg), "if-present");
+          executeDraftEffects(statusEffects);
+          if (msg.turn_working_ts !== null)
+            executeDraftEffects(observeTaskMessage(tid));
+          break;
+        }
         case "history_operations": {
           const { tid } = msg;
           const t = findByTid(tid);
@@ -3130,6 +3165,7 @@ export function useTaskManager(
     },
     [
       applyDraftEvent,
+      observeTaskMessage,
       bindTaskUuid,
       currentDraftRouteProjectName,
       navigate,
@@ -4300,7 +4336,11 @@ export function useTaskManager(
         throw new Error("Cannot edit a draft for a stale AskUserQuestion");
       commitTask(task.uuid, {
         ...task,
-        pendingAskUser: { ...task.pendingAskUser, draft },
+        pendingAskUser: {
+          ...task.pendingAskUser,
+          draft,
+          pendingDraftEdit: crypto.randomUUID(),
+        },
       });
     },
     [commitTask],
@@ -4308,7 +4348,17 @@ export function useTaskManager(
 
   const saveAskUserDraft = useCallback(
     (tid: number, toolUseId: string, draft: AskUserQuestionDraft) => {
-      connRef.current?.setAskUserDraft(tid, toolUseId, draft);
+      const prompt = findByTid(tid)?.pendingAskUser;
+      if (
+        prompt?.toolUseId !== toolUseId ||
+        prompt.draft !== draft ||
+        !prompt.pendingDraftEdit
+      )
+        return;
+      const id = prompt.pendingDraftEdit;
+      writeOwnersRef.current.set(id, { kind: "prompt-draft", tid });
+      if (!connRef.current?.setAskUserDraft(tid, toolUseId, draft, id))
+        writeOwnersRef.current.delete(id);
     },
     [],
   );
@@ -4332,7 +4382,11 @@ export function useTaskManager(
         throw new Error("Cannot edit a draft for a stale permission prompt");
       commitTask(task.uuid, {
         ...task,
-        pendingPermission: { ...task.pendingPermission, draft },
+        pendingPermission: {
+          ...task.pendingPermission,
+          draft,
+          pendingDraftEdit: crypto.randomUUID(),
+        },
       });
     },
     [commitTask],
@@ -4340,7 +4394,17 @@ export function useTaskManager(
 
   const savePermissionDraft = useCallback(
     (tid: number, toolUseId: string, draft: PermissionPromptDraft) => {
-      connRef.current?.setPermissionDraft(tid, toolUseId, draft);
+      const prompt = findByTid(tid)?.pendingPermission;
+      if (
+        prompt?.toolUseId !== toolUseId ||
+        prompt.draft !== draft ||
+        !prompt.pendingDraftEdit
+      )
+        return;
+      const id = prompt.pendingDraftEdit;
+      writeOwnersRef.current.set(id, { kind: "prompt-draft", tid });
+      if (!connRef.current?.setPermissionDraft(tid, toolUseId, draft, id))
+        writeOwnersRef.current.delete(id);
     },
     [],
   );

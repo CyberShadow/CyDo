@@ -31,6 +31,7 @@ import cydo.agent.contract : Agent, DriverHistory, HistoryTarget, PersistedHisto
 import cydo.agent.drivers.claude_branches : ClaudeRewindMarker, claudeRewindMarkers;
 import cydo.agent.drivers.claude_queue : ClaudeQueueClassification, ClaudeHistoryError, ClaudeQueueOutcome, ClaudeQueueOutcomeKind,
 	classifyClaudeQueueRecords, replayHistoryRowEligible;
+import cydo.protocol : TaskStateMessage;
 import cydo.protocol : Base, ContentBlock, ItemStartedEvent, TaskDiagnosticEvent, TaskDiagnosticSeverity, TaskEventEnvelope, TaskResourceKind,
 	BoundaryPatchEvent, TaskEventSeqEnvelope, TranslatedEvent,
 	UnconfirmedUserEventEnvelope, UserMessageConsumedEvent, UserMessageOriginEvent, HistoryBoundary,
@@ -102,7 +103,7 @@ struct HistoryEventPipelineHost
 	void delegate(int tid, size_t seq, string event, string raw, int sourceLine,
 		LocalUserProvenance localUserProvenance)
 		noteLiveBoundaryCandidate;
-	void delegate(WebSocketAdapter ws, int tid) sendReplaySupplementalState;
+	TaskStateMessage delegate(int tid) taskState;
 	void delegate(int tid) onHistorySubscribed;
 	HistoryBroadcastPlan delegate(int tid, TranslatedEvent ev) planBroadcast;
 	Promise!DriverHistory delegate(int tid, HistoryAccess access) loadDriverHistory;
@@ -1590,15 +1591,12 @@ class HistoryEventPipeline
 			tid, window.start, len, window.context.length, frames, bytesSent,
 			selection.peek.total!"msecs", outlineBuild.peek.total!"usecs");
 
-		Nullable!HistoryOperations operations;
+		auto state = host_.taskState(tid);
 		auto resolution = td.resource.isVirtual ? td.history.resourceResolution
 			: host_.resolveTaskHistory(tid);
 		if (resolution.kind == TaskHistoryResolutionKind.access)
-		{
-			operations = host_.historyOperations(tid, resolution.requireAccess().agent);
-			replay ~= Data(toJson(HistoryOperationsMessage(
-				"history_operations", tid, operations.get)).representation);
-		}
+			state.history_operations = host_.historyOperations(tid, resolution.requireAccess().agent);
+		replay ~= Data(toJson(state).representation);
 
 		// Prepare the full reply before opening the replay on the wire.
 		ws.send(Data(toJson(TaskHistoryStartMessage("task_history_start", tid,
@@ -1609,10 +1607,9 @@ class HistoryEventPipeline
 		ws.send(Data(toJson(TaskHistoryEndMessage("task_history_end", tid)).representation));
 		terminal = true;
 		reply.publishOmitted(window, len);
-		host_.sendReplaySupplementalState(ws, tid);
 		if (host_.recordHistoryDelivery !is null)
 			host_.recordHistoryDelivery(ws, tid, td.history.generation, len);
-		host_.subscribe(ws, tid, operations);
+		host_.subscribe(ws, tid, state.history_operations);
 		host_.onHistorySubscribed(tid);
 	}
 
@@ -1714,7 +1711,7 @@ class HistoryEventPipeline
 	{
 		string type;
 		@JSONOptional string item_type, item_id, uuid, parent_tool_use_id, status, delta_type;
-		@JSONOptional string correlation_id;
+		@JSONOptional string correlation_id, permission_mode;
 		@JSONOptional bool is_meta, is_steering, pending, is_sidechain, is_replay;
 	}
 
@@ -1926,16 +1923,22 @@ class HistoryEventPipeline
 			&& td.history.hasSessionInit())
 			return cast(size_t) -1;
 
-		if (event.type == "turn/result" || event.type == "process/exit")
-			td.clearLastSessionStatus();
-
 		if (event.type == "turn/result" || event.type == "process/exit" || event.type == "session/init")
+		{
+			td.clearLastSessionStatus();
 			td.turnWorkingTs = 0;
+		}
+		if (event.type == "session/init")
+			td.livePermissionMode = null;
 
 		if (event.type == "session/status" || event.type == "turn/working")
 		{
 			if (event.type == "session/status")
+			{
 				cacheSessionStatus(td, event.status, ev.translated, ev.ts.stdTime);
+				if (event.permission_mode.length)
+					td.livePermissionMode = event.permission_mode;
+			}
 			else
 				td.turnWorkingTs = ev.ts.stdTime;
 			host_.sendToSubscribed(tid, Data(
@@ -2648,7 +2651,7 @@ unittest
 	host.subscribe = (WebSocketAdapter ws, int t, Nullable!HistoryOperations) {};
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
 	host.broadcastHistoryOperations = (int t) {};
-	host.sendReplaySupplementalState = (WebSocketAdapter ws, int t) {};
+	host.taskState = (int tid) => TaskStateMessage(tid: tid);
 	host.onHistorySubscribed = (int t) {};
 	host.planBroadcast = (int t, TranslatedEvent ev) => HistoryBroadcastPlan.init;
 
@@ -2768,7 +2771,7 @@ unittest
 	host.subscribe = (WebSocketAdapter ws, int t, Nullable!HistoryOperations) {};
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
 	host.broadcastHistoryOperations = (int t) {};
-	host.sendReplaySupplementalState = (WebSocketAdapter ws, int t) {};
+	host.taskState = (int tid) => TaskStateMessage(tid: tid);
 	host.onHistorySubscribed = (int t) {};
 	host.planBroadcast = (int t, TranslatedEvent ev) => HistoryBroadcastPlan.init;
 
@@ -3087,7 +3090,7 @@ unittest
 	host.subscribe = (WebSocketAdapter ws, int t, Nullable!HistoryOperations) {};
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
 	host.broadcastHistoryOperations = (int t) {};
-	host.sendReplaySupplementalState = (WebSocketAdapter ws, int t) {};
+	host.taskState = (int tid) => TaskStateMessage(tid: tid);
 	host.onHistorySubscribed = (int t) {};
 	host.planBroadcast = (int t, TranslatedEvent ev) => HistoryBroadcastPlan.init;
 
@@ -3424,7 +3427,7 @@ unittest
 	host.normalizeKnownSystemMessageMeta = (string event, int) => event;
 	host.historyOperations = (int, Agent) => HistoryOperations.init;
 	host.broadcastHistoryOperations = (int) {};
-	host.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	host.taskState = (int tid) => TaskStateMessage(tid: tid);
 	host.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
 	host.onHistorySubscribed = (int) {};
 	pipeline = new HistoryEventPipeline(host);
@@ -3635,7 +3638,7 @@ unittest
 	auto sender = new TestWebSocket;
 	scope(exit) sender.disconnectIfConnected("test complete", DisconnectType.requested);
 	pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
-	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
 	pipeline.host_.onHistorySubscribed = (int) {};
 
@@ -3701,7 +3704,7 @@ unittest
 				requester.disconnectIfConnected("test complete", DisconnectType.requested);
 		pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
-		pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+		pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 		pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
 		pipeline.host_.onHistorySubscribed = (int) {};
 		pipeline.host_.sendBrowserSubmissionReceipt = (WebSocketAdapter socket, int, Data data, bool) {
@@ -3790,7 +3793,7 @@ unittest
 		scope(exit) origin.disconnectIfConnected("test complete", DisconnectType.requested);
 		pipeline.host_.isSubscribed = (WebSocketAdapter ws, int) => subscribed && ws is origin;
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
-		pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+		pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 		pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
 		pipeline.host_.onHistorySubscribed = (int) {};
 		pipeline.host_.sendBrowserSubmissionReceipt = (WebSocketAdapter ws, int, Data data, bool) {
@@ -3861,7 +3864,7 @@ unittest
 		return event;
 	};
 	pipeline.host_.resourceHistoryInvalidated = (int) {};
-	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
 	pipeline.host_.onHistorySubscribed = (int) {};
 	pipeline.host_.makeTaskDiagnosticEventJson = (string subject, string body) {
@@ -3884,12 +3887,13 @@ unittest
 	assert(first.sent.length == 1);
 	auto error = jsonParse!ErrorMessage(first.sent[0]);
 	assert(error.type == "error" && error.tid == f.tid && error.operation == "request_history");
-	assert(second.sent.length == 3);
+	assert(second.sent.length == 4);
 	assert(jsonParse!Frame(second.sent[0]).type == "task_history_start");
 	auto diagnostic = jsonParse!TaskDiagnosticEvent(jsonParse!Frame(second.sent[1]).event.json);
 	assert(diagnostic.subject == "Failed to load session history");
 	assert(diagnostic.body.canFind("Target adapter failed"));
-	assert(jsonParse!Frame(second.sent[2]).type == "task_history_end");
+	assert(jsonParse!Frame(second.sent[2]).type == "task_state");
+	assert(jsonParse!Frame(second.sent[3]).type == "task_history_end");
 	assert(f.task.history.length == 1 && f.task.history.rawAt(0) is null);
 	assert(f.task.history.resourceResolution.kind == TaskHistoryResolutionKind.unavailable);
 }
@@ -3909,7 +3913,7 @@ unittest
 	pipeline.host_.resourceHistoryInvalidated = (int) {};
 	pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 	pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
-	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
 	pipeline.host_.onHistorySubscribed = (int) {};
 
@@ -4081,7 +4085,7 @@ unittest
 	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 	fixture.pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
-	fixture.pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	fixture.pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	fixture.pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
 	fixture.pipeline.host_.onHistorySubscribed = (int) {};
 	fixture.pipeline.handleRequestHistory(ws, fixture.tid);
@@ -4112,7 +4116,7 @@ unittest
 	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 	fixture.pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
-	fixture.pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	fixture.pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	string[] calls;
 	fixture.pipeline.host_.subscribe = (WebSocketAdapter socket, int tid, Nullable!HistoryOperations) {
 		assert(socket is ws && tid == fixture.tid);
@@ -4451,7 +4455,7 @@ version (unittest) private DriverHistoryPipelineFixture loadedReplayFixture()
 	auto fixture = new DriverHistoryPipelineFixture;
 	fixture.task.history.reset(Watermark.none());
 	fixture.resolution = TaskHistoryResolution.noSession();
-	fixture.pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter ws, int tid) {};
+	fixture.pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	fixture.pipeline.host_.subscribe = (WebSocketAdapter ws, int tid, Nullable!HistoryOperations) {};
 	fixture.pipeline.host_.onHistorySubscribed = (int tid) {};
 	return fixture;
@@ -4576,7 +4580,7 @@ version (unittest) private void assertHistoryTemplateReadRetry(bool windowed)
 	pipeline.host_.normalizeKnownSystemMessageMeta = &normalizer.normalizeKnownSystemMessageMeta;
 	pipeline.host_.replayMetaJson = &normalizer.replayMetaJson;
 	pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
-	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
 	pipeline.host_.onHistorySubscribed = (int) {};
 
@@ -4658,7 +4662,7 @@ unittest
 	bool terminal;
 	fixture.pipeline.sendHistory(new HistoryEventPipeline.HistoryReply(ws), fixture.tid, 0, 0, fixture.task.history.generation, false, terminal);
 
-	assert(ws.sent.length == 3);
+	assert(ws.sent.length == 4);
 	auto indexed = parseJSON(ws.sent[1]);
 	assert(indexed["seq"].integer == 0);
 	indexed.object.remove("seq");
@@ -5879,7 +5883,7 @@ version (unittest) package(cydo) final class ResourceFeedPipelineFixture
 			injectAgentNameIntoSessionInit: (string event, string) => event,
 			normalizeKnownSystemMessageMeta: (string event, int) => event,
 			historyOperations: (int, Agent) => HistoryOperations.init,
-			sendReplaySupplementalState: (WebSocketAdapter, int) {},
+			taskState: (int tid) => TaskStateMessage(tid: tid),
 			subscribe: (WebSocketAdapter, int, Nullable!HistoryOperations) {},
 			onHistorySubscribed: (int) {},
 			resourceFeedActivity: (int id) {

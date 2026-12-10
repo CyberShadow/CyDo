@@ -21,6 +21,7 @@ import {
   taskStateFromEntry,
   insertOptimisticUserInput,
 } from "./taskFrames";
+import { acknowledgePromptDraft } from "./promptControls";
 import { draftBannerMetadata, sessionChrome } from "./taskProjections";
 import { makeTaskState, type TaskState, type UndoPending } from "./types";
 import { testTaskCapabilities } from "./testFixtures/taskCapabilities";
@@ -799,7 +800,7 @@ it.each<{
   const task = applyTaskControl(makeTaskState(tid), frame);
   expect(task[field]).toMatchObject(expected);
   expect(
-    applyTaskControl(task, { ...frame, tool_use_id: "" })[field],
+    applyTaskControl(task, { type: frame.type, tid, tool_use_id: null })[field],
   ).toBeNull();
 });
 
@@ -886,8 +887,21 @@ it("resets the transcript on reload and restores omitted prompts when the last F
   });
 });
 
-function finishEmptyHistory(task: TaskState): TaskState {
-  const started = applyTaskControl(enqueueHistoryRequest(task, "replace"), {
+const emptyTaskSnapshot = {
+  type: "task_state",
+  tid,
+  session_status: null,
+  session_status_ts: null,
+  suggestion_trace_id: null,
+  permission_mode: null,
+  turn_working_ts: null,
+  ask_user_question: null,
+  permission_prompt: null,
+  history_operations: null,
+} satisfies Extract<ControlMessage, { type: "task_state" }>;
+
+function startEmptyHistory(task: TaskState): TaskState {
+  return applyTaskControl(enqueueHistoryRequest(task, "replace"), {
     type: "task_history_start",
     outline: [],
     tid,
@@ -896,23 +910,261 @@ function finishEmptyHistory(task: TaskState): TaskState {
     history_length: 0,
     user_before_window: false,
   });
-  return applyTaskControl(
-    {
-      ...started,
-      sessionStatus: task.sessionStatus,
-      turnWorking: task.turnWorking,
-    },
-    { type: "task_history_end", tid },
-  );
 }
 
 it("preserves the native work signal when history finishes during a prompt", () => {
-  const task = { ...makeTaskState(tid), turnWorking: true };
-  expect(finishEmptyHistory(task)).toMatchObject({
+  let task = startEmptyHistory(makeTaskState(tid));
+  dispatchServerFrame(
+    { ...emptyTaskSnapshot, turn_working_ts: 1234 },
+    {
+      onControlMessage: (frame) => {
+        if (frame.type !== "task_state") throw new Error(frame.type);
+        task = applyTaskControl(task, frame);
+      },
+      onTaskMessage: null,
+      onUnconfirmedUserMessage: null,
+      reportClientError: (message) => {
+        throw new Error(message);
+      },
+    },
+  );
+  expect(
+    applyTaskControl(task, { type: "task_history_end", tid }),
+  ).toMatchObject({
     isProcessing: false,
     turnWorking: true,
   });
 });
+
+it("invalidates a preserved undo preview when the replay snapshot reports work", () => {
+  const replaying = startEmptyHistory({
+    ...makeTaskState(tid),
+    undoPending: shownUndoPreview,
+  });
+  expect(replaying.undoPending).toBe(shownUndoPreview);
+  const snapshot = applyTaskControl(replaying, {
+    ...emptyTaskSnapshot,
+    turn_working_ts: 1234,
+  });
+  const finished = applyTaskControl(snapshot, {
+    type: "task_history_end",
+    tid,
+  });
+  expect(finished.undoPending).toMatchObject({
+    kind: "stale",
+    shown: shownUndoPreview,
+  });
+});
+
+const snapshotPermission = {
+  tool_use_id: "permission",
+  tool_name: "Bash",
+  name: "Bash",
+  input: { command: "pwd" },
+  draft: { reasonOpen: true, reason: "Saved reason" },
+};
+
+const snapshotQuestion = {
+  tool_use_id: "ask",
+  questions: [
+    {
+      header: "Scope",
+      question: "Which files?",
+      multiSelect: false,
+      options: [{ label: "All", description: "Review every file" }],
+    },
+  ],
+  draft: {
+    answers: [{ selectedOptions: ["All"], other: false, customText: "" }],
+    comment: "",
+  },
+};
+
+it("clears stale status, work, prompts and history operations from a null snapshot", () => {
+  const previous = applyTaskControl(makeTaskState(tid), {
+    ...emptyTaskSnapshot,
+    session_status: {
+      type: "session/status",
+      status: "compacting",
+      compact_output_chars: 37,
+    },
+    session_status_ts: 1234,
+    turn_working_ts: 1235,
+    ask_user_question: snapshotQuestion,
+    permission_prompt: snapshotPermission,
+    history_operations: { fork: { user: "jsonl" }, undo: {} },
+  });
+  expect(previous).toMatchObject({
+    sessionStatus: "compacting",
+    compactOutputChars: 37,
+    turnWorking: true,
+    pendingAskUser: { toolUseId: "ask" },
+    pendingPermission: { toolUseId: "permission" },
+    historyOperations: { fork: { user: "jsonl" } },
+  });
+  expect(applyTaskControl(previous, emptyTaskSnapshot)).toMatchObject({
+    sessionStatus: null,
+    compactOutputChars: null,
+    turnWorking: false,
+    pendingAskUser: null,
+    pendingPermission: null,
+    historyOperations: null,
+  });
+});
+
+it.each([
+  { name: "saved drafts", pendingDraftEdit: undefined, prompts: "same" },
+  { name: "unsaved drafts", pendingDraftEdit: "current-edit", prompts: "same" },
+  {
+    name: "unsaved drafts after task reload",
+    pendingDraftEdit: "current-edit",
+    prompts: "same",
+    reload: true,
+  },
+  {
+    name: "replaced prompts",
+    pendingDraftEdit: "current-edit",
+    prompts: "new",
+  },
+  {
+    name: "closed prompts",
+    pendingDraftEdit: "current-edit",
+    prompts: "absent",
+  },
+] as const)("reconciles $name against the replay snapshot", (scenario) => {
+  const { pendingDraftEdit, prompts } = scenario;
+  const askDraft = {
+    answers: [
+      { selectedOptions: [], other: true, customText: "  Unsaved answer  " },
+    ],
+    comment: "Unsaved comment",
+  };
+  const permissionDraft = { reasonOpen: true, reason: "  Unsaved reason  " };
+  const previous: TaskState = {
+    ...makeTaskState(tid),
+    pendingAskUser: {
+      toolUseId: snapshotQuestion.tool_use_id,
+      questions: snapshotQuestion.questions,
+      draft: askDraft,
+      pendingDraftEdit,
+    },
+    pendingPermission: {
+      toolUseId: snapshotPermission.tool_use_id,
+      toolName: snapshotPermission.name,
+      input: snapshotPermission.input,
+      draft: permissionDraft,
+      pendingDraftEdit,
+    },
+  };
+  const started = startEmptyHistory(
+    "reload" in scenario
+      ? applyTaskControl(previous, { type: "task_reload", tid, reason: "exit" })
+      : previous,
+  );
+  const snapshot = applyTaskControl(started, {
+    ...emptyTaskSnapshot,
+    ask_user_question:
+      prompts === "absent"
+        ? null
+        : prompts === "new"
+          ? { ...snapshotQuestion, tool_use_id: "new-ask" }
+          : snapshotQuestion,
+    permission_prompt:
+      prompts === "absent"
+        ? null
+        : prompts === "new"
+          ? { ...snapshotPermission, tool_use_id: "new-permission" }
+          : snapshotPermission,
+  });
+  const finished = applyTaskControl(snapshot, {
+    type: "task_history_end",
+    tid,
+  });
+
+  if (prompts === "absent") {
+    expect(finished.pendingAskUser).toBeNull();
+    expect(finished.pendingPermission).toBeNull();
+    return;
+  }
+  const retainsEdit = prompts === "same" && pendingDraftEdit !== undefined;
+  expect(finished.pendingAskUser).toMatchObject({
+    toolUseId: prompts === "new" ? "new-ask" : snapshotQuestion.tool_use_id,
+    draft: retainsEdit ? askDraft : snapshotQuestion.draft,
+  });
+  expect(finished.pendingPermission).toMatchObject({
+    toolUseId:
+      prompts === "new" ? "new-permission" : snapshotPermission.tool_use_id,
+    draft: retainsEdit ? permissionDraft : snapshotPermission.draft,
+  });
+  const expectedMarker = retainsEdit ? "current-edit" : undefined;
+  expect(finished.pendingAskUser?.pendingDraftEdit).toBe(expectedMarker);
+  expect(finished.pendingPermission?.pendingDraftEdit).toBe(expectedMarker);
+  if (retainsEdit) {
+    expect(finished.pendingAskUser?.draft).toBe(askDraft);
+    expect(finished.pendingPermission?.draft).toBe(permissionDraft);
+  }
+});
+
+it("acknowledges only the prompt draft edit with the matching correlation ID", () => {
+  const task: TaskState = {
+    ...makeTaskState(tid),
+    pendingAskUser: {
+      toolUseId: snapshotQuestion.tool_use_id,
+      questions: snapshotQuestion.questions,
+      draft: snapshotQuestion.draft,
+      pendingDraftEdit: "ask-edit",
+    },
+    pendingPermission: {
+      toolUseId: snapshotPermission.tool_use_id,
+      toolName: snapshotPermission.name,
+      input: snapshotPermission.input,
+      draft: snapshotPermission.draft,
+      pendingDraftEdit: "permission-edit",
+    },
+  };
+  const stale = acknowledgePromptDraft(task, "older-edit");
+  expect(stale.pendingAskUser?.pendingDraftEdit).toBe("ask-edit");
+  expect(stale.pendingPermission?.pendingDraftEdit).toBe("permission-edit");
+  const askSaved = acknowledgePromptDraft(stale, "ask-edit");
+  expect(askSaved.pendingAskUser?.pendingDraftEdit).toBeUndefined();
+  expect(askSaved.pendingAskUser?.draft).toEqual(snapshotQuestion.draft);
+  expect(askSaved.pendingPermission?.pendingDraftEdit).toBe("permission-edit");
+  const bothSaved = acknowledgePromptDraft(askSaved, "permission-edit");
+  expect(bothSaved.pendingPermission?.pendingDraftEdit).toBeUndefined();
+  expect(bothSaved.pendingPermission?.draft).toEqual(snapshotPermission.draft);
+});
+
+it.each([
+  { pendingId: "submitted", actionable: true },
+  { pendingId: "different", actionable: false },
+  { pendingId: null, actionable: false },
+])(
+  "reconciles a submitted permission against snapshot prompt $pendingId",
+  ({ pendingId, actionable }) => {
+    const submittedPermission = {
+      draft: snapshotPermission.draft,
+      toolUseId: "submitted",
+      toolName: "Bash",
+      input: { command: "pwd" },
+    };
+    const started = startEmptyHistory({
+      ...makeTaskState(tid),
+      submittedPermission,
+    });
+    expect(started.submittedPermission).toEqual(submittedPermission);
+    const updated = applyTaskControl(started, {
+      ...emptyTaskSnapshot,
+      permission_prompt:
+        pendingId === null
+          ? null
+          : { ...snapshotPermission, tool_use_id: pendingId },
+    });
+    expect(updated.pendingPermission?.toolUseId ?? null).toBe(pendingId);
+    expect(updated.submittedPermission).toEqual(
+      actionable ? undefined : submittedPermission,
+    );
+  },
+);
 
 it("does not end the live turn when replaying a historical result", () => {
   const task = applyTaskControl(
@@ -955,7 +1207,15 @@ it("keeps the processing status when history finishes during a turn", () => {
     sessionStatus: "compacting",
     turnWorking: true,
   };
-  expect(finishEmptyHistory(task)).toMatchObject({
+  const snapshot = applyTaskControl(startEmptyHistory(task), {
+    ...emptyTaskSnapshot,
+    session_status: { type: "session/status", status: "compacting" },
+    session_status_ts: 1234,
+    turn_working_ts: 1235,
+  });
+  expect(
+    applyTaskControl(snapshot, { type: "task_history_end", tid }),
+  ).toMatchObject({
     sessionStatus: "compacting",
     turnWorking: true,
   });

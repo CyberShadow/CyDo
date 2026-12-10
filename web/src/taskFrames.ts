@@ -9,6 +9,7 @@ import type {
   AgnosticEvent,
   ControlMessage,
   HistoryBoundary,
+  HistoryOperations,
   TaskCreatedMessage,
   TaskListEntry,
 } from "./protocol";
@@ -64,6 +65,7 @@ export const controlDisposition = {
   draft_updated: "task",
   draft_images_updated: "task",
   history_operations: "task",
+  task_state: "task",
   undo_preview: "task",
   undo_result: "task",
   ask_user_question: "task",
@@ -357,6 +359,23 @@ export function settleHistoryRequestError(task: TaskState): TaskState {
   });
 }
 
+function applyHistoryOperations(
+  task: TaskState,
+  operations: HistoryOperations | null,
+  undoHistoryAppended?: boolean,
+): TaskState {
+  const updated = { ...task, historyOperations: operations };
+  if (
+    !undoHistoryAppended &&
+    task.historyOperations?.codex_undo_state === operations?.codex_undo_state
+  )
+    return updated;
+  const batch = new WriteBatch();
+  const next = invalidateUndoPreviewIn(batch, updated);
+  batch.close();
+  return next;
+}
+
 export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
   switch (msg.type) {
     case "title_update":
@@ -372,18 +391,43 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
       return { ...task, serverDraftImages: msg.draft_images };
     case "draft_updated":
       return { ...task, serverDraft: msg.new_draft || undefined };
-    case "history_operations": {
-      const updated = { ...task, historyOperations: msg.history_operations };
-      if (
-        !msg.undo_history_appended &&
-        task.historyOperations?.codex_undo_state ===
-          msg.history_operations.codex_undo_state
-      )
-        return updated;
-      const batch = new WriteBatch();
-      const next = invalidateUndoPreviewIn(batch, updated);
-      batch.close();
-      return next;
+    case "history_operations":
+      return applyHistoryOperations(
+        task,
+        msg.history_operations,
+        msg.undo_history_appended,
+      );
+    case "task_state": {
+      const current = reduceTaskEvent(task, {
+        ...(msg.session_status ?? { type: "session/status" }),
+        permission_mode: msg.permission_mode ?? undefined,
+      });
+      const ask = applyPromptControl(current, {
+        type: "ask_user_question",
+        tid: msg.tid,
+        ...(msg.ask_user_question ?? { tool_use_id: null }),
+      });
+      const prompts = applyPromptControl(ask, {
+        type: "permission_prompt",
+        tid: msg.tid,
+        ...(msg.permission_prompt ?? { tool_use_id: null }),
+      });
+      const working =
+        msg.turn_working_ts === null
+          ? { ...prompts, turnWorking: false }
+          : reduceTaskEvent(prompts, { type: "turn/working" });
+      return applyHistoryOperations(
+        {
+          ...working,
+          suggestionTraceId: msg.suggestion_trace_id ?? undefined,
+          submittedPermission:
+            msg.permission_prompt?.tool_use_id ===
+            task.submittedPermission?.toolUseId
+              ? undefined
+              : task.submittedPermission,
+        },
+        msg.history_operations,
+      );
     }
     case "cydo/submission_duplicate":
       return removeOptimisticRow(task, msg.browser_nonce);
@@ -459,8 +503,6 @@ export function applyTaskControl(task: TaskState, msg: TaskControl): TaskState {
         historyRequests: task.historyRequests.slice(1),
         historyReplyStarted: false,
         historyReloadCycle: task.historyReloadCycle ? "replayed" : undefined,
-        sessionStatus: task.isProcessing ? task.sessionStatus : null,
-        compactOutputChars: task.isProcessing ? task.compactOutputChars : null,
       });
     case "task_reload": {
       const drafts = mergeReloadDrafts(

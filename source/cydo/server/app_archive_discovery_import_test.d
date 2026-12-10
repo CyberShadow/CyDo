@@ -1326,7 +1326,7 @@ unittest
 		}
 		auto received = summarize(subscriber.sent);
 		auto expected = rejectRequest ? ["error", "0", "1", "2"] :
-			["task_history_start", "0", "1", "2", "history_operations", "task_history_end"];
+			["task_history_start", "0", "1", "2", "task_state", "task_history_end"];
 		assert(summarize(outsider.sent) == ["error"]);
 		assert(origin.sent.length == 0);
 		assert(summarize(observer.sent) == ["0", "1", "2"]);

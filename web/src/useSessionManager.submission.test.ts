@@ -11228,105 +11228,139 @@ describe("submission acknowledgement routing", () => {
     );
   });
 
-  it("observes message and receipt activity without observing boundary patches", async () => {
-    await prepareSubmittingDraft();
-    const connection = testState.connection!;
-    const reduceDraft = vi.spyOn(draftReconciler, "reduceDraft");
-    const tid = 71;
-    const event = {
-      type: "item/started",
-      item_type: "user_message",
-      item_id: "history-user",
-      content: [{ type: "text", text: "Stored user prompt" }],
-    } satisfies AgnosticEvent;
-    const activity = {
-      type: "task-observed",
-      observation: { tid, hasMessages: true },
-    };
-    const historyStart = {
-      type: "task_history_start" as const,
-      outline: [],
-      tid,
-      total: 1,
-      window_start: 1,
-      history_length: 2,
-      user_before_window: true,
-      epoch: "test-epoch",
-      generation: 1,
-    };
-    try {
-      await act(() => {
-        connection.onControlMessage?.(
-          taskCreatedMessage({
-            agent_name: "agent",
-            tid,
-            workspace: "source",
-            project_path: "/source-project",
-            correlation_id: "submission-uuid",
-          }),
-        );
-        connection.onControlMessage?.(historyStart);
-      });
-      reduceDraft.mockClear();
-      await act(() => {
-        deliverFixtureEvent(
-          connection.onTaskMessage,
-          tid,
-          event,
-          1,
-          undefined,
-          {
-            base: null,
-          },
-        );
-        connection.onControlMessage?.({ type: "task_history_end", tid });
-      });
-      expect(reduceDraft.mock.calls.map(([, event]) => event)).toMatchObject([
-        activity,
-      ]);
-
-      const boundary = { kind: "user", anchor: "history-anchor" } as const;
-      for (const target of [0, 1]) {
+  it.each([
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ])(
+    "preserves editor observations for full replay with status=%s and working=%s",
+    async (status, working) => {
+      await prepareSubmittingDraft();
+      const connection = testState.connection!;
+      const reduceDraft = vi.spyOn(draftReconciler, "reduceDraft");
+      const tid = 71;
+      const event = {
+        type: "item/started",
+        item_type: "user_message",
+        item_id: "history-user",
+        content: [{ type: "text", text: "Stored user prompt" }],
+      } satisfies AgnosticEvent;
+      const activity = {
+        type: "task-observed",
+        observation: { tid, hasMessages: true },
+      };
+      const historyStart = {
+        type: "task_history_start" as const,
+        outline: [],
+        tid,
+        total: 1,
+        window_start: 1,
+        history_length: 2,
+        user_before_window: true,
+        epoch: "test-epoch",
+        generation: 1,
+      };
+      try {
+        await act(() => {
+          connection.onControlMessage?.(
+            taskCreatedMessage({
+              agent_name: "agent",
+              tid,
+              workspace: "source",
+              project_path: "/source-project",
+              correlation_id: "submission-uuid",
+            }),
+          );
+          connection.onControlMessage?.(historyStart);
+        });
         reduceDraft.mockClear();
         await act(() => {
           deliverFixtureEvent(
             connection.onTaskMessage,
             tid,
-            {
-              type: "cydo/boundary_patch",
-              boundary,
-              native_uuid_ambiguous: false,
-            },
-            target + 2,
+            event,
+            1,
             undefined,
-            { base: target },
+            {
+              base: null,
+            },
           );
         });
-        expect(reduceDraft).not.toHaveBeenCalled();
-      }
-      expect(getLiveTaskForTest!(tid)?.replacementEvents.get(1)).toMatchObject({
-        history_boundary: boundary,
-      });
+        expect(reduceDraft.mock.calls.map(([, event]) => event)).toMatchObject([
+          activity,
+        ]);
 
-      await act(() => {
-        connection.onUnconfirmedUserMessage?.(
-          tid,
-          { ...event, pending: true },
-          undefined,
-          "peer-native-id",
-          false,
-          4,
-          undefined,
-          null,
+        reduceDraft.mockClear();
+        await act(() => {
+          connection.onControlMessage?.({
+            type: "task_state",
+            tid,
+            session_status: status
+              ? { type: "session/status", status: "compacting" }
+              : null,
+            session_status_ts: status ? 1 : null,
+            turn_working_ts: working ? 2 : null,
+            ask_user_question: null,
+            permission_prompt: null,
+            history_operations: null,
+            permission_mode: null,
+            suggestion_trace_id: null,
+          });
+          connection.onControlMessage?.({ type: "task_history_end", tid });
+        });
+        expect(reduceDraft.mock.calls.map(([, event]) => event)).toMatchObject(
+          Array.from(
+            { length: Number(status) + Number(working) },
+            () => activity,
+          ),
         );
-      });
-      expect(reduceDraft.mock.calls.map(([, event]) => event)).toMatchObject([
-        activity,
-      ]);
-    } finally {
-      reduceDraft.mockRestore();
-    }
-  });
+
+        const boundary = { kind: "user", anchor: "history-anchor" } as const;
+        for (const target of [0, 1]) {
+          reduceDraft.mockClear();
+          await act(() => {
+            deliverFixtureEvent(
+              connection.onTaskMessage,
+              tid,
+              {
+                type: "cydo/boundary_patch",
+                boundary,
+                native_uuid_ambiguous: false,
+              },
+              target + 2,
+              undefined,
+              { base: target },
+            );
+          });
+          expect(reduceDraft).not.toHaveBeenCalled();
+        }
+        expect(
+          getLiveTaskForTest!(tid)?.replacementEvents.get(1),
+        ).toMatchObject({
+          history_boundary: boundary,
+        });
+
+        await act(() => {
+          connection.onUnconfirmedUserMessage?.(
+            tid,
+            { ...event, pending: true },
+            undefined,
+            "peer-native-id",
+            false,
+            4,
+            undefined,
+            null,
+          );
+        });
+        expect(reduceDraft.mock.calls.map(([, event]) => event)).toMatchObject([
+          activity,
+        ]);
+      } finally {
+        reduceDraft.mockRestore();
+      }
+    },
+  );
 
   it("drops a detached pending save when the transport epoch closes", async () => {
     const view = await prepareEditableDraft();

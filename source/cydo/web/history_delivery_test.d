@@ -7,6 +7,7 @@ import cydo.foundation.testing.websocket : TestWebSocket;
 
 import std.format : format;
 import std.path : buildPath;
+import std.json : parseJSON;
 import std.string : representation;
 import std.typecons : Nullable;
 import std.uuid : randomUUID;
@@ -19,8 +20,11 @@ import ae.utils.time.types : AbsTime;
 
 import cydo.agent.contract : Agent, DriverHistory, HistoryTarget;
 
+import cydo.domain.tasks.model : PendingPermission, permissionPromptPayload;
+import cydo.protocol : AskQuestion, AskUserQuestionDraft, AskUserQuestionDraftAnswer, PermissionPromptDraft;
 import cydo.domain.tasks.model : TaskData, Watermark, parseRawTaskEnvelope;
 import cydo.foundation.testing : TestDir, drainNextTicks;
+import cydo.protocol : TaskStateMessage, AskUserQuestionPayload, PermissionPromptPayload;
 import cydo.protocol : TaskEventEnvelope, TaskEventSeqEnvelope, TranslatedEvent, historyFrame, ErrorMessage, HistoryOperations, HistoryOperationsMessage, TaskHistoryEndMessage, TaskHistoryStartMessage;
 import cydo.agent.contract : HistoryAccess, TaskHistoryResolution;
 import cydo.workflow.history.operations : HistoryBoundaryEvent;
@@ -30,6 +34,9 @@ import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture, HistoryBro
 
 unittest
 {
+	import std.datetime.systime : SysTime, unixTimeToStdTime;
+	import std.datetime.timezone : UTC;
+	import cydo.domain.policy.permissions : PermissionPrompt;
 	import std.file : remove, tempDir, write;
 	import std.path : buildPath;
 	import ae.net.asockets : DisconnectType;
@@ -39,7 +46,6 @@ unittest
 
 	enum tid = 74;
 	enum rawFrame = `{"tid":74, "unconfirmedUserEvent":{"type":"item/started","item_type":"user_message"}}`;
-	enum supplemental = `{"type":"session/status","tid":74}`;
 	enum live = `{"type":"live-test","tid":74}`;
 	auto td = TaskData(tid, "local", tempDir());
 	td.history.reset(Watermark.none());
@@ -70,8 +76,7 @@ unittest
 	auto agent = new ClaudeCodeAgent();
 	auto resolution = TaskHistoryResolution.access(
 		HistoryAccess(agent, NativeHistoryProfile(agent.driver, tempDir()), "session", path));
-	auto operations = HistoryOperations.init;
-	auto operationsFrame = toJson(HistoryOperationsMessage("history_operations", tid, operations));
+	auto operations = HistoryOperations(edit_message: true);
 	auto endFrame = toJson(TaskHistoryEndMessage("task_history_end", tid));
 
 	auto ws = new TestWebSocket();
@@ -85,12 +90,18 @@ unittest
 	host.resolveTaskHistory = (int t) => resolution;
 	host.normalizeKnownSystemMessageMeta = (string event, int t) => event;
 	host.historyOperations = (int t, Agent a) => operations;
-	host.sendReplaySupplementalState = (WebSocketAdapter socket, int t) {
-		assert(ws.sent[$ - 1] == endFrame);
-		socket.send(Data(supplemental.representation));
-	};
+	auto question = AskUserQuestionPayload("ask", [AskQuestion(question: "Where?")],
+		AskUserQuestionDraft([AskUserQuestionDraftAnswer(["Here"])]));
+	auto permission = PendingPermission(
+		PermissionPrompt("permission", "Bash", JSONFragment(`{"command":"pwd"}`), null),
+		SysTime(unixTimeToStdTime(1_700_000_000), UTC()),
+		PermissionPromptDraft(true, ""));
+	host.taskState = (int t) => TaskStateMessage(tid: t,
+		ask_user_question: Nullable!AskUserQuestionPayload(question),
+		permission_prompt: Nullable!PermissionPromptPayload(permissionPromptPayload(permission)),
+		suggestion_trace_id: Nullable!string("trace-74"));
 	host.subscribe = (WebSocketAdapter socket, int t, Nullable!HistoryOperations sentOperations) {
-		assert(ws.sent[$ - 2 .. $] == [endFrame, supplemental]);
+		assert(ws.sent[$ - 1] == endFrame);
 		assert(sentOperations.get == operations);
 		++subscribeCalls;
 		hub.subscribe(socket, t, sentOperations);
@@ -109,7 +120,22 @@ unittest
 		assert(header.total == expectedFrames.length);
 		assert(header.window_start == start && header.history_length == frames.length);
 		assert(header.user_before_window == earlierUser);
-		assert(ws.sent[1 .. $] == expectedFrames ~ [operationsFrame, endFrame, supplemental, live]);
+		assert(ws.sent.length == expectedFrames.length + 4);
+		assert(ws.sent[1 .. expectedFrames.length + 1] == expectedFrames);
+		auto snapshot = parseJSON(ws.sent[$ - 3]);
+		assert(snapshot["type"].str == "task_state" && snapshot["tid"].integer == tid);
+		assert(snapshot["suggestion_trace_id"].str == "trace-74");
+		assert(snapshot["history_operations"] == parseJSON(toJson(operations)));
+		assert(snapshot["ask_user_question"]["draft"]["answers"][0]["selectedOptions"][0].str == "Here");
+		auto prompt = snapshot["permission_prompt"];
+		assert(prompt["tool_use_id"].str == "permission");
+		assert(prompt["draft"]["reasonOpen"].boolean);
+		assert(prompt["draft"]["reason"].str == "");
+		if (permission.deadline == SysTime.init)
+			assert("expires_at" !in prompt);
+		else
+			assert(prompt["expires_at"].integer == 1_700_000_000_000);
+		assert(ws.sent[$ - 2 .. $] == [endFrame, live]);
 		ws.sent = null;
 	}
 
@@ -117,6 +143,7 @@ unittest
 	assertBundle(6, true, frames[0 .. 2] ~ frames[6 .. $]);
 	assert(subscribeCalls == 1 && hub.hasSubscribers(tid));
 
+	permission.deadline = SysTime.init;
 	pipeline.handleRequestHistory(ws, tid, 6, 6);
 	assertBundle(3, false, frames[0 .. 2] ~ frames[3 .. $]);
 	assert(subscribeCalls == 2 && hub.hasSubscribers(tid));
@@ -179,7 +206,7 @@ unittest
 	host.subscribe = (WebSocketAdapter ws, int t, Nullable!HistoryOperations) {};
 	host.historyOperations = (int t, Agent agent) => HistoryOperations.init;
 	host.broadcastHistoryOperations = (int t) {};
-	host.sendReplaySupplementalState = (WebSocketAdapter ws, int t) {};
+	host.taskState = (int tid) => TaskStateMessage(tid: tid);
 	host.onHistorySubscribed = (int t) {};
 	host.planBroadcast = (int t, TranslatedEvent ev) => HistoryBroadcastPlan.init;
 
@@ -228,8 +255,22 @@ unittest
 	auto live = ws.sent;
 	ws.sent = null;
 	pipeline.handleRequestHistory(ws, tid);
-	assert(ws.sent.length == 5, "replay must send start, three events, and end");
-	assert(ws.sent[1 .. $ - 1] == live,
+	assert(ws.sent.length == 6, "replay must send start, three events, task state, and end");
+	assert(jsonParse!TaskHistoryStartMessage(ws.sent[0]).type == "task_history_start");
+	assert(jsonParse!TaskHistoryEndMessage(ws.sent[$ - 1]).type == "task_history_end");
+	assert(parseJSON(ws.sent[$ - 2]) == parseJSON(`{
+		"type":"task_state",
+		"tid":73,
+		"session_status":null,
+		"session_status_ts":null,
+		"permission_mode":null,
+		"turn_working_ts":null,
+		"ask_user_question":null,
+		"permission_prompt":null,
+		"history_operations":null,
+		"suggestion_trace_id":null
+	}`));
+	assert(ws.sent[1 .. $ - 2] == live,
 		"live and replay must have the same stderr and intervening diagnostic");
 	@JSONPartial static struct ReplayProbe
 	{
@@ -269,7 +310,7 @@ unittest
 		enum tid = DriverHistoryPipelineFixture.tid;
 		pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
-		pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+		pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 		pipeline.host_.onHistorySubscribed = (int) {};
 
 		auto recordUnavailable = pipeline.host_.reportUnavailableHistory;
@@ -384,7 +425,7 @@ unittest
 	scope (exit) ws.disconnectIfConnected("test complete", DisconnectType.requested);
 	fixture.pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 	fixture.pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
-	fixture.pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	fixture.pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	auto hub = new ClientHub;
 	addTestClient(hub, ws);
 	int subscriptions;
@@ -451,7 +492,7 @@ unittest
 	auto pipeline = f.pipeline;
 	pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int tid) => event;
 	pipeline.host_.historyOperations = (int tid, Agent agent) => HistoryOperations.init;
-	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter ws, int tid) {};
+	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	pipeline.host_.onHistorySubscribed = (int tid) {};
 	pipeline.host_.subscribe = &hub.subscribe;
 	pipeline.host_.sendToSubscribed = &hub.sendToSubscribed;
@@ -514,7 +555,7 @@ version (unittest) private final class ResourceHistoryTabs
 		addTestClient(hub, survivor);
 		pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 		pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
-		pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+		pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 		pipeline.host_.subscribe = &hub.subscribe;
 		pipeline.host_.onHistorySubscribed = (int) {};
 		pipeline.host_.isSubscribed = &hub.isSubscribed;
@@ -543,12 +584,13 @@ version (unittest) private final class ResourceHistoryTabs
 
 	static void assertReply(int tid, string[] frames, string[] expected, bool hasOperations = true)
 	{
-		assert(frames.length == expected.length + (hasOperations ? 3 : 2));
+		assert(frames.length == expected.length + 3);
 		auto start = jsonParse!TaskHistoryStartMessage(frames[0]);
 		assert(start.type == "task_history_start" && start.tid == tid && start.total == expected.length);
 		assertRows(tid, frames[1 .. 1 + expected.length], expected);
-		if (hasOperations)
-			assert(jsonParse!HistoryOperationsMessage(frames[$ - 2]).type == "history_operations");
+		auto state = jsonParse!TaskStateMessage(frames[$ - 2]);
+		assert(state.type == "task_state" && state.tid == tid);
+		assert(state.history_operations.isNull == !hasOperations);
 		assert(frames[$ - 1] == toJson(TaskHistoryEndMessage("task_history_end", tid)));
 	}
 }
@@ -659,7 +701,7 @@ unittest
 		broadcastHistoryOperations: (int) {},
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		historyOperations: (int, Agent) => HistoryOperations.init,
-		sendReplaySupplementalState: (WebSocketAdapter, int) {},
+		taskState: (int tid) => TaskStateMessage(tid: tid),
 		lastHistoryDelivery: &hub.lastHistoryDelivery,
 		recordHistoryDelivery: &hub.recordHistoryDelivery,
 		subscribe: &hub.subscribe,
@@ -1114,7 +1156,7 @@ unittest
 	auto pipeline = f.pipeline;
 	pipeline.host_.normalizeKnownSystemMessageMeta = (string event, int) => event;
 	pipeline.host_.historyOperations = (int, Agent) => HistoryOperations.init;
-	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter, int) {};
+	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	pipeline.host_.subscribe = (WebSocketAdapter, int, Nullable!HistoryOperations) {};
 	pipeline.host_.onHistorySubscribed = (int) {};
 	int reloads;

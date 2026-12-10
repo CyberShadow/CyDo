@@ -1,5 +1,6 @@
 import type { HistoryReferences } from "../frameDispatch";
 import { eventFindings } from "./diagnostics";
+import { acknowledgePromptDraft } from "../promptControls";
 import { createOrdinaryDraftStore } from "../ordinaryDraftStore";
 import type {
   AgentUsageMessage,
@@ -134,6 +135,7 @@ export class TaskModel {
       case "task_history_start":
       case "task_history_end":
       case "suggestion_trace":
+      case "task_state":
       case "history_operations":
       case "undo_preview":
       case "undo_result":
@@ -158,6 +160,12 @@ export class TaskModel {
       case "agent_usage":
         this.agentUsage = applyAgentUsage(this.agentUsage, msg);
         break;
+      case "task_write_result":
+        if (msg.error === undefined && this.tasks.has(msg.tid))
+          this.update(msg.tid, (task) =>
+            acknowledgePromptDraft(task, msg.correlation_id),
+          );
+        break;
       case "server_status":
         this.devMode = msg.dev_mode;
         break;
@@ -170,7 +178,6 @@ export class TaskModel {
       case "notices_list":
       case "task_settings":
       case "task_prompts":
-      case "task_write_result":
         break;
       case "error":
         if (msg.operation === "request_history") {

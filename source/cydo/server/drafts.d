@@ -110,6 +110,8 @@ final class DraftSync
 		if (!oldDraft.isNull)
 			host.sendToSubscribedExcept(json.tid, ws, Data(toJson(AskUserDraftUpdatedMessage(
 				"ask_user_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)).representation));
+		if (json.correlation_id.length)
+			host.finishTaskWrite(ws, json, oldDraft.isNull ? "Question is no longer active" : null);
 	}
 
 	void setPermissionDraft(WebSocketAdapter ws, WsMessage json)
@@ -119,6 +121,8 @@ final class DraftSync
 		if (!oldDraft.isNull)
 			host.sendToSubscribedExcept(json.tid, ws, Data(toJson(PermissionDraftUpdatedMessage(
 				"permission_draft_updated", json.tid, json.tool_use_id, oldDraft.get, draft)).representation));
+		if (json.correlation_id.length)
+			host.finishTaskWrite(ws, json, oldDraft.isNull ? "Permission prompt is no longer active" : null);
 	}
 
 	void clearOnAcceptance(ref TaskData accepted, string draftAtSubmission)
@@ -307,6 +311,38 @@ unittest // Reject malformed permission drafts before passing them to the workfl
 		draft: JSONFragment(`{"reasonOpen":true,"reason":""}`)));
 	assert(replacements == [PermissionPromptDraft(true, "")]);
 	assert(broadcasts == 0);
+}
+
+@("Prompt draft writes acknowledge their edit after broadcasting to peers")
+unittest
+{
+	import cydo.foundation.testing.websocket : TestWebSocket;
+
+	auto sender = new TestWebSocket;
+	scope (exit) sender.disconnect("test complete", DisconnectType.requested);
+	string[] changes;
+	auto sync = new DraftSync(DraftSyncHost(
+		replaceAskUserDraft: (int tid, string toolUseId, AskUserQuestionDraft draft) =>
+			Nullable!AskUserQuestionDraft(AskUserQuestionDraft.init),
+		replacePermissionDraft: (int tid, string toolUseId, PermissionPromptDraft draft) =>
+			toolUseId == "permission" ? Nullable!PermissionPromptDraft(PermissionPromptDraft.init)
+				: Nullable!PermissionPromptDraft.init,
+		sendToSubscribedExcept: (int tid, WebSocketAdapter except, Data data) {
+			assert(tid == 42 && except is sender);
+			changes ~= "peer";
+		},
+		finishTaskWrite: (WebSocketAdapter ws, WsMessage json, string error) {
+			assert(ws is sender && json.tid == 42);
+			changes ~= json.correlation_id ~ (error.length ? ":error" : ":ok");
+		},
+	));
+	sync.setAskUserDraft(sender, WsMessage(tid: 42, tool_use_id: "ask", correlation_id: "ask-edit",
+		draft: JSONFragment(`{"answers":[],"comment":"new"}`)));
+	sync.setPermissionDraft(sender, WsMessage(tid: 42, tool_use_id: "permission", correlation_id: "permission-edit",
+		draft: JSONFragment(`{"reasonOpen":true,"reason":"new"}`)));
+	sync.setPermissionDraft(sender, WsMessage(tid: 42, tool_use_id: "stale", correlation_id: "stale-edit",
+		draft: JSONFragment(`{"reasonOpen":true,"reason":"ignored"}`)));
+	assert(changes == ["peer", "ask-edit:ok", "peer", "permission-edit:ok", "stale-edit:error"]);
 }
 
 @("Draft writes persist and broadcast before acknowledging the sender")

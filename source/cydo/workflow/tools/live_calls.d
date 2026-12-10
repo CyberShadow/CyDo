@@ -10,7 +10,7 @@ version (unittest)
 	import cydo.foundation.json : jsonParse;
 
 	import cydo.agent.contract : Agent;
-	import cydo.protocol : HistoryOperations;
+	import cydo.protocol : HistoryOperations, TaskStateMessage;
 	import cydo.domain.tasks.model : Watermark;
 	import cydo.protocol : TaskEventSeqEnvelope;
 	import cydo.workflow.history.pipeline : DriverHistoryPipelineFixture,
@@ -669,7 +669,7 @@ unittest
 	auto pipeline = f.driver.pipeline;
 	pipeline.host_.normalizeKnownSystemMessageMeta = (string translated, int tid) => translated;
 	pipeline.host_.historyOperations = (int tid, Agent agent) => HistoryOperations.init;
-	pipeline.host_.sendReplaySupplementalState = (WebSocketAdapter ws, int tid) {};
+	pipeline.host_.taskState = (int tid) => TaskStateMessage(tid: tid);
 	pipeline.host_.subscribe = (WebSocketAdapter ws, int tid, Nullable!HistoryOperations) {};
 	pipeline.host_.onHistorySubscribed = (int tid) {};
 

@@ -500,12 +500,17 @@ export class HarnessClient {
   setAskUserDraft(tid: number, draft: AskUserQuestionDraft) {
     const task = this.tasks.get(tid)!;
     const pending = task.pendingAskUser!;
-    this.tasks.set(tid, { ...task, pendingAskUser: { ...pending, draft } });
+    const correlation_id = crypto.randomUUID();
+    this.tasks.set(tid, {
+      ...task,
+      pendingAskUser: { ...pending, draft, pendingDraftEdit: correlation_id },
+    });
     this.send({
       type: "set_ask_user_draft",
       tid,
       tool_use_id: pending.toolUseId,
       draft,
+      correlation_id,
     });
   }
 
@@ -528,12 +533,21 @@ export class HarnessClient {
   setPermissionDraft(tid: number, draft: PermissionPromptDraft) {
     const task = this.tasks.get(tid)!;
     const pending = task.pendingPermission!;
-    this.tasks.set(tid, { ...task, pendingPermission: { ...pending, draft } });
+    const correlation_id = crypto.randomUUID();
+    this.tasks.set(tid, {
+      ...task,
+      pendingPermission: {
+        ...pending,
+        draft,
+        pendingDraftEdit: correlation_id,
+      },
+    });
     this.send({
       type: "set_permission_draft",
       tid,
       tool_use_id: pending.toolUseId,
       draft,
+      correlation_id,
     });
   }
 

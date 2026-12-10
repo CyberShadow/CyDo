@@ -26,6 +26,7 @@ import cydo.agent.drivers.codex : CodexAgent;
 import cydo.agent.resolver : testTaskAgent;
 import cydo.agent.process : ExecFailure;
 import cydo.agent.session : AgentSession, EndingCause, EndMode, SessionSubmissionCancelled, SubmissionOutcome, TaskWakeFailed;
+import cydo.protocol : TaskStateMessage;
 import cydo.protocol : TaskCapabilities, TaskReloadReason, TaskResourceKind, TaskStatus;
 import cydo.protocol : ContentBlock, ProcessExitEvent, TranslatedEvent, markdownLiteral, translatedEventAs;
 import cydo.runtime.config : AgentDriver, CydoConfig;
@@ -373,7 +374,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				normalizeKnownSystemMessageMeta: (string event, int tid) => event,
 				sendToSubscribed: &hub.sendToSubscribed,
 				subscribe: &hub.subscribe,
-				sendReplaySupplementalState: (WebSocketAdapter socket, int tid) {},
+				taskState: (int tid) => TaskStateMessage(tid: tid),
 				onHistorySubscribed: (int tid) {},
 			));
 			addTestClient(hub, ws);
@@ -588,7 +589,7 @@ version (unittest) private void assertRecordedYield(YieldGate[] gates, string[] 
 				auto announcement = jsonParse!ReloadProbe(ws.sent[0]);
 				assert(announcement.type == "task_reload" && announcement.tid == 2 && announcement.reason == TaskReloadReason.exit);
 				pipeline.handleRequestHistory(ws, 2);
-				assert(ws.sent.length == 3);
+				assert(ws.sent.length == 4);
 				assert(jsonParse!TaskHistoryStartMessage(ws.sent[1]).tid == 2);
 			}
 			if (probe.restartDuringDiskScan)
@@ -1312,7 +1313,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		historyOperations: (int tid, Agent agent) => HistoryOperations.init,
 		broadcastHistoryOperations: (int tid) {},
 		normalizeKnownSystemMessageMeta: (string event, int tid) => event,
-		sendReplaySupplementalState: (WebSocketAdapter ws, int tid) {},
+		taskState: (int tid) => TaskStateMessage(tid: tid),
 		onHistorySubscribed: (int tid) {},
 		makeTaskDiagnosticEventJson: (string subject, string body) =>
 			toJson(TaskDiagnosticEvent("cydo/task_diagnostic",
@@ -1494,7 +1495,7 @@ version (unittest) private void testStartupFailureAtExit(string resumeId, TaskSt
 		auto start = ws.sent.length;
 		historyPipeline.handleRequestHistory(ws, 1);
 		auto frames = ws.sent[start .. $];
-		assert(frames.length == (historyResolution.kind == TaskHistoryResolutionKind.access ? 4 : 3));
+		assert(frames.length == 4);
 		assert(jsonParse!TaskHistoryStartMessage(frames[0]).type == "task_history_start");
 		assert(jsonParse!TaskHistoryEndMessage(frames[$ - 1]).type == "task_history_end");
 		assert(task.history.length == 1);

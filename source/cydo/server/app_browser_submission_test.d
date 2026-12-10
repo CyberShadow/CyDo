@@ -4172,3 +4172,46 @@ version (unittest) private void testQueuedCopilotSubmissionFailure(bool internal
 	assert(task.draft == prompt && app.persistence.loadTasks()[0].draft == prompt);
 	assert(task.turns.quiescent, "The task is still busy after both Copilot sends failed");
 }
+
+@("Task state includes cached status only while processing")
+unittest
+{
+	auto scratch = TestDir("a");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	enum tid = 1;
+	app.tasks[tid] = TaskData(tid, "local", scratch.path);
+	auto task = tid in app.tasks;
+	task.setLastSessionStatus(`{"type":"session/status","status":"compacting"}`, 1234);
+	assert(task.hasLastSessionStatus && !task.processing);
+	import std.json : parseJSON;
+	auto state = parseJSON(toJson(app.taskState(tid)));
+	assert(state["session_status"].isNull && state["session_status_ts"].isNull);
+	assert(task.turns.observeTurn());
+	state = parseJSON(toJson(app.taskState(tid)));
+	assert(state["session_status"]["type"].str == "session/status");
+	assert(state["session_status"]["status"].str == "compacting");
+	assert(state["session_status_ts"].integer == 1234);
+}
+
+@("Task state publishes permission mode while idle")
+unittest
+{
+	auto scratch = TestDir("idle-permission-mode");
+	auto fixture = new GatedSubmissionFixture(":memory:", scratch.path);
+	scope (exit) fixture.socket.disconnect("test complete", DisconnectType.requested);
+	auto app = fixture.app;
+	auto tid = fixture.tid;
+	assert(!app.tasks[tid].processing);
+
+	import std.json : parseJSON;
+	auto state = parseJSON(toJson(app.taskState(tid)));
+	assert(state["permission_mode"].isNull);
+
+	app.historyPipeline.broadcastTask(tid,
+		TranslatedEvent(`{"type":"session/status","status":null,"permission_mode":"acceptEdits"}`, null));
+	state = parseJSON(toJson(app.taskState(tid)));
+	assert(state["session_status"].isNull && state["session_status_ts"].isNull);
+	assert(state["permission_mode"].str == "acceptEdits");
+}

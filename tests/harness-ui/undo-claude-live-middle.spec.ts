@@ -489,19 +489,20 @@ test(
       );
       expect(reloadIdx).toBeGreaterThan(undoIdx);
 
-      const operationsIdx = frames.findIndex(
+      const stateIdx = frames.findIndex(
         (msg, idx) =>
           idx > reloadIdx &&
-          msg?.type === "history_operations" &&
+          msg?.type === "task_state" &&
           msg?.history_operations?.fork?.user === "jsonl",
       );
-      expect(operationsIdx).toBeGreaterThan(reloadIdx);
+      expect(stateIdx).toBeGreaterThan(reloadIdx);
 
       const historyEndIdx = frames.findIndex(
         (msg, idx) => idx > reloadIdx && msg?.type === "task_history_end",
       );
       expect(historyEndIdx).toBeGreaterThan(reloadIdx);
-      expect(operationsIdx).toBeLessThan(historyEndIdx);
+      expect(stateIdx).toBe(historyEndIdx - 1);
+      expect(typeof frames[stateIdx - 1]?.seq).toBe("number");
     }).toPass();
 
     const seqToAnchor = new Map<number, string>();

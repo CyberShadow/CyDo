@@ -109,13 +109,18 @@ test("codex reconnect during active turn does not replay stale compacting status
     .toBe(true);
 
   // session/status is transient and must not appear in durable history.
-  const compactingInHistory = activeReplayFrames
-    .slice(0, historyEndIdx)
-    .some((msg) => isCompactingStatusFrame(msg));
-  expect(compactingInHistory).toBe(false);
-
-  // During active replay, live compacting status may appear after
-  // task_history_end while the turn is still in progress.
+  const historyStartIdx = activeReplayFrames.findIndex(
+    (frame) => frame?.type === "task_history_start",
+  );
+  expect(historyStartIdx).toBeGreaterThanOrEqual(0);
+  expect(historyEndIdx).toBeGreaterThan(historyStartIdx);
+  const storedStatus = activeReplayFrames
+    .slice(historyStartIdx + 1, historyEndIdx)
+    .some(
+      (frame) =>
+        typeof frame?.seq === "number" && frame?.event?.type === "session/status",
+    );
+  expect(storedStatus).toBe(false);
 
   await expect(page.locator(".system-status-message")).toHaveCount(0);
   await expect(page.locator(".compact-boundary-message")).toBeVisible({
@@ -133,12 +138,18 @@ test("codex reconnect during active turn does not replay stale compacting status
   const completedHistoryEndIdx = findTaskHistoryEndIndex(completedReplayFrames);
   expect(completedHistoryEndIdx).toBeGreaterThanOrEqual(0);
 
-  // After compaction is complete and status is cleared, reconnect/history must
-  // not replay stale compacting status after task_history_end.
-  const compactingAfterCompletedHistory = completedReplayFrames
-    .slice(completedHistoryEndIdx + 1)
-    .some((msg) => isCompactingStatusFrame(msg));
-  expect(compactingAfterCompletedHistory).toBe(false);
+  const completedHistoryStartIdx = completedReplayFrames.findIndex(
+    (frame) => frame?.type === "task_history_start",
+  );
+  expect(completedHistoryStartIdx).toBeGreaterThanOrEqual(0);
+  expect(completedHistoryEndIdx).toBeGreaterThan(completedHistoryStartIdx + 1);
+  expect(completedReplayFrames[completedHistoryEndIdx - 1]).toMatchObject({
+    type: "task_state",
+    tid: completedReplayFrames[completedHistoryStartIdx].tid,
+    session_status: null,
+    session_status_ts: null,
+    permission_mode: null,
+  });
 });
 
 // Codex only: drives Codex native compaction and its status or continuation

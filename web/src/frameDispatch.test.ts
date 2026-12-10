@@ -24,6 +24,45 @@ function handlers() {
   };
 }
 
+describe("task state snapshots", () => {
+  const snapshot = {
+    type: "task_state",
+    tid: 1,
+    session_status: null,
+    session_status_ts: null,
+    suggestion_trace_id: null,
+    permission_mode: null,
+    turn_working_ts: null,
+    ask_user_question: null,
+    permission_prompt: null,
+    history_operations: null,
+  };
+
+  it.each([{ fork: { user: "unsupported" }, undo: {} }, undefined])(
+    "rejects invalid history operations %j",
+    (historyOperations) => {
+      const callbacks = handlers();
+      expect(() => {
+        dispatchServerFrame(
+          { ...snapshot, history_operations: historyOperations },
+          callbacks,
+        );
+      }).toThrow("Invalid task state message");
+      expect(callbacks.onControlMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([null, { fork: { user: "jsonl" }, undo: {} }])(
+    "dispatches valid history operations %j",
+    (historyOperations) => {
+      const callbacks = handlers();
+      const frame = { ...snapshot, history_operations: historyOperations };
+      dispatchServerFrame(frame, callbacks);
+      expect(callbacks.onControlMessage).toHaveBeenCalledWith(frame);
+    },
+  );
+});
+
 describe.each([
   ["receipt", { tid: 1, seq: 3, unconfirmedUserEvent: user }],
   ["control message", { type: "task_history_end", tid: 1 }],

@@ -1426,6 +1426,7 @@ version (unittest)
 
 	private final class IdleHistoryTest
 	{
+		import cydo.protocol : TaskStateMessage;
 		GatedSubmissionFixture fixture;
 		App app;
 		int tid;
@@ -1474,7 +1475,7 @@ version (unittest)
 				sendToSubscribed: &app.clientHub.sendToSubscribed,
 				subscribe: &app.clientHub.subscribe,
 				onHistorySubscribed: (int) {},
-				sendReplaySupplementalState: (WebSocketAdapter, int) {},
+				taskState: (int tid) => TaskStateMessage(tid: tid),
 				loadDriverHistory: (int, HistoryAccess) => read,
 				onHistoryQueueDrained: &app.scheduleIdleHistoryRelease,
 			));

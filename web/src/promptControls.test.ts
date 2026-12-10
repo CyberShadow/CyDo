@@ -72,7 +72,11 @@ it("ignores an Ask draft update for another prompt id", () => {
 });
 
 it("ignores Ask draft updates after the prompt has cleared", () => {
-  const cleared = applyPromptControl(pending, { ...prompt, tool_use_id: "" });
+  const cleared = applyPromptControl(pending, {
+    type: prompt.type,
+    tid: prompt.tid,
+    tool_use_id: null,
+  });
   expect(applyPromptDraftUpdate(cleared, update).pendingAskUser).toBeNull();
 });
 
@@ -132,9 +136,11 @@ it("ignores a permission draft update for another prompt id", () => {
 
 it("ignores permission draft updates after the prompt has cleared", () => {
   const cleared = applyPromptControl(pendingPermission, {
-    ...permissionPrompt,
-    tool_use_id: "",
+    type: permissionPrompt.type,
+    tid: permissionPrompt.tid,
+    tool_use_id: null,
   });
+  expect(cleared.pendingPermission).toBeNull();
   expect(applyPromptDraftUpdate(cleared, permissionUpdate)).toEqual(cleared);
 });
 

@@ -93,6 +93,7 @@ import cydo.agent.resolver : createConfiguredAgent, displayNameForDriver,
 	renderEntryDefaultAgent, resolveAllowPrivilegedTaskOverrides, resolveConfiguredAgent, resolveTaskAgentPolicy, resolvePermissionSettings, tryCreateConfiguredAgent;
 import cydo.agent.contract : HistoryTarget, Agent;
 import cydo.protocol : KillScope;
+import cydo.protocol : TaskStateMessage;
 import cydo.protocol : TaskHistoryStartMessage, AskUserDraftUpdatedMessage, AskUserQuestionDraftAnswer, GitCommitSubjectsRequest, PermissionDraftUpdatedMessage, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, CompactOperation, CompactionMechanism, ErrorMessage, HistoryOperations, TaskCreatedMessage, TaskStatus, TaskUpdatedMessage, TasksListMessage, WsMessage;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, TaskTypeChangeChoice, WorkspaceInfo;
 import cydo.protocol : BatchResultEnvelope,
@@ -1995,7 +1996,7 @@ unittest
 			subscribe: (WebSocketAdapter ws, int tid, Nullable!HistoryOperations ops) =>
 				app.clientHub.subscribe(ws, tid, ops),
 			historyOperations: (int, Agent) => HistoryOperations.init,
-			sendReplaySupplementalState: (WebSocketAdapter, int) {},
+			taskState: (int tid) => TaskStateMessage(tid: tid),
 			onHistorySubscribed: (int) {},
 			broadcastHistoryOperations: (int) {
 				assert(0, "Continuing resource requests skip the whole-session replay tail");
@@ -2652,7 +2653,7 @@ unittest
 		normalizeKnownSystemMessageMeta: (string event, int) => event,
 		broadcastHistoryOperations: (int) {},
 		historyOperations: (int, Agent) => HistoryOperations.init,
-		sendReplaySupplementalState: (WebSocketAdapter, int) {},
+		taskState: (int tid) => TaskStateMessage(tid: tid),
 		subscribe: (WebSocketAdapter, int, Nullable!HistoryOperations) {},
 		onHistorySubscribed: (int) {},
 	));

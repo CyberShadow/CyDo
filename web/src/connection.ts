@@ -487,14 +487,20 @@ export class Connection {
     this.send({ type: "delete_task", tid });
   }
 
-  setAskUserDraft(tid: number, toolUseId: string, draft: AskUserQuestionDraft) {
+  setAskUserDraft(
+    tid: number,
+    toolUseId: string,
+    draft: AskUserQuestionDraft,
+    correlationId: string,
+  ) {
     const request: SetAskUserDraftRequest = {
       type: "set_ask_user_draft",
       tid,
       tool_use_id: toolUseId,
       draft,
+      correlation_id: correlationId,
     };
-    this.send(request);
+    return this.send(request);
   }
 
   sendAskUserResponse(tid: number, toolUseId: string, content: string) {
@@ -510,14 +516,16 @@ export class Connection {
     tid: number,
     toolUseId: string,
     draft: PermissionPromptDraft,
+    correlationId: string,
   ) {
     const request: SetPermissionDraftRequest = {
       type: "set_permission_draft",
       tid,
       tool_use_id: toolUseId,
       draft,
+      correlation_id: correlationId,
     };
-    this.send(request);
+    return this.send(request);
   }
 
   sendPermissionPromptCancelTimeout(tid: number, toolUseId: string) {

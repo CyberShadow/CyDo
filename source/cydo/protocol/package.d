@@ -1804,12 +1804,15 @@ struct AskUserQuestionDraft
 	string comment = "";
 }
 
+@WireSemantics(`A correlated task_write_result acknowledges this draft edit to its
+sender. Other subscribers receive an old/new draft update as before.`)
 struct SetAskUserDraftRequest
 {
 	string type = "set_ask_user_draft";
 	int tid;
 	string tool_use_id;
 	AskUserQuestionDraft draft;
+	string correlation_id;
 }
 
 struct AskUserDraftUpdatedMessage
@@ -1827,12 +1830,15 @@ struct PermissionPromptDraft
 	string reason = "";
 }
 
+@WireSemantics(`A correlated task_write_result acknowledges this draft edit to its
+sender. Other subscribers receive an old/new draft update as before.`)
 struct SetPermissionDraftRequest
 {
 	string type = "set_permission_draft";
 	int tid;
 	string tool_use_id;
 	PermissionPromptDraft draft;
+	string correlation_id;
 }
 
 struct PermissionDraftUpdatedMessage
@@ -2164,20 +2170,27 @@ struct TaskDeletedMessage
 	int tid;
 }
 
-struct AskUserQuestionMessage
+private mixin template AskUserQuestionFields()
 {
-	string type = "ask_user_question";
-	int tid;
 	string tool_use_id;
 	AskQuestion[] questions;
 	AskUserQuestionDraft draft;
 }
 
-struct PermissionPromptMessage
+struct AskUserQuestionPayload
 {
-	string type = "permission_prompt";
+	mixin AskUserQuestionFields;
+}
+
+struct AskUserQuestionMessage
+{
+	string type = "ask_user_question";
 	int tid;
-	@WireSemantics(`empty: the prompt is resolved`)
+	mixin AskUserQuestionFields;
+}
+
+private mixin template PermissionPromptFields()
+{
 	string tool_use_id;
 	string tool_name;
 	string name;
@@ -2189,6 +2202,54 @@ struct PermissionPromptMessage
 when it waits indefinitely.`)
 	@JSONOptional long expires_at;
 	PermissionPromptDraft draft;
+}
+
+struct PermissionPromptPayload
+{
+	mixin PermissionPromptFields;
+}
+
+struct PermissionPromptMessage
+{
+	string type = "permission_prompt";
+	int tid;
+	mixin PermissionPromptFields;
+}
+
+@WireSemantics(`A cleared Ask User prompt has a null tool_use_id.`)
+struct AskUserQuestionClearedMessage
+{
+	string type = "ask_user_question";
+	int tid;
+	@TSType("null") JSONFragment tool_use_id = JSONFragment("null");
+}
+
+@WireSemantics(`A cleared permission prompt has a null tool_use_id.`)
+struct PermissionPromptClearedMessage
+{
+	string type = "permission_prompt";
+	int tid;
+	@TSType("null") JSONFragment tool_use_id = JSONFragment("null");
+}
+
+@WireSemantics(`After the sequenced history rows and before task_history_end, task_state
+sets the current prompts, session status, working status, history operations
+and suggestion trace ID.
+Each field is present. Null clears the corresponding state.`)
+struct TaskStateMessage
+{
+	string type = "task_state";
+	int tid;
+	@TSType("SessionStatusEvent | null") JSONFragment session_status = JSONFragment("null");
+	Nullable!long session_status_ts;
+	@WireSemantics(`The latest live permission mode for the session, independent
+of transient session status. Null uses the permission mode from session/init.`)
+	Nullable!string permission_mode;
+	Nullable!long turn_working_ts;
+	Nullable!AskUserQuestionPayload ask_user_question;
+	Nullable!PermissionPromptPayload permission_prompt;
+	Nullable!HistoryOperations history_operations;
+	Nullable!string suggestion_trace_id;
 }
 
 enum HistoryOperationMechanism

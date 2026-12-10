@@ -96,6 +96,7 @@ import cydo.workflow.usage.service : PlanUsageService;
 import cydo.agent.resolver : TaskAgent, TaskAgentState, TaskAgentUnavailable, resolveTaskAgentName, agentMembers, TaskAgentCheck, PrivilegedTaskOverrideRefusal, taskOverrideLabel,
 	resolveAllowPrivilegedTaskOverrides, resolveTaskAgentPolicy, resolvePermissionSettings;
 import cydo.agent.contract : HistoryTarget, Agent;
+import cydo.protocol : TaskStateMessage, AskUserQuestionClearedMessage, PermissionPromptClearedMessage;
 import cydo.protocol : KillScope;
 import cydo.protocol : WsRequestType, WsMessage, PoolStrategy, AskUserQuestionDraft, GitCommitSubjectsRequest, PermissionPromptDraft, PermissionPromptTimeoutCancelledMessage, RequestHistory, TaskWriteResultMessage, AskUserQuestionMessage, ErrorMessage, FocusHintMessage, HistoryOperations, Notice, PermissionPromptMessage, ScanStatusMessage, SuggestionTraceMessage, TaskCreatedMessage, TaskDeletedMessage, TaskStatus, TitleUpdateMessage, AskQuestion, ImportUnavailableReason;
 import cydo.protocol : ProjectInfo, TaskReloadMessage, TaskReloadReason, WorkspaceInfo;
@@ -755,8 +756,7 @@ class App
 			},
 			clearAskUserQuestionPrompt: (int tid) {
 				clientHub.sendToSubscribed(tid, Data(toJson(
-					AskUserQuestionMessage("ask_user_question", tid,
-						"", [], AskUserQuestionDraft.init)).representation));
+					AskUserQuestionClearedMessage(tid: tid)).representation));
 			},
 			sendPermissionPrompt: (int tid, const PendingPermission pending) {
 				clientHub.sendToSubscribed(tid, Data(toJson(
@@ -768,8 +768,7 @@ class App
 			},
 			clearPermissionPrompt: (int tid) {
 				clientHub.sendToSubscribed(tid, Data(toJson(
-					PermissionPromptMessage("permission_prompt", tid,
-						"", "", "", null, null, JSONFragment("{}"), draft: PermissionPromptDraft.init)).representation));
+					PermissionPromptClearedMessage(tid: tid)).representation));
 			},
 			broadcastTaskCreated: &taskList.broadcastTaskCreated,
 			permissionSettings: &permissionSettings,
@@ -821,7 +820,7 @@ class App
 					jsonlTracker.noteLiveBoundaryCandidate(tid, seq, event, raw, sourceLine,
 						localUserProvenance == LocalUserProvenance.registeredLocal);
 			},
-			sendReplaySupplementalState: &sendHistoryReplaySupplementalState,
+			taskState: &taskState,
 			onHistorySubscribed: &onHistorySubscribed,
 			planBroadcast: &planHistoryBroadcast,
 			loadDriverHistory: (int tid, HistoryAccess access) =>
@@ -1550,6 +1549,10 @@ class App
 			case WsRequestType.set_task_overrides:
 				finishTaskWrite(ws, json, reason);
 				return true;
+			case WsRequestType.set_ask_user_draft, WsRequestType.set_permission_draft:
+				if (json.correlation_id.length)
+					goto case WsRequestType.set_task_overrides;
+				goto default;
 			default:
 				ws.send(Data(toJson(ErrorMessage("error", reason, json.tid)).representation));
 				return true;
@@ -1641,7 +1644,9 @@ class App
 				if (!decision.admitted)
 				{
 					if (json.correlation_id.length &&
-						(json.type == WsRequestType.set_draft || json.type == WsRequestType.remove_draft_images || settingWrite))
+						(json.type == WsRequestType.set_draft || json.type == WsRequestType.remove_draft_images
+							|| json.type == WsRequestType.set_ask_user_draft || json.type == WsRequestType.set_permission_draft
+							|| settingWrite))
 						return finishTaskWrite(ws, json, taskRefusalReason(decision, json.type));
 					auto reply = json.type == WsRequestType.undo_task
 						? MutationReplySocket.forUndo((Data data) => ws.send(data), json)
@@ -2022,33 +2027,27 @@ class App
 		});
 	}
 
-	package(cydo.server) void sendHistoryReplaySupplementalState(WebSocketAdapter ws, int tid)
+	package(cydo.server) TaskStateMessage taskState(int tid)
 	{
-		import cydo.foundation.json : toJson;
-
 		auto td = tid in tasks;
-		assert(td !is null, format!"History replay tail requested for missing task %d"(tid));
+		assert(td !is null, format!"Task state requested for missing task %d"(tid));
 
+		auto state = TaskStateMessage(tid: tid);
+		if (td.livePermissionMode.length)
+			state.permission_mode = td.livePermissionMode;
 		if (td.processing && td.hasLastSessionStatus)
 		{
-			ws.send(Data(toJson(TaskEventEnvelope(tid, td.lastSessionStatusTs,
-				JSONFragment(td.lastSessionStatus))).representation));
+			state.session_status = JSONFragment(td.lastSessionStatus);
+			state.session_status_ts = td.lastSessionStatusTs;
 		}
-
 		if (td.turnWorkingTs != 0)
-		{
-			import cydo.protocol : TurnWorkingEvent;
-			ws.send(Data(toJson(TaskEventEnvelope(tid, td.turnWorkingTs,
-				JSONFragment(toJson(TurnWorkingEvent())))).representation));
-		}
-
+			state.turn_working_ts = td.turnWorkingTs;
+		auto prompts = workflowTools.pendingClientPrompts(tid);
+		state.ask_user_question = prompts.askUserQuestion;
+		state.permission_prompt = prompts.permissionPrompt;
 		if (config.dev_mode && td.suggestionTraceId.length)
-			ws.send(Data(toJson(SuggestionTraceMessage("suggestion_trace", tid,
-				td.suggestionTraceId)).representation));
-
-		workflowTools.replayPendingClientPrompts(tid, (string payload) {
-			ws.send(Data(payload.representation));
-		});
+			state.suggestion_trace_id = td.suggestionTraceId;
+		return state;
 	}
 
 	package(cydo.server) void onHistorySubscribed(int tid)

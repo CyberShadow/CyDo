@@ -211,16 +211,26 @@ test(
           original === target && patch.event.boundary?.kind === "user",
       );
       expect(targetReplacements).toHaveLength(nativeFork ? 0 : 1);
-      expect(
-        frames
-          .slice(postReloadFrameStart)
-          .some(
+      if (nativeFork) {
+        const stateIdx = frames.findIndex(
+          (frame, i) =>
+            i >= postReloadFrameStart && frame?.type === "task_state",
+        );
+        expect(stateIdx).toBeGreaterThan(postReloadFrameStart);
+        expect(typeof frames[stateIdx - 1]?.seq).toBe("number");
+        expect(frames[stateIdx + 1]?.type).toBe("task_history_end");
+        expect(frames[stateIdx]?.history_operations?.fork?.user).toBe(
+          forkMechanism,
+        );
+      } else {
+        expect(
+          frames.slice(postReloadFrameStart).some(
             (frame) =>
               frame?.type === "history_operations" &&
-              frame?.history_operations?.fork?.user ===
-                forkMechanism,
+              frame?.history_operations?.fork?.user === "jsonl",
           ),
-      ).toBe(true);
+        ).toBe(true);
+      }
     }).toPass();
     await userMsg.hover();
     const forkBtn = userMsg.locator(".fork-btn");

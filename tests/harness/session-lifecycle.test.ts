@@ -74,7 +74,7 @@ harnessTest(
 
     await client.waitFor("paused turn with a pending question", () => {
       const task = client.tasks.get(tid);
-      return task?.pendingAskUser && !task.isProcessing;
+      return task?.pendingAskUser != null && !task.isProcessing;
     });
     await expect(band).toHaveAttribute("data-status", "idle");
 
@@ -83,7 +83,7 @@ harnessTest(
     await client.reloadHistory(tid);
     await client.waitFor("work signal and prompt restored", () => {
       const task = client.tasks.get(tid);
-      return task?.pendingAskUser && !task.isProcessing && task.turnWorking;
+      return task?.pendingAskUser != null && !task.isProcessing && task.turnWorking;
     });
     await expect(band).toHaveAttribute("data-status", "idle");
 

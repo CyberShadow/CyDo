@@ -52,6 +52,7 @@ import cydo.mcp.binding : mcpToolDispatcher;
 import cydo.mcp.payloads : CreatedTaskResult, TaskResult;
 import cydo.mcp.tools : CydoTools, CydoToolsImpl, LaunchedTask, ToolsBackend, ToolCallEnricher, ValidatedTask;
 import cydo.protocol : BrowserSubmissionRejectionKind, AskUserQuestionResponse, AskUserQuestionSubmission, PermissionPromptBehavior, PermissionPromptResponse, TaskReloadReason, AskQuestion, AskUserQuestionAnswer, AskUserQuestionAnswers, AskUserQuestionMessage, PermissionPromptMessage, TaskCreatedMessage, TaskStatus, WsMessage;
+import cydo.protocol : AskUserQuestionPayload, PermissionPromptPayload;
 import cydo.protocol : AnswerResult, AskUserQuestionDraft, AskUserQuestionDraftAnswer, BatchResultEnvelope, CallOutcome, CarrierResult, CarrierWait, ContentBlock, CydoItemEnrichedEvent, CydoTaskWaitingEvent, FailedQuestionResult, ItemEnrichmentSpawnedChild, PermissionPromptDraft, QuestionResult, TaskOverrides, WaitingBatch, WaitingQuestion;
 import cydo.runtime.config : UnsandboxedCommandExecution;
 import cydo.workflow.batch.registry : BatchHandle, BatchRegistry;
@@ -1930,24 +1931,28 @@ public:
 			host_.broadcastTaskUpdate(tid);
 	}
 
-	void replayPendingClientPrompts(int tid,
-		scope void delegate(string payload) send)
+	struct PendingClientPrompts
 	{
-		requireTask(tid,
-			"Pending client prompt replay requires live task");
+		Nullable!AskUserQuestionPayload askUserQuestion;
+		Nullable!PermissionPromptPayload permissionPrompt;
+	}
+
+	PendingClientPrompts pendingClientPrompts(int tid)
+	{
+		requireTask(tid, "Pending client prompts require live task");
+		PendingClientPrompts prompts;
 
 		if (auto pending = tid in pendingAskUserQuestions_)
-		{
-			send(toJson(AskUserQuestionMessage("ask_user_question", tid,
-				pending.toolUseId, pending.questions, pending.draft)));
-		}
+			prompts.askUserQuestion = AskUserQuestionPayload(pending.toolUseId,
+				pending.questions, pending.draft);
 
 		if (auto queue = tid in permissionPromptQueues_)
 		{
 			auto head = (*queue)[0];
-			send(toJson(permissionPromptMessage(tid,
-				PendingPermission(head.prompt, head.deadline, head.draft))));
+			prompts.permissionPrompt = permissionPromptPayload(
+				PendingPermission(head.prompt, head.deadline, head.draft));
 		}
+		return prompts;
 	}
 
 	bool hasLiveBatchOwner(int tid)
@@ -8484,12 +8489,9 @@ private final class AskUserResponseTest
 		assert(shown.length != 0 && backend.pendingAskUserQuestions_[tid].toolUseId == shown);
 	}
 
-	AskUserQuestionMessage replay()
+	AskUserQuestionPayload replay()
 	{
-		string[] payloads;
-		backend.replayPendingClientPrompts(tid, (string payload) { payloads ~= payload; });
-		assert(payloads.length == 1);
-		return payloads[0].jsonParse!AskUserQuestionMessage;
+		return backend.pendingClientPrompts(tid).askUserQuestion.get;
 	}
 
 	void respond(string content)
@@ -8685,7 +8687,7 @@ unittest // Stale edits cannot change the pending draft or recreate a resolved p
 	f.respond(`{"answers":[{"selectedOptions":["West"]},{"selectedOptions":[]}]}`);
 	f.assertCompleted();
 	assert(f.backend.replaceAskUserDraft(f.tid, f.shown, draft).isNull);
-	f.backend.replayPendingClientPrompts(f.tid, (string) { assert(0, "Resolved prompt was replayed"); });
+	assert(f.backend.pendingClientPrompts(f.tid).askUserQuestion.isNull);
 }
 
 unittest // Invalid edits leave the accepted draft intact.
@@ -8821,11 +8823,8 @@ package(cydo) final class PermissionQueueTest
 
 	string[] replay()
 	{
-		string[] ids;
-		backend.replayPendingClientPrompts(tid, (string payload) {
-			ids ~= jsonParse!PermissionPromptMessage(payload).tool_use_id;
-		});
-		return ids;
+		auto prompt = backend.pendingClientPrompts(tid).permissionPrompt;
+		return prompt.isNull ? [] : [prompt.get.tool_use_id];
 	}
 }
 
@@ -8968,13 +8967,9 @@ unittest // Cancelling the timeout notifies subscribers once and clears the repl
 	assert(t.shown == ["first"]);
 	assert(t.cancelledTimers == ["first"]);
 
-	PermissionPromptMessage[] replayed;
-	t.backend.replayPendingClientPrompts(t.tid, (string payload) {
-		replayed ~= jsonParse!PermissionPromptMessage(payload);
-	});
-	assert(replayed.length == 1);
-	assert(replayed[0].tool_use_id == "first");
-	assert(replayed[0].expires_at == 0);
+	auto replayed = t.backend.pendingClientPrompts(t.tid).permissionPrompt.get;
+	assert(replayed.tool_use_id == "first");
+	assert(replayed.expires_at == 0);
 }
 
 unittest // Permission drafts belong to the visible prompt and survive replay.
@@ -8993,14 +8988,10 @@ unittest // Permission drafts belong to the visible prompt and survive replay.
 	assert(t.shown == ["first"]);
 	assert(t.cancelledTimers == ["first"]);
 
-	PermissionPromptMessage[] replayed;
-	t.backend.replayPendingClientPrompts(t.tid, (string payload) {
-		replayed ~= jsonParse!PermissionPromptMessage(payload);
-	});
-	assert(replayed.length == 1);
-	assert(replayed[0].tool_use_id == "first");
-	assert(replayed[0].draft == draft);
-	assert(replayed[0].draft.reason !is null && replayed[0].draft.reason.length == 0);
+	auto replayed = t.backend.pendingClientPrompts(t.tid).permissionPrompt.get;
+	assert(replayed.tool_use_id == "first");
+	assert(replayed.draft == draft);
+	assert(replayed.draft.reason !is null && replayed.draft.reason.length == 0);
 
 	t.respond("first");
 	assert(t.shown == ["first", "second"]);
@@ -9028,13 +9019,9 @@ unittest // Saving a deny reason stops only the visible prompt's timer.
 	assert(t.cancelledTimers == ["first"]);
 	assert(t.tid !in t.backend.permissionPromptTimeouts_);
 
-	PermissionPromptMessage[] replayed;
-	t.backend.replayPendingClientPrompts(t.tid, (string payload) {
-		replayed ~= jsonParse!PermissionPromptMessage(payload);
-	});
-	assert(replayed.length == 1);
-	assert(replayed[0].tool_use_id == "first");
-	assert(replayed[0].expires_at == 0 && replayed[0].draft == reason);
+	auto replayed = t.backend.pendingClientPrompts(t.tid).permissionPrompt.get;
+	assert(replayed.tool_use_id == "first");
+	assert(replayed.expires_at == 0 && replayed.draft == reason);
 	t.backend.replacePermissionDraft(t.tid, "first", reason);
 	assert(t.shown == ["first"]);
 	assert(t.cancelledTimers == ["first"]);
