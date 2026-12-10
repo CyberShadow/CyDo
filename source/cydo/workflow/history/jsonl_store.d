@@ -364,7 +364,7 @@ private string editJsonlMessageContent(string content, string targetId,
 string repairInterruptedToolCallFile(string jsonlPath,
 	InterruptedToolCallRepair delegate(string[] lines, string toolName,
 		string resultText) repairFn,
-	string toolName, string resultText)
+	string toolName, string resultText, void delegate() beforeRewrite)
 {
 	import std.array : array, join;
 	import std.file : exists, write;
@@ -385,6 +385,7 @@ string repairInterruptedToolCallFile(string jsonlPath,
 		}
 
 		auto content = repaired.lines.length ? repaired.lines.join("\n") ~ "\n" : "";
+		beforeRewrite();
 		write(jsonlPath, content ~ tail);
 		return repaired.removedInterruptionUuid.length > 0
 			? repaired.removedInterruptionUuid
@@ -415,32 +416,36 @@ unittest
 	InterruptedToolCallRepair delegate(string[], string, string) noRepair =
 		(string[] lines, string toolName, string resultText) { return null; };
 	assert(repairInterruptedToolCallFile(jsonlPath, noRepair,
-		"mcp__cydo__SwitchMode", "RESULT") is null);
+		"mcp__cydo__SwitchMode", "RESULT", () { assert(0, "No rewrite expected"); }) is null);
 	assert(repairInterruptedToolCallFile(buildPath(dir, "missing.jsonl"), noRepair,
-		"mcp__cydo__SwitchMode", "RESULT") is null);
+		"mcp__cydo__SwitchMode", "RESULT", () { assert(0, "No rewrite expected"); }) is null);
 
 	InterruptedToolCallRepair delegate(string[], string, string) rewriteWithoutMarker =
 		(string[] lines, string toolName, string resultText) {
 			return new InterruptedToolCallRepair(["rewritten"]);
 		};
+	size_t rewrites;
 	assert(repairInterruptedToolCallFile(jsonlPath, rewriteWithoutMarker,
-		"mcp__cydo__SwitchMode", "RESULT") is null);
-	assert(readText(jsonlPath) == "rewritten\n");
+		"mcp__cydo__SwitchMode", "RESULT", () {
+			assert(readText(jsonlPath) == "not json\n");
+			++rewrites;
+		}) is null);
+	assert(rewrites == 1 && readText(jsonlPath) == "rewritten\n");
 
 	InterruptedToolCallRepair delegate(string[], string, string) rewriteMarker =
 		(string[] lines, string toolName, string resultText) {
 			return new InterruptedToolCallRepair(["repaired"], "u2");
 		};
 	assert(repairInterruptedToolCallFile(jsonlPath, rewriteMarker,
-		"mcp__cydo__SwitchMode", "RESULT") == "u2");
-	assert(readText(jsonlPath) == "repaired\n");
+		"mcp__cydo__SwitchMode", "RESULT", () { ++rewrites; }) == "u2");
+	assert(rewrites == 2 && readText(jsonlPath) == "repaired\n");
 
 	auto readOnlyPath = buildPath(dir, "read-only.jsonl");
 	write(readOnlyPath, "before\n");
 	assert(chmod(readOnlyPath.toStringz, 256) == 0); // 0400
 	scope(exit) chmod(readOnlyPath.toStringz, 384); // 0600
 	assert(repairInterruptedToolCallFile(readOnlyPath, rewriteMarker,
-		"mcp__cydo__SwitchMode", "RESULT") is null);
+		"mcp__cydo__SwitchMode", "RESULT", () {}) is null);
 }
 
 @("Claude interrupted tool-call repair preserves the unfinished transcript tail")
@@ -465,7 +470,7 @@ unittest
 
 	auto agent = new ClaudeCodeAgent;
 	assert(repairInterruptedToolCallFile(path, &agent.repairInterruptedToolCall,
-		"mcp__cydo__SwitchMode", "RESULT") == "u2");
+		"mcp__cydo__SwitchMode", "RESULT", () {}) == "u2");
 
 	auto content = readText(path);
 	auto prefix = completeJsonlPrefix(content);

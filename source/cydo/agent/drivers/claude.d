@@ -725,28 +725,40 @@ class ClaudeCodeAgent : Agent
 
 	package(cydo) static struct HistoryPromptUuids
 	{
+		// The verdict stores digests in NO_SCAN memory, and its UUID map
+		// stores the digest index and row state as full words.
+		private enum RowState : size_t { user, prompt, ambiguous }
+
 		private struct UserRow
 		{
-			string firstPrompt;
-			bool ambiguous;
+			size_t digestIndex;
+			RowState state;
 		}
 
 		private UserRow[string] users;
+		private ubyte[32][] firstPromptDigests;
 
 		bool observe(const ref ClassifiedRow input)
 		{
 			auto uuid = input.probe.uuid;
 			if (input.probe.type != "user" || uuid.length == 0)
 				return false;
-			auto row = &users.require(uuid);
-			if (input.probe.kind != HistoryRowKind.prompt || row.ambiguous)
+			auto row = uuid in users;
+			if (row is null)
+				row = &users.require(uuid.idup);
+			if (input.probe.kind != HistoryRowKind.prompt || row.state == RowState.ambiguous)
 				return false;
-			if (row.firstPrompt.length == 0)
-				row.firstPrompt = input.row;
-			else if (row.firstPrompt != input.row)
+			import std.digest.sha : sha256Of;
+			auto digest = sha256Of(input.row);
+			if (row.state == RowState.user)
 			{
-				row.ambiguous = true;
-				row.firstPrompt = null;
+				row.digestIndex = firstPromptDigests.length;
+				firstPromptDigests ~= digest;
+				row.state = RowState.prompt;
+			}
+			else if (firstPromptDigests[row.digestIndex] != digest)
+			{
+				row.state = RowState.ambiguous;
 				return true;
 			}
 			return false;
@@ -757,17 +769,17 @@ class ClaudeCodeAgent : Agent
 		bool contains(string uuid) const
 		{
 			auto row = uuid in users;
-			return row !is null && (row.firstPrompt.length || row.ambiguous);
+			return row !is null && row.state != RowState.user;
 		}
 
 		bool ambiguous(string uuid) const
 		{
 			auto row = uuid in users;
-			return row !is null && row.ambiguous;
+			return row !is null && row.state == RowState.ambiguous;
 		}
 	}
 
-	package(cydo) static HistoryPromptUuids historyPromptUuids(string content)
+	package(cydo) static HistoryPromptUuids historyPromptUuids(string content, void delegate(string) onAmbiguous = null)
 	{
 		import cydo.foundation.text.jsonl : jsonlRows;
 
@@ -776,7 +788,8 @@ class ClaudeCodeAgent : Agent
 			if (row.length)
 			{
 				auto input = ClassifiedRow(row, parseHistoryRow(row));
-				verdict.observe(input);
+				if (verdict.observe(input) && onAmbiguous !is null)
+					onAmbiguous(input.probe.uuid);
 			}
 		return verdict;
 	}
@@ -12984,4 +12997,40 @@ unittest // A rejected rate-limit push reports its conversion error once.
 	assert(reports.length == 0);
 	assert(rejections == ["Unknown Claude usage status unexpected"]);
 	assert(translatedEventAs!SessionRateLimitEvent(translated).rate_limit_info.utilization == 0.42);
+}
+
+@("Claude prompt verdict owns its keys and does not retain prompt row slices")
+unittest
+{
+	import std.array : overlap;
+
+	auto input = (
+		`{"type":"user","uuid":"prompt","message":{"role":"user","content":"hello"}}` ~ "\n" ~
+		`{"type":"user","uuid":"tool-result","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"done"}]}}` ~ "\n").idup;
+	auto verdict = ClaudeCodeAgent.historyPromptUuids(input);
+	assert(verdict.users.length == 2);
+	foreach (key, _; verdict.users)
+		assert(!input.overlap(key).length);
+	assert(verdict.firstPromptDigests.length == 1);
+	assert(!(cast(const(ubyte)[]) input).overlap(verdict.firstPromptDigests[0][]).length);
+
+	assert(verdict.contains("prompt") && !verdict.ambiguous("prompt"));
+	assert(verdict.containsUser("tool-result") && !verdict.contains("tool-result"));
+}
+
+@("Claude stores byte-exact prompt digests in GC memory that is not scanned")
+unittest
+{
+	import core.memory : GC;
+
+	enum prompt = `{"type":"user","uuid":"prompt","message":{"role":"user","content":"hello"}}`;
+	enum spaced = `{"type": "user","uuid":"prompt","message":{"role":"user","content":"hello"}}`;
+	enum repeated = prompt ~ "\n" ~ prompt ~ "\n";
+
+	auto verdict = ClaudeCodeAgent.historyPromptUuids(repeated);
+	assert(verdict.contains("prompt") && !verdict.ambiguous("prompt"));
+	assert((GC.getAttr(GC.addrOf(verdict.firstPromptDigests.ptr)) & GC.BlkAttr.NO_SCAN) != 0);
+
+	verdict = ClaudeCodeAgent.historyPromptUuids(repeated ~ spaced ~ "\n");
+	assert(verdict.contains("prompt") && verdict.ambiguous("prompt"));
 }

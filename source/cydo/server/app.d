@@ -863,6 +863,7 @@ class App
 			},
 			makeTaskDiagnosticEventJson: &makeTaskDiagnosticEventJson,
 			latchClaudeHistoryRejection: &jsonlTracker.latchClaudeHistoryRejection,
+			seedClaudePromptVerdict: &jsonlTracker.seedClaudePromptVerdict,
 			sendToSubscribed: (int tid, Data data) {
 				clientHub.sendToSubscribed(tid, data);
 			},
@@ -982,6 +983,7 @@ class App
 			cancelExitBackgroundWork: &cancelExitBackgroundWork,
 			resetHistoryWatermarkOnly: &resetHistoryWatermarkOnly,
 			resetHistoryWatermarkAfterExit: &resetHistoryWatermarkAfterExit,
+			forgetClaudePromptVerdict: &jsonlTracker.forgetClaudePromptVerdict,
 			unsubscribeTaskHistorySubscribers: (int tid) {
 				clientHub.unsubscribeAll(tid);
 			},
@@ -4274,6 +4276,7 @@ class App
 			if (auto queue = task.processQueue)
 				queue.markTaskDeleted();
 			clientHub.forgetTask(tid);
+			jsonlTracker.forgetClaudePromptVerdict(tid);
 			tasks.remove(tid);
 			if (sessionId.length > 0)
 				publishImportOwnershipChange(sessionId);
@@ -4404,16 +4407,17 @@ class App
 		auto submissionGeneration = td.history.generation;
 		import std.uuid : randomUUID;
 		string nativeSubmissionUuid;
-		// Only browser correlation IDs are native Claude send identities.
-		if (claude)
+		if (claude && browserOriginated)
 		{
-			nativeSubmissionUuid = browserOriginated ? nonce : randomUUID().toString();
+			nativeSubmissionUuid = nonce;
 			auto uuids = jsonlTracker.persistedClaudeUserUuids(tid);
 			// A remapped send's correlation is scoped to this process. Claude
 			// persists the native UUID alone, so a restart before ack loses it.
 			while (uuids.containsUser(nativeSubmissionUuid) || td.nativeSubmission(nativeSubmissionUuid).found)
 				nativeSubmissionUuid = randomUUID().toString();
 		}
+		else if (claude)
+			nativeSubmissionUuid = randomUUID().toString();
 		if (nativeSubmissionUuid.length > 0)
 			td.reserveNativeSubmission(nativeSubmissionUuid, browserOriginated, submissionGeneration, nonce);
 		void releaseReservation()
@@ -4991,6 +4995,7 @@ class App
 					logDraftWrite(tid, deleted.status, "importable-refresh-delete", deleted.draft, "");
 				taskSessionRunner.discardPendingExit(tid);
 				clientHub.forgetTask(tid);
+				jsonlTracker.forgetClaudePromptVerdict(tid);
 				tasks.remove(tid);
 			}
 			foreach (tid, ref td; stagedTasks)
@@ -8719,6 +8724,7 @@ version (unittest) private final class GatedSubmissionFixture
 				return toJson(event);
 			},
 			latchClaudeHistoryRejection: &app.jsonlTracker.latchClaudeHistoryRejection,
+			seedClaudePromptVerdict: &app.jsonlTracker.seedClaudePromptVerdict,
 			sendToSubscribed: &captureSubmission,
 			sendBrowserSubmissionReceipt: (WebSocketAdapter origin, int id, Data data, bool publishLive) {
 				if (publishLive)
@@ -9886,6 +9892,38 @@ unittest
 	assert(fixture.session.sendCalls == 0);
 	assertBrowserRejection(fixture.socket, freshBrowserNonce, fixture.tid,
 		BrowserSubmissionRejectionKind.delivery_failed);
+}
+
+@("Claude rejects a persisted browser nonce when the detached transcript suffix becomes unreadable")
+unittest
+{
+	import std.file : getSize, symlink;
+
+	auto unreadable = TestDir("a");
+	foreach (i; 0 .. 64)
+		write(buildPath(unreadable.path, format("entry-%02d", i)), "");
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto access = app.resolveTaskHistory(tid).requireAccess();
+		auto resolution = TaskHistoryResolution.access(access);
+		app.historyPipeline.ensureHistoryLoaded(tid);
+		assert(app.tasks[tid].history.hasPersistedUserIdentity(persistedBrowserNonce));
+
+		fixture.resolveHistoryWith((int lookupTid) {
+			assert(lookupTid == tid);
+			// Stat still reports growth, but reading the directory fails even under root.
+			remove(access.path);
+			symlink(unreadable.path, access.path);
+			assert(getSize(access.path) > canonicalBrowserTranscript.length);
+			return resolution;
+		});
+
+		submitBrowserTestMessage(fixture, persistedBrowserNonce);
+		assert(fixture.session.sendCalls == 0);
+		assertBrowserRejection(fixture.socket, persistedBrowserNonce, tid,
+			BrowserSubmissionRejectionKind.delivery_failed);
+	});
 }
 
 version (unittest) private string testUserCorrelation(TranslatedEvent event)
@@ -26940,4 +26978,198 @@ version (unittest) private void testPoolTypeChange(bool allocated)
 	assert(task.taskType == "conversation" && task.agentName == expectedAgent);
 	auto row = app.persistence.loadTasks()[0];
 	assert(row.taskType == "conversation" && row.agentName == expectedAgent);
+}
+
+@("Claude fresh browser admission does constant work with a detached or attached mirror")
+unittest
+{
+	import std.array : appender;
+	import std.file : append;
+	import cydo.domain.tasks.model : historyStoreFullTraversals;
+	import cydo.workflow.history.jsonl_tracker : claudePromptVerdictReads;
+
+	enum rows = 3000;
+	string uuid(size_t index)
+	{
+		return format("00000000-0000-4000-8000-%012x", index);
+	}
+	auto transcript = appender!string();
+	string parent = "null";
+	foreach (i; 1 .. rows + 1)
+	{
+		auto id = `"` ~ uuid(i) ~ `"`;
+		transcript.put(`{"type":"user","uuid":` ~ id ~ `,"parentUuid":` ~ parent
+			~ `,"isSidechain":false,"message":{"role":"user","content":"Previous prompt"}}` ~ "\n");
+		parent = id;
+	}
+
+	foreach (attached; [false, true])
+		withDeferredBrowserTranscript(transcript.data, "claude", (fixture) {
+			auto app = fixture.app;
+			auto tid = fixture.tid;
+			app.historyPipeline.ensureHistoryLoaded(tid);
+			assert(app.tasks[tid].history.length >= rows);
+			TestDir mirrorScratch;
+			scope(exit) app.jsonlTracker.stopJsonlWatch(tid);
+			auto path = app.resolveTaskHistory(tid).requireAccess().path;
+			if (attached)
+				mirrorScratch = fixture.attachClaudeMirror(tid, path, true);
+
+			append(path, `{"type":"user","message":{"role":"user","content":"unfinished`);
+			assert(!app.jsonlTracker.persistedClaudeUserUuids(tid).containsUser(uuid(rows + 1)));
+			auto reads = claudePromptVerdictReads;
+			auto classifications = ClaudeCodeAgent.historyRowClassifications;
+			auto traversals = historyStoreFullTraversals;
+			foreach (i; 0 .. 3)
+			{
+				auto nonce = uuid(rows + i + 1);
+				submitBrowserTestMessage(fixture, nonce);
+				assert(fixture.session.sendCalls == i + 1);
+				assert(fixture.session.nativeSubmissionUuids[i] == nonce);
+				assert(ClaudeCodeAgent.historyRowClassifications == classifications);
+				assert(historyStoreFullTraversals == traversals);
+				assert(claudePromptVerdictReads == reads, "An unchanged unfinished tail must not be reread");
+				fixture.session.accept(i, AgentSubmissionReceipt.localEnqueued);
+				drainNextTicks();
+			}
+		});
+}
+
+@("The first Claude browser send classifies only the rows needed by cold replay")
+unittest
+{
+	import cydo.workflow.history.jsonl_tracker : claudePromptVerdictReads;
+
+	enum transcript = canonicalBrowserTranscript
+		~ `{"type":"user","message":{"role":"user","content":"unfinished`;
+	size_t replayClassifications;
+	withDeferredBrowserTranscript(transcript, "claude", (fixture) {
+		auto before = ClaudeCodeAgent.historyRowClassifications;
+		fixture.app.historyPipeline.ensureHistoryLoaded(fixture.tid);
+		replayClassifications = ClaudeCodeAgent.historyRowClassifications - before;
+		assert(replayClassifications > 0);
+	});
+
+	withDeferredBrowserTranscript(transcript, "claude", (fixture) {
+		auto before = ClaudeCodeAgent.historyRowClassifications;
+		auto reads = claudePromptVerdictReads;
+		submitBrowserTestMessage(fixture, freshBrowserNonce);
+		assert(fixture.session.sendCalls == 1);
+		assert(fixture.session.nativeSubmissionUuids[0] == freshBrowserNonce);
+		assert(ClaudeCodeAgent.historyRowClassifications - before == replayClassifications);
+		assert(claudePromptVerdictReads == reads, "Cold replay already observed the unfinished tail");
+	});
+}
+
+@("A detached Claude prompt verdict classifies only complete appended rows until lineage changes")
+unittest
+{
+	import std.file : append;
+	import cydo.workflow.history.jsonl_tracker : claudePromptVerdictReads;
+
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto path = app.resolveTaskHistory(tid).requireAccess().path;
+		auto history = &app.tasks[tid].history;
+		auto tracker = &app.jsonlTracker;
+		app.historyPipeline.ensureHistoryLoaded(tid);
+		string[] notifications;
+		tracker.onClaudePromptUuidsBecameAmbiguous = (int reportedTid, const(string)[] uuids) {
+			assert(reportedTid == tid);
+			notifications ~= uuids;
+		};
+
+		enum second = `{"type":"user","uuid":"` ~ persistedBrowserNonce
+			~ `","message":{"role":"user","content":"different prompt"}}`;
+		auto classified = ClaudeCodeAgent.historyRowClassifications;
+		auto reads = claudePromptVerdictReads;
+		append(path, second);
+		auto beforeCompletion = tracker.persistedClaudeUserUuids(tid);
+		assert(beforeCompletion.containsUser(persistedBrowserNonce));
+		assert(!beforeCompletion.ambiguous(persistedBrowserNonce));
+		assert(ClaudeCodeAgent.historyRowClassifications == classified && !notifications.length);
+		assert(claudePromptVerdictReads == reads + 1);
+		assert(!tracker.persistedClaudeUserUuids(tid).ambiguous(persistedBrowserNonce));
+		assert(claudePromptVerdictReads == reads + 1);
+
+		append(path, "\n");
+		assert(tracker.persistedClaudeUserUuids(tid).ambiguous(persistedBrowserNonce));
+		assert(ClaudeCodeAgent.historyRowClassifications == classified + 1);
+		assert(notifications == [persistedBrowserNonce]);
+		assert(claudePromptVerdictReads == reads + 2);
+		assert(tracker.persistedClaudeUserUuids(tid).ambiguous(persistedBrowserNonce));
+		assert(claudePromptVerdictReads == reads + 2);
+		assert(ClaudeCodeAgent.historyRowClassifications == classified + 1);
+		assert(notifications == [persistedBrowserNonce]);
+
+		history.reload(watermarkFromPath(path));
+		assert(tracker.persistedClaudeUserUuids(tid).ambiguous(persistedBrowserNonce));
+		assert(ClaudeCodeAgent.historyRowClassifications == classified + 1);
+		assert(notifications == [persistedBrowserNonce]);
+
+		write(path, canonicalBrowserTranscript);
+		history.reset(watermarkFromPath(path));
+		auto afterReset = tracker.persistedClaudeUserUuids(tid);
+		assert(afterReset.containsUser(persistedBrowserNonce) && !afterReset.ambiguous(persistedBrowserNonce));
+		assert(ClaudeCodeAgent.historyRowClassifications == classified + 2);
+	});
+}
+
+@("A Claude prompt verdict rejects transcript shrinkage within its lineage")
+unittest
+{
+	import core.exception : AssertError;
+	import std.exception : assertThrown;
+
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto path = app.resolveTaskHistory(tid).requireAccess().path;
+		assert(app.jsonlTracker.persistedClaudeUserUuids(tid).containsUser(persistedBrowserNonce));
+		write(path, "");
+		assertThrown!AssertError(app.jsonlTracker.persistedClaudeUserUuids(tid));
+	});
+}
+
+@("A continuation repair without a removed UUID refreshes the same-lineage Claude prompt verdict")
+unittest
+{
+	import cydo.agent.contract : InterruptedToolCallRepair;
+	import cydo.workflow.history.jsonl_store : repairInterruptedToolCallFile;
+
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto path = app.resolveTaskHistory(tid).requireAccess().path;
+		auto lineage = app.tasks[tid].history.lineage;
+		assert(app.jsonlTracker.persistedClaudeUserUuids(tid).containsUser(persistedBrowserNonce));
+
+		enum rewritten = `{"type":"user","uuid":"replacement","message":{"role":"user","content":"replacement"}}`;
+		assert(repairInterruptedToolCallFile(path,
+			(string[] lines, string toolName, string resultText) => new InterruptedToolCallRepair([rewritten]),
+			"mcp__cydo__SwitchMode", "RESULT", () => app.jsonlTracker.forgetClaudePromptVerdict(tid)) is null);
+		assert(app.tasks[tid].history.lineage == lineage);
+		auto verdict = app.jsonlTracker.persistedClaudeUserUuids(tid);
+		assert(!verdict.containsUser(persistedBrowserNonce) && verdict.containsUser("replacement"));
+	});
+}
+
+@("A non-browser Claude send generates a native UUID without classifying the transcript")
+unittest
+{
+	withDeferredBrowserTranscript(canonicalBrowserTranscript, "claude", (fixture) {
+		auto app = fixture.app;
+		auto tid = fixture.tid;
+		auto task = &app.tasks[tid];
+		task.history.reset(Watermark.none());
+		auto before = ClaudeCodeAgent.historyRowClassifications;
+		app.sendPreparedTaskMessage(tid, fixture.session, task.turns.claim(TurnPurpose.mainWork),
+			[ContentBlock("text", "Internal follow-up")]).ignoreResult();
+		drainNextTicks();
+
+		assert(fixture.session.sendCalls == 1);
+		assert(fixture.session.nativeSubmissionUuids[0].length > 0);
+		assert(ClaudeCodeAgent.historyRowClassifications == before);
+	});
 }

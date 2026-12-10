@@ -39,6 +39,8 @@ import cydo.workflow.history.native_history : LiveHistoryContext,
 	TaskHistoryResolutionKind;
 import cydo.workflow.history.operations : hasPersistedBoundaryOperations;
 
+version (unittest) package(cydo) size_t claudePromptVerdictReads;
+
 /// The Claude feed relies on the operating assumptions in docs/assumptions.md,
 /// especially "The mirror follows the file", "A rewind marker follows its
 /// rewind_conversation response", and "Exit is a barrier". It rejects inputs
@@ -125,8 +127,6 @@ struct JsonlTracker
 		private ClaudeContextDiagnosticLedger contextDiagnostics;
 		private ClaudeHistoryRowEligibility mirrorContextEligibility;
 		private bool[string] inactiveContextRows;
-		private ClaudeCodeAgent.HistoryPromptUuids promptUuids;
-		private size_t promptVerdictBytes;
 		// From here, mirror rows were appended after the attach read.
 		private bool pastAttachRead;
 
@@ -177,6 +177,44 @@ struct JsonlTracker
 	}
 
 	private ClaudeTranscriptFeed[int] claudeFeeds;
+
+	// CyDo edits and truncations reset HistoryStore's lineage. Feed
+	// attachment and replay generations can change while the file only appends.
+	private struct ClaudePromptVerdict
+	{
+		string path;
+		ulong lineage;
+		size_t completeBytes;
+		size_t observedBytes; // Includes an unfinished row at EOF.
+		ClaudeCodeAgent.HistoryPromptUuids uuids;
+	}
+
+	private ClaudePromptVerdict[int] claudePromptVerdicts;
+
+	void seedClaudePromptVerdict(int tid, string path, ulong lineage, size_t completeBytes, size_t observedBytes,
+		ClaudeCodeAgent.HistoryPromptUuids uuids, const(string)[] ambiguous = null)
+	{
+		auto previous = claudePromptVerdict(tid, path);
+		string[] newlyAmbiguous;
+		foreach (uuid; ambiguous)
+			if (previous is null || !previous.uuids.ambiguous(uuid))
+				newlyAmbiguous ~= uuid;
+		claudePromptVerdicts[tid] = ClaudePromptVerdict(path, lineage, completeBytes, observedBytes, uuids);
+		if (newlyAmbiguous.length && onClaudePromptUuidsBecameAmbiguous !is null)
+			onClaudePromptUuidsBecameAmbiguous(tid, newlyAmbiguous);
+	}
+
+	void forgetClaudePromptVerdict(int tid)
+	{
+		claudePromptVerdicts.remove(tid);
+	}
+
+	private ClaudePromptVerdict* claudePromptVerdict(int tid, string path)
+	{
+		auto verdict = tid in claudePromptVerdicts;
+		return verdict !is null && verdict.path == path && verdict.lineage == getTask(tid).history.lineage
+			? verdict : null;
+	}
 
 	private RefCountedINotify rcINotify;
 	private RefCountedINotify.Handle[int] jsonlWatches;
@@ -254,11 +292,12 @@ struct JsonlTracker
 				&& context.agent.driver == AgentDriver.claude)
 			{
 				if (auto feed = tid in claudeFeeds)
-					if (feed.promptUuids.ambiguous(uuid))
-					{
-						rejectAmbiguousClaudeEcho(tid, uuid);
-						return;
-					}
+					if (auto verdict = claudePromptVerdict(tid, feed.path))
+						if (verdict.uuids.ambiguous(uuid))
+						{
+							rejectAmbiguousClaudeEcho(tid, uuid);
+							return;
+						}
 				boundaryState[tid].liveClaudeUserUuids[uuid] = true;
 			}
 
@@ -602,7 +641,8 @@ struct JsonlTracker
 
 	private void finalReconcileClaudeFeed(int tid, HistoryAccess access)
 	{
-		auto content = readCompleteJsonl(access.path);
+		string tail;
+		auto content = readCompleteJsonl(access.path, tail);
 		auto rows = classifyClaudeFileRows(content, access.path);
 		bool[int] inactive;
 		try inactive = access.agent.inactiveHistoryLines(content, access.path);
@@ -616,11 +656,12 @@ struct JsonlTracker
 		{
 			auto context = liveContexts.get(tid,
 				LiveHistoryContext(access.agent, access.profile, access.sessionId, true));
-			attachClaudeFeed(tid, LiveHistoryWatchTarget(context, access.path), content, rows, inactive);
+			attachClaudeFeed(tid, LiveHistoryWatchTarget(context, access.path), content, rows, inactive,
+				content.length + tail.length);
 			return;
 		}
 
-		resetClaudePromptUuidVerdict(tid, *feed, rows, content.length);
+		resetClaudePromptUuidVerdict(tid, *feed, rows, content.length, content.length + tail.length);
 		if (claudeHistoryRejected(tid))
 			return;
 		feed.rememberContextVerdict(rows, inactive);
@@ -721,7 +762,8 @@ struct JsonlTracker
 		auto previous = tid in claudeFeeds;
 		if (previous !is null && previous.attached)
 			return;
-		auto content = exists(target.path) ? readCompleteJsonl(target.path) : null;
+		string tail;
+		auto content = exists(target.path) ? readCompleteJsonl(target.path, tail) : null;
 		auto rows = classifyClaudeFileRows(content, target.path);
 		bool[int] inactive;
 		try inactive = target.context.agent.inactiveHistoryLines(content, target.path);
@@ -730,11 +772,11 @@ struct JsonlTracker
 			rejectClaudeHistory(tid, error.msg);
 			return;
 		}
-		attachClaudeFeed(tid, target, content, rows, inactive);
+		attachClaudeFeed(tid, target, content, rows, inactive, content.length + tail.length);
 	}
 
 	private void attachClaudeFeed(int tid, LiveHistoryWatchTarget target, string content,
-		ClassifiedRow[] rows, bool[int] inactive, bool exactFrontier = false)
+		ClassifiedRow[] rows, bool[int] inactive, size_t observedBytes, bool exactFrontier = false)
 	{
 		import std.algorithm : count, min;
 
@@ -782,7 +824,7 @@ struct JsonlTracker
 		feed.attached = true;
 		feed.path = target.path;
 		feed.pastAttachRead = exactFrontier || content.length == 0;
-		resetClaudePromptUuidVerdict(tid, *feed, rows, content.length);
+		resetClaudePromptUuidVerdict(tid, *feed, rows, content.length, observedBytes, !sameHistory);
 		if (claudeHistoryRejected(tid))
 			return;
 		feed.rememberContextVerdict(rows, inactive);
@@ -909,54 +951,93 @@ struct JsonlTracker
 	}
 
 	private void resetClaudePromptUuidVerdict(int tid, ref ClaudeTranscriptFeed feed,
-		const(ClassifiedRow)[] rows, size_t byteLength)
+		const(ClassifiedRow)[] rows, size_t completeBytes, size_t observedBytes, bool reportAll = false)
 	{
-		ClaudeCodeAgent.HistoryPromptUuids verdict;
+		auto previous = reportAll ? null : claudePromptVerdict(tid, feed.path);
+		ClaudeCodeAgent.HistoryPromptUuids uuids;
 		string[] newlyAmbiguous;
 		foreach (ref input; rows)
-			if (verdict.observe(input) && !feed.promptUuids.ambiguous(input.probe.uuid))
+			if (uuids.observe(input) && (previous is null || !previous.uuids.ambiguous(input.probe.uuid)))
 				newlyAmbiguous ~= input.probe.uuid;
-		feed.promptUuids = verdict;
-		feed.promptVerdictBytes = byteLength;
+		seedClaudePromptVerdict(tid, feed.path, getTask(tid).history.lineage, completeBytes, observedBytes, uuids);
 		reportNewAmbiguousClaudePrompts(tid, feed, newlyAmbiguous, rows);
 	}
 
-	private void refreshClaudePromptUuidVerdict(int tid, ref ClaudeTranscriptFeed feed,
-		const(ClassifiedRow)[] inputs = null)
+	private ClaudeCodeAgent.HistoryPromptUuids refreshClaudePromptUuidVerdict(int tid, string path,
+		ClaudeTranscriptFeed* feed, const(ClassifiedRow)[] inputs = null)
 	{
 		import std.algorithm : find;
-		import std.file : exists, getSize;
-		import std.stdio : File;
+		import core.stdc.errno : ENOENT;
+		import std.exception : ErrnoException;
+		import std.file : FileException, getSize;
+		import std.utf : validate;
+
+		auto verdict = claudePromptVerdict(tid, path);
+		if (verdict is null)
+		{
+			seedClaudePromptVerdict(tid, path, getTask(tid).history.lineage, 0, 0,
+				ClaudeCodeAgent.HistoryPromptUuids.init);
+			verdict = &claudePromptVerdicts[tid];
+		}
 
 		string[] newlyAmbiguous;
 		// A frame can lag the file. Check its unread suffix before
 		// reconciling pending user boundaries from this frame.
-		if (exists(feed.path))
+		ulong size;
+		bool present = true;
+		try size = getSize(path);
+		catch (FileException e)
 		{
-			auto size = getSize(feed.path);
-			assert(size >= feed.promptVerdictBytes, "Claude transcript shrank during mirror delivery");
-			if (size > feed.promptVerdictBytes)
+			if (e.errno != ENOENT)
+				throw e;
+			present = false;
+		}
+		if (present)
+		{
+			assert(size >= verdict.observedBytes, "Claude transcript shrank without a history lineage reset");
+			if (size > verdict.observedBytes)
 			{
-				auto file = File(feed.path, "rb");
-				file.seek(feed.promptVerdictBytes);
-				auto suffix = completeJsonlPrefix(cast(string) file.rawRead(
-					new ubyte[cast(size_t) (size - feed.promptVerdictBytes)]));
+				string content;
+				try
+				{
+					auto file = File(path, "rb");
+					file.seek(verdict.completeBytes);
+					version (unittest) ++claudePromptVerdictReads;
+					content = cast(string) file.rawRead(new ubyte[cast(size_t) (size - verdict.completeBytes)]);
+				}
+				catch (ErrnoException e)
+					throw new FileException(path, e.errno);
+				assert(content.length == size - verdict.completeBytes,
+					"Claude transcript shrank during verdict refresh");
+				auto suffix = completeJsonlPrefix(content);
+				validate(suffix);
 				foreach (row; suffix.jsonlRows)
 				{
 					if (!row.length)
 						continue;
 					auto parsed = inputs.find!(input => input.row == row);
 					auto input = parsed.length ? parsed[0] : ClassifiedRow(row, ClaudeCodeAgent.parseHistoryRow(row));
-					if (feed.promptUuids.observe(input))
+					if (verdict.uuids.observe(input))
 						newlyAmbiguous ~= input.probe.uuid;
 				}
-				feed.promptVerdictBytes += suffix.length;
+				verdict.completeBytes += suffix.length;
+				verdict.observedBytes = cast(size_t) size;
 			}
 		}
+		else if (feed is null)
+		{
+			forgetClaudePromptVerdict(tid);
+			return ClaudeCodeAgent.HistoryPromptUuids.init;
+		}
 		foreach (ref input; inputs)
-			if (feed.promptUuids.observe(input))
+			if (verdict.uuids.observe(input))
 				newlyAmbiguous ~= input.probe.uuid;
-		reportNewAmbiguousClaudePrompts(tid, feed, newlyAmbiguous, inputs);
+		auto uuids = verdict.uuids;
+		if (feed !is null)
+			reportNewAmbiguousClaudePrompts(tid, *feed, newlyAmbiguous, inputs);
+		else if (newlyAmbiguous.length && onClaudePromptUuidsBecameAmbiguous !is null)
+			onClaudePromptUuidsBecameAmbiguous(tid, newlyAmbiguous);
+		return uuids;
 	}
 
 	private void reportNewAmbiguousClaudePrompts(int tid, ref ClaudeTranscriptFeed feed,
@@ -1000,20 +1081,15 @@ struct JsonlTracker
 
 	ClaudeCodeAgent.HistoryPromptUuids persistedClaudeUserUuids(int tid)
 	{
-		import std.file : exists;
-
 		auto resolution = resolveTaskHistory(tid);
 		if (resolution.kind != TaskHistoryResolutionKind.access)
 			return ClaudeCodeAgent.HistoryPromptUuids.init;
 		auto access = resolution.requireAccess();
-		if (auto feed = tid in claudeFeeds)
-			if (feed.attached && feed.historyGeneration == historyGeneration(tid)
-				&& feed.path == access.path)
-			{
-				refreshClaudePromptUuidVerdict(tid, *feed);
-				return feed.promptUuids;
-			}
-		return ClaudeCodeAgent.historyPromptUuids(exists(access.path) ? readCompleteJsonl(access.path) : null);
+		auto feed = tid in claudeFeeds;
+		if (feed !is null && (!feed.attached || feed.historyGeneration != historyGeneration(tid)
+			|| feed.path != access.path))
+			feed = null;
+		return refreshClaudePromptUuidVerdict(tid, access.path, feed);
 	}
 
 	void ingestMirrorRows(int tid, const(string)[] rows)
@@ -1040,7 +1116,8 @@ struct JsonlTracker
 				&& rewound.length && rewound[0] == 't';
 		}))
 		{
-			auto content = readCompleteJsonl(feed.path);
+			string tail;
+			auto content = readCompleteJsonl(feed.path, tail);
 			auto fileRows = classifyClaudeFileRows(content, feed.path);
 			auto frame = fileRows.find!((ref disk, mirror) => disk.row == mirror)(rows);
 			enforce(frame.length >= rows.length, "Claude rewind mirror frame is missing from its transcript");
@@ -1051,7 +1128,7 @@ struct JsonlTracker
 				rejectClaudeHistory(tid, error.msg);
 				return;
 			}
-			resetClaudePromptUuidVerdict(tid, *feed, fileRows, content.length);
+			resetClaudePromptUuidVerdict(tid, *feed, fileRows, content.length, content.length + tail.length);
 			if (claudeHistoryRejected(tid))
 				return;
 			feed.rememberContextVerdict(fileRows, inactive);
@@ -1063,7 +1140,7 @@ struct JsonlTracker
 				return;
 		}
 		else if (attached && inputs.canFind!(input => input.probe.kind == ClaudeCodeAgent.HistoryRowKind.prompt))
-			refreshClaudePromptUuidVerdict(tid, *feed, inputs);
+			refreshClaudePromptUuidVerdict(tid, feed.path, feed, inputs);
 
 		if (claudeHistoryRejected(tid))
 			return;
@@ -1142,7 +1219,7 @@ struct JsonlTracker
 		assert(target.context.agent.driver == AgentDriver.claude);
 		auto rows = classifyClaudeFileRows(prefix, target.path);
 		auto inactive = target.context.agent.inactiveHistoryLines(prefix, target.path);
-		attachClaudeFeed(tid, target, prefix, rows, inactive, true);
+		attachClaudeFeed(tid, target, prefix, rows, inactive, prefix.length, true);
 		enforce(!claudeHistoryRejected(tid), "Claude rejected the confirmed rewind prefix");
 	}
 
@@ -1416,6 +1493,7 @@ struct JsonlTracker
 			stopJsonlWatch(tid);
 		foreach (tid; claudeFeeds.keys)
 			stopJsonlWatch(tid);
+		claudePromptVerdicts = null;
 	}
 
 	/// Stop watching the JSONL file for a task.
@@ -1448,12 +1526,12 @@ struct JsonlTracker
 			if (auto feed = tid in claudeFeeds)
 				if (feed.attached)
 				{
-					refreshClaudePromptUuidVerdict(tid, *feed);
+					auto uuids = refreshClaudePromptUuidVerdict(tid, feed.path, feed);
 					if (claudeHistoryRejected(tid))
 						return;
 					// Matching has already consumed both candidates. Ambiguous
 					// prompts can match but must never publish a boundary.
-					if (feed.promptUuids.ambiguous(boundary.anchor))
+					if (uuids.ambiguous(boundary.anchor))
 					{
 						if (onClaudePromptBoundaryWithheld !is null)
 							onClaudePromptBoundaryWithheld(tid, seq);
@@ -5131,13 +5209,13 @@ unittest
 			if (i == 1 && resetOnCollision)
 			{
 				auto rows = tracker.classifyClaudeFileRows(content, path);
-				tracker.resetClaudePromptUuidVerdict(1, tracker.claudeFeeds[1], rows, content.length);
+				tracker.resetClaudePromptUuidVerdict(1, tracker.claudeFeeds[1], rows, content.length, content.length);
 				assert(notifications == ["shared"]);
 			}
 			tracker.ingestMirrorRows(1, [row]);
 			assert(notifications == (i == 0 ? [] : ["shared"]));
 			auto rows = tracker.classifyClaudeFileRows(content, path);
-			tracker.resetClaudePromptUuidVerdict(1, tracker.claudeFeeds[1], rows, content.length);
+			tracker.resetClaudePromptUuidVerdict(1, tracker.claudeFeeds[1], rows, content.length, content.length);
 			assert(notifications == (i == 0 ? [] : ["shared"]));
 		}
 	}

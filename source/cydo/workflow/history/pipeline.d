@@ -93,6 +93,8 @@ struct HistoryEventPipelineHost
 	Promise!DriverHistory delegate(int tid, HistoryAccess access) loadDriverHistory;
 	void delegate(int tid, string itemId, ulong generation) liveToolStarted;
 	void delegate(int tid) liveTurnEnded;
+	void delegate(int tid, string path, ulong lineage, size_t completeBytes, size_t observedBytes,
+		ClaudeCodeAgent.HistoryPromptUuids uuids, const(string)[] ambiguous) seedClaudePromptVerdict;
 }
 
 /// The user_message/consumed confirmations recorded at `lineNum`.
@@ -552,6 +554,10 @@ class HistoryEventPipeline
 		sw.start();
 		Nullable!PersistedHistoryBoundary[] persistedBoundaries;
 		int[int] firstByLastLine;
+		size_t claudeVerdictBytes, claudeObservedBytes;
+		ClaudeCodeAgent.HistoryPromptUuids claudePromptUuids;
+		string[] ambiguousClaudePrompts;
+		bool readClaudeFile;
 		auto loadContent = (ulong maxBytes) {
 			import std.algorithm.mutation : move;
 
@@ -565,7 +571,10 @@ class HistoryEventPipeline
 			{
 				if (ta.driver == AgentDriver.claude)
 				{
-					claudeVerdictContent = cast(string) read(jsonlPath);
+					auto physicalContent = cast(string) read(jsonlPath);
+					claudeObservedBytes = physicalContent.length;
+					claudeVerdictContent = completeJsonlPrefix(physicalContent);
+					readClaudeFile = true;
 					import std.algorithm : min;
 					content = completeJsonlPrefix(claudeVerdictContent[0 .. min(maxBytes, claudeVerdictContent.length)]);
 				}
@@ -576,11 +585,15 @@ class HistoryEventPipeline
 			queueClassification = ClaudeQueueClassification.init;
 			queueOutcomeTargets = null;
 			TranslatedEvent[][int] queueOriginUpdates;
-			ClaudeCodeAgent.HistoryPromptUuids claudePromptUuids;
+			if (ta.driver == AgentDriver.claude && (readClaudeFile || content.length > 0))
+			{
+				auto verdictContent = readClaudeFile ? claudeVerdictContent : completeJsonlPrefix(content);
+				claudePromptUuids = ClaudeCodeAgent.historyPromptUuids(verdictContent,
+					(string uuid) { ambiguousClaudePrompts ~= uuid; });
+				claudeVerdictBytes = verdictContent.length;
+			}
 			if (ta.driver == AgentDriver.claude && content.length > 0)
 			{
-				claudePromptUuids = ClaudeCodeAgent.historyPromptUuids(
-					completeJsonlPrefix(claudeVerdictContent.length ? claudeVerdictContent : content));
 				queueClassification = classifyClaudeQueueRecords(content, inactiveLines, jsonlPath);
 				foreach (enqueueLine, outcome; queueClassification.outcomes)
 					if (outcome.kind != ClaudeQueueOutcomeKind.queued)
@@ -788,6 +801,11 @@ class HistoryEventPipeline
 			return;
 		}
 
+		// Replay already withheld boundaries for ambiguous rows in this verdict.
+		if (readClaudeFile && host_.seedClaudePromptVerdict !is null)
+			host_.seedClaudePromptVerdict(tid, jsonlPath, td.history.lineage,
+				claudeVerdictBytes, claudeObservedBytes, claudePromptUuids, ambiguousClaudePrompts);
+
 		if (orphan)
 			appendTaskDiagnostic(tid, "Failed to load session history",
 				buildOrphanAgentBody(td.agentName,
@@ -886,6 +904,7 @@ class HistoryEventPipeline
 		snapshotHost.getTask = (int candidateTid) => candidateTid == tid ? &scratch : null;
 		snapshotHost.sendToSubscribed = (int, Data) {};
 		snapshotHost.broadcastHistoryOperations = (int) {};
+		snapshotHost.seedClaudePromptVerdict = null;
 		auto pipeline = new HistoryEventPipeline(snapshotHost);
 		pipeline.loadFileHistory(tid, &scratch, TaskHistoryResolution.noSession(), false, &result, access);
 		return result;

@@ -419,6 +419,7 @@ struct TaskSessionRunnerHost
 	/// history), so the caller must not emit a redundant one.
 	bool delegate(int tid) resetHistoryWatermarkOnly;
 	bool delegate(int tid) resetHistoryWatermarkAfterExit; /// ditto
+	void delegate(int tid) forgetClaudePromptVerdict;
 	void delegate(int tid) unsubscribeTaskHistorySubscribers;
 	void delegate(int tid) touchAndPersistLastActive;
 	void delegate(int tid, TaskStatus expectedFrom, TaskStatus to,
@@ -2922,7 +2923,10 @@ private:
 
 		repairInterruptedToolCallFile(
 			(*binding).agent.historyPath((*binding).sessionId, (*binding).profile),
-			&(*binding).agent.repairInterruptedToolCall, toolName, pc.resultText);
+			&(*binding).agent.repairInterruptedToolCall, toolName, pc.resultText, () {
+				if ((*binding).agent.driver == AgentDriver.claude)
+					host_.forgetClaudePromptVerdict(tid);
+			});
 	}
 
 	package(cydo) void cleanupTaskLaunch(TaskData* td)
