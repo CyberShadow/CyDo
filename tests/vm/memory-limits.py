@@ -112,21 +112,39 @@ def session_scope(memory_high="infinity"):
     return pid, group, scope
 
 
+SCOPE_SNAPSHOT = r"""
+import json
+from os import readlink
+from os.path import basename
+from pathlib import Path
+import sys
+
+members = {}
+for pid in set(Path("/sys/fs/cgroup" + sys.argv[1], "cgroup.procs").read_text().split()):
+    proc = Path("/proc", pid)
+    try:
+        cmdline = (proc / "cmdline").read_bytes()
+        # Read exe last to exclude processes that exited during the cmdline read.
+        exe = basename(readlink(proc / "exe"))
+    except (FileNotFoundError, ProcessLookupError):
+        continue
+    members[pid] = {
+        "exe": exe,
+        "argv": [arg.decode(errors="surrogateescape") for arg in cmdline.split(b"\0")[:-1]],
+    }
+print(json.dumps(members))
+"""
+
+
 def scope_members(group):
-    return [int(pid) for pid in value(f"cat /sys/fs/cgroup{group}/cgroup.procs").split()]
+    snapshot = value(shlex.join(["python3", "-I", "-c", SCOPE_SNAPSHOT, group]))
+    return {int(pid): process for pid, process in json.loads(snapshot).items()}
 
 
-def executable(pid):
-    return value(f"readlink /proc/{pid}/exe").rsplit("/", 1)[-1]
-
-
-def subcommand(pid):
-    return value(f"cat /proc/{pid}/cmdline | tr '\\0' ' '").split()[1:2]
-
-
-def scope_holder(group):
-    holders = [pid for pid in scope_members(group) if subcommand(pid) == ["scope-holder"]]
-    assert len(holders) == 1, (group, holders)
+def scope_holder(members):
+    holders = [pid for pid, process in members.items()
+               if process["argv"][1:2] == ["scope-holder"]]
+    assert len(holders) == 1, members
     return holders[0]
 
 
@@ -145,7 +163,7 @@ def assert_only_current_holder():
         shlex.join(["pgrep", "-P", main_pid, "-f", holder_pattern]), timeout=HANG_TIMEOUT,
     )
     _, group, _ = session_scope()
-    assert value(shlex.join(["pgrep", "-f", holder_pattern])).splitlines() == [str(scope_holder(group))]
+    assert value(shlex.join(["pgrep", "-f", holder_pattern])).splitlines() == [str(scope_holder(scope_members(group)))]
 
 
 def recovery_messages(tid):
@@ -242,12 +260,13 @@ with subtest("session and one-shot scopes"):
     slice_group = properties(slice_name, "ControlGroup")["ControlGroup"]
     assert slice_group.endswith(f"/user@1000.service/cydo.slice/{slice_name}"), slice_group
     pid, group, scope = session_scope()
-    pids = scope_members(group)
-    executables = [executable(member) for member in pids]
+    members = scope_members(group)
+    executables = [process["exe"] for process in members.values()]
     assert executables.count("bwrap") == 1 and "systemd-run" not in executables, executables
-    assert pid in pids and any(subcommand(member) == ["sandbox-init"] for member in pids)
-    holder = scope_holder(group)
-    assert executable(holder) == "cydo"
+    assert pid in members and any(process["argv"][1:2] == ["sandbox-init"]
+                                  for process in members.values())
+    holder = scope_holder(members)
+    assert members[holder]["exe"] == "cydo"
     assert value(f"awk '/^PPid:/ {{print $2}}' /proc/{holder}/status") == service_pid()
     one_shots = created["one_shot_cgroups"]
     assert one_shots.keys() == {"title", "suggestions"}, one_shots
@@ -270,7 +289,7 @@ with subtest("OOM containment and live reload"):
     machine.succeed(ctl(f"is-active {scope}"))
     events = dict(line.split() for line in value(f"cat /sys/fs/cgroup{group}/memory.events").splitlines())
     assert int(events["oom_kill"]) >= 1, events
-    assert scope_holder(group) == holder
+    assert scope_holder(scope_members(group)) == holder
     assert not recovery_messages(tid)
     assert client("send", tid, 'reply with "still-alive"')["assistant_text"] == "still-alive"
     assert session_scope() == (pid, group, scope)
@@ -317,7 +336,7 @@ with subtest("a confirmed idle Claude task recovers from two consecutive memory 
     for attempt in (1, 2):
         assert task_status(tid) == "alive"
         old_pid, old_group, old_scope = session_scope()
-        old_holder = scope_holder(old_group)
+        old_holder = scope_holder(scope_members(old_group))
         machine.succeed(alice(f"echo 1000 > /proc/{old_pid}/oom_score_adj"))
         # Allocate inside the idle process's scope without submitting a turn.
         allocator = (
@@ -333,7 +352,7 @@ with subtest("a confirmed idle Claude task recovers from two consecutive memory 
         machine.wait_until_succeeds(history + " | grep -Fq " + shlex.quote(diagnostic), timeout=HANG_TIMEOUT)
         machine.wait_until_succeeds("pgrep -f '^[^ ]+/cydo scope-holder$'", timeout=HANG_TIMEOUT)
         pid, group, scope = session_scope()
-        assert pid != old_pid and scope_holder(group) != old_holder
+        assert pid != old_pid and scope_holder(scope_members(group)) != old_holder
         assert task_status(tid) == "alive"
         messages_after_idle = recovery_messages(tid)
         assert messages_after_idle == messages_before_idle, {
@@ -343,13 +362,13 @@ with subtest("a confirmed idle Claude task recovers from two consecutive memory 
 
 with subtest("graceful stop preserves the task"):
     assert session_scope() == (pid, group, scope)
-    scope_pids = scope_members(group)
-    bwrap, = [member for member in scope_pids if executable(member) == "bwrap"]
+    members = scope_members(group)
+    bwrap, = [member for member, process in members.items() if process["exe"] == "bwrap"]
     sandbox_init = [
-        member for member in scope_pids
-        if member != bwrap and subcommand(member) == ["sandbox-init"]
+        member for member, process in members.items()
+        if member != bwrap and process["argv"][1:2] == ["sandbox-init"]
     ]
-    assert len(sandbox_init) == 1, (scope_pids, sandbox_init)
+    assert len(sandbox_init) == 1, (members, sandbox_init)
     status = task_status(tid)
     assert status == "alive", status
     logs = f"_PID={service_pid()}"
@@ -371,7 +390,7 @@ with subtest("explicit restart stops the old scope"):
     machine.wait_for_open_port(3940)
     assert client("send", tid, 'reply with "after-restart"')["assistant_text"] == "after-restart"
     pid, group, scope = session_scope()
-    old_holder = scope_holder(group)
+    old_holder = scope_holder(scope_members(group))
     old_pid = service_pid()
     logs = f"_PID={old_pid}"
     before_restart = journal(logs)[-1]["__CURSOR"]
@@ -390,7 +409,7 @@ with subtest("explicit restart stops the old scope"):
 with subtest("crash stops the bound scope before automatic restart"):
     assert client("send", tid, 'reply with "after-explicit-restart"')["assistant_text"] == "after-explicit-restart"
     pid, group, scope = session_scope()
-    old_holder = scope_holder(group)
+    old_holder = scope_holder(scope_members(group))
     old_pid = service_pid()
     machine.succeed(ctl("kill --kill-whom=main --signal=SIGKILL cydo.service"))
     wait_agent_gone(scope, pid)
@@ -412,7 +431,7 @@ with subtest("oomd kills the agent scope and the task resumes"):
     machine.wait_for_open_port(3940)
     assert client("send", tid, 'reply with "ready-for-oomd"')["assistant_text"] == "ready-for-oomd"
     pid, group, scope = session_scope("268435456")
-    holder = scope_holder(group)
+    holder = scope_holder(scope_members(group))
     machine.succeed(ctl(f"set-property --runtime {slice_name} "
                         "ManagedOOMMemoryPressure=kill ManagedOOMMemoryPressureLimit=10%"))
     assert client("kill-and-resume", tid, "run command python3 /etc/static/cydo-vm/memory-churn.py")["submitted"]
