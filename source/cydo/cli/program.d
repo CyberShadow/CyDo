@@ -9,7 +9,7 @@ import std.process : environment;
 import std.stdio : File, stderr;
 import std.string : representation;
 
-import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConfig, Option, Parameter;
+import ae.utils.funopt : funopt, funoptDispatch, funoptDispatchUsage, FunOptConfig, Option, Parameter, Switch;
 
 import ae.net.asockets : socketManager, DisconnectType;
 import ae.net.http.websocket : WebSocketAdapter;
@@ -462,7 +462,7 @@ static:
 	}
 
 	@(`Start the CyDo backend.`)
-	void server()
+	void server(Switch!"Pause in-flight tasks after restart" noResumeTasks)
 	{
 		// Avoid frequent full collections from Data allocations during broadcasts.
 		setGCThreshold(256 * 1024 * 1024);
@@ -470,7 +470,7 @@ static:
 		initLogger();
 		raiseOpenFileLimit();
 		auto app = new App(resolveConfigDir());
-		app.start(databaseDurability());
+		app.start(databaseDurability(), noResumeTasks.value);
 
 		// Install signal-safe SIGTERM/SIGINT handlers using a self-pipe.
 		//

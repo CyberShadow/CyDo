@@ -214,3 +214,32 @@ with subtest("a paused Claude death is reported at reap and processed at Unpause
     machine.succeed(alice(f"touch {marker}-gate"))
     wait_collected(group)
     machine.fail(task_pattern(tid))
+
+with subtest("--no-resume-tasks pauses an interrupted turn until Unpause"):
+    tid = assert_scoped_turn("vm-no-resume", slice_name)
+    _, group, _ = task_scope(tid, slice_name)
+    marker = gated_turn(tid, "no-resume")
+    snapshot = client("snapshot", tid)
+    assert snapshot["alive"] and not snapshot["paused"], snapshot
+
+    cydo = value(alice('readlink -f "$(command -v cydo)"'))
+    machine.succeed(alice(
+        "mkdir -p ~/.config/systemd/user/cydo.service.d && "
+        "printf '%s\\n' '[Service]' 'ExecStart=' "
+        f"{shlex.quote(f'ExecStart={cydo} server --no-resume-tasks')} "
+        "> ~/.config/systemd/user/cydo.service.d/no-resume-tasks.conf"
+    ))
+    machine.succeed(ctl("daemon-reload"))
+    machine.succeed(ctl("restart cydo.service"), timeout=30)
+    wait_collected(group)
+    machine.wait_for_open_port(3940)
+
+    snapshot = client("snapshot", tid)
+    assert snapshot["paused"] and not snapshot["alive"], snapshot
+    assert not restart_nudges(tid)
+    machine.fail(f"test -e {marker}-finished")
+    machine.fail(task_pattern(tid))
+
+    assert client("unpause", tid, "--wait-turn")["assistant_text"] == "Done."
+    assert len(restart_nudges(tid)) == 1
+    assert not client("snapshot", tid)["paused"]

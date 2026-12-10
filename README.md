@@ -286,6 +286,12 @@ template for the resume message.
 
 ### Running under systemd
 
+Start CyDo with `cydo server --no-resume-tasks` to leave interrupted tasks
+paused after a restart. Choose **Resume** on a paused task to start its
+agent again. For a systemd user unit, use a drop-in with an empty
+`ExecStart=` followed by the unit's CyDo executable and
+`server --no-resume-tasks` on a new `ExecStart=` line.
+
 The `service` unit above already uses these settings. For your own unit, set
 `KillMode=mixed` and `TimeoutStopSec=infinity` in the service's
 `[Service]` section. On stop, systemd sends SIGTERM to the CyDo backend,

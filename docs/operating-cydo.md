@@ -11,6 +11,11 @@ sandbox that allows connections to it.
 
 ## Session lifecycle
 
+When restarting the backend, use `cydo server --no-resume-tasks` to leave
+interrupted tasks paused. Choose **Resume** on a paused task to resume
+startup recovery for that task. Tasks already paused stay paused across a
+restart with or without the flag.
+
 Use [ws-inspect.py](tools/ws-inspect.py) and a fresh private session
 directory. The login link is valid for 60 seconds. Run `login`, and any other
 command that touches the control socket, via UnsandboxedCommand or with

@@ -3529,7 +3529,7 @@ public:
 		return exited;
 	}
 
-	void resumeInFlightTasks()
+	void resumeInFlightTasks(bool noResumeTasks = false)
 	{
 		int[] toResume;
 		foreach (tid; host_.snapshotTaskIds())
@@ -3543,8 +3543,16 @@ public:
 				&& !host_.hasOutstandingWork(tid))
 				host_.transitionTask(tid, TaskStatus.alive, TaskStatus.completed,
 					TaskNotificationChange.preserve);
-			else if (pauseStatus(td.status))
+			else if (pauseStatus(td.status) && (!noResumeTasks || !td.resource.isVirtual))
 				toResume ~= tid;
+		}
+
+		if (noResumeTasks)
+		{
+			foreach (tid; toResume)
+				setTaskPaused(requireTask(tid, "Interrupted task must exist"), true);
+			infof("Paused %d in-flight task(s) after restart (--no-resume-tasks)", toResume.length);
+			return;
 		}
 
 		if (toResume.length == 0)
@@ -4113,15 +4121,22 @@ private string execErrnoName(int errorNumber)
 
 unittest
 {
+	import cydo.domain.storage.persistence : Durability, Persistence;
 	import cydo.foundation.testing : drainNextTicks;
 
 	void assertRestart(TaskStatus before, bool singleton, bool restoredWork,
-		TaskStatus after, ProcessState expectedGoal, bool[] expectedNudges, bool paused = false)
+		TaskStatus after, ProcessState expectedGoal, bool[] expectedNudges, bool paused = false,
+		bool noResumeTasks = false, bool expectPauseWrite = false, bool virtualTask = false)
 	{
-		enum tid = 1;
+		auto persistence = Persistence(":memory:", Durability.fast);
+		auto tid = persistence.createTask("local", "/tmp/cydo-singleton-restart");
+		persistence.setTaskPaused(tid, paused);
 		auto task = TaskData(tid, "local", "/tmp/cydo-singleton-restart");
 		task.status = before;
 		task.paused = paused;
+		if (virtualTask)
+			task.resource = TaskResource(TaskResourceKind.codex_thread, "virtual-task");
+		int pauseWrites;
 		bool[] nudges;
 		auto runner = makeTestTaskSessionRunner(TaskSessionRunnerHost(
 			getTask: (int id) {
@@ -4129,6 +4144,11 @@ unittest
 				return &task;
 			},
 			snapshotTaskIds: () => [tid],
+			persistTaskPaused: (int id, bool value) {
+				assert(id == tid && value);
+				persistence.setTaskPaused(id, value);
+				++pauseWrites;
+			},
 			publishTaskSnapshot: (int tid) {},
 			isSingletonTask: (const TaskData* td) => singleton,
 			hasOutstandingWork: (int id) => restoredWork,
@@ -4155,9 +4175,12 @@ unittest
 				new ClaudeCodeAgent);
 			return resolve(goal);
 		});
-		runner.resumeInFlightTasks();
+		runner.resumeInFlightTasks(noResumeTasks);
 		drainNextTicks();
-		assert(task.status == after && task.paused == paused);
+		assert(task.status == after);
+		assert(pauseWrites == (expectPauseWrite ? 1 : 0));
+		assert(task.paused == (paused || expectPauseWrite));
+		assert(persistence.loadTasks()[0].paused == task.paused);
 		assert(observedGoal == expectedGoal);
 		assert(nudges == expectedNudges);
 	}
@@ -4171,6 +4194,21 @@ unittest
 	assertRestart(TaskStatus.active, false, false, TaskStatus.active, ProcessState.Dead, [], true);
 	assertRestart(TaskStatus.waiting, false, true, TaskStatus.waiting, ProcessState.Dead, [], true);
 	assertRestart(TaskStatus.alive, false, false, TaskStatus.alive, ProcessState.Dead, [], true);
+
+	assertRestart(TaskStatus.active, false, false, TaskStatus.active, ProcessState.Dead, [],
+		noResumeTasks: true, expectPauseWrite: true);
+	assertRestart(TaskStatus.waiting, false, false, TaskStatus.waiting, ProcessState.Dead, [],
+		noResumeTasks: true, expectPauseWrite: true);
+	assertRestart(TaskStatus.alive, false, false, TaskStatus.alive, ProcessState.Dead, [],
+		noResumeTasks: true, expectPauseWrite: true);
+	assertRestart(TaskStatus.alive, true, true, TaskStatus.alive, ProcessState.Dead, [],
+		noResumeTasks: true, expectPauseWrite: true);
+	assertRestart(TaskStatus.alive, true, false, TaskStatus.completed, ProcessState.Dead, [],
+		noResumeTasks: true);
+	assertRestart(TaskStatus.alive, true, false, TaskStatus.alive, ProcessState.Dead, [],
+		paused: true, noResumeTasks: true);
+	assertRestart(TaskStatus.active, false, false, TaskStatus.active, ProcessState.Dead, [],
+		noResumeTasks: true, virtualTask: true);
 }
 
 // Codex announces a call to a CyDo tool in its output and makes the call over

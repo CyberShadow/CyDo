@@ -402,7 +402,7 @@ class App
 			}, () => MonoTime.currTime, () => Clock.currTime.toUnixTime);
 	}
 
-	void start(Durability durability)
+	void start(Durability durability, bool noResumeTasks)
 	{
 		import std.file : tempDir;
 		import std.process : environment;
@@ -1153,7 +1153,7 @@ class App
 
 		recoverLastActive();
 
-		resumeInFlightTasks();
+		resumeInFlightTasks(noResumeTasks);
 
 		auto sslCert = serverEnv.tlsCert;
 		auto sslKey = serverEnv.tlsKey;
@@ -6752,10 +6752,10 @@ class App
 		return "Missing declared outputs: " ~ missing.join(", ");
 	}
 
-	package(cydo.server) void resumeInFlightTasks()
+	package(cydo.server) void resumeInFlightTasks(bool noResumeTasks = false)
 	{
 		workflowTools.rebuildWaits();
-		taskSessionRunner.resumeInFlightTasks();
+		taskSessionRunner.resumeInFlightTasks(noResumeTasks);
 		workflowTools.pumpRestoredMailboxes();
 	}
 
