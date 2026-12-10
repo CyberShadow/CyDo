@@ -20,7 +20,6 @@ import cydo.foundation.text.jsonl : readCompleteJsonl;
 import cydo.workflow.history.jsonl_store : loadTaskHistoryContent;
 import cydo.workflow.history.native_history : ConfiguredNativeHistoryContext, ResolvedNativeHistoryContext, resolveNativeHistoryContext;
 import cydo.agent.contract : HistoryAccess;
-import cydo.workflow.workspace.task_path_resolver : TaskPathResolver;
 
 /// The events of a task whose agent serves its history itself. The export
 /// has no sessions: the driver starts a process of its own for the read, and
@@ -110,8 +109,7 @@ Persistence.TaskRow[] collectTaskTree(ref Persistence persistence, int[] rootTid
 /// Serialize task metadata and event history as the export JSON blob.
 /// Format: {"tasks": [...], "events": {"<tid>": [TaskEventSeqEnvelope, ...]}, "typeInfo": [...]}
 string exportTaskData(Persistence.TaskRow[] taskRows, ref CydoConfig config,
-	TaskData[int]* allTasks, TaskPathResolver taskPathResolver,
-	RuntimeDirBase runtimeBase, TypeInfoEntry[] typeInfo = null)
+	TaskData[int]* allTasks, RuntimeDirBase runtimeBase, TypeInfoEntry[] typeInfo = null)
 {
 	import std.format : format;
 
@@ -271,13 +269,13 @@ unittest
 	auto runtime = TestDir("rt");
 	auto runtimeBase = RuntimeDirBase(runtime.path, "cydo");
 	CydoConfig config;
-	auto task = parseJSON(exportTaskData([row], config, null, null, runtimeBase))["tasks"].array[0];
+	auto task = parseJSON(exportTaskData([row], config, null, runtimeBase))["tasks"].array[0];
 	assert(task["entry_point"].str == "agentic");
 	assert(task["created_at"].integer == 1_700_000_000_123);
 	assert(task["last_active"].integer == 1_700_000_001_456);
 
 	row.lastActive = 0;
-	task = parseJSON(exportTaskData([row], config, null, null, runtimeBase))["tasks"].array[0];
+	task = parseJSON(exportTaskData([row], config, null, runtimeBase))["tasks"].array[0];
 	assert(task["last_active"].integer == 0);
 }
 
@@ -326,7 +324,7 @@ unittest // Export locates history in the profile inherited by a task's environm
 	tasks[1] = TaskData(1, "", root);
 	auto row = Persistence.TaskRow(tid: 1, agentName: "claude", agentSessionId: sessionId,
 		overrides: `{"isolate_environment":false}`);
-	auto events = parseJSON(exportTaskData([row], config, &tasks, null, RuntimeDirBase(root, "cydo")))["events"]["1"].array;
+	auto events = parseJSON(exportTaskData([row], config, &tasks, RuntimeDirBase(root, "cydo")))["events"]["1"].array;
 	assert(events.length == 1);
 }
 

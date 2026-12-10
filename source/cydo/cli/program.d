@@ -924,20 +924,10 @@ static:
 			task.worktreeTid = row.worktreeTid;
 			allTasks[row.tid] = move(task);
 		}
-		import cydo.workflow.workspace.task_path_resolver : TaskPathResolver,
-			TaskPathResolverHost;
-		auto taskDirTemplate = config.task_dir.length > 0
-			? config.task_dir : defaultTaskDirTemplate;
-		auto taskPathResolver = new TaskPathResolver(TaskPathResolverHost(
-			getTask: (int tid) => tid in allTasks ? &allTasks[tid] : null,
-			workspaces: () => config.workspaces,
-			taskDirTemplate: () => taskDirTemplate,
-		));
 		auto runtimeBase = selectRuntimeDirBase(environment.get("XDG_RUNTIME_DIR", ""));
 		string jsonData;
 		try
-			jsonData = exportTaskData(taskRows, config, &allTasks, taskPathResolver,
-				runtimeBase, typeInfo);
+			jsonData = exportTaskData(taskRows, config, &allTasks, runtimeBase, typeInfo);
 		catch (Exception e)
 		{
 			stderr.writeln("Error: ", e.msg);
