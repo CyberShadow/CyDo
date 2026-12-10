@@ -419,6 +419,8 @@ cautiously.
 
 Division between integers truncates, and rendered floats keep six significant
 digits, so keep timestamps in integer arithmetic.
+The tags `include`, `import`, `from … import`, and `extends` are unavailable
+in CyDo templates. To insert a file, use `read_file` where it is available.
 See the [template helper reference](docs/task-types.md#prompt-templates).
 
 To retire a member, first remove it from `members`. Keep its `agents:`

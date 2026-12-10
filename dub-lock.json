@@ -9,9 +9,9 @@
       "sha256": "02wcb22g09jd7yqi5fs9kcnh5n9qp2r54y2cb32s0hkrm9sna661"
     },
     "djinja": {
-      "version": "e7a2cbe35aa793309f40e3c0328ef50689d13c52",
+      "version": "f4324d6072a1bbc8f6bb3c1ecf5694da95e6785a",
       "repository": "https://github.com/CyberShadow/djinja.git",
-      "sha256": "0k1b3xz6sdgv0mrjygpqhcmb6rpwxllsdg58xxmslnx6wnqpbmzp"
+      "sha256": "0spy8m4w2d0j3rfl188m4zn15pbl22bppaajdhmav68dj2gpdkpk"
     },
     "dyaml": {
       "version": "0.10.0",

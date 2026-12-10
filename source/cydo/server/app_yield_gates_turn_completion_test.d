@@ -1317,8 +1317,7 @@ unittest
 		"\xff": "role.md: invalid: ",
 		"{{ missing_var }}": "Unknown template variable: missing_var",
 		"{{ range(1.5) }}": "Trying to convert long",
-		`{{ read_file("` ~ invalidFile ~ `") }}`: "invalid-utf8.md",
-		`{% include "` ~ invalidFile ~ `" %}`: "Invalid UTF-8 in prompt template",
+		`{{ read_file("` ~ invalidFile ~ `") }}`: "Invalid UTF-8 in prompt file '" ~ invalidFile ~ "'",
 		"{{ 9223372036854775808 }}": "Invalid numeric literal",
 		"{{ " ~ "9".replicate(500) ~ ".0 }}": "Invalid numeric literal",
 	];

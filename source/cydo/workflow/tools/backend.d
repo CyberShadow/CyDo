@@ -10152,7 +10152,7 @@ unittest // A keep-context switch persists carried overrides and explains any re
 		if (started)
 		{
 			f.tasks[tid].firstSubmissionAccepted = true;
-			kept.prompt_template = "{% include 'missing-first-message-template.md' %}";
+			kept.prompt_template = "{{ tid"; // Fails to parse if the stored override is read.
 		}
 		auto original = kept;
 		if (dropOverrides)

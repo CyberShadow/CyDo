@@ -3459,19 +3459,26 @@ unittest
 	assert(resolvePromptSource(type, [], "", Nullable!string(replacement)).text == replacement);
 	assert(resolveSystemPromptSource(type, [], Nullable!string(replacement)).text == replacement);
 
-	auto included = buildPath(root, "included.md");
-	write(included, "included {{ description }}");
 	auto source = resolvePromptSource(type, [root], "",
-		Nullable!string(`{% include "` ~ included ~ `" %} {{ read_file(path) }}`));
+		Nullable!string(`{{ read_file(path) }}`));
 	vars["path"] = buildPath(root, "role.md");
-	assert(renderTaskTemplate(source, vars) == "included description base role");
+	assert(renderTaskTemplate(source, vars) == "base role");
+
+	import std.exception : collectException;
+	auto inclusion = Nullable!string(`{% include "` ~ vars["path"] ~ `" %}`);
+	auto includeError = collectException!ConfigFileException(resolvePromptSource(type, [root], "", inclusion));
+	assert(includeError !is null);
+	assert(includeError.msg.canFind("`include` is disabled: templates cannot load files"), includeError.msg);
+
 	auto base = buildPath(root, "base.md");
 	write(base, "{% block role %}base role{% endblock %}");
 	auto extension = "{% extends '" ~ base ~ "' %}{% block role %}{{ super() }} extended{% endblock %}";
-	assert(renderTaskTemplate(resolveSystemPromptSource(type, [root], Nullable!string(extension)), vars)
-		== "base role extended");
-	import std.exception : collectException;
-	auto invalid = "{% extends '" ~ base ~ "' %}{% block role %}{{ unknown_role_callable() }}{% endblock %}";
+	auto extendsError = collectException!ConfigFileException(
+		resolveSystemPromptSource(type, [root], Nullable!string(extension)));
+	assert(extendsError !is null);
+	assert(extendsError.msg.canFind("`extends` is disabled: templates cannot load files"), extendsError.msg);
+
+	enum invalid = "{{ unknown_role_callable() }}";
 	auto error = collectException!ConfigFileException(renderTaskTemplate(
 		resolveSystemPromptSource(type, [root], Nullable!string(invalid)), vars));
 	assert(error !is null && error.msg.canFind("Unknown template callable: unknown_role_callable"));

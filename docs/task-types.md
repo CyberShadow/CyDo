@@ -183,6 +183,10 @@ taken as it is. The path is absolute or starts with `~`:
 {{ read_file("~/notes/landing-workflow.md") }}
 ```
 
+CyDo rejects the file-loading tags `include`, `import`, `from … import`,
+and `extends` in templates. Use `read_file` to insert file contents where
+that helper is available.
+
 Use `| trim` to remove leading and trailing whitespace from a string.
 
 All CyDo DJinja templates provide `min(a, b, ...)` and `max(a, b, ...)`.

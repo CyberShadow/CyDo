@@ -493,7 +493,7 @@ class App
 				])));
 
 		config = loadRuntimeConfig(configDir);
-		// DJinja reads include/import/extends files here at startup; read_file runs on every render.
+		// Parse the template at startup. read_file runs on every render.
 		taskDirTemplate = parsePromptTemplateText(config.task_dir.length > 0 ? config.task_dir : defaultTaskDirTemplate);
 		auto pools = preparePools(config);
 		poolAllocator.commit(pools);
