@@ -1,11 +1,14 @@
+import { parseRoute } from "../routing";
 import { serverPrefix } from "../serverEndpoints";
 import type { FocusHistory } from "./focusHistory";
 import {
   notificationTag,
+  notificationTaskPath,
   parseNotificationTarget,
   parsePageMessage,
   parseRelayRequest,
   type NotificationTask,
+  type OpenTaskMessage,
   type RelayRequest,
   type RelayResponse,
 } from "./relay";
@@ -14,6 +17,8 @@ export interface CydoWindow {
   id: string;
   url: string;
   focused: boolean;
+  focus(): Promise<unknown>;
+  postMessage(message: OpenTaskMessage): void;
 }
 
 interface DisplayedNotification {
@@ -35,6 +40,7 @@ export interface NotificationEnvironment {
     type: "window";
     includeUncontrolled: true;
   }): Promise<readonly CydoWindow[]>;
+  openWindow(url: string): Promise<unknown>;
   permission(): NotificationPermission;
   history: FocusHistory;
 }
@@ -45,7 +51,7 @@ async function listCydoWindows(env: NotificationEnvironment) {
     includeUncontrolled: true,
   });
   return (await env.history.rank(windows)).filter(
-    ({ path }) => !path.startsWith(`${serverPrefix}/`),
+    ({ path, signedOut }) => !signedOut && !path.startsWith(`${serverPrefix}/`),
   );
 }
 
@@ -125,7 +131,43 @@ export function handlePageMessage(
   if (source?.type !== "window")
     throw new Error("Expected a notification message from a window");
   const message = parsePageMessage(data);
-  return message.type === "focused"
-    ? history.recordFocus(source.id)
-    : history.recordPath(source.id, message.path);
+  switch (message.type) {
+    case "focused":
+      return history.recordFocus(source.id);
+    case "route":
+      return history.recordPath(source.id, message.path);
+    case "signed-out":
+      return history.recordSignedOut(source.id);
+  }
+}
+
+export async function handleNotificationClick(
+  notification: Pick<Notification, "close" | "data">,
+  env: NotificationEnvironment,
+) {
+  notification.close();
+  const target = parseNotificationTarget(notification.data);
+  const windows = (await listCydoWindows(env)).map(({ client, path }) => ({
+    client,
+    route: parseRoute(path),
+  }));
+  const taskWindow = windows.find(
+    ({ route }) => route.tid === String(target.tid),
+  );
+  const project = target.project;
+  const destination =
+    taskWindow ??
+    (project &&
+      windows.find(
+        ({ route }) =>
+          route.workspace === project.workspace &&
+          route.project === project.name,
+      )) ??
+    windows[0];
+  if (destination) {
+    destination.client.postMessage({ type: "open-task", ...target });
+    await destination.client.focus();
+  } else {
+    await env.openWindow(notificationTaskPath(target));
+  }
 }

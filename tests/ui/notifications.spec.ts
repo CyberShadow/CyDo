@@ -14,7 +14,7 @@ import {
 // Chromium headless shell reports every tab as focused.
 test.use({ channel: "chromium", serviceWorkers: "allow" });
 
-test("shows a task notification when both CyDo tabs are in the background", async ({
+test("opens a background task notification in the last focused CyDo tab", async ({
   page,
   context,
   backend,
@@ -52,12 +52,46 @@ test("shows a task notification when both CyDo tabs are in the background", asyn
     const taskTitle = "Test Task";
     await expect(page.locator(".task-bar-title:visible")).toHaveText(taskTitle);
 
-    await page.goto("/");
+    const taskPath = `/local/cydo-test-workspace/task/${tid}`;
+    // Query markers identify the two welcome tabs in the browser's client list.
+    await page.goto("/?notification-tab=first");
     const second = await context.newPage();
     await disableFocusEmulation(second);
-    await second.goto("/");
+    await second.goto("/?notification-tab=second");
     const background = await context.newPage();
     await disableFocusEmulation(background);
+
+    const scriptURL = await page.evaluate(
+      async () =>
+        (await navigator.serviceWorker.getRegistration("/_/assets/"))?.active
+          ?.scriptURL,
+    );
+    const worker = context
+      .serviceWorkers()
+      .find((worker) => worker.url() === scriptURL);
+    if (!worker) throw new Error("Notification Service Worker is missing");
+
+    const browserOrder = () =>
+      worker.evaluate(async () => {
+        const { clients } = self as unknown as {
+          clients: {
+            matchAll(options: {
+              type: "window";
+              includeUncontrolled: true;
+            }): Promise<{ url: string }[]>;
+          };
+        };
+        return (
+          await clients.matchAll({ type: "window", includeUncontrolled: true })
+        )
+          .map(({ url }) => new URL(url).searchParams.get("notification-tab"))
+          .filter((marker) => marker !== null);
+      });
+    const firstInList = (await browserOrder())[0];
+    const tabA = firstInList === "first" ? page : second;
+    const tabB = firstInList === "first" ? second : page;
+    const urlA = tabA.url();
+    const markerB = new URL(tabB.url()).searchParams.get("notification-tab");
 
     const nextFocus = (target: Page) =>
       target.evaluateHandle(() => {
@@ -71,12 +105,12 @@ test("shows a task notification when both CyDo tabs are in the background", asyn
         );
         return observed;
       });
-    const firstFocus = await nextFocus(page);
-    await page.bringToFront();
-    await page.waitForFunction(() => document.hasFocus());
-    const secondFocus = await nextFocus(second);
-    await second.bringToFront();
-    await second.waitForFunction(() => document.hasFocus());
+    const firstFocus = await nextFocus(tabA);
+    await tabA.bringToFront();
+    await tabA.waitForFunction(() => document.hasFocus());
+    const secondFocus = await nextFocus(tabB);
+    await tabB.bringToFront();
+    await tabB.waitForFunction(() => document.hasFocus());
     await background.bringToFront();
     await background.waitForFunction(() => document.hasFocus());
     expect(await page.evaluate(() => document.hasFocus())).toBe(false);
@@ -124,6 +158,49 @@ test("shows a task notification when both CyDo tabs are in the background", asyn
         await tab.evaluate(() => navigator.serviceWorker.controller),
       ).toBeNull();
     }
+
+    // Rule 3 must use the recorded focus order to select B over A.
+    expect(await browserOrder()).toEqual([firstInList, markerB]);
+    await worker.evaluate(async (tag) => {
+      const { registration } = self as unknown as {
+        registration: ServiceWorkerRegistration;
+      };
+      const [notification] = await registration.getNotifications({ tag });
+      if (!notification) throw new Error(`Missing notification ${tag}`);
+      // A synthetic click cannot grant the window interaction required by
+      // WindowClient.focus(). Join the work and allow that browser refusal.
+      const pending: Promise<unknown>[] = [];
+      self.dispatchEvent(
+        Object.assign(new Event("notificationclick"), {
+          notification,
+          waitUntil: (work: Promise<unknown>) => pending.push(work),
+        }),
+      );
+      if (pending.length !== 1)
+        throw new Error("Notification click did not extend the worker event");
+      try {
+        await Promise.all(pending);
+      } catch (error) {
+        if (
+          !(
+            error instanceof DOMException && error.name === "InvalidAccessError"
+          )
+        )
+          throw error;
+      }
+    }, tag);
+
+    await expect(tabB).toHaveURL(taskPath);
+    await expect(tabA).toHaveURL(urlA);
+    await expect
+      .poll(() =>
+        page.evaluate(async (tag) => {
+          const registration =
+            await navigator.serviceWorker.getRegistration("/_/assets/");
+          return (await registration?.getNotifications({ tag }))?.length;
+        }, tag),
+      )
+      .toBe(0);
   } finally {
     rmSync(releasePath, { force: true });
   }

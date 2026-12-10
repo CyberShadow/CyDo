@@ -3,12 +3,18 @@ import serviceUrl from "./serviceWorker?worker&url";
 
 let startup: Promise<ServiceWorkerRegistration | undefined> | undefined;
 
-export async function startNotificationWorkers(path: string) {
+export async function startNotificationWorkers(
+  path: string,
+  signedOut: boolean,
+) {
   const registration = await (startup ??= start().catch((error: unknown) => {
     console.error("[CyDo] notification startup failed", error);
     return undefined;
   }));
-  if (registration) registration.active!.postMessage({ type: "route", path });
+  if (!registration) return;
+  const worker = registration.active!;
+  if (signedOut) worker.postMessage({ type: "signed-out" });
+  worker.postMessage({ type: "route", path });
 }
 
 async function start() {

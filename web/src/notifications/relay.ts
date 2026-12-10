@@ -117,7 +117,7 @@ export function parseRelayResponse(value: unknown): RelayResponse {
 
 export function parsePageMessage(value: unknown) {
   const message = record(value);
-  if (message.type === "focused") {
+  if (message.type === "focused" || message.type === "signed-out") {
     exactKeys(message, "type");
     return { type: message.type } as const;
   }
@@ -132,4 +132,18 @@ export function parsePageMessage(value: unknown) {
     return { type: message.type, path } as const;
   }
   throw new Error("Unknown notification page message");
+}
+
+export type OpenTaskMessage = NotificationTarget & { type: "open-task" };
+
+export function parseSwMessage(value: unknown): OpenTaskMessage {
+  const message = record(value);
+  exactKeys(message, "type", "tid", "project");
+  if (message.type !== "open-task")
+    throw new Error("Unknown notification Service Worker message");
+  return {
+    type: message.type,
+    tid: parseTid(message.tid),
+    project: parseProject(message.project),
+  };
 }

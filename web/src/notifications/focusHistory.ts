@@ -1,6 +1,7 @@
 interface ClientHistory {
   focusTime?: number;
   path?: string;
+  signedOut?: true;
 }
 
 export interface FocusStore {
@@ -24,6 +25,10 @@ export class FocusHistory {
     return this.store.record(id, { path });
   }
 
+  recordSignedOut(id: string) {
+    return this.store.record(id, { signedOut: true });
+  }
+
   async rank<Client extends { id: string; url: string }>(
     live: readonly Client[],
   ) {
@@ -36,9 +41,13 @@ export class FocusHistory {
           (records.get(b.id)?.focusTime ?? -1) -
           (records.get(a.id)?.focusTime ?? -1),
       )
-      .map((client) => ({
-        client,
-        path: records.get(client.id)?.path ?? new URL(client.url).pathname,
-      }));
+      .map((client) => {
+        const record = records.get(client.id);
+        return {
+          client,
+          signedOut: record?.signedOut === true,
+          path: record?.path ?? new URL(client.url).pathname,
+        };
+      });
   }
 }

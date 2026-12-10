@@ -884,6 +884,7 @@ function AppContent() {
     <TaskStoreContext.Provider value={store}>
       <NotificationEffects
         activeTaskId={activeTaskId}
+        signedOut={signedOut}
         onDismiss={dismissAttention}
         startWorkers={startNotificationWorkers}
       />

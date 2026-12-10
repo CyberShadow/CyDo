@@ -60,7 +60,38 @@ it("keeps the reported path when focus changes and forgets it on pruning", async
   const client = { id: "tab", url: "https://cydo.test/old" };
   await history.recordPath(client.id, "/new");
   await history.recordFocus(client.id);
-  expect(await history.rank([client])).toEqual([{ client, path: "/new" }]);
+  expect(await history.rank([client])).toEqual([
+    { client, signedOut: false, path: "/new" },
+  ]);
   await history.rank([]);
-  expect(await history.rank([client])).toEqual([{ client, path: "/old" }]);
+  expect(await history.rank([client])).toEqual([
+    { client, signedOut: false, path: "/old" },
+  ]);
+});
+
+it("keeps signed-out, focus, and route in one record and prunes them together", async () => {
+  const { history } = setup();
+  const client = { id: "tab", url: "https://cydo.test/old" };
+  const other = { id: "other", url: "https://cydo.test/" };
+  await history.recordFocus(other.id);
+  await history.recordFocus(client.id);
+  await history.recordPath(client.id, "/new");
+  await history.recordSignedOut(client.id);
+  expect(await history.rank([other, client])).toEqual([
+    { client, signedOut: true, path: "/new" },
+    { client: other, signedOut: false, path: "/" },
+  ]);
+
+  await history.recordFocus(client.id);
+  await history.recordPath(client.id, "/newer");
+  expect(await history.rank([other, client])).toEqual([
+    { client, signedOut: true, path: "/newer" },
+    { client: other, signedOut: false, path: "/" },
+  ]);
+
+  await history.rank([other]);
+  expect(await history.rank([client, other])).toEqual([
+    { client: other, signedOut: false, path: "/" },
+    { client, signedOut: false, path: "/old" },
+  ]);
 });
